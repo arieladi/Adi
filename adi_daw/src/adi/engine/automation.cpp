@@ -5,6 +5,7 @@
 #include "adi/blob.hpp"
 #include "adi/engine/curves.hpp"
 #include "adi/engine/snapshot.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -39,12 +40,17 @@ std::size_t after(const std::vector<PlacedPoint>& p, std::int64_t sample) noexce
     return lo;
 }
 
-double segmentValue(const std::vector<PlacedPoint>& p, std::size_t i, std::int64_t sample, double laneFloor) noexcept {
+double segmentValue(const AutomationLaneProgram& lane, std::size_t i, std::int64_t sample) noexcept {
     // p[i-1].sample <= sample < p[i].sample, so the span is positive.
-    const PlacedPoint& a = p[i - 1];
-    const PlacedPoint& b = p[i];
-    const double x = static_cast<double>(sample - a.sample) / static_cast<double>(b.sample - a.sample);
-    return curveSliceValue(a.value, b.value, x, a.curve, a.tension, a.slice, laneFloor);
+    const PlacedPoint& a = lane.points[i - 1];
+    const PlacedPoint& b = lane.points[i];
+    if (sample == a.sample || (!a.slice && a.curve == static_cast<std::uint8_t>(CurveShape::Hold)))
+        return a.value;
+    const double x = lane.beatClock && b.beatPosition > a.beatPosition
+        ? (lane.beatClock->tickAtFrame(static_cast<double>(sample)) - a.beatPosition) /
+            (b.beatPosition - a.beatPosition)
+        : static_cast<double>(sample - a.sample) / static_cast<double>(b.sample - a.sample);
+    return curveSliceValue(a.value, b.value, x, a.curve, a.tension, a.slice, lane.laneFloor);
 }
 
 }  // namespace
@@ -56,7 +62,7 @@ double valueAt(const AutomationLaneProgram& lane, std::int64_t sample) noexcept 
     const std::size_t i = after(p, sample);
     if (i == 0) return p.front().value;          // before the first point: its value
     if (i == p.size()) return p.back().value;    // at or after the last: its value
-    return segmentValue(p, i, sample, lane.laneFloor);
+    return segmentValue(lane, i, sample);
 }
 
 double heldValueAt(const AutomationLaneProgram& lane, std::int64_t sample, double fallback) noexcept {
@@ -91,7 +97,7 @@ void fill(const AutomationLaneProgram& lane, std::int64_t first, std::int64_t st
     std::int64_t sample = first;
     for (std::size_t k = 0; k < count; ++k, sample += stride) {
         while (i < p.size() && p[i].sample <= sample) ++i;
-        out[k] = i == 0 ? p.front().value : (i == p.size() ? p.back().value : segmentValue(p, i, sample, lane.laneFloor));
+        out[k] = i == 0 ? p.front().value : (i == p.size() ? p.back().value : segmentValue(lane, i, sample));
     }
 }
 
@@ -101,6 +107,12 @@ AutomationProgram::AutomationProgram(const rows::Model& model, double sessionRat
         return;
     }
     const auto tempo = TempoMap::fromRows(model.tempo);
+    std::shared_ptr<const WarpArrangementClock> beatClock;
+    if (tempo.events.size() > 1) {
+        auto clock = std::make_shared<const WarpArrangementClock>(tempo, rate_);
+        if (clock->constantFramesPerTick() == 0.0)
+            beatClock = std::move(clock);
+    }
 
     std::map<std::int64_t,std::map<std::int64_t,const rows::AutomationSegmentRange*>> rangeIndex;
     std::set<std::int64_t> duplicateRanges;
@@ -128,6 +140,8 @@ AutomationProgram::AutomationProgram(const rows::Model& model, double sessionRat
         lane.valueDomain = row.valueDomain;
         lane.enabled = row.enabled;
         lane.defaultValue = row.defaultValue;
+        if (row.timeBase == 0)
+            lane.beatClock = beatClock;
         lane.laneFloor = automationFloor(row.ownerKind, row.paramRef, row.valueDomain);
 
         const auto data = std::find_if(model.automationData.begin(), model.automationData.end(),
@@ -172,6 +186,8 @@ AutomationProgram::AutomationProgram(const rows::Model& model, double sessionRat
                                                      : static_cast<double>(rec->time) * 1e-9;
             PlacedPoint placed;
             if (!toSample(seconds, sessionRate, placed.sample)) { refused = at + "time outside the supported range"; break; }
+            if (lane.beatClock)
+                placed.beatPosition = lane.beatClock->tickAtFrame(static_cast<double>(placed.sample));
             placed.value = rec->value;
             placed.tension = static_cast<double>(rec->tension);
             placed.curve = rec->curve;

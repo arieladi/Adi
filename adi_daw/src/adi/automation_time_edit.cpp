@@ -94,8 +94,8 @@ void insertAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,co
             if(exact)held=a.curve==0?a.value:b.value;
             else {
                 const auto begin=sampleAt(a.time),end=sampleAt(b.time);
-                const double fraction=end>begin?
-                    std::clamp(static_cast<double>(cutSample-begin)/static_cast<double>(end-begin),0.0,1.0):
+                const double fraction = end > begin ?
+                    std::clamp(time.automationPhase(base, begin, end, cutSample, rate), 0.0, 1.0) :
                     static_cast<double>(at-a.time)/static_cast<double>(b.time-a.time);
                 held=engine::curveSliceValue(a.value,b.value,fraction,a.curve,a.tension,&slice,laneFloor);
                 // Even a linear slice may already carry an original nonlinear
@@ -190,7 +190,7 @@ void deleteAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,co
         auto fraction=[&](std::size_t index,std::int64_t position) {
             const auto first=sampleAt(points[index].time),last=sampleAt(points[index+1].time),at=sampleAt(position);
             if(last<=first || at<=first || at>=last)throw std::runtime_error("Delete Time boundary is below automation sample precision");
-            return static_cast<double>(at-first)/static_cast<double>(last-first);
+            return time.automationPhase(base, first, last, at, rate);
         };
         std::uint64_t nextId=1;
         auto freshId=[&]() {

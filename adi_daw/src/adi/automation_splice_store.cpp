@@ -31,6 +31,10 @@ std::int64_t sampleAt(const edit::TimeMap &time, int base, std::int64_t native, 
             "automation splice exceeds sample precision");
     return static_cast<std::int64_t>(std::llround(sample));
 }
+SplicePosition splicePosition(const edit::TimeMap &time, int base, std::int64_t native, double rate) {
+    const auto sample = sampleAt(time, base, native, rate);
+    return {native, sample, time.automationBeat(base, sample, rate)};
+}
 struct Envelope {
     StreamHeader header{};
     std::vector<SpliceKnot> knots;
@@ -53,7 +57,8 @@ Envelope decode(const Payload &row, int base, const edit::TimeMap &time, double 
     result.header = reader.header();
     for (std::uint32_t i = 0; i < reader.count(); ++i) {
         const auto point = *reader.at(i);
-        result.knots.push_back({point, sampleAt(time, base, point.time, rate), {}});
+        const auto position = splicePosition(time, base, point.time, rate);
+        result.knots.push_back({point, position.sample, {}, position.beatPosition});
     }
     const auto end = sizeof(StreamHeader) + result.knots.size() * sizeof(AutomationPoint);
     result.trailer.assign(bytes.begin() + static_cast<std::ptrdiff_t>(end), bytes.end());
@@ -130,11 +135,21 @@ double laneFloor(const Payload &lane) {
     return engine::automationFloor(text("owner_kind"), text("param_ref"), text("value_domain"));
 }
 
+namespace {
+// What a staged edit plans besides a replacement of [begin,end): a simplification with its tolerance,
+// or one knot cut into the segment that holds `begin`.
+struct SpliceWork {
+    std::optional<double> simplification;
+    bool knot = false;
+};
+} // namespace
+
 static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds &ids,
                         const edit::TimeMap &time, std::int64_t laneId, std::int64_t begin,
                         std::int64_t end, std::span<const NativeSpliceKnot> replacement,
                         double rate, OpTransactionInputs *guards, std::size_t budget,
-                        std::optional<double> simplification) {
+                        const SpliceWork &work) {
+    const auto &simplification = work.simplification;
     require(!audio::onAudioThread, "automation splice belongs off the audio callback");
     require(!store.readOnly(), "project is read-only");
     require(std::isfinite(rate) && rate > 0 && rate <= 768000,
@@ -199,6 +214,7 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
     } else {
         if (simplification)
             return;
+        require(!work.knot, "a breakpoint is cut into a segment between two others");
         dataId = ids.next("automation_data");
         guardRow(guards, "automation_data", dataId, std::nullopt);
         original.header = {
@@ -210,20 +226,21 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
                                 {"clip_id", nullptr},
                                 {"data", Payload::binary(std::vector<std::uint8_t>{})}});
     }
+    const auto inLane = [&](double value) {
+        return (lane->at("min_value").is_null() || value >= lane->at("min_value").get<double>()) &&
+               (lane->at("max_value").is_null() || value <= lane->at("max_value").get<double>());
+    };
     std::vector<SpliceKnot> incoming;
     for (const auto &knot : replacement) {
-        require((lane->at("min_value").is_null() ||
-                 knot.point.value >= lane->at("min_value").get<double>()) &&
-                    (lane->at("max_value").is_null() ||
-                     knot.point.value <= lane->at("max_value").get<double>()),
-                "replacement value is outside lane bounds");
-        incoming.push_back(
-            {knot.point, sampleAt(time, base, knot.point.time, rate), knot.slice});
+        require(inLane(knot.point.value), "replacement value is outside lane bounds");
+        const auto position = splicePosition(time, base, knot.point.time, rate);
+        incoming.push_back({knot.point, position.sample, knot.slice, position.beatPosition});
     }
-    const SpliceBounds bounds{{begin, sampleAt(time, base, begin, rate)},
-                              {end, sampleAt(time, base, end, rate)}};
+    const SpliceBounds bounds{splicePosition(time, base, begin, rate),
+                              splicePosition(time, base, end, rate)};
     const auto playedFloor = laneFloor(*lane);
-    auto splice = simplification
+    auto splice = work.knot ? planEnvelopeKnot(original.knots, bounds.begin, budget, playedFloor)
+        : simplification
         ? planEnvelopeSimplification(original.knots, bounds, *simplification, budget, playedFloor)
         : planEnvelopeSplice(original.knots, lane->at("default_value"), bounds, incoming, budget,
                              playedFloor);
@@ -231,11 +248,9 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
     if (splice.knots.empty())
         return;
     for (const auto &knot : original.knots)
-        require((lane->at("min_value").is_null() ||
-                 knot.point.value >= lane->at("min_value").get<double>()) &&
-                    (lane->at("max_value").is_null() ||
-                     knot.point.value <= lane->at("max_value").get<double>()),
-                "original automation value is outside lane bounds");
+        require(inLane(knot.point.value), "original automation value is outside lane bounds");
+    for (const auto &knot : splice.knots)
+        require(!work.knot || inLane(knot.knot.point.value), "the curve's value there is outside lane bounds");
     std::set<std::uint64_t> used;
     for (const auto &knot : original.knots)
         used.insert(knot.point.point_id);
@@ -312,8 +327,7 @@ static PreparedEnvelopeSplice prepareSplice(Store &store, std::int64_t laneId, s
                                              std::int64_t end,
                                              std::span<const NativeSpliceKnot> replacement,
                                              double rate, std::size_t budget, std::string_view label,
-                                             std::optional<Payload> selection,
-                                             std::optional<double> simplification) {
+                                             std::optional<Payload> selection, const SpliceWork &work) {
     PreparedEnvelopeSplice result;
     try {
         require(!audio::onAudioThread, "automation splice belongs off the audio callback");
@@ -328,9 +342,9 @@ static PreparedEnvelopeSplice prepareSplice(Store &store, std::int64_t laneId, s
         clip_edit::CopyIds ids(db);
         edit::RowEdits edits(db);
         stageSplice(store, edits, ids, time, laneId, begin, end, replacement, rate,
-                    &inputs, budget, simplification);
+                    &inputs, budget, work);
         const auto changes = edits.changes();
-        if (simplification && changes.empty()) {
+        if (work.simplification && changes.empty()) {
             result.ok = true;
             return result;
         }
@@ -369,6 +383,12 @@ PreparedEnvelopeSplice prepareSimplifyEnvelope(Store &store, std::int64_t laneId
                                                 std::int64_t end, double rate, double maxValueError,
                                                 std::optional<Payload> selection) {
     return prepareSplice(store, laneId, begin, end, {}, rate, kSplicePointBudget, "Simplify Envelope",
-                         std::move(selection), maxValueError);
+                         std::move(selection), {maxValueError, false});
+}
+
+PreparedEnvelopeSplice prepareEnvelopeKnot(Store &store, std::int64_t laneId, std::int64_t at, double rate,
+                                           std::string_view label, std::optional<Payload> selection) {
+    return prepareSplice(store, laneId, at, at, {}, rate, kSplicePointBudget, label, std::move(selection),
+                         {std::nullopt, true});
 }
 } // namespace adi::automation

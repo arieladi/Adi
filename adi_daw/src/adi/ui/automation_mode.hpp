@@ -31,10 +31,11 @@ struct AutomationRange {
     bool flipped = false;
     bool stepped = false;
     std::int32_t stepCount = 0;
+    bool fader = false;
 };
 // A track parameter's travel, as the mixer's controls have it: the fader's -70..+6 dB, the pan's -1..1.
 inline AutomationRange automationRange(const std::string &param) {
-    return param == "pan" ? AutomationRange{-1, 1} : AutomationRange{-70, 6};
+    return param == "pan" ? AutomationRange{-1, 1} : AutomationRange{engine::kFaderFloorDb, 6, false, false, 0, true};
 }
 // The fader's convention: its foot is silence, stored as -150 dB.
 inline constexpr double kAutomationSilenceDb = -150;
@@ -51,7 +52,7 @@ struct AutomationTarget {
     std::string ownerKind = "track";
     std::int64_t ownerId = 0;
     std::string paramRef = "volume", paramName = "Volume", valueDomain = "real", unit = "dB";
-    double minimum = -70, maximum = 6;
+    double minimum = engine::kFaderFloorDb, maximum = 6;
     bool footIsSilence = true; // the foot written as silence (-150 dB), as the fader's and a send's
     std::string device = "Mixer";
     bool stepped = false;
@@ -152,7 +153,7 @@ inline std::optional<AutomationTarget> deviceTarget(const DevicePanelData &d, co
 }
 // A target's travel, and a value as written: inside it, the foot as silence where it is one.
 inline AutomationRange automationRange(const AutomationTarget &t) {
-    return {t.minimum, t.maximum, t.inverted, t.stepped, t.stepCount};
+    return {t.minimum, t.maximum, t.inverted, t.stepped, t.stepCount, t.footIsSilence};
 }
 inline double steppedAutomationValue(const AutomationRange &range, double value) noexcept {
     if (!range.stepped || range.stepCount < 2 || range.minimum >= range.maximum)
@@ -160,6 +161,19 @@ inline double steppedAutomationValue(const AutomationRange &range, double value)
     const double intervals = range.stepCount - 1;
     const auto level = std::clamp((value - range.minimum) / (range.maximum - range.minimum), 0., 1.);
     return std::lerp(range.minimum, range.maximum, std::round(level * intervals) / intervals);
+}
+// Fractions run up the visible lane, including for controls drawn inverted.
+inline double automationLevel(const AutomationRange &range, double value) {
+    const double shown = steppedAutomationValue(range, std::clamp(value, range.minimum, range.maximum));
+    const double level = range.fader ? engine::faderHeight(shown, range.maximum)
+                                     : (shown - range.minimum) / (range.maximum - range.minimum);
+    return range.flipped ? 1.0 - level : level;
+}
+inline double automationLevelValue(const AutomationRange &range, double level) {
+    level = std::clamp(range.flipped ? 1.0 - level : level, 0.0, 1.0);
+    if (range.fader)
+        return engine::faderHeightValue(level, range.maximum);
+    return steppedAutomationValue(range, std::lerp(range.minimum, range.maximum, level));
 }
 inline double writtenAutomationValue(const AutomationTarget &t, double v) {
     v = std::clamp(std::isfinite(v) ? v : t.minimum, t.minimum, t.maximum);
@@ -352,8 +366,8 @@ inline std::vector<OpRequest> deleteAutomationPoint(const TrackEnvelope &env, st
     ops.back().label = "Delete Automation Point";
     return ops;
 }
-// The engine places musical knots at rounded samples before evaluating a curve.
-inline double automationCurveTime(std::int64_t tick, const engine::TempoMap *tempo, double rate) noexcept {
+// The shape edit needs a range that spans at least one rendered sample.
+inline double automationSampleAtTick(std::int64_t tick, const engine::TempoMap *tempo, double rate) noexcept {
     return tempo && rate > 0.0 ? std::round(tempo->ticksToSeconds(tick) * rate) : static_cast<double>(tick);
 }
 // `laneFloor` is the lane's (automationFloor), as the engine plays it.
@@ -366,8 +380,7 @@ inline double automationSegmentValue(double from, double to, double fraction, st
 }
 // After coincident breakpoints the last point at their time is the effective one.
 inline std::optional<double> envelopeValue(const engine::AutomationEnvelopeNode &data, std::int64_t tick,
-                                           bool held = false, const engine::TempoMap *tempo = nullptr,
-                                           double rate = 0.0, double laneFloor = engine::kNoFloor) {
+                                           bool held = false, double laneFloor = engine::kNoFloor) {
     const auto &p = data.points;
     if (p.empty())
         return std::nullopt;
@@ -378,10 +391,7 @@ inline std::optional<double> envelopeValue(const engine::AutomationEnvelopeNode 
     const auto &left = *(right - 1);
     if (right == p.end() || held || left.curve == 0)
         return left.value;
-    const auto begin = automationCurveTime(left.time, tempo, rate);
-    const auto end = automationCurveTime(right->time, tempo, rate);
-    const auto position = end > begin ? (automationCurveTime(tick, tempo, rate) - begin) / (end - begin)
-                                      : static_cast<double>(tick - left.time) / static_cast<double>(right->time - left.time);
+    const auto position = static_cast<double>(tick - left.time) / static_cast<double>(right->time - left.time);
     return automationSegmentValue(left.value, right->value, position, left.curve, left.tension,
                                   left.curveSlice ? &*left.curveSlice : nullptr, laneFloor);
 }
@@ -404,7 +414,7 @@ inline FollowedLane followedLane(const engine::Snapshot &snapshot, std::string_v
     if (!out.overridden && lane->timeBase == 0)
         for (const auto &data : lane->envelopes)
             if (data && !data->clipId)
-                out.value = envelopeValue(*data, tick, false, snapshot.tempo.get(), snapshot.sampleRate,
+                out.value = envelopeValue(*data, tick, false,
                                           engine::automationFloor(lane->ownerKind, lane->paramRef, lane->valueDomain));
     return out;
 }

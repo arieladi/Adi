@@ -55,6 +55,9 @@ enum class ThemeId { Dark, MidGrey, Light, MixView };
     ADI_THEME_ROLE(value) /* a value box's fill, a value knob's ring */ \
     ADI_THEME_ROLE(selection) /* a selected row, a selected marker */ \
     ADI_THEME_ROLE(record) /* Arm, a clip held over 0 dB, a red LED */ \
+    ADI_THEME_ROLE(automationControlFill) /* a light fill for the automation readout and handles */ \
+    ADI_THEME_ROLE(automationTimeSelection) /* the selected time range inside an automation lane */ \
+    ADI_THEME_ROLE(automationInactive) /* the envelope of a lane outside the current edit */ \
     ADI_THEME_ROLE(recordLed) /* the automation LED, the Control Bar's record dot */ \
     ADI_THEME_ROLE(error) /* a message that something failed */ \
     ADI_THEME_ROLE(favourite) /* the Browser's favourite mark */ \

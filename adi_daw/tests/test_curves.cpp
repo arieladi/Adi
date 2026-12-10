@@ -224,16 +224,15 @@ void fadersFloor() {
               curveSliceValue(foot, top, 1.0, kLinear, 0.0, nullptr, kFaderFloorDb) == top &&
               curveSliceValue(top, foot, 1.0, kLinear, 0.0, nullptr, kFaderFloorDb) == foot,
           "floor: the points keep their stored values, the foot's silence included");
-    check(curveSliceValue(foot, top, 0.25, kLinear, 0.0, nullptr, kFaderFloorDb) == -52.5 &&
-              curveSliceValue(foot, top, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) == -35.0 &&
-              curveSliceValue(top, foot, 0.25, kLinear, 0.0, nullptr, kFaderFloorDb) == -17.5,
-          "floor: from the foot to 0 dB is -52.5, -35 dB at a quarter and a half; falling, -17.5 dB");
-    // The line on the lane: its height is (dB + 70) / 76, a straight line from the foot.
+    check(std::abs(curveSliceValue(foot, top, 0.25, kLinear, 0.0, nullptr, kFaderFloorDb) + 40.125) < 1e-12 &&
+              std::abs(curveSliceValue(foot, top, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) + 180.0 / 7.0) < 1e-12 &&
+              std::abs(curveSliceValue(top, foot, 0.25, kLinear, 0.0, nullptr, kFaderFloorDb) + 141.0 / 11.0) < 1e-12,
+          "floor: a quarter and halfway follow the measured fader scale, rising and falling");
     bool straight = true, above = true;
     for (double x : xs()) {
         if (x <= 0.0 || x >= 1.0) continue;
         const double rising = curveSliceValue(foot, -12.0, x, kLinear, 0.0, nullptr, kFaderFloorDb);
-        straight = straight && std::fabs((rising + 70.0) / 76.0 - x * 58.0 / 76.0) < 1e-12;
+        straight = straight && std::fabs(meterDepth(rising) - (1.0 - x * .72)) < 1e-12;
         above = above && rising >= kFaderFloorDb;
     }
     check(straight && above, "floor: inside the segment every value is on the straight line from the foot");
@@ -241,18 +240,21 @@ void fadersFloor() {
     bool shaped = true;
     for (std::uint8_t c : {kExp, kLog, kS, kBezier})
         for (double x : {0.25, 0.5, 0.75})
-            shaped = shaped && std::fabs(curveSliceValue(foot, top, x, c, 0.5, nullptr, kFaderFloorDb) -
-                                         (-70.0 + 70.0 * curveShape(c, x, 0.5))) < 1e-12;
+            shaped = shaped && std::fabs(meterDepth(curveSliceValue(foot, top, x, c, 0.5, nullptr, kFaderFloorDb)) -
+                                         (1.0 - .94 * curveShape(c, x, 0.5))) < 1e-12;
     check(shaped, "floor: a bent segment from the foot bends between the floor and its upper point");
     check(curveSliceValue(foot, top, 0.5, kHold, 0.0, nullptr, kFaderFloorDb) == foot &&
               curveSliceValue(foot, -100.0, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) == -125.0 &&
-              curveSliceValue(-70.0, -10.0, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) == -40.0 &&
-              curveSliceValue(-40.0, -10.0, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) == -25.0,
-          "floor: a hold, a segment wholly under the floor and one wholly above it are unchanged");
+              curveSliceValue(-68.0, -62.0, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) == -65.0,
+          "floor: holds and segments where both points sit at the foot keep their dB interpolation");
+    check(curveSliceValue(foot, -65.0, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) == -67.5,
+          "floor: a rise into the quiet range sharing the foot still interpolates from -70 dB");
+    check(std::abs(curveSliceValue(-48.0, -12.0, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) + 198.0 / 7.0) < 1e-12,
+          "fader scale: two points above the floor interpolate by depth, not dB");
     // A trimmed piece of the segment keeps its source, from the floor.
     const CurveSlice tail{0.25, 1.0, foot, top};
-    check(curveSliceValue(-52.5, top, 0.5, kLinear, 0.0, &tail, kFaderFloorDb) == -26.25 &&
-              curveSliceValue(-52.5, top, 0.0, kLinear, 0.0, &tail, kFaderFloorDb) == -52.5,
+    check(std::abs(meterDepth(curveSliceValue(-40.125, top, 0.5, kLinear, 0.0, &tail, kFaderFloorDb)) - .4125) < 1e-12 &&
+              curveSliceValue(-40.125, top, 0.0, kLinear, 0.0, &tail, kFaderFloorDb) == -40.125,
           "floor: a trimmed segment applies the floor to its source values");
     // No floor is today's evaluator, bit for bit.
     bool same = true;

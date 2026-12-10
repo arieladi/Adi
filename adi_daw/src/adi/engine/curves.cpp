@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/curves.hpp"
 
+#include <array>
 #include <cmath>
+#include <utility>
 #include <limits>
 
 namespace adi::engine {
 namespace {
+
+// Live 11's meter, measured: +6 dB at the top, then 0, -12, -24, -36, -48 and -60 dB
+// at these depths; the scale is wider near 0 dB, as Live's.
+constexpr std::array<std::pair<double, double>, 7> kScale{
+    {{6, 0}, {0, .06}, {-12, .28}, {-24, .5}, {-36, .71}, {-48, .87}, {-60, 1}}};
 
 double clampTension(double t) noexcept {
     if (!(t == t)) return 0.0;   // NaN
@@ -70,6 +77,29 @@ double curveValue(double v0, double v1, double x, std::uint8_t curve, double ten
     return v0 * (1.0 - u) + v1 * u;
 }
 
+double meterDepth(double db) noexcept {
+    if (db >= kScale.front().first)
+        return 0;
+    for (std::size_t i = 1; i < kScale.size(); ++i)
+        if (db >= kScale[i].first) {
+            const auto [db0, d0] = kScale[i - 1];
+            const auto [db1, d1] = kScale[i];
+            return d0 + (db - db0) / (db1 - db0) * (d1 - d0);
+        }
+    return 1;
+}
+double meterLevel(double depth) noexcept {
+    if (depth <= 0)
+        return kScale.front().first;
+    for (std::size_t i = 1; i < kScale.size(); ++i)
+        if (depth <= kScale[i].second) {
+            const auto [db0, d0] = kScale[i - 1];
+            const auto [db1, d1] = kScale[i];
+            return db0 + (depth - d0) / (d1 - d0) * (db1 - db0);
+        }
+    return kFaderFloorDb;
+}
+
 double automationFloor(std::string_view ownerKind, std::string_view paramRef,
                        std::string_view valueDomain) noexcept {
     if (valueDomain != "real") return kNoFloor;
@@ -88,12 +118,19 @@ double curveSliceValue(double v0,double v1,double x,std::uint8_t curve,double te
         last=slice->sourceLast;
         at=slice->begin+(slice->end-slice->begin)*x;
     }
-    // A point on a fader's floor (SPEC §6.3.3) stands on the foot of its lane:
-    // the segment between it and a point above the floor starts or ends there.
-    // Only the open segment changes, so both endpoints stay bit for bit.
-    if(curve!=static_cast<std::uint8_t>(CurveShape::Hold) && x>0.0 && x<1.0 && (first>laneFloor)!=(last>laneFloor)) {
-        first=first>laneFloor?first:laneFloor;
-        last=last>laneFloor?last:laneFloor;
+    if (laneFloor != kNoFloor && curve != static_cast<std::uint8_t>(CurveShape::Hold) &&
+        x > 0.0 && x < 1.0 && (first > laneFloor || last > laneFloor)) {
+        const double from = meterDepth(first), to = meterDepth(last);
+        // Values at the same height (including quiet values under the lowest meter mark)
+        // retain their dB interpolation. Otherwise shape the segment in fader space.
+        if (from != to)
+            return meterLevel(curveValue(from, to, at, curve, tension));
+        // The quiet range under the meter's last mark shares the bottom
+        // height. A segment from silence into that range still lifts to the floor.
+        if ((first > laneFloor) != (last > laneFloor)) {
+            first = first > laneFloor ? first : laneFloor;
+            last = last > laneFloor ? last : laneFloor;
+        }
     }
     return curveValue(first,last,at,curve,tension);
 }

@@ -56,19 +56,30 @@ std::size_t afterSample(std::span<const SpliceKnot> knots, std::int64_t sample) 
                          [](std::int64_t at, const auto &knot) { return at < knot.sample; }) -
         knots.begin());
 }
-double boundaryValue(std::span<const SpliceKnot> knots, double fallback, std::int64_t sample,
+SplicePosition projection(const SpliceKnot &knot) {
+    return {knot.point.time, knot.sample, knot.beatPosition};
+}
+double curvePosition(SplicePosition position) {
+    return position.beatPosition.value_or(static_cast<double>(position.sample));
+}
+double fractionBetween(SplicePosition first, SplicePosition last, SplicePosition at) {
+    const double start = curvePosition(first), end = curvePosition(last);
+    if (end > start)
+        return (curvePosition(at) - start) / (end - start);
+    return static_cast<double>(at.sample - first.sample) / static_cast<double>(last.sample - first.sample);
+}
+double boundaryValue(std::span<const SpliceKnot> knots, double fallback, SplicePosition at,
                      std::size_t i, double laneFloor) {
     if (knots.empty())
         return fallback;
     if (!i)
         return knots.front().point.value;
     const auto &a = knots[i - 1];
-    if (i == knots.size() || a.sample == sample)
+    if (i == knots.size() || a.sample == at.sample)
         return a.point.value;
     const auto &b = knots[i];
     require(b.sample > a.sample, "automation splice cannot evaluate a zero-length segment");
-    const auto fraction =
-        static_cast<double>(sample - a.sample) / static_cast<double>(b.sample - a.sample);
+    const auto fraction = fractionBetween(projection(a), projection(b), at);
     const auto result =
         engine::curveSliceValue(a.point.value, b.point.value, fraction, a.point.curve,
                                 a.point.tension, a.slice ? &*a.slice : nullptr, laneFloor);
@@ -83,26 +94,27 @@ SplicedKnot guard(SplicePosition at, double v, std::size_t index) {
     SplicedKnot result;
     result.knot.point.time = at.native;
     result.knot.sample = at.sample;
+    result.knot.beatPosition = at.beatPosition;
     result.knot.point.value = v;
     result.pointOrigin = {SplicePart::Guard, index};
     return result;
 }
 void retainDomain(SplicedKnot &output, std::span<const SpliceKnot> source, std::size_t index,
-                  std::int64_t beginSample, std::int64_t endSample) {
+                  SplicePosition begin, SplicePosition end) {
     require(index + 1 < source.size(), "automation splice curve has no following point");
     const auto &first = source[index];
     const auto &last = source[index + 1];
     // A native interval can have no rendered sample. Its zero-length outgoing
     // segment carries no range; surviving same-sample points still win in order.
-    if (beginSample == endSample) {
+    if (begin.sample == end.sample) {
         output.knot.slice.reset();
         output.rangeOrigin.reset();
         return;
     }
-    require(first.sample <= beginSample && beginSample < endSample && endSample <= last.sample &&
+    require(first.sample <= begin.sample && begin.sample < end.sample && end.sample <= last.sample &&
                 first.sample < last.sample,
             "automation splice curve bounds contradict its sample clock");
-    const bool wholeSegment = beginSample == first.sample && endSample == last.sample;
+    const bool wholeSegment = begin.sample == first.sample && end.sample == last.sample;
     if (!first.slice && (wholeSegment || first.point.curve <= 1)) {
         output.knot.slice.reset();
         output.rangeOrigin.reset();
@@ -110,16 +122,15 @@ void retainDomain(SplicedKnot &output, std::span<const SpliceKnot> source, std::
     }
     const auto whole =
         first.slice.value_or(engine::CurveSlice{0, 1, first.point.value, last.point.value});
-    const auto fraction = [&](std::int64_t at) {
-        return static_cast<double>(at - first.sample) /
-               static_cast<double>(last.sample - first.sample);
+    const auto fraction = [&](SplicePosition at) {
+        return fractionBetween(projection(first), projection(last), at);
     };
-    const auto lo = beginSample == first.sample
+    const auto lo = begin.sample == first.sample
                         ? whole.begin
-                        : whole.begin + (whole.end - whole.begin) * fraction(beginSample);
-    const auto hi = endSample == last.sample
+                        : whole.begin + (whole.end - whole.begin) * fraction(begin);
+    const auto hi = end.sample == last.sample
                         ? whole.end
-                        : whole.begin + (whole.end - whole.begin) * fraction(endSample);
+                        : whole.begin + (whole.end - whole.begin) * fraction(end);
     require(std::isfinite(lo) && std::isfinite(hi) && lo < hi,
             "automation splice cannot preserve the requested curve progress precision");
     output.knot.slice = engine::CurveSlice{lo, hi, whole.sourceFirst, whole.sourceLast};
@@ -130,26 +141,28 @@ constexpr auto linear = static_cast<std::uint8_t>(engine::CurveShape::Linear);
 constexpr auto exponential = static_cast<std::uint8_t>(engine::CurveShape::Exp);
 constexpr auto logarithmic = static_cast<std::uint8_t>(engine::CurveShape::Log);
 
-double phaseAt(std::int64_t sample, std::span<const SpliceKnot> points) {
-    return static_cast<double>(sample - points.front().sample) /
-           static_cast<double>(points.back().sample - points.front().sample);
+double phaseAt(const SpliceKnot &knot, std::span<const SpliceKnot> points) {
+    return fractionBetween(projection(points.front()), projection(points.back()), projection(knot));
 }
 
 // Linear segments need only knot checks. For an exponential or logarithm,
 // the error between neighboring source knots can also peak where slopes match.
 bool fitsCurve(std::span<const SpliceKnot> points, std::uint8_t curve, float tension,
-               double tolerance) {
-    const double first = points.front().point.value, last = points.back().point.value;
+               double tolerance, bool fader) {
+    const auto level = [fader](const auto &point) {
+        return fader ? engine::meterDepth(point.point.value) : point.point.value;
+    };
+    const double first = level(points.front()), last = level(points.back());
     double scale = 0;
     for (const auto &point : points)
-        scale = std::max(scale, std::abs(point.point.value));
+        scale = std::max(scale, std::abs(level(point)));
     const auto allowed = tolerance - 16 * (std::numeric_limits<double>::epsilon() * scale +
                                            std::numeric_limits<double>::denorm_min());
     const auto fits = [&](double phase, double value) {
         return std::abs(engine::curveValue(first, last, phase, curve, tension) - value) <= allowed;
     };
     for (const auto &point : points)
-        if (!fits(phaseAt(point.sample, points), point.point.value))
+        if (!fits(phaseAt(point, points), level(point)))
             return false;
 
     if (curve == linear)
@@ -165,15 +178,15 @@ bool fitsCurve(std::span<const SpliceKnot> points, std::uint8_t curve, float ten
     const auto logStartSlope = std::log(std::abs(startSlope));
     for (std::size_t i = 1; i < points.size(); ++i) {
         const auto &a = points[i - 1], &b = points[i];
-        const auto left = phaseAt(a.sample, points), right = phaseAt(b.sample, points);
-        const auto sourceSlope = (b.point.value - a.point.value) / (right - left);
+        const auto left = phaseAt(a, points), right = phaseAt(b, points);
+        const auto sourceSlope = (level(b) - level(a)) / (right - left);
         if (!std::isfinite(sourceSlope))
             return false;
         if (sourceSlope == 0 || std::signbit(sourceSlope) != std::signbit(startSlope))
             continue;
         const auto extremum = (std::log(std::abs(sourceSlope)) - logStartSlope) / k;
         if (extremum > left && extremum < right &&
-            !fits(extremum, std::lerp(a.point.value, b.point.value,
+            !fits(extremum, std::lerp(level(a), level(b),
                                      (extremum - left) / (right - left))))
             return false;
     }
@@ -182,25 +195,38 @@ bool fitsCurve(std::span<const SpliceKnot> points, std::uint8_t curve, float ten
 
 std::optional<SpliceKnot> fitSegment(std::span<const SpliceKnot> points, double tolerance,
                                      double laneFloor) {
-    // A run that crosses a fader's floor plays its points on the floor from the
-    // floor (SPEC §6.3.3), which the fits below do not model: such a run splits
-    // until each part lies wholly above the floor or wholly on it.
-    const auto above = [&](const auto &knot) { return knot.point.value > laneFloor; };
-    if (std::any_of(points.begin(), points.end(), above) && !std::all_of(points.begin(), points.end(), above))
-        return {};
+    bool fader = false;
+    if (laneFloor != engine::kNoFloor) {
+        const auto [low, high] = std::minmax_element(points.begin(), points.end(),
+            [](const auto &a, const auto &b) { return a.point.value < b.point.value; });
+        const auto floorMark = engine::meterLevel(1.0), ceiling = engine::meterLevel(0.0);
+        if (low->point.value >= floorMark && high->point.value <= ceiling) {
+            fader = true;
+            // The steepest inverse scale interval is 6 dB in .06 depth.
+            // A depth error within this smaller budget stays within the dB tolerance.
+            tolerance *= .01;
+        } else if ((low->point.value <= laneFloor && high->point.value > laneFloor) ||
+                   (high->point.value > floorMark && low->point.value < ceiling)) {
+            // Preserve a crossing of either clamped end without refitting it.
+            return {};
+        }
+    }
+    const auto level = [fader](const auto &point) {
+        return fader ? engine::meterDepth(point.point.value) : point.point.value;
+    };
     auto fitted = points.front();
     fitted.point.curve = linear;
     fitted.point.tension = 0;
-    if (fitsCurve(points, linear, 0, tolerance))
+    if (fitsCurve(points, linear, 0, tolerance, fader))
         return fitted;
     const auto &middle = points[points.size() / 2];
-    const auto delta = points.back().point.value - points.front().point.value;
+    const auto delta = level(points.back()) - level(points.front());
     if (delta == 0 || !std::isfinite(delta))
         return {};
-    const auto desired = (middle.point.value - points.front().point.value) / delta;
+    const auto desired = (level(middle) - level(points.front())) / delta;
     if (!(desired > 0 && desired < 1))
         return {};
-    const auto phase = phaseAt(middle.sample, points);
+    const auto phase = phaseAt(middle, points);
     const auto curve = desired < phase ? exponential : logarithmic;
     double lower = 0, upper = 1;
     for (int iteration = 0; iteration < 32; ++iteration) {
@@ -213,7 +239,7 @@ std::optional<SpliceKnot> fitSegment(std::span<const SpliceKnot> points, double 
     }
     fitted.point.curve = curve;
     fitted.point.tension = static_cast<float>((lower + upper) * 0.5);
-    return fitsCurve(points, curve, fitted.point.tension, tolerance) ? std::optional(fitted)
+    return fitsCurve(points, curve, fitted.point.tension, tolerance, fader) ? std::optional(fitted)
                                                                     : std::nullopt;
 }
 
@@ -279,31 +305,61 @@ SplicePlan planEnvelopeSplice(std::span<const SpliceKnot> original, double defau
         for (std::size_t i = 0; i < prefix; ++i)
             result.knots.push_back(retained(original[i], SplicePart::Original, i));
         if (prefix && prefix < original.size())
-            retainDomain(result.knots.back(), original, prefix - 1, original[prefix - 1].sample,
-                         bounds.begin.sample);
+            retainDomain(result.knots.back(), original, prefix - 1, projection(original[prefix - 1]), bounds.begin);
         // The native cut determines which coincident points survived on the
         // left. If the clock later separates them, the guard holds the last
         // of those points up to the start of the replacement.
         result.knots.push_back(guard(
             bounds.begin,
-            boundaryValue(original, defaultValue, bounds.begin.sample, prefix, laneFloor), 0));
+            boundaryValue(original, defaultValue, bounds.begin, prefix, laneFloor), 0));
         for (std::size_t i = 0; i < replacement.size(); ++i)
             result.knots.push_back(retained(replacement[i], SplicePart::Replacement, i));
         if (!exactEnd) {
             const auto after = afterSample(original, bounds.end.sample);
             auto outgoing = guard(
                 bounds.end,
-                boundaryValue(original, defaultValue, bounds.end.sample, after, laneFloor), 1);
+                boundaryValue(original, defaultValue, bounds.end, after, laneFloor), 1);
             if (after && after < original.size() &&
                 (suffix == original.size() || original[suffix].sample > bounds.end.sample)) {
                 const auto index = after - 1;
                 outgoing.knot.point.curve = original[index].point.curve;
                 outgoing.knot.point.tension = original[index].point.tension;
-                retainDomain(outgoing, original, index, bounds.end.sample, original[after].sample);
+                retainDomain(outgoing, original, index, bounds.end, projection(original[after]));
             }
             result.knots.push_back(std::move(outgoing));
         }
         for (std::size_t i = suffix; i < original.size(); ++i)
+            result.knots.push_back(retained(original[i], SplicePart::Original, i));
+        result.ok = true;
+    } catch (const std::exception &error) {
+        result.error = error.what();
+        result.knots.clear();
+    }
+    return result;
+}
+SplicePlan planEnvelopeKnot(std::span<const SpliceKnot> original, SplicePosition at,
+                            std::size_t pointBudget, double laneFloor) {
+    SplicePlan result;
+    try {
+        require(pointBudget > 0 && pointBudget <= hardPointLimit && original.size() < pointBudget,
+                "automation splice point budget exceeded");
+        validate(original);
+        validateCut(original, at);
+        const auto right = atNative(original, at.native);
+        require(right > 0 && right < original.size() && original[right].point.time != at.native,
+                "a breakpoint is cut into a segment between two others");
+        const auto left = right - 1;
+        result.knots.reserve(original.size() + 1);
+        for (std::size_t i = 0; i < right; ++i)
+            result.knots.push_back(retained(original[i], SplicePart::Original, i));
+        retainDomain(result.knots.back(), original, left, projection(original[left]), at);
+        auto knot = guard(at, boundaryValue(original, original[left].point.value, at, right, laneFloor), 0);
+        knot.pointOrigin = {SplicePart::Replacement, 0};
+        knot.knot.point.curve = original[left].point.curve;
+        knot.knot.point.tension = original[left].point.tension;
+        retainDomain(knot, original, left, at, projection(original[right]));
+        result.knots.push_back(std::move(knot));
+        for (std::size_t i = right; i < original.size(); ++i)
             result.knots.push_back(retained(original[i], SplicePart::Original, i));
         result.ok = true;
     } catch (const std::exception &error) {

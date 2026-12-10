@@ -76,6 +76,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <numbers>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -33557,7 +33558,7 @@ void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &di
     check(about(now.rowVolume, -12, .05) && about(now.columnVolume, -12, .05) && about(now.rowPan, -.5, .02) &&
               about(now.columnPan, -.5, .02),
           "there the box and the fader read -12 dB and the pan 25L: the envelopes' values");
-    check(about(now.send, -25, .05), "and Send A's box -25 dB");
+    check(about(now.send, -24.19, .05), "Send A's box reads -24.19 dB halfway down the fader scale");
     check(now.rowVolumeLed == Led::Followed && now.columnVolumeLed == Led::Followed && now.rowPanLed == Led::Followed &&
               now.sendLed == Led::Followed,
           "Volume, Pan and Send A show their automation LEDs, lit");
@@ -34150,7 +34151,7 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     const float barX = static_cast<float>(root.arrangement.geometry.x(textproj::kWhole));
     // With no breakpoint the line is the fader's level across the lane.
     const double level = root.automationCurrent(volumeTarget(4));
-    const float lineY = audio->scaleBottom - static_cast<float>((level + 70) / 76) * (audio->scaleBottom - audio->top);
+    const float lineY = audio->scaleBottom - static_cast<float>(automationLevel(automationRange(volumeTarget(4)), level)) * (audio->scaleBottom - audio->top);
     // A14: a click in the lane away from the line adds nothing; it selects there, as without the mode
     // (Live 12 manual 25.5.2).
     const auto titleBefore = root.undoTitle(false);
@@ -34302,8 +34303,8 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::Undo) && laneOf().data->points[0].time == textproj::kWhole, "Undo puts it back");
     check(root.command(AppCommands::Redo), "and Redo moves it again");
     root.frame();
-    const juce::Point<float> movedAt{twoBars, audio->bottom -
-        static_cast<float>((laneOf().data->points[0].value + 70) / 76) * (audio->bottom - audio->top)};
+    const juce::Point<float> movedAt{twoBars, audio->scaleBottom -
+        static_cast<float>(automationLevel(automationRange(volumeTarget(4)), laneOf().data->points[0].value)) * (audio->scaleBottom - audio->top)};
     if (const auto moved = canvas.automationPointAt(movedAt)) {
         const auto beforeDelete = OpJournal(document->store()).headSeq();
         const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
@@ -34417,6 +34418,9 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     check(laneOf().data != nullptr && laneOf().data->points.size() == 1 &&
               std::abs(laneOf().data->points[0].value + 150.) < 1e-9,
           "a double-click off the line adds a breakpoint there; at the lane's foot it is silence (-150 dB, as the fader writes it)");
+    check(laneOf().data != nullptr && laneOf().data->points.size() == 1 && canvas.chosenAutomationPoint() &&
+              canvas.chosenAutomationPoint()->point == laneOf().data->points[0].id,
+          "the breakpoint a double-click adds off the line is selected, as in Live");
     const auto choices = root.automationChoices(4);
     check(std::find(choices.begin(), choices.end(), activator) != choices.end(),
           "SC-87: Track Activator is a Mixer automation target");
@@ -35115,7 +35119,9 @@ void automationAdditionalLanes(AppCommands &commands, const std::filesystem::pat
           "the Volume and Pan rows retain their separate Volume and Pan targets");
     const auto pixel = [&](std::int64_t tick) { return static_cast<float>(root.arrangement.geometry.x(tick)); };
     const auto pointIn = [&](const auto &body) {
-        return juce::Point<float>{pixel(bar / 2), (body.top + body.scaleBottom) / 2};
+        // -32 dB is at .64 on the fader scale. Pan centre is halfway down.
+        const auto depth = body.target == volumeTargetHere ? .64f : .5f;
+        return juce::Point<float>{pixel(bar / 2), std::lerp(body.top, body.scaleBottom, depth)};
     };
     for (const auto &body : extra) {
         const auto hit = canvas.automationPointAt(pointIn(body));
@@ -35217,7 +35223,7 @@ void groupAutomation(AppCommands &commands, const std::filesystem::path &dir) {
         if (body == bodies.end())
             return false;
         const auto value = root.automationCurrent(target);
-        const auto fraction = static_cast<float>((value - target.minimum) / (target.maximum - target.minimum));
+        const auto fraction = static_cast<float>(automationLevel(automationRange(target), value));
         const juce::Point<float> click{static_cast<float>(geometry.x(tick)),
             body->scaleBottom - (body->scaleBottom - body->top) * fraction};
         const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
@@ -35630,8 +35636,28 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
     select();
     const juce::Point<float> corner{x(5 * bar / 2), body->top};
     const auto skewedCorner = corner.translated(0.f, 20.f);
+    canvas.mouseMove(pressAt(canvas, corner.translated(0.f, 1.f)));
+    const auto cornerPixel = corner.roundToInt();
+    const auto restingPixel = juce::Point<float>{x(bar / 2), body->top}.roundToInt();
+    const auto hoveredFill = renderedPixel(canvas, cornerPixel + juce::Point<int>{0, 1});
+    check(renderedPixel(canvas, restingPixel + juce::Point<int>{0, 1}) == look::automationControlFill &&
+              renderedPixel(canvas, restingPixel + juce::Point<int>{3, 0}) != look::automationControlFill,
+          "a resting selection corner is a light square edged in dark ink");
+    check(hoveredFill == look::handleChosen && hoveredFill != look::automationControlFill &&
+              hoveredFill != look::ink &&
+              renderedPixel(canvas, cornerPixel + juce::Point<int>{3, 0}) != look::handleChosen,
+          "the hovered corner takes the chosen-handle fill, unlike a resting handle or the dark dragged one");
     press(corner);
     drag(corner, skewedCorner);
+    const juce::Point<float> opposite{x(bar / 2), body->scaleBottom};
+    const auto preview = (opposite + skewedCorner) / 2.f;
+    const auto image = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    const auto previewPixel = (preview * 2.f).roundToInt();
+    bool diagonal = false;
+    for (int offset = -1; offset <= 1; ++offset)
+        diagonal = diagonal || image.getPixelAt(previewPixel.x, previewPixel.y + offset) == look::ink;
+    check(renderedPixel(canvas, skewedCorner.roundToInt()) == look::ink && diagonal,
+          "the dragged corner fills dark and a thin diagonal reaches the opposite corner");
     release(corner, skewedCorner);
     const auto skewed = readPoints();
     check(undoStep() != baseline && geometry.selection.end == 5 * bar / 2 &&
@@ -36168,7 +36194,7 @@ void automationKeyboardEdits(AppCommands &commands, const std::filesystem::path 
     };
     const auto mark = [&](std::int64_t tick) { click(tick, body->bottom - 6.f); };
     const auto pick = [&](const engine::AutomationPointNode &point) {
-        const auto travel = static_cast<float>((point.value - volume.minimum) / (volume.maximum - volume.minimum));
+        const auto travel = static_cast<float>(automationLevel(automationRange(volume), point.value));
         click(point.time, body->scaleBottom - travel * (body->scaleBottom - body->top),
               juce::ModifierKeys::altModifier | juce::ModifierKeys::leftButtonModifier);
     };
@@ -36599,9 +36625,98 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
     canvas.mouseDown(pressAt(canvas, curved));
     canvas.mouseUp(pressAt(canvas, curved));
     root.frame();
-    const auto inserted = points();
-    check(inserted.size() == 3 && inserted[1].time == middle && std::abs(inserted[1].value - value) < 1.e-9,
-          "clicking the curved line inserts the evaluated value at that time");
+    const auto selectionPixel = (curved * 2.f).roundToInt();
+    const auto selectionImage = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    check(points() == stored && undoStep() == beforeInsert &&
+              selectionImage.getPixelAt(selectionPixel.x, selectionPixel.y) == look::handleChosen,
+          "clicking a curved segment colours it blue without adding a point or an Undo step");
+    if (!resetTo(beforeInsert))
+        return;
+
+    // SC-518: a click with a hand's tremor is still a click. The press slips 2 px, short of the shared
+    // 4 px drag threshold, and the segment is selected with nothing written.
+    const auto slipped = curved.translated(2.f, 0.f);
+    canvas.mouseDown(pressAt(canvas, curved));
+    canvas.mouseDrag(dragAt(canvas, curved, slipped));
+    const auto pressedImage = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    check(pressedImage.getPixelAt(selectionPixel.x, selectionPixel.y) != look::handleChosen,
+          "while held, a press that slips 2 px shows neither a draft breakpoint nor the earlier selection");
+    canvas.mouseUp(dragAt(canvas, curved, slipped));
+    root.frame();
+    const auto slipImage = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    check(points() == stored && undoStep() == beforeInsert &&
+              slipImage.getPixelAt(selectionPixel.x, selectionPixel.y) == look::handleChosen,
+          "a segment click that slips 2 px selects the segment without adding a point or an Undo step");
+    if (!resetTo(beforeInsert))
+        return;
+
+    // A real drag from the segment, past the threshold, still places one new breakpoint where it is released.
+    const auto raised = curved.translated(0.f, -12.f);
+    canvas.mouseDown(pressAt(canvas, curved));
+    canvas.mouseDrag(dragAt(canvas, curved, raised));
+    check(points() == stored && undoStep() == beforeInsert, "a drag from the segment writes nothing until release");
+    canvas.mouseUp(dragAt(canvas, curved, raised));
+    root.frame();
+    const auto placed = points();
+    check(placed.size() == 3 && placed[1].time == middle && placed[1].value > value && undoStep() != beforeInsert,
+          "a drag from the segment past the threshold places one breakpoint at the release, as before");
+    if (placed.size() == 3)
+        check(root.command(AppCommands::Undo) && points() == stored && undoStep() == beforeInsert,
+              "one Undo removes the dragged breakpoint");
+    if (!resetTo(beforeInsert))
+        return;
+
+    // SC-518: the click selects, so a double-click inserts. One breakpoint goes in at the curve's value under
+    // the pointer, in one Undo step, and the curve plays as it did on both sides of it.
+    const auto unsplit = *load().data;
+    const juce::ModifierKeys button(juce::ModifierKeys::leftButtonModifier);
+    canvas.mouseDown(pressAt(canvas, curved, button));
+    canvas.mouseUp(pressAt(canvas, curved, button));
+    check(points() == stored && undoStep() == beforeInsert, "the first click of a double-click writes nothing");
+    const auto pressedTwice = juce::Time::getCurrentTime();
+    const juce::MouseEvent doubled{juce::Desktop::getInstance().getMainMouseSource(), curved, button, 1.f, 0.f,
+        0.f, 0.f, 0.f, &canvas, &canvas, pressedTwice, curved, pressedTwice, 2, false};
+    canvas.mouseDown(doubled);
+    canvas.mouseUp(doubled);
+    canvas.mouseDoubleClick(doubled);
+    root.frame();
+    const auto split = points();
+    const auto splitData = load().data;
+    const auto at = geometry.tick(curved.x);
+    const auto expectedValue = envelopeValue(unsplit, at);
+    const bool one = split.size() == 3 && expectedValue && split[1].time == at &&
+                     std::abs(split[1].value - *expectedValue) < 1e-9 && split[0].id == stored[0].id &&
+                     split[0].time == stored[0].time && split[0].value == stored[0].value &&
+                     split[2].id == stored[1].id && split[2].time == stored[1].time &&
+                     split[2].value == stored[1].value;
+    check(one && undoStep() != beforeInsert,
+          "a double-click on a curved segment inserts one breakpoint at the curve's value there");
+    double worst = 0.;
+    if (splitData)
+        for (std::int64_t step = 0; step <= 64; ++step) {
+            const auto tick = bar + step * bar / 64;
+            const auto was = envelopeValue(unsplit, tick), now = envelopeValue(*splitData, tick);
+            worst = was && now ? std::max(worst, std::abs(*was - *now)) : 1.;
+        }
+    check(one && worst < 1e-9, "the curve plays as before on both sides of the inserted breakpoint");
+    // As in Live, the inserted breakpoint is selected and its lane takes the keys: Delete removes it.
+    const auto chosen = canvas.chosenAutomationPoint();
+    check(one && chosen && chosen->track == track && chosen->target == pan && chosen->point == split[1].id,
+          "the breakpoint a double-click cuts into a curve is selected, as in Live");
+    if (one && chosen) {
+        const auto inserted = undoStep();
+        const bool deleted = canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+        root.frame();
+        const auto left = points();
+        check(deleted && left.size() == 2 && left[0].id == stored[0].id && left[1].id == stored[1].id &&
+                  undoStep() != inserted,
+              "Delete then removes the breakpoint the double-click inserted, in one Undo step");
+        check(root.command(AppCommands::Undo) && points() == split && undoStep() == inserted,
+              "one Undo brings the deleted breakpoint back");
+    }
+    if (one)
+        check(root.command(AppCommands::Undo) && points() == stored && undoStep() == beforeInsert,
+              "one Undo removes the inserted breakpoint and restores the single curved segment");
     if (!resetTo(beforeInsert))
         return;
 
@@ -36619,6 +36734,139 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
     if (points() == original && undoStep() != beforeInsert)
         check(root.command(AppCommands::Undo) && points() == stored && undoStep() == beforeInsert,
               "one Undo restores the curve after straightening");
+    if (!resetTo(beforeInsert))
+        return;
+
+    // SC-518 with the grid on: the double-click's time snaps to the grid line at or before it first. Off a
+    // line, the breakpoint goes in at that line, at the curve's value there. A snap onto a breakpoint adds
+    // nothing and reports nothing; a snap before the first breakpoint adds one there at the held value.
+    const auto pressTwice = [&](juce::Point<float> spot) {
+        canvas.mouseDown(pressAt(canvas, spot, button));
+        canvas.mouseUp(pressAt(canvas, spot, button));
+        const auto pressed = juce::Time::getCurrentTime();
+        const juce::MouseEvent second{juce::Desktop::getInstance().getMainMouseSource(), spot, button, 1.f, 0.f,
+            0.f, 0.f, 0.f, &canvas, &canvas, pressed, spot, pressed, 2, false};
+        canvas.mouseDown(second);
+        canvas.mouseUp(second);
+        canvas.mouseDoubleClick(second);
+        root.frame();
+    };
+    const auto onCurve = [&](const engine::AutomationEnvelopeNode &data, double column) {
+        const auto played = envelopeValue(data, geometry.tick(column)).value_or(0.);
+        const auto level = static_cast<float>((played - pan.minimum) / (pan.maximum - pan.minimum));
+        return juce::Point<float>{static_cast<float>(column), body->scaleBottom - level * (body->scaleBottom - body->top)};
+    };
+    geometry.grid.snap = true;
+    root.arrangement.changed();
+    const auto offLine = onCurve(unsplit, geometry.x(middle) + 7.);
+    const auto offLineTick = geometry.tick(offLine.x);
+    check(offLineTick != middle && geometry.snap(offLineTick, false) == middle,
+          "with the grid on, 7 px past the segment's middle snaps back to the grid line there");
+    pressTwice(offLine);
+    const auto snapped = points();
+    const auto snappedValue = envelopeValue(unsplit, middle);
+    const bool onLine = snapped.size() == 3 && snappedValue && snapped[1].time == middle &&
+                        std::abs(snapped[1].value - *snappedValue) < 1e-9 && snapped[0].id == stored[0].id &&
+                        snapped[0].time == stored[0].time && snapped[0].value == stored[0].value &&
+                        snapped[2].id == stored[1].id && snapped[2].time == stored[1].time &&
+                        snapped[2].value == stored[1].value;
+    check(onLine && undoStep() != beforeInsert,
+          "with the grid on, a double-click on the segment inserts one breakpoint at the snapped time and the "
+          "curve's value there");
+    if (onLine)
+        check(root.command(AppCommands::Undo) && points() == stored && undoStep() == beforeInsert,
+              "one Undo removes the snapped breakpoint");
+    if (!resetTo(beforeInsert))
+        return;
+
+    const auto nearFirst = onCurve(unsplit, geometry.x(bar) + 10.);
+    check(geometry.snap(geometry.tick(nearFirst.x), false) == bar && !canvas.automationPointAt(nearFirst),
+          "10 px past the first breakpoint is on its segment, off its handle, and snaps onto it");
+    const auto said = root.error();
+    pressTwice(nearFirst);
+    check(points() == stored && undoStep() == beforeInsert && root.error() == said,
+          "a double-click that snaps onto a breakpoint adds nothing, takes no Undo step and reports nothing");
+    if (!resetTo(beforeInsert))
+        return;
+
+    constexpr auto offGrid = bar + bar / 16;
+    const bool moved = root.moveAutomationPoint(track, pan, stored[0].id, offGrid, stored[0].value);
+    root.frame();
+    const auto shifted = points();
+    check(moved && shifted.size() == 2 && shifted[0].time == offGrid && shifted[0].value == stored[0].value,
+          "the first breakpoint moves off the grid, a sixteenth of a bar late");
+    if (!moved || shifted.size() != 2)
+        return;
+    const auto beforeFallback = undoStep();
+    const auto pastFirst = onCurve(*load().data, geometry.x(offGrid) + 6.);
+    check(geometry.snap(geometry.tick(pastFirst.x), false) == bar && !canvas.automationPointAt(pastFirst),
+          "6 px past the late first breakpoint is on its segment and snaps to the grid line before it");
+    pressTwice(pastFirst);
+    const auto extended = points();
+    const bool held = extended.size() == 3 && extended[0].time == bar && extended[0].value == shifted[0].value &&
+                      extended[1] == shifted[0] && extended[2] == shifted[1];
+    check(held && undoStep() != beforeFallback,
+          "a double-click that snaps before the first breakpoint adds one there at the held value");
+    check(held && canvas.chosenAutomationPoint() && canvas.chosenAutomationPoint()->point == extended[0].id,
+          "the breakpoint added before the first is selected, as in Live");
+    if (held)
+        check(root.command(AppCommands::Undo) && points() == shifted && undoStep() == beforeFallback,
+              "one Undo removes the breakpoint added before the first");
+    geometry.grid.snap = false;
+    root.arrangement.changed();
+    if (!resetTo(beforeInsert))
+        return;
+
+    // A stepped lane holds every segment, whatever curve it stores (here a Linear one, as a paste from a
+    // continuous lane leaves it): the window draws the step and the engine plays it. A double-click there adds
+    // the breakpoint at the held value, so nothing drawn or heard changes.
+    const auto activator = activatorTarget(track);
+    root.showAutomation(track, activator);
+    const bool switches = root.addAutomationPoint(track, activator, bar, 0., true) &&
+                          root.addAutomationPoint(track, activator, 2 * bar, 1., true);
+    root.frame();
+    const auto activatorData = [&] { return envelopeOf(*root.current(), activator); };
+    const auto seededSwitch = activatorData();
+    bool ramped = switches && seededSwitch.data && seededSwitch.lane && seededSwitch.data->points.size() == 2;
+    if (ramped) {
+        ramped = root.submitEdits({automation::setCurve(seededSwitch.data->id, seededSwitch.lane->id, nullptr,
+                                                        Payload::array({seededSwitch.data->points.front().id}),
+                                                        linear, 0.)});
+        root.frame();
+    }
+    const auto switchBodies = canvas.laneBodies();
+    const auto switchBody = std::find_if(switchBodies.begin(), switchBodies.end(), [&](const auto &item) {
+        return item.track->id == track && item.target == activator;
+    });
+    const auto ramp = activatorData();
+    check(ramped && switchBody != switchBodies.end() && ramp.data && ramp.data->points.front().curve == linear,
+          "a Track Activator lane holds a Linear segment from off to on");
+    if (!ramped || switchBody == switchBodies.end() || !ramp.data)
+        return;
+    const auto beforeStep = undoStep();
+    const auto unstepped = *ramp.data;
+    const auto heldLevel = static_cast<float>(automationLevel(automationRange(activator), 0.));
+    const juce::Point<float> heldSpot{static_cast<float>(geometry.x(middle)),
+                                  switchBody->scaleBottom - heldLevel * (switchBody->scaleBottom - switchBody->top)};
+    pressTwice(heldSpot);
+    const auto stepped = activatorData();
+    const bool kept = stepped.data && stepped.data->points.size() == 3 && stepped.data->points[1].time == middle &&
+                      stepped.data->points[1].value == 0. && stepped.data->points[0] == unstepped.points[0] &&
+                      stepped.data->points[2] == unstepped.points[1];
+    check(kept && undoStep() != beforeStep,
+          "a double-click on a stepped lane's Linear segment adds one breakpoint at the held value");
+    double drift = 0.;
+    if (stepped.data)
+        for (std::int64_t sample = 0; sample <= 64; ++sample) {
+            const auto when = bar + sample * bar / 64;
+            const auto heard = envelopeValue(unstepped, when, true), heardNow = envelopeValue(*stepped.data, when, true);
+            drift = heard && heardNow ? std::max(drift, std::abs(*heard - *heardNow)) : 1.;
+        }
+    check(kept && drift == 0., "the stepped lane plays and draws the same held values after the double-click");
+    if (kept)
+        check(root.command(AppCommands::Undo) && undoStep() == beforeStep && activatorData().data &&
+                  activatorData().data->points == unstepped.points,
+              "one Undo removes the breakpoint from the stepped lane");
 }
 
 // The director's report of 3 December: a Volume breakpoint dragged to the bottom of its lane, and the
@@ -36664,6 +36912,7 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     geometry.grid.snap = false;
     root.arrangement.changed();
     root.showAutomation(track, volume);
+    geometry.selection.track = track;
     root.frame();
 
     auto &canvas = root.arrangement.canvas;
@@ -36686,21 +36935,68 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     };
     const auto baseline = undoStep();
     const auto x = [&](std::int64_t tick) { return static_cast<float>(geometry.x(tick)); };
-    // The lane's scale: -70 dB (its foot, shown as -inf) at the bottom, +6 dB at the top, linear in dB.
-    const auto y = [&](double db) {
-        const auto level = (std::clamp(db, volume.minimum, volume.maximum) - volume.minimum) /
-                           (volume.maximum - volume.minimum);
-        return body->scaleBottom - static_cast<float>(level) * (body->scaleBottom - body->top);
+    const auto yAtDepth = [&](double depth) {
+        return body->top + static_cast<float>(depth) * (body->scaleBottom - body->top);
     };
-    const juce::Point<float> first{x(bar), y(-12.)}, second{x(2 * bar), y(0.)};
+    const juce::Point<float> first{x(bar), yAtDepth(.28)}, second{x(2 * bar), yAtDepth(.06)};
     check(original.size() == 2 && canvas.automationPointAt(first) && canvas.automationPointAt(second),
           "both Volume breakpoints are hittable where the lane's scale puts them");
 
-    // His gesture: the first breakpoint dragged all the way down, past the lane's foot.
+    auto &ruler = root.arrangement.ruler;
+    const int footY = ruler.getHeight();
+    const int firstX = juce::roundToInt(geometry.drawableX(bar));
+    const int secondX = juce::roundToInt(geometry.drawableX(2 * bar));
+    check(renderedPixel(ruler, {firstX, footY - 4}) == look::record &&
+              renderedPixel(ruler, {firstX, footY - 5}) != look::record &&
+              renderedPixel(ruler, {secondX, footY - 1}) == look::record,
+          "the active lane's breakpoints have four-pixel ticks in the beat ruler");
     const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
+    const auto atZero = second.translated(17.f, 0.f);
+    canvas.mouseDown(pressAt(canvas, second, left));
+    canvas.mouseDrag(dragAt(canvas, second, atZero, left));
+    const auto readout = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    const auto readoutX = static_cast<int>(std::ceil((atZero.x + 9.f) * 2.f));
+    const auto readoutY = static_cast<int>(std::ceil(std::max(0.f, atZero.y - 24.f) * 2.f));
+    check(canvas.automationValueReadout() == "0.00 dB" &&
+              readout.getPixelAt(readoutX + 4, readoutY + 4) == look::automationControlFill &&
+              readout.getPixelAt(readoutX + 4, readoutY + 1) == look::ink,
+          "a dragged 0 dB breakpoint shows two decimals in a light box with a dark border");
+    // The box is the text's width plus 6 points each side, 20 high; its shadow is the ink at 35% two points
+    // down and right, so it shows only in a 2-point strip past the box's right and bottom edges. The text
+    // is the ink, 6 points in, its baseline 14 points down.
+    const float boxX = atZero.x + 9.f, boxY = std::max(0.f, atZero.y - 24.f);
+    const float boxWidth =
+        juce::GlyphArrangement::getStringWidth(look::font(look::fontBody, true), canvas.automationValueReadout()) + 12.f;
+    const auto at2x = [](float logical) { return static_cast<int>(std::floor(2.f * logical)); };
+    const juce::Point<int> rightShadow{at2x(boxX + boxWidth + 1.f), at2x(boxY + 11.f)},
+        bottomShadow{at2x(boxX + boxWidth * .5f), at2x(boxY + 21.f)};
+    bool inkText = false;
+    for (int py = at2x(boxY + 3.f); py < at2x(boxY + 17.f) && !inkText; ++py)
+        for (int px = at2x(boxX + 6.f); px < at2x(boxX + boxWidth - 6.f) && !inkText; ++px)
+            inkText = readout.getPixelAt(px, py) == look::ink;
+    check(inkText, "the dragged breakpoint's readout text is in the dark ink");
+    canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    canvas.mouseUp(dragAt(canvas, second, atZero, left));
+    check(undoStep() == baseline, "cancelling the readout drag leaves the same Undo history");
+    check(canvas.automationValueReadout().isEmpty(), "cancelling the readout drag clears the readout");
+    const auto behind = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    // The shadow's pixel is the lane behind it overlaid with the ink at 35%, to within rounding.
+    const auto darker = [&](juce::Point<int> p) {
+        const auto shadow = readout.getPixelAt(p.x, p.y), under = behind.getPixelAt(p.x, p.y);
+        const auto expected = under.overlaidWith(look::ink.withAlpha(.35f));
+        const auto within = [](juce::uint8 a, juce::uint8 b) { return std::abs(static_cast<int>(a) - static_cast<int>(b)) <= 1; };
+        return shadow.getPerceivedBrightness() < under.getPerceivedBrightness() &&
+               within(shadow.getRed(), expected.getRed()) && within(shadow.getGreen(), expected.getGreen()) &&
+               within(shadow.getBlue(), expected.getBlue());
+    };
+    check(darker(rightShadow) && darker(bottomShadow),
+          "the readout box casts a small shadow past its right and bottom edges, darker than the lane behind");
+
+    // His gesture: the first breakpoint dragged all the way down, past the lane's foot.
     const juce::Point<float> below{first.x, body->bottom + 40.f};
     canvas.mouseDown(pressAt(canvas, first, left));
     canvas.mouseDrag(dragAt(canvas, first, below, left));
+    check(canvas.automationValueReadout() == "-inf dB", "dragging to silence reads -inf dB");
     canvas.mouseUp(dragAt(canvas, first, below, left));
     root.frame();
     const auto dragged = readPoints();
@@ -36722,13 +37018,13 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     const auto value = [&](std::int64_t tick) {
         const auto current = root.current();
         const auto envelope = current ? envelopeOf(*current, volume) : TrackEnvelope{};
-        return envelope.data ? envelopeValue(*envelope.data, tick, false, current->tempo.get(), root.editRate(),
-                                             automationFloor(volume))
+        return envelope.data ? envelopeValue(*envelope.data, tick, false, automationFloor(volume))
                              : std::nullopt;
     };
     const auto quarter = value(bar + bar / 4);
-    check(quarter && std::abs(*quarter - -52.5) < .01 && std::abs(y(*quarter) - (foot + (second - foot) * .25f).y) < .5f,
-          "a quarter along the value is -52.5 dB, at the drawn line's height");
+    check(quarter && std::abs(*quarter + 40.125) < .01 &&
+              std::abs(yAtDepth(meterDepth(*quarter)) - (foot + (second - foot) * .25f).y) < .5f,
+          "a quarter along the value is -40.125 dB, at the drawn line's height");
 
     // Live's breakpoint: a round dot, a ring in the line's colour round a grey centre; a lighter blue under
     // the pointer. Drawn at twice the size, so each part covers whole pixels.
@@ -36738,6 +37034,27 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     const auto pixel = [](const juce::Image &image, juce::Point<float> at, float dx, float dy) {
         return image.getPixelAt(static_cast<int>(std::floor(2.f * at.x + dx)), static_cast<int>(std::floor(2.f * at.y + dy)));
     };
+    // The envelope's line is sampled 12 points right of the second breakpoint, on the level hold after it, well
+    // clear of its dot (3 points in radius). The line is 2 points thick, so at twice the size the pixel on its
+    // centre is the line alone.
+    const auto onLine = [&](const juce::Image &image) { return pixel(image, second, 24.f, 0.f); };
+    const auto edited = picture();
+    check(onLine(edited) == look::record && pixel(edited, second, 4.f, 0.f) == look::record,
+          "the lane being edited draws its envelope's line and dots at full colour");
+    const auto savedSelection = geometry.selection;
+    const juce::Point<float> away{x(3 * bar), body->scaleBottom - 4.f};
+    canvas.mouseDown(pressAt(canvas, away, left));
+    canvas.mouseUp(pressAt(canvas, away, left));
+    canvas.clearAutomationSelection();
+    canvas.resetAutomationValueInput();
+    geometry.selection = {};
+    geometry.selection.track = 3;
+    const auto outside = picture();
+    check(onLine(outside) == look::automationInactive && pixel(outside, second, 4.f, 0.f) == look::automationInactive,
+          "a lane outside the current edit draws its envelope's line and dots in pale pink");
+    check(renderedPixel(ruler, {firstX, footY - 1}) != look::record,
+          "a breakpoint in an inactive lane leaves no ruler tick");
+    geometry.selection = savedSelection;
     const auto plain = picture();
     check(pixel(plain, second, 0.f, 0.f) == look::neutral && pixel(plain, second, 4.f, 0.f) == look::record &&
               pixel(plain, second, 6.f, 6.f) != look::record,
@@ -36755,6 +37072,629 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     check(restored && std::abs(*restored - -6.) < 1.e-9 &&
               canvas.automationLineAt((first + second) * .5f).has_value(),
           "after Undo the old line, -12 dB to 0 dB, is drawn and read again");
+
+    // Two decimals for a value with a fraction: a breakpoint at -12.5 dB dragged sideways reads -12.50 dB.
+    const bool fractional =
+        document->ops()
+            .submit({automation::writePoints(43, lane.id, nullptr,
+                Payload::array({{{"id", 7}, {"time", bar}, {"value", -12.5}, {"curve", 1}, {"tension", 0.}},
+                                {{"id", 9}, {"time", 2 * bar}, {"value", 0.}, {"curve", 1}, {"tension", 0.}}}))})
+            .ok &&
+        document->synchronise();
+    root.frame();
+    const auto halfPoints = readPoints();
+    const juce::Point<float> half{x(bar), yAtDepth(meterDepth(-12.5))};
+    check(fractional && halfPoints.size() == 2 && halfPoints[0].value == -12.5 && canvas.automationPointAt(half),
+          "the first breakpoint now stores -12.5 dB");
+    const auto sideways = half.translated(17.f, 0.f);
+    canvas.mouseDown(pressAt(canvas, half, left));
+    canvas.mouseDrag(dragAt(canvas, half, sideways, left));
+    check(canvas.automationValueReadout() == "-12.50 dB", "a dragged -12.5 dB breakpoint reads -12.50 dB");
+    canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    canvas.mouseUp(dragAt(canvas, half, sideways, left));
+    check(readPoints() == halfPoints, "cancelling that drag leaves the breakpoint where it was");
+}
+
+// SC-514: a time selection dragged from one track's Pan lane into the next makes the first lane the one being
+// edited. A segment dragged in the second lane replaces the selected span with its draft until release; that
+// draft belongs to the second lane's envelope, so it is drawn in the same pale tint as the rest of that lane,
+// never at full red. The edited lane's own draft, a segment drag in the anchor's lane or a Draw-mode stroke,
+// stays at full red.
+void automationInactiveDraft(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "automation-inactive-draft.adi", true, {}, error);
+    check(document != nullptr, "SC-514: a project for an inactive lane's draft");
+    if (!document)
+        return;
+
+    constexpr std::int64_t anchorTrack = 2, otherTrack = 3;
+    constexpr auto bar = textproj::kWhole;
+    const auto anchorPan = panTarget(anchorTrack), otherPan = panTarget(otherTrack);
+    const auto panLane = [&](std::int64_t id, std::int64_t owner) {
+        automation::LaneSpec spec;
+        spec.id = id;
+        spec.ownerId = owner;
+        spec.paramRef = anchorPan.paramRef;
+        spec.paramName = anchorPan.paramName;
+        spec.valueDomain = anchorPan.valueDomain;
+        spec.minValue = anchorPan.minimum;
+        spec.maxValue = anchorPan.maximum;
+        return spec;
+    };
+    const auto flat = [&](std::int64_t data, std::int64_t lane, double value) {
+        return automation::writePoints(data, lane, nullptr,
+            Payload::array({{{"id", 7}, {"time", bar}, {"value", value}, {"curve", 1}, {"tension", 0.}},
+                            {{"id", 9}, {"time", 2 * bar}, {"value", value}, {"curve", 1}, {"tension", 0.}}}));
+    };
+    const bool authored = document->ops().submit(std::vector<OpRequest>{automation::createLane(panLane(31, anchorTrack)),
+                              automation::createLane(panLane(32, otherTrack)), flat(41, 31, .5), flat(42, 32, 0.)}).ok &&
+                          document->synchronise();
+    check(authored, "SC-514: two tracks with a level Pan envelope each");
+    if (!authored)
+        return;
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "automation-inactive-draft");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(anchorTrack, 112);
+    geometry.resizeTrack(otherTrack, 112);
+    geometry.scale = 48;
+    geometry.left = 0;
+    geometry.grid.snap = false;
+    root.arrangement.changed();
+    root.showAutomation(anchorTrack, anchorPan);
+    root.showAutomation(otherTrack, otherPan);
+    root.frame();
+
+    auto &canvas = root.arrangement.canvas;
+    const auto bodies = canvas.laneBodies();
+    const auto bodyOf = [&](std::int64_t track, const AutomationTarget &target) {
+        return std::find_if(bodies.begin(), bodies.end(), [&](const auto &item) {
+            return item.track->id == track && item.target == target;
+        });
+    };
+    const auto anchorBody = bodyOf(anchorTrack, anchorPan), otherBody = bodyOf(otherTrack, otherPan);
+    check(anchorBody != bodies.end() && otherBody != bodies.end() && anchorBody->bottom <= otherBody->top,
+          "SC-514: both Pan envelopes are on screen, the anchor's above the other");
+    if (anchorBody == bodies.end() || otherBody == bodies.end())
+        return;
+    const auto readPoints = [&]() -> std::vector<engine::AutomationPointNode> {
+        const auto current = root.current();
+        const auto envelope = current ? envelopeOf(*current, otherPan) : TrackEnvelope{};
+        return envelope.data ? envelope.data->points : std::vector<engine::AutomationPointNode>{};
+    };
+    const auto undoStep = [&] {
+        const auto step = document->ops().nextUndo();
+        return step ? step->txnId : 0;
+    };
+    const auto original = readPoints();
+    const auto baseline = undoStep();
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geometry.x(tick)); };
+    const auto lineY = [&](const ArrangementCanvas::LaneBody &body, double value) {
+        const auto travel = static_cast<float>((value - anchorPan.minimum) / (anchorPan.maximum - anchorPan.minimum));
+        return body.scaleBottom - (body.scaleBottom - body.top) * travel;
+    };
+    const float anchorY = lineY(*anchorBody, .5), otherY = lineY(*otherBody, 0.);
+
+    // The selection, a quarter bar either side of the middle, from the anchor's background into the other lane.
+    constexpr auto begin = 5 * bar / 4, end = 7 * bar / 4;
+    const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
+    const juce::Point<float> selectionStart{x(begin), anchorBody->bottom - 6.f},
+        selectionEnd{x(end), otherBody->bottom - 6.f};
+    canvas.mouseDown(pressAt(canvas, selectionStart, left));
+    canvas.mouseDrag(dragAt(canvas, selectionStart, selectionEnd, left));
+    canvas.mouseUp(dragAt(canvas, selectionStart, selectionEnd, left));
+    root.frame();
+    check(canvas.hasAutomationSelection() && std::min(geometry.selection.start, geometry.selection.end) == begin &&
+              std::max(geometry.selection.start, geometry.selection.end) == end && undoStep() == baseline,
+          "SC-514: the drag selects the span in both lanes and writes nothing");
+
+    // The other lane's segment, pressed six points below its line inside the span and held 18 points higher.
+    const juce::Point<float> segmentStart{x(3 * bar / 2), otherY + 6.f};
+    const auto segmentEnd = segmentStart.translated(0.f, -18.f);
+    check(canvas.automationLineAt({segmentStart.x, otherY}).has_value() && !canvas.automationPointAt(segmentStart),
+          "SC-514: the press is near the other lane's line and clear of its breakpoints");
+    canvas.mouseDown(pressAt(canvas, segmentStart, left));
+    canvas.mouseDrag(dragAt(canvas, segmentStart, segmentEnd, left));
+    const auto picture = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    const auto pixel = [&](float px, float py) {
+        return picture.getPixelAt(static_cast<int>(std::floor(2.f * px)), static_cast<int>(std::floor(2.f * py)));
+    };
+    // Down the middle of the span in the other lane: the draft's line, and nothing at full red.
+    int pale = 0, red = 0;
+    float paleTop = otherBody->bottom, paleBottom = otherBody->top;
+    const int column = static_cast<int>(std::floor(2.f * x(3 * bar / 2)));
+    for (int row = static_cast<int>(std::ceil(2.f * otherBody->top)); row < static_cast<int>(2.f * otherBody->bottom); ++row) {
+        const auto colour = picture.getPixelAt(column, row);
+        if (colour == look::record)
+            ++red;
+        if (colour == look::automationInactive) {
+            ++pale;
+            paleTop = std::min(paleTop, static_cast<float>(row) / 2.f);
+            paleBottom = std::max(paleBottom, static_cast<float>(row) / 2.f);
+        }
+    }
+    check(pixel(segmentStart.x, anchorY) == look::record,
+          "SC-514: during the drag the anchor's lane is the one being edited, its line at full colour");
+    check(pale > 0 && red == 0 && paleBottom < otherY - 6.f,
+          "SC-514: the other lane's draft, raised inside the span, is drawn in the pale tint, not full red");
+    check(pixel(x(bar + bar / 8), otherY) == look::automationInactive,
+          "SC-514: outside the span the other lane keeps its stored line in the same pale tint");
+    canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    canvas.mouseUp(dragAt(canvas, segmentStart, segmentEnd, left));
+    root.frame();
+    check(undoStep() == baseline && readPoints() == original,
+          "SC-514: cancelling the segment drag leaves the envelope and Undo history as they were");
+
+    // The edited lane's own draft is part of a full-colour envelope, so it is drawn at full red. Counts the
+    // pixels of each colour down the middle of the span in one lane of a picture taken while the mouse is held.
+    const auto columnColours = [&](const juce::Image &shot, const ArrangementCanvas::LaneBody &body) {
+        struct Colours {
+            int full = 0, faint = 0;
+            float redTop = 0;
+        };
+        Colours found;
+        found.redTop = body.bottom;
+        for (int row = static_cast<int>(std::ceil(2.f * body.top)); row < static_cast<int>(2.f * body.bottom); ++row) {
+            const auto colour = shot.getPixelAt(column, row);
+            if (colour == look::automationInactive)
+                ++found.faint;
+            if (colour == look::record) {
+                ++found.full;
+                found.redTop = std::min(found.redTop, static_cast<float>(row) / 2.f);
+            }
+        }
+        return found;
+    };
+    // A segment of the anchor's lane, pressed six points below its line inside the span and held 18 points higher.
+    const juce::Point<float> anchorStart{x(3 * bar / 2), anchorY + 6.f};
+    const auto anchorEnd = anchorStart.translated(0.f, -18.f);
+    check(canvas.automationLineAt({anchorStart.x, anchorY}).has_value() && !canvas.automationPointAt(anchorStart),
+          "SC-514: the press is near the anchor lane's line and clear of its breakpoints");
+    canvas.mouseDown(pressAt(canvas, anchorStart, left));
+    canvas.mouseDrag(dragAt(canvas, anchorStart, anchorEnd, left));
+    const auto anchorDraft = columnColours(
+        canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{}), *anchorBody);
+    check(anchorDraft.full > 0 && anchorDraft.faint == 0 && anchorDraft.redTop < anchorY - 6.f,
+          "SC-514: the edited lane's own draft, raised inside the span, is drawn at full red, none of it pale");
+    canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    canvas.mouseUp(dragAt(canvas, anchorStart, anchorEnd, left));
+    root.frame();
+    check(undoStep() == baseline, "SC-514: cancelling the anchor's segment drag writes nothing");
+
+    // A Draw-mode stroke makes its own lane the edited one, here the lane that was pale: its draft is full red.
+    root.command(AppCommands::DrawMode);
+    const juce::Point<float> strokeStart{x(5 * bar / 4), otherY - 20.f}, strokeEnd{x(7 * bar / 4), otherY - 20.f};
+    canvas.mouseDown(pressAt(canvas, strokeStart, left));
+    canvas.mouseDrag(dragAt(canvas, strokeStart, strokeEnd, left));
+    const auto strokeDraft = columnColours(
+        canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{}), *otherBody);
+    check(root.drawMode() && strokeDraft.full > 0 && strokeDraft.faint == 0 && strokeDraft.redTop < otherY - 6.f,
+          "SC-514: a held Draw-mode stroke's draft is drawn at full red in its own lane, none of it pale");
+    canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    canvas.mouseUp(dragAt(canvas, strokeStart, strokeEnd, left));
+    root.command(AppCommands::DrawMode);
+    root.frame();
+    check(!root.drawMode() && undoStep() == baseline && readPoints() == original,
+          "SC-514: cancelling the stroke leaves the envelope and Undo history as they were");
+}
+
+// SC-513: Stretch and Skew on a Volume lane move its points by height on the fader's scale, the lane's own,
+// so a released handle leaves each point where the outline showed it.
+void automationFaderTransforms(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "automation-fader-transforms.adi", true, {}, error);
+    check(document != nullptr, "a project for Volume transforms");
+    if (!document)
+        return;
+
+    constexpr std::int64_t track = 2;
+    constexpr auto bar = textproj::kWhole;
+    const auto volume = volumeTarget(track);
+    automation::LaneSpec lane;
+    lane.id = 33;
+    lane.ownerId = track;
+    lane.paramRef = volume.paramRef;
+    lane.paramName = volume.paramName;
+    lane.valueDomain = volume.valueDomain;
+    lane.unit = volume.unit;
+    lane.minValue = kAutomationSilenceDb;
+    lane.maxValue = volume.maximum;
+    auto write = automation::writePoints(43, lane.id, nullptr,
+        Payload::array({{{"id", 7}, {"time", bar}, {"value", 6.}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 9}, {"time", 2 * bar}, {"value", -24.}, {"curve", 1}, {"tension", 0.}}}));
+    const bool authored = document->ops().submit({automation::createLane(lane), std::move(write)}).ok &&
+                          document->synchronise();
+    check(authored, "two Volume breakpoints, +6 dB and -24 dB");
+    if (!authored)
+        return;
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "automation-fader-transforms");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(track, 112);
+    geometry.scale = 48;
+    geometry.left = 0;
+    geometry.grid.snap = false;
+    root.arrangement.changed();
+    root.showAutomation(track, volume);
+    root.frame();
+
+    auto &canvas = root.arrangement.canvas;
+    const auto bodies = canvas.laneBodies();
+    const auto body = std::find_if(bodies.begin(), bodies.end(), [&](const auto &item) {
+        return item.track->id == track && item.target == volume;
+    });
+    check(body != bodies.end(), "the Volume envelope's body is on screen");
+    if (body == bodies.end())
+        return;
+    const auto readPoints = [&]() -> std::vector<engine::AutomationPointNode> {
+        const auto current = root.current();
+        const auto envelope = current ? envelopeOf(*current, volume) : TrackEnvelope{};
+        return envelope.data ? envelope.data->points : std::vector<engine::AutomationPointNode>{};
+    };
+    const auto original = readPoints();
+    const auto undoStep = [&] {
+        const auto step = document->ops().nextUndo();
+        return step ? step->txnId : 0;
+    };
+    const auto baseline = undoStep();
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geometry.x(tick)); };
+    const float laneHeight = body->scaleBottom - body->top;
+    const auto heightOf = [](double value) { return engine::faderHeight(value, 6); };
+    const auto yAt = [&](double height) { return body->scaleBottom - static_cast<float>(height) * laneHeight; };
+    check(original.size() == 2 && canvas.automationPointAt({x(bar), body->top}) &&
+              canvas.automationPointAt({x(2 * bar), yAt(.5)}),
+          "+6 dB sits at the lane's top and -24 dB halfway up, as the fader shows them");
+
+    const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
+    const auto press = [&](juce::Point<float> at) { canvas.mouseDown(pressAt(canvas, at, left)); };
+    const auto drag = [&](juce::Point<float> from, juce::Point<float> to) {
+        canvas.mouseDrag(dragAt(canvas, from, to, left));
+    };
+    const auto release = [&](juce::Point<float> from, juce::Point<float> to) {
+        canvas.mouseUp(dragAt(canvas, from, to, left));
+        root.frame();
+    };
+    const juce::Point<float> selectionStart{x(bar / 2), body->bottom - 6.f}, selectionEnd{x(5 * bar / 2), body->bottom - 6.f};
+    const auto select = [&] {
+        press(selectionStart);
+        drag(selectionStart, selectionEnd);
+        release(selectionStart, selectionEnd);
+        return canvas.hasAutomationSelection() && geometry.selection.start == bar / 2 &&
+               geometry.selection.end == 5 * bar / 2;
+    };
+    const auto knot = [&](const std::vector<engine::AutomationPointNode> &points, std::int64_t tick) {
+        const auto found = std::find_if(points.begin(), points.end(), [&](const auto &p) { return p.time == tick; });
+        return found == points.end() ? std::optional<double>{} : std::optional<double>{found->value};
+    };
+    // A knot committed at `height`: drawn there (hittable at that pixel) and stored at the value the fader's
+    // scale gives that height.
+    const auto landsAt = [&](const std::vector<engine::AutomationPointNode> &points, std::int64_t tick, double height) {
+        const auto value = knot(points, tick);
+        return value && std::abs(heightOf(*value) - height) < 1.e-4 &&
+               std::abs(*value - engine::faderHeightValue(height, 6)) < .01 &&
+               canvas.automationPointAt({x(tick), yAt(height)}).has_value();
+    };
+    const auto undoGesture = [&](const char *message) {
+        const bool restored = root.command(AppCommands::Undo) && undoStep() == baseline && readPoints() == original;
+        check(restored, message);
+        root.frame();
+        return restored;
+    };
+
+    // Stretch: the Top handle down to half the lane's height.
+    check(select(), "a time selection over both Volume breakpoints");
+    const juce::Point<float> topHandle{x(3 * bar / 2), body->top}, halfway{x(3 * bar / 2), yAt(.5)};
+    press(topHandle);
+    drag(topHandle, halfway);
+    check(renderedPixel(canvas, halfway.roundToInt()) == look::ink && undoStep() == baseline,
+          "the outline's top edge follows the Top handle to half the lane's height, writing nothing yet");
+    release(topHandle, halfway);
+    const auto stretched = readPoints();
+    check(undoStep() != baseline && landsAt(stretched, bar, .5) && landsAt(stretched, 2 * bar, .25) &&
+              std::abs(*knot(stretched, bar) + 24.) < .01 && std::abs(*knot(stretched, 2 * bar) + 39.) < .01,
+          "released at half height, +6 dB lands on the handle (-24 dB) and -24 dB at a quarter (-39 dB)");
+    if (!undoGesture("one Undo restores the Volume envelope after the stretch"))
+        return;
+
+    // Skew: the top right corner down to half the lane's height. The outline's top edge runs from the top
+    // left corner to the dragged one, and each knot keeps its share of the height under that edge.
+    check(select(), "the same time selection again");
+    const juce::Point<float> corner{x(5 * bar / 2), body->top}, skewedCorner{x(5 * bar / 2), yAt(.5)};
+    press(corner);
+    drag(corner, skewedCorner);
+    check(renderedPixel(canvas, skewedCorner.roundToInt()) == look::ink && undoStep() == baseline,
+          "the dragged corner is drawn at half the lane's height, writing nothing yet");
+    release(corner, skewedCorner);
+    const auto skewed = readPoints();
+    const auto edge = [](double phase) { return 1. + (.5 - 1.) * phase; };
+    check(undoStep() != baseline && landsAt(skewed, bar, edge(.25)) && landsAt(skewed, 2 * bar, .5 * edge(.75)),
+          "released, +6 dB lands on the outline's top edge and -24 dB at half the height under it");
+    undoGesture("one Undo restores the Volume envelope after the skew");
+}
+
+// SC-513: Insert Shape on a Volume lane makes the named shape on the fader's scale, the lane's own: each
+// point sits at the height the shape gives it between the lane's foot and top. A Pan lane is unchanged.
+void automationFaderShapes(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "automation-fader-shapes.adi", true, {}, error);
+    check(document != nullptr, "a project for shapes on a Volume lane");
+    if (!document)
+        return;
+
+    constexpr std::int64_t track = 2;
+    constexpr auto bar = textproj::kWhole;
+    const auto volume = volumeTarget(track);
+    const auto pan = panTarget(track);
+    automation::LaneSpec volumeLane;
+    volumeLane.id = 35;
+    volumeLane.ownerId = track;
+    volumeLane.paramRef = volume.paramRef;
+    volumeLane.paramName = volume.paramName;
+    volumeLane.valueDomain = volume.valueDomain;
+    volumeLane.unit = volume.unit;
+    volumeLane.minValue = kAutomationSilenceDb;
+    volumeLane.maxValue = volume.maximum;
+    auto volumePoints = automation::writePoints(45, volumeLane.id, nullptr,
+        Payload::array({{{"id", 7}, {"time", bar}, {"value", -24.}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 9}, {"time", 4 * bar}, {"value", -24.}, {"curve", 1}, {"tension", 0.}}}));
+    auto panPoints = automation::writePoints(46, 36, nullptr,
+        Payload::array({{{"id", 7}, {"time", bar}, {"value", 0.}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 9}, {"time", 4 * bar}, {"value", 0.}, {"curve", 1}, {"tension", 0.}}}));
+    const bool authored = document->ops().submit({automation::createLane(volumeLane),
+                                                  automation::createLane(automationLaneSpec(pan, 0, 36)),
+                                                  std::move(volumePoints), std::move(panPoints)}).ok &&
+                          document->synchronise();
+    check(authored, "a Volume line at -24 dB and a Pan line at the centre");
+    if (!authored)
+        return;
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "automation-fader-shapes");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(track, 112);
+    geometry.scale = 48;
+    geometry.left = 0;
+    geometry.grid.snap = false;
+    root.arrangement.changed();
+
+    auto &canvas = root.arrangement.canvas;
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geometry.x(tick)); };
+    const auto show = [&](const AutomationTarget &target) -> std::optional<ArrangementCanvas::LaneBody> {
+        root.showAutomation(track, target);
+        root.frame();
+        for (const auto &body : canvas.laneBodies())
+            if (body.track->id == track && body.target == target)
+                return body;
+        return std::nullopt;
+    };
+    const auto readPoints = [&](const AutomationTarget &target) -> std::vector<engine::AutomationPointNode> {
+        const auto current = root.current();
+        const auto envelope = current ? envelopeOf(*current, target) : TrackEnvelope{};
+        return envelope.data ? envelope.data->points : std::vector<engine::AutomationPointNode>{};
+    };
+    const auto undoStep = [&] {
+        const auto step = document->ops().nextUndo();
+        return step ? step->txnId : 0;
+    };
+    constexpr auto begin = 2 * bar, end = 3 * bar, span = end - begin;
+    const auto select = [&](const ArrangementCanvas::LaneBody &body) {
+        const juce::Point<float> from{x(begin), body.bottom - 6.f}, to{x(end), body.bottom - 6.f};
+        canvas.mouseDown(pressAt(canvas, from));
+        canvas.mouseDrag(dragAt(canvas, from, to));
+        canvas.mouseUp(dragAt(canvas, from, to));
+        root.frame();
+        return canvas.hasAutomationSelection() && geometry.selection.start == begin && geometry.selection.end == end;
+    };
+    const auto insert = [&](const ArrangementCanvas::LaneBody &body, const juce::String &name) {
+        std::function<void()> action;
+        root.arrangement.onContextMenu = [&](juce::Point<int>, bool, const engine::AutomationLaneNode *,
+                                             const juce::PopupMenu &menu) {
+            for (juce::PopupMenu::MenuItemIterator top(menu); top.next();)
+                if (top.getItem().text == "Insert Shape" && top.getItem().subMenu)
+                    for (juce::PopupMenu::MenuItemIterator shape(*top.getItem().subMenu); shape.next();)
+                        if (shape.getItem().text == name && shape.getItem().isEnabled)
+                            action = shape.getItem().action;
+        };
+        const auto popup = pressAt(canvas, {x(begin + span / 8), body.top + 4.f},
+                                   juce::ModifierKeys::rightButtonModifier);
+        canvas.mouseDown(popup);
+        canvas.mouseUp(popup);
+        root.arrangement.onContextMenu = {};
+        if (action)
+            action();
+        root.frame();
+        return static_cast<bool>(action);
+    };
+    // The last knot at a tick: a splice keeps the outside value as a guard where the shape starts.
+    const auto knot = [](const std::vector<engine::AutomationPointNode> &points, std::int64_t tick) {
+        std::optional<double> found;
+        for (const auto &p : points)
+            if (p.time == tick)
+                found = p.value;
+        return found;
+    };
+    const auto sine = [](double phase) { return .5 - .5 * std::cos(2 * std::numbers::pi * phase); };
+    const auto heightOf = [](double value) { return engine::faderHeight(value, 6); };
+
+    const auto volumeBody = show(volume);
+    check(volumeBody.has_value(), "the Volume envelope's body is on screen");
+    if (!volumeBody)
+        return;
+    const float laneHeight = volumeBody->scaleBottom - volumeBody->top;
+    const auto yAt = [&](double height) { return volumeBody->scaleBottom - static_cast<float>(height) * laneHeight; };
+    const auto original = readPoints(volume);
+    const auto baseline = undoStep();
+    const auto undo = [&](const char *message) {
+        check(root.command(AppCommands::Undo) && undoStep() == baseline && readPoints(volume) == original, message);
+        root.frame();
+    };
+
+    // Sine: every knot at the height the sine gives it, so its middle crosses half the lane's height.
+    check(select(*volumeBody), "a time selection on the Volume lane");
+    check(insert(*volumeBody, "Sine"), "the Volume lane's menu offers Sine");
+    const auto sined = readPoints(volume);
+    bool onSine = undoStep() != baseline;
+    for (std::int64_t n = 1; n < 128; ++n) {
+        const auto value = knot(sined, begin + span / 128 * n);
+        onSine = onSine && value && std::abs(heightOf(*value) - sine(static_cast<double>(n) / 128)) < 1.e-9;
+    }
+    onSine = onSine && knot(sined, begin + span / 2) == 6.;
+    check(onSine, "each Sine knot on a Volume lane sits at the sine's height on the fader's scale");
+    // SPEC §6.3.3: the foot is drawn at -70 dB, but a point written there stores silence, as the fader's
+    // bottom stop does.
+    check(knot(sined, begin) == kAutomationSilenceDb,
+          "the Sine's trough at the foot of a Volume lane is written as silence (-150 dB), not -70 dB");
+    const auto sineQuarter = knot(sined, begin + span / 4);
+    check(sineQuarter && std::abs(*sineQuarter - engine::faderHeightValue(.5, 6)) < 1.e-9 &&
+              canvas.automationLineAt({x(begin + span / 4), yAt(.5)}).has_value() &&
+              canvas.automationLineAt({x(begin + 3 * span / 4), yAt(.5)}).has_value(),
+          "the Sine crosses half the lane's height a quarter and three quarters of the way through");
+    undo("one Undo removes the Sine");
+
+    // Triangle: straight on the fader's scale, half way up at a quarter of the way through, as played.
+    check(select(*volumeBody) && insert(*volumeBody, "Triangle"), "Triangle inserted on the Volume lane");
+    const auto triangle = readPoints(volume);
+    const auto current = root.current();
+    const auto envelope = current ? envelopeOf(*current, volume) : TrackEnvelope{};
+    const auto quarter = envelope.data
+        ? envelopeValue(*envelope.data, begin + span / 4, false, automationFloor(volume)) : std::nullopt;
+    check(undoStep() != baseline && knot(triangle, begin + span / 2) == 6. && quarter &&
+              std::abs(heightOf(*quarter) - .5) < 1.e-9 &&
+              canvas.automationLineAt({x(begin + span / 4), yAt(.5)}).has_value(),
+          "the Triangle rises straight on the fader's scale and is half way up at a quarter");
+    undo("one Undo removes the Triangle");
+
+    // ADSR: the sustain sits at its share of the height between the line it starts from and the top.
+    check(select(*volumeBody) && insert(*volumeBody, "ADSR"), "ADSR inserted on the Volume lane");
+    const auto adsr = readPoints(volume);
+    const auto sustain = knot(adsr, begin + 3 * span / 10), held = knot(adsr, begin + 8 * span / 10);
+    check(undoStep() != baseline && knot(adsr, begin + span / 10) == 6. && sustain && held && *sustain == *held &&
+              std::abs(heightOf(*sustain) - std::lerp(.5, 1., .7)) < 1.e-9 && knot(adsr, end) == -24.,
+          "the ADSR's sustain is at 0.7 of the height from the -24 dB line to the top");
+    undo("one Undo removes the ADSR");
+
+    // A rise from the foot starts at silence, as the fader's bottom stop writes it, not at -70 dB.
+    check(select(*volumeBody) && insert(*volumeBody, "Exponential Rise"), "Exponential Rise inserted on the Volume lane");
+    const auto rise = readPoints(volume);
+    check(undoStep() != baseline && knot(rise, begin) == kAutomationSilenceDb && knot(rise, end) == -24.,
+          "an Exponential Rise on a Volume lane starts at silence (-150 dB) and ends on the line it joins");
+    undo("one Undo removes the Exponential Rise");
+
+    // Pan: as before, the shape is linear in the lane's values.
+    const auto panBody = show(pan);
+    check(panBody.has_value(), "the Pan envelope's body is on screen");
+    if (!panBody)
+        return;
+    const auto panBaseline = undoStep();
+    check(select(*panBody) && insert(*panBody, "Sine"), "Sine inserted on the Pan lane");
+    const auto panSine = readPoints(pan);
+    bool linear = undoStep() != panBaseline;
+    for (std::int64_t n = 1; n < 128; ++n) {
+        const auto value = knot(panSine, begin + span / 128 * n);
+        linear = linear && value &&
+                 std::abs(*value - (pan.minimum + (pan.maximum - pan.minimum) * sine(static_cast<double>(n) / 128))) <
+                     1.e-12;
+    }
+    check(linear, "a Sine on a Pan lane keeps its values linear between the lane's ends");
+    check(root.command(AppCommands::Undo) && undoStep() == panBaseline, "one Undo removes the Pan Sine");
+
+    // A Volume lane stored with a floor above silence (another writer's -100 dB, which the format allows) cannot
+    // hold -150 dB: the shape's trough goes to the lane's own floor, as a transform to the foot does, and the
+    // shape goes in rather than being refused as out of the lane's bounds.
+    auto narrow = volumeLane;
+    narrow.id = 37;
+    narrow.minValue = -100.;
+    auto narrowPoints = automation::writePoints(47, narrow.id, nullptr,
+        Payload::array({{{"id", 7}, {"time", bar}, {"value", -24.}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 9}, {"time", 4 * bar}, {"value", -24.}, {"curve", 1}, {"tension", 0.}}}));
+    const bool narrowed = document->ops().submit({automation::deleteLane(volumeLane.id), automation::createLane(narrow),
+                                                  std::move(narrowPoints)}).ok &&
+                          document->synchronise();
+    root.frame();
+    const auto narrowBody = narrowed ? show(volume) : std::nullopt;
+    check(narrowBody.has_value(), "a Volume lane whose stored floor is -100 dB is on screen");
+    if (!narrowBody)
+        return;
+    const auto narrowBaseline = undoStep();
+    check(select(*narrowBody) && insert(*narrowBody, "Sine"), "Sine inserted on the -100 dB Volume lane");
+    const auto narrowSine = readPoints(volume);
+    check(undoStep() != narrowBaseline && knot(narrowSine, begin) == -100.,
+          "on a Volume lane whose floor is -100 dB the Sine's trough is written at that floor, and the shape goes in");
+    check(root.command(AppCommands::Undo) && undoStep() == narrowBaseline, "one Undo removes that Sine");
+}
+
+void automationTempoAxis(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "automation-tempo-axis.adi", true, {}, error);
+    check(document != nullptr, "a project for the automation beat axis");
+    if (!document)
+        return;
+    constexpr std::int64_t track = 2, bar = textproj::kWhole;
+    const auto pan = panTarget(track);
+    automation::LaneSpec lane;
+    lane.id = 34;
+    lane.ownerId = track;
+    lane.paramRef = pan.paramRef;
+    lane.minValue = pan.minimum;
+    lane.maxValue = pan.maximum;
+    auto write = automation::writePoints(44, lane.id, nullptr,
+        Payload::array({{{"id", 1}, {"time", bar}, {"value", -.75}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 2}, {"time", 3 * bar}, {"value", .75}, {"curve", 1}, {"tension", 0.}}}));
+    OpRequest tempo;
+    tempo.opType = "project.insertTempoEvent";
+    tempo.payload = {{"pos", 2 * bar}, {"bpm", 60.}, {"curve", 0}};
+    const auto authored = document->ops().submit({automation::createLane(lane), std::move(write), std::move(tempo)}).ok &&
+                          document->synchronise();
+    check(authored, "the Pan segment spans an authored tempo change");
+    if (!authored)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "automation-tempo-axis");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(track, 144);
+    geometry.scale = 48;
+    geometry.left = 0;
+    geometry.grid.snap = false;
+    geometry.selection.track = track;
+    root.arrangement.changed();
+    root.showAutomation(track, pan);
+    root.frame();
+    auto &canvas = root.arrangement.canvas;
+    const auto bodies = canvas.laneBodies();
+    const auto body = std::find_if(bodies.begin(), bodies.end(), [&](const auto &item) {
+        return item.track->id == track && item.target == pan;
+    });
+    check(body != bodies.end(), "the musical Pan lane is visible");
+    if (body == bodies.end())
+        return;
+    const auto x = [&](auto tick) { return static_cast<float>(geometry.x(tick)); };
+    const auto centre = (body->top + body->scaleBottom) / 2.f;
+    const auto atTempo = juce::Point<float>{x(2 * bar), centre};
+    check(renderedPixel(canvas, atTempo.roundToInt()) == look::record &&
+              canvas.automationLineAt(atTempo).has_value(),
+          "the drawn line reaches the centre at the middle beat despite the tempo change");
+    const juce::Point<float> from{x(3 * bar / 2), body->scaleBottom - 8.f};
+    const juce::Point<float> to{x(5 * bar / 2), from.y};
+    const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
+    const auto before = document->ops().nextUndo();
+    canvas.mouseDown(pressAt(canvas, from, left));
+    canvas.mouseDrag(dragAt(canvas, from, to, left));
+    canvas.mouseUp(dragAt(canvas, from, to, left));
+    const auto after = document->ops().nextUndo();
+    const juce::Point<int> selected{atTempo.roundToInt().x + 5, to.roundToInt().y - 4};
+    check(canvas.hasAutomationSelection() && renderedPixel(canvas, selected) == look::automationTimeSelection &&
+              before && after && before->txnId == after->txnId,
+          "the automation time selection fills light blue and adds no Undo step");
 }
 
 // The Mix View (ADR-0209, ruled 1 November): F4 and the control bar's Mix button open it in place
@@ -45034,6 +45974,10 @@ int main(int argc, char **argv) {
     trace("automationBreakpointDrags", [&] { automationBreakpointDrags(commands, temp.path()); });
     trace("automationCurveGestures", [&] { automationCurveGestures(commands, temp.path()); });
     trace("automationFloorLine", [&] { automationFloorLine(commands, temp.path()); });
+    trace("automationInactiveDraft", [&] { automationInactiveDraft(commands, temp.path()); });
+    trace("automationFaderTransforms", [&] { automationFaderTransforms(commands, temp.path()); });
+    trace("automationFaderShapes", [&] { automationFaderShapes(commands, temp.path()); });
+    trace("automationTempoAxis", [&] { automationTempoAxis(commands, temp.path()); });
     trace("automationShapeMenu", [&] { automationShapeMenu(commands, temp.path()); });
     trace("simplifyAutomationEnvelope", [&] { simplifyAutomationEnvelope(commands, temp.path()); });
     trace("automationRangeEdits", [&] { automationRangeEdits(commands, temp.path()); });

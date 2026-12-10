@@ -75,7 +75,8 @@ void curvesAndTempo() {
     for(std::uint8_t shape=0;shape<=5;++shape)for(float tension:{-1.0f,0.0f,0.6f,1.0f}) {
         auto m=model();m.tempo={{0,120,0,0},{Q,60,0,0}};m.clips.push_back(clip(10,0,3*Q));data(m,10,{pt(0,-1,shape,tension),pt(2*Q,3)});
         AutomationProgram p(m,48000);const auto& l=lane(p);
-        good=good && near(valueAt(l,24000),curveValue(-1,3,0.5,shape,tension)) && near(valueAt(l,48000),curveValue(-1,3,0.75,shape,tension));
+        good = good && near(valueAt(l, 24000), curveSliceValue(-1, 3, 0.5, shape, tension, nullptr, kFaderFloorDb)) &&
+              near(valueAt(l, 48000), curveSliceValue(-1, 3, 0.75, shape, tension, nullptr, kFaderFloorDb));
     }
     check(good,"all six native curves preserve beat phase across step tempos");
     auto ramp = model();
@@ -182,9 +183,10 @@ void faderFloor() {
     AutomationProgram p(m,48000);const auto& l=lane(p);
     check(p.problems().empty() && l.laneFloor==kFaderFloorDb,"a clip envelope's Volume lane carries the fader floor");
     check(valueAt(l,0)==-150 && valueAt(l,48000)==0,"at its points the clip envelope plays the stored values");
-    check(near(valueAt(l,24000),kFaderFloorDb-kFaderFloorDb*curveShape(2,0.5,0.5)) &&
-              near(valueAt(l,12000),kFaderFloorDb-kFaderFloorDb*curveShape(2,0.25,0.5)),
-          "between silence and 0 dB the clip envelope rises from the floor along its Exp bend");
+    // On the fader's scale (SC-513, SPEC §6.3.3): the depth runs from the foot (depth 1) along the bend.
+    const auto onScale=[](double x){return meterLevel(1.+(meterDepth(0)-1.)*curveShape(2,x,0.5));};
+    check(near(valueAt(l,24000),onScale(0.5)) && near(valueAt(l,12000),onScale(0.25)),
+          "between silence and 0 dB the clip envelope rises from the foot along its Exp bend, on the fader's scale");
     auto d=model(false,true);d.clips.push_back(clip(10,0,4*Q));data(d,10,{pt(0,0),pt(2*Q,1)});
     AutomationProgram device(d,48000);
     check(lane(device).laneFloor==kNoFloor && near(valueAt(lane(device),24000),0.5),"a device envelope has no floor");

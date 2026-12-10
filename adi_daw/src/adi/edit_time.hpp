@@ -16,10 +16,15 @@ public:
     [[nodiscard]] std::int64_t nanos(std::int64_t ticks)const;
     [[nodiscard]] std::int64_t ticks(std::int64_t nanos)const;
     [[nodiscard]] std::int64_t duration(std::int64_t origin,std::int64_t ticks)const;
+    /// Corresponding beat position for a rendered sample on a varying musical clock.
+    [[nodiscard]] std::optional<double> automationBeat(int timeBase, std::int64_t sample, double rate) const noexcept;
+    [[nodiscard]] double automationPhase(int timeBase, std::int64_t first, std::int64_t last,
+                                         std::int64_t sample, double rate) const noexcept;
     [[nodiscard]] double bpmBefore(std::int64_t ticks)const;
 private:
     engine::TempoMap tempo_;
     double fastest_=120;
+    bool variableTempo_ = false;
 };
 [[nodiscard]] std::int64_t addTime(std::int64_t,std::int64_t);
 [[nodiscard]] std::int64_t nanosFromSeconds(double);

@@ -258,7 +258,7 @@ void faderFloor() {
         const engine::AutomationProgram program(rows::readModel(*s), 48000);
         return program.lane(2) ? engine::valueAt(*program.lane(2), sample) : std::numeric_limits<double>::quiet_NaN();
     };
-    check(playedAt(12000) == -6.0, "floor: the line from -12 dB to 0 dB plays -6 dB halfway");
+    check(std::abs(playedAt(12000) + 6.0) < 1e-12, "floor: the line from -12 dB to 0 dB plays -6 dB halfway");
     check(journal.commit(automation::movePoints(4,2,nullptr,Payload::array({point(1,0,foot)}))).ok,
           "floor: the first breakpoint goes to the foot, one edit");
     const engine::AutomationProgram program(rows::readModel(*s), 48000);
@@ -268,9 +268,10 @@ void faderFloor() {
     engine::AutomationEnvelopeNode drawn;
     drawn.points = {{1, 0, foot, 0.f, 1, 0, {}}, {2, quarter, 0.0, 0.f, 1, 0, {}}};
     bool agree = true, straight = true;
-    const auto level = [&](double value) {
-        return (std::clamp(value, volume.minimum, volume.maximum) - volume.minimum) / (volume.maximum - volume.minimum);
-    };
+    const auto level = [&](double value) { return ui::automationLevel(ui::automationRange(volume), value); };
+    check(std::abs(level(0.0) - .94) < 1e-12 && std::abs(level(-24.0) - .50) < 1e-12 &&
+              std::abs(ui::automationLevel(ui::automationRange(send), -24.0) - .50 / .94) < 1e-12,
+          "fader scale: Volume matches the mixer marks and sends use the scale up to 0 dB");
     for (std::int64_t k = 1; k < 24000; k += 7) {
         const double x = static_cast<double>(k) / 24000.0;
         const double played = engine::valueAt(*lane, k);
@@ -280,14 +281,14 @@ void faderFloor() {
     }
     check(agree, "floor: the window's value on the segment is the engine's, sample by sample");
     check(straight, "floor: on the lane's scale the segment from the foot is one straight line");
-    check(ui::envelopeValue(drawn, quarter / 4, false, nullptr, 0.0, ui::automationFloor(volume)) == -52.5 &&
-              engine::valueAt(*lane, 6000) == -52.5 && engine::valueAt(*lane, 0) == foot,
-          "floor: a click on the line a quarter along reads -52.5 dB, what plays there; the foot is silence");
+    check(std::abs(ui::envelopeValue(drawn, quarter / 4, false, ui::automationFloor(volume)).value_or(0) + 40.125) < 1e-12 &&
+              std::abs(engine::valueAt(*lane, 6000) + 40.125) < 1e-12 && engine::valueAt(*lane, 0) == foot,
+          "floor: a click on the line a quarter along reads -40.125 dB, what plays there; the foot is silence");
     const auto moved = bytes(*s);
-    check(history.undo().ok && bytes(*s) == before && playedAt(12000) == -6.0,
+    check(history.undo().ok && bytes(*s) == before && std::abs(playedAt(12000) + 6.0) < 1e-12,
           "floor: Undo puts the breakpoint back at -12 dB and the old line plays");
-    check(history.redo().ok && bytes(*s) == moved && playedAt(12000) == -35.0,
-          "floor: Redo returns it to the foot, -35 dB halfway along");
+    check(history.redo().ok && bytes(*s) == moved && std::abs(playedAt(12000) + 180.0 / 7.0) < 1e-12,
+          "floor: Redo returns it to the foot, -25.71 dB halfway along");
 }
 } // namespace
 int main() {

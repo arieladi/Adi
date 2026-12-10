@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string_view>
@@ -52,6 +53,22 @@ inline constexpr double kNoFloor = -std::numeric_limits<double>::infinity();
 /// The floor of a fader's lane, in dB (SPEC §6.3.3): the foot of the lane, the
 /// lowest level the track fader and a send's knob show above silence.
 inline constexpr double kFaderFloorDb = -70.0;
+/// The mixer scale's distance from its top, and the inverse on the marked scale.
+[[nodiscard]] double meterDepth(double db) noexcept;
+[[nodiscard]] double meterLevel(double depth) noexcept;
+/// The mixer fader uses the meter scale and gives the bottom stop its own value.
+inline double faderLevel(double depth) noexcept {
+    return depth >= 1.0 ? kFaderFloorDb : meterLevel(depth);
+}
+/// A value's height on a fader's lane (SC-513), as the lane draws it: 0 at the
+/// foot (every value at or below the meter's last mark), 1 at `top` dB.
+inline double faderHeight(double db, double top) noexcept {
+    return (1.0 - meterDepth(db)) / (1.0 - meterDepth(top));
+}
+/// The value at a height of a fader's lane: the foot, kFaderFloorDb, at 0.
+inline double faderHeightValue(double height, double top) noexcept {
+    return faderLevel(std::lerp(1.0, meterDepth(top), height));
+}
 /// A lane's floor: kFaderFloorDb for a fader's lane (a track's `volume`, a
 /// send's `gain_db`, in `real` dB), kNoFloor for every other lane.
 [[nodiscard]] double automationFloor(std::string_view ownerKind, std::string_view paramRef,
@@ -60,12 +77,11 @@ inline constexpr double kFaderFloorDb = -70.0;
 /// A trimmed segment retains the source curve instead of fitting a different
 /// curve to its new endpoints. Endpoints remain the stored point values.
 ///
-/// `laneFloor` is the lane's (automationFloor). Between a point at or below it and
-/// a point above it, the segment runs from the floor itself, as the lane draws
-/// it: v = laneFloor + (v1 - laneFloor) * u rising, and its mirror falling. The points
-/// keep their stored values; a hold, and a segment with neither point above
-/// the floor, are unchanged. A trimmed segment applies this to its source
-/// values. kNoFloor changes nothing.
+/// On a fader lane (automationFloor), interpolate in mixer-scale depth and
+/// convert back to dB. A point at or below the floor is at depth 1. Holds and
+/// segments whose endpoints share a depth keep their dB interpolation and
+/// a quiet rise from silence still starts at the floor. A trimmed segment
+/// applies the same rule to its source values.
 [[nodiscard]] double curveSliceValue(double v0,double v1,double x,std::uint8_t curve,double tension,
                                       const CurveSlice* slice=nullptr,double laneFloor=kNoFloor) noexcept;
 

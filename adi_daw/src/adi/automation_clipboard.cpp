@@ -3,12 +3,14 @@
 #include "adi/automation_splice_store.hpp"
 #include "adi/blob.hpp"
 #include "adi/engine/curves.hpp"
+#include "adi/engine/mixer.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -95,7 +97,7 @@ Payload copyLane(SQLite::Database& db,const Payload& lane,const TimeMap& time,
     auto fraction=[&](std::size_t index,std::int64_t position) {
         const auto first=sampleAt(time,base,points[index].time,rate),last=sampleAt(time,base,points[index+1].time,rate),at=sampleAt(time,base,position,rate);
         if(last<=first || at<first || at>last)throw std::runtime_error("time clipboard boundary is below automation sample precision");
-        return static_cast<double>(at-first)/static_cast<double>(last-first);
+        return time.automationPhase(base, first, last, at, rate);
     };
     auto value=[&](std::int64_t position,bool incoming) {
         if(points.empty())return lane.at("default_value").get<double>();
@@ -420,9 +422,12 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
                map.rightMinimum>map.rightMaximum)
                 throw std::runtime_error("automation transform has invalid value bounds");
         }
+        // Edges given as fader heights leave the lane alone at 0 and 1.
+        const auto bottom=values && values->faderHeights ? 0. : values ? values->minimum : 0.;
+        const auto top=values && values->faderHeights ? 1. : values ? values->maximum : 1.;
         const bool transformValues=values &&
-            (values->leftMinimum!=values->minimum || values->rightMinimum!=values->minimum ||
-             values->leftMaximum!=values->maximum || values->rightMaximum!=values->maximum);
+            (values->leftMinimum!=bottom || values->rightMinimum!=bottom ||
+             values->leftMaximum!=top || values->rightMaximum!=top);
         if(!transformValues && sourceBegin==destinationBegin && sourceEnd==destinationEnd)
             return {true,{},{}};
 
@@ -431,6 +436,13 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
         const auto lane=detail::captureRow(db,"automation_lanes","id",laneId);
         if(!lane || lane->at("time_base")!=0 || lane->at("owner_kind")=="clip")
             throw std::runtime_error("automation transform needs a musical Arrangement lane");
+        // SC-513: a fader's lane is drawn on the fader's scale, so its values
+        // move by height on that scale; every other lane's linearly.
+        const bool fader=automation::laneFloor(*lane)!=engine::kNoFloor;
+        if(values && values->faderHeights && !fader)
+            throw std::runtime_error("automation transform by fader height needs a fader's lane");
+        if(transformValues && fader && !(engine::meterDepth(values->maximum)<1))
+            throw std::runtime_error("automation transform needs a fader lane's top above its foot");
         const TimeMap time(db);
         if(sampleAt(time,0,sourceBegin,rate)==sampleAt(time,0,sourceEnd,rate) ||
            sampleAt(time,0,destinationBegin,rate)==sampleAt(time,0,destinationEnd,rate))
@@ -447,9 +459,34 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
                                                             : lane->at("min_value").get<double>();
         const auto maximum=lane->at("max_value").is_null() ? std::numeric_limits<double>::infinity()
                                                             : lane->at("max_value").get<double>();
+        // The four edges as heights of a fader's lane, bottom and top at each end.
+        std::array<double,4> heights{0,1,0,1};
+        if(transformValues && fader) {
+            const auto& map=*values;
+            heights={map.leftMinimum,map.leftMaximum,map.rightMinimum,map.rightMaximum};
+            if(!map.faderHeights)
+                for(auto& edge:heights)edge=engine::faderHeight(edge,map.maximum);
+        }
         auto transformedValue=[&](double original,double phase) {
             if(!transformValues)return original;
             const auto& map=*values;
+            if(fader) {
+                const auto low=std::lerp(heights[0],heights[2],phase);
+                const auto high=std::lerp(heights[1],heights[3],phase);
+                const auto level=std::clamp(engine::faderHeight(original,map.maximum),0.,1.);
+                const auto height=std::lerp(low,high,level);
+                // A value the gesture leaves at the lane's foot or top keeps
+                // its stored value: silence and every quiet value under the
+                // meter's last mark share the foot.
+                if((level<=0 && height<=0) || (level>=1 && height>=1))
+                    return std::clamp(original,minimum,maximum);
+                // A value the gesture takes down to the foot is written as
+                // the fader's bottom stop writes it: silence, not the -70 dB
+                // the foot is drawn and played at (SPEC §6.3.3).
+                if(height<=0)
+                    return std::clamp(engine::kSilenceDb,minimum,maximum);
+                return std::clamp(engine::faderHeightValue(std::min(height,1.),map.maximum),minimum,maximum);
+            }
             const auto low=std::lerp(map.leftMinimum,map.rightMinimum,phase);
             const auto high=std::lerp(map.leftMaximum,map.rightMaximum,phase);
             const auto level=std::clamp((original-map.minimum)/(map.maximum-map.minimum),0.,1.);
@@ -494,6 +531,65 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
                 if(!(first<last)) {
                     // Held segments need no sliced value axis after scaling.
                     outgoing.slice.reset();
+                    continue;
+                }
+                if(fader) {
+                    const auto from=engine::meterDepth(outgoing.point.value);
+                    const auto to=engine::meterDepth(incoming[i+1].point.value);
+                    if(from==to) {
+                        // Knots at one depth (the quiet range under the
+                        // meter's last mark, or the top) play a slice in dB,
+                        // from the floor in place of a lower knot when the
+                        // other is above it (SPEC §6.3.3). Fit there, so a
+                        // slice whose knots stay put plays its bend as before.
+                        const auto foot=automation::laneFloor(*lane);
+                        auto played=outgoing.point.value,reached=incoming[i+1].point.value;
+                        if((played>foot)!=(reached>foot)) {
+                            played=std::max(played,foot);
+                            reached=std::max(reached,foot);
+                        }
+                        const auto difference=(reached-played)/(last-first);
+                        auto sourceFirst=played-difference*first,sourceLast=sourceFirst+difference;
+                        // A fit that starts or ends on the floor comes back a
+                        // rounding error away from it.
+                        constexpr double onFloor=1e-9;
+                        if(std::abs(sourceFirst-foot)<=onFloor)sourceFirst=foot;
+                        if(std::abs(sourceLast-foot)<=onFloor)sourceLast=foot;
+                        // Only a pair at one depth that the lift to the floor
+                        // leaves alone, and that the lane can store, plays the
+                        // fitted line; otherwise the segment keeps its shape
+                        // between its two knots, as between two depths.
+                        if(engine::meterDepth(sourceFirst)!=engine::meterDepth(sourceLast) ||
+                           ((sourceFirst>foot)!=(sourceLast>foot) && std::min(sourceFirst,sourceLast)!=foot) ||
+                           sourceFirst<minimum || sourceFirst>maximum || sourceLast<minimum || sourceLast>maximum) {
+                            outgoing.slice.reset();
+                            continue;
+                        }
+                        slice.sourceFirst=sourceFirst;
+                        slice.sourceLast=sourceLast;
+                        continue;
+                    }
+                    // Between two depths a fader's lane plays a slice in meter
+                    // depth (engine::curveSliceValue), so the bend is fitted
+                    // there (SC-513): solving in dB would leave the slice a
+                    // step away from its knots. A fit whose ends fall outside
+                    // depth 0..1 (above the scale's top or under its last
+                    // mark) has no stored values: clamped ones would miss the
+                    // knots, so the segment keeps its shape between its two
+                    // knots instead.
+                    const auto slope=(to-from)/(last-first);
+                    const auto firstDepth=from-slope*first,lastDepth=firstDepth+slope;
+                    constexpr double slack=1e-9;
+                    const auto playable=[&](double depth) { return depth>=-slack && depth<=1+slack; };
+                    const auto sourceFirst=engine::meterLevel(std::clamp(firstDepth,0.,1.));
+                    const auto sourceLast=engine::meterLevel(std::clamp(lastDepth,0.,1.));
+                    if(!playable(firstDepth) || !playable(lastDepth) ||
+                       sourceFirst<minimum || sourceFirst>maximum || sourceLast<minimum || sourceLast>maximum) {
+                        outgoing.slice.reset();
+                        continue;
+                    }
+                    slice.sourceFirst=sourceFirst;
+                    slice.sourceLast=sourceLast;
                     continue;
                 }
                 // Preserve the normalized bend over the retained source domain,

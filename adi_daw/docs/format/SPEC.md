@@ -600,19 +600,97 @@ off  size  type  field
 A point's `curve` and `tension` shape the segment to the next point with
 §6.3.2's formulas, the same for automation as for note expression.
 
-**A fader's lane has a floor (since 3 December 2026).** A track's `volume` lane
-and a send's `gain_db` lane (§6.9), in `real` dB, draw their foot at −70 dB,
-the lowest level the fader and the send knob show above silence (at or below
-−150 dB, §6.9). Between a point at or below −70 dB and a point above it, a
-reader **MUST** evaluate the segment with −70 dB in place of the lower value:
-rising, v(x) = −70 + (v1 + 70)·u(x, t) for 0 < x < 1, and the mirror falling.
-Both points keep their stored values at x = 0 and x = 1, and a hold, a segment
-with neither point above −70 dB, and every other lane are evaluated as §6.3.2
-says. A trimmed segment (§9.2's `automation_segment_ranges`) applies the rule
-to its `source_first` and `source_last`. So the line drawn on the lane, whose
-foot is −70 dB, is the line played: a point dragged to the foot is silence,
-and the segment from it rises from −70 dB at once, as Live 12's does from
-−inf, rather than staying under the floor for part of its length.
+**A musical lane's curves follow beats (since 3 December 2026).** Arrangement
+segments in a musical lane use beat position for curve progress, including
+across tempo changes and ramps. The reader places each point at its nearest
+rendered sample and uses the beat positions of those samples for
+interpolation. At a coincident sample the later point wins. Nanosecond lanes
+retain sample-based interpolation.
+
+Before this rule, progress was the share of samples elapsed. The two agree
+wherever the tempo is constant across a segment, so only an existing segment
+in a musical lane whose span holds a tempo change or any part of a tempo ramp
+changes: it keeps its points and their values and plays a different shape
+between them. A retained slice (§9.2's `automation_segment_ranges`) keeps the
+`progress_begin` and `progress_end` an earlier splice or copy computed from
+samples. Its interior still reads the source curve at
+`progress_begin + x·(progress_end − progress_begin)`, but x is now the beat
+progress between the slice's own two points. So a retained slice whose span
+holds a tempo change or ramp plays a different shape, while one inside a
+constant tempo plays as before, even when its source segment crossed a tempo
+change. Either way it still meets its stored points at both ends. A value an
+earlier splice stored at a cut in a segment that crossed a tempo change was
+taken at sample progress. The two pieces still meet there, but they no longer
+trace the curve the uncut segment now plays.
+
+**A fader's lane uses the mixer scale and has a floor (since 3 December
+2026).** A track's `volume` lane and a send's `gain_db` lane (§6.9), in
+`real` dB, use the mixer's piecewise-linear meter scale:
+
+| dB | +6 | 0 | −12 | −24 | −36 | −48 | −60 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Depth from the mixer scale's top | 0 | .06 | .28 | .50 | .71 | .87 | 1 |
+
+Values above and below the scale map to its nearest end. The send lane shows
+the part from 0 dB to the foot across its full height. The fader's bottom
+stop is −70 dB. A point written at the stop stores silence (−150 dB, §6.9).
+
+For the open part of a non-hold segment between different depths, a reader
+**MUST** calculate the depth d(x) = d0 + (d1 − d0)·u(x, t) with §6.3.2's
+curve, then convert that depth back to dB with the scale above. A rise from
+the foot therefore leaves the bottom immediately. The interior approaches
+−60 dB at that end, the scale's lowest mark. This shares the bottom height
+with the −70 dB stop and stored silence. Both endpoints still play
+their exact stored values. Holds, segments whose points share the same
+depth, and other lanes use §6.3.2 directly, with one exception at the foot.
+Between a point at or below −70 dB and a point in the quiet range above
+−70 dB that shares its depth, a non-hold segment still interpolates from
+−70 dB in place of the lower point. A trimmed segment (§9.2's
+`automation_segment_ranges`) applies the rule to its `source_first` and
+`source_last`.
+
+Existing songs keep their points, curves, timing, and format version. No
+stored value or range is rewritten when a song is opened or saved. Volume
+and send points appear at the mixer's heights. Between points on different
+depths, playback now follows the drawn curve on this scale. For example, a
+linear segment from silence to 0 dB now plays about −25.71 dB halfway
+through, where the earlier floor rule played −35 dB. Every segment still
+plays its two stored values at its ends, so an untrimmed segment changes only
+inside.
+
+A trimmed Volume or send segment retained from an earlier splice or copy
+(§9.2's `automation_segment_ranges`) can now step at a cut. The point at the
+cut holds the value the rule then in force gave at the stored progress p
+(`progress_begin` at the slice's start, `progress_end` at its end), with
+f = `source_first` and l = `source_last`: under the floor rule,
+f + (l − f)·u(p, t) after raising whichever of f and l is at or below
+−70 dB to −70 dB when the other is above it; before the floor rule, the same
+without the raise. Beside the cut the slice now plays, with df and dl the
+depths of f and l: where df and dl differ, the level at depth
+df + (dl − df)·u(p, t); where they are equal (both at or below −60 dB, or
+both at or above +6 dB), f + (l − f)·u(p, t) with the floor rule's raise,
+the same value the floor rule gave. Where the stored value and that level
+differ, the level jumps by their difference: from the stored point to the
+slice's first sample at its start, and from its last sample to the stored
+point at its end. They agree, and the slice plays as before, when p is 0
+or 1; when f and l lie between the same two adjacent marks of the scale,
+where the scale is linear in dB; and, for a point the floor rule wrote, when
+f and l share a depth. A point written before the floor rule where f and l
+share a depth agrees too, unless exactly one of f and l is above −70 dB;
+then the slice plays from the raised value. Example: an earlier splice cut an
+exp segment (t = +1) from silence to 0 dB about nine tenths along, where
+u = ½, and stored −70 + 70·½ = −35 dB at the cut (−150 + 150·½ = −75 dB
+before the floor rule). The retained slice now plays depth
+1 + (.06 − 1)·½ = .53 beside the cut, −25.71 dB, so the level steps 9.29 dB
+there (49.29 dB from a −75 dB point). An exp segment (t = +1) from silence
+to −65 dB, both at depth 1, cut at the same place stored −70 + 5·½ = −67.5 dB
+under the floor rule and plays that beside the cut, with no step; before the
+floor rule it stored −150 + 85·½ = −107.5 dB, so the level steps 40 dB to
+the −67.5 dB the slice now plays. A cut in a linear segment
+retains no range, so its stored point is an ordinary point. The two segments
+beside it each follow the scale between their own points and meet there at a
+corner, not a step: the same line from silence to 0 dB cut halfway keeps its
+−35 dB point below the −25.71 dB the uncut line now plays there.
 
 `automation_lanes.value_domain` declares whether `value` is `normalized`
 (0.0–1.0, what a plugin API speaks), `real` (dB, Hz, ms — what a human reads), or
@@ -1454,8 +1532,8 @@ and its zero-based storage record ordinal, with the same nullable clip owner.
 The unique (data_id,record_index) key carries progress_begin, progress_end in
 [0,1], begin < end, and finite source_first, source_last. Interior evaluation
 uses the outgoing record's original curve/tension at begin + x*(end-begin),
-between the original source values (on a fader's lane, with §6.3.3's floor
-applied to them). The stored endpoints remain authoritative
+between the original source values (on a fader's lane, in §6.3.3's meter
+depth). The stored endpoints remain authoritative
 at x=0 and x=1. It does not refit a nonlinear curve after trimming it. Ordinals
 also work for unassigned/zero point IDs. Copy remaps data/clip IDs; row edits
 remap ordinals and capture inverses. Invalid ranges refuse the entire lane.

@@ -476,6 +476,8 @@ class ArrangementCanvas final : public juce::Component,
     bool dropPreviewShown() const noexcept { return !dropPreview_.bounds.isEmpty(); }
 
   private:
+    friend class TimelineRuler;
+    void paintAutomationRulerTicks(juce::Graphics &, int width, int height) const;
     void clearReleasedFadeHandles();
     struct DropPreview {
         juce::Rectangle<int> bounds;
@@ -721,7 +723,7 @@ class ArrangementCanvas final : public juce::Component,
     void commitAutomationValue();
     void endAutomationValueEdit(bool refocus=true);
     bool resolveAutomationValue(const AutomationValueAddress &,const TrackEnvelope &) const;
-    void showAutomationValue(const AutomationTarget &,double,juce::Point<float>);
+    void showAutomationValue(const AutomationTarget &, double, juce::Point<float>, bool dragging = false);
     void clearAutomationValueReadout();
     void paintAutomationValueReadout(juce::Graphics &) const;
     RenameEditor automationValueEditor_;
@@ -735,20 +737,30 @@ class ArrangementCanvas final : public juce::Component,
     std::optional<AutomationPick> keyboardAutomationFocus_;
     std::optional<KeyboardAutomationDraft> keyboardAutomationDraft_;
     bool keyboardValueEditing_ = false;
+    std::optional<AutomationLaneKey> automationEditingLane() const;
     std::optional<AutomationLaneKey> automationKeyboardLane() const;
     void focusAutomationKeyboardLane(const AutomationLaneKey &, std::int64_t tick,
                                      std::optional<AutomationPick> focused = {});
+    // After a double-click adds a breakpoint: its lane takes the keys and the newest point at `tick` is
+    // the chosen one, as Live selects the breakpoint it adds.
+    void chooseAddedAutomationPoint(std::int64_t track, const AutomationTarget &, std::int64_t tick);
     bool navigateAutomationWithAlt(const juce::KeyPress &, const AutomationLaneKey &);
     bool automationKeyPressed(const juce::KeyPress &);
+    bool draggingAutomationValue_ = false;
     juce::String automationValueReadout_;
     juce::GlyphArrangement automationValueGlyphs_;
     juce::Rectangle<float> automationValueReadoutBounds_;
+    struct AutomationSegmentPick {
+        AutomationPick left, right;
+    };
+    std::optional<AutomationSegmentPick> chosenSegment_;
     struct AutomationAddDrag {
         AutomationTarget target;
         std::int64_t track, tick;
         double value;
         std::uint64_t generation;
         bool cancelled = false;
+        std::optional<AutomationSegmentPick> segment;
     };
     struct AutomationDragPoint {
         std::uint64_t id;
