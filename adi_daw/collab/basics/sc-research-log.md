@@ -3,6 +3,7 @@
 - SC-522 — Skipped. The history label follows Save As in the reserved save path. Test not run.
 - SC-523 — Skipped. The combined Undo label row includes automation breakpoint gestures. Test not run.
 - SC-528 — Skipped. Automation Undo labels. Test not run.
+- SC-537 — Deferred (>100 product lines estimated). Applying the preference to every new edge requires carrying it through recording, split and replacement edits, preserving outer fade handles and restoring default fades on Delete. Test not run.
 - SC-543 — Skipped. Session automation recorded into the Arrangement. Test not run.
 - SC-544 — Skipped. Overridden Arrangement envelopes. Test not run.
 - SC-545 — Skipped. Deleting automation breakpoints with Lock Envelopes off. Test not run.
@@ -19,6 +20,7 @@
 - SC-556 — Skipped. Duplicate Time with Lock Envelopes on. Test not run.
 - SC-557 — Skipped. Automation override indicator. Test not run.
 - SC-558 — Skipped. Automated knob indicators. Test not run.
+- SC-563 — Deferred (>100 product lines estimated). Arrangement and Session recording need pre-start note identities, source ports and velocities across count-in, punch and late releases. Test not run.
 - SC-565 — Deferred (>100 product lines). Held note IDs must survive pass changes, and overdub must retain the full main note while committing trimmed take notes with controller data and per-pass Undo. Test not run.
 - SC-566 — Skipped. Select All includes automation breakpoints. Test not run.
 - SC-570 — Skipped. Select All includes automation breakpoints. Test not run.
