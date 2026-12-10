@@ -19,26 +19,39 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <numbers>
 #include <span>
 #include <utility>
 namespace adi::ui {
 namespace {
-// The meter's ballistics, the window's (UI-ARCHITECTURE §9: the engine writes {peak, rms} per
-// callback and holds nothing between reads, so the fall is what keeps a value on screen between
-// frames). The level rises at once and falls kFallDbPerSecond; the peak line rises at once, holds
-// kPeakHoldSeconds and then falls at the same rate. win's placement until Live 12's are read
-// (Readings M1-02 to M1-04).
-constexpr double kFallDbPerSecond = 24, kPeakHoldSeconds = 1;
+// Meter timing is in seconds on the UI clock, independent of the audio block size.
+constexpr double kLevelFallDbPerSecond = 20., kPeakFallDbPerSecond = 75.;
+constexpr double kPeakHoldSeconds = 2., kLevelRiseSeconds = .2;
 // A note shorter than a window frame still needs a visible flash.
 constexpr double kMidiPulseSeconds = .10;
 // `shown` after `seconds` of falling at the rate, never under `now`, the engine's value; silence
 // once under the meter's floor.
-float fallen(float shown, float now, double seconds) noexcept {
+float fallen(float shown, float now, double seconds, double dbPerSecond) noexcept {
     if (now >= shown)
         return now;
-    const double db = 20 * std::log10(static_cast<double>(shown)) - kFallDbPerSecond * seconds;
+    const double db = 20 * std::log10(static_cast<double>(shown)) - dbPerSecond * seconds;
     const auto level = static_cast<float>(std::pow(10., db / 20));
     return level <= 1.e-6f ? now : std::max(now, level);
+}
+// Six 6 dB steps of the same height from +6 to -30. Compress the lower part of
+// the existing display taper into the remaining height, keeping -60 at its foot.
+constexpr double kMeterKnee = -30., kMeterKneeDepth = .66;
+double stripMeterDepth(double db) noexcept {
+    if (db >= kMeterKnee)
+        return std::max(0., (6. - db) * kMeterKneeDepth / (6. - kMeterKnee));
+    const double knee = engine::meterDepth(kMeterKnee);
+    return std::lerp(kMeterKneeDepth, 1., (engine::meterDepth(db) - knee) / (1. - knee));
+}
+double stripFaderLevel(double depth) noexcept {
+    if (depth <= kMeterKneeDepth)
+        return 6. - depth * (6. - kMeterKnee) / kMeterKneeDepth;
+    const double knee = engine::meterDepth(kMeterKnee);
+    return engine::faderLevel(std::lerp(knee, 1., (depth - kMeterKneeDepth) / (1. - kMeterKneeDepth)));
 }
 // The Solo's half-coloured state (look::LiveLook draws it), named once.
 const juce::Identifier kHalfLit{"live.half"};
@@ -177,17 +190,22 @@ std::optional<Monitor> monitorCellAt(juce::Rectangle<float> box, juce::Point<int
 } // namespace
 PeakHold::PeakHold() : juce::Button("Peak Level") {
     setTitle("Peak Level");
-    setTooltip("The highest peak since you last clicked here. Click to reset it.");
+    setTooltip("The highest peak since playback started or you last clicked here. Click to reset it.");
     onClick = [this] {
         held = 0;
         repaint();
     };
 }
 void PeakHold::paintButton(juce::Graphics &g, bool over, bool down) {
-    // The shared button (language.png part B): lit in the record's red once the track has clipped.
-    controls::button(g, getLocalBounds().toFloat(),
-                     controls::stateOf(held >= 1, over, down, isEnabled(), controls::Lit::Record),
-                     held <= 1.e-6f ? juce::String("-Inf") : juce::String(20 * std::log10(held), 1));
+    const auto box = getLocalBounds().toFloat();
+    const auto value = held <= 1.e-6f ? juce::String("-Inf") : juce::String(20 * std::log10(held), 1);
+    const bool overload = held > 1.f;
+    controls::button(g, box, controls::stateOf(false, over, down, isEnabled()), overload ? juce::String{} : value);
+    if (overload) {
+        g.setColour(look::lock);
+        g.setFont(look::font(look::fontBody, true));
+        g.drawText(value, box.reduced(2.f, 0.f), juce::Justification::centred, false);
+    }
 }
 MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(panel) {
     // Focus is explicit for the channel's title menu and for Esc during a live drag (MX-23).
@@ -210,6 +228,10 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
             peakHold.held = 0;
             if (const auto at = panel_.peakLevels.find(track_); at != panel_.peakLevels.end())
                 at->second = 0;
+            panel_.root.arrangement.geometry.selection.clearMaterial();
+            selectTitle(track_);
+            panel_.root.publishSelection(AdiRootComponent::SelectionOrigin::Mixer);
+            panel_.root.arrangement.changed();
             peakHold.repaint();
         };
         active.getProperties().set("live.font", static_cast<double>(look::fontTitle)); // Live's big number in its mixer
@@ -230,8 +252,8 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
         volume.setNormalisableRange(juce::NormalisableRange<double>(
             kFloorDb, kTopDb,
             // The foot is the floor itself, so the fader reaches silence and -70 maps back to the foot.
-            [](double, double, double proportion) { return engine::faderLevel(1 - proportion); },
-            [](double, double, double db) { return 1 - meterDepth(db); }));
+            [](double, double, double proportion) { return stripFaderLevel(1 - proportion); },
+            [](double, double, double db) { return 1 - stripMeterDepth(db); }));
     else {
         volume.setRange(kFloorDb, kTopDb, .01);
         // Live's 0 dB sits at 83 % of the box, not at the linear 92 %.
@@ -646,13 +668,15 @@ void MixerStrip::frame(bool changed) noexcept {
         const auto *readout = meter_ != nullptr ? &meter_->stereo[channel] : nullptr;
         const float peakNow = readout != nullptr ? readout->peak.load(std::memory_order_relaxed) : 0.f;
         const float rmsNow = readout != nullptr ? readout->rms.load(std::memory_order_relaxed) : 0.f;
-        const float rms = fallen(level.rms, rmsNow, seconds);
+        const float rms = !firstFrame && rmsNow > level.rms
+            ? std::min(rmsNow, level.rms + rmsNow * static_cast<float>(seconds / kLevelRiseSeconds))
+            : fallen(level.rms, rmsNow, seconds, kLevelFallDbPerSecond);
         float peak = level.peak;
         if (peakNow >= level.peak) {
             peak = peakNow;
             level.peakSince = now;
         } else if (const double falling = std::min(seconds, now - level.peakSince - kPeakHoldSeconds); falling > 0)
-            peak = fallen(level.peak, peakNow, falling);
+            peak = fallen(level.peak, peakNow, falling, kPeakFallDbPerSecond);
         meterChanged = meterChanged || peak != level.peak || rms != level.rms;
         level.peak = peak;
         level.rms = rms;
@@ -763,7 +787,7 @@ void MixerStrip::resized() {
         cueVolume.setBounds(15, bottom - 62, 27, 27);
         solo.setBounds(17, bottom - 33, 23, 12);
         arm.setBounds(17, bottom - 16, 23, 12);
-        const bool tall = getHeight() >= MixerPanel::kTallHeight;
+        const bool tall = panel_.root.mixerViewArea().getHeight() >= MixerPanel::kVolumeFieldHeight;
         if (tall != (volume.getTextBoxPosition() == juce::Slider::TextBoxBelow))
             volume.setTextBoxStyle(tall ? juce::Slider::TextBoxBelow : juce::Slider::NoTextBox,
                                    false, tall ? 40 : 0, tall ? 15 : 0);
@@ -858,8 +882,8 @@ juce::Rectangle<int> MixerStrip::meterArea() const noexcept {
     if (!panel_.vertical())
         return {(showsInOut() ? MixerPanel::kInOutWidth : 0) + 105, 1, 8, std::max(0, getHeight() - 4)};
     // Under a tall strip's numeric field, the meter stops short of the foot.
-    const bool tall = getHeight() >= MixerPanel::kTallHeight;
-    return {53, mixerTop() + 6, 11, std::max(0, mixerBottom() - mixerTop() - 10 - (tall ? 15 : 0))};
+    const bool tall = panel_.root.mixerViewArea().getHeight() >= MixerPanel::kVolumeFieldHeight;
+    return {53, mixerTop() + 6, 13, std::max(0, mixerBottom() - mixerTop() - 10 - (tall ? 15 : 0))};
 }
 bool MixerStrip::showsSends() const noexcept {
     // The Mixer View's own Sends (Live 12's Mixer Controls), apart from the track controls'.
@@ -1536,24 +1560,34 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     chooser(103, "", false);
 }
 void MixerStrip::paintMeter(juce::Graphics &g, juce::Rectangle<int> area) const {
-    // Live's meter: two dark channels on Live's scale, the level in green, the peak a
-    // line, red once it clips.
     const int height = area.getHeight();
-    auto depth = [height](float v) {
-        return static_cast<int>(static_cast<double>(height) *
-                                meterDepth(20 * std::log10(std::max(v, 1.e-6f))));
+    if (height <= 0)
+        return;
+    auto depth = [height](float amplitude) {
+        return static_cast<int>(height * stripMeterDepth(20. * std::log10(std::max(amplitude, 1.e-6f))));
     };
-    const std::array columns{area.withWidth(area.getWidth() / 2 - 1),
-                             area.withTrimmedLeft(area.getWidth() / 2 + 1)};
+    const int width = panel_.vertical() ? 6 : area.getWidth() / 2 - 1;
+    const std::array columns{area.withWidth(width), area.withTrimmedLeft(width + (panel_.vertical() ? 1 : 2))};
+    const auto warmTop = look::record.interpolatedWith(look::lock, .5f);
+    const float start = static_cast<float>(area.getY() + height * stripMeterDepth(-15.));
+    const float zero = static_cast<float>(area.getY() + height * stripMeterDepth(0.));
+    juce::ColourGradient gradient(look::meterLevel, 0.f, start, warmTop, 0.f, zero, false);
+    gradient.addColour(.5, look::handle);
+    gradient.addColour(.8, look::lock);
     for (std::size_t channel = 0; channel < columns.size(); ++channel) {
         const auto &column = columns[channel];
         const auto &level = levels_[channel];
         g.setColour(look::display);
         g.fillRect(column);
-        g.setColour(look::meterLevel);
-        g.fillRect(column.withTrimmedTop(depth(level.rms)));
-        if (level.peak > 1.e-6f) {
-            g.setColour(level.peak >= 1 ? look::record : look::meterPeak);
+        g.setColour(look::meterLevel.interpolatedWith(look::display, .6f));
+        g.fillRect(column.withTrimmedTop(depth(level.peak)));
+        g.setGradientFill(gradient);
+        g.fillRect(column.withTrimmedTop(depth(level.rms * std::numbers::sqrt2_v<float>)));
+        if (level.peak > 1.f) {
+            g.setColour(look::record);
+            g.fillRect(column.withHeight(std::max(0, depth(1.f) - 1)));
+        } else if (level.peak > 1.e-6f) {
+            g.setColour(look::meterPeak);
             g.fillRect(column.getX(), column.getY() + depth(level.peak), column.getWidth(), 1);
         }
     }
@@ -1563,7 +1597,7 @@ void MixerStrip::paintMeter(juce::Graphics &g, juce::Rectangle<int> area) const 
     const bool tall = getHeight() >= MixerPanel::kTallHeight;
     g.setFont(look::font(look::fontBody));
     for (int db = 0; db >= -60; db -= tall ? 6 : 12) {
-        const int y = area.getY() + static_cast<int>(height * meterDepth(db));
+        const int y = area.getY() + static_cast<int>(height * stripMeterDepth(db));
         g.setColour(look::text);
         g.fillRect(area.getRight() + 5, y, 3, 1);
         if (db % 12 == 0)
@@ -2569,6 +2603,13 @@ void MixerPanel::place() {
         if (!strips_[i]->dragging())
             strips_[i]->setVisible(false);
 }
+void MixerPanel::resetPeakLevels() {
+    peakLevels.clear();
+    for (auto &strip : strips_) {
+        strip->peakHold.held = 0;
+        strip->peakHold.repaint();
+    }
+}
 void MixerPanel::frame(bool changed) noexcept {
     if (changed) {
         // A deleted track's Peak Level goes with it, so an id used again starts at -Inf.
@@ -2754,7 +2795,8 @@ void MixerViewResizer::mouseDown(const juce::MouseEvent &) {
     start = root.state().mixerViewHeight;
 }
 void MixerViewResizer::mouseDrag(const juce::MouseEvent &e) {
-    root.resizeMixerView(start - e.getDistanceFromDragStartY());
+    constexpr int step = 18;
+    root.resizeMixerView(start - juce::roundToInt(static_cast<double>(e.getDistanceFromDragStartY()) / step) * step);
 }
 void MixerViewResizer::mouseUp(const juce::MouseEvent &) { root.persist(); }
 } // namespace adi::ui

@@ -67,6 +67,7 @@ class UndoHistoryPanel final : public juce::Component, private juce::ListBoxMode
     static constexpr int kRowHeight = 21;
 
   private:
+    juce::TextButton close_{juce::String::charToString(0x00d7)};
     void showSnapshots(bool);
     void showDropBranchMenu();
     void updateActions();

@@ -33,6 +33,9 @@ juce::String retentionSummaryFor(const History::Timeline &timeline) {
 } // namespace
 UndoHistoryPanel::UndoHistoryPanel() {
     setTitle("Undo History");
+    close_.setTitle("Close Undo History");
+    close_.onClick = [this] { setVisible(false); };
+    addAndMakeVisible(close_);
     list.setModel(this);
     list.setRowHeight(kRowHeight);
     list.setColour(juce::ListBox::backgroundColourId, look::panel);
@@ -218,6 +221,7 @@ void UndoHistoryPanel::paint(juce::Graphics &g) {
 void UndoHistoryPanel::resized() {
     auto area = getLocalBounds().reduced(4);
     auto tabs = area.removeFromTop(25);
+    close_.setBounds(tabs.removeFromRight(25).reduced(2, 0));
     stepsTab.setBounds(tabs.removeFromLeft(76).reduced(2, 0));
     snapshotsTab.setBounds(tabs.removeFromLeft(96).reduced(2, 0));
     area.removeFromTop(4);

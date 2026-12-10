@@ -853,6 +853,7 @@ class AdiRootComponent final : public juce::Component,
     // Live's Undo History (manual 5.4.2; A5): View › Undo History and Ctrl/Cmd+Alt+Z. Its own window
     // in the app (ui_main.cpp); not a child of this one.
     UndoHistoryPanel undoHistory;
+    void showUndoHistory();
     // Puts the project back to just after the history's step `txnId` (`OpSubmitter::restore`): one
     // refresh, Follow paused as by an undo, the session re-reading the project after it.
     bool restoreStep(std::int64_t txnId);

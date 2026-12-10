@@ -9403,6 +9403,21 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::SelectAll) && geometry.selection.clip == drums->clips[0]->id &&
               geometry.selection.toTrack == 0 && geometry.selection.start == bar2,
           "Select All with one clip selects that clip");
+    const auto previousGrid = geometry.grid;
+    geometry.grid.fixed = geometry.grid.snap = true;
+    geometry.grid.fixedQuarters = 4;
+    check(root.command(AppCommands::SelectAll) && geometry.selection.start == bar2 &&
+              geometry.selection.end == 2 * bar2,
+          "SC-574: Select All rounds the two-beat clip out to the visible one-bar grid");
+    geometry.grid.fixedQuarters = 8;
+    check(root.command(AppCommands::SelectAll) && geometry.selection.start == 0 &&
+              geometry.selection.end == 2 * bar2,
+          "SC-574: a two-bar grid rounds the start of the same selection down to bar one");
+    geometry.grid.snap = false;
+    check(root.command(AppCommands::SelectAll) && geometry.selection.start == bar2 &&
+              geometry.selection.end == bar2 + drums->clips[0]->lengthTicks,
+          "SC-574: with snapping off the selection uses the clip's exact edges");
+    geometry.grid = previousGrid;
     canvas.filesDropped(juce::StringArray{path}, x, laneTop(root, 2) + 10);
     root.frame();
     check(root.reader().findTrack(2)->clips.empty() && root.error().find("needs the application") != std::string::npos,
@@ -20087,6 +20102,23 @@ void undoHistoryWindow(AppCommands &commands, const std::filesystem::path &dir) 
     history.setSize(320, 420);
     check(root.keyPressed(juce::KeyPress('z', juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier, 0)),
           "Ctrl/Cmd+Alt+Z");
+    const auto docked = [&] {
+        return root.isParentOf(&history) && history.isVisible() &&
+               root.getLocalArea(&history, history.getLocalBounds()).getRight() == root.getWidth();
+    };
+    check(docked(), "SC-521: Ctrl/Cmd+Alt+Z opens Undo History at the main window's right edge");
+    root.setSize(1100, 720);
+    check(docked(), "SC-521: the open history stays on the right edge when the main window resizes");
+    juce::Button *closeHistory = nullptr;
+    for (auto *child : history.getChildren())
+        if (child->getTitle() == "Close Undo History")
+            closeHistory = dynamic_cast<juce::Button *>(child);
+    check(closeHistory && closeHistory->isVisible(), "SC-521: the docked Undo History has a close button");
+    if (closeHistory) {
+        closeHistory->onClick();
+        check(!history.isVisible() && root.command(AppCommands::UndoHistory) && docked(),
+              "SC-521: closing the panel hides it, and View reopens the same history");
+    }
     const auto &rows = history.rows();
     check(history.retentionSummary().contains("project start in 2 steps") &&
               history.retentionSummary().contains("2000 steps or 1000 MB"),
@@ -44772,6 +44804,8 @@ int main(int argc, char **argv) {
         integrated.resized();
         integrated.mark(DirtySet::All);
         integrated.frame();
+        clock += .21;
+        integrated.frame();
         MixerStrip *row = nullptr;
         for (const auto &s : mixer.strips())
             if (s->isVisible() && s->track() == 2)
@@ -44814,8 +44848,8 @@ int main(int argc, char **argv) {
                     stereoRow.paint(g);
                 }
                 const int x = (stereoRow.showsInOut() ? MixerPanel::kInOutWidth : 0) + 105;
-                check(meters.getPixelAt(x + 1, 30) == look::meterLevel &&
-                          meters.getPixelAt(x + 6, 30) == look::display,
+                check(meters.getPixelAt(x + 1, 50) == look::meterLevel &&
+                          meters.getPixelAt(x + 6, 50) == look::display,
                       "a left-only signal lights the left meter column and leaves the right dark");
                 meterOfTwo = &fixed;
             }
@@ -44832,25 +44866,35 @@ int main(int argc, char **argv) {
             meterOfTwo = &fixed;
             integrated.mark(DirtySet::Layout);
             integrated.frame();
+            clock += .21;
+            integrated.frame();
             check(row->peak(0) == .5f && row->rms(0) == halfSineRms, "and again, back to the first");
-            // The ballistics, the window's (win's placement until Readings M1-02 to M1-04): the
-            // engine's value gone, the level falls 24 dB a second; the peak line holds a second first.
+            // SC-641: measure the fall independently of the timer's frame rate.
             publish(fixed, 0, 0);
-            clock = 5.5;
+            const double riseTime = clock;
+            clock = riseTime + .5;
             integrated.frame();
-            const float twelveDown = std::pow(10.f, -12.f / 20);
-            check(std::abs(row->rms(0) - halfSineRms * twelveDown) < .002f && row->peak(0) == .5f,
-                  "half a second of silence: the level is 12 dB down, the peak line still held");
-            clock = 6.5;
+            const float tenDown = std::pow(10.f, -10.f / 20);
+            check(std::abs(row->rms(0) - halfSineRms * tenDown) < .002f && row->peak(0) == .5f,
+                  "SC-641: half a second of silence takes 10 dB off the level");
+            clock = riseTime + 2.;
             integrated.frame();
-            check(std::abs(row->peak(0) - .5f * twelveDown) < .002f && row->rms(0) < .01f,
-                  "a second and a half: the line, let go after its second, is 12 dB down");
+            check(row->peak(0) == .5f, "SC-641: the peak holds for two seconds");
+            clock = riseTime + 2.2;
+            integrated.frame();
+            check(std::abs(row->peak(0) - .5f * std::pow(10.f, -15.f / 20)) < .002f,
+                  "SC-641: the released peak falls 15 dB in 200 ms");
             clock = 15;
             integrated.frame();
             check(row->peak(0) == 0 && row->rms(0) == 0, "ten seconds on: the meter is at rest");
             publish(fixed, .5f, halfSineRms);
+            clock += .05;
             integrated.frame();
-            check(row->peak(0) == .5f && row->rms(0) == halfSineRms, "a new value is drawn at once: the rise is instant");
+            check(row->peak(0) == .5f && row->rms(0) > 0.f && row->rms(0) < .75f * halfSineRms,
+                  "SC-640: the peak rises immediately while the bright bar is still rising at 50 ms");
+            clock += .16;
+            integrated.frame();
+            check(std::abs(row->rms(0) - halfSineRms) < .002f, "SC-640: the level has settled after 210 ms");
             row->volume.onDragStart();
             row->volume.setValue(-6, juce::sendNotificationSync);
             check(std::abs(document->view().current()->findTrack(2)->volumeDb) < .01,
@@ -45044,15 +45088,15 @@ int main(int argc, char **argv) {
             auto &held = sounding->peakHold;
             check(held.isVisible() && std::abs(held.held - .5f) < .01f,
                   "the Mixer View's peak level holds the track's highest peak");
+            integrated.arrangement.geometry.selection.track = silent->track();
             held.onClick();
-            check(held.held == 0, "a click resets it");
+            check(held.held == 0 && integrated.arrangement.geometry.selection.track == sounding->track(),
+                  "SC-639: clicking the peak clears it and selects its track");
             integrated.frame();
             check(std::abs(held.held - .5f) < .01f, "and it holds the next peak it meets");
             check(!silent->peakHold.isVisible() || silent->peakHold.held == 0,
                   "a silent track's peak level stays at -Inf");
-            // Over 0 dBFS the Peak Level turns red (manual 18.1: "resettable peak level indicators";
-            // Live's goes red once the track has clipped): read in the pill's own pixels, away from
-            // its text.
+            // SC-644: the positive peak value is orange on the normal field.
             publish(fixed, 1.2f, halfSineRms);
             integrated.frame();
             juce::Image pill(juce::Image::ARGB, held.getWidth(), held.getHeight(), true, juce::SoftwareImageType{});
@@ -45060,12 +45104,18 @@ int main(int argc, char **argv) {
                 juce::Graphics g(pill);
                 held.paintEntireComponent(g, true);
             }
-            const auto edge = pill.getPixelAt(3, held.getHeight() / 2);
-            check(held.held == 1.2f && sounding->peak(0) == 1.2f && edge.getRed() > 200 && edge.getGreen() < 100 &&
-                      edge.getBlue() < 100,
-                  "a peak over 0 dBFS turns the Peak Level red");
+            bool orangeDigits = false;
+            for (int y = 1; y < pill.getHeight() - 1; ++y)
+                for (int x = 5; x < pill.getWidth() - 5; ++x) {
+                    const auto c = pill.getPixelAt(x, y);
+                    orangeDigits = orangeDigits || (c.getRed() > 180 && c.getGreen() > 95 &&
+                                                    c.getGreen() < c.getRed() && c.getBlue() < 95);
+                }
+            check(held.held == 1.2f && sounding->peak(0) == 1.2f && orangeDigits &&
+                      pill.getPixelAt(3, held.getHeight() / 2) != look::record,
+                  "SC-644: exceeding zero shows the positive peak in orange digits on its usual background");
             // The window at twice its size, for the PR's picture (ADI_UI_PARITY): the strips with
-            // 3 Audio's meter sounding and its Peak Level red.
+            // 3 Audio's meter sounding and its peak number orange.
             if (const auto pictures = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {}); pictures.isNotEmpty()) {
                 juce::Image shot(juce::Image::ARGB, 2 * integrated.getWidth(), 2 * integrated.getHeight(), true,
                                  juce::SoftwareImageType{});
@@ -45085,6 +45135,21 @@ int main(int argc, char **argv) {
             integrated.frame();
             check(held.held == .5f && sounding->peak(0) == .5f && sounding->rms(0) == halfSineRms,
                   "reset and ten seconds on, the strip is back at the engine's value");
+            {
+                engine::Transport driver;
+                driver.play(false);
+                document->mailbox().publish(driver);
+                integrated.frame();
+                publish(fixed, .1f, .07f);
+                driver.play(true);
+                document->mailbox().publish(driver);
+                integrated.frame();
+                check(held.held == .1f, "SC-639: restarting playback clears the previous pass's peak");
+                driver.play(false);
+                document->mailbox().publish(driver);
+                publish(fixed, .5f, halfSineRms);
+                integrated.frame();
+            }
             // A12: the Peak Level is the track's (manual 18.1), not its column's. The track after
             // track 2 moved before it takes track 2's strip; track 2's hold goes with track 2, silent now.
             publish(fixed, 0, halfSineRms);
@@ -45135,13 +45200,56 @@ int main(int argc, char **argv) {
             publish(fixed, .5f, halfSineRms);
             integrated.frame();
         }
-        check(std::abs(meterDepth(0) - .06) < 1e-9 && std::abs(meterLevel(meterDepth(-24)) + 24) < 1e-9 &&
-                  !columns.empty() &&
-                  std::abs(columns[0]->volume.valueToProportionOfLength(0) - (1 - meterDepth(0))) < 1e-9,
-              "the fader and the meter share Live's scale");
+        if (sounding != nullptr) {
+            auto &fader = sounding->volume;
+            auto heightAt = [&fader](double db) { return fader.valueToProportionOfLength(db); };
+            const double step = heightAt(6) - heightAt(0);
+            bool regular = true;
+            for (int db = 0; db > -30; db -= 6)
+                regular = regular && std::abs(heightAt(db) - heightAt(db - 6) - step) < 1.e-6;
+            check(regular && heightAt(-36) - heightAt(-42) < step &&
+                      std::abs(fader.proportionOfLengthToValue(heightAt(-18)) + 18) < 1.e-6,
+                  "SC-642: six-dB increments have equal height through minus thirty and compress below");
+            const int x = fader.getX() + 2;
+            const int top = fader.getY() + MixerStrip::kFaderReach;
+            const int h = fader.getHeight() - MixerStrip::kFaderReach -
+                (fader.getTextBoxPosition() == juce::Slider::TextBoxBelow ? 15 : MixerStrip::kFaderReach);
+            auto yAt = [&](double db) { return top + static_cast<int>(h * (1. - heightAt(db))); };
+            auto picture = [&] {
+                juce::Image image(juce::Image::ARGB, sounding->getWidth(), sounding->getHeight(), true,
+                                  juce::SoftwareImageType{});
+                juce::Graphics g(image);
+                sounding->paint(g);
+                return image;
+            };
+            publish(fixed, 1.4f, 1.f);
+            clock += 1;
+            integrated.frame();
+            const auto loud = picture();
+            const auto green = loud.getPixelAt(x + 2, yAt(-24));
+            const auto warm = loud.getPixelAt(x + 2, yAt(-3));
+            check(green == look::meterLevel && warm.getRed() > green.getRed() &&
+                      loud.getPixelAt(x + 2, yAt(-8)) != warm,
+                  "SC-638: the meter stays green below minus fifteen and warms smoothly near zero");
+            check(loud.getPixelAt(x + 5, yAt(-24)) == green && loud.getPixelAt(x + 6, yAt(-24)) != green &&
+                      loud.getPixelAt(x + 7, yAt(-24)) == green && loud.getPixelAt(x + 12, yAt(-24)) == green &&
+                      loud.getPixelAt(x + 2, yAt(1)) == look::record,
+                  "SC-646: two six-pixel channels have one pixel between them and a red over-zero segment");
+            publish(fixed, .5f, halfSineRms);
+            clock += 4;
+            integrated.frame();
+            const auto sine = picture();
+            publish(fixed, .5f, 0);
+            clock += 8;
+            integrated.frame();
+            const auto peakOnly = picture();
+            check(sine.getPixelAt(x + 2, yAt(-7)).getBrightness() > peakOnly.getPixelAt(x + 2, yAt(-7)).getBrightness() &&
+                      peakOnly.getPixelAt(x + 2, yAt(-7)) != look::display,
+                  "SC-640: the sine's bright bar reaches its peak and a peak without RMS shows a dim region");
+        }
         check(!columns.empty() &&
                   columns[0]->volume.getSliderStyle() == juce::Slider::LinearVertical &&
-                  columns[0]->getHeight() < MixerPanel::kTallHeight &&
+                  integrated.mixerViewArea().getHeight() < 342 &&
                   columns[0]->volume.getTextBoxPosition() == juce::Slider::NoTextBox,
               "a vertical fader, and no numeric field while the strips are short");
         if (columns.size() >= 2) {
@@ -45154,14 +45262,27 @@ int main(int argc, char **argv) {
                   "its fader edits the track, as the track controls' does");
             check(integrated.command(AppCommands::Undo), "undo it");
         }
-        integrated.resizeMixerView(320);
+        const auto oldSize = integrated.getLocalBounds();
+        integrated.setSize(1200, 960);
+        check(WindowState{}.mixerViewHeight == 323, "SC-643: a fresh mixer opens at 323 pixels");
+        integrated.resizeMixerView(323);
+        MixerViewResizer grip(integrated);
+        const juce::Point<float> press{4.f, 50.f};
+        grip.mouseDown(pressAt(grip, press));
+        grip.mouseDrag(dragAt(grip, press, press.translated(0.f, -20.f)));
+        check(integrated.state().mixerViewHeight == 341, "SC-643: a twenty-pixel drag advances one eighteen-pixel step");
+        integrated.resizeMixerView(341);
         integrated.frame();
-        check(!columns.empty() && columns[0]->getHeight() >= MixerPanel::kTallHeight &&
-                  columns[0]->volume.getTextBoxPosition() == juce::Slider::TextBoxBelow,
-              "dragged taller, the strips show a numeric volume field");
+        check(!columns.empty() && columns[0]->volume.getTextBoxPosition() == juce::Slider::NoTextBox,
+              "SC-647: at 341 pixels the numeric volume field stays hidden");
+        integrated.resizeMixerView(342);
+        integrated.frame();
+        check(!columns.empty() && columns[0]->volume.getTextBoxPosition() == juce::Slider::TextBoxBelow,
+              "SC-647: at 342 pixels the numeric volume field appears");
         integrated.resizeMixerView(10);
-        check(integrated.state().mixerViewHeight == 120, "and never go below their floor");
-        integrated.resizeMixerView(220);
+        check(integrated.state().mixerViewHeight == 260, "SC-643: the mixer stops at 260 pixels");
+        integrated.setSize(oldSize.getWidth(), oldSize.getHeight());
+        integrated.resizeMixerView(260);
         integrated.frame();
         allocations = 0;
         audit = true;

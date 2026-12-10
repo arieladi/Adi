@@ -2117,9 +2117,9 @@ bool ArrangementView::selectAll() {
     sel.toTrack = last == first ? 0 : last;
     sel.clip = clips == 1 ? only : 0;
     sel.pickedClips.clear();
-    sel.start = from;
-    sel.end = to;
-    sel.insert = from;
+    sel.start = geometry.grid.snap ? geometry.snap(from, false) : from;
+    sel.end = geometry.grid.snap ? geometry.snap(to, true) : to;
+    sel.insert = sel.start;
     sel.marked = true;
     locate();
     changed();

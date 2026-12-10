@@ -669,6 +669,16 @@ int main() {
             '{"version":1,"zoom":1.5,"deviceHeight":196,"docked":true,"panels":[{"id":0,"width":300,"collapsed":false},
              {"id":1,"width":200,"collapsed":false}],"largeTracks":false}'))");
         const auto oldTracks = views.load("old-tracks");
+        check(oldTracks.mixerViewHeight == 323 && views.load("other").mixerViewHeight == 323,
+              "SC-643: a fresh or older window without a saved mixer height opens at 323 pixels");
+        WindowState oldMixer;
+        oldMixer.mixerViewHeight = 220;
+        check(views.save("old-mixer", oldMixer, error) && views.load("old-mixer").mixerViewHeight == 260,
+              "SC-643: a previously saved short mixer opens at the new minimum");
+        oldMixer.mixerViewHeight = 379;
+        check(views.save("old-mixer", oldMixer, error) && views.load("old-mixer").mixerViewHeight == 379,
+              "SC-643: a previously saved mixer above the minimum keeps its height");
+
         check(oldTracks.zoom == 1.5 && !oldTracks.autoZoom && oldTracks.zoomHeight == ArrangementGeometry::kDefaultZoomHeight,
               "a window saved with Use Large Track Height loads whole, Auto-zoom off at the default zoom size");
         // The Clip View's panels (the review of PR #870): each arrangement round-trips, by the view's

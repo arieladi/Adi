@@ -78,7 +78,8 @@ struct WindowState {
     std::set<std::int64_t> hiddenAutomationOverlays, collapsedAutomationLanes;
     std::set<std::int64_t> foldedDevices; // devices folded in the strip, per window
     bool mixerView = false;               // Live's Mixer View, hidden until asked for
-    int mixerViewHeight = 220;
+    static constexpr int kMixerViewDefault = 323, kMixerViewMinimum = 260;
+    int mixerViewHeight = kMixerViewDefault;
     // The Mix View (ADR-0209): open in place of the arrangement, and its tab, in the draft's order
     // (0 OVERVIEW, 1 STACK, 2 SCOPE & PHASE, 3 SPECTROGRAM, 4 CTZ CASCADE); STACK first (P1, d11).
     bool mixView = false;

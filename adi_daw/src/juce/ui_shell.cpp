@@ -1935,6 +1935,8 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     setFocusContainerType(FocusContainerType::keyboardFocusContainer);
     addAndMakeVisible(transport);
     addAndMakeVisible(status);
+    addChildComponent(undoHistory);
+    undoHistory.setAlwaysOnTop(true);
     addAndMakeVisible(browser);
     addChildComponent(browserResizer);
     addChildComponent(browserShow);
@@ -2244,8 +2246,11 @@ void AdiRootComponent::frame() noexcept {
     const double rate = mailbox_.sampleRate();
     if (playing != playing_ || position != position_ || rate != sampleRate_) {
         // Follow starts again whenever playback starts or stops (§6.2).
-        if (playing != playing_)
+        if (playing != playing_) {
             arrangement.followPaused = false;
+            if (playing)
+                mixerView.resetPeakLevels();
+        }
         if (arrangement.selectedLocator != 0 && (playing != playing_ || !playing))
             arrangement.repaint(arrangement.topButton(ArrangementView::TopButton::Set).getSmallestIntegerContainer());
         sampleRate_ = rate;
@@ -2471,6 +2476,8 @@ void AdiRootComponent::resized() {
     status.setBounds(0, h - look::statusBarHeight, w, look::statusBarHeight);
     const int top = look::controlBarHeight, bottom = h - look::statusBarHeight;
     const int body = std::max(0, bottom - top);
+    const int historyWidth = std::min(w, 320);
+    undoHistory.setBounds(w - historyWidth, top, historyWidth, body);
     // The docked Mix View is a workspace switch. The Arrangement retains
     // its geometry and panel preferences while the workspace is hidden.
     mixViewDock_ = {0, top, w, body};
@@ -2602,8 +2609,8 @@ void AdiRootComponent::resized() {
     // Live's Mixer View sits at the foot of the arrangement, its full width (§18.1); swapped,
     // under the lanes.
     const int mvh = state_.mixerView
-                        ? std::clamp(state_.mixerViewHeight, 120,
-                                     std::max(120, mid - arrangement.topHeight() - 64))
+                        ? std::clamp(state_.mixerViewHeight, WindowState::kMixerViewMinimum,
+                                     std::max(WindowState::kMixerViewMinimum, mid - arrangement.topHeight() - 64))
                         : 0;
     mixerViewArea_ = mvh > 0 && mid > mvh
                          ? juce::Rectangle<int>(browserLeft ? centreX : lanesX, top + mid - mvh,
@@ -2901,8 +2908,8 @@ void AdiRootComponent::globalFocusChanged(juce::Component *focused) {
 void AdiRootComponent::resizeMixerView(int height) {
     const int body = getHeight() - look::controlBarHeight - look::statusBarHeight - deviceArea_.getHeight();
     state_.mixerViewHeight =
-        std::clamp(height, 120,
-                   std::max(120, body - arrangement.topHeight() - state_.laneHeight));
+        std::clamp(height, WindowState::kMixerViewMinimum,
+                   std::max(WindowState::kMixerViewMinimum, body - arrangement.topHeight() - state_.laneHeight));
     resized();
 }
 void AdiRootComponent::resizeClipView(int height) {
@@ -7284,6 +7291,12 @@ juce::File AdiRootComponent::writeKeyboardReference() const {
     const auto file = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("ADI Keyboard Shortcuts.html");
     return file.replaceWithText(html, false, false, "\n") ? file : juce::File();
 }
+void AdiRootComponent::showUndoHistory() {
+    undoHistory.refresh();
+    undoHistory.setVisible(true);
+    undoHistory.toFront(false);
+    focusIfShowing(undoHistory.list);
+}
 bool AdiRootComponent::command(int id) {
     if (!isEnabled())
         return false;
@@ -7882,12 +7895,10 @@ bool AdiRootComponent::command(int id) {
         commands_.manager.commandStatusChanged();
         return true;
     case AppCommands::UndoHistory:
-        // The app puts the list in a window of its own (ui_main.cpp); headless, it is read as it is.
-        undoHistory.refresh();
         if (applicationCommand)
             applicationCommand(AppCommands::UndoHistory);
-        if (undoHistory.isShowing())
-            focusIfShowing(undoHistory.list);
+        else
+            showUndoHistory();
         return true;
     // The metronome and the loop are complete on their own too (submitTransport).
     case AppCommands::Metronome:

@@ -40,8 +40,7 @@ class MixerMenuButton final : public controls::PrimaryMouseControl<juce::TextBut
     std::function<void()> onMenu;
     void mouseDown(const juce::MouseEvent &) override;
 };
-// Live's peak level (manual 18.1): the highest peak since the last click, in dB, red once
-// it has clipped. A click resets it.
+// Highest peak in dB since playback started or the field was clicked. Overloads read in orange.
 class PeakHold final : public juce::Button {
   public:
     PeakHold();
@@ -371,7 +370,7 @@ class MixerPanel final : public juce::Component {
     // A vertical strip's width, Live 11's 93 and its rule, and the height from which it
     // shows ticks every 6 dB and a numeric volume field (Live: drag the mixer's top edge
     // up for them).
-    static constexpr int kStripWidth = 95, kTallHeight = 260;
+    static constexpr int kStripWidth = 95, kTallHeight = 260, kVolumeFieldHeight = 342;
     // The track controls' columns, Live 11's at 100 %: In/Out with the dark rules
     // either side, the mixer with its meter, the strip down the right-hand edge.
     static constexpr int kInOutWidth = 78, kControlsWidth = 116, kRightStrip = 27;
@@ -395,6 +394,7 @@ class MixerPanel final : public juce::Component {
     // Find every bound strip's meter again: when the session has gained strips (the audio device
     // attached; a refresh does the same for each strip shown).
     void resolveMeters();
+    void resetPeakLevels();
     // Move Focus to Mixer (§42.16): the Track Activator of the track's strip, else of the
     // first strip shown. False when no strip is shown.
     bool focusTrack(std::int64_t track);
