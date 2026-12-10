@@ -1011,12 +1011,16 @@ void MixerStrip::showDelay(std::int64_t samples, int rate) {
     const double limit = inSamples ? std::max(1, rate) : 1000;
     const double interval = inSamples ? 1. : .01;
     const juce::ScopedValueSetter<bool> syncing(dragging_, true);
-    if (delay.getMaximum() != limit || delay.getInterval() != interval) {
+    // A change of unit changes the range; only then is the text rewritten for an unchanged value (a
+    // frame with nothing new must allocate nothing).
+    const bool unitChanged = delay.getMaximum() != limit || delay.getInterval() != interval;
+    if (unitChanged) {
         delay.setRange(-limit, limit, interval);
         delay.setMouseDragSensitivity(inSamples ? std::max(1, rate) * 2 : kDelayDragPixels);
     }
     delay.setValue(inSamples ? static_cast<double>(samples) : trackDelayMs(samples, rate), juce::dontSendNotification);
-    delay.updateText();
+    if (unitChanged)
+        delay.updateText();
 }
 void MixerStrip::paintDelayUnit(juce::Graphics &g) const {
     controls::button(g, delayUnitBounds().toFloat(), delay.isEnabled() ? controls::ButtonState::On : controls::ButtonState::DisabledOn,
