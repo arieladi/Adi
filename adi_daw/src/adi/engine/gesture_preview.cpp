@@ -36,7 +36,7 @@ const std::set<std::string> materialTables{
     "event_streams","note_expression","automation_lanes","automation_data","automation_segment_ranges",
     "media_files","routing","plugin_refs","device_chains","devices","plugin_params","plugin_state",
     "device_panels","device_panel_params","device_expression_routes","markers","marker_details","remarks",
-    "frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps","session_state","state_blobs",
+    "frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps","extensions","state_blobs",
     "auto_fade_settings"};
 Tables readTables(const Store& store) {
     Tables result;
@@ -49,7 +49,6 @@ Tables readTables(const Store& store) {
         SQLite::Statement columns(store.db(),"PRAGMA table_xinfo(\""+name+"\")");
         while(columns.executeStep())schema.push_back(adi::detail::captureQueryRow(columns));
         std::string queryText="SELECT * FROM \""+name+"\"";
-        if(name=="session_state")queryText+=" WHERE key IN ('transport.metronome','transport.metronomeOptions','transport.loop','cue.controls')";
         if(name=="state_blobs")queryText+=" WHERE hash_blake3 IN (SELECT s.state_hash FROM plugin_state s JOIN devices d ON d.id=s.device_id JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE p.format='internal' AND s.stream_role LIKE 'sample:%')";
         SQLite::Statement query(store.db(),queryText);
         while(query.executeStep())rows.push_back(adi::detail::captureQueryRow(query));
@@ -69,16 +68,6 @@ Tables readTables(const Store& store) {
     return result;
 }
 std::vector<std::uint8_t> encodeTables(const Tables& rows) {return Payload::to_cbor(Payload(rows));}
-std::vector<std::uint8_t> imageBytes(const Tables& rows,const TransportSettings& transport,const CueSettings& cue) {
-    Payload value=rows;
-    value["@transport"]={transport.metronome,transport.loopEnabled,transport.hasLoop,
-        transport.loopStartTicks,transport.loopEndTicks,transport.punchIn,transport.punchOut};
-    const auto &click = transport.metronomeOptions;
-    value["@metronomeOptions"]={click.recordingOnly,click.eighthNotes,static_cast<int>(click.sound),click.levelDb};
-    value["@cue"]={cue.cueMode,cue.soloInPlace,cue.referenceOn,cue.referenceFromRole,cue.firstOutputChannel,
-        cue.volumeDb,cue.referenceTrack,cue.projectReferenceTrack,cue.selectedTracks};
-    return Payload::to_cbor(value);
-}
 bool sameBase(const Base& a,const Base& b) {
     return a.source.sameConnection(b.source) && a.head==b.head && a.sequence==b.sequence;
 }
@@ -115,7 +104,7 @@ std::shared_ptr<Image> readImage(const Store& store,const Base& base,const std::
     }
     out->tables=readTables(store);
     out->transport=readTransportSettings(store);out->cue=readCueSettings(store);
-    out->bytes=imageBytes(out->tables,out->transport,out->cue);
+    out->bytes=encodeTables(out->tables);
     out->viewBytes=std::make_shared<const std::vector<std::uint8_t>>(out->bytes);
     out->snapshot=previous ? SnapshotBuilder::fromStore(store,*previous,overridden,false) :
                              SnapshotBuilder::fromStore(store,overridden,false);
@@ -477,7 +466,7 @@ std::vector<std::uint8_t> capturePresentationImage(const Store& store){
     std::optional<SQLite::Transaction> read;
     if(sqlite3_get_autocommit(store.db().getHandle())!=0)
         read.emplace(const_cast<SQLite::Database&>(store.db()),SQLite::TransactionBehavior::DEFERRED);
-    return imageBytes(readTables(store),readTransportSettings(store),readCueSettings(store));
+    return encodeTables(readTables(store));
 }
 
 struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<GestureRuntime> {
@@ -676,8 +665,9 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 shown->automationLanes.size()==image->snapshot->automationLanes.size() &&
                 std::equal(shown->automationLanes.begin(),shown->automationLanes.end(),image->snapshot->automationLanes.begin(),
                     [](const auto& a,const auto& b){return a->id==b->id && a->overridden==b->overridden;});
+            const bool sameSession=shown && shown->transport==image->snapshot->transport && shown->cue==image->snapshot->cue;
             if(!sameBase(target->base_,image->base) || !target->image_ || !image->viewBytes ||
-               *target->image_!=*image->viewBytes || !sameOverrides)
+               *target->image_!=*image->viewBytes || !sameOverrides || !sameSession)
                 target->adoptCommitted(image->snapshot,image->base,image->viewBytes);
             if(image->storeStamp && gesture::detail::storeWriteStamp(store)==image->storeStamp)
                 target->storeStamp_=image->storeStamp;

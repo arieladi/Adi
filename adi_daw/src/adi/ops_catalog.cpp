@@ -25,6 +25,7 @@
 #include "adi/row_capture.hpp"
 #include "adi/clip_edit_ops.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/blob.hpp"
 #include "adi/automation_edits.hpp"
@@ -1235,10 +1236,37 @@ void writeTransportState(SQLite::Database &db, const char *key, const std::strin
     set.exec();
 }
 
+std::optional<std::string> storedLoopRange(SQLite::Database &db) {
+    SQLite::Statement read(db, "SELECT value FROM session_state WHERE key='transport.loop'");
+    if (read.executeStep()) return read.getColumn(0).getString();
+    return std::nullopt;
+}
+void eraseLoopExtension(SQLite::Database &db) {
+    SQLite::Statement erase(
+        db, "DELETE FROM extensions WHERE ns=? AND key=? AND scope_kind='project' AND scope_id IS NULL");
+    erase.bind(1, arranger_loop::kNamespace);
+    erase.bind(2, arranger_loop::kKey);
+    erase.exec();
+}
 bool transportSetting(OpContext& c,const Payload& p,std::string& error,bool loop) {
     try {
         Payload value;
         if(loop) {
+            if (!p.contains("start") && !p.contains("end")) {
+                if (const auto existing = storedLoopRange(c.db)) {
+                    auto parsed = Payload::parse(*existing, nullptr, false);
+                    if (parsed.is_object() && parsed.contains("start") && parsed.contains("end")) {
+                        const auto start = detail::signedInteger(parsed.at("start"));
+                        const auto end = detail::signedInteger(parsed.at("end"));
+                        if (start >= 0 && end > start) {
+                            parsed["on"] = p.at("on");
+                            writeTransportState(c.db, "transport.loopEnabled", p.at("on").dump());
+                            writeTransportState(c.db, "transport.loop", parsed.dump());
+                            return true;
+                        }
+                    }
+                }
+            }
             const auto previous=readTransportSettings(c.store);
             const auto start=p.value("start",previous.loopStartTicks),end=p.value("end",previous.loopEndTicks);
             if(start<0 || end<=start){error="loop requires nonnegative start and end after start";return false;}
@@ -1259,14 +1287,18 @@ bool transportLoopEnabled(OpContext &c, const Payload &p, std::string &error) {
         return false;
     }
 }
-std::optional<std::string> storedLoopRange(SQLite::Database &db) {
-    SQLite::Statement read(db, "SELECT value FROM session_state WHERE key='transport.loop'");
-    if (read.executeStep()) return read.getColumn(0).getString();
-    return std::nullopt;
-}
 bool transportLoopRange(OpContext &c, const Payload &p, std::string &error) {
     try {
         if (c.replay && c.replay->asInverse) {
+            if (const auto ext = p.find("ext_row"); ext != p.end()) {
+                eraseLoopExtension(c.db);
+                if (!ext->is_null()) {
+                    if (!arranger_loop::parseLoopData(*ext))
+                        throw std::runtime_error("captured loop extension row is invalid");
+                    detail::restoreRow(c.db, "extensions", *ext);
+                }
+                return true;
+            }
             const auto &row = p.at("row");
             if (row.is_null())
                 c.db.exec("DELETE FROM session_state WHERE key='transport.loop'");
@@ -1279,14 +1311,25 @@ bool transportLoopRange(OpContext &c, const Payload &p, std::string &error) {
             error = "loop requires nonnegative start and end after start";
             return false;
         }
-        const auto row = storedLoopRange(c.db);
-        auto value = row ? Payload::parse(*row, nullptr, false) : Payload{};
-        if (!value.is_object()) value = Payload::object();
-        // Splice and older projects understand this legacy flag; the independent switch always wins.
-        if (const auto on = value.find("on"); on == value.end() || !on->is_boolean()) value["on"] = false;
-        value["start"] = start;
-        value["end"] = end;
-        writeTransportState(c.db, "transport.loop", value.dump());
+        const auto existing = arranger_loop::loopRow(c.db);
+        auto region = existing ? arranger_loop::parseLoopData(*existing).value_or(Payload::object()) : Payload::object();
+        region["start"] = start;
+        region["end"] = end;
+        const auto text = region.dump();
+        if (existing) {
+            SQLite::Statement update(c.db, "UPDATE extensions SET data=? WHERE id=?");
+            update.bind(1, static_cast<const void *>(text.data()), static_cast<int>(text.size()));
+            update.bind(2, detail::signedInteger(existing->at("id")));
+            update.exec();
+        } else {
+            SQLite::Statement insert(
+                c.db, "INSERT INTO extensions(ns,key,scope_kind,scope_id,criticality,min_reader,mime,data) "
+                      "VALUES(?,?,'project',NULL,'advisory',0,'application/json',?)");
+            insert.bind(1, arranger_loop::kNamespace);
+            insert.bind(2, arranger_loop::kKey);
+            insert.bind(3, static_cast<const void *>(text.data()), static_cast<int>(text.size()));
+            insert.exec();
+        }
         return true;
     } catch (const std::exception &e) {
         error = e.what();
@@ -1295,8 +1338,8 @@ bool transportLoopRange(OpContext &c, const Payload &p, std::string &error) {
 }
 bool transportLoopRangeInverse(OpContext &c, const Payload &, Payload &inverse, std::string &error) {
     try {
-        const auto row = storedLoopRange(c.db);
-        inverse = {{"row", row ? Payload(*row) : Payload{}}};
+        const auto row = arranger_loop::loopRow(c.db);
+        inverse = {{"ext_row", row ? *row : Payload{}}};
         return true;
     } catch (const std::exception &e) {
         error = e.what();

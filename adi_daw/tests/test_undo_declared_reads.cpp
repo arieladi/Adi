@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// ADR-0269 d10 / ADR-0272 d5. The pending probes are separate CTest cases.
-// A known defect is the only condition that returns the expected nonzero
-// code. A passing proof or unexpected failure makes the pending case red.
+// ADR-0269 d10 / ADR-0272 d5. Each formerly pending probe is registered as a
+// normal passing CTest case that fails if the defect regresses.
 
 #include "adi/applied_batches.hpp"
 #include "adi/clip_commands.hpp"
@@ -280,7 +279,7 @@ void guardsOnTheTablesEditsRead() {
     }
 }
 
-bool pendingProbe(std::string_view name) {
+bool defectReproduced(std::string_view name) {
     if (name == "insert-session-access") return timeEditTouchesSessionLayer(true);
     if (name == "delete-session-access") return timeEditTouchesSessionLayer(false);
     if (name == "insert-legacy-loop-replay") return timeEditRefusesAnotherLegacyLoop(true);
@@ -288,21 +287,17 @@ bool pendingProbe(std::string_view name) {
     if (name == "drag-loop") return dragRefusesAfterStepFreeClick(Click::loop);
     if (name == "drag-metronome") return dragRefusesAfterStepFreeClick(Click::metronome);
     if (name == "drag-punch") return dragRefusesAfterStepFreeClick(Click::punch);
-    throw std::runtime_error("unknown pending probe: " + std::string(name));
+    throw std::runtime_error("unknown declared-reads case: " + std::string(name));
 }
 } // namespace
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const bool pending = argc >= 2 && std::string_view(argv[1]) == "--pending";
     try {
-        if (pending) {
-            require(argc == 3, "specify exactly one pending probe");
-            if (pendingProbe(argv[2])) {
-                std::printf("Expected failure reproduced: %s (%d prerequisite checks)\n", argv[2], checks);
-                return EXIT_FAILURE;
-            }
-            std::printf("Pending probe now passes: %s. Drop its WILL_FAIL registration.\n", argv[2]);
+        if (argc >= 2 && std::string_view(argv[1]) == "--case") {
+            require(argc == 3, "specify exactly one declared-reads case");
+            require(!defectReproduced(argv[2]), std::string("declared-reads regression: ") + argv[2]);
+            std::printf("Passed declared-reads case %s (%d checks).\n", argv[2], checks);
             return EXIT_SUCCESS;
         }
         require(argc == 1, "unexpected declared-reads test argument");
@@ -313,8 +308,7 @@ int main(int argc, char** argv) {
         std::printf("Passed %d declared-reads control, manual Arm and row guard checks.\n", checks);
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
-        std::fprintf(stderr, "Unexpected proof failure: %s\n", error.what());
-        // An unexpected problem must fail CTest even for a WILL_FAIL entry.
-        return pending ? EXIT_SUCCESS : EXIT_FAILURE;
+        std::fprintf(stderr, "Proof failure: %s\n", error.what());
+        return EXIT_FAILURE;
     }
 }

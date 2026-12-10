@@ -35,3 +35,12 @@ private:
     std::map<std::pair<std::string,std::string>,Change> rows_;
 };
 } // namespace adi::edit
+
+namespace adi::arranger_loop {
+inline constexpr const char* kNamespace = "org.adidaw.arranger";
+inline constexpr const char* kKey = "loop";
+[[nodiscard]] bool isLoopRow(const Payload&);
+[[nodiscard]] std::optional<Payload> parseLoopData(const Payload& row);
+[[nodiscard]] std::optional<Payload> loopRow(SQLite::Database&);
+[[nodiscard]] Payload makeLoopRow(SQLite::Database&, std::int64_t id, const Payload& region);
+} // namespace adi::arranger_loop

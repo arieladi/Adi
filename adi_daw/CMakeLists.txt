@@ -2806,31 +2806,22 @@ set_tests_properties(adi_undo_sequence_tests adi_undo_walk_tests adi_undo_walk_b
 add_executable(adi_undo_declared_reads_tests tests/test_undo_declared_reads.cpp)
 target_link_libraries(adi_undo_declared_reads_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_undo_declared_reads_tests COMMAND adi_undo_declared_reads_tests)
-# Declared reads (ADR-0272 d5). Un-invert each witness as its cause is fixed.
-# Each case exits nonzero only when its specific defect is reproduced.
-# The names are written out so tools/validate_ci.py can read each one.
-add_test(NAME adi_undo_declared_reads_pending_insert_session_access
-         COMMAND adi_undo_declared_reads_tests --pending insert-session-access)
-add_test(NAME adi_undo_declared_reads_pending_delete_session_access
-         COMMAND adi_undo_declared_reads_tests --pending delete-session-access)
-add_test(NAME adi_undo_declared_reads_pending_insert_legacy_loop_replay
-         COMMAND adi_undo_declared_reads_tests --pending insert-legacy-loop-replay)
-add_test(NAME adi_undo_declared_reads_pending_delete_legacy_loop_replay
-         COMMAND adi_undo_declared_reads_tests --pending delete-legacy-loop-replay)
-add_test(NAME adi_undo_declared_reads_pending_drag_loop
-         COMMAND adi_undo_declared_reads_tests --pending drag-loop)
-add_test(NAME adi_undo_declared_reads_pending_drag_metronome
-         COMMAND adi_undo_declared_reads_tests --pending drag-metronome)
-add_test(NAME adi_undo_declared_reads_pending_drag_punch
-         COMMAND adi_undo_declared_reads_tests --pending drag-punch)
-set_tests_properties(adi_undo_declared_reads_pending_insert_session_access
-                     adi_undo_declared_reads_pending_delete_session_access
-                     adi_undo_declared_reads_pending_insert_legacy_loop_replay
-                     adi_undo_declared_reads_pending_delete_legacy_loop_replay
-                     adi_undo_declared_reads_pending_drag_loop
-                     adi_undo_declared_reads_pending_drag_metronome
-                     adi_undo_declared_reads_pending_drag_punch
-                     PROPERTIES WILL_FAIL TRUE LABELS pending)
+# Declared reads (ADR-0272 d5). The seven formerly pending witnesses are now
+# normal passing regression tests. Names are written out for tools/validate_ci.py.
+add_test(NAME adi_undo_declared_reads_insert_session_access
+         COMMAND adi_undo_declared_reads_tests --case insert-session-access)
+add_test(NAME adi_undo_declared_reads_delete_session_access
+         COMMAND adi_undo_declared_reads_tests --case delete-session-access)
+add_test(NAME adi_undo_declared_reads_insert_legacy_loop_replay
+         COMMAND adi_undo_declared_reads_tests --case insert-legacy-loop-replay)
+add_test(NAME adi_undo_declared_reads_delete_legacy_loop_replay
+         COMMAND adi_undo_declared_reads_tests --case delete-legacy-loop-replay)
+add_test(NAME adi_undo_declared_reads_drag_loop
+         COMMAND adi_undo_declared_reads_tests --case drag-loop)
+add_test(NAME adi_undo_declared_reads_drag_metronome
+         COMMAND adi_undo_declared_reads_tests --case drag-metronome)
+add_test(NAME adi_undo_declared_reads_drag_punch
+         COMMAND adi_undo_declared_reads_tests --case drag-punch)
 
 add_executable(adi_track_bounce_tests tests/test_track_bounce.cpp)
 target_link_libraries(adi_track_bounce_tests PRIVATE adi_core adi_warnings)

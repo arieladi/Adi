@@ -91,10 +91,15 @@ std::vector<Change> decode(SQLite::Database& db,const Payload& changes) {
                 throw std::runtime_error("captured row identity differs");
         storedRow(db,spec,before);storedRow(db,spec,after);
         if(table=="extensions") {
-            if((!before.is_null() && !clip_properties::isScaleMemoryRow(before)) ||
-               (!after.is_null() && !clip_properties::isScaleMemoryRow(after)) ||
-               (before.is_object() && after.is_object() && before.at("scope_id")!=after.at("scope_id")))
-                throw std::runtime_error("captured clip edits may only address remembered clip scales");
+            const auto allowed = [](const Payload& row) {
+                return clip_properties::isScaleMemoryRow(row) || arranger_loop::parseLoopData(row).has_value();
+            };
+            if((!before.is_null() && !allowed(before)) ||
+               (!after.is_null() && !allowed(after)) ||
+               (before.is_object() && after.is_object() &&
+                (clip_properties::isScaleMemoryRow(before) != clip_properties::isScaleMemoryRow(after) ||
+                 before.at("scope_id") != after.at("scope_id"))))
+                throw std::runtime_error("captured edits may only address remembered clip scales or the arrangement loop");
         }
         const auto current=rowKey(db,spec.table,key);
         if((!current && !before.is_null()) || (current && *current!=before))
@@ -114,7 +119,8 @@ void guardReferences(SQLite::Database& db,const std::vector<Change>& changes) {
     std::map<Key,const Change*> byKey;
     for(const auto& change:changes)byKey[{change.spec->table,change.key.dump()}]=&change;
     for(const auto& change:changes) {
-        if(std::string_view(change.spec->table)!="extensions" || change.after.is_null())continue;
+        if(std::string_view(change.spec->table)!="extensions" || change.after.is_null() ||
+           !clip_properties::isScaleMemoryRow(change.after))continue;
         const auto id=change.after.at("scope_id");
         const auto key=Payload{{"id",id}};
         const auto owner=byKey.find({"clips",key.dump()});
@@ -331,3 +337,71 @@ Payload RowEdits::changes()const {
     return result;
 }
 } // namespace adi::edit
+
+namespace adi::arranger_loop {
+namespace {
+constexpr auto kLoopWhere = " WHERE ns=? AND key=? AND scope_kind='project' AND scope_id IS NULL "
+                            "AND criticality='advisory' AND mime='application/json' AND min_reader=0";
+void bindLoopScope(SQLite::Statement& query) {
+    query.bind(1, kNamespace);
+    query.bind(2, kKey);
+}
+} // namespace
+
+bool isLoopRow(const Payload& row) {
+    if (!row.is_object()) return false;
+    return row.contains("ns") && row.at("ns") == kNamespace &&
+           row.contains("key") && row.at("key") == kKey &&
+           row.contains("scope_kind") && row.at("scope_kind") == "project" &&
+           row.contains("scope_id") && row.at("scope_id").is_null() &&
+           row.contains("criticality") && row.at("criticality") == "advisory" &&
+           row.contains("mime") && row.at("mime") == "application/json" &&
+           row.contains("min_reader") && row.at("min_reader") == 0;
+}
+
+std::optional<Payload> parseLoopData(const Payload& row) {
+    if (!isLoopRow(row) || !row.contains("data") || !row.at("data").is_binary()) return std::nullopt;
+    const auto& bytes = row.at("data").get_binary();
+    try {
+        auto region = Payload::parse(bytes.begin(), bytes.end(), nullptr, false);
+        if (!region.is_object() || region.contains("on") ||
+            !region.contains("start") || !region.contains("end"))
+            return std::nullopt;
+        const auto start = detail::signedInteger(region.at("start"));
+        const auto end = detail::signedInteger(region.at("end"));
+        if (start < 0 || end <= start) return std::nullopt;
+        return region;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+std::optional<Payload> loopRow(SQLite::Database& db) {
+    SQLite::Statement query(db, std::string("SELECT * FROM extensions") + kLoopWhere);
+    bindLoopScope(query);
+    return query.executeStep() ? std::optional{detail::captureQueryRow(query)} : std::nullopt;
+}
+
+Payload makeLoopRow(SQLite::Database& db, std::int64_t id, const Payload& region) {
+    if (!region.is_object() || region.contains("on") ||
+        !region.contains("start") || !region.contains("end"))
+        throw std::runtime_error("captured loop region is invalid");
+    const auto start = detail::signedInteger(region.at("start"));
+    const auto end = detail::signedInteger(region.at("end"));
+    if (start < 0 || end <= start)
+        throw std::runtime_error("captured loop region is invalid");
+    const auto text = region.dump();
+    std::vector<std::uint8_t> bytes(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) bytes[i] = static_cast<std::uint8_t>(text[i]);
+    return edit::defaultRow(db, "extensions",
+                            {{"id", id},
+                             {"ns", kNamespace},
+                             {"key", kKey},
+                             {"scope_kind", "project"},
+                             {"scope_id", nullptr},
+                             {"criticality", "advisory"},
+                             {"min_reader", 0},
+                             {"mime", "application/json"},
+                             {"data", Payload::binary(std::move(bytes))}});
+}
+} // namespace adi::arranger_loop

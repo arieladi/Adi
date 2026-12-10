@@ -29,7 +29,8 @@ ProjectView::~ProjectView() {endpoint_->owner_=nullptr;}
 void ProjectView::adoptCommitted(std::shared_ptr<const Snapshot> value,const gesture::Base& base,
                                 std::shared_ptr<const std::vector<std::uint8_t>> image) {
     const bool same=base_.source.sameConnection(base.source) && base_.head==base.head &&
-        base_.sequence==base.sequence && image_ && image && *image_==*image;
+        base_.sequence==base.sequence && image_ && image && *image_==*image &&
+        committed_ && value && committed_->transport==value->transport && committed_->cue==value->cue;
     storeStamp_.reset();localEdit_.reset();
     committed_=std::move(value);base_=base;image_=std::move(image);++committedGeneration_;
     if(!same || !preview_) {current_=committed_;preview_=false;++presentationGeneration_;}
