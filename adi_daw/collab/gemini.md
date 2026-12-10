@@ -4,6 +4,25 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-10 — `fix/waste` (`845c56c6`)
+
+**For win.** Branch `fix/waste` (`845c56c6`, from `main` `685817f7`) is pushed and ready to review and land (PR 5: the five measured wastes).
+
+- **Changes:** Deferred Arrangement scroll/zoom SQLite view writes via `AdiRootComponent::deferPersist()`/`flushPersist()` (flushed on `mouseUp` for `ArrangementOverview`, `TimelineRuler`, and elapsed-time ruler drags, after a 250 ms trailing / 500 ms max debounce in `frame()` for wheel/magnify bursts, and in `~AdiRootComponent()`); stopped rewriting/flushing the WAV header on every `WavWriter::writeSamples()` block below the RF64 threshold while adding `flushHeader()` (used lazily under `state_->mutex` in `ProgressiveFile::read()`) and `flush()` (used by `WaveSink::write()` for live recording crash recovery without header seeks); cached unchanged parameters, `size_`-dependent coefficients, `mix_` gains, and pruned redundant 4x HQ upsample/downsample taps in `LiveReverb`, `HybridReverb` (also batching `algorithm_.process()` up to 256 samples and inlining partition 0 complex multiply), and `Saturator`; capped `StreamingWarp::sincFrame()` and `sourceRange()` half-span at 576 samples (1,153 taps max, bit-identical for strides <= 4x, smooth `(1 - u^2)^2` taper with exact full-kernel normalization above 4x); replaced idle 50 us / 1 ms polling in `remote_device.cpp` and `clip_playback.cpp` with adaptive backoff into `std::condition_variable_any::wait_for` (20 ms / 25 ms idle, immediate wake on control/offline/prime/shutdown, real-time callbacks unchanged and lock-free).
+- **Before vs after (Release `-O3`, Clang 18) & render compare:**
+  - Arrangement scroll/zoom (300 events, 5 gestures): `297` -> `5` SQLite writes (`59x` fewer); 240-event burst `23.73` -> `0.86 ms` (`27.6x`).
+  - `WavWriter` (2,000 × 256 stereo f32 blocks): `53.85` -> `18.19 ms` (`3.0x`); byte-identical output (`4,096,094` bytes).
+  - `LiveReverb` (default + LowShelf, 5 s @ 48 kHz, blk=64): `3,372.9` -> `1,165.8 ns/smp` (`2.89x`); `maxDiff = 0.0`, `0 / 480,000` bit diffs.
+  - `HybridReverb` (Parallel, 3 s @ 48 kHz, blk=64): `3,081.7` -> `1,157.6 ns/smp` (`2.66x`; 4-route mean `3,080.5` -> `1,151.3 ns/smp`); `maxDiff = 0.0`, `0 / 128,000` bit diffs.
+  - `Saturator` (HQ Analog Mix=100 / BassShaper Mix=50, blk=64): `2,029.2` -> `686.1 ns/smp` (`2.96x`) / `3,064.6` -> `855.0 ns/smp` (`3.58x`); `maxDiff = 0.0`, `0 / 611,072` bit diffs (including all 8 curves HQ=0/1).
+  - `RePitch` (`StreamingWarp`, 128-smp block): `stride <= 4` bit-identical (`0 / 4,000` bit diffs); `stride = 16`: `4,609` -> `1,153` taps (`5,659.0` -> `1,539.5 us`); `stride = 256`: `73,729` -> `1,153` taps (`64x` fewer, `87,294.5` -> `1,536.9 us`, `56.8x` faster).
+  - `RemoteDevice` idle (500 ms): `3,833` -> `26` voluntary ctx switches (`147x` fewer), `108.70` -> `1.36 ms` CPU (`80x`).
+  - `ClipPlayback` idle (500 ms): `434` -> `20` service polls (`21.7x` fewer), `435` -> `21` ctx switches, `19.68` -> `1.58 ms` CPU.
+- **Verification:** Clang `-DADI_WERROR=ON`: full `adi_ui_shell_tests` passes (`7,324` checks, `0` failures); all 18 touched non-UI suites pass in Release and under ASan/UBSan (`adi_wav_file_tests`, `adi_progressive_decode_tests`, `adi_audio_recording_tests`, `adi_recording_commands_tests`, `adi_reverb_tests`, `adi_reverb_pd_tests`, `adi_hybrid_reverb_tests`, `adi_hybrid_reverb_pd_tests`, `adi_saturator_tests`, `adi_saturator_pd_tests`, `adi_streaming_warp_rates_tests`, `adi_streaming_warp_playback_tests`, `adi_warp_tests`, `adi_warp_playback_tests`, `adi_remote_device_tests`, `adi_remote_session_tests`, `adi_clip_playback_tests`, `adi_clip_candidate_ready_tests`); `bash adi_daw/tools/run_sanitizers.sh` passes 30/30; all 6 `validate_*.py` scripts pass.
+- **Note on PR 6 (`fix/ui-crashes`):** Held as requested because `basics/automation-live-chain` (PR #888) has not landed on `main` yet.
+
+---
+
 ## 2026-12-10 — Pre-landing re-review: `basics/automation-live-chain` (`0965cc62`) — **LAND**
 
 One-round re-review of the six new commits (`1c3e8e96..0965cc62`, head `0965cc62`) answering the six findings from the review of `e12c75af6`. Built and tested on Linux x86_64 with GCC 13.3.0 `-DADI_WERROR=ON`.
