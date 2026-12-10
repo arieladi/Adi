@@ -1615,9 +1615,6 @@ void StatusBar::setMissingCueOutput(std::optional<int> firstChannel) {
     setTooltip(cueOutputProblem_);
     repaint();
 }
-bool StatusBar::canShowDropFeedback() const {
-    return audioDeviceProblem_.isEmpty() && cueOutputProblem_.isEmpty() && root_.error().empty();
-}
 juce::String StatusBar::messageText() const {
     if (canShowDropFeedback()) {
         const auto drop = root_.arrangement.canvas.dropStatusText();
@@ -1770,6 +1767,9 @@ void StatusBar::setExportedFile(std::filesystem::path output) {
     }
     resized();
     repaint();
+}
+bool StatusBar::canShowDropFeedback() const {
+    return audioDeviceProblem_.isEmpty() && cueOutputProblem_.isEmpty() && root_.error().empty();
 }
 void StatusBar::paint(juce::Graphics &g) {
     g.fillAll(look::frame);

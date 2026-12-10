@@ -1359,7 +1359,7 @@ class AdiRootComponent final : public juce::Component,
     float interfaceZoom_ = 1;
     std::optional<std::string> zoomDisplay_; // the display the zoom was last followed on
     juce::Component *hovered_ = nullptr;
-    juce::String infoText_, mixerInfoTitle_;
+    juce::String infoText_;
     void refreshHoveredInfo();
     struct HistoryControlState {
         std::uint64_t committedGeneration;
@@ -1367,6 +1367,7 @@ class AdiRootComponent final : public juce::Component,
         bool operator==(const HistoryControlState &) const = default;
     };
     std::optional<HistoryControlState> historyControlState_;
+    juce::String mixerInfoTitle_;
     juce::Rectangle<int> clipArea_, deviceArea_, infoArea_, browserArea_, mixerArea_,
         mixerViewArea_, mixViewArea_, mixViewDock_;
     int leftWidth_ = 0, rightWidth_ = 0;
