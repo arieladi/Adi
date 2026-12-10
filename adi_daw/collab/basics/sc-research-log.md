@@ -48,10 +48,13 @@
 - SC-607 — Deferred. Preserving existing Utility channel modes and saved sweeps needs a migration across presets, project parameters and automation. Test not run.
 - SC-609 — Deferred. ADR-0283 d14 leaves Warp off on load. The short/long threshold for choosing one-shot or loop still needs the Live reading specified in the register. Test not run.
 - SC-610 — Skipped. New-project track recording defaults also go through the reserved store.cpp. Test not run.
+- SC-615 — Deferred (>100 product lines estimated). Per-track hardware destinations are ignored by the graph, and Main loses its right channel on a mono device. Both the physical bus and the stereo-to-mono mix are required. Test not run.
 - SC-618 — Skipped. Opening a new automation lane from a mixer control. Test not run.
 - SC-619 — Skipped. The one-block return feedback path from ADR-0283 d16 needs the reserved mixer.cpp. Test not run.
 - SC-622 — Skipped. The inactive group’s meter requires the signal before gain in the reserved mixer.cpp. Test not run.
+- SC-624 — Deferred (>100 product lines estimated). Main and Cue need saved output width, active mono channel choices and stereo-to-mono rendering for reference audio, click and preview. Test not run.
 - SC-628 — Deferred (>100 product lines estimated). Ext. Out needs per-track hardware buses, channel mapping and saved routing. ADR-0283 d11 removes No Output when the chooser is complete. Test not run.
+- SC-629 — Deferred (>100 product lines estimated). Same single-output requirement as SC-624. Adding menu entries alone would lose the right channel and leave Cue preview on a stereo pair. Test not run.
 - SC-635 — Skipped. A manually named return and an automatically named return can save identical text. Preserving the distinction across device edits and Undo needs a migration in the reserved store.cpp. Test not run.
 - SC-652 — Skipped. Removing plug-in controls with automation data. Test not run.
 - SC-656 — Skipped. Automated control and override indicators. Test not run.
