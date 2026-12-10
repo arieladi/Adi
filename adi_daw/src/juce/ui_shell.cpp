@@ -1615,7 +1615,14 @@ void StatusBar::setMissingCueOutput(std::optional<int> firstChannel) {
     setTooltip(cueOutputProblem_);
     repaint();
 }
+bool StatusBar::canShowDropFeedback() const {
+    return audioDeviceProblem_.isEmpty() && cueOutputProblem_.isEmpty() && root_.error().empty();
+}
 juce::String StatusBar::messageText() const {
+    if (canShowDropFeedback()) {
+        const auto drop = root_.arrangement.canvas.dropStatusText();
+        if (drop.isNotEmpty()) return drop;
+    }
     auto text = audioDeviceProblem_;
     if (!root_.error().empty()) {
         if (text.isNotEmpty())
@@ -1627,9 +1634,7 @@ juce::String StatusBar::messageText() const {
             text << "  ";
         text << cueOutputProblem_;
     }
-    if (text.isNotEmpty()) return text;
-    if (const auto drop = root_.arrangement.canvas.dropStatusText(); drop.isNotEmpty()) return drop;
-    return root_.selectionText();
+    return text.isNotEmpty() ? text : root_.selectionText();
 }
 void StatusBar::resized() {
     // Live's Status Bar at 100 %: round corner buttons, the message field, a second
@@ -1777,8 +1782,7 @@ void StatusBar::paint(juce::Graphics &g) {
         g.setColour(look::panel);
         g.fillRect(r.reduced(3));
     }
-    const bool showDropHint = root_.arrangement.canvas.multiFilePreview() && audioDeviceProblem_.isEmpty() &&
-                             cueOutputProblem_.isEmpty() && root_.error().empty();
+    const bool showDropHint = root_.arrangement.canvas.multiFilePreview() && canShowDropFeedback();
     if (showDropHint) {
         g.setColour(look::accent);
         g.fillRect(message.reduced(3));

@@ -489,6 +489,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
 
   private:
     void setExportedFile(std::filesystem::path);
+    bool canShowDropFeedback() const;
     AdiRootComponent &root_;
     juce::String audioDeviceProblem_;
     std::vector<std::string> playbackProblems_;
