@@ -1184,7 +1184,8 @@ void testWindowZoom() {
           "an empty table and a table of zooms are legal: " + why);
     check(z && !validate(*z, 1.25, why), "a bare number is not a table: " + why);
     check(z && !validate(*z, Value({{"main@a", "big"}}), why), "a text zoom is refused: " + why);
-    check(z && !validate(*z, Value({{"main@a", 3.0}}), why), "300 % is outside Live's 50 to 200: " + why);
+    check(z && validate(*z, Value({{"main@a", 5.0}}), why) && !validate(*z, Value({{"main@a", 5.01}}), why) &&
+              !validate(*z, Value({{"main@a", .49}}), why), "SC-583: the stored zoom ranges from 50 to 500 percent");
 
     adi::test::TempDirectory temp("settings", "zoom");
     const auto file = temp.path() / "settings.json";
@@ -1195,7 +1196,7 @@ void testWindowZoom() {
         check(setWindowZoom(s, "main", first, 1.25, kUser, why), "keep the main window at 125 %: " + why);
         check(setWindowZoom(s, "main", second, 1.5, kUser, why), "and at 150 % on the second display");
         check(setWindowZoom(s, "mixer", first, 0.75, kUser, why), "the mixer window at 75 % on the first");
-        check(!setWindowZoom(s, "main", first, 4.0, kUser, why), "400 % is refused: " + why);
+        check(!setWindowZoom(s, "main", first, 5.01, kUser, why), "501 % is refused: " + why);
         check(windowZoom(s, "main", first) == 1.25, "and the refusal changed nothing");
         check(windowZoom(s, "main", second) == 1.5 && windowZoom(s, "mixer", first) == 0.75,
               "each window on each display has its own zoom");

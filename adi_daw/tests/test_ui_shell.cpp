@@ -2555,6 +2555,11 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     const auto beforeField = submitter.nextUndo()->txnId;
     check(root.timelineTick() < bar3 && meterOf(0) == "4/4", "the play location is before bar 3, in the start's 4/4");
     check(bar.signature.automationLed, "the field's automation LED is lit: the arrangement holds changes");
+    const auto marker = [&](int x, int y) { return renderedPixel(bar.signature, {x, y}); };
+    check(marker(4, 4) == look::recordLed && marker(4, 3) == look::recordLed && marker(4, 5) == look::recordLed &&
+              marker(3, 4) == look::recordLed && marker(5, 4) == look::recordLed &&
+              marker(3, 3) == look::separator && marker(5, 5) == look::separator,
+          "SC-659: a time signature change marks the field with a five-pixel red plus and a dark outline");
     bar.signature.onClick();
     check(bar.fieldEditor.isVisible() && bar.fieldEditor.getText() == "4/4",
           "a click on the field: a field over it holding 4/4");
@@ -3174,6 +3179,15 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         return;
     auto &a = *audio->sendKnobs()[0];
     auto &b = *audio->sendKnobs()[1];
+    const auto hoverValue = [&](juce::Component &control) {
+        root.hover(&control, control.getLocalBounds().getCentre());
+        return root.status.messageText();
+    };
+    check(hoverValue(audio->volume) == "Track Volume: 0.0 dB" &&
+              hoverValue(audio->pan) == "Track Panning: C" && hoverValue(a) == "A-Reverb: -inf dB",
+          "SC-657: hovering volume, pan and send shows the control's current value in the Status Bar");
+    root.hover(nullptr);
+    check(root.status.messageText() == root.selectionText(), "leaving the mixer restores the selection readout");
     auto takesClicks = [](juce::Component &c) {
         bool self = false, children = false;
         c.getInterceptsMouseClicks(self, children);
@@ -3590,6 +3604,8 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             auto &cueVolume = mainStrip->cueVolume;
             cueVolume.setValue(-12, juce::sendNotificationSync);
             root.frame();
+            check(hoverValue(cueVolume) == "Preview Volume: -12.0 dB", "SC-657: hover shows the current preview volume");
+            root.hover(nullptr);
             check(std::abs(root.current()->cue.volumeDb + 12) < 1e-9 && root.undoTitle(false) == title,
                   "a direct Cue Volume set updates the project without an undo step");
             const auto head = [&] { return submitter.nextUndo() ? submitter.nextUndo()->txnId : 0; };
@@ -4904,6 +4920,7 @@ void deviceOutputMeters(AppCommands &commands, const std::filesystem::path &dir)
     root.frame();
     root.sharedAnalysis = broker;
     root.input.now = [&] { return now; };
+    (*publication)[1].latency = root.reader().sampleRate() / 100;
     auto &strip = root.devices;
     strip.publication = [publication] { return publication; };
     root.arrangement.geometry.selection.track = 2;
@@ -4912,6 +4929,12 @@ void deviceOutputMeters(AppCommands &commands, const std::filesystem::path &dir)
           "SC-290: two gaps observe the outputs of their preceding devices");
     if (strip.panels.size() != 3)
         return;
+    auto &card = *strip.panels[1];
+    card.mouseDown(pressAt(card.title, card.title.getLocalBounds().getCentre().toFloat()));
+    card.mouseUp(pressAt(card.title, card.title.getLocalBounds().getCentre().toFloat()));
+    check(strip.isSelected(51) && root.status.messageText() ==
+              "Effect --- Latency: " + juce::String((*publication)[1].latency) + " samples (10 ms)",
+          "SC-658: selecting a device shows its name, reported samples and latency at the current sample rate");
     const auto meterAt = [&](std::size_t i) {
         return strip.getLocalPoint(strip.panels[i].get(), juce::Point<int>{-8, strip.getHeight() / 2 - 12});
     };
@@ -14248,6 +14271,23 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
           "a MIDI clip: the Pitch and Time panel under the Main panel, the Note Editor beside them; the range C3 - F#3, C Major");
     const auto fit = ed.boxOf(note(3));
     check(fit && fit->x + fit->width <= ed.notesArea().getRight(), "and the editor still opens with the whole clip in view");
+    const auto colours = [&] {
+        return std::array{renderedPixel(panel, panel.mainArea().getTopLeft() + juce::Point<int>{2, 2}),
+                          renderedPixel(panel, panel.getLocalPoint(&ed, ed.notesArea().getCentre()))};
+    };
+    const auto unfrozenColours = colours();
+    store->db().exec("UPDATE tracks SET frozen=1 WHERE id=1");
+    view.refresh(*store);
+    root.frame();
+    const auto frozenColours = colours();
+    for (std::size_t i = 0; i < frozenColours.size(); ++i)
+        check(frozenColours[i].getBlue() - frozenColours[i].getRed() >
+                  unfrozenColours[i].getBlue() - unfrozenColours[i].getRed(),
+              "SC-601: a frozen clip has a blue tint across the controls and the editor");
+    store->db().exec("UPDATE tracks SET frozen=0 WHERE id=1");
+    view.refresh(*store);
+    root.frame();
+    check(colours() == unfrozenColours, "SC-601: thawing the displayed clip restores its original colours");
 
     // Fit to Scale: F#3 is not in C major, and goes to F3, the lower of its two neighbours.
     click(panel.toolBox(Tool::FitToScale));
@@ -14326,12 +14366,21 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
               mode.getRight() < roots.getX() && roots.getRight() < names.getX() && panel.mainArea().contains(names),
           "MIDI Scale, Root, and Name are distinct controls in a single row");
     std::vector<std::pair<bool, int>> openedMenus;
-    panel.onScaleMenu = [&](bool rootsMenu, const juce::PopupMenu &menu) { openedMenus.emplace_back(rootsMenu, menu.getNumItems()); };
+    std::vector<juce::String> rootNames;
+    panel.onScaleMenu = [&](bool rootsMenu, const juce::PopupMenu &menu) {
+        openedMenus.emplace_back(rootsMenu, menu.getNumItems());
+        if (rootsMenu)
+            for (juce::PopupMenu::MenuItemIterator item(menu); item.next();)
+                rootNames.push_back(item.getItem().text);
+    };
     click(roots);
     click(names);
     panel.onScaleMenu = {};
     check(openedMenus == std::vector<std::pair<bool, int>>{{true, 12}, {false, static_cast<int>(kScales.size())}},
           "each MIDI Scale chooser click opens its own menu");
+    check(rootNames == std::vector<juce::String>{"C", "C#/Db", "D", "D#/Eb", "E", "F", "F#/Gb", "G", "G#/Ab", "A", "A#/Bb", "B"} &&
+              panel.chooseScale(true, 2) && panel.readings().scaleRoot == "C#/Db",
+          "SC-600: the scale root menu and selected root name black keys with both spellings");
     check(panel.chooseScale(true, 3) && panel.readings().scaleRoot == "D" && panel.readings().scaleName == "Major" && panel.details()->scale.local &&
               panel.details()->scale.root == 2 && undoIs("Change Clip Scale", 1),
           "the root chosen as D: D Major, the clip's own, one undo step");
@@ -40516,6 +40565,24 @@ void windowPlaces(const std::filesystem::path &dir) {
         check(!keepReachable(w, laptop), "and one already reachable is left where it is");
     }
     PlaceWatch watch;
+    {
+        settings::AppSettings settings(appdata::App::Daw, dir / "settings-place.json");
+        SettingsWindow preferences(settings, {});
+        preferences.quiet = true;
+        preferences.setVisible(true);
+        const auto firstPlace = preferences.getBounds();
+        preferences.setTopLeftPosition(firstPlace.getPosition() + juce::Point<int>{24, 17});
+        preferences.closeButtonPressed();
+        preferences.setVisible(true);
+        check(preferences.getBounds() == firstPlace, "SC-666: reopening Settings centres it after a move");
+        preferences.setTopLeftPosition(firstPlace.getPosition() + juce::Point<int>{32, 23});
+        preferences.closeButtonPressed();
+        settings::AppSettings reopened(appdata::App::Daw, dir / "settings-place.json");
+        SettingsWindow fresh(reopened, {});
+        fresh.quiet = true;
+        fresh.setVisible(true);
+        check(fresh.getBounds() == firstPlace, "SC-666: relaunching Settings also centres it");
+    }
     int saves = 0;
     watch.save = [&] { ++saves; };
     watch.moved();
@@ -42721,21 +42788,29 @@ int main(int argc, char **argv) {
                                                      persistence, session, "zoomed"));
     host.setSize(1200, 720);
     auto &zoomed = host.root();
-    check(zoomed.keyPressed(juce::KeyPress('=', cmd, 0)) && zoomed.interfaceZoom() == 1.25f,
-          "Ctrl/Cmd++ zooms this window in");
-    check(zoomed.getWidth() == 960 && zoomed.getHeight() == 576,
+    std::int64_t zoomNow = 1000;
+    zoomed.input.now = [&] { return zoomNow; };
+    check(zoomed.keyPressed(juce::KeyPress('=', cmd, 0)) && juce::approximatelyEqual(zoomed.interfaceZoom(), 1.01f),
+          "SC-583: Ctrl/Cmd++ zooms this window in one percent");
+    check(zoomed.status.messageText().contains("101") && zoomed.status.messageText().contains("%"),
+          "SC-583: the Status Bar briefly shows the new zoom");
+    zoomNow += 10000;
+    zoomed.frame();
+    check(zoomed.status.messageText() == zoomed.selectionText(), "SC-583: the selection returns after the zoom readout");
+    zoomed.input.now = {};
+    check(zoomed.getWidth() == juce::roundToInt(1200.f / 1.01f) && zoomed.getHeight() == juce::roundToInt(720.f / 1.01f),
           "the root lays out in logical units under the window's zoom");
     check(a.interfaceZoom() == 1.f, "other windows keep their own zoom");
     check(zoomed.keyPressed(juce::KeyPress('-', cmd, 0)) &&
-              zoomed.keyPressed(juce::KeyPress('-', cmd, 0)) && zoomed.interfaceZoom() == .75f,
+              zoomed.keyPressed(juce::KeyPress('-', cmd, 0)) && juce::approximatelyEqual(zoomed.interfaceZoom(), .99f),
           "Ctrl/Cmd+- zooms out");
     {
         // Kept per window and per display (window.zoom, N4), saved at once, and read when the
         // window opens again on that display.
         const auto display = displayAt(zoomed.getScreenBounds().getCentre());
         settings::AppSettings reread(appdata::App::Daw, settings.file());
-        check(commands.keptZoom("zoomed", display) == .75f && !commands.keptZoom("tips", display) &&
-                  settings::windowZoom(reread, "zoomed", display) == .75 &&
+        check(commands.keptZoom("zoomed", display) == .99f && !commands.keptZoom("tips", display) &&
+                  std::abs(settings::windowZoom(reread, "zoomed", display).value_or(0.) - .99) < 1.e-6 &&
                   settings.get("window.zoom").contains(settings::windowZoomKey("zoomed", display)),
               "each window's zoom is kept for its display in the App settings, saved at once");
         AdiWindow again(std::make_unique<AdiRootComponent>(view, submitter, mailbox, commands, persistence, session,
@@ -42747,8 +42822,19 @@ int main(int argc, char **argv) {
                         commands, false);
         other.setBounds(40, 40, 1200, 720);
         check(displayAt(again.root().getScreenBounds().getCentre()) == display &&
-                  again.root().interfaceZoom() == .75f && other.root().interfaceZoom() == 1.f,
+                  again.root().interfaceZoom() == .99f && other.root().interfaceZoom() == 1.f,
               "a window opens at the zoom kept for it on its display; one with none kept at 100 %");
+        check(commands.keepZoom("double-zoom", display, 2.f, why), "SC-655: keep a 200 percent window zoom");
+        AdiWindow twice(std::make_unique<AdiRootComponent>(view, submitter, mailbox, commands, persistence, session,
+                                                            "double-zoom"), commands, false);
+        twice.setBounds(40, 40, 1200, 720);
+        const auto *screen = juce::Desktop::getInstance().getDisplays().getDisplayForRect(twice.getScreenBounds());
+        const auto usable = screen ? screen->userBounds.toNearestInt() : juce::Rectangle<int>(1616, 1303);
+        const auto *limits = twice.getConstrainer();
+        check(twice.root().interfaceZoom() == 2.f && limits &&
+                  limits->getMinimumWidth() == std::min(1616, usable.getWidth()) &&
+                  limits->getMinimumHeight() == std::min(1303, usable.getHeight()),
+              "SC-655: at 200 percent the window minimum is 1616 by 1303, capped by the current display");
     }
     check(zoomed.deviceArea().getHeight() == floor, "the floor is in zoom-independent units");
     AdiWindow window(std::make_unique<AdiRootComponent>(view, submitter, mailbox, commands,
@@ -44105,6 +44191,14 @@ int main(int argc, char **argv) {
             playAt(arrangement.geometry.tick(lanes + 200));
             check(playheadX() >= 0 && playheadX() < 2,
                   "by page: past the right edge, the view jumps to put the playhead at the left");
+            const auto followFill = [&] { return renderedPixel(integrated.transport.follow, {2, 2}); };
+            const auto litFollow = followFill();
+            arrangement.mouseWheelMove(pressAt(arrangement.canvas, {50.f, 30.f}),
+                                       juce::MouseWheelDetails{.25f, 0.f, false, false, false});
+            integrated.frame();
+            check(arrangement.followPaused && integrated.transport.follow.getToggleState() &&
+                      followFill().getBrightness() < litFollow.getBrightness() && followFill().getSaturation() > 0.f,
+                  "SC-588: scrolling during playback leaves Follow on and darkens its orange switch");
             const auto rulerPoint =
                 peerRoot.getLocalPoint(&arrangement.ruler, juce::Point<int>{50, 10}).toFloat();
             when += 1000;
@@ -44126,6 +44220,7 @@ int main(int argc, char **argv) {
             playAt(arrangement.geometry.tick(lanes + 200));
             check(!arrangement.followPaused && playheadX() >= 0 && playheadX() < 2,
                   "a click in the scrub area starts it again");
+            check(followFill() == litFollow, "SC-588: resuming Follow restores the switch's original colour");
             check(settings.set("lookfeel.followMode", "scroll", {}, why), "Follow by scrolling");
             commands.reload();
             playAt(arrangement.geometry.tick(lanes + 200));
@@ -44690,20 +44785,21 @@ int main(int argc, char **argv) {
             const bool zoomedIn = windowKeys != nullptr &&
                                   windowKeys->keyPressed(juce::KeyPress('=', zoomKey, 0), floatWindow);
             const auto *frameOf = bigPtr->getParentComponent();
-            check(zoomedIn && floating.zoomOf(analyserKey) == 1.25f && integrated.interfaceZoom() == mainZoom &&
-                      juce::approximatelyEqual(bigPtr->getTransform().mat00, 1.25f) && frameOf != nullptr &&
-                      bigPtr->getWidth() == juce::roundToInt(static_cast<float>(frameOf->getWidth()) / 1.25f),
+            check(zoomedIn && floating.zoomOf(analyserKey) == 1.01f && integrated.interfaceZoom() == mainZoom &&
+                      juce::approximatelyEqual(bigPtr->getTransform().mat00, 1.01f) && frameOf != nullptr &&
+                      bigPtr->getWidth() == juce::roundToInt(static_cast<float>(frameOf->getWidth()) / 1.01f),
                   "Ctrl/Cmd + zooms the floating window it is pressed in, not the main one");
             if (windowKeys != nullptr) {
                 windowKeys->keyPressed(juce::KeyPress('-', zoomKey, 0), floatWindow);
                 windowKeys->keyPressed(juce::KeyPress('-', zoomKey, 0), floatWindow);
             }
-            check(floating.zoomOf(analyserKey) == .75f && integrated.interfaceZoom() == mainZoom,
+            check(floating.zoomOf(analyserKey) == .99f && integrated.interfaceZoom() == mainZoom,
                   "and Ctrl/Cmd - zooms it out");
-            for (int i = 0; i < 4; ++i)
+            for (int i = 0; i < 49; ++i)
                 floating.zoom(analyserKey, false);
             check(!floating.zoom(analyserKey, false) && floating.zoomOf(analyserKey) == .5f,
-                  "between Live's 50 % and 200 %");
+                  "SC-583: zoom stops at 50 percent");
+            check(nextZoom(4.99f, true) == 5.f && !nextZoom(5.f, true), "SC-583: the final step reaches 500 percent");
             const bool infoShown = commands.infoView();
             const auto infoKey = juce::KeyPress('/', juce::ModifierKeys::shiftModifier, 0);
             const bool toggled = windowKeys != nullptr && windowKeys->keyPressed(infoKey, floatWindow) &&
