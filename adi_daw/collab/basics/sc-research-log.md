@@ -1,0 +1,33 @@
+# SC-520–SC-673 research check
+
+- SC-522 — Skipped. The history label follows Save As in the reserved save path. Test not run.
+- SC-523 — Skipped. The combined Undo label row includes automation breakpoint gestures. Test not run.
+- SC-528 — Skipped. Automation Undo labels. Test not run.
+- SC-543 — Skipped. Session automation recorded into the Arrangement. Test not run.
+- SC-544 — Skipped. Overridden Arrangement envelopes. Test not run.
+- SC-545 — Skipped. Deleting automation breakpoints with Lock Envelopes off. Test not run.
+- SC-546 — Skipped. Recording control movements as automation breakpoints. Test not run.
+- SC-547 — Skipped. Main automation chooser lanes. Test not run.
+- SC-548 — Skipped. Application-wide Automation Arm. Test not run.
+- SC-549 — Skipped. Session clip automation overrides. Test not run.
+- SC-550 — Skipped. Freehand automation curves. Test not run.
+- SC-551 — Skipped. Fine automation breakpoint dragging. Test not run.
+- SC-552 — Skipped. Stretching a range of automation. Test not run.
+- SC-553 — Skipped. Automation device and lane chooser. Test not run.
+- SC-554 — Skipped. Automation and override indicators. Test not run.
+- SC-555 — Skipped. Automation control context menu and lanes. Test not run.
+- SC-556 — Skipped. Duplicate Time with Lock Envelopes on. Test not run.
+- SC-557 — Skipped. Automation override indicator. Test not run.
+- SC-558 — Skipped. Automated knob indicators. Test not run.
+- SC-566 — Skipped. Select All includes automation breakpoints. Test not run.
+- SC-570 — Skipped. Select All includes automation breakpoints. Test not run.
+- SC-580 — Skipped. Select All with a single automation breakpoint. Test not run.
+- SC-610 — Skipped. New-project track recording defaults also go through the reserved store.cpp. Test not run.
+- SC-618 — Skipped. Opening a new automation lane from a mixer control. Test not run.
+- SC-622 — Skipped. The inactive group’s meter requires the signal before gain in the reserved mixer.cpp. Test not run.
+- SC-652 — Skipped. Removing plug-in controls with automation data. Test not run.
+- SC-656 — Skipped. Automated control and override indicators. Test not run.
+- SC-660 — Skipped. The register gives no behavior or acceptance criterion. Test not run.
+- SC-661 — Skipped. The register gives no behavior or acceptance criterion. Test not run.
+- SC-662 — Skipped. ADR-0283 d12 requires further color samples in Live before changing the selection rule. Test not run.
+- SC-663 — Skipped. Automation marks on mixer controls. Test not run.
