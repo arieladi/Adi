@@ -9289,9 +9289,15 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
         return;
     const auto listedRow = static_cast<int>(listed - browser.rows().begin());
     const auto doubleClick = [&] {
+        const bool createsTrack = arrangement.geometry.selection.track == 0;
         browser.list.getListBoxModel()->listBoxItemDoubleClicked(listedRow, pressAt(browser.list, {45.f, 9.f}));
         root.frame();
-        return engine::readClipDetails(document->store(), root.midiClipForExport());
+        auto placedClip = engine::readClipDetails(document->store(), root.midiClipForExport());
+        if (createsTrack) {
+            const auto *fileTrack = placedClip.clip ? root.reader().findTrack(placedClip.clip->trackId) : nullptr;
+            check(fileTrack && fileTrack->name == "Scale", "SC-568: a MIDI file imported below the tracks names its new track");
+        }
+        return placedClip;
     };
     auto &selection = arrangement.geometry.selection;
     selection.track = 2;
@@ -9306,8 +9312,6 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     check(onNew.clip && onNew.clip->trackId != 2 && onNew.clip->name == "Scale" && count() == 2 &&
               root.reader().tracks().size() == tracksBefore + 1,
           "with no MIDI track selected, the double-click imports the file on a new MIDI track");
-    const auto *fileTrack = onNew.clip ? root.reader().findTrack(onNew.clip->trackId) : nullptr;
-    check(fileTrack && fileTrack->name == "Scale", "a MIDI file imported below the tracks names its new track");
 }
 void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
