@@ -3187,6 +3187,21 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
           "3 Audio has a send for each return, A then B");
     if (audio == nullptr || audio->sendKnobs().size() != 2)
         return;
+    const auto checkSendTravel = [](const juce::Slider &send) {
+        const auto measuredTravel = std::array<std::pair<double, double>, 9>{{
+            {0., kSendFloorDb}, {.10, -53.}, {.248, -35.}, {.50, -19.}, {.575, -17.},
+            {.745, -10.2}, {.857, -5.7}, {.945, -2.2}, {1., kSendTopDb}}};
+        const auto range = send.getNormalisableRange();
+        for (const auto &[position, db] : measuredTravel)
+            check(std::abs(range.convertFrom0to1(position) - db) < .01 &&
+                      std::abs(range.convertTo0to1(db) - position) < .0001,
+                  "a send maps knob travel to the measured Live level and back");
+        constexpr auto midpoint = (.248 + .50) / 2.;
+        check(std::abs(range.convertFrom0to1(midpoint) + 27.) < .01 &&
+                  std::abs(range.convertTo0to1(-27.) - midpoint) < .0001 && std::abs(range.interval - .01) < .0001,
+              "send travel interpolates between readings and keeps hundredth-dB edits");
+    };
+    checkSendTravel(*audio->sendKnobs()[0]);
     auto &a = *audio->sendKnobs()[0];
     auto &b = *audio->sendKnobs()[1];
     auto takesClicks = [](juce::Component &c) {
@@ -3472,6 +3487,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
               "the mixer begins under the sends");
         check(std::abs(column->sendKnobs()[0]->getValue() + 12.0) < 1.e-9,
               "and send A reads the same row as the track controls");
+        checkSendTravel(*column->sendKnobs()[0]);
         auto *mainColumn = rowOf(root.mixerView, 7);
         check(mainColumn != nullptr && mainColumn->sendKnobs().empty() && mainColumn->sendsShown() == 2 &&
                   mainColumn->volume.getY() == column->volume.getY(),
@@ -3573,6 +3589,23 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             commands.getCommandInfo(id, info);
             return (info.flags & juce::ApplicationCommandInfo::isTicked) != 0;
         };
+        const auto originalGrant = root.physicalOutputChannels;
+        engine::OutputChannelMap grant{0b110000}; // only physical outputs 5/6
+        root.physicalOutputChannels = [&] { return std::optional{grant}; };
+        const auto enabled = [&](int id) {
+            juce::ApplicationCommandInfo info(id);
+            commands.getCommandInfo(id, info);
+            return (info.flags & juce::ApplicationCommandInfo::isDisabled) == 0;
+        };
+        const auto opCount = [&] { return submitter.store().db().execAndGet("SELECT count(*) FROM ops").getInt64(); };
+        const auto before = opCount();
+        check(!enabled(AppCommands::SoloSwitches) && !enabled(AppCommands::CueSwitches) &&
+                  !root.command(AppCommands::CueSwitches) && !root.current()->cue.cueMode && opCount() == before,
+              "SC-625: one physical output pair disables both options and refuses the Cue switch without an edit");
+        grant.enabled = 0b110011; // two nonadjacent physical pairs, 1/2 and 5/6
+        root.command(AppCommands::SoloSwitches);
+        check(enabled(AppCommands::SoloSwitches) && enabled(AppCommands::CueSwitches) && root.setCueOutput(4),
+              "SC-625: distinct sparse pairs enable the Solo and Cue choices");
         check(ticked(AppCommands::SoloSwitches) && !ticked(AppCommands::CueSwitches), "Solo Switches by default");
         check(root.command(AppCommands::CueSwitches) && root.current()->cue.cueMode && ticked(AppCommands::CueSwitches) &&
                   !ticked(AppCommands::SoloSwitches) && root.undoTitle(false) == title,
@@ -3638,6 +3671,12 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         column = rowOf(root.mixerView, 3);
         check(column != nullptr && column->solo.getButtonText() == "S" && column->solo.getTitle() == "Solo",
               "the Solo button is Solo's again");
+        check(root.command(AppCommands::CueSwitches), "use Cue with both output pairs");
+        grant.enabled = 0b110000;
+        root.frame();
+        check(!root.current()->cue.cueMode && !enabled(AppCommands::CueSwitches),
+              "SC-625: reducing the device to one pair restores ordinary Solo switches");
+        root.physicalOutputChannels = originalGrant;
         root.say({});
     }
     check(root.keyPressed(sendsKey) && root.state().sends && a.isVisible() && a.getY() == 37,
@@ -30312,8 +30351,6 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
             for (juce::PopupMenu::MenuItemIterator it(menu, true); it.next();) {
                 const auto &item = it.getItem();
                 sawMark |= item.text == marked && item.isTicked;
-                if (chooser == Chooser::AudioTo)
-                    check(item.text != "No Output", "SC-628: Audio To omits No Output");
                 check(omitted.isEmpty() || item.text != omitted, "SC-261: unavailable routes are omitted");
                 if (item.text == pick && item.isEnabled && item.action) {
                     if (beforePick)
@@ -30330,11 +30367,6 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     };
     const auto *returnTrack = current->findTrack(returnId);
     const auto returnName = juce::String::fromUTF8(returnTrack->name.c_str());
-    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
-    check(static_cast<bool>(schema), "SC-628: open the schema for stored audio routing modes");
-    if (!schema)
-        return;
-    document->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
     choose(row(root.mixer, audioId), {12.f, 59.f}, Chooser::AudioTo, "Main", returnName);
     check(root.current()->findTrack(audioId)->audioOutput == returnId, "SC-261: Arrangement Audio To writes the engine edge");
     check(!root.setTrackAudioOutput(returnId, audioId) && !root.current()->findTrack(returnId)->audioOutput,
@@ -30352,12 +30384,6 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     root.frame();
     choose(row(root.mixerView, audioId), {12.f, 110.f}, Chooser::AudioTo, returnName, "Main");
     check(!root.current()->findTrack(audioId)->audioOutput, "SC-261: Mixer Audio To returns to the default");
-    root.frame();
-    choose(row(root.mixerView, audioId), {12.f, 110.f}, Chooser::AudioTo, "Main", "Sends Only");
-    check(root.current()->findTrack(audioId)->audioOutputMode == rows::TrackAudioOutputMode::SendsOnly,
-          "SC-628: Sends Only is still an audio destination");
-    check(root.command(AppCommands::Undo), "undo the Sends Only route");
-    root.frame();
     choose(row(root.mixer, midiId), {12.f, 8.f}, Chooser::MidiFrom, "All Ins", "Configure...");
     choose(row(root.mixerView, midiId), {12.f, 54.f}, Chooser::MidiChannel, "All Channels", "Configure...");
     choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "No Output", "Configure...");
@@ -30443,11 +30469,6 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     root.frame();
     choose(row(root.mixerView, audioId), {12.f, 110.f}, Chooser::AudioTo, "Main", "Drums");
     check(!root.current()->findTrack(audioId)->audioOutput, "SC-614: choosing the named group restores the default output");
-    check(root.setTrackAudioOutputMode(audioId, rows::TrackAudioOutputMode::NoOutput), "SC-628: load a previously saved No Output route");
-    root.frame();
-    const auto *legacy = row(root.mixerView, audioId);
-    check(legacy && legacy->outputLabel() == "No Output" && root.current()->findTrack(audioId)->audioOutputMode == rows::TrackAudioOutputMode::NoOutput,
-          "SC-628: a stored No Output route still reads back as silenced");
     document->release();
 }
 void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &dir) {

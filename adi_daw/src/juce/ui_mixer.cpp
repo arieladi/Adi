@@ -250,7 +250,13 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
         return levelValue(text, kFloorDb).value_or(volume.getValue());
     };
     volume.enableValueEdits(0, .1);
-    pan.setRange(-1, 1, .02);
+    // A drag uses the displayed pan divisions; keyboard steps have their own resolution.
+    pan.setNormalisableRange(juce::NormalisableRange<double>(
+        -1., 1., {}, {}, [this](double low, double high, double value) {
+            if (pan.isValueDragging())
+                value = std::floor(value * 50. + .5) / 50.;
+            return std::clamp(value, low, high);
+        }));
     // Live's pan reads 50L to 50R, C in the middle.
     pan.textFromValueFunction = [](double v) {
         const auto n = static_cast<int>(std::lround(std::abs(v) * 50));
@@ -259,8 +265,12 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     pan.updateText();
     pan.setTitle("Track Panning");
     pan.setTooltip("Places the track in the stereo field. Right-click for the pan mode.");
-    pan.valueFromTextFunction = [this](const juce::String &text) { return panValue(text).value_or(pan.getValue()); };
-    pan.enableValueEdits(0, .02);
+    pan.valueFromTextFunction = [this](const juce::String &text) {
+        if (const auto parsed = panValue(text))
+            return std::floor(*parsed * 50. + .5) / 50.;
+        return pan.getValue();
+    };
+    pan.enableValueEdits(0, 1. / 63.);
     for (auto *s : {&volume, &pan}) {
         addAndMakeVisible(*s);
         s->applyInputSettings(panel_.root.commandSettings());
@@ -279,7 +289,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     pan.onDragStart = [this] {
         dragging_ = true;
         if (!pan.isDiscreteEdit())
-            beginLive(gesture::ScalarKind::TrackPan, track_, {-1, 1, std::nullopt}, "Change Track Panning");
+            beginLive(gesture::ScalarKind::TrackPan, track_, {-1, 1, std::nullopt}, "Change \"Track Panning\"");
     };
     volume.onDragEnd = [this] {
         dragging_ = false;
@@ -290,7 +300,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     pan.onDragEnd = [this] {
         dragging_ = false;
         if (pan.isDiscreteEdit() || !endLive())
-            panel_.submit("mixer.setPan", {{"id", track_}, {"pan", pan.getValue()}}, "Change Track Panning");
+            panel_.submit("mixer.setPan", {{"id", track_}, {"pan", pan.getValue()}}, "Change \"Track Panning\"");
     };
     volume.onValueChange = [this] {
         if (live_ && !volume.isDiscreteEdit())
@@ -303,14 +313,13 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
         if (live_ && !pan.isDiscreteEdit())
             panel_.root.mixerDrag(pan.getValue());
         else if (!dragging_)
-            panel_.submit("mixer.setPan", {{"id", track_}, {"pan", pan.getValue()}}, "Change Track Panning");
+            panel_.submit("mixer.setPan", {{"id", track_}, {"pan", pan.getValue()}}, "Change \"Track Panning\"");
     };
     // Live's Track Delay (manual 18.7): a value box reading the delay in ms to two places, Live's
     // "ms" box beside it (paintDelayUnit); a negative value pre-delays. Hidden until Live's Track
     // Options shows it (resized). Dragged up or down, as Live's value fields are (manual 6.3, the
     // Arrangement Position fields; 7.1, the scene fields): JUCE's vertical bar, drawn as the number
-    // alone (LiveLook, `live.valueField`), a pixel 0.1 ms, PROVISIONAL until Live's step is
-    // measured (M1-06). Its travel is the engine's playable second either way (ADR-0172,
+    // alone (LiveLook, `live.valueField`). Its travel is the engine's playable second either way (ADR-0172,
     // `StripNode::kMaxDelaySeconds`); Live's own range is to be measured.
     delay.setSliderStyle(juce::Slider::LinearBarVertical);
     delay.setTextBoxStyle(juce::Slider::TextBoxLeft, false, 0, 0);
@@ -319,12 +328,18 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     delay.getProperties().set("live.valueField", true);
     delay.setRange(-1000, 1000, .01);
     delay.setMouseDragSensitivity(kDelayDragPixels);
-    delay.textFromValueFunction = [](double v) { return juce::String(v, 2); };
+    delay.textFromValueFunction = [this](double v) {
+        const double magnitude = std::abs(v);
+        const int decimals = delayInSamples() || magnitude >= 1000 ? 0 : magnitude >= 100 ? 1 : 2;
+        return juce::String(v, decimals);
+    };
     // Typed with or without its unit: "10", "10 ms", "-2.5ms".
     delay.valueFromTextFunction = [this](const juce::String &text) {
         auto number = text.trim();
-        if (number.endsWithIgnoreCase("ms"))
+        if (!delayInSamples() && number.endsWithIgnoreCase("ms"))
             number = number.dropLastCharacters(2);
+        if (delayInSamples() && number.endsWithIgnoreCase("samples"))
+            number = number.dropLastCharacters(7);
         return valueNumber(number).value_or(delay.getValue());
     };
     delay.updateText();
@@ -337,7 +352,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     delay.setTitle("Track Delay");
     setDelayTooltip("Delays the track's output by this many milliseconds; a negative value pre-delays it.");
     delay.setScrollWheelEnabled(false);
-    delay.enableValueEdits(0, .1);
+    delay.enableValueEdits(0, 1.);
     delay.applyInputSettings(panel_.root.commandSettings());
     delay.onDragStart = [this] { dragging_ = true; };
     delay.onDragEnd = [this] {
@@ -547,7 +562,7 @@ void MixerStrip::frame(bool changed) noexcept {
                         juce::dontSendNotification);
         pan.setValue(t->pan, juce::dontSendNotification);
         // The delay as the sample grid keeps it, in ms at the project's rate (manual 18.7).
-        delay.setValue(trackDelayMs(t->delaySamples, panel_.root.reader().sampleRate()), juce::dontSendNotification);
+        showDelay(t->delaySamples, panel_.root.reader().sampleRate());
         keepLatency.setToggleState(t->recording.keepMonitoringLatency, juce::dontSendNotification);
         active.setToggleState(!t->muted, juce::dontSendNotification);
         // Solo, or with Cue Switches the track's Cue (manual 18.6; MX-08): "C" until the window lane
@@ -983,11 +998,27 @@ void MixerStrip::paint(juce::Graphics &g) {
         g.fillRect(meter.getRight(), meter.getY(), 2, meter.getHeight());
     }
 }
+juce::Rectangle<int> MixerStrip::delayUnitBounds() const {
+    return {delay.getRight() + 2, delay.getY(), 22, 13};
+}
+bool MixerStrip::delayInSamples() const {
+    return panel_.root.mixer.sampleDelayUnits_.contains(track_);
+}
+void MixerStrip::showDelay(std::int64_t samples, int rate) {
+    const bool inSamples = delayInSamples();
+    const double limit = inSamples ? std::max(1, rate) : 1000;
+    const double interval = inSamples ? 1. : .01;
+    const juce::ScopedValueSetter<bool> syncing(dragging_, true);
+    if (delay.getMaximum() != limit || delay.getInterval() != interval) {
+        delay.setRange(-limit, limit, interval);
+        delay.setMouseDragSensitivity(inSamples ? std::max(1, rate) * 2 : kDelayDragPixels);
+    }
+    delay.setValue(inSamples ? static_cast<double>(samples) : trackDelayMs(samples, rate), juce::dontSendNotification);
+    delay.updateText();
+}
 void MixerStrip::paintDelayUnit(juce::Graphics &g) const {
-    // Live's "ms" box right of the Track Delay's value box, lit as its figure shows it (manual 18.7).
-    const auto b = delay.getBounds();
-    const juce::Rectangle<float> r(static_cast<float>(b.getRight() + 2), static_cast<float>(b.getY()), 22.f, 13.f);
-    controls::button(g, r, delay.isEnabled() ? controls::ButtonState::On : controls::ButtonState::DisabledOn, "ms");
+    controls::button(g, delayUnitBounds().toFloat(), delay.isEnabled() ? controls::ButtonState::On : controls::ButtonState::DisabledOn,
+                     delayInSamples() ? "smp" : "ms");
 }
 void MixerStrip::commitDelay() {
     // From the CURRENT cell, as every action is (ADR-0201): ms into samples at the project's rate,
@@ -996,10 +1027,11 @@ void MixerStrip::commitDelay() {
     const auto current = panel_.root.current();
     if (!current)
         return;
-    auto edit = setTrackDelay(current->tracks, current->sampleRate, track_, delay.getValue());
+    const double ms = delayInSamples() ? trackDelayMs(std::llround(delay.getValue()), current->sampleRate) : delay.getValue();
+    auto edit = setTrackDelay(current->tracks, current->sampleRate, track_, ms);
     if (!edit.refusal.empty() || edit.ops.empty()) {
         if (const auto *t = current->findTrack(track_))
-            delay.setValue(trackDelayMs(t->delaySamples, current->sampleRate), juce::dontSendNotification);
+            showDelay(t->delaySamples, current->sampleRate);
         if (!edit.refusal.empty())
             panel_.root.say(edit.refusal);
         return;
@@ -1475,8 +1507,15 @@ juce::PopupMenu MixerStrip::monitorMenu() {
 juce::String MixerStrip::audioDestinationLabel(const engine::TrackNode &destination) const {
     if (destination.kind == "master")
         return "Main";
-    if (const auto *track = panel_.root.reader().findTrack(track_); track && track->parent == destination.id)
-        return "Group";
+    if (destination.kind == "group" && destination.name.starts_with('#')) {
+        const auto rows = panel_.root.arrangement.geometry.rows(panel_.root.reader());
+        if (const auto at = rows.find(destination.id); at < rows.size()) {
+            const auto number = rows[at].number();
+            if (destination.name == "# Group")
+                return juce::String(static_cast<unsigned int>(number)) + "-Group";
+            return juce::String::fromUTF8(displayName(destination.name, number).c_str());
+        }
+    }
     return juce::String::fromUTF8(destination.name.c_str());
 }
 juce::String MixerStrip::outputLabel() const {
@@ -1487,11 +1526,10 @@ juce::String MixerStrip::outputLabel() const {
     if (const auto *track = panel_.root.reader().findTrack(track_)) {
         if (track->audioOutputMode == rows::TrackAudioOutputMode::SendsOnly) return "Sends Only";
         if (track->audioOutputMode == rows::TrackAudioOutputMode::NoOutput) return "No Output";
-        if (track->audioOutput)
-            if (const auto *target = panel_.root.reader().findTrack(*track->audioOutput))
-                return audioDestinationLabel(*target);
+        if (const auto *target = panel_.root.reader().findTrack(track->audioOutput.value_or(track->parent)))
+            return audioDestinationLabel(*target);
     }
-    return inGroup_ ? "Group" : "Main";
+    return "Main";
 }
 void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     // Live 12's In/Out section in the Mixer (manual, the Mixer in Arrangement View): where the track
@@ -1721,6 +1759,19 @@ void MixerStrip::selectTitle(std::int64_t track) {
     selection.picked.clear();
 }
 void MixerStrip::mouseDown(const juce::MouseEvent &e) {
+    if (delay.isVisible() && delay.isEnabled() && e.eventComponent == this && e.mods.isLeftButtonDown() &&
+        !e.mods.isPopupMenu() && delayUnitBounds().contains(e.getPosition())) {
+        auto &units = panel_.root.mixer.sampleDelayUnits_;
+        if (!units.erase(track_))
+            units.insert(track_);
+        for (auto *panel : {&panel_.root.mixer, &panel_.root.mixerView})
+            for (const auto &strip : panel->strips())
+                if (strip->track() == track_) {
+                    strip->frame(true);
+                    strip->repaint();
+                }
+        return;
+    }
     resizeMoved_ = false;
     if (std::exchange(titleDrag_, std::nullopt))
         panel_.previewTrackDrop(std::nullopt);
@@ -1937,9 +1988,23 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
         knob->setSliderSnapsToMousePosition(false);
         knob->setColour(juce::Slider::textBoxTextColourId, look::text);
     }
-    knob->setRange(kSendFloorDb, kSendTopDb, .01);
-    // As the volume's: the top of the travel finer than the foot.
-    knob->setSkewFactor(2.27);
+    // Live 12 send readings (SC-611, M1-13, LIVE-REFERENCE). Interpolate in dB
+    // between the observed positions, using the same segments for display and drag.
+    using SendScale = std::array<double, 9>;
+    static constexpr SendScale travel{0., .10, .248, .50, .575, .745, .857, .945, 1.};
+    static constexpr SendScale levels{kSendFloorDb, -53., -35., -19., -17., -10.2, -5.7, -2.2, kSendTopDb};
+    const auto interpolate = [](double value, const SendScale &from, const SendScale &to) {
+        if (value <= from.front()) return to.front();
+        for (std::size_t i = 1; i < from.size(); ++i)
+            if (value <= from[i])
+                return std::lerp(to[i - 1], to[i], (value - from[i - 1]) / (from[i] - from[i - 1]));
+        return to.back();
+    };
+    juce::NormalisableRange<double> range(kSendFloorDb, kSendTopDb,
+        [interpolate](double, double, double position) { return interpolate(position, travel, levels); },
+        [interpolate](double, double, double db) { return interpolate(db, levels, travel); });
+    range.interval = .01;
+    knob->setNormalisableRange(range);
     knob->textFromValueFunction = [](double v) {
         if (v <= kSendFloorDb)
             return juce::String("-inf");

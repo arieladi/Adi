@@ -1299,6 +1299,13 @@ void sendsAsBatches() {
               !view.current()->findTrack(10)->returnSendTap->explicitChoice && !ui::findSend(view.current()->sends, 2, 10)->preFader,
           "undo puts A back to Post, its choice gone and its sends after the fader");
 
+    const auto beforeDelay = view.current()->findTrack(2)->delaySamples;
+    auto delayEdit = ui::setTrackDelay(view.current()->tracks, view.current()->sampleRate, 2, 5.);
+    check(sub.submit(std::move(delayEdit.ops)).ok && sub.nextUndo() && sub.nextUndo()->label == "Change Value",
+          "SC-525: track delay is recorded as Change Value");
+    check(sub.undo().ok && view.current()->findTrack(2)->delaySamples == beforeDelay,
+          "SC-525: Undo restores the original delay in samples");
+
     // Enable All Sends on B Delay (Live 12 §18.4): a row to A and to itself, each with its own id, fully
     // down, one step; again, nothing to do. A second sidechain row, above every send's id again: the
     // batch's ids are consecutive from the highest routing id.
