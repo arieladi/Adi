@@ -371,6 +371,7 @@ subject, say so in your log instead of writing it twice.
 | 0282 | win | `win/records-1206` | four products: ADI Live, ADI Server, ADI VST Server and ADI Tools Server; one web application built screen by screen; what ADI Live keeps true for the server | used |
 | 0283 | win | `win/records-1206` | the sixteen choices of the research check of 6 December: twelve go Live's way, four differ on purpose (Shifter's delay, OneShot's load, the window's smallest size, a feedback loop between returns) | used |
 | 0284 | win | `win/records-1206b` | the names ADI, ADI Web, ADI Server and ADI Plugin Server; one clean public repository for each project, audited before it is published; what a public repository may hold | used |
+| 0285 | claude | `basics/records-1209` | after the director's Mac test of 4 December: Auto-zoom for the selected track, no arrow for more tracks below, the Info box opens the analysers on a double-click, a clip picked by the top of its body | used |
 
 `tools/validate_schema.py` check 8 enforces it: a number that exists in
 `DECISIONS.md` while its row still says `reserved` is a row someone forgot, a

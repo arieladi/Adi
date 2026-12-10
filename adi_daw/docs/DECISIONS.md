@@ -22758,3 +22758,73 @@ behaviour changes by this entry.
 | DF-R1 | rewritten: no history is rewritten; new repositories from snapshots |
 | `collab/README.md` | ADR 0284 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0285; DF-R14 and DF-R15 used |
+
+## ADR-0285 — After his Mac test of 4 December: Auto-zoom for the selected track, no arrow for more tracks below, the Info box opens the analysers on a double-click, and a clip picked by the top of its body — `DECIDED` (2026-12-04) — **DIRECTOR'S WORD OF 4 DECEMBER AFTER HIS MAC TEST ("3a", "2a", "15-20% of the top"); RECORDED ON 9 DECEMBER, AFTER #870 AND #874 BUILT IT; REPLACES THE USE LARGE TRACK HEIGHT BUTTON HE ASKED FOR ON 28 OCTOBER AND SC-91's SIGN OF MORE TRACKS BELOW; ADDS TO ADR-0280 d6 AND ADR-0281 d1 AND NARROWS ADR-0258 d12 ON WHAT PICKS A CLIP; AMENDS ADR-0244 d7 AND SC-466 ON THE CLICK**
+
+**DRAFT: the lead checks the wording against his words before landing.** The record holds his answers
+by their letters ("3a", "2a", "1b") and one phrase ("15-20% of the top"); the questions they answer are
+not in the repository. The rest of the wording below comes from the commits and pull requests that built
+them.
+
+**What this records.** On 4 December the director tested ADI on his Mac, gave his findings and answered
+three lettered questions. What he asked for was built the same day (#870), and the edge cases the review
+of #870 found were closed the next day (#874). No entry recorded the rulings; this one does, after the
+fact. His "1b" of the same day (the Info box's low notes wait for its redesign) is in DF-W79 and is not
+repeated here. #870 carried other fixes from the same test; they are listed in it. Play from a selected
+clip is ADR-0280 d6.
+
+### Decisions
+
+1. **Auto-zoom, as Bitwig 6 does it (his "3a").** A button, and Shift+Z. While it is on, the selected
+   track, or the selected automation lane, is drawn at the zoom size, and every other track and lane at
+   its own height. Resizing the zoomed track or lane sets the zoom size, which the next one chosen takes.
+   A track header shows more of its controls when taller. H fits every track with the zoomed one counted
+   and leaves Auto-zoom on. Auto-zoom and the zoom size are kept with the window and take no step of
+   Undo. The button stands beside H and W over the track names. It replaces Bitwig 5's Use Large Track
+   Height (every track at half height), the button he asked for on 28 October (`collab/window.md`); a
+   window saved with that switch opens with Auto-zoom off. Auto-zoom is a switch he turns on, off until
+   then, and it acts when a track or lane is chosen, not as the pointer moves. *Read so, ADR-0280 d4's "no
+   jumping and no automatic zoom" stands for what grows by itself in a panel and is not crossed; the
+   seat's reading, the lead checks it against his words.*
+2. **No arrow for more tracks below (his "2a").** The small down-arrow drawn above the returns and Main
+   while tracks continue below goes. It did nothing when clicked, and Live has none: its scroll bar shows
+   that more lies below. The panel keyboard mark, the other half of SC-91, stays.
+3. **The Info box opens the analysers on a double-click, never on a single click.** In his test one click
+   on the Info box opened the Mix View's Analysers page. Now only a double-click opens it, and the
+   double-click leaves the box's picture as it was. A drag across the box opens nothing, as before. A
+   single click starts the box's picture again: its history, the pointer's reading and a freeze are
+   cleared; the renderer chosen and the settings stay. *The single click's job is the building seat's
+   reading, his to strike.* Where the double-click leads stays SC-466's: the analysers in a window of
+   their own; until that is built, the Mix View's Analysers page.
+4. **A clip is picked by the top of its body, not only by its title bar (his "15-20% of the top").** He
+   had to hit a clip's thin title bar to pick it. The part of a clip that picks it as a clip and drags
+   it is now its title bar or about the top 18 % of the clip as drawn, whichever is taller, always
+   leaving room below for a time selection. Below it a click places the insert marker and a drag selects
+   time, as before (ADR-0258 d12). The resize cursor at a clip's edges follows the same area. In
+   Automation Mode, and on a clip showing its volume curve, only the title bar picks the clip, since the
+   body belongs to the envelope or the curve. Where ADR-0280 d6 and ADR-0281 d1 say "its title bar", read
+   "its title bar or the top of its body".
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | built: #870 (`8dc37bc30`, `42eec41d2`, `f6ef220d8`), #874 (`e7cdf3d17`, `4b2acdeb3`, `50ae96e15`, `452f8349c`); tests `autoZoomTracks` in `tests/test_ui_shell.cpp`, the old-window and round-trip checks in `tests/test_ui_window_state.cpp`, the Shift+Z line of the three keymap fixtures |
+| d2 | built: #870 (`0a06af861`); test `panelFocusAndOverflow`; the reference pictures `mixer` and `mixer-view` |
+| d3 | built: #870 (`06a089061`), #874 (`a8b552ea5`); the Info box checks in `tests/test_ui_shell.cpp` ("a left click on the Info box starts its picture again ...", "the double-click leaves the Info box's picture as it was"); SC-466 for the analysers' own window |
+| d4 | built: #870 (`f128d9012`), #874 (`87a33c74d`); test `clipGrabArea`; SC-508 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0280 d6, ADR-0281 d1 | a clip is picked as a clip by its title bar or the top of its body (d4) |
+| SC-91 | its sign that more tracks lie below is removed; the keyboard mark stays (d2) |
+| SC-466 | its click is a double-click (d3) |
+| SC-508 | built by #870 and #874; d4 sets what picks the clip |
+| ADR-0244 d7 | the Info box opens the analysers on a double-click, never a single click (d3) |
+| ADR-0258 d12 | a click in the top of a clip's body picks the clip; below it the insert marker, as before (d4) |
+| ADR-0280 d4 | stands: Auto-zoom is a switch he turns on and acts on a choice, not on the pointer's move (d1; the seat's reading) |
+| Use Large Track Height (his word of 28 October; parity 7.3 row 31) | replaced by Auto-zoom (d1) |
+| `collab/README.md` | ADR 0285 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0286 |
