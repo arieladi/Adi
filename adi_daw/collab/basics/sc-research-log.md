@@ -46,6 +46,8 @@
 - SC-578 — Deferred pending a Live reading. Live disables triplets at one and two bars. Its manual describes eighth-note triplets, but the adaptive-grid cutoff between them remains unmeasured. Test not run.
 - SC-579 — Deferred (>100 product lines estimated). A working Ctrl+B depends on the selection-aware bounce in SC-532. Paste Bounced Audio has no command producer yet. Test not run.
 - SC-580 — Skipped. Select All with a single automation breakpoint. Test not run.
+- SC-590 — Deferred (>100 product lines estimated). The three locator buttons, track titles and input choosers lack individual keyboard focus targets. Forward and reverse traversal must follow the selected track and visible controls. Test not run.
+- SC-592 — Deferred (>100 product lines). The Control Bar has no Session View selector or separate Sample Rate field. Supplying the missing Session workspace exceeds the cap. Test not run.
 - SC-596 — Skipped. Adding channel pressure to MIDI clip envelope lanes overlaps the lane work. Test not run.
 - SC-598 — Skipped. Cropping MIDI controller envelopes requires editing their breakpoints. Test not run.
 - SC-602 — Deferred. Live shows three collection colors, but the register calls for a reading of which three it picks. Test not run.
