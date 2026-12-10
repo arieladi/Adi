@@ -1735,16 +1735,16 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
         refresh();
         check(order() == tree, "and the tree is as it was");
         // Live's group rows (manual 18.3): a group records nothing, so its In/Out shows its output
-        // only; a grouped track's Audio To is its group, shown as Live's "Group".
+        // only; a grouped track's Audio To names its nearest group (SC-614).
         auto outputOf = [&root](std::int64_t id) -> std::string {
             for (const auto &strip : root.mixer.strips())
                 if (strip->isVisible() && strip->track() == id)
                     return strip->outputLabel().toStdString();
             return {};
         };
-        check(outputOf(10) == "Main" && outputOf(11) == "Group" && outputOf(16) == "Group" && outputOf(17) == "Group" &&
-                  outputOf(1) == "1/2",
-              "Drums plays to Main, the nested tracks play to their group, and Main plays to 1/2");
+        check(outputOf(10) == "Main" && outputOf(11) == "Drums" && outputOf(16) == "Body" &&
+                  outputOf(17) == "Fx And Hits" && outputOf(1) == "1/2",
+              "Drums plays to Main, the nested tracks play to their own group, named, and Main plays to 1/2");
         // Live's group strip (manual 18.3, the figure of a group's strip): no Arm, and its Solo half
         // coloured while a track inside it is soloed.
         auto stripOf = [&root](std::int64_t id) -> MixerStrip * {
@@ -4056,14 +4056,18 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                 const auto field = shown->delay.getBounds();
                 const juce::Point<float> unit(static_cast<float>(field.getRight() + 10),
                                                static_cast<float>(field.getCentreY()));
-                shown->mouseDown(pressAt(*shown, unit));
-                shown->mouseUp(pressAt(*shown, unit));
+                const juce::ModifierKeys left{juce::ModifierKeys::leftButtonModifier};
+                shown->mouseDown(pressAt(*shown, unit, left));
+                shown->mouseUp(pressAt(*shown, unit, left));
             };
             toggleDelayUnit();
             check(pressDelay(juce::KeyPress::upKey) && samples() == 442,
                   "SC-616: the same arrow advances one sample with the unit set to samples");
             check(pressDelay(juce::KeyPress::downKey) && samples() == 441,
                   "SC-616: Down removes one sample in sample units");
+            check(undoDelay() && samples() == 442 && undoDelay() && samples() == 441 &&
+                      submitter.nextUndo()->txnId == stepTen,
+                  "SC-616: each sample nudge has its own Undo, back to the 10 ms step");
             toggleDelayUnit();
         }
     }
