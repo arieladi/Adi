@@ -442,6 +442,8 @@ class NoteEditor final : public juce::Component {
 class SampleEditor final : public juce::Component {
   public:
     explicit SampleEditor(ClipViewPanel &);
+    ~SampleEditor() override;
+    void dismissPopups();
     void paint(juce::Graphics &) override;
     void resized() override;
     bool keyPressed(const juce::KeyPress &) override;
@@ -494,6 +496,7 @@ class SampleEditor final : public juce::Component {
     std::int64_t suggestedLoopBars(bool selection) const noexcept;
     bool warpAsLoop(bool selection, std::int64_t bars);
     void chooseLoopLength(bool selection);
+    juce::Component::SafePointer<juce::AlertWindow> loopLengthPrompt_;
     juce::Rectangle<int> scrubArea() const noexcept;
     bool playFromSource(std::int64_t tick);
     std::int64_t sourceSecondsToTicks(double seconds) const noexcept;
@@ -513,6 +516,7 @@ class ClipViewPanel final : public juce::Component,
   public:
     explicit ClipViewPanel(AdiRootComponent &);
     ~ClipViewPanel() override;
+    void dismissPopups();
     // Follows the selected clip and the project; called on the window's frame.
     void frame(const SnapshotReader &);
     void paint(juce::Graphics &) override;
@@ -938,6 +942,7 @@ class ClipViewPanel final : public juce::Component,
     std::size_t chord_ = 0, quantizeValue_ = 0, duration_ = 1; // Grid
     int toolsTab_ = 0;
     juce::String editorReading_;
+    juce::Component::SafePointer<juce::DialogWindow> quantizeDialog_;
     class FieldEditor final : public juce::TextEditor {
       public:
         explicit FieldEditor(ClipViewPanel &owner) : owner_(owner) {}

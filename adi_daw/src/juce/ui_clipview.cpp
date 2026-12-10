@@ -3321,6 +3321,15 @@ SampleEditor::SampleEditor(ClipViewPanel &p) : panel(p) {
     setOpaque(true);
     addChildComponent(playhead);
 }
+SampleEditor::~SampleEditor() {
+    dismissPopups();
+}
+void SampleEditor::dismissPopups() {
+    if (auto *prompt = loopLengthPrompt_.getComponent()) {
+        loopLengthPrompt_ = nullptr;
+        delete prompt;
+    }
+}
 std::int64_t SampleEditor::sourceSecondsToTicks(double seconds) const noexcept {
     const auto *node = panel.node();
     const auto *snapshot = panel.root.reader().get();
@@ -3862,18 +3871,23 @@ bool SampleEditor::warpAsLoop(bool selection, std::int64_t bars) {
     return true;
 }
 void SampleEditor::chooseLoopLength(bool selection) {
+    dismissPopups();
     auto *prompt = new juce::AlertWindow(selection ? "Warp Selection as Loop" : "Warp Sample as Loop",
                                          "Enter the loop length in bars.", juce::MessageBoxIconType::NoIcon, this);
+    loopLengthPrompt_ = prompt;
     prompt->addTextEditor("bars", juce::String(static_cast<juce::int64>(suggestedLoopBars(selection))), "Bars");
     prompt->addButton("Warp", 1, juce::KeyPress(juce::KeyPress::returnKey));
     prompt->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     juce::Component::SafePointer<SampleEditor> safe(this);
+    juce::Component::SafePointer<juce::AlertWindow> promptSafe(prompt);
+    const auto *store = &panel.root.editStore();
     prompt->enterModalState(true, juce::ModalCallbackFunction::create(
-        [safe, prompt, selection, clip = panel.clip(), generation = panel.root.generation(), range = sourceRange_](int choice) {
-            if (choice != 1 || !safe || safe->panel.clip() != clip || safe->panel.root.generation() != generation ||
-                safe->sourceRange_ != range)
+        [safe, promptSafe, store, selection, clip = panel.clip(), generation = panel.root.generation(),
+         range = sourceRange_](int choice) {
+            if (choice != 1 || !safe || !promptSafe || store != &safe->panel.root.editStore() ||
+                safe->panel.clip() != clip || safe->panel.root.generation() != generation || safe->sourceRange_ != range)
                 return;
-            const auto text = prompt->getTextEditorContents("bars").trim().toStdString();
+            const auto text = promptSafe->getTextEditorContents("bars").trim().toStdString();
             std::int64_t bars = 0;
             const auto *end = text.data() + text.size();
             const auto parsed = std::from_chars(text.data(), end, bars);
@@ -4264,7 +4278,17 @@ ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sampl
     };
     editor_.onFocusLost = [this] { closeEditor(); };
 }
-ClipViewPanel::~ClipViewPanel() = default;
+ClipViewPanel::~ClipViewPanel() {
+    dismissPopups();
+}
+void ClipViewPanel::dismissPopups() {
+    sample.dismissPopups();
+    if (auto *dialog = quantizeDialog_.getComponent()) {
+        quantizeDialog_ = nullptr;
+        dialog->setLookAndFeel(nullptr);
+        delete dialog;
+    }
+}
 
 void ClipViewPanel::focusPanel() {
     // Navigate can focus the panel itself for its title menu. Tab visits the controls and editor.
@@ -4740,10 +4764,16 @@ class QuantizeDialogContent final : public juce::Component {
 bool ClipViewPanel::showQuantizeSettings(std::function<bool()> apply) {
     if (!onQuantizeSettings && !root.getPeer())
         return false;
+    if (auto *existing = quantizeDialog_.getComponent()) {
+        quantizeDialog_ = nullptr;
+        existing->setLookAndFeel(nullptr);
+        delete existing;
+    }
+    const auto *store = &root.editStore();
     auto content = std::make_unique<QuantizeDialogContent>(static_cast<int>(quantizeValue_) + 1, quantizeStarts,
-        quantizeEnds, quantizeAmount, root.commandSettings(), [safe = SafePointer<ClipViewPanel>(this), apply = std::move(apply)](
+        quantizeEnds, quantizeAmount, root.commandSettings(), [safe = SafePointer<ClipViewPanel>(this), store, apply = std::move(apply)](
             int grid, bool starts, bool ends, int amount) {
-        if (safe == nullptr)
+        if (safe == nullptr || store != &safe->root.editStore())
             return;
         safe->quantizeStarts = starts;
         safe->quantizeEnds = ends;
@@ -4765,7 +4795,10 @@ bool ClipViewPanel::showQuantizeSettings(std::function<bool()> apply) {
         options.escapeKeyTriggersCloseButton = true;
         options.useNativeTitleBar = true;
         options.resizable = false;
-        options.launchAsync()->setLookAndFeel(&look::liveLook());
+        if (auto *dialog = options.launchAsync()) {
+            dialog->setLookAndFeel(&look::liveLook());
+            quantizeDialog_ = dialog;
+        }
     }
     return true;
 }
@@ -4848,6 +4881,7 @@ void ClipViewPanel::resized() {
 }
 void ClipViewPanel::read(const SnapshotReader &reader) {
     details_.reset();
+    node_ = nullptr;
     problem_.clear();
     others_.clear();
     if (clip_ == 0)
@@ -4859,6 +4893,10 @@ void ClipViewPanel::read(const SnapshotReader &reader) {
         return;
     }
     details_ = std::move(*result.clip);
+    if (const auto *track = reader.findTrack(details_->trackId))
+        for (const auto &c : track->clips)
+            if (c->id == clip_)
+                node_ = c.get();
     if (audio())
         gainText_ = clipGainText(details_->gainDb);
     if (!details_->notesProblem.empty())

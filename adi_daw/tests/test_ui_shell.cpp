@@ -41370,6 +41370,257 @@ void windowTeardownRunsTimers() {
     check(app.ticks > 0 && app.rootReads == 0 && app.window == nullptr && app.root == nullptr,
           "a timer run inside the main window's teardown finds the root pointer already null");
 }
+void popupLifetimeOnClose(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "popup_lifetime.adi", true, {}, error);
+    check(document != nullptr, "a new project for popup lifetime checks");
+    if (!document)
+        return;
+    const auto wav = dir / "PopupPad.wav";
+    {
+        std::vector<float> samples(2 * 96000);
+        for (std::size_t i = 0; i < 96000; ++i) {
+            const double v = .5 * std::sin(static_cast<double>(i) * 2. * 3.14159265358979 * 110. / 48000.);
+            samples[2 * i] = samples[2 * i + 1] = static_cast<float>(v);
+        }
+        audio::WavWriter writer(wav, 48000, 2, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), 96000);
+    }
+    AudioImport import;
+    check(document->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, import), "popup test audio prepared");
+    auto audioEdit = dropAudio(*document->view().current(), 4, 0, "PopupPad", import);
+    check(audioEdit.refusal.empty() && document->ops().submit(std::move(audioEdit.ops)).ok && document->synchronise(),
+          "popup test audio clip dropped");
+    const auto beat = textproj::kPPQ, bar = textproj::kWhole;
+    constexpr std::int64_t midiClipId = 500;
+    {
+        OpRequest makeReturn, makeClip, makeNote, makeLoc;
+        makeReturn.opType = "track.create";
+        makeReturn.payload = {{"id", 6}, {"kind", "return"}, {"name", "A Reverb"}, {"index", 4}};
+        makeReturn.label = "Insert Return Track";
+        makeClip.opType = "clip.create";
+        makeClip.payload = {{"id", midiClipId}, {"track", 2}, {"kind", "midi"}, {"name", "Notes"}, {"pos", 0}, {"length", 2 * bar}};
+        makeClip.label = "Insert MIDI Clip";
+        makeNote.opType = "note.insert";
+        makeNote.payload = {{"clip", midiClipId}, {"note", 1}, {"start", beat / 4 + 30}, {"dur", beat}, {"key", 60}};
+        makeNote.label = "Insert Note";
+        makeLoc.opType = "marker.create";
+        makeLoc.payload = {{"id", 1}, {"pos", bar}, {"name", "1"}};
+        makeLoc.label = "Add Locator";
+        check(document->ops().submit(std::vector<OpRequest>{std::move(makeReturn), std::move(makeClip),
+                                                            std::move(makeNote), std::move(makeLoc)}).ok &&
+                  document->synchronise(),
+              "popup test return track, MIDI clip, note and locator created");
+    }
+    std::int64_t audioClipId = 0;
+    if (const auto snapshot = document->view().current())
+        if (const auto *track = snapshot->findTrack(4); track && !track->clips.empty())
+            audioClipId = track->clips.front()->id;
+    check(audioClipId != 0, "popup test audio clip id found");
+    if (audioClipId == 0)
+        return;
+
+    const auto pick = [](const juce::PopupMenu &menu, const juce::String &text) {
+        for (juce::PopupMenu::MenuItemIterator it(menu, true); it.next();)
+            if (it.getItem().text == text && it.getItem().action) {
+                it.getItem().action();
+                return true;
+            }
+        return false;
+    };
+    const auto findSub = [](const juce::PopupMenu &menu, const juce::String &text) -> const juce::PopupMenu * {
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (it.getItem().text == text && it.getItem().subMenu != nullptr)
+                return it.getItem().subMenu.get();
+        return nullptr;
+    };
+    const auto step = [&] { return document->ops().nextUndo() ? document->ops().nextUndo()->txnId : 0; };
+    const auto before = step();
+
+    // 1. Async menus, modal AlertWindows, Quantize Settings, and detached fade popups outliving AdiRootComponent.
+    {
+        auto root = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                       document->views(), document->sessionState(), "popup-lifetime");
+        root->afterEdit = [&] { document->synchronise(); };
+        root->arrangement.waveforms = &document->waveforms();
+        root->setSize(1440, 900);
+        root->frame();
+        root->frame();
+
+        MixerStrip *audioStrip = nullptr;
+        MixerStrip *returnStrip = nullptr;
+        for (const auto &strip : root->mixer.strips()) {
+            if (strip->track() == 4)
+                audioStrip = strip.get();
+            if (strip->kind() == "return" && returnStrip == nullptr)
+                returnStrip = strip.get();
+        }
+        check(audioStrip != nullptr && returnStrip != nullptr, "popup test locates audio and return mixer strips");
+        if (!audioStrip || !returnStrip)
+            return;
+
+        auto monitorMenu = audioStrip->monitorMenu();
+        auto sendMenu = returnStrip->sendMenuItems(0);
+        root->arrangement.selectedLocator = 1;
+        auto scrubMenu = root->arrangement.scrub.menu(0);
+        auto recQMenu = root->arrangement.headers.quantizeMenu(2, true);
+        auto playQMenu = root->arrangement.headers.quantizeMenu(2, false);
+
+        // Capture Quantize Settings content from Arrangement (ui_shell.cpp lambda).
+        std::unique_ptr<juce::Component> quantizeContent;
+        root->arrangement.selectClip(2, midiClipId);
+        root->frame();
+        root->clipView.onQuantizeSettings = [&](std::unique_ptr<juce::Component> content) {
+            quantizeContent = std::move(content);
+        };
+        check(root->command(AppCommands::QuantizeSettings) && quantizeContent != nullptr,
+              "Quantize Settings captures content for selected Arrangement MIDI clip");
+        root->clipView.onQuantizeSettings = {};
+
+        // Standalone AutoFadesPanel and FadeEditorPanel surviving past root teardown (simulating async CallOutBox cleanup).
+        auto detachedAutoFades = std::make_unique<AutoFadesPanel>(*root, std::nullopt);
+        auto detachedFadeEditor = std::make_unique<FadeEditorPanel>(*root, std::vector<std::int64_t>{audioClipId}, true);
+
+        // Close window / switch song: destroys AdiRootComponent and all children.
+        root.reset();
+
+        // Invoking async menu actions after close must neither crash (UAF) nor mutate the song.
+        check(pick(monitorMenu, "Keep Monitoring Latency in Recorded Audio"), "monitor menu action exists");
+        check(pick(sendMenu, "Enable Send"), "Enable Send menu action exists");
+        check(pick(sendMenu, "Enable All Sends"), "Enable All Sends menu action exists");
+        check(pick(scrubMenu, "Loop to Next Locator"), "Loop to Next Locator menu action exists");
+        check(pick(recQMenu, "Free") && pick(recQMenu, "1/8"), "Rec-Q menu actions exist");
+        check(pick(playQMenu, "Off") && pick(playQMenu, "1/4"), "Play-Q menu actions exist");
+
+        // Invoking Quantize Settings OK after close must neither crash nor mutate.
+        if (quantizeContent) {
+            juce::TextButton *ok = nullptr;
+            for (auto *child : quantizeContent->getChildren())
+                if (auto *button = dynamic_cast<juce::TextButton *>(child); button && button->getButtonText() == "OK")
+                    ok = button;
+            check(ok != nullptr, "Quantize Settings OK button found");
+            if (ok && ok->onClick)
+                ok->onClick();
+        }
+
+        // Detached AutoFadesPanel and FadeEditorPanel interactions after root dies must be safe no-ops.
+        detachedAutoFades->fadeInSwitch.setToggleState(true, juce::dontSendNotification);
+        if (detachedAutoFades->fadeInSwitch.onClick)
+            detachedAutoFades->fadeInSwitch.onClick();
+        detachedAutoFades->in.setText("20 ms", false);
+        if (detachedAutoFades->in.onFocusLost)
+            detachedAutoFades->in.onFocusLost();
+        if (detachedAutoFades->useSong.onClick)
+            detachedAutoFades->useSong.onClick();
+        detachedAutoFades->refresh();
+
+        detachedFadeEditor->setSide(false);
+        detachedFadeEditor->showCrossfade();
+        detachedFadeEditor->lengthBox.setText("15 ms", false);
+        if (detachedFadeEditor->lengthBox.onFocusLost)
+            detachedFadeEditor->lengthBox.onFocusLost();
+        if (detachedFadeEditor->savePreset.onClick)
+            detachedFadeEditor->savePreset.onClick();
+        (void)detachedFadeEditor->soundAt(100.f);
+        check(!detachedFadeEditor->done(), "FadeEditorPanel::done returns false after root closes");
+        check(step() == before, "none of the stale menus, dialogs or fade popups mutated the song after close");
+    }
+
+    // 2. When a desktop display exists (Windows, macOS, Linux/Xvfb), verify real CallOutBox / AlertWindow / DialogWindow / PopupMenu dismissal.
+    if (!juce::Desktop::getInstance().isHeadless() && !juce::Desktop::getInstance().getDisplays().displays.isEmpty()) {
+        UiPeerRoot host;
+        host.setSize(1440, 900);
+        host.setVisible(true);
+        host.addToDesktop(0);
+        auto root = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                       document->views(), document->sessionState(), "popup-desktop");
+        root->afterEdit = [&] { document->synchronise(); };
+        root->arrangement.waveforms = &document->waveforms();
+        root->setBounds(0, 0, 1440, 900);
+        host.addAndMakeVisible(*root);
+        root->frame();
+        root->frame();
+
+        root->arrangement.showAutoFades(std::nullopt);
+        juce::Component::SafePointer<AutoFadesPanel> af(root->arrangement.autoFadesPanel());
+        juce::Component::SafePointer<juce::CallOutBox> afBox(
+            af ? af->findParentComponentOfClass<juce::CallOutBox>() : nullptr);
+        check(af != nullptr && afBox != nullptr && afBox->isCurrentlyModal(), "Auto Fades launches modal CallOutBox");
+
+        root->arrangement.showFadeEditor({audioClipId}, true);
+        juce::Component::SafePointer<FadeEditorPanel> fe(root->arrangement.fadeEditorPanel());
+        juce::Component::SafePointer<juce::CallOutBox> feBox(
+            fe ? fe->findParentComponentOfClass<juce::CallOutBox>() : nullptr);
+        check(fe != nullptr && feBox != nullptr && feBox->isCurrentlyModal(), "Fade Editor launches modal CallOutBox");
+
+        // Open ArrangementView::enterFadeLength AlertWindow via clip fade context menu.
+        root->arrangement.selectClip(4, audioClipId);
+        root->frame();
+        const auto clipMenu = root->arrangement.contextMenuItems(false);
+        const auto *fadesSub = findSub(clipMenu, "Fades");
+        const auto *setFadesSub = fadesSub ? findSub(*fadesSub, "Set Fades") : nullptr;
+        const auto *sameLenSub = setFadesSub ? findSub(*setFadesSub, "Same Length") : nullptr;
+        check(sameLenSub != nullptr && pick(*sameLenSub, "Fade In"), "Set Fades > Same Length > Fade In opens AlertWindow");
+        juce::Component::SafePointer<juce::AlertWindow> fadePrompt(
+            dynamic_cast<juce::AlertWindow *>(juce::ModalComponentManager::getInstance()->getModalComponent(0)));
+        check(fadePrompt != nullptr, "fade length AlertWindow is modal");
+
+        // Open SampleEditor::chooseLoopLength AlertWindow via warp context menu (requires warped audio clip).
+        if (!root->state().clipView)
+            root->command(AppCommands::ToggleClipView);
+        root->frame();
+        check(root->clipView.typeField(ClipViewPanel::Field::SourceTempo, "120"),
+              "audio clip warped for SampleEditor loop-length prompt");
+        root->frame();
+        const auto desktopBefore = step();
+        const auto warpMenu = root->clipView.sample.warpContextMenu();
+        int chooseLoopItemId = 0;
+        for (juce::PopupMenu::MenuItemIterator it(warpMenu); it.next();)
+            if (it.getItem().text.contains("Different Loop Length"))
+                chooseLoopItemId = it.getItem().itemID;
+        check(chooseLoopItemId != 0 && root->clipView.sample.chooseWarpContextItem(chooseLoopItemId),
+              "SampleEditor opens warp loop length AlertWindow");
+        juce::Component::SafePointer<juce::AlertWindow> loopPrompt(
+            dynamic_cast<juce::AlertWindow *>(juce::ModalComponentManager::getInstance()->getModalComponent(0)));
+        check(loopPrompt != nullptr && loopPrompt != fadePrompt, "loop length AlertWindow is modal");
+
+        root->arrangement.selectClip(2, midiClipId);
+        root->frame();
+        check(root->command(AppCommands::QuantizeSettings), "Quantize Settings launches DialogWindow");
+        juce::Component::SafePointer<juce::DialogWindow> qDialog(
+            dynamic_cast<juce::DialogWindow *>(juce::ModalComponentManager::getInstance()->getModalComponent(0)));
+        check(qDialog != nullptr, "Quantize Settings DialogWindow is modal");
+
+        root->arrangement.projectViewMenu().showMenuAsync(
+            juce::PopupMenu::Options{}.withTargetComponent(&root->namesBar.show));
+
+        // Destroy root while CallOutBoxes, AlertWindows, DialogWindow, and projectViewMenu are all open.
+        host.removeChildComponent(root.get());
+        root.reset();
+        host.removeFromDesktop();
+
+        check(!afBox || (!afBox->isCurrentlyModal() && !afBox->isVisible()),
+              "Auto Fades CallOutBox is dismissed on close");
+        check(!feBox || (!feBox->isCurrentlyModal() && !feBox->isVisible()),
+              "Fade Editor CallOutBox is dismissed on close");
+        check(fadePrompt == nullptr, "fade length AlertWindow is dismissed when root closes");
+        check(loopPrompt == nullptr, "loop length AlertWindow is dismissed when root closes");
+        check(qDialog == nullptr, "Quantize Settings DialogWindow is closed synchronously on close");
+        if (af) {
+            af->fadeInSwitch.setToggleState(true, juce::dontSendNotification);
+            if (af->fadeInSwitch.onClick)
+                af->fadeInSwitch.onClick();
+            af->refresh();
+        }
+        if (fe) {
+            (void)fe->done();
+            (void)fe->soundAt(100.f);
+        }
+        check(juce::ModalComponentManager::getInstance()->getNumModalComponents() == 0,
+              "no modal popup remains active after root closes");
+        check(step() == desktopBefore, "dismissed desktop popups left the song untouched");
+    }
+}
 void diagnosticLogFollowsPrivacy(const std::filesystem::path &dir) {
     const auto data = dir / "diagnostic-data";
     const auto logs = data / "diagnostic-logs";
@@ -41687,6 +41938,14 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--hosted-editor-wake-only") {
         hostedEditorKeepsDeviceAwake(commands, temp.path());
         std::printf("%d checks, %d failures (hosted editor wake)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--popup-lifetime-only") {
+        popupLifetimeOnClose(commands, temp.path());
+#if JUCE_LOG_ASSERTIONS
+        check(assertions.count() == 0, ("no JUCE assertion in the run; the last: " + assertions.last().toStdString()).c_str());
+#endif
+        std::printf("%d checks, %d failures (popup lifetime)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--appearance-settings-only") {
@@ -46108,6 +46367,7 @@ int main(int argc, char **argv) {
     trace("discardUneditedUntitled", [&] { discardUneditedUntitled(temp.path()); });
     trace("unicodeProjectRetention", [&] { unicodeProjectRetention(temp.path()); });
     trace("windowTeardownRunsTimers", [&] { windowTeardownRunsTimers(); });
+    trace("popupLifetimeOnClose", [&] { popupLifetimeOnClose(commands, temp.path()); });
     trace("paintHygiene", [&] { paintHygiene(commands, temp.path()); });
 #if JUCE_LOG_ASSERTIONS
     check(assertions.count() == 0, ("no JUCE assertion in the run; the last: " + assertions.last().toStdString()).c_str());

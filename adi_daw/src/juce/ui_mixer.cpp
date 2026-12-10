@@ -1469,7 +1469,10 @@ juce::PopupMenu MixerStrip::monitorMenu() {
         return menu;
     const bool on = t->recording.keepMonitoringLatency;
     menu.addItem("Keep Monitoring Latency in Recorded Audio", true, on,
-                 [this, id = track_, on] { panel_.root.setKeepMonitoringLatency(id, !on); });
+                 [safe = SafePointer<MixerStrip>(this), id = track_, on] {
+                     if (safe && safe->track_ == id)
+                         safe->panel_.root.setKeepMonitoringLatency(id, !on);
+                 });
     return menu;
 }
 juce::String MixerStrip::audioDestinationLabel(const engine::TrackNode &destination) const {
@@ -2129,10 +2132,18 @@ juce::PopupMenu MixerStrip::sendMenuItems(std::size_t index) {
     if (index >= sends_.size() || index >= returns_.size())
         return m;
     const bool on = sendOn(index);
-    m.addItem("Enable Send", true, on, [this, index, on] { enableSend(index, !on); });
+    const SafePointer<MixerStrip> safe(this);
+    const auto id = track_;
+    m.addItem("Enable Send", true, on, [safe, id, index, on] {
+        if (safe && safe->track_ == id)
+            safe->enableSend(index, !on);
+    });
     // A return's sends start off; Live's menu also switches them all on at once (§18.4).
     if (kind_ == "return")
-        m.addItem("Enable All Sends", [this] { enableAllSends(); });
+        m.addItem("Enable All Sends", [safe, id] {
+            if (safe && safe->track_ == id)
+                safe->enableAllSends();
+        });
     // Where this send taps its track (ADR-0245 d10; DF-W33): Live's three, the one it uses ticked.
     if (const auto current = panel_.root.current()) {
         m.addSeparator();
@@ -2142,8 +2153,8 @@ juce::PopupMenu MixerStrip::sendMenuItems(std::size_t index) {
                                   std::pair{"Post FX", IndividualSendTap::PostFx},
                                   std::pair{"Post Mixer", IndividualSendTap::PostMixer}}) {
             const IndividualSendTap which = place.second;
-            m.addItem(place.first, true, tap == which, [safe = SafePointer<MixerStrip>(this), index, which] {
-                if (safe)
+            m.addItem(place.first, true, tap == which, [safe, id, index, which] {
+                if (safe && safe->track_ == id)
                     safe->chooseSendTap(index, which);
             });
         }

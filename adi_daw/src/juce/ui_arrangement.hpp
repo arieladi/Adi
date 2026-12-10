@@ -982,7 +982,7 @@ class AutoFadesPanel final : public juce::Component {
     juce::TextButton useSong{"Use the song's Auto Fades"}; // a track's box only
 
   private:
-    AdiRootComponent &root_;
+    juce::Component::SafePointer<AdiRootComponent> root_;
     std::optional<std::int64_t> track_;
     AutoFadeSettings settings_;
     bool own_ = false;
@@ -1083,7 +1083,7 @@ class FadeEditorPanel final : public juce::Component {
         std::int64_t earlier = 0, later = 0;
         Ramp window;
     };
-    AdiRootComponent &root_;
+    juce::Component::SafePointer<AdiRootComponent> root_;
     std::vector<std::int64_t> clips_;
     std::int64_t pointer_ = 0;
     bool in_ = true, crossfade_ = false;
@@ -1185,6 +1185,8 @@ class FadeEditorPanel final : public juce::Component {
 class ArrangementView final : public juce::Component {
   public:
     explicit ArrangementView(AdiRootComponent &);
+    ~ArrangementView() override;
+    void dismissPopups();
     void resized() override;
     void paint(juce::Graphics &) override;
     // Under the bar over the track names, Live's Set Locator, Previous and Next Locator buttons (Live 12
@@ -1433,6 +1435,7 @@ class ArrangementView final : public juce::Component {
     std::unique_ptr<AutoFadesPanel> heldAutoFades_;
     juce::Component::SafePointer<FadeEditorPanel> fadeEditor_;
     std::unique_ptr<FadeEditorPanel> heldFadeEditor_;
+    juce::Component::SafePointer<juce::AlertWindow> fadeLengthPrompt_;
     friend class ArrangementCanvas;
     juce::Rectangle<int> elapsedTimeRulerBounds() const noexcept;
     bool assignColourToClips(std::int64_t track, bool grouped);
