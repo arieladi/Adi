@@ -56,6 +56,7 @@
 - SC-618 — Skipped. Opening a new automation lane from a mixer control. Test not run.
 - SC-619 — Skipped. The one-block return feedback path from ADR-0283 d16 needs the reserved mixer.cpp. Test not run.
 - SC-622 — Skipped. The inactive group’s meter requires the signal before gain in the reserved mixer.cpp. Test not run.
+- SC-623 — Skipped. Main’s Edit Info Text needs the RE-03 property and a migration in the reserved store.cpp. The existing command only edits locator notes. Test not run.
 - SC-624 — Deferred (>100 product lines estimated). Main and Cue need saved output width, active mono channel choices and stereo-to-mono rendering for reference audio, click and preview. Test not run.
 - SC-628 — Deferred (>100 product lines estimated). Ext. Out needs per-track hardware buses, channel mapping and saved routing. ADR-0283 d11 removes No Output when the chooser is complete. Test not run.
 - SC-629 — Deferred (>100 product lines estimated). Same single-output requirement as SC-624. Adding menu entries alone would lose the right channel and leave Cue preview on a stereo pair. Test not run.
