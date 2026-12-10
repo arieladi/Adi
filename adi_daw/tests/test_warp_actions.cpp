@@ -421,6 +421,16 @@ void warpFromHere() {
     };
     const auto before=map();
     if(before.size()!=4){check(false,"Warp From Here fixture has both interior anchors");return;}
+    History markerHistory(*f.store);
+    const auto inserted = markerHistory.nextUndo();
+    check(inserted && inserted->label == "Insert Warp Marker(s)", "SC-527: inserting a Warp marker names the undo step");
+    auto moved = before[1];
+    ++moved.tick;
+    if (!apply(f, clip_edit::prepareWarpMarkerEdit(*f.store, 7, clip_edit::WarpMarkerChange::Move, moved, 48000),
+               "move the interior Warp marker")) return;
+    const auto movedStep = markerHistory.nextUndo();
+    check(movedStep && movedStep->label == "Move Warp Marker(s)", "SC-527: moving a Warp marker names the undo step");
+    if (!markerHistory.undo().ok) { check(false, "restore the Warp marker before inferring the map"); return; }
     // The already-detected file onsets remain usable when the media goes offline.
     f.store->db().exec("UPDATE media_files SET rel_path='unavailable.wav',abs_path_hint=NULL,missing=1 WHERE id=8");
     const std::array<std::uint64_t,10> onsets{100,4410,14553,18963,23373,27783,32193,36603,41013,44100};

@@ -531,7 +531,7 @@ clip_edit::PreparedEdit prepareCompTake(Store& store, const EditScope& scope,
         copy["row"]["lane_id"] = nullptr;
         detail::PlacementBatch batch;
         batch.incoming.push_back(std::move(copy));
-        return detail::prepareCaptured(store, scope, std::move(batch), compOptions, ids, "Comp Take",&time);
+        return detail::prepareCaptured(store, scope, std::move(batch), compOptions, ids, "Copy Selection to Main Lane",&time);
     } catch (const std::exception& error) {
         clip_edit::PreparedEdit result;
         result.error = error.what();

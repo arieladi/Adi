@@ -2565,7 +2565,7 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     };
     typeSignature("3/4");
     check(!bar.fieldEditor.isVisible() && meterOf(0) == "3/4" && bar.signature.text == "3 / 4" &&
-              submitter.nextUndo()->label == "Edit Time Signature",
+              submitter.nextUndo()->label == R"(Change "Time Signature Numerator")",
           "3/4 typed: the start's signature, one step, and the field shows it");
     render("adi-signature-field.png");
     bar.signature.onClick();
@@ -2599,7 +2599,7 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     };
     typeTempo("128");
     check(bar.editing() == nullptr && std::abs(root.bpm() - 128) < 1e-9 && bar.tempo.text == "128.00" &&
-              submitter.nextUndo()->label == "Change Tempo",
+              submitter.nextUndo()->label == R"(Change "Song Tempo")",
           "128 typed: the start's tempo, one step, and the field shows it");
     render("adi-tempo-field.png");
     bar.tempo.onClick();
@@ -2991,7 +2991,7 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     check(tempoMatches(bpm(), 120) && !submitter.canUndo(), "dragging tempo has not written an undo step");
     release(bar.tempo, 0, 8.f);
     check(tempoMatches(bpm(), 122) && bar.editing() == nullptr && submitter.nextUndo() &&
-              submitter.nextUndo()->label == "Change Tempo",
+              submitter.nextUndo()->label == R"(Change "Song Tempo")",
           "an eight-point coarse drag adds 2 BPM and leaves no text editor");
     root.command(AppCommands::Undo);
     check(tempoMatches(bpm(), 120) && !submitter.canUndo(), "one undo restores the whole tempo drag");
@@ -3274,7 +3274,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
     // A typed value passes the knob's 0.01 dB step from its -70 dB foot, which an FMA rounds once
     // (Apple Clang on arm64) and two roundings do not: -12 within a hair, not to the bit.
     check(route != nullptr && std::abs(route->gainDb + 12.0) < 1.e-9 && a.getTextFromValue(a.getValue()) == "-12" &&
-              submitter.nextUndo() && submitter.nextUndo()->label == "Change Send Level" &&
+              submitter.nextUndo() && submitter.nextUndo()->label == "Change \"A-Reverb\"" &&
               submitter.nextUndo()->opCount == 2,
           "3 Audio's send A at -12 dB: a new row and its level, one step");
     check(root.command(AppCommands::Undo), "undo");
@@ -3521,7 +3521,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                 column->sendKnobs()[1]->setValue(-6, juce::sendNotificationSync);
                 root.frame();
                 const auto *sendB = findSend(root.reader().sends(), 3, 6);
-                check(sendB != nullptr && sendB->id == highest + 1 && submitter.nextUndo()->label == "Change Send Level" &&
+                check(sendB != nullptr && sendB->id == highest + 1 && submitter.nextUndo()->label == "Change \"B-Delay\"" &&
                           submitter.nextUndo()->opCount == 2,
                       "the row gone, the knob commits 3 Audio's send B with the id after the highest, one step");
                 check(root.command(AppCommands::Undo), "undo");
@@ -9297,6 +9297,8 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     const auto tracksBefore = root.reader().tracks().size();
     selection.track = 0;
     const auto onNew = doubleClick();
+    const auto *fileTrack = onNew.clip ? root.reader().findTrack(onNew.clip->trackId) : nullptr;
+    check(fileTrack && fileTrack->name == "Scale", "a MIDI file imported below the tracks names its new track");
     check(onNew.clip && onNew.clip->trackId != 2 && onNew.clip->name == "Scale" && count() == 2 &&
               root.reader().tracks().size() == tracksBefore + 1,
           "with no MIDI track selected, the double-click imports the file on a new MIDI track");
@@ -17343,7 +17345,7 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
         check(panel.titleMenu().getNumItems() == 4 && panel.chooseTitleItem(1),
               "the title's menu: Rename, Color, Arrange Clip View Panels Automatically and Fold; Rename opens the name for typing");
         check(panel.typeField(ClipViewPanel::Field::Name, "  Verse A ") && edited().name == "Verse A" && another().name == "Verse A" &&
-                  submitter.nextUndo()->label == "Rename Clip" && submitter.nextUndo()->opCount == 2 && panel.readings().title == "2 MIDI Clips",
+                  submitter.nextUndo()->label == "Change Value" && submitter.nextUndo()->opCount == 2 && panel.readings().title == "2 MIDI Clips",
               "a name typed names both shown clips, without the spaces at its ends: one undo step");
         const auto renamed = submitter.nextUndo()->txnId;
         check(panel.rename("Verse A") && submitter.nextUndo()->txnId == renamed, "the same name again writes nothing");
@@ -17500,7 +17502,7 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
     canvas.mouseUp(dragAt(canvas, {x(bar) + 6, barOf(1)}, {x(bar) + 6, lane(3)}));
     root.frame();
     check(trackOf(11) == 2 && root.reader().findTrack(2)->clips.front()->posTicks == bar &&
-              submitter.nextUndo()->label == "Move Clip" && submitter.nextUndo()->opCount == 1 &&
+              submitter.nextUndo()->label == "Drop Clip(s)" && submitter.nextUndo()->opCount == 1 &&
               geo.selection.track == 2 && geo.selection.clip == 11,
           "released, the clip is on 2 MIDI at bar 2, one undo step, and the selection follows it");
     // Back up to 1 MIDI and a bar later: track and time in one step.
@@ -18157,7 +18159,7 @@ void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
         canvas.mouseUp(dragAt(canvas, grab, drop));
         root.frame();
         check(along && clipOf(1)->posTicks == 2 * bar && clipOf(3)->posTicks == 2 * bar && clipOf(2)->posTicks == bar &&
-                  submitter.nextUndo()->label == "Move Clips",
+                  submitter.nextUndo()->label == "Drop Clip(s)",
               "track 3's clip dragged a bar later by its bar, track 1's picked: both move a bar, one step");
         check(root.command(AppCommands::Undo), "undo");
         root.frame();
@@ -18197,7 +18199,7 @@ void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
             return out;
         };
         check(onTrack(1).empty() && onTrack(2) == std::vector<std::int64_t>{11} && onTrack(3) == std::vector<std::int64_t>{12} &&
-                  submitter.nextUndo()->label == "Move Clips" && geo.selection.track == 3,
+                  submitter.nextUndo()->label == "Drop Clip(s)" && geo.selection.track == 3,
               "both a row down: track 1's on track 2, track 2's on track 3, one step; 13, which 12 now covers whole, "
               "goes, as in Live (DF-W28); the selection follows the one dragged");
         // DF-W28: a clip moved partly over another of its new track cuts the covered part off; one Undo puts
@@ -20696,7 +20698,7 @@ void clipGrabArea(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     const auto *moved = root.reader().findTrack(2);
     check(moved != nullptr && moved->clips.size() == 1 && moved->clips.front()->posTicks == 2 * bar &&
-              document->ops().nextUndo() && document->ops().nextUndo()->label == "Move Clip",
+              document->ops().nextUndo() && document->ops().nextUndo()->label == "Drop Clip(s)",
           "a drag from the top of the clip moves it by a bar, one step");
     // The resize cursor at the clip's right edge: in the grab area, not below it.
     const auto edge = static_cast<float>(geo.x(6 * bar) - 2);
@@ -28748,9 +28750,13 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     {
         auto *window = dynamic_cast<juce::DocumentWindow *>(host.window(key3));
         const auto *track = root.reader().findTrack(2);
-        check(window != nullptr && track != nullptr && window->getName() == juce::String(shownName(root.arrangement.geometry, root.reader(), track->id) + "/UI knobs") &&
+        check(window != nullptr && track != nullptr && window->getName() == "UI knobs/" + juce::String(shownName(root.arrangement.geometry, root.reader(), track->id)) &&
                   !window->isResizable() && window->getContentComponentBorder().addedTo(host.content(key3)->getBounds()).getWidth() == window->getWidth(),
-              "its window is titled track/device, fits the plug-in, and does not resize");
+              "SC-654: the window title gives the plug-in then its track");
+        check(root.submitEdit("track.rename", {{"id", 2}, {"name", "Bass"}}, "Rename Track"),
+              "SC-654: rename the track while its plug-in editor is open");
+        refresh();
+        check(window && window->getName() == "UI knobs/Bass", "SC-654: the open editor follows its track rename");
     }
     // SC-321: the frame clock firing while the editor is destroyed (a plug-in pumping messages as its
     // editor closes) never reaches the freed editor.
@@ -28768,6 +28774,15 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
           "a frame that fires while the editor is destroyed never calls into it (SC-321)");
     check(completedClosures == beforeReentrantClose + 1,
           "ADR-0269 d8: reentrant native teardown completes the window's state exactly once");
+    // The second editor has no saved position, and the first editor has been moved.
+    check(root.togglePluginWindow(3, false), "SC-653: reopen the first editor");
+    auto *firstEditor = host.window(key3);
+    if (firstEditor) firstEditor->setTopLeftPosition(130, 85);
+    check(root.togglePluginWindow(5, true) && host.window(key5) &&
+              host.window(key5)->getPosition() == juce::Point<int>(137, 97),
+          "SC-653: a second new editor opens seven pixels right and twelve down from the first");
+    host.close(key5);
+    host.close(key3);
     // SC-328: a plug-in that can be resized has a window resized from its edges, the plug-in following.
     editorResizable = true;
     check(root.togglePluginWindow(3, false) && host.contains(key3), "a resizable plug-in's window opens");
@@ -33178,7 +33193,7 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
             auto &send = *three->sendKnobs()[0];
             const auto floor = send.getValue();
             drag(send, {0, -30});
-            check(send.getValue() > floor && root.undoTitle(false) == "Undo Change Send Level",
+            check(send.getValue() > floor && root.undoTitle(false) == "Undo Change \"A-Reverb\"",
                   "the Send A box dragged up rises, one step");
             check(root.command(AppCommands::Undo), "undo the send");
         }
@@ -33799,7 +33814,7 @@ void firstSendDragHeard(AppCommands &commands, const std::filesystem::path &dir)
     knob->onDragEnd();
     root.frame();
     check(!document->mixerDragging() && opCount() == before + 1 && std::abs(gainDb()) < 1e-6 &&
-              root.undoTitle(false) == "Undo Change Send Level",
+              root.undoTitle(false) == "Undo Change \"A-Return\"",
           "released: one op, one undo step, at the level let go");
     check(heard() > base * 1.5, "and heard where it was let go");
     check(root.command(AppCommands::Undo) && document->synchronise() && gainDb() == kSendSilenceDb &&
@@ -33810,6 +33825,18 @@ void firstSendDragHeard(AppCommands &commands, const std::filesystem::path &dir)
     root.frame();
     check(routes() == routesBefore && root.reader().findTrack(made) == nullptr,
           "the next Undo takes the return and its sends away together");
+    const bool first = root.command(AppCommands::InsertReturnTrack);
+    const auto firstReturn = root.arrangement.geometry.selection.track;
+    const bool second = root.command(AppCommands::InsertReturnTrack);
+    const auto lastReturn = root.arrangement.geometry.selection.track;
+    root.arrangement.geometry.selection.track = firstReturn;
+    const bool middle = root.command(AppCommands::InsertReturnTrack);
+    root.frame();
+    const auto *inserted = root.reader().findTrack(root.arrangement.geometry.selection.track);
+    const auto *last = root.reader().findTrack(lastReturn);
+    check(first && second && middle && inserted && last && inserted->indexInParent < last->indexInParent &&
+              inserted->name == "B Return" && last->name == "C Return",
+          "SC-620: Insert Return Track follows the selected return and selects the newly lettered return");
     document->release();
 }
 // AU-01: Automation Mode in the Arrangement. Click the line to add a breakpoint and click an existing
@@ -34112,7 +34139,7 @@ void automationFollowsControl(AppCommands &commands, const std::filesystem::path
           "SC-458: the first edit of a new send commits its level");
     check(send != nullptr && root.automationTarget(track) == sendTarget(send->id, {}),
           "SC-458: the newly committed send selects its real routing lane");
-    check(root.undoTitle(false) == "Undo Change Send Level" && current->automationLanes.empty(),
+    check(root.undoTitle(false) == "Undo Change \"A-Touch Return\"" && current->automationLanes.empty(),
           "SC-458: selecting the send's lane is just the ordinary level edit: one undo step, no lane written");
 }
 void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
@@ -43530,7 +43557,7 @@ int main(int argc, char **argv) {
                   value(document->store(), "SELECT name FROM tracks WHERE id=3") == "# Audio" &&
                   headers.renaming() == 0 && !headers.editor.isVisible(),
               "Esc cancels and leaves the name as it was");
-        check(integrated.undoTitle(false) == "Undo Rename Track",
+        check(integrated.undoTitle(false) == "Undo Change \"Track Name\"",
               "a rename is one named undo step");
         check(integrated.command(AppCommands::Undo) &&
                   value(document->store(), "SELECT name FROM tracks WHERE id=2") == "Track",
@@ -43548,7 +43575,7 @@ int main(int argc, char **argv) {
         integrated.frame();
         {
             // walk-B B14: Rename on a selected clip, as Live (manual 6.9): Ctrl/Cmd+R and the clip's menu
-            // edit the clip's name in its title bar, one "Rename Clip" step; with a track's header
+            // edit the clip's name in its title bar, one "Change Value" step; with a track's header
             // selected (no clip), Ctrl/Cmd+R renames the track as before.
             auto &canvas = arrangement.canvas;
             const auto clipName = [&] { return value(document->store(), "SELECT name FROM clips WHERE id=1"); };
@@ -43566,8 +43593,8 @@ int main(int argc, char **argv) {
             canvas.clipEditor.setText("Take A", false);
             check(canvas.clipEditor.keyPressed(juce::KeyPress(juce::KeyPress::returnKey)) && clipName() == "Take A" &&
                       canvas.renamingClip() == 0 && !canvas.clipEditor.isVisible() &&
-                      integrated.undoTitle(false) == "Undo Rename Clip",
-                  "Enter commits it: one Rename Clip step");
+                      integrated.undoTitle(false) == "Undo Change Value",
+                  "Enter commits the clip rename as one Change Value step");
             check(integrated.command(AppCommands::Undo) && clipName() == "Rendered clip", "and undo restores the name");
             check(integrated.command(AppCommands::RenameTrack) && canvas.renamingClip() == 1, "Rename again");
             canvas.clipEditor.setText("Gone", false);
@@ -43852,8 +43879,8 @@ int main(int argc, char **argv) {
                 const auto *moved = clipAt();
                 check(clipTrack != 0 && previewed && moved != nullptr && moved->posTicks % gridTicks == 0 &&
                           std::llabs(moved->posTicks - expected) <= gridTicks &&
-                          geo.selection.start == moved->posTicks && integrated.undoTitle(false) == "Undo Move Clip",
-                      "dragging a clip's bar moves it, to the grid, as one undo step named Move Clip");
+                          geo.selection.start == moved->posTicks && integrated.undoTitle(false) == "Undo Drop Clip(s)",
+                      "dragging a clip's bar moves it, to the grid, as one undo step named Drop Clip(s)");
                 const bool movedBack = integrated.command(AppCommands::Undo);
                 integrated.frame();
                 check(movedBack && clipAt() != nullptr && clipAt()->posTicks == pos0, "and Undo puts it back");
@@ -43920,7 +43947,7 @@ int main(int argc, char **argv) {
                     integrated.frame();
                     check(nudged && clipAt() != nullptr && clipAt()->posTicks == pos0 + step &&
                               sel.start == pos0 + step && sel.clip == 1 &&
-                              integrated.undoTitle(false) == "Undo Move Clip",
+                              integrated.undoTitle(false) == "Undo Nudge Clip(s)",
                           "Right moves the selected clip to the next grid line, one undo step");
                     const bool unNudged = integrated.command(AppCommands::Undo);
                     integrated.frame();

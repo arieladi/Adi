@@ -1578,6 +1578,9 @@ void dropDeviceOnNewTrack(const std::filesystem::path &dir) {
         const auto selected = document->sessionState().selection();
         const auto current = document->view().current();
         const auto *track = current->findTrack(selected.track);
+        if (plugin.subtype == "instrument")
+            check(loaded && track && track->name == "# " + plugin.name,
+                  "loading an instrument gives its new MIDI track the numbered instrument name");
         const auto *firstReturn = current->findTrack(6);
         const std::string_view expectedKind = std::string_view(subtype) == "effect" ? "audio" : "midi";
         check(loaded && tracks() == before + 1 && track != nullptr && track->kind == expectedKind &&
@@ -2823,12 +2826,24 @@ void deviceDefaultPresets(const std::filesystem::path &dir) {
                resolved.entries[1].id == second && !resolved.entries[1].missing;
     };
 
+    const auto *plugIn = source->session().instanceFor(original->id);
+    const double factoryCutoff = plugIn->getParam("cutoff").normalized;
+    check(source->parameterGesture(original->id, "cutoff", ParamEventKind::Begin, factoryCutoff) &&
+              source->parameterGesture(original->id, "cutoff", ParamEventKind::Value, .875) &&
+              source->parameterGesture(original->id, "cutoff", ParamEventKind::End, .875),
+          "SC-649: change the source plug-in before saving its panel default");
     const auto beforePlugIn = head(*target);
     const bool loaded = savePanel(Payload::array({"gain", "cutoff"})) && target->loadPlugin(plugin, audioTrack);
     const auto configured = shownPanel(audioTrack);
     check(loaded && configured && configured->configured && hasControls(*configured, "gain", "cutoff"),
           "SC-299: a new plug-in shows the saved controls in the authored order");
+    const auto fileDefault = preset::readDefault(library, {plugin.format, plugin.uid, {}});
+    check(fileDefault && fileDefault->parameters.empty() && fileDefault->state.empty() && fileDefault->panel,
+          "SC-649: the plug-in default file contains only its panel configuration");
     if (loaded) {
+        const auto fresh = panelOn(*target, audioTrack, plugin.uid);
+        check(fresh && target->session().instanceFor(fresh->id)->getParam("cutoff").normalized == factoryCutoff,
+              "SC-649: loading a new plug-in keeps its factory cutoff");
         const bool undone = target->ops().undo().ok && target->synchronise();
         target->tick(0);
         check(undone && head(*target) == beforePlugIn && !panelOn(*target, audioTrack, plugin.uid),
@@ -2841,6 +2856,19 @@ void deviceDefaultPresets(const std::filesystem::path &dir) {
           "SC-299: saving an explicitly empty default keeps the next plug-in panel empty");
 
     const bool reset = savePanel(nullptr) && target->loadPlugin(plugin, otherAudioTrack);
+    // Older defaults included sound settings. Preserve only their control layout on insertion.
+    if (!fileDefault)
+        return;
+    auto legacy = *fileDefault;
+    legacy.parameters["cutoff"] = .125;
+    legacy.state["chunk"] = {std::byte{42}};
+    (void)preset::writeDefault(library, legacy);
+    check(target->loadPlugin(plugin, 0), "SC-649: read a pre-existing plug-in default");
+    const auto fromLegacy = panelOn(*target, target->sessionState().selection().track, plugin.uid);
+    check(fromLegacy && target->session().instanceFor(fromLegacy->id)->getParam("cutoff").normalized == factoryCutoff &&
+              target->store().db().execAndGet("SELECT count(*) FROM plugin_state WHERE device_id=" +
+                                              std::to_string(fromLegacy->id)).getInt() == 0,
+          "SC-649: earlier plug-in defaults cannot restore an edited parameter or state stream");
     const auto automatic = shownPanel(otherAudioTrack);
     check(reset && automatic && !automatic->configured && hasControls(*automatic, "cutoff", "gain"),
           "SC-299: saving an unconfigured panel restores the automatic controls in plug-in order");
@@ -2910,7 +2938,9 @@ void mixSurfacePublication(const std::filesystem::path &file) {
         check(panelOf(3)->instance == firstStamp && panelOf(4)->instance == missing->instance,
               "Mix View: a fresh value publication does not remint loaded or missing instance stamps");
         check(document->deviceAction("device.rename", {{"id", 3}, {"name", "Renamed controls"}}) &&
-                  document->deviceAction("device.setEnabled", {{"id", 3}, {"enabled", false}}) &&
+                  document->ops().nextUndo() && document->ops().nextUndo()->label == "Change \"Device Name\"",
+              "SC-529: renaming a device records Live's Undo label");
+        check(document->deviceAction("device.setEnabled", {{"id", 3}, {"enabled", false}}) &&
                   document->deviceAction("device.move", {{"id", 3}, {"chain", 3}, {"ord", -1}}),
               "Mix View: rename, bypass and reorder use existing document operations");
         check(panelOf(3)->instance == firstStamp && panelOf(3)->available && !panelOf(3)->enabled &&

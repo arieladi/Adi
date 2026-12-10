@@ -5117,7 +5117,7 @@ bool TrackHeaderList::commitRename() {
     const auto text = renamedTrackName(*t, editor.getText().toStdString());
     if (t->name == text)
         return true;
-    return view.root.submitEdit("track.rename", {{"id", id}, {"name", text}}, "Rename Track");
+    return view.root.submitEdit("track.rename", {{"id", id}, {"name", text}}, "Change \"Track Name\"");
 }
 void TrackHeaderList::endRename() {
     renaming_ = 0;
@@ -8614,7 +8614,7 @@ bool ArrangementCanvas::commitClipRename() {
     for (const auto &t : now->tracks)
         for (const auto &c : t->clips)
             if (c->id == id)
-                return c->name == text || view.root.submitEdit("clip.setName", {{"id", id}, {"name", text}}, "Rename Clip");
+                return c->name == text || view.root.submitEdit("clip.setName", {{"id", id}, {"name", text}}, "Change Value");
     return false; // gone while it was being renamed
 }
 void ArrangementCanvas::endClipRename() {
@@ -10873,7 +10873,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
             }
         } else if (to != from || across) {
             if (!copy) {
-                if (view.root.placeClips({{clip, track, to}}, "Move Clip"))
+                if (view.root.placeClips({{clip, track, to}}, "Drop Clip(s)"))
                     selectPlacedClips(clip);
             } else if (const auto copies = view.root.copyClips({{clip, track, to}}, "Copy Clip"); !copies.empty()) {
                 view.geometry.selection.clip = copies.front();
@@ -12038,7 +12038,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         }
         for (auto &clip : clips)
             clip.position += delta;
-        if (view.root.placeClips(clips, "Move Clips")) {
+        if (view.root.placeClips(clips, "Nudge Clip(s)")) {
             selectPlacedClips(sel.clip);
             view.changed();
             announce(view.root.selectionText());
@@ -12053,7 +12053,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
                 if (c->id == sel.clip) {
                     const auto id = c->id, from = c->posTicks;
                     const auto target = geo.nextGridLine(from, forward);
-                    if (target != from && view.root.placeClips({{id, sel.track, target}}, "Move Clip")) {
+                    if (target != from && view.root.placeClips({{id, sel.track, target}}, "Nudge Clip(s)")) {
                         selectPlacedClips(id);
                         view.changed();
                         announce(view.root.selectionText());

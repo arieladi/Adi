@@ -168,20 +168,20 @@ inline MeterEdit setMeterAt(const std::vector<textproj::Meter> &meters, std::int
     for (std::size_t i = 1; i < meters.size(); ++i)
         if (meters[i].start_ticks <= at)
             in = i;
-    if (in != 0)
-        return editMeter(meters, meters[in].start_ticks, text);
     MeterEdit edit;
     const auto value = parseMeter(text);
     if (!value) {
         edit.refusal = meter_edits_detail::kTypeOne;
         return edit;
     }
-    const MeterValue now = meters.empty() ? MeterValue{} : MeterValue{meters[0].numerator, meters[0].denominator};
+    const MeterValue now = meters.empty() ? MeterValue{} : MeterValue{meters[in].numerator, meters[in].denominator};
     if (*value == now)
         return edit;
-    if (startStored)
-        edit.ops.push_back(meter_edits_detail::remove(0, "Edit Time Signature"));
-    edit.ops.push_back(meter_edits_detail::insert(0, *value, "Edit Time Signature"));
+    const auto pos = in == 0 ? 0 : meters[in].start_ticks;
+    const auto *label = now.denominator == value->denominator ? R"(Change "Time Signature Numerator")" : "Edit Time Signature";
+    if (in != 0 || startStored)
+        edit.ops.push_back(meter_edits_detail::remove(pos, label));
+    edit.ops.push_back(meter_edits_detail::insert(pos, *value, label));
     return edit;
 }
 // The start's signature is surely stored when it is not the implicit 4/4.

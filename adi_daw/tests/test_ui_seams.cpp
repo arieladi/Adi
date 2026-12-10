@@ -1122,7 +1122,7 @@ void sendsAsBatches() {
           "a new send: the row, then its level");
     check(edit.ops.size() == 2 && edit.ops[0].payload["id"] == 501, "its id is one past the highest routing id, past the sidechain's");
     check(sub.submit(std::move(edit.ops)).ok && sub.nextUndo() && sub.nextUndo()->opCount == 2 &&
-              sub.nextUndo()->label == "Change Send Level",
+              sub.nextUndo()->label == "Change \"A-Reverb\"",
           "one undo step, named");
     const auto* send = ui::findSend(view.current()->sends, 2, 10);
     check(send != nullptr && send->gainDb == -12.0 && send->enabled && !send->preFader &&
@@ -1150,7 +1150,8 @@ void sendsAsBatches() {
     auto second = ui::setSend(*view.current(), 3, 11, -6);
     check(second.ops.size() == 2 && second.ops[0].payload["id"] == first + 1 && sub.submit(std::move(second.ops)).ok &&
               ui::findSend(view.current()->sends, 3, 11) != nullptr &&
-              ui::findSend(view.current()->sends, 3, 11)->gainDb == -6.0,
+              ui::findSend(view.current()->sends, 3, 11)->gainDb == -6.0 &&
+              sub.nextUndo() && sub.nextUndo()->label == "Change \"B-Delay\"",
           "the group's send B: a row with the next id");
 
     // A return's send: off until Enable Send, which makes the row fully down; Enable Send again
@@ -1683,7 +1684,7 @@ void rangeEditsAsBatches() {
           "no clip left to act on: refused, with the reason");
     // Dragged together (§6.7): each keeps its track, by the same offset; none before the start.
     auto later = ui::moveClips(view.current()->tracks, {1, 3}, bar);
-    check(later.ops.size() == 2 && later.ops[0].label == "Move Clips" && later.ops[0].payload["to"] == bar &&
+    check(later.ops.size() == 2 && later.ops[0].label == "Drop Clip(s)" && later.ops[0].payload["to"] == bar &&
               later.ops[0].payload["track"] == 1 && later.ops[1].payload["to"] == bar + bar / 2 + bar &&
               later.ops[1].payload["track"] == 3 && sub.submit(std::move(later.ops)).ok &&
               view.current()->findTrack(1)->clips[0]->posTicks == bar,
@@ -1966,6 +1967,23 @@ void insertReturnTrackStandsBeforeMain() {
     const Ix before{{2, 0}, {3, 1}, {4, 2}, {5, 3}, {6, 4}, {7, 5}, {1, 6}};
     check(file() == before && consistent(), "1 MIDI .. 4 Audio, A Reverb, B Delay, Main: indexes 0..6");
 
+    const bool insertedAfterA = submit(ui::insertReturnTrack(view.current()->tracks, 6, 8));
+    check(insertedAfterA && name(6) == "A Reverb" && name(8) == "B Return" && name(7) == "C Delay" &&
+              file() == Ix{{2, 0}, {3, 1}, {4, 2}, {5, 3}, {6, 4}, {8, 5}, {7, 6}, {1, 7}},
+          "SC-620: insert after the selected return and advance the later return's letter");
+    if (insertedAfterA) {
+        check(sub.undo().ok && name(7) == "B Delay" && file() == before,
+              "SC-620: Undo restores the previous order and letters");
+        OpRequest renamed;
+        renamed.opType = "track.rename";
+        renamed.payload = {{"id", 7}, {"name", "Wash"}};
+        check(sub.submit(renamed).ok && submit(ui::insertReturnTrack(view.current()->tracks, 6, 8)) &&
+              name(7) == "C Wash" && name(8) == "B Return",
+              "SC-620: insertion prefixes the new letter to the custom return title");
+        check(sub.undo().ok && sub.undo().ok && file() == before && name(7) == "B Delay",
+              "Undo the insertion and custom name independently");
+    }
+
     // The walk's steps: two returns, then 3 Audio and 4 Audio grouped, then ungrouped.
     check(submit(ui::insertReturnTrack(view.current()->tracks, 0, 8)) && name(8) == "C Return" &&
               file() == Ix{{2, 0}, {3, 1}, {4, 2}, {5, 3}, {6, 4}, {7, 5}, {8, 6}, {1, 7}} && consistent(),
@@ -2215,8 +2233,8 @@ void tempoField() {
     const auto inserted = ui::setTempoAt(plain, 3 * q, "128", false);
     check(inserted.ops.size() == 1 && inserted.ops[0].opType == "project.insertTempoEvent" &&
               inserted.ops[0].payload.at("pos").get<std::int64_t>() == 0 &&
-              std::abs(inserted.ops[0].payload.at("bpm").get<double>() - 128) < 1e-9 && inserted.ops[0].label == "Change Tempo",
-          "none stored: the start's tempo inserted, \"Change Tempo\"");
+              std::abs(inserted.ops[0].payload.at("bpm").get<double>() - 128) < 1e-9 && inserted.ops[0].label == R"(Change "Song Tempo")",
+          "none stored: the start's tempo inserted with the Song Tempo undo label");
     const auto replaced = ui::setTempoAt(plain, 0, "128", true);
     check(replaced.ops.size() == 2 && replaced.ops[0].opType == "project.removeTempoEvent", "stored: replaced");
     check(ui::setTempoAt(plain, 0, "120.00", false).ops.empty() && ui::setTempoAt(plain, 0, "120", false).refusal.empty(),
@@ -2300,9 +2318,15 @@ void meterMarkers() {
     check(inMarker.ops.size() == 2 && inMarker.ops[0].opType == "project.removeTimeSignature" &&
               inMarker.ops[0].payload.at("pos").get<std::int64_t>() == 2 * bar,
           "past bar 3: the 6/8 marker's edit");
+    const auto markerNumerator = ui::setMeterAt(meters(), 2 * bar + 1, "5/8", false);
+    check(markerNumerator.ops.size() == 2 && markerNumerator.ops.front().label == R"(Change "Time Signature Numerator")",
+          "SC-530: changing the numerator in force uses its parameter name");
+    const auto markerDenominator = ui::setMeterAt(meters(), 2 * bar + 1, "6/4", false);
+    check(markerDenominator.ops.size() == 2 && markerDenominator.ops.front().label == "Edit Time Signature",
+          "changing only the denominator preserves the signature edit label");
     auto first = ui::setMeterAt(meters(), bar, "3/4", false);
     check(first.ops.size() == 1 && first.ops[0].opType == "project.insertTimeSignature" && sub.submit(std::move(first.ops)).ok &&
-              meters()[0].numerator == 3 && ui::startSurelyStored(meters()),
+              sub.nextUndo()->label == R"(Change "Time Signature Numerator")" && meters()[0].numerator == 3 && ui::startSurelyStored(meters()),
           "before it, with none stored: the start's 3/4 inserted, and now surely stored");
     check(ui::setMeterAt(meters(), 0, "3/4", true).ops.empty(), "the same value: no edit");
     check(!ui::setMeterAt(meters(), 0, "3/5", true).refusal.empty(), "a value Live takes not: refused");

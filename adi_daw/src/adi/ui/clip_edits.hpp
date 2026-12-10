@@ -163,7 +163,7 @@ inline TrackEdit renameClip(const engine::ClipDetails &clip, const std::string &
     using track_edits_detail::op;
     TrackEdit edit;
     if (name != clip.name)
-        edit.ops.push_back(op("clip.setName", {{"id", clip.id}, {"name", name}}, "Rename Clip"));
+        edit.ops.push_back(op("clip.setName", {{"id", clip.id}, {"name", name}}, "Change Value"));
     return edit;
 }
 inline TrackEdit recolourClip(const engine::ClipDetails &clip, std::int64_t colour) {

@@ -48,7 +48,7 @@ struct TempoEdit {
     std::string refusal;
 };
 inline TempoEdit setTempoAt(const std::vector<engine::TempoEvent> &events, std::int64_t at, std::string_view text,
-                            bool startStored, const char *label = "Change Tempo") {
+                            bool startStored, const char *label = R"(Change "Song Tempo")") {
     TempoEdit edit;
     const auto bpm = parseTempo(text);
     if (!bpm) {

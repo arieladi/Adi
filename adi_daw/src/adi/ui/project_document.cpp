@@ -2179,6 +2179,7 @@ bool ProjectDocument::deviceAction(const std::string &op, Payload payload) {
     OpRequest r;
     r.opType = op;
     r.payload = std::move(payload);
+    if (op == "device.rename") r.label = "Change \"Device Name\"";
     const bool activator = op == "device.setEnabled";
     const auto id = activator || op == "device.remove" ? r.payload.value("id", std::int64_t{}) : 0;
     if (id != 0) {
@@ -2513,7 +2514,7 @@ bool ProjectDocument::loadPlugin(const rows::PluginRef &ref, std::int64_t track,
     return insertPlugin(ref, track, before, options);
 }
 
-std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DevicePanelData &target) {
+std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DevicePanelData &target, bool asDefault) {
     if (refuseDuringExport()) return std::nullopt;
     error_.clear();
     if (!deviceTargetCurrent(target.id, target.runtime, target.instance)) {
@@ -2535,11 +2536,13 @@ std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DeviceP
                 values.device.shellId = device.getColumn(2).getInt64();
             values.deviceName = device.getColumn(3).getString();
         }
-        auto current = parameterOps_.readDevicePresetState(target.id, error_);
-        if (!current)
-            return std::nullopt;
-        values.parameters = std::move(current->parameters);
-        values.state = std::move(current->state);
+        if (!asDefault || values.device.format == "internal") {
+            auto current = parameterOps_.readDevicePresetState(target.id, error_);
+            if (!current)
+                return std::nullopt;
+            values.parameters = std::move(current->parameters);
+            values.state = std::move(current->state);
+        }
         const auto &panels = session_.model().devicePanels;
         const auto panel = std::find_if(panels.begin(), panels.end(), [&](const auto &row) { return row.deviceId == target.id; });
         if (panel != panels.end())
@@ -2568,7 +2571,7 @@ bool ProjectDocument::saveDevicePreset(const DevicePanelData &target, const std:
 }
 
 bool ProjectDocument::saveDefaultDevicePreset(const DevicePanelData &target, const std::filesystem::path &library) {
-    auto values = captureDevicePreset(target);
+    auto values = captureDevicePreset(target, true);
     if (!values)
         return false;
     try {
@@ -2850,8 +2853,14 @@ bool ProjectDocument::finishInsert(PreparedBuiltinInsert prepared, const preset:
         try {
             const auto library = devicePresetLibrary();
             if (!library.empty())
-                if (auto saved = preset::readDefault(library, identity))
+                if (auto saved = preset::readDefault(library, identity)) {
+                    // Earlier plug-in defaults also contain a patch. Only restore the configured controls.
+                    if (identity.format != "internal") {
+                        saved->parameters.clear();
+                        saved->state.clear();
+                    }
                     return finishDevicePreset(std::move(prepared), std::move(*saved), PresetLoad::Default) != 0;
+                }
         } catch (const std::exception &e) {
             error_ = std::string("The default device preset could not be read. ") + e.what();
             return false;

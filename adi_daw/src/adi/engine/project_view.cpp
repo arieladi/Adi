@@ -163,6 +163,8 @@ bool ProjectView::applyLocalEdit(const Store& store, LocalEdit edit) {
             row.bind(1, edit.id);
             if (!row.executeStep()) return false;
             edit.name = row.getColumn(0).getString();
+            // The default may now come from a sample or an instrument.
+            if (edit.name == "# Audio" || edit.name == "# MIDI") return false;
             auto patched = std::make_shared<Snapshot>(*committed_);
             const auto at = std::find_if(patched->tracks.begin(), patched->tracks.end(),
                                          [&](const auto& track) { return track->id == edit.id; });

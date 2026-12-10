@@ -185,8 +185,8 @@ inline std::optional<ClipTracks> clipsAcross(const SnapshotTracks &tracks, const
 }
 // The selected clips moved together by `delta` ticks, as Live drags several selected clips (§6.7):
 // each keeps its track, or goes to the one `across` names (clipsAcross); none goes before the
-// arrangement's start, so the offset stops where the earliest one reaches it. One batch, "Move
-// Clip" or "Move Clips"; no ops when nothing moves.
+// arrangement's start, so the offset stops where the earliest one reaches it. One "Drop Clip(s)"
+// batch; no ops when nothing moves.
 inline TrackEdit moveClips(const SnapshotTracks &tracks, const std::vector<std::int64_t> &ids, std::int64_t delta,
                            const ClipTracks &across = {}) {
     TrackEdit edit;
@@ -205,14 +205,13 @@ inline TrackEdit moveClips(const SnapshotTracks &tracks, const std::vector<std::
         delta = std::max(delta, -c->posTicks);
     if (delta == 0 && across.empty())
         return edit;
-    const char *label = clips.size() == 1 ? "Move Clip" : "Move Clips";
     for (const auto &[c, track] : clips) {
         auto to = track;
         for (const auto &[id, target] : across)
             if (id == c->id)
                 to = target;
         edit.ops.push_back(
-            track_edits_detail::op("clip.move", {{"id", c->id}, {"to", c->posTicks + delta}, {"track", to}}, label));
+            track_edits_detail::op("clip.move", {{"id", c->id}, {"to", c->posTicks + delta}, {"track", to}}, "Drop Clip(s)"));
     }
     return edit;
 }

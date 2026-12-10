@@ -82,6 +82,48 @@ void run() {
           "a refresh with no change shares all five tracks and the tempo map");
 }
 
+void trackContentNames() {
+    adi::test::TempDirectory temp("project_view", "content-names");
+    StoreError error{};
+    auto store = Store::createEmpty(temp.path() / "names.adi", error);
+    if (!store) { check(false, "open the track naming project"); return; }
+    store->db().exec(
+        "INSERT INTO project(id,name,sample_rate) VALUES(1,'Names',48000);"
+        "INSERT INTO tracks(id,kind,name) VALUES(1,'midi','# MIDI'),(2,'audio','# Audio'),(3,'audio','# Audio');"
+        "INSERT INTO media_files(id,hash_blake3,rel_path,orig_name) VALUES(1,'names','a.wav','Kick 808.wav');"
+        "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+        "(10,2,'midi','Legacy MIDI clip',0,120),(11,2,'audio','Edited clip title',120,120);"
+        "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(11,1,0,6000);"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+        "(17,'vst3','names.drift','Drift','instrument'),(18,'vst3','names.eq','EQ','effect');"
+        "INSERT INTO device_chains(id,track_id) VALUES(1,1);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,18,'EQ'),(2,1,1,17,'Drift')");
+    ProjectView view;
+    view.refresh(*store);
+    ui::OpSubmitter submitter(*store, view);
+    const auto name = [&](int id) { return view.current()->findTrack(id)->name; };
+    check(name(1) == "# Drift", "a MIDI track's numbered name follows its instrument");
+    check(name(2) == "Kick 808" && name(3) == "# Audio",
+          "an audio track takes its source filename even when the clip was renamed");
+    const auto rename = [&](const char *title) {
+        OpRequest op;
+        op.opType = "track.rename";
+        op.payload = {{"id", 2}, {"name", title}};
+        return submitter.submit(std::move(op)).ok;
+    };
+    check(rename("Room") && name(2) == "Room", "a custom track name overrides its sample");
+    check(rename("# Audio") && name(2) == "Kick 808", "clearing a custom name restores the sample name");
+    OpRequest move;
+    move.opType = "clip.move";
+    move.payload = {{"id", 11}, {"track", 3}, {"to", 0}};
+    check(submitter.submit(std::move(move)).ok && name(2) == "# Audio" && name(3) == "Kick 808",
+          "moving the sample transfers its name and restores the old track's numbered name");
+    check(submitter.undo().ok && name(2) == "Kick 808" && name(3) == "# Audio",
+          "undoing a sample move restores both track names");
+    check(store->db().execAndGet("SELECT name FROM tracks WHERE id=2").getString() == "# Audio",
+          "a content-derived name preserves the track's stored automatic naming choice");
+}
+
 void midiPreviewNotes() {
     adi::test::TempDirectory temp("project_view", "midi-preview");
     StoreError error{};
@@ -199,6 +241,7 @@ void fadeTriggersKeepTheQuickPath() {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     run();
+    trackContentNames();
     midiPreviewNotes();
     fadeTriggersKeepTheQuickPath();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);

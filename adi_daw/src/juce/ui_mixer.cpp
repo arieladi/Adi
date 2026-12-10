@@ -1968,7 +1968,7 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
         if (current && index < returns_.size())
             if (const auto *send = findSend(current->sends, track_, returns_[index]))
                 beginLive(gesture::ScalarKind::RoutingGain, send->id, {kSendFloorDb, kSendTopDb, kSendSilenceDb},
-                          "Change Send Level");
+                          sendLevelLabel(current->tracks, returns_[index]));
     };
     knob->onDragEnd = [this, index, control = knob.get()] {
         dragging_ = false;

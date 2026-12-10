@@ -326,11 +326,13 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     // Source metadata only: no pool peaks, decoding or filesystem work while
     // rebuilding a frame. Waveform data is read/built by media/peaks off-thread.
     std::map<std::int64_t,AudioClipSource> audioSources;
+    std::map<std::int64_t, std::string> sampleNames;
     try {
         SQLite::Statement query(db,"SELECT a.clip_id,a.media_id,a.src_start_frames,a.src_len_frames,a.warp_enabled,"
                                   "a.warp_mode,a.warp_markers,a.transpose_semis,a.formant_shift,a.reverse,a.channel_mode,"
-                                  "m.id,m.hash_blake3,m.sample_rate,m.channels,m.frames,m.missing,m.orig_name,m.bit_depth "
-                                  "FROM audio_clips a LEFT JOIN media_files m ON m.id=a.media_id ORDER BY a.clip_id");
+                                  "m.id,m.hash_blake3,m.sample_rate,m.channels,m.frames,m.missing,m.orig_name,m.bit_depth,c.track_id,c.name "
+                                  "FROM audio_clips a LEFT JOIN media_files m ON m.id=a.media_id "
+                                  "LEFT JOIN clips c ON c.id=a.clip_id AND c.kind='audio' AND c.lane_id IS NULL ORDER BY a.clip_id");
         while(query.executeStep()) {
             AudioClipSource source;source.mediaId=query.getColumn(1).getInt64();source.sourceStartFrames=query.getColumn(2).getInt64();source.sourceLengthFrames=query.getColumn(3).getInt64();source.warpEnabled=query.getColumn(4).getInt()!=0;source.warpMode=query.getColumn(5).getString();
             if(!query.getColumn(6).isNull()) {
@@ -347,6 +349,15 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 media.originalName=query.getColumn(17).getString();
                 if(!query.getColumn(18).isNull())media.bitDepth=query.getColumn(18).getInt64();
                 source.mediaInfo=std::move(media);
+            }
+            if (!query.getColumn(19).isNull()) {
+                const auto track = query.getColumn(19).getInt64();
+                if (!sampleNames.contains(track)) {
+                    const auto name = source.mediaInfo && !source.mediaInfo->originalName.empty()
+                        ? media::pathUtf8(media::pathFromUtf8(source.mediaInfo->originalName).stem())
+                        : query.getColumn(20).getString();
+                    if (!name.empty()) sampleNames.emplace(track, name);
+                }
             }
             audioSources.emplace(query.getColumn(0).getInt64(),std::move(source));
         }
@@ -549,6 +560,19 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     } catch (const std::exception&) {
     }
 
+    std::map<std::int64_t, std::string> instrumentNames;
+    try {
+        SQLite::Statement instruments(db,
+            "SELECT c.track_id,COALESCE(NULLIF(d.name,''),p.name) FROM device_chains c "
+            "JOIN devices d ON d.chain_id=c.id JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+            "WHERE c.track_id IS NOT NULL AND p.subtype='instrument' ORDER BY c.track_id,c.ord,c.id,d.ord,d.id");
+        while (instruments.executeStep()) {
+            auto name = instruments.getColumn(1).getString();
+            if (!name.empty()) instrumentNames.try_emplace(instruments.getColumn(0).getInt64(), std::move(name));
+        }
+    } catch (const std::exception&) {
+    }
+
     // --- tracks --------------------------------------------------------------------
     // This deterministic flat traversal is not a display order. The window
     // orders the tree using parent and indexInParent from the snapshot.
@@ -577,6 +601,13 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             t.parent = st.getColumn(6).getInt64();
             t.indexInParent = st.getColumn(7).getInt64();
             t.kind = st.getColumn(8).getString();
+            if ((t.kind == "midi" || t.kind == "instrument") && t.name == "# MIDI") {
+                if (const auto instrument = instrumentNames.find(t.id); instrument != instrumentNames.end())
+                    t.name = "# " + instrument->second;
+            } else if (t.kind == "audio" && t.name == "# Audio") {
+                if (const auto sample = sampleNames.find(t.id); sample != sampleNames.end())
+                    t.name = sample->second;
+            }
             if(const auto tap=returnTaps.find(t.id);tap!=returnTaps.end())t.returnSendTap=tap->second;
             if (!st.getColumn(9).isNull()) t.color = st.getColumn(9).getInt64();
             t.delaySamples = st.getColumn(10).getInt64();

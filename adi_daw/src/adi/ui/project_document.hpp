@@ -516,7 +516,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     void stopTrackRender();
     bool refuseDuringExport();
     enum class PresetLoad { Insert, InPlace, Default };
-    std::optional<preset::Preset> captureDevicePreset(const DevicePanelData &);
+    std::optional<preset::Preset> captureDevicePreset(const DevicePanelData &, bool asDefault = false);
     bool finishInsert(PreparedBuiltinInsert, const preset::Identity &);
     std::int64_t finishDevicePreset(PreparedBuiltinInsert, preset::Preset, PresetLoad = PresetLoad::Insert);
     void publishDeviceEdit(std::optional<std::int64_t> newTrack);

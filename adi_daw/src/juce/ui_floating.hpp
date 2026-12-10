@@ -126,6 +126,7 @@ class FloatingHost {
     std::function<bool(std::int64_t)> alive_;
     bool native_;
     std::map<std::string, std::unique_ptr<Entry>> entries_;
+    std::uint64_t pluginOpenOrder_ = 0;
 };
 // The Mix View in a window of its own, onto any display, or docked back in the centre (ADR-0209
 // d11, ADR-0180 d3). The root's own panel moves into the floating window and returns: one panel,

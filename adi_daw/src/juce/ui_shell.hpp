@@ -882,6 +882,7 @@ class AdiRootComponent final : public juce::Component,
     static std::string pluginWindowKey(std::int64_t device);
     // Each frame: Auto-Hide and Show/Hide applied, Always on Top followed.
     void followPluginWindows();
+    std::string pluginWindowTitle(const DevicePanelData &) const;
     // The window's vblank clock runs the frame from inside JUCE's VBlankThread::handleAsyncUpdate, which
     // walks its listener list by reference; a window opened there (Auto-Open) adds its peer's listener
     // to that list and crashed ADI (walk-A A28). So a vblank frame leaves the plug-in windows to a
@@ -1155,7 +1156,7 @@ class AdiRootComponent final : public juce::Component,
     bool setMeterAtPlay(const std::string &text);
     // The control bar's Tempo field (manual 9.1.1): the tempo in force at the play location takes the
     // value typed, 20 to 999 BPM, one step.
-    bool setTempoAtPlay(const std::string &text, const char *label = "Change Tempo");
+    bool setTempoAtPlay(const std::string &text, const char *label = R"(Change "Song Tempo")");
     // Live's Tap Tempo (manual 9.1.2): a tap at a time in milliseconds; from a run's second tap the
     // tempo follows the taps. A run is one undo step ("Tap Tempo"): each tap replaces the run's step
     // while it is still the latest.

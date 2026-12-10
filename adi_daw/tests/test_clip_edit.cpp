@@ -1887,6 +1887,8 @@ void takeToMainRoundTrip() {
     const auto committed=edit.ok?clip_edit::commitPrepared(*p.store,edit):CommitResult{};
     check(edit.ok && committed.ok,("Copy Take to Main Lane commits: "+edit.error+committed.error).c_str());
     if(!committed.ok)return;
+    const auto step = History(*p.store).nextUndo();
+    check(step && step->label == "Copy Selection to Main Lane", "SC-531: the take range copy names its undo step");
     check(rangeTable(db,"clips","WHERE lane_id IS NOT NULL")==take &&
           db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22 AND lane_id IS NULL AND pos_ticks=5765760 AND length_ticks=11531520").getInt()==1,
           "the take stays on its lane and the main lane holds the copied range");

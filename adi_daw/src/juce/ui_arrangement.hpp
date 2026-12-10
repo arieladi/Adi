@@ -464,7 +464,7 @@ class ArrangementCanvas final : public juce::Component,
     void focusLost(FocusChangeType) override;
     void mouseExit(const juce::MouseEvent &) override;
     // Rename on a selected clip (Ctrl/Cmd+R, the clip's menu; Live 12 manual 6.9, walk-B B14): a field
-    // over its title bar holding its name; Enter (or Tab, or leaving it) commits one "Rename Clip"
+    // over its title bar holding its name; Enter (or Tab, or leaving it) commits one "Change Value"
     // step, Esc cancels. An empty name is a clip with no name, which shows its track's.
     bool beginClipRename(std::int64_t clip);
     std::int64_t renamingClip() const noexcept { return renamingClip_; }
