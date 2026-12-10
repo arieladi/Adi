@@ -791,9 +791,24 @@ bool SettingsPanel::keyPressed(const juce::KeyPress &k) {
             onClose();
         return true;
     }
+    const auto mods = k.getModifiers();
+    const bool plainTab = k.isKeyCode(juce::KeyPress::tabKey) && !mods.isCommandDown() &&
+                          !mods.isCtrlDown() && !mods.isAltDown();
+    if (plainTab && defaults.isEnabled() && store.get("lookfeel.tabMovesFocus") == true) {
+        auto *focused = juce::Component::getCurrentlyFocusedComponent();
+        const bool backwards = mods.isShiftDown();
+        if ((backwards && focused == &pageList) || (!backwards && focused == &defaults)) {
+            if (store.get("lookfeel.wrapTabNavigation") == true) {
+                if (backwards)
+                    defaults.grabKeyboardFocus();
+                else
+                    pageList.grabKeyboardFocus();
+            }
+            return true;
+        }
+    }
     // Ctrl+Tab (Option+Tab on the Mac) moves between the pages; Shift goes back
     // (Live 12 §40.1.2).
-    const auto mods = k.getModifiers();
     if (k.getKeyCode() == juce::KeyPress::tabKey && (mods.isCtrlDown() || mods.isAltDown()) &&
         !pageNames_.empty()) {
         auto at = std::find(pageNames_.begin(), pageNames_.end(), page_);

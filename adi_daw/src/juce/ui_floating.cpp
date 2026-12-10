@@ -145,9 +145,9 @@ struct FloatingHost::Entry {
         bool keyPressed(const juce::KeyPress &k, juce::Component *) override {
             if (!isEnabled())
                 return false;
-            // Esc closes an owned window, when it reaches the window: a plug-in that takes the key
-            // keeps it (WIN-03).
-            if (e.ownedKind && k == juce::KeyPress(juce::KeyPress::escapeKey)) {
+            // Esc closes ADI's owned tool windows. A plug-in editor stays open.
+            if (e.ownedKind && !e.key.starts_with(kPluginWindowPrefix) &&
+                k == juce::KeyPress(juce::KeyPress::escapeKey)) {
                 closeButtonPressed();
                 return true;
             }

@@ -29143,7 +29143,7 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
           "and the next collect closes it, the wrench unlit");
     editorGone = false;
     // WIN-03: a plug-in's window is an owned one: no task bar button, minimised and back with the main
-    // window, closed by Esc when the plug-in leaves the key; the Mix View's window is a normal one.
+    // window. Escape leaves the plug-in editor open. The Mix View's window is a normal one.
     {
         check(host.owned(key5) && !host.taskbarButton(key5), "a plug-in's window is owned, with no task bar button");
         if (auto *frame = dynamic_cast<juce::DocumentWindow *>(host.window(key5))) {
@@ -29160,12 +29160,20 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
         host.ownerMinimised(false);
         check(!host.withOwner(key5), "and brings it back");
         host.ownerToFront();
-        auto *window = host.window(key5);
-        auto *keys = dynamic_cast<juce::KeyListener *>(window);
-        check(keys != nullptr && keys->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey), window), "Esc reaching its window closes it [P:7.5-floating#13]");
+        const juce::KeyPress escape(juce::KeyPress::escapeKey);
+        root.keyPressed(escape);
         host.collect();
         root.frame();
-        check(!host.contains(key5), "gone at the next collect");
+        check(host.contains(key5) && host.shown(key5), "SC-650: Escape in the main window leaves the editor open");
+        auto *window = host.window(key5);
+        auto *keys = dynamic_cast<juce::KeyListener *>(window);
+        check(keys != nullptr, "the plug-in editor has a host key listener");
+        if (keys)
+            keys->keyPressed(escape, window);
+        host.collect();
+        root.frame();
+        check(host.contains(key5) && host.shown(key5), "SC-650: Escape reaching the plug-in editor leaves it open");
+        host.close(key5);
         juce::Component dock, content;
         dock.addAndMakeVisible(content);
         content.setBounds(0, 0, 200, 100);
@@ -40386,6 +40394,34 @@ void appearanceSettingsView(settings::AppSettings &settings, AppCommands &comman
     }
 }
 void settingsInfoView(const std::filesystem::path &dir) {
+    {
+        settings::AppSettings tabSettings(appdata::App::Daw, dir / "settings-focus.json");
+        std::string why;
+        check(tabSettings.set("lookfeel.tabMovesFocus", true, {}, why), "enable Tab navigation in Settings");
+        SettingsPanel panel(tabSettings);
+        UiPeerRoot surface;
+        surface.addAndMakeVisible(panel);
+        surface.setSize(620, 720);
+        panel.setBounds(surface.getLocalBounds());
+        surface.setVisible(true);
+        surface.addToDesktop(0);
+        auto *peer = surface.getPeer();
+        const juce::KeyPress tab(juce::KeyPress::tabKey);
+        const juce::KeyPress backwards(juce::KeyPress::tabKey, juce::ModifierKeys::shiftModifier, 0);
+        panel.defaults.grabKeyboardFocus();
+        check(peer && peer->handleKeyPress(tab) && panel.pageList.hasKeyboardFocus(false),
+              "SC-589: Tab from Restore Defaults wraps to the page chooser");
+        panel.pageList.grabKeyboardFocus();
+        check(peer && peer->handleKeyPress(backwards) && panel.defaults.hasKeyboardFocus(false),
+              "SC-589: Shift+Tab from the page chooser wraps back to Restore Defaults");
+        check(tabSettings.set("lookfeel.wrapTabNavigation", false, {}, why), "turn off Wrap Tab Navigation");
+        panel.pageList.grabKeyboardFocus();
+        check(peer && peer->handleKeyPress(backwards) && panel.pageList.hasKeyboardFocus(false),
+              "SC-589: with wrapping off Shift+Tab stops on the page chooser");
+        panel.defaults.grabKeyboardFocus();
+        check(peer && peer->handleKeyPress(tab) && panel.defaults.hasKeyboardFocus(false),
+              "SC-589: with wrapping off Tab stops on the last Settings control");
+    }
     settings::AppSettings settings(appdata::App::Daw, dir / "info-settings.json");
     AppCommands commands(settings);
     std::string error;
