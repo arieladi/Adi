@@ -4,6 +4,15 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-10 — `fix/undo-known` (`4832a915`)
+
+**For win.** Branch `fix/undo-known` (`4832a91558009f59f31d5aca6473121d2ef28da3`, from `main` `685817f7`) is pushed and ready to review and land (PR 4: the seven declared-reads Undo bugs).
+
+- **Changes:** Stored the journaled Arrangement loop brace in an advisory `extensions` row (`ns='org.adidaw.arranger'`, `key='loop'`, `scope_kind='project'`, `scope_id=NULL`) so `arranger.setLoopRange` and time edits (`Insert Silence`, `Delete Time`, `Paste Time`, `Duplicate Time`) never read or write `session_state` during commit, undo, or redo, and replay cleanly across projects with different legacy `transport.loop` switches (`edit_rows.{hpp,cpp}`, `transport_settings.cpp`, `ops_catalog.cpp`, `clip_commands.cpp`); dropped `session_state`, transport, and cue bytes from `capturePresentationImage` while keeping transport/cue comparison in `ProjectView::adoptCommitted` and `GestureRuntime::viewCommitted` so step-free Loop/Metronome/Punch clicks no longer abort live drags (`gesture_preview.cpp`, `project_view.cpp`); converted all seven `WILL_FAIL` witnesses in `adi_daw/CMakeLists.txt` and `test_undo_declared_reads.cpp` into normal passing CTest regression tests and updated loop-storage assertions in `test_time_edit.cpp` and `test_clip_edit.cpp`.
+- **Verification:** Clang `-DADI_WERROR=ON` + ASan/UBSan/LSan: all 8 `adi_undo_declared_reads*` CTest entries and 19 related suites (`adi_undo_sequence_tests`, `adi_undo_walk_tests`, `adi_replay_tests`, `adi_time_edit_tests`, `adi_clip_edit_tests`, `adi_edit_plan_tests`, `adi_edit_rows_tests`, `adi_transport_settings_tests`, `adi_history_tests`, `adi_history_policy_tests`, `adi_history_compaction_tests`, `adi_gesture_tests`, `adi_gesture_graph_tests`, `adi_gesture_playback_tests`, `adi_project_view_tests`, `adi_ops_tests`, `adi_catalog_tests`, `adi_clip_properties_tests`, `adi_ui_document_tests`) pass; `bash adi_daw/tools/run_sanitizers.sh` passes 30/30; all 6 `validate_*.py` scripts pass (including `validate_ci.py`).
+
+---
+
 ## 2026-12-09 — `fix/lost-work` (`635e5534`)
 
 **For win.** Branch `fix/lost-work` (`635e5534c38053adefc7d2dfef303299e5345437`, from `main` `b712bda`) is pushed and ready to review and land (PR 3 of 3: lost work, hosting, Track Delay MIDI, and mixer NaN guards).
