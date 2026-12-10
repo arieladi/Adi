@@ -340,6 +340,8 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
             number = number.dropLastCharacters(2);
         if (delayInSamples() && number.endsWithIgnoreCase("samples"))
             number = number.dropLastCharacters(7);
+        else if (delayInSamples() && number.endsWithIgnoreCase("smp"))
+            number = number.dropLastCharacters(3);
         return valueNumber(number).value_or(delay.getValue());
     };
     delay.updateText();
@@ -1002,7 +1004,7 @@ juce::Rectangle<int> MixerStrip::delayUnitBounds() const {
     return {delay.getRight() + 2, delay.getY(), 22, 13};
 }
 bool MixerStrip::delayInSamples() const {
-    return panel_.root.mixer.sampleDelayUnits_.contains(track_);
+    return track_ != 0 && panel_.root.mixer.sampleDelayUnits_.contains(track_);
 }
 void MixerStrip::showDelay(std::int64_t samples, int rate) {
     const bool inSamples = delayInSamples();
