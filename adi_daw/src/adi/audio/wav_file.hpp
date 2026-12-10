@@ -37,12 +37,14 @@ public:
     WavWriter& operator=(const WavWriter&) = delete;
     void write(const float* interleaved, std::uint32_t frames);
     void write(const double* interleaved, std::uint32_t frames);
+    void flush();
+    void flushHeader();
     void close();
 private:
     std::fstream file_;
     WavFormat format_;
     std::uint16_t channels_, bytes_;
-    std::uint64_t threshold_, dataOffset_ = 0, factOffset_ = 0, dataBytes_ = 0;
+    std::uint64_t threshold_, dataOffset_ = 0, factOffset_ = 0, dataBytes_ = 0, headerBytes_ = 0;
     bool promoted_ = false;
     WavDither dither_;
     std::uint64_t randomState_;

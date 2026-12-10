@@ -33,6 +33,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -1197,6 +1198,16 @@ struct ClipPlayback::Impl {
     std::chrono::steady_clock::time_point nextDecodePoll;
     std::atomic<bool> stalled{false};
     std::atomic<const ClipPlayback::RequestSnapshotProbeForTest*> requestProbe{nullptr};
+    std::mutex wakeMutex;
+    std::condition_variable_any wake;
+    std::atomic<std::uint64_t> wakeEpoch{0};
+    void notifyWorkers() noexcept {
+        wakeEpoch.fetch_add(1, std::memory_order_release);
+        {
+            const std::lock_guard lock(wakeMutex);
+        }
+        wake.notify_all();
+    }
     // Last member so all workers join before any of their clips are destroyed.
     std::vector<std::jthread> workers;
     Impl(Transport& t,std::int32_t f,std::int32_t ch,bool synchronous)
@@ -1688,7 +1699,14 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
     impl_->workers.reserve(workerCount);
     for(auto& shard:shards) {
         impl_->workers.emplace_back([p=impl_.get(), clips=std::move(shard), interleave=workerCount>1](std::stop_token stop){
+            unsigned idleTicks=0;
+            auto seenEpoch=p->wakeEpoch.load(std::memory_order_acquire);
             while(!stop.stop_requested()) {
+                const auto epoch=p->wakeEpoch.load(std::memory_order_acquire);
+                if(epoch!=seenEpoch) {
+                    seenEpoch=epoch;
+                    idleTicks=0;
+                }
                 bool work=false;
                 if(!p->stalled.load(std::memory_order_acquire)) for(auto* clip:clips) {
                     if(stop.stop_requested()) break;
@@ -1696,7 +1714,17 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     // page before filling a clip's remaining lookahead.
                     work=clip->service(p->requestProbe.load(std::memory_order_acquire),interleave)||work;
                 }
-                if(!work) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if(work) {
+                    idleTicks=0;
+                    continue;
+                }
+                const auto delay=idleTicks<10 ? std::chrono::milliseconds(1)
+                    : (idleTicks<20 ? std::chrono::milliseconds(4) : std::chrono::milliseconds(25));
+                if(idleTicks<20) ++idleTicks;
+                std::unique_lock lock(p->wakeMutex);
+                p->wake.wait_for(lock, stop, delay, [&]{
+                    return p->wakeEpoch.load(std::memory_order_acquire)!=seenEpoch;
+                });
             }
         });
     }
@@ -2649,7 +2677,10 @@ bool ClipPlayback::readsNativePcm(std::int64_t clipId) const noexcept {
     const auto& clip = **found;
     return !clip.prepared && !clip.streamingWarp && !clip.r3Warp && !clip.progressive && clip.sourceRate == clip.rate && clip.reader && !clip.reader->file.pinned;
 }
-void ClipPlayback::stallForTest(bool v) noexcept { impl_->stalled.store(v,std::memory_order_release); }
+void ClipPlayback::stallForTest(bool v) noexcept {
+    impl_->stalled.store(v,std::memory_order_release);
+    if(!v) impl_->notifyWorkers();
+}
 void ClipPlayback::setRequestSnapshotProbeForTest(const RequestSnapshotProbeForTest* probe) noexcept {
     impl_->requestProbe.store(probe,std::memory_order_release);
 }
@@ -2858,6 +2889,7 @@ bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alter
         if(synchronous && pages.front()<0 && clip->allocatedPages)
             (void)clip->reclaimPages(clip->requestSeq.load(std::memory_order_seq_cst));
     }
+    if(!synchronous) impl_->notifyWorkers();
     do {
         if(stop.stop_requested() || (keepWaiting && !keepWaiting())){releaseAll();return false;}
         bool ready=true;

@@ -12,6 +12,9 @@
 #include <cstdio>
 #include <limits>
 #include <thread>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 
 namespace {
 int allocations = 0;
@@ -544,6 +547,31 @@ void graphIsolation() {
     graph.process(io);
     check(isSteady(0.25f) && remote.droppedBlocks() == 1, "a missed remote block leaves the dry branch untouched");
 }
+void idleDoesNotBusyPoll() {
+    Trace trace;
+    trace.stateSupported = true;
+    device::RemoteDevice remote(kIdentity, 2, std::make_unique<HalfGain>(trace));
+    remote.prepare(48000.0, 64);
+    check(remote.loaded(), "remote device prepared for idle poll check");
+    std::this_thread::sleep_for(60ms);
+#if !defined(_WIN32)
+    rusage before{}, after{};
+    getrusage(RUSAGE_SELF, &before);
+    std::this_thread::sleep_for(250ms);
+    getrusage(RUSAGE_SELF, &after);
+    const auto switches = after.ru_nvcsw - before.ru_nvcsw;
+    std::printf("RemoteDevice idle voluntary ctx switches in 250 ms: %ld\n", switches);
+    check(switches < 150, "idle RemoteDevice worker does not busy-poll at 50 us");
+#else
+    std::this_thread::sleep_for(250ms);
+#endif
+    const auto started = std::chrono::steady_clock::now();
+    const auto state = remote.saveState("chunk");
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    check(state == trace.state && elapsed < 100ms,
+          "idle RemoteDevice worker wakes promptly for control requests");
+    remote.release();
+}
 }  // namespace
 
 void adi::test::countReplacedNew() noexcept {
@@ -559,6 +587,7 @@ int main() {
     connectedState();
     parameterControls();
     graphIsolation();
+    idleDoesNotBusyPoll();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

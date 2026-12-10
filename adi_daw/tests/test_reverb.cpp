@@ -247,6 +247,36 @@ void liveDefaultControls() {
         check(std::abs(R::ranges[e.p].initial - e.value) < 1e-5 * std::max(1.0, std::abs(e.value)),
               (std::string("Live default: ") + e.name).c_str());
 }
+void parameterChangeConsistency() {
+    std::vector<float> in(2048);
+    for (std::size_t i = 0; i < in.size(); ++i)
+        in[i] = static_cast<float>(0.3 * std::sin(2 * std::numbers::pi * 431.0 * static_cast<double>(i) / 48000.0));
+    auto runWithChange = [&](std::size_t block) {
+        R r;
+        r.set(R::LowShelfOn, 1);
+        r.set(R::Smooth, 1);
+        r.prepare(48000);
+        std::vector<float> l(in.size()), rr(in.size());
+        for (std::size_t i = 0; i < in.size(); i += block) {
+            if (i == 512) {
+                r.set(R::Size, 180);
+                r.set(R::Decay, 2.4);
+                r.set(R::HighShelfDecay, 0.35);
+                r.set(R::LowShelfDecay, 0.4);
+                r.set(R::Mix, 75);
+                r.set(R::Stereo, 40);
+            }
+            const auto n = std::min(block, in.size() - i);
+            r.process(in.data() + i, in.data() + i, l.data() + i, rr.data() + i, n);
+        }
+        return std::pair{l, rr};
+    };
+    const auto [refL, refR] = runWithChange(1);
+    for (std::size_t block : {16u, 64u, 256u}) {
+        const auto [l, rr] = runWithChange(block);
+        check(l == refL && rr == refR, "LiveReverb stays bit-identical across block sizes and mid-stream parameter changes");
+    }
+}
 int main() {
     liveDefault();
     liveDefaultControls();
@@ -254,6 +284,7 @@ int main() {
     controls();
     freezeAndFilters();
     partition();
+    parameterChangeConsistency();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

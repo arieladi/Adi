@@ -23,6 +23,7 @@ constexpr int sincPhases = 256;
 constexpr int rePitchHalfWidth = 144;
 constexpr int nativeHalfWidth = 46;
 constexpr double maxSincStride = 256;
+constexpr int maxSincHalfSpan = rePitchHalfWidth * 4;
 constexpr int maxPageRangeSegments = 8;
 
 template<int converter, std::size_t halfWidth>
@@ -338,7 +339,9 @@ void StreamingWarp::renderTexture(double frame, WarpStreamInput input, WarpStrea
 
 void StreamingWarp::sincFrame(WarpStreamInput input, double source, double cutoff,
                              std::span<float> output) const noexcept {
-    const double radius = sincHalfWidth_ / cutoff;
+    const double rawRadius = sincHalfWidth_ / cutoff;
+    const bool capped = rawRadius > static_cast<double>(maxSincHalfSpan);
+    const double radius = capped ? static_cast<double>(maxSincHalfSpan) : rawRadius;
     const double from = std::max(0.0, std::ceil(source - radius));
     const double to = std::min(static_cast<double>(sourceFrames_ - 1), std::floor(source + radius));
     if (from > to) {
@@ -349,12 +352,26 @@ void StreamingWarp::sincFrame(WarpStreamInput input, double source, double cutof
     const auto last = static_cast<std::int64_t>(to);
     std::array<double, 64> mix{};
     const auto weightAt = [&](std::int64_t frameAt) {
-        const double phase = std::abs(source - static_cast<double>(frameAt)) * cutoff * sincPhases;
+        const double distance = std::abs(source - static_cast<double>(frameAt));
+        const double phase = distance * cutoff * sincPhases;
         const auto index = static_cast<std::size_t>(phase);
         const double a = sinc_[index];
         const double b = sinc_[index + 1];
-        return a + (b - a) * (phase - static_cast<double>(index));
+        double weight = a + (b - a) * (phase - static_cast<double>(index));
+        if (capped) {
+            const double u = distance / radius;
+            const double taper = 1.0 - u * u;
+            weight *= taper * taper;
+        }
+        return weight;
     };
+    double weightSum = 0.0;
+    if (capped) {
+        const auto fullFirst = static_cast<std::int64_t>(std::ceil(source - radius));
+        const auto fullLast = static_cast<std::int64_t>(std::floor(source + radius));
+        for (auto k = fullFirst; k < first; ++k) weightSum += weightAt(k);
+        for (auto k = last + 1; k <= fullLast; ++k) weightSum += weightAt(k);
+    }
     for (auto inputFrame = first; inputFrame <= last;) {
         const auto run = input.contiguous ? input.contiguous(input.context, inputFrame) : WarpStreamPcm{};
         if (run.frames != 0) {
@@ -362,20 +379,26 @@ void StreamingWarp::sincFrame(WarpStreamInput input, double source, double cutof
             if (const auto* pcm = run.data) {
                 for (std::int64_t i = 0; i < count; ++i, pcm += channels_) {
                     const auto weight = weightAt(inputFrame + i);
+                    if (capped) weightSum += weight;
                     for (std::uint16_t channel = 0; channel < output.size(); ++channel)
                         mix[channel] += finiteSample(pcm[channel]) * weight;
                 }
+            } else if (capped) {
+                for (std::int64_t i = 0; i < count; ++i)
+                    weightSum += weightAt(inputFrame + i);
             }
             inputFrame += count;
         } else {
             const auto weight = weightAt(inputFrame);
+            if (capped) weightSum += weight;
             for (std::uint16_t channel = 0; channel < output.size(); ++channel)
                 mix[channel] += finiteSample(input.sample(input.context, inputFrame, channel)) * weight;
             ++inputFrame;
         }
     }
+    const double scale = capped ? (weightSum > 0.0 ? 1.0 / weightSum : 0.0) : cutoff;
     for (std::uint16_t channel = 0; channel < output.size(); ++channel)
-        output[channel] = static_cast<float>(mix[channel] * cutoff);
+        output[channel] = static_cast<float>(mix[channel] * scale);
 }
 
 bool StreamingWarp::renderRePitch(double frame, double source, WarpStreamInput input, WarpStreamClock clock,
@@ -505,7 +528,8 @@ WarpSourceRange StreamingWarp::sourceRange(std::int64_t firstOutputFrame, std::i
             stride = clock.maxTicksPerFrame * maxFramesPerTick(clock.tickAtFrame(clock.context, first),
                                                                clock.tickAtFrame(clock.context, last + 1));
         }
-        const double radius = sincHalfWidth_ * std::clamp(stride, 1.0, maxSincStride);
+        const double radius =
+            std::min(static_cast<double>(maxSincHalfSpan), sincHalfWidth_ * std::clamp(stride, 1.0, maxSincStride));
         begin = at(first) - radius;
         end = at(last) + radius + 1;
         break;
@@ -515,7 +539,7 @@ WarpSourceRange StreamingWarp::sourceRange(std::int64_t firstOutputFrame, std::i
     }
     if (!std::isfinite(begin) || !std::isfinite(end) || end <= begin) return {};
     if (nativeCutoff_ != 0) {
-        const auto radius = sincHalfWidth_ / nativeCutoff_;
+        const auto radius = std::min(static_cast<double>(maxSincHalfSpan), sincHalfWidth_ / nativeCutoff_);
         begin -= radius;
         end += radius;
     }

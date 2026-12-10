@@ -2537,6 +2537,30 @@ void smoothCompEdges() {
     check(!noRoom.edit.ok && noRoom.edit.requests.empty() && noRoom.edit.error.find("no shared fade room") != std::string::npos,
           "smoothing refuses a crossfade that would alter the other fade side");
 }
+void idleDoesNotBusyPoll() {
+    Fixture f(48000, 2, 100000, 440.0);
+    f.add(1, 0, 80000);
+    f.load(128);
+    check(f.session.clips()->prime(std::chrono::seconds(5)), "prime clip before idle poll check");
+    std::atomic<std::uint64_t> servicePolls{0};
+    const ClipPlayback::RequestSnapshotProbeForTest probe{
+        &servicePolls,
+        nullptr,
+        [](void* ctx) noexcept { static_cast<std::atomic<std::uint64_t>*>(ctx)->fetch_add(1, std::memory_order_relaxed); },
+    };
+    f.session.clips()->setRequestSnapshotProbeForTest(&probe);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    servicePolls.store(0, std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    const auto polls = servicePolls.load(std::memory_order_relaxed);
+    f.session.clips()->setRequestSnapshotProbeForTest(nullptr);
+    std::printf("ClipPlayback idle service polls in 250 ms: %llu\n", static_cast<unsigned long long>(polls));
+    check(polls < 30, "idle ClipPlayback worker does not busy-poll every millisecond");
+    f.session.transport().locate(40000);
+    const auto out = f.render(128, true, std::chrono::seconds(5));
+    check(out.size() == 256 && f.session.clips()->underrunSamples() == 0,
+          "idle ClipPlayback worker wakes promptly for a seek and renders cleanly");
+}
 }
 int main(int argc,char** argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0);
@@ -2573,6 +2597,7 @@ int main(int argc,char** argv) {
         if(only=="--large-clip-memory-only")largeClipMemory();
         if(only=="all" || only=="pins")decodedPins();
         if(only=="all" || only=="inputs")externalSourceSnapshots();
+        if(only=="all" || only=="idle-poll")idleDoesNotBusyPoll();
     }
     catch(const std::exception& e){check(false,e.what());}
     check(callbackAllocations.load()==0,"callback allocates nothing");

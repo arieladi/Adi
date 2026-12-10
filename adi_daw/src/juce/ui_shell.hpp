@@ -38,6 +38,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_gui_extra/juce_gui_extra.h> // the Shortcuts page's key editor (WIN-04)
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -608,6 +609,8 @@ class AdiRootComponent final : public juce::Component,
     const std::string &error() const noexcept { return error_; }
     WindowState &state() noexcept { return state_; }
     bool persist();
+    void deferPersist(bool waitForEnd = false) noexcept;
+    bool flushPersist();
     ViewStateStore &viewStateStore() noexcept { return persistence_; }
     // A message for the Status Bar from outside the root (the application's commands).
     void say(std::string message);
@@ -1300,6 +1303,8 @@ class AdiRootComponent final : public juce::Component,
     std::int64_t revealInLanes_ = 0, revealInMixer_ = 0;
     std::string window_;
     WindowState state_;
+    bool persistDeferred_ = false;
+    std::optional<std::chrono::steady_clock::time_point> persistFirst_, persistDue_;
     DirtySet dirty_;
     int clipViewRestore_ = 0;
     // The detail views open when the last of them closed: what toggleDetailRow opens again.

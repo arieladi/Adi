@@ -57,6 +57,7 @@ struct ProgressiveFile::State {
     fs::path source,path,directory;
     std::string hash,error;
     DecodeCache* cache=nullptr;
+    WavWriter* activeWriter=nullptr;
     bool pinned=false;
     mutable std::mutex mutex;
     std::stop_source stop;
@@ -95,6 +96,7 @@ ProgressiveRead ProgressiveFile::read(std::uint64_t first,std::span<float> out) 
     if(status==ProgressiveStatus::Cancelled)return ProgressiveRead::Cancelled;
     if(first+out.size()/state_->info.channels>state_->ready.load(std::memory_order_acquire))return ProgressiveRead::Pending;
     try {
+        if(state_->activeWriter)state_->activeWriter->flushHeader();
         WavReader reader(state_->path);reader.seek(first);
         if(reader.read(out.data(),static_cast<std::uint32_t>(out.size()/state_->info.channels))!=out.size()/state_->info.channels)
             throw std::runtime_error("short progressive prefix read");
@@ -233,11 +235,13 @@ struct ProgressiveDecoder::Impl {
             struct CloseWriter {
                 std::mutex& mutex;
                 std::unique_ptr<WavWriter>& value;
-                ~CloseWriter(){std::lock_guard lock(mutex);value.reset();}
-            } closeWriter{state->mutex,writer};
+                WavWriter*& active;
+                ~CloseWriter(){std::lock_guard lock(mutex);active=nullptr;value.reset();}
+            } closeWriter{state->mutex,writer,state->activeWriter};
             // Unwinding native errors/cancellation must also finalize under
             // the prefix-reader lock, including WavWriter's destructor.
             writer=std::make_unique<WavWriter>(state->path,state->info.sampleRate,static_cast<std::uint16_t>(state->info.channels),WavFormat::Float32);
+            {std::lock_guard lock(state->mutex);state->activeWriter=writer.get();}
             const auto sink=[&](std::span<const float> pcm) {
                 cancelled(stop);const auto frames=pcm.size()/state->info.channels;
                 if(pcm.empty() || pcm.size()%state->info.channels || frames>65536 || frames>*state->info.frames-state->ready.load())
@@ -268,6 +272,7 @@ struct ProgressiveDecoder::Impl {
             }
             cancelled(stop);
             {std::lock_guard lock(state->mutex);
+                state->activeWriter=nullptr;
                 writer->close();
                 if(state->ready.load()!=state->info.frames)throw DecodeError(DecodeProblem::Corrupt,"progressive decode ended before declared total");
                 if(state->status.load()==ProgressiveStatus::Failed)throw DecodeError(DecodeProblem::Corrupt,"progressive reader failed");

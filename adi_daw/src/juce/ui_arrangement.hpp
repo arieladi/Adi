@@ -38,6 +38,7 @@ class ArrangementOverview final : public juce::Component, public juce::SettableT
     void paint(juce::Graphics &) override;
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
+    void mouseUp(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
     void mouseMagnify(const juce::MouseEvent &, float) override;
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
@@ -148,6 +149,7 @@ class TimelineRuler final : public juce::Component, public juce::SettableTooltip
     void paint(juce::Graphics &) override;
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
+    void mouseUp(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
     std::function<void(const juce::PopupMenu &)> onTempoMenu;
     RenameEditor tempoEditor;
@@ -1207,7 +1209,8 @@ class ArrangementView final : public juce::Component {
     int dragTrackHeight(std::int64_t track, int height, bool all);
     // The zoomed automation lane's edge dragged: `height` sets the zoom size (resizeZoomedLane).
     void dragZoomedLane(int height);
-    void changed();
+    enum class Persist { Now, Debounced, OnRelease };
+    void changed(Persist = Persist::Now);
     bool command(int);
     void fit(bool selection);
     // Live scrolls the lanes while a track, a clip or a selection is dragged to their edge: the mouse

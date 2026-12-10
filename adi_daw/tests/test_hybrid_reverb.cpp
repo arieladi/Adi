@@ -250,6 +250,41 @@ int main() {
         check(std::abs(y[HybridReverb::latency] - 0.7071078420) < 2e-6,
               "Live default: the dry impulse comes out at 0.7071 (equal-power 50 %)");
     }
+    {
+        // Mid-stream parameter and tempo updates stay bit-identical across block sizes.
+        std::vector<float> sig(1536);
+        for (std::size_t i = 0; i < sig.size(); ++i)
+            sig[i] = static_cast<float>(0.25 * std::sin(2.0 * 3.141592653589793 * 317.0 * static_cast<double>(i) / 48000.0));
+        auto run = [&](int block) {
+            HybridReverb h;
+            h.set(HybridReverb::Route, 1);
+            h.set(HybridReverb::Mix, 60);
+            h.set(HybridReverb::Blend, 40);
+            h.set(HybridReverb::Sync, 1);
+            h.tempo(120);
+            h.prepare(48000);
+            std::vector<float> l(sig.size()), r(sig.size());
+            for (std::size_t at = 0; at < sig.size(); at += static_cast<std::size_t>(block)) {
+                if (at == 512) {
+                    h.set(HybridReverb::Mix, 80);
+                    h.set(HybridReverb::Blend, 75);
+                    h.set(HybridReverb::Decay, 3.0);
+                    h.set(HybridReverb::Size, 140);
+                    h.tempo(140);
+                }
+                const auto n = std::min(static_cast<std::size_t>(block), sig.size() - at);
+                h.process(sig.data() + at, sig.data() + at, l.data() + at, r.data() + at, n, &ir);
+            }
+            return std::pair{l, r};
+        };
+        const auto [refL, refR] = run(1);
+        bool same = true;
+        for (int block : {16, 64, 256, 512}) {
+            const auto [l, r] = run(block);
+            same &= (l == refL && r == refR);
+        }
+        check(same, "HybridReverb stays bit-identical across block sizes and mid-stream parameter/tempo changes");
+    }
     check(allocations == 0, "zero allocations in convolution plus Surge processing");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

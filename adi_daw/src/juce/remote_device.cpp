@@ -8,6 +8,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <exception>
 #include <future>
@@ -204,6 +205,7 @@ struct RemoteDevice::Pipeline {
             pendingControl = request;
             controlWaiting.store(true, std::memory_order_release);
         }
+        wake.notify_one();
         if (completion.wait_until(request->deadline) != std::future_status::ready) {
             error = "the server did not answer the control request within " +
                     std::to_string(request->timeout.count()) + " ms";
@@ -216,8 +218,8 @@ struct RemoteDevice::Pipeline {
         return true;
     }
 
-    void processControl(RemoteProcessor& processor) {
-        if (!controlWaiting.load(std::memory_order_acquire)) return;
+    bool processControl(RemoteProcessor& processor) {
+        if (!controlWaiting.load(std::memory_order_acquire)) return false;
         std::shared_ptr<ControlRequest> request;
         {
             const std::lock_guard lock(controlOwner);
@@ -249,10 +251,12 @@ struct RemoteDevice::Pipeline {
             request->error = error.what();
         }
         request->completion.set_value(succeeded);
+        return true;
     }
 
     void run(RemoteProcessor& processor, const std::stop_token& stop) noexcept {
         std::uint64_t inFlight = 0;
+        unsigned idlePolls = 0;
         try {
             std::string error;
             if (!processor.prepare(sampleRate, channels, frames, offline, pluginLatency, error)) {
@@ -264,14 +268,30 @@ struct RemoteDevice::Pipeline {
             started.notify_one();
 
             while (!workerFailed.load(std::memory_order_relaxed) && !stop.stop_requested()) {
-                processControl(processor);
+                if (processControl(processor)) idlePolls = 0;
                 const auto* request = requests.front();
                 if (request == nullptr) {
                     // The realtime producer performs only an atomic publish.
-                    // Poll here, keeping syscalls and scheduling off the callback.
-                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    // Poll briskly while streaming, then back off while idle so an
+                    // idle device does not wake 20k times/sec; control, offline and
+                    // shutdown wake immediately.
+                    if (idlePolls < 200) {
+                        ++idlePolls;
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    } else if (idlePolls < 220) {
+                        ++idlePolls;
+                        std::this_thread::sleep_for(std::chrono::microseconds(500));
+                    } else {
+                        std::unique_lock lock(controlOwner);
+                        wake.wait_for(lock, stop, std::chrono::milliseconds(20), [&] {
+                            return controlWaiting.load(std::memory_order_acquire) ||
+                                   requests.front() != nullptr ||
+                                   workerFailed.load(std::memory_order_relaxed);
+                        });
+                    }
                     continue;
                 }
+                idlePolls = 0;
                 inFlight = request->sequence;
                 auto* reply = replies.reserve();
                 auto& output = reply ? reply->audio : discardOutput;
@@ -339,6 +359,10 @@ struct RemoteDevice::Pipeline {
             collecting->sequence = sequence;
             requests.publish();
             if (offline && engine::inOfflineRender) {
+                {
+                    const std::lock_guard lock(controlOwner);
+                }
+                wake.notify_one();
                 auto done = completed.load(std::memory_order_acquire);
                 while (done < sequence && !workerFailed.load(std::memory_order_acquire)) {
                     completed.wait(done, std::memory_order_acquire);
@@ -414,6 +438,7 @@ struct RemoteDevice::Pipeline {
     std::atomic<LocalIssue> localIssue{LocalIssue::None};
     std::atomic<bool> controlWaiting{false};
     std::mutex controlOwner;
+    std::condition_variable_any wake;
     std::shared_ptr<ControlRequest> pendingControl;
     std::string workerIssue;
     const std::string shapeIssue, eventIssue, queueIssue, prefix;

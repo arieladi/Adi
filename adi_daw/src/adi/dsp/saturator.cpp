@@ -69,6 +69,7 @@ void Saturator::prepare(double sr) noexcept {
     rate_ = std::isfinite(sr) && sr > 0 ? sr : 48000;
     lane_ = {};
     fir_ = resamplingFilter();
+    dirty_ = true;
 }
 void Saturator::set(Param id, double v) noexcept {
     // Live 12.4's ranges where ADI's control means the same (its shipped
@@ -79,17 +80,50 @@ void Saturator::set(Param id, double v) noexcept {
     if (id < 0 || id >= Count || !std::isfinite(v))
         return;
     const auto i = static_cast<std::size_t>(id);
-    p_[i] = std::clamp(v, lo[i], hi[i]);
+    const double clamped = std::clamp(v, lo[i], hi[i]);
+    if (clamped != p_[i]) {
+        p_[i] = clamped;
+        dirty_ = true;
+    }
+}
+void Saturator::updateParameters() noexcept {
+    constexpr double pi = std::numbers::pi;
+    hq_ = p_[HiQuality] >= .5;
+    colorOn_ = p_[ColorOn] >= .5;
+    preDc_ = p_[PreDC] >= .5;
+    factor_ = hq_ ? 4 : 1;
+    curve_ = static_cast<int>(std::round(p_[CurveType]));
+    postClip_ = p_[PostClip] >= 1.5 ? 2 : (p_[PostClip] >= .5 ? 1 : 0);
+    const double sr = rate_ * factor_;
+    drive_ = std::pow(10., p_[Drive] / 20);
+    gain_ = std::pow(10., p_[Output] / 20);
+    mix_ = p_[Mix] / 100;
+    bassThreshold_ = std::pow(10., p_[BassThreshold] / 20);
+    const double pole = std::exp(-2 * pi * 200 / sr), g = std::pow(10., p_[AmtLo] / 20);
+    f_[0] = {1 + (g - 1) * (1 - pole), -pole, 0, -pole, 0};
+    const double a = std::pow(10., p_[AmtHi] / 40),
+                 w = 2 * pi * std::min(p_[Frequency], sr * .45) / sr,
+                 alpha = std::sin(w) *
+                         std::sinh(std::log(2.) * .5 * p_[Width] * w / std::max(1e-9, std::sin(w))),
+                 den = 1 + alpha / a;
+    f_[1] = {(1 + alpha * a) / den, -2 * std::cos(w) / den, (1 - alpha * a) / den,
+             -2 * std::cos(w) / den, (1 - alpha / a) / den};
+    const auto inverse = [](Filter c) {
+        return Filter{1 / c.b0, c.a1 / c.b0, c.a2 / c.b0, c.b1 / c.b0, c.b2 / c.b0};
+    };
+    f_[2] = inverse(f_[1]);
+    f_[3] = inverse(f_[0]);
+    dc_ = std::exp(-2 * pi * 5 / rate_);
+    dirty_ = false;
 }
 double Saturator::shape(double x) const noexcept {
-    const int curve = static_cast<int>(std::round(p_[CurveType]));
-    switch (curve) {
+    switch (curve_) {
     case 0:
         return analog(x);
     case 1:
         return std::sin(std::clamp(x, -std::numbers::pi / 2, std::numbers::pi / 2));
     case 2:
-        return analog(x, std::pow(10., p_[BassThreshold] / 20));
+        return analog(x, bassThreshold_);
     case 3: {
         const double xx = x * x;
         return std::clamp(x * (27 + xx) / (27 + 9 * xx), -1., 1.);
@@ -126,27 +160,18 @@ double Saturator::filter(double x, const Filter &c, std::array<double, 2> &z) no
 }
 void Saturator::process(const float *il, const float *ir, float *ol, float *orr,
                         std::size_t n) noexcept {
-    constexpr double pi = std::numbers::pi;
-    const bool hq = p_[HiQuality] >= .5;
-    const int factor = hq ? 4 : 1;
-    const double sr = rate_ * factor, drive = std::pow(10., p_[Drive] / 20),
-                 gain = std::pow(10., p_[Output] / 20), mix = p_[Mix] / 100;
-    std::array<Filter, 4> f{};
-    const double pole = std::exp(-2 * pi * 200 / sr), g = std::pow(10., p_[AmtLo] / 20);
-    f[0] = {1 + (g - 1) * (1 - pole), -pole, 0, -pole, 0};
-    const double a = std::pow(10., p_[AmtHi] / 40),
-                 w = 2 * pi * std::min(p_[Frequency], sr * .45) / sr,
-                 alpha = std::sin(w) *
-                         std::sinh(std::log(2.) * .5 * p_[Width] * w / std::max(1e-9, std::sin(w))),
-                 den = 1 + alpha / a;
-    f[1] = {(1 + alpha * a) / den, -2 * std::cos(w) / den, (1 - alpha * a) / den,
-            -2 * std::cos(w) / den, (1 - alpha / a) / den};
-    const auto inverse = [](Filter c) {
-        return Filter{1 / c.b0, c.a1 / c.b0, c.a2 / c.b0, c.b1 / c.b0, c.b2 / c.b0};
-    };
-    f[2] = inverse(f[1]);
-    f[3] = inverse(f[0]);
-    const double dc = std::exp(-2 * pi * 5 / rate_);
+    if (dirty_)
+        updateParameters();
+    const bool hq = hq_, colorOn = colorOn_, preDc = preDc_;
+    const int factor = factor_, postClip = postClip_;
+    const double drive = drive_, gain = gain_, mix = mix_, dc = dc_;
+    // DF-E37 (a): at a partial Dry/Wet with High Quality on, the dry is
+    // upsampled beside the wet and mixed BEFORE the down-sampling filter,
+    // so both pass the same two minimum-phase filters and share one phase
+    // response. A plain 3-sample dry against them comb-filtered (-13.9 dB
+    // at 18 kHz at 50 %). At 0 % the dry stays the exact 3-sample delay;
+    // at 100 % there is no dry.
+    const bool inLoop = hq && mix > 0 && mix < 1;
     for (std::size_t i = 0; i < n; ++i) {
         const std::array<double, 2> in{il[i], ir[i]};
         std::array<double, 2> out{};
@@ -159,18 +184,11 @@ void Saturator::process(const float *il, const float *ir, float *ol, float *orr,
             if (std::abs(l.dcOut) < 1e-30) {
                 l.dcOut = 0;
             }
-            if (p_[PreDC] >= .5)
+            if (preDc)
                 input = hp;
             l.dry[l.dryPos] = in[c];
-            const double dry = hq ? l.dry[(l.dryPos + 1) % 4] : in[c];   // 3 samples, the reported latency
-            l.dryPos = (l.dryPos + 1) % 4;
-            // DF-E37 (a): at a partial Dry/Wet with High Quality on, the dry is
-            // upsampled beside the wet and mixed BEFORE the down-sampling filter,
-            // so both pass the same two minimum-phase filters and share one phase
-            // response. A plain 3-sample dry against them comb-filtered (-13.9 dB
-            // at 18 kHz at 50 %). At 0 % the dry stays the exact 3-sample delay;
-            // at 100 % there is no dry.
-            const bool inLoop = hq && mix > 0 && mix < 1;
+            const double dry = hq ? l.dry[(l.dryPos + 1) & 3] : in[c];   // 3 samples, the reported latency
+            l.dryPos = (l.dryPos + 1) & 3;
             double wet = 0;
             for (int k = 0; k < factor; ++k) {
                 double x = input, xd = 0;
@@ -178,36 +196,46 @@ void Saturator::process(const float *il, const float *ir, float *ol, float *orr,
                     l.up[l.pos] = k == 0 ? input * 4 : 0;
                     l.upDry[l.pos] = k == 0 ? in[c] * 4 : 0;
                     x = 0;
-                    for (std::size_t j = 0; j < 65; ++j)
-                        x += fir_[j] * l.up[(l.pos + 65 - j) % 65];
-                    if (inLoop)
-                        for (std::size_t j = 0; j < 65; ++j)
-                            xd += fir_[j] * l.upDry[(l.pos + 65 - j) % 65];
+                    // Only every 4th entry in the zero-stuffed buffers is nonzero (j == k mod 4).
+                    for (std::size_t j = static_cast<std::size_t>(k); j < 65; j += 4) {
+                        const std::size_t idx = l.pos >= j ? l.pos - j : l.pos + 65 - j;
+                        x += fir_[j] * l.up[idx];
+                    }
+                    if (inLoop) {
+                        for (std::size_t j = static_cast<std::size_t>(k); j < 65; j += 4) {
+                            const std::size_t idx = l.pos >= j ? l.pos - j : l.pos + 65 - j;
+                            xd += fir_[j] * l.upDry[idx];
+                        }
+                    }
                 }
-                if (p_[ColorOn] >= .5) {
-                    x = filter(x, f[0], l.z[0]);
-                    x = filter(x, f[1], l.z[1]);
+                if (colorOn) {
+                    x = filter(x, f_[0], l.z[0]);
+                    x = filter(x, f_[1], l.z[1]);
                 }
                 x = shape(x * drive);
-                if (p_[ColorOn] >= .5) {
-                    x = filter(x, f[2], l.z[2]);
-                    x = filter(x, f[3], l.z[3]);
+                if (colorOn) {
+                    x = filter(x, f_[2], l.z[2]);
+                    x = filter(x, f_[3], l.z[3]);
                 }
                 if (hq) {
                     l.down[l.pos] = inLoop ? xd + (x - xd) * mix : x;
-                    double y = 0;
-                    for (std::size_t j = 0; j < 65; ++j)
-                        y += fir_[j] * l.down[(l.pos + 65 - j) % 65];
-                    if (k == 0)
+                    if (k == 0) {
+                        double y = 0;
+                        for (std::size_t j = 0; j < 65; ++j) {
+                            const std::size_t idx = l.pos >= j ? l.pos - j : l.pos + 65 - j;
+                            y += fir_[j] * l.down[idx];
+                        }
                         wet = y;
-                    l.pos = (l.pos + 1) % 65;
+                    }
+                    if (++l.pos == 65)
+                        l.pos = 0;
                 } else
                     wet = x;
             }
             double combined = inLoop ? wet : dry + (wet - dry) * mix;
-            if (p_[PostClip] >= 1.5)
+            if (postClip == 2)
                 combined = std::clamp(combined, -1., 1.);
-            else if (p_[PostClip] >= .5)
+            else if (postClip == 1)
                 combined = analog(combined);
             out[c] = gain * combined;
         }
