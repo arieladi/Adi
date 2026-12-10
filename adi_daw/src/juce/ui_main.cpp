@@ -4128,7 +4128,8 @@ class AdiApplication final : public juce::JUCEApplication,
         document_->clearSave();
         if (saved && save.kind != SaveKind::copy)
             requestProjectBackup();
-        if (showOutcome && std::exchange(quitAfterProjectSave_, false))
+        const bool quit = std::exchange(quitAfterProjectSave_, false);
+        if (showOutcome && saved && quit)
             systemRequestedQuit();
     }
     void stopProjectSave() {

@@ -647,6 +647,12 @@ public:
         return unexplained_.load(std::memory_order_acquire);
     }
 
+    /// Clears a pending ports.rescan() restart explanation once activation
+    /// completes so a later request_restart() is never swallowed.
+    void clearRestartExplanation() noexcept {
+        restartExplained_.store(false, std::memory_order_release);
+    }
+
     /// `clap_host_note_ports.rescan(CLAP_NOTE_PORTS_RESCAN_ALL)` calls: the
     /// plugin's note ports, and so possibly its dialects, changed (ADR-0099).
     /// A device re-reads them at its next activation.

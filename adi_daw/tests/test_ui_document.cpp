@@ -728,6 +728,7 @@ void backgroundWorkersOpenReadOnly(const std::filesystem::path &dir) {
     if (!doc) return;
     doc->prepare(48000, 64);
     const std::int64_t trackId = 4; // default Audio track
+#if ADI_WITH_PD
     const bool inserted = doc->insertBuiltin("org.adidaw.builtin.color-cab", trackId, {});
     check(inserted, "worker read-only test inserts Color Cab");
     if (!inserted) return;
@@ -737,12 +738,15 @@ void backgroundWorkersOpenReadOnly(const std::filesystem::path &dir) {
             if (row.uid == "org.adidaw.builtin.color-cab") cabId = row.id;
     check(cabId != 0, "worker read-only test finds Color Cab device id");
     if (cabId == 0) return;
+#endif
 
     const auto wavUtf8 = media::pathUtf8(wav);
     ui::ImportChoices choices;
     choices.copyIn = false;
     choices.warp = false;
+#if ADI_WITH_PD
     const auto sampleJob = doc->sampleEditJob(cabId, 1, wav, 1);
+#endif
     const auto matJob = doc->materialJob(wavUtf8, trackId, 0, choices, 1);
     const auto batchJob = doc->materialBatchJob({{wavUtf8, "sample.wav"}}, trackId, 0, false, choices, {}, 1);
     doc->release();
@@ -756,9 +760,11 @@ void backgroundWorkersOpenReadOnly(const std::filesystem::path &dir) {
     };
     const auto before = readHeader();
 
+#if ADI_WITH_PD
     const auto samplePrepared = ui::ProjectDocument::captureSampleEdit(sampleJob);
     check(samplePrepared.ok && readHeader() == before,
           "captureSampleEdit opens the project read-only without mutating the .adi header");
+#endif
 
     ui::AudioImport dropped;
     std::string why;

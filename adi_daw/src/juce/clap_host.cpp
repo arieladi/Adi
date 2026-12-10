@@ -1244,6 +1244,7 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
         processing_ = plugin_->start_processing(plugin_);
     }
     if (activated_ && !processing_) ++startFailures_;
+    if (glue_ != nullptr) glue_->clearRestartExplanation();
 
     inBufs_.assign(inBuses_.size(), clap_audio_buffer_t{});
     outBufs_.assign(outBuses_.size(), clap_audio_buffer_t{});
@@ -1872,9 +1873,10 @@ bool ClapHostGlue::portsRescanSupported(const clap_host_t*, std::uint32_t flag) 
 void ClapHostGlue::latencyChanged(const clap_host_t* h) {
     // THE CHEAP PATH. A latency change is a tap move (ADR-0079), not a
     // rebuild. Report and return -- the coalescer on the message thread
-    // debounces and calls retapLatency (ADR-0082).
+    // debounces and calls retapLatency (ADR-0082). A subsequent
+    // request_restart() still needs prepare() (deactivate/activate), so
+    // latency.changed() must not explain it away.
     auto* self = static_cast<ClapHostGlue*>(h->host_data);
-    self->restartExplained_.store(true, std::memory_order_release);
     self->latencyChanges_.fetch_add(1, std::memory_order_release);
 }
 
