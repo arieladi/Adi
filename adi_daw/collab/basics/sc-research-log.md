@@ -18,6 +18,7 @@
 - SC-522 — Skipped. The history label follows Save As in the reserved save path. Test not run.
 - SC-523 — Skipped. The combined Undo label row includes automation breakpoint gestures. Test not run.
 - SC-528 — Skipped. Automation Undo labels. Test not run.
+- SC-532 — Deferred (>100 product lines estimated). The renderer accepts one whole track or time span. Bouncing picked clips needs isolation across tracks and gaps plus partial-clip source edits. Test not run.
 - SC-537 — Deferred (>100 product lines estimated). Applying the preference to every new edge requires carrying it through recording, split and replacement edits, preserving outer fade handles and restoring default fades on Delete. Test not run.
 - SC-543 — Skipped. Session automation recorded into the Arrangement. Test not run.
 - SC-544 — Skipped. Overridden Arrangement envelopes. Test not run.
@@ -41,6 +42,9 @@
 - SC-566 — Skipped. Select All includes automation breakpoints. Test not run.
 - SC-567 — Deferred (110–150 product lines estimated). Reversible conversion needs a track-kind operation, emptiness checks for clips, takes, Session slots and devices, and atomic MIDI, audio and multi-clip drop paths. Test not run.
 - SC-570 — Skipped. Select All includes automation breakpoints. Test not run.
+- SC-577 — Deferred pending a Live reading. The register records the grid divisions at five zoom steps but leaves the corresponding zoom positions for comparison in Live. Test not run.
+- SC-578 — Deferred pending a Live reading. Live disables triplets at one and two bars. Its manual describes eighth-note triplets, but the adaptive-grid cutoff between them remains unmeasured. Test not run.
+- SC-579 — Deferred (>100 product lines estimated). A working Ctrl+B depends on the selection-aware bounce in SC-532. Paste Bounced Audio has no command producer yet. Test not run.
 - SC-580 — Skipped. Select All with a single automation breakpoint. Test not run.
 - SC-596 — Skipped. Adding channel pressure to MIDI clip envelope lanes overlaps the lane work. Test not run.
 - SC-598 — Skipped. Cropping MIDI controller envelopes requires editing their breakpoints. Test not run.
@@ -55,7 +59,9 @@
 - SC-624 — Deferred (>100 product lines estimated). Main and Cue need saved output width, active mono channel choices and stereo-to-mono rendering for reference audio, click and preview. Test not run.
 - SC-628 — Deferred (>100 product lines estimated). Ext. Out needs per-track hardware buses, channel mapping and saved routing. ADR-0283 d11 removes No Output when the chooser is complete. Test not run.
 - SC-629 — Deferred (>100 product lines estimated). Same single-output requirement as SC-624. Adding menu entries alone would lose the right channel and leave Cue preview on a stereo pair. Test not run.
+- SC-630 — Deferred pending a Live reading. A uniform 78-step sweep would put the twentieth press above the measured −35 dB quarter-travel point. Live measured about −50 dB there. The intermediate keyboard increments remain unknown. Test not run.
 - SC-635 — Skipped. A manually named return and an automatically named return can save identical text. Preserving the distinction across device edits and Undo needs a migration in the reserved store.cpp. Test not run.
+- SC-645 — Deferred (105–135 product lines estimated). Clip and live-input MIDI take separate paths. Bare armed tracks need controller and pressure activity, note retriggers and dot decay in both meter layouts. Test not run.
 - SC-652 — Skipped. Removing plug-in controls with automation data. Test not run.
 - SC-656 — Skipped. Automated control and override indicators. Test not run.
 - SC-660 — Skipped. The register gives no behavior or acceptance criterion. Test not run.
