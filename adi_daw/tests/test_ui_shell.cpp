@@ -2991,7 +2991,7 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     check(tempoMatches(bpm(), 120) && !submitter.canUndo(), "dragging tempo has not written an undo step");
     release(bar.tempo, 0, 8.f);
     check(tempoMatches(bpm(), 122) && bar.editing() == nullptr && submitter.nextUndo() &&
-              submitter.nextUndo()->label == R"(Change "Song Tempo")",
+              submitter.nextUndo()->label == "Change Tempo",
           "an eight-point coarse drag adds 2 BPM and leaves no text editor");
     root.command(AppCommands::Undo);
     check(tempoMatches(bpm(), 120) && !submitter.canUndo(), "one undo restores the whole tempo drag");
@@ -3088,6 +3088,12 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     wheel(bar.loopLength, 2, false);
     check(loopRange().start == start && loopRange().length() == originalLength + 4 * q - q / 4,
           "loop length drag, arrows and wheel preserve the brace's start");
+
+    press(bar.tempo, 0);
+    drag(bar.tempo, 0, 16.f);
+    release(bar.tempo, 0, 16.f);
+    check(submitter.nextUndo() && submitter.nextUndo()->label == R"(Change "Song Tempo")",
+          "SC-530: releasing a Control Bar tempo drag names Song Tempo in Undo");
 
     BarItem *const unavailable[] = {&bar.link, &bar.nudgeDown, &bar.nudgeUp, &bar.quantize,
                                     &bar.sessionRecord,
@@ -9297,11 +9303,11 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     const auto tracksBefore = root.reader().tracks().size();
     selection.track = 0;
     const auto onNew = doubleClick();
-    const auto *fileTrack = onNew.clip ? root.reader().findTrack(onNew.clip->trackId) : nullptr;
-    check(fileTrack && fileTrack->name == "Scale", "a MIDI file imported below the tracks names its new track");
     check(onNew.clip && onNew.clip->trackId != 2 && onNew.clip->name == "Scale" && count() == 2 &&
               root.reader().tracks().size() == tracksBefore + 1,
           "with no MIDI track selected, the double-click imports the file on a new MIDI track");
+    const auto *fileTrack = onNew.clip ? root.reader().findTrack(onNew.clip->trackId) : nullptr;
+    check(fileTrack && fileTrack->name == "Scale", "a MIDI file imported below the tracks names its new track");
 }
 void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
