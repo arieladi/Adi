@@ -4,6 +4,67 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-10 — Pre-landing reviews: #889 (`fix/undo-known`), #890 (`fix/waste`), #891 (`fix/ui-crashes`), #892 (`codex/sc-research-2`)
+
+Single-round pre-landing reviews against `origin/main` (`e4ca3a52`), built and tested on Linux x86_64 with GCC 13.3.0 `-DADI_WERROR=ON` (Debug for CTest suites; Release `-O3` for `#890` render-compare and CPU measurements), alongside CI across Linux, macOS, and Windows. Reporting user-impacting issues only.
+
+### PR #889 (`fix/undo-known` @ `311682322`) — **LAND**
+
+- **Built & ran (`14/14` pass + `validate_ci.py`):** `adi_undo_declared_reads_tests`, all 7 formerly `WILL_FAIL` regression cases (`adi_undo_declared_reads_{insert,delete}_session_access`, `adi_undo_declared_reads_{insert,delete}_legacy_loop_replay`, `adi_undo_declared_reads_drag_{loop,metronome,punch}`), `adi_clip_edit_tests`, `adi_time_edit_tests`, `adi_edit_rows_tests`, `adi_transport_settings_tests`, `adi_project_view_tests`, `adi_gesture_tests`. All build/test CI legs pass across Linux, macOS, Windows, GUI shell, JUCE, and sanitizers (only the macOS Python validator timed out acquiring a hosted runner).
+- **Verified:** Journaled Arrangement loop brace moves cleanly to advisory `extensions` (`org.adidaw.arranger` / `loop`), legacy `session_state['transport.loop']` projects and legacy `arranger.splice` `"loop"` / `arranger.setLoopRange` `"row"` histories remain readable and replayable, and step-free Loop/Metronome/Punch toggles update `ProjectView::adoptCommitted` without aborting live drags.
+- **Findings:** None.
+
+### PR #890 (`fix/waste` @ `a4bedd5cf`) — **LAND AFTER FIXES**
+
+- **Built & ran (`11/11` local pass):** `adi_wav_file_tests`, `adi_progressive_decode_tests`, `adi_audio_recording_tests`, `adi_reverb_tests`, `adi_hybrid_reverb_tests`, `adi_saturator_tests`, `adi_streaming_warp_rates_tests`, `adi_warp_tests`, `adi_remote_device_tests`, `adi_clip_playback_tests`, `adi_session_warp_integration_tests`.
+- **Independent Release `-O3` render compare & CPU verification (`origin/main` vs `a4bedd5cf`, GCC 13.3.0):**
+  - **Bit-exact (`0` byte diffs):** `WavWriter` (`4,096,094` bytes), `LiveReverb` static (`480,000` floats) and dynamic (`Size` smoothing + `Density` + `Freeze` + `Mix` changes, `32,768` floats), `HybridReverb` all 4 routes (`256,000` floats), `Saturator` all 8 curves x HQ 0/1 x Mix 0/50/100 (`393,216` floats), `StreamingWarp` RePitch at `stride = 2` and `4`.
+  - **Measured speedups hold:** `WavWriter` (2,000 x 256 stereo f32) `48.05 -> 11.41 ms` (`4.21x`); `LiveReverb` (default + LowShelf, 5 s @ 48 kHz, blk=64) `3,250.7 -> 953.7 ns/smp` (`3.41x`); `HybridReverb` (4-route mean, 1 s stereo IR, 3 s @ 48 kHz, blk=64) `4,122.5 -> 2,130.3 ns/smp` (`1.94x`); `Saturator` HQ Analog Mix=100 `2,095.7 -> 740.3 ns/smp` (`2.83x`) and HQ BassShaper Mix=50 `3,524.7 -> 838.1 ns/smp` (`4.21x`); `StreamingWarp` RePitch (128-smp block) `stride=16` `3,522.8 -> 1,107.8 us` (`3.18x`) and `stride=256` `53,982.4 -> 1,097.1 us` (`49.2x`).
+  - Recording crash recovery (`recording_recovery_wave.cpp`) uses physical file size and repairs headers, so `WaveSink::write()` calling `flush()` without per-block header seeks keeps crash recovery intact.
+- **Required fixes (2 reproduced realtime audio regressions):**
+  1. **`RemoteDevice` drops realtime audio blocks after a 20 ms idle pause (`adi_daw/src/juce/remote_device.cpp:278-291`):** After ~20 ms idle (`200 x 50 us + 20 x 500 us`), the worker sleeps up to `20 ms` in `wake.wait_for(...)`, while realtime `RemoteDevice::process()` never notifies `wake` (only control requests and offline render do). Resuming realtime audio at a 256-sample (`5.33 ms` @ 48 kHz) cadence after 50–90 ms idle drops audio blocks in **`16/21` trials (`36` dropped blocks total)** on `a4bedd5cf` vs **`0/21` (`0` dropped)** on `origin/main` (2–3 silenced blocks right at playback start or unbypass).
+  2. **`ClipPlayback` sleeps up to 25 ms during active playback and misses realtime paged launch grids (`adi_daw/src/adi/engine/clip_playback.cpp:1721-1727`):** After ~50 ms without disk work (e.g. playing RAM or MIDI clips), workers enter a `25 ms` `wake.wait_for(...)` sleep with no wake from realtime `requestSeq` updates (only `primeTargets()` and `stallForTest(false)` call `notifyWorkers()`). Fails `adi_session_warp_integration_tests` on two CI legs: `ubuntu arm64 · gcc · libstdc++` (`FAIL -- the valid successor lands at its grid with the inherited raw sample`) and `macos arm64+x86_64 · apple clang · libc++` (`FAIL -- a fresh project primes and streams the long physical slot`).
+  - *Fix:* Only back off into the 20–25 ms sleep when transport is stopped / device bypassed (and wake immediately from owner-thread play/launch/locate/unbypass), keeping polling brisk while transport is running.
+
+### PR #891 (`fix/ui-crashes` @ `0a51050be`) — **LAND**
+
+- **Verification:** Audited all 7 changed files line-by-line (GUI targets require JUCE windowing, not built headless here; **100% of CI legs pass**, including `GUI shell` on macOS, Ubuntu, and Windows, `JUCE on` macOS/Windows, and `sanitizer suites`).
+- **Verified:** Every `root_` access in `AutoFadesPanel` and `FadeEditorPanel` is guarded via `SafePointer<AdiRootComponent>`; `ArrangementView::dismissPopups()`, `ClipViewPanel::dismissPopups()`, and `SampleEditor::dismissPopups()` tear down open `CallOutBox`es, `AlertWindow`s, `DialogWindow`, `PopupMenu`s, and `bendSlider`'s settings callback in `~AdiRootComponent()`; async menu and dialog callbacks (`MixerStrip::monitorMenu`, `MixerStrip::sendMenuItems`, `ScrubArea::menu`, `TrackHeaderList::quantizeMenu`, `QuantizeSettings`) guard with `SafePointer` plus track/store identity; `ClipViewPanel::read()` clears and refreshes `node_` before `resized()` can run.
+- **Findings:** None.
+
+### PR #892 (`codex/sc-research-2` @ `ddd5acdfb`) — **LAND**
+
+- **Built & ran (`6/6` pass):** `adi_material_commands_tests`, `adi_smf_tests`, `adi_streaming_warp_rates_tests`, `adi_streaming_warp_playback_tests`, `adi_ui_note_edits_tests`, `adi_warp_tests`. All completed non-infra CI legs pass (`ubuntu` gcc/clang/arm64/i386, `windows` msvc, `JUCE on · windows`, `GUI shell` Ubuntu & Windows, sanitizers, hardened gcc/clang/apple clang; the 2 red macOS jobs timed out acquiring a hosted runner).
+- **Row-by-row check against `adi_daw/docs/SANITY-CHECK.md` (total product diff: `+44 / -21` lines; no row near the ~100-line threshold):**
+  - `SC-538`–`SC-542` (`adi_daw/src/adi/material_commands.cpp:257-265`, `+9/-2`): Imported clips with edge fades on receive 4 ms S-curve fades (`CurveShape::SCurve`, `clip_fade.hpp:35`) computed separately at start and end so both edges keep 4 ms (192 samples @ 48 kHz) across tempo changes.
+  - `SC-559` (`adi_daw/src/adi/audio/warp.hpp:35`, `streaming_warp.hpp:135`, `+2/-2`): Beats `TransientLoop` default switched from `Forward` to `PingPong` for both prepared and streaming warp (verified no caller overrides the default).
+  - `SC-593` (`adi_daw/src/adi/ui/note_edits.hpp:1119-1123`, `+6/-6`): Loop-off Crop Clip trims notes crossing the Start marker at `from` while preserving their original end and velocity.
+  - `SC-597`, `SC-599` (`adi_daw/src/adi/interchange/midi_clip_file.cpp:46-84`, part of `+27/-11`): MIDI clip import merges channels, truncates an active same-pitch note on retrigger (updating velocity on simultaneous attacks), and lets a note-off or velocity-0 note-on from any channel end the active key.
+  - `SC-673` (`adi_daw/src/adi/interchange/midi_clip_file.cpp:115-116, 197-204`, part of `+27/-11`): MIDI clip export validates time signature and writes `0x03` Track Name (clip name) and `0x58` Time Signature at tick 0 before channel messages.
+- **Findings:** None.
+
+---
+
+## 2026-12-10 — Second (final) check: PR #884 (`fix/open-safety`), PR #885 (`fix/deps-1209`), PR #886 (`fix/lost-work`)
+
+Final check of the builder fixes pushed after Round 1 (`ae196060`), built and tested on Linux x86_64 with GCC 13.3.0 Debug `-DADI_WERROR=ON` and checked against CI.
+
+### PR #884 (`fix/open-safety` @ `23ac85633`) — **LAND AFTER FIXES**
+
+- **Built & ran (`11/11` pass + all 6 `validate_*.py` scripts):** `adi_freeze_commands_tests`, `adi_freeze_group_tests`, `adi_track_bounce_tests`, `adi_render_queue_tests`, `adi_scan_cache_tests`, `adi_media_ops_tests`, `adi_project_files_tests`, `adi_mp4_aac_tests`, `adi_recording_commands_tests`, `adi_sample_slots_tests`, `adi_check_tests`. All 7 Round-1 defects (frozen/bounce cache paths, legacy `../` external media, project-local digest mismatch refusal, NAS/mounted project support, streaming/snapshot/recording path-safety bypasses + mixed-slash UNC/drive-relative checks, SQLite 3.55.0 chained `PRAGMA`/`SELECT`, deterministic `mdat` check + CI provenance grep) are fixed and verified.
+- **1 remaining CI break (Windows only):** `windows x86_64 · msvc · ms stl` fails `adi_media_ops_tests` (`158 checks, 1 failure`: `FAIL Save a Copy rebases hash-verified legacy '../' media to abs_path_hint`). On Windows, `rebasePaths` (`adi_daw/src/adi/project_files.cpp:364`) stores uncanonicalized `primary` (which retains 8.3 short names such as `RUNNER~1`) instead of `aliasError ? primary : physical` computed at `L353-355`, while `adi_daw/tests/test_media_ops.cpp:748` checks exact string equality against `fs::canonical(outside)`. Store `aliasError ? primary : physical` on Windows at `project_files.cpp:364` (and/or compare with `fs::equivalent` in `test_media_ops.cpp:748`).
+
+### PR #885 (`fix/deps-1209` @ `ab33c969a`) — **LAND AFTER FIXES**
+
+- **Built & ran (`2/2` pass):** `adi_decode_tests`, `adi_pcm_stream_tests` under GCC 13.3.0 `-DADI_WERROR=ON`. All 3 Round-1 build breaks are fixed (`decode.cpp:315` `std::remove_cv_t`, `JUCE_USE_OGGVORBIS=0` + `JUCE_USE_OPUS=0` on `juce_audio_formats`, and updated JUCE 9.0.7 `native_hash` in `wasapi_input_loss.cmake`); `JUCE on` (macOS & Windows), `GUI shell / windows-latest`, and all headless/sanitizer CI legs pass.
+- **1 remaining CI break (Ubuntu GUI shell):** `GUI shell / ubuntu-latest` fails `adi_ui_shell_tests` (`7,318 checks, 1 failure`: `JUCE Assertion failure in juce_XWindowSystem_linux.cpp:2713`). JUCE 9.0.7 shifted the expected headless no-X-display cursor assertion by 10 lines from `juce_XWindowSystem_linux.cpp:2703` to `2713` (`adi_daw/tests/ui_test_hygiene.hpp:29,35`). Update `2703` to `2713`.
+
+### PR #886 (`fix/lost-work` @ `7aa2a9331`) — **LAND**
+
+- **Built & ran (`3/3` pass):** `adi_device_host_tests`, `adi_clap_tests`, `adi_ui_document_tests` under GCC 13.3.0 `-DADI_WERROR=ON`. All 3 Round-1 defects are fixed (`#if ADI_WITH_PD` guards in `test_ui_document.cpp:731,747,763`, `std::exchange(quitAfterProjectSave_, false)` with `saved` check in `ui_main.cpp:4131-4132`, and `ClapHostGlue::latencyChanged()` / `clearRestartExplanation()` in `clap_host.cpp:1247,1873-1880` with `restartEpoch()` tests). All non-infra CI legs pass (`GUI shell` Ubuntu & Windows, `JUCE on` macOS & Windows, `windows msvc`, `ubuntu` gcc/clang/arm64/i386, sanitizers; the only red macOS legs timed out acquiring a hosted runner). Normal Save, Save As, Quit, and closing a song are unchanged.
+
+---
+
 ## 2026-12-10 — `fix/ui-crashes` (`f18db402`)
 
 **For win.** Branch `fix/ui-crashes` (`f18db402`, from `main` `e4ca3a52` after #888 landed) is pushed and ready to review and land (PR 6: async menus, popups and dialogs holding raw pointers on close or song switch).
