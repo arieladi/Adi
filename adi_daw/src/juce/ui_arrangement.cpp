@@ -2185,7 +2185,7 @@ bool ArrangementView::insertTakeLane(std::int64_t track) {
         return false;
     try {
         auto &store = root.editStore();
-        auto request = createTakeLane(store, RowIds(store.db()).next("lanes"), track, "Take");
+        auto request = createTakeLane(store, RowIds(store.db()).next("lanes"), track);
         request.label = "Insert Take Lane";
         if (!root.submitEdits({std::move(request)}))
             return false;

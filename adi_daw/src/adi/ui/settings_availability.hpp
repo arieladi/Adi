@@ -88,6 +88,7 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "record.importEdgeFades",
         "record.quantize",
         "record.startPlaybackWithRecord",
+        "record.startPlaybackWithTapTempo",
         "settings.logChanges",
         "shortcuts.overrides",
         "shortcuts.preset",

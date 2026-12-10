@@ -1284,16 +1284,31 @@ void chaseNotesSwitch(){
         f.session.transport().locate(1500);f.render();
         check(f.instrument->balance()==1,"SC-232: switched back on, the next Locate plays it");
     }
-    for(const bool chase:{true,false}) {
-        // The loop wraps from 1500 back to 1000, inside the note: on, it sounds again at each wrap.
-        Fixture f;f.clip();f.load();
-        f.session.setChaseMidiNotes(chase);
-        f.session.transport().loop(1000,1500);f.session.transport().locate(0);
-        while(f.clock<2000)f.render();
-        const int expected=chase?1+2:1; // the start at 100, then the wraps at clock 1500 and 2000
-        check(ons(f,0)==expected && f.instrument->balance()==(chase?1:0),
-              chase?"SC-232: on, each loop wrap plays the note held across the loop start"
-                   :"SC-232: off, the loop wrap releases it and does not play it again");
+    for (const bool chase : {true, false}) {
+        // Exercise both an interior wrap and one exactly between callbacks.
+        for (const int blockSize : {512, 500}) {
+            Fixture f(48000, blockSize);
+            f.clip();
+            f.load();
+            f.session.setChaseMidiNotes(chase);
+            f.session.transport().loop(1000, 1500);
+            f.session.transport().locate(0);
+            while (f.clock <= 2000) f.render();
+            check(ons(f, 0) == 1 && f.instrument->balance() == 1,
+                  "SC-595: the note sounding across both loop boundaries stays on one voice");
+            const auto stopAt = f.clock;
+            const auto before = f.instrument->count;
+            f.session.transport().play(false);
+            f.render();
+            f.render();
+            const auto &heard = f.instrument->heard;
+            check(f.instrument->count == before + 2 && heard[before].clock == stopAt &&
+                      heard[before].e.type == EventType::NoteOff && heard[before].e.noteId == heard[0].e.noteId &&
+                      heard[before + 1].clock == stopAt && heard[before + 1].e.type == EventType::Controller &&
+                      heard[before + 1].e.paramId == 123 && heard[before + 1].e.channel == heard[0].e.channel &&
+                      heard[before + 1].e.value == 0,
+                  "SC-595: Stop releases the sustained voice and sends all-notes-off once on its channel");
+        }
     }
 }
 void loopEntry(){

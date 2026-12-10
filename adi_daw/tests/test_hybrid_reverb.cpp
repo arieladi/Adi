@@ -48,9 +48,8 @@ bool matchesConvolution(const std::vector<float> &actual, const std::vector<floa
         return false;
     for (std::size_t i = 0; i < source.size(); ++i) {
         double expected = 0;
-        if (i >= 256)
-            for (std::size_t k = 0; k < impulse.size() && k <= i - 256; ++k)
-                expected += static_cast<double>(impulse[k]) * source[i - 256 - k];
+        for (std::size_t k = 0; k < impulse.size() && k <= i; ++k)
+            expected += static_cast<double>(impulse[k]) * source[i - k];
         if (!std::isfinite(actual[i]) || std::abs(actual[i] - expected) >= 1e-7)
             return false;
     }
@@ -60,9 +59,9 @@ bool matchesConvolution(const std::vector<float> &actual, const std::vector<floa
 std::vector<double> directConvolution(const std::vector<float> &source,
                                       const std::vector<float> &impulse) {
     std::vector<double> expected(source.size());
-    for (std::size_t i = 256; i < expected.size(); ++i)
-        for (std::size_t k = 0; k < impulse.size() && k <= i - 256; ++k)
-            expected[i] += static_cast<double>(impulse[k]) * source[i - 256 - k];
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        for (std::size_t k = 0; k < impulse.size() && k <= i; ++k)
+            expected[i] += static_cast<double>(impulse[k]) * source[i - k];
     return expected;
 }
 
@@ -131,7 +130,7 @@ void testDenseConvolution() {
         check(identical, "dense convolution remains bit-identical across callback boundaries");
 
         auto missingTail = actual;
-        missingTail[256 + activeFrames + length - 2] = 0;
+        missingTail[activeFrames + length - 2] = 0;
         check(maximumError(missingTail, expected) > tolerance,
               "plant: full-tail oracle rejects a missing last IR tap");
         auto wrongBoundary = actual;
@@ -163,7 +162,7 @@ int main() {
     source[13] = .4f;
     auto output = render(d, &ir, 32, source);
     check(matchesConvolution(output, source, impulse),
-          "partitioned convolution matches direct time-domain oracle at 256-sample latency");
+          "partitioned convolution matches direct time-domain oracle with no added latency");
     check(!matchesConvolution(std::vector<float>(source.size()), source, impulse),
           "plant: convolution oracle rejects silence");
     check(!matchesConvolution(source, source, impulse),
@@ -183,18 +182,18 @@ int main() {
     check(identical, "every block size 32..4096 gives identical samples");
     d.set(HybridReverb::Mix, 0);
     auto dry = render(d, &ir, 64, source);
-    check(dry[255] == 0 && dry[256] == 1 && dry[269] == .4f,
-          "dry signal compensates convolution latency exactly");
+    check(HybridReverb::latency == 0 && dry == source,
+          "SC-604: Hybrid Reverb reports zero latency and the dry path passes every sample on time");
     d.set(HybridReverb::Mix, 100);
     d.set(HybridReverb::Predelay, 10);
     auto delayed = render(d, &ir, 64, source);
-    check(std::abs(delayed[736] - .5f) < 1e-7 && std::abs(delayed[735]) < 1e-7,
+    check(std::abs(delayed[480] - .5f) < 1e-7 && std::abs(delayed[479]) < 1e-7,
           "wet predelay is measured in ms");
     d.set(HybridReverb::Sync, 1);
     d.set(HybridReverb::Beats, .015625);
     d.tempo(120);
     delayed = render(d, &ir, 64, source);
-    check(std::abs(delayed[631] - .5f) < 1e-7 && std::abs(delayed[630]) < 1e-7,
+    check(std::abs(delayed[375] - .5f) < 1e-7 && std::abs(delayed[374]) < 1e-7,
           "synced predelay uses host tempo");
     d.set(HybridReverb::Sync, 0);
     d.set(HybridReverb::Predelay, 0);
@@ -225,7 +224,7 @@ int main() {
     std::array<float, 512> input{}, l{}, r{};
     input[0] = 1;
     d.process(input.data(), input.data(), l.data(), r.data(), 512, &stereoIr);
-    check(std::abs(l[256] - 1) < 1e-7 && std::abs(r[256] - .25f) < 1e-7,
+    check(std::abs(l[0] - 1) < 1e-7 && std::abs(r[0] - .25f) < 1e-7,
           "stereo IR channels stay independent");
     bool refused = false;
     try {
@@ -247,7 +246,7 @@ int main() {
         std::vector<float> one(2048);
         one[0] = 1;
         const auto y = render(live, &lateIr, 64, one);
-        check(std::abs(y[HybridReverb::latency] - 0.7071078420) < 2e-6,
+        check(std::abs(y[0] - 0.7071078420) < 2e-6,
               "Live default: the dry impulse comes out at 0.7071 (equal-power 50 %)");
     }
     check(allocations == 0, "zero allocations in convolution plus Surge processing");

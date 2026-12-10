@@ -225,7 +225,10 @@ void testLatencyAndInstances() {
     check(device.latencySamples() == 0, "PdDevice initially reports core latency only");
     const auto epoch = device.latencyEpoch();
     check(raw->sendParameter(87, 1.f), "native high-quality switch routes");
-    check(device.latencySamples() == 16, "PdDevice reports 16, not 80, in high quality");
+    check(device.latencySamples() == 0 && device.latencyEpoch() == epoch,
+          "SC-606: a flat HQ curve adds no host delay");
+    check(raw->sendParameter(4, 6.f), "native band gain routes");
+    check(device.latencySamples() == 16, "an active high-quality filter reports its 16 samples");
     check(device.latencyEpoch() > epoch, "intrinsic latency change reaches the coalescer epoch");
     const auto changed = device.latencyEpoch();
     check(raw->sendParameter(87, 1.f), "repeated high-quality setting accepted");

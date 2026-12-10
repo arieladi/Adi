@@ -2208,6 +2208,14 @@ void AdiRootComponent::frame() noexcept {
     // Root owns exactly one reader for the presented frame; descendants borrow it.
     // JUCE may paint after this callback, so it remains alive until the next frame.
     reader_.emplace(view_.current());
+    if (tapPlayAtMs_) {
+        if (mailbox_.desiredPlaying() || !flag(commands_.settings(), "record.startPlaybackWithTapTempo", false))
+            tapPlayAtMs_.reset();
+        else if (input.ms() >= *tapPlayAtMs_) {
+            tapPlayAtMs_.reset();
+            command(AppCommands::PlayStop);
+        }
+    }
     const auto outputs = physicalOutputChannels ? physicalOutputChannels() : std::nullopt;
     std::optional<int> missingCue;
     if (const auto *snapshot = reader_->get(); snapshot != nullptr && outputs &&
@@ -4343,10 +4351,6 @@ bool AdiRootComponent::canRenderTrack(TrackRenderAction action, const engine::Tr
         if (!regular || !track.frozen)
             return false;
         break;
-    case TrackRenderAction::Flatten:
-        if (!regular || !cached)
-            return false;
-        break;
     case TrackRenderAction::BounceToNewTrack:
         if ((!regular && track.kind != "group") || (track.frozen && !cached) || running)
             return false;
@@ -4391,7 +4395,6 @@ void AdiRootComponent::addTrackRenderItems(juce::PopupMenu &menu, std::int64_t i
             add("Unfreeze Track", TrackRenderAction::Unfreeze);
         else
             add("Freeze Track", TrackRenderAction::Freeze);
-        add("Flatten Track", TrackRenderAction::Flatten);
     }
     add("Bounce to New Track", TrackRenderAction::BounceToNewTrack);
     if (regular)
@@ -4411,9 +4414,6 @@ bool AdiRootComponent::renderTrack(TrackRenderAction action, std::int64_t id) {
         break;
     case TrackRenderAction::Unfreeze:
         ok = trackRenderDocument_->unfreezeTrack(id);
-        break;
-    case TrackRenderAction::Flatten:
-        ok = trackRenderDocument_->flattenTrack(id);
         break;
     case TrackRenderAction::BounceToNewTrack:
         ok = trackRenderDocument_->bounceTrackToNewTrack(id);
@@ -7023,6 +7023,16 @@ bool AdiRootComponent::setMeterAtPlay(const std::string &text) {
 bool AdiRootComponent::tapTempo(std::int64_t nowMs) {
     const auto bpm = tap_.tap(nowMs);
     if (!bpm) {
+        tapPlayAtMs_.reset();
+        const auto current = view_.current();
+        tapsToPlay_ = current ? meterAt(timelineTick(), current->meters).numerator : 0;
+    }
+    if (tapsToPlay_ > 0 && --tapsToPlay_ == 0 && !mailbox_.desiredPlaying() &&
+        flag(commands_.settings(), "record.startPlaybackWithTapTempo", false)) {
+        const auto tempo = std::clamp(bpm.value_or(this->bpm()), kMinTempo, kMaxTempo);
+        tapPlayAtMs_ = nowMs + std::llround(60000. / tempo);
+    }
+    if (!bpm) {
         tapStep_ = 0;
         tapBpm_ = 0;
         return true;
@@ -7040,8 +7050,10 @@ bool AdiRootComponent::tapTempo(std::int64_t nowMs) {
         arrangement.followPaused = paused;
     }
     const auto before = submitter_.nextUndo();
-    if (!setTempoAtPlay(juce::String(value, 2).toStdString(), "Tap Tempo"))
+    if (!setTempoAtPlay(juce::String(value, 2).toStdString(), "Tap Tempo")) {
+        tapPlayAtMs_.reset();
         return false;
+    }
     tapBpm_ = value;
     if (const auto after = submitter_.nextUndo(); after && (!before || after->txnId != before->txnId))
         tapStep_ = after->txnId;
@@ -7411,6 +7423,8 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::PlayStop:
     case AppCommands::Stop:
     case AppCommands::ContinuePlay: {
+        tapsToPlay_ = 0;
+        tapPlayAtMs_.reset();
         // Space starts at the selection's left edge or at the insert marker. Shift+Space continues from the stop point.
         const bool wasPlaying = mailbox_.desiredPlaying();
         const bool rewind = id == AppCommands::Stop && !wasPlaying;

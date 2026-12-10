@@ -1297,6 +1297,62 @@ void anchoredTrackResize(AppCommands &commands, const std::filesystem::path &dir
     controls.mouseUp(dragAt(controls, corner, raised));
     root->frame();
 }
+void tapTempoPlayback(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "tap-playback-settings.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "tap-playback.adi", true, {}, error);
+    check(document != nullptr, "a project for Tap Tempo playback");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "tap-playback");
+    document->prepare(48000., 64);
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.frames = 64;
+    io.numOut = 2;
+    io.out = outputs;
+    root.frame();
+    check(root.setMeterAtPlay("3/4"), "set a three-beat bar for Tap Tempo");
+    std::int64_t tapTime = 0;
+    root.input.now = [&] { return tapTime; };
+    const auto tapAt = [&](std::int64_t at) {
+        tapTime = at;
+        root.transport.tap.onClick();
+        root.frame();
+    };
+    const auto frameAt = [&](std::int64_t at) {
+        tapTime = at;
+        root.frame();
+    };
+    for (const bool start : {false, true}) {
+        const auto base = start ? 5000 : 1000;
+        check(settings.set("record.startPlaybackWithTapTempo", start, {}, error), "select Tap Tempo playback behavior");
+        commands.reload();
+        tapAt(base);
+        tapAt(base + 600);
+        tapAt(base + 1200);
+        frameAt(base + 1799);
+        check(!document->mailbox().desiredPlaying() && std::abs(root.bpm() - 100.) < 1e-9,
+              "SC-586: three even taps set 100 BPM and wait until the next beat");
+        frameAt(base + 1800);
+        document->process(io);
+        io.streamTimeSamples += io.frames;
+        check(document->mailbox().playing() == start,
+              "SC-586: the transport starts on the beat after the third tap only with the preference on");
+    }
+    root.command(AppCommands::Stop);
+    tapAt(10000);
+    tapAt(10600);
+    tapAt(11200);
+    root.command(AppCommands::Stop);
+    frameAt(11800);
+    check(!document->mailbox().desiredPlaying(), "SC-586: stopping during the last beat cancels the tap start");
+    root.input.now = {};
+    document->release();
+}
 void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
     auto store = Store::createEmpty(dir / "groups.adi", err);
@@ -18840,6 +18896,8 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     check(root.reader().findTrack(1)->takeLanes.size() == 3 &&
               geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(3),
           "SC-253: the Insert button creates one take and keeps the next track below it");
+    check(root.reader().findTrack(1)->takeLanes.front().name == "Lane",
+          "SC-564: Insert Take Lane creates a lane named Lane");
     check(root.command(AppCommands::Undo), "SC-253: pressing Insert Take Lane is one Undo step");
     root.frame();
     check(root.reader().findTrack(1)->takeLanes.size() == 2,
@@ -19192,9 +19250,9 @@ void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
     root.attachTrackRendering(*document);
     auto audio = menuFor(4);
     check(enabled(audio, "Freeze Track") == true && !enabled(audio, "Unfreeze Track").has_value() &&
-              enabled(audio, "Flatten Track") == false && enabled(audio, "Bounce to New Track") == true &&
+              !enabled(audio, "Flatten Track").has_value() && enabled(audio, "Bounce to New Track") == true &&
               enabled(audio, "Bounce Track in Place") == true,
-          "SC-86: an ordinary audio track can Freeze or Bounce, and Flatten waits for its cache");
+          "SC-534: an ordinary audio track offers Freeze and both Bounce actions");
     check(enabled(menuFor(2), "Freeze Track") == true, "a MIDI track can be frozen");
     check(enabled(menuFor(20), "Bounce to New Track") == true &&
               !enabled(menuFor(20), "Bounce Track in Place").has_value() &&
@@ -19248,8 +19306,8 @@ void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-266: frozen track status is visible on the Arrangement header, inline mixer and Mixer View title");
     auto frozen = menuFor(4);
     check(!enabled(frozen, "Freeze Track").has_value() && enabled(frozen, "Unfreeze Track") == true &&
-              enabled(frozen, "Flatten Track") == false && enabled(frozen, "Bounce Track in Place") == false,
-          "a legacy frozen track offers Unfreeze and cannot flatten without cached audio");
+              !enabled(frozen, "Flatten Track").has_value() && enabled(frozen, "Bounce Track in Place") == false,
+          "SC-534: a legacy frozen track offers Unfreeze and disables Bounce in Place without cached audio");
     for (juce::PopupMenu::MenuItemIterator item(frozen); item.next();)
         if (item.getItem().text == "Unfreeze Track" && item.getItem().action)
             item.getItem().action();
@@ -22622,6 +22680,20 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         };
         click(button);
         check(!warped(), "the Warp switch cannot infer a beat from a steady sample");
+        auto &settings = commands.writableSettings();
+        const auto previousMode = settings.get("record.shortSampleMode");
+        for (const auto mode : {"warpedLoop", "warpedOneShot"}) {
+            check(settings.set("record.shortSampleMode", mode, {}, error), "select the short-sample Warp mode");
+            click(button);
+            const bool loop = std::string_view(mode) == "warpedLoop";
+            check(warped() && panel.node()->loopEnabled == loop && panel.node()->lengthTicks == 4 * textproj::kPPQ,
+                  "SC-560: pressing the Clip View Warp button honors the selected short-sample mode");
+            if (warped()) {
+                root.command(AppCommands::Undo);
+                root.frame();
+            }
+        }
+        check(settings.set("record.shortSampleMode", previousMode, {}, error), "restore the short-sample Warp mode");
         check(ClipFieldGesture(panel, tempo.getCentre().toFloat()).open() &&
                   panel.editing() == ClipViewPanel::Field::SourceTempo, "focus BPM and press Enter to open its numeric editor");
         panel.fieldEditor().setText("120");
@@ -22972,6 +23044,13 @@ void foldedBuiltinCardLook(AppCommands &commands, const std::filesystem::path &d
     data.uid = "org.adidaw.builtin.utility";
     data.format = "internal";
     data.plugin = false;
+    data.declared = {{"4", "Width"}, {"7", "Mono", true, true, panel::Shape::Switch, 2},
+                     {"8", "Bass Mono", true, true, panel::Shape::Switch, 2}};
+    data.records = {{.id = "4", .name = "Width", .stored = .375, .playing = .375, .text = "150 %"},
+                    {.id = "7", .name = "Mono", .text = "Off", .shape = panel::Shape::Switch, .stepCount = 2},
+                    {.id = "8", .name = "Bass Mono", .stored = 1., .playing = 1., .text = "On",
+                     .shape = panel::Shape::Switch, .stepCount = 2}};
+    data.resolved.entries = {{"4"}, {"7"}, {"8"}};
     publication->push_back(data);
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "folded-card");
@@ -22990,6 +23069,22 @@ void foldedBuiltinCardLook(AppCommands &commands, const std::filesystem::path &d
         return;
     auto &panel = *root.devices.panels.front();
     check(panel.enabled.getAlpha() == 0.f, "folded card: the open device is drawn as its card");
+    if (panel.controls.size() == 3) {
+        auto &width = *panel.controls[0];
+        auto &mono = *panel.controls[1];
+        auto &bass = *panel.controls[2];
+        for (const bool on : {true, false}) {
+            data.records[1].stored = data.records[1].playing = on ? 1. : 0.;
+            data.records[1].text = on ? "On" : "Off";
+            publication = std::make_shared<ParameterPublication>(ParameterPublication{data});
+            root.frame();
+            check(mono.isEnabled() && width.isEnabled() == !on && bass.isEnabled() == !on &&
+                      width.isVisible() && width.slider.getValue() == .375 && bass.toggle.getToggleState(),
+                  "SC-605: Mono disables Width and Bass Mono while preserving both values, and switching off restores editing");
+        }
+    } else {
+        check(false, "SC-605: the Utility card shows Width, Mono and Bass Mono");
+    }
     root.devices.fold(data.id);
     root.frame();
     check(root.devices.folded(data.id) && panel.getWidth() > 8 && panel.getHeight() > 40,
@@ -40182,6 +40277,7 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
                !settingRow->getTooltip().contains("Not available in this build");
     };
     panel.showPage("Record, Warp & Launch");
+    check(available("record.startPlaybackWithTapTempo"), "SC-586: Start Playback with Tap Tempo is available");
     check(available("audio.keepMonitoringLatency") && available("record.quantize"),
           "new-track monitoring latency and quantization defaults are available to edit");
     check(available("record.autoArmOnSelect") && available("record.bitDepth") &&
@@ -41708,6 +41804,7 @@ int main(int argc, char **argv) {
         trace("undoRedoControlBar", [&] { undoRedoControlBar(temp.path()); });
         trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
         trace("anchoredTrackResize", [&] { anchoredTrackResize(commands, temp.path()); });
+        trace("tapTempoPlayback", [&] { tapTempoPlayback(temp.path()); });
         trace("groupTracks", [&] { groupTracks(commands, temp.path()); });
         trace("arrangementKeyboardNavigation", [&] { arrangementKeyboardNavigation(commands, temp.path()); });
         trace("sendKnobs", [&] { sendKnobs(commands, temp.path()); });
@@ -45915,6 +46012,7 @@ int main(int argc, char **argv) {
     trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
     trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
     trace("anchoredTrackResize", [&] { anchoredTrackResize(commands, temp.path()); });
+    trace("tapTempoPlayback", [&] { tapTempoPlayback(temp.path()); });
     trace("groupTracks", [&] { groupTracks(commands, temp.path()); });
     trace("groupCommandContext", [&] { groupCommandContext(commands, temp.path()); });
     trace("arrangementTakeLanes", [&] { arrangementTakeLanes(commands, temp.path()); });

@@ -29,6 +29,11 @@ inline std::string_view resolve(std::string_view id, const DevicePanelData &data
     return id;
 }
 
+inline bool enabled(std::string_view id, const DevicePanelData &data, const Selection &selection) noexcept {
+    const auto parameter = resolve(id, data, selection);
+    return (parameter != "4" && parameter != "8") || value(data, "7") < .5;
+}
+
 inline void decorate(juce::Graphics &graphics, juce::Rectangle<float> area, const DevicePanelData &,
                      const Selection &, const engine::Snapshot *) {
     sample_graphics::title(graphics, area, "CHANNEL");
@@ -43,6 +48,7 @@ inline constexpr Profile utility{
     .signal = Signal::None,
     .resolve = utility_card::resolve,
     .decorate = utility_card::decorate,
+    .enabled = utility_card::enabled,
 };
 
 } // namespace adi::ui::builtin_card

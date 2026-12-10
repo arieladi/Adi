@@ -84,8 +84,8 @@ int main() {
     engine.bindParameters(declarations);
     engine.bindSamples(declarations);
     engine.requestLatencyReport();
-    check(latency.latencySamples() == 256,
-          "intrinsic FFT latency reported separately from Pd adapter");
+    check(latency.latencySamples() == 0,
+          "SC-604: the host reports zero Hybrid Reverb delay");
     const auto path=dir.path()/"impulse.wav";
     std::array<float,301> ir{};ir[0]=.5f;ir[300]=.25f;
     {audio::WavWriter writer(path,48000,1,audio::WavFormat::Float32);writer.write(ir.data(),301);writer.close();}

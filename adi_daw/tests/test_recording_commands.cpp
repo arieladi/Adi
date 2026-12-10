@@ -503,12 +503,12 @@ void midiLoopTakes() {
     for(std::size_t i=0;i<later.size();++i)
         later[i][0]={.start=width/8,.duration=width/8,.id=18+i,.key=64,.velocity=90};
     const std::array<recording::MidiTakePass,4> passes{{
-        {{101,201,"First"},301,width,held,held},
+        {{101,201,{}},301,width,held,held},
         {{102,202,"Second"},302,width,later[0],held},
         {{103,203,"Third"},303,width,later[1],held},
         {{104,204,"Partial"},304,width/2,later[2],held},
     }};
-    const recording::MidiLoopPlacement placement{23,2*width,width,200,300,"MIDI Take"};
+    const recording::MidiLoopPlacement placement{23,2*width,width,200,300,{}};
     const auto before=digestProject(store).text;
     auto invalid=passes;
     invalid[1].length=width/2;
@@ -525,6 +525,10 @@ void midiLoopTakes() {
           count("SELECT count(*) FROM lanes WHERE track_id=23 AND kind='take' AND id=101+ord")==4 &&
           count("SELECT count(*) FROM clips WHERE id=204 AND length_ticks=2882880")==1,
           "3.5 captured passes create four ordered take clips, one main clip and a half-length final take");
+    check(count("SELECT count(*) FROM lanes WHERE track_id=23 AND name='Lane'")==4 &&
+          count("SELECT count(*) FROM clips WHERE id IN (200,201) AND name='MIDI Takes'")==2 &&
+          count("SELECT count(*) FROM clips WHERE id=202 AND name='Second'")==1,
+          "SC-564: MIDI loop lanes use Lane and newly recorded clips default to the track name");
     const auto readSingle=[&](std::int64_t clip) {
         const auto snapshot=notes::captureNotes(store,clip);
         if(!snapshot.ok || snapshot.records().size()!=1)throw std::runtime_error("expected one stored MIDI note");
@@ -600,12 +604,12 @@ void midiLoopOverdubPasses() {
     const std::array<recording::MidiControllerLane,1> secondControls{{{1,64,secondPedal}}};
     const std::array<recording::MidiLinearTake,3> first{{
         {23,9,1200,240,"Covered",firstNote,firstExpression,true,firstControls},
-        {24,10,2160,240,"Repeating",firstNote,firstExpression,true,firstControls},
+        {24,10,2160,240,{},firstNote,firstExpression,true,firstControls},
         {25,11,1200,240,"Silent",{},{},true},
     }};
     const std::array<recording::MidiLinearTake,2> second{{
         {23,9,1200,240,"Covered",secondNote,secondExpression,true,secondControls},
-        {24,10,2160,240,"Repeating",secondNote,secondExpression,true,secondControls},
+        {24,10,2160,240,{},secondNote,secondExpression,true,secondControls},
     }};
     const std::array<recording::MidiLoopOverdubPass,3> passes{{{first},{second},{}}};
     auto edit=recording::prepareMidiLoopOverdub(store,passes,48000);
@@ -613,6 +617,9 @@ void midiLoopOverdubPasses() {
     check(digestProject(store).text==before && edit.midiLandings.size()==2,"loop preparation captures all destinations without writing the project");
     const auto committed=recording::commit(store,edit);
     if(!committed.ok)throw std::runtime_error(committed.error);
+    check(db.execAndGet("SELECT count(*) FROM clips c JOIN lanes l ON l.id=c.lane_id "
+                       "WHERE c.id=10 AND c.name='Repeating' AND l.name='Lane'").getInt()==1,
+          "SC-564: a loop overdub in a new lane takes the track name and the lane is Lane");
     check(committed.groupTxnIds.size()==2 && edit.midiLandings.size()==2 &&
           edit.midiLandings[0].track==23 && edit.midiLandings[0].clip==7 && edit.midiLandings[0].sourceStart==240 &&
           edit.midiLandings[0].noteIds==std::vector<std::uint64_t>{18,19} &&
@@ -1546,16 +1553,15 @@ void loopPassesAndHistory(const std::filesystem::path& workFolder={}) {
         bool exactWindows = true, aligned = true;
         std::size_t pass = 0;
         while(windows.executeStep()) {
-            const auto expectedName="Take "+std::to_string(pass+1);
             const auto length = pass == 3 ? 64 : 128;
-            exactWindows=exactWindows && pass<4 && windows.getColumn(0).getString()==expectedName &&
+            exactWindows=exactWindows && pass<4 && windows.getColumn(0).getString()=="One" &&
                 windows.getColumn(1).getInt64()==static_cast<std::int64_t>(pass*128) && windows.getColumn(2).getInt64()==length &&
-                windows.getColumn(5).getString()==expectedName;
+                windows.getColumn(5).getString()=="Lane";
             aligned = aligned && windows.getColumn(3).getInt64() == begin &&
                 windows.getColumn(4).getInt64() == fixtureTicks(512 + length) - begin;
             ++pass;
         }
-        check(exactWindows && pass==4,"unfaded raw loop takes and new lanes keep distinct pass names and exact source windows");
+        check(exactWindows && pass==4,"SC-564: loop clips take the track name, all new lanes are Lane, and source windows stay exact");
         check(aligned && pass == 4, "reopened takes start on the same beat and keep their individual pass lengths");
         SQLite::Statement laneOrder(db,"SELECT id FROM lanes ORDER BY ord,id");
         bool chronological=true;pass=0;
@@ -1566,7 +1572,7 @@ void loopPassesAndHistory(const std::filesystem::path& workFolder={}) {
         }
         check(chronological && pass==4,"recording presents its take lanes in pass order");
         check(db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL").getInt()==2 &&
-              db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL AND name IN ('Take 3','Take 4')").getInt()==2 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL AND name='One'").getInt()==2 &&
               matchesComp(fixture.play(precision),loopOracle(448,512),precision),
             "the main comp plays the named partial pass prefix and preceding pass tail without automatic fades");
         const auto owned=media::projectFolder(*fixture.store)/media::pathFromUtf8(db.execAndGet("SELECT rel_path FROM media_files").getString());
@@ -1710,7 +1716,7 @@ void recoverSubTickLoopTail() {
 void loopAtomicRefusalAndDedup() {
     Fixture fixture;auto recorded=fixture.capture(true,Precision::Float32,true,448);const auto ids=loopIds(recorded);
     const auto before=digestProject(*fixture.store).text;auto& db=fixture.store->db();
-    db.exec("CREATE TRIGGER reject_last_take BEFORE INSERT ON clips WHEN NEW.name='Take 4' BEGIN SELECT RAISE(ABORT,'last pass refused');END");
+    db.exec("CREATE TRIGGER reject_last_take BEFORE INSERT ON clips WHEN NEW.id=203 BEGIN SELECT RAISE(ABORT,'last pass refused');END");
     auto rejected=recording::prepareLoopCommit(*fixture.store,recorded,ids);const auto result=recording::commit(*fixture.store,rejected);
     check(rejected.ok && !result.ok && result.groupTxnIds.empty() && digestProject(*fixture.store).text==before &&
         std::filesystem::exists(recorded.tracks[0].file),"failure in the final pass rolls back every earlier lane, take, main edit and media row");
@@ -1822,8 +1828,8 @@ void loopReusesOrderedLanes() {
     check(takeOrder(*fixture.store)==std::vector<std::int64_t>{103,12,30,20,10} &&
         db.execAndGet("SELECT count(*) FROM lanes WHERE id IN (100,101,102)").getInt()==0 &&
         db.execAndGet("SELECT count(*) FROM lanes WHERE id IN (12,30,20,10) AND name='Existing'").getInt()==4 &&
-        db.execAndGet("SELECT name FROM lanes WHERE id=103").getString()=="Take 4",
-        "unused fallback IDs stay absent, existing headers keep their names and the fresh header names its pass");
+        db.execAndGet("SELECT name FROM lanes WHERE id=103").getString()=="Lane",
+        "unused fallback IDs stay absent, existing headers keep their names and the fresh header is Lane");
     check(db.execAndGet("SELECT count(*) FROM clips WHERE id IN (40,41,42)").getInt()==3 &&
         db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IN (5,12)").getInt()==0 &&
         db.execAndGet("SELECT muted FROM lanes WHERE id=12").getInt()==1 &&
@@ -1851,12 +1857,12 @@ void loopNamesAcrossRecordings() {
     if(!firstCommit.ok)return;
 
     auto& db=fixture.store->db();
-    // Reserve Take 1 only in raw material and Take 2 only in a lane header.
-    // A custom name resembling the default must remain untouched.
+    // Earlier user-named lanes and clips keep their labels when the track records again.
     db.exec("UPDATE lanes SET name='Verse' WHERE id=100;"
             "UPDATE clips SET name='Take 3 scratch' WHERE id=201");
     auto second=fixture.capture(false,Precision::Float32,true,160);
     auto secondIds=loopIds(second);
+    secondIds.front().trackName="Audio 2";
     secondIds.front().media+=1000;
     for(auto& pass:secondIds.front().passes) {
         pass.lane+=1000;
@@ -1866,14 +1872,13 @@ void loopNamesAcrossRecordings() {
     const auto secondCommit=recording::commit(*fixture.store,secondEdit);
     check(secondCommit.ok && secondCommit.groupTxnIds.size()==2,"record another full and partial pass on the same track");
     if(!secondCommit.ok)return;
-    const auto distinct=[&](Store& store) {
+    const auto names=[&](Store& store) {
         return store.db().execAndGet("SELECT count(*) FROM clips c JOIN lanes l ON c.lane_id=l.id "
-                   "WHERE (c.id=1200 AND c.name='Take 3' AND l.name='Take 3') "
-                   "OR (c.id=1201 AND c.name='Take 4' AND l.name='Take 4')").getInt()==2 &&
+                   "WHERE c.id IN (1200,1201) AND c.name='Audio 2' AND l.name='Lane'").getInt()==2 &&
                store.db().execAndGet("SELECT name FROM lanes WHERE id=100").getString()=="Verse" &&
                store.db().execAndGet("SELECT name FROM clips WHERE id=201").getString()=="Take 3 scratch";
     };
-    check(distinct(*fixture.store),"the second recording skips existing exact take labels and preserves custom names");
+    check(names(*fixture.store),"SC-564: later takes use the displayed track name and preserve earlier custom labels");
     const auto path=fixture.store->path();
     check(History(*fixture.store).undo().ok && History(*fixture.store).undo().ok &&
           db.execAndGet("SELECT count(*) FROM clips WHERE id IN (1200,1201)").getInt()==0,
@@ -1882,7 +1887,7 @@ void loopNamesAcrossRecordings() {
     StoreError error{};
     fixture.store=Store::open(path,error);
     if(!fixture.store)throw std::runtime_error(toString(error));
-    check(History(*fixture.store).redo().ok && History(*fixture.store).redo().ok && distinct(*fixture.store),
+    check(History(*fixture.store).redo().ok && History(*fixture.store).redo().ok && names(*fixture.store),
           "Redo after reopen restores the captured names without renumbering");
 }
 void loopMixedReuseAndFallback() {
@@ -2008,9 +2013,9 @@ void recoverInterruptedLoop() {
     const auto after=digestProject(*f.store).text;
     auto& db=f.store->db();
     check(db.execAndGet("SELECT count(*) FROM clips WHERE fade_in_ticks<>0 OR fade_out_ticks<>0").getInt()==0 &&
-          db.execAndGet("SELECT count(DISTINCT name) FROM clips WHERE lane_id IS NOT NULL").getInt()==3 &&
-          db.execAndGet("SELECT count(*) FROM clips c JOIN lanes l ON l.id=c.lane_id WHERE c.name=l.name").getInt()==6,
-          "recovery restores distinct pass names and leaves every raw and comp edge unfaded");
+          db.execAndGet("SELECT count(*) FROM clips c JOIN lanes l ON l.id=c.lane_id JOIN tracks t ON t.id=c.track_id "
+                        "WHERE c.name=t.name AND l.name='Lane'").getInt()==6,
+          "recovery restores track-named passes on lanes named Lane and leaves their edges unfaded");
     check(recording::recoverInterrupted(*f.store,root,original).status==recording::RecoveryStatus::AlreadyPlaced,
           "a committed recording ID skips a leftover original plan");
     check(History(*f.store).undo().ok && takeOrder(*f.store).empty(),"one Undo removes every recovered pass");

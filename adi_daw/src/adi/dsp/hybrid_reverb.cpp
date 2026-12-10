@@ -36,7 +36,7 @@ HybridImpulse prepareHybridImpulse(std::span<const float> samples, int channels,
     std::array<float, HybridImpulse::fftSize> frame{};
     for (std::size_t c = 0; c < 2; ++c) {
         auto &spectra = ir.spectra[c];
-        spectra.resize((ir.frames + 255) / 256);
+        spectra.resize((ir.frames - 1) / HybridImpulse::partition);
         for (std::size_t i = 0; i < ir.frames; ++i) {
             const double pos = static_cast<double>(i) / options.size;
             const auto a = std::min(sourceFrames - 1, static_cast<std::size_t>(pos)),
@@ -51,7 +51,10 @@ HybridImpulse prepareHybridImpulse(std::span<const float> samples, int channels,
             if (options.decaySeconds > 0)
                 value *= std::exp(-std::log(1000.) * static_cast<double>(i) /
                                   (options.decaySeconds * rate));
-            spectra[i / 256][i % 256] = static_cast<float>(value);
+            if (i < HybridImpulse::partition)
+                ir.first[c][i] = static_cast<float>(value);
+            else
+                spectra[i / HybridImpulse::partition - 1][i % HybridImpulse::partition] = static_cast<float>(value);
         }
         for (auto &spectrum : spectra) {
             // The first partition samples temporarily hold the shaped IR.
@@ -88,8 +91,6 @@ void HybridReverb::prepare(double rate) {
     input_ = {};
     output_ = {};
     overlap_ = {};
-    dry_ = {};
-    aligned_ = {};
     cursor_ = head_ = used_ = delayAt_ = 0;
     pending_ = {};
     pendingDone_ = pendingParts_ = 0;
@@ -199,6 +200,7 @@ void HybridReverb::process(const float *left, const float *right, float *outL, f
     algorithm_.set(LiveReverb::Freeze, p_[Freeze]);
     algorithm_.set(LiveReverb::Cut, p_[FreezeIn] > .5 ? 0 : 1);
     const auto route = static_cast<int>(std::round(p_[Route]));
+    const auto firstTaps = ir && ir->sampleRate == rate_ ? std::min(ir->frames, HybridImpulse::partition) : 0;
     const double send = std::pow(10., p_[Send] / 20), smoothing = 1 - std::exp(-1 / (.005 * rate_));
     const auto delay =
         std::min(predelay_[0].size() - 1,
@@ -207,10 +209,8 @@ void HybridReverb::process(const float *left, const float *right, float *outL, f
     for (std::size_t i = 0; i < frames; ++i) {
         const double in[2]{left ? left[i] : 0, right ? right[i] : 0};
         float algoIn[2]{}, algoOut[2]{};
-        double convolution[2]{}, dry[2]{};
+        double convolution[2]{};
         for (std::size_t c = 0; c < 2; ++c) {
-            dry[c] = dry_[c][cursor_];
-            dry_[c][cursor_] = in[c];
             const auto position = (delayAt_ + predelay_[c].size() - delay) % predelay_[c].size();
             const double old = predelay_[c][position];
             const double drive = in[c] * send + (delay ? old * p_[Feedback] : 0);
@@ -218,8 +218,11 @@ void HybridReverb::process(const float *left, const float *right, float *outL, f
             const double wet = delay ? old : drive;
             convolution[c] = output_[c][cursor_];
             input_[c][cursor_] = wet;
-            algoIn[c] = static_cast<float>(route == 0 ? convolution[c] : aligned_[c][cursor_]);
-            aligned_[c][cursor_] = wet;
+            for (std::size_t tap = 0; tap < firstTaps; ++tap) {
+                const auto at = (cursor_ + HybridImpulse::partition - tap) % HybridImpulse::partition;
+                convolution[c] += input_[c][at] * ir->first[c][tap];
+            }
+            algoIn[c] = static_cast<float>(route == 0 ? convolution[c] : wet);
         }
         if (p_[Freeze] > .5 && p_[FreezeIn] < .5)
             algoIn[0] = algoIn[1] = 0;
@@ -247,8 +250,8 @@ void HybridReverb::process(const float *left, const float *right, float *outL, f
         // DEV-22: sin/cos, as Live 12.4 measures (dry 0.7071 at its 50 % default).
         const double dryGain = mix_ <= 0 ? 1 : mix_ >= 1 ? 0 : std::cos(mix_ * std::numbers::pi / 2);
         const double wetGain = mix_ <= 0 ? 0 : mix_ >= 1 ? 1 : std::sin(mix_ * std::numbers::pi / 2);
-        outL[i] = static_cast<float>(dry[0] * dryGain + (mid + side) * wetGain);
-        outR[i] = static_cast<float>(dry[1] * dryGain + (mid - side) * wetGain);
+        outL[i] = static_cast<float>(in[0] * dryGain + (mid + side) * wetGain);
+        outR[i] = static_cast<float>(in[1] * dryGain + (mid - side) * wetGain);
         delayAt_ = (delayAt_ + 1) % predelay_[0].size();
         accumulate(++cursor_, ir);
         if (cursor_ == 256) {

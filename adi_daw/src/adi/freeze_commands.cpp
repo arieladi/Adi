@@ -3,6 +3,7 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/edit_rows.hpp"
+#include "adi/edit_time.hpp"
 #include "adi/engine/timeline_clips.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/freeze_fingerprint.hpp"
@@ -13,6 +14,7 @@
 #include "adi/media/publish_file.hpp"
 #include "adi/render/private_copy.hpp"
 #include "adi/row_capture.hpp"
+#include "adi/row_ids.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/track_image.hpp"
@@ -408,7 +410,7 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
         if (edit::row(store.db(), "clips", clip))
             throw std::runtime_error("Flatten clip ID is already in use");
 
-        constexpr const char *label = "Flatten Frozen Track";
+        constexpr const char *label = "Bounce Track in Place";
         std::vector<OpRequest> requests;
         const auto add = [&](const char *type, Payload payload) {
             OpRequest operation;
@@ -423,7 +425,10 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
         requests.push_back(request(track, before, after, label));
 
         std::string name = row->at("name").get<std::string>();
-        SQLite::Statement clips(store.db(), "SELECT id,name FROM clips WHERE track_id=? AND lane_id IS NULL" +
+        edit::TimeMap clock(store.db());
+        long double contentEnd = 0;
+        SQLite::Statement clips(store.db(), "SELECT id,name,time_base,pos_ticks,length_ticks,pos_ns,length_ns "
+                                            "FROM clips WHERE track_id=? AND lane_id IS NULL" +
                                             engine::excludeSlotClips(store.db(), "clips.id") + " ORDER BY id");
         clips.bind(1, track);
         bool first = true;
@@ -431,6 +436,11 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
             if (first && !clips.getColumn(1).getString().empty())
                 name = clips.getColumn(1).getString();
             first = false;
+            const bool absolute = clips.getColumn(2).getInt() == 1;
+            const auto end = edit::addTime(clips.getColumn(absolute ? 5 : 3).getInt64(),
+                                           clips.getColumn(absolute ? 6 : 4).getInt64());
+            contentEnd = std::max(contentEnd, absolute ? static_cast<long double>(end) / 1'000'000'000.0L
+                                                       : static_cast<long double>(clock.seconds(end)));
             add("clip.delete", {{"id", clips.getColumn(0).getInt64()}});
         }
         SQLite::Statement devices(store.db(), "SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id "
@@ -451,16 +461,28 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
         if (row->at("monitor_mode") == 1)
             add("track.setMonitorMode", {{"id", track}, {"mode", 0}});
 
-        edit::RowEdits placement(store.db());
-        placement.set("clips", clip,
-                      edit::defaultRow(store.db(), "clips",
-                                       {{"id", clip}, {"track_id", track}, {"kind", "audio"}, {"name", name},
-                                        {"time_base", 1}, {"pos_ns", 0}, {"length_ns", std::llround(duration)}}));
-        placement.set("audio_clips", clip,
-                      edit::defaultRow(store.db(), "audio_clips",
-                                       {{"clip_id", clip}, {"media_id", mediaId}, {"src_start_frames", 0},
-                                        {"src_len_frames", frames}, {"warp_enabled", 0}}));
-        add("clip.duplicate", {{"id", clip}, {"changes", placement.changes()}});
+        const auto contentFrames = contentEnd > 0
+            ? static_cast<std::int64_t>(std::min(std::ceil(contentEnd * rate), static_cast<long double>(frames)))
+            : frames;
+        const auto place = [&](std::int64_t id, const std::string &title, std::int64_t begin, std::int64_t end) {
+            const auto nanos = [rate](std::int64_t frame) {
+                return std::llround(static_cast<long double>(frame) * 1'000'000'000.0L / rate);
+            };
+            edit::RowEdits placement(store.db());
+            placement.set("clips", id, edit::defaultRow(store.db(), "clips",
+                {{"id", id}, {"track_id", track}, {"kind", "audio"}, {"name", title},
+                 {"time_base", 1}, {"pos_ns", nanos(begin)}, {"length_ns", nanos(end) - nanos(begin)}}));
+            placement.set("audio_clips", id, edit::defaultRow(store.db(), "audio_clips",
+                {{"clip_id", id}, {"media_id", mediaId}, {"src_start_frames", begin},
+                 {"src_len_frames", end - begin}, {"warp_enabled", 0}}));
+            add("clip.duplicate", {{"id", id}, {"changes", placement.changes()}});
+        };
+        place(clip, name + " (Bounce)", 0, contentFrames);
+        if (contentFrames < frames) {
+            RowIds ids(store.db());
+            ids.reserve("clips", clip);
+            place(ids.next("clips"), name + " (Bounce tail)", contentFrames, frames);
+        }
         read.commit();
 
         for (auto &operation : requests) {

@@ -102,6 +102,7 @@ struct RecordingEdit::Files {
 struct RecordingEdit::PreparedSource {
     std::int64_t mediaId;
     std::optional<OpRequest> mediaEdit;
+    std::string trackName;
 };
 namespace {
 std::string identity(Store& store) {
@@ -400,11 +401,11 @@ bool validExpressionValue(ExpressionDim dimension, float value) {
     return static_cast<unsigned>(dimension) >= 64;
 }
 
-Payload recordedMidiImage(Store& store, const MidiLinearTake& take, clip_edit::CopyIds& allocated) {
+Payload recordedMidiImage(Store& store, const MidiLinearTake& take, clip_edit::CopyIds& allocated, bool loop = false) {
     if (take.track <= 0 || take.clip <= 0 || take.start < 0 || take.length <= 0 ||
         take.start > std::numeric_limits<std::int64_t>::max() - take.length)
         throw std::runtime_error("invalid linear MIDI recording placement");
-    SQLite::Statement track(store.db(), "SELECT kind,locked,frozen FROM tracks WHERE id=?");
+    SQLite::Statement track(store.db(), "SELECT kind,locked,frozen,name FROM tracks WHERE id=?");
     track.bind(1, take.track);
     if (!track.executeStep() || track.getColumn(1).getInt() != 0 || track.getColumn(2).getInt() != 0)
         throw std::runtime_error("MIDI recording target is missing, locked or frozen");
@@ -500,9 +501,10 @@ Payload recordedMidiImage(Store& store, const MidiLinearTake& take, clip_edit::C
         }));
     }
 
+    const auto name = take.name.empty() && loop ? track.getColumn(3).getString() : take.name;
     auto row = edit::defaultRow(store.db(), "clips", {
         {"id", take.clip}, {"track_id", take.track}, {"kind", "midi"}, {"time_base", 0},
-        {"name", take.name.empty() ? std::string("MIDI Recording") : take.name},
+        {"name", name.empty() ? std::string("MIDI Recording") : name},
         {"pos_ticks", take.start}, {"length_ticks", take.length},
         {"loop_enabled", 1}, {"loop_start_ticks", 0}, {"loop_len_ticks", take.length},
     });
@@ -774,7 +776,7 @@ void createLoopMidiDestination(Store& store,LoopMidiTrack& track,const OverdubSi
     }
     if(track.landing.inTakeLane) {
         const auto lane=ids.next("lanes");
-        auto create=createTakeLane(store,lane,take.track,"Overdub Take");
+        auto create=createTakeLane(store,lane,take.track);
         create.label=midiRecordLabel;
         requests.push_back(std::move(create));
         image.at("row")["lane_id"]=lane;
@@ -889,7 +891,7 @@ std::vector<std::vector<OpRequest>> prepareMidiLoopPasses(Store& store,std::span
         if(take.notes.empty() && take.expression.empty() && take.controllers.empty())continue;
         auto& track=tracks[trackIndices.at(take.track)];
         auto& requests=groups[pass];
-        const auto image=recordedMidiImage(store,take,ids);
+        const auto image=recordedMidiImage(store,take,ids,true);
         if(track.landing.track==0) {
             const auto site=findOverdubSite(store,take,track.noteCount!=0);
             if(!captureLoopMidiSource(store,site,track,ids))createLoopMidiDestination(store,track,site,image,ids,requests);
@@ -1107,7 +1109,7 @@ std::vector<RecordingEdit::PreparedSource> RecordingEdit::prepareSources(Store& 
             const auto& wave = files->stagedTake->waves[index];
             if (const auto duplicate = capturedMedia.find(wave.hash); duplicate != capturedMedia.end()) {
                 files->assets.push_back({wave.source, {}, {}, wave.hash, wave.sourceProof});
-                sources.push_back({duplicate->second, std::nullopt});
+                sources.push_back({duplicate->second, std::nullopt,trackName});
                 continue;
             }
             SQLite::Statement known(store.db(), "SELECT id,embedded OR EXISTS(SELECT 1 FROM media_blobs WHERE media_id=m.id) "
@@ -1151,7 +1153,7 @@ std::vector<RecordingEdit::PreparedSource> RecordingEdit::prepareSources(Store& 
             capturedMedia.emplace(wave.hash, mediaId);
             files->assets.push_back({wave.source, wave.staged, file, wave.hash, wave.sourceProof, wave.stageProof,
                                      {}, mediaId, std::move(previous)});
-            sources.push_back({mediaId, std::move(request)});
+            sources.push_back({mediaId, std::move(request),trackName});
             continue;
         }
         {audio::WavReader source(expected);if(source.frames()!=recorded.frames || source.sampleRate()!=recorded.sampleRate || source.channels()!=target.channels)
@@ -1183,7 +1185,7 @@ std::vector<RecordingEdit::PreparedSource> RecordingEdit::prepareSources(Store& 
                         // The pool already has this content on the project volume.
                         // Revalidate the file at commit without moving or duplicating it.
                         files->assets.push_back({expected,{},oldPath,hash.hex});
-                        sources.push_back({mediaId,{}});
+                        sources.push_back({mediaId,{},trackName});
                         continue;
                     }
                 }
@@ -1202,7 +1204,7 @@ std::vector<RecordingEdit::PreparedSource> RecordingEdit::prepareSources(Store& 
             request.label="Record Audio";
             mediaEdit=std::move(request);
         }
-        sources.push_back({mediaId,std::move(mediaEdit)});
+        sources.push_back({mediaId,std::move(mediaEdit),trackName});
     }
     return sources;
 }
@@ -1720,8 +1722,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         std::vector<std::vector<std::int64_t>> laneOrders(ids.size());
         std::vector<std::vector<ReusableLane>> reusable(ids.size());
         std::vector<std::size_t> newLaneCounts(ids.size());
-        std::vector<std::set<std::string>> takeNames(ids.size());
-        std::vector<std::size_t> nextTakeNumbers(ids.size(),1);
+        std::vector<std::string> trackNames(ids.size());
         for(std::size_t track=0;track<ids.size();++track) {
             const auto& wanted=ids[track];const auto trackId=recorded.tracks[track].trackId;
             if(wanted.passes.size()!=passes.size() || !tracks.insert(trackId).second)
@@ -1732,7 +1733,6 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                     throw std::runtime_error("loop materialization needs unoccupied distinct positive lane and clip ids");
                 allocated.reserve("clips",pass.clip);
                 allocated.reserve("lanes",pass.lane);
-                if(!pass.name.empty())takeNames[track].insert(pass.name);
             }
             sources.push_back({wanted.passes.front().clip,wanted.media,{},wanted.trackName});
             const auto offset=recorded.tracks[track].placementOffsetSamples.value_or(recorded.placementOffsetSamples);
@@ -1741,19 +1741,14 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             }))continue;
             sourceIndices.push_back(track);
             trackIds.push_back(trackId);
-            SQLite::Statement existing(store.db(),"SELECT id,muted,name FROM lanes WHERE track_id=? AND kind='take' ORDER BY ord,id");
+            SQLite::Statement existing(store.db(),"SELECT id,muted FROM lanes WHERE track_id=? AND kind='take' ORDER BY ord,id");
             existing.bind(1,trackId);
             while(existing.executeStep()) {
                 const auto id=existing.getColumn(0).getInt64();
                 laneOrders[track].push_back(id);
-                takeNames[track].insert(existing.getColumn(2).getString());
                 if (existing.getColumn(1).getInt() == 0)
                     reusable[track].push_back(inspectReusableLane(store.db(),id,trackId));
             }
-            SQLite::Statement named(store.db(),"SELECT c.name FROM clips c JOIN lanes l ON l.id=c.lane_id "
-                "WHERE l.kind='take' AND l.track_id=c.track_id AND c.track_id=? AND c.name GLOB 'Take [1-9]*'");
-            named.bind(1,trackId);
-            while(named.executeStep())takeNames[track].insert(named.getColumn(0).getString());
         }
         // Legacy direct recorder callers use the playback convention even
         // when the first authored tempo event occurs after song start.
@@ -1781,6 +1776,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         for(std::size_t ordinal=0;ordinal<sourceEdits.size();++ordinal) {
             auto& source=sourceEdits[ordinal];
             mediaByTrack[sourceIndices[ordinal]]=source.mediaId;
+            trackNames[sourceIndices[ordinal]]=std::move(source.trackName);
             if(source.mediaEdit)mediaEdits.emplace(source.mediaId,std::move(*source.mediaEdit));
         }
         auto midiGroups=prepareMidiLoopPasses(store,midi,allocated,result.midiLandings,std::move(clips));
@@ -1820,14 +1816,11 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                     const auto& wanted=ids[track].passes[pass];
                     const auto startTick=tempo.secondsToTicks(static_cast<double>(captured->timelineStartSample)/recorded.sampleRate);
                     const auto startNanos=captureStartNanos(captured->timelineStartSample,recorded.sampleRate);
-                    std::string passName;
-                    do {passName="Take "+std::to_string(nextTakeNumbers[track]++);}
-                    while(!takeNames[track].insert(passName).second);
-                    const auto& name=wanted.name.empty()?passName:wanted.name;
+                    const auto& name=wanted.name.empty()?trackNames[track]:wanted.name;
                     const auto reused=takeReusableLane(reusable[track],startTick,startNanos);
                     const auto laneId=reused.value_or(wanted.lane);
                     if(!reused) {
-                        result.requests.push_back(createTakeLane(store,laneId,trackId,passName));
+                        result.requests.push_back(createTakeLane(store,laneId,trackId));
                         auto& lanesInOrder=laneOrders[track];auto& created=newLaneCounts[track];
                         lanesInOrder.insert(lanesInOrder.begin()+static_cast<std::ptrdiff_t>(created),laneId);
                         if(created!=0) {
@@ -1918,7 +1911,7 @@ RecordingEdit prepareMidiLoopCommit(Store& store,const MidiLoopPlacement& placem
            placement.mainClip<=0 || placement.mainStream<=0 || passes.empty())
             throw std::runtime_error("invalid MIDI loop placement");
         Read read(store.db());
-        SQLite::Statement track(store.db(),"SELECT kind,locked FROM tracks WHERE id=?");
+        SQLite::Statement track(store.db(),"SELECT kind,locked,name FROM tracks WHERE id=?");
         track.bind(1,placement.track);
         if(!track.executeStep() || track.getColumn(1).getInt()!=0 ||
            (track.getColumn(0).getString()!="midi" && track.getColumn(0).getString()!="instrument"))
@@ -1964,7 +1957,7 @@ RecordingEdit prepareMidiLoopCommit(Store& store,const MidiLoopPlacement& placem
             if(!edit.ok)throw std::runtime_error(edit.error);
             for(auto& request:edit.requests)append(std::move(request));
         };
-        const auto name=placement.name.empty()?std::string("MIDI Recording"):placement.name;
+        const auto name=placement.name.empty()?track.getColumn(2).getString():placement.name;
         for(std::size_t index=0;index<passes.size();++index) {
             const auto& pass=passes[index];
             if(pass.length<=0 || pass.length>placement.length ||

@@ -42,22 +42,28 @@ void invariants(){auto input=tone(733,32768);std::vector<float> expected;
  for(int shape=0;shape<10;++shape){s.set(S::LfoShape,shape);s.set(S::LfoAmount,1);auto out=render(s,input);check(std::all_of(out.begin(),out.end(),[](float v){return std::isfinite(v);}),"all ten LFO waveforms remain finite");}
  s.prepare(48000);s.set(S::Mode,1);s.set(S::LfoAmount,0);s.set(S::EnvAmount,0);s.set(S::Spread,10);s.set(S::Wide,1);s.process(input.data(),input.data(),l.data(),r.data(),input.size());check(l!=r,"Wide inverts stereo Spread");
  s.prepare(48000);s.set(S::Spread,0);s.process(input.data(),input.data(),l.data(),r.data(),input.size());check(l==r,"Wide has no effect at zero Spread");
- s.set(S::Mode,0);s.set(S::Window,10);check(s.latency()==0,"Pitch reports no latency at the shortest Window, as Live 12.4");s.set(S::Window,350);check(s.latency()==0,"nor at the longest");
+ s.set(S::Mode,0);s.set(S::Window,10);check(s.latency()==240,"SC-603: the 10 ms Pitch window reports its half-window delay");s.set(S::Window,350);check(s.latency()==8400,"SC-603: changing to 350 ms updates the reported delay");
 }
 // DEV-22, Live 12.4 as measured (the director's research, DV-06; Shifter's
 // default preset, Pitch, Dry/Wet 100 %, an impulse of 0.5, 48 kHz, offline
-// export): Status Bar latency 0 at every Window; at 0 st the output is the
-// impulse alone, exactly half the Window late, with Delay Compensation on or
-// off. Window runs 10..350 ms, default 80 ms.
+// export): at unison the impulse is exactly half the Window late. ADI reports
+// that delay for compensation (ADR-0283 d13). Window runs 10..350 ms, default 80 ms.
 void liveUnison(){
  for(const auto& [ms,gap]:{std::pair{10.,240},std::pair{80.,1920},std::pair{350.,8400}}){
-  S s;s.prepare(48000);s.set(S::Window,ms);
+  S s;s.prepare(48000);s.set(S::Window,ms);s.set(S::Mix,50);
   std::vector<float> in(1000+static_cast<std::size_t>(gap)+1000,0.f);in[1000]=0.5f;
   const auto out=render(s,in);
   bool clean=true;for(std::size_t i=0;i<out.size();++i)clean&=out[i]==(i==1000+static_cast<std::size_t>(gap)?0.5f:0.f);
   std::printf("METRIC Shifter unison Window %.0f ms: delay %d samples, clean copy %s\n",ms,gap,clean?"yes":"no");
-  check(clean && s.latency()==0,"at unison the output is the input alone, half the Window late (Live 12.4: 240, 1920, 8400 samples)");
+  check(clean && s.latency()==gap,"SC-603: the dry and unison signals arrive together at the reported delay");
  }
+ S fractional; fractional.prepare(44100); fractional.set(S::Window,10); fractional.set(S::Mix,50);
+ std::vector<float> click(512);click[0]=1;
+ const auto out=render(fractional,click);
+ check(fractional.latency()==221 && out[220]==0.5f && out[221]==0.5f,
+       "SC-603: at 44.1 kHz a fractional half-window stays aligned and reports the nearest sample");
+ fractional.set(S::Mode,2);
+ check(fractional.latency()==0,"SC-603: Ring has no window delay");
  check(S::ranges[S::Window].low==10 && S::ranges[S::Window].high==350 && S::ranges[S::Window].initial==80,"Window runs 10..350 ms, default 80 ms (Live 12.4)");
  // Away from unison the shape depends on the sweep's phase when the sound
  // arrives, which Live's export does not give; it is printed, not claimed.

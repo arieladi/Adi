@@ -349,9 +349,9 @@ void exchangedMetadataResolution(Fixture& fixture) {
     const auto policy = library::sampleWarpPolicyFromSettings(Json::object(), &fixture.analysis, index.get());
     const auto warp = library::resolveSampleWarpPlan(audio::ShortSampleWarpTrigger::WarpPress, {}, policy,
         fixture.loop, hash.hex, rate * 4, rate, {}, {});
-    check(warp.action == audio::ShortSampleWarpAction::WarpedLoop && warp.sourceBpm == 60 && warp.loopMarkers &&
-          warp.loopMarkers->back().tick == 4 * textproj::kPPQ,
-          "explicit Warp consumes the same exchanged tempo and produces one bar");
+    check(warp.action == audio::ShortSampleWarpAction::WarpedLoop && warp.sourceBpm == 120 && warp.loopMarkers &&
+          warp.loopMarkers->back().tick == 8 * textproj::kPPQ,
+          "SC-561: explicit Warp uses the audio timing while the library exposes the exchanged ACID tempo");
     check(!ingest({{"analysis_metadata", observedTempo(90, "file")}, {"bpm", -10}}),
           "a mixed import rolls back when an authored value is invalid");
     check(published() == row, "a rejected import cannot publish its otherwise valid observation");

@@ -4181,15 +4181,14 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
             }
             warped = warped && takes.getColumn(3).getInt() == 1 && takes.getColumn(4).getString() == "beats" &&
                      !takes.getColumn(5).isNull();
-            const auto name = "Take " + std::to_string(pass + 1);
-            named = named && takes.getColumn(6).getString() == name && takes.getColumn(7).getString() == name;
+            named = named && takes.getColumn(6).getString() == "3 Audio" && takes.getColumn(7).getString() == "Lane";
             allPasses = allPasses && takes.getColumn(0).getInt() == pass * loopFrames &&
                         takes.getColumn(1).getInt() == (pass < 2 ? loopFrames : partialFrames) &&
                         (pass == 2 || takes.getColumn(2).getInt64() == loopEnd);
         }
         check(allPasses && !takes.executeStep(), "SC-27: each lane references exactly its source interval");
         check(allPasses && warped, "SC-248: every pass admits Beats Warp on the frozen 90 BPM render clock");
-        check(allPasses && named, "CT-02: fresh lanes and their pass clips have distinct names in capture order");
+        check(allPasses && named, "SC-564: fresh lanes are named Lane and each pass takes the displayed track name");
     }
     if (landed && landed->ok && landed->clips.size() == 1) {
         SQLite::Statement selected(db, "SELECT a.src_start_frames, a.src_len_frames, m.rel_path, c.fade_in_ticks, c.fade_out_ticks, c.name "
@@ -4198,11 +4197,11 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
         selected.bind(1, landed->clips.front());
         const bool hasMain = selected.executeStep();
         check(hasMain && selected.getColumn(0).getInt() == 2 * loopFrames &&
-                  selected.getColumn(1).getInt() == partialFrames && selected.getColumn(5).getString() == "Take 3",
+                  selected.getColumn(1).getInt() == partialFrames && selected.getColumn(5).getString() == "3 Audio",
               "SC-27: the visible main clip selected is the final pass");
         if (hasMain) {
             check(selected.getColumn(3).getInt64() == 0 && selected.getColumn(4).getInt64() == 0 &&
-                      db.execAndGet("SELECT count(*) FROM clips WHERE track_id=4 AND lane_id IS NULL AND name='Take 2'").getInt() == 1,
+                      db.execAndGet("SELECT count(*) FROM clips WHERE track_id=4 AND lane_id IS NULL AND name='3 Audio'").getInt() == 2,
                   "ADR-0272: loop Stop leaves the named final pass and preceding tail unfaded");
             const auto relative = selected.getColumn(2).getString();
             check(relative == "Samples/Recorded/3 Audio 0001.wav" && std::filesystem::is_empty(workFolder),
@@ -4240,7 +4239,7 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
             SQLite::Statement whole(store.db(), "SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
                 "WHERE c.track_id=4 AND c.lane_id IS NULL AND c.pos_ticks=0 AND c.length_ticks=? "
                 "AND a.src_start_frames=0 AND a.src_len_frames=? AND a.warp_enabled=1 "
-                "AND c.name='Take 1' AND c.fade_in_ticks=0 AND c.fade_out_ticks=0");
+                "AND c.name='3 Audio' AND c.fade_in_ticks=0 AND c.fade_out_ticks=0");
             whole.bind(1, loopEnd);
             whole.bind(2, loopFrames);
             return whole.executeStep() && whole.getColumn(0).getInt() == 1;
@@ -4249,7 +4248,7 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
             SQLite::Statement copied(store.db(), "SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
                 "WHERE c.track_id=4 AND c.lane_id IS NULL AND c.pos_ticks=? AND c.length_ticks=? "
                 "AND a.src_start_frames=? AND a.warp_enabled=1 AND c.content_offset_ticks=? "
-                "AND c.name='Take 2' AND c.fade_in_ticks=0 AND c.fade_out_ticks=0");
+                "AND c.name='3 Audio' AND c.fade_in_ticks=0 AND c.fade_out_ticks=0");
             copied.bind(1, loopEnd / 4);
             copied.bind(2, loopEnd / 2);
             copied.bind(3, loopFrames);
@@ -7276,6 +7275,18 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
               doc->ops().nextUndo() && doc->ops().nextUndo()->label == "Freeze Tracks",
           "a new Freeze publishes its cache and configured tail in one step");
     if (track && track->frozen) {
+        const bool bounced = doc->bounceTrackInPlace(2);
+        check(bounced && doc->ops().nextUndo() && doc->ops().nextUndo()->label == "Bounce Track in Place" &&
+              db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                  "WHERE c.track_id=2 AND a.src_start_frames=0 AND a.src_len_frames=6000 "
+                  "AND c.name='Source (Bounce)'").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                  "WHERE c.track_id=2 AND a.src_start_frames=6000 AND a.src_len_frames=750 "
+                  "AND c.name='Source (Bounce tail)'").getInt() == 1,
+              "SC-534: Bounce Track in Place on a frozen track lands a named clip and a separate 750-frame tail");
+        if (bounced)
+            check(doc->ops().undo().ok && doc->synchronise() && doc->view().current()->findTrack(2)->frozen,
+                  "SC-534: one Undo restores the frozen track before playback");
         check(command(ui::TransportMailbox::Command::Play, "transport.play"), "play the frozen track");
         for (int block = 0; block != 16 && !doc->mailbox().playing(); ++block) {
             drive();

@@ -306,6 +306,9 @@ void testM0Records() {
     section("the M0 records: R-e's registry rows (PLAN 6.2; ADR-0203 d4, d9; ADR-0214; ADR-0232)");
     std::string why;
     // ADR-0214 d3: Live's four choices, Auto by default; nothing runs on drop (d1).
+    const auto* tap = find("record.startPlaybackWithTapTempo");
+    check(tap && tap->type == Type::Bool && tap->page == "Record, Warp & Launch" && tap->section == "Launch",
+          "SC-586: Start Playback with Tap Tempo is a launch preference");
     const auto* shortSamples = find("record.shortSampleMode");
     check(shortSamples && shortSamples->page == "Record, Warp & Launch" && shortSamples->section == "Warp/Fades" &&
               shortSamples->choices == std::vector<Value>{"unwarpedOneShot", "warpedOneShot", "warpedLoop", "auto"} &&

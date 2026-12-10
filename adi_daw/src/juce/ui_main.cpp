@@ -3118,6 +3118,10 @@ class AdiApplication final : public juce::JUCEApplication,
                 job = document_->materialBatchJob(files, track, pos, separate, choices, commands_->recordingDefaults(), now);
                 job.defaultsIndex = appdata::libraryIndexFile();
                 job.batch.placementPolicy = edit_plan::capturePolicy(*settings_);
+                if (choices.warp) {
+                    const auto policy = library::sampleWarpPolicyFromSettings(settings_->stored());
+                    for (auto &item : job.batch.imports) item.shortSamplePolicy = policy;
+                }
             } catch (const std::exception &error) {
                 done(0, 0, error.what());
                 return true;

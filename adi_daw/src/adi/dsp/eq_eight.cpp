@@ -70,8 +70,31 @@ void EqEight::prepare(double rate) noexcept {
         f /= sum;
     update(true);
 }
+int EqEight::latency() const noexcept {
+    if (p_[HiQuality] == 0)
+        return 0;
+    const std::size_t bands = p_[Mode] == 0 ? 8 : 16;
+    for (std::size_t band = 0; band < bands; ++band) {
+        const auto n = band * 5;
+        if (p_[n] == 0 || (p_[Audition] > 0 && static_cast<std::size_t>(p_[Audition]) != band % 8 + 1))
+            continue;
+        const auto type = static_cast<Type>(static_cast<int>(p_[n + 1]));
+        if ((type != LowShelf && type != Peak && type != HighShelf) || (p_[Scale] != 0 && p_[n + 3] != 0))
+            return 16;
+    }
+    return 0;
+}
 void EqEight::update(bool instant) noexcept {
-    const double fs = rate_ * (latency() ? 2 : 1);
+    const bool hq = latency() != 0;
+    const bool rateChanged = hq != oversampling_;
+    if (rateChanged) {
+        bands_ = {};
+        up_ = {};
+        down_ = {};
+        firPos_ = 0;
+    }
+    oversampling_ = hq;
+    const double fs = rate_ * (hq ? 2 : 1);
     smooth_ = std::exp(-1. / (.005 * fs));
     for (std::size_t c = 0; c < 2; ++c)
         for (std::size_t b = 0; b < 8; ++b) {
@@ -117,10 +140,10 @@ void EqEight::update(bool instant) noexcept {
                     }
                 }
                 band.section[k].target = coeff;
-                if (instant)
+                if (instant || rateChanged)
                     band.section[k].now = coeff;
             }
-            if (instant)
+            if (instant || rateChanged)
                 band.wet = band.targetWet;
         }
     if (instant)
@@ -166,12 +189,18 @@ void EqEight::process(const float *l, const float *r, float *ol, float *orr,
                       std::size_t n) noexcept {
     if (dirty_)
         update(false);
-    const bool hq = latency() != 0, ms = p_[Mode] == 2;
+    const bool hq = oversampling_, ms = p_[Mode] == 2;
     const int factor = hq ? 2 : 1;
     const double targetGain = std::pow(10., p_[Output] / 20);
     for (std::size_t i = 0; i < n; ++i) {
         double input[] = {l && std::isfinite(l[i]) ? l[i] : 0, r && std::isfinite(r[i]) ? r[i] : 0},
                output[2]{};
+        if (p_[HiQuality] != 0 && !hq) {
+            gain_ = targetGain + smooth_ * (gain_ - targetGain);
+            ol[i] = static_cast<float>(input[0] * gain_);
+            orr[i] = static_cast<float>(input[1] * gain_);
+            continue;
+        }
         for (int phase = 0; phase < factor; ++phase) {
             double x[2]{};
             for (std::size_t c = 0; c < 2; ++c) {

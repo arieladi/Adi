@@ -34,6 +34,6 @@ unfreeze(Store &, std::span<const std::int64_t> tracks, bool acknowledgeChanged 
 // replacing clips and devices, in the same journal batch.
 std::array<OpRequest, 2> audioTrackConversion(Store &, std::int64_t track);
 // Replace an individually frozen track's arrangement and devices with its
-// verified wet cache. The track, mixer and routing keep their identities.
+// verified wet cache. A rendered tail gets its own clip. The track, mixer and routing keep their identities.
 CommitResult flatten(Store &, std::int64_t track, std::int64_t clip, Actor = Actor::User);
 } // namespace adi::freeze

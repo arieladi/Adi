@@ -17,7 +17,7 @@ namespace adi::library {
 namespace {
 const std::string sectionTag = "ALIB";
 constexpr std::uint32_t sectionVersion = 2; // Adds measured integrated loudness.
-constexpr std::uint32_t configuration = 2; // Includes native AIFF title and author tags.
+constexpr std::uint32_t configuration = 3; // ACID tempo is library metadata, independent of Warp timing.
 constexpr std::size_t maximumTagBytes = 32768;
 constexpr std::uint32_t blockFrames = 4096;
 
@@ -167,7 +167,7 @@ media::AnalysisSection encode(const SampleAnalysis& value, const media::Analysis
 std::optional<SampleAnalysis> decode(const media::SampleAnalysis& cache) {
     const auto section = cache.sections.find(sectionTag);
     if (section == cache.sections.end() || section->second.version != sectionVersion ||
-        section->second.configuration != configuration ||
+        (section->second.configuration != configuration && section->second.configuration != 2) ||
         section->second.bytes.size() > maximumTagBytes + 2048) return {};
     try {
         SectionReader data(section->second.bytes);
@@ -192,6 +192,8 @@ std::optional<SampleAnalysis> decode(const media::SampleAnalysis& cache) {
         value.classification.kind = static_cast<Kind>(kind);
         value.classification.source = static_cast<Source>(kindSource);
         value.tempoSource = static_cast<Source>(tempoSource);
+        if (section->second.configuration == 2 && value.tempoSource == Source::Acid)
+            return {}; // Reanalyse copies whose loop clock came from the ACID tempo.
         value.keySource = static_cast<Source>(keySource);
         if (bars != 0) value.classification.bars = bars;
         if (key != 255) value.key = SampleKey{static_cast<std::uint8_t>(key % 12), key >= 12};
@@ -300,7 +302,8 @@ void applySampleMetadata(SampleAnalysis& value, const SampleAnalysisMetadata& me
         (!value.tempoBpm || value.tempoSource < metadata.tempoSource)) {
         value.tempoBpm = metadata.tempoBpm;
         value.tempoSource = metadata.tempoSource;
-        if (value.classification.kind == Kind::Loop && value.classification.bpm != value.tempoBpm) {
+        if (metadata.tempoSource != Source::Acid && value.classification.kind == Kind::Loop &&
+            value.classification.bpm != value.tempoBpm) {
             value.classification.bpm = value.tempoBpm;
             value.classification.bars.reset();
         }
@@ -439,7 +442,7 @@ SampleAnalysisResult SampleAnalysisService::analyze(const std::filesystem::path&
         const auto detectedKey = tonality ? tonality->finish() : std::optional<DetectedSampleKey>{};
         audio::SampleKindHints hints;
         hints.fileTag = {kindHint(metadata.tagLoop), metadata.tagBpm};
-        hints.acid = {kindHint(metadata.acidLoop), metadata.acidBpm};
+        hints.acid.kind = kindHint(metadata.acidLoop);
         SampleAnalysis value{};
         value.contentHash = identity.hash;
         value.lengthSeconds = static_cast<double>(identity.frames) / identity.sampleRate;
@@ -452,6 +455,10 @@ SampleAnalysisResult SampleAnalysisService::analyze(const std::filesystem::path&
             if (!value.similarityPrefix) return failure(SampleAnalysisProblem::Read);
         }
         value.tags = metadata.tags;
+        if (!value.classification.bpm && onsets.frames.size() >= 3) {
+            const auto estimated = audio::autoWarpFromOnsets(onsets.frames, identity.frames, identity.sampleRate, {}, stop);
+            if (estimated && estimated.confidence >= 0.6) value.classification.bpm = estimated.estimatedBpm;
+        }
         if (metadata.tagBpm && validTempo(*metadata.tagBpm)) {
             value.tempoBpm = metadata.tagBpm;
             value.tempoSource = Source::FileTag;
@@ -460,9 +467,6 @@ SampleAnalysisResult SampleAnalysisService::analyze(const std::filesystem::path&
             value.tempoSource = Source::Acid;
         } else if (value.classification.bpm) {
             value.tempoBpm = value.classification.bpm;
-        } else if (onsets.frames.size() >= 3) {
-            const auto estimated = audio::autoWarpFromOnsets(onsets.frames, identity.frames, identity.sampleRate, {}, stop);
-            if (estimated && estimated.confidence >= 0.6) value.tempoBpm = estimated.estimatedBpm;
         }
         if (metadata.tagKey) {
             value.key = metadata.tagKey;

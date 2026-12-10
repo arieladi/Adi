@@ -46,7 +46,8 @@ audio::ShortSampleWarpInput readSampleWarpInput(const SampleWarpPolicy& policy,
     }
     auto measured = std::move(*result.analysis);
     if (policy.library) measured = policy.library->analysisResolution(result.hash).apply(std::move(measured));
-    if (measured.tempoBpm) measured.classification.bpm = measured.tempoBpm;
+    if (measured.tempoBpm && measured.tempoSource != audio::SampleKindSource::Acid)
+        measured.classification.bpm = measured.tempoBpm;
     return {policy.mode, measured.classification, std::move(result.hash)};
 }
 }
@@ -66,7 +67,9 @@ audio::ShortSampleWarpPlan resolveSampleWarpPlan(audio::ShortSampleWarpTrigger t
         measured.bpm = options.sourceBpm;
         measured.bars.reset();
     }
-    const auto plan = audio::planShortSampleWarp(trigger, input.mode, measured, frames, rate, options.tempoHint);
+    auto plan = audio::planShortSampleWarp(trigger, input.mode, measured, frames, rate, options.tempoHint);
+    if (plan.action == Action::WarpedOneShot && options.sourceBpm)
+        plan.sourceBpm = options.sourceBpm;
     if (plan.action == Action::Invalid) throw std::runtime_error("invalid short sample Warp settings");
     return plan;
 }

@@ -203,7 +203,7 @@ bool parameter(ColorCabStereo& core, int id, float value) noexcept {
 
 // DEV-22: Hybrid Reverb's native path. The impulse response is slot 1, read
 // per segment as the Pd external reads it; the core uses it only when it was
-// prepared at the core's own rate, and the partition is its latency.
+// prepared at the core's own rate.
 class HybridReverbStereo {
   public:
     using Param = dsp::HybridReverb::Param;

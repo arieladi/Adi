@@ -6230,6 +6230,7 @@ bool ClipViewPanel::setWarp(bool enabled, std::optional<double> sourceBpm) {
     clip_edit::WarpOptions options;
     options.enabled = enabled;
     options.analysis.sourceBpm = sourceBpm;
+    options.shortSamplePolicy = library::sampleWarpPolicyFromSettings(root.commandSettings().stored());
     options.mode = audio::parseWarpMode(node_->audio->warpMode).value_or(audio::WarpMode::Beats);
     if (const auto snapshot = root.current(); snapshot && snapshot->tempo)
         options.analysis.tempoHint = snapshot->tempo->bpmAt(node_->posTicks);
