@@ -35,7 +35,7 @@
 28962 Browser: Alt+5
 28963 Search in Browser: Cmd+F
 28964 Use Tab Key to Move Focus: 
-28965 Follow: Cmd+Shift+F, Alt+Shift+F
+28965 Follow: Alt+Shift+F
 28966 Move Insert Marker to Playhead Position: Cmd+Shift+Space
 28967 Increase Height of Selected Tracks: Alt++, Alt+Shift++, Alt+=
 28968 Decrease Height of Selected Tracks: Alt+-

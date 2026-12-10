@@ -441,8 +441,8 @@ void catalogueSettings(std::vector<Setting>& r) {
                        {16, 24, 32}, 24));
     r.push_back(choice("export.dither", ex, "Dither",
                        "The dither the export dialog starts with when the depth is below 32-bit. "
-                       "New exports start with no dither (SC-469).",
-                       {"none", "triangular", "rectangular", "pow-r1", "pow-r2", "pow-r3"}, "none"));
+                       "New exports start with triangular dither.",
+                       {"none", "triangular", "rectangular", "pow-r1", "pow-r2", "pow-r3"}, "triangular"));
     r.push_back(make("export.nameTemplate", Type::Text, ex, "File name template",
                      "How exported files are named; {project} and {track} are filled in.",
                      "{project} - {track}"));

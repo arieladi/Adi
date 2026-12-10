@@ -1358,8 +1358,7 @@ class ArrangementView final : public juce::Component {
     // name column with the dark rule before it.
     static constexpr int kOverviewHeight = 20, kRulerHeight = 29, kScrubHeight = 24;
     static constexpr int kHeaderWidth = 95, kTimeRulerHeight = 18, kLaneGap = 7, kLeftMargin = 4;
-    // One press of Alt/Option + or - on a track's height, in units (PROVISIONAL: Live's step
-    // is to be measured).
+    // One press of Alt/Option + or - on a zoomed lane's height, in units.
     static constexpr int kHeightStep = 16;
     // The Overview's row and where the lanes begin in this window: kOverviewHeight and
     // kTopHeight with the Overview shown, without its row when it is hidden (§42.1).

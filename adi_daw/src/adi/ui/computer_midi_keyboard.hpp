@@ -17,6 +17,9 @@ class ComputerMidiKeyboard {
                (pitches[static_cast<std::size_t>(letter - 'a')] >= 0 || letter == 'z' || letter == 'x' || letter == 'c' || letter == 'v');
     }
 
+    int baseNote() const noexcept { return base_; }
+    int velocity() const noexcept { return velocity_; }
+
     template <class Send>
     bool press(int key, Send &&send) {
         if (!recognizes(key))

@@ -4,6 +4,7 @@
 #include "ui_export_advanced.hpp"
 #include "adi/media/media_ops.hpp"
 #include "ui_controls.hpp"
+#include "ui_controlbar.hpp"
 #include "ui_look.hpp"
 #include <algorithm>
 #include <cmath>
@@ -235,6 +236,39 @@ bool OneOfChoice::keyPressed(const juce::KeyPress &key) {
     return true;
 }
 // --- ExportPage --------------------------------------------------------------------------------------------
+void ExportPage::TimeField::mouseDown(const juce::MouseEvent &e) {
+    juce::TextEditor::mouseDown(e);
+    primary_ = e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+    if (!primary_)
+        return;
+    const auto text = getText();
+    const int index = getTextIndexAt(e.getPosition());
+    int begin = 0, end = text.indexOfChar('.');
+    part_ = 0;
+    while (end >= 0 && index > end && part_ < 2) {
+        ++part_;
+        begin = end + 1;
+        end = text.indexOfChar(begin, '.');
+    }
+    selected_ = {begin, end < 0 ? text.length() : end};
+    steps_ = 0;
+    original_ = ticks();
+}
+void ExportPage::TimeField::mouseDrag(const juce::MouseEvent &e) {
+    if (!primary_)
+        return juce::TextEditor::mouseDrag(e);
+    const int steps = -e.getDistanceFromDragStartY() / 4;
+    if (steps != steps_) {
+        steps_ = steps;
+        adjust(original_, part_, steps);
+    }
+}
+void ExportPage::TimeField::mouseUp(const juce::MouseEvent &e) {
+    juce::TextEditor::mouseUp(e);
+    if (primary_ && e.mouseWasClicked())
+        setHighlightedRegion(selected_);
+    primary_ = false;
+}
 ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, std::vector<textproj::Meter> meters,
                        ExportSurroundings around)
     : choices_(std::move(initial)), tracks_(std::move(tracks)), meters_(std::move(meters)),
@@ -267,13 +301,7 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
     // exact while they are unchanged, so the song's last part is not cut to a sixteenth.
     for (int which = 0; which < 3; ++which)
         range.setItemEnabled(which, rangeOf(which).has_value());
-    const auto pos = barPosition(choices_.startTicks, meters_);
-    start.setText(juce::String(pos.bar) + "." + juce::String(pos.beat) + "." + juce::String(pos.sixteenth), false);
-    length.setText(exportLengthText(choices_.startTicks, choices_.lengthTicks, meters_), false);
-    shownStart_ = start.getText();
-    shownLength_ = length.getText();
-    exactStart_ = choices_.startTicks;
-    exactLength_ = choices_.lengthTicks;
+    setRangeFields({choices_.startTicks, choices_.lengthTicks});
     includeTail.setToggleState(choices_.includeTail, juce::dontSendNotification);
     renderAsLoop.setToggleState(choices_.renderAsLoop, juce::dontSendNotification);
     // File: the type (MP3 is one of them), the rate, the depth, the dither, a mono file too.
@@ -376,13 +404,40 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
     bitDepth.onChange = changed;
     for (auto *toggle : {&includeTail, &renderAsLoop, &monoFileToo})
         toggle->onClick = changed;
-    for (auto *field : {&start, &length})
-        field->onTextChange = [this, changed] {
+    for (auto *field : {&start, &length}) {
+        const bool position = field == &start;
+        field->ticks = [this, position] { return position ? choices_.startTicks : choices_.lengthTicks; };
+        field->adjust = [this, position, changed](std::int64_t from, int part, int steps) {
+            if (std::ranges::any_of(meters_, [](const auto &meter) { return meter.barTicks() <= 0; }))
+                return;
+            ExportRange result{choices_.startTicks, choices_.lengthTicks};
+            if (position) {
+                result.start = steps == 0 ? from : adjustedPosition(from, meters_, part, steps);
+            } else {
+                const auto &meter = meterAt(result.start, meters_);
+                const auto unit = part == 0 ? meter.barTicks() : part == 1 ? textproj::kWhole / meter.denominator
+                                                                          : textproj::kWhole / 16;
+                result.length = std::max<std::int64_t>(0, from + steps * unit);
+            }
+            setRangeFields(result);
             changed();
             showRangeChoice();
         };
+        field->onTextChange = [this, position, changed] {
+            if (position && lengthOk_) {
+                const auto at = parsePosition(start.getText().toStdString());
+                if (const auto tick = at ? tickOf(*at, meters_) : std::nullopt) {
+                    exactLength_ = choices_.lengthTicks;
+                    shownLength_ = exportLengthText(*tick, exactLength_, meters_);
+                    length.setText(shownLength_, false);
+                }
+            }
+            changed();
+            showRangeChoice();
+        };
+    }
     truePeak.onTextChange = changed;
-    for (auto *field : {&start, &length, &truePeak}) {
+    for (auto *field : std::initializer_list<juce::TextEditor *>{&start, &length, &truePeak}) {
         field->setFont(look::font(look::fontLabel));
         field->applyFontToAllText(look::font(look::fontLabel)); // the text already in it too
         field->setJustification(juce::Justification::centred);
@@ -693,16 +748,17 @@ std::optional<ExportRange> ExportPage::rangeOf(int which) const {
     return r && r->length > 0 ? r : std::nullopt;
 }
 void ExportPage::fillRange(int which) {
-    const auto r = rangeOf(which);
-    if (!r)
-        return;
-    const auto pos = barPosition(r->start, meters_);
+    if (const auto chosen = rangeOf(which))
+        setRangeFields(*chosen);
+}
+void ExportPage::setRangeFields(ExportRange value) {
+    const auto pos = barPosition(value.start, meters_);
     start.setText(juce::String(pos.bar) + "." + juce::String(pos.beat) + "." + juce::String(pos.sixteenth), false);
-    length.setText(exportLengthText(r->start, r->length, meters_), false);
+    length.setText(exportLengthText(value.start, value.length, meters_), false);
     shownStart_ = start.getText();
     shownLength_ = length.getText();
-    exactStart_ = r->start;
-    exactLength_ = r->length;
+    exactStart_ = value.start;
+    exactLength_ = value.length;
 }
 void ExportPage::showRangeChoice() {
     // The range the fields hold, where it is one of the three; none lit once they are typed away from it.
@@ -762,10 +818,10 @@ void ExportPage::read() {
     if (start.getText() == shownStart_) {
         choices_.startTicks = exactStart_;
         startOk_ = true;
-        if (length.getText() == shownLength_) {
-            choices_.lengthTicks = exactLength_;
-            lengthOk_ = true;
-        }
+    }
+    if (length.getText() == shownLength_) {
+        choices_.lengthTicks = exactLength_;
+        lengthOk_ = true;
     }
     choices_.includeTail = includeTail.getToggleState();
     choices_.renderAsLoop = renderAsLoop.getToggleState();

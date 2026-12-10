@@ -1224,15 +1224,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.setTicked(active_ != nullptr && active_->state().autoZoom);
         break;
     case Follow:
-        // §6.2: the control bar's switch and the Options menu's command. The manual gives
-        // Windows two keys, Ctrl+Shift+F (§42.11, §42.12, §42.16) and Alt+Shift+F (§42.9);
-        // both are bound until win measures Live. The Mac's is Option+Shift+F throughout.
-#if JUCE_MAC
         info.addDefaultKeypress('f', alt | shift);
-#else
-        info.addDefaultKeypress('f', cmd | shift);
-        info.addDefaultKeypress('f', alt | shift);
-#endif
         info.setTicked(active_ != nullptr && active_->state().follow);
         break;
     // §42.16's Arrangement View keys that need no op.
@@ -2862,10 +2854,24 @@ bool canUseComputerMidiKeys() {
 bool AdiRootComponent::playComputerMidiKey(const juce::KeyPress &key) {
     if (!computerMidiEnabled_ || key.getModifiers().isAnyModifierKeyDown() || !canUseComputerMidiKeys())
         return false;
-    return computerMidi_.press(computerMidiKeyCode(key), [this](const engine::Event &event) {
-        if (sendComputerMidi)
-            sendComputerMidi(event);
-    });
+    const int physical = computerMidiKeyCode(key);
+    if (!computerMidi_.press(physical, [this](const engine::Event &event) {
+            if (sendComputerMidi)
+                sendComputerMidi(event);
+        }))
+        return false;
+    switch (std::tolower(static_cast<unsigned char>(physical))) {
+    case 'z':
+    case 'x':
+        say("Computer Keyboard: Your current octave is " + noteName(computerMidi_.baseNote()) + " to " +
+            noteName(computerMidi_.baseNote() + 14) + ".");
+        break;
+    case 'c':
+    case 'v':
+        say("Computer Keyboard: Your current velocity is " + std::to_string(computerMidi_.velocity()) + ".");
+        break;
+    }
+    return true;
 }
 juce::KeyPress AdiRootComponent::computerMidiShortcut(const juce::KeyPress &key) const {
     if (computerMidiEnabled_ && key.getModifiers().getRawFlags() == juce::ModifierKeys::shiftModifier &&
@@ -4449,8 +4455,9 @@ juce::String AdiRootComponent::selectionText() const {
     const auto *tempo = reader_->tempo();
     const auto timeAt = [tempo](std::int64_t tick) { return tempo ? tempo->ticksToSeconds(tick) : 0.; };
     const auto seconds = [](double elapsed) {
-        const auto t = static_cast<std::int64_t>(elapsed);
-        return juce::String(t / 60) + ":" + juce::String(t % 60).paddedLeft('0', 2);
+        const auto ms = static_cast<std::int64_t>(std::llround(elapsed * 1000.));
+        return juce::String(ms / 60000) + ":" + juce::String(ms / 1000 % 60).paddedLeft('0', 2) + ":" +
+               juce::String(ms % 1000).paddedLeft('0', 3);
     };
     if (s.start != s.end) {
         const auto a = std::min(s.start, s.end), b = std::max(s.start, s.end);
@@ -4459,8 +4466,9 @@ juce::String AdiRootComponent::selectionText() const {
                juce::String(length.bar) + "." + juce::String(length.beat) + "." +
                juce::String(length.sixteenth) + "   (Duration: " + seconds(timeAt(b) - timeAt(a)) + ")";
     }
-    return "Insert Mark " + where(s.marked ? s.insert : 0) + " (Time: " +
-           seconds(timeAt(s.marked ? s.insert : 0)) + ")";
+    const auto insert = s.marked ? s.insert : 0;
+    const auto offGrid = arrangement.geometry.snap(insert, false) != insert;
+    return "Insert Mark " + where(insert) + (offGrid ? "+ (Time: " : " (Time: ") + seconds(timeAt(insert)) + ")";
 }
 bool AdiRootComponent::recordingHoldsHistory() const {
     return kHoldHistoryUntilArrangementTakeLands && (isRecording() || (landingRecording && landingRecording()));

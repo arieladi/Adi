@@ -118,7 +118,7 @@ double WavWriter::uniform() noexcept {
 double WavWriter::noise() noexcept {
     if (dither_ == WavDither::None) return 0.0;
     const double a = uniform();
-    return dither_ == WavDither::Triangular ? a - uniform() : a - 0.5;
+    return dither_ == WavDither::Triangular ? a - uniform() : 2.0 * a - 1.0;
 }
 void WavWriter::write(const float* input, std::uint32_t frames) { writeSamples(input, frames); }
 void WavWriter::write(const double* input, std::uint32_t frames) { writeSamples(input, frames); }

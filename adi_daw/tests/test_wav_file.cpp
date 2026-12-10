@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numbers>
 using namespace adi::audio;
 namespace {
 // std::getenv, with MSVC's C4996 silenced at ONE site -- the same helper as
@@ -162,8 +163,26 @@ void dither(const std::filesystem::path& p) {
   std::vector<double> quarter(frames,0.25/scale);
   {WavWriter w(p,48000,1,format,nullptr,std::uint64_t{1}<<32,WavDither::Rectangular,42);w.write(quarter.data(),frames);}
   {WavReader r(p);(void)r.read(out.data(),frames);}
-  sum=0;bounded=true;for(std::uint32_t i=0;i<frames;++i){const double v=out[i]*scale;sum+=v;bounded=bounded && (v==0 || v==1);}
-  check(bounded && std::abs(sum/frames-0.25)<0.01,"rectangular half-LSB dither removes quarter-LSB DC rounding bias");
+  sum=0;bounded=true;for(std::uint32_t i=0;i<frames;++i){const double v=out[i]*scale;sum+=v;bounded=bounded && (v==-1 || v==0 || v==1);}
+  check(bounded && std::abs(sum/frames-0.25)<0.01,"rectangular dither removes quarter-LSB DC rounding bias");
+
+  std::vector<double> signal(frames * 2, 0.0);
+  for (std::uint32_t i = 0; i < frames; ++i)
+      signal[2 * i + 1] = 0.001 * std::sin(2 * std::numbers::pi * (i % 48) / 48);
+  {WavWriter w(p,48000,2,format,nullptr,std::uint64_t{1}<<32,WavDither::Rectangular,42);w.write(signal.data(),frames);}
+  {WavReader r(p);(void)r.read(out.data(),frames);}
+  double low = 0, high = 0, peak = 0;
+  std::uint32_t nonzero = 0;
+  for (std::uint32_t i = 0; i < frames; ++i) {
+      const double code = out[2 * i] * scale;
+      low = std::min(low, code);
+      high = std::max(high, code);
+      if (code != 0) ++nonzero;
+      peak = std::max(peak, std::abs(out[2 * i + 1] * scale));
+  }
+  check(low == -1 && high == 1 && std::abs(static_cast<double>(nonzero) / frames - 0.5) < 0.01,
+        "SC-533: rectangular dither on silence rounds half the samples to one PCM step either way");
+  check(peak == std::round(0.001 * scale) + 1, "SC-533: rectangular dither raises a -60 dBFS sine peak by one PCM step");
  }
 }
 void big(const std::filesystem::path& p) {

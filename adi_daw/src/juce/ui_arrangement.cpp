@@ -1978,14 +1978,20 @@ bool ArrangementView::command(int id) {
         break;
     case AppCommands::GrowTracks:
     case AppCommands::ShrinkTracks: {
-        // Alt/Option + and - (§42.16): the selected track, or, with a time selection, every
-        // track with selected content, as Alt+wheel. The step is provisional: Live's is to
-        // be measured. A zoomed automation lane chosen is what is selected: it takes the step.
-        const int step = id == AppCommands::GrowTracks ? kHeightStep : -kHeightStep;
-        if (zoomedLaneSpan() && geometry.zoomedLaneTrack == geometry.selection.track)
-            geometry.resizeZoomedLane(geometry.zoomHeight + step);
-        else
+        const int direction = id == AppCommands::GrowTracks ? 1 : -1;
+        if (zoomedLaneSpan() && geometry.zoomedLaneTrack == geometry.selection.track) {
+            geometry.resizeZoomedLane(geometry.zoomHeight + direction * kHeightStep);
+            break;
+        }
+        const int step = direction * 17;
+        if (geometry.selection.pickedClips.empty()) {
             geometry.wheelHeight(reader(), geometry.selection.track, step);
+        } else {
+            for (const auto &track : reader().tracks())
+                if (geometry.shown(track->id) && std::any_of(track->clips.begin(), track->clips.end(),
+                        [this](const auto &clip) { return clip && geometry.clipSelected(clip->id); }))
+                    geometry.resizeTrack(track->id, geometry.heightFor(track->id) + step);
+        }
         break;
     }
     default:
@@ -2031,7 +2037,12 @@ void ArrangementView::select(int x, int y, bool snapToGrid, SelectionPurpose pur
         const auto at = geometry.tick(x);
         // The clip under the mouse is hit where it is; the insert marker snaps (§6.10).
         const auto *c = purpose == SelectionPurpose::InsertMarker ? nullptr : geometry.hit(*t, at);
-        const auto tick = snapToGrid ? geometry.snap(at, false) : at;
+        auto tick = snapToGrid ? geometry.snap(at, false) : at;
+        if (snapToGrid && purpose == SelectionPurpose::InsertMarker) {
+            const auto next = geometry.snap(at, true);
+            if (next - at < at - tick)
+                tick = next;
+        }
         if (purpose == SelectionPurpose::ContextMenu) {
             auto &sel = geometry.selection;
             if (c != nullptr && geometry.clipSelected(c->id)) {

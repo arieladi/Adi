@@ -9,6 +9,7 @@
 #include <string>
 namespace adi::ui {
 class AdiRootComponent;
+std::int64_t adjustedPosition(std::int64_t tick, const std::vector<textproj::Meter> &meters, int part, int steps);
 // One item of Live's control bar: a field with text, or a glyph, flat as Live's.
 class BarItem : public juce::Button {
   public:
@@ -64,7 +65,7 @@ class BarItem : public juce::Button {
 // A numeric field keeps its typed entry and lets the digits be adjusted independently.
 class BarValue final : public ValueSlider {
   public:
-    BarValue(const juce::String &text, char separator, int parts);
+    BarValue(const juce::String &text, char separator, int parts, bool wholeBpmDrag = false);
     bool keyPressed(const juce::KeyPress &) override;
     void mouseDown(const juce::MouseEvent &) override;
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
@@ -134,7 +135,7 @@ class TransportBar final : public juce::Component {
         BarValue *field_ = nullptr;
         juce::String initial_;
     } fieldEditor;
-    BarValue tempo{"120.00", '.', 2}, signature{"4 / 4", '/', 2}, position{"1.  1.  1", '.', 3},
+    BarValue tempo{"120.00", '.', 2, true}, signature{"4 / 4", '/', 2}, position{"1.  1.  1", '.', 3},
         loopStart{"1.  1.  1", '.', 3}, loopLength{"4.  0.  0", '.', 3};
     BarItem link{"Link"}, tap{"Tap"},
         nudgeDown{{}, BarItem::Glyph::NudgeDown}, nudgeUp{{}, BarItem::Glyph::NudgeUp},

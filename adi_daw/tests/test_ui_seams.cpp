@@ -2191,7 +2191,9 @@ void tapTempo() {
     const auto fourth = taps.tap(2500);
     check(fourth && std::abs(*fourth - 120) < 1e-9 && taps.taps() == 4,
           "uneven taps are averaged over the run: 1.5 s over three beats, 120");
-    check(!taps.tap(5000) && taps.taps() == 1, "after a pause of more than two seconds, a new run");
+    check(taps.tap(3530).has_value() && taps.taps() == 5, "SC-585: taps 1.03 s apart still form one run");
+    check(!taps.tap(4780) && taps.taps() == 1, "SC-585: a 1.25 s pause starts a fresh run");
+    check(taps.tap(5000).has_value(), "the second tap of the fresh run gives a tempo");
     std::optional<double> last;
     for (std::int64_t t = 5600; t <= 5000 + 600 * 30; t += 600)
         last = taps.tap(t);

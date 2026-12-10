@@ -2985,37 +2985,38 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     const auto tempoMatches = [](double a, double b) { return std::abs(a - b) < 1.e-9; };
 
     // One drag can move through several steps without writing intermediate undo transactions.
-    press(bar.tempo, 0);
-    drag(bar.tempo, 0, 4.f);
-    drag(bar.tempo, 0, 8.f);
-    check(tempoMatches(bpm(), 120) && !submitter.canUndo(), "dragging tempo has not written an undo step");
-    release(bar.tempo, 0, 8.f);
-    check(tempoMatches(bpm(), 122) && bar.editing() == nullptr && submitter.nextUndo() &&
-              submitter.nextUndo()->label == "Change Tempo",
-          "an eight-point coarse drag adds 2 BPM and leaves no text editor");
-    root.command(AppCommands::Undo);
-    check(tempoMatches(bpm(), 120) && !submitter.canUndo(), "one undo restores the whole tempo drag");
+    for (const int part : {0, 2}) {
+        press(bar.tempo, part);
+        drag(bar.tempo, part, 6.f);
+        drag(bar.tempo, part, 16.f);
+        check(tempoMatches(bpm(), 120) && !submitter.canUndo(), "dragging tempo has not written an undo step");
+        release(bar.tempo, part, 16.f);
+        check(tempoMatches(bpm(), 125) && bar.editing() == nullptr && submitter.canUndo(),
+              part == 0 ? "SC-584: dragging the whole BPM digits 16 pixels adds 5 BPM" :
+                          "SC-584: dragging the decimals 16 pixels also adds 5 BPM");
+        root.command(AppCommands::Undo);
+        check(tempoMatches(bpm(), 120) && !submitter.canUndo(), "one undo restores the whole tempo drag");
+    }
     const auto tempoPoint = at(bar.tempo, 0);
     press(bar.tempo, 0);
-    drag(bar.tempo, 0, 4.f);
+    drag(bar.tempo, 0, 6.f);
     const auto fineDrag = juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier;
-    bar.tempo.mouseDrag(dragAt(bar.tempo, tempoPoint, tempoPoint.translated(0.f, -4.f), fineDrag));
-    bar.tempo.mouseDrag(dragAt(bar.tempo, tempoPoint, tempoPoint.translated(0.f, -8.f), fineDrag));
-    release(bar.tempo, 0, 8.f);
-    check(tempoMatches(bpm(), 121.1), "Shift changes the next part of a tempo drag to a tenth of the rate");
+    bar.tempo.mouseDrag(dragAt(bar.tempo, tempoPoint, tempoPoint.translated(0.f, -36.f), fineDrag));
+    release(bar.tempo, 0, 36.f);
+    check(tempoMatches(bpm(), 123), "Shift changes the next part of a tempo drag to a tenth of the rate");
     check(bar.tempo.keyPressed({juce::KeyPress::upKey, juce::ModifierKeys::shiftModifier, 0}) &&
-              tempoMatches(bpm(), 121.2), "Shift+Up adds one tenth of the focused tempo digit's step");
+              tempoMatches(bpm(), 123.1), "Shift+Up adds one tenth of the focused tempo digit's step");
     // The Control Bar's fields have no reset, as Live's have none (ADR-0278 d11 does not list them): Delete,
     // Ctrl/Cmd+click and a double-click leave the tempo as it is.
     const auto headBeforeDelete = submitter.nextUndo() ? submitter.nextUndo()->txnId : 0;
-    check(bar.tempo.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && tempoMatches(bpm(), 121.2) &&
+    check(bar.tempo.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && tempoMatches(bpm(), 123.1) &&
               (submitter.nextUndo() ? submitter.nextUndo()->txnId : 0) == headBeforeDelete,
           "Delete on the focused tempo does nothing, and is not passed on");
     bar.tempo.mouseDown(pressAt(bar.tempo, at(bar.tempo, 0),
                                 juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::commandModifier));
     bar.tempo.mouseUp(pressAt(bar.tempo, at(bar.tempo, 0), juce::ModifierKeys::commandModifier));
     bar.tempo.mouseDoubleClick(pressAt(bar.tempo, at(bar.tempo, 0), juce::ModifierKeys::leftButtonModifier));
-    check(tempoMatches(bpm(), 121.2) && (submitter.nextUndo() ? submitter.nextUndo()->txnId : 0) == headBeforeDelete,
+    check(tempoMatches(bpm(), 123.1) && (submitter.nextUndo() ? submitter.nextUndo()->txnId : 0) == headBeforeDelete,
           "Ctrl/Cmd+click and a double-click do not reset the tempo");
     bar.fieldEditor.setVisible(false);
     root.command(AppCommands::Undo);
@@ -6820,6 +6821,13 @@ void splitAndRangeEdits(AppCommands &commands, settings::AppSettings &settings, 
     root.frame();
     check(clipsOf(2) == clipsBeforeDelete, "SC-175: Delete after a body click does not remove the clip");
     const auto emptyTick = 2 * bar + bar / 4;
+    for (const auto tick : {emptyTick - bar / 16, emptyTick + bar / 16}) {
+        const juce::Point<float> nearBeat(static_cast<float>(geo.x(tick)), body.y);
+        canvas.mouseDown(pressAt(canvas, nearBeat));
+        canvas.mouseUp(pressAt(canvas, nearBeat));
+        check(sel.insert == emptyTick && sel.start == sel.end && sel.clip == 0,
+              "SC-569: a lane click within a quarter step on either side places the insert marker on the nearest beat");
+    }
     const juce::Point<float> empty(static_cast<float>(geo.x(emptyTick)) + 1.f, body.y);
     canvas.mouseDown(pressAt(canvas, empty));
     canvas.mouseDrag(dragAt(canvas, empty, empty));
@@ -17890,6 +17898,12 @@ void clipCopyDrag(AppCommands &commands, const std::filesystem::path &dir) {
     click({x(bar) + 6, barOf(2)}, pick);
     check(geo.selection.clip == 11 && geo.selection.pickedClips == std::vector<std::int64_t>{12},
           "Ctrl/Cmd+click on the other clip's bar picks it");
+    check(root.keyPressed(juce::KeyPress('=', juce::ModifierKeys::altModifier, 0)) &&
+              geo.heightFor(1) == 65 && geo.heightFor(2) == 65,
+          "SC-581: Alt+= makes both selected clips' 48-pixel tracks 17 pixels taller");
+    check(root.keyPressed(juce::KeyPress('-', juce::ModifierKeys::altModifier, 0)) &&
+              geo.heightFor(1) == 48 && geo.heightFor(2) == 48,
+          "SC-581: Alt+- restores both selected clips' tracks to 48 pixels");
     click({x(bar) + 6, barOf(2)}, pick);
     check(geo.selection.clip == 11 && geo.selection.pickedClips.empty() && clipsOn(1).size() == 1 && clipsOn(2).size() == 1,
           "again, without a drag, lets it go; nothing is copied");
@@ -17934,15 +17948,25 @@ void selectionDurationAcrossTempo(AppCommands &commands, const std::filesystem::
     auto &selection = root.arrangement.geometry.selection;
     selection.start = 4 * quarter;
     selection.end = 12 * quarter;
-    check(root.selectionText().endsWith("(Duration: 0:06)"), "the selection spans two seconds plus four");
+    check(root.status.messageText().endsWith("(Duration: 0:06:000)"), "the selection spans two seconds plus four");
     std::swap(selection.start, selection.end);
-    check(root.selectionText().endsWith("(Duration: 0:06)"), "a backwards selection gives the same duration");
+    check(root.status.messageText().endsWith("(Duration: 0:06:000)"), "a backwards selection gives the same duration");
     selection.end = 8 * quarter;
-    check(root.selectionText().endsWith("(Duration: 0:04)"), "the duration starts at the selection's later tempo");
+    check(root.status.messageText().endsWith("(Duration: 0:04:000)"), "the duration starts at the selection's later tempo");
+    selection.start = 0;
+    selection.end = quarter;
+    check(root.status.messageText().endsWith("(Duration: 0:00:500)"),
+          "SC-571: a one-beat time selection at 120 BPM shows half a second");
     selection.start = selection.end;
     selection.insert = 12 * quarter;
     selection.marked = true;
-    check(root.selectionText().endsWith("(Time: 0:08)"), "the insert marker still shows absolute elapsed time");
+    root.arrangement.geometry.grid.fixed = true;
+    root.arrangement.geometry.grid.fixedQuarters = 1.;
+    check(root.status.messageText() == "Insert Mark 4.1.1 (Time: 0:08:000)",
+          "the insert marker on a grid line shows its absolute elapsed time");
+    selection.insert += quarter / 8;
+    check(root.status.messageText() == "Insert Mark 4.1.1+ (Time: 0:08:125)",
+          "SC-572: an insert marker between grid lines shows a plus sign and milliseconds");
 }
 void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
@@ -31698,7 +31722,24 @@ void computerMidiKeyboard(AppCommands &commands, const std::filesystem::path &di
               events[0].type == engine::EventType::NoteOn && events[0].dim == 60 && events[1].dim == 61 && events[2].dim == 72 &&
               events[0].noteId != events[1].noteId && events[1].noteId != events[2].noteId,
           "white and black keys play the Live layout and a held key sends one note-on");
-    check(down('x') && down('v'), "X raises the octave and V raises velocity");
+    check(down('z') && root.status.messageText() == "Computer Keyboard: Your current octave is C2 to D3.",
+          "SC-594: Z announces the lower octave range in the Status Bar");
+    up('z');
+    check(down('x') && root.status.messageText() == "Computer Keyboard: Your current octave is C3 to D4.",
+          "SC-594: X announces the restored octave range");
+    up('x');
+    check(down('x') && root.status.messageText() == "Computer Keyboard: Your current octave is C4 to D5.",
+          "SC-594: a second X advances the reported range");
+    const auto velocityShown = [&](int velocity) {
+        const auto text = root.status.messageText();
+        return text.startsWith("Computer Keyboard:") && text.containsIgnoreCase("velocity") &&
+               text.contains(juce::String(velocity));
+    };
+    check(down('c') && velocityShown(80), "SC-594: C announces the reduced velocity");
+    up('c');
+    check(down('v') && velocityShown(100), "SC-594: V announces the restored velocity");
+    up('v');
+    check(down('v') && velocityShown(120), "SC-594: V announces the raised velocity");
     up('x');
     up('v');
     check(down('a') && down('s') && events.size() == 4 && events[3].dim == 74 && events[3].value == 120.0 / 127.0,
@@ -31754,7 +31795,57 @@ void computerMidiKeyboard(AppCommands &commands, const std::filesystem::path &di
 // EX-11, the Export page (Live 12 manual 5.2.1): the choices in Live's order, what the renderer cannot do
 // yet refused with its reason, the range from the selection, the loop or the song, and the job the choices
 // make, rendered to a WAV by the engine's renderer.
+void exportTimeParts() {
+    const auto whole = textproj::kWhole;
+    ExportChoices choices;
+    choices.lengthTicks = 2 * whole + 7;
+    ExportSurroundings around;
+    around.song = ExportRange{0, choices.lengthTicks};
+    ExportPage page(choices, {{0, "Main"}}, {{0, 4, 4}, {whole, 3, 8}}, around);
+    const auto gesture = [](juce::TextEditor &field, int character, int rise, const juce::String &typed) {
+        const auto down = field.getTextBounds({character, character + 1}).getBounds().getCentre().toFloat();
+        const auto end = down.translated(0.f, static_cast<float>(-rise));
+        const auto now = juce::Time::getCurrentTime();
+        const auto event = [&](juce::Point<float> point, bool moved) {
+            return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), point,
+                                    juce::ModifierKeys::leftButtonModifier, juce::MouseInputSource::defaultPressure,
+                                    0.f, 0.f, 0.f, 0.f, &field, &field, now, down, now, 1, moved);
+        };
+        field.mouseDown(event(down, false));
+        if (rise != 0)
+            field.mouseDrag(event(end, true));
+        field.mouseUp(event(end, rise != 0));
+        if (typed.isNotEmpty()) {
+            const auto digit = typed[0];
+            field.keyPressed(juce::KeyPress(static_cast<int>(digit), {}, digit));
+            field.onTextChange();
+        }
+    };
+    gesture(page.start, 2, 0, "3");
+    check(page.start.getText() == "1.3.1" && page.choices().startTicks == whole / 2 &&
+              page.choices().lengthTicks == 2 * whole + 7 && page.range.choice() == -1,
+          "SC-536: typing replaces only the clicked start beat and retains the exact length");
+    gesture(page.length, 0, 0, "1");
+    check(page.length.getText() == "1.0.0" && page.choices().lengthTicks == whole,
+          "SC-536: typing in Render Length replaces only the clicked bar");
+    gesture(page.start, 0, 4, {});
+    check(page.start.getText() == "2.3.1" && page.choices().startTicks == whole + whole / 4 &&
+              page.length.getText() == "2.2.0" && page.choices().lengthTicks == whole,
+          "SC-536: dragging the start bar crosses into 3/8, preserving the chosen length");
+    gesture(page.length, 4, 4, {});
+    check(page.length.getText() == "2.2.1" && page.choices().lengthTicks == whole + whole / 16,
+          "SC-536: dragging the length sixteenth advances one sixteenth under the new meter");
+    gesture(page.start, 2, 0, "4");
+    check(!page.exportButton.isEnabled() && std::ranges::any_of(page.refusals(), [](const std::string &reason) {
+              return reason.find("not a position") != std::string::npos;
+          }), "SC-536: a typed fourth beat in 3/8 keeps Export disabled");
+    page.range.setChoice(2, juce::sendNotificationSync);
+    check(page.start.getText() == "1.1.1" && page.length.getText() == "2.0.0" &&
+              page.choices().lengthTicks == 2 * whole + 7 && page.range.choice() == 2,
+          "SC-536: picking Whole song restores the exact range and both fields");
+}
 void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
+    exportTimeParts();
     std::string error;
     auto document = ProjectDocument::open(dir / "export.adi", true, {}, error);
     check(document != nullptr, "a project to export");
@@ -31871,7 +31962,7 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
               page.start.getText() == "1.1.1" && page.length.getText() == "2.0.0" && page.refusals().empty() &&
               page.exportButton.isEnabled() && page.exportButton.getToggleState() && page.state() == ExportPage::State::SetUp,
           "Main, from 1.1.1 for 2.0.0: Export is offered, lit [P:export#1] [P:export#3]");
-    check(page.dither.getText() == "No Dither", "SC-469: the Export command opens with No Dither");
+    check(page.dither.getText() == "Triangular", "SC-535: the Export command opens with Triangular dither");
     check(page.sampleRate.getText() == "48000 Hz  (the project's)" && page.choices().sampleRate == 48000 &&
               page.fileType.choice() == 0 && page.bitDepth.choice() == 1 &&
               page.loudness.getText() == "Off  (as it plays)" && !page.truePeak.isEnabled() &&
@@ -32940,8 +33031,8 @@ void exportPreferences(const std::filesystem::path &dir) {
     settings::AppSettings settings(appdata::App::Daw, dir / "export-settings.json");
     settings.setLogUserChanges(false);
     ExportPreferences defaults;
-    check(defaults.open(ExportChoices{}, settings).dither == "No Dither",
-          "SC-469: a fresh app profile opens the export page with No Dither");
+    check(defaults.open(ExportChoices{}, settings).dither == "Triangular",
+          "SC-535: a fresh app profile opens the export page with Triangular dither");
     std::string why;
     const auto configuredFolder = dir / "configured export";
     const auto lastFolder = dir / "last export";
@@ -44138,17 +44229,15 @@ int main(int argc, char **argv) {
             integrated.command(AppCommands::DeleteTrack);
             arrangement.geometry.selection = selectionBefore;
             integrated.publishSelection();
-#if JUCE_MAC
+            const juce::KeyPress searchKey('f', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0);
+            integrated.keyPressed(searchKey);
+            check(integrated.state().follow, "SC-587: the Note Editor's search shortcut leaves Arrangement Follow on");
             const juce::KeyPress followKey('f', juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0);
-#else
-            const juce::KeyPress followKey('f', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0);
-            check(commands.manager.getKeyMappings()->findCommandForKeyPress(juce::KeyPress(
-                      'f', juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0)) ==
-                      AppCommands::Follow,
-                  "Alt+Shift+F too, the other key the manual gives Windows");
-#endif
             check(integrated.keyPressed(followKey) && !integrated.state().follow,
-                  "Follow's key switches it off");
+                  "SC-587: Alt/Option+Shift+F switches Follow off");
+            check(integrated.transport.follow.getTooltip().contains("Alt+Shift+F") &&
+                      !integrated.transport.follow.getTooltip().contains("Ctrl+Shift+F"),
+                  "SC-587: Follow's Info text gives its shortcut");
             check(integrated.command(AppCommands::Stop), "stop");
             document->process(io);
             integrated.frame();
@@ -44165,10 +44254,9 @@ int main(int argc, char **argv) {
             arrangement.geometry.selection.track = heightTrack;
             const int heightBefore = arrangement.geometry.heightFor(heightTrack);
             check(integrated.keyPressed(juce::KeyPress('=', alt, 0)) &&
-                      arrangement.geometry.heightFor(heightTrack) == heightBefore + ArrangementView::kHeightStep &&
-                      document->views().load("main").laneHeights.at(heightTrack) ==
-                          heightBefore + ArrangementView::kHeightStep,
-                  "Alt/Option + makes the selected track taller, kept with the window");
+                      arrangement.geometry.heightFor(heightTrack) == heightBefore + 17 &&
+                      document->views().load("main").laneHeights.at(heightTrack) == heightBefore + 17,
+                  "SC-581: Alt/Option + makes the selected track 17 pixels taller, kept with the window");
             check(integrated.keyPressed(juce::KeyPress('-', alt, 0)) &&
                       arrangement.geometry.heightFor(heightTrack) == heightBefore,
                   "and Alt/Option - shorter again");
