@@ -4693,10 +4693,12 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         std::int64_t clearUntil = 0;
         auto tracks = current->tracks;
         auto insertAfter = track;
-        auto newTrack = [&](const std::string &fileName) {
+        std::size_t fileIndex = 0;
+        auto newTrack = [&]() {
             auto made = ::adi::ui::insertTrack(tracks, insertAfter, true, &commands_.recordingDefaults(), trackIds.next("tracks"));
             for (auto &request : made.ops) {
                 if (request.opType == "track.create") {
+                    const auto &fileName = files[fileIndex].second;
                     if (existingTrack == 0 && !fileName.empty()) request.payload["name"] = fileName;
                     auto added = std::make_shared<engine::TrackNode>();
                     added->id = made.select;
@@ -4724,20 +4726,20 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         std::int64_t firstTrack = 0, firstClip = 0, firstLength = 0;
         position = std::max<std::int64_t>(0, position);
         auto at = position;
-        for (std::size_t fileIndex = 0; fileIndex < files.size(); ++fileIndex) {
+        for (; fileIndex < files.size(); ++fileIndex) {
             const auto &[path, name] = files[fileIndex];
             const auto midi = interchange::readMidiClipFile(media::pathFromUtf8(path));
             if (!midi.error.empty())
                 return fail(midi.error);
             if (track == 0)
-                track = newTrack(name);
-            auto on = separate && fileIndex > 0 ? newTrack(name) : track;
+                track = newTrack();
+            auto on = separate && fileIndex > 0 ? newTrack() : track;
             const auto first = separate ? position : at;
             std::int64_t longest = 0;
             for (std::size_t channelTrack = 0; channelTrack < midi.tracks.size(); ++channelTrack) {
                 const auto &source = midi.tracks[channelTrack];
                 if (channelTrack != 0)
-                    on = newTrack(name);
+                    on = newTrack();
                 if (first > limit || source.length > limit - first)
                     return fail("The MIDI file extends past the Arrangement time range.");
                 const auto clip = ids.next("clips");
