@@ -22,8 +22,11 @@
 #endif
 #include <windows.h>
 #elif defined(__APPLE__)
+#include <sys/param.h>
+#include <sys/ucred.h>
 #include <sys/mount.h>
 #elif defined(__linux__)
+#include <fstream>
 #include <linux/magic.h>
 #include <sys/vfs.h>
 #ifndef CEPH_SUPER_MAGIC
@@ -39,47 +42,190 @@
 namespace adi::media {
 namespace fs = std::filesystem;
 namespace {
-bool isUncOrDevicePath(std::string_view raw) noexcept {
-    return (raw.size() >= 2 && ((raw[0] == '/' && raw[1] == '/') || (raw[0] == '\\' && raw[1] == '\\')));
+constexpr bool isSlash(char c) noexcept { return c == '/' || c == '\\'; }
+constexpr char asciiLower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
 }
 bool hasDrivePrefix(std::string_view raw) noexcept {
     return raw.size() >= 2 &&
            ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) && raw[1] == ':';
 }
-bool hasParentComponent(std::string_view raw) noexcept {
+std::string rawPathUtf8(const fs::path& path) {
+    const auto u = path.u8string();
+    return {reinterpret_cast<const char*>(u.data()), u.size()};
+}
+struct UncParsed {
+    std::string shareKey;
+    std::size_t restOffset = 0;
+};
+std::optional<UncParsed> parseUnc(std::string_view raw) {
+    if (!isUncPath(raw)) return std::nullopt;
+    if (raw.size() < 3 || isSlash(raw[2])) return std::nullopt;
+    const auto sep1 = raw.find_first_of("/\\", 2);
+    if (sep1 == std::string_view::npos) return std::nullopt;
+    const auto server = raw.substr(2, sep1 - 2);
+    if (server.empty() || server == "." || server == "..") return std::nullopt;
+    const auto shareStart = sep1 + 1;
+    if (shareStart >= raw.size() || isSlash(raw[shareStart])) return std::nullopt;
+    const auto sep2 = raw.find_first_of("/\\", shareStart);
+    const auto share = sep2 == std::string_view::npos
+                           ? raw.substr(shareStart)
+                           : raw.substr(shareStart, sep2 - shareStart);
+    if (share.empty() || share == "." || share == "..") return std::nullopt;
+    std::string key;
+    key.reserve(server.size() + 1 + share.size());
+    for (char c : server) key.push_back(asciiLower(c));
+    key.push_back('/');
+    for (char c : share) key.push_back(asciiLower(c));
+    const auto rest = sep2 == std::string_view::npos ? raw.size() : sep2 + 1;
+    return UncParsed{std::move(key), rest};
+}
+bool walkDepthNonNegative(std::string_view tail, int& depth) noexcept {
     std::size_t start = 0;
-    while (start <= raw.size()) {
-        std::size_t sep = raw.find_first_of("/\\", start);
-        const auto part = sep == std::string_view::npos ? raw.substr(start) : raw.substr(start, sep - start);
-        if (part == "..") return true;
+    while (start <= tail.size()) {
+        const auto sep = tail.find_first_of("/\\", start);
+        const auto part = sep == std::string_view::npos ? tail.substr(start) : tail.substr(start, sep - start);
+        if (!part.empty() && part != ".") {
+            if (part == "..") {
+                --depth;
+                if (depth < 0) return false;
+            } else {
+                ++depth;
+            }
+        }
         if (sep == std::string_view::npos) break;
         start = sep + 1;
     }
-    return false;
+    return true;
 }
-bool isNetworkMount(const fs::path& path) noexcept {
-    if (path.empty()) return false;
-#if defined(_WIN32)
-    std::wstring volume(32768, L'\0');
-    return GetVolumePathNameW(path.c_str(), volume.data(), static_cast<DWORD>(volume.size())) &&
-           GetDriveTypeW(volume.c_str()) == DRIVE_REMOTE;
-#elif defined(__APPLE__)
-    struct statfs volume{};
-    return ::statfs(path.c_str(), &volume) == 0 && (volume.f_flags & MNT_LOCAL) == 0;
-#elif defined(__linux__)
-    struct statfs volume{};
-    if (::statfs(path.c_str(), &volume) != 0) return false;
-    switch (static_cast<std::uint32_t>(volume.f_type)) {
-        case NFS_SUPER_MAGIC: case SMB_SUPER_MAGIC: case SMB2_SUPER_MAGIC: case CIFS_SUPER_MAGIC:
-        case CEPH_SUPER_MAGIC: case AFS_SUPER_MAGIC: case NCP_SUPER_MAGIC: case CODA_SUPER_MAGIC:
-            return true;
-        default:
-            return false;
+#if defined(__linux__)
+std::string unescapeMountField(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 3 < raw.size() &&
+            raw[i + 1] >= '0' && raw[i + 1] <= '7' &&
+            raw[i + 2] >= '0' && raw[i + 2] <= '7' &&
+            raw[i + 3] >= '0' && raw[i + 3] <= '7') {
+            const int value = (raw[i + 1] - '0') * 64 + (raw[i + 2] - '0') * 8 + (raw[i + 3] - '0');
+            out.push_back(static_cast<char>(value));
+            i += 3;
+        } else {
+            out.push_back(raw[i]);
+        }
     }
-#else
-    (void)path;
-    return false;
+    return out;
+}
+bool isNetworkFsType(std::string_view fsType) noexcept {
+    return fsType == "nfs" || fsType == "nfs4" || fsType == "cifs" || fsType == "smb3" ||
+           fsType == "smbfs" || fsType == "ceph" || fsType == "afs" || fsType == "ncpfs" ||
+           fsType == "coda" || fsType == "davfs" || fsType == "9p" ||
+           fsType == "fuse.sshfs" || fsType == "fuse.rclone" || fsType == "fuse.s3fs" ||
+           fsType == "fuse.gcsfuse" || fsType == "fuse.gvfsd-fuse" ||
+           fsType.starts_with("nfs.") || fsType.starts_with("smb") || fsType.starts_with("cifs");
+}
+bool isMountPrefix(std::string_view mountPoint, std::string_view pathText) noexcept {
+    if (mountPoint.empty() || pathText.empty()) return false;
+    if (mountPoint == "/") return pathText[0] == '/';
+    if (!pathText.starts_with(mountPoint)) return false;
+    return pathText.size() == mountPoint.size() || pathText[mountPoint.size()] == '/';
+}
+struct MountMatch {
+    bool valid = false;
+    bool network = false;
+    std::string id;
+    std::string mountPoint;
+};
+MountMatch linuxMountForPath(const fs::path& path) {
+    if (path.empty()) return {};
+    const auto norm = pathUtf8(path.lexically_normal());
+    if (norm.empty() || norm[0] != '/') return {};
+    std::ifstream in("/proc/self/mountinfo");
+    if (!in) return {};
+    MountMatch best;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::vector<std::string_view> tokens;
+        std::size_t pos = 0;
+        while (pos < line.size()) {
+            while (pos < line.size() && line[pos] == ' ') ++pos;
+            if (pos >= line.size()) break;
+            const auto end = line.find(' ', pos);
+            tokens.push_back(end == std::string::npos
+                                 ? std::string_view(line).substr(pos)
+                                 : std::string_view(line).substr(pos, end - pos));
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        }
+        if (tokens.size() < 7) continue;
+        std::size_t sep = 6;
+        while (sep < tokens.size() && tokens[sep] != "-") ++sep;
+        if (sep + 1 >= tokens.size()) continue;
+        const auto mp = unescapeMountField(tokens[4]);
+        if (!isMountPrefix(mp, norm)) continue;
+        if (!best.valid || mp.size() >= best.mountPoint.size()) {
+            best.valid = true;
+            best.network = isNetworkFsType(tokens[sep + 1]);
+            best.id = std::string(tokens[0]);
+            best.mountPoint = mp;
+        }
+    }
+    return best;
+}
+#elif defined(__APPLE__)
+bool isMacNetworkFsType(std::string_view fsType) noexcept {
+    return fsType == "smbfs" || fsType == "nfs" || fsType == "afpfs" ||
+           fsType == "webdav" || fsType == "cifs" || fsType == "ftp";
+}
+bool isMountPrefix(std::string_view mountPoint, std::string_view pathText) noexcept {
+    if (mountPoint.empty() || pathText.empty()) return false;
+    if (mountPoint == "/") return pathText[0] == '/';
+    if (!pathText.starts_with(mountPoint)) return false;
+    return pathText.size() == mountPoint.size() || pathText[mountPoint.size()] == '/';
+}
+struct MacMountMatch {
+    bool valid = false;
+    bool network = false;
+    std::string mountPoint;
+};
+MacMountMatch macMountForPath(const fs::path& path) {
+    if (path.empty()) return {};
+    const auto norm = pathUtf8(path.lexically_normal());
+    if (norm.empty() || norm[0] != '/') return {};
+    struct statfs* mounts = nullptr;
+    const int count = ::getmntinfo(&mounts, MNT_NOWAIT);
+    if (count <= 0 || !mounts) return {};
+    MacMountMatch best;
+    for (int i = 0; i < count; ++i) {
+        const std::string_view mp(mounts[i].f_mntonname);
+        if (!isMountPrefix(mp, norm)) continue;
+        if (!best.valid || mp.size() >= best.mountPoint.size()) {
+            best.valid = true;
+            best.network = isMacNetworkFsType(mounts[i].f_fstypename);
+            best.mountPoint = std::string(mp);
+        }
+    }
+    return best;
+}
 #endif
+bool symlinkTargetAllowed(const fs::path& folder, const fs::path& path, std::string& error) {
+    fs::path current = path;
+    for (int depth = 0; depth < 16; ++depth) {
+        std::error_code ec;
+        const auto st = fs::symlink_status(current, ec);
+        if (ec || !fs::is_symlink(st)) return true;
+        const auto target = fs::read_symlink(current, ec);
+        if (ec) return true;
+        const auto targetRaw = rawPathUtf8(target);
+        if (isDevicePath(targetRaw) || isDriveRelativePath(targetRaw)) {
+            error = "network or device media symlink target is invalid";
+            return false;
+        }
+        const auto next = isAbsolutePathText(targetRaw, target) ? target : (current.parent_path() / target);
+        if (!pathAllowedFromProject(folder, next, targetRaw, error)) return false;
+        current = next;
+    }
+    return true;
 }
 constexpr std::array<const char*, 14> columns{
     "hash_blake3", "orig_name", "rel_path", "abs_path_hint", "sample_rate",
@@ -204,6 +350,161 @@ std::string pathUtf8(const fs::path& path) {
     return {reinterpret_cast<const char*>(u.data()), u.size()};
 }
 fs::path pathFromUtf8(const std::string& text) { return fs::path(std::u8string(text.begin(), text.end())); }
+bool isDevicePath(std::string_view raw) noexcept {
+    return raw.size() >= 3 && isSlash(raw[0]) && isSlash(raw[1]) &&
+           (raw[2] == '.' || raw[2] == '?') && (raw.size() == 3 || isSlash(raw[3]));
+}
+bool isDriveRelativePath(std::string_view raw) noexcept {
+    return hasDrivePrefix(raw) && (raw.size() == 2 || !isSlash(raw[2]));
+}
+bool isUncPath(std::string_view raw) noexcept {
+    return raw.size() >= 2 && isSlash(raw[0]) && isSlash(raw[1]) && !isDevicePath(raw);
+}
+bool hasParentComponent(std::string_view raw) noexcept {
+    std::size_t start = 0;
+    while (start <= raw.size()) {
+        const auto sep = raw.find_first_of("/\\", start);
+        const auto part = sep == std::string_view::npos ? raw.substr(start) : raw.substr(start, sep - start);
+        if (part == "..") return true;
+        if (sep == std::string_view::npos) break;
+        start = sep + 1;
+    }
+    return false;
+}
+bool isAbsolutePathText(std::string_view raw, const fs::path& parsed) noexcept {
+    return parsed.is_absolute() || isUncPath(raw) || isDevicePath(raw) ||
+           (hasDrivePrefix(raw) && raw.size() >= 3 && isSlash(raw[2]));
+}
+bool isProjectNetworkLocation(const fs::path& folder) noexcept {
+    if (folder.empty()) return false;
+    try {
+        const auto raw = rawPathUtf8(folder);
+        if (isUncPath(raw)) return true;
+#if defined(_WIN32)
+        if (hasDrivePrefix(raw) && raw.size() >= 3 && isSlash(raw[2])) {
+            const wchar_t root[4] = {static_cast<wchar_t>(asciiLower(raw[0]) - 'a' + 'A'), L':', L'\\', L'\0'};
+            return GetDriveTypeW(root) == DRIVE_REMOTE;
+        }
+        return false;
+#elif defined(__APPLE__)
+        const auto match = macMountForPath(folder);
+        return match.valid && match.network;
+#elif defined(__linux__)
+        const auto match = linuxMountForPath(folder);
+        return match.valid && match.network;
+#else
+        return false;
+#endif
+    } catch (...) {
+        return false;
+    }
+}
+bool pathAllowedFromProject(const fs::path& folder, const fs::path& candidate,
+                            std::string_view rawText, std::string& error) {
+    const auto candRaw = candidate.empty() ? std::string{} : rawPathUtf8(candidate);
+    if (isDevicePath(rawText) || isDevicePath(candRaw)) {
+        error = "device media path is invalid";
+        return false;
+    }
+    if (isDriveRelativePath(rawText) || isDriveRelativePath(candRaw)) {
+        error = "drive-relative media path is invalid";
+        return false;
+    }
+    if (!rawText.empty() && rawText[0] == '\\' && !isUncPath(rawText)) {
+        error = "root-relative media path is invalid";
+        return false;
+    }
+    const auto folderRaw = folder.empty() ? std::string{} : rawPathUtf8(folder);
+    const auto projUnc = parseUnc(folderRaw);
+    const bool rawUnc = isUncPath(rawText);
+    const bool candUnc = isUncPath(candRaw);
+    if (rawUnc || candUnc) {
+        if (!projUnc) {
+            error = "network media path is outside the project share";
+            return false;
+        }
+        if (rawUnc) {
+            const auto targetUnc = parseUnc(rawText);
+            if (!targetUnc || targetUnc->shareKey != projUnc->shareKey) {
+                error = "network media path is outside the project share";
+                return false;
+            }
+            int depth = 0;
+            if (!walkDepthNonNegative(rawText.substr(targetUnc->restOffset), depth)) {
+                error = "network media path escapes the project share";
+                return false;
+            }
+        }
+        if (candUnc) {
+            const auto targetUnc = parseUnc(candRaw);
+            if (!targetUnc || targetUnc->shareKey != projUnc->shareKey) {
+                error = "network media path is outside the project share";
+                return false;
+            }
+            int depth = 0;
+            if (!walkDepthNonNegative(candRaw.substr(targetUnc->restOffset), depth)) {
+                error = "network media path escapes the project share";
+                return false;
+            }
+        }
+        if (!rawUnc && !rawText.empty()) {
+            const auto parsedRaw = pathFromUtf8(std::string(rawText));
+            if (!isAbsolutePathText(rawText, parsedRaw)) {
+                int depth = 0;
+                if (!walkDepthNonNegative(std::string_view(folderRaw).substr(projUnc->restOffset), depth) ||
+                    !walkDepthNonNegative(rawText, depth)) {
+                    error = "network media path escapes the project share";
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if (projUnc && !rawText.empty()) {
+        const auto parsedRaw = pathFromUtf8(std::string(rawText));
+        if (!isAbsolutePathText(rawText, parsedRaw)) {
+            int depth = 0;
+            if (!walkDepthNonNegative(std::string_view(folderRaw).substr(projUnc->restOffset), depth) ||
+                !walkDepthNonNegative(rawText, depth)) {
+                error = "network media path escapes the project share";
+                return false;
+            }
+        }
+    }
+#if defined(_WIN32)
+    if (hasDrivePrefix(candRaw) && candRaw.size() >= 3 && isSlash(candRaw[2])) {
+        const wchar_t root[4] = {static_cast<wchar_t>(asciiLower(candRaw[0]) - 'a' + 'A'), L':', L'\\', L'\0'};
+        if (GetDriveTypeW(root) == DRIVE_REMOTE) {
+            const bool sameDrive = hasDrivePrefix(folderRaw) && folderRaw.size() >= 3 && isSlash(folderRaw[2]) &&
+                                   asciiLower(folderRaw[0]) == asciiLower(candRaw[0]);
+            if (!sameDrive) {
+                error = "network media path is outside the project drive";
+                return false;
+            }
+        }
+    }
+#elif defined(__APPLE__)
+    const auto candMount = macMountForPath(candidate);
+    if (candMount.valid && candMount.network) {
+        const auto projMount = macMountForPath(folder);
+        if (!projMount.valid || !projMount.network || projMount.mountPoint != candMount.mountPoint) {
+            error = "network media path is outside the project mount";
+            return false;
+        }
+    }
+#elif defined(__linux__)
+    const auto candMount = linuxMountForPath(candidate);
+    if (candMount.valid && candMount.network) {
+        const auto projMount = linuxMountForPath(folder);
+        if (!projMount.valid || !projMount.network ||
+            projMount.mountPoint != candMount.mountPoint || projMount.id != candMount.id) {
+            error = "network media path is outside the project mount";
+            return false;
+        }
+    }
+#endif
+    return true;
+}
 fs::path projectFolder(const SQLite::Database& db) {
     const auto* filename = sqlite3_db_filename(db.getHandle(), "main");
     if (!filename || !*filename) throw std::runtime_error("media needs a disk-backed project");
@@ -228,39 +529,45 @@ Payload mediaRow(SQLite::Database& db, std::int64_t id) {
     return row;
 }
 namespace {
+struct MediaCandidate {
+    fs::path path;
+    std::string raw;
+    bool invalidHint = false;
+};
 struct MediaPaths {
-    std::vector<fs::path> candidates;
+    std::vector<MediaCandidate> candidates;
     bool distinctHint = false;
 };
-std::string rawPathUtf8(const fs::path& path) {
-    const auto u = path.u8string();
-    return {reinterpret_cast<const char*>(u.data()), u.size()};
-}
 MediaPaths mediaPaths(const fs::path& folder, const fs::path& relative, const fs::path& hint,
                       const std::string& originalName, std::string& error) {
     const auto relRaw = relative.empty() ? std::string{} : rawPathUtf8(relative);
+    fs::path preferred;
     if (!relRaw.empty()) {
-        if (isUncOrDevicePath(relRaw)) { error = "network or device rel_path is invalid"; return {}; }
-        if (relative.is_absolute() || hasDrivePrefix(relRaw)) { error = "absolute rel_path is invalid"; return {}; }
-        if (hasParentComponent(relRaw)) { error = "parent traversal in rel_path is invalid"; return {}; }
+        if (isDevicePath(relRaw)) { error = "device rel_path is invalid"; return {}; }
+        if (isDriveRelativePath(relRaw)) { error = "drive-relative rel_path is invalid"; return {}; }
+        preferred = isAbsolutePathText(relRaw, relative) ? relative : (folder / relative);
+        if (isUncPath(relRaw) && !pathAllowedFromProject(folder, preferred, relRaw, error))
+            return {};
     }
     const auto hintRaw = hint.empty() ? std::string{} : rawPathUtf8(hint);
-    if (!hintRaw.empty()) {
-        if (isUncOrDevicePath(hintRaw)) { error = "network or device abs_path_hint is invalid"; return {}; }
-        if (hasParentComponent(hintRaw)) { error = "parent traversal in abs_path_hint is invalid"; return {}; }
-    }
-    const auto preferred = relative.empty() ? fs::path{} : folder / relative;
+    const bool hintAbs = !hintRaw.empty() && isAbsolutePathText(hintRaw, hint) && !isDevicePath(hintRaw);
     const bool differing = preferred.lexically_normal() != hint.lexically_normal();
     MediaPaths paths;
-    paths.distinctHint = !hint.empty() && hint.is_absolute() && differing;
-    if (!preferred.empty()) paths.candidates.push_back(preferred);
+    paths.distinctHint = !hint.empty() && hintAbs && differing;
+    if (!preferred.empty()) paths.candidates.push_back({preferred, relRaw, false});
     const auto basename = pathFromUtf8(originalName).filename();
     const auto baseRaw = basename.empty() ? std::string{} : rawPathUtf8(basename);
     if (!basename.empty() && basename != "." && basename != ".." &&
-        baseRaw.find_first_of("/\\") == std::string::npos)
-        paths.candidates.push_back(folder / "audio" / basename);
-    if (!hint.empty() && differing)
-        paths.candidates.push_back(hint.is_absolute() ? hint : fs::path{});
+        baseRaw.find_first_of("/\\") == std::string::npos) {
+        const auto audioCand = folder / "audio" / basename;
+        paths.candidates.push_back({audioCand, rawPathUtf8(audioCand), false});
+    }
+    if (!hint.empty() && differing) {
+        if (!hintAbs && !isDevicePath(hintRaw))
+            paths.candidates.push_back({fs::path{}, hintRaw, true});
+        else
+            paths.candidates.push_back({hint, hintRaw, false});
+    }
     return paths;
 }
 
@@ -312,22 +619,36 @@ fs::path resolveMediaPaths(const fs::path& folder, const fs::path& relative, con
                            std::string& error, std::stop_token stop, ReadDigest&& readDigest) {
     error.clear();
     const auto paths = mediaPaths(folder, relative, hint, originalName, error);
-    for (const auto& path : paths.candidates) {
+    for (const auto& candidate : paths.candidates) {
         if (stop.stop_requested()) return {};
-        if (path.empty()) { error = "abs_path_hint is not absolute"; return {}; }
-        std::error_code ec;
-        const bool exists = fs::exists(path, ec);
-        if (!exists && !ec) continue;
+        if (candidate.invalidHint) {
+            error = isDriveRelativePath(candidate.raw) ? "drive-relative abs_path_hint is invalid"
+                                                       : "abs_path_hint is not absolute";
+            return {};
+        }
         const auto fail = [&](std::string detail) {
             if (error.empty()) error = std::move(detail);
         };
-        if (ec) fail("cannot inspect " + pathUtf8(path));
-        else if (isNetworkMount(path)) fail("network media path is invalid: " + pathUtf8(path));
+        std::string gateError;
+        if (!pathAllowedFromProject(folder, candidate.path, candidate.raw, gateError)) {
+            fail(std::move(gateError));
+            if (!paths.distinctHint) return {};
+            continue;
+        }
+        if (!symlinkTargetAllowed(folder, candidate.path, gateError)) {
+            fail(std::move(gateError));
+            if (!paths.distinctHint) return {};
+            continue;
+        }
+        std::error_code ec;
+        const bool exists = fs::exists(candidate.path, ec);
+        if (!exists && !ec) continue;
+        if (ec) fail("cannot inspect " + pathUtf8(candidate.path));
         else {
-            const auto hash = readDigest(path, stop);
+            const auto hash = readDigest(candidate.path, stop);
             if (hash.error == HashError::cancelled) return {};
-            if (hash && hash.hex == expectedHash) { error.clear(); return path; }
-            fail((hash ? "hash mismatch: " : "cannot hash ") + pathUtf8(path));
+            if (hash && hash.hex == expectedHash) { error.clear(); return candidate.path; }
+            fail((hash ? "hash mismatch: " : "cannot hash ") + pathUtf8(candidate.path));
         }
         if (!paths.distinctHint) return {};
     }

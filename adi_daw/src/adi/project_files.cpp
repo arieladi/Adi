@@ -262,53 +262,87 @@ struct UntitledMedia {
         }
     }
 };
-bool isUnsafeUncOrDevice(std::string_view raw) noexcept {
-    return raw.size() >= 2 && ((raw[0] == '/' && raw[1] == '/') || (raw[0] == '\\' && raw[1] == '\\'));
-}
-bool hasParentSegment(std::string_view raw) noexcept {
-    std::size_t start = 0;
-    while (start <= raw.size()) {
-        const auto sep = raw.find_first_of("/\\", start);
-        const auto part = sep == std::string_view::npos ? raw.substr(start) : raw.substr(start, sep - start);
-        if (part == "..") return true;
-        if (sep == std::string_view::npos) break;
-        start = sep + 1;
-    }
-    return false;
-}
 // Relocation changes path representation, not the media's hash/identity. Apply
 // the same transform to captured import/relink payloads on every history branch.
 bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFolder,
-                 const std::string& original,UntitledMedia* untitled=nullptr) {
+                 const std::string& original,const std::string& expectedHash,
+                 UntitledMedia* untitled=nullptr) {
     if(oldFolder==newFolder)return false;
     auto before=paths;
+    const bool oldIsNetwork = media::isProjectNetworkLocation(oldFolder);
     fs::path primary;
+    bool relIsExternal = false;
+    bool mismatched = false;
+    std::error_code ec;
+    const auto matchesHash = [&](const fs::path& file) {
+        const auto h = media::blake3File(file);
+        return h && h.hex == expectedHash;
+    };
     if(!paths.at("rel_path").is_null()) {
         const auto relRaw=paths.at("rel_path").get<std::string>();
         const auto relative=media::pathFromUtf8(relRaw);
-        if(isUnsafeUncOrDevice(relRaw) || relative.is_absolute())throw std::runtime_error("media rel_path is absolute or network");
-        if(hasParentSegment(relRaw))throw std::runtime_error("media rel_path contains parent traversal");
-        primary=(oldFolder/relative).lexically_normal();
+        if(media::isDevicePath(relRaw) || media::isDriveRelativePath(relRaw) ||
+           (!relRaw.empty() && relRaw[0] == '\\' && !media::isUncPath(relRaw)))
+            throw std::runtime_error("media rel_path is invalid");
+        relIsExternal = media::isUncPath(relRaw) ||
+                        media::isAbsolutePathText(relRaw, relative) ||
+                        media::hasParentComponent(relRaw);
+        const auto relCand = media::isAbsolutePathText(relRaw, relative)
+                                 ? relative
+                                 : (oldFolder / relative).lexically_normal();
+        std::string pathErr;
+        if(!media::pathAllowedFromProject(oldFolder, relCand, relRaw, pathErr))
+            throw std::runtime_error(pathErr);
+        if(!relIsExternal && !oldIsNetwork) {
+            primary = relCand;
+        } else if(fs::exists(relCand, ec) && !ec) {
+            if(matchesHash(relCand)) primary = relCand;
+            else mismatched = true;
+        }
+    }
+    fs::path safeBasename;
+    if(!original.empty()) {
+        const auto base = media::pathFromUtf8(original).filename();
+        const auto baseRaw = base.empty() ? std::string{} : media::pathUtf8(base);
+        if(!base.empty() && base != "." && base != ".." &&
+           baseRaw.find_first_of("/\\") == std::string::npos)
+            safeBasename = base;
     }
     // Keep the old implicit audio/ fallback when it is the first existing
-    // candidate. No audio hashing/decoding is performed by Save As or Copy.
-    std::error_code ec;
+    // candidate. External, legacy "..", and network paths require hash verification.
     if(primary.empty() || !fs::exists(primary,ec)) {
-        if(!original.empty()) {
-            const auto fallback=oldFolder/"audio"/media::pathFromUtf8(original).filename();
-            if(fs::exists(fallback,ec))primary=fallback;
+        if(!safeBasename.empty()) {
+            const auto fallback=oldFolder/"audio"/safeBasename;
+            if(fs::exists(fallback,ec) && !ec) {
+                if(!relIsExternal && !oldIsNetwork && !mismatched) primary=fallback;
+                else if(matchesHash(fallback)) primary=fallback;
+            }
         }
         if(!paths.at("abs_path_hint").is_null()) {
             const auto hintRaw=paths.at("abs_path_hint").get<std::string>();
-            if(isUnsafeUncOrDevice(hintRaw) || hasParentSegment(hintRaw))
-                throw std::runtime_error("media abs_path_hint is unsafe");
             const auto hint=media::pathFromUtf8(hintRaw);
-            if(primary.empty() || (!fs::exists(primary,ec) && fs::exists(hint,ec)))primary=hint;
+            if(media::isDevicePath(hintRaw) || media::isDriveRelativePath(hintRaw) ||
+               !media::isAbsolutePathText(hintRaw, hint))
+                throw std::runtime_error("media abs_path_hint is invalid");
+            std::string pathErr;
+            if(!media::pathAllowedFromProject(oldFolder, hint, hintRaw, pathErr))
+                throw std::runtime_error(pathErr);
+            if(primary.empty() || !fs::exists(primary,ec)) {
+                if(fs::exists(hint,ec) && !ec) {
+                    if(matchesHash(hint)) primary=hint;
+                    else mismatched = true;
+                } else if(!ec && primary.empty() && !mismatched) {
+                    primary=hint;
+                }
+            }
         }
-        if(primary.empty() && !original.empty())primary=oldFolder/"audio"/media::pathFromUtf8(original).filename();
+        if(primary.empty() && mismatched)
+            throw std::runtime_error("media hash mismatch during rebase");
+        if(primary.empty() && !safeBasename.empty())primary=oldFolder/"audio"/safeBasename;
     }
     if(!primary.empty()) {
-        if(!primary.is_absolute())throw std::runtime_error("media path hint is not absolute");
+        const auto primaryRaw = media::pathUtf8(primary);
+        if(!media::isAbsolutePathText(primaryRaw, primary))throw std::runtime_error("media path hint is not absolute");
         if(untitled && untitled->relocate(paths,oldFolder,primary))return paths!=before;
 #ifdef _WIN32
         // On Windows one folder has several spellings: a short (8.3) name, another case. primary is built
@@ -323,7 +357,7 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
         const auto relative=primary.lexically_relative(newFolder);
 #endif
         const auto relText=relative.empty()?std::string{}:media::pathUtf8(relative);
-        if(!relText.empty() && !relative.is_absolute() && !hasParentSegment(relText)) {
+        if(!relText.empty() && !relative.is_absolute() && !media::hasParentComponent(relText)) {
             paths["rel_path"]=relText;
         } else {
             paths["rel_path"]=nullptr;
@@ -401,8 +435,8 @@ void rebaseHistory(SQLite::Database& db,const fs::path& oldFolder,const fs::path
                    UntitledMedia* untitled, std::stop_token stop) {
     if(oldFolder==newFolder)return;
     SQLite::Transaction transaction(db);
-    visitPaths(db,[&](Payload& paths,const std::string& original,const std::string&){
-        return rebasePaths(paths,oldFolder,newFolder,original,untitled);
+    visitPaths(db,[&](Payload& paths,const std::string& original,const std::string& hash){
+        return rebasePaths(paths,oldFolder,newFolder,original,hash,untitled);
     },true,stop);
     transaction.commit();
 }
@@ -1048,15 +1082,15 @@ void stampBackupImage(SQLite::Database& database, const BackupImageStamp& metada
 // A backup is a database only: it refers to the song's audio files. Each one the project reaches must be
 // reached from the backup's folder too, or the backup would restore to silence.
 struct MediaLink {
-    std::string name;
+    std::string name, hash;
     fs::path relative, hint;
 };
 
 std::map<std::int64_t, MediaLink> mediaLinks(SQLite::Database& database) {
     std::map<std::int64_t, MediaLink> links;
-    SQLite::Statement rows(database, "SELECT id,orig_name,rel_path,abs_path_hint FROM main.media_files WHERE embedded=0");
+    SQLite::Statement rows(database, "SELECT id,orig_name,rel_path,abs_path_hint,hash_blake3 FROM main.media_files WHERE embedded=0");
     while (rows.executeStep()) {
-        MediaLink link{rows.getColumn(1).getString(), {}, {}};
+        MediaLink link{rows.getColumn(1).getString(), rows.getColumn(4).getString(), {}, {}};
         if (!rows.getColumn(2).isNull()) link.relative = media::pathFromUtf8(rows.getColumn(2).getString());
         if (!rows.getColumn(3).isNull()) link.hint = media::pathFromUtf8(rows.getColumn(3).getString());
         links.emplace(rows.getColumn(0).getInt64(), std::move(link));
@@ -1064,25 +1098,49 @@ std::map<std::int64_t, MediaLink> mediaLinks(SQLite::Database& database) {
     return links;
 }
 
-// The places rebasePaths accepts, without hashing: the relative path, the implicit audio/ fallback, the hint.
+// The places rebasePaths accepts: project-local relative paths, audio/ fallback,
+// or hash-verified legacy "..", absolute, and same-share network paths.
 bool mediaLinkReaches(const fs::path& folder, const MediaLink& link) {
     std::error_code error;
+    const bool folderIsNetwork = media::isProjectNetworkLocation(folder);
+    const auto matchesHash = [&](const fs::path& file) {
+        const auto h = media::blake3File(file);
+        return h && h.hex == link.hash;
+    };
     if (!link.relative.empty()) {
         const auto relRaw = media::pathUtf8(link.relative);
-        if (!isUnsafeUncOrDevice(relRaw) && !hasParentSegment(relRaw) && !link.relative.is_absolute() &&
-            fs::is_regular_file(folder / link.relative, error))
+        const bool isExternal = media::isUncPath(relRaw) ||
+                                media::isAbsolutePathText(relRaw, link.relative) ||
+                                media::hasParentComponent(relRaw);
+        const auto cand = media::isAbsolutePathText(relRaw, link.relative)
+                              ? link.relative
+                              : (folder / link.relative);
+        std::string pathErr;
+        if (media::pathAllowedFromProject(folder, cand, relRaw, pathErr) &&
+            fs::is_regular_file(cand, error) && !error &&
+            ((!isExternal && !folderIsNetwork) || matchesHash(cand)))
             return true;
     }
     if (!link.name.empty()) {
         const auto base = media::pathFromUtf8(link.name).filename();
+        const auto baseRaw = base.empty() ? std::string{} : media::pathUtf8(base);
         if (!base.empty() && base != "." && base != ".." &&
-            fs::is_regular_file(folder / "audio" / base, error))
-            return true;
+            baseRaw.find_first_of("/\\") == std::string::npos) {
+            const auto cand = folder / "audio" / base;
+            std::string pathErr;
+            if (media::pathAllowedFromProject(folder, cand, media::pathUtf8(cand), pathErr) &&
+                fs::is_regular_file(cand, error) && !error &&
+                (!folderIsNetwork || matchesHash(cand)))
+                return true;
+        }
     }
     if (!link.hint.empty()) {
         const auto hintRaw = media::pathUtf8(link.hint);
-        if (!isUnsafeUncOrDevice(hintRaw) && !hasParentSegment(hintRaw) && link.hint.is_absolute() &&
-            fs::is_regular_file(link.hint, error))
+        std::string pathErr;
+        if (media::isAbsolutePathText(hintRaw, link.hint) &&
+            media::pathAllowedFromProject(folder, link.hint, hintRaw, pathErr) &&
+            fs::is_regular_file(link.hint, error) && !error &&
+            matchesHash(link.hint))
             return true;
     }
     return false;

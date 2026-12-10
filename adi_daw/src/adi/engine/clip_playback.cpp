@@ -60,6 +60,7 @@ struct ClipProject {
     rows::Model rows;
     AutoFadeConfiguration autoFades;
     fs::path folder;
+    bool folderIsNetwork = false;
     std::unordered_map<std::int64_t, fs::path> hints;
     NoteExpressionsRead noteExpressions;
     std::optional<launch::LaunchData> session;
@@ -70,20 +71,6 @@ struct ClipProject {
 
 namespace {
 struct RelocatedSource { fs::path path; std::string error; };
-
-bool unsafeClipPath(std::string_view raw) noexcept {
-    if (raw.size() >= 2 && ((raw[0] == '/' && raw[1] == '/') || (raw[0] == '\\' && raw[1] == '\\')))
-        return true;
-    std::size_t start = 0;
-    while (start <= raw.size()) {
-        const auto sep = raw.find_first_of("/\\", start);
-        const auto part = sep == std::string_view::npos ? raw.substr(start) : raw.substr(start, sep - start);
-        if (part == "..") return true;
-        if (sep == std::string_view::npos) break;
-        start = sep + 1;
-    }
-    return false;
-}
 
 fs::path clipMediaPath(const ClipProject& project, const rows::Media& source,
                        std::unordered_map<std::int64_t,RelocatedSource>& relocated) {
@@ -100,13 +87,27 @@ fs::path clipMediaPath(const ClipProject& project, const rows::Media& source,
         return resolved.path;
     };
     if (source.relPath) {
-        const auto relative = utf8Path(*source.relPath);
-        if (unsafeClipPath(*source.relPath) || relative.is_absolute())
+        const auto& relRaw = *source.relPath;
+        const auto relative = utf8Path(relRaw);
+        if (media::isDevicePath(relRaw) || media::isDriveRelativePath(relRaw) ||
+            (!relRaw.empty() && relRaw[0] == '\\' && !media::isUncPath(relRaw)))
             throw std::runtime_error("unsafe media rel_path");
-        const auto path = project.folder / relative;
-        if (hint != project.hints.end() && path.lexically_normal() != hint->second.lexically_normal())
-            return resolveVerified(relative, hint->second);
-        return path;
+        const bool projectLocal = !media::isUncPath(relRaw) &&
+                                  !media::isAbsolutePathText(relRaw, relative) &&
+                                  !media::hasParentComponent(relRaw);
+        if (projectLocal) {
+            if (project.folderIsNetwork)
+                return resolveVerified(relative, {});
+            const auto path = project.folder / relative;
+            std::string pathErr;
+            if (!media::pathAllowedFromProject(project.folder, path, relRaw, pathErr))
+                throw std::runtime_error(pathErr);
+            return path;
+        }
+        // Frozen track caches (absolute), legacy "../" paths, and same-share UNC paths
+        // are allowed only after BLAKE3 hash verification (falling back to abs_path_hint
+        // only when its hash matches).
+        return resolveVerified(relative, hint != project.hints.end() ? hint->second : fs::path{});
     }
     if (hint != project.hints.end())
         return resolveVerified({}, hint->second);
@@ -146,6 +147,7 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
     SQLite::Statement location(store.db(), "PRAGMA database_list");
     while(location.executeStep()) if(location.getColumn(1).getString()=="main")
         p->folder=utf8Path(location.getColumn(2).getString()).parent_path();
+    p->folderIsNetwork = media::isProjectNetworkLocation(p->folder);
     SQLite::Statement q(store.db(), "SELECT id,abs_path_hint FROM media_files WHERE abs_path_hint IS NOT NULL");
     while (q.executeStep()) p->hints.emplace(q.getColumn(0).getInt64(), utf8Path(q.getColumn(1).getString()));
     p->noteExpressions=readNoteExpressions(store);
@@ -1807,6 +1809,8 @@ void renderClipFadesIntoAudio(const Store& store, const rows::Model& model, cons
         throw std::runtime_error("fade render needs the original audio's channel layout");
     const auto channelCount = static_cast<std::uint16_t>(*sourceMedia->channels);
     auto projection = std::make_shared<ClipProject>();
+    projection->folder = media::projectFolder(store);
+    projection->folderIsNetwork = media::isProjectNetworkLocation(projection->folder);
     projection->rows.tempo = model.tempo;
     auto audible = row;
     audible.laneId.reset();
@@ -2090,10 +2094,8 @@ static LaunchAudioClip prepareStreamingLaunchClip(const ClipProject& project, co
     const auto media = std::ranges::find(project.rows.media, audioRow.mediaId, &rows::Media::id);
     if (media == project.rows.media.end() || media->embedded)
         throw std::runtime_error("Session Warp source media is missing or embedded");
-    fs::path source;
-    if (media->relPath) source=project.folder/utf8Path(*media->relPath);
-    else if (const auto hint=project.hints.find(media->id); hint!=project.hints.end()) source=hint->second;
-    else throw std::runtime_error("Session Warp source has no media path");
+    std::unordered_map<std::int64_t, RelocatedSource> relocated;
+    fs::path source = clipMediaPath(project, *media, relocated);
 
     WavSource input(source,true);
     const auto count=static_cast<std::uint64_t>(audioRow.srcLenFrames);
@@ -2135,6 +2137,7 @@ static LaunchAudioClip prepareLaunchClipAudio(const ClipProject& original, const
                                        std::optional<std::int64_t> endNs = {}) {
     auto project = std::make_shared<ClipProject>();
     project->folder = original.folder;
+    project->folderIsNetwork = original.folderIsNetwork;
     project->rows.tempo.push_back({0, bpm, 0, 0.0});
     appendLaunchSource(*project, original, authored, authored.trackId, endTick, endNs);
     TempoMap tempo;

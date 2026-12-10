@@ -308,13 +308,14 @@ void manyMdatsFastValidation() {
     }
     const auto many = dir.path() / "many_mdats.m4a";
     save(many, padded);
-    const auto start = std::chrono::steady_clock::now();
     const auto movie = readAacAudioMovie(many);
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - start).count();
     check(movie.tracks.size() == 1 && movie.tracks[0].packets.size() == packetCount,
           "1024 mdat boxes with 250k packets in the final mdat parse cleanly");
-    check(ms < 150, ("multi-mdat packet validation stays sub-quadratic (took " + std::to_string(ms) + " ms)").c_str());
+    check(movie.mdatLookupSteps > 0 &&
+              movie.mdatLookupSteps <= static_cast<std::uint64_t>(packetCount) * 12,
+          ("multi-mdat packet validation uses binary search (" +
+           std::to_string(movie.mdatLookupSteps) + " steps for " +
+           std::to_string(packetCount) + " packets across 1024 mdats)").c_str());
 
     // A packet offset landing in an empty mdat header (between payload extents) must be refused.
     put(padded, co64 + 12, ftypSize, 8);

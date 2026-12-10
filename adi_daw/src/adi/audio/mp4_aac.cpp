@@ -415,7 +415,10 @@ static AacMovie readMovie(const std::filesystem::path &path,bool stereoAligned) 
                     const auto end = add(offset, bytes);
                     const auto extent = std::upper_bound(
                         mdats.begin(), mdats.end(), offset,
-                        [](std::uint64_t value, const auto &boxExtent) { return value < boxExtent.first; });
+                        [&](std::uint64_t value, const auto &boxExtent) {
+                            ++movie.mdatLookupSteps;
+                            return value < boxExtent.first;
+                        });
                     if (extent == mdats.begin() || end > std::prev(extent)->second)
                         bad("AAC packet outside mdat");
                     track.packets.push_back({offset, static_cast<std::uint32_t>(bytes)});
