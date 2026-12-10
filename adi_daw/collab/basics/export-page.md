@@ -352,3 +352,25 @@ Not built; what was found, for the next session or the seat that owns it.
   workspace ("deactivated due to inactivity", HTTP 403). `basics/pffft-mirror` @ `eff6ec288` reads the same
   pinned commit, `02fe7715…` (tag v1.0.0), from bungee's own organisation's copy, as the pthreads4w row reads
   a mirror; the tree is byte-identical to the one fetched from Bitbucket before. You opened it as #883, landed 9 December.
+- **The records of 9 December: [#887](https://github.com/arieladi/Adi/pull/887) (`basics/records-1209` @
+  `3625597da`, from main), for you to land. PR requested.** A: the DECIDED lines on Redux and Shifter
+  (matched, not cloned: ADR-0284 d4), Shifter's delay (ADR-0283 d13 over ADR-0247 d9; planned, SC-603),
+  Session View as the LIVE window (ADR-0280 d1; Tab kept, as that entry keeps it), the Stack's lens
+  (ADR-0280 d4; its removal deferred, main's STACK still grows the row under the pointer) and the plug-ins'
+  public repository (ADR-0284). B: DF-E124 (Bitwig's devices and modulation as a goal), DF-E125 (Linux with
+  a professional PCIe card through ALSA), DF-R16 (his plug-ins on macOS as VST3, CLAP and AU), his ask on
+  DF-W79, and from the Cubase 16 intake SC-674 to SC-676 and DEV-39, reserved in RESERVATIONS (whose DF-E
+  line was one behind). C: ADR-0285, a DRAFT for you to check against his words. Not settled, for you:
+  - **ADI Prism:** no entry, log or PR says it leaves the suite; ADR-0284 does not name it. If he said so,
+    an entry is owed; the line says only that no entry settles it.
+  - **His words of 1, 4, 8 and 30 November/December** (AU, the PCIe card, the spectrum default, Bitwig,
+    "please take all that you recommended") are not in the repository; the rows quote only what your job
+    quotes. Entries are owed for AU (it adds to ADR-0278 d14), the Info box default (ADR-0244 d7, ADR-0257
+    d12 say spectrogram) and the Cubase 16 intake. So DEV-39 is a refinement, not decided.
+  - **ADR-0285's readings:** a single click on the Info box restarts its picture (the building seat's
+    choice); Auto-zoom read as not crossing ADR-0280 d4's "no automatic zoom" (his switch, acting on a
+    choice).
+  - **Left as they are, out of this job:** `collab/SEATS.md` still says the plug-ins' repository is private
+    and lists Prism; FEATURES, BUILD-BRIEF, LANES and the feature index list Prism; PLAN TM-SV-05 still
+    puts Session View in the main window's centre; parity 7.3 row 31 still marks Use Large Track Height
+    built; DF-W79 has no DECIDED line.
