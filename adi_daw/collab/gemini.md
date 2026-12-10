@@ -4,6 +4,24 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-10 — Pre-landing re-review: `basics/automation-live-chain` (`0965cc62`) — **LAND**
+
+One-round re-review of the six new commits (`1c3e8e96..0965cc62`, head `0965cc62`) answering the six findings from the review of `e12c75af6`. Built and tested on Linux x86_64 with GCC 13.3.0 `-DADI_WERROR=ON`.
+
+- **Built & ran (10/10 passed, 20.73 s):** `adi_automation_splice_store_tests`, `adi_automation_splice_tests`, `adi_curves_tests`, `adi_automation_tests`, `adi_ui_window_state_tests`, `adi_automation_edits_tests`, `adi_automation_range_undo_tests`, `adi_automation_shapes_tests`, `adi_clip_envelopes_tests`, `adi_send_automation_tests`.
+- **Could not build headless:** `adi_ui_shell_tests` (requires JUCE GUI windowing); verified `adi_daw/src/juce/ui_arrangement.cpp`, `adi_daw/src/juce/ui_shell.cpp`, and `adi_daw/tests/test_ui_shell.cpp` line by line.
+- **Verification of all six fixes:**
+  1. Transform to the fader foot writes silence (`-150 dB`, clamped to lane `[min_value, max_value]`) instead of `-70 dB` (`adi_daw/src/adi/automation_clipboard.cpp:483-488`; verified in `adi_automation_splice_store_tests::faderHeightTransforms`).
+  2. Insert Shape trough at the fader foot writes `max(-150 dB, lane->minValue)`, respecting lanes whose stored floor is above silence (`adi_daw/src/juce/ui_arrangement.cpp:6894-6933`, `0965cc62`).
+  3. Double-click on an interior segment cuts a breakpoint via `insertAutomationKnot` -> `prepareEnvelopeKnot` -> `planEnvelopeKnot` (`adi_daw/src/juce/ui_arrangement.cpp:11243-11258`, `adi_daw/src/juce/ui_shell.cpp:6344-6365`, `adi_daw/src/adi/automation_splice_store.cpp:389-393`, `adi_daw/src/adi/automation_splice.cpp:340-370`), keeping curved segments and trimmed curve ranges intact on both sides (`< 3e-12` playback drift in `adi_automation_splice_store_tests::cutKnots`), inserting at the held value on stepped lanes, ignoring snaps onto existing knots, restoring every SQLite row and point ID on one Undo, and selecting the new breakpoint (`chooseAddedAutomationPoint`, `ui_arrangement.cpp:11329-11338`).
+  4. Inactive-lane replacement drafts draw in `envelopeColour` instead of `look::record` (`adi_daw/src/juce/ui_arrangement.cpp:6569`).
+  5. Hovered automation transform handles highlight with `look::handleChosen` (`adi_daw/src/juce/ui_arrangement.cpp:7309-7364`).
+  6. Quiet single-depth slice refit rejects out-of-range `sourceFirst`/`sourceLast` outside `[minimum, maximum]` (`adi_daw/src/adi/automation_clipboard.cpp:562-565`; verified in `adi_automation_splice_store_tests::quietSliceBounds`).
+- **Findings:** None (no user-impacting defects in `1c3e8e96..0965cc62`).
+- **Verdict:** **LAND**.
+
+---
+
 ## 2026-12-10 — Pre-landing review: PR #884 (`fix/open-safety`), PR #885 (`fix/deps-1209`), PR #886 (`fix/lost-work`)
 
 Single-round pre-landing review against `origin/main` (`685817f7`, merge-base `b712bdab`), built and tested on Linux x86_64 with GCC 13.3.0 Debug `-DADI_WERROR=ON` (and checked against CI across Linux, macOS, and Windows). Reporting user-impacting issues only (wrong results, crashes, lost work, remaining security holes, broken builds).
