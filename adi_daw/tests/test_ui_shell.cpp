@@ -4934,8 +4934,9 @@ void deviceOutputMeters(AppCommands &commands, const std::filesystem::path &dir)
         return strip.getLocalPoint(strip.panels[i].get(), juce::Point<int>{-8, strip.getHeight() / 2 - 12});
     };
     auto &card = *strip.panels[1];
-    card.mouseDown(pressAt(card.title, card.title.getLocalBounds().getCentre().toFloat()));
-    card.mouseUp(pressAt(card.title, card.title.getLocalBounds().getCentre().toFloat()));
+    const juce::ModifierKeys left{juce::ModifierKeys::leftButtonModifier};
+    card.mouseDown(pressAt(card.title, card.title.getLocalBounds().getCentre().toFloat(), left));
+    card.mouseUp(pressAt(card.title, card.title.getLocalBounds().getCentre().toFloat(), left));
     check(strip.insertPoint() == 51 && root.status.messageText() ==
               "Effect --- Latency: " + juce::String((*publication)[1].latency) + " samples (10 ms)",
           "SC-658: selecting a device shows its name, reported samples and latency at the current sample rate");
