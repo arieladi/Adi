@@ -2047,16 +2047,15 @@ bool AdiRootComponent::loadDeviceWithStatus(std::string factoryName, const std::
         return false;
     if (!alive)
         return true;
-    if (trackRenderDocument_) {
-        const auto *added = newest();
-        if (!added || added->id <= before)
-            return true;
-        const auto *entry = trackRenderDocument_->session().entryFor(added->id);
-        if (!entry || entry->placeholder)
-            return true;
-        if (!added->presetName.empty())
-            factoryName = added->presetName;
+    // With no new device to name, a successful load still clears the earlier status, as before.
+    const auto *added = trackRenderDocument_ ? newest() : nullptr;
+    const auto *entry = added && added->id > before ? trackRenderDocument_->session().entryFor(added->id) : nullptr;
+    if (!entry || entry->placeholder) {
+        say({});
+        return true;
     }
+    if (!added->presetName.empty())
+        factoryName = added->presetName;
     auto message = "Using Default Preset " + factoryName + ".";
     if (!error_.empty() && error_ != previousMessage)
         message += " " + error_;
