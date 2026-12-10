@@ -342,9 +342,13 @@ Not built; what was found, for the next session or the seat that owns it.
   `0965cc62c`: the review of `a2d83fb2d` (three lenses, each finding put to two refuters) confirmed one: Insert
   Shape did not clamp silence to a lane stored with a floor above -150 dB (legal in the format, never made by
   ADI), so a shape there was refused; the trough now goes to that floor, as the transform's does; tested.
-  **Please land the chain, `basics/automation-live-chain` @ `0965cc62c`.** The suites and Windows for the two
-  new commits are running; their results follow here.
+  **Please land the chain, `basics/automation-live-chain` @ `0965cc62c`.** Linux at `0965cc62c`: the whole
+  tree, `ctest -LE performance` 375 of 377 (check 6b without Pd, and the read-only save probe, which needs a
+  user who is not root); the window suite 7318 checks with only the two known projects-folder lines.
+  Windows: run 48318561757 on `basics/automation-live-chain-proof` @ `18c713237` (the chain at `0965cc62c`
+  with the PFFFT fix, not for landing; delete it when you like), MSVC `/W4 /WX` green on Windows, macOS
+  and Ubuntu.
 - **Every CI run stopped at "Fetch pinned sources" from 8 December:** Bitbucket deactivated PFFFT's upstream
   workspace ("deactivated due to inactivity", HTTP 403). `basics/pffft-mirror` @ `eff6ec288` reads the same
   pinned commit, `02fe7715…` (tag v1.0.0), from bungee's own organisation's copy, as the pthreads4w row reads
-  a mirror; the tree is byte-identical to the one fetched from Bitbucket before. You opened it as #883.
+  a mirror; the tree is byte-identical to the one fetched from Bitbucket before. You opened it as #883, landed 9 December.
