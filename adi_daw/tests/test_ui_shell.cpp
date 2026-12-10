@@ -3285,6 +3285,19 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(a.getTextFromValue(a.getValue()) == "-12", "and back at -12 dB");
 
+    const auto buttonFill = [](juce::TextButton &button) {
+        const int width = std::max(1, button.getWidth()), height = std::max(1, button.getHeight());
+        juce::Image image(juce::Image::ARGB, width, height, true, juce::SoftwareImageType{});
+        juce::Graphics graphics(image);
+        button.getLookAndFeel().drawButtonBackground(graphics, button,
+            button.findColour(juce::TextButton::buttonColourId), false, false);
+        return image.getPixelAt(width / 2, height / 2);
+    };
+    const auto tapColour = [&](juce::TextButton &button, bool post) {
+        const auto fill = buttonFill(button);
+        return fill.getSaturation() > .35f && (post ? (fill.getHue() > .125f && fill.getHue() < .19f)
+                                                    : (fill.getHue() > .46f && fill.getHue() < .57f));
+    };
     // A return's Pre/Post is the return's own (#405, N42): B Delay, which no send reaches yet, takes
     // Pre as one op and one undo step, and its row lights from `TrackNode::returnSendTap`.
     auto *delay = rowOf(root.mixer, 6);
@@ -3294,6 +3307,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
           "B Delay's row reads Post, no choice held, no send into it");
     if (delay == nullptr)
         return;
+    check(tapColour(delay->prePost, true), "a return paints its Post switch yellow");
     const auto stepBefore = submitter.nextUndo() ? submitter.nextUndo()->txnId : 0;
     delay->prePost.onClick();
     root.frame();
@@ -3302,6 +3316,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
               submitter.nextUndo() && submitter.nextUndo()->txnId != stepBefore &&
               submitter.nextUndo()->label == "Change Pre/Post" && submitter.nextUndo()->opCount == 1,
           "Pre on B Delay with no send into it: one op, one undo step, the row lit from the return's own switch");
+    check(tapColour(delay->prePost, false), "clicking a return paints its Pre switch cyan");
     render("adi-return-pre-empty.png");
 
     // Live's Solo in Place (manual 18.6; B5, N23): the Solo button's menu shows it ticked from the
@@ -3351,6 +3366,18 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
               "each a re-read, none an undo step");
         root.afterEdit = nullptr;
     }
+    // Solo changes the effective return activator without writing the return's mute.
+    check(root.command(AppCommands::SoloInPlace) && root.soloTrack(3, false), "solo an audio track without Solo in Place");
+    root.frame();
+    check(buttonFill(delay->active) == look::buttonRest && !root.reader().findTrack(6)->muted,
+          "a solo-silenced return paints grey while its own activator remains enabled");
+    check(root.soloTrack(6, true), "also solo the return");
+    root.frame();
+    check(buttonFill(delay->active) == look::accent, "an explicitly soloed return stays audible");
+    check(root.soloTrack(6, true) && root.soloTrack(3, false) && root.command(AppCommands::SoloInPlace),
+          "restore Solo in Place and the original track solo states");
+    root.frame();
+    check(buttonFill(delay->active) == look::accent, "the return activator is lit again when the solo clears");
     // The right-click half of it: a press and release with the popup modifier on the Solo switch
     // opens its menu, never puts the switch down and solos nothing (JUCE's Button takes any
     // release after a press as a click), where a plain press and release still solos the track.
@@ -3464,6 +3491,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         // Live's Mixer: Main's Sends section holds each return's Pre/Post; Main has no activator.
         if (mainColumn != nullptr && mainColumn->returnSwitches().size() == 2) {
             auto &aSwitch = *mainColumn->returnSwitches()[0];
+            check(tapColour(aSwitch, false), "Main displays the return's Pre switch in cyan");
             auto &bSwitch = *mainColumn->returnSwitches()[1];
             check(aSwitch.getButtonText() == "Pre" && !aSwitch.getToggleState() && bSwitch.getButtonText() == "Post" &&
                       bSwitch.getToggleState() && !mainColumn->active.isVisible() &&
@@ -3474,6 +3502,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             check(aSwitch.getButtonText() == "Post" && aSwitch.getToggleState() && !findSend(root.reader().sends(), 3, 5)->preFader &&
                       !root.reader().findTrack(5)->returnSendTap->preFader && submitter.nextUndo()->opCount == 1,
                   "and A's switch, thrown there, is one op that moves the send back after the fader");
+            check(tapColour(aSwitch, true), "clicking the return on Main displays Post in yellow");
         } else
             check(false, "Main's strip has a Pre/Post switch per return");
     }
@@ -3530,20 +3559,17 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             }
         }
     }
-    // Hide/Show Sends (§42.1, Ctrl/Cmd+Alt+S; Live 12's Arrangement Track Controls): the sends out of
-    // the track controls, ADI-Q and ADI-L moving up under volume and pan. The Mixer View keeps its
-    // own (Live 12's Mixer Controls), its strips losing theirs with that toggle alone.
-    const auto sendsKey = juce::KeyPress('s', juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier, 0);
-    check(root.keyPressed(sendsKey) && !root.state().sends && root.state().mixerSends, "Ctrl/Cmd+Alt+S hides the track controls' sends");
+    const auto sectionKeys = juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier;
+    const auto sendsKey = juce::KeyPress('s', sectionKeys, 0);
+    const auto inOutKey = juce::KeyPress('i', sectionKeys, 0);
+    const bool arrangementInOut = root.state().inOut;
+    check(root.keyPressed(inOutKey) && root.state().mixerInOut && root.state().inOut == arrangementInOut,
+          "SC-613: with the Mixer open Ctrl/Cmd+Alt+I switches its In/Out alone");
+    root.keyPressed(inOutKey);
+    check(root.keyPressed(sendsKey) && !root.state().mixerSends, "SC-613: with the Mixer open Ctrl/Cmd+Alt+S hides its sends");
     column = rowOf(root.mixerView, 3);
     auto *mainStrip = rowOf(root.mixerView, 7);
-    check(!a.isVisible() && !b.isVisible(), "the row's -inf boxes go");
-    check(column != nullptr && column->sendsShown() == 2 && column->sendKnobs()[0]->isVisible(),
-          "the Mixer View strips keep theirs");
-    check(root.command(AppCommands::ToggleMixerSends) && !root.state().mixerSends && root.mixerOptionsMenu().getNumItems() > 0,
-          "the Mixer Controls' Sends hides the Mixer View's");
-    column = rowOf(root.mixerView, 3);
-    mainStrip = rowOf(root.mixerView, 7);
+    check(a.isVisible() && b.isVisible(), "SC-627: the Arrangement keeps both send boxes with Mixer Sends off");
     check(column != nullptr && column->sendsShown() == 0 && !column->sendKnobs()[0]->isVisible() &&
               column->volume.getY() + MixerStrip::kFaderReach == 19 + 6 && mainStrip != nullptr && mainStrip->returnSwitches().size() == 2 &&
               !mainStrip->returnSwitches()[0]->isVisible(),
@@ -3625,12 +3651,11 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
               "the Solo button is Solo's again");
         root.say({});
     }
-    check(root.keyPressed(sendsKey) && root.state().sends && a.isVisible() && a.getY() == 37,
-          "Ctrl/Cmd+Alt+S shows the track controls' again");
+    check(root.keyPressed(sendsKey) && root.state().mixerSends && a.isVisible() && a.getY() == 37,
+          "SC-613: Ctrl/Cmd+Alt+S restores the Mixer sends and leaves Arrangement sends visible");
     column = rowOf(root.mixerView, 3);
-    check(column != nullptr && column->sendsShown() == 0 && root.command(AppCommands::ToggleMixerSends) &&
-              root.state().mixerSends && column->sendsShown() == 2 && column->sendKnobs()[0]->isVisible(),
-          "and the Mixer Controls' Sends the Mixer View's");
+    check(column != nullptr && column->sendsShown() == 2 && column->sendKnobs()[0]->isVisible(),
+          "SC-627: with the Mixer and its sends shown, both layouts have send controls");
     // Live 12's Mixer View Control options (manual 18.1): In/Out, Sends, Volume, Track Options,
     // Crossfader, Performance Impact, then Return Tracks; what ADI has not built is dimmed.
     auto mixerOptions = [&root] { return menuLine(root.mixerOptionsMenu()); };
@@ -3670,6 +3695,28 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
               column->volume.getY() + MixerStrip::kFaderReach == 19 + MixerStrip::kInOutHeight + 72 + 6 && mainStrip != nullptr &&
               mainStrip->showsMixerInOut() && mainStrip->returnSwitches()[0]->isVisible(),
           "taller, both sends come back under it, Main's Pre/Post switches with them");
+    if (column && mainStrip && mainStrip->returnSwitches().size() == 2) {
+        const auto infoTitle = [&](juce::Component &component, juce::Point<int> position) {
+            auto *under = component.getComponentAt(position);
+            if (under) root.hover(under, under->getLocalPoint(&component, position));
+            return root.infoText().upToFirstOccurrenceOf("\n", false, false);
+        };
+        const auto controlTitle = [&](juce::Component &control) {
+            return infoTitle(control, control.getLocalBounds().getCentre());
+        };
+        check(controlTitle(column->pan) == "Track Pan" && controlTitle(column->solo) == "Solo/Cue" &&
+                  controlTitle(mainStrip->volume) == "Main Volume" && controlTitle(mainStrip->pan) == "Main Pan" &&
+                  controlTitle(mainStrip->cueVolume) == "Preview/Cue Volume" &&
+                  controlTitle(*mainStrip->returnSwitches()[0]) == "Pre/Post Toggle",
+              "SC-633: mixer controls show Live's titles in the Info View");
+        // In/Out starts at y=19. Moving between its painted fields must update their Info titles.
+        check(infoTitle(*column, {12, 6}) == "Track Title Bar" &&
+                  infoTitle(*column, {12, 39}) == "Input Type" && infoTitle(*column, {12, 55}) == "Input Channel" &&
+                  infoTitle(*column, {12, 84}) == "Monitoring" &&
+                  infoTitle(*column, {12, 111}) == "Output Type" && infoTitle(*column, {12, 127}) == "Output Channel",
+              "SC-633: adjacent painted routing fields present their own Info titles on hover");
+        root.hover(nullptr);
+    }
     render("adi-mixer-inout.png");
     {
         auto &geometry = root.arrangement.geometry;
@@ -3805,7 +3852,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
     // still "10.00" and still the 441st sample, so the checks read the box on its hundredth grid,
     // never bit-exactly.
     auto boxAt = [](const juce::Slider &box, double ms) { return std::abs(box.getValue() - ms) < 1e-9; };
-    check(trackControls().endsWith("Volume *, Track Options"), "the Arrangement Track Controls' Track Options, off");
+    check(trackControls().contains("Volume *, Track Options, Return Tracks"), "the Arrangement Track Controls' Track Options, off");
     // The selection was set on the geometry alone; published, as a click publishes it, so each
     // delay step's undo puts it back (ADR-0021) rather than the session's older empty one.
     root.publishSelection();
@@ -3813,7 +3860,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
               mixerOptions() == "In/Out, Sends *, Volume (always shown) * -, Track Options *, "
                                 "Crossfader (requires Session View) -, Performance Impact (requires per-track CPU timings) -"
                                 " | Return Tracks *" &&
-              trackControls().endsWith("Track Options"),
+              trackControls().contains("Track Options, Return Tracks"),
           "the Mixer Controls' Track Options shows the Mixer View's Track Delay, ticked; the track controls' stays off");
     column = rowOf(root.mixerView, 3);
     mainStrip = rowOf(root.mixerView, 7);
@@ -3998,6 +4045,27 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
               column->arm.getBottom() == column->getHeight() - 4,
           "the section goes and the mixer is back at the strip's foot");
     check(root.command(AppCommands::ToggleMixerView), "the Mixer View closes");
+    const bool sendsBefore = root.state().mixerSends, inOutBefore = root.state().mixerInOut;
+    root.keyPressed(sendsKey);
+    check(!root.state().mixerView && root.state().mixerSends == sendsBefore && a.isVisible() && b.isVisible(),
+          "SC-613: with the Mixer closed Ctrl/Cmd+Alt+S leaves both layouts alone");
+    const bool rowInOut = root.state().inOut;
+    check(root.keyPressed(inOutKey) && root.state().inOut != rowInOut && root.state().mixerInOut == inOutBefore,
+          "SC-613: with the Mixer closed Ctrl/Cmd+Alt+I switches Arrangement In/Out");
+    root.keyPressed(inOutKey);
+    {
+        const auto menu = root.mixerOptionsMenu(true);
+        for (juce::PopupMenu::MenuItemIterator item(menu); item.next();)
+            if (auto &sendItem = item.getItem(); sendItem.text == "Sends" && sendItem.commandManager)
+                sendItem.commandManager->invokeDirectly(sendItem.itemID, false);
+        check(root.state().mixerView && root.mixerView.isVisible() && root.state().mixerSends != sendsBefore,
+              "SC-632: choosing View > Mixer Controls > Sends opens the Mixer and changes its sends");
+        check(a.isVisible() && b.isVisible(), "SC-627: opening the Mixer from its menu keeps Arrangement sends visible");
+        if (root.state().mixerSends != sendsBefore)
+            root.command(AppCommands::ToggleMixerSends);
+        if (root.state().mixerView)
+            root.command(AppCommands::ToggleMixerView);
+    }
     // The track controls' own Track Options (the D selector, Live 11's; View › Arrangement Track
     // Controls): the box on the row after ADI-Q and ADI-L, reading the same delay. 3 Audio's row is
     // brought into view first, and the lanes put back where they were after.
@@ -4007,7 +4075,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
     auto *audioRow = rowOf(root.mixer, 3);
     check(audioRow != nullptr && !root.namesBar.delay.getToggleState() && !audioRow->delay.isVisible() &&
               root.command(AppCommands::ToggleTrackOptions) && root.state().trackOptions && !root.state().mixerTrackOptions &&
-              root.namesBar.delay.getToggleState() && trackControls().endsWith("Track Options *"),
+              root.namesBar.delay.getToggleState() && trackControls().contains("Track Options *, Return Tracks"),
           "Arrangement Track Controls › Track Options shows the rows' Track Delay; D lights, the Mixer View's stays off");
     root.frame();
     audioRow = rowOf(root.mixer, 3);
@@ -4372,16 +4440,18 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
     // The sections on the bar over the names repeat the View menu, as Live's selectors do: R hides the
     // returns, I-O the In/Out, S the sends, M the level controls; each is lit while its part shows.
     check(root.namesBar.returns.getToggleState() && root.namesBar.inOut.getToggleState() &&
-              root.namesBar.sends.getToggleState() == root.state().sends &&
+              root.namesBar.sends.getToggleState() == root.state().mixerSends &&
               root.namesBar.mixer.getToggleState() && !root.namesBar.delay.getToggleState(),
           "I-O, S, R and M lit, D not, as the sheet draws them");
     {
-        const bool sends = root.state().sends;
+        const bool sends = root.state().mixerSends;
         root.namesBar.sends.onClick();
-        check(root.state().sends != sends && root.namesBar.sends.getToggleState() == root.state().sends,
-              "S hides or shows the sends, and is lit while they show");
+        check(root.state().mixerSends != sends && root.namesBar.sends.getToggleState() == root.state().mixerSends &&
+                  a.isVisible() && b.isVisible(), "SC-627: the sheet's S control reflects Mixer Sends and keeps the row sends");
         root.namesBar.sends.onClick();
-        check(root.state().sends == sends && root.namesBar.sends.getToggleState() == sends, "and back");
+        check(root.state().mixerSends == sends && root.namesBar.sends.getToggleState() == sends, "and back");
+        if (root.state().mixerView)
+            root.command(AppCommands::ToggleMixerView);
     }
     // The bar's parts in its order, each inside it, none overlapping the next: Flip, Show, the sections,
     // H and W, Automation Mode, Lock Envelopes.
@@ -9380,6 +9450,23 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
         check(renderedPixel(strip, mixerMark) != look::dropTarget, "SC-38: leaving the mixer clears its outline");
     }
     check(renderedPixel(canvas, sampleMark) != look::dropTarget, "SC-38: the sample landing point starts unmarked");
+    const auto statusBeforeDrop = root.status.messageText();
+    canvas.fileDragEnter(files, x, audioY);
+    check(root.status.messageText() == "Insert Position: 2.1.1",
+          "SC-576: a single file advertises the snapped Arrangement insert position");
+    const juce::StringArray severalFiles{path, path};
+    canvas.fileDragMove(severalFiles, x, audioY);
+    const auto messageBox = root.status.messageField().reduced(5);
+    const auto barPixel = renderedPixel(root.status, {messageBox.getRight() - 5, messageBox.getY() + 2});
+#if JUCE_MAC
+    const juce::String dropHint = "Hold [Cmd] to drop clips into separate tracks.";
+#else
+    const juce::String dropHint = "Hold [Ctrl] to drop clips into separate tracks.";
+#endif
+    check(root.status.messageText() == dropHint && barPixel == look::accent,
+          "SC-576: dragging several files shows the separate-track modifier on an orange bar");
+    canvas.fileDragExit(severalFiles);
+    check(root.status.messageText() == statusBeforeDrop, "SC-576: leaving the Arrangement restores its status");
     canvas.fileDragEnter(files, x, audioY);
     check(renderedPixel(canvas, sampleMark) == look::dropTarget && renderedPixel(canvas, {x, audioY}) != look::dropTarget,
           "SC-38: the sample landing line snaps to bar 2, ahead of the pointer");
@@ -43288,12 +43375,12 @@ int main(int argc, char **argv) {
             // Live 12's groups (manual 6.1, the Mixer Controls submenu's figure): In/Out, Sends,
             // Volume | Track Options, Crossfader, Performance Impact | Return Tracks.
             check(submenus == juce::StringArray{"Arrangement Track Controls", "Mixer Controls"} &&
-                      trackControls == "Hide/Show Track Controls | In/Out, Sends, Volume, Track Options" &&
+                      trackControls == "In/Out, Volume, Track Options, Return Tracks" &&
                       mixerControls ==
                           "In/Out, Sends, Volume (always shown) - | Track Options, Crossfader (requires Session View) -, "
                           "Performance Impact (requires per-track CPU timings) - | Return Tracks" &&
                       !has(C::ToggleInOut) && !has(C::ToggleSends) && !has(C::ToggleReturnTracks) && !has(C::ToggleMixer),
-                  "the View menu holds Live 12's Arrangement Track Controls and Mixer Controls submenus in Live's "
+                  "SC-626: the View menu holds Live 12's Arrangement Track Controls and Mixer Controls submenus in Live's "
                   "groups, their toggles no longer loose in it");
         }
         // Live on Windows (§42.28): Alt and a menu's first letter opens that menu.

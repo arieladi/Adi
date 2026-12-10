@@ -164,6 +164,7 @@ class MixerStrip final : public juce::Component,
     // Where the track plays to, as its output chooser shows it: Main's outputs (1/2), Main, its
     // group ("Group"), or No Output.
     juce::String outputLabel() const;
+    juce::String infoTitleAt(const juce::Component *, juce::Point<int>) const;
     // Main's strip in the Mixer View: each return's Pre/Post switch in its Sends section, as Live's.
     const std::vector<std::unique_ptr<juce::TextButton>> &returnSwitches() const noexcept { return returnSwitches_; }
     // One send per return, the returns in the arrangement's order (ADR-0203 d3): Live's value

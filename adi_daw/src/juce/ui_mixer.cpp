@@ -549,7 +549,8 @@ void MixerStrip::frame(bool changed) noexcept {
         // The delay as the sample grid keeps it, in ms at the project's rate (manual 18.7).
         delay.setValue(trackDelayMs(t->delaySamples, panel_.root.reader().sampleRate()), juce::dontSendNotification);
         keepLatency.setToggleState(t->recording.keepMonitoringLatency, juce::dontSendNotification);
-        active.setToggleState(!t->muted, juce::dontSendNotification);
+        active.setToggleState(!t->muted && (kind_ != "return" || panel_.root.returnHeardDuringSolo(*t)),
+                              juce::dontSendNotification);
         // Solo, or with Cue Switches the track's Cue (manual 18.6; MX-08): "C" until the window lane
         // draws Live's headphones.
         const bool cueMode = panel_.root.reader().get() && panel_.root.reader().get()->cue.cueMode;
@@ -597,6 +598,7 @@ void MixerStrip::frame(bool changed) noexcept {
                 b.setButtonText(juce::CharPointer_UTF8(text));
                 b.setToggleState(post, juce::dontSendNotification);
                 b.getProperties().set("live.mixed", mixed);
+                b.getProperties().set("live.returnTap", !mixed);
                 b.repaint();
             }
         };
@@ -862,8 +864,7 @@ juce::Rectangle<int> MixerStrip::meterArea() const noexcept {
     return {53, mixerTop() + 6, 11, std::max(0, mixerBottom() - mixerTop() - 10 - (tall ? 15 : 0))};
 }
 bool MixerStrip::showsSends() const noexcept {
-    // The Mixer View's own Sends (Live 12's Mixer Controls), apart from the track controls'.
-    return panel_.vertical() ? panel_.root.state().mixerSends : panel_.root.state().sends;
+    return !panel_.vertical() || panel_.root.state().mixerSends;
 }
 bool MixerStrip::showsInOut() const noexcept {
     // Shown when the View menu's In/Out is on (§42.1) and the panel is wide enough.
@@ -1215,6 +1216,38 @@ std::optional<MixerStrip::RoutingChooser> MixerStrip::routingChooserAt(juce::Poi
     if (on(87, 3))
         return audio_ ? RoutingChooser::AudioTo : RoutingChooser::MidiTo;
     return std::nullopt;
+}
+
+juce::String MixerStrip::infoTitleAt(const juce::Component *target, juce::Point<int> at) const {
+    const auto onControl = [target](const juce::Component &control) {
+        return target == &control || control.isParentOf(target);
+    };
+    if (onControl(pan)) return kind_ == "master" ? "Main Pan" : "Track Pan";
+    if (kind_ == "master" && onControl(volume)) return "Main Volume";
+    if (onControl(solo)) return "Solo/Cue";
+    if (onControl(cueVolume)) return "Preview/Cue Volume";
+    if (onControl(monitor_) || (target == this && monitorBounds().contains(at))) return "Monitoring";
+    if (onControl(prePost) || std::any_of(returnSwitches_.begin(), returnSwitches_.end(),
+        [&](const auto &control) { return onControl(*control); })) return "Pre/Post Toggle";
+    if (target != this) return {};
+    if (panel_.vertical() && at.y < kTitleHeight) return "Track Title Bar";
+    if (const auto chooser = routingChooserAt(at)) {
+        switch (*chooser) {
+        case RoutingChooser::MidiFrom: return "Input Type";
+        case RoutingChooser::MidiChannel: return "Input Channel";
+        case RoutingChooser::MainOut:
+        case RoutingChooser::CueOut: return "Output Channel";
+        case RoutingChooser::MidiTo:
+        case RoutingChooser::AudioTo: return "Output Type";
+        }
+    }
+    if (kind_ == "audio" && onAudioInputChannel(at)) return "Input Channel";
+    if (onAudioInput(at)) return "Input Type";
+    if (panel_.vertical() && io_ > 0 && kind_ != "master" &&
+        juce::Rectangle<int>(4, kMixerTop + 103, getWidth() - 10, 13).contains(at)) return "Output Channel";
+    if (!panel_.vertical() && showsInOut() && (midi_ || kind_ == "audio") && (getHeight() - 1) / 17 > 4 &&
+        juce::Rectangle<int>(5, 71, 70, 13).contains(at)) return "Output Channel";
+    return {};
 }
 
 std::span<const std::pair<int, std::string>> MixerStrip::stereoOutputs() const {

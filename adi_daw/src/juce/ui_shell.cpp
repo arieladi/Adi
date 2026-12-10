@@ -1021,9 +1021,9 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.addDefaultKeypress('r', cmd | juce::ModifierKeys::altModifier);
         info.setTicked(active_ != nullptr && !active_->state().hideReturns);
         break;
-    case ToggleSends: // §42.1: Hide/Show Sends, Ctrl/Cmd+Alt+S
+    case ToggleSends: // The Sends shortcut acts on the open Mixer.
         info.addDefaultKeypress('s', cmd | juce::ModifierKeys::altModifier);
-        info.setTicked(active_ != nullptr && active_->state().sends);
+        info.setTicked(active_ != nullptr && active_->state().mixerView && active_->state().mixerSends);
         break;
     case ToggleTrackMixer:
         info.setTicked(active_ != nullptr && active_->state().trackMixer);
@@ -1031,7 +1031,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case ToggleMixerInOut: // Live 12's Mixer Controls In/Out: the Mixer View's own; no key of its own
         info.setTicked(active_ != nullptr && active_->state().mixerInOut);
         break;
-    case ToggleMixerSends: // Live 12's Mixer Controls Sends: the Mixer View's own; Ctrl/Cmd+Alt+S is the track controls'
+    case ToggleMixerSends: // Live 12's Mixer Controls > Sends
         info.setTicked(active_ != nullptr && active_->state().mixerSends);
         break;
     case ToggleTrackOptions: // Live's Track Options (manual 18.7): the track controls' Track Delay; no key
@@ -1506,7 +1506,14 @@ bool AppCommands::perform(const InvocationInfo &info) {
     // A command the root refuses has still been handled: the Status Bar says why.
     if (active_ == nullptr)
         return false;
-    active_->command(info.commandID);
+    auto id = info.commandID;
+    if (info.invocationMethod == InvocationInfo::fromKeyPress) {
+        if ((id == ToggleSends || id == ToggleMixerSends) && !active_->state().mixerView)
+            return true;
+        if (id == ToggleInOut && active_->state().mixerView)
+            id = ToggleMixerInOut;
+    }
+    active_->command(id);
     return true;
 }
 StatusBar::StatusBar(AdiRootComponent &root) : root_(root) {
@@ -1620,7 +1627,9 @@ juce::String StatusBar::messageText() const {
             text << "  ";
         text << cueOutputProblem_;
     }
-    return text.isNotEmpty() ? text : root_.selectionText();
+    if (text.isNotEmpty()) return text;
+    if (const auto drop = root_.arrangement.canvas.dropStatusText(); drop.isNotEmpty()) return drop;
+    return root_.selectionText();
 }
 void StatusBar::resized() {
     // Live's Status Bar at 100 %: round corner buttons, the message field, a second
@@ -1768,6 +1777,12 @@ void StatusBar::paint(juce::Graphics &g) {
         g.setColour(look::panel);
         g.fillRect(r.reduced(3));
     }
+    const bool showDropHint = root_.arrangement.canvas.multiFilePreview() && audioDeviceProblem_.isEmpty() &&
+                             cueOutputProblem_.isEmpty() && root_.error().empty();
+    if (showDropHint) {
+        g.setColour(look::accent);
+        g.fillRect(message.reduced(3));
+    }
     // The Mixer View Control's arrow, pointing down to its menu.
     // The Clip View Selector: the shown clip's notes in miniature, in its colour; lit while the
     // Clip View is open.
@@ -1830,7 +1845,9 @@ void StatusBar::paint(juce::Graphics &g) {
     if (trackRenderProgress_.isNotEmpty())
         g.drawText(trackRenderProgress_, textArea.removeFromLeft(std::max(250, textArea.getWidth() / 2)),
                    juce::Justification::centredLeft);
+    if (showDropHint) g.setColour(look::ink);
     g.drawText(messageText(), textArea, juce::Justification::centredLeft);
+    g.setColour(look::text);
     // The selected track's name, as Live shows it at the right.
     const auto rows = root_.arrangement.geometry.rows(root_.reader());
     if (const auto i = rows.find(root_.arrangement.geometry.selection.track); i < rows.size()) {
@@ -1955,7 +1972,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     // and Lock Envelopes.
     namesBar.flip.onClick = [this] { command(AppCommands::SwapPanels); };
     namesBar.inOut.onClick = [this] { command(AppCommands::ToggleInOut); };
-    namesBar.sends.onClick = [this] { command(AppCommands::ToggleSends); };
+    namesBar.sends.onClick = [this] { command(AppCommands::ToggleMixerSends); };
     namesBar.returns.onClick = [this] { command(AppCommands::ToggleReturnTracks); };
     namesBar.mixer.onClick = [this] { command(AppCommands::ToggleTrackMixer); };
     namesBar.delay.onClick = [this] { command(AppCommands::ToggleTrackOptions); };
@@ -2353,15 +2370,24 @@ void AdiRootComponent::hover(juce::Component *c, juce::Point<int> position) {
         (target == &arrangement.canvas && !arrangement.canvas.hasInfoAt(target->getLocalPoint(c, position))) ||
         (target == &browser && !browser.hasInfoAt(target->getLocalPoint(c, position))))
         target = nullptr;
-    if (target == hovered_)
+    juce::String mixerTitle;
+    if (c) {
+        auto *strip = dynamic_cast<MixerStrip *>(c);
+        if (!strip) strip = c->findParentComponentOfClass<MixerStrip>();
+        if (strip) mixerTitle = strip->infoTitleAt(c, strip->getLocalPoint(c, position));
+    }
+    if (target == hovered_ && mixerTitle == mixerInfoTitle_)
         return;
+    mixerInfoTitle_ = mixerTitle;
     hovered_ = target;
     refreshHoveredInfo();
 }
 void AdiRootComponent::refreshHoveredInfo() {
     auto *client = dynamic_cast<juce::TooltipClient *>(hovered_);
     const auto description = client ? client->getTooltip() : juce::String{};
-    infoText_ = description.isNotEmpty() ? hovered_->getTitle() + "\n" + description : juce::String{};
+    infoText_ = mixerInfoTitle_;
+    if (description.isNotEmpty())
+        infoText_ = (mixerInfoTitle_.isNotEmpty() ? mixerInfoTitle_ : hovered_->getTitle()) + "\n" + description;
     infoSpectrum.setVisible(!infoArea_.isEmpty() && infoText_.isEmpty());
     dirty_.mark(DirtySet::Content);
 }
@@ -2618,7 +2644,7 @@ void AdiRootComponent::resized() {
     namesBar.flip.setToggleState(!browserLeft, juce::dontSendNotification);
     namesBar.autoZoom.setToggleState(state_.autoZoom, juce::dontSendNotification);
     namesBar.inOut.setToggleState(state_.inOut, juce::dontSendNotification);
-    namesBar.sends.setToggleState(state_.sends, juce::dontSendNotification);
+    namesBar.sends.setToggleState(state_.mixerSends, juce::dontSendNotification);
     namesBar.mixer.setToggleState(state_.trackMixer, juce::dontSendNotification);
     namesBar.returns.setToggleState(!state_.hideReturns, juce::dontSendNotification);
     namesBar.delay.setToggleState(state_.trackOptions, juce::dontSendNotification);
@@ -2970,20 +2996,12 @@ juce::PopupMenu AdiRootComponent::mixerOptionsMenu(bool viewMenu) {
     return menu;
 }
 juce::PopupMenu AdiRootComponent::trackControlsMenu() {
-    // Live 12's Arrangement Track Controls submenu (the View menu; manual 6.1: "You can customize
-    // which controls are shown"; 18.7: Track Options holds Track Delay): the track controls' In/Out
-    // and Sends, with their keys. Volume is also the M selector; Track Options is the rows' Track Delay
-    // box, the D selector's (Live 11's). Live 12's full list is to be measured: its 6.1 says track
-    // delays are the mixer's only. First, ADI's side panel of track controls, shown or hidden whole,
-    // which the View menu held as "Arrangement Track Controls" before the submenu.
     commands_.activate(*this);
     juce::PopupMenu menu;
-    menu.addCommandItem(&commands_.manager, AppCommands::ToggleMixer, "Hide/Show Track Controls");
-    menu.addSeparator();
     menu.addCommandItem(&commands_.manager, AppCommands::ToggleInOut);
-    menu.addCommandItem(&commands_.manager, AppCommands::ToggleSends);
     menu.addCommandItem(&commands_.manager, AppCommands::ToggleTrackMixer, "Volume");
     menu.addCommandItem(&commands_.manager, AppCommands::ToggleTrackOptions);
+    menu.addCommandItem(&commands_.manager, AppCommands::ToggleReturnTracks);
     return menu;
 }
 void AdiRootComponent::setMixProvider(const MixViewProvider &provider) {
@@ -5172,6 +5190,15 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
     publishSelection();
     return true;
 }
+bool AdiRootComponent::returnHeardDuringSolo(const engine::TrackNode &track) const {
+    if (reader().soloInPlace() || !reader().anySoloed()) return true;
+    if (trackRenderDocument_) {
+        if (const auto *strip = trackRenderDocument_->session().strips().stripFor(track.id))
+            return strip->captureControls().audible;
+    }
+    return track.soloed;
+}
+
 bool AdiRootComponent::soloTrack(std::int64_t id, bool add) {
     // From the CURRENT cell (ADR-0201); the batch is one undo step.
     const auto current = view_.current();
@@ -7616,15 +7643,18 @@ bool AdiRootComponent::command(int id) {
         break;
     case AppCommands::ToggleOverview:
     case AppCommands::ToggleInOut:
-    case AppCommands::ToggleSends:
     case AppCommands::ToggleTrackMixer:
     case AppCommands::ToggleMixerInOut:
     case AppCommands::ToggleMixerSends:
     case AppCommands::ToggleTrackOptions:
-    case AppCommands::ToggleMixerTrackOptions: {
+    case AppCommands::ToggleMixerTrackOptions:
+    case AppCommands::ToggleSends: {
+        const bool mixerWasOpen = state_.mixerView;
+        if (id == AppCommands::ToggleMixerSends || id == AppCommands::ToggleSends)
+            state_.mixerView = true;
         auto &shown = id == AppCommands::ToggleOverview  ? state_.overview
                       : id == AppCommands::ToggleInOut   ? state_.inOut
-                      : id == AppCommands::ToggleSends   ? state_.sends
+                      : id == AppCommands::ToggleSends   ? state_.mixerSends
                       : id == AppCommands::ToggleTrackMixer ? state_.trackMixer
                       : id == AppCommands::ToggleMixerSends ? state_.mixerSends
                       : id == AppCommands::ToggleTrackOptions ? state_.trackOptions
@@ -7633,6 +7663,7 @@ bool AdiRootComponent::command(int id) {
         shown = !shown;
         if (!persist()) {
             shown = !shown;
+            state_.mixerView = mixerWasOpen;
             return fail(error_);
         }
         // The lanes, and the track controls' rows level with them, move with the Overview;
@@ -7645,7 +7676,7 @@ bool AdiRootComponent::command(int id) {
                 row->repaint();
             }
         namesBar.inOut.setToggleState(state_.inOut, juce::dontSendNotification);
-        namesBar.sends.setToggleState(state_.sends, juce::dontSendNotification);
+        namesBar.sends.setToggleState(state_.mixerSends, juce::dontSendNotification);
         namesBar.delay.setToggleState(state_.trackOptions, juce::dontSendNotification);
         break;
     }

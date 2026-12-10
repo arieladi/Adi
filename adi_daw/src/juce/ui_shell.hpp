@@ -1028,6 +1028,7 @@ class AdiRootComponent final : public juce::Component,
     std::function<bool(const std::filesystem::path &editor, std::int64_t mediaId, bool copy)> launchSampleEditor;
     // Live's Solo on track `id` (a switch, or S on the selection), with Exclusive Solo, Ctrl/Cmd for
     // several (`add`), and the selected tracks together; one undo step.
+    bool returnHeardDuringSolo(const engine::TrackNode &track) const;
     bool soloTrack(std::int64_t id, bool add);
     // Live's Arm on track `id` (MX-09; manual 21.1), with Exclusive Arm, Ctrl/Cmd for several (`add`),
     // and the selected tracks together; and its monitoring switch In, Auto, Off (manual 21.4). Each
@@ -1357,7 +1358,7 @@ class AdiRootComponent final : public juce::Component,
     float interfaceZoom_ = 1;
     std::optional<std::string> zoomDisplay_; // the display the zoom was last followed on
     juce::Component *hovered_ = nullptr;
-    juce::String infoText_;
+    juce::String infoText_, mixerInfoTitle_;
     void refreshHoveredInfo();
     struct HistoryControlState {
         std::uint64_t committedGeneration;

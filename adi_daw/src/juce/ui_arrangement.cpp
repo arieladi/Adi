@@ -1313,7 +1313,7 @@ void autoZoomGlyph(juce::Graphics &g, juce::Rectangle<float> r, juce::Colour ink
 NamesBar::NamesBar()
     : flip("Flip Sides", "Flip sides", false, flipGlyph),
       inOut(juce::String::fromUTF8("I\xc2\xb7O"), "In/Out: show or hide the track controls' In/Out (Ctrl/Cmd+Alt+I).", true),
-      sends("S", "Sends: show or hide the track controls' sends (Ctrl/Cmd+Alt+S).", true),
+      sends("S", "Sends: show or hide the Mixer's sends.", true),
       returns("R", "Return Tracks: show or hide the return tracks (Ctrl/Cmd+Alt+R).", true),
       mixer("M", "Mixer: show or hide volume, pan and meters in the track controls.", true),
       delay("D", "Track Delay: show or hide the track controls' Track Delay (Live's Track Options).", true),
@@ -12162,6 +12162,19 @@ void ArrangementCanvas::setDropPreview(DropPreview next) {
     repaint(dropPreview_.bounds);
     dropPreview_ = next;
     repaint(dropPreview_.bounds);
+    view.root.status.repaint();
+}
+juce::String ArrangementCanvas::dropStatusText() const {
+    if (!dropPreviewShown() || dropPreview_.files == 0) return {};
+    if (multiFilePreview()) {
+#if JUCE_MAC
+        return "Hold [Cmd] to drop clips into separate tracks.";
+#else
+        return "Hold [Ctrl] to drop clips into separate tracks.";
+#endif
+    }
+    const auto at = barPosition(dropPreview_.tick, view.reader().meters());
+    return "Insert Position: " + juce::String(at.bar) + "." + juce::String(at.beat) + "." + juce::String(at.sixteenth);
 }
 std::pair<const engine::TrackNode *, juce::Rectangle<int>> ArrangementCanvas::dropLane(int y) const {
     const auto &geo = view.geometry;
@@ -12198,27 +12211,27 @@ void ArrangementCanvas::fileDragMove(const juce::StringArray &files, int x, int 
         const auto [track, lane] = dropLane(y);
         if (!track || isMidiTrack(*track)) {
             const int left = static_cast<int>(view.geometry.drawableX(tick));
-            setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds())});
+            setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds()), false, files.size(), tick});
             return;
         }
     }
-    previewSampleDrop(y, tick, files.size() - midiFiles, false);
+    previewSampleDrop(y, tick, files.size(), false, midiFiles);
 }
-void ArrangementCanvas::previewSampleDrop(int y, std::int64_t tick, int files, bool existingTrackOnly) {
+void ArrangementCanvas::previewSampleDrop(int y, std::int64_t tick, int files, bool existingTrackOnly, int midiFiles) {
     const auto [track, lane] = dropLane(y);
-    if (files <= 0 || !view.reader().get() || (existingTrackOnly && !track)) {
+    if (files <= midiFiles || !view.reader().get() || (existingTrackOnly && !track)) {
         clearDropPreview();
         return;
     }
     if (track && track->kind != "audio") {
-        if (files == 1 && view.root.loadSampleInstrument && view.root.sampleInstrumentTarget(track->id))
+        if (files - midiFiles == 1 && view.root.loadSampleInstrument && view.root.sampleInstrumentTarget(track->id))
             setDropPreview({lane, true});
         else
             clearDropPreview();
         return;
     }
     const int left = static_cast<int>(view.geometry.drawableX(tick));
-    setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds())});
+    setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds()), false, files, tick});
 }
 void ArrangementCanvas::previewDeviceDrop(int y, bool existingTrackOnly) {
     const auto [track, lane] = dropLane(y);

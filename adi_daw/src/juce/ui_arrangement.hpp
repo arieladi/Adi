@@ -345,7 +345,7 @@ class ArrangementCanvas final : public juce::Component,
     void itemDropped(const SourceDetails &) override;
     void filesDropped(const juce::StringArray &, int, int) override;
     // The names drop goes to the same lane, at the insert marker for a sample.
-    void previewSampleDrop(int y, std::int64_t tick, int files, bool existingTrackOnly);
+    void previewSampleDrop(int y, std::int64_t tick, int files, bool existingTrackOnly, int midiFiles = 0);
     void previewDeviceDrop(int y, bool existingTrackOnly);
     void clearDropPreview();
     std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
@@ -474,6 +474,8 @@ class ArrangementCanvas final : public juce::Component,
     void resetAutomationValueInput();
     void cancelAutomationAddDrag();
     bool dropPreviewShown() const noexcept { return !dropPreview_.bounds.isEmpty(); }
+    juce::String dropStatusText() const;
+    bool multiFilePreview() const noexcept { return dropPreviewShown() && dropPreview_.files > 1; }
 
   private:
     friend class TimelineRuler;
@@ -482,6 +484,8 @@ class ArrangementCanvas final : public juce::Component,
     struct DropPreview {
         juce::Rectangle<int> bounds;
         bool device = false;
+        int files = 0;
+        std::int64_t tick = 0;
         friend bool operator==(const DropPreview &, const DropPreview &) = default;
     };
     void setDropPreview(DropPreview);

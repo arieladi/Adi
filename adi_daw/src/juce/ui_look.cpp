@@ -85,6 +85,8 @@ juce::Colour litColour(controls::Lit lit) noexcept {
     return lit == controls::Lit::Record ? record : lit == controls::Lit::Value ? value : accent;
 }
 controls::ButtonState stateOf(juce::Button &b, bool highlighted, bool down) {
+    if (b.getProperties()["live.returnTap"])
+        return controls::stateOf(true, highlighted, down, b.isEnabled(), controls::Lit::Value);
     return controls::stateOf(b.getToggleState(), highlighted, down, b.isEnabled(), litOf(b));
 }
 } // namespace
@@ -97,7 +99,12 @@ void LiveLook::drawButtonBackground(juce::Graphics &g, juce::Button &b, const ju
     if ((on ? b.findColour(juce::TextButton::buttonOnColourId) : bg).isTransparent())
         return;
     const auto r = b.getLocalBounds().toFloat();
-    controls::button(g, r, stateOf(b, highlighted, down));
+    if (on && b.isEnabled() && b.getProperties()["live.returnTap"]) {
+        g.setColour(paletteColour(5)); // Live's yellow swatch for Post.
+        g.fillRoundedRectangle(r, std::min(radiusControl, r.getHeight() / 2));
+    } else {
+        controls::button(g, r, stateOf(b, highlighted, down));
+    }
     // Live's half-coloured Solo on a group holding a soloed track (Live 12 manual 18.3): the box cut
     // corner to corner, its lower right half lit.
     if (!on && b.getProperties()["live.half"]) {
