@@ -67,11 +67,13 @@
 - SC-635 — Skipped. A manually named return and an automatically named return can save identical text. Preserving the distinction across device edits and Undo needs a migration in the reserved store.cpp. Test not run.
 - SC-645 — Deferred (105–135 product lines estimated). Clip and live-input MIDI take separate paths. Bare armed tracks need controller and pressure activity, note retriggers and dot decay in both meter layouts. Test not run.
 - SC-648 — Deferred pending Live measurements. The label sets are recorded, but only the transition near 324 px has a measured height. The activation heights for 12, 36, 30, 42 and 54 dB are missing. Test not run.
+- SC-651 — Deferred (110–135 product lines estimated). The parallel scanner publishes counts. Naming its active plug-ins, canceling queued refreshes and synchronizing Settings controls requires changes across scan progress and the UI. Test not run.
 - SC-652 — Skipped. Removing plug-in controls with automation data. Test not run.
 - SC-656 — Skipped. Automated control and override indicators. Test not run.
 - SC-660 — Skipped. The register gives no behavior or acceptance criterion. Test not run.
 - SC-661 — Skipped. The register gives no behavior or acceptance criterion. Test not run.
 - SC-662 — Skipped. ADR-0283 d12 requires further color samples in Live before changing the selection rule. Test not run.
 - SC-663 — Skipped. Automation marks on mixer controls. Test not run.
+- SC-664 — Deferred (>100 product lines estimated). A working GPU switch requires renderer support on the main, Settings and detached windows. Multiple-instance policy must also read its setting before the application starts. Test not run.
 - SC-668 — Deferred (>100 product lines estimated). Device defaults exist, but track templates have no persisted preset or insertion path. Project-local lookup alone would leave the track behavior missing. Test not run.
 - SC-670 — Skipped. Clamping the persisted MIDI port delay needs the reserved settings/store.cpp. Test not run.
