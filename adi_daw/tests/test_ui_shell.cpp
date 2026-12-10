@@ -28,6 +28,7 @@
 #include "adi/clip_volume.hpp"
 #include "adi/textproj.hpp"
 #include "adi/transport_settings.hpp"
+#include "adi/interchange/smf.hpp"
 #include "adi/warp_commands.hpp"
 #include "adi/engine/clip_fade.hpp"
 #include "adi/engine/curves.hpp"
@@ -4929,15 +4930,17 @@ void deviceOutputMeters(AppCommands &commands, const std::filesystem::path &dir)
           "SC-290: two gaps observe the outputs of their preceding devices");
     if (strip.panels.size() != 3)
         return;
-    auto &card = *strip.panels[1];
-    card.mouseDown(pressAt(card.title, card.title.getLocalBounds().getCentre().toFloat()));
-    card.mouseUp(pressAt(card.title, card.title.getLocalBounds().getCentre().toFloat()));
-    check(strip.isSelected(51) && root.status.messageText() ==
-              "Effect --- Latency: " + juce::String((*publication)[1].latency) + " samples (10 ms)",
-          "SC-658: selecting a device shows its name, reported samples and latency at the current sample rate");
     const auto meterAt = [&](std::size_t i) {
         return strip.getLocalPoint(strip.panels[i].get(), juce::Point<int>{-8, strip.getHeight() / 2 - 12});
     };
+    auto &card = *strip.panels[1];
+    card.mouseDown(pressAt(card.title, card.title.getLocalBounds().getCentre().toFloat()));
+    card.mouseUp(pressAt(card.title, card.title.getLocalBounds().getCentre().toFloat()));
+    check(strip.insertPoint() == 51 && root.status.messageText() ==
+              "Effect --- Latency: " + juce::String((*publication)[1].latency) + " samples (10 ms)",
+          "SC-658: selecting a device shows its name, reported samples and latency at the current sample rate");
+    root.arrangement.select(1, laneTop(root, 2) + 1, false, ArrangementView::SelectionPurpose::InsertMarker);
+    check(root.status.messageText() == root.selectionText(), "SC-658: Arrangement selection restores its own readout");
     const auto firstMeter = meterAt(1), secondMeter = meterAt(2);
     const juce::Point<int> foot{0, 23}, rightChannel{3, 0};
     check(renderedPixel(strip, firstMeter + foot) == look::display &&
@@ -9210,10 +9213,10 @@ void deviceDropInstructions(AppCommands &commands, const std::filesystem::path &
 }
 void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     const auto path = dir / "Scale.mid";
-    constexpr std::array<unsigned char, 34> bytes{
+    constexpr std::array<unsigned char, 35> bytes{
         'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 0, 0, 1, 0, 96,
-        'M', 'T', 'r', 'k', 0, 0, 0, 12,
-        0, 0x90, 60, 100, 96, 0x80, 60, 0, 0, 0xff, 0x2f, 0};
+        'M', 'T', 'r', 'k', 0, 0, 0, 13,
+        0, 0x90, 60, 100, 96, 0x80, 60, 0, 0x85, 0x20, 0xff, 0x2f, 0};
     {
         std::ofstream file(path, std::ios::binary);
         file.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -9238,9 +9241,9 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     const auto selected = root.midiClipForExport();
     const auto details = engine::readClipDetails(document->store(), selected);
-    check(selected > 0 && details.clip && details.clip->trackId == 2 && details.clip->name == "Scale" &&
-              details.clip->notes.size() == 1 && details.clip->notes.front().key == 60,
-          "the Arrangement drop imports and selects a MIDI clip on the dropped track");
+    check(selected > 0 && details.clip && details.clip->trackId == 2 && details.clip->name == "Track 0" &&
+              details.clip->lengthTicks == 4 * beat && details.clip->notes.size() == 1 && details.clip->notes.front().key == 60,
+          "SC-672: an unnamed MIDI file track drops as Track 0, ending at the bar after its last note");
     int command = 0;
     root.applicationCommand = [&](int id) { command = id; return true; };
     check(root.command(AppCommands::ExportMidiClip) && command == AppCommands::ExportMidiClip,
@@ -9264,7 +9267,7 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::Undo) && !engine::readClipDetails(document->store(), selected).clip,
           "undo removes the file import in one step");
 
-    if (!root.insertMidiClips({2}, 0, 4 * beat)) {
+    if (!root.insertMidiClips({2}, 0, 8 * beat)) {
         check(false, "set up a clip that extends on both sides of the MIDI drop");
         return;
     }
@@ -9279,14 +9282,14 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
             return clip != nullptr && clip->posTicks == start && clip->lengthTicks == length;
         });
     };
-    check(count() == 3 && hasSpan(0, beat) && hasSpan(beat, beat) && hasSpan(2 * beat, 2 * beat) &&
+    check(count() == 3 && hasSpan(0, beat) && hasSpan(beat, 4 * beat) && hasSpan(5 * beat, 3 * beat) &&
               placed != 0 && placed != original,
           "only the landed interval is replaced, with the before and after fragments retained");
     check(root.command(AppCommands::Undo) && count() == 1 &&
               !engine::readClipDetails(document->store(), placed).clip,
           "one Undo removes the import and recombines both fragments");
     const auto restored = engine::readClipDetails(document->store(), original);
-    check(restored.clip && restored.clip->posTicks == 0 && restored.clip->lengthTicks == 4 * beat,
+    check(restored.clip && restored.clip->posTicks == 0 && restored.clip->lengthTicks == 8 * beat,
           "Undo restores the exact original MIDI clip interval");
 
     // A MIDI file the Browser lists loads by a double-click, where Create > Import MIDI File puts it.
@@ -9315,14 +9318,50 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     selection.insert = 8 * beat;
     const auto onSelected = doubleClick();
     check(onSelected.clip && onSelected.clip->trackId == 2 && onSelected.clip->posTicks == 8 * beat &&
-              onSelected.clip->name == "Scale" && onSelected.clip->notes.size() == 1 && count() == 2,
+              onSelected.clip->name == "Track 0" && onSelected.clip->notes.size() == 1 && count() == 2,
           "a double-click on a MIDI file in the Browser imports it on the selected MIDI track at the insert marker");
     const auto tracksBefore = root.reader().tracks().size();
     selection.track = 0;
     const auto onNew = doubleClick();
-    check(onNew.clip && onNew.clip->trackId != 2 && onNew.clip->name == "Scale" && count() == 2 &&
+    check(onNew.clip && onNew.clip->trackId != 2 && onNew.clip->name == "Track 0" && count() == 2 &&
               root.reader().tracks().size() == tracksBefore + 1,
           "with no MIDI track selected, the double-click imports the file on a new MIDI track");
+    using namespace adi::interchange::smf;
+    File multi;
+    multi.format = 1;
+    multi.division = Ppq{96};
+    multi.chunks.emplace_back(Track{{{0, 0xff, 0x51, {7, 0xa1, 0x20}}, {0, 0xff, 0x2f, {}}}});
+    multi.chunks.emplace_back(Track{{{0, 0xff, 0x03, {'K', 'e', 'y', 's'}}, {0, 0x90, 0, {60, 100}},
+                                    {96, 0x80, 0, {60, 0}}, {96, 0xff, 0x2f, {}}}});
+    multi.chunks.emplace_back(Track{{{0, 0xff, 0x03, {'B', 'a', 's', 's'}}, {0, 0x90, 0, {48, 100}},
+                                    {96, 0x80, 0, {48, 0}}, {96, 0xff, 0x2f, {}}}});
+    const auto encoded = write(multi);
+    const auto *multiBytes = std::get_if<Bytes>(&encoded);
+    check(multiBytes != nullptr, "write a conductor track and two named note tracks");
+    if (!multiBytes)
+        return;
+    const auto multiPath = dir / "parts.mid";
+    {
+        std::ofstream file(multiPath, std::ios::binary);
+        file.write(reinterpret_cast<const char *>(multiBytes->data()), static_cast<std::streamsize>(multiBytes->size()));
+    }
+    const auto from = 16 * beat;
+    check(root.insertMidiClips({3}, from, from + beat), "place material on the second destination track");
+    const auto replaced = arrangement.geometry.selection.clip;
+    const auto beforeMulti = root.reader().tracks().size();
+    check(root.dropMidiFiles({{media::pathUtf8(multiPath), "parts"}}, 2, from, false), "import the multitrack file");
+    root.frame();
+    const auto landed = [&](std::int64_t id, const std::string &name) {
+        const auto *destination = root.reader().findTrack(id);
+        return destination && std::ranges::any_of(destination->clips, [&](const auto &clip) {
+            return clip && clip->posTicks == from && clip->name == name;
+        });
+    };
+    check(root.reader().tracks().size() == beforeMulti && landed(2, "Keys") && landed(3, "Bass") &&
+              !engine::readClipDetails(document->store(), replaced).clip,
+          "SC-671: named parts replace their spans on successive existing MIDI tracks, skipping the conductor");
+    check(root.command(AppCommands::Undo) && engine::readClipDetails(document->store(), replaced).clip,
+          "one Undo restores the second destination's clip");
 }
 void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
@@ -40565,23 +40604,35 @@ void windowPlaces(const std::filesystem::path &dir) {
         check(!keepReachable(w, laptop), "and one already reachable is left where it is");
     }
     PlaceWatch watch;
-    {
+    if (!juce::Desktop::getInstance().isHeadless()) {
+        juce::DocumentWindow owner("Main", look::frame, juce::DocumentWindow::allButtons);
+        owner.centreWithSize(830, 700);
+        owner.setTopLeftPosition(owner.getPosition() + juce::Point<int>{-24, 16});
+        owner.setVisible(true);
+        const auto centred = [&](const SettingsWindow &window) {
+            return window.getBounds() == window.getLocalBounds().withCentre(owner.getScreenBounds().getCentre())
+                                             .constrainedWithin(owner.getParentMonitorArea().reduced(12));
+        };
         settings::AppSettings settings(appdata::App::Daw, dir / "settings-place.json");
-        SettingsWindow preferences(settings, {});
+        SettingsWindow preferences(settings, {}, &owner);
         preferences.quiet = true;
         preferences.setVisible(true);
-        const auto firstPlace = preferences.getBounds();
-        preferences.setTopLeftPosition(firstPlace.getPosition() + juce::Point<int>{24, 17});
+        check(centred(preferences), "SC-666: Settings opens centred on the main window");
+        preferences.setTopLeftPosition(preferences.getPosition() + juce::Point<int>{24, 17});
         preferences.closeButtonPressed();
+        owner.setTopLeftPosition(owner.getPosition() + juce::Point<int>{32, -18});
         preferences.setVisible(true);
-        check(preferences.getBounds() == firstPlace, "SC-666: reopening Settings centres it after a move");
-        preferences.setTopLeftPosition(firstPlace.getPosition() + juce::Point<int>{32, 23});
+        check(centred(preferences), "SC-666: reopening Settings follows the moved main window");
+        preferences.setSize(preferences.getWidth() - 8, preferences.getHeight() - 8);
+        const auto resized = preferences.getLocalBounds();
+        preferences.setTopLeftPosition(preferences.getPosition() + juce::Point<int>{32, 23});
         preferences.closeButtonPressed();
         settings::AppSettings reopened(appdata::App::Daw, dir / "settings-place.json");
-        SettingsWindow fresh(reopened, {});
+        SettingsWindow fresh(reopened, {}, &owner);
         fresh.quiet = true;
         fresh.setVisible(true);
-        check(fresh.getBounds() == firstPlace, "SC-666: relaunching Settings also centres it");
+        check(centred(fresh) && fresh.getLocalBounds() == resized,
+              "SC-666: relaunching Settings centres the saved window size");
     }
     int saves = 0;
     watch.save = [&] { ++saves; };

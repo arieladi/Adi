@@ -23,7 +23,12 @@ namespace {
 // The playback reader accepts clip gain within this finite dB range.
 constexpr double kClipGainLimitDb = 120.;
 constexpr int kPitchLimitCents = 4800;
-constexpr int kLoopWidth = 42, kScaleModeWidth = 38, kScaleRootWidth = 40, kScaleControlGap = 4;
+constexpr int kLoopWidth = 42, kScaleModeWidth = 38, kScaleRootWidth = 53, kScaleControlGap = 4;
+const char *scaleRootName(int key) {
+    static constexpr std::array names{"C", "C#/Db", "D", "D#/Eb", "E", "F",
+                                      "F#/Gb", "G", "G#/Ab", "A", "A#/Bb", "B"};
+    return names[static_cast<std::size_t>((key % 12 + 12) % 12)];
+}
 const juce::String kGainLabel{"Gain"};
 juce::String clipGainText(double db) { return juce::String(db, 2) + " dB"; }
 const juce::String kUnsetWarpModeLabel{"Warp Mode"};
@@ -5191,7 +5196,7 @@ ClipViewPanel::Readings ClipViewPanel::readings() const {
     out.position = positionText(d.loopStartTicks, clipMeters_);
     out.length = lengthText(loopLengthOf(d), meter_);
     out.signature = juce::String(meter_.numerator) + " / " + juce::String(meter_.denominator);
-    out.scaleRoot = sameRoot ? juce::String(pitchClassName(static_cast<int>(shownScale.root))) : juce::String("*");
+    out.scaleRoot = sameRoot ? juce::String(scaleRootName(static_cast<int>(shownScale.root))) : juce::String("*");
     const auto *known = findScale(shownScale.id);
     const auto scaleName = juce::String(shownScale.id);
     out.scaleName = !sameScaleName ? "*" : known ? juce::String(known->name)
@@ -5720,7 +5725,7 @@ juce::PopupMenu ClipViewPanel::scaleMenu(bool roots) const {
     });
     if (roots) {
         for (int note = 0; note < 12; ++note)
-            menu.addItem(note + 1, pitchClassName(note), true, same && choice.root == note);
+            menu.addItem(note + 1, scaleRootName(note), true, same && choice.root == note);
     } else {
         int id = 1;
         for (const auto &scale : kScales)
@@ -6717,6 +6722,13 @@ std::vector<juce::Rectangle<int>> ClipViewPanel::textAreas() const {
     if (sample.isVisible())
         out.push_back(juce::Rectangle<int>(0, 0, sample.getWidth(), SampleEditor::kRulerHeight) + sample.getPosition());
     return out;
+}
+void ClipViewPanel::paintOverChildren(juce::Graphics &g) {
+    if (details_) {
+        const auto *track = root.reader().findTrack(details_->trackId);
+        if (track && (track->frozen || track->frozenByGroup != 0))
+            g.fillAll(look::value.withAlpha(.2f));
+    }
 }
 void ClipViewPanel::paint(juce::Graphics &g) {
     labels_.clear();

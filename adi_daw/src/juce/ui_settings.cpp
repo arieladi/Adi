@@ -797,8 +797,8 @@ bool SettingsPanel::keyPressed(const juce::KeyPress &k) {
     return false;
 }
 SettingsWindow::SettingsWindow(settings::AppSettings &store,
-                               std::function<std::unique_ptr<juce::Component>()> audioDevices)
-    : juce::DocumentWindow("Settings", look::panel, juce::DocumentWindow::closeButton, true) {
+                               std::function<std::unique_ptr<juce::Component>()> audioDevices, juce::Component *owner)
+    : juce::DocumentWindow("Settings", look::panel, juce::DocumentWindow::closeButton, true), owner_(owner) {
     setUsingNativeTitleBar(true);
     auto panel = std::make_unique<SettingsPanel>(store, std::move(audioDevices));
     panel->onClose = [this] { setVisible(false); };
@@ -806,9 +806,8 @@ SettingsWindow::SettingsWindow(settings::AppSettings &store,
     setContentOwned(panel.release(), false);
     setResizable(true, false);
     setResizeLimits(500, 560, 2000, 1600);
-    // Live 11's Preferences open 500 by 607; ADI's has more pages and its Find box. Then where it was
-    // left, as the main window (window.places, WIN-02).
-    fullScreenOwed = restorePlace(*this, store, "settings", 560, 680);
+    // Keep the resized dimensions. Every opening centres them on the main window.
+    restorePlace(*this, store, "settings", 560, 680);
     place.save = [this, &store] {
         std::string why;
         if (!keepPlace(*this, store, "settings", why))
@@ -820,20 +819,24 @@ void SettingsWindow::closeButtonPressed() {
     place.flush();
     setVisible(false);
 }
-void SettingsWindow::moved() {
-    DocumentWindow::moved();
-    place.moved();
-}
 void SettingsWindow::resized() {
     DocumentWindow::resized();
-    place.moved();
+    if (isVisible())
+        place.moved();
 }
 void SettingsWindow::parentSizeChanged() {
     DocumentWindow::parentSizeChanged();
-    if (keepReachable(*this))
-        place.moved();
+    keepReachable(*this);
 }
 void SettingsWindow::visibilityChanged() {
+    if (isVisible()) {
+        if (isFullScreen())
+            setFullScreen(false);
+        if (owner_)
+            centreAroundComponent(owner_, getWidth(), getHeight());
+        else
+            centreWithSize(getWidth(), getHeight());
+    }
     if (!quiet)
         DocumentWindow::visibilityChanged();
     if (panel_ && !isVisible())

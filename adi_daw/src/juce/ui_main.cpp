@@ -4987,7 +4987,7 @@ class AdiApplication final : public juce::JUCEApplication,
                         };
                         return page;
                     };
-                settingsWindow_ = std::make_unique<SettingsWindow>(*settings_, std::move(devices));
+                settingsWindow_ = std::make_unique<SettingsWindow>(*settings_, std::move(devices), window_.get());
                 // A change applies at once: the commands re-read what they keep of the
                 // settings, and every open window follows at its next frame.
                 // Live's Rescan on the Plug-Ins page (DF-W34): a Refresh discovery, in the background.
@@ -5037,8 +5037,6 @@ class AdiApplication final : public juce::JUCEApplication,
             // A test launch's Settings window (--smoke-settings) shows without the foreground too (WTS-01).
             settingsWindow_->quiet = testLaunch();
             settingsWindow_->setVisible(true);
-            if (std::exchange(settingsWindow_->fullScreenOwed, false))
-                settingsWindow_->setFullScreen(true);
             if (!settingsWindow_->quiet)
                 settingsWindow_->toFront(true);
             return true;

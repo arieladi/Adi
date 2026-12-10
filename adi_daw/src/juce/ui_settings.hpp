@@ -174,22 +174,19 @@ class SettingsPanel final : public juce::Component, private juce::ComponentListe
 // Esc or its close button (R-01).
 class SettingsWindow final : public juce::DocumentWindow {
   public:
-    SettingsWindow(settings::AppSettings &, std::function<std::unique_ptr<juce::Component>()> audioDevices);
+    SettingsWindow(settings::AppSettings &, std::function<std::unique_ptr<juce::Component>()> audioDevices,
+                   juce::Component *owner = nullptr);
     ~SettingsWindow() override;
     void closeButtonPressed() override;
-    void moved() override;
     void resized() override;
     void parentSizeChanged() override;
     // WTS-01: a test launch's Settings window shows without taking the foreground; set before it shows.
     bool quiet = false;
     void visibilityChanged() override;
     SettingsPanel &panel() noexcept { return *panel_; }
-    // Where it stands, kept in window.places after each move (WIN-02); full screen once it first shows,
-    // when it was.
-    PlaceWatch place;
-    bool fullScreenOwed = false;
-
   private:
+    PlaceWatch place;
+    SafePointer<juce::Component> owner_;
     SettingsPanel *panel_ = nullptr;
 };
 } // namespace adi::ui
