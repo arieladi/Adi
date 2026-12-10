@@ -66,6 +66,7 @@
 - SC-630 — Deferred pending a Live reading. A uniform 78-step sweep would put the twentieth press above the measured −35 dB quarter-travel point. Live measured about −50 dB there. The intermediate keyboard increments remain unknown. Test not run.
 - SC-635 — Skipped. A manually named return and an automatically named return can save identical text. Preserving the distinction across device edits and Undo needs a migration in the reserved store.cpp. Test not run.
 - SC-645 — Deferred (105–135 product lines estimated). Clip and live-input MIDI take separate paths. Bare armed tracks need controller and pressure activity, note retriggers and dot decay in both meter layouts. Test not run.
+- SC-648 — Deferred pending Live measurements. The label sets are recorded, but only the transition near 324 px has a measured height. The activation heights for 12, 36, 30, 42 and 54 dB are missing. Test not run.
 - SC-652 — Skipped. Removing plug-in controls with automation data. Test not run.
 - SC-656 — Skipped. Automated control and override indicators. Test not run.
 - SC-660 — Skipped. The register gives no behavior or acceptance criterion. Test not run.
