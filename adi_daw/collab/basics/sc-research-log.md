@@ -52,6 +52,7 @@
 - SC-607 — Deferred. Preserving existing Utility channel modes and saved sweeps needs a migration across presets, project parameters and automation. Test not run.
 - SC-609 — Deferred. ADR-0283 d14 leaves Warp off on load. The short/long threshold for choosing one-shot or loop still needs the Live reading specified in the register. Test not run.
 - SC-610 — Skipped. New-project track recording defaults also go through the reserved store.cpp. Test not run.
+- SC-612 — Skipped. Generated return letters and user-entered prefixes share the saved track name. Preserving an authored prefix after deletion or reorder needs a migration in the reserved store.cpp. Test not run.
 - SC-615 — Deferred (>100 product lines estimated). Per-track hardware destinations are ignored by the graph, and Main loses its right channel on a mono device. Both the physical bus and the stereo-to-mono mix are required. Test not run.
 - SC-618 — Skipped. Opening a new automation lane from a mixer control. Test not run.
 - SC-619 — Skipped. The one-block return feedback path from ADR-0283 d16 needs the reserved mixer.cpp. Test not run.
