@@ -22,8 +22,12 @@
 - SC-566 — Skipped. Select All includes automation breakpoints. Test not run.
 - SC-570 — Skipped. Select All includes automation breakpoints. Test not run.
 - SC-580 — Skipped. Select All with a single automation breakpoint. Test not run.
+- SC-596 — Skipped. Adding channel pressure to MIDI clip envelope lanes overlaps the lane work. Test not run.
+- SC-598 — Skipped. Cropping MIDI controller envelopes requires editing their breakpoints. Test not run.
+- SC-607 — Deferred. Preserving existing Utility channel modes and saved sweeps needs a migration across presets, project parameters and automation. Test not run.
 - SC-610 — Skipped. New-project track recording defaults also go through the reserved store.cpp. Test not run.
 - SC-618 — Skipped. Opening a new automation lane from a mixer control. Test not run.
+- SC-619 — Skipped. The one-block return feedback path from ADR-0283 d16 needs the reserved mixer.cpp. Test not run.
 - SC-622 — Skipped. The inactive group’s meter requires the signal before gain in the reserved mixer.cpp. Test not run.
 - SC-652 — Skipped. Removing plug-in controls with automation data. Test not run.
 - SC-656 — Skipped. Automated control and override indicators. Test not run.
@@ -31,3 +35,4 @@
 - SC-661 — Skipped. The register gives no behavior or acceptance criterion. Test not run.
 - SC-662 — Skipped. ADR-0283 d12 requires further color samples in Live before changing the selection rule. Test not run.
 - SC-663 — Skipped. Automation marks on mixer controls. Test not run.
+- SC-670 — Skipped. Clamping the persisted MIDI port delay needs the reserved settings/store.cpp. Test not run.
