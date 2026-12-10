@@ -124,21 +124,23 @@ jobs:
             exit 1
           fi
           ctest --test-dir "$ADI_UI_BUILD" -C Debug -R "$re" --no-tests=error --output-on-failure
-      # ADR-0278 d4: Ctrl+S on a write-protected project opens Save As, in the real window.
+      # ADR-0278 d4: Ctrl+S on a write-protected project opens Save As, in the real window; and
+      # SC-667: Save a Copy suggests "<name> Copy" beside the song, and Enter makes it.
       # tests/run_read_only_save_probe.py drives it with xdotool under a virtual X server, so
       # it is registered on Linux only. Like the Export checks, it runs after a red window test.
-      - name: Ctrl+S on a write-protected project, in the real program
+      - name: Ctrl+S on a write-protected project and Save a Copy, in the real program
         if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Linux' }}
         run: |
           set -euo pipefail
           sudo apt-get install -y xvfb xdotool
-          re='^adi_ui_read_only_save_tests$'
+          re='^adi_ui_(read_only_save|save_copy)_tests$'
           n=$(ctest --test-dir "$ADI_UI_BUILD" -C Debug -N -R "$re" | grep -c 'Test *#' || true)
-          if [ "$n" -ne 1 ]; then
-            echo "::error::expected 1 read-only save check to match, found $n"
+          if [ "$n" -ne 2 ]; then
+            echo "::error::expected 2 save checks to match, found $n"
             exit 1
           fi
-          xvfb-run -a ctest --test-dir "$ADI_UI_BUILD" -C Debug -R "$re" --no-tests=error --output-on-failure
+          # A screen the whole window fits on: the Save a Copy probe watches the window's pixels.
+          xvfb-run -a -s "-screen 0 1600x1000x24" ctest --test-dir "$ADI_UI_BUILD" -C Debug -R "$re" --no-tests=error --output-on-failure
       - name: Windows native window smoke (no audio device)
         if: runner.os == 'Windows'
         shell: pwsh
