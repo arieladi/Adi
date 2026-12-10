@@ -132,7 +132,7 @@ private:
     std::uint64_t seed_ = 0;
     std::uint16_t channels_ = 0;
     WarpMode mode_ = WarpMode::Beats;
-    TransientLoop transientLoop_ = TransientLoop::Forward;
+    TransientLoop transientLoop_ = TransientLoop::PingPong;
 };
 
 } // namespace adi::audio

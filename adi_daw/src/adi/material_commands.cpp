@@ -254,8 +254,15 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
         if(shortWarp.loopMarkers){values["loop_enabled"]=1;values["loop_len_ticks"]=tickSpan;}
         if(options.edgeFades) {
             const auto placedDuration=warped?time.duration(beginTicks,tickSpan):duration;
-            const auto fade=std::min(tickSpan/2,time.ticks(edit::addTime(beginNs,std::min<std::int64_t>(placedDuration/2,5000000)))-beginTicks);
-            values["fade_in_ticks"]=fade;values["fade_out_ticks"]=fade;
+            const auto fadeNs = std::min<std::int64_t>(placedDuration / 2, 4'000'000);
+            const auto endNs = edit::addTime(beginNs, placedDuration);
+            const auto endTicks = edit::addTime(beginTicks, tickSpan);
+            const auto fadeIn = std::clamp(time.ticks(edit::addTime(beginNs, fadeNs)) - beginTicks,
+                                           std::int64_t{0}, tickSpan);
+            values["fade_in_ticks"] = fadeIn;
+            values["fade_out_ticks"] = std::clamp(endTicks - time.ticks(endNs - fadeNs),
+                                                  std::int64_t{0}, tickSpan - fadeIn);
+            values["fade_in_curve"] = values["fade_out_curve"] = static_cast<int>(engine::CurveShape::SCurve);
         }
         auto root=edit::defaultRow(store.db(),"clips",values);
         Payload image={{"id",options.clipId},{"row",root},{"children",Payload::object()},{"alias_links",Payload::array()}};

@@ -1102,9 +1102,8 @@ NoteEdit remapNotes(const engine::ClipDetails &clip, const std::vector<std::uint
 }
 
 // ---- Time inside the clip (manual 10.7) -----------------------------------------------------------
-// Crop Clip (10.7.1; Ctrl/Cmd+Shift+J): the notes outside `from` to `to` go. With `cut`, a note that
-// crosses an edge is cut there: the loop on, or a time selection (as measured on Live). Without
-// it a crossing note is kept whole: the loop off, between the Start and End markers.
+// Crop Clip (10.7.1; Ctrl/Cmd+Shift+J): notes outside the range go. With Loop off, only
+// the Start marker cuts a crossing note. With a loop or time selection, both edges cut it.
 inline NoteEdit cropNotes(const engine::ClipDetails &clip, std::int64_t from, std::int64_t to, bool cut) {
     using namespace note_edits_detail;
     NoteEdit edit;
@@ -1117,10 +1116,11 @@ inline NoteEdit cropNotes(const engine::ClipDetails &clip, std::int64_t from, st
             edit.ops.push_back(op("note.delete", {{"clip", clip.id}, {"note", n.id}}, "Crop Clip"));
             continue;
         }
-        if (!cut)
+        if (!cut && n.startTicks >= from)
             continue;
-        const auto start = std::max(n.startTicks, from), stop = std::min(end, to);
-        place(edit, clip.id, n, start, n.key, std::max(kShortestNote, stop - start), "Crop Clip");
+        const auto start = std::max(n.startTicks, from);
+        const auto duration = cut ? std::max(kShortestNote, std::min(end, to) - start) : end - start;
+        place(edit, clip.id, n, start, n.key, duration, "Crop Clip");
     }
     return edit;
 }

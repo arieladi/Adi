@@ -194,6 +194,13 @@ void nativeModesAndOnsets() {
     {audio::WavWriter writer(file,48000,2,audio::WavFormat::Float32);writer.write(input.data(),4800);writer.close();}
     audio::WarpRenderPlan plan;plan.source=file;plan.workFolder=temporary.path()/"work";plan.sourceFrames=4800;plan.mode=audio::WarpMode::Beats;
     plan.anchors={{0,0},{2400,4800},{4800,9600}};plan.transients={0,2400};
+    const auto defaultBeats = audio::prepareWarp(plan);
+    check(static_cast<bool>(defaultBeats), "SC-559: a new Beats clip prepares");
+    if (defaultBeats) {
+        const auto output = read(*defaultBeats.prepared);
+        check(output[3001 * 2] < output[3000 * 2] && output[4701 * 2] > output[4700 * 2],
+              "SC-559: a new slowed Beats clip plays its tail backward then forward");
+    }
     plan.transientLoop=audio::TransientLoop::Off;auto result=audio::prepareWarp(plan);check(static_cast<bool>(result),"Beats Off prepares");
     if(result){const auto output=read(*result.prepared);check(output[2000*2]>0 && output[3000*2]==0 && output[7000*2]>0,"Beats Off stops at the slice end and starts the next transient at its marker");}
     plan.transientLoop=audio::TransientLoop::Forward;result=audio::prepareWarp(plan);check(static_cast<bool>(result),"Beats Forward prepares");

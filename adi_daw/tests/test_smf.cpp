@@ -8,6 +8,7 @@
 #include "adi/textproj.hpp"
 #include "temp_directory.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <initializer_list>
 #include <array>
@@ -137,6 +138,43 @@ void malformed() {
         allRejected = allRejected && std::holds_alternative<Error>(read(std::span(wire).first(size)));
     check(allRejected, "every proper prefix of a valid file is bounded and rejected");
 }
+void importOverlap() {
+    adi::test::TempDirectory folder("smf", "overlap");
+    const auto path = folder.path() / "overlap.mid";
+    File file;
+    file.division = Ppq{96};
+    file.chunks.emplace_back(Track{{{0, 0x92, 0, {60, 80}}, {0, 0x92, 0, {64, 70}},
+        {96, 0x92, 0, {60, 90}}, {96, 0x97, 0, {64, 95}},
+        {192, 0x82, 0, {60, 4}}, {192, 0x92, 0, {64, 0}},
+        {288, 0x82, 0, {60, 3}}, {288, 0x87, 0, {64, 3}},
+        {288, 0x92, 0, {72, 80}}, {288, 0x9a, 0, {72, 95}}, {384, 0xff, 0x2f, {}}}});
+    const auto encoded = write(file);
+    const auto* bytes = std::get_if<Bytes>(&encoded);
+    check(bytes != nullptr, "encode the overlapping notes");
+    if (!bytes)
+        return;
+    {
+        std::ofstream stream(path, std::ios::binary);
+        stream.write(reinterpret_cast<const char*>(bytes->data()), static_cast<std::streamsize>(bytes->size()));
+    }
+    const auto imported = adi::interchange::readMidiClipFile(path);
+    check(imported.error.empty() && imported.tracks.size() == 1 && imported.tracks[0].notes.size() >= 4,
+          "read the overlapping notes through MIDI clip import");
+    if (imported.tracks.size() != 1 || imported.tracks[0].notes.size() < 4)
+        return;
+    const auto& notes = imported.tracks[0].notes;
+    constexpr auto beat = adi::textproj::kPPQ;
+    check(notes.size() == 5 && notes[4].key == 72 && notes[4].vel_on == 95 && notes[4].dur_ticks == beat,
+          "SC-597: simultaneous attacks leave the last attack held until the end of the track");
+    check(notes[0].key == 60 && notes[0].start_ticks == 0 && notes[0].dur_ticks == beat &&
+              notes[2].key == 60 && notes[2].start_ticks == beat && notes[2].dur_ticks == beat &&
+              notes[2].vel_on == 90 && notes[2].vel_off == 4,
+          "SC-599: a repeated key cuts its predecessor and the first release ends the second note");
+    check(notes[1].key == 64 && notes[1].start_ticks == 0 && notes[1].dur_ticks == beat &&
+              notes[3].key == 64 && notes[3].start_ticks == beat && notes[3].dur_ticks == beat &&
+              notes[1].channel == 0 && notes[3].channel == 0 && notes[3].vel_on == 95,
+          "SC-597: a retrigger and a velocity-zero release apply across file channels");
+}
 void clipInterchange() {
     adi::test::TempDirectory folder("smf", "clip");
     File file;
@@ -171,6 +209,10 @@ void clipInterchange() {
     adi::clip_edit::CopyIds ids(store->db());
     const auto first = ids.next("clips"), second = ids.next("clips");
     constexpr auto beat = adi::textproj::kPPQ;
+    adi::OpRequest signature;
+    signature.opType = "project.insertTimeSignature";
+    signature.payload = {{"pos", beat}, {"num", 7}, {"den", 8}};
+    check(adi::OpJournal(*store).commit(signature).ok, "place a 7/8 signature at the clip start");
     const std::array requests{
         adi::interchange::createImportedMidiClip(ids, imported.tracks[0], 2, first, beat, "Piano"),
         adi::interchange::createImportedMidiClip(ids, imported.tracks[1], 3, second, beat, "Bass"),
@@ -185,15 +227,15 @@ void clipInterchange() {
     if (!firstDetails.clip || firstDetails.clip->notes.empty())
         return;
     const auto &note = firstDetails.clip->notes[0];
-    check(note.startTicks == beat / 4 && note.durationTicks == beat / 2 && note.channel == 2 &&
-              note.velocity == 111 && note.releaseVelocity == 7, "import preserves note timing, channel and velocities");
+    check(note.startTicks == beat / 4 && note.durationTicks == beat / 2 && note.channel == 0 &&
+              note.velocity == 111 && note.releaseVelocity == 7, "import merges file note channels and preserves timing and velocities");
     const auto lanes = adi::controllers::readLanes(*store, first);
     check(lanes.ok && lanes.lanes.size() == 2 && lanes.lanes[0].points.size() == 1 &&
               lanes.lanes[0].controller == 1 && lanes.lanes[0].points[0].timeTicks == beat / 2 &&
               lanes.lanes[0].points[0].value == 32. / 127.,
           "the mod wheel lands in an editable clip controller lane");
     check(lanes.ok && lanes.lanes.size() == 2 && lanes.lanes[1].points.size() == 4 &&
-              lanes.lanes[1].channel == 2 && lanes.lanes[1].controller == adi::controllers::kPitchBend &&
+              lanes.lanes[1].channel == 0 && lanes.lanes[1].controller == adi::controllers::kPitchBend &&
               lanes.lanes[1].points[0].value == 0. && lanes.lanes[1].points[1].timeTicks == beat / 2 &&
               lanes.lanes[1].points[2].value == .5 && lanes.lanes[1].points[3].value == 1.,
           "SMF channel pitch wheel imports into a normalized editable lane");
@@ -206,13 +248,20 @@ void clipInterchange() {
               output->chunks.size() == 1, "export writes one Type 0 track at the Live export resolution");
     if (output) {
         const auto &events = std::get<Track>(output->chunks[0]).events;
+        const auto startsWithMeta = [&](std::uint8_t type, const Bytes& data) {
+            return std::ranges::any_of(events, [&](const Event& event) {
+                return event.tick == 0 && event.status == 0xff && event.metaType == type && event.data == data;
+            });
+        };
+        check(startsWithMeta(0x03, {'P', 'i', 'a', 'n', 'o'}) && startsWithMeta(0x58, {7, 3, 24, 8}),
+              "SC-673: the exported track opens with the clip name and its time signature");
         const auto message = [&](std::size_t index, std::uint64_t tick, std::uint8_t status, const Bytes &data) {
             return events[index].tick == tick && events[index].status == status && events[index].data == data;
         };
-        check(events.size() == 8 && message(0, 24, 0xe2, {0, 0}) && message(1, 24, 0x92, {60, 111}) &&
-                  message(2, 48, 0xb2, {1, 32}) && message(3, 48, 0xe2, {37, 73}) &&
-                  message(4, 72, 0xe2, {0, 64}) && message(5, 72, 0x82, {60, 7}) &&
-                  message(6, 84, 0xe2, {127, 127}) && events[7].tick == 96 && events[7].metaType == 0x2f,
+        check(events.size() == 10 && message(2, 24, 0xe0, {0, 0}) && message(3, 24, 0x90, {60, 111}) &&
+                  message(4, 48, 0xb0, {1, 32}) && message(5, 48, 0xe0, {37, 73}) &&
+                  message(6, 72, 0xe0, {0, 64}) && message(7, 72, 0x80, {60, 7}) &&
+                  message(8, 84, 0xe0, {127, 127}) && events[9].tick == 96 && events[9].metaType == 0x2f,
               "export preserves all 14 pitch bits, controller bytes, and controller-first ordering");
     }
     check(adi::History(*store).undo().ok && !adi::engine::readClipDetails(*store, first).clip &&
@@ -223,6 +272,7 @@ void clipInterchange() {
 int main() {
     losslessWire();
     largeTicksAndEdits();
+    importOverlap();
     clipInterchange();
     malformed();
     std::printf("%d checks, %d failures\n", checks, failures);
