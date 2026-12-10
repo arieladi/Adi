@@ -639,6 +639,7 @@ class AdiRootComponent final : public juce::Component,
     // the engine refresh after an edit belong to whoever owns the document.
     std::function<bool(int)> applicationCommand;
     std::function<void()> openAudioSettings;
+    bool setCpuOverloadWarning(bool);
     bool needsFirstSave = false;
     std::function<void(const juce::File &)> openProjectFile;
     std::function<void()> afterEdit;
@@ -905,6 +906,7 @@ class AdiRootComponent final : public juce::Component,
     // `kindGuessed`: the reference's subtype is the Browser's guess (a VST3 before N58), which a kind the
     // project already holds for the plug-in overrides. Unset outside the application.
     std::function<bool(rows::PluginRef, std::int64_t track, std::optional<std::int64_t> before, bool kindGuessed)> loadPlugin;
+    bool loadDeviceWithStatus(std::string factoryName, const std::function<bool()> &load);
     bool insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before);
     DeviceChainStrip devices;
     DockResizer dockResizer;
@@ -1171,7 +1173,7 @@ class AdiRootComponent final : public juce::Component,
     bool setMetronome(bool on);
     bool toggleMetronome();
     bool toggleMetronomeWhileRecording();
-    bool setMetronomeEighthNotes(bool eighthNotes);
+    bool setMetronomeRhythm(MetronomeRhythm rhythm);
     bool setMetronomeSound(MetronomeSound sound);
     bool setMetronomeLevel(double db);
     bool setCountIn(int bars);
@@ -1185,6 +1187,7 @@ class AdiRootComponent final : public juce::Component,
     bool clickLoopSwitch();
     bool toggleLoop();
     bool setLoopRange(LoopRange range);
+    bool setLoopRange(LoopRange range, std::optional<bool> enabled);
     bool loopSelection();
     bool braceKey(BraceKey key, bool command);
     bool setLoopStartAt(const std::string &text);

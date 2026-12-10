@@ -2230,7 +2230,8 @@ independently of those positions and stay outside Undo. The default brace spans
 four 4/4 bars from zero. The legacy `transport.setLoop {on, start?, end?}` still
 accepts a combined change outside Undo. Omitted bounds keep the current brace.
 `transport.setMetronome {on}` and `transport.setMetronomeOptions {recordingOnly?,
-eighthNotes?, sound?, levelDb?}` stay outside Undo. `transport.setMetronomeLevel
+rhythm?, eighthNotes?, sound?, levelDb?}` stay outside Undo. `rhythm` uses the project
+format’s beat-division codes. Older callers can set `eighthNotes` for 1/8 or Auto. `transport.setMetronomeLevel
 {levelDb}` captures the previous click level for Undo. Both level writers accept
 -70 to +12 dB, with 0 dB as the default. Each beat latches the click's sound,
 gain and decay. A failed batch rolls back

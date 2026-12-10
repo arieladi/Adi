@@ -5319,7 +5319,7 @@ class AdiApplication final : public juce::JUCEApplication,
                              root_->arrangement.geometry.selection.track != hotSwap_->expected.track ||
                              !root_->devices.validExpected(hotSwap_->expected)))
                 leaveHotSwap();
-            root_->transport.setCpuLoad(live_ ? live_->cpuLoad() : std::nullopt);
+            root_->transport.setCpuLoad(live_ ? live_->cpuLoad() : std::nullopt, !noAudio_ && !audioEngineOff_);
             const auto states = document_->recordStates();
             root_->setRecordStates(states);
             refreshRecordingPreview();

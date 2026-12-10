@@ -62,8 +62,8 @@ class RenameEditor final : public juce::TextEditor {
 };
 // The scrub area (Live 12 manual 6.1, p. 161): a click anywhere in it launches
 // playback from that point. Holding to loop waits for the transport's loop.
-// Its time signature markers (manual 6.5): a click on one selects it; its menu holds Insert Time
-// Signature Change, and on a marker Edit Time Signature and Delete.
+// Clicking a time signature marker selects it. Its menu edits the changes, repairs a fragmentary
+// bar and selects or loops to the next signature (manual 6.5).
 class ScrubArea final : public juce::Component, public juce::SettableTooltipClient {
   public:
     explicit ScrubArea(ArrangementView &);
@@ -876,6 +876,7 @@ class ArrangementCanvas final : public juce::Component,
     bool emptyTrackPress_ = false, emptyTrackClick_ = false;
     bool emptyTrackDoubleClicked_ = false;
     bool inEmptyTrackArea(juce::Point<int>) const;
+    bool moveOntoReturn(const engine::TrackNode *target) const;
     void addTrackInEmptyArea(juce::Point<int>);
     bool movingToNewTrack_ = false;
     // The offset the drag gives every selected clip: the dragged clip's, stopped where the earliest
@@ -1344,6 +1345,7 @@ class ArrangementView final : public juce::Component {
     // Live's Select Loop (manual 6.6, §42.8; a click on the brace): a time selection over the loop
     // across every track shown.
     bool selectLoop();
+    bool selectTimeRange(LoopRange);
     const SnapshotReader &reader() const;
     std::map<std::int64_t, std::int64_t> auditionedTakes;
 

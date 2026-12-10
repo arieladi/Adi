@@ -2030,6 +2030,39 @@ void AdiRootComponent::showPlaybackProblems() {
     playbackProblemsWindow_->setVisible(true);
     playbackProblemsWindow_->toFront(true);
 }
+bool AdiRootComponent::loadDeviceWithStatus(std::string factoryName, const std::function<bool()> &load) {
+    // Browser insertion allocates a new device ID above the project's existing devices.
+    const auto newest = [this]() -> const rows::Device * {
+        if (!trackRenderDocument_)
+            return nullptr;
+        const auto &deviceRows = trackRenderDocument_->session().model().devices;
+        const auto found = std::ranges::max_element(deviceRows, {}, &rows::Device::id);
+        return found == deviceRows.end() ? nullptr : &*found;
+    };
+    const auto *previous = newest();
+    const auto before = previous ? previous->id : 0;
+    const auto previousMessage = error_;
+    const juce::Component::SafePointer<AdiRootComponent> alive(this);
+    if (!load())
+        return false;
+    if (!alive)
+        return true;
+    if (trackRenderDocument_) {
+        const auto *added = newest();
+        if (!added || added->id <= before)
+            return true;
+        const auto *entry = trackRenderDocument_->session().entryFor(added->id);
+        if (!entry || entry->placeholder)
+            return true;
+        if (!added->presetName.empty())
+            factoryName = added->presetName;
+    }
+    auto message = "Using Default Preset " + factoryName + ".";
+    if (!error_.empty() && error_ != previousMessage)
+        message += " " + error_;
+    say(std::move(message));
+    return true;
+}
 bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
     const auto *info = findBuiltin(uid);
     const std::string name = info != nullptr ? std::string(info->name) : std::string("the device");
@@ -2039,10 +2072,9 @@ bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, 
     if (track != 0 && (!current || current->findTrack(track) == nullptr))
         return fail("Select a track to load " + name + " onto.");
     const juce::Component::SafePointer<AdiRootComponent> alive(this);
-    if (!loadBuiltin(uid, track, before))
+    if (!loadDeviceWithStatus(name, [&] { return loadBuiltin(uid, track, before); }))
         return false;
     if (alive) {
-        say({});
         // The strip updates on the next frame and the browser keeps focus.
         devices.repaint();
     }
@@ -2330,7 +2362,9 @@ void AdiRootComponent::frame() noexcept {
     // In its own window the floating host drives its frame.
     if (mixViewPanel.isVisible() && mixViewPanel.getParentComponent() == this)
         mixViewPanel.frame(reader());
-    transport.position.setCountInPosition(mailbox_.countInPosition());
+    const auto countIn = mailbox_.countInPosition();
+    transport.position.setCountInPosition(countIn);
+    transport.play.setCountInPulse(countIn.bar < 0, countIn.bar < 0 && countIn.sixteenth == 1);
     if (lastDrain_ & DirtySet::Transport) {
         transport.refresh();
         transport.repaint();
@@ -6659,12 +6693,17 @@ bool AdiRootComponent::toggleMetronomeWhileRecording() {
         return fail("The metronome needs an open project.");
     return submitTransport(::adi::ui::setMetronomeOptions({{"recordingOnly", !current->transport.metronomeOptions.recordingOnly}}));
 }
-bool AdiRootComponent::setMetronomeEighthNotes(bool eighthNotes) {
+bool AdiRootComponent::setCpuOverloadWarning(bool on) {
+    auto &settings = commands_.writableSettings();
+    std::string why;
+    return (settings.set("audio.warnOnCurrentCpuOverload", on, {}, why) && settings.save(why)) || fail(why);
+}
+bool AdiRootComponent::setMetronomeRhythm(MetronomeRhythm rhythm) {
     const auto current = view_.current();
     if (!current)
         return fail("The metronome needs an open project.");
-    return current->transport.metronomeOptions.eighthNotes == eighthNotes ||
-           submitTransport(::adi::ui::setMetronomeOptions({{"eighthNotes", eighthNotes}}));
+    return current->transport.metronomeOptions.rhythm == rhythm ||
+           submitTransport(::adi::ui::setMetronomeOptions({{"rhythm", static_cast<int>(rhythm)}}));
 }
 bool AdiRootComponent::setMetronomeSound(MetronomeSound sound) {
     const auto current = view_.current();
@@ -6712,10 +6751,13 @@ bool AdiRootComponent::toggleLoop() {
     return submitTransport(setLoop(t, !t.loopEnabled, loopOf(t)));
 }
 bool AdiRootComponent::setLoopRange(LoopRange range) {
+    return setLoopRange(range, std::nullopt);
+}
+bool AdiRootComponent::setLoopRange(LoopRange range, std::optional<bool> enabled) {
     const auto current = view_.current();
     if (!current)
         return fail("The loop needs an open project.");
-    return submitTransport(setLoop(current->transport, current->transport.loopEnabled, range));
+    return submitTransport(setLoop(current->transport, enabled.value_or(current->transport.loopEnabled), range));
 }
 bool AdiRootComponent::loopSelection() {
     const auto current = view_.current();
@@ -8412,7 +8454,7 @@ AdiRootComponent::ImportPrompt::ImportPrompt(std::size_t files, const ImportChoi
       answer_(std::move(reply)) {
     for (auto *b : {&warp, &fades, &copy, &stopAsking})
         addAndMakeVisible(*b);
-    stopAsking.setTooltip("To show this prompt again, set Audio import options to Ask in Settings > Editing.");
+    stopAsking.setTooltip("To show this prompt again, restore warnings in Settings > Display & Input.");
     warp.setToggleState(choices.warp, juce::dontSendNotification);
     fades.setToggleState(choices.edgeFades, juce::dontSendNotification);
     copy.setToggleState(choices.copyIn, juce::dontSendNotification);

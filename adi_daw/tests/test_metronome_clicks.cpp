@@ -267,7 +267,7 @@ void run(const fs::path &folder, bool withClip, std::int32_t latency = 0) {
     expectClicks(song.play(from, length), nominal, name + ", (b) metronome off and on");
 
     // (c) Each sound.
-    for (const auto sound : {MetronomeSound::Wood, MetronomeSound::Bell, MetronomeSound::Classic}) {
+    for (const auto sound : {MetronomeSound::Wood, MetronomeSound::Click, MetronomeSound::Classic}) {
         require(song.op("transport.setMetronomeOptions", {{"sound", static_cast<int>(sound)}}),
                 "change the click sound");
         expectClicks(song.play(from, length), nominal,
@@ -317,6 +317,32 @@ void run(const fs::path &folder, bool withClip, std::int32_t latency = 0) {
 
 // A song with a frozen track and a fader drag held open (a live gesture preview): switching the
 // metronome off and on and changing its level reach the audio at once, not at some later edit.
+void metronomeRhythms(const fs::path &folder) {
+    Song song{};
+    song.path = folder / "rhythms.adi";
+    song.open(true);
+    require(song.op("transport.setMetronome", {{"on", true}}), "turn on the metronome");
+    constexpr std::array<std::int64_t, 10> steps{kBeat, kBar, kBar / 2, kBar / 3, kBar / 4,
+                                                kBar / 6, kBar / 8, kBar / 12, kBar / 16, kBar / 24};
+    for (std::size_t rhythm = 0; rhythm < steps.size(); ++rhythm) {
+        const auto saved = song.op("transport.setMetronomeOptions", {{"rhythm", rhythm}});
+        check(saved, "SC-582: the project accepts metronome rhythm " + std::to_string(rhythm));
+        if (!saved) continue;
+        const auto samples = song.play(0, kBar);
+        const auto step = steps[rhythm];
+        bool onGrid = true;
+        for (std::int64_t at = 0; at < kBar; at += step) {
+            const auto begin = samples.begin() + at;
+            onGrid = onGrid && std::any_of(begin, begin + 96, [](float v) { return std::abs(v) > .1f; });
+            onGrid = onGrid && std::abs(samples[static_cast<std::size_t>(at + step / 2)]) < .01f;
+        }
+        check(onGrid, "SC-582: rendered clicks follow metronome rhythm " + std::to_string(rhythm));
+    }
+    require(song.op("transport.setMetronomeOptions", {{"eighthNotes", true}}), "restore a legacy eighth-note selection");
+    const auto eighth = song.play(0, kBeat);
+    check(std::any_of(eighth.begin() + kBeat / 2, eighth.begin() + kBeat / 2 + 96,
+                      [](float v) { return std::abs(v) > .1f; }), "SC-582: the legacy eighth-note setting still plays eighths");
+}
 void frozenDuringGesture(const fs::path &folder) {
     const std::string name = "frozen track with a fader drag held";
     Song song;
@@ -367,6 +393,7 @@ int main() {
         run(folder.path(), true);
         // More than one callback of latency, as a look-ahead limiter on Main can have.
         run(folder.path(), true, 3000);
+        metronomeRhythms(folder.path());
         frozenDuringGesture(folder.path());
     } catch (const std::exception &error) {
         check(false, error.what());

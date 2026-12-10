@@ -463,6 +463,11 @@ SettingsPanel::SettingsPanel(settings::AppSettings &settingsStore,
     };
     rescanPlugins.setTooltip("Scans the plug-in folders again, in the background.");
     rescanPlugins.setColour(juce::TextButton::buttonColourId, look::button);
+    restoreWarnings.setColour(juce::TextButton::buttonColourId, look::button);
+    restoreWarnings.onClick = [this] {
+        if (const auto *prompt = settings::find("editing.importOptions"))
+            change(*prompt, "ask");
+    };
     rescanPlugins.onClick = [this] {
         if (onRescanPlugins) {
             const auto why = onRescanPlugins();
@@ -475,6 +480,7 @@ SettingsPanel::SettingsPanel(settings::AppSettings &settingsStore,
     for (auto *c : std::initializer_list<juce::Component *>{&search, &pageList, &scroll_, &defaults})
         addAndMakeVisible(c);
     addChildComponent(rescanPlugins);
+    addChildComponent(restoreWarnings);
     if (!pageNames_.empty())
         showPage(pageNames_.front());
 }
@@ -582,6 +588,7 @@ void SettingsPanel::showPage(const std::string &name) {
         }
     defaults.setEnabled(true);
     rescanPlugins.setVisible(name == "Plug-Ins" && onRescanPlugins != nullptr);
+    restoreWarnings.setVisible(name == "Display & Input");
     scroll_.setViewPosition(0, 0);
     layoutRows();
     pageList.reveal();
@@ -623,6 +630,7 @@ void SettingsPanel::find(const juce::String &query) {
     // Restoring defaults is a page's; the results are no page.
     defaults.setEnabled(false);
     rescanPlugins.setVisible(false);
+    restoreWarnings.setVisible(false);
     setHelp(rows_.empty() ? juce::String("Nothing matches.")
                           : juce::String(static_cast<int>(rows_.size())) +
                                 (rows_.size() == 1 ? " setting matches." : " settings match."));
@@ -759,6 +767,7 @@ void SettingsPanel::resized() {
                       std::max(0, page.getHeight() - 36 - kHelpHeight));
     defaults.setBounds(page.getRight() - 133, page.getBottom() - 27, 120, 18);
     rescanPlugins.setBounds(page.getRight() - 133 - 8 - 80, page.getBottom() - 27, 80, 18);
+    restoreWarnings.setBounds(page.getRight() - 133 - 8 - 204, page.getBottom() - 27, 204, 18);
     layoutRows();
 }
 void SettingsPanel::paint(juce::Graphics &g) {

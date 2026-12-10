@@ -978,7 +978,163 @@ void classicScopeValueControl(AppCommands &commands) {
               "typing amplitude commits the faceplate's linear gain once");
     }
 }
+void researchSignatureMenu(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string why;
+    auto doc = ProjectDocument::open(dir / "signature-menu.adi", true, {}, why);
+    check(doc != nullptr, "SC-573: open project for time signature menu");
+    if (!doc) return;
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(), "signatures");
+    root.afterEdit = [&] { doc->synchronise(); };
+    const auto beat = textproj::kPPQ, first = 3 * beat, next = 9 * beat;
+    check(root.insertMeter(first, "3/4") && root.insertMeter(next, "7/8"), "SC-573: insert two time signature changes");
+    root.frame();
+    auto &arr = root.arrangement;
+    arr.selectedMeter = first;
+    std::vector<juce::String> titles;
+    const auto markerMenu = arr.scrub.menu(first);
+    for (juce::PopupMenu::MenuItemIterator item(markerMenu); item.next();)
+        if (!item.getItem().isSeparator) titles.push_back(item.getItem().text);
+    check(titles == std::vector<juce::String>{"Edit Time Signature", "Delete", "Delete All Time Signature Changes",
+              "Delete Fragmentary Bar Time", "Complete Fragmentary Bar (Insert Time)", "Loop to Next Time Signature Change",
+              "Select to Next Time Signature Change"}, "SC-573: a marker has the measured menu in order");
+    const auto action = [&](const juce::String &name, bool run) {
+        arr.selectedMeter = first;
+        auto menu = arr.scrub.menu(first);
+        for (juce::PopupMenu::MenuItemIterator item(menu); item.next();)
+            if (item.getItem().text == name && item.getItem().isEnabled && item.getItem().action) {
+                if (run) item.getItem().action();
+                return true;
+            }
+        return false;
+    };
+    check(action("Delete Fragmentary Bar Time", false) && action("Complete Fragmentary Bar (Insert Time)", false),
+          "SC-573: both repairs belong on the marker that shortened the preceding bar");
+    check(action("Complete Fragmentary Bar (Insert Time)", true) && root.current()->meters[1].start_ticks == 4 * beat &&
+              root.command(AppCommands::Undo) && root.current()->meters[1].start_ticks == first,
+          "SC-573: completing the preceding bar from its ending marker shifts the change by one beat");
+    const auto oldLoop = loopOf(root.current()->transport);
+    check(action("Select to Next Time Signature Change", true) && arr.geometry.selection.start == first &&
+              arr.geometry.selection.end == next && loopOf(root.current()->transport) == oldLoop,
+          "SC-573: select the time from the marker to the next without moving the loop");
+    check(action("Loop to Next Time Signature Change", true) && root.current()->transport.loopEnabled &&
+              loopOf(root.current()->transport) == LoopRange{first, next},
+          "SC-573: loop from the selected marker to the next signature");
+    const auto before = doc->ops().nextUndo();
+    check(action("Delete All Time Signature Changes", true) && root.current()->meters.size() == 1 &&
+              root.current()->meters.front().start_ticks == 0 && doc->ops().nextUndo()->txnId != before->txnId &&
+              root.command(AppCommands::Undo) && root.current()->meters.size() == 3 &&
+              doc->ops().nextUndo()->txnId == before->txnId,
+          "SC-573: Delete All keeps the initial meter and one Undo restores both markers");
+}
+
+void researchReturnClipMove(AppCommands &commands, const std::filesystem::path &dir) {
+    StoreError error{};
+    auto store = Store::createEmpty(dir / "return-clip-move.adi", error);
+    check(store != nullptr, "SC-575: open project for a return drop");
+    if (!store) return;
+    auto &db = store->db();
+    db.exec("INSERT INTO project(id,name) VALUES(1,'Clip move')");
+    engine::ProjectView view;
+    view.refresh(*store);
+    OpSubmitter ops(*store, view);
+    TransportMailbox clock;
+    ViewStateStore views(*store);
+    SessionState state(*store);
+    std::vector<OpRequest> fixture;
+    const auto add = [&](const char *type, Payload payload) {
+        OpRequest op;
+        op.opType = type;
+        op.payload = std::move(payload);
+        op.label = "Create clip move fixture";
+        fixture.push_back(std::move(op));
+    };
+    for (const auto &[id, kind] : {std::pair{1, "audio"}, {2, "group"}, {3, "return"}, {4, "master"}})
+        add("track.create", {{"id", id}, {"kind", kind}, {"index", id - 1}, {"name", kind}});
+    const auto bar = textproj::kWhole;
+    add("clip.create", {{"id", 11}, {"track", 1}, {"kind", "audio"}, {"name", "Audio clip"}, {"pos", bar}, {"length", bar}});
+    if (!ops.submit(std::move(fixture)).ok) { check(false, "SC-575: seed clip and destination lanes"); return; }
+    AdiRootComponent root(view, ops, clock, commands, views, state, "return-clip");
+    root.setSize(1200, 720);
+    auto &arr = root.arrangement;
+    auto &geo = arr.geometry;
+    for (int id = 1; id <= 4; ++id) geo.resizeTrack(id, 48);
+    root.mark(DirtySet::All);
+    root.frame();
+    if (!root.state().foldedGroups.contains(2)) arr.toggleFold(2);
+    geo.grid.fixed = geo.grid.snap = true;
+    geo.grid.fixedQuarters = 4;
+    const auto from = juce::Point<float>{static_cast<float>(geo.x(bar)) + 6.f, static_cast<float>(laneTop(root, 1) + 5)};
+    const auto end = [&](int id) { return juce::Point<float>{static_cast<float>(geo.x(2 * bar)) + 6.f, static_cast<float>(laneTop(root, id) + 5)}; };
+    const auto move = [&](int id, juce::ModifierKeys mods, std::optional<juce::ModifierKeys> release = {}) {
+        arr.canvas.mouseDown(pressAt(arr.canvas, from));
+        arr.canvas.mouseDrag(dragAt(arr.canvas, from, end(id), mods));
+        arr.canvas.mouseUp(dragAt(arr.canvas, from, end(id), release.value_or(mods)));
+        root.frame();
+    };
+    const auto before = ops.nextUndo()->txnId;
+    const auto unchanged = [&] { return ops.nextUndo()->txnId == before && db.execAndGet("SELECT count(*) FROM tracks").getInt() == 4 &&
+                                        db.execAndGet("SELECT pos_ticks FROM clips WHERE id=11").getInt64() == bar; };
+    const auto restore = [&] { if (ops.nextUndo()->txnId != before) root.command(AppCommands::Undo); root.frame(); };
+#if JUCE_MAC
+    const juce::ModifierKeys copyKey{juce::ModifierKeys::altModifier};
+#else
+    const juce::ModifierKeys copyKey{juce::ModifierKeys::ctrlModifier};
+#endif
+    move(3, copyKey);
+    check(unchanged(), "SC-575: Ctrl-copy onto a return makes no clip and no history entry");
+    restore();
+    move(3, {}, copyKey);
+    check(unchanged(), "SC-575: holding the copy modifier at release still refuses the return drop");
+    restore();
+    move(2, {});
+    check(unchanged(), "SC-575: a clip dragged onto a folded group stays at its original time and track");
+    restore();
+    for (int target : {2, 3}) {
+        arr.canvas.filesDropped({"Audio.wav"}, static_cast<int>(end(target).x), static_cast<int>(end(target).y));
+        check(unchanged() && root.error().find("audio track") != std::string::npos,
+              "SC-575: an audio file is refused on a folded group and on a return before import");
+    }
+    move(3, {});
+    check(db.execAndGet("SELECT count(*) FROM tracks").getInt() == 5 &&
+              db.execAndGet("SELECT kind FROM tracks WHERE id=(SELECT track_id FROM clips WHERE id=11)").getString() == "audio" &&
+              db.execAndGet("SELECT track_id FROM clips WHERE id=11").getInt64() != 1 &&
+              db.execAndGet("SELECT pos_ticks FROM clips WHERE id=11").getInt64() == 2 * bar &&
+              geo.selection.clip == 11 && ops.nextUndo()->txnId != before && root.command(AppCommands::Undo) && unchanged(),
+          "SC-575: a plain move onto a return creates an audio track, selects its clip and undoes in one step");
+}
+
+void researchRestoreWarnings(const std::filesystem::path &dir) {
+    std::string why;
+    const auto file = dir / "restore-warnings.json";
+    settings::AppSettings profile(appdata::App::Daw, file);
+    ImportChoices remembered;
+    remembered.warp = false;
+    remembered.copyIn = true;
+    check(keepImportChoices(profile, remembered, why, 0, true) && !importAsks(profile),
+          "SC-665: Don't Show Again suppresses the real import prompt");
+    SettingsPanel panel(profile);
+    panel.setSize(640, 640);
+    panel.showPage("Display & Input");
+    const auto find = [](const auto &self, juce::Component &component) -> juce::Button * {
+        if (auto *button = dynamic_cast<juce::Button *>(&component);
+            button && button->getButtonText() == "Restore \"Don't Show Again\" Warnings") return button;
+        for (int i = 0; i < component.getNumChildComponents(); ++i)
+            if (auto *found = self(self, *component.getChildComponent(i))) return found;
+        return nullptr;
+    };
+    auto *button = find(find, panel);
+    check(button && button->isVisible() && button->getWidth() > 0, "SC-665: Display & Input offers Restore Don't Show Again Warnings");
+    if (button && button->onClick) button->onClick();
+    settings::AppSettings reopened(appdata::App::Daw, file);
+    check(importAsks(profile) && importAsks(reopened) && reopened.get("record.importAutoWarp") == false &&
+              reopened.get("files.copyImportedMedia") == "always",
+          "SC-665: restoring warnings persists and keeps the chosen warp and media copy settings");
+    panel.showPage("Audio");
+    check(!button || !button->isVisible(), "SC-665: the warning action belongs to Display & Input");
+}
+
 void keyboardTimelineZoom(AppCommands &commands, const std::filesystem::path &dir) {
+    researchSignatureMenu(commands, dir);
     std::string error;
     auto document = ProjectDocument::open(dir / "keyboard-zoom.adi", true, {}, error);
     check(document != nullptr, "a project for stepped Arrangement zoom");
@@ -2897,6 +3053,90 @@ void groupCommandContext(AppCommands &commands, const std::filesystem::path &dir
     }
 }
 // SC-73: exercise the real field handlers on a peerless root.
+void controlBarFeedback(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "control-feedback-settings.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "control-feedback.adi", true, {}, error);
+    check(document != nullptr, "a project for the Control Bar");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "control-feedback");
+    root.setSize(1440, 900);
+    root.frame();
+    auto &bar = root.transport;
+    const auto find = [](const juce::PopupMenu &menu, const char *label) {
+        for (juce::PopupMenu::MenuItemIterator entry(menu, true); entry.next();)
+            if (entry.getItem().text == label) return entry.getItem();
+        return juce::PopupMenu::Item{};
+    };
+    const auto metronome = bar.metronomeMenu();
+    const auto click = find(metronome, "Click");
+    if (click.action) click.action();
+    root.frame();
+    check(click.action && find(bar.metronomeMenu(), "Click").isTicked && find(metronome, "Bell").text.isEmpty(),
+          "SC-582: the metronome offers Click alongside Classic and Wood");
+    for (const char *rhythm : {"Auto", "1 Bar", "1/2", "1/2T", "1/4", "1/4T", "1/8", "1/8T", "1/16", "1/16T"}) {
+        const auto choices = find(bar.metronomeMenu(), "Rhythm");
+        const auto pick = find(*choices.subMenu, rhythm);
+        if (pick.action) pick.action();
+        root.frame();
+        const auto updated = find(bar.metronomeMenu(), "Rhythm");
+        check(pick.action && find(*updated.subMenu, rhythm).isTicked, "SC-582: the chosen rhythm is ticked");
+    }
+    const auto paint = [](juce::Component &c) { return c.createComponentSnapshot(c.getLocalBounds()); };
+    const auto centre = [](const juce::Image &image) { return image.getPixelAt(image.getWidth()/2, image.getHeight()/2); };
+    engine::Transport driver;
+    driver.countIn(128);
+    document->mailbox().publish(driver, {-1, 2, 1});
+    root.frame();
+    const auto field = paint(bar.position);
+    const auto fill = field.getPixelAt(2, 2);
+    bool blueDigits = false;
+    for (int y = 1; y + 1 < field.getHeight(); ++y)
+        for (int x = 3; x + 3 < field.getWidth(); ++x) {
+            const auto c = field.getPixelAt(x, y);
+            blueDigits |= c.getBlue() > c.getGreen() + 10 && c.getGreen() < 100 && c.getRed() < 65;
+        }
+    check(fill.getGreen() > fill.getRed() + 45 && fill.getBlue() > fill.getRed() + 35 && blueDigits,
+          "SC-591: the Count-In position has a teal background and dark blue digits");
+    const auto on = centre(paint(bar.play));
+    document->mailbox().publish(driver, {-1, 2, 3});
+    root.frame();
+    const auto off = centre(paint(bar.play));
+    check(on.getGreen() > on.getRed() + 25 && on != off, "SC-591: Play pulses green with the Count-In beat");
+    driver.play(false);
+    document->mailbox().publish(driver, {});
+    root.frame();
+    check(paint(bar.position).getPixelAt(2, 2) != fill, "SC-591: the position field returns to its usual colour");
+    juce::PopupMenu cpu;
+    bar.onCpuMenu = [&](juce::PopupMenu menu) { cpu = std::move(menu); };
+    bar.setCpuLoad(TransportBar::CpuLoad{1.3f, .2f, true});
+    bar.cpu.onClick();
+    const auto warn = find(cpu, "Warn on Current CPU Overload");
+    check(warn.action && !warn.isTicked && !bar.cpu.overloadLed, "SC-669: new installations do not warn about current overload");
+    if (warn.action) warn.action();
+    settings::AppSettings reopened(appdata::App::Daw, dir / "control-feedback-settings.json");
+    check(reopened.get("audio.warnOnCurrentCpuOverload") == true, "SC-669: the overload preference survives reopening");
+    bar.setCpuLoad(TransportBar::CpuLoad{1.3f, .2f, true});
+    check(bar.cpu.overloadLed, "SC-669: enabling the warning shows a current overload");
+    bar.setCpuLoad(TransportBar::CpuLoad{.2f, .1f, false});
+    check(!bar.cpu.overloadLed, "SC-669: the warning clears when the current load is normal");
+    bar.cpu.onClick();
+    const auto meterOff = find(cpu, "Off");
+    if (meterOff.action) meterOff.action();
+    bar.setCpuLoad(TransportBar::CpuLoad{1.3f, .2f, true});
+    check(!bar.cpu.overloadLed, "SC-669: the disabled meter does not light the overload indicator");
+    bool configured = false, engineToggled = false;
+    root.openAudioSettings = [&] { configured = true; };
+    root.applicationCommand = [&](int id) { engineToggled = id == AppCommands::AudioEngine; return engineToggled; };
+    bar.cpu.onClick();
+    for (const char *title : {"Audio Engine On", "Configure Audio"}) {
+        const auto item = find(cpu, title);
+        if (item.action) item.action();
+    }
+    check(configured && engineToggled, "SC-669: the CPU menu reaches Audio Engine On and Configure Audio");
+}
 void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError error{};
     auto store = Store::createEmpty(dir / "control-bar-adjustments.adi", error);
@@ -5432,6 +5672,65 @@ void browserPreview(const std::filesystem::path &dir) {
 // build cannot load is dimmed and says why; double-click or Enter loads onto the selected track in
 // front of the device chosen in the strip; a drag drops onto a lane's track or into the chain; each
 // load is one undo step, the reference and the chain made in it.
+void browserDefaultPresetStatus(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-default.adi", true, test::knobsLoader("cutoff", "clap"), error);
+    if (!document) { check(false, "open the Browser default preset project"); return; }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "device defaults");
+    root.attachTrackRendering(*document);
+    const auto library = dir / "Device Library";
+    document->devicePresetLibrary = [&] { return library; };
+    root.loadPlugin = [&](rows::PluginRef ref, std::int64_t track, std::optional<std::int64_t> before, bool) {
+        return document->loadPlugin(ref, track, before);
+    };
+    root.setSize(1280, 720);
+    root.frame();
+    root.arrangement.geometry.selection.track = 4;
+    PluginScan scan;
+    scan.phase = PluginScan::Phase::Done;
+    scan.listed = 1;
+    PluginEntry plugin;
+    plugin.format = "clap";
+    plugin.uid = test::kKnobsUid;
+    plugin.name = "Test Knobs";
+    plugin.kind = PluginEntry::Kind::Effect;
+    plugin.vendor = "Test Vendor";
+    scan.listing.plugins.push_back(plugin);
+    root.browser.setPluginScan(scan);
+    const auto place = std::ranges::find(root.browser.sidebar(), juce::String("Plug-Ins"), &BrowserPanel::Entry::name);
+    if (place == root.browser.sidebar().end()) { check(false, "the Browser has a Plug-Ins section"); return; }
+    root.browser.choose(static_cast<int>(place - root.browser.sidebar().begin()));
+    const auto openGroup = [&](const std::string &key) {
+        const auto &rows = root.browser.rows();
+        const auto row = std::ranges::find(rows, key, &BrowserPanel::Row::group);
+        return row != rows.end() && (row->folderOpen || root.browser.load(static_cast<int>(row - rows.begin())));
+    };
+    check(openGroup("format:clap") && openGroup("vendor:clap\nTest Vendor"), "open the plug-in's format and vendor");
+    const auto load = [&] {
+        const auto &rows = root.browser.rows();
+        const auto row = std::ranges::find_if(rows, [&](const BrowserPanel::Row &item) {
+            return item.plugin && item.plugin->uid == plugin.uid;
+        });
+        return row != rows.end() && root.browser.load(static_cast<int>(row - rows.begin()));
+    };
+    const auto &devices = document->session().model().devices;
+    const auto before = devices.size();
+    check(load() && devices.size() == before + 1, "the Browser inserts the factory device");
+    check(root.error() == "Using Default Preset Test Knobs.",
+          "a Browser plug-in load names its factory default in the Status Bar");
+    preset::Preset saved;
+    saved.device = {plugin.format, plugin.uid, {}};
+    saved.deviceName = plugin.name;
+    saved.name = "Warm Knobs";
+    (void)preset::writeDefault(library, saved);
+    check(load() && devices.size() == before + 2 &&
+              std::ranges::any_of(devices, [](const rows::Device &device) { return device.presetName == "Warm Knobs"; }),
+          "the Browser inserts a second device with the saved default applied");
+    check(root.error() == "Using Default Preset Warm Knobs.",
+          "a Browser plug-in load names the actual applied User Library default");
+}
+
 void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "browser-devices.adi", true, {}, error);
@@ -6324,8 +6623,8 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     refresh();
 #if ADI_WITH_PD
     root.say("Earlier device insertion was refused.");
-    check(browser.load(find("Auto Filter")) && root.error().empty(),
-          "a successful built-in insertion clears the earlier refusal from the Status Bar");
+    check(browser.load(find("Auto Filter")) && root.error() == "Using Default Preset Auto Filter.",
+          "a successful built-in insertion identifies its default preset in the Status Bar");
     refresh();
     check(chainOf(4) == std::vector<std::string>{"Auto Filter"} && chains(4) == 1 &&
               document->ops().nextUndo() && document->ops().nextUndo()->label == "Insert Auto Filter",
@@ -17615,6 +17914,7 @@ void movedAudioSelection(AppCommands &commands, const std::filesystem::path &dir
     commands.detach(root);
 }
 void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
+    researchReturnClipMove(commands, dir);
     StoreError err{};
     auto store = Store::createEmpty(dir / "clip-to-new-track.adi", err);
     check(store != nullptr, "SC-189: a project for dragging a clip below the tracks");
@@ -27010,8 +27310,8 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     metronome.mouseUp(pressAt(metronome, glyph));
     check(menuPresses == 2 && !stored().metronome, "SC-21: arrow and context presses open the menu without toggling");
     metronome.onDropdown = std::move(openMenu);
-    const auto menuItem = [](const juce::PopupMenu &menu, const char *label) {
-        for (juce::PopupMenu::MenuItemIterator it(menu, true); it.next();)
+    const auto menuItem = [](const juce::PopupMenu &menu, const char *label, bool recursive = true) {
+        for (juce::PopupMenu::MenuItemIterator it(menu, recursive); it.next();)
             if (it.getItem().text == label)
                 return it.getItem();
         return juce::PopupMenu::Item{};
@@ -27031,10 +27331,10 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
         check(menuItem(bar.metronomeMenu(), label).isTicked, "SC-256: the saved option is ticked on reopening the menu");
     }
     const auto options = stored().metronomeOptions;
-    check(options.recordingOnly && options.eighthNotes && options.sound == MetronomeSound::Wood,
+    check(options.recordingOnly && options.rhythm == MetronomeRhythm::Eighth && options.sound == MetronomeSound::Wood,
           "SC-256: menu selections persist in the project");
     for (const auto &[label, bars] : countIns) {
-        const auto item = menuItem(bar.metronomeMenu(), label);
+        const auto item = menuItem(bar.metronomeMenu(), label, false);
         check(item.isEnabled && item.action, "SC-21: the count-in choice can be invoked");
         if (!item.action)
             continue;
@@ -27043,7 +27343,7 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
         const auto updated = bar.metronomeMenu();
         bool ticksMatch = true;
         for (const auto &[other, expected] : countIns)
-            ticksMatch = ticksMatch && menuItem(updated, other).isTicked == (bars == expected);
+            ticksMatch = ticksMatch && menuItem(updated, other, false).isTicked == (bars == expected);
         check(stored().countInBars == bars && root.reader().transport().countInBars == bars && ticksMatch,
               "SC-21: the count-in is saved, presented, and ticked on reopening the menu");
     }
@@ -27465,7 +27765,7 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     };
     const auto shortBarMenu = menuAt(shortBar + q / 4);
     check(!menuItem(shortBarMenu, "1/8").isEnabled && !menuItem(shortBarMenu, "1/8").isTicked &&
-              menuItem(shortBarMenu, "Auto").isTicked && stored().metronomeOptions.eighthNotes,
+              menuItem(shortBarMenu, "Auto").isTicked && stored().metronomeOptions.rhythm == MetronomeRhythm::Eighth,
           "SC-256: the menu shows effective Auto in 3/16 and retains the saved eighth-note rhythm");
     const auto regularBarMenu = menuAt(regularBar + q / 4);
     check(menuItem(regularBarMenu, "1/8").isEnabled && menuItem(regularBarMenu, "1/8").isTicked &&
@@ -40002,6 +40302,7 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
     }
 }
 void appearanceSettingsView(settings::AppSettings &settings, AppCommands &commands, const std::filesystem::path &dir) {
+    researchRestoreWarnings(dir);
     const auto oldTheme = settings.get("lookfeel.theme");
     const auto oldDensity = settings.get("lookfeel.density");
     std::string error;
@@ -41705,6 +42006,7 @@ int main(int argc, char **argv) {
         trace("arrangementRulerNavigation", [&] { arrangementRulerNavigation(temp.path()); });
         trace("liveParity", [&] { liveParity(commands, temp.path(), false); });
         trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
+        trace("controlBarFeedback", [&] { controlBarFeedback(temp.path()); });
         trace("undoRedoControlBar", [&] { undoRedoControlBar(temp.path()); });
         trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
         trace("anchoredTrackResize", [&] { anchoredTrackResize(commands, temp.path()); });
@@ -41793,7 +42095,7 @@ int main(int argc, char **argv) {
             ticked.clear();
             for (juce::PopupMenu::MenuItemIterator entry(menu); entry.next();) {
                 const auto &item = entry.getItem();
-                if (item.isTicked)
+                if (item.isTicked && (item.text == "Average" || item.text == "Current" || item.text == "Off"))
                     ticked = item.text;
                 if (item.text == chosen && item.action)
                     item.action();
@@ -41804,18 +42106,19 @@ int main(int argc, char **argv) {
         check(menus == 1 && ticked == "Average" && bar.cpu.text == "68 %",
               "the CPU field opens a menu with the current mode ticked, and Current shows the latest callback");
         bar.setCpuLoad(Load{1.25f, 1.13f, true});
-        check(bar.cpu.text == "125 %" && bar.cpu.overloadLed,
-              "the latest callback can exceed 100 percent and lights the overload warning");
-        bar.setCpuLoad(Load{.54f, .60f, false});
-        check(bar.cpu.overloadLed, "the warning remains visible after the load drops");
-        chosen = "Clear Overload Warning";
+        check(bar.cpu.text == "125 %" && !bar.cpu.overloadLed,
+              "the latest callback can exceed 100 percent with overload warnings off");
+        chosen = "Warn on Current CPU Overload";
         bar.cpu.onClick();
-        check(ticked == "Current" && !bar.cpu.overloadLed, "the CPU menu clears an acknowledged overload");
+        bar.setCpuLoad(Load{1.25f, 1.13f, true});
+        check(bar.cpu.overloadLed, "the current missed deadline lights the enabled warning");
+        bar.setCpuLoad(Load{.54f, .60f, false});
+        check(!bar.cpu.overloadLed, "the current load is normal again");
         chosen = "Off";
         bar.cpu.onClick();
         bar.setCpuLoad(Load{.71f, .64f, true});
-        check(bar.cpu.text.isEmpty() && bar.cpu.overloadLed,
-              "Off hides the number and an overrun between timer ticks still lights the warning");
+        check(bar.cpu.text.isEmpty() && !bar.cpu.overloadLed,
+              "Off hides the number and its warning when a buffer misses its deadline");
         bar.setCpuLoad(Load{.34f, .42f, false, true});
         check(bar.cpu.text.isEmpty() && !bar.cpu.overloadLed, "a quick device restart clears the former device's warning");
         chosen = "Average";
@@ -45913,6 +46216,7 @@ int main(int argc, char **argv) {
     trace("missingCueOutputStatus", [&] { missingCueOutputStatus(commands, temp.path()); });
     trace("liveParity", [&] { liveParity(commands, temp.path(), write); });
     trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
+    trace("controlBarFeedback", [&] { controlBarFeedback(temp.path()); });
     trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
     trace("anchoredTrackResize", [&] { anchoredTrackResize(commands, temp.path()); });
     trace("groupTracks", [&] { groupTracks(commands, temp.path()); });
@@ -45991,6 +46295,7 @@ int main(int argc, char **argv) {
     trace("midiFileDrop", [&] { midiFileDrop(commands, temp.path()); });
     trace("importPrompt", [&] { importPrompt(commands, settings, temp.path()); });
     trace("plainDropReadsOffTheWindow", [&] { plainDropReadsOffTheWindow(commands, settings, temp.path()); });
+    trace("browserDefaultPresetStatus", [&] { browserDefaultPresetStatus(commands, temp.path()); });
     trace("browserDevices", [&] { browserDevices(commands, temp.path()); });
     trace("browserRoster", [&] { browserRoster(commands, temp.path()); });
     trace("browserStarterDrums", [&] { browserStarterDrums(commands, temp.path()); });

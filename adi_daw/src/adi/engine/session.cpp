@@ -57,7 +57,7 @@ constexpr double kMetronomeLongestDecay = 2.0; // multiplier at the top of the l
 std::atomic<std::uint64_t> nextLaunchIncarnation{1};
 
 double clickDecay(const MetronomeOptions& click, double rate) noexcept {
-    const double seconds = click.sound == MetronomeSound::Wood ? 0.002 : click.sound == MetronomeSound::Bell ? 0.016 : 0.004;
+    const double seconds = click.sound == MetronomeSound::Wood ? 0.002 : click.sound == MetronomeSound::Click ? 0.0015 : 0.004;
     const double boost = std::max(0., click.levelDb - kMetronomeDecayBoostStartDb) /
                          (kMetronomeMaxLevelDb - kMetronomeDecayBoostStartDb);
     const double duration = seconds * (1. + boost * (kMetronomeLongestDecay - 1.));
@@ -5135,7 +5135,7 @@ void Session::triggerClick(bool accent, const TimingView& timing) noexcept {
     clickEnvelope_ = clickVoice_.amplitude;
     switch (clickVoice_.sound) {
     case MetronomeSound::Wood: clickFrequency_ = accent ? 1200 : 690; break;
-    case MetronomeSound::Bell: clickFrequency_ = accent ? 1280 : 960; break;
+    case MetronomeSound::Click: clickFrequency_ = accent ? 2400 : 1600; break;
     case MetronomeSound::Classic: clickFrequency_ = accent ? 1760 : 880; break;
     }
 }
@@ -5144,7 +5144,7 @@ double Session::nextClickSample(double rate) noexcept {
     double shape = fundamental;
     if (clickVoice_.sound == MetronomeSound::Wood)
         shape = 0.6 * fundamental - 0.4 * std::sin(3 * clickPhase_);
-    else if (clickVoice_.sound == MetronomeSound::Bell)
+    else if (clickVoice_.sound == MetronomeSound::Click)
         shape = 0.65 * fundamental + 0.25 * std::sin(2 * clickPhase_) + 0.1 * std::sin(3 * clickPhase_);
     clickPhase_ += 2 * std::numbers::pi * clickFrequency_ / rate;
     if (clickPhase_ >= 2 * std::numbers::pi)
@@ -5256,8 +5256,9 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
             const auto signatureBeat = textproj::kWhole / meter.denominator;
             const auto barTicks = signatureBeat * meter.numerator;
             const auto barStart = tick - (tick - meter.posTicks) % barTicks;
-            const auto interval = options.eighthNotes && metronomeEighthNotesFit(barTicks)
-                ? kMetronomeEighthNoteTicks : signatureBeat;
+            const auto selected = metronomeDivisions[static_cast<std::size_t>(options.rhythm)].ticks;
+            const auto interval = options.rhythm == MetronomeRhythm::Bar ? barTicks :
+                selected > 0 && metronomeRhythmFits(options.rhythm, barTicks) ? selected : signatureBeat;
             beatTick = tick - (tick - barStart) % interval;
             accented = beatTick == barStart;
             boundary = tempo.ticksToSeconds(beatTick) * rate;

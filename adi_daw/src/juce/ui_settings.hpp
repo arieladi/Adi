@@ -123,6 +123,7 @@ class SettingsPanel final : public juce::Component, private juce::ComponentListe
     juce::TextEditor search;
     SettingsPageList pageList{*this};
     juce::TextButton defaults{"Restore Defaults"};
+    juce::TextButton restoreWarnings{"Restore \"Don't Show Again\" Warnings"};
     // SC-162: Restore Defaults asks first, for it cannot be undone. The button calls `onAskRestoreDefaults`
     // with the page and the reset to run on yes, when set (the tests' seam); otherwise it shows the question.
     std::function<void(const std::string &page, std::function<void()> restore)> onAskRestoreDefaults;

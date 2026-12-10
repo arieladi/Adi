@@ -21,9 +21,12 @@ TransportSettings readTransportSettings(const Store& store) {
                 if (const auto item = value.find("recordingOnly"); item != value.end() && item->is_boolean())
                     result.metronomeOptions.recordingOnly = item->get<bool>();
                 if (const auto item = value.find("eighthNotes"); item != value.end() && item->is_boolean())
-                    result.metronomeOptions.eighthNotes = item->get<bool>();
+                    result.metronomeOptions.rhythm = item->get<bool>() ? MetronomeRhythm::Eighth : MetronomeRhythm::Auto;
+                if (const auto item = value.find("rhythm"); item != value.end() && item->is_number_integer() &&
+                    *item >= 0 && *item <= static_cast<int>(MetronomeRhythm::SixteenthTriplet))
+                    result.metronomeOptions.rhythm = static_cast<MetronomeRhythm>(item->get<int>());
                 if (const auto item = value.find("sound"); item != value.end() && item->is_number_integer() &&
-                    *item >= 0 && *item <= static_cast<int>(MetronomeSound::Bell))
+                    *item >= 0 && *item <= static_cast<int>(MetronomeSound::Click))
                     result.metronomeOptions.sound = static_cast<MetronomeSound>(item->get<int>());
                 if (const auto item = value.find("levelDb"); item != value.end() && item->is_number()) {
                     const auto levelDb = item->get<double>();

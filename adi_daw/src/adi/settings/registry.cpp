@@ -903,6 +903,8 @@ std::vector<Setting> build() {
                        "automatic switching; a driver that grants less still runs and is shown "
                        "as granted (ADR-0145 d5). Default 512 (ADR-0203).",
                        {64, 128, 256, 512, 1024, 2048, 4096}, 512));
+    r.push_back(make("audio.warnOnCurrentCpuOverload", Type::Bool, "", "Warn on Current CPU Overload",
+                     "Show the CPU meter's warning while audio processing exceeds the buffer deadline.", false));
     r.push_back(choice(kGraphWorkersKey, "", "Graph workers",
                        "Auto enables workers for device buffers of 1024 samples or more. "
                        "Off keeps graph processing serial (ADR-0248 d6).",

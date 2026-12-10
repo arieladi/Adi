@@ -1310,7 +1310,7 @@ bool transportMetronomeOptions(OpContext &c, const Payload &p, std::string &erro
     }
     const auto options = readTransportSettings(c.store).metronomeOptions;
     const auto sound = p.value("sound", static_cast<std::int64_t>(options.sound));
-    if (sound < 0 || sound > static_cast<std::int64_t>(MetronomeSound::Bell)) {
+    if (sound < 0 || sound > static_cast<std::int64_t>(MetronomeSound::Click)) {
         error = "Choose a supported metronome sound";
         return false;
     }
@@ -1319,8 +1319,16 @@ bool transportMetronomeOptions(OpContext &c, const Payload &p, std::string &erro
         error = "Metronome level must be between -70 and +12 dB";
         return false;
     }
+    auto previous = options.rhythm;
+    if (const auto eighth = p.find("eighthNotes"); eighth != p.end())
+        previous = eighth->get<bool>() ? MetronomeRhythm::Eighth : MetronomeRhythm::Auto;
+    const auto rhythm = p.value("rhythm", static_cast<std::int64_t>(previous));
+    if (rhythm < 0 || rhythm > static_cast<std::int64_t>(MetronomeRhythm::SixteenthTriplet)) {
+        error = "Choose a supported metronome rhythm";
+        return false;
+    }
     const Payload value{{"recordingOnly", p.value("recordingOnly", options.recordingOnly)},
-                        {"eighthNotes", p.value("eighthNotes", options.eighthNotes)},
+                        {"rhythm", rhythm}, {"eighthNotes", rhythm == static_cast<int>(MetronomeRhythm::Eighth)},
                         {"sound", sound},
                         {"levelDb", levelDb}};
     SQLite::Statement set(
@@ -1569,6 +1577,7 @@ constexpr Field kFTransportSeek[] = {{"pos", FieldType::Int, true}};
 constexpr Field kFTransportFlag[] = {{"on", FieldType::Bool, true}};
 constexpr Field kFMetronomeOptions[] = {{"recordingOnly", FieldType::Bool, false},
                                         {"eighthNotes", FieldType::Bool, false},
+                                        {"rhythm", FieldType::Int, false},
                                         {"sound", FieldType::Int, false},
                                         {"levelDb", FieldType::Real, false}};
 constexpr Field kFMetronomeLevel[] = {{"levelDb", FieldType::Real, true}};

@@ -56,9 +56,11 @@ class BarItem : public juce::Button {
     // show one "when the Arrangement contains time signature changes").
     bool automationLed = false;
     bool overloadLed = false;
+    void setCountInPulse(bool counting, bool downbeat);
 
   private:
     bool ring_ = false;
+    bool countIn_ = false, pulse_ = false;
     bool dropdownPress_ = false;
 };
 // A numeric field keeps its typed entry and lets the digits be adjusted independently.
@@ -106,7 +108,7 @@ class TransportBar final : public juce::Component {
         bool missedDeadline = false, deviceReset = false;
     };
     // The application supplies a sample at its message-thread timer rate.
-    void setCpuLoad(std::optional<CpuLoad>);
+    void setCpuLoad(std::optional<CpuLoad>, bool audioEngineOn = true);
     std::function<void(juce::PopupMenu)> onCpuMenu;
     // Navigate's Control Bar (§41.4.1.1): the focus returns to the control that last had it.
     void focus();
@@ -172,6 +174,7 @@ class TransportBar final : public juce::Component {
     CpuMode cpuMode_ = CpuMode::Average;
     std::optional<CpuLoad> cpuLoad_;
     int shownCpuPercent_ = -1;
+    bool audioEngineOn_ = false;
     void refreshCpuMeter();
     void setCpuOverload(bool);
     juce::PopupMenu cpuMenu();
