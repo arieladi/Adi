@@ -462,11 +462,11 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
             add("track.setMonitorMode", {{"id", track}, {"mode", 0}});
 
         const auto contentFrames = contentEnd > 0
-            ? static_cast<std::int64_t>(std::min(std::ceil(contentEnd * rate), static_cast<long double>(frames)))
+            ? static_cast<std::int64_t>(std::min(std::ceil(contentEnd * static_cast<long double>(rate)), static_cast<long double>(frames)))
             : frames;
         const auto place = [&](std::int64_t id, const std::string &title, std::int64_t begin, std::int64_t end) {
             const auto nanos = [rate](std::int64_t frame) {
-                return std::llround(static_cast<long double>(frame) * 1'000'000'000.0L / rate);
+                return std::llround(static_cast<long double>(frame) * 1'000'000'000.0L / static_cast<long double>(rate));
             };
             edit::RowEdits placement(store.db());
             placement.set("clips", id, edit::defaultRow(store.db(), "clips",
