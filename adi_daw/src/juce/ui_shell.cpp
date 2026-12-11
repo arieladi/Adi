@@ -2047,11 +2047,13 @@ bool AdiRootComponent::loadDeviceWithStatus(std::string factoryName, const std::
         return false;
     if (!alive)
         return true;
-    // With no new device to name, a successful load still clears the earlier status, as before.
+    // With no new device to name, a successful load still clears an older status, as before; a word
+    // the load wrote itself (a plug-in kept as a bypassed placeholder says why) stays.
     const auto *added = trackRenderDocument_ ? newest() : nullptr;
     const auto *entry = added && added->id > before ? trackRenderDocument_->session().entryFor(added->id) : nullptr;
     if (!entry || entry->placeholder) {
-        say({});
+        if (error_ == previousMessage)
+            say({});
         return true;
     }
     if (!added->presetName.empty())

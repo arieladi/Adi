@@ -5743,6 +5743,7 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     UiPeerRoot surfacePeer;
     surfacePeer.setSize(1600, 1000);surfacePeer.addAndMakeVisible(root);
     surfacePeer.setVisible(true);surfacePeer.addToDesktop(0);
+    root.attachTrackRendering(*document); // as the application does, so a load can name its preset
     root.afterEdit = [&] { document->synchronise(); };
     root.devices.publication = [&] { return document->parameterFeed().current(); };
     root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
@@ -29173,7 +29174,8 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
             keys->keyPressed(escape, window);
         host.collect();
         root.frame();
-        check(host.contains(key5) && host.shown(key5), "SC-650: Escape reaching the plug-in editor leaves it open");
+        check(host.contains(key5) && host.shown(key5),
+              "SC-650: Escape reaching the plug-in editor leaves it open [P:7.5-floating#13]");
         host.close(key5);
         juce::Component dock, content;
         dock.addAndMakeVisible(content);

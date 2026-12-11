@@ -644,6 +644,17 @@ void functions(AppCommands &commands, const std::filesystem::path &directory) {
         allow = true;
         check(root.insertDevice(uid, 2, ordinary->id) && root.error().empty(),
               "a successful built-in insertion clears the earlier device status");
+        // A load that succeeds with a word of its own (a plug-in that did not load stays in the chain,
+        // bypassed, and the Status Bar says why) keeps that word; only an older one is cleared.
+        constexpr auto placeholder = "Fixture did not load; it stays in the chain, bypassed. Undo removes it.";
+        root.loadBuiltin = [&](const std::string &device, std::int64_t track, std::optional<std::int64_t> before) {
+            if (device != uid || track != 2 || before != ordinary->id) return false;
+            root.say(placeholder);
+            return true;
+        };
+        root.say(oldRefusal);
+        check(root.insertDevice(uid, 2, ordinary->id) && root.error() == placeholder,
+              "a load that stays as a placeholder keeps its own reason in the Status Bar");
         root.loadBuiltin = {};
 
         strip.holdsCopy = [] { return true; };
