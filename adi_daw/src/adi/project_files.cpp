@@ -352,8 +352,12 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
         std::error_code aliasError,folderError;
         const auto physical=fs::weakly_canonical(primary,aliasError);
         const auto physicalFolder=fs::weakly_canonical(newFolder,folderError);
-        const auto relative=(aliasError?primary:physical).lexically_relative(folderError?newFolder:physicalFolder);
+        const auto canonicalPrimary=aliasError?primary:physical;
+        const auto relative=canonicalPrimary.lexically_relative(folderError?newFolder:physicalFolder);
 #else
+        std::error_code aliasError;
+        const auto physical=fs::weakly_canonical(primary,aliasError);
+        const auto canonicalPrimary=aliasError?primary:physical;
         const auto relative=primary.lexically_relative(newFolder);
 #endif
         const auto relText=relative.empty()?std::string{}:media::pathUtf8(relative);
@@ -361,7 +365,7 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
             paths["rel_path"]=relText;
         } else {
             paths["rel_path"]=nullptr;
-            paths["abs_path_hint"]=media::pathUtf8(primary);
+            paths["abs_path_hint"]=media::pathUtf8(canonicalPrimary);
         }
     }
     return paths!=before;

@@ -744,8 +744,12 @@ void unsafeMediaPathsRefused() {
     if (saveOk.ok) {
         StoreError openErr{};
         auto copied = Store::open(savedAs, openErr);
-        check(copied != nullptr && media::mediaRow(copied->db(), 77).at("rel_path").is_null() &&
-                  media::mediaRow(copied->db(), 77).at("abs_path_hint") == media::pathUtf8(fs::canonical(outside)),
+        const auto copiedRow = copied != nullptr ? media::mediaRow(copied->db(), 77) : Payload{};
+        const auto copiedHint = copiedRow.contains("abs_path_hint") && copiedRow.at("abs_path_hint").is_string()
+                                    ? copiedRow.at("abs_path_hint").get<std::string>()
+                                    : std::string{};
+        check(copied != nullptr && copiedRow.at("rel_path").is_null() && !copiedHint.empty() &&
+                  !media::hasParentComponent(copiedHint) && fs::equivalent(media::pathFromUtf8(copiedHint), outside),
               "Save a Copy rebases hash-verified legacy '../' media to abs_path_hint");
     }
 
