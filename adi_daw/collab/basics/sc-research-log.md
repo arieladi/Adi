@@ -231,3 +231,13 @@ Each row appears once. Branch results below report the last recorded run before 
 - SC-622 — Waits for #891: its grey meter for a switched-off group needs ui_mixer.cpp, which #891 changes (plan: about 45 product lines in mixer.hpp/.cpp and ui_mixer.cpp).
 - SC-610, SC-612, SC-623, SC-635, SC-670 — Wait for #884 (store.cpp).
 - Branch: with Pd on, the full headless suite passes 400 of 401 (only the root-only read-only save probe); adi_ui_shell_tests 7418 checks, only the two root-only projects-folder lines; all six validators pass. **For win: `claude/sc-research-11` is ready (SC-619, SC-522).**
+
+## Rows deferred for size, built one per branch (`claude/sc-big-<row>`, from the newest main)
+
+### SC-563 — plan
+- Live: a note already held when recording starts is kept, placed at the clip's start with the part held after it; notes released before the start are dropped.
+- ADI: every note-on before the take is dropped (no capture before Record; `midi_input_capture.cpp:189` drops what is scheduled before the start; `project_document.cpp:242` drops an unmonitored note-on played before it), so its later release finds nothing and the note is lost.
+- Change: `live_midi_input` keeps a fixed table of held input notes (128, no allocation on the audio thread, cleared on an input epoch change) and seeds them into the capture at the take's first frame; `midi_input_capture` gains the seed; `project_document.cpp` clamps such a note to the clip start and drops one released before the start.
+- Files: `live_midi_input.{hpp,cpp}`, `midi_input_capture.{hpp,cpp}`, `ui/project_document.cpp`; tests in `test_midi_clips.cpp`, `test_ui_document.cpp`. No schema change; no open PR touches these files.
+- Expected size: about 75 product lines (60-90). Session View slot recording is not built, so only the Arrangement is in scope.
+- Risk: the real-time MIDI input path every played note takes (no allocation; event order at frame 0; a lost release must not plant a stale note in the next take). Monitoring, Capture MIDI and audio takes are untouched. SC-565 edits the same owner code; whichever lands second merges by hand.
