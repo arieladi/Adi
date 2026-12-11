@@ -17,6 +17,7 @@
 
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <fstream>
@@ -1066,10 +1067,41 @@ bool Store::closeFinalized() {
     // deletes the sidecars. A cleanly closed .adi is exactly one file.
     bool ok = true;
     try {
-        db_->exec("PRAGMA wal_checkpoint(TRUNCATE)");
-        db_->exec("PRAGMA journal_mode = DELETE");
+        {
+            SQLite::Statement ckpt(*db_, "PRAGMA wal_checkpoint(TRUNCATE)");
+            if (!ckpt.executeStep()) {
+                lastError_ = "WAL checkpoint returned no result";
+                ok = false;
+            } else {
+                const int busy = ckpt.getColumn(0).getInt();
+                const int logFrames = ckpt.getColumn(1).getInt();
+                const int checkpointed = ckpt.getColumn(2).getInt();
+                if (busy != 0 || checkpointed < logFrames) {
+                    lastError_ = "WAL checkpoint did not complete";
+                    ok = false;
+                }
+            }
+        }
+        {
+            SQLite::Statement mode(*db_, "PRAGMA journal_mode = DELETE");
+            if (!mode.executeStep()) {
+                if (ok)
+                    lastError_ = "PRAGMA journal_mode = DELETE returned no result";
+                ok = false;
+            } else {
+                std::string active = mode.getColumn(0).getString();
+                for (char& ch : active)
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (active != "delete") {
+                    if (ok)
+                        lastError_ = "PRAGMA journal_mode = DELETE remained " + active;
+                    ok = false;
+                }
+            }
+        }
     } catch (const SQLite::Exception& e) {
-        lastError_ = e.what();
+        if (ok)
+            lastError_ = e.what();
         ok = false;
     }
     db_.reset();

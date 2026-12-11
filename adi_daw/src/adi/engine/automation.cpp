@@ -132,6 +132,10 @@ AutomationProgram::AutomationProgram(const rows::Model& model, double sessionRat
                 continue;
             }
         }
+        if (!std::isfinite(row.defaultValue)) {
+            problems_.push_back(name + ": refused: default_value is not finite");
+            continue;
+        }
         AutomationLaneProgram lane;
         lane.laneId = row.id;
         lane.ownerKind = row.ownerKind;

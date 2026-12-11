@@ -47,6 +47,23 @@ void run() {
     db.exec("DELETE FROM audio_clips WHERE clip_id=1");auto removed=SnapshotBuilder::fromStore(*store,*frame);check(!clip(*removed,1)->audio && clip(*frame,1)->audio,"attachment removal changes only new frames");
     db.exec("PRAGMA foreign_keys=OFF;INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(1,999,4);PRAGMA foreign_keys=ON");auto orphan=SnapshotBuilder::fromStore(*store,*removed);
     check(clip(*orphan,1)->audio->mediaId==999 && !clip(*orphan,1)->audio->mediaInfo,"legacy missing pool row retains source address without inventing metadata");
+
+    // Genuine optional legacy tables absent from older schemas remain readable.
+    db.exec("PRAGMA foreign_keys=OFF; DROP TABLE clip_playback_details; DROP TABLE mixer_pan_settings; DROP TABLE remarks; PRAGMA foreign_keys=ON");
+    auto withoutOptional = SnapshotBuilder::fromStore(*store);
+    check(withoutOptional->tracks.size() == 1 && withoutOptional->tracks[0]->clips.size() == 2,
+          "missing optional tables still build a valid snapshot");
+
+    // Core schema SQLite read errors must propagate instead of returning an empty project.
+    db.exec("PRAGMA foreign_keys=OFF; DROP TABLE clips; PRAGMA foreign_keys=ON");
+    bool threwOnClips = false;
+    try { (void)SnapshotBuilder::fromStore(*store); } catch (const SQLite::Exception&) { threwOnClips = true; }
+    check(threwOnClips, "SQLite read error on clips propagates instead of returning an empty clip list");
+
+    db.exec("PRAGMA foreign_keys=OFF; DROP TABLE tracks; PRAGMA foreign_keys=ON");
+    bool threwOnTracks = false;
+    try { (void)SnapshotBuilder::fromStore(*store); } catch (const SQLite::Exception&) { threwOnTracks = true; }
+    check(threwOnTracks, "SQLite read error on tracks propagates instead of returning an empty project");
 }
 }
 int main(){try{run();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

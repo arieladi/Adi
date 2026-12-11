@@ -920,6 +920,48 @@ void testCreateIsOneTransaction() {
     }
 }
 
+void testCloseChecksCheckpointAndJournalMode() {
+    section("closeFinalized() checks wal_checkpoint and journal_mode return values");
+    Scratch s("close_check");
+    StoreError err = StoreError::Ok;
+    // Case 1: PRAGMA journal_mode = DELETE completes with SQLITE_OK without switching out of WAL.
+    {
+        const auto path = s / "stuck_wal_mode.adi";
+        auto store = Store::create(path, err);
+        check(store != nullptr && err == StoreError::Ok, "create writable WAL store (journal_mode check)");
+        if (!store) return;
+        store->db().exec("UPDATE project SET name='Edited' WHERE id=1");
+        sqlite3_set_authorizer(
+            store->db().getHandle(),
+            [](void*, int action, const char* arg1, const char*, const char*, const char*) -> int {
+                if (action == SQLITE_PRAGMA && arg1 && std::string_view(arg1) == "journal_mode")
+                    return SQLITE_IGNORE;
+                return SQLITE_OK;
+            },
+            nullptr);
+        const bool closed = store->close();
+        check(!closed && !store->lastError().empty(),
+              "Store::close() returns false when journal_mode=DELETE does not switch to DELETE");
+    }
+    // Case 2: another connection pins an older WAL read snapshot, so wal_checkpoint(TRUNCATE)
+    // returns busy=1 with SQLITE_OK.
+    {
+        const auto path = s / "busy_wal.adi";
+        auto store = Store::create(path, err);
+        check(store != nullptr && err == StoreError::Ok, "create writable WAL store (pinned snapshot case)");
+        if (!store) return;
+        store->db().exec("PRAGMA busy_timeout = 0");
+        SQLite::Database reader(media::pathUtf8(path), SQLite::OPEN_READONLY);
+        reader.exec("BEGIN DEFERRED");
+        (void)reader.execAndGet("SELECT name FROM project WHERE id=1").getString();
+        store->db().exec("UPDATE project SET name='Uncheckpointed' WHERE id=1");
+        const bool closed = store->close();
+        check(!closed && store->lastError().find("checkpoint") != std::string::npos,
+              "Store::close() checks wal_checkpoint(TRUNCATE) result row and reports checkpoint failure");
+        reader.exec("COMMIT");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -943,6 +985,7 @@ int main() {
     testBlobRoundTrip();
     testSchemaMatchesFile();
     testCreateIsOneTransaction();
+    testCloseChecksCheckpointAndJournalMode();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;

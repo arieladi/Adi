@@ -84,7 +84,6 @@ PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t
     PreparedSampleAssignment result;result.deviceId=deviceId;
     try {
         if(audio::onAudioThread)throw std::runtime_error("sample assignment belongs off the audio thread");
-        if(store.readOnly())throw std::runtime_error("project is read-only");
         auto& db=store.db();std::optional<SQLite::Transaction> read;
         if(sqlite3_get_autocommit(db.getHandle())!=0)read.emplace(db,SQLite::TransactionBehavior::DEFERRED);
         const auto uid=stagedUid.empty()?sampleDeviceUid(store,deviceId):std::string(stagedUid);
@@ -142,7 +141,6 @@ PreparedSampleAssignment prepareColorCabDesign(Store& store,std::int64_t deviceI
     PreparedSampleAssignment result;result.deviceId=deviceId;
     try {
         if(audio::onAudioThread)throw std::runtime_error("sample assignment belongs off the audio thread");
-        if(store.readOnly())throw std::runtime_error("project is read-only");
         auto& db=store.db();std::optional<SQLite::Transaction> read;
         if(sqlite3_get_autocommit(db.getHandle())!=0)read.emplace(db,SQLite::TransactionBehavior::DEFERRED);
         const auto uid=sampleDeviceUid(store,deviceId);

@@ -45,7 +45,9 @@ double faderGain(double volumeDb) noexcept {
     if (std::isnan(volumeDb)) return 1.0;           // named by MixerStrips::sync
     if (volumeDb <= kSilenceDb) return 0.0;          // -inf included
     if (volumeDb == 0.0) return 1.0;                 // exact, for the same reason as the centre
-    return std::pow(10.0, volumeDb / 20.0);
+    if (!std::isfinite(volumeDb)) return 1.0;        // +inf
+    const double g = std::pow(10.0, volumeDb / 20.0);
+    return std::isfinite(g) && g <= static_cast<double>(std::numeric_limits<float>::max()) / 2.0 ? g : 1.0;
 }
 
 // ---------------------------------------------------------------------------
@@ -171,6 +173,10 @@ StripNode::Gains StripNode::desired(const StripLanes* lanes, std::int32_t frame)
     }
     const bool heard = (gates & kAudible) != 0 && unmuted;
     vol = std::min(vol, volumeCeiling_.load(std::memory_order_relaxed));
+    if (!std::isfinite(vol) && !(vol < 0.0)) vol = 0.0;
+    if (!std::isfinite(pan)) pan = 0.0;
+    if (!std::isfinite(left)) left = -1.0;
+    if (!std::isfinite(right)) right = 1.0;
     // Recomputed only when an input moved: a pow and a sin per change, never
     // per sample.
     if (haveLast_ && vol == lastVol_ && pan == lastPan_ && law == lastLaw_ && heard == lastHeard_ &&
@@ -780,8 +786,10 @@ void MixerStrips::sync(const rows::Model& model, const Transport* transport,
             if (r.panLaw >= 0 && r.panLaw <= 3) config.law = static_cast<PanLaw>(r.panLaw);
             else problems_.push_back(who + ": pan law " + std::to_string(r.panLaw) +
                                      " is not one of SPEC 6.9's; Live's is used");
-            if (std::isnan(config.volumeDb)) {
-                problems_.push_back(who + ": volume is not a number; 0 dB is used");
+            if (std::isnan(config.volumeDb) || (std::isinf(config.volumeDb) && config.volumeDb > 0.0)) {
+                problems_.push_back(who + (std::isnan(config.volumeDb)
+                    ? ": volume is not a number; 0 dB is used"
+                    : ": volume is not finite; 0 dB is used"));
                 config.volumeDb = 0.0;
             }
             if (!std::isfinite(config.pan)) {

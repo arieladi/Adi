@@ -346,6 +346,32 @@ void testPanLaws() {
     check(faderGain(0.0) == 1.0, "0 dB is exactly unity");
     check(near(faderGain(-6.0206), 0.5, 1e-4), "-6.02 dB halves");
     check(faderGain(-150.0) == 0.0 && faderGain(-INFINITY) == 0.0, "-150 dB and -inf are silence");
+    check(std::isfinite(faderGain(INFINITY)) && std::isfinite(faderGain(800.0)),
+          "+inf and float-overflowing dB values stay finite in faderGain");
+
+    // StripNode must never produce NaN/Inf when volumeDb is +inf, NaN, or float-overflowing.
+    for (const double badDb : {static_cast<double>(INFINITY), std::numeric_limits<double>::quiet_NaN(), 800.0}) {
+        StripNode strip;
+        strip.prepare(48000.0, 64);
+        strip.setStatic(badDb, 0.0, PanLaw::Live, true, true);
+        std::array<float, 64> inL{}, inR{}, outL{}, outR{};
+        inL[0] = 0.0f;
+        inL[1] = 0.5f;
+        const float* ins[2] = {inL.data(), inR.data()};
+        float* outs[2] = {outL.data(), outR.data()};
+        NodeIo io{};
+        io.in = ins;
+        io.out = outs;
+        io.channels = 2;
+        io.frames = 64;
+        io.sampleRate = 48000.0;
+        strip.process(io);
+        bool allFinite = true;
+        for (int i = 0; i < 64; ++i)
+            allFinite = allFinite && std::isfinite(outL[static_cast<std::size_t>(i)]) &&
+                        std::isfinite(outR[static_cast<std::size_t>(i)]);
+        check(allFinite, "StripNode stays finite on non-finite or overflowing volumeDb");
+    }
 }
 
 void testASendNode() {

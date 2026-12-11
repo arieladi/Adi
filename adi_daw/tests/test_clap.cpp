@@ -1245,21 +1245,21 @@ void testRestartCausesAreDistinguished() {
     check(h->get_extension(h, "clap.nonexistent") == nullptr,
           "and still nullptr for anything we do not implement");
 
-    // THE CHEAP PATH: latency changed, then a restart. The coalescer reads
-    // latencyChanges(), moves the tap, and never rebuilds.
+    // THE CHEAP PATH: latency changed alone moves the tap without rebuilding,
+    // while a subsequent request_restart() still needs a restart/prepare pass.
     lat->changed(h);
     h->request_restart(h);
     check(glue.latencyChanges() == 1, "a latency change is counted as one");
     check(glue.portChanges() == 0, "and is not a port change");
-    check(glue.unexplainedRestarts() == 0,
-          "the restart is EXPLAINED, so it does not escalate");
+    check(glue.unexplainedRestarts() == 1,
+          "latency.changed() does not explain away a request_restart()");
 
     // THE EXPENSIVE PATH: a shape change needs a rebuild, and no tap move
     // fixes a different channel count.
     ports->rescan(h, CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT);
     h->request_restart(h);
     check(glue.portChanges() == 1, "a channel-count rescan is a port change");
-    check(glue.unexplainedRestarts() == 0, "and also explains its restart");
+    check(glue.unexplainedRestarts() == 1, "and explains its paired restart");
 
     // Cosmetic flags are NOT a rebuild. A renamed port is a label.
     ports->rescan(h, CLAP_AUDIO_PORTS_RESCAN_NAMES);
@@ -1270,9 +1270,30 @@ void testRestartCausesAreDistinguished() {
     // needless rebuild costs a graph swap, a missed port change plays the
     // wrong channel count.
     h->request_restart(h);
-    check(glue.unexplainedRestarts() == 1,
+    check(glue.unexplainedRestarts() == 2,
           "a restart with no preceding notification is counted as unexplained");
     check(glue.restartRequests() == 3, "all three restarts are still counted");
+
+    // Multiple ports rescans without matching restarts must not bank credit
+    // that swallows a later bare restart request, and clearing after activation
+    // drops any leftover explanation.
+    {
+        ClapHostGlue banked;
+        const clap_host_t* bh = banked.host();
+        const auto* bports = static_cast<const clap_host_audio_ports_t*>(
+            bh->get_extension(bh, CLAP_EXT_AUDIO_PORTS));
+        bports->rescan(bh, CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT);
+        bports->rescan(bh, CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT);
+        bh->request_restart(bh);
+        bh->request_restart(bh);
+        check(banked.unexplainedRestarts() == 1,
+              "a second bare restart after banked port rescans is not swallowed");
+        bports->rescan(bh, CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT);
+        banked.clearRestartExplanation();
+        bh->request_restart(bh);
+        check(banked.unexplainedRestarts() == 2,
+              "clearing after activation stops a prior ports.rescan from swallowing a later restart");
+    }
 }
 
 void testAPluginsStateSignalIsABoundary() {
@@ -2798,6 +2819,40 @@ void testPrepareReactivatesWhenTheLayoutMoves() {
 
     d.prepare(48000.0, 256);
     check(f.activations == 2, "and settles again once the announcements stop");
+
+    // ClapDevice::latencyEpoch() must expose clap_host_latency.changed() to DeviceHost,
+    // and latency.changed() must not explain away a subsequent request_restart().
+    const auto* lat = static_cast<const clap_host_latency_t*>(
+        h->get_extension(h, CLAP_EXT_LATENCY));
+    const auto beforeLat = d.latencyEpoch();
+    const auto beforeRestart = d.restartEpoch();
+    lat->changed(h);
+    check(d.latencyEpoch() == beforeLat + 1,
+          "ClapDevice::latencyEpoch() advances when clap_host_latency.changed() fires");
+
+    // A request_restart() after latency.changed() must advance restartEpoch() so
+    // DeviceHost rebuilds instead of only retapping latency, and prepare() must reactivate.
+    h->request_restart(h);
+    check(d.restartEpoch() == beforeRestart + 1,
+          "ClapDevice::restartEpoch() advances on request_restart() after latency.changed()");
+    d.prepare(48000.0, 256);
+    check(f.activations == 3 && f.deactivations == 2,
+          "prepare() deactivates and reactivates after request_restart()");
+    d.prepare(48000.0, 256);
+    check(f.activations == 3, "and settles again after the restart is honoured");
+
+    // A ports.rescan() whose activation has already finished must not swallow a later request_restart().
+    ports->rescan(h, CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT);
+    d.prepare(48000.0, 256);
+    check(f.activations == 4 && f.deactivations == 3,
+          "ports.rescan() reactivates on prepare()");
+    const auto afterRescanRestart = d.restartEpoch();
+    h->request_restart(h);
+    check(d.restartEpoch() == afterRescanRestart + 1,
+          "ClapDevice::restartEpoch() advances on request_restart() after a finished ports.rescan() prepare()");
+    d.prepare(48000.0, 256);
+    check(f.activations == 5 && f.deactivations == 4,
+          "prepare() reactivates again for the post-rescan request_restart()");
 }
 
 

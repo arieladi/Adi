@@ -1695,10 +1695,10 @@ void Graph::forwardEvents(std::int32_t frames) noexcept {
             // the node itself: this is the audio thread, and a CLAP plugin's
             // getter is main-thread only (linux's audit, C6; ADR-0123).
             const std::size_t ui = static_cast<std::size_t>(s.inputs[k]);
+            const std::int64_t nodeLatency =
+                ui < pdcActiveLatency_.size() ? pdcActiveLatency_[ui] : 0;
             const std::int64_t delay =
-                static_cast<std::int64_t>(ui < pdcActiveLatency_.size()
-                                              ? pdcActiveLatency_[ui]
-                                              : 0) +
+                std::max<std::int64_t>(0, nodeLatency) +
                 (k < s.inDelays.size() ? s.inDelays[k].appliedTarget() : 0);
 
             for (const Event& e : u.events) {
@@ -1707,7 +1707,8 @@ void Graph::forwardEvents(std::int32_t frames) noexcept {
                 const std::int64_t due = now_ + e.frame + delay;
                 if (due < end) {
                     Event f = e;
-                    f.frame = static_cast<std::int32_t>(due - now_);
+                    const std::int64_t fOff = due - now_;
+                    f.frame = fOff > 0 ? static_cast<std::int32_t>(fOff) : 0;
                     const auto at=s.events.size();
                     if(s.events.push(f)) {
                         s.eventOrigins[static_cast<std::size_t>(at)]=origin;

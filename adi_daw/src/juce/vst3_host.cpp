@@ -612,6 +612,13 @@ void Vst3Device::drainPosted() noexcept {
     if (all) pendingSeen_ = epoch;
 }
 
+void Vst3Device::discardPendingPosted() noexcept {
+    if (pending_ == nullptr) return;
+    for (std::size_t i = 0; i < pendingSent_.size(); ++i)
+        pendingSent_[i] = pending_[i].sequence.load(std::memory_order_acquire);
+    pendingSeen_ = pendingEpoch_.load(std::memory_order_acquire);
+}
+
 const ParamDescriptor* Vst3Device::paramAt(std::int32_t i) const noexcept {
     if (i < 0 || i >= static_cast<std::int32_t>(params_.size())) return nullptr;
     return &params_[static_cast<std::size_t>(i)];
@@ -1215,7 +1222,10 @@ std::optional<unsigned> vst3StateStreams(const void* bytes, std::size_t size) {
 std::vector<std::uint8_t> Vst3Device::saveState(const std::string& role) const {
     if (inst_ == nullptr || role != "chunk") return {};
     juce::MemoryBlock mb;
-    inst_->getStateInformation(mb);
+    {
+        const ReactivationGate::Hold hold(gate_);
+        inst_->getStateInformation(mb);
+    }
     // JUCE omits a stream whose getState refused while still serializing the
     // wrapper. Preserve each stream in the last complete or loaded state.
     // An omitted stream with no prior data can be optional, including for an
@@ -1237,8 +1247,12 @@ bool Vst3Device::loadState(const std::string& role, const std::vector<std::uint8
     // None of it is an edit: the op that caused this load is in the log.
     HostMutationScope mute(*this);
     if(!mute.admitted)return false;
-    inst_->setStateInformation(b.data(), static_cast<int>(b.size()));
-    invalidateMeasuredSilence();
+    {
+        const ReactivationGate::Hold hold(gate_);
+        inst_->setStateInformation(b.data(), static_cast<int>(b.size()));
+        discardPendingPosted();
+        invalidateMeasuredSilence();
+    }
     if (const auto streams = vst3StateStreams(b.data(), b.size()))
         stateStreams_ = *streams;
     return true;
@@ -1268,8 +1282,12 @@ bool Vst3Device::selectProgram(std::int32_t index) {
     // processor here, the program parameter's among them.
     std::vector<float> before(handles_.size());
     for (std::size_t i = 0; i < handles_.size(); ++i) before[i] = handles_[i] != nullptr ? handles_[i]->getValue() : 0.0f;
-    inst_->setCurrentProgram(index);
-    invalidateMeasuredSilence();
+    {
+        const ReactivationGate::Hold hold(gate_);
+        inst_->setCurrentProgram(index);
+        discardPendingPosted();
+        invalidateMeasuredSilence();
+    }
     for (std::size_t i = 0; i < handles_.size(); ++i)
         if (handles_[i] != nullptr && handles_[i]->getValue() != before[i])
             postToProcessor(i, static_cast<double>(handles_[i]->getValue()));
@@ -1289,12 +1307,20 @@ bool Vst3Device::loadPresetFile(const std::string& path, std::string& error) {
         return false;
     }
     auto* client = inst_->getVST3Client();
-    if (client == nullptr || !client->setPreset(bytes)) {
+    bool loaded = false;
+    {
+        const ReactivationGate::Hold hold(gate_);
+        loaded = client != nullptr && client->setPreset(bytes);
+        if (loaded) {
+            discardPendingPosted();
+            invalidateMeasuredSilence();
+        }
+    }
+    if (!loaded) {
         error = "The plug-in did not take that preset file (a .vstpreset of another plug-in?).";
         return false;
     }
     // The state went to the component and the controller directly; the processor is the component.
-    invalidateMeasuredSilence();
     auto signal = beginStateSignal();
     stateEpoch_.fetch_add(1, std::memory_order_release);
     return true;
@@ -1325,6 +1351,10 @@ void Vst3Device::audioProcessorChanged(juce::AudioProcessor*, const ChangeDetail
             stateEpoch_.fetch_add(1, std::memory_order_release);
         }
     }
+}
+
+namespace detail {
+ReactivationGate* vst3GateForTesting(Vst3Device& device) noexcept { return &device.gate_; }
 }
 
 }  // namespace adi::device

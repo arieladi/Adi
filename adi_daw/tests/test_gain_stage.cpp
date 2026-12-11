@@ -225,6 +225,27 @@ void modes() {
     missing.store->db().exec("UPDATE media_files SET rel_path='missing.wav'");
     check(!missing.session.autoGainStage(*missing.store).commit.ok && missing.gain(1)==6 && missing.gain(2)==-3,
           "missing media fails atomically");
+
+    for (const double badDb : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+        InputGainNode gain;
+        gain.setDb(badDb);
+        std::array<float, 32> inL{}, inR{}, outL{}, outR{};
+        inL.fill(0.25f);
+        inR.fill(-0.25f);
+        const float* ins[2] = {inL.data(), inR.data()};
+        float* outs[2] = {outL.data(), outR.data()};
+        NodeIo io{};
+        io.in = ins;
+        io.out = outs;
+        io.channels = 2;
+        io.frames = 32;
+        io.sampleRate = 48000.0;
+        gain.process(io);
+        bool allFinite = true;
+        for (std::size_t i = 0; i < 32; ++i)
+            allFinite = allFinite && std::isfinite(outL[i]) && std::isfinite(outR[i]);
+        check(allFinite, "InputGainNode::setDb guards non-finite values");
+    }
 }
 }
 int main(int argc, char** argv) {

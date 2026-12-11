@@ -3062,7 +3062,7 @@ ProjectDocument::SampleEditJob ProjectDocument::colorCabDesignJob(std::int64_t d
 PreparedSampleAssignment ProjectDocument::captureSampleEdit(const SampleEditJob &job) {
     PreparedSampleAssignment refused;
     StoreError error{};
-    auto store = Store::open(job.project, error, false);
+    auto store = Store::open(job.project, error, true);
     if (!store) {
         refused.error = "The project could not be read for the sample edit: " + std::string(toString(error));
         return refused;
@@ -3289,9 +3289,9 @@ bool ProjectDocument::prepareImport(const std::string &utf8Path, std::int64_t no
 bool ProjectDocument::captureImport(const std::filesystem::path &project, const std::string &utf8Path,
                                     std::int64_t nowUtc, AudioImport &out, std::string &why, std::stop_token stop,
                                     const std::filesystem::path &defaultsIndex) {
-    // The worker owns its connection (SPEC 3.8). Media capture requires a writable store.
+    // The worker owns its read-only connection (SPEC 3.8); commits run on the owner's store.
     StoreError error{};
-    auto store = Store::open(project, error, false);
+    auto store = Store::open(project, error, true);
     if (!store) {
         why = "The project could not be read for the import: " + std::string(toString(error));
         return false;
@@ -3328,9 +3328,9 @@ ProjectDocument::MaterialJob ProjectDocument::materialJob(const std::string &utf
 }
 clip_edit::MaterialEdit ProjectDocument::prepareMaterial(const MaterialJob &job, std::stop_token stop) {
     clip_edit::MaterialEdit out;
-    // A connection of the worker's own on the project's file (SPEC §3.8): the import only reads it.
+    // A read-only connection of the worker's own on the project's file (SPEC §3.8): the import only reads it.
     StoreError error{};
-    auto store = Store::open(job.project, error, false);
+    auto store = Store::open(job.project, error, true);
     if (!store) {
         out.edit.error = "the project could not be read for the import: " + std::string(toString(error));
         return out;
@@ -3424,7 +3424,7 @@ ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
 }
 clip_edit::MaterialEdit ProjectDocument::prepareMaterialBatch(MaterialBatchJob job, std::stop_token stop) {
     StoreError error{};
-    auto store = Store::open(job.project, error, false);
+    auto store = Store::open(job.project, error, true);
     if (!store) {
         clip_edit::MaterialEdit refused;
         refused.edit.error = "The project could not be read for the import: " + std::string(toString(error));
