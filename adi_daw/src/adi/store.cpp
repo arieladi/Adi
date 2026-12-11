@@ -10,6 +10,8 @@
 #include "adi/track_recording.hpp"
 
 #include "adi/schema_sql.hpp"  // generated from docs/format/schema.sql
+#include "adi/schema_trigger.hpp"
+#include "adi/session_schema.hpp"
 #include "adi/version.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -19,6 +21,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <map>
 #include <random>
@@ -289,6 +292,7 @@ std::vector<std::byte> toBytes(const void* p, std::size_t n) {
 /// migration creates each object with the same statement a fresh file does.
 struct SchemaObject {
     std::string type;
+    std::string table;
     std::string sql;
 };
 const std::map<std::string, SchemaObject>& currentSchemaObjects() {
@@ -297,16 +301,131 @@ const std::map<std::string, SchemaObject>& currentSchemaObjects() {
         SQLite::Database mem(":memory:", SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
         mem.exec(std::string(kSchemaSql));
         SQLite::Statement st(mem,
-            "SELECT name, type, sql FROM sqlite_master WHERE sql IS NOT NULL");
+            "SELECT name, type, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL");
         while (st.executeStep())
             out[st.getColumn(0).getString()] = {st.getColumn(1).getString(),
-                                                st.getColumn(2).getString()};
+                                                st.getColumn(2).getString(),
+                                                st.getColumn(3).getString()};
         return out;
     }();
     return objects;
 }
 
+bool validTimeSignatureDenominator(std::int64_t d) noexcept {
+    switch (d) {
+        case 1: case 2: case 4: case 8: case 16: case 32: case 64: case 128: return true;
+        default: return false;
+    }
+}
+
+bool hasUntrustedViewsOrTriggers(SQLite::Database& db) {
+    SQLite::Statement st(db,
+        "SELECT type, name, sql FROM main.sqlite_master WHERE type IN ('trigger','view')");
+    while (st.executeStep()) {
+        if (st.getColumn(0).getString() != "trigger" || st.getColumn(2).isNull())
+            return true;
+        const auto name = st.getColumn(1).getString();
+        const auto sql = st.getColumn(2).getString();
+        if (!detail::matchesSchemaTrigger(name, sql) && !detail::isKnownSessionTrigger(name, sql))
+            return true;
+    }
+    return false;
+}
+
+bool hasInvalidTimingMaps(SQLite::Database& db) {
+    if (db.tableExists("tempo_map")) {
+        SQLite::Statement st(db, "SELECT pos_ticks, bpm, curve, tension FROM main.tempo_map ORDER BY pos_ticks, id");
+        std::int64_t previousTick = -1;
+        while (st.executeStep()) {
+            if (st.getColumn(0).isNull() || st.getColumn(1).isNull() ||
+                st.getColumn(2).isNull() || st.getColumn(3).isNull())
+                return true;
+            const auto pos = st.getColumn(0).getInt64();
+            const auto bpm = st.getColumn(1).getDouble();
+            const auto curve = st.getColumn(2).getInt64();
+            const auto tension = st.getColumn(3).getDouble();
+            if (pos < 0 || pos <= previousTick || !std::isfinite(bpm) || bpm <= 0.0 || bpm >= 1000.0 ||
+                curve < 0 || curve > 2 || !std::isfinite(tension))
+                return true;
+            previousTick = pos;
+        }
+    }
+    if (db.tableExists("time_signature_map")) {
+        SQLite::Statement st(db, "SELECT pos_ticks, numerator, denominator FROM main.time_signature_map ORDER BY pos_ticks, id");
+        std::int64_t previousTick = -1;
+        while (st.executeStep()) {
+            if (st.getColumn(0).isNull() || st.getColumn(1).isNull() || st.getColumn(2).isNull())
+                return true;
+            const auto pos = st.getColumn(0).getInt64();
+            const auto num = st.getColumn(1).getInt64();
+            const auto den = st.getColumn(2).getInt64();
+            if (pos < 0 || pos <= previousTick || num < 1 || num > 255 || !validTimeSignatureDenominator(den))
+                return true;
+            previousTick = pos;
+        }
+    }
+    return false;
+}
+
+std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) {
+    try {
+        SQLite::Statement exists(db, "SELECT 1 FROM main.sqlite_master "
+                                     "WHERE type='table' AND name='extensions'");
+        if (!exists.executeStep())
+            return {};
+        SQLite::Statement rows(db, "SELECT ns, key, min_reader, scope_kind, scope_id FROM main.extensions "
+                                   "WHERE criticality='essential' ORDER BY ns, key, min_reader, id");
+        std::string problem;
+        while (rows.executeStep()) {
+            const auto ns = rows.getColumn(0).getString();
+            const auto key = rows.getColumn(1).getString();
+            const auto minimum = rows.getColumn(2).getInt64();
+            if (ns == "org.adidaw.session" && key == "clip_slots" &&
+                readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
+                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
+                continue;
+            if (ns == "org.adidaw.track-routing" && key == "audio_routes" &&
+                readerVersion >= kTrackRoutingSchemaUserVersion && readerVersion >= minimum &&
+                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull() &&
+                db.execAndGet("SELECT count(*) FROM main.sqlite_master WHERE type='table' "
+                              "AND name IN ('track_inputs','track_outputs')").getInt() == 2)
+                continue;
+            const char* fadeTable = nullptr;
+            if (ns == "org.adidaw.clip-volume" && key == "envelopes")
+                fadeTable = clip_volume::kTable;
+            else if (ns == "org.adidaw.clip-fade-shapes" && key == "shapes")
+                fadeTable = "clip_fade_shapes";
+            if (fadeTable && readerVersion >= minimum && rows.getColumn(3).getString() == "project" &&
+                rows.getColumn(4).isNull()) {
+                SQLite::Statement schema(db, "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?");
+                schema.bind(1, fadeTable);
+                if (schema.executeStep())
+                    continue;
+            }
+            problem += problem.empty() ? "Unsupported essential project extension " : ", ";
+            problem += ns + "/" + key;
+            if (minimum > 0)
+                problem += " (minimum reader " + std::to_string(minimum / 1000) + "." +
+                           std::to_string(minimum % 1000) + ")";
+        }
+        return problem;
+    } catch (const std::exception& error) {
+        return "Could not inspect essential project extensions: " + std::string(error.what());
+    }
+}
+
 }  // namespace
+
+namespace detail {
+void hardenProjectDatabase(SQLite::Database& db) noexcept {
+    auto* handle = db.getHandle();
+    if (!handle) return;
+    sqlite3_db_config(handle, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr);
+    sqlite3_db_config(handle, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr);
+    sqlite3_db_config(handle, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, nullptr);
+    sqlite3_limit(handle, SQLITE_LIMIT_ATTACHED, 0);
+}
+}  // namespace detail
 
 const std::vector<MigrationStep>& migrationSteps() {
     // One entry per minor, in order, each naming what that minor ADDED. A new
@@ -444,10 +563,6 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                         "pragma_foreign_key_list(m.name) f WHERE m.type='table' "
                         "AND f.\"table\" COLLATE NOCASE='project'").getInt() != 0)
                     throw std::runtime_error("cannot migrate project default with extension foreign keys");
-                std::vector<std::string> adjuncts;
-                SQLite::Statement extra(db, "SELECT sql FROM sqlite_master WHERE tbl_name='project' "
-                    "AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY rowid");
-                while (extra.executeStep()) adjuncts.push_back(extra.getColumn(0).getString());
                 db.exec("CREATE TEMP TABLE adi_project_upgrade AS SELECT * FROM project");
                 db.exec("DROP TABLE project");
                 db.exec(objects.at("project").sql);
@@ -455,7 +570,13 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                 // back, rather than silently discarding its data.
                 db.exec("INSERT INTO project SELECT * FROM temp.adi_project_upgrade");
                 db.exec("DROP TABLE temp.adi_project_upgrade");
-                for (const auto& sql : adjuncts) db.exec(sql);
+                // Rebuild only objects declared by ADI's own schema; never execute
+                // SQL strings read out of an untrusted file's sqlite_master.
+                for (const auto& [name, obj] : objects) {
+                    (void)name;
+                    if (obj.table == "project" && (obj.type == "index" || obj.type == "trigger"))
+                        db.exec(obj.sql);
+                }
             }
             if (step.toMinor == kTrackRoutingSchemaUserVersion % 1000) {
                 // Match the staged schema's project marker on existing files.
@@ -581,13 +702,15 @@ bool Store::applySessionPragmas() {
     // Local WAL lets a worker pin a snapshot while the owner keeps editing.
     // In a sync or network folder, each completed transaction belongs in the
     // main file. SQLite recovers any previous WAL before leaving WAL mode.
+    // A newer minor skips mutating journal_mode on open so opening writes nothing.
     try {
         synchronizedLocation_ = synchronizedProject(path_);
         db_->exec("PRAGMA busy_timeout = 5000");
-        if (!readOnly_ && synchronizedLocation_) {
+        const bool preserveNewerMinor = major_ == kSchemaMajor && minor_ > kSchemaMinor;
+        if (!readOnly_ && !preserveNewerMinor && synchronizedLocation_) {
             prepareSynchronizedJournal(*db_);
         } else {
-            if (!readOnly_) db_->exec("PRAGMA journal_mode = WAL");
+            if (!readOnly_ && !preserveNewerMinor) db_->exec("PRAGMA journal_mode = WAL");
             db_->exec("PRAGMA synchronous = NORMAL");
         }
         db_->exec("PRAGMA foreign_keys = ON");
@@ -682,6 +805,7 @@ std::unique_ptr<Store> Store::createEmpty(const std::filesystem::path& path, Sto
         }
         auto db = std::make_unique<SQLite::Database>(
             sqlitePath(lease?lease->path():path), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+        detail::hardenProjectDatabase(*db);
 
         // SPEC §3.1. page_size must be set before the first write, so it goes
         // first — after any table exists it is silently ignored, which is the
@@ -782,6 +906,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
     try {
         db = std::make_unique<SQLite::Database>(
             databasePath, readOnly ? SQLite::OPEN_READONLY : SQLite::OPEN_READWRITE);
+        detail::hardenProjectDatabase(*db);
     } catch (const SQLite::Exception&) {
         if (!readOnly && !exclusive) {
             // Some VFSes refuse the requested write access rather than opening
@@ -789,6 +914,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
             // when it can create the shared index, without mutating the song.
             try {
                 db = std::make_unique<SQLite::Database>(databasePath, SQLite::OPEN_READONLY);
+                detail::hardenProjectDatabase(*db);
                 readOnly = true;
             } catch (const SQLite::Exception&) {}
         }
@@ -829,6 +955,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
             try {
                 db = std::make_unique<SQLite::Database>(immutableUri(real),
                                                         SQLite::OPEN_READONLY | SQLite::OPEN_URI);
+                detail::hardenProjectDatabase(*db);
                 readHeader();
                 readOnly = true;
                 immutable = true;
@@ -856,6 +983,21 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
         return nullptr;
     }
 
+    // Refuse untrusted views or triggers and corrupt timing maps before any write.
+    try {
+        if (hasUntrustedViewsOrTriggers(*db)) {
+            err = StoreError::SchemaCorrupt;
+            return nullptr;
+        }
+        if (major == kSchemaMajor && hasInvalidTimingMaps(*db)) {
+            err = StoreError::SchemaCorrupt;
+            return nullptr;
+        }
+    } catch (const std::exception&) {
+        err = StoreError::SchemaCorrupt;
+        return nullptr;
+    }
+
     // SPEC §11. A newer MAJOR opens read-only and never read-write: this build
     // does not know what a newer major means, and writing to it would destroy
     // whatever it did not understand. A newer MINOR is fine — unknown tables and
@@ -866,6 +1008,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
         if (!readOnly) {
             try {
                 db = std::make_unique<SQLite::Database>(databasePath, SQLite::OPEN_READONLY);
+                detail::hardenProjectDatabase(*db);
             } catch (const SQLite::Exception&) {
                 err = StoreError::CannotOpen;
                 return nullptr;
@@ -873,6 +1016,26 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
         }
         effectiveReadOnly = true;
         result = StoreError::SchemaTooNew;
+    }
+
+    // Inspect essential extensions BEFORE any migration, WAL switch, or UUID write.
+    const auto extensionProblem = inspectEssentialExtensions(*db, kUserVersion);
+    const auto unsupportedExtension = inspectEssentialExtensions(*db, kPlaybackSchemaUserVersion);
+    if (!unsupportedExtension.empty() || (!extensionProblem.empty() && major == kSchemaMajor && minor < kSchemaMinor)) {
+        if (exclusive) {
+            err = StoreError::SchemaTooNew;
+            return nullptr;
+        }
+        if (!effectiveReadOnly) {
+            try {
+                db = std::make_unique<SQLite::Database>(databasePath, SQLite::OPEN_READONLY);
+                detail::hardenProjectDatabase(*db);
+            } catch (const SQLite::Exception&) {
+                err = StoreError::CannotOpen;
+                return nullptr;
+            }
+            effectiveReadOnly = true;
+        }
     }
 
     // SQLite opens a file the system protects from writing (a read-only attribute, a read-only
@@ -899,6 +1062,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
         }
         try {
             db = std::make_unique<SQLite::Database>(databasePath, SQLite::OPEN_READONLY);
+            detail::hardenProjectDatabase(*db);
         } catch (const SQLite::Exception&) {
             err = StoreError::ProjectFolderReadOnly;
             return nullptr;
@@ -973,7 +1137,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
             return nullptr;
         }
     }
-    store->lastError_ = store->essentialExtensionProblem();
+    store->lastError_ = extensionProblem;
     err = result;
     return store;
 }
@@ -981,50 +1145,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
 std::string Store::essentialExtensionProblem(int readerVersion) const {
     if (!db_ || audio::onAudioThread)
         return {};
-    try {
-        SQLite::Statement exists(*db_, "SELECT 1 FROM main.sqlite_master "
-                                        "WHERE type='table' AND name='extensions'");
-        if (!exists.executeStep())
-            return {};
-        SQLite::Statement rows(*db_, "SELECT ns, key, min_reader, scope_kind, scope_id FROM main.extensions "
-                                      "WHERE criticality='essential' ORDER BY ns, key, min_reader, id");
-        std::string problem;
-        while (rows.executeStep()) {
-            const auto ns = rows.getColumn(0).getString();
-            const auto key = rows.getColumn(1).getString();
-            const auto minimum = rows.getColumn(2).getInt64();
-            if (ns == "org.adidaw.session" && key == "clip_slots" &&
-                readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
-                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
-                continue;
-            if (ns == "org.adidaw.track-routing" && key == "audio_routes" &&
-                readerVersion >= kTrackRoutingSchemaUserVersion && readerVersion >= minimum &&
-                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull() &&
-                db_->execAndGet("SELECT count(*) FROM main.sqlite_master WHERE type='table' "
-                                "AND name IN ('track_inputs','track_outputs')").getInt() == 2)
-                continue;
-            const char* fadeTable = nullptr;
-            if (ns == "org.adidaw.clip-volume" && key == "envelopes")
-                fadeTable = clip_volume::kTable;
-            else if (ns == "org.adidaw.clip-fade-shapes" && key == "shapes")
-                fadeTable = "clip_fade_shapes";
-            if (fadeTable && readerVersion >= minimum && rows.getColumn(3).getString() == "project" &&
-                rows.getColumn(4).isNull()) {
-                SQLite::Statement schema(*db_, "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?");
-                schema.bind(1, fadeTable);
-                if (schema.executeStep())
-                    continue;
-            }
-            problem += problem.empty() ? "Unsupported essential project extension " : ", ";
-            problem += ns + "/" + key;
-            if (minimum > 0)
-                problem += " (minimum reader " + std::to_string(minimum / 1000) + "." +
-                           std::to_string(minimum % 1000) + ")";
-        }
-        return problem;
-    } catch (const std::exception& error) {
-        return "Could not inspect essential project extensions: " + std::string(error.what());
-    }
+    return inspectEssentialExtensions(*db_, readerVersion);
 }
 
 bool Store::close() {

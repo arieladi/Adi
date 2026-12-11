@@ -809,9 +809,11 @@ void failureTransactions(const fs::path& self) {
     db.exec("DROP TRIGGER scan_failure_block_update; DROP TRIGGER scan_failure_block_insert; "
         "DROP TRIGGER scan_failure_block_delete; DROP TRIGGER scan_failure_success_insert; DROP TABLE plugin_scan_failures");
     registry=f.registry();
-    check(db.execAndGet("PRAGMA user_version").getInt()==3 &&
-        db.execAndGet("SELECT count(*) FROM sqlite_master WHERE name='plugin_scan_failures'").getInt()==1,
-        "early success-only v3 registry gains the additive failure table transactionally without version bump");
+    const int version = db.execAndGet("PRAGMA user_version").getInt();
+    const int failureTables =
+        db.execAndGet("SELECT count(*) FROM sqlite_master WHERE name='plugin_scan_failures'").getInt();
+    check(version == 3 && failureTables == 1,
+          "early success-only v3 registry gains the additive failure table transactionally without version bump");
 }
 void waitsForRegistryWriter(const fs::path& self) {
     using namespace std::chrono_literals;

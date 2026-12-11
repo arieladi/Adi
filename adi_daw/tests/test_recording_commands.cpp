@@ -900,6 +900,21 @@ void numberedRecordingFiles() {
           media::mediaRow(f.store->db(),8).at("rel_path")=="Samples/Recorded/Guitar 0001.wav" &&
           !fs::exists(folder/"Another Track 0001.wav"),
           "identical recorded content keeps the existing owned WAV and its first name");
+    for (const char* badHint : {"/\\server\\share\\take.wav", "C:take.wav"}) {
+        SQLite::Statement poison(f.store->db(), "UPDATE media_files SET rel_path=NULL,abs_path_hint=? WHERE id=8");
+        poison.bind(1, badHint);
+        poison.exec();
+        auto again = f.capture();
+        const auto staged = recording::stageTake(again, media::projectFolder(*f.store));
+        const std::array<recording::ClipIds,1> nextIds={{{67,68,"Safe clip","Safe Track"}}};
+        auto prepared = recording::prepareStagedCommit(*f.store, staged, nextIds);
+        const bool published = prepared.ok && recording::publishStagedTake(prepared);
+        const bool relinksOwned = std::any_of(prepared.requests.begin(), prepared.requests.end(),
+            [](const OpRequest& r) { return r.opType == "media.relink"; });
+        check(published && relinksOwned,
+              "verifiedOwnedRecording ignores unsafe UNC or drive-relative abs_path_hint");
+        (void)recording::cleanupStagedTake(prepared);
+    }
 }
 
 void recordedTakeFollowsTempo() {

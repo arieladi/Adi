@@ -36,6 +36,7 @@ struct AacTrack {
 struct AacMovie {
     std::vector<AacTrack> tracks;
     std::string stemManifest; // original UTF-8 bytes, including any NUL padding
+    std::uint64_t mdatLookupSteps = 0;
 };
 // Throws on corrupt, fragmented/encrypted, non-stereo/non-LC, complex edit,
 // or excessive input. Up to five audio tracks, one million packets per track,

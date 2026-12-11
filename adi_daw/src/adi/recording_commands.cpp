@@ -214,31 +214,51 @@ std::optional<std::pair<fs::path, FileStamp>> verifiedOwnedRecording(
     const auto owned = fs::weakly_canonical(folder);
     // Resolve in the same order as media::resolveMedia. Only verify a file
     // owned by this project, and honor cancellation during the full read.
-    std::vector<fs::path> candidates;
+    struct Candidate { fs::path path; std::string raw; bool mustBeOwnedBeforeStat = false; };
+    std::vector<Candidate> candidates;
     if (!previous.at("rel_path").is_null()) {
-        const auto relative = media::pathFromUtf8(previous.at("rel_path").get<std::string>());
-        if (relative.is_absolute()) return {};
-        candidates.push_back(project / relative);
+        const auto relRaw = previous.at("rel_path").get<std::string>();
+        const auto relative = media::pathFromUtf8(relRaw);
+        if (media::isDevicePath(relRaw) || media::isDriveRelativePath(relRaw) ||
+            media::isAbsolutePathText(relRaw, relative))
+            return {};
+        candidates.push_back({project / relative, relRaw, false});
     }
     const auto basename = media::pathFromUtf8(previous.at("orig_name").get<std::string>()).filename();
-    if (!basename.empty()) candidates.push_back(project / "audio" / basename);
-    if (!previous.at("abs_path_hint").is_null()) {
-        const auto hint = media::pathFromUtf8(previous.at("abs_path_hint").get<std::string>());
-        if (hint.is_absolute()) candidates.push_back(hint);
+    const auto baseRaw = basename.empty() ? std::string{} : media::pathUtf8(basename);
+    if (!basename.empty() && basename != "." && basename != ".." &&
+        baseRaw.find_first_of("/\\") == std::string::npos) {
+        const auto cand = project / "audio" / basename;
+        candidates.push_back({cand, media::pathUtf8(cand), false});
     }
-    for (const auto &path : candidates) {
+    if (!previous.at("abs_path_hint").is_null()) {
+        const auto hintRaw = previous.at("abs_path_hint").get<std::string>();
+        const auto hint = media::pathFromUtf8(hintRaw);
+        if (media::isAbsolutePathText(hintRaw, hint))
+            candidates.push_back({hint, hintRaw, true});
+    }
+    for (const auto &candidate : candidates) {
+        std::string pathErr;
+        if (!media::pathAllowedFromProject(project, candidate.path, candidate.raw, pathErr))
+            return {};
         std::error_code error;
-        const bool exists = fs::exists(path, error);
+        if (candidate.mustBeOwnedBeforeStat) {
+            const auto parent = fs::weakly_canonical(candidate.path.parent_path(), error);
+            if (error || parent != owned) return {};
+        }
+        const bool exists = fs::exists(candidate.path, error);
         if (error) return {};
         if (!exists)
             continue;
-        if (fs::weakly_canonical(path.parent_path(), error) != owned || error) return {};
-        const auto proof = media::readFileRevision(path, error);
+        if (!candidate.mustBeOwnedBeforeStat &&
+            (fs::weakly_canonical(candidate.path.parent_path(), error) != owned || error))
+            return {};
+        const auto proof = media::readFileRevision(candidate.path, error);
         if (!proof) return {};
-        const auto actual = media::blake3File(path, stop);
+        const auto actual = media::blake3File(candidate.path, stop);
         if (actual && actual.hex == previous.at("hash_blake3").get_ref<const std::string &>() &&
-            media::readFileRevision(path, error) == proof)
-            return std::pair{path, *proof};
+            media::readFileRevision(candidate.path, error) == proof)
+            return std::pair{candidate.path, *proof};
         return {};
     }
     return {};
@@ -1126,8 +1146,13 @@ std::vector<RecordingEdit::PreparedSource> RecordingEdit::prepareSources(Store& 
                 previous = media::mediaRow(store.db(), mediaId);
                 for (const auto* column : {"rel_path", "abs_path_hint"}) {
                     if (previous->at(column).is_null()) continue;
-                    const auto old = media::pathFromUtf8(previous->at(column).get<std::string>());
-                    if (fs::weakly_canonical((projectFolder / old).parent_path()) == fs::weakly_canonical(recorded.directory()))
+                    const auto raw = previous->at(column).get<std::string>();
+                    const auto old = media::pathFromUtf8(raw);
+                    const auto cand = media::isAbsolutePathText(raw, old) ? old : (projectFolder / old);
+                    std::string pathErr;
+                    if (!media::pathAllowedFromProject(projectFolder, cand, raw, pathErr)) continue;
+                    std::error_code ec;
+                    if (fs::weakly_canonical(cand.parent_path(), ec) == fs::weakly_canonical(recorded.directory(), ec) && !ec)
                         files->keepPrivate = true;
                 }
                 request.opType = "media.relink";

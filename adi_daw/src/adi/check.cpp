@@ -298,7 +298,8 @@ void checkHistory(Ctx& c) {
 
     c.ran();
     try {
-        if (c.db.execAndGet("PRAGMA user_version").getInt() >= 1021 &&
+        const int userVersion = c.db.execAndGet("PRAGMA user_version").getInt();
+        if (userVersion >= 1021 &&
             history_detail::hasStoredRoots(c.db)) {
             SQLite::Statement unmapped(c.db,
                                        "SELECT o.seq FROM ops o LEFT JOIN history_roots r ON "

@@ -122,7 +122,7 @@ MidiFileTracks readMidiClipFile(const std::filesystem::path& path) {
         in.seekg(0);
         if (!in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)))
             throw std::runtime_error("Could not read the MIDI file.");
-        auto decoded = smf::read(bytes);
+        auto decoded = smf::read(bytes, maxStreamEvents);
         if (const auto* error = std::get_if<smf::Error>(&decoded))
             return {{}, codecError(*error)};
         const auto& file = std::get<smf::File>(decoded);

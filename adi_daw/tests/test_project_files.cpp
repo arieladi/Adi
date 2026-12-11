@@ -1065,7 +1065,7 @@ void historyBranches() {
     const auto target=f.target("branched");check(s.saveCopy(target, StoreFileCollision::Fail, StoreCopyPolicy::shareWithUndo).ok,"copy includes inactive branches");
     StoreError error{};auto copy=Store::open(target,error);if(!copy)return;
     History copied(*copy);
-    check(copied.switchToBranch(firstBranch).ok && resolves(*copy) && media::mediaRow(copy->db(),10).at("rel_path").get<std::string>().ends_with("moved.wav"),"switching to the old branch replays relocated relink paths");
+    check(copied.switchToBranch(firstBranch).ok && resolves(*copy) && media::mediaRow(copy->db(),10).at("rel_path").is_null() && media::mediaRow(copy->db(),10).at("abs_path_hint").get<std::string>().ends_with("moved.wav"),"switching to the old branch replays relocated relink paths");
     check(copied.undo().ok && resolves(*copy),"relink inverse paths are relocated too");
     check(copied.redo().ok,"restore relink for unlink capture");
     OpRequest detach;detach.opType="clip.detachAudio";detach.payload={{"id",5}};
@@ -1097,7 +1097,8 @@ void pendingRedoCopy() {
     constexpr auto prepared = History::StoredRestore::SessionReloadPrepared;
     if (forked.ok && forked.keptRedoBranch) {
         check(History(*copy).restoreKeptRedo(*forked.keptRedoBranch, prepared).ok && resolves(*copy) &&
-                  media::mediaRow(copy->db(), 10).at("rel_path").get<std::string>().ends_with("pending.wav") &&
+                  media::mediaRow(copy->db(), 10).at("rel_path").is_null() &&
+                  media::mediaRow(copy->db(), 10).at("abs_path_hint").get<std::string>().ends_with("pending.wav") &&
                   copy->db().execAndGet("SELECT notes FROM project WHERE id=1").getString().empty(),
               "the copied kept state restores its relocated WAV and the original project rows");
     }

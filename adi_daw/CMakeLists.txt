@@ -115,10 +115,36 @@ foreach(dep SQLiteCpp json)
     endif()
 endforeach()
 
+if(NOT EXISTS "${ADI_THIRD_PARTY}/sqlite/sqlite3.c" OR NOT EXISTS "${ADI_THIRD_PARTY}/sqlite/sqlite3.h")
+    message(FATAL_ERROR "Missing sqlite; run tools/fetch_external.sh --build-only")
+endif()
+add_library(adi_sqlite3 STATIC
+    "${ADI_THIRD_PARTY}/sqlite/sqlite3.c"
+    "${ADI_THIRD_PARTY}/sqlite/sqlite3.h")
+add_library(SQLite::SQLite3 ALIAS adi_sqlite3)
+set_target_properties(adi_sqlite3 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(adi_sqlite3 SYSTEM PUBLIC "${ADI_THIRD_PARTY}/sqlite")
+target_compile_definitions(adi_sqlite3 PUBLIC
+    SQLITE_ENABLE_COLUMN_METADATA
+    SQLITE_OMIT_LOAD_EXTENSION)
+if(UNIX)
+    find_package(Threads REQUIRED)
+    target_link_libraries(adi_sqlite3 PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID MATCHES "Clang")
+        target_compile_options(adi_sqlite3 PRIVATE -ffunction-sections)
+    endif()
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(adi_sqlite3 PRIVATE -Wimplicit-fallthrough=0 -Wno-cast-function-type)
+    endif()
+endif()
+
 set(SQLITECPP_RUN_CPPLINT      OFF CACHE BOOL "" FORCE)
 set(SQLITECPP_BUILD_TESTS      OFF CACHE BOOL "" FORCE)
 set(SQLITECPP_BUILD_EXAMPLES   OFF CACHE BOOL "" FORCE)
-set(SQLITECPP_INTERNAL_SQLITE  ON  CACHE BOOL "" FORCE)  # bundled sqlite3.c
+set(SQLITECPP_INSTALL          OFF CACHE BOOL "" FORCE)
+set(SQLITECPP_INTERNAL_SQLITE  OFF CACHE BOOL "" FORCE)
+set(SQLITECPP_FIND_SQLITE      OFF CACHE BOOL "" FORCE)
+set(SQLITE_OMIT_LOAD_EXTENSION ON  CACHE BOOL "" FORCE)
 set(JSON_BuildTests            OFF CACHE BOOL "" FORCE)
 set(JSON_Install               OFF CACHE BOOL "" FORCE)
 

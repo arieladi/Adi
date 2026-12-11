@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <cstdlib>
@@ -98,6 +99,29 @@ void assignmentAndPlayback() {
     db.exec("UPDATE media_files SET missing=1");auto flagged=SnapshotBuilder::fromStore(*store,*poolChanged);
     check(flagged->sampleSlots[0]->missing && !poolChanged->sampleSlots[0]->missing,"pool missing flag changes sharing even while the locator exists");
     db.exec("UPDATE media_files SET missing=0");
+    {
+        const auto outside = directory.path().parent_path() / "slot_outside.wav";
+        writeSample(outside);
+        std::filesystem::remove(file);
+        db.exec("UPDATE media_files SET rel_path='../slot_outside.wav',abs_path_hint=NULL");
+        check(!SnapshotBuilder::fromStore(*store)->sampleSlots[0]->missing,
+              "snapshot allows legacy '../' sample-slot path when BLAKE3 hash matches");
+        {
+            std::ofstream tamper(outside, std::ios::binary | std::ios::app);
+            tamper.put('Z');
+        }
+        check(SnapshotBuilder::fromStore(*store)->sampleSlots[0]->missing,
+              "snapshot refuses legacy '../' sample-slot path when BLAKE3 hash mismatches");
+        std::filesystem::remove(outside);
+        db.exec("UPDATE media_files SET rel_path=NULL,abs_path_hint='/\\\\server\\\\share\\\\x.wav'");
+        check(SnapshotBuilder::fromStore(*store)->sampleSlots[0]->missing,
+              "snapshot refuses mixed-slash UNC abs_path_hint without probing");
+        db.exec("UPDATE media_files SET rel_path=NULL,abs_path_hint='C:x.wav'");
+        check(SnapshotBuilder::fromStore(*store)->sampleSlots[0]->missing,
+              "snapshot refuses drive-relative abs_path_hint without probing");
+        writeSample(file);
+        db.exec("UPDATE media_files SET rel_path='sample.wav',abs_path_hint=NULL");
+    }
     db.exec("UPDATE plugin_refs SET uid='org.adidaw.builtin.utility'");auto wrongUid=SnapshotBuilder::fromStore(*store,*poolChanged);
     check(!wrongUid->sampleSlots[0]->problem.empty() && wrongUid->sampleSlots[0]!=poolChanged->sampleSlots[0],"cached state metadata still validates changed device UID");
     db.exec("UPDATE plugin_refs SET uid='org.adidaw.builtin.color-cab'");

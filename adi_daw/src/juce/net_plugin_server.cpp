@@ -307,8 +307,9 @@ bool cacheExists(const std::filesystem::path& path) {
 
 void initializeCache(SQLite::Database& db) {
     if (db.execAndGet("PRAGMA application_id").getInt() != 0) return;
-    require(db.execAndGet("PRAGMA user_version").getInt() == 0 &&
-            db.execAndGet("SELECT count(*) FROM sqlite_master").getInt() == 0,
+    const int userVersion = db.execAndGet("PRAGMA user_version").getInt();
+    const int masterRows = db.execAndGet("SELECT count(*) FROM sqlite_master").getInt();
+    require(userVersion == 0 && masterRows == 0,
             "plug-in server cache path already contains unrelated data");
     db.exec("PRAGMA application_id = " + std::to_string(cacheApplicationId));
     db.exec("PRAGMA user_version = " + std::to_string(cacheVersion));

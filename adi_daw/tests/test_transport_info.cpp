@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <sstream>
@@ -277,11 +278,84 @@ void concurrentEdits() {
     check(sawEveryEdit, "render thread observes every published tempo edit");
     check(f.capture.badViews.load() == 0 && f.capture.calls > 0, "concurrent refresh never exposes a torn tempo/meter view");
 }
+void malformedTimingMaps() {
+    // 1. TempoMap::fromRows must ignore non-positive/non-finite BPM and degenerate ramp spans.
+    const std::array<rows::TempoEvent, 4> badTempo{{
+        {0, 0.0, 0, 0.0},
+        {0, -60.0, 0, 0.0},
+        {100, std::numeric_limits<double>::quiet_NaN(), 1, 0.0},
+        {200, std::numeric_limits<double>::infinity(), 0, 0.0},
+    }};
+    const auto safeTempo = TempoMap::fromRows(badTempo);
+    check(std::isfinite(safeTempo.bpmAt(0)) && safeTempo.bpmAt(0) > 0.0 &&
+              std::isfinite(safeTempo.ticksToSeconds(ppq)) && safeTempo.ticksToSeconds(ppq) > 0.0,
+          "TempoMap::fromRows rejects zero/negative/non-finite BPM rows");
+
+    // 2. Store::open and rows::loadProject must reject corrupt time_signature_map / tempo_map rows
+    //    (e.g. a file with CHECK constraints removed and denominator=0 or bpm=0).
+    test::TempDirectory dir{"transport_info", "malformed_maps"};
+    const auto makeBad = [&](const char* name, const char* ddlAndRow) {
+        const auto file = dir.path() / name;
+        StoreError err{};
+        {
+            auto st = Store::create(file, err);
+            if (!st || !st->close()) throw std::runtime_error("create malformed map fixture");
+        }
+        {
+            SQLite::Database raw(file.string(), SQLite::OPEN_READWRITE);
+            raw.exec(ddlAndRow);
+        }
+        return file;
+    };
+
+    const auto zeroDen = makeBad("zero_den.adi",
+        "DROP TABLE time_signature_map;"
+        "CREATE TABLE time_signature_map(id INTEGER PRIMARY KEY, pos_ticks INTEGER, numerator INTEGER, denominator INTEGER);"
+        "INSERT INTO time_signature_map VALUES(1, 0, 4, 0);");
+    StoreError err{};
+    check(Store::open(zeroDen, err) == nullptr && err == StoreError::SchemaCorrupt,
+          "Store::open refuses a project with zero time-signature denominator");
+
+    const auto zeroNum = makeBad("zero_num.adi",
+        "DROP TABLE time_signature_map;"
+        "CREATE TABLE time_signature_map(id INTEGER PRIMARY KEY, pos_ticks INTEGER, numerator INTEGER, denominator INTEGER);"
+        "INSERT INTO time_signature_map VALUES(1, 0, 0, 4);");
+    check(Store::open(zeroNum, err) == nullptr && err == StoreError::SchemaCorrupt,
+          "Store::open refuses a project with zero time-signature numerator");
+
+    const auto zeroBpm = makeBad("zero_bpm.adi",
+        "DROP TABLE tempo_map;"
+        "CREATE TABLE tempo_map(id INTEGER PRIMARY KEY, pos_ticks INTEGER, bpm REAL, curve INTEGER, tension REAL);"
+        "INSERT INTO tempo_map VALUES(1, 0, 0.0, 0, 0.0);");
+    check(Store::open(zeroBpm, err) == nullptr && err == StoreError::SchemaCorrupt,
+          "Store::open refuses a project with non-positive BPM");
+
+    // 3. Even if tampered on an open handle, rows::loadProject rejects bad timing rows and
+    //    Session::render never divides by zero.
+    Fixture f;
+    f.store->db().exec(
+        "DROP TABLE time_signature_map;"
+        "CREATE TABLE time_signature_map(id INTEGER PRIMARY KEY, pos_ticks INTEGER, numerator INTEGER, denominator INTEGER);"
+        "INSERT INTO time_signature_map VALUES(1, 0, 4, 0);"
+        "DROP TABLE tempo_map;"
+        "CREATE TABLE tempo_map(id INTEGER PRIMARY KEY, pos_ticks INTEGER, bpm REAL, curve INTEGER, tension REAL);"
+        "INSERT INTO tempo_map VALUES(1, 0, 0.0, 0, 0.0);");
+    const auto loaded = rows::readModel(*f.store);
+    check(loaded.signatures.empty() && loaded.tempo.empty() && !loaded.problems.empty(),
+          "rows::loadProject filters invalid time_signature_map and tempo_map rows and records problems");
+    if (loaded.signatures.empty() && loaded.tempo.empty()) {
+        f.load();
+        const auto info = f.render(32);
+        check(info.timeSigNumerator == 4 && info.timeSigDenominator == 4 &&
+                  std::isfinite(info.bpm) && info.bpm > 0.0,
+              "Session falls back cleanly to 4/4 and 120 BPM without dividing by zero");
+    }
+}
 } // namespace
 
 int main() {
     try {
-        boundaries(); defaultsAndBlocks(); nullableAndSegments(); concurrentEdits();
+        boundaries(); defaultsAndBlocks(); nullableAndSegments(); concurrentEdits(); malformedTimingMaps();
         check(allocations.load() == 0, "zero allocations in Session::process including live edits");
         check(audio::callbackFileIo.load() == 0, "zero file I/O in Session::process");
     } catch (const std::exception& e) {

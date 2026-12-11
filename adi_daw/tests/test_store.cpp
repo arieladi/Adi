@@ -920,6 +920,109 @@ void testCreateIsOneTransaction() {
     }
 }
 
+void testOpenSafetyHardening() {
+    section("open safety: SQLite 3.55.0, defensive flags, views/triggers, extension/minor before writes");
+    check(sqlite3_libversion_number() >= 3055000,
+          std::string("linked SQLite is at least 3.55.0 (got ") + sqlite3_libversion() + ")");
+
+    Scratch s("open_safety");
+    StoreError err = StoreError::Ok;
+    const auto base = s / "clean.adi";
+    {
+        auto st = Store::create(base, err);
+        check(st != nullptr && st->close(), "create clean fixture");
+    }
+    {
+        auto st = Store::open(base, err);
+        check(st != nullptr && err == StoreError::Ok, "clean fixture opens");
+        if (st) {
+            int defensive = 0, trusted = 1;
+            sqlite3_db_config(st->db().getHandle(), SQLITE_DBCONFIG_DEFENSIVE, -1, &defensive);
+            sqlite3_db_config(st->db().getHandle(), SQLITE_DBCONFIG_TRUSTED_SCHEMA, -1, &trusted);
+            check(defensive == 1, "opened project enables SQLITE_DBCONFIG_DEFENSIVE");
+            check(trusted == 0, "opened project disables SQLITE_DBCONFIG_TRUSTED_SCHEMA");
+            check(st->close(), "clean fixture closes");
+        }
+    }
+
+    auto readAll = [](const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+
+    // Untrusted view must be refused without writing.
+    const auto withView = s / "with_view.adi";
+    fs::copy_file(base, withView);
+    {
+        SQLite::Database raw(withView.string(), SQLite::OPEN_READWRITE);
+        raw.exec("CREATE VIEW v_tracks AS SELECT id FROM tracks");
+    }
+    const auto viewBefore = readAll(withView);
+    check(Store::open(withView, err) == nullptr && err == StoreError::SchemaCorrupt &&
+              readAll(withView) == viewBefore,
+          "Store::open refuses a project containing a view without modifying it");
+
+    // Untrusted trigger must be refused without writing.
+    const auto withTrigger = s / "with_trigger.adi";
+    fs::copy_file(base, withTrigger);
+    {
+        SQLite::Database raw(withTrigger.string(), SQLite::OPEN_READWRITE);
+        raw.exec("CREATE TRIGGER extra_meta AFTER UPDATE ON adi_meta BEGIN SELECT 1; END");
+    }
+    const auto trigBefore = readAll(withTrigger);
+    check(Store::open(withTrigger, err) == nullptr && err == StoreError::SchemaCorrupt &&
+              readAll(withTrigger) == trigBefore,
+          "Store::open refuses a project containing an unknown trigger without modifying it");
+
+    // Tampered trigger borrowing a built-in trigger name must also be refused.
+    const auto tamperedTrigger = s / "tampered_trigger.adi";
+    fs::copy_file(base, tamperedTrigger);
+    {
+        SQLite::Database raw(tamperedTrigger.string(), SQLite::OPEN_READWRITE);
+        raw.exec("DROP TRIGGER clip_volume_mark_essential;"
+                 "CREATE TRIGGER clip_volume_mark_essential AFTER INSERT ON clip_volume_envelopes "
+                 "BEGIN SELECT 1; END");
+    }
+    const auto tampBefore = readAll(tamperedTrigger);
+    check(Store::open(tamperedTrigger, err) == nullptr && err == StoreError::SchemaCorrupt &&
+              readAll(tamperedTrigger) == tampBefore,
+          "Store::open refuses a tampered trigger borrowing a schema trigger name");
+
+    // Unsupported essential extension must be checked BEFORE any write (WAL or project_uuid).
+    const auto extCurrent = s / "ext_current.adi";
+    fs::copy_file(base, extCurrent);
+    {
+        SQLite::Database raw(extCurrent.string(), SQLite::OPEN_READWRITE);
+        raw.exec("UPDATE adi_meta SET value='' WHERE key='project_uuid';"
+                 "INSERT INTO extensions(ns,key,criticality,min_reader) "
+                 "VALUES('example.addon','future','essential',1099)");
+    }
+    const auto extBefore = readAll(extCurrent);
+    {
+        auto st = Store::open(extCurrent, err);
+        check(st != nullptr && err == StoreError::Ok && st->readOnly() &&
+                  st->lastError().find("example.addon/future") != std::string::npos,
+              "unsupported essential extension opens read-only with warning");
+    }
+    check(readAll(extCurrent) == extBefore,
+          "unsupported essential extension writes nothing (no WAL, no project_uuid)");
+
+    // Newer minor without edits must not write WAL header on open.
+    const auto newerMinor = s / "newer_minor.adi";
+    fs::copy_file(base, newerMinor);
+    {
+        SQLite::Database raw(newerMinor.string(), SQLite::OPEN_READWRITE);
+        raw.exec("PRAGMA user_version = " + std::to_string(kUserVersion + 1));
+    }
+    const auto newerBefore = readAll(newerMinor);
+    {
+        auto st = Store::open(newerMinor, err);
+        check(st != nullptr && err == StoreError::Ok && !st->readOnly() && st->schemaMinor() == kSchemaMinor + 1,
+              "newer minor opens without mutating on open");
+    }
+    check(readAll(newerMinor) == newerBefore, "newer minor file bytes stay untouched when unopened for edit");
+}
+
 }  // namespace
 
 int main() {
@@ -943,6 +1046,7 @@ int main() {
     testBlobRoundTrip();
     testSchemaMatchesFile();
     testCreateIsOneTransaction();
+    testOpenSafetyHardening();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;
