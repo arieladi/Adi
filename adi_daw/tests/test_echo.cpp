@@ -215,6 +215,125 @@ void transitions() {
         std::printf("METRIC Echo repitch %d max edit step %.9f\n", repitch, step);
     }
 }
+void liveRangesAndSelfOscillation() {
+    {
+        C c;
+        c.set(C::TimeL, 20);
+        c.set(C::Feedback, 150);
+        c.set(C::Mix, 100);
+        c.prepare(48000);
+        std::vector<float> in(96000), left(96000), right(96000);
+        in[0] = 1;
+        c.process(in.data(), in.data(), left.data(), right.data(), in.size());
+        double peak = 0, tail = 0;
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            peak = std::max(peak, std::abs(static_cast<double>(left[i])));
+            if (i >= 72000)
+                tail = std::max(tail, std::abs(static_cast<double>(left[i])));
+        }
+        check(tail > .1, "feedback reaches 150% and sustains a soft-limited oscillation");
+        check(std::isfinite(peak) && peak < 8, "150% feedback stays soft-clipped and bounded");
+        std::printf("METRIC Echo feedback 150 peak %.9f tail %.9f\n", peak, tail);
+    }
+    {
+        C c;
+        c.set(C::TimeL, 10);
+        c.set(C::Feedback, 0);
+        c.set(C::Mix, 100);
+        c.set(C::Input, 39);
+        c.prepare(48000);
+        std::vector<float> in(960), left(960), right(960);
+        in[0] = 1;
+        c.process(in.data(), in.data(), left.data(), right.data(), in.size());
+        const double expected = std::pow(10., 39. / 20);
+        check(std::abs(left[480] - expected) < .02,
+              "input gain reaches +39 dB without the old +24 dB ceiling");
+        c.set(C::Input, -100);
+        c.prepare(48000);
+        std::fill(left.begin(), left.end(), 0.f);
+        c.process(in.data(), in.data(), left.data(), right.data(), in.size());
+        check(left[480] == 0, "the input range's -inf dB endpoint is silence");
+    }
+    {
+        const auto input = tone(997);
+        auto renderAt = [&](double rate) {
+            C c;
+            c.set(C::TimeL, 120);
+            c.set(C::Feedback, 0);
+            c.set(C::Mix, 100);
+            c.set(C::Wave, 4);
+            c.set(C::ModDelay, 100);
+            c.set(C::LfoSync, 0);
+            c.set(C::LfoRate, rate);
+            c.prepare(48000);
+            return render(c, input);
+        };
+        check(error(renderAt(40), renderAt(20)) > 1e-5,
+              "the modulation rate reaches 40 Hz instead of stopping at 20 Hz");
+    }
+}
+void liveDynamicsAreClickFree() {
+    {
+        C c;
+        c.set(C::TimeL, 10);
+        c.set(C::Feedback, 0);
+        c.set(C::Mix, 100);
+        c.set(C::GateOn, 1);
+        c.set(C::GateThreshold, -6);
+        c.set(C::GateRelease, 100);
+        c.prepare(48000);
+        std::vector<float> in(4800, 1.f), left(4800), right(4800);
+        c.process(in.data(), in.data(), left.data(), right.data(), in.size());
+        double step = 0;
+        for (std::size_t i = 1; i < left.size(); ++i)
+            step = std::max(step, std::abs(static_cast<double>(left[i]) - left[i - 1]));
+        check(step < .05, "a Gate threshold crossing opens without a sample-step click");
+        std::printf("METRIC Echo gate opening max step %.9f\n", step);
+    }
+    {
+        C c;
+        c.set(C::TimeL, 10);
+        c.set(C::Feedback, 0);
+        c.set(C::Mix, 100);
+        c.set(C::DuckOn, 1);
+        c.set(C::DuckThreshold, -20);
+        c.set(C::DuckRelease, 200);
+        c.prepare(48000);
+        std::vector<float> leftInput(9600, .05f), rightInput(9600), left(9600), right(9600);
+        std::fill(rightInput.begin() + 4800, rightInput.end(), .5f);
+        c.process(leftInput.data(), rightInput.data(), left.data(), right.data(), left.size());
+        double step = 0;
+        for (std::size_t i = 4790; i < 6000; ++i)
+            step = std::max(step, std::abs(static_cast<double>(left[i]) - left[i - 1]));
+        check(step < .02, "a Ducking threshold crossing lowers wet gain without a click");
+        std::printf("METRIC Echo ducking crossing max step %.9f\n", step);
+    }
+}
+void liveFilterModulationStaysBounded() {
+    C c;
+    c.set(C::TimeL, 10);
+    c.set(C::Feedback, 0);
+    c.set(C::Mix, 100);
+    c.set(C::FilterOn, 1);
+    c.set(C::HP, 80);
+    c.set(C::HPRes, 100);
+    c.set(C::LP, 4000);
+    c.set(C::LPRes, 100);
+    c.set(C::Wave, 4);
+    c.set(C::LfoSync, 0);
+    c.set(C::LfoRate, 40);
+    c.set(C::ModFilter, 100);
+    c.prepare(48000);
+    const auto output = render(c, tone(441));
+    double peak = 0, step = 0;
+    for (std::size_t i = 48000; i < output.size(); ++i) {
+        peak = std::max(peak, std::abs(static_cast<double>(output[i])));
+        step = std::max(step, std::abs(static_cast<double>(output[i]) - output[i - 1]));
+    }
+    check(std::isfinite(peak) && peak < 8, "fast resonant HP/LP modulation stays bounded");
+    check(step < .25, "fast resonant HP/LP modulation has no coefficient-step clicks");
+    std::printf("METRIC Echo modulated filter peak %.9f max step %.9f\n", peak, step);
+}
 void partitions() {
     auto x = tone(731);
     x.resize(16384);
@@ -308,6 +427,9 @@ int main() {
     postReverbDecays();
     measurements();
     transitions();
+    liveRangesAndSelfOscillation();
+    liveDynamicsAreClickFree();
+    liveFilterModulationStaysBounded();
     partitions();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;

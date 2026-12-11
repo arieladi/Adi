@@ -101,21 +101,55 @@ void paramsAndState() {
         for (const auto* id : {"6", "7", "25"}) {
             const auto note = echo->paramValueFromText(id, "1/60");
             check(note.normalized && echo->setParam(id, ParamValue::fromNormalized(*note.normalized)) &&
-                  echo->paramText(id, echo->getParam(id).normalized) == "1/60",
-                  "Echo's Pd note time accepts and displays a 1/60 division");
+                  echo->paramText(id, echo->getParam(id).normalized) == "1/64",
+                  "Echo snaps an unsupported 1/60 synced value to a Live note division");
             const auto dotted = echo->paramValueFromText(id, "3/16");
             check(dotted.normalized && echo->setParam(id, ParamValue::fromNormalized(*dotted.normalized)) &&
-                  echo->paramText(id, echo->getParam(id).normalized) == "3/16",
-                  "Echo displays a non-unit division after storing the float position");
+                  echo->paramText(id, echo->getParam(id).normalized) == "1/4",
+                  "Echo snaps a non-division quarter-note value to the nearest Live note");
+            const auto eighth = echo->paramValueFromText(id, "1/8");
+            check(eighth.normalized && echo->setParam(id, ParamValue::fromNormalized(*eighth.normalized)) &&
+                  echo->paramText(id, echo->getParam(id).normalized) == "1/8",
+                  "Echo keeps a standard 1/8 synced value at 1/8");
         }
         const auto freeNote = echo->paramValueFromText("6", "0.731 qn");
-        check(freeNote.normalized && echo->paramText("6", *freeNote.normalized) == "0.731 qn" &&
+        check(freeNote.normalized && echo->paramText("6", *freeNote.normalized) == "1/4" &&
               echo->paramText("6", -1.0) == "1/64" && echo->paramText("6", 2.0) == "1/1",
-              "Echo keeps an unmatched quarter-note value and clamps positions to the declared range");
+              "Echo snaps free synced positions into the declared note range");
         check(echo->paramText("2", echo->getParam("2").normalized).ends_with(" ms") &&
               !echo->paramValueFromText("2", "1/60").normalized &&
               !echo->paramValueFromText("6", "1/0").normalized,
               "Echo distinguishes free delay time from note divisions and refuses a zero denominator");
+
+        const auto *input = echo->findParam("13");
+        const auto *feedback = echo->findParam("15");
+        const auto *rate = echo->findParam("24");
+        check(input && input->minReal == -100 && input->maxReal == 39 &&
+              feedback && feedback->maxReal == 150 && rate && rate->maxReal == 40,
+              "Echo exposes Live's input, feedback and modulation ranges");
+        const auto silent = echo->paramValueFromText("13", "-inf dB");
+        check(silent.normalized && *silent.normalized == 0 &&
+              echo->setParam("13", ParamValue::fromNormalized(*silent.normalized)) &&
+              echo->paramText("13", 0) == "-inf dB" && echo->paramText("13", 1) == "39 dB" &&
+              echo->paramText("15", 1) == "150 %" && echo->paramText("24", 1) == "40 Hz",
+              "Echo's expanded endpoints display as Live's do, including -inf dB");
+
+        // A song saved before the Live 12 ranges stores old positions and the
+        // real values beside them. The real values must win, not be rescaled by
+        // the new normalized ranges (ADR-0188 d3).
+        Payload old = Payload::object();
+        old["version"] = 1;
+        old["uid"] = "org.adidaw.builtin.echo";
+        old["params"] = {{"6", .5}, {"13", 1.}, {"15", 1.}, {"24", 1.}};
+        old["real"] = {{"6", .5}, {"13", 24.}, {"15", 95.}, {"24", 20.}};
+        old["units"] = {{"6", "qn"}, {"13", "dB"}, {"15", "%"}, {"24", "Hz"}};
+        const auto restored = load("org.adidaw.builtin.echo");
+        check(restored->loadState("state", Payload::to_cbor(old)) &&
+              std::abs(restored->getParam("13").real - 24.) < .001 &&
+              std::abs(restored->getParam("15").real - 95.) < .001 &&
+              std::abs(restored->getParam("24").real - 20.) < .001 &&
+              std::abs(restored->getParam("6").real - .5) < .001,
+              "old Echo state keeps its input, feedback, LFO rate and note values under the new ranges");
     }
     auto instance=load("org.adidaw.builtin.utility");
     check(instance->findParam("1")->shape==ParamShape::Switch && instance->findParam("3")->shape==ParamShape::Menu &&

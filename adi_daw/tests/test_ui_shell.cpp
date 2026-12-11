@@ -4671,9 +4671,9 @@ void echoReadouts(AppCommands &commands, const std::filesystem::path &dir) {
     };
     auto *instance = document->session().instanceFor(deviceId);
     if (!instance) return;
-    const auto note = instance->paramValueFromText("6", "1/60");
+    const auto note = instance->paramValueFromText("6", "1/8");
     const bool edited = note.normalized && edit("10", 0.) && edit("4", 1.) && edit("6", *note.normalized);
-    check(edited, "SC-505: set one side of Echo to sync and enter a 1/60 note division");
+    check(edited, "SC-505: set one side of Echo to sync and enter a 1/8 note division");
     refresh();
     auto &panel = *root.devices.panels.front();
     const auto control = [&](std::string_view id) -> ParameterControl * {
@@ -4688,7 +4688,7 @@ void echoReadouts(AppCommands &commands, const std::filesystem::path &dir) {
     auto data = document->parameterFeed().current();
     const auto *division = builtin_card::record(data->front(), "6");
     const auto *freeDelay = builtin_card::record(data->front(), "3");
-    check(visible("6") && !visible("2") && visible("3") && !visible("7") && division && division->text == "1/60" &&
+    check(visible("6") && !visible("2") && visible("3") && !visible("7") && division && division->text == "1/8" &&
               freeDelay && freeDelay->text.ends_with(" ms"),
           "SC-505: the card displays note fractions in Sync and milliseconds on the free side");
     check(edit("31", 1.) && edit("34", 1.) && edit("37", 1.) && edit("40", 1.) &&
