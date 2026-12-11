@@ -114,6 +114,7 @@ class MixerStrip final : public juce::Component,
     // Mixer View.
     ValueSlider delay;
     void setDelayTooltip(const juce::String &tip);
+    juce::String statusTextFor(const juce::Component *) const;
     // Cue Volume on Main in both views. One transport op at release or when typed, outside undo.
     ValueSlider cueVolume;
     enum class RoutingChooser { MidiFrom, MidiChannel, MidiTo, AudioTo, MainOut, CueOut };

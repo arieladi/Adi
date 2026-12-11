@@ -520,6 +520,7 @@ class ClipViewPanel final : public juce::Component,
     // Follows the selected clip and the project; called on the window's frame.
     void frame(const SnapshotReader &);
     void paint(juce::Graphics &) override;
+    void paintOverChildren(juce::Graphics &) override;
     void resized() override;
     bool keyPressed(const juce::KeyPress &) override;
     void focusPanel();

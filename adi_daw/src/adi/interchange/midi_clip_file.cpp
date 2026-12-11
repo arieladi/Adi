@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/interchange/midi_clip_file.hpp"
+#include <utf8proc.h>
 
 #include "adi/controller_lanes.hpp"
 #include "adi/engine/clip_details.hpp"
@@ -39,6 +40,26 @@ std::uint64_t fileTicks(std::int64_t tick) {
     return static_cast<std::uint64_t>((tick * exportPpq + textproj::kPPQ / 2) / textproj::kPPQ);
 }
 
+// Track-name text predates UTF-8. Keep valid sequences and convert a legacy
+// single-byte character before the name enters the project's UTF-8 text.
+std::string trackName(const smf::Bytes& data) {
+    std::string result;
+    for (std::size_t offset = 0; offset < data.size() && data[offset] != 0;) {
+        utf8proc_int32_t codepoint = 0;
+        const auto length = utf8proc_iterate(data.data() + offset,
+            static_cast<utf8proc_ssize_t>(data.size() - offset), &codepoint);
+        if (length > 0) {
+            result.append(reinterpret_cast<const char*>(data.data() + offset), static_cast<std::size_t>(length));
+            offset += static_cast<std::size_t>(length);
+        } else {
+            const auto byte = data[offset++];
+            result.push_back(static_cast<char>(0xc0u | (byte >> 6)));
+            result.push_back(static_cast<char>(0x80u | (byte & 0x3fu)));
+        }
+    }
+    return result;
+}
+
 MidiFileTrack importTrack(const smf::Track& track, std::uint16_t ppq) {
     MidiFileTrack result;
     std::map<std::pair<int, int>, std::deque<std::size_t>> held;
@@ -47,6 +68,8 @@ MidiFileTrack importTrack(const smf::Track& track, std::uint16_t ppq) {
     for (const auto& event : track.events) {
         const auto tick = projectTicks(event.tick, ppq);
         result.length = tick;
+        if (event.status == 0xff && event.metaType == 0x03 && result.name.empty())
+            result.name = trackName(event.data);
         const int kind = event.status >> 4;
         const int channel = event.status & 15;
         if (kind == 0x9 && event.data[1] != 0) {
@@ -112,7 +135,7 @@ int order(const smf::Event& event) {
 }
 } // namespace
 
-MidiFileTracks readMidiClipFile(const std::filesystem::path& path) {
+MidiFileTracks readMidiClipFile(const std::filesystem::path& path, const textproj::Meter& clipMeter) {
     try {
         std::ifstream in(path, std::ios::binary | std::ios::ate);
         const auto size = static_cast<std::streamoff>(in.tellg());
@@ -130,12 +153,25 @@ MidiFileTracks readMidiClipFile(const std::filesystem::path& path) {
         if (division == nullptr)
             throw std::runtime_error("MIDI files with SMPTE time division are not supported for Arrangement import.");
         MidiFileTracks result;
+        std::size_t trackIndex = 0;
         for (const auto& chunk : file.chunks) {
             if (const auto* wire = std::get_if<smf::Track>(&chunk)) {
                 auto track = importTrack(*wire, division->ticksPerQuarter);
+                if (track.name.empty()) track.name = "Track " + std::to_string(trackIndex);
+                ++trackIndex;
                 if (!track.notes.empty() || !track.controllers.empty())
                     result.tracks.push_back(std::move(track));
             }
+        }
+        if (result.tracks.size() == 1 && !result.tracks.front().notes.empty()) {
+            auto& part = result.tracks.front();
+            std::int64_t lastRelease = 0;
+            for (const auto& note : part.notes)
+                lastRelease = std::max(lastRelease, note.start_ticks + note.dur_ticks);
+            const auto bar = clipMeter.barTicks();
+            if (bar <= 0)
+                throw std::runtime_error("The MIDI clip has an invalid time signature.");
+            part.length = ((lastRelease - 1) / bar + 1) * bar;
         }
         if (result.tracks.empty())
             result.error = "The MIDI file has no notes or MIDI controllers to import.";

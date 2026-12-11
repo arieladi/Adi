@@ -364,6 +364,8 @@ void BarItem::paintButton(juce::Graphics &g, bool over, bool down) {
     auto r = getLocalBounds().toFloat();
     if (boxed) {
         auto fill = getToggleState() ? look::accent : look::field;
+        if (pausedFollow && getToggleState())
+            fill = fill.darker(.3f);
         if (down)
             fill = fill.darker(0.15f);
         else if (over)
@@ -510,11 +512,12 @@ void BarValue::paint(juce::Graphics &g) {
         g.drawText(displayText(), bounds, juce::Justification::centred);
     }
     if (automationLed) {
-        const juce::Rectangle<float> led(2.f, 2.f, 5.f, 5.f);
-        g.setColour(look::recordLed);
-        g.fillEllipse(led);
         g.setColour(look::separator);
-        g.drawEllipse(led, .8f);
+        g.fillRect(3, 2, 3, 5);
+        g.fillRect(2, 3, 5, 3);
+        g.setColour(look::recordLed);
+        g.fillRect(4, 3, 1, 3);
+        g.fillRect(3, 4, 3, 1);
     }
     if (focusRing_) {
         g.setColour(look::accent);
@@ -942,6 +945,14 @@ juce::PopupMenu TransportBar::metronomeMenu() const {
     }
     return menu;
 }
+void TransportBar::refreshFollow() {
+    follow.setToggleState(root_.state().follow, juce::dontSendNotification);
+    const bool paused = root_.state().follow && root_.playing() && root_.arrangement.followPaused;
+    if (follow.pausedFollow != paused) {
+        follow.pausedFollow = paused;
+        follow.repaint();
+    }
+}
 void TransportBar::refresh() {
     if (const double bpm = root_.bpm(); bpm != shownBpm_) {
         shownBpm_ = bpm;
@@ -992,7 +1003,6 @@ void TransportBar::refresh() {
     automationArm.setToggleState(canArmAutomation && root_.automationArmed(), juce::dontSendNotification);
     indicators.setToggleState(root_.midiIn(), juce::dontSendNotification);
     midiOutIndicator.setToggleState(root_.midiOut(), juce::dontSendNotification);
-    follow.setToggleState(root_.state().follow, juce::dontSendNotification);
     // Re-Enable Automation lights from the frame's snapshot (manual 25.4).
     reEnable.setToggleState(root_.reader().automationOverridden(), juce::dontSendNotification);
 }

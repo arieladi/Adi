@@ -3536,17 +3536,32 @@ bool DeviceChainStrip::isSelected(std::int64_t id) const {
 bool DeviceChainStrip::selectionActsOn(std::int64_t id) const {
     return selected_.size() > 1 && isSelected(id);
 }
+juce::String DeviceChainStrip::selectionStatusText() const {
+    if (!showSelectionStatus_ || selected_.size() != 1) return {};
+    const auto *data = dataOf(selected_.front().id);
+    const int rate = root.reader().sampleRate();
+    if (!data || !selected_.front().matches(*data) || rate <= 0) return {};
+    const auto ms = std::lround(1000. * data->latency / rate);
+    return juce::String(data->name) + " --- Latency: " + juce::String(data->latency) + " samples (" + juce::String(ms) + " ms)";
+}
+void DeviceChainStrip::dismissSelectionStatus() {
+    if (!showSelectionStatus_) return;
+    showSelectionStatus_ = false;
+    root.mark(DirtySet::Status);
+}
 void DeviceChainStrip::clearSelection() {
     if (selected_.empty()) return;
     selected_.clear();
     selectionAnchor_.reset();
     ++selectionEpoch_;
+    root.mark(DirtySet::Status);
     for (const auto &p : panels) p->repaint();
 }
 void DeviceChainStrip::selectTitle(const DevicePanelView &panel, bool extend) {
     const auto *clicked = panel.data;
     if (!clicked) return;
     chose(clicked->id);
+    showSelectionStatus_ = true;
     auto first = std::find_if(panels.begin(), panels.end(), [&](const auto &p) { return p.get() == &panel; });
     if (first == panels.end()) return;
     auto last = first;
@@ -3567,6 +3582,7 @@ void DeviceChainStrip::selectTitle(const DevicePanelView &panel, bool extend) {
         if (const auto *data = (*i)->data; data && data->chain == clicked->chain)
             selected_.push_back({data->id, data->track, data->chain, data->instance});
     ++selectionEpoch_;
+    root.mark(DirtySet::Status);
     for (const auto &p : panels) p->repaint();
 }
 std::vector<DevicePanelData> DeviceChainStrip::selectedTargets() const {

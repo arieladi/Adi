@@ -1482,6 +1482,25 @@ juce::String MixerStrip::audioDestinationLabel(const engine::TrackNode &destinat
         return "Group";
     return juce::String::fromUTF8(destination.name.c_str());
 }
+juce::String MixerStrip::statusTextFor(const juce::Component *target) const {
+    const auto on = [target](const juce::Component &control) { return target == &control || control.isParentOf(target); };
+    const auto level = [](const juce::Slider &slider) {
+        return (slider.getValue() <= slider.getMinimum() ? juce::String("-inf") : juce::String(slider.getValue(), 1)) + " dB";
+    };
+    if (on(volume)) return "Track Volume: " + level(volume);
+    if (on(pan)) return "Track Panning: " + pan.textFromValueFunction(pan.getValue());
+    if (on(cueVolume)) return "Preview Volume: " + level(cueVolume);
+    for (std::size_t i = 0; i < sends_.size(); ++i)
+        if (on(*sends_[i])) {
+            const auto *destination = panel_.root.reader().findTrack(returns_[i]);
+            if (!destination) return {};
+            auto name = juce::String(destination->name);
+            const auto prefix = letters_[i] + " ";
+            if (name.startsWith(prefix)) name = name.substring(prefix.length());
+            return letters_[i] + "-" + name + ": " + level(*sends_[i]);
+        }
+    return {};
+}
 juce::String MixerStrip::outputLabel() const {
     if (kind_ == "master")
         return stereoOutputLabel(RoutingChooser::MainOut);

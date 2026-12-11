@@ -523,6 +523,8 @@ bool FloatingHost::zoom(const std::string &key, bool in) {
     if (std::string why; !commands_.keepZoom(zoomKey(key), displayAt(it->second->window->getBounds().getCentre()),
                                              zoomed.zoom, why))
         root_.say("The zoom is not kept for the next launch: " + why);
+    else
+        root_.status.showZoom(zoomed.zoom);
     return true;
 }
 float FloatingHost::zoomOf(const std::string &key) const {

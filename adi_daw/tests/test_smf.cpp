@@ -137,13 +137,31 @@ void malformed() {
         allRejected = allRejected && std::holds_alternative<Error>(read(std::span(wire).first(size)));
     check(allRejected, "every proper prefix of a valid file is bounded and rejected");
 }
+void singleTrackLength() {
+    adi::test::TempDirectory folder("smf", "length");
+    const auto path = folder.path() / "short.mid";
+    // PPQ 480: the release is at tick 480 and the file ends two bars later.
+    const auto bytes = singleTrack({0, 0x90, 60, 80, 0x83, 0x60, 0x80, 60, 64,
+                                    0x9e, 0x00, 0xff, 0x2f, 0});
+    {
+        std::ofstream stream(path, std::ios::binary);
+        stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+    const auto imported = adi::interchange::readMidiClipFile(path);
+    check(imported.error.empty() && imported.tracks.size() == 1 && imported.tracks[0].length == 4 * adi::textproj::kPPQ,
+          "SC-672: a single-track clip ends at the bar after its last note even when the file ends later");
+    const auto oneBeatBar = adi::interchange::readMidiClipFile(path, {0, 1, 4});
+    check(oneBeatBar.tracks.size() == 1 && oneBeatBar.tracks[0].length == adi::textproj::kPPQ,
+          "a release already on the destination's bar line keeps that edge");
+}
 void clipInterchange() {
     adi::test::TempDirectory folder("smf", "clip");
     File file;
     file.format = 1;
     file.division = Ppq{480};
     file.chunks.emplace_back(Track{{{0, 0xff, 0x51, {0x06, 0x1a, 0x80}}, {0, 0xff, 0x2f, {}}}});
-    file.chunks.emplace_back(Track{{{120, 0x92, 0, {60, 111}}, {120, 0xe2, 0, {0, 0}},
+    file.chunks.emplace_back(Track{{{0, 0xff, 0x03, {'C', 0xe9, 'l', 'o'}},
+        {120, 0x92, 0, {60, 111}}, {120, 0xe2, 0, {0, 0}},
         {240, 0xb2, 0, {1, 32}}, {240, 0xe2, 0, {37, 73}}, {360, 0x82, 0, {60, 7}},
         {360, 0xe2, 0, {0, 64}}, {420, 0xe2, 0, {127, 127}}, {480, 0xff, 0x2f, {}}}});
     file.chunks.emplace_back(Track{{{0, 0x94, 0, {67, 92}}, {480, 0x94, 0, {67, 0}}, {480, 0xff, 0x2f, {}}}});
@@ -162,6 +180,8 @@ void clipInterchange() {
     check(imported.error.empty() && imported.tracks.size() == 2, "SMF1 imports musical tracks separately and ignores its conductor track");
     if (imported.tracks.size() != 2)
         return;
+    check(imported.tracks[0].name == "C\xc3\xa9lo" && imported.tracks[1].name == "Track 2",
+          "SMF imports its legacy track name and counts the conductor in the unnamed track index");
 
     adi::StoreError error{};
     auto store = adi::Store::createNewProject(folder.path() / "midi.adi", error);
@@ -223,6 +243,7 @@ void clipInterchange() {
 int main() {
     losslessWire();
     largeTicksAndEdits();
+    singleTrackLength();
     clipInterchange();
     malformed();
     std::printf("%d checks, %d failures\n", checks, failures);

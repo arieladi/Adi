@@ -871,10 +871,10 @@ std::vector<Setting> build() {
     r.push_back(ranged("window.zoom", Type::Table, "Display & Input", "Zoom Display",
                        "Live's Zoom Display, kept per window and per display (ADR-0129 d3; ADR-0203 "
                        "d11): each window zooms itself with Ctrl/Cmd + and -, and this table is "
-                       "where the result lives, 1 = 100 %, Live's 50 % to 200 %. A row is "
+                       "where the result lives, 1 = 100 %, from 50 % to 500 % in 1 % steps. A row is "
                        "\"<window>@<display>\", the display named by its geometry and DPI as the "
                        "floating windows name theirs (N4).",
-                       Value::object(), 0.5, 2.0));
+                       Value::object(), 0.5, 5.0));
     r.push_back(choice("lookfeel.knobMode", "Display & Input", "Knob drag mode",
                        "How a knob follows the mouse. Vertical is Live's (R-09).",
                        {"vertical", "horizontal", "rotary"}, "vertical", true));

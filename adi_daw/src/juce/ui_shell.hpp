@@ -448,6 +448,8 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     bool setPlaybackProblems(const std::vector<std::string> &problems);
     std::function<void(const std::vector<std::string> &)> onPlaybackProblems;
     void setMissingCueOutput(std::optional<int> firstChannel);
+    void showZoom(float zoom);
+    void expireZoom();
     juce::String messageText() const;
     juce::Rectangle<int> messageField() const noexcept { return {35, 8, std::max(0, getWidth() - 419), 22}; }
     // Live 12's Clip View Selector, in the second field: the shown clip in miniature; a click shows
@@ -490,6 +492,8 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
   private:
     void setExportedFile(std::filesystem::path);
     AdiRootComponent &root_;
+    juce::String zoomReadout_;
+    std::int64_t zoomReadoutUntil_ = 0;
     juce::String audioDeviceProblem_;
     std::vector<std::string> playbackProblems_;
     friend class AdiRootComponent;
@@ -1356,7 +1360,9 @@ class AdiRootComponent final : public juce::Component,
     double sampleRate_ = 0; // the device's granted rate, once a driver runs
     float interfaceZoom_ = 1;
     std::optional<std::string> zoomDisplay_; // the display the zoom was last followed on
-    juce::Component *hovered_ = nullptr;
+    juce::Component::SafePointer<juce::Component> hovered_;
+    juce::String mixerStatusText_;
+    void refreshMixerStatus();
     juce::String infoText_;
     void refreshHoveredInfo();
     struct HistoryControlState {
@@ -1395,7 +1401,7 @@ class AdiRootComponent final : public juce::Component,
     std::int64_t tapStep_ = 0; // the undo step the tap run made
     double tapBpm_ = 0;
 };
-// The interface zoom's steps, 50 % to 200 % (ADR-0129 d3): the next one in or out of
+// The interface zoom's one-percent steps, 50 % to 500 %: the next one in or out of
 // `now`, or nothing at either end.
 std::optional<float> nextZoom(float now, bool in) noexcept;
 // A display's name in the App settings: its geometry and DPI, as the floating windows name the
@@ -1481,6 +1487,7 @@ class AdiWindow final : public juce::DocumentWindow, private juce::KeyListener {
     void visibilityChanged() override;
     // What the window keeps of the App settings, brought up to date: each frame does it.
     void followSettings();
+    void updateZoomLimits();
     AdiRootComponent &root() noexcept { return *root_; }
     const juce::TooltipWindow *tooltips() const noexcept { return tips_.get(); }
     int tooltipDelayMs() const noexcept { return tipDelayMs_; }

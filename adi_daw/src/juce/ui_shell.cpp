@@ -56,7 +56,6 @@ constexpr auto kRecordingHistoryMessage = "Undo and Redo are available after the
 constexpr int kRecentProjectLimit = 12;
 // Interface zoom steps per window. PROVISIONAL: Live's own list is to be
 // measured (ADR-0203 d26); 100 % is the start and the steps are symmetric.
-constexpr std::array<float, 7> kZoomSteps{.5f, .75f, 1.f, 1.25f, 1.5f, 1.75f, 2.f};
 bool audioDestination(const rows::Track &track, const rows::Track &target) {
     if (track.id == target.id || track.kind == "master" || track.kind == "vca")
         return false;
@@ -1608,6 +1607,17 @@ void StatusBar::setMissingCueOutput(std::optional<int> firstChannel) {
     setTooltip(cueOutputProblem_);
     repaint();
 }
+void StatusBar::showZoom(float zoom) {
+    zoomReadout_ = "Zoom: " + juce::String(juce::roundToInt(zoom * 100.f)) + "%";
+    zoomReadoutUntil_ = root_.input.ms() + 1500;
+    repaint();
+}
+void StatusBar::expireZoom() {
+    if (zoomReadout_.isNotEmpty() && root_.input.ms() >= zoomReadoutUntil_) {
+        zoomReadout_.clear();
+        repaint();
+    }
+}
 juce::String StatusBar::messageText() const {
     auto text = audioDeviceProblem_;
     if (!root_.error().empty()) {
@@ -1620,7 +1630,11 @@ juce::String StatusBar::messageText() const {
             text << "  ";
         text << cueOutputProblem_;
     }
-    return text.isNotEmpty() ? text : root_.selectionText();
+    if (text.isNotEmpty()) return text;
+    if (zoomReadout_.isNotEmpty()) return zoomReadout_;
+    if (root_.mixerStatusText_.isNotEmpty()) return root_.mixerStatusText_;
+    if (const auto device = root_.devices.selectionStatusText(); device.isNotEmpty()) return device;
+    return root_.selectionText();
 }
 void StatusBar::resized() {
     // Live's Status Bar at 100 %: round corner buttons, the message field, a second
@@ -2208,6 +2222,7 @@ void AdiRootComponent::vblankFrame() noexcept {
 }
 void AdiRootComponent::frame() noexcept {
     browser.syncPreviewToggle();
+    status.expireZoom();
     // Root owns exactly one reader for the presented frame; descendants borrow it.
     // JUCE may paint after this callback, so it remains alive until the next frame.
     reader_.emplace(view_.current());
@@ -2330,6 +2345,8 @@ void AdiRootComponent::frame() noexcept {
             mixerView.reveal(arrangement.geometry.rows(reader()).find(track));
         mixerView.frame((lastDrain_ & (DirtySet::Layout | DirtySet::Content)) != 0);
     }
+    refreshMixerStatus();
+    transport.refreshFollow();
     // In its own window the floating host drives its frame.
     if (mixViewPanel.isVisible() && mixViewPanel.getParentComponent() == this)
         mixViewPanel.frame(reader());
@@ -2359,10 +2376,19 @@ void AdiRootComponent::hover(juce::Component *c, juce::Point<int> position) {
     if (target == hovered_)
         return;
     hovered_ = target;
+    refreshMixerStatus();
     refreshHoveredInfo();
 }
+void AdiRootComponent::refreshMixerStatus() {
+    auto *target = hovered_.getComponent();
+    auto *strip = target ? target->findParentComponentOfClass<MixerStrip>() : nullptr;
+    const auto text = strip ? strip->statusTextFor(target) : juce::String{};
+    if (text == mixerStatusText_) return;
+    mixerStatusText_ = text;
+    status.repaint();
+}
 void AdiRootComponent::refreshHoveredInfo() {
-    auto *client = dynamic_cast<juce::TooltipClient *>(hovered_);
+    auto *client = dynamic_cast<juce::TooltipClient *>(hovered_.getComponent());
     const auto description = client ? client->getTooltip() : juce::String{};
     infoText_ = description.isNotEmpty() ? hovered_->getTitle() + "\n" + description : juce::String{};
     infoSpectrum.setVisible(!infoArea_.isEmpty() && infoText_.isEmpty());
@@ -3146,6 +3172,7 @@ bool AdiRootComponent::chooseMixViewTab(int tab) {
     return true;
 }
 void AdiRootComponent::publishSelection(SelectionOrigin origin) {
+    if (origin != SelectionOrigin::Other) devices.dismissSelectionStatus();
     const auto before = session_.selection().track;
     std::string why;
     if (!session_.select(arrangement.geometry.selection, why))
@@ -4676,6 +4703,20 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         std::vector<OpRequest> batch;
         edit_plan::detail::PlacementBatch overlaps;
         const auto existingTrack = track;
+        std::vector<std::int64_t> destinations, replacedTracks;
+        const SnapshotReader snapshot(current);
+        if (existingTrack != 0) {
+            std::vector<TrackRow> rows;
+            rowsFromSnapshot(snapshot, rows);
+            TrackOrder order;
+            order.build(snapshot, rows);
+            const auto &places = order.places();
+            auto first = std::ranges::find(places, existingTrack, &TrackPlace::id);
+            for (; first != places.end(); ++first)
+                if (isMidiTrack(*current->tracks[first->at]))
+                    destinations.push_back(first->id);
+        }
+        auto existingDestinations = destinations.size();
         std::int64_t clearUntil = 0;
         auto tracks = current->tracks;
         auto insertAfter = track;
@@ -4711,24 +4752,27 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         auto at = position;
         for (std::size_t fileIndex = 0; fileIndex < files.size(); ++fileIndex) {
             const auto &[path, name] = files[fileIndex];
-            const auto midi = interchange::readMidiClipFile(media::pathFromUtf8(path));
+            const auto first = separate ? position : at;
+            const auto midi = interchange::readMidiClipFile(media::pathFromUtf8(path), meterAt(first, snapshot.meters()));
             if (!midi.error.empty())
                 return fail(midi.error);
-            if (track == 0)
-                track = newTrack();
-            auto on = separate && fileIndex > 0 ? newTrack() : track;
-            const auto first = separate ? position : at;
+            if (separate && fileIndex > 0) {
+                destinations.clear();
+                existingDestinations = 0;
+            }
             std::int64_t longest = 0;
             for (std::size_t channelTrack = 0; channelTrack < midi.tracks.size(); ++channelTrack) {
                 const auto &source = midi.tracks[channelTrack];
-                if (channelTrack != 0)
-                    on = newTrack();
+                if (channelTrack == destinations.size())
+                    destinations.push_back(newTrack());
+                const auto on = destinations[channelTrack];
+                insertAfter = on;
                 if (first > limit || source.length > limit - first)
                     return fail("The MIDI file extends past the Arrangement time range.");
                 const auto clip = ids.next("clips");
-                const auto title = midi.tracks.size() == 1 ? name : name + " " + std::to_string(channelTrack + 1);
-                batch.push_back(interchange::createImportedMidiClip(ids, source, on, clip, first, title));
-                if (existingTrack != 0 && on == existingTrack) {
+                batch.push_back(interchange::createImportedMidiClip(ids, source, on, clip, first, source.name));
+                if (channelTrack < existingDestinations) {
+                    if (channelTrack == replacedTracks.size()) replacedTracks.push_back(on);
                     const auto end = first + source.length;
                     overlaps.clear.push_back({{on, std::nullopt}, {first, end}});
                     clearUntil = std::max(clearUntil, end);
@@ -4745,8 +4789,7 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         if (!overlaps.clear.empty()) {
             // Replace only the landed spans on the existing main lane. Track
             // automation stays where it was, as for a recording.
-            const std::array targets{existingTrack};
-            auto scope = edit_plan::materialScope(targets, edit_plan::PlacementClock::Ticks,
+            auto scope = edit_plan::materialScope(replacedTracks, edit_plan::PlacementClock::Ticks,
                                                    {position, clearUntil});
             scope.domains = edit_plan::Domains::Clips;
             edit_plan::Options placement{editRate(), {}};
@@ -7976,6 +8019,7 @@ bool AdiRootComponent::command(int id) {
             say("The zoom is not kept for the next launch: " + why);
             return true;
         }
+        status.showZoom(interfaceZoom_);
         break;
     }
     default:
@@ -8176,12 +8220,10 @@ int menuForKey(juce::MenuBarModel &bar, const juce::KeyPress &key) {
     return -1;
 }
 std::optional<float> nextZoom(float now, bool in) noexcept {
-    const auto at = std::find(kZoomSteps.begin(), kZoomSteps.end(), now);
-    const auto i = at == kZoomSteps.end() ? 2 : at - kZoomSteps.begin();
-    const auto next = in ? i + 1 : i - 1;
-    if (next < 0 || next >= static_cast<std::ptrdiff_t>(kZoomSteps.size()))
+    const int percent = juce::roundToInt(now * 100.f) + (in ? 1 : -1);
+    if (percent < 50 || percent > 500)
         return std::nullopt;
-    return kZoomSteps[static_cast<std::size_t>(next)];
+    return static_cast<float>(percent) / 100.f;
 }
 std::string displayId(const juce::Displays::Display &d) {
     const auto a = d.logicalBounds.toNearestInt();
@@ -8280,6 +8322,8 @@ ZoomHost::ZoomHost(std::unique_ptr<AdiRootComponent> root) : root_(std::move(roo
     setSize(root_->getWidth(), root_->getHeight());
 }
 void ZoomHost::resized() {
+    if (auto *window = findParentComponentOfClass<AdiWindow>())
+        window->updateZoomLimits();
     const float z = root_->interfaceZoom();
     root_->setTransform(juce::AffineTransform::scale(z));
     root_->setBounds(0, 0, juce::roundToInt(static_cast<float>(getWidth()) / z),
@@ -8294,7 +8338,7 @@ AdiWindow::AdiWindow(std::unique_ptr<AdiRootComponent> root, AppCommands &comman
       }) {
     setContentOwned(new ZoomHost(std::move(root)), true);
     setResizable(true, false);
-    setResizeLimits(520, 180, 10000, 10000);
+    updateZoomLimits();
     addKeyListener(this);
     // Floating tooltips are on by default after 600 ms, a deliberate deviation
     // the director confirmed by name (ADR-0203 d12, ADR-0131); one per window.
@@ -8321,9 +8365,27 @@ void AdiWindow::activeWindowStatusChanged() {
     if (root_ != nullptr && !isActiveWindow())
         root_->releaseComputerMidiKeys();
 }
+void AdiWindow::updateZoomLimits() {
+    int width = juce::roundToInt(808.f * root_->interfaceZoom());
+    int height = juce::roundToInt(651.5f * root_->interfaceZoom());
+    const auto *display = juce::Desktop::getInstance().getDisplays().getDisplayForRect(getScreenBounds());
+    const auto area = display ? display->userBounds.toNearestInt() : juce::Rectangle<int>{};
+    if (!area.isEmpty()) {
+        width = std::min(width, area.getWidth());
+        height = std::min(height, area.getHeight());
+    }
+    const auto *limits = getConstrainer();
+    if (limits == nullptr || limits->getMinimumWidth() != width || limits->getMinimumHeight() != height) {
+        const bool grows = width > getWidth() || height > getHeight();
+        setResizeLimits(width, height, 10000, 10000);
+        if (grows && !area.isEmpty())
+            setBounds(getBounds().constrainedWithin(area));
+    }
+}
 void AdiWindow::moved() {
     DocumentWindow::moved();
     root_->followDisplay();
+    updateZoomLimits();
     place.moved();
 }
 void AdiWindow::resized() {
@@ -8332,6 +8394,7 @@ void AdiWindow::resized() {
 }
 void AdiWindow::parentSizeChanged() {
     DocumentWindow::parentSizeChanged();
+    updateZoomLimits();
     if (!isFullScreen() && keepReachable(*this))
         place.moved();
 }
