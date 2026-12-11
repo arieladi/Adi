@@ -103,6 +103,29 @@ bool halfSampleSlice() {
     return passed;
 }
 
+bool defaultBeatsTail() {
+    const std::array markers{WarpMarker{0, 0}, WarpMarker{2400, 4800}};
+    WarpRenderPlan plan;
+    plan.sourceFrames = 2400;
+    const StreamingWarp player(plan, markers, outputRate, 1);
+    const Clock clock{1};
+    Input input{std::vector<float>(plan.sourceFrames), {}, false};
+    for (std::size_t i = 0; i < input.pcm.size(); ++i)
+        input.pcm[i] = static_cast<float>(i) / static_cast<float>(input.pcm.size());
+    const auto slopeAt = [&](std::int64_t frame) {
+        std::array<float, 1> first{}, second{};
+        input.requested = player.sourceRange(frame, frame + 1, clock.callbacks());
+        if (!player.renderFrame(frame, {&input, Input::read}, clock.callbacks(), first) ||
+            !player.renderFrame(frame + 1, {&input, Input::read}, clock.callbacks(), second))
+            return 0.f;
+        return second[0] - first[0];
+    };
+    const bool backAndForth = slopeAt(3000) < 0 && slopeAt(4700) > 0;
+    std::printf("SC-559: a new slowed Beats clip streams its tail backward then forward: %s\n",
+                backAndForth ? "yes" : "no");
+    return backAndForth && !input.readOutsideRange;
+}
+
 bool collapsedBeatsSlices() {
     const std::array markers{WarpMarker{0, 0}, WarpMarker{480, 480}};
     WarpRenderPlan plan;
@@ -250,6 +273,7 @@ int main() {
         passed &= mixedRate(mode, 32000, 8000, 0);
     }
     passed &= halfSampleSlice();
+    passed &= defaultBeatsTail();
     passed &= collapsedBeatsSlices();
     passed &= unusedPcm();
     passed &= rePitchRatios();

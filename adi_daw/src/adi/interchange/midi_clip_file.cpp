@@ -7,9 +7,11 @@
 #include "adi/textproj.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
-#include <deque>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 
 namespace adi::interchange {
@@ -41,32 +43,37 @@ std::uint64_t fileTicks(std::int64_t tick) {
 
 MidiFileTrack importTrack(const smf::Track& track, std::uint16_t ppq) {
     MidiFileTrack result;
-    std::map<std::pair<int, int>, std::deque<std::size_t>> held;
+    std::array<std::optional<std::size_t>, 128> held{};
     if (track.events.size() > maxStreamEvents)
         throw std::runtime_error("The MIDI track contains too many events.");
     for (const auto& event : track.events) {
         const auto tick = projectTicks(event.tick, ppq);
         result.length = tick;
         const int kind = event.status >> 4;
-        const int channel = event.status & 15;
         if (kind == 0x9 && event.data[1] != 0) {
             const auto key = event.data[0];
+            if (held[key]) {
+                auto& previous = result.notes[*held[key]];
+                if (previous.start_ticks == tick) {
+                    previous.vel_on = event.data[1];
+                    continue;
+                }
+                previous.dur_ticks = tick - previous.start_ticks;
+            }
             NoteRecord note{};
             note.start_ticks = tick;
             note.note_id = result.notes.size() + 1;
             note.key = key;
-            note.channel = static_cast<std::uint8_t>(channel);
             note.vel_on = event.data[1];
             note.probability = 10000;
-            held[{channel, key}].push_back(result.notes.size());
+            held[key] = result.notes.size();
             result.notes.push_back(note);
         } else if (kind == 0x8 || kind == 0x9) {
-            const auto address = std::pair<int, int>{channel, event.data[0]};
-            const auto pending = held.find(address);
-            if (pending == held.end() || pending->second.empty())
+            auto& pending = held[event.data[0]];
+            if (!pending)
                 continue;
-            auto& note = result.notes[pending->second.front()];
-            pending->second.pop_front();
+            auto& note = result.notes[*pending];
+            pending.reset();
             note.dur_ticks = std::max<std::int64_t>(1, tick - note.start_ticks);
             note.vel_off = kind == 0x8 ? event.data[1] : 0;
         } else if (kind == 0xb || kind == 0xe) {
@@ -74,7 +81,7 @@ MidiFileTrack importTrack(const smf::Track& track, std::uint16_t ppq) {
             const int controller = pitch ? controllers::kPitchBend : event.data[0];
             const auto word = static_cast<std::uint16_t>((static_cast<unsigned>(event.data[1]) << 7) | event.data[0]);
             const auto value = pitch ? controllers::pitchBendFromWord(word) : static_cast<double>(event.data[1]) / 127.0;
-            auto& lane = result.controllers[{channel, controller}];
+            auto& lane = result.controllers[{0, controller}];
             if (!lane.empty() && lane.back().time == tick) {
                 lane.back().value = value;
             } else {
@@ -105,6 +112,8 @@ Payload streamBytes(std::span<const std::byte> bytes) {
 }
 
 int order(const smf::Event& event) {
+    if (event.status == 0xff)
+        return -1;
     const auto type = event.status >> 4;
     if (type == 0xb || type == 0xe)
         return 0;
@@ -185,7 +194,14 @@ smf::Bytes encodeMidiClipFile(const Store& store, std::int64_t clip, std::string
         const auto lanes = controllers::readLanes(store, clip);
         if (!lanes.ok)
             throw std::runtime_error(lanes.error);
+        const auto denominator = static_cast<std::uint64_t>(source.signature.denominator);
+        if (source.signature.numerator < 1 || source.signature.numerator > 255 ||
+            denominator > 128 || !std::has_single_bit(denominator))
+            throw std::runtime_error("The MIDI clip has an invalid time signature.");
         smf::Track track;
+        track.events.push_back({0, 0xff, 0x03, {source.name.begin(), source.name.end()}});
+        track.events.push_back({0, 0xff, 0x58, {static_cast<std::uint8_t>(source.signature.numerator),
+            static_cast<std::uint8_t>(std::countr_zero(denominator)), 24, 8}});
         auto last = fileTicks(end - start);
         for (const auto& note : source.notes) {
             if (!note.active || note.startTicks >= end || note.durationTicks <= 0 ||

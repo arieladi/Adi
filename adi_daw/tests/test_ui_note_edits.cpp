@@ -1161,9 +1161,14 @@ void clipTime() {
               value(cut, 4, "note.resize", "dur") == beat && value(cut, 6, "note.move", "start") == 2 * beat &&
               value(cut, 6, "note.resize", "dur") == 4 * beat && cut.ops[0].label == "Crop Clip",
           "a note crossing an edge is cut at the edge; one crossing both, at both");
-    const auto whole = cropNotes(c, 2 * beat, 6 * beat, false);
-    check(whole.ops.size() == 2 && kind(whole, 1, "note.delete") && kind(whole, 5, "note.delete"),
-          "with the loop off, as measured on Live, a crossing note is kept whole: only the notes wholly outside go");
+    c.notes.push_back(note(7, 66, beat, beat + 1));
+    const auto markers = cropNotes(c, 2 * beat, 6 * beat, false);
+    check(markers.ops.size() == 8 && kind(markers, 1, "note.delete") && kind(markers, 5, "note.delete") &&
+              value(markers, 2, "note.move", "start") == 2 * beat && value(markers, 2, "note.resize", "dur") == beat &&
+              value(markers, 6, "note.move", "start") == 2 * beat && value(markers, 6, "note.resize", "dur") == 5 * beat &&
+              value(markers, 7, "note.move", "start") == 2 * beat && value(markers, 7, "note.resize", "dur") == 1,
+          "SC-593: with Loop off, crop cuts crossing notes at Start and preserves their end and velocity");
+    c.notes.pop_back();
     check(cropNotes(c, 0, 8 * beat, true).ops.empty() && cropNotes(c, 4 * beat, 4 * beat, true).ops.empty(), "nothing outside, nothing to do; no range, nothing");
     // Duplicate Time, beats 3 to 5.
     const auto twice = duplicateTime(c, 3 * beat, 5 * beat);

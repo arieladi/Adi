@@ -10,6 +10,7 @@
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
+#include "adi/textproj.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <cstdio>
@@ -56,11 +57,19 @@ void imports() {
     check(History(*p.store).undo().ok && db.execAndGet("SELECT count(*) FROM clips").getInt()==0 &&
           db.execAndGet("SELECT count(*) FROM media_files").getInt()==0 && std::filesystem::exists(path),"undo removes media and clip together while retaining the owned source file");
     check(History(*p.store).redo().ok && db.execAndGet("SELECT count(*) FROM audio_clips").getInt()==1,"redo needs no external source probe");
-    options.clipId=9;options.mediaId=10;options.at={0,5765760};options.edgeFades=true;
+    options.clipId=9;options.mediaId=10;options.at={0,textproj::kPPQ};options.edgeFades=true;
+    // Change from 120 to 60 BPM halfway through this short clip. Four milliseconds
+    // is twice as many ticks at the leading edge as it is at the trailing edge.
+    SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,60)");
+    tempo.bind(1,textproj::kPPQ + textproj::kPPQ / 50);tempo.exec();
     auto duplicate=clip_edit::prepareImportAudio(*p.store,options,48000);
     check(duplicate.edit.ok && clip_edit::commitMaterial(*p.store,duplicate).ok &&
           db.execAndGet("SELECT count(*) FROM media_files").getInt()==1 &&
           db.execAndGet("SELECT fade_in_ticks FROM clips WHERE id=9").getInt64()>0,"reimport deduplicates media and explicit edge-fade choice acts");
+    check(db.execAndGet("SELECT count(*) FROM clips WHERE id=9 AND fade_in_ticks=46126 AND fade_out_ticks=23063").getInt()==1,
+          "SC-538–541: each imported clip edge spans 192 frames at 48 kHz, even across a tempo change");
+    check(db.execAndGet("SELECT count(*) FROM clips WHERE id=9 AND fade_in_curve=4 AND fade_out_curve=4").getInt()==1,
+          "SC-538–542: both default fades use the S-curve");
     options.warp=true;auto unsupported=clip_edit::prepareImportAudio(*p.store,options,48000);
     check(!unsupported.edit.ok && unsupported.edit.error.find("source tempo")!=std::string::npos,"a short sample without a measured beat needs an explicit source tempo");
 }

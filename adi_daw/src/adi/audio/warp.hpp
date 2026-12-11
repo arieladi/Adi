@@ -32,7 +32,7 @@ struct WarpRenderPlan {
     WarpMode mode=WarpMode::Beats;
     double transposeSemis=0,formantScale=1;
     double grainSeconds=0.065,fluctuation=0.25,transientEnvelope=1;
-    TransientLoop transientLoop=TransientLoop::Forward;
+    TransientLoop transientLoop=TransientLoop::PingPong;
     std::uint64_t seed=0;
     std::vector<std::uint64_t> transients;
 };
