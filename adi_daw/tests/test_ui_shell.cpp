@@ -2991,7 +2991,7 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     check(tempoMatches(bpm(), 120) && !submitter.canUndo(), "dragging tempo has not written an undo step");
     release(bar.tempo, 0, 8.f);
     check(tempoMatches(bpm(), 122) && bar.editing() == nullptr && submitter.nextUndo() &&
-              submitter.nextUndo()->label == "Change Tempo",
+              submitter.nextUndo()->label == R"(Change "Song Tempo")",
           "an eight-point coarse drag adds 2 BPM and leaves no text editor");
     root.command(AppCommands::Undo);
     check(tempoMatches(bpm(), 120) && !submitter.canUndo(), "one undo restores the whole tempo drag");
