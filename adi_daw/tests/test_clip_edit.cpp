@@ -8,6 +8,7 @@
 #include "adi/clip_volume.hpp"
 #include "adi/controller_maps.hpp"
 #include "adi/edit_plan.hpp"
+#include "adi/edit_rows.hpp"
 #include "adi/fade_commands.hpp"
 #include "adi/blob.hpp"
 #include "adi/digest.hpp"
@@ -837,15 +838,18 @@ void silenceAndCurves() {
         for(std::int64_t sample=24000;sample<48000;sample+=11)
             held=held && valueAt(*next.lane(91),sample)==valueAt(*old.lane(91),24000);
         check(held,"automation holds the exact cut value throughout the inserted time");
-        const auto movedLoop=Payload::parse(db.execAndGet("SELECT value FROM session_state WHERE key='transport.loop'").getString());
-        check(movedLoop.at("end")==5*q && movedLoop.at("future")=="kept","Insert Silence extends the saved transport loop and retains future JSON fields");
+        const auto movedRow=arranger_loop::loopRow(db);
+        const auto movedLoop=movedRow ? arranger_loop::parseLoopData(*movedRow) : std::nullopt;
+        check(movedLoop && movedLoop->at("end")==5*q && movedLoop->at("future")=="kept",
+              "Insert Silence extends the saved transport loop in extensions and retains future JSON fields");
         const auto after=*p.store->getAutomationData(91,{});
         StreamReader<AutomationPoint> reader(after,FourCC::Automation);
         check(reader.count()==4 && reader.at(0)->point_id==a.point_id && reader.at(3)->point_id==b.point_id,"surgery preserves full-width point identities and allocates separate boundary points");
         check(History(*p.store).undo().ok && *p.store->getAutomationData(91,{})==bytes &&
               db.execAndGet("SELECT count(*) FROM automation_segment_ranges").getInt()==0 &&
               db.execAndGet("SELECT count(*) FROM clips").getInt()==1,"undo restores original automation bytes, curve-row absence and clips");
-        check(db.execAndGet("SELECT value FROM session_state WHERE key='transport.loop'").getString()==loop,"undo restores exact saved loop JSON bytes");
+        check(!arranger_loop::loopRow(db) && db.execAndGet("SELECT value FROM session_state WHERE key='transport.loop'").getString()==loop,
+              "undo removes the journaled loop row and leaves legacy session_state bytes untouched");
         check(History(*p.store).redo().ok && *p.store->getAutomationData(91,{})==after,"redo applies captured bytes and curve ranges");
         const auto again=clip_edit::prepareInsertSilence(*p.store,3*q,q/2,48000);
         check(again.ok && clip_edit::commitPrepared(*p.store,again).ok,"a second insert trims an already sliced curve");
@@ -1057,10 +1061,17 @@ void pureLoopAndCut() {
     const auto before=Payload({{"on",false},{"start",0},{"end",5765760}}).dump();
     SQLite::Statement insert(db,"INSERT INTO session_state(key,value) VALUES('transport.loop',?)");insert.bind(1,before);insert.exec();
     const auto silence=clip_edit::prepareInsertSilence(*p.store,0,5765760,48000);
-    check(silence.ok && silence.requests.size()==1 && silence.requests[0].payload.at("changes").empty() &&
-          clip_edit::commitPrepared(*p.store,silence).ok,"Insert Silence can shift a saved loop with no other arrangement rows");
-    check(History(*p.store).undo().ok && db.execAndGet("SELECT value FROM session_state").getString()==before &&
-          History(*p.store).redo().ok,"a metadata-only time insertion has exact undo and redo");
+    check(silence.ok && silence.requests.size()==1 && silence.requests[0].payload.at("changes").size()==1 &&
+          silence.requests[0].payload.at("changes")[0].at("table")=="extensions" &&
+          clip_edit::commitPrepared(*p.store,silence).ok &&
+          readTransportSettings(*p.store).loopStartTicks==5765760 &&
+          readTransportSettings(*p.store).loopEndTicks==2*5765760,
+          "Insert Silence can shift a saved loop with no other arrangement rows");
+    check(History(*p.store).undo().ok && !arranger_loop::loopRow(db) &&
+          db.execAndGet("SELECT value FROM session_state WHERE key='transport.loop'").getString()==before &&
+          readTransportSettings(*p.store).loopStartTicks==0 &&
+          History(*p.store).redo().ok && readTransportSettings(*p.store).loopStartTicks==5765760,
+          "a loop-only time insertion has exact undo and redo");
     Project other;
     for(const char* side:{"in","out"}) {
         bool rejected=false;
@@ -1070,21 +1081,22 @@ void pureLoopAndCut() {
     }
 }
 
-// Legacy callers can change both the switch and the brace outside Undo. A
-// time edit that moved the brace must still undo and redo after one of them.
+// Switching Loop outside Undo must not block Undo/Redo of a time edit that moved
+// the journaled brace, while a journaled brace move invalidates a stale time edit.
 void loopSetAfterTimeEdit() {
     Project p;auto& db=p.store->db();
     db.exec("DELETE FROM clips WHERE id<>8;UPDATE clips SET length_ticks=1000 WHERE id=8");
     const std::int64_t bar=5765760;
-    const auto loop=[&] {
-        return Payload::parse(db.execAndGet("SELECT value FROM session_state WHERE key='transport.loop'").getString());
-    };
     const auto loopIs=[&](bool on,std::int64_t start,std::int64_t end) {
-        const auto value=loop();
-        return value.at("on")==on && value.at("start")==start && value.at("end")==end;
+        const auto value=readTransportSettings(*p.store);
+        return value.loopEnabled==on && value.loopStartTicks==start && value.loopEndTicks==end;
     };
     const auto setLoop=[&](Payload payload) {
         OpRequest request;request.opType="transport.setLoop";request.payload=std::move(payload);
+        return OpJournal(*p.store).commit(request).ok;
+    };
+    const auto setRange=[&](std::int64_t start,std::int64_t end) {
+        OpRequest request;request.opType="arranger.setLoopRange";request.payload={{"start",start},{"end",end}};
         return OpJournal(*p.store).commit(request).ok;
     };
     check(setLoop({{"on",true},{"start",bar},{"end",2*bar}}) && loopIs(true,bar,2*bar),"the loop brace is set by its transport command");
@@ -1104,21 +1116,19 @@ void loopSetAfterTimeEdit() {
     check(digestProject(*p.store).text==after,"Redo repeats the time edit after the Loop switch");
     check(loopIs(false,2*bar,3*bar),"Redo moves the brace again and leaves the switch as it was set");
 
-    check(setLoop({{"on",true},{"start",4*bar},{"end",6*bar}}),"the brace is dragged elsewhere with no Undo step");
-    const auto undoneMoved=History(*p.store).undo();
-    check(undoneMoved.ok,("Undo of the time edit goes through after the brace was dragged: "+undoneMoved.error).c_str());
-    check(digestProject(*p.store).text==before && loopIs(true,4*bar,6*bar),
-          "Undo restores the rows and leaves a brace the user placed since");
-    const auto redoneMoved=History(*p.store).redo();
-    check(redoneMoved.ok,("Redo of the time edit goes through after the brace was dragged: "+redoneMoved.error).c_str());
-    check(digestProject(*p.store).text==after && loopIs(true,4*bar,6*bar),
-          "Redo repeats the rows and leaves a brace the user placed since");
+    check(setRange(4*bar,6*bar) && loopIs(false,4*bar,6*bar),"moving the brace authors an undoable step");
+    const auto undoneRange=History(*p.store).undo();
+    check(undoneRange.ok && digestProject(*p.store).text==after && loopIs(false,2*bar,3*bar),
+          "Undo of the brace move restores the time-edited brace");
+    const auto undoneEdit=History(*p.store).undo();
+    check(undoneEdit.ok && digestProject(*p.store).text==before && loopIs(false,bar,2*bar),
+          "Undo of the time edit restores the project rows and prior brace");
 
-    // A new edit prepared before the loop changed is still stale.
-    check(History(*p.store).undo().ok,"back before the time edit");
+    // A new edit prepared before a journaled loop range edit is refused whole.
     const auto stale=clip_edit::prepareInsertSilence(*p.store,0,bar,48000);
+    check(stale.ok && setRange(4*bar,6*bar),"author a new loop brace after preparation");
     const auto rows=digestProject(*p.store).text;
-    check(stale.ok && setLoop({{"on",false}}) && !clip_edit::commitPrepared(*p.store,stale).ok &&
+    check(!clip_edit::commitPrepared(*p.store,stale).ok &&
           digestProject(*p.store).text==rows && loopIs(false,4*bar,6*bar),
           "an edit prepared before the loop changed is refused whole");
 }
@@ -1137,7 +1147,7 @@ void arrangementTimeLoop() {
         return t.loopEnabled == on && t.loopStartTicks == start && t.loopEndTicks == end;
     };
     const auto hasBrace = [](Store &store) {
-        return store.db().execAndGet("SELECT count(*) FROM session_state WHERE key='transport.loop'").getInt() != 0;
+        return arranger_loop::loopRow(store.db()).has_value();
     };
     const auto splice = [](Payload before, Payload after) {
         OpRequest request;
@@ -1177,12 +1187,12 @@ void arrangementTimeLoop() {
               "whole-Set Duplicate Time carries the same implicit brace through its merged splice packet");
 
         const auto stale = insert();
-        OpRequest legacy;
-        legacy.opType = "transport.setLoop";
-        legacy.payload = {{"on", true}, {"start", q}, {"end", 3 * q}};
-        check(stale.ok && OpJournal(store).commit(legacy).ok && !clip_edit::commitPrepared(store, stale).ok &&
+        OpRequest rangeEdit;
+        rangeEdit.opType = "arranger.setLoopRange";
+        rangeEdit.payload = {{"start", q}, {"end", 3 * q}};
+        check(stale.ok && OpJournal(store).commit(rangeEdit).ok && !clip_edit::commitPrepared(store, stale).ok &&
                   is(store, true, q, 3 * q),
-              "a prepared insertion refuses a brace authored by a legacy caller after it captured absence");
+              "a prepared insertion refuses a brace authored after it captured absence");
     }
     {
         Project p;
@@ -1231,11 +1241,14 @@ void arrangementTimeLoop() {
         ProjectView view;
         view.refresh(store);
         const auto edit = clip_edit::prepareInsertSilence(store, q, q, 48000);
-        check(edit.ok && edit.requests.size() == 1 && edit.requests.front().payload.contains("loop"),
+        check(edit.ok && edit.requests.size() == 1 && edit.requests.front().payload.at("changes").size() == 2,
               "one splice captures the MIDI move and the brace move");
         if (!edit.requests.empty()) {
             auto clipOnly = edit.requests.front();
-            clipOnly.payload.erase("loop");
+            Payload onlyClip = Payload::array();
+            for (const auto &change : clipOnly.payload.at("changes"))
+                if (change.at("table") == "clips") onlyClip.push_back(change);
+            clipOnly.payload["changes"] = std::move(onlyClip);
             check(view.prepareLocalEdit(store, clipOnly) && !view.prepareLocalEdit(store, edit.requests.front()),
                   "a splice changing the brace requires a full view refresh even with only one clip move");
         }

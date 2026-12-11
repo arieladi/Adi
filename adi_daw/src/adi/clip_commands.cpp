@@ -1015,37 +1015,42 @@ PreparedEdit prepareVolumeLevelMove(Store& store,std::span<const std::int64_t> c
 }
 namespace {
 struct TimeEditLoop {
-    Payload stored, region;
+    std::optional<std::int64_t> rowId;
+    Payload region;
     std::int64_t start, end;
 };
 
 std::optional<TimeEditLoop> captureTimeEditLoop(Store &store) {
+    if (store.db().tableExists("extensions")) {
+        if (const auto row = arranger_loop::loopRow(store.db())) {
+            const auto region = arranger_loop::parseLoopData(*row);
+            if (!region) throw std::runtime_error("stored loop region is invalid");
+            return TimeEditLoop{detail::signedInteger(row->at("id")), *region,
+                                detail::signedInteger(region->at("start")),
+                                detail::signedInteger(region->at("end"))};
+        }
+    }
     SQLite::Statement row(store.db(), "SELECT value FROM session_state WHERE key='transport.loop'");
     if (row.executeStep()) {
-        auto stored = row.getColumn(0).getString();
-        auto region = Payload::parse(stored);
+        auto region = Payload::parse(row.getColumn(0).getString());
         const auto start = detail::signedInteger(region.at("start"));
         const auto end = detail::signedInteger(region.at("end"));
         if (!region.at("on").is_boolean() || start < 0 || end <= start)
             throw std::runtime_error("stored loop region is invalid");
-        return TimeEditLoop{std::move(stored), std::move(region), start, end};
+        region.erase("on");
+        return TimeEditLoop{std::nullopt, std::move(region), start, end};
     }
     const auto settings = readTransportSettings(store);
     if (!settings.loopEnabled && !settings.punchIn && !settings.punchOut) return std::nullopt;
     const auto start = settings.loopStartTicks, end = settings.loopEndTicks;
     // Moving the active default authors a brace without changing the separate switches.
-    return TimeEditLoop{nullptr, {{"on", false}, {"start", start}, {"end", end}}, start, end};
+    return TimeEditLoop{std::nullopt, {{"start", start}, {"end", end}}, start, end};
 }
 
-void attachTimeEditLoop(PreparedEdit &result, Payload change, const char *label) {
-    if (result.requests.empty()) {
-        OpRequest request;
-        request.opType = "arranger.splice";
-        request.payload = {{"id", 0}, {"changes", Payload::array()}};
-        request.label = label;
-        result.requests.push_back(std::move(request));
-    }
-    result.requests.front().payload["loop"] = std::move(change);
+void writeTimeEditLoop(SQLite::Database &db, edit::RowEdits &plan, CopyIds &ids,
+                       const TimeEditLoop &loop, const Payload &region) {
+    const auto id = loop.rowId ? *loop.rowId : ids.next("extensions");
+    plan.set("extensions", id, arranger_loop::makeLoopRow(db, id, region));
 }
 
 PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t ticks,double referenceRate,
@@ -1118,13 +1123,13 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
            detail::signedInteger(project->at("length_ticks"))>=atTicks) {
             (*project)["length_ticks"]=edit::addTime(detail::signedInteger(project->at("length_ticks")),ticks);plan.set("project",1,project);
         }
-        packet(store,result,"arranger.splice","Insert Silence",0,plan);
         if (const auto loop = captureTimeEditLoop(store); loop && atTicks < loop->end) {
             auto region = loop->region;
             if (atTicks <= loop->start) region["start"] = edit::addTime(loop->start, ticks);
             region["end"] = edit::addTime(loop->end, ticks);
-            attachTimeEditLoop(result, {{"before", loop->stored}, {"after", region.dump()}}, "Insert Silence");
+            writeTimeEditLoop(db, plan, ids, *loop, region);
         }
+        packet(store,result,"arranger.splice","Insert Silence",0,plan);
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -1244,7 +1249,7 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
         if(auto project=plan.current("project",1);project && detail::signedInteger(project->at("length_ticks"))>0) {
             (*project)["length_ticks"]=collapse(detail::signedInteger(project->at("length_ticks")),beginTicks,endTicks);plan.set("project",1,project);
         }
-        packet(store,result,"arranger.splice","Delete Time",0,plan);
+        bool disableLoop = false;
         if (const auto loop = captureTimeEditLoop(store)) {
             const auto start = collapse(loop->start, beginTicks, endTicks);
             const auto end = collapse(loop->end, beginTicks, endTicks);
@@ -1253,15 +1258,17 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
             region["start"] = start;
             region["end"] = removed ? edit::addTime(start, loop->end - loop->start) : end;
             if (region != loop->region)
-                attachTimeEditLoop(result, {{"before", loop->stored}, {"after", region.dump()}}, "Delete Time");
-            if (removed) {
-                // Keep the existing positive brace and disable the switch only on the original edit.
-                OpRequest disable;
-                disable.opType = "transport.setLoopEnabled";
-                disable.payload = {{"on", false}};
-                disable.label = "Delete Time";
-                result.requests.push_back(std::move(disable));
-            }
+                writeTimeEditLoop(db, plan, ids, *loop, region);
+            disableLoop = removed;
+        }
+        packet(store,result,"arranger.splice","Delete Time",0,plan);
+        if (disableLoop) {
+            // Keep the existing positive brace and disable the switch only on the original edit.
+            OpRequest disable;
+            disable.opType = "transport.setLoopEnabled";
+            disable.payload = {{"on", false}};
+            disable.label = "Delete Time";
+            result.requests.push_back(std::move(disable));
         }
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
@@ -1614,7 +1621,6 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
         if(copy.sourceFile!=filename(store))throw std::runtime_error("range clipboard belongs to a different project");
         if(tracks.size()!=copy.selection.tracks.size())throw std::runtime_error("paste needs one destination for each copied track");
         edit::TimeMap time(store.db());edit::RowEdits plan(store.db());CopyIds ids(store.db());
-        std::optional<Payload> insertedLoop;
         const auto begin=coordinate(at,copy.selection.begin.base,time);
         const auto span=copy.selection.end.value-copy.selection.begin.value;
         RangeSelection destination{tracks,{copy.selection.begin.base,begin},{copy.selection.begin.base,edit::addTime(begin,span)}};
@@ -1623,7 +1629,6 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
             if(copy.selection.begin.base!=0)throw std::runtime_error("Paste Time requires a musical time selection");
             const auto insertion=prepareInsertSilence(store,begin,span,referenceRate);
             if(!insertion.ok)throw std::runtime_error(insertion.error);
-            for(const auto& request:insertion.requests)if(request.payload.contains("loop"))insertedLoop=request.payload.at("loop");
             for(const auto& request:insertion.requests)for(const auto& change:request.payload.at("changes")) {
                 const auto table=change.at("table").get<std::string>();const auto id=detail::signedInteger(change.at("id"));
                 plan.set(table,id,change.at("after").is_null()?std::optional<Payload>{}:std::optional<Payload>{change.at("after")});
@@ -1645,7 +1650,6 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
             createImage(plan,image);
         }
         packet(store,result,"arranger.splice",insertTime?"Paste Time":"Paste Material",0,plan);
-        if (insertedLoop) attachTimeEditLoop(result, std::move(*insertedLoop), "Paste Time");
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -1855,10 +1859,9 @@ void placeMap(edit::RowEdits& plan,const Payload& image,std::int64_t id,std::int
         }
     }
 }
-void mergePrepared(edit::RowEdits& plan,CopyIds& ids,const PreparedEdit& prepared,std::optional<Payload>& loop) {
+void mergePrepared(edit::RowEdits& plan,CopyIds& ids,const PreparedEdit& prepared) {
     if(!prepared.ok)throw std::runtime_error(prepared.error);
     for(const auto& request:prepared.requests) {
-        if(request.payload.contains("loop"))loop=request.payload.at("loop");
         for(const auto& change:request.payload.at("changes")) {
             const auto table=change.at("table").get<std::string>();const auto& key=change.at("id");const auto& value=change.at("after");
             const std::optional<Payload> after=value.is_null()?std::optional<Payload>{}:std::optional<Payload>{value};
@@ -1954,8 +1957,8 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
         for(const auto& key:copy.timeline.at("tuningKeys"))
             if(tuningKey(store,detail::signedInteger(key.at("row").at("id")))!=key)throw std::runtime_error("time clipboard tuning identity changed");
         edit::TimeMap time(db);const auto atNs=time.nanos(atTicks);(void)edit::addTime(atNs,copy.nanos);
-        edit::RowEdits plan(db);CopyIds ids(db);std::optional<Payload> loop;
-        mergePrepared(plan,ids,prepareInsertion(store,atTicks,copy.ticks,referenceRate,copy.nanos),loop);
+        edit::RowEdits plan(db);CopyIds ids(db);
+        mergePrepared(plan,ids,prepareInsertion(store,atTicks,copy.ticks,referenceRate,copy.nanos));
         for(const auto& image:copy.material.images)ids.reserve("clips",detail::signedInteger(image.at("id")));
         for(const auto& original:copy.material.images) {
             verifyMediaKeys(store,original);
@@ -2002,7 +2005,6 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
             (*project)["length_ticks"]=endTicks;plan.set("project",1,project);
         }
         packet(store,result,"arranger.splice","Paste Time",0,plan);
-        if (loop) attachTimeEditLoop(result, std::move(*loop), "Paste Time");
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }

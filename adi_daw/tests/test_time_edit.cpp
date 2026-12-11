@@ -3,6 +3,7 @@
 #include "adi/blob.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/digest.hpp"
+#include "adi/edit_rows.hpp"
 #include "adi/engine/automation.hpp"
 #include "adi/history.hpp"
 #include "adi/store.hpp"
@@ -83,11 +84,14 @@ void compoundDeletion() {
     check(p.integer("SELECT count(*) FROM arranger_chain WHERE id=71")==0 &&
           p.integer("SELECT end_ticks FROM arranger_sections WHERE id=62")==5*q &&
           p.integer("SELECT length_ticks FROM project")==5*q,"arranger references and declared end follow deletion");
-    const auto nextLoop=Payload::parse(db.execAndGet("SELECT value FROM session_state WHERE key='transport.loop'").getString());
-    check(nextLoop.at("end")==5*q && nextLoop.at("future")=="kept","saved loop collapses while preserving unknown JSON members");
+    const auto loopRow = arranger_loop::loopRow(db);
+    const auto nextLoop = loopRow ? arranger_loop::parseLoopData(*loopRow) : std::nullopt;
+    check(nextLoop && nextLoop->at("end")==5*q && nextLoop->at("future")=="kept" &&
+          db.execAndGet("SELECT value FROM session_state WHERE key='transport.loop'").getString()==loop,
+          "saved loop collapses in journaled extensions while preserving unknown JSON members and leaving session_state untouched");
     const auto after=digestProject(*p.store).text;
-    check(History(*p.store).undo().ok && digestProject(*p.store).text==before &&
-          db.execAndGet("SELECT value FROM session_state WHERE key='transport.loop'").getString()==loop,"undo restores every typed row, composite key, reference and exact loop bytes");
+    check(History(*p.store).undo().ok && digestProject(*p.store).text==before && !arranger_loop::loopRow(db) &&
+          db.execAndGet("SELECT value FROM session_state WHERE key='transport.loop'").getString()==loop,"undo restores every typed row, composite key, reference and prior loop");
     check(History(*p.store).redo().ok && digestProject(*p.store).text==after,"redo reproduces the captured whole Set");
     p.store.reset();StoreError error{};p.store=Store::open(p.temporary.path()/"song.adi",error);
     check(p.store && digestProject(*p.store).text==after && History(*p.store).undo().ok && digestProject(*p.store).text==before,"reopened history restores composite tuning and arranger children");

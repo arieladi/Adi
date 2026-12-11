@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/transport_settings.hpp"
+#include "adi/edit_rows.hpp"
 #include "adi/store.hpp"
 #include "adi/ops.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -7,8 +8,9 @@ namespace adi {
 TransportSettings readTransportSettings(const Store& store) {
     TransportSettings result;
     std::optional<bool> loopEnabled;
+    auto& db = const_cast<SQLite::Database&>(store.db());
     SQLite::Statement rows(
-        const_cast<SQLite::Database &>(store.db()),
+        db,
         "SELECT key,value FROM session_state WHERE key IN "
         "('transport.metronome','transport.metronomeOptions','transport.loop','transport.loopEnabled',"
         "'transport.countIn','transport.songStart','transport.punch',"
@@ -60,6 +62,15 @@ TransportSettings readTransportSettings(const Store& store) {
                 result.loopEnabled=on;result.loopStartTicks=start;result.loopEndTicks=end;result.hasLoop=true;
             }
         }catch(const std::exception&){/* corrupt/unknown session metadata uses defaults */}
+    }
+    if (db.tableExists("extensions")) {
+        if (const auto row = arranger_loop::loopRow(db)) {
+            if (const auto region = arranger_loop::parseLoopData(*row)) {
+                result.loopStartTicks = region->at("start").get<std::int64_t>();
+                result.loopEndTicks = region->at("end").get<std::int64_t>();
+                result.hasLoop = true;
+            }
+        }
     }
     if (loopEnabled) {
         result.loopEnabled = *loopEnabled;
