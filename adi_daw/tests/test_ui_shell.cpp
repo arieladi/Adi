@@ -45246,6 +45246,16 @@ int main(int argc, char **argv) {
             check(sine.getPixelAt(x + 2, yAt(-7)).getBrightness() > peakOnly.getPixelAt(x + 2, yAt(-7)).getBrightness() &&
                       peakOnly.getPixelAt(x + 2, yAt(-7)) != look::display,
                   "SC-640: the sine's bright bar reaches its peak and a peak without RMS shows a dim region");
+            // A square wave's RMS is its peak, so RMS x sqrt 2 lies above the peak: the bright bar stops at
+            // the peak, and a peak under zero lights nothing over zero (Gemini's review of this branch).
+            publish(fixed, .9f, .9f);
+            clock += 8;
+            integrated.frame();
+            const auto square = picture();
+            check(square.getPixelAt(x + 2, yAt(.5)) == look::display &&
+                      square.getPixelAt(x + 2, yAt(-.5)) == look::display &&
+                      square.getPixelAt(x + 2, yAt(-3)) != look::display,
+                  "SC-640, SC-644: a square wave under zero lights its bar up to its peak and nothing above it");
         }
         check(!columns.empty() &&
                   columns[0]->volume.getSliderStyle() == juce::Slider::LinearVertical &&

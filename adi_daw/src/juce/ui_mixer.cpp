@@ -1582,7 +1582,8 @@ void MixerStrip::paintMeter(juce::Graphics &g, juce::Rectangle<int> area) const 
         g.setColour(look::meterLevel.interpolatedWith(look::display, .6f));
         g.fillRect(column.withTrimmedTop(depth(level.peak)));
         g.setGradientFill(gradient);
-        g.fillRect(column.withTrimmedTop(depth(level.rms * std::numbers::sqrt2_v<float>)));
+        // A sine's RMS x sqrt 2 is its peak; a squarer wave's lies above it, where the bar must not go.
+        g.fillRect(column.withTrimmedTop(depth(std::min(level.peak, level.rms * std::numbers::sqrt2_v<float>))));
         if (level.peak > 1.f) {
             g.setColour(look::record);
             g.fillRect(column.withHeight(std::max(0, depth(1.f) - 1)));
