@@ -551,8 +551,10 @@ void idleDoesNotBusyPoll() {
     Trace trace;
     trace.stateSupported = true;
     device::RemoteDevice remote(kIdentity, 2, std::make_unique<HalfGain>(trace));
+    device::DeviceNode node(remote);
     remote.prepare(48000.0, 64);
     check(remote.loaded(), "remote device prepared for idle poll check");
+    node.setBypassed(true);
     std::this_thread::sleep_for(60ms);
 #if !defined(_WIN32)
     rusage before{}, after{};
@@ -560,8 +562,8 @@ void idleDoesNotBusyPoll() {
     std::this_thread::sleep_for(250ms);
     getrusage(RUSAGE_SELF, &after);
     const auto switches = after.ru_nvcsw - before.ru_nvcsw;
-    std::printf("RemoteDevice idle voluntary ctx switches in 250 ms: %ld\n", switches);
-    check(switches < 150, "idle RemoteDevice worker does not busy-poll at 50 us");
+    std::printf("RemoteDevice bypassed idle voluntary ctx switches in 250 ms: %ld\n", switches);
+    check(switches < 150, "bypassed RemoteDevice worker does not busy-poll at 50 us");
 #else
     std::this_thread::sleep_for(250ms);
 #endif
@@ -569,8 +571,76 @@ void idleDoesNotBusyPoll() {
     const auto state = remote.saveState("chunk");
     const auto elapsed = std::chrono::steady_clock::now() - started;
     check(state == trace.state && elapsed < 100ms,
-          "idle RemoteDevice worker wakes promptly for control requests");
+          "bypassed RemoteDevice worker wakes promptly for control requests");
+    node.setBypassed(false);
+    remote.setIdleSleepPolicy(true);
+    std::this_thread::sleep_for(60ms);
+#if !defined(_WIN32)
+    getrusage(RUSAGE_SELF, &before);
+    std::this_thread::sleep_for(250ms);
+    getrusage(RUSAGE_SELF, &after);
+    const auto stoppedSwitches = after.ru_nvcsw - before.ru_nvcsw;
+    std::printf("RemoteDevice stopped-transport idle voluntary ctx switches in 250 ms: %ld\n", stoppedSwitches);
+    check(stoppedSwitches < 150, "stopped-transport RemoteDevice worker does not busy-poll at 50 us");
+#else
+    std::this_thread::sleep_for(250ms);
+#endif
     remote.release();
+}
+void realtimeResumeAfterIdleSweep() {
+    constexpr std::int32_t kFrames = 256;
+    constexpr int kTrials = 21;
+    constexpr int kBlocks = 16;
+    constexpr auto kPeriod = std::chrono::microseconds(5333);
+    std::array<float, kFrames> inL{}, inR{}, outL{}, outR{};
+    inL.fill(2.0f);
+    inR.fill(-2.0f);
+    std::array<const float*, 2> inPtrs{inL.data(), inR.data()};
+    std::array<float*, 2> outPtrs{outL.data(), outR.data()};
+    const auto runSweep = [&](const char* label, bool viaBypass, bool viaStoppedTransport) {
+        int trialsWithDrops = 0;
+        std::uint64_t totalDropped = 0;
+        for (int trial = 0; trial < kTrials; ++trial) {
+            Trace trace;
+            auto rolling = std::make_shared<std::atomic<bool>>(false);
+            auto starting = std::make_shared<std::atomic<bool>>(false);
+            device::RemoteDevice remote(kIdentity, 2, std::make_unique<HalfGain>(trace));
+            device::DeviceNode node(remote);
+            if (viaStoppedTransport) remote.setIdleSleepPolicy(true, rolling, starting);
+            remote.prepare(48000.0, kFrames);
+            check(remote.loaded(), "remote device prepared for idle resume trial");
+            if (viaBypass) node.setBypassed(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50 + 2 * trial));
+            if (viaBypass) node.setBypassed(false);
+            if (viaStoppedTransport) {
+                starting->store(true, std::memory_order_release);
+                remote.wakeIdleWorker();
+            }
+            const auto start = std::chrono::steady_clock::now();
+            for (int b = 0; b < kBlocks; ++b) {
+                if (b > 0) std::this_thread::sleep_until(start + b * kPeriod);
+                engine::NodeIo io;
+                io.in = inPtrs.data();
+                io.out = outPtrs.data();
+                io.channels = 2;
+                io.frames = kFrames;
+                io.renderBlock = static_cast<std::uint64_t>(b + 1);
+                const audio::CallbackScope callback;
+                remote.process(io);
+            }
+            const auto dropped = remote.droppedBlocks();
+            if (dropped != 0) ++trialsWithDrops;
+            totalDropped += dropped;
+            remote.release();
+        }
+        std::printf("RemoteDevice 21-trial %s sweep: %d/%d trials with drops, %llu dropped blocks\n",
+                    label, trialsWithDrops, kTrials, static_cast<unsigned long long>(totalDropped));
+        check(trialsWithDrops == 0 && totalDropped == 0,
+              "RemoteDevice drops zero realtime 256-sample blocks after 50-90 ms idle pauses");
+    };
+    runSweep("active-idle", false, false);
+    runSweep("unbypass-resume", true, false);
+    runSweep("play-from-stop-resume", false, true);
 }
 }  // namespace
 
@@ -588,6 +658,7 @@ int main() {
     parameterControls();
     graphIsolation();
     idleDoesNotBusyPoll();
+    realtimeResumeAfterIdleSweep();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

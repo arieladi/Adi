@@ -534,6 +534,13 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
           return reader ? media::buildMediaTransients(*reader, mediaId, hash, stop) : std::vector<std::uint64_t>{};
       }) {
     sessionState_.followSelectedTrack([this](std::int64_t track) { session_.setSelectedTrack(track); });
+    mailbox_.setPostObserver(this, [](void *context, TransportMailbox::Command command) noexcept {
+        auto &doc = *static_cast<ProjectDocument *>(context);
+        using C = TransportMailbox::Command;
+        if (command == C::Stop) doc.session_.notifyTransportActivity(false);
+        else if (command == C::Locate || command == C::LocateMarker) doc.session_.wakeIdleWorkers();
+        else doc.session_.notifyTransportActivity(true);
+    });
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
     // the session's own member, alive as long as this document.
     ops_.followOverrides(session_.overriddenLanes());
@@ -650,6 +657,7 @@ bool sameLane(const automation::LaneSpec &a,const automation::LaneSpec &b) {
 } // namespace
 
 ProjectDocument::~ProjectDocument() {
+    mailbox_.setPostObserver(nullptr, nullptr);
     parameterOps_.setNativeAutomation({});
     stopTrackRender();
     endExport();
@@ -4115,7 +4123,11 @@ void ProjectDocument::process(const engine::AudioIo &io) noexcept {
     auto block = session_.beginRender();
     auto &transport = session_.transport();
     const auto rolling = [&transport] { return transport.playing() || transport.countInRemaining() > 0; };
-    const auto admit = [this]() noexcept { return playbackActivity_.tryAcquire(); };
+    const auto admit = [this]() noexcept {
+        if (playbackActivity_.tryAcquire()) return true;
+        session_.clearPendingTransportStart();
+        return false;
+    };
     if (rolling() && !admit())
         transport.play(false);
     mailbox_.drain(transport, [&block, &transport](std::int64_t insertTick) noexcept {

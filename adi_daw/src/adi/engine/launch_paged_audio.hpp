@@ -26,7 +26,8 @@ struct LaunchPagedSource {
 class LaunchPagedAudio {
 public:
     LaunchPagedAudio(std::shared_ptr<const ClipProject>, std::span<const LaunchPagedSource>,
-                     std::uint32_t sampleRate, std::int32_t channels, std::int32_t maxFrames);
+                     std::uint32_t sampleRate, std::int32_t channels, std::int32_t maxFrames,
+                     std::shared_ptr<ClipIdleControl> idleControl = {});
     LaunchPagedAudio(const LaunchPagedAudio&) = delete;
     LaunchPagedAudio& operator=(const LaunchPagedAudio&) = delete;
 

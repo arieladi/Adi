@@ -11,6 +11,7 @@ void Transport::locate(std::int64_t sample) noexcept {
     firstWrap_ = -1;
     retimedLeadInWrap_ = -1;
     ++revision_;
+    wake_.notify(playing_, true);
 }
 void Transport::loop(std::int64_t begin, std::int64_t end, bool enabled) noexcept {
     ++revision_;
@@ -90,6 +91,7 @@ void Transport::countIn(std::int64_t frames) noexcept {
     firstWrap_ = -1;
     retimedLeadInWrap_ = -1;
     ++revision_;
+    wake_.notify(playing_ || countInLeft_ > 0, true);
 }
 void Transport::advance(std::int32_t frames) noexcept {
     if (frames > 0 && countInLeft_ > 0) {

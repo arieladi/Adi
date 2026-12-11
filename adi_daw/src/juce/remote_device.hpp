@@ -96,6 +96,11 @@ public:
     // An isolated render owner can wait for a worker reply. The driver uses
     // the realtime mode, which never waits, and neither mode performs I/O here.
     void setOffline(bool offline) noexcept override { requestedOffline_ = offline; }
+    void setBypassed(bool bypassed) noexcept override;
+    void setIdleSleepPolicy(bool sleepWhenStopped,
+                            std::shared_ptr<const std::atomic<bool>> driverRolling = {},
+                            std::shared_ptr<const std::atomic<bool>> ownerStarting = {}) noexcept override;
+    void wakeIdleWorker() noexcept override;
     void prepare(double sampleRate, std::int32_t maxFrames) override;
     void release() override;
     void process(const engine::NodeIo& io) noexcept override;
@@ -141,6 +146,10 @@ private:
     std::vector<ParameterSlot> parameters_;
     bool parametersCurrent_ = false;
     bool requestedOffline_ = false;
+    bool bypassed_ = false;
+    bool sleepWhenStopped_ = false;
+    std::shared_ptr<const std::atomic<bool>> driverRolling_;
+    std::shared_ptr<const std::atomic<bool>> ownerStarting_;
     std::atomic<bool> loaded_{false};
     std::atomic<std::int32_t> latency_{0};
     std::atomic<std::uint64_t> latencyEpoch_{0};

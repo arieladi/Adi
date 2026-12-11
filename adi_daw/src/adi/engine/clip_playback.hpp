@@ -3,10 +3,13 @@
 #include "adi/engine/realize.hpp"
 #include "adi/engine/transport.hpp"
 #include "adi/store_rows.hpp"
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -20,6 +23,34 @@ struct NoteExpressionsRead;
 struct TempoMap;
 class LaunchAudioRuntime;
 class LaunchAudioProject;
+struct ClipIdleControl {
+    std::atomic<bool> sleepWhenStopped{false};
+    std::atomic<bool> driverRolling{false};
+    std::atomic<bool> ownerStarting{false};
+    std::atomic<std::uint64_t> wakeEpoch{0};
+    std::mutex wakeMutex;
+    std::condition_variable_any wake;
+    [[nodiscard]] bool canSleepIdle() const noexcept {
+        return sleepWhenStopped.load(std::memory_order_acquire) &&
+               !ownerStarting.load(std::memory_order_acquire) &&
+               !driverRolling.load(std::memory_order_acquire);
+    }
+    void wakeWorkers() noexcept {
+        wakeEpoch.fetch_add(1, std::memory_order_release);
+        {
+            const std::lock_guard lock(wakeMutex);
+        }
+        wake.notify_all();
+    }
+    void setDriverRolling(bool rolling) noexcept {
+        driverRolling.store(rolling, std::memory_order_release);
+        if (rolling) ownerStarting.store(false, std::memory_order_release);
+    }
+    void setOwnerStarting(bool starting) noexcept {
+        ownerStarting.store(starting, std::memory_order_release);
+        if (starting) wakeWorkers();
+    }
+};
 struct ClipMediaSource {
     std::int64_t clipId = 0, mediaId = 0;
     std::filesystem::path path;
@@ -54,17 +85,19 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
     std::uint64_t incarnation, std::vector<std::string>& problems,
     std::uint64_t residentBudget = kSessionResidentPcmBudget, std::optional<double> preparedBpm = {},
     std::span<const std::int64_t> warmWarpClips = {}, StoredLaunchPageReuse priorPinnedPages = {},
-    bool allowColdPinnedPages = false);
+    bool allowColdPinnedPages = false, std::shared_ptr<ClipIdleControl> idleControl = {});
 /// Each retained scene period needs a fixed audio projection on its own clock.
 std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchHistoryBank(const ClipProject&, const TempoMap&,
     std::uint32_t rate, std::uint16_t channels, std::int32_t maxFrames, std::uint64_t incarnation,
-    std::vector<std::string>& problems, std::uint64_t residentBudget);
+    std::vector<std::string>& problems, std::uint64_t residentBudget,
+    std::shared_ptr<ClipIdleControl> idleControl = {});
 class ClipPlayback {
 public:
     enum class WarpPlayback { Streaming, Prepared, NativePages, AlignedR3 };
     ClipPlayback(std::shared_ptr<const ClipProject>, Transport&, double rate, std::int32_t channels,
                  std::int32_t maxFrames, audio::ProgressiveDecoder* = nullptr, bool synchronousReads = false,
-                 WarpPlayback = WarpPlayback::Streaming, bool automaticFades = false);
+                 WarpPlayback = WarpPlayback::Streaming, bool automaticFades = false,
+                 std::shared_ptr<ClipIdleControl> idleControl = {});
     ~ClipPlayback();
     ClipPlayback(const ClipPlayback&) = delete;
     ClipPlayback& operator=(const ClipPlayback&) = delete;

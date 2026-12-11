@@ -190,14 +190,20 @@ class TransportMailbox {
                write_.load(std::memory_order_relaxed) - read_.load(std::memory_order_acquire) <=
                    queue_.size() - count;
     }
+    void setPostObserver(void *context, void (*fn)(void *, Command) noexcept) noexcept {
+        onPostContext_ = context;
+        onPost_ = fn;
+    }
     bool post(Command c, std::int64_t sample = 0, std::int64_t endTick = 0) noexcept {
         auto w = write_.load(std::memory_order_relaxed);
         const bool starts = c == Command::Play || c == Command::Continue || c == Command::Record || c == Command::PlaySelection;
         if (exportHold_ || (starts && playbackBlocked()) ||
             w - read_.load(std::memory_order_acquire) >= queue_.size())
             return false;
+        if (onPost_ && c != Command::Stop) onPost_(onPostContext_, c);
         queue_[w % queue_.size()] = {c, sample, endTick};
         write_.store(w + 1, std::memory_order_release);
+        if (onPost_ && c == Command::Stop) onPost_(onPostContext_, c);
         return true;
     }
     void drain(engine::Transport &transport) noexcept {
@@ -338,6 +344,8 @@ class TransportMailbox {
     };
     std::array<Item, 16> queue_{};
     bool exportHold_ = false;
+    void *onPostContext_ = nullptr;
+    void (*onPost_)(void *, Command) noexcept = nullptr;
     std::atomic<std::size_t> write_{0}, read_{0};
     std::atomic<bool> playing_{false};
     std::atomic<double> sampleRate_{0};

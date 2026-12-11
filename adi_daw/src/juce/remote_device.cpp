@@ -125,8 +125,11 @@ std::optional<engine::DeviceTransport> atOffset(const engine::NodeIo& io, std::i
 
 struct RemoteDevice::Pipeline {
     Pipeline(double rate, std::int32_t channelCount, std::int32_t frameCount, bool forOffline,
-             const std::string& issuePrefix)
+             const std::string& issuePrefix, bool initialBypassed, bool initialSleepWhenStopped,
+             std::shared_ptr<const std::atomic<bool>> rolling, std::shared_ptr<const std::atomic<bool>> starting)
         : sampleRate(rate), channels(channelCount), frames(frameCount), offline(forOffline),
+          bypassed(initialBypassed), sleepWhenStopped(initialSleepWhenStopped),
+          driverRolling(std::move(rolling)), ownerStarting(std::move(starting)),
           workerIssue(issuePrefix + "remote I/O failed"), shapeIssue(issuePrefix + "remote audio layout changed"),
           eventIssue(issuePrefix + "remote event packet is full"), queueIssue(issuePrefix + "remote packet queue is full"),
           prefix(issuePrefix) {
@@ -138,6 +141,22 @@ struct RemoteDevice::Pipeline {
         }
         for (auto& packet : replies.storage()) packet.audio.resize(samples);
         discardOutput.resize(samples);
+    }
+
+    [[nodiscard]] bool canSleepIdle() const noexcept {
+        if (bypassed.load(std::memory_order_acquire)) return true;
+        if (!sleepWhenStopped.load(std::memory_order_acquire)) return false;
+        if (ownerStarting && ownerStarting->load(std::memory_order_acquire)) return false;
+        if (driverRolling && driverRolling->load(std::memory_order_acquire)) return false;
+        return true;
+    }
+
+    void wakeWorker() noexcept {
+        wakeEpoch.fetch_add(1, std::memory_order_release);
+        {
+            const std::lock_guard lock(controlOwner);
+        }
+        wake.notify_one();
     }
 
     void fail(std::string_view error) noexcept {
@@ -267,15 +286,25 @@ struct RemoteDevice::Pipeline {
             started.store(true, std::memory_order_release);
             started.notify_one();
 
+            auto seenEpoch = wakeEpoch.load(std::memory_order_acquire);
             while (!workerFailed.load(std::memory_order_relaxed) && !stop.stop_requested()) {
+                const auto epoch = wakeEpoch.load(std::memory_order_acquire);
+                if (epoch != seenEpoch) {
+                    seenEpoch = epoch;
+                    idlePolls = 0;
+                }
                 if (processControl(processor)) idlePolls = 0;
                 const auto* request = requests.front();
                 if (request == nullptr) {
                     // The realtime producer performs only an atomic publish.
-                    // Poll briskly while streaming, then back off while idle so an
-                    // idle device does not wake 20k times/sec; control, offline and
-                    // shutdown wake immediately.
-                    if (idlePolls < 200) {
+                    // Poll briskly whenever active; back off into a timed wait
+                    // only while bypassed or while transport is stopped, waking
+                    // immediately on unbypass, play, launch, locate, control,
+                    // offline render, or shutdown.
+                    if (!canSleepIdle()) {
+                        idlePolls = 0;
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    } else if (idlePolls < 200) {
                         ++idlePolls;
                         std::this_thread::sleep_for(std::chrono::microseconds(50));
                     } else if (idlePolls < 220) {
@@ -286,7 +315,9 @@ struct RemoteDevice::Pipeline {
                         wake.wait_for(lock, stop, std::chrono::milliseconds(20), [&] {
                             return controlWaiting.load(std::memory_order_acquire) ||
                                    requests.front() != nullptr ||
-                                   workerFailed.load(std::memory_order_relaxed);
+                                   workerFailed.load(std::memory_order_relaxed) ||
+                                   wakeEpoch.load(std::memory_order_acquire) != seenEpoch ||
+                                   !canSleepIdle();
                         });
                     }
                     continue;
@@ -428,6 +459,11 @@ struct RemoteDevice::Pipeline {
     const std::int32_t channels;
     const std::int32_t frames;
     const bool offline;
+    std::atomic<bool> bypassed{false};
+    std::atomic<bool> sleepWhenStopped{false};
+    std::shared_ptr<const std::atomic<bool>> driverRolling;
+    std::shared_ptr<const std::atomic<bool>> ownerStarting;
+    std::atomic<std::uint64_t> wakeEpoch{0};
     std::int32_t pluginLatency = 0; // Published by started.
     PacketRing<Request> requests;
     PacketRing<AudioPacket> replies;
@@ -593,6 +629,30 @@ bool RemoteDevice::loadState(const std::string& role, const std::vector<std::uin
     return true;
 }
 
+void RemoteDevice::setBypassed(bool bypassed) noexcept {
+    bypassed_ = bypassed;
+    if (!pipeline_) return;
+    pipeline_->bypassed.store(bypassed, std::memory_order_release);
+    if (!bypassed) pipeline_->wakeWorker();
+}
+
+void RemoteDevice::setIdleSleepPolicy(bool sleepWhenStopped,
+                                      std::shared_ptr<const std::atomic<bool>> driverRolling,
+                                      std::shared_ptr<const std::atomic<bool>> ownerStarting) noexcept {
+    sleepWhenStopped_ = sleepWhenStopped;
+    if (!pipeline_) {
+        driverRolling_ = std::move(driverRolling);
+        ownerStarting_ = std::move(ownerStarting);
+        return;
+    }
+    pipeline_->sleepWhenStopped.store(sleepWhenStopped, std::memory_order_release);
+    if (!sleepWhenStopped && !bypassed_) pipeline_->wakeWorker();
+}
+
+void RemoteDevice::wakeIdleWorker() noexcept {
+    if (pipeline_ && !bypassed_) pipeline_->wakeWorker();
+}
+
 void RemoteDevice::prepare(double sampleRate, std::int32_t maxFrames) {
     if (pipeline_ && loaded() && pipeline_->sampleRate == sampleRate && pipeline_->frames == maxFrames &&
         pipeline_->offline == requestedOffline_ && parameterIssue_.empty() &&
@@ -609,7 +669,8 @@ void RemoteDevice::prepare(double sampleRate, std::int32_t maxFrames) {
         return;
     }
     try {
-        auto next = std::make_unique<Pipeline>(sampleRate, channels_, maxFrames, requestedOffline_, issuePrefix_);
+        auto next = std::make_unique<Pipeline>(sampleRate, channels_, maxFrames, requestedOffline_, issuePrefix_,
+                                               bypassed_, sleepWhenStopped_, driverRolling_, ownerStarting_);
         next->start(*processor_);
         if (!next->workerFailed.load(std::memory_order_acquire)) {
             if (!confirmedState_.empty()) {

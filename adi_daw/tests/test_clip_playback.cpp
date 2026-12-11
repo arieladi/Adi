@@ -2548,15 +2548,28 @@ void idleDoesNotBusyPoll() {
         nullptr,
         [](void* ctx) noexcept { static_cast<std::atomic<std::uint64_t>*>(ctx)->fetch_add(1, std::memory_order_relaxed); },
     };
+    // Fixture::load() leaves transport playing; stop it to verify idle sleep while stopped.
+    f.session.transport().play(false);
     f.session.clips()->setRequestSnapshotProbeForTest(&probe);
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
     servicePolls.store(0, std::memory_order_relaxed);
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
     const auto polls = servicePolls.load(std::memory_order_relaxed);
+    std::printf("ClipPlayback stopped idle service polls in 250 ms: %llu\n", static_cast<unsigned long long>(polls));
+    check(polls < 30, "stopped ClipPlayback worker does not busy-poll every millisecond");
+    f.session.transport().play(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    servicePolls.store(0, std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    const auto activePolls = servicePolls.load(std::memory_order_relaxed);
     f.session.clips()->setRequestSnapshotProbeForTest(nullptr);
-    std::printf("ClipPlayback idle service polls in 250 ms: %llu\n", static_cast<unsigned long long>(polls));
-    check(polls < 30, "idle ClipPlayback worker does not busy-poll every millisecond");
+    std::printf("ClipPlayback active-transport service polls in 120 ms: %llu\n",
+                static_cast<unsigned long long>(activePolls));
+    check(activePolls >= 50, "active playback keeps ClipPlayback worker brisk instead of sleeping 25 ms");
+    f.session.transport().play(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
     f.session.transport().locate(40000);
+    f.session.transport().play(true);
     const auto out = f.render(128, true, std::chrono::seconds(5));
     check(out.size() == 256 && f.session.clips()->underrunSamples() == 0,
           "idle ClipPlayback worker wakes promptly for a seek and renders cleanly");
