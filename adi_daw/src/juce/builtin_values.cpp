@@ -4,9 +4,31 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <string>
 
 namespace adi::device::builtin_values {
+
+namespace {
+// Echo's synced time and LFO rate are note divisions, not a continuum. The
+// host marks those declarations; other qn parameters (Phaser-Flanger, Shaper)
+// keep their continuous ranges.
+double snapNote(const PdParamDecl& declaration, double value) noexcept {
+    if (!declaration.noteDivisions) return value;
+    value = std::clamp(value, declaration.min, declaration.max);
+    double best = value, distance = std::numeric_limits<double>::infinity();
+    for (double whole = 1. / 64; whole <= 4; whole *= 2) {
+        const double candidate = 4 * whole; // quarter notes
+        if (candidate < declaration.min || candidate > declaration.max) continue;
+        const double d = std::abs(std::log(value / candidate));
+        if (d < distance) {
+            distance = d;
+            best = candidate;
+        }
+    }
+    return best;
+}
+} // namespace
 
 double natural(const PdParamDecl& declaration, double normalized) noexcept {
     normalized = std::clamp(normalized, 0.0, 1.0);
@@ -18,10 +40,12 @@ double natural(const PdParamDecl& declaration, double normalized) noexcept {
     else if (declaration.curve == PdCurve::Toggle)
         value = normalized >= 0.5 ? declaration.max : declaration.min;
     if (declaration.curve == PdCurve::Int || declaration.curve == PdCurve::Menu) value = std::round(value);
-    return std::clamp(value, declaration.min, declaration.max);
+    value = std::clamp(value, declaration.min, declaration.max);
+    return snapNote(declaration, value);
 }
 
 double normalized(const PdParamDecl& declaration, double value) noexcept {
+    value = snapNote(declaration, value);
     value = std::clamp(value, declaration.min, declaration.max);
     if (declaration.max <= declaration.min) return 0;
     if (declaration.curve == PdCurve::Log)

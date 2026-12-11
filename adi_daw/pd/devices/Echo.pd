@@ -26,11 +26,11 @@
 #X msg 600 260 p 10 \$1;
 #X obj 600 320 adi.param \$0 12 -33 33 0 % lin OffsetR;
 #X msg 600 360 p 11 \$1;
-#X obj 600 420 adi.param \$0 13 -24 24 0 dB lin Input;
+#X obj 600 420 adi.param \$0 13 -100 39 0 dB lin Input;
 #X msg 600 460 p 12 \$1;
 #X obj 600 520 adi.param \$0 14 0 1 0 - int Distort;
 #X msg 600 560 p 13 \$1;
-#X obj 600 620 adi.param \$0 15 0 95 35 % lin Feedback;
+#X obj 600 620 adi.param \$0 15 0 150 35 % lin Feedback;
 #X msg 600 660 p 14 \$1;
 #X obj 600 720 adi.param \$0 16 0 1 0 - int Invert;
 #X msg 600 760 p 15 \$1;
@@ -48,7 +48,7 @@
 #X msg 900 560 p 21 \$1;
 #X obj 900 620 adi.param \$0 23 0 1 0 - int LfoSync;
 #X msg 900 660 p 22 \$1;
-#X obj 900 720 adi.param \$0 24 0.01 20 0.5 Hz log LfoRate;
+#X obj 900 720 adi.param \$0 24 0.01 40 0.5 Hz log LfoRate;
 #X msg 900 760 p 23 \$1;
 #X obj 1200 20 adi.param \$0 25 0.0625 16 4 qn log LfoBeats;
 #X msg 1200 60 p 24 \$1;

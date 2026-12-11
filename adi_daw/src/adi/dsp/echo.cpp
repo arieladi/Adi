@@ -23,6 +23,19 @@
 #include <cmath>
 #include <numbers>
 namespace adi::dsp {
+namespace {
+// Only the feedback path is limited. The input's own +39 dB range must reach
+// the delay line, while the loop can sustain but cannot run away past 150 %.
+double softFeedback(double x) noexcept {
+    constexpr double knee = 1, ceiling = 8;
+    const double magnitude = std::abs(x);
+    if (magnitude <= knee)
+        return x;
+    const double limited =
+        knee + (ceiling - knee) * std::tanh((magnitude - knee) / (ceiling - knee));
+    return std::copysign(limited, x);
+}
+} // namespace
 void Echo::prepare(double sr) {
     rate_ = std::isfinite(sr) && sr > 0 ? sr : 48000;
     write_ = 0;
@@ -47,11 +60,11 @@ void Echo::tempo(double v) noexcept {
 }
 void Echo::set(Param id, double v) noexcept {
     constexpr std::array<double, Count> lo{
-        0,   1, 1,   0, 0, 0.0625, 0.0625, 0,      0, 0, -33, -33, -24, 0,   0,   0, 0,
+        0,   1, 1,   0, 0, 0.0625, 0.0625, 0,      0, 0, -33, -33, -100, 0,   0,   0, 0,
         20,  0, 100, 0, 0, 0,      0.01,   0.0625, 0, 0, 0,   0,   0,   0,   -80, 1, 0,
         -80, 1, 0,   0, 0, 0,      0,      0,      0, 0, 0,   0.1, 0,   -60, 0,   0},
-        hi{2,     8000, 8000,  1,   1,   4, 4,   3,   3,   1,   33, 33,  24,  1,  95,  1,    1,
-           10000, 100,  20000, 100, 5,   1, 20,  16,  360, 100, 1,  100, 100, 1,  0,   5000, 1,
+        hi{2,     8000, 8000,  1,   1,   4, 4,   3,   3,   1,   33, 33,  39,  1,  150, 1,    1,
+           10000, 100,  20000, 100, 5,   1, 40,  16,  360, 100, 1,  100, 100, 1,  0,   5000, 1,
            0,     5000, 1,     100, 100, 1, 100, 100, 1,   100, 2,  20,  200, 12, 100, 1};
     if (id < 0 || id >= Count || !std::isfinite(v))
         return;
@@ -137,13 +150,17 @@ void Echo::process(const float *il, const float *ir, float *ol, float *orr,
     const int mode = static_cast<int>(std::round(p_[Mode])),
               wave = static_cast<int>(std::round(p_[Wave])),
               location = static_cast<int>(std::round(p_[ReverbLocation]));
-    const double inputGain = std::pow(10., p_[Input] / 20), output = std::pow(10., p_[Output] / 20),
+    const double inputGain = p_[Input] <= -100 ? 0. : std::pow(10., p_[Input] / 20),
+                 output = std::pow(10., p_[Output] / 20),
                  mix = p_[Mix] / 100, reverb = p_[Reverb] / 100,
                  fb = p_[Feedback] / 100 * (p_[Invert] >= .5 ? -1 : 1);
     const double gateThreshold = std::pow(10., p_[GateThreshold] / 20),
                  duckThreshold = std::pow(10., p_[DuckThreshold] / 20),
+                 gateAttack = 1 - std::exp(-1 / (rate_ * .002)),
                  gateRelease = std::exp(-1000 / (rate_ * p_[GateRelease])),
-                 duckRelease = std::exp(-1000 / (rate_ * p_[DuckRelease]));
+                 duckAttack = 1 - std::exp(-1 / (rate_ * .005)),
+                 duckRelease = std::exp(-1000 / (rate_ * p_[DuckRelease])),
+                 filterSmoothing = 1 - std::exp(-1 / (rate_ * .005));
     const double lfoHz = p_[LfoSync] >= .5 ? bpm_ / (60 * p_[LfoBeats]) : p_[LfoRate];
     for (std::size_t c = 0; c < 2; ++c) {
         auto &l = lanes_[c];
@@ -168,13 +185,16 @@ void Echo::process(const float *il, const float *ir, float *ol, float *orr,
         if (env_ < 1e-30) {
             env_ = 0;
         }
-        gate_ = level >= gateThreshold ? 1 : gate_ * gateRelease;
+        const double gateTarget = env_ >= gateThreshold ? 1. : 0.;
+        gate_ += (gateTarget - gate_) * (gateTarget > gate_ ? gateAttack : 1 - gateRelease);
         if (gate_ < 1e-30) {
             gate_ = 0;
         }
-        const double duckTarget =
-            level > duckThreshold ? duckThreshold / std::max(level, 1e-12) : 1;
-        duck_ = duckTarget < duck_ ? duckTarget : 1 - (1 - duck_) * duckRelease;
+        const double duckTarget = env_ > duckThreshold ? duckThreshold / std::max(env_, 1e-12) : 1;
+        if (duckTarget < duck_)
+            duck_ += (duckTarget - duck_) * duckAttack;
+        else
+            duck_ += (1 - duck_) * (1 - duckRelease);
         std::array<double, 2> input = dry;
         if (p_[GateOn] >= .5)
             for (auto &v : input)
@@ -239,13 +259,24 @@ void Echo::process(const float *il, const float *ir, float *ol, float *orr,
             }
             if (p_[FilterOn] >= .5) {
                 for (std::size_t j = 0; j < 2; ++j) {
-                    const double cutoff = std::clamp(p_[j == 0 ? HP : LP] *
-                                                         std::exp2(mod * p_[ModFilter] / 100 * 2),
-                                                     5., rate_ * .45),
-                                 q = .5 + p_[j == 0 ? HPRes : LPRes] * .095,
-                                 w = 2 * pi * cutoff / rate_, co = std::cos(w),
-                                 alpha = std::sin(w) / (2 * q), a0 = 1 + alpha, a1 = -2 * co / a0,
-                                 a2 = (1 - alpha) / a0,
+                    const double targetCutoff = std::clamp(
+                                      p_[j == 0 ? HP : LP] *
+                                          std::exp2(mod * p_[ModFilter] / 100 * 2),
+                                      5., rate_ * .45),
+                                  targetQ = .5 + p_[j == 0 ? HPRes : LPRes] * .095;
+                    auto &cutoff = l.filterCutoff[j];
+                    auto &q = l.filterQ[j];
+                    if (cutoff <= 0)
+                        cutoff = targetCutoff;
+                    else
+                        cutoff += (targetCutoff - cutoff) * filterSmoothing;
+                    if (q <= 0)
+                        q = targetQ;
+                    else
+                        q += (targetQ - q) * filterSmoothing;
+                    const double w = 2 * pi * cutoff / rate_, co = std::cos(w),
+                                 alpha = std::sin(w) / (2 * q), a0 = 1 + alpha,
+                                 a1 = -2 * co / a0, a2 = (1 - alpha) / a0,
                                  b0 = (j == 0 ? (1 + co) : (1 - co)) * .5 / a0,
                                  b1 = (j == 0 ? -2 : 2) * b0;
                     auto &z = l.filter[j];
@@ -280,8 +311,8 @@ void Echo::process(const float *il, const float *ir, float *ol, float *orr,
                                            (white + (l.brown * 10 - white) * p_[NoiseMorph] / 100)
                                      : 0;
             const auto source = mode == 1 ? 1 - c : c;
-            const double x = input[c] + fb * (looped[source] + roomFeedback[source]) + noise;
-            const double y = std::clamp(x, -8., 8.);
+            const double feedback = fb * (looped[source] + roomFeedback[source]);
+            const double y = input[c] + softFeedback(feedback) + noise;
             l.ring[write_] = static_cast<float>(std::abs(y) < 1e-30 ? 0 : y);
         }
         if (mode == 2)

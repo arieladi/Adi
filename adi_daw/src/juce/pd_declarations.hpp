@@ -89,6 +89,7 @@ struct PdParamDecl {
     double exponent = 1.0;             ///< meaningful only when curve == Exponent
     std::string name;                  ///< underscores are already spaces
     std::vector<std::string> items;    ///< menu only
+    bool noteDivisions = false;        ///< host: snap real values to standard note divisions
     int box = 0;
 };
 

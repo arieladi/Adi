@@ -39,6 +39,16 @@ std::unique_ptr<NativePdDevice> nativeFor(const BuiltinInfo& info) {
 bool echoNoteTime(const BuiltinInfo& info, const PdParamDecl& declaration) noexcept {
     return info.uid == "org.adidaw.builtin.echo" && declaration.unit == "qn";
 }
+bool echoInput(const BuiltinInfo& info, const PdParamDecl& declaration) noexcept {
+    return info.uid == "org.adidaw.builtin.echo" && declaration.id == 13;
+}
+bool negativeInfinity(std::string_view text) {
+    std::string compact;
+    for (const char c : text)
+        if (c != ' ' && c != '\t')
+            compact.push_back(c);
+    return compact == "-inf" || compact == "-infdB" || compact == "-infdb";
+}
 std::optional<double> echoNoteNumber(std::string_view text) {
     const auto slash = text.find('/');
     if (slash == std::string_view::npos) return parameterNumber(text, "qn");
@@ -71,6 +81,11 @@ public:
          native_(nativeFor(info)) {
         if(!native_)throw std::runtime_error("canonical built-in factory did not create "+std::string(info.name));
         identity_={reference.format,reference.uid,reference.name,reference.vendor,reference.version};
+        if (info_.uid == "org.adidaw.builtin.echo") {
+            for (auto& declaration : declarations_.params)
+                declaration.noteDivisions =
+                    declaration.id == 6 || declaration.id == 7 || declaration.id == 25;
+        }
         targets_=std::make_unique<std::atomic<float>[]>(declarations_.params.size());
         edits_=std::make_unique<std::atomic<std::uint64_t>[]>(declarations_.params.size());
         appliedEdits_.assign(declarations_.params.size(),0);
@@ -154,6 +169,7 @@ public:
             if (auto division = echoNoteFraction(real); !division.empty())
                 return division;
         }
+        if (echoInput(info_, declaration) && real <= declaration.min) return "-inf dB";
         if(declaration.curve==PdCurve::Menu) {
             const auto item=static_cast<std::size_t>(real);
             if(item<declaration.items.size())return declaration.items[item];
@@ -165,8 +181,13 @@ public:
         if (index == descriptors_.size())
             return {};
         const auto& declaration = declarations_.params[index];
-        const auto value = echoNoteTime(info_, declaration) ? echoNoteNumber(text)
-                                                           : parameterNumber(text, declaration.unit);
+        std::optional<double> value;
+        if (echoInput(info_, declaration) && negativeInfinity(text))
+            value = declaration.min;
+        else if (echoNoteTime(info_, declaration))
+            value = echoNoteNumber(text);
+        else
+            value = parameterNumber(text, declaration.unit);
         return {true, value ? std::optional{normalized(declaration, *value)} : std::nullopt};
     }
     ReactivationGate& gateForTesting()noexcept{return gate_;}
