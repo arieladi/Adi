@@ -398,8 +398,6 @@ Session::Session()
       endpoint_(std::make_shared<SessionEndpoint>()) {
     scopeRuntime_ = std::make_unique<ScopeRuntime>();
     endpoint_->owner_=this;
-    clipIdle_->sleepWhenStopped.store(true, std::memory_order_release);
-    transport_.setWakeHook(this, &Session::onTransportWake);
 }
 // One worker per Session that actually uses live Link. It also destroys
 // discarded candidates, whose source workers may still be inside a read.
@@ -460,7 +458,6 @@ private:
 };
 
 Session::~Session() {
-    transport_.setWakeHook(nullptr, nullptr);
     liveTempoPrime_.reset();
     scopeRuntime_->revoke();
     endpoint_->owner_=nullptr;
@@ -468,36 +465,6 @@ Session::~Session() {
     lifetime_.reset();
     for(const auto& client:runtimeClients_)client->sessionEnded();
     runtimeClients_.clear();
-}
-
-void Session::onTransportWake(void* context, bool rolling, bool wake) noexcept {
-    auto& self = *static_cast<Session*>(context);
-    self.clipIdle_->setDriverRolling(rolling);
-    if (wake && !audio::onAudioThread) self.wakeIdleWorkers();
-}
-
-void Session::notifyTransportActivity(bool starting) noexcept {
-    if (audio::onAudioThread) return;
-    clipIdle_->setOwnerStarting(starting);
-    if (starting) wakeRemoteWorkers();
-}
-
-void Session::wakeIdleWorkers() noexcept {
-    if (audio::onAudioThread) return;
-    clipIdle_->wakeWorkers();
-    wakeRemoteWorkers();
-}
-
-void Session::clearPendingTransportStart() noexcept {
-    clipIdle_->ownerStarting.store(false, std::memory_order_release);
-}
-
-void Session::wakeRemoteWorkers() noexcept {
-    for (const Entry& e : entries_) {
-        if (e.retired || e.placeholder) continue;
-        auto& node = devices_.nodeAt(e.hostIndex);
-        if (!node.bypassed()) node.instance().wakeIdleWorker();
-    }
 }
 
 DeviceRuntimeToken Session::deviceRuntimeToken(std::int64_t deviceId) const {
@@ -886,10 +853,6 @@ void Session::resolveOne(const Store& store, const rows::Device& row,
     } else {
         if (row.remoteHostId && !err.empty()) sessionProblems_.push_back(deviceRef(row) + ": " + err);
         inst->setOffline(spec_.offline || spec_.exporting);
-        inst->setIdleSleepPolicy(
-            !spec_.offline && !spec_.exporting,
-            std::shared_ptr<const std::atomic<bool>>(clipIdle_, &clipIdle_->driverRolling),
-            std::shared_ptr<const std::atomic<bool>>(clipIdle_, &clipIdle_->ownerStarting));
         try {
             restoreState(store, row, *inst);
         } catch (const std::bad_alloc &) {
@@ -1398,7 +1361,7 @@ std::vector<LaunchTempoBank> Session::prepareSceneTempoBanks(const TimingView& t
             if (!bank) {
                 const TempoMap clock{{{0,period.bpm,0}}};
                 bank = prepareStoredLaunchHistoryBank(*clipProject_,clock,rate,channels,timing.spec.maxFrames,
-                    storedLaunchIncarnation_,diagnostics,budget,clipIdle_);
+                    storedLaunchIncarnation_,diagnostics,budget);
             }
             if (!bank || bank->residentBytes() > budget || std::ranges::any_of(model.slotClips,[&](const rows::Clip& clip) {
                     return clip.kind == "audio" && !clip.muted && !bank->clip(clip.id) &&
@@ -1523,7 +1486,7 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
                 : StoredLaunchPageReuse{};
             auto prepared = prepareStoredLaunchProject(*clipProject_, timing.tempo, rate, channels, timing.spec.maxFrames,
                 storedLaunchIncarnation_, diagnostics, budget, preparedBpm, warmWarpClips, priorPinnedPages,
-                !hasPriorBank || (adoptedCompatible && !primeExternalAt_), clipIdle_);
+                !hasPriorBank || (adoptedCompatible && !primeExternalAt_));
             if (prepared && prepared->view().tracks.size() > kMaximumStoredLaunchTracks)
                 throw std::runtime_error("Session launch track capacity exceeded");
             if (beforeClock) {
@@ -2175,8 +2138,7 @@ std::shared_ptr<ClipPlayback> Session::pollExternalSources(const std::shared_ptr
                 const auto& format = timing->spec;
                 job.clips = std::make_shared<ClipPlayback>(project, transport_, format.sampleRate,
                     format.channels, format.maxFrames, format.progressiveDecoder, false,
-                    ClipPlayback::WarpPlayback::Streaming, format.performanceState && !format.offline && !format.exporting,
-                    clipIdle_);
+                    ClipPlayback::WarpPlayback::Streaming, format.performanceState && !format.offline && !format.exporting);
                 for (const auto track : monitored) job.clips->useMonitoredInput(track);
             }
             if (const auto* failure = primeExternalSources(*job.clips, *timing, tick, follow,
@@ -2234,8 +2196,7 @@ bool Session::rebuild() {
         } else {
             nextClips = std::make_shared<ClipPlayback>(clipProject_, transport_, spec_.sampleRate,
                 spec_.channels, spec_.maxFrames, spec_.progressiveDecoder, spec_.synchronousClipReads,
-                ClipPlayback::WarpPlayback::Streaming, spec_.performanceState && !spec_.offline && !spec_.exporting,
-                clipIdle_);
+                ClipPlayback::WarpPlayback::Streaming, spec_.performanceState && !spec_.offline && !spec_.exporting);
         }
         prepareInputMonitors(*timing, model_, *nextClips);
         prepareLaunchAudio(*timing, model_, *nextClips);
@@ -3746,10 +3707,7 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
                                       ": No Stop needs unchanged unwarped source audio and clip gain at the scene tempo";
         else if (keepStreamingBank && storedLaunchProject_ && !followsSceneTempo(*storedLaunchProject_) && !launchProblems_.empty())
             error_ = launchProblems_.front();
-    } else {
-        sceneClockRollback_ = std::move(previousClock);
-        notifyTransportActivity(true);
-    }
+    } else sceneClockRollback_ = std::move(previousClock);
     return admitted;
 }
 
@@ -4757,9 +4715,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         tail.out64 = io.out64 ? timing->outputSlice64.data() : nullptr;
         return process(tail, captureRecording);
     }
-    const bool transportRolling = session_.transport_.playing() || session_.transport_.countInRemaining() > 0;
     session_.playbackRunning_.store(session_.transport_.playing(), std::memory_order_release);
-    session_.clipIdle_->setDriverRolling(transportRolling);
     AudioIo block = io;
     if (timing) {
         block.transport = &timing->blockInfo;
@@ -4898,7 +4854,6 @@ void Session::RenderBlock::processDropout(std::int64_t streamStart, std::int32_t
     if (hadCountIn && transport.countInRemaining() == 0)
         session_.countInTail_ = false;
     session_.playbackRunning_.store(transport.playing(), std::memory_order_release);
-    session_.clipIdle_->setDriverRolling(transport.playing() || transport.countInRemaining() > 0);
     session_.publishDriverClock();
 }
 
@@ -4922,29 +4877,17 @@ bool Session::postLaunchGesture(std::span<const LaunchRequest> requests) noexcep
     const auto stops = [](const LaunchRequest& request) {
         return request.kind == LaunchRequestKind::StopTrack || request.kind == LaunchRequestKind::StopAll;
     };
-    const bool starts = std::ranges::any_of(requests, [](const LaunchRequest& request) {
-        return request.kind == LaunchRequestKind::SlotPress ||
-               request.kind == LaunchRequestKind::ScenePress ||
-               request.kind == LaunchRequestKind::BackToArrangement;
-    });
-    const bool hadStarting = clipIdle_->ownerStarting.load(std::memory_order_acquire);
-    if (starts) notifyTransportActivity(true);
-    bool posted = false;
     if (timing->preparedScene && timing->preparedScene->token > launchAudioDriver_->performedSceneToken() &&
         std::ranges::any_of(requests, stops)) {
         std::array<LaunchRequest, LaunchGestureQueue::capacity> stamped;
-        if (requests.size() <= stamped.size()) {
-            const auto gesture = std::span(stamped).first(requests.size());
-            std::ranges::copy(requests, gesture.begin());
-            for (auto& request : gesture)
-                if (stops(request)) request.preparedSceneToken = timing->preparedScene->token;
-            posted = launchAudioDriver_->post(gesture);
-        }
-    } else {
-        posted = launchAudioDriver_->post(requests);
+        if (requests.size() > stamped.size()) return false;
+        const auto gesture = std::span(stamped).first(requests.size());
+        std::ranges::copy(requests, gesture.begin());
+        for (auto& request : gesture)
+            if (stops(request)) request.preparedSceneToken = timing->preparedScene->token;
+        return launchAudioDriver_->post(gesture);
     }
-    if (!posted && starts && !hadStarting) clipIdle_->ownerStarting.store(false, std::memory_order_release);
-    return posted;
+    return launchAudioDriver_->post(requests);
 }
 
 bool Session::submitLaunchGesture(std::span<const LaunchRequest> requests) {
@@ -5367,8 +5310,6 @@ void Session::release() {
     cueMonitor_.release();
     mainLoudness_.requestReset();
     playbackRunning_.store(false, std::memory_order_release);
-    clipIdle_->ownerStarting.store(false, std::memory_order_release);
-    clipIdle_->driverRolling.store(false, std::memory_order_release);
     if (Graph* g = graph_.currentGraph()) g->release();
 }
 

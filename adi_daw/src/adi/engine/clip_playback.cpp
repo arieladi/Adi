@@ -33,7 +33,6 @@
 #include <array>
 #include <atomic>
 #include <cmath>
-#include <condition_variable>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -1198,13 +1197,10 @@ struct ClipPlayback::Impl {
     std::chrono::steady_clock::time_point nextDecodePoll;
     std::atomic<bool> stalled{false};
     std::atomic<const ClipPlayback::RequestSnapshotProbeForTest*> requestProbe{nullptr};
-    std::shared_ptr<ClipIdleControl> idle;
-    void notifyWorkers() noexcept { idle->wakeWorkers(); }
     // Last member so all workers join before any of their clips are destroyed.
     std::vector<std::jthread> workers;
-    Impl(Transport& t,std::int32_t f,std::int32_t ch,bool synchronous,std::shared_ptr<ClipIdleControl> idleControl)
-        :transport(t),maxFrames(f),channels(ch),synchronousReads(synchronous),
-         idle(idleControl ? std::move(idleControl) : std::make_shared<ClipIdleControl>()){}
+    Impl(Transport& t,std::int32_t f,std::int32_t ch,bool synchronous)
+        :transport(t),maxFrames(f),channels(ch),synchronousReads(synchronous){}
     ~Impl() { for(auto& worker:workers) worker.request_stop(); }
     std::uint32_t sampleRate = 0;
 };
@@ -1279,9 +1275,8 @@ void prepareAutomaticFades(std::span<Clip* const> trackClips, const AutoFadeSett
 
 ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport& transport,
                            double rate,std::int32_t channels,std::int32_t maxFrames, audio::ProgressiveDecoder* decoder,
-                           bool synchronousReads, WarpPlayback warpPlayback, bool automaticFades,
-                           std::shared_ptr<ClipIdleControl> idleControl)
-    :impl_(std::make_shared<Impl>(transport,maxFrames,channels,synchronousReads,std::move(idleControl))) {
+                           bool synchronousReads, WarpPlayback warpPlayback, bool automaticFades)
+    :impl_(std::make_shared<Impl>(transport,maxFrames,channels,synchronousReads)) {
     if(!project) return;
     if(!std::isfinite(rate) || rate<44100 || rate>768000 || rate!=std::floor(rate) || channels<1 || channels>64 || maxFrames<1 || maxFrames>4096)
         throw std::runtime_error("clip playback format outside 44.1-768 kHz integer rate / 1-64 channels / 1-4096 frames");
@@ -1693,15 +1688,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
     impl_->workers.reserve(workerCount);
     for(auto& shard:shards) {
         impl_->workers.emplace_back([p=impl_.get(), clips=std::move(shard), interleave=workerCount>1](std::stop_token stop){
-            auto* ctrl=p->idle.get();
-            unsigned idleTicks=0;
-            auto seenEpoch=ctrl->wakeEpoch.load(std::memory_order_acquire);
             while(!stop.stop_requested()) {
-                const auto epoch=ctrl->wakeEpoch.load(std::memory_order_acquire);
-                if(epoch!=seenEpoch) {
-                    seenEpoch=epoch;
-                    idleTicks=0;
-                }
                 bool work=false;
                 if(!p->stalled.load(std::memory_order_acquire)) for(auto* clip:clips) {
                     if(stop.stop_requested()) break;
@@ -1709,22 +1696,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     // page before filling a clip's remaining lookahead.
                     work=clip->service(p->requestProbe.load(std::memory_order_acquire),interleave)||work;
                 }
-                if(work) {
-                    idleTicks=0;
-                    continue;
-                }
-                if(!ctrl->canSleepIdle()) {
-                    idleTicks=0;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    continue;
-                }
-                const auto delay=idleTicks<10 ? std::chrono::milliseconds(1)
-                    : (idleTicks<20 ? std::chrono::milliseconds(4) : std::chrono::milliseconds(25));
-                if(idleTicks<20) ++idleTicks;
-                std::unique_lock lock(ctrl->wakeMutex);
-                ctrl->wake.wait_for(lock, stop, delay, [&]{
-                    return ctrl->wakeEpoch.load(std::memory_order_acquire)!=seenEpoch || !ctrl->canSleepIdle();
-                });
+                if(!work) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         });
     }
@@ -2028,10 +2000,9 @@ struct LaunchWarpPageBank : std::enable_shared_from_this<LaunchWarpPageBank> {
     ClipPlayback playback;
 
     LaunchWarpPageBank(std::shared_ptr<const ClipProject> project, std::uint32_t rate,
-                       std::int32_t channels, std::int32_t maxFrames,
-                       std::shared_ptr<ClipIdleControl> idleControl = {})
+                       std::int32_t channels, std::int32_t maxFrames)
         : playback(std::move(project),transport,rate,channels,maxFrames,nullptr,false,
-                   ClipPlayback::WarpPlayback::NativePages,false,std::move(idleControl)) {}
+                   ClipPlayback::WarpPlayback::NativePages) {}
 
     std::shared_ptr<LaunchWarpSource> prepare(const LaunchSlot& slot, bool warmAllPhases) {
         const auto& media = playback.impl_->clips;
@@ -2192,7 +2163,7 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
     const TempoMap& clock, std::uint32_t rate, std::uint16_t channels, std::int32_t maxFrames, std::uint64_t incarnation,
     std::vector<std::string>& problems, std::uint64_t residentBudget, std::optional<double> preparedBpm,
     std::span<const std::int64_t> warmWarpClips, StoredLaunchPageReuse priorPinnedPages,
-    bool allowColdPinnedPages, bool fixedProjection, std::shared_ptr<ClipIdleControl> idleControl) {
+    bool allowColdPinnedPages, bool fixedProjection) {
     if (audio::onAudioThread) throw std::logic_error("prepare Session clips off the callback");
     if (!original.session || original.session->scenes().empty()) return {};
     const auto& data = *original.session;
@@ -2423,7 +2394,7 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
         }
     }
     if (!nativePages.empty()) {
-        auto bank = std::make_shared<LaunchWarpPageBank>(std::move(warpPageProject),rate,channels,maxFrames,idleControl);
+        auto bank = std::make_shared<LaunchWarpPageBank>(std::move(warpPageProject),rate,channels,maxFrames);
         for (const auto& entry : nativePages) {
             auto& slot = launchSlots[entry.slotIndex];
             const bool warmAllPhases = std::ranges::binary_search(warmWarpClips,entry.clip.id);
@@ -2446,8 +2417,7 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
         }
     }
     if (!paged.empty()) {
-        auto reader = std::make_shared<LaunchPagedAudio>(std::move(pagedProject), paged, rate, channels, maxFrames,
-                                                         std::move(idleControl));
+        auto reader = std::make_shared<LaunchPagedAudio>(std::move(pagedProject), paged, rate, channels, maxFrames);
         if (reader->prime()) {
             for (std::size_t index = 0; index < paged.size(); ++index) {
                 const auto id = paged[index].clip;
@@ -2464,18 +2434,16 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
 std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipProject& original,
     const TempoMap& clock, std::uint32_t rate, std::uint16_t channels, std::int32_t maxFrames, std::uint64_t incarnation,
     std::vector<std::string>& problems, std::uint64_t residentBudget, std::optional<double> preparedBpm,
-    std::span<const std::int64_t> warmWarpClips, StoredLaunchPageReuse priorPinnedPages, bool allowColdPinnedPages,
-    std::shared_ptr<ClipIdleControl> idleControl) {
+    std::span<const std::int64_t> warmWarpClips, StoredLaunchPageReuse priorPinnedPages, bool allowColdPinnedPages) {
     return prepareStoredLaunchBank(original,clock,rate,channels,maxFrames,incarnation,problems,residentBudget,
-                                   preparedBpm,warmWarpClips,priorPinnedPages,allowColdPinnedPages,false,
-                                   std::move(idleControl));
+                                   preparedBpm,warmWarpClips,priorPinnedPages,allowColdPinnedPages,false);
 }
 
 std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchHistoryBank(const ClipProject& original,
     const TempoMap& clock, std::uint32_t rate, std::uint16_t channels, std::int32_t maxFrames, std::uint64_t incarnation,
-    std::vector<std::string>& problems, std::uint64_t residentBudget, std::shared_ptr<ClipIdleControl> idleControl) {
+    std::vector<std::string>& problems, std::uint64_t residentBudget) {
     return prepareStoredLaunchBank(original,clock,rate,channels,maxFrames,incarnation,problems,residentBudget,
-                                   {},{},{},false,true,std::move(idleControl));
+                                   {},{},{},false,true);
 }
 
 bool ClipPlayback::preparePitchComparison(std::int64_t id, audio::PitchCompareSide initial,
@@ -2681,10 +2649,7 @@ bool ClipPlayback::readsNativePcm(std::int64_t clipId) const noexcept {
     const auto& clip = **found;
     return !clip.prepared && !clip.streamingWarp && !clip.r3Warp && !clip.progressive && clip.sourceRate == clip.rate && clip.reader && !clip.reader->file.pinned;
 }
-void ClipPlayback::stallForTest(bool v) noexcept {
-    impl_->stalled.store(v,std::memory_order_release);
-    if(!v) impl_->notifyWorkers();
-}
+void ClipPlayback::stallForTest(bool v) noexcept { impl_->stalled.store(v,std::memory_order_release); }
 void ClipPlayback::setRequestSnapshotProbeForTest(const RequestSnapshotProbeForTest* probe) noexcept {
     impl_->requestProbe.store(probe,std::memory_order_release);
 }
@@ -2893,7 +2858,6 @@ bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alter
         if(synchronous && pages.front()<0 && clip->allocatedPages)
             (void)clip->reclaimPages(clip->requestSeq.load(std::memory_order_seq_cst));
     }
-    if(!synchronous) impl_->notifyWorkers();
     do {
         if(stop.stop_requested() || (keepWaiting && !keepWaiting())){releaseAll();return false;}
         bool ready=true;

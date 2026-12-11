@@ -260,13 +260,6 @@ public:
     virtual void release() {}
     /// Owner side. The requested mode is applied on the next prepare.
     virtual void setOffline(bool) noexcept {}
-    /// Owner side. Lets worker-backed devices sleep only while bypassed or
-    /// while transport is stopped, waking immediately on unbypass/play/locate.
-    virtual void setBypassed(bool /*bypassed*/) noexcept {}
-    virtual void setIdleSleepPolicy(bool /*sleepWhenStopped*/,
-                                    std::shared_ptr<const std::atomic<bool>> /*driverRolling*/ = {},
-                                    std::shared_ptr<const std::atomic<bool>> /*ownerStarting*/ = {}) noexcept {}
-    virtual void wakeIdleWorker() noexcept {}
 
     /// Explicit mode: CLAP's native floating window follows ADR-0076; Hosted
     /// supplies content for ADR-0180's FloatingHost, never for the device strip.
@@ -751,11 +744,7 @@ public:
     /// `devices.enabled` = 0. A bypassed device stays in the graph so the
     /// topology — and therefore every other node's compensation — does not
     /// change when someone clicks bypass.
-    void setBypassed(bool v) noexcept {
-        if (inst_ != nullptr && !v) inst_->setBypassed(false);
-        bypassed_.store(v, std::memory_order_release);
-        if (inst_ != nullptr && v) inst_->setBypassed(true);
-    }
+    void setBypassed(bool v) noexcept { bypassed_.store(v, std::memory_order_relaxed); }
     [[nodiscard]] bool bypassed() const noexcept override { return bypassed_.load(std::memory_order_relaxed); }
 
     [[nodiscard]] DeviceInstance& instance() const noexcept { return *inst_; }

@@ -602,12 +602,6 @@ public:
 
     // Driver thread only, commands between callbacks; see transport.hpp.
     [[nodiscard]] Transport& transport() noexcept { return transport_; }
-    /// Owner thread. Wakes idle disk/remote workers immediately on Play/Launch/Locate
-    /// and permits idle sleep only while transport is stopped (or device bypassed).
-    void notifyTransportActivity(bool starting) noexcept;
-    void wakeIdleWorkers() noexcept;
-    /// Driver thread only. Lock-free release if a pending Play was refused.
-    void clearPendingTransportStart() noexcept;
     /// Single owner to driver. Launches are consumed while transport rolls.
     [[nodiscard]] bool postLaunchGesture(std::span<const LaunchRequest>) noexcept;
     /// Owner-only launch admission including clock preparation for one scene.
@@ -987,9 +981,6 @@ private:
     std::string error_;
     std::unique_ptr<PendingLoad> pendingLoad_;
     std::atomic<bool> playbackRunning_{false}; // driver sample; owner never reads Transport
-    std::shared_ptr<ClipIdleControl> clipIdle_ = std::make_shared<ClipIdleControl>();
-    static void onTransportWake(void* context, bool rolling, bool wake) noexcept;
-    void wakeRemoteWorkers() noexcept;
     bool loaded_ = false;
     bool presentationPending_=false; ///< graph already published; owner tick retries auxiliary Cue scene
     bool live_ = false;      ///< a graph is prepared and published for a device

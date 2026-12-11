@@ -28,10 +28,6 @@ public:
   // Live Sessions install their process-wide playback gate when they load.
   // Stand-alone and offline clocks have no gate.
   void setPlaybackBlocker(bool (*blocker)() noexcept) noexcept { playbackBlocker_ = blocker; }
-  void setWakeHook(void* context, void (*fn)(void*, bool rolling, bool wake) noexcept) noexcept {
-      wake_.context = context;
-      wake_.fn = fn;
-  }
   void play(bool enabled = true) noexcept {
       if (enabled && playbackBlocker_ && playbackBlocker_()) return;
       if (!enabled)
@@ -45,7 +41,6 @@ public:
           retimedLeadInWrap_ = -1;
           ++revision_;
       }
-      wake_.notify(playing_, enabled);
   }
   /// Driver-only lead-in: hold the located timeline, then start at the exact
   /// frame boundary. Stop/play/locate cancel it. No authored timeline is negative.
@@ -89,14 +84,6 @@ public:
     /// the end of a count-in); saturates rather than wrapping.
     [[nodiscard]] std::int64_t streamedFrames() const noexcept { return streamed_; }
 private:
-    struct NonCopiedWake {
-        void (*fn)(void*, bool rolling, bool wake) noexcept = nullptr;
-        void* context = nullptr;
-        NonCopiedWake() = default;
-        NonCopiedWake(const NonCopiedWake&) noexcept {}
-        NonCopiedWake& operator=(const NonCopiedWake&) noexcept { return *this; }
-        void notify(bool rolling, bool wake) const noexcept { if (fn) fn(context, rolling, wake); }
-    };
     [[nodiscard]] std::int64_t sampleBehind(std::int64_t behind) const noexcept;
     std::int64_t position_ = 0, begin_ = 0, end_ = 0;
     std::uint64_t revision_ = 0;
@@ -107,6 +94,5 @@ private:
     std::int64_t countInTotal_ = 0, countInLeft_ = 0;
     bool (*playbackBlocker_)() noexcept = nullptr;
     std::int64_t playbackEnd_ = -1;
-    NonCopiedWake wake_{};
 };
 }
