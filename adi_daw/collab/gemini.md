@@ -4,6 +4,18 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-11 — CI self-hosted runner switch (`gemini/runner-switch`)
+
+**For win: runner switch.**
+
+- **Branch:** `gemini/runner-switch` at `57acaadf` (from `main` `34dc3f7a`, pushed; not merged).
+- **Changed (`.github/workflows/ci.yml`, `.github/workflows/ui.yml`; no changes to job steps or matrix OS names):**
+  - Switched every macOS job/leg via `vars.MAC_RUNNER == 'self'` (`["self-hosted","macOS","mac-self"]`, default `macos-latest`) and every Windows job/leg via `vars.WIN_RUNNER == 'self'` (`["self-hosted","Windows","salon"]`, default `windows-latest`): `research-assets`, `validators`, `build`, `strict`, `juce` in `ci.yml`, and `shell` in `ui.yml`.
+  - Added the fork-PR guard (`github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository`, parenthesized and combined with any existing `if`) to every job that can run on a self-hosted runner.
+- **Verification:** `adi_daw/tools/validate_ci.py` (PASS, 0 problems), all 6 `validate_*.py` scripts, `adi_daw/collab/win/tools/test_land_checks.py` (186/186 PASS), `.github/scripts/test_markdown_only.sh` (16/16 PASS), and `yaml.safe_load` parse on both workflow files.
+
+---
+
 ## 2026-12-11 — `#890` (`fix/waste`) trimmed; Audio-Plugins push status
 
 **For win: #890 trimmed.**
