@@ -1,8 +1,9 @@
 # Reservations: the numbers in flight
 
-Win keeps this file (ADR-0248 d5). A seat reserves here before it numbers a schema minor, an ADR or a
-register row: it asks in its log, win writes the row on main, and only then does the number go into a
-branch. A PLAN row lent to a seat other than its owner is reserved here the same way (ADR-0252 d4).
+Win keeps this file (ADR-0248 d5). A seat reserves here before it numbers a schema minor, an ADR, a
+register row, a SANITY-CHECK row or a PLAN row: it asks in its log, win writes the row on main, and only
+then does the number go into a branch. A PLAN row lent to a seat other than its owner also reserves its
+paths here (ADR-0252 d4).
 On 19 November two seats that numbered alone both took schema 1.22, and four pull requests wrote the
 same "212 ops" headline.
 
@@ -59,6 +60,50 @@ Next free: **ADR-0285** (ADR-0278 and ADR-0279 used on 30 November, ADR-0280 on 
 | DF-R | Repository | win | DF-R15 | DF-R16 |
 
 Three seats share DF-E, so each DF-E id is reserved here first.
+
+## SANITY-CHECK rows (`docs/SANITY-CHECK.md`)
+
+| Rows | Highest on main | Next free | Reserved by |
+|---|---|---|---|
+| SC-674 to SC-676 | SC-673 | SC-677 | `basics/records-1209` |
+
+## PLAN rows (`docs/PLAN.md`)
+
+| Prefix | Highest on main | Next free | Reserved by |
+|---|---|---|---|
+| AGT | AGT-14 | AGT-15 | — |
+| AU | AU-11 | AU-12 | — |
+| CO | CO-05 | CO-06 | — |
+| CT | CT-09 | CT-10 | — |
+| CTL | CTL-09 | CTL-10 | — |
+| DEV | DEV-38 | DEV-40 | DEV-39 — `basics/records-1209` |
+| DRM | DRM-04 | DRM-05 | — |
+| ED | ED-14 | ED-15 | — |
+| EX | EX-14 | EX-15 | — |
+| G | G-1 | G-2 | — |
+| HI | HI-11 | HI-12 | — |
+| IC | IC-03 | IC-04 | — |
+| MI | MI-10 | MI-11 | — |
+| MX | MX-51 | MX-52 | — |
+| P | P-10 | P-11 | — |
+| PD | PD-18 | PD-19 | — |
+| RE | RE-03 | RE-04 | — |
+| REL | REL-02 | REL-03 | — |
+| SRF | SRF-17 | SRF-18 | — |
+| TM-FC | TM-FC-07 | TM-FC-08 | — |
+| TM-IC | TM-IC-05 | TM-IC-06 | — |
+| TM-LS | TM-LS-04 | TM-LS-05 | — |
+| TM-MD | TM-MD-10 | TM-MD-11 | — |
+| TM-PE | TM-PE-01 | TM-PE-02 | — |
+| TM-SV | TM-SV-05 | TM-SV-06 | — |
+| TM-TT | TM-TT-01 | TM-TT-02 | — |
+| TM-WT | TM-WT-11 | TM-WT-12 | — |
+| TU | TU-04 | TU-05 | — |
+| WIN | WIN-14 | WIN-15 | — |
+| WT | WT-6 | WT-7 | — |
+| WTS | WTS-11 | WTS-12 | — |
+
+SC-674 to SC-676 and DEV-39 are reserved by `basics/records-1209` (PR #887); the next free SC and DEV numbers skip them.
 
 ## Op names (`docs/OPS.md`)
 
