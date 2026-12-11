@@ -4,6 +4,83 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-10 — Pre-landing reviews: `codex/sc-research-1`, `codex/sc-research-3` through `codex/sc-research-10`
+
+Single-round pre-landing reviews of the nine remaining `codex/sc-research-*` branches (`codex/sc-research-2` / PR #892 was already reviewed above as `LAND`; `codex/sc-research-2-checkpoint` skipped as requested), built and tested on Linux x86_64 with GCC 13.3.0 Debug `-DADI_WERROR=ON -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON`, plus all six `adi_daw/tools/validate_*.py` scripts. Every branch was checked against `adi_daw/docs/SANITY-CHECK.md`, `origin/basics/sc-research-log` (`8a7a9bd1`), and the ~100-product-line-per-row cap (zero rows across all nine branches exceeded ~100 added product lines; the largest single row is `SC-536` on branch 1 at `+93/-22` across `ui_export.{hpp,cpp}` and `ui_controlbar.hpp`). Reporting user-impacting issues and build/test/CI breaks only.
+
+**Status of the four rows previously listed as unfinished (`SC-616`, `SC-667`, `SC-658`, `SC-575`):** All four were completed in follow-up commits before this review (`17f3e4e79`, `60b6fa4b2`, `27cb6ab8c`, `bd3a24d75`). `SC-616` (branch 3) and `SC-658` (branch 5) pass completely and both branches can land as-is. `SC-667` (branch 4) passes once `imagemagick` is installed for its X11 probe (only `.github/workflows/ui.yml:135` needs `imagemagick` added; the other ten rows on branch 4 are also independent and could land without `SC-667`). `SC-575` (branch 9) passes completely; branch 9's required fixes are on `SC-608` and `SC-650`, unrelated to `SC-575`.
+
+### `codex/sc-research-1` @ `44d1e42cc` — **LAND AFTER FIXES**
+
+- **Scope & size:** 11 rows (`SC-533, 535, 536, 569, 571, 572, 581, 584, 585, 587, 594`); `adi_daw/src/` diff `+161/-69` (12 files; largest row `SC-536` `+93/-22`). No changes outside the listed rows; all 11 match `SANITY-CHECK.md`.
+- **Built & ran:** All 6 `validate_*.py` pass; `adi_settings_tests` (`367/0`), `adi_wav_file_tests` (`147/0`), `adi_ui_seams_tests` (`634/0`) pass; `adi_ui_shell_tests` **fails** (`7,437 checks, 2 failures`: `FAIL arrangement`, `FAIL devices`).
+- **Required fix (CI golden failure):**
+  1. `adi_daw/tests/test_ui_shell.cpp:44100-44103` presses past halfway between grid lines (`origin`) before dragging a time selection; `SC-569`'s nearest-grid snap now snaps that press forward by one grid step (`18 px`), leaving a narrower selection rectangle on Track 1 (`bbox=(328,115)-(345,176)`, `852` differing pixels) in both `adi_daw/tests/fixtures/ui/arrangement.png` and `adi_daw/tests/fixtures/ui/devices.png`. Adjust the test click point to land on the intended grid line or regenerate both golden PNGs.
+
+### `codex/sc-research-3` @ `17f3e4e79` — **LAND**
+
+- **Scope & size:** 11 rows (`SC-524, 525, 526, 611, 614, 616, 617, 625, 631, 634, 637`); `adi_daw/src/` diff `+145/-37` (8 files; no row near ~100 lines). Includes `538a2963` (only rewrite Track Delay text in `MixerStrip::showDelay` when the unit changes, preserving zero-allocation frames) and `17f3e4e7` (`SC-616` left-button click + Undo assertions and `SC-614` named-group expectation in `groupTracks`).
+- **Built & ran (`3/3` pass + all 6 `validate_*.py`):** `adi_device_host_tests` (`60/0`), `adi_ui_seams_tests` (`634/0`), `adi_ui_shell_tests` (`7,484/0`, 0 failures).
+- **Verified:** All 11 rows match `SANITY-CHECK.md`, including `SC-616` (1 ms / 1 sample arrow stepping with individual Undo steps) and `SC-625` (Cue/Solo commands disabled and Cue mode cleared when fewer than two stereo output pairs exist).
+- **Findings:** None.
+
+### `codex/sc-research-4` @ `60b6fa4b2` — **LAND AFTER FIXES**
+
+- **Scope & size:** 11 rows (`SC-534, 560, 561, 564, 586, 595, 603, 604, 605, 606, 667`); `adi_daw/src/` diff `+236/-94` (24 files; no row near ~100 lines). Includes `db5f907e` (`SC-667`: Save a Copy suggests `<name> Copy.adi` beside the open project in `ui_main.cpp:4921-4922`, registers `adi_ui_save_copy_tests` in `.github/workflows/ui.yml` under `1600x1000x24` Xvfb) and `60b6fa4b` (`SC-595`: updates `test_link_playback.cpp:625-631` for held notes across short loop wraps).
+- **Built & ran:** `adi_app` builds cleanly; all 6 `validate_*.py` pass (including `validate_ci.py`); `adi_midi_clips_tests`, `adi_link_playback_tests`, `adi_eq_eight_tests`, `adi_freeze_commands_tests`, `adi_ui_document_tests`, `adi_ui_shell_tests` all pass (`6/6`, on top of the 8 other unchanged headless suites that passed at `2dbf9cbd`).
+- **Required fix (deterministic Ubuntu CI break):**
+  1. **`.github/workflows/ui.yml:135` omits `imagemagick`:** `adi_daw/tests/run_save_copy_probe.py:17` invokes ImageMagick's `import` binary to watch window pixels, but `.github/workflows/ui.yml:135` installs only `xvfb xdotool` and `ubuntu-latest` (`ubuntu-24.04`) does not preinstall ImageMagick. Reproduced on Ubuntu 24.04 under `xvfb-run -a -s "-screen 0 1600x1000x24"`: `adi_ui_save_copy_tests` crashes in `0.89 s` with `FileNotFoundError: [Errno 2] No such file or directory: 'import'`. After `sudo apt-get install -y imagemagick`, both `adi_ui_read_only_save_tests` (`0.96 s`) and `adi_ui_save_copy_tests` (`1.50 s`, `PASS SC-667`) pass cleanly. Fix: change `.github/workflows/ui.yml:135` to `sudo apt-get install -y xvfb xdotool imagemagick`.
+- **Non-blocking note (`SC-606`):** In `adi_daw/src/adi/dsp/eq_eight.cpp:73-95`, tying Hi-Quality oversampling latency (`0 <-> 16` samples) directly to whether any band has non-zero gain satisfies `SC-606` (unity, 0-latency pass-through when flat), but `rateChanged` clears `bands_`, `up_`, `down_`, and `firPos_` immediately whenever a band gain crosses `0 dB`, causing a step click if automated across `0 dB` with Hi-Quality on (worth smoothing/crossfading in a follow-up).
+
+### `codex/sc-research-5` @ `27cb6ab8c` — **LAND**
+
+- **Scope & size:** 11 rows (`SC-583, 588, 600, 601, 655, 657, 658, 659, 666, 671, 672`); `adi_daw/src/` diff `+229/-57` (17 files; no row near ~100 lines). Includes `27cb6ab8` (`SC-658`: left-button click on device title in `deviceOutputMeters`).
+- **Built & ran (`3/3` pass + Xvfb pass + all 6 `validate_*.py`):** `adi_app` builds cleanly; `adi_settings_tests` (`367/0`), `adi_smf_tests` (`42/0`), `adi_ui_shell_tests` headless (`7,438/0`) and under `xvfb-run -a -s "-screen 0 1600x1000x24"` (`7,441/0`, exercising the 3 non-headless `SC-666` Settings centering checks in `windowPlaces`).
+- **Verified:** All 11 rows match `SANITY-CHECK.md`, including `SC-658` (Status Bar device name + latency in samples and ms), `SC-666` (Settings centres on main window while keeping saved size), and `SC-671`/`SC-672` (multi-track and single-track MIDI import naming, track placement, and bar-aligned clip length).
+- **Findings:** None.
+
+### `codex/sc-research-6` @ `93b922f74` — **LAND AFTER FIXES**
+
+- **Scope & size:** 10 rows (`SC-520, 527, 529, 530, 531, 568, 620, 649, 653, 654`); `adi_daw/src/` diff `+175/-75` (21 files; no row near ~100 lines). All 10 product implementations match `SANITY-CHECK.md`.
+- **Built & ran:** All 6 `validate_*.py` pass; `adi_project_view_tests` (`40/0`), `adi_warp_actions_tests` (`109/0`), `adi_clip_edit_tests` (`600/0`), `adi_edit_plan_tests` (`743/0`), `adi_ui_seams_tests` (`638/0`), `adi_ui_document_tests` (`1,481/0`) pass; `adi_ui_shell_tests` **fails** (`7,423 checks, 1 failure`: `FAIL an eight-point coarse drag adds 2 BPM and leaves no text editor`).
+- **Required fix (stale test assertion):**
+  1. `adi_daw/tests/test_ui_shell.cpp:2994` still asserts `submitter.nextUndo()->label == "Change Tempo"` instead of `R"(Change "Song Tempo")"` after `SC-530`. Update line 2994.
+
+### `codex/sc-research-7` @ `a3f0893c0` — **LAND AFTER FIXES**
+
+- **Scope & size:** 11 rows (`SC-521, 574, 638, 639, 640, 641, 642, 643, 644, 646, 647`); `adi_daw/src/` diff `+122/-76` (10 files; no row near ~100 lines).
+- **Built & ran:** `adi_app` builds cleanly; all 6 `validate_*.py` pass; `adi_ui_window_state_tests` (`222/0`) passes; `adi_ui_shell_tests` **fails** (`7,432 checks, 4 failures`: `FAIL mixer`, `FAIL mixer-view`, `FAIL short, the strip shows fewer sends and keeps its mixer`, `FAIL short, the strip leaves its In/Out out to keep the mixer`).
+- **Required fixes (1 user-facing meter bug + 2 CI test/fixture breaks):**
+  1. **User-facing meter display bug (`SC-640`/`SC-644`, `adi_daw/src/juce/ui_mixer.cpp:1585`):** `paintMeter` draws the bright RMS bar at `depth(level.rms * std::numbers::sqrt2_v<float>)` without clamping to `level.peak`. On low-crest-factor audio (square wave, synth lead, or heavily limited bus where `rms > peak / sqrt(2)`), the bright bar extends past the peak line and paints into the `> 0 dB` overload region even when `level.peak <= 1.0` (not clipping). Fix: clamp to `std::min(level.peak, level.rms * std::numbers::sqrt2_v<float>)`.
+  2. **Stale golden fixtures:** Regenerate `adi_daw/tests/fixtures/ui/mixer.png` and `adi_daw/tests/fixtures/ui/mixer-view.png` for the updated meter gradient/scale and 323 px default Mixer height.
+  3. **Stale 200 px short-mixer assertions (`adi_daw/tests/test_ui_shell.cpp:3481-3487`, `3789-3793`):** Both call `root.resizeMixerView(200)`, which `SC-643`'s new `WindowState::kMixerViewMinimum = 260` clamps to `260 px`, where sends and In/Out still fit. Update the test expectations/layout fixture for the 260 px minimum.
+
+### `codex/sc-research-8` @ `c8b5e55c8` — **LAND AFTER FIXES**
+
+- **Scope & size:** 8 rows (`SC-576, 613, 621, 626, 627, 632, 633, 636`); `adi_daw/src/` diff `+129/-33` (7 files; no row near ~100 lines).
+- **Built & ran:** All 6 `validate_*.py` pass; `adi_ui_shell_tests` passes all `7,432/7,432` real checks.
+- **Required fix (1 user-facing readability bug):**
+  1. **Unreadable `Pre` return tap button text (`SC-636`, `adi_daw/src/juce/ui_look.cpp:136-141`):** `drawButtonBackground` paints return Pre/Post switches in `Pre` state (`getToggleState() == false`, `live.returnTap == true`) with a bright cyan fill (`look::value`, `#4fc3ea` / `#5ec8ff` across themes), but `drawButtonText` branches only on `else if (b.getToggleState())`, falling into `textColourOffId` (`look::text`, `#dcdcdc` / `#d9d9de` — ~1.5:1 contrast, barely legible) instead of dark `look::ink` (`#1a1a1a`, used on `Post`). Fix: change `ui_look.cpp:136` to `else if (b.getToggleState() || b.getProperties()["live.returnTap"])`.
+
+### `codex/sc-research-9` @ `bd3a24d75` — **LAND AFTER FIXES**
+
+- **Scope & size:** 9 rows (`SC-573, 575, 582, 589, 591, 608, 650, 665, 669`); `adi_daw/src/` diff `+261/-96` (17 files; no single row > ~100 lines). Includes `54466638` (`SC-575` test coordinates) and `bd3a24d7` (`SC-608` status clearing). Carries `SC-589` and `SC-650` verbatim from `codex/sc-research-10`, so landing branch 9 supersedes branch 10.
+- **Built & ran:** `adi_app` builds cleanly; `adi_settings_tests` (`367/0`), `adi_cue_monitor_tests` (`302/0`), `adi_metronome_clicks_tests` (`74/0`), `adi_ui_mix_functions_tests` (`318/0`) pass; `researchReturnClipMove` (`SC-575`) and `controlBarFeedback` (`SC-591`/`SC-669`) pass with no crash. **`adi_ui_shell_tests` fails (`7,468 checks, 1 failure`) and `tools/validate_parity.py` fails.**
+- **Required fixes (1 user-facing regression + 2 CI breaks):**
+  1. **Placeholder plug-in failure message wiped out + `ADI_WITH_PD=ON` test failure (`SC-608`, `adi_daw/src/juce/ui_shell.cpp:2051-2056` introduced in `bd3a24d7`):**
+     - **User-facing regression:** When a VST3/CLAP plug-in fails to load from the Browser, `adi_daw/src/juce/ui_main.cpp:2917-2919` sets the Status Bar to `"<name> did not load (<error>); it stays in the chain, bypassed. Undo removes it."` and returns `true` with a placeholder entry. `loadDeviceWithStatus` (`ui_shell.cpp:2053-2055`) immediately hits `if (!entry || entry->placeholder) { say({}); return true; }` and **erases that failure message**, leaving the Status Bar blank so the user never sees why the plug-in failed to load.
+     - **CI break (`ADI_WITH_PD=ON`):** `adi_ui_shell_tests` fails `browserDevices` (`adi_daw/tests/test_ui_shell.cpp:6625-6628`, compiled inside `#if ADI_WITH_PD`: `FAIL a successful built-in insertion identifies its default preset in the Status Bar`) because `browserDevices` does not call `root.attachTrackRendering(*document)`, making `added`/`entry` null and causing `ui_shell.cpp:2054` to clear the status instead of showing `"Using Default Preset Auto Filter."`.
+     - *Fix:* In `ui_shell.cpp:2053-2056`, only clear stale status if `load()` did not write a new message (`if (error_ == previousMessage) say({});`), preserving `ui_main.cpp:2918`'s placeholder error; and call `root.attachTrackRendering(*document)` in `browserDevices` (`test_ui_shell.cpp:5742`, matching `ui_main.cpp:2543`), so both `browserDevices` (`ADI_WITH_PD=ON`) and `adi_ui_mix_functions_tests` (`test_ui_mix_functions.cpp:645`) pass.
+  2. **Parity CI break (`SC-650`, `adi_daw/tests/test_ui_shell.cpp:28865`):** Removing `[P:7.5-floating#13]` makes `adi_daw/tools/validate_parity.py` fail (`145 built rows have no [P:] tag, more than the floor's 144`). Keep `[P:7.5-floating#13]` on the updated Escape check (or update `adi_daw/collab/window/parity-7.5-floating.md` row 13 and the floor together).
+
+### `codex/sc-research-10` @ `519b9e006` — **LAND AFTER FIXES** (or **DROP** if landing `codex/sc-research-9`)
+
+- **Scope & size:** 2 rows (`SC-589, 650`); `adi_daw/src/` diff `+19/-4` (2 files). Both rows are already duplicated verbatim on `codex/sc-research-9`.
+- **Built & ran:** `adi_ui_shell_tests` passes all `7,421/7,421` real checks; **`tools/validate_parity.py` fails**.
+- **Required fix:** Identical `SC-650` parity CI break (`145 > 144`) from removing `[P:7.5-floating#13]` at `adi_daw/tests/test_ui_shell.cpp:28865`.
+
+---
+
 ## 2026-12-10 — Pre-landing reviews: #889 (`fix/undo-known`), #890 (`fix/waste`), #891 (`fix/ui-crashes`), #892 (`codex/sc-research-2`)
 
 Single-round pre-landing reviews against `origin/main` (`e4ca3a52`), built and tested on Linux x86_64 with GCC 13.3.0 `-DADI_WERROR=ON` (Debug for CTest suites; Release `-O3` for `#890` render-compare and CPU measurements), alongside CI across Linux, macOS, and Windows. Reporting user-impacting issues only.
