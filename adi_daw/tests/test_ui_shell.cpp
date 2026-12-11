@@ -3477,11 +3477,18 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         } else
             check(false, "Main's strip has a Pre/Post switch per return");
     }
-    // A short Mixer View keeps the mixer's room and leaves out the sends that do not fit.
+    // SC-643: the Mixer View stops at 260 px, where both sends still fit. A strip shorter than that
+    // (60 px less, as the 200 px view this checked before) keeps the mixer's room and leaves out the
+    // sends that do not fit.
     root.resizeMixerView(200);
     root.mark(DirtySet::All);
     root.frame();
     column = rowOf(root.mixerView, 3);
+    check(root.mixerViewArea().getHeight() == WindowState::kMixerViewMinimum && column != nullptr &&
+              column->sendsShown() == 2 && column->sendKnobs()[1]->isVisible(),
+          "SC-643: the Mixer View stops at 260 px, and there the strip shows both sends");
+    if (column != nullptr)
+        column->setSize(column->getWidth(), column->getHeight() - 60);
     check(column != nullptr && column->sendsShown() < 2 && !column->sendKnobs()[1]->isVisible() &&
               column->getHeight() - column->peakHold.getY() + 5 >= 110,
           "short, the strip shows fewer sends and keeps its mixer");
@@ -3790,6 +3797,11 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
     root.mark(DirtySet::All);
     root.frame();
     column = rowOf(root.mixerView, 3);
+    check(root.mixerViewArea().getHeight() == WindowState::kMixerViewMinimum && column != nullptr &&
+              column->showsMixerInOut(),
+          "SC-643: at the Mixer View's 260 px stop the strip keeps its In/Out");
+    if (column != nullptr)
+        column->setSize(column->getWidth(), column->getHeight() - 60);
     check(column != nullptr && !column->showsMixerInOut(), "short, the strip leaves its In/Out out to keep the mixer");
     check(root.command(AppCommands::ToggleMixerInOut) && !root.state().mixerInOut, "and the In/Out hides again");
     root.resizeMixerView(320);
