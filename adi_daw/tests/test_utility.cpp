@@ -81,7 +81,7 @@ void routing() {
     check(near(o[0], .2) && near(o[1], -.2), "100S retains opposite-polarity side only");
     u.set(U::Mono, 1);
     o = point(u);
-    check(o[0] == o[1], "Mono overrides stereo side");
+    check(near(o[0], .4) && o[0] == o[1], "Mono overrides Width and Mid/Side");
     U gain;
     gain.set(U::Gain, 35);
     gain.prepare(48000);
@@ -102,7 +102,12 @@ void routing() {
     check(near(o[0], .6) && o[1] == 0, "full left balance");
     gain.set(U::Mute, 1);
     o = point(gain);
-    check(o[0] == 0 && o[1] == 0, "Mute silences both outputs");
+    check(o[0] > .59f && o[0] < .6f && o[1] == 0, "Mute ramps down from the current level");
+    for (int i = 0; i < 12000; ++i) o = point(gain);
+    check(o[0] == 0 && o[1] == 0, "Mute settles at exact silence");
+    gain.set(U::Mute, 0);
+    o = point(gain);
+    check(o[0] > 0 && o[0] < .01f && o[1] == 0, "Unmute ramps up from silence");
 }
 void filters() {
     for (double rate : {48000., 96000.}) {
@@ -133,6 +138,22 @@ void filters() {
                 high += o[0] * o[0];
         }
         check(low < high * .002, "Bass Mono rejects sub-bass side while preserving treble side");
+        const auto sideGain = [&](double hz) {
+            u.prepare(rate);
+            double input = 0, output = 0;
+            for (int i = 0; i < static_cast<int>(rate); ++i) {
+                const float x = static_cast<float>(std::sin(2 * std::numbers::pi * hz * i / rate));
+                const auto filtered = point(u, x, -x);
+                if (i >= static_cast<int>(rate / 2)) {
+                    input += x * x;
+                    output += filtered[0] * filtered[0];
+                }
+            }
+            return std::sqrt(output / input);
+        };
+        check(std::abs(sideGain(500) - std::numbers::sqrt2 / 2) < .001 &&
+              sideGain(1000) < 1 && sideGain(2000) < 1,
+              "Bass Mono has a monotonic high-pass side without a crossover bump");
         u.prepare(rate);
         bool exact = true;
         for (int i = 0; i < 10000; ++i) {
@@ -151,6 +172,10 @@ void filters() {
                 energy += o[0] * o[0];
         }
         check(energy / rate < 1e-5, "Bass audition isolates low band");
+        u.set(U::Mono, 1);
+        u.prepare(rate);
+        check(point(u, .6f, .2f) == std::array{.4f, .4f},
+              "Mono bypasses Bass Mono and its audition without changing their settings");
     }
 }
 void partitions() {

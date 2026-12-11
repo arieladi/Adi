@@ -4,16 +4,22 @@
 #include <cmath>
 #include <numbers>
 namespace adi::dsp {
+double Utility::FilterState::step(const Biquad &c, double input) noexcept {
+    const double output = c.b0 * input + z1;
+    z1 = c.b1 * input - c.a1 * output + z2;
+    z2 = c.b2 * input - c.a2 * output;
+    if (std::abs(z1) < 1e-30) z1 = 0;
+    if (std::abs(z2) < 1e-30) z2 = 0;
+    return output;
+}
 void Utility::prepare(double rate) noexcept {
     rate_ = std::isfinite(rate) && rate > 0 ? rate : 48000;
-    low1_ = {};
-    low2_ = {};
+    bassState_ = sideState_ = {};
     dcIn_ = {};
     dcOut_ = {};
     started_ = false;
     dc_ = std::exp(-2 * std::numbers::pi * 5 / rate_);
     set(BassFreq, p_[BassFreq]);
-    gain_ = p_[Gain] <= -120 ? 0 : std::pow(10., p_[Gain] / 20);
     balance_ = p_[Balance] / 100;
 }
 void Utility::set(Param id, double value) noexcept {
@@ -23,12 +29,14 @@ void Utility::set(Param id, double value) noexcept {
         return;
     const auto i = static_cast<std::size_t>(id);
     p_[i] = std::clamp(value, lo[i], hi[i]);
-    if (id == BassFreq)
-        low_ = 1 - std::exp(-2 * std::numbers::pi * p_[BassFreq] / rate_);
+    if (id == BassFreq) {
+        bassLow_ = lowPass(rate_, p_[BassFreq], 1 / std::numbers::sqrt2);
+        sideHigh_ = highPass(rate_, p_[BassFreq], 1 / std::numbers::sqrt2);
+    }
 }
 void Utility::process(const float *il, const float *ir, float *ol, float *orr,
                       std::size_t n) noexcept {
-    const double target = p_[Gain] <= -120 ? 0 : std::pow(10., p_[Gain] / 20),
+    const double target = p_[Mute] >= .5 || p_[Gain] <= -120 ? 0 : std::pow(10., p_[Gain] / 20),
                  pan = p_[Balance] / 100;
     if (!started_) {
         gain_ = target;
@@ -47,36 +55,27 @@ void Utility::process(const float *il, const float *ir, float *ol, float *orr,
         else if (mode == 2)
             std::swap(l, r);
         double mid = (l + r) * 0.5, side = (l - r) * 0.5;
-        if (mode >= 2) {
+        const bool mono = p_[Mono] >= 0.5;
+        if (mode >= 2 && !mono) {
             if (p_[MidSideMode] >= 0.5) {
                 mid *= 1 - std::max(0., p_[MidSide] / 100);
                 side *= 1 + std::min(0., p_[MidSide] / 100);
             } else
                 side *= p_[Width] / 100;
         }
-        if (p_[Mono] >= 0.5)
+        // Keep both filters warm. The mid passes unchanged in normal use.
+        const double bass = bassState_.step(bassLow_, mid);
+        const double highSide = sideState_.step(sideHigh_, side);
+        if (mono) {
             side = 0;
-        l = mid + side;
-        r = mid - side;
-        std::array<double, 2> values{l, r}, bass{};
-        for (std::size_t c = 0; c < 2; ++c) {
-            low1_[c] += low_ * (values[c] - low1_[c]);
-            low2_[c] += low_ * (low1_[c] - low2_[c]);
-            if (std::abs(low1_[c]) < 1e-30) {
-                low1_[c] = 0;
+        } else if (p_[BassMono] >= 0.5) {
+            side = highSide;
+            if (p_[BassAudition] >= 0.5) {
+                mid = bass;
+                side = 0;
             }
-            if (std::abs(low2_[c]) < 1e-30) {
-                low2_[c] = 0;
-            }
-            bass[c] = low2_[c];
         }
-        if (p_[BassMono] >= 0.5) {
-            const double m = (bass[0] + bass[1]) * 0.5;
-            values[0] += m - bass[0];
-            values[1] += m - bass[1];
-            if (p_[BassAudition] >= 0.5)
-                values = {m, m};
-        }
+        std::array<double, 2> values{mid + side, mid - side};
         gain_ += (target - gain_) * ramp;
         balance_ += (pan - balance_) * ramp;
         if (std::abs(target - gain_) < 1e-12)
@@ -92,9 +91,8 @@ void Utility::process(const float *il, const float *ir, float *ol, float *orr,
             if (p_[DC] >= 0.5)
                 values[c] = filtered;
         }
-        const double g = p_[Mute] >= 0.5 ? 0 : gain_;
-        ol[i] = static_cast<float>(values[0] * g * (1 - std::max(0., balance_)));
-        orr[i] = static_cast<float>(values[1] * g * (1 + std::min(0., balance_)));
+        ol[i] = static_cast<float>(values[0] * gain_ * (1 - std::max(0., balance_)));
+        orr[i] = static_cast<float>(values[1] * gain_ * (1 + std::min(0., balance_)));
     }
 }
 } // namespace adi::dsp

@@ -167,6 +167,7 @@ void ParameterControl::setCardControl(const Control *style, std::uint32_t tint, 
     if (!style) {
         if (!cardControl_) return;
         cardControl_.reset();
+        slider.setSkewFactor(1);
         slider.setAlpha(1.f);
         toggle.setAlpha(1.f);
         menu.setAlpha(1.f);
@@ -181,6 +182,7 @@ void ParameterControl::setCardControl(const Control *style, std::uint32_t tint, 
     if (visual.style != style) {
         visual.choices.clear();
         visual.style = style;
+        slider.setSkewFactorFromMidPoint(style->dialCentre);
     }
     visual.tint = tint ? juce::Colour(tint) : style->style == Style::Mod ? cardBlue : cardOrange;
     visual.display = std::move(readout);
@@ -284,7 +286,8 @@ void ParameterControl::paintCardControl(juce::Graphics &graphics) {
                             juce::Justification::centred, 1, .7f);
     const bool inside = hero || (dial.getHeight() >= 46 && dial.getWidth() >= 48);
     const auto readoutArea = inside ? dial : dial.removeFromBottom(std::clamp(dial.getHeight() / 4, 7, 13));
-    knob(graphics, dial.toFloat(), static_cast<float>(std::clamp(record->playing, 0., 1.)), visual.tint, hero, opacity);
+    const auto position = slider.valueToProportionOfLength(std::clamp(record->playing, 0., 1.));
+    knob(graphics, dial.toFloat(), static_cast<float>(position), visual.tint, hero, opacity);
     graphics.setColour(cardInk.withAlpha(opacity));
     graphics.setFont(look::font(hero ? std::clamp(static_cast<float>(dial.getHeight()) * .20f, 11.f, 18.f) : tight ? 8.5f : 10.f, true));
     const auto textBounds = readoutArea.reduced(inside ? readoutArea.getWidth() / 8 : 1, 0);

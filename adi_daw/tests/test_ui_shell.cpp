@@ -22957,6 +22957,33 @@ void panelFocusMarkKeyboardOnly(AppCommands &commands, const std::filesystem::pa
 // The director's Mac test of 4 December: a folded built-in card, selected, keeps its card look (its
 // own fill, the border lighter) and never turns into the plug-ins' blue bar.
 void foldedBuiltinCardLook(AppCommands &commands, const std::filesystem::path &dir) {
+    const auto *profile = builtin_card::profileFor("org.adidaw.builtin.utility");
+    DevicePanelData utility;
+    utility.records = {{.id = "3", .name = "Channel", .playing = 1., .text = {}},
+                       {.id = "5", .name = "Mid / Side", .text = {}},
+                       {.id = "6", .name = "Mid / Side", .text = {}},
+                       {.id = "7", .name = "Mono", .playing = 1., .text = {}},
+                       {.id = "11", .name = "Gain", .text = {}},
+                       {.id = "12", .name = "Balance", .playing = 1., .text = {}}};
+    const builtin_card::Selection selection{};
+    check(profile && profile->enabled && !profile->enabled("width-or-mid-side", utility, selection) &&
+          !profile->enabled("8", utility, selection), "SC-605: Mono disables Width and Bass Mono");
+    utility.records[3].playing = 0.;
+    utility.records[0].playing = 1. / 3.;
+    check(profile && profile->enabled && !profile->enabled("width-or-mid-side", utility, selection) &&
+          !profile->enabled("5", utility, selection) && profile->enabled("8", utility, selection),
+          "SC-607: a single input disables Width and Mid/Side");
+    check(profile && profile->sliderText && profile->sliderText("12", utility, selection) == "50R" &&
+          profile->sliderText("11", utility, selection) == "-inf dB", "Utility labels balance and silent gain");
+    utility.records[1].playing = 1.;
+    utility.records[5].playing = 0.;
+    check(profile && profile->sliderText && profile->sliderText("12", utility, selection) == "50L" &&
+          profile->sliderText("width-or-mid-side", utility, selection) == "100M", "Utility labels left balance and mid");
+    utility.records[2].playing = 1.;
+    utility.records[5].playing = .5;
+    check(profile && profile->sliderText && profile->sliderText("12", utility, selection) == "C" &&
+          profile->sliderText("width-or-mid-side", utility, selection) == "100S", "Utility labels centered balance and side");
+
     std::string error;
     auto document = ProjectDocument::open(dir / "folded-card.adi", true, {}, error);
     check(document != nullptr, "folded card: a project for the Device View");
@@ -22972,6 +22999,10 @@ void foldedBuiltinCardLook(AppCommands &commands, const std::filesystem::path &d
     data.uid = "org.adidaw.builtin.utility";
     data.format = "internal";
     data.plugin = false;
+    constexpr double unity = 120. / 155.;
+    data.declared.push_back({"11", "Gain"});
+    data.records.push_back({.id = "11", .name = "Gain", .stored = unity, .playing = unity, .text = "0 dB"});
+    data.resolved.entries.push_back({"11"});
     publication->push_back(data);
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "folded-card");
@@ -22990,6 +23021,9 @@ void foldedBuiltinCardLook(AppCommands &commands, const std::filesystem::path &d
         return;
     auto &panel = *root.devices.panels.front();
     check(panel.enabled.getAlpha() == 0.f, "folded card: the open device is drawn as its card");
+    check(panel.controls.size() == 1 &&
+              std::abs(panel.controls.front()->slider.valueToProportionOfLength(unity) - .5) < 1e-12,
+          "Utility Gain puts its saved 0 dB value halfway along the tapered travel");
     root.devices.fold(data.id);
     root.frame();
     check(root.devices.folded(data.id) && panel.getWidth() > 8 && panel.getHeight() > 40,

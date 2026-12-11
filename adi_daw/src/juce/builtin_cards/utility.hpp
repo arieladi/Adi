@@ -8,7 +8,8 @@ namespace adi::ui::builtin_card {
 namespace utility_card {
 
 inline constexpr std::array controls{
-    Control{"11", {112, 57, 422, 412}, Style::Main, "Gain"},
+    Control{.id = "11", .area = {112, 57, 422, 412}, .style = Style::Main, .label = "Gain",
+            .dialCentre = 120. / 155.}, // 0 dB at half travel, retaining the saved dB mapping
     Control{"width-or-mid-side", {553, 75, 238, 284}},
     Control{"12", {798, 97, 170, 253}, Style::Knob, "Balance"},
     Control{"5", {560, 380, 224, 68}, Style::Switch, "Mid / Side"},
@@ -29,6 +30,28 @@ inline std::string_view resolve(std::string_view id, const DevicePanelData &data
     return id;
 }
 
+inline bool enabled(std::string_view id, const DevicePanelData &data, const Selection &) noexcept {
+    const bool mono = value(data, "7") >= .5;
+    const bool singleInput = value(data, "3", 1.) < .5; // saved Left and Right ordinals
+    if (id == "width-or-mid-side") return !mono && !singleInput;
+    if (id == "5") return !singleInput;
+    if (id == "8" || id == "9" || id == "10") return !mono;
+    return true;
+}
+
+inline juce::String sliderText(std::string_view id, const DevicePanelData &data, const Selection &selection) {
+    if (id == "11" && value(data, id, controls.front().dialCentre) <= 0.) return "-inf dB";
+    if (id == "12") {
+        const auto balance = std::lround(100. * (value(data, id, .5) - .5));
+        return balance == 0 ? juce::String("C") : juce::String(std::abs(balance)) + (balance < 0 ? "L" : "R");
+    }
+    if (resolve(id, data, selection) == "6") {
+        const auto amount = std::lround(200. * (value(data, "6", .5) - .5));
+        return amount == 0 ? juce::String("0") : juce::String(std::abs(amount)) + (amount < 0 ? "M" : "S");
+    }
+    return {};
+}
+
 inline void decorate(juce::Graphics &graphics, juce::Rectangle<float> area, const DevicePanelData &,
                      const Selection &, const engine::Snapshot *) {
     sample_graphics::title(graphics, area, "CHANNEL");
@@ -43,6 +66,8 @@ inline constexpr Profile utility{
     .signal = Signal::None,
     .resolve = utility_card::resolve,
     .decorate = utility_card::decorate,
+    .enabled = utility_card::enabled,
+    .sliderText = utility_card::sliderText,
 };
 
 } // namespace adi::ui::builtin_card

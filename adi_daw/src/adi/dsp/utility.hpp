@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "adi/dsp/biquad.hpp"
 #include <array>
 #include <cstddef>
 namespace adi::dsp {
@@ -28,8 +29,14 @@ class Utility {
 
   private:
     std::array<double, Count> p_{0, 0, 3, 100, 0, 0, 0, 0, 120, 0, 0, 0, 0, 0};
-    std::array<double, 2> low1_{}, low2_{}, dcIn_{}, dcOut_{};
-    double rate_ = 48000, gain_ = 1, balance_ = 0, low_ = 0, dc_ = 0;
+    struct FilterState {
+        double z1 = 0, z2 = 0;
+        double step(const Biquad &, double) noexcept;
+    };
+    Biquad bassLow_{}, sideHigh_{};
+    FilterState bassState_{}, sideState_{};
+    std::array<double, 2> dcIn_{}, dcOut_{};
+    double rate_ = 48000, gain_ = 1, balance_ = 0, dc_ = 0;
     bool started_ = false;
 };
 } // namespace adi::dsp
