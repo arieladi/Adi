@@ -306,7 +306,7 @@ GraphPlan planGraph(const rows::Model& m) {
         // planned as a feedback edge and closed outside the topology. Any
         // other track into itself is a loop, and the check below cannot see a
         // loop of one, so it is refused here.
-        const bool feedback = r->srcId == r->dstId;
+        bool feedback = r->srcId == r->dstId;
         if (feedback && src != PlannedKind::Return) {
             plan.problems.push_back(ref + ": this send would close a loop, a track into itself; only a "
                                           "return may feed itself, so it is not planned");
@@ -325,21 +325,19 @@ GraphPlan planGraph(const rows::Model& m) {
                 const std::size_t i = todo.back();
                 todo.pop_back();
                 for (const PlannedEdge& e : plan.edges)
-                    if (e.keyDevice==0 && e.from == i && e.to < seen.size() && !seen[e.to]) {
+                    if (e.keyDevice==0 && !e.feedback && e.from == i && e.to < seen.size() && !seen[e.to]) {
                         if (e.to == from->second) loops = true;
                         seen[e.to] = true;
                         todo.push_back(e.to);
                     }
             }
             if (loops && src == PlannedKind::Return && dst == PlannedKind::Return) {
-                // Whether Live lets two returns feed each other is not
-                // measured yet (AWAITING 7(f)); until it is, the later row
-                // loses, as for every other loop.
-                plan.problems.push_back(ref + ": this send would close a ring between returns, which "
-                                              "waits on Live's being measured; it is not planned");
-                continue;
-            }
-            if (loops) {
+                // Two returns may feed each other (SC-619, ADR-0283 d16): the
+                // row that closes the ring is a feedback edge, closed outside
+                // the topology as a return's loop into itself is, one audio
+                // block a pass (Live's comes one sample a pass).
+                feedback = true;
+            } else if (loops) {
                 plan.problems.push_back(ref + ": this send would close a loop with the routing already "
                                               "there, so it is not planned");
                 continue;

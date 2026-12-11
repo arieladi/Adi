@@ -1028,8 +1028,9 @@ void testAReturnsOwnSends() {
         check(m.l[511] == 1.0f, "R1 soloed: R1, and the R2 it feeds, and not A's dry: " + std::to_string(m.l[511]));
     }
     {
-        // Two returns feeding each other: the later row loses, named, and the
-        // project plays.
+        // Two returns feeding each other play as a ring (SC-619, ADR-0283 d16):
+        // nothing is refused, and the ring adds to what plays. Its timing is
+        // testTheReturnRing's.
         Mix m("rr-ring");
         m.track(1, "audio", "A", 0.5f);
         m.track(4, "return", "R1");
@@ -1040,8 +1041,8 @@ void testAReturnsOwnSends() {
         sendRow(m, 13, 5, 4);
         m.load();
         m.settle();
-        check(m.l[511] == 1.5f && m.mentions("routing#13"), "R2 back into R1 is refused, named; the rest plays: " +
-                                                                std::to_string(m.l[511]));
+        check(m.l[511] > 1.5f && !m.mentions("routing#13"), "R2 back into R1 plays, nothing refused: " +
+                                                                 std::to_string(m.l[511]));
     }
 }
 
@@ -1078,6 +1079,46 @@ void loopProject(Mix& m, ClickNode& click) {
     m.extra[1] = &click;
     sendRow(m, 11, 1, 4);
     sendRow(m, 12, 4, 4, -6.0206);
+}
+
+/// SC-619's ring: X (1) clicks into the return R1 (4) at 0 dB; R1 sends to the
+/// return R2 (5) at -6.02 dB (row 12) and R2 back to R1 at -6.02 dB (row 13,
+/// the later row, which closes the ring); the master (9).
+void ringProject(Mix& m, ClickNode& click) {
+    m.track(1, "audio", "X");
+    m.track(4, "return", "R1");
+    m.track(5, "return", "R2");
+    m.track(9, "master", "Master");
+    m.extra[1] = &click;
+    sendRow(m, 11, 1, 4);
+    sendRow(m, 12, 4, 5, -6.0206);
+    sendRow(m, 13, 5, 4, -6.0206);
+}
+
+void testTheReturnRing() {
+    section("SC-619, ADR-0283 d16 -- two returns feeding each other: a ring, one audio block a pass");
+
+    // In the first block X's dry, R1's wet and R2's (R1 at g) sound together.
+    // Each pass round the ring then comes a block later (D = 512, the largest
+    // block): R1 hears R2 at g, and R2 hears R1 at g, so the pass k sums to
+    // g^2k + g^(2k+1).
+    const double g = std::pow(10.0, -6.0206 / 20.0);
+    std::map<std::int64_t, double> echoes{{100, 2.0 + g}};
+    for (int k = 1; k <= 4; ++k)
+        echoes[100 + 512 * k] = std::pow(g, 2 * k) + std::pow(g, 2 * k + 1);
+    for (const std::int32_t block : {512, 64, 100}) {
+        const std::string at = " (blocks of " + std::to_string(block) + ")";
+        ClickNode click(100);
+        Mix m("ring");
+        ringProject(m, click);
+        m.load();
+        const std::vector<float> o = renderRun(m, 2560, block);
+        check(pattern(o, echoes).empty(),
+              "the click with R1's and R2's wet, then each pass round the ring a block later" + at +
+                  pattern(o, echoes));
+        check(m.session.feedbackTrip(13) == 512 && m.session.feedbackTrip(12) == -1 && !m.mentions("routing#13"),
+              "the ring's later row is the loop, its trip 512; the first row plays in the topology" + at);
+    }
 }
 
 void testTheFeedbackLoop() {
@@ -3049,6 +3090,7 @@ int runMixerSuites(bool masterOnly, bool groupOnly) {
             testSoloAcrossSends();
             testAReturnsOwnSends();
             testTheFeedbackLoop();
+            testTheReturnRing();
             testTheLoopsRing();
             testSendsPlay();
             testPreSendsAndTheSendsPan();

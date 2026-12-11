@@ -257,7 +257,8 @@ void testASendThatCannotPlayIsRefusedByRow() {
 
     // A return's own sends (ADR-0203 d3): into another return, and into a
     // track that does not feed it, they play; two returns feeding each other
-    // wait on Live's being measured (AWAITING 7(f)), the later row losing.
+    // play too, the later row closing the ring outside the topology, one
+    // audio block a pass (SC-619, ADR-0283 d16).
     {
         rows::Model r;
         r.tracks = {track(1, "master", "Master"), track(2, "audio", "X"), track(4, "return", "R1"),
@@ -272,8 +273,11 @@ void testASendThatCannotPlayIsRefusedByRow() {
         const PlannedEdge* r12 = sendEdge(pr, 31);
         check(r12 != nullptr && r12->tap == Tap::PostFader && !mentions(pr, "routing#31"),
               "a return's own send into another return plays, after its fader" + problems(pr));
-        check(sendEdge(pr, 32) == nullptr && mentions(pr, "routing#32", "ring between returns") && !pr.cycle,
-              "two returns feeding each other: the later row is refused, named, and nothing loops");
+        const PlannedEdge* r21 = sendEdge(pr, 32);
+        check(r21 != nullptr && r21->feedback && r21->from == r12->to && r21->to == r12->from &&
+                  r21->tap == Tap::PostFader && !r12->feedback && !mentions(pr, "routing#32") && !pr.cycle,
+              "SC-619: two returns feeding each other play, the later row a feedback edge outside the topology" +
+                  problems(pr));
         check(sendEdge(pr, 33) != nullptr, "a return's own send switched off is planned, so Enable Send never retimes");
         check(hasEdge(pr, 4, 1) && hasEdge(pr, 5, 1), "and both returns still go to the master");
     }

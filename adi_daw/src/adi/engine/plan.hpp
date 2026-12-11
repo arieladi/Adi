@@ -74,8 +74,9 @@ struct PlannedEdge {
     /// by this stable row id.
     std::int64_t routingId = 0;
     Tap tap = Tap::Tail;
-    /// A return's send into itself, Live's feedback loop (ADR-0203 d3): from
-    /// and to are the same return. It is not an edge of the topology -- the
+    /// A return's send into itself, Live's feedback loop (ADR-0203 d3), or the
+    /// row that closes a ring of returns (SC-619, ADR-0283 d16). It is not an
+    /// edge of the topology -- the
     /// realiser closes it through a ring a block long, outside the graph's
     /// order -- so no cycle check counts it.
     bool feedback = false;

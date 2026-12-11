@@ -455,9 +455,10 @@ private:
     StripNode gain_;     ///< the send's own level, pan and switch
 };
 
-/// Live's feedback loop (ADR-0203 d3): a return's send into itself. What the
-/// return sends itself, after the send's own node, is written to a ring and
-/// played back into the return's junction `D` samples later, beside whatever
+/// Live's feedback loop (ADR-0203 d3): a return's send into itself, or the row
+/// that closes a ring of returns (SC-619, ADR-0283 d16). What the return sends,
+/// after the send's own node, is written to a ring and played back into the
+/// destination's junction `D` samples later, beside whatever
 /// else feeds it. D is the graph's largest block, so a block is always
 /// written before it is read, whatever size the callbacks are; Live's figure
 /// is AWAITING 7(f). The session owns one per routing row, as it owns a send.
