@@ -32,6 +32,9 @@ class UndoHistoryPanel final : public juce::Component, private juce::ListBoxMode
     // treated as the first action in the Undo History and therefore cannot be undone"). ADI still
     // lists earlier edits. This row returns to the state the window installed. The app names the file.
     std::string rootLabel = "Open Project";
+    // After Save As (or a new song's first save): the last row names the file the project is now saved
+    // as, as Live's Open Live Set row does (SC-522). Its verb stays.
+    void projectSavedAs(const std::string &fileName);
     std::optional<std::int64_t> openingHead;
     std::int64_t openedUtc = 0; // microseconds
     // Reads the history again; the current step selected.

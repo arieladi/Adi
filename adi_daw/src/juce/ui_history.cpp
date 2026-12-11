@@ -85,6 +85,12 @@ UndoHistoryPanel::UndoHistoryPanel() {
     showSnapshots(false);
 }
 UndoHistoryPanel::~UndoHistoryPanel() { list.setModel(nullptr); }
+void UndoHistoryPanel::projectSavedAs(const std::string &fileName) {
+    const auto open = rootLabel.find("\u201c");
+    rootLabel = (open == std::string::npos ? rootLabel + ": " : rootLabel.substr(0, open)) + "\u201c" + fileName +
+                "\u201d";
+    refresh();
+}
 void UndoHistoryPanel::refresh() {
     std::optional<std::int64_t> selected;
     if (const auto *snapshot = selectedSnapshot())

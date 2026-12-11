@@ -20095,6 +20095,21 @@ void undoHistoryWindow(AppCommands &commands, const std::filesystem::path &dir) 
     check(rows.size() == 4 && rows[0].label == "Rename Drums" && rows[1].label == "Rename Pads" &&
               rows[2].label == "Rename Keys" && rows[3].root && rows[3].label == history.rootLabel && !rows[3].current,
           "the Undo History lists the steps newest first, the project as opened last");
+    {
+        // SC-522: after Save As the last row names the file the project is now saved as; its verb stays.
+        const auto opened = history.rootLabel;
+        history.rootLabel = "Open Project: \u201cA.adi\u201d";
+        history.projectSavedAs("Song.adi");
+        check(!history.rows().empty() && history.rows().back().root &&
+                  history.rows().back().label == "Open Project: \u201cSong.adi\u201d",
+              "SC-522: after Save As the Undo History's last row names the new file");
+        history.rootLabel = "New Project: \u201cUntitled.adi\u201d";
+        history.projectSavedAs("First Song.adi");
+        check(history.rootLabel == "New Project: \u201cFirst Song.adi\u201d",
+              "SC-522: after a new song's first save it names the file the song is saved as");
+        history.rootLabel = opened;
+        history.refresh();
+    }
     check(!rows[0].applied && rows[1].applied && rows[1].current && rows[2].applied && history.list.getSelectedRow() == 1,
           "the undone step is greyed; the current one selected");
     check(rows[0].detail.find("Before drums") != std::string::npos,

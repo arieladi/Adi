@@ -3956,6 +3956,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (diagnosticLog_)
             diagnosticLog_->write("Saved project as", file.getFileName().toStdString());
         window_->setName("ADI - " + file.getFileNameWithoutExtension());
+        root_->undoHistory.projectSavedAs(file.getFileName().toStdString());
         // As a Save As that succeeded: nothing to say unless a plug-in's state could not be read.
         if (const auto &warning = document_->pluginStateWarning(); !warning.empty())
             root_->say(withWarning("Project saved.", warning));
@@ -4073,6 +4074,7 @@ class AdiApplication final : public juce::JUCEApplication,
             if (diagnosticLog_)
                 diagnosticLog_->write("Saved project as", projectSave_->file.getFileName().toStdString());
             window_->setName("ADI - " + projectSave_->file.getFileNameWithoutExtension());
+            root_->undoHistory.projectSavedAs(projectSave_->file.getFileName().toStdString());
             if (saveProgress_)
                 saveProgress_->disableCancel();
         }
