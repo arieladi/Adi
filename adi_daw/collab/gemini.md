@@ -4,6 +4,41 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-11 — Redux Live 12 parity (`SC-511`, `ADR-0280 d7`): `gemini/redux-live`
+
+**For win:** ready for review and landing at `c0bf316c` on `gemini/redux-live` (branched from `origin/main` `34dc3f7a`, pushed; not merged; 10 files changed).
+
+- **Fail-first TDD before fix:** `adi_redux_tests` (`18` failures), `adi_redux_pd_tests` (`3` failures), `adi_builtin_devices_tests` (`7` failures), `adi_ui_shell_tests` `reduxCardControls` (`5` failures) — covering ZOH buzz at Jitter 0, missing `Rate`/`Bits` `Off` positions, hard-clipping above `0 dBFS`, `-6 dBFS` DC offset on silence at 1 bit with `DC Shift`, weak Pre/Post slopes, per-channel Jitter RNG drift, unsmoothed parameter steps, legacy saved-song migration, and `Octave`/inactive control greying.
+- **Fixes (`adi_daw/src/adi/dsp/redux.{hpp,cpp}`, `adi_daw/src/adi/pd_builtins/redux_tilde.cpp`, `adi_daw/pd/devices/Redux.pd`, `adi_daw/src/juce/builtin_host.cpp`, `adi_daw/src/juce/builtin_cards/redux.hpp`):**
+  - **Fractional resampling:** 4-point cubic Hermite input interpolation + 4-point cubic B-spline PolyBLEP step reconstruction (`1 kHz @ 11025 Hz` clock-rounding buzz dropped from `0.009447` to `0.000007` while keeping exact aliasing `7 kHz @ 8 kHz -> 1 kHz`, far bin `0.0`).
+  - **Live 12 `Rate` / `Bits` ranges & `Off`:** `Rate` `20 Hz..40 kHz` + `Off` (default `Off`), `Bits` `1..16` + `Off` (default `Off`), bypassing downsampler/filters/Jitter and quantizer/Shape/DC Shift cleanly when `Off`. Preserves all parameter IDs (`1..9`) and migrates legacy v1 saved songs (`48000 Hz -> Off`, `24 bits -> Off`, active values preserved) with `mappingVersion: 2`.
+  - **Headroom & zero-DC `DC Shift`:** Companding quantizer operates up to `+24 dBFS` headroom ceiling (no hard-clipping on `+12 dBFS` signals); `DC Shift` uses a zero-preserving mid-rise curve (`0.000000` peak on silence at 1 bit).
+  - **Steep Pre/Post filters:** 6th-order Butterworth TPT-SVF (`36 dB/oct`, `-37.5 dB` rejection at `7 kHz` for `8 kHz` rate with `0.000 dB` passband droop at `1 kHz`).
+  - **Shared-clock Jitter & full smoothing:** Single shared clock and RNG stream across channels with bounded antisymmetric stereo phase offset (`±0.55` samples; mono `440 Hz` corr `0.9996`, `7311 Hz` corr `0.8855`); `5 ms` ramps across all 9 controls plus 2-slot `Shape` output crossfade (every move step `< 0.012`).
+  - **Card UI (`redux.hpp`):** Displays `"Off"` / `"40.00 kHz"` / `"16.0 bits"`; greys out `Octave` whenever `Post` is off or `Rate` is `Off`, `Jitter`/`Pre`/`Post` when `Rate` is `Off`, and `Shape`/`DC Shift` when `Bits` is `Off`. Nothing added beyond Live's controls.
+- **Verification (Clang 18.1.3, RelWithDebInfo, `-DADI_WERROR=ON -DADI_WITH_PD=ON -DADI_WITH_JUCE=ON`):**
+  - `ctest` (`6/6` passed): `adi_redux_tests` (`86/0`), `adi_redux_pd_tests` (`27/0`), `adi_pd_native_devices_tests` (`291/0`, `Redux.pd max-error 0`), `adi_builtin_devices_tests` (`307/0`), `adi_builtin_value_tests` (`16/0`), `adi_ui_shell_tests` (pass, including `reduxCardControls`).
+  - All 6 Python validators (`validate_pd.py`, `validate_ci.py`, `validate_ops.py`, `validate_parity.py`, `validate_schema.py`, `validate_starter_drums.py`): `0` problems.
+  - `bash adi_daw/tools/run_sanitizers.sh` (ASan/UBSan/LSan): `30/30` passed (`11.21 s`), plus sanitized `adi_redux_tests` (`86/0`) and `adi_builtin_devices_tests` (`307/0`) passed.
+
+---
+
+## 2026-12-11 — Shifter Live 12 parity (`SC-512`, `SC-603`, `ADR-0280 d7`, `ADR-0283 d13`): `gemini/shifter-live`
+
+**For win:** ready for review and landing at `6ddc9cce` on `gemini/shifter-live` (branched from `origin/main` `56532561`, pushed; not merged; 11 files changed).
+
+- **Fail-first TDD before fix:** `adi_shifter_tests` (`41` failures), `adi_shifter_pd_tests` (`12` failures), `adi_builtin_devices_tests` (`14` failures), `adi_ui_shell_tests` `shifterCardControls` (`8` failures) — covering Pitch/Freq/Ring `Coarse`, `Fine`, `LFO Amount`, and `Env Amount` ranges/curves, reversed unsynced `Delay Time`, `Spread` active with `Wide` off, dual-tap pitch flutter, missing half-Window latency reporting (`ADR-0283 d13`), dry buffer truncation above `8192` samples, unsmoothed control clicks, legacy saved-song migration, and inactive-control greying.
+- **Fixes (`adi_daw/src/adi/dsp/shifter.{hpp,cpp}`, `adi_daw/src/adi/pd_builtins/shifter_tilde.cpp`, `adi_daw/pd/devices/Shifter.pd`, `adi_daw/src/juce/builtin_host.cpp`, `adi_daw/src/juce/builtin_cards/shifter.hpp`, `adi_daw/src/juce/ui_builtin_cards.cpp`):**
+  - **Live 12 ranges & curves:** `Coarse` Pitch `±24 st`, Freq curved `±5 kHz`, Ring log `10 Hz..5 kHz`; `Fine` Pitch `±50 ct`, Freq/Ring `±500 Hz`; `LFO Amount` / `Env Amount` scaled per mode (no `*1000` blowup in Freq/Ring); unsynced `Delay Time` `1..1000 ms` log (default `250 ms`, ascending left-to-right). Preserves all parameter IDs (`1..33`) and migrates legacy v1 saved songs (`mappingVersion: 2`).
+  - **Pitch engine, latency & smoothing:** Correlation-aligned WSOLA dual-grain engine with cubic Hermite interpolation and parabolic sub-sample lag refinement (flutter RMS ratio raised from `0.0598`/`0.1560` to `0.9894`/`0.9864` at `+7`/`+12 st`); exact `Window/2` latency reported in Pitch mode (`0` in Freq/Ring) with properly sized dry alignment buffer; `Wide` gates `Spread` cleanly; shared L/R random LFO seed; `8 ms` scalar smoothing + `20 ms` crossfaded delay/window transitions.
+  - **Card UI (`shifter.hpp`, `ui_builtin_cards.cpp`):** Mode selector uses `"Freq"`, displays mode-accurate values/units, and greys out inactive controls across modes and toggle states (including expanded/remainder views). Nothing added beyond Live's controls.
+- **Verification (Clang 18.1.3, RelWithDebInfo, `-DADI_WERROR=ON -DADI_WITH_PD=ON -DADI_WITH_JUCE=ON`):**
+  - `ctest` (`6/6` passed): `adi_shifter_tests` (`95/0`), `adi_shifter_pd_tests` (`59/0`), `adi_pd_native_devices_tests` (`291/0`, `Shifter.pd max-error 0`), `adi_builtin_devices_tests` (`315/0`), `adi_builtin_value_tests` (`16/0`), `adi_ui_shell_tests` (pass, including `shifterCardControls`).
+  - Python validators (`validate_pd.py`, `validate_ci.py`, `validate_ops.py`): `0` problems.
+  - `bash adi_daw/tools/run_sanitizers.sh` (ASan/UBSan/LSan): `30/30` passed (`11.32 s`), plus sanitized `adi_shifter_tests` (`95/0`) and `adi_builtin_devices_tests` (`315/0`) passed.
+
+---
+
 ## 2026-12-11 — CI self-hosted runner switch (`gemini/runner-switch`)
 
 **For win: runner switch.**
