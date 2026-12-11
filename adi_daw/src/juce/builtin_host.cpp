@@ -9,6 +9,7 @@
 #include "juce/builtin_samples.hpp"
 #include <map>
 #if ADI_WITH_PD
+#include "adi/dsp/redux.hpp"
 #include "adi/pd_builtins/native_devices.hpp"
 #include "adi/pd_builtins/sample_bridge.hpp"
 #include "adi/sampler_declarations.hpp"
@@ -16,7 +17,9 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
+#include <iomanip>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -63,6 +66,109 @@ std::string echoNoteFraction(double quarters) {
             return std::to_string(static_cast<int>(numerator)) + "/" + std::to_string(denominator);
     }
     return {};
+}
+std::string_view trimSpaces(std::string_view text) noexcept {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
+    return text;
+}
+bool equalsIgnoreCase(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    return true;
+}
+std::string formatFixed(double value, int decimals, const char* unit) {
+    if (std::abs(value) < 0.5 * std::pow(10.0, -decimals)) value = 0.0;
+    std::ostringstream text;
+    text << std::fixed << std::setprecision(decimals) << value << unit;
+    return text.str();
+}
+std::string formatReduxRate(double hz) {
+    if (adi::dsp::Redux::isRateOff(hz)) return "Off";
+    const double active = adi::dsp::Redux::activeRateHz(hz);
+    if (active >= 999.95) return formatFixed(active / 1000.0, 2, " kHz");
+    return formatFixed(active, 1, " Hz");
+}
+std::string formatReduxBits(double bits) {
+    if (adi::dsp::Redux::isBitsOff(bits)) return "Off";
+    return formatFixed(adi::dsp::Redux::activeBits(bits), 1, " bits");
+}
+std::optional<double> parseReduxRate(std::string_view text) {
+    text = trimSpaces(text);
+    if (equalsIgnoreCase(text, "off")) return adi::dsp::Redux::kRateOffValue;
+    if (text.size() >= 3 && equalsIgnoreCase(text.substr(text.size() - 3), "khz")) {
+        if (const auto khz = parameterNumber(text.substr(0, text.size() - 3), {}))
+            return adi::dsp::Redux::activeRateHz(*khz * 1000.0);
+        return std::nullopt;
+    }
+    if (const auto hz = parameterNumber(text, "Hz"))
+        return adi::dsp::Redux::activeRateHz(*hz);
+    return std::nullopt;
+}
+std::optional<double> parseReduxBits(std::string_view text) {
+    text = trimSpaces(text);
+    if (equalsIgnoreCase(text, "off")) return adi::dsp::Redux::kBitsOffValue;
+    if (const auto bits = parameterNumber(text, "bits"))
+        return adi::dsp::Redux::activeBits(*bits);
+    if (const auto bit = parameterNumber(text, "bit"))
+        return adi::dsp::Redux::activeBits(*bit);
+    return std::nullopt;
+}
+bool migrateLegacyReduxState(Payload& value) {
+    if (value.contains("mappingVersion") && value.at("mappingVersion").is_number_integer() &&
+        value.at("mappingVersion").get<int>() >= 2) {
+        return true;
+    }
+    auto& params = value.at("params");
+    Payload* real = value.contains("real") && value.at("real").is_object() ? &value.at("real") : nullptr;
+    Payload* units = value.contains("units") && value.at("units").is_object() ? &value.at("units") : nullptr;
+    for (auto it = params.begin(); it != params.end(); ++it) {
+        if (!it->is_number()) return false;
+        const double pos = it->get<double>();
+        if (!std::isfinite(pos) || pos < 0.0 || pos > 1.0) return false;
+    }
+    auto legacyReal = [&](const char* id, auto fromNorm) -> std::optional<double> {
+        if (real != nullptr && real->contains(id)) {
+            const auto& v = real->at(id);
+            if (!v.is_number()) return std::nullopt;
+            const double r = v.get<double>();
+            if (!std::isfinite(r)) return std::nullopt;
+            return r;
+        }
+        if (params.contains(id)) return fromNorm(params.at(id).get<double>());
+        return std::nullopt;
+    };
+    auto setMigrated = [&](const char* id, double newReal, double newNorm, const char* unit) {
+        params[id] = std::clamp(newNorm, 0.0, 1.0);
+        if (real != nullptr) (*real)[id] = newReal;
+        if (units != nullptr) (*units)[id] = unit;
+    };
+    // id 1: Rate (old 20..48000 Hz log -> 20..41000 Hz log where >40500 is Off)
+    if ((real != nullptr && real->contains("1")) || params.contains("1")) {
+        const auto old = legacyReal("1", [](double u) { return 20.0 * std::pow(48000.0 / 20.0, u); });
+        if (!old || !(*old > 0.0)) return false;
+        const double mapped = *old > adi::dsp::Redux::kRateOffThreshold
+            ? adi::dsp::Redux::kRateOffValue
+            : adi::dsp::Redux::activeRateHz(*old);
+        const double norm = std::log(mapped / adi::dsp::Redux::kRateMinHz) /
+                            std::log(adi::dsp::Redux::kRateOffValue / adi::dsp::Redux::kRateMinHz);
+        setMigrated("1", mapped, norm, "Hz");
+    }
+    // id 3: Bits (old 1..24 lin -> 1..17 lin where >16.5 is Off)
+    if ((real != nullptr && real->contains("3")) || params.contains("3")) {
+        const auto old = legacyReal("3", [](double u) { return 1.0 + 23.0 * u; });
+        if (!old) return false;
+        const double mapped = *old > adi::dsp::Redux::kBitsOffThreshold
+            ? adi::dsp::Redux::kBitsOffValue
+            : adi::dsp::Redux::activeBits(*old);
+        const double norm = (mapped - adi::dsp::Redux::kBitsMin) /
+                            (adi::dsp::Redux::kBitsOffValue - adi::dsp::Redux::kBitsMin);
+        setMigrated("3", mapped, norm, "bits");
+    }
+    value["mappingVersion"] = 2;
+    return true;
 }
 class BuiltinDevice final:public DeviceInstance {
 public:
@@ -150,6 +256,10 @@ public:
     std::string paramText(const std::string& id,double value)const override {
         const auto index=findIndex(id);if(index==descriptors_.size() || !std::isfinite(value))return {};
         const auto& declaration=declarations_.params[index];const double real=natural(declaration,value);
+        if (info_.uid == "org.adidaw.builtin.redux") {
+            if (declaration.id == 1) return formatReduxRate(real);
+            if (declaration.id == 3) return formatReduxBits(real);
+        }
         if (echoNoteTime(info_, declaration)) {
             if (auto division = echoNoteFraction(real); !division.empty())
                 return division;
@@ -165,6 +275,16 @@ public:
         if (index == descriptors_.size())
             return {};
         const auto& declaration = declarations_.params[index];
+        if (info_.uid == "org.adidaw.builtin.redux") {
+            if (declaration.id == 1) {
+                const auto parsed = parseReduxRate(text);
+                return {true, parsed ? std::optional{normalized(declaration, *parsed)} : std::nullopt};
+            }
+            if (declaration.id == 3) {
+                const auto parsed = parseReduxBits(text);
+                return {true, parsed ? std::optional{normalized(declaration, *parsed)} : std::nullopt};
+            }
+        }
         const auto value = echoNoteTime(info_, declaration) ? echoNoteNumber(text)
                                                            : parameterNumber(text, declaration.unit);
         return {true, value ? std::optional{normalized(declaration, *value)} : std::nullopt};
@@ -284,6 +404,7 @@ public:
             return {};
         }
         auto value=extra_;value["version"]=1;value["uid"]=info_.uid;
+        if(info_.uid=="org.adidaw.builtin.redux")value["mappingVersion"]=2;
         // DF-E37 (c): each value in its unit beside its position, so a range
         // change keeps what the project plays (ADR-0188 d3).
         std::vector<float> positions(descriptors_.size());
@@ -311,6 +432,7 @@ public:
             // MSVC 14.51 once <string_view>'s rewritten operator== is a candidate (C2666).
             const auto& uid=value.at("uid");
             if(value.at("version")!=1 || !uid.is_string() || uid.get_ref<const std::string&>()!=info_.uid || !value.at("params").is_object())return false;
+            if(info_.uid=="org.adidaw.builtin.redux" && !migrateLegacyReduxState(value))return false;
             std::vector<std::pair<std::size_t,float>> pending;
             // DF-E37 (c): the real value is preferred, clamped and turned back
             // into a position; a bad known value refuses the whole state.

@@ -310,12 +310,210 @@ void crossedInPlace() {
     check(left == expectedLeft && right == expectedRight,
           "ordinary in-place buffers match separate output buffers");
 }
+
+double correlation(const std::vector<float> &a, const std::vector<float> &b) {
+    double num = 0, ea = 0, eb = 0;
+    for (std::size_t i = 24000; i < a.size(); ++i) {
+        const double x = a[i], y = b[i];
+        num += x * y;
+        ea += x * x;
+        eb += y * y;
+    }
+    return num / std::max(std::sqrt(ea * eb), 1e-12);
+}
+
+void liveParityFaults() {
+    // 1. Fractional resampling: no clock-rounding buzz at Jitter 0 for non-integer period (11025 Hz @ 48 kHz).
+    {
+        Redux c;
+        c.prepare(48000);
+        c.setRate(11025);
+        c.setJitter(0);
+        c.setBits(24);
+        const auto in = tone(1000, 0.4);
+        const auto out = render(c, in);
+        const double sig = bin(out, 1000);
+        const double img = bin(out, 10025);
+        const double buzzLo = bin(out, 2900);
+        const double buzzHi = bin(out, 4900);
+        std::printf("METRIC Redux 1k@11025Hz: sig=%.5f img=%.5f buzz2900=%.6f buzz4900=%.6f\n",
+                    sig, img, buzzLo, buzzHi);
+        check(sig > 0.35 && img > 0.01 && buzzLo < 0.0005 && buzzHi < 0.0005,
+              "fractional resampling eliminates ZOH clock-rounding buzz at Jitter 0 while preserving imaging");
+    }
+    // 2. Rate Off (above 40 kHz) bypasses downsampler/Pre/Post/Jitter; Bits Off (above 16) bypasses quantizer.
+    {
+        Redux c;
+        c.prepare(48000);
+        c.setRate(41000);
+        c.setJitter(100);
+        c.setPre(1);
+        c.setPost(1);
+        c.setOctave(-4);
+        c.setBits(17);
+        c.setShape(100);
+        c.setDcShift(1);
+        const auto in = tone(1000, 0.4);
+        std::vector<float> l(in.size()), r(in.size());
+        c.process(in.data(), in.data(), l.data(), r.data(), in.size());
+        check(l == in && r == in, "Rate Off (>40 kHz) and Bits Off (>16) bypass cleanly even with filters/Jitter/DC Shift on");
+    }
+    // 3. No hard-clipping above 0 dBFS below headroom ceiling (+12 dBFS = 4.0).
+    {
+        for (const double bits : {8.0, 16.0}) {
+            for (const double shape : {0.0, 50.0}) {
+                Redux c;
+                c.prepare(48000);
+                c.setRate(41000);
+                c.setBits(bits);
+                c.setShape(shape);
+                const auto in = tone(1000, 4.0);
+                const auto out = render(c, in);
+                float peak = 0;
+                for (std::size_t i = 24000; i < out.size(); ++i)
+                    peak = std::max(peak, std::abs(out[i]));
+                check(peak > 3.8f && peak < 4.2f,
+                      "Bits quantizer does not hard-clip +12 dBFS signals below headroom ceiling");
+            }
+        }
+    }
+    // 4. DC Shift produces zero DC on silence even at 1 bit (must not become -6 dBFS DC).
+    {
+        for (const double rate : {41000.0, 8000.0}) {
+            Redux c;
+            c.prepare(48000);
+            c.setRate(rate);
+            c.setBits(1);
+            c.setDcShift(1);
+            const std::vector<float> zeros(8192, 0.f);
+            const auto out = render(c, zeros);
+            float peak = 0;
+            for (float v : out) peak = std::max(peak, std::abs(v));
+            std::printf("METRIC Redux silence DC Shift (rate %.0f, 1 bit): peak=%.6f\n", rate, peak);
+            check(peak == 0.f, "DC Shift adds zero DC offset on silence at 1 bit");
+        }
+    }
+    // 5. Steep Pre and Post filters (>24 dB rejection at 7 kHz for 8 kHz rate, clean passband at 1 kHz).
+    {
+        Redux raw, pre, post;
+        raw.prepare(48000); raw.setRate(8000); raw.setBits(17);
+        pre.prepare(48000); pre.setRate(8000); pre.setBits(17); pre.setPre(1);
+        const auto aliasIn = tone(7000, 0.4);
+        const double rawAlias = bin(render(raw, aliasIn), 1000);
+        const double preAlias = bin(render(pre, aliasIn), 1000);
+        std::printf("METRIC Redux steep Pre 7k->1k alias: raw=%.5f pre=%.5f ratio=%.4f\n",
+                    rawAlias, preAlias, preAlias / std::max(rawAlias, 1e-12));
+        check(preAlias < rawAlias * 0.06, "Pre filter provides steep anti-aliasing (>24 dB at 7 kHz for 8 kHz rate)");
+
+        raw.prepare(48000); raw.setRate(8000); raw.setBits(17); raw.setPost(0);
+        post.prepare(48000); post.setRate(8000); post.setBits(17); post.setPost(1); post.setOctave(0);
+        const auto imgIn = tone(1000, 0.4);
+        const auto rawImgOut = render(raw, imgIn);
+        const auto postImgOut = render(post, imgIn);
+        const double rawImg = bin(rawImgOut, 7000);
+        const double postImg = bin(postImgOut, 7000);
+        std::printf("METRIC Redux steep Post 7k image: raw=%.5f post=%.5f ratio=%.4f pass1k=%.5f\n",
+                    rawImg, postImg, postImg / std::max(rawImg, 1e-12), bin(postImgOut, 1000));
+        check(postImg < rawImg * 0.06 && bin(postImgOut, 1000) > 0.37,
+              "Post filter provides steep anti-imaging (>24 dB at 7 kHz) without passband droop");
+    }
+    // 6. Jitter uses a single shared clock stream (mono stays strongly correlated, not wide noise).
+    {
+        Redux c;
+        c.prepare(48000);
+        c.setRate(2000);
+        c.setJitter(80);
+        c.setBits(17);
+        const auto mono440 = tone(440, 0.4);
+        std::vector<float> l(mono440.size()), r(mono440.size());
+        c.process(mono440.data(), mono440.data(), l.data(), r.data(), mono440.size());
+        const double corr440 = correlation(l, r);
+        std::printf("METRIC Redux Jitter mono 440 Hz @ 2 kHz corr=%.4f\n", corr440);
+        check(corr440 > 0.95, "Jitter keeps mono audio tightly correlated (no drifting per-channel RNG streams)");
+
+        c.prepare(48000);
+        c.setRate(8000);
+        c.setJitter(80);
+        c.setBits(17);
+        const auto mono7311 = tone(7311, 0.4);
+        c.process(mono7311.data(), mono7311.data(), l.data(), r.data(), mono7311.size());
+        const double corr7311 = correlation(l, r);
+        std::printf("METRIC Redux Jitter mono 7311 Hz @ 8 kHz corr=%.4f\n", corr7311);
+        check(corr7311 > 0.70, "Jitter preserves mono correlation even on aliased high frequencies");
+    }
+    // 7. Smoothing on every control (bounded max step when moving Rate, Pre, Post, Octave, Shape, DC Shift, Jitter).
+    {
+        const auto maxStepOnMove = [](const std::vector<float> &in, auto setup, auto move) {
+            Redux c;
+            c.prepare(48000);
+            setup(c);
+            std::vector<float> l(in.size()), r(in.size());
+            c.process(in.data(), in.data(), l.data(), r.data(), 24000);
+            move(c);
+            c.process(in.data() + 24000, in.data() + 24000, l.data() + 24000, r.data() + 24000, 24000);
+            double step = 0;
+            for (std::size_t i = 24000; i < 32000; ++i)
+                step = std::max({step, std::abs(static_cast<double>(l[i]) - l[i - 1]),
+                                 std::abs(static_cast<double>(r[i]) - r[i - 1])});
+            return step;
+        };
+        const auto probeSine = tone(137, 0.3);
+        const auto probeLow = tone(200, 0.3);
+        const std::vector<float> probeDc(48000, 0.37f);
+
+        // Pre 0->1 at Rate=1000 Hz with Post=1 (clean 200 Hz wave, natural step ~0.008; unsmoothed jumps >0.25).
+        const double preStep = maxStepOnMove(
+            probeLow,
+            [](Redux &c) { c.setRate(1000); c.setBits(17); c.setPre(0); c.setPost(1); c.setOctave(0); },
+            [](Redux &c) { c.setPre(1); });
+        std::printf("METRIC Redux smooth Pre 0->1: max step %.5f\n", preStep);
+        check(preStep < 0.025, "Pre toggle is smoothed (no click)");
+
+        // Post 0->1 at Rate=24000 Hz, Octave=-4 (675 Hz cutoff; unsmoothed jumps >0.15).
+        const double postStep = maxStepOnMove(
+            probeLow,
+            [](Redux &c) { c.setRate(24000); c.setBits(17); c.setPost(0); c.setOctave(-4); },
+            [](Redux &c) { c.setPost(1); });
+        std::printf("METRIC Redux smooth Post 0->1: max step %.5f\n", postStep);
+        check(postStep < 0.025, "Post toggle is smoothed (no click)");
+
+        // Octave -4->0 at Rate=24000 Hz, Post=1 (cutoff 675->10800 Hz; unsmoothed jumps >0.15).
+        const double octStep = maxStepOnMove(
+            probeLow,
+            [](Redux &c) { c.setRate(24000); c.setBits(17); c.setPost(1); c.setOctave(-4); },
+            [](Redux &c) { c.setOctave(0); });
+        std::printf("METRIC Redux smooth Octave -4->0: max step %.5f\n", octStep);
+        check(octStep < 0.025, "Octave move is smoothed (no click)");
+
+        const double shapeStep = maxStepOnMove(
+            probeDc,
+            [](Redux &c) { c.setRate(41000); c.setBits(3); c.setShape(0); },
+            [](Redux &c) { c.setShape(100); });
+        std::printf("METRIC Redux smooth Shape 0->100 (DC probe): max step %.5f\n", shapeStep);
+        check(shapeStep < 0.015, "Shape move is smoothed (no click)");
+
+        const double dcStep = maxStepOnMove(
+            probeDc,
+            [](Redux &c) { c.setRate(41000); c.setBits(2); c.setDcShift(0); },
+            [](Redux &c) { c.setDcShift(1); });
+        std::printf("METRIC Redux smooth DC Shift 0->1 (DC probe): max step %.5f\n", dcStep);
+        check(dcStep < 0.01, "DC Shift toggle is smoothed (no click)");
+
+        const double rateOffStep = maxStepOnMove(
+            probeSine,
+            [](Redux &c) { c.setRate(1200); c.setBits(17); c.setPost(1); c.setOctave(-2); },
+            [](Redux &c) { c.setRate(41000); });
+        std::printf("METRIC Redux smooth Rate 1200->Off: max step %.5f\n", rateOffStep);
+        check(rateOffStep < 0.03, "Rate transition to Off is smoothed (no click)");
+    }
+}
 } // namespace
 int main() {
     measurements();
     continuity();
     automation();
     crossedInPlace();
+    liveParityFaults();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

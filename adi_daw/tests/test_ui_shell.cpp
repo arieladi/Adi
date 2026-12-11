@@ -4717,6 +4717,90 @@ void echoReadouts(AppCommands &commands, const std::filesystem::path &dir) {
 #endif
 }
 
+void reduxCardControls(AppCommands &commands, const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    std::string error;
+    auto document = ProjectDocument::open(dir / "redux-card.adi", true, device::withBuiltinDevices(), error);
+    check(document && document->insertBuiltin("org.adidaw.builtin.redux", 4, {}), "SC-511: a real Pd Redux");
+    if (!document) return;
+    const auto published = document->parameterFeed().current();
+    if (!published || published->empty()) return;
+    const auto deviceId = published->front().id;
+    const auto *profile = builtin_card::profileFor("org.adidaw.builtin.redux");
+    UiPeerRoot peer;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "redux-card");
+    peer.setSize(1600, 900);
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    root.setBounds(peer.getLocalBounds());
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+        document->setParameterDemand(owner, ids);
+    };
+    check(root.setDetailViews(false, true), "SC-511: open Device View");
+    root.resizeDevices(247 + 2 * look::border);
+    root.arrangement.geometry.selection.track = 4;
+    root.publishSelection();
+    const auto refresh = [&] {
+        document->tick(1000);
+        root.frame();
+    };
+    refresh();
+    refresh();
+    if (!profile || root.devices.panels.size() != 1) {
+        check(false, "SC-511: the authored Redux card is visible");
+        return;
+    }
+    const auto edit = [&](const std::string &id, double value) {
+        const auto snapshot = document->parameterFeed().current();
+        const auto *record = builtin_card::record(snapshot->front(), id);
+        return record && document->parameterGesture(deviceId, id, engine::ParamEventKind::Begin, record->playing) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::Value, value) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::End, value);
+    };
+    auto &panel = *root.devices.panels.front();
+    const auto control = [&](std::string_view id) -> ParameterControl * {
+        const auto at = std::find_if(panel.controls.begin(), panel.controls.end(),
+                                     [id](const auto &item) { return item->parameter == id; });
+        return at == panel.controls.end() ? nullptr : at->get();
+    };
+    const auto enabled = [&](std::string_view id) {
+        const auto *item = control(id);
+        return item && item->isEnabled();
+    };
+    auto data = document->parameterFeed().current();
+    // Default Rate = Off and Bits = Off: readouts say "Off"; Jitter/Pre/Post/Octave/Shape/DC Shift greyed out.
+    check(profile->sliderText && profile->sliderText("1", data->front(), {}) == "Off" &&
+              profile->sliderText("3", data->front(), {}) == "Off",
+          "SC-511: Redux defaults show Off for Rate and Bits");
+    check(enabled("1") && enabled("3") && enabled("9") && !enabled("2") && !enabled("5") &&
+              !enabled("6") && !enabled("7") && !enabled("4") && !enabled("8"),
+          "SC-511: Rate Off and Bits Off grey out Jitter, Pre, Post, Octave, Shape, and DC Shift");
+    // Activate Rate (mid-range): Jitter, Pre, Post activate; Octave stays greyed out while Post is off!
+    check(edit("1", .5), "SC-511: activate Redux Rate");
+    refresh();
+    check(enabled("2") && enabled("5") && enabled("6") && !enabled("7"),
+          "SC-511: active Rate enables Jitter/Pre/Post while Octave stays greyed out with Post off");
+    // Turn Post on -> Octave enables; turn Post back off -> Octave greys out again.
+    check(edit("6", 1.), "SC-511: enable Post filter");
+    refresh();
+    check(enabled("7"), "SC-511: enabling Post activates Octave");
+    check(edit("6", 0.), "SC-511: disable Post filter");
+    refresh();
+    check(!enabled("7"), "SC-511: disabling Post greys out Octave");
+    // Activate Bits -> Shape and DC Shift enable; turn Rate back Off -> Jitter/Pre/Post/Octave grey out.
+    check(edit("3", .5) && edit("6", 1.) && edit("1", 1.), "SC-511: activate Bits and return Rate to Off");
+    refresh();
+    check(enabled("4") && enabled("8") && !enabled("2") && !enabled("5") && !enabled("6") && !enabled("7"),
+          "SC-511: active Bits enables Shape/DC Shift; Rate Off greys out downsampler controls including Octave");
+#else
+    (void)commands;
+    (void)dir;
+#endif
+}
+
 int captureBuiltinCard(AppCommands &commands, const std::filesystem::path &dir, const std::string &uid,
                        const juce::File &output, bool opened) {
     const auto failCapture = [](const std::string &reason) {
@@ -46285,6 +46369,7 @@ int main(int argc, char **argv) {
     trace("timeCommands", [&] { timeCommands(commands, temp.path()); });
     trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });
     trace("echoReadouts", [&] { echoReadouts(commands, temp.path()); });
+    trace("reduxCardControls", [&] { reduxCardControls(commands, temp.path()); });
     trace("oneShotTile", [&] { oneShotTile(commands, temp.path()); });
     trace("rangeSelection", [&] { rangeSelection(commands, temp.path()); });
     trace("playBoundedSelection", [&] { playBoundedSelection(commands, temp.path()); });

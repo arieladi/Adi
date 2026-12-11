@@ -1,15 +1,39 @@
 // SPDX-License-Identifier: MIT
 // Original ADI implementation; no DeRez/Bespoke code is incorporated.
 #pragma once
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
 namespace adi::dsp {
 // Parameters are owned by the audio thread (Pd delivers messages there).
-// Provisional ADI ranges/curves: see the per-PR parity table.
 class Redux {
   public:
+    static constexpr double kRateMinHz = 20.0;
+    static constexpr double kRateMaxActiveHz = 40000.0;
+    static constexpr double kRateOffThreshold = 40500.0;
+    static constexpr double kRateOffValue = 41000.0;
+    static constexpr double kBitsMin = 1.0;
+    static constexpr double kBitsMaxActive = 16.0;
+    static constexpr double kBitsOffThreshold = 16.5;
+    static constexpr double kBitsOffValue = 17.0;
+    static constexpr double kCeilingLinear = 16.0; // +24 dBFS headroom ceiling
+
+    static bool isRateOff(double hz) noexcept {
+        return !std::isfinite(hz) || hz > kRateOffThreshold;
+    }
+    static double activeRateHz(double hz) noexcept {
+        return std::clamp(hz, kRateMinHz, kRateMaxActiveHz);
+    }
+    static bool isBitsOff(double bits) noexcept {
+        return !std::isfinite(bits) || bits > kBitsOffThreshold;
+    }
+    static double activeBits(double bits) noexcept {
+        return std::clamp(bits, kBitsMin, kBitsMaxActive);
+    }
+
     void prepare(double sampleRate) noexcept;
     void setRate(double hz) noexcept;
     void setJitter(double percent) noexcept;
@@ -24,19 +48,60 @@ class Redux {
                  std::size_t frames) noexcept;
 
   private:
-    struct Channel {
-        double remaining = 0, held = 0, pre1 = 0, pre2 = 0, post1 = 0, post2 = 0;
-        std::uint32_t random = 1;
+    struct Ramp {
+        double current = 0.0, target = 0.0, step = 0.0;
+        std::size_t remaining = 0;
+        void snap(double v) noexcept { current = target = v; step = 0.0; remaining = 0; }
+        void retarget(double v, std::size_t samples, bool smooth) noexcept {
+            if (v == target && (!smooth || remaining == 0)) return;
+            target = v;
+            if (!smooth || samples <= 1) {
+                snap(v);
+                return;
+            }
+            remaining = samples;
+            step = (target - current) / static_cast<double>(samples);
+        }
+        double next() noexcept {
+            if (remaining > 0) {
+                if (--remaining == 0) current = target;
+                else current += step;
+            }
+            return current;
+        }
     };
+    struct SvfStage {
+        double ic1 = 0.0, ic2 = 0.0;
+        double processLowpass(double x, double g, double k) noexcept;
+        void reset() noexcept { ic1 = ic2 = 0.0; }
+    };
+    struct Lowpass6 {
+        std::array<SvfStage, 3> stages{};
+        double process(double x, double g) noexcept;
+        void reset() noexcept {
+            for (auto &s : stages) s.reset();
+        }
+    };
+    struct Channel {
+        Lowpass6 preFilter, postFilter;
+        std::array<double, 6> hist{};
+        std::array<double, 4> blep{};
+        double held = 0.0;
+    };
+
     std::array<Channel, 2> channels_{};
-    double sampleRate_ = 48000, rate_ = 48000, jitter_ = 0, bits_ = 16, shape_ = 0;
-    double octave_ = 0, mix_ = 1, preCoefficient_ = 0, postCoefficient_ = 0;
-    bool pre_ = false, post_ = false, dc_ = false, processing_ = false;
-    double bitsCurrent_ = 16, mixCurrent_ = 1;
-    double bitsStep_ = 0, mixStep_ = 0;
-    std::size_t rampSamples_ = 240, bitsRemaining_ = 0, mixRemaining_ = 0;
-    void advanceRamps() noexcept;
-    void coefficients() noexcept;
-    double sample(double input, Channel &channel) noexcept;
+    double sampleRate_ = 48000.0;
+    double remaining_ = 0.0;
+    std::uint32_t random_ = 0x12345678u;
+    bool processing_ = false;
+    std::size_t rampSamples_ = 240;
+
+    Ramp rateLogRamp_, rateWetRamp_, jitterRamp_, bitsRamp_, bitsWetRamp_;
+    Ramp preRamp_, postRamp_, octaveRamp_, dcRamp_, mixRamp_;
+    double shapeFrom_ = 0.0, shapeTo_ = 0.0, shapePending_ = 0.0, shapeFade_ = 1.0;
+    bool initializedDefaults_ = false;
+
+    void initDefaults() noexcept;
+    double quantize(double input, double bitsVal, double shapeVal, double dcVal) const noexcept;
 };
 } // namespace adi::dsp

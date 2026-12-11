@@ -117,6 +117,52 @@ void paramsAndState() {
               !echo->paramValueFromText("6", "1/0").normalized,
               "Echo distinguishes free delay time from note divisions and refuses a zero denominator");
     }
+    {
+        const auto redux = load("org.adidaw.builtin.redux");
+        check(redux->paramText("1", 1.0) == "Off" && redux->paramText("1", 0.0) == "20.0 Hz",
+              "Redux Rate displays Off at top and 20.0 Hz at bottom");
+        check(redux->paramText("3", 1.0) == "Off" && redux->paramText("3", 0.0) == "1.0 bits",
+              "Redux Bits displays Off at top and 1.0 bits at bottom");
+        const auto rate40k = redux->paramValueFromText("1", "40 kHz");
+        check(rate40k.normalized && redux->paramText("1", *rate40k.normalized) == "40.00 kHz",
+              "Redux Rate parses 40 kHz as active 40.00 kHz (distinct from Off)");
+        const auto rateOff = redux->paramValueFromText("1", "Off");
+        check(rateOff.normalized && *rateOff.normalized == 1.0 && redux->paramText("1", *rateOff.normalized) == "Off",
+              "Redux Rate parses Off");
+        const auto bits16 = redux->paramValueFromText("3", "16 bits");
+        check(bits16.normalized && redux->paramText("3", *bits16.normalized) == "16.0 bits",
+              "Redux Bits parses 16 bits as active (distinct from Off)");
+        const auto bitsOff = redux->paramValueFromText("3", "Off");
+        check(bitsOff.normalized && *bitsOff.normalized == 1.0 && redux->paramText("3", *bitsOff.normalized) == "Off",
+              "Redux Bits parses Off");
+        // Legacy v1 Redux state: old Rate 48000 -> Off, old Bits 24 -> Off; old Rate 7800, Bits 7 preserved.
+        Payload legacyOff = {
+            {"version", 1}, {"uid", "org.adidaw.builtin.redux"},
+            {"params", {{"1", 1.0}, {"3", 1.0}}},
+            {"real", {{"1", 48000.0}, {"3", 24.0}}},
+            {"units", {{"1", "Hz"}, {"3", "bits"}}}
+        };
+        check(redux->loadState("state", Payload::to_cbor(legacyOff)), "legacy v1 Redux max state loads");
+        check(redux->paramText("1", redux->getParam("1").normalized) == "Off" &&
+                  redux->paramText("3", redux->getParam("3").normalized) == "Off",
+              "legacy Redux Rate 48000 Hz and Bits 24 migrate to Off");
+        Payload legacyActive = {
+            {"version", 1}, {"uid", "org.adidaw.builtin.redux"},
+            {"params", {{"1", std::log(7800.0 / 20.0) / std::log(48000.0 / 20.0)}, {"3", 6.0 / 23.0}}},
+            {"real", {{"1", 7800.0}, {"3", 7.0}}},
+            {"units", {{"1", "Hz"}, {"3", "bits"}}}
+        };
+        check(redux->loadState("state", Payload::to_cbor(legacyActive)), "legacy v1 Redux active state loads");
+        check(std::abs(redux->getParam("1").real - 7800.0) < 1.0 &&
+                  std::abs(redux->getParam("3").real - 7.0) < 1e-4,
+              "legacy Redux Rate 7800 Hz and Bits 7 keep exact active values");
+        const auto resaved = redux->saveState("state");
+        auto reloaded = load("org.adidaw.builtin.redux");
+        check(reloaded->loadState("state", resaved) &&
+                  std::abs(reloaded->getParam("1").real - 7800.0) < 1.0 &&
+                  std::abs(reloaded->getParam("3").real - 7.0) < 1e-4,
+              "re-saved Redux state reloads cleanly");
+    }
     auto instance=load("org.adidaw.builtin.utility");
     check(instance->findParam("1")->shape==ParamShape::Switch && instance->findParam("3")->shape==ParamShape::Menu &&
           instance->findParam("11")->shape==ParamShape::Continuous && instance->findParam("11")->hasRealRange,"control shapes and real units follow declarations");
