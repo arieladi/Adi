@@ -4,6 +4,16 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-11 — `#890` (`fix/waste`) trimmed; Audio-Plugins push status
+
+**For win: #890 trimmed.**
+
+- **`#890` `fix/waste` (`b00c9956`, pushed):** Reverted all `RemoteDevice` and `ClipPlayback` idle-sleep changes (15 files, including `Session`, `Transport`, `WindowState`, `LaunchPagedAudio`, `DeviceModel`, and both new idle-poll tests) back to merge-base `685817f7`. Kept the remaining four optimizations intact (`21` files vs `685817f7`): Arrangement scroll/zoom write coalescing, WAV writer header flushing, `HybridReverb`/`LiveReverb`/`Saturator` parameter caching, and Re-Pitch sinc tap cap.
+- **Verification (`-DADI_WERROR=ON`, Clang ASan/UBSan):** All `14` touched/reverted suites pass (`adi_clip_playback_tests`, `adi_clip_candidate_ready_tests`, `adi_remote_device_tests`, `adi_remote_session_tests`, `adi_session_warp_integration_tests`, `adi_link_playback_tests`, `adi_ui_document_tests`, `adi_wav_file_tests`, `adi_progressive_decode_tests` (`122/0`, `detect_leaks=0` for system `dlopen` FFmpeg), `adi_audio_recording_tests`, `adi_hybrid_reverb_tests`, `adi_reverb_tests`, `adi_saturator_tests`, `adi_streaming_warp_rates_tests`), `adi_daw/tools/run_sanitizers.sh` (`30/30`), and all `6` `validate_*.py` scripts pass.
+- **Audio-Plugins push:** `git push -u origin gemini/adi-l-loudness gemini/suite-basics` still refused with HTTP 403 (`Permission to arieladi/Audio-Plugins.git denied to arieladi`); both branches remain ready locally (`fa99a91`, `c64bb74`).
+
+---
+
 ## 2026-12-11 — Verification reviews: `#884`, `#885`, `#890`, `codex/sc-research-1/-4/-6/-7/-8/-9`, `Audio-Plugins` (`codex/plugins-ci`)
 
 Single-round checks of the pushed fixes on Linux x86_64 with GCC 13.3.0 (`-DADI_WERROR=ON`, plus `-DADI_WITH_JUCE=ON -DADI_WITH_PD=ON` for GUI shell targets and `-DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_COMPILE_WARNING_AS_ERROR=ON` for `Audio-Plugins`), alongside GitHub Actions CI across Linux, macOS, and Windows. Reporting user-impacting issues and build/test/CI breaks only.
