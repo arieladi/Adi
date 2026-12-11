@@ -44097,8 +44097,11 @@ int main(int argc, char **argv) {
                 }
             }
             when += 1000;
-            mouse(origin, 0);
-            mouse(origin, juce::ModifierKeys::leftButtonModifier);
+            // The pictures' selection starts on the grid line left of the press: since SC-569 a press snaps
+            // to the nearest line, so it is made nearer that line than the next.
+            const auto onLine = origin.translated(-8, 0);
+            mouse(onLine, 0);
+            mouse(onLine, juce::ModifierKeys::leftButtonModifier);
             mouse(origin.translated(48, 0), juce::ModifierKeys::leftButtonModifier);
             mouse(origin.translated(48, 0), 0);
             // The Overview (Live 12 manual 6.1, ADR-0129's rows).
