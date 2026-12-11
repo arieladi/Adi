@@ -3317,6 +3317,24 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
               submitter.nextUndo()->label == "Change Pre/Post" && submitter.nextUndo()->opCount == 1,
           "Pre on B Delay with no send into it: one op, one undo step, the row lit from the return's own switch");
     check(tapColour(delay->prePost, false), "clicking a return paints its Pre switch cyan");
+    {
+        // Its word is dark ink on the bright fill, as Post's is on yellow, not the pale text of an
+        // unlit button (Gemini's review of this branch).
+        auto &button = delay->prePost;
+        juce::Image image(juce::Image::ARGB, button.getWidth(), button.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics g(image);
+            button.paintEntireComponent(g, true);
+        }
+        int ink = 0, pale = 0;
+        for (int y = 0; y < image.getHeight(); ++y)
+            for (int x = 0; x < image.getWidth(); ++x)
+                if (const auto pixel = image.getPixelAt(x, y); pixel.getAlpha() == 255) {
+                    ink += pixel.getBrightness() < .3f;
+                    pale += pixel.getSaturation() < .1f && pixel.getBrightness() > .75f;
+                }
+        check(ink > 4 && pale == 0, "SC-636: Pre's word is dark ink on its cyan, readable");
+    }
     render("adi-return-pre-empty.png");
 
     // Live's Solo in Place (manual 18.6; B5, N23): the Solo button's menu shows it ticked from the

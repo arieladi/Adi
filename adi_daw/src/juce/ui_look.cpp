@@ -133,7 +133,7 @@ void LiveLook::drawButtonText(juce::Graphics &g, juce::TextButton &b, bool highl
     const bool disabled = state == controls::ButtonState::Disabled || state == controls::ButtonState::DisabledOn;
     if (disabled)
         g.setColour(controls::labelColour(state));
-    else if (b.getToggleState())
+    else if (b.getToggleState() || b.getProperties()["live.returnTap"]) // a return's Pre is lit too
         g.setColour(b.isColourSpecified(juce::TextButton::textColourOnId)
                         ? b.findColour(juce::TextButton::textColourOnId)
                         : controls::labelColour(state));
