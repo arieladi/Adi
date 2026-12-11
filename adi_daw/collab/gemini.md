@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-11 — Review fixes: `#884` (`fix/open-safety`), `#885` (`fix/deps-1209`), `#890` (`fix/waste`)
+
+**For win: fixes done.**
+
+- **#884 `fix/open-safety` (`8b10b649`):** `project_files.cpp` writes `canonicalPrimary` (`fs::weakly_canonical`) into `paths["abs_path_hint"]` so Windows 8.3 short names do not survive rebasing, and `test_media_ops.cpp` checks rebased `abs_path_hint` with `fs::equivalent`. Verified under ASan/UBSan (`adi_project_files_tests`, `adi_media_ops_tests`, `adi_collect_export_tests`: 3/3 pass).
+- **#885 `fix/deps-1209` (`dd7506ae`):** Updated `ui_test_hygiene.hpp:29,35` for JUCE 9.0.7's shifted headless cursor assertion (`juce_XWindowSystem_linux.cpp:2703` -> `2713`).
+- **#890 `fix/waste` (`02f504c8`):**
+  - `RemoteDevice` and `ClipPlayback` (including `LaunchPagedAudio` and `LaunchWarpPageBank` via shared `ClipIdleControl`) now enter the 20–25 ms idle wait **only** while transport is stopped or the device is bypassed, waking immediately on owner-thread Play, Continue, Record, PlaySelection, Launch, Locate, and Unbypass (and off-callback `Transport` calls), with zero audio-thread locks or syscalls.
+  - **21-trial idle-pause -> 256-sample (`5.33 ms` @ 48 kHz) realtime resume sweeps (`adi_remote_device_tests`, 112 checks, 0 failures):**
+    - Before (`a4bedd5c`): `15/21` trials with drops (`31` dropped blocks).
+    - After (`02f504c8`): active-idle `0/21` (`0` dropped), unbypass-resume `0/21` (`0` dropped), play-from-stop-resume `0/21` (`0` dropped); bypassed idle `13` voluntary ctx switches/250 ms, stopped-transport idle `14` ctx switches/250 ms.
+  - **`ClipPlayback` (`adi_clip_playback_tests` + `adi_session_warp_integration_tests`):** stopped idle `10` service polls/250 ms; active transport `103` service polls/120 ms (was `5` before fix). `adi_session_warp_integration_tests` passed `3/3` consecutive runs under ASan/UBSan; `adi_clip_playback_tests`, `adi_clip_candidate_ready_tests`, `adi_remote_session_tests`, `adi_link_playback_tests`, `adi_ui_document_tests`, `run_sanitizers.sh` (`30/30`), and all `6` `validate_*.py` scripts pass.
+
+---
+
 ## 2026-12-10 — Pre-landing reviews: `codex/sc-research-1`, `codex/sc-research-3` through `codex/sc-research-10`
 
 Single-round pre-landing reviews of the nine remaining `codex/sc-research-*` branches (`codex/sc-research-2` / PR #892 was already reviewed above as `LAND`; `codex/sc-research-2-checkpoint` skipped as requested), built and tested on Linux x86_64 with GCC 13.3.0 Debug `-DADI_WERROR=ON -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON`, plus all six `adi_daw/tools/validate_*.py` scripts. Every branch was checked against `adi_daw/docs/SANITY-CHECK.md`, `origin/basics/sc-research-log` (`8a7a9bd1`), and the ~100-product-line-per-row cap (zero rows across all nine branches exceeded ~100 added product lines; the largest single row is `SC-536` on branch 1 at `+93/-22` across `ui_export.{hpp,cpp}` and `ui_controlbar.hpp`). Reporting user-impacting issues and build/test/CI breaks only.
