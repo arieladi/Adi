@@ -4,9 +4,9 @@
 #X obj 20 180 dac~ 1 2;
 #X obj 300 20 adi.param \$0 1 0 2 0 - menu Mode Pitch Freq Ring;
 #X msg 300 55 p 0 \$1;
-#X obj 300 100 adi.param \$0 2 -48 48 0 - lin Coarse;
+#X obj 300 100 adi.param \$0 2 -24 24 0 - lin Coarse;
 #X msg 300 135 p 1 \$1;
-#X obj 300 180 adi.param \$0 3 -100 100 0 - lin Fine;
+#X obj 300 180 adi.param \$0 3 -50 50 0 - lin Fine;
 #X msg 300 215 p 2 \$1;
 #X obj 300 260 adi.param \$0 4 0 100 0 - lin Spread;
 #X msg 300 295 p 3 \$1;
@@ -18,7 +18,7 @@
 #X msg 300 535 p 6 \$1;
 #X obj 300 580 adi.param \$0 8 0 1 0 - int DelaySync;
 #X msg 300 615 p 7 \$1;
-#X obj 300 660 adi.param \$0 9 0.1 1000 4 Hz log DelayRate;
+#X obj 300 660 adi.param \$0 9 1 1000 250 ms log DelayTime;
 #X msg 300 695 p 8 \$1;
 #X obj 300 740 adi.param \$0 10 0.0625 8 1 beats log DelayBeats;
 #X msg 300 775 p 9 \$1;

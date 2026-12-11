@@ -414,7 +414,15 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
         if (sample) sample->setCardPresentation(false);
         for (auto &list : card.selectors)
             for (auto &button : list) button->setVisible(false);
-        for (auto &control : controls) control->setCardControl(nullptr);
+        for (auto &control : controls) {
+            control->setCardControl(nullptr);
+            if (!folded && data && card.profile->enabled) {
+                const auto declaration = std::find_if(data->declarations().begin(), data->declarations().end(),
+                    [&](const auto &item) { return item.id == control->parameter; });
+                const bool writable = declaration != data->declarations().end() && declaration->modifiable;
+                control->setEnabled(writable && card.profile->enabled(control->parameter, *data, card.selection));
+            }
+        }
         card.graph = card.decoration = card.meter = {};
         return false;
     }
@@ -494,7 +502,8 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
         if (layout == view->controls.end()) {
             control->setCardControl(nullptr);
             control->setVisible(showRemainder);
-            control->setEnabled(writable);
+            const bool active = !card.profile->enabled || card.profile->enabled(control->parameter, *data, card.selection);
+            control->setEnabled(writable && active);
             if (showRemainder) {
                 control->setBounds(body.getRight() + (remaining / rows) * ParameterControl::kWidth,
                     kTitleHeight + 2 + (remaining % rows) * ParameterControl::kHeight,

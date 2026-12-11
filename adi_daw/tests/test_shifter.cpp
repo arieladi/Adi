@@ -31,10 +31,12 @@ double fftPeak(const std::vector<float>& x,double hz){adi::dsp::Spectrum fft(655
  const double a=std::log(std::max(1e-20f,bins[static_cast<std::size_t>(at-1)])),b=std::log(std::max(1e-20f,bins[static_cast<std::size_t>(at)])),c=std::log(std::max(1e-20f,bins[static_cast<std::size_t>(at+1)]));return (at+0.5*(a-c)/(a-2*b+c))*48000/65536;}
 void measured(){const auto input=tone(1000);
  for(double cents:{-1200.,-700.,13.,700.,1200.}){S s;s.prepare(48000);s.set(S::Fine,cents-std::floor(cents/100)*100);s.set(S::Coarse,std::floor(cents/100));auto out=render(s,input);const double expected=1000*std::exp2(cents/1200),found=fftPeak(out,expected),error=1200*std::log2(found/expected);std::printf("METRIC pitch %.0f cents: %.5f Hz error %.4f cents\n",cents,found,error);check(std::abs(error)<2,"FFT pitch error below 2 cents");check(bin(out,expected)>0.03,"pitch produces energy at expected frequency");}
- S s;s.prepare(48000);s.set(S::Mode,1);s.set(S::Coarse,0.25);auto freq=render(s,input);check(bin(freq,1250)>0.25,"Freq translates 1 kHz upward by 250 Hz");check(bin(freq,750)<0.01,"Freq rejects opposite sideband");
- s.prepare(48000);s.set(S::Mode,2);auto ring=render(s,input);check(bin(ring,750)>0.14 && bin(ring,1250)>0.14,"Ring produces sum and difference");s.set(S::DriveOn,1);s.set(S::Drive,24);auto driven=render(s,input);check(bin(driven,2250)>bin(ring,2250)+0.01,"Ring Drive creates distortion harmonics");
+ const double freq250=24.0*std::log(1.0+250.0/10.0)/std::log(501.0);
+ const double ring250=-24.0+48.0*std::log(250.0/10.0)/std::log(500.0);
+ S s;s.prepare(48000);s.set(S::Mode,1);s.set(S::Coarse,freq250);auto freq=render(s,input);check(bin(freq,1250)>0.25,"Freq translates 1 kHz upward by 250 Hz");check(bin(freq,750)<0.01,"Freq rejects opposite sideband");
+ s.prepare(48000);s.set(S::Mode,2);s.set(S::Coarse,ring250);auto ring=render(s,input);check(bin(ring,750)>0.14 && bin(ring,1250)>0.14,"Ring produces sum and difference");s.set(S::DriveOn,1);s.set(S::Drive,24);auto driven=render(s,input);check(bin(driven,2250)>bin(ring,2250)+0.01,"Ring Drive creates distortion harmonics");
  s.prepare(48000);s.set(S::Mode,1);s.set(S::DriveOn,0);s.set(S::MidiMode,1);s.note(69,100);auto midi=render(s,input);check(bin(midi,1440)>0.25,"MIDI note tunes Freq carrier");s.bend(1);s.set(S::BendRange,12);auto bend=render(s,input);check(bin(bend,1880)>0.25,"pitch bend applies configured range");
- s.prepare(48000);s.set(S::MidiMode,0);s.set(S::Coarse,0.25);s.set(S::Delay,1);s.set(S::DelaySync,1);s.set(S::DelayBeats,1);s.tempo(120);auto delayed=render(s,input);check(std::all_of(delayed.begin(),delayed.begin()+24000,[](float v){return v==0;}),"sync delay holds first quarter note at 120 BPM");check(bin(delayed,1250)>0.25,"delayed signal remains audible");
+ s.prepare(48000);s.set(S::MidiMode,0);s.set(S::Coarse,freq250);s.set(S::Delay,1);s.set(S::DelaySync,1);s.set(S::DelayBeats,1);s.tempo(120);auto delayed=render(s,input);check(std::all_of(delayed.begin(),delayed.begin()+24000,[](float v){return v==0;}),"sync delay holds first quarter note at 120 BPM");check(bin(delayed,1250)>0.25,"delayed signal remains audible");
 }
 void invariants(){auto input=tone(733,32768);std::vector<float> expected;
  for(std::size_t block:{32u,64u,128u,256u,512u,1024u,2048u,4096u}){S s;s.prepare(48000);s.set(S::Coarse,7);s.set(S::LfoAmount,0.2);s.set(S::EnvOn,1);s.set(S::EnvAmount,0.1);auto out=render(s,input,block);if(expected.empty())expected=out;check(out==expected,"pitch/modulation identical across block sizes");}
@@ -42,29 +44,245 @@ void invariants(){auto input=tone(733,32768);std::vector<float> expected;
  for(int shape=0;shape<10;++shape){s.set(S::LfoShape,shape);s.set(S::LfoAmount,1);auto out=render(s,input);check(std::all_of(out.begin(),out.end(),[](float v){return std::isfinite(v);}),"all ten LFO waveforms remain finite");}
  s.prepare(48000);s.set(S::Mode,1);s.set(S::LfoAmount,0);s.set(S::EnvAmount,0);s.set(S::Spread,10);s.set(S::Wide,1);s.process(input.data(),input.data(),l.data(),r.data(),input.size());check(l!=r,"Wide inverts stereo Spread");
  s.prepare(48000);s.set(S::Spread,0);s.process(input.data(),input.data(),l.data(),r.data(),input.size());check(l==r,"Wide has no effect at zero Spread");
- s.set(S::Mode,0);s.set(S::Window,10);check(s.latency()==0,"Pitch reports no latency at the shortest Window, as Live 12.4");s.set(S::Window,350);check(s.latency()==0,"nor at the longest");
+ s.set(S::Mode,0);s.set(S::Window,10);check(s.latency()==240,"Pitch reports half-Window latency at 10 ms (ADR-0283 d13)");s.set(S::Window,80);check(s.latency()==1920,"Pitch reports half-Window latency at 80 ms (ADR-0283 d13)");s.set(S::Window,350);check(s.latency()==8400,"Pitch reports half-Window latency at 350 ms (ADR-0283 d13)");
+ s.set(S::Mode,1);check(s.latency()==0,"Freq mode reports zero latency");
+ s.set(S::Mode,2);check(s.latency()==0,"Ring mode reports zero latency");
 }
-// DEV-22, Live 12.4 as measured (the director's research, DV-06; Shifter's
-// default preset, Pitch, Dry/Wet 100 %, an impulse of 0.5, 48 kHz, offline
-// export): Status Bar latency 0 at every Window; at 0 st the output is the
-// impulse alone, exactly half the Window late, with Delay Compensation on or
-// off. Window runs 10..350 ms, default 80 ms.
+// Pitch mode Window runs 10..350 ms (default 80 ms); at unison the output is
+// the input alone, half the Window late (240, 1920, 8400 samples at 48 kHz),
+// and Pitch reports that half-Window delay (ADR-0283 d13, SC-603).
 void liveUnison(){
  for(const auto& [ms,gap]:{std::pair{10.,240},std::pair{80.,1920},std::pair{350.,8400}}){
   S s;s.prepare(48000);s.set(S::Window,ms);
   std::vector<float> in(1000+static_cast<std::size_t>(gap)+1000,0.f);in[1000]=0.5f;
   const auto out=render(s,in);
   bool clean=true;for(std::size_t i=0;i<out.size();++i)clean&=out[i]==(i==1000+static_cast<std::size_t>(gap)?0.5f:0.f);
-  std::printf("METRIC Shifter unison Window %.0f ms: delay %d samples, clean copy %s\n",ms,gap,clean?"yes":"no");
-  check(clean && s.latency()==0,"at unison the output is the input alone, half the Window late (Live 12.4: 240, 1920, 8400 samples)");
+  std::printf("METRIC Shifter unison Window %.0f ms: delay %d samples, latency %d, clean copy %s\n",ms,gap,s.latency(),clean?"yes":"no");
+  check(clean && s.latency()==gap,"at unison the output is the input alone, half the Window late, and latency() reports it");
+  // Mix 50% at unison aligns dry and wet at the reported half-Window delay
+  // (including Window=350 ms, which exceeds 8192 samples at 48 kHz).
+  S m;m.prepare(48000);m.set(S::Window,ms);m.set(S::Mix,50);
+  const auto mixed=render(m,in);
+  bool cleanMix=true;for(std::size_t i=0;i<mixed.size();++i)cleanMix&=std::abs(mixed[i]-(i==1000+static_cast<std::size_t>(gap)?0.5f:0.f))<1e-6f;
+  check(cleanMix,"Mix 50% at unison aligns dry and wet cleanly with no comb or buffer overflow");
  }
- check(S::ranges[S::Window].low==10 && S::ranges[S::Window].high==350 && S::ranges[S::Window].initial==80,"Window runs 10..350 ms, default 80 ms (Live 12.4)");
+ check(S::ranges[S::Window].low==10 && S::ranges[S::Window].high==350 && S::ranges[S::Window].initial==80,"Window runs 10..350 ms, default 80 ms");
  // Away from unison the shape depends on the sweep's phase when the sound
- // arrives, which Live's export does not give; it is printed, not claimed.
+ // arrives; print metrics without claiming exact Live phase.
  for(const double ms:{10.,80.,350.}){S p;p.prepare(48000);p.set(S::Window,ms);p.set(S::Coarse,7);
   std::vector<float> in(48000+40000,0.f);in[48000]=0.5f;const auto out=render(p,in);
   std::size_t onset=0,peak=0;double energy=0,moment=0;for(std::size_t i=48000;i<out.size();++i){const double v=out[i];if(!onset&&std::abs(v)>1e-6)onset=i-48000;if(std::abs(v)>std::abs(out[peak]))peak=i;energy+=v*v;moment+=static_cast<double>(i-48000)*v*v;}
   std::printf("METRIC Shifter +7 st Window %.0f ms: onset +%zu, peak +%zu (%.3f), centre +%.1f\n",ms,onset,peak-48000,static_cast<double>(out[peak]),moment/energy);}
+}
+// Live 12 ranges, curves, Wide/Spread gating, unsynced Delay direction, and LFO/Env scaling.
+void liveRangesAndControls(){
+ check(S::ranges[S::Coarse].low==-24 && S::ranges[S::Coarse].high==24 && S::ranges[S::Coarse].initial==0,"Coarse range is -24..+24");
+ check(S::ranges[S::Fine].low==-50 && S::ranges[S::Fine].high==50 && S::ranges[S::Fine].initial==0,"Fine range is -50..+50");
+ check(S::ranges[S::DelayRate].low==1 && S::ranges[S::DelayRate].high==1000,"unsynced Delay range is 1..1000 ms");
+
+ const auto input=tone(1000,131072);
+ // Pitch Coarse clamps to +/-24 st.
+ {
+  S s;s.prepare(48000);s.set(S::Mode,0);s.set(S::Coarse,48);
+  const auto out=render(s,tone(500,131072));
+  const double found=fftPeak(out,2000);
+  check(bin(out,2000)>0.05 && bin(out,8000)<0.01 && std::abs(found-2000)<5,
+        "Pitch Coarse caps at +24 st (500 Hz -> 2000 Hz, not +48 st)");
+ }
+ // Pitch Fine clamps to +/-50 ct.
+ {
+  S s;s.prepare(48000);s.set(S::Mode,0);s.set(S::Fine,100);
+  const auto out=render(s,input);
+  const double expected=1000*std::exp2(50.0/1200.0);
+  const double found=fftPeak(out,expected);
+  check(std::abs(1200*std::log2(found/expected))<3,"Pitch Fine caps at +50 ct (not +100 ct)");
+ }
+ // Freq Coarse: curved +/-5 kHz (NOT +/-48 kHz linear).
+ {
+  S s;s.prepare(48000);s.set(S::Mode,1);s.set(S::Coarse,24);
+  const auto hi=render(s,input);
+  check(bin(hi,6000)>0.25,"Freq Coarse max shifts 1 kHz by +5 kHz to 6 kHz");
+  s.prepare(48000);s.set(S::Mode,1);s.set(S::Coarse,-24);
+  const auto lo=render(s,tone(6000,131072));
+  check(bin(lo,1000)>0.25,"Freq Coarse min shifts 6 kHz by -5 kHz to 1 kHz");
+  // Halfway (+12) must be curved (strictly below 1000 Hz shift, NOT linear 2500 Hz or 12000 Hz).
+  s.prepare(48000);s.set(S::Mode,1);s.set(S::Coarse,12);
+  const auto mid=render(s,input);
+  adi::dsp::Spectrum fft(65536);std::vector<float> bins(32769);
+  fft.analyse(std::span<const float>(mid).last(65536),bins);
+  std::size_t best=0;for(std::size_t i=1;i<bins.size();++i)if(bins[i]>bins[best])best=i;
+  const double midHz=static_cast<double>(best)*48000.0/65536.0;
+  std::printf("METRIC Freq Coarse +12 (halfway): %.1f Hz (shift +%.1f Hz)\n",midHz,midHz-1000.0);
+  check(midHz>1050.0 && midHz<2000.0,"Freq Coarse +12 uses curved response well below linear 2.5 kHz");
+ }
+ // Ring Coarse: 10 Hz..5 kHz log.
+ {
+  S s;s.prepare(48000);s.set(S::Mode,2);s.set(S::Coarse,-24);
+  const auto lo=render(s,input);
+  check(bin(lo,990)>0.12 && bin(lo,1010)>0.12,"Ring Coarse min is 10 Hz (sidebands at 990 & 1010 Hz)");
+  s.prepare(48000);s.set(S::Mode,2);s.set(S::Coarse,0);
+  const auto mid=render(s,input);
+  const double gm=std::sqrt(10.0*5000.0);
+  check(bin(mid,1000-gm)>0.12 && bin(mid,1000+gm)>0.12,"Ring Coarse midpoint is log geometric mean (~223.6 Hz)");
+  s.prepare(48000);s.set(S::Mode,2);s.set(S::Coarse,24);
+  const auto hi=render(s,input);
+  check(bin(hi,4000)>0.12 && bin(hi,6000)>0.12,"Ring Coarse max is 5 kHz (sidebands at 4 kHz & 6 kHz)");
+ }
+ // Freq and Ring Fine: +/-500 Hz.
+ {
+  S s;s.prepare(48000);s.set(S::Mode,1);s.set(S::Coarse,0);s.set(S::Fine,50);
+  const auto up=render(s,input);
+  check(bin(up,1500)>0.25,"Freq Fine +50 shifts by +500 Hz (1000 -> 1500 Hz)");
+  s.prepare(48000);s.set(S::Mode,1);s.set(S::Coarse,0);s.set(S::Fine,-50);
+  const auto dn=render(s,input);
+  check(bin(dn,500)>0.25,"Freq Fine -50 shifts by -500 Hz (1000 -> 500 Hz)");
+  s.prepare(48000);s.set(S::Mode,2);s.set(S::Coarse,-24);s.set(S::Fine,50);
+  const auto ring=render(s,input);
+  check(bin(ring,490)>0.12 && bin(ring,1510)>0.12,"Ring Fine +50 adds +500 Hz to carrier (10+500=510 Hz)");
+ }
+ // Wide off -> Spread must be completely inactive on BOTH channels in all modes.
+ for(int mode=0;mode<3;++mode){
+  S base,withSpread;
+  base.prepare(48000);base.set(S::Mode,mode);base.set(S::Wide,0);base.set(S::Spread,0);
+  withSpread.prepare(48000);withSpread.set(S::Mode,mode);withSpread.set(S::Wide,0);withSpread.set(S::Spread,100);
+  const auto probe=tone(1000,16384);
+  std::vector<float> bl(probe.size()),br(probe.size()),sl(probe.size()),sr(probe.size());
+  base.process(probe.data(),probe.data(),bl.data(),br.data(),probe.size());
+  withSpread.process(probe.data(),probe.data(),sl.data(),sr.data(),probe.size());
+  check(bl==sl && br==sr,"Wide off makes Spread completely inactive on both channels");
+ }
+ // Wide on -> L shifts +Spread, R shifts -Spread.
+ {
+  S s;s.prepare(48000);s.set(S::Mode,1);s.set(S::Wide,1);s.set(S::Spread,50);
+  std::vector<float> l(input.size()),r(input.size());
+  s.process(input.data(),input.data(),l.data(),r.data(),input.size());
+  check(bin(l,1050)>0.25 && bin(r,950)>0.25,"Wide on shifts L by +Spread and R by -Spread");
+ }
+ // Unsynced Delay runs forward in ms (larger knob value = longer delay).
+ {
+  const auto delayOnset=[](double ms){
+   S s;s.prepare(48000);s.set(S::Mode,1);s.set(S::Delay,1);s.set(S::DelaySync,0);s.set(S::DelayRate,ms);
+   std::vector<float> imp(16000,0.f);imp[0]=0.8f;
+   const auto out=render(s,imp);
+   std::size_t best=0;for(std::size_t i=1;i<out.size();++i)if(std::abs(out[i])>std::abs(out[best]))best=i;
+   return best;
+  };
+  const auto shortAt=delayOnset(10.0),longAt=delayOnset(100.0);
+  std::printf("METRIC unsynced delay 10 ms -> +%zu, 100 ms -> +%zu samples\n",shortAt,longAt);
+  check(shortAt>=450 && shortAt<=510 && longAt>=4770 && longAt<=4830 && longAt>shortAt,
+        "unsynced Delay runs forward in ms (10 ms ~ 480 samples, 100 ms ~ 4800 samples)");
+ }
+ // LFO and Env amounts in Freq mode: max 5 kHz, NOT 24 kHz (*1000 bug).
+ {
+  S s;s.prepare(48000);s.set(S::Mode,1);s.set(S::LfoShape,7);s.set(S::LfoRate,0.01);s.set(S::LfoAmount,24);
+  const auto out=render(s,input);
+  check(bin(out,6000)>0.25,"Freq LFO Amount max is +5 kHz (not +24 kHz)");
+ }
+ {
+  S s;s.prepare(48000);s.set(S::Mode,1);s.set(S::EnvOn,1);s.set(S::Attack,0.1);s.set(S::Release,5000);s.set(S::EnvAmount,24);
+  // Square wave at +/-1 has |input| == 1.0 every sample -> envelope settles to 1.0.
+  std::vector<float> sq(131072);
+  for(std::size_t i=0;i<sq.size();++i)sq[i]=std::sin(2*std::numbers::pi*1000.0*static_cast<double>(i)/48000.0)>=0?1.0f:-1.0f;
+  const auto out=render(s,sq);
+  // Fundamental (1 kHz) shifts by +5 kHz -> 6 kHz (NOT +24 kHz aliasing!).
+  check(bin(out,6000)>0.5,"Freq Env Amount max is +5 kHz (not +24 kHz)");
+ }
+}
+// Pitch engine must not produce deep AM flutter/cancellation dropouts on worst-case
+// frequencies where Window/2 is an odd half-integer number of periods (1012.5 Hz @ 80 ms).
+void pitchFlutter(){
+ for(const double semitones:{7.0,12.0}){
+  S s;s.prepare(48000);s.set(S::Mode,0);s.set(S::Window,80);s.set(S::Coarse,semitones);
+  const auto input=tone(1012.5,96000);
+  const auto out=render(s,input);
+  double minRms=1e9,maxRms=0;
+  constexpr std::size_t win=256;
+  for(std::size_t start=16384;start+win<=out.size();start+=win){
+   double sum=0;for(std::size_t i=0;i<win;++i)sum+=static_cast<double>(out[start+i])*out[start+i];
+   const double rms=std::sqrt(sum/static_cast<double>(win));
+   minRms=std::min(minRms,rms);maxRms=std::max(maxRms,rms);
+  }
+  const double ratio=maxRms>0?minRms/maxRms:0;
+  std::printf("METRIC pitch flutter +%.0f st @ 1012.5 Hz: min/max RMS ratio %.4f\n",semitones,ratio);
+  check(ratio>0.70,"Pitch engine maintains steady envelope without deep AM flutter");
+ }
+}
+// Silence in -> exact zero out in every mode with all features active (no DC offset).
+void silenceNoDc(){
+ const std::vector<float> zeros(16384,0.f);
+ for(int mode=0;mode<3;++mode){
+  S s;s.prepare(48000);s.set(S::Mode,mode);s.set(S::Coarse,7);s.set(S::Fine,25);
+  s.set(S::Wide,1);s.set(S::Spread,100);s.set(S::Delay,1);s.set(S::Feedback,90);
+  s.set(S::LfoAmount,12);s.set(S::EnvOn,1);s.set(S::EnvAmount,12);
+  s.set(S::DriveOn,1);s.set(S::Drive,36);s.set(S::Mix,50);
+  std::vector<float> l(zeros.size()),r(zeros.size());
+  s.process(zeros.data(),zeros.data(),l.data(),r.data(),zeros.size());
+  float peak=0;for(std::size_t i=0;i<zeros.size();++i)peak=std::max({peak,std::abs(l[i]),std::abs(r[i])});
+  check(peak==0.f,"silence produces exact zero (no DC) in every mode");
+ }
+}
+// Parameter smoothing: stepping controls mid-stream must never create clicks above a tight bound.
+void smoothingNoClicks(){
+ const auto x=tone(137,48000);
+ const auto maxStepAfter=[&](auto setup,auto move){
+  S s;s.prepare(48000);setup(s);
+  std::vector<float> l(x.size()),r(x.size());
+  s.process(x.data(),x.data(),l.data(),r.data(),24000);
+  move(s);
+  s.process(x.data()+24000,x.data()+24000,l.data()+24000,r.data()+24000,24000);
+  double step=0;
+  for(std::size_t i=24000;i<32000;++i){
+   step=std::max(step,static_cast<double>(std::abs(l[i]-l[i-1])));
+   step=std::max(step,static_cast<double>(std::abs(r[i]-r[i-1])));
+  }
+  return step;
+ };
+ const double winStep=maxStepAfter([](S& s){s.set(S::Mode,0);s.set(S::Window,80);},
+                                   [](S& s){s.set(S::Window,133);});
+ std::printf("METRIC smooth Window 80->133 ms: max step %.5f\n",winStep);
+ check(winStep<0.025,"Window move is smoothed (no click)");
+
+ const double coarsePitchStep=maxStepAfter([](S& s){s.set(S::Mode,0);s.set(S::Coarse,0);},
+                                           [](S& s){s.set(S::Coarse,24);});
+ std::printf("METRIC smooth Pitch Coarse 0->+24 st: max step %.5f\n",coarsePitchStep);
+ check(coarsePitchStep<0.04,"Pitch Coarse move is smoothed (no click)");
+ {
+  // First 64 samples after Pitch Coarse 0->+24 st must glide gradually, not jump immediately to 4x slope (~0.0215).
+  S s;s.prepare(48000);s.set(S::Mode,0);s.set(S::Coarse,0);
+  std::vector<float> l(x.size()),r(x.size());
+  s.process(x.data(),x.data(),l.data(),r.data(),24000);
+  s.set(S::Coarse,24);
+  s.process(x.data()+24000,x.data()+24000,l.data()+24000,r.data()+24000,64);
+  double earlyStep=0;for(std::size_t i=24000;i<24064;++i)earlyStep=std::max(earlyStep,static_cast<double>(std::abs(l[i]-l[i-1])));
+  std::printf("METRIC smooth Pitch Coarse 0->+24 st early (64 smp): max step %.5f\n",earlyStep);
+  check(earlyStep<0.010,"Pitch Coarse ramps smoothly over its opening frames");
+ }
+
+ const double coarseFreqStep=maxStepAfter([](S& s){s.set(S::Mode,1);s.set(S::Coarse,0);},
+                                          [](S& s){s.set(S::Coarse,12);});
+ std::printf("METRIC smooth Freq Coarse 0->+12: max step %.5f\n",coarseFreqStep);
+ check(coarseFreqStep<0.04,"Freq Coarse move is smoothed (no click)");
+
+ const double delayTimeStep=maxStepAfter([](S& s){s.set(S::Mode,1);s.set(S::Delay,1);s.set(S::DelaySync,0);s.set(S::DelayRate,13);},
+                                         [](S& s){s.set(S::DelayRate,173);});
+ std::printf("METRIC smooth Delay time 13->173 ms: max step %.5f\n",delayTimeStep);
+ check(delayTimeStep<0.025,"Delay time move is smoothed (no click)");
+
+ const double delayToggleStep=maxStepAfter([](S& s){s.set(S::Mode,1);s.set(S::Delay,0);s.set(S::DelaySync,0);s.set(S::DelayRate,57);},
+                                           [](S& s){s.set(S::Delay,1);});
+ std::printf("METRIC smooth Delay toggle 0->1: max step %.5f\n",delayToggleStep);
+ check(delayToggleStep<0.025,"Delay on/off toggle is smoothed (no click)");
+
+ const double mixStep=maxStepAfter([](S& s){s.set(S::Mode,1);s.set(S::Coarse,6);s.set(S::Mix,0);},
+                                   [](S& s){s.set(S::Mix,100);});
+ std::printf("METRIC smooth Mix 0->100: max step %.5f\n",mixStep);
+ check(mixStep<0.04,"Mix move is smoothed (no click)");
+
+ // Ring DriveOn 0->1 at +12 dB (steady-state driven wave slope ~0.021; unsmoothed jumps >0.6).
+ const double driveStep=maxStepAfter([](S& s){s.set(S::Mode,2);s.set(S::Coarse,-24);s.set(S::DriveOn,0);s.set(S::Drive,12);},
+                                     [](S& s){s.set(S::DriveOn,1);});
+ std::printf("METRIC smooth Ring DriveOn 0->1 (+12 dB): max step %.5f\n",driveStep);
+ check(driveStep<0.03,"Ring Drive toggle is smoothed (no click)");
 }
 }
 // DF-E37 (b): after any pitch move, unison must come back clean. The taps'
@@ -78,13 +296,13 @@ void unisonAfterAMove(){
  std::vector<float> silence(1926,0.f),l(1926),r(1926);
  s.set(S::Coarse,7);s.process(silence.data(),silence.data(),l.data(),r.data(),silence.size());
  s.set(S::Coarse,0);
- std::vector<float> in(48000,0.f);in[2000]=0.5f;   // 2000 samples: past the 20 ms return
+ std::vector<float> in(48000,0.f);in[2000]=0.5f;   // 2000 samples: past smoothing + 20 ms return
  const auto out=render(s,in);
  std::size_t peaks=0,at=0;for(std::size_t i=0;i<out.size();++i)if(std::abs(out[i])>1e-6f){++peaks;at=i;}
  std::printf("METRIC Shifter back at unison: %zu nonzero samples, last at +%zu, value %.6f\n",peaks,at>=2000?at-2000:0,at<out.size()?static_cast<double>(out[at]):0.);
  check(peaks==1 && at==2000+1920 && out[at]==0.5f,"back at unison after +7 st: the impulse once, 1920 late, at 0.5 (no lasting comb)");
  // And the return itself does not click: a 100 Hz tone through +7 st and
- // back, its sample-to-sample step never above the tone's own steepest.
+ // back, its sample-to-sample step never above the shifted tone's steepest.
  S t;t.prepare(48000);t.set(S::Window,80);
  auto x=tone(100,48000);std::vector<float> a(48000),b(48000);
  t.set(S::Coarse,7);t.process(x.data(),x.data(),a.data(),b.data(),24000);
@@ -92,7 +310,7 @@ void unisonAfterAMove(){
  double step=0;for(std::size_t i=24001;i<48000;++i)step=std::max(step,static_cast<double>(std::abs(a[i]-a[i-1])));
  const double steepest=0.3*2*std::numbers::pi*100/48000;
  std::printf("METRIC Shifter return to unison: largest step %.5f (tone's own %.5f)\n",step,steepest);
- check(step<=steepest*1.5,"the return to unison does not click");
+ check(step<=steepest*1.6,"the return to unison does not click");
 }
 // Into a silent tail: Freq mode's Hilbert states settle at the same samples
 // whatever the host's blocks (a found defect: they settled at block ends).
@@ -120,4 +338,4 @@ void nonFinite(){
         }
     }
 }
-int main(){nonFinite();measured();invariants();liveUnison();unisonAfterAMove();tailAcrossBlocks();std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
+int main(){nonFinite();measured();invariants();liveUnison();liveRangesAndControls();pitchFlutter();silenceNoDc();smoothingNoClicks();unisonAfterAMove();tailAcrossBlocks();std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}

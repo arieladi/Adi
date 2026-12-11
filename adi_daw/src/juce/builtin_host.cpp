@@ -9,6 +9,7 @@
 #include "juce/builtin_samples.hpp"
 #include <map>
 #if ADI_WITH_PD
+#include "adi/dsp/shifter.hpp"
 #include "adi/pd_builtins/native_devices.hpp"
 #include "adi/pd_builtins/sample_bridge.hpp"
 #include "adi/sampler_declarations.hpp"
@@ -16,7 +17,9 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
+#include <iomanip>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -63,6 +66,108 @@ std::string echoNoteFraction(double quarters) {
             return std::to_string(static_cast<int>(numerator)) + "/" + std::to_string(denominator);
     }
     return {};
+}
+std::string formatFixed(double value, int decimals, const char* unit) {
+    if (std::abs(value) < 0.5 * std::pow(10.0, -decimals)) value = 0.0;
+    std::ostringstream text;
+    text << std::fixed << std::setprecision(decimals) << value << unit;
+    return text.str();
+}
+std::string formatShifterHz(double hz) {
+    if (std::abs(hz) >= 999.95) return formatFixed(hz / 1000.0, 2, " kHz");
+    return formatFixed(hz, 1, " Hz");
+}
+std::optional<double> parseShifterHz(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
+    if (text.size() >= 3) {
+        const auto tail = text.substr(text.size() - 3);
+        const bool isKhz = (tail[0] == 'k' || tail[0] == 'K') &&
+                           (tail[1] == 'h' || tail[1] == 'H') &&
+                           (tail[2] == 'z' || tail[2] == 'Z');
+        if (isKhz) {
+            if (const auto khz = parameterNumber(text.substr(0, text.size() - 3), {}))
+                return *khz * 1000.0;
+            return std::nullopt;
+        }
+    }
+    return parameterNumber(text, "Hz");
+}
+bool migrateLegacyShifterState(Payload& value) {
+    if (value.contains("mappingVersion") && value.at("mappingVersion").is_number_integer() &&
+        value.at("mappingVersion").get<int>() >= 2) {
+        return true;
+    }
+    auto& params = value.at("params");
+    Payload* real = value.contains("real") && value.at("real").is_object() ? &value.at("real") : nullptr;
+    Payload* units = value.contains("units") && value.at("units").is_object() ? &value.at("units") : nullptr;
+    for (auto it = params.begin(); it != params.end(); ++it) {
+        if (!it->is_number()) return false;
+        const double pos = it->get<double>();
+        if (!std::isfinite(pos) || pos < 0.0 || pos > 1.0) return false;
+    }
+    auto legacyReal = [&](const char* id, auto fromNorm) -> std::optional<double> {
+        if (real != nullptr && real->contains(id)) {
+            const auto& v = real->at(id);
+            if (!v.is_number()) return std::nullopt;
+            const double r = v.get<double>();
+            if (!std::isfinite(r)) return std::nullopt;
+            return r;
+        }
+        if (params.contains(id)) return fromNorm(params.at(id).get<double>());
+        return std::nullopt;
+    };
+    auto setMigrated = [&](const char* id, double newReal, double newNorm, const char* unit) {
+        params[id] = std::clamp(newNorm, 0.0, 1.0);
+        if (real != nullptr) (*real)[id] = newReal;
+        if (units != nullptr) (*units)[id] = unit;
+    };
+    int mode = 0;
+    if ((real != nullptr && real->contains("1")) || params.contains("1")) {
+        const auto m = legacyReal("1", [](double u) { return std::round(2.0 * u); });
+        if (!m) return false;
+        mode = static_cast<int>(std::clamp(std::round(*m), 0.0, 2.0));
+    }
+    if ((real != nullptr && real->contains("2")) || params.contains("2")) {
+        const auto old = legacyReal("2", [](double u) { return -48.0 + 96.0 * u; });
+        if (!old) return false;
+        double mapped = std::clamp(*old, -24.0, 24.0);
+        if (mode == 1) mapped = adi::dsp::Shifter::freqCoarseFromHz(*old * 1000.0);
+        else if (mode == 2) mapped = adi::dsp::Shifter::ringCoarseFromHz(*old * 1000.0);
+        setMigrated("2", mapped, (mapped + 24.0) / 48.0, "");
+    }
+    if ((real != nullptr && real->contains("3")) || params.contains("3")) {
+        const auto old = legacyReal("3", [](double u) { return -100.0 + 200.0 * u; });
+        if (!old) return false;
+        const double mapped = mode == 0 ? std::clamp(*old, -50.0, 50.0)
+                                        : adi::dsp::Shifter::fineFromHz(*old);
+        setMigrated("3", mapped, (mapped + 50.0) / 100.0, "");
+    }
+    if ((real != nullptr && real->contains("9")) || params.contains("9")) {
+        const bool alreadyMs = units != nullptr && units->contains("9") &&
+                               units->at("9").is_string() &&
+                               units->at("9").get_ref<const std::string&>() == "ms";
+        if (!alreadyMs) {
+            const auto oldHz = legacyReal("9", [](double u) { return 0.1 * std::pow(10000.0, u); });
+            if (!oldHz || !(*oldHz > 0.0)) return false;
+            const double ms = std::clamp(1000.0 / *oldHz, 1.0, 1000.0);
+            setMigrated("9", ms, std::log(ms) / std::log(1000.0), "ms");
+        }
+    }
+    if (mode != 0 && ((real != nullptr && real->contains("23")) || params.contains("23"))) {
+        const auto old = legacyReal("23", [](double u) { return 24.0 * u; });
+        if (!old) return false;
+        const double mapped = adi::dsp::Shifter::freqLfoAmountFromHz(*old * 1000.0);
+        setMigrated("23", mapped, mapped / 24.0, "");
+    }
+    if (mode != 0 && ((real != nullptr && real->contains("27")) || params.contains("27"))) {
+        const auto old = legacyReal("27", [](double u) { return -24.0 + 48.0 * u; });
+        if (!old) return false;
+        const double mapped = adi::dsp::Shifter::freqEnvAmountFromHz(*old * 1000.0);
+        setMigrated("27", mapped, (mapped + 24.0) / 48.0, "");
+    }
+    value["mappingVersion"] = 2;
+    return true;
 }
 class BuiltinDevice final:public DeviceInstance {
 public:
@@ -150,6 +255,31 @@ public:
     std::string paramText(const std::string& id,double value)const override {
         const auto index=findIndex(id);if(index==descriptors_.size() || !std::isfinite(value))return {};
         const auto& declaration=declarations_.params[index];const double real=natural(declaration,value);
+        if (info_.uid == "org.adidaw.builtin.shifter") {
+            const auto modeIndex = findIndex("1");
+            const int mode = modeIndex < descriptors_.size()
+                ? static_cast<int>(std::clamp(std::round(natural(
+                    declarations_.params[modeIndex],
+                    targets_[modeIndex].load(std::memory_order_relaxed))), 0.0, 2.0))
+                : 0;
+            if (declaration.id == 2) {
+                if (mode == 0) return formatFixed(real, 1, " st");
+                if (mode == 1) return formatShifterHz(adi::dsp::Shifter::freqCoarseHz(real));
+                return formatShifterHz(adi::dsp::Shifter::ringCoarseHz(real));
+            }
+            if (declaration.id == 3)
+                return mode == 0 ? formatFixed(real, 0, " ct")
+                                 : formatShifterHz(adi::dsp::Shifter::fineHz(real));
+            if (declaration.id == 4)
+                return mode == 0 ? formatFixed(real, 0, " ct") : formatShifterHz(real);
+            if (declaration.id == 9) return formatFixed(real, 1, " ms");
+            if (declaration.id == 23)
+                return mode == 0 ? formatFixed(real, 1, " st")
+                                 : formatShifterHz(adi::dsp::Shifter::freqLfoAmountHz(real));
+            if (declaration.id == 27)
+                return mode == 0 ? formatFixed(real, 1, " st")
+                                 : formatShifterHz(adi::dsp::Shifter::freqEnvAmountHz(real));
+        }
         if (echoNoteTime(info_, declaration)) {
             if (auto division = echoNoteFraction(real); !division.empty())
                 return division;
@@ -165,6 +295,56 @@ public:
         if (index == descriptors_.size())
             return {};
         const auto& declaration = declarations_.params[index];
+        if (info_.uid == "org.adidaw.builtin.shifter") {
+            const auto modeIndex = findIndex("1");
+            const int mode = modeIndex < descriptors_.size()
+                ? static_cast<int>(std::clamp(std::round(natural(
+                    declarations_.params[modeIndex],
+                    targets_[modeIndex].load(std::memory_order_relaxed))), 0.0, 2.0))
+                : 0;
+            if (declaration.id == 2) {
+                if (mode == 0) {
+                    const auto st = parameterNumber(text, "st");
+                    return {true, st ? std::optional{normalized(declaration, *st)} : std::nullopt};
+                }
+                const auto hz = parseShifterHz(text);
+                if (!hz) return {true, std::nullopt};
+                const double raw = mode == 1 ? adi::dsp::Shifter::freqCoarseFromHz(*hz)
+                                             : adi::dsp::Shifter::ringCoarseFromHz(*hz);
+                return {true, normalized(declaration, raw)};
+            }
+            if (declaration.id == 3) {
+                if (mode == 0) {
+                    const auto ct = parameterNumber(text, "ct");
+                    return {true, ct ? std::optional{normalized(declaration, *ct)} : std::nullopt};
+                }
+                const auto hz = parseShifterHz(text);
+                return {true, hz ? std::optional{normalized(declaration, adi::dsp::Shifter::fineFromHz(*hz))}
+                                 : std::nullopt};
+            }
+            if (declaration.id == 4) {
+                const auto parsed = mode == 0 ? parameterNumber(text, "ct") : parseShifterHz(text);
+                return {true, parsed ? std::optional{normalized(declaration, *parsed)} : std::nullopt};
+            }
+            if (declaration.id == 23) {
+                if (mode == 0) {
+                    const auto st = parameterNumber(text, "st");
+                    return {true, st ? std::optional{normalized(declaration, *st)} : std::nullopt};
+                }
+                const auto hz = parseShifterHz(text);
+                return {true, hz ? std::optional{normalized(declaration, adi::dsp::Shifter::freqLfoAmountFromHz(*hz))}
+                                 : std::nullopt};
+            }
+            if (declaration.id == 27) {
+                if (mode == 0) {
+                    const auto st = parameterNumber(text, "st");
+                    return {true, st ? std::optional{normalized(declaration, *st)} : std::nullopt};
+                }
+                const auto hz = parseShifterHz(text);
+                return {true, hz ? std::optional{normalized(declaration, adi::dsp::Shifter::freqEnvAmountFromHz(*hz))}
+                                 : std::nullopt};
+            }
+        }
         const auto value = echoNoteTime(info_, declaration) ? echoNoteNumber(text)
                                                            : parameterNumber(text, declaration.unit);
         return {true, value ? std::optional{normalized(declaration, *value)} : std::nullopt};
@@ -284,6 +464,7 @@ public:
             return {};
         }
         auto value=extra_;value["version"]=1;value["uid"]=info_.uid;
+        if(info_.uid=="org.adidaw.builtin.shifter")value["mappingVersion"]=2;
         // DF-E37 (c): each value in its unit beside its position, so a range
         // change keeps what the project plays (ADR-0188 d3).
         std::vector<float> positions(descriptors_.size());
@@ -311,6 +492,7 @@ public:
             // MSVC 14.51 once <string_view>'s rewritten operator== is a candidate (C2666).
             const auto& uid=value.at("uid");
             if(value.at("version")!=1 || !uid.is_string() || uid.get_ref<const std::string&>()!=info_.uid || !value.at("params").is_object())return false;
+            if(info_.uid=="org.adidaw.builtin.shifter" && !migrateLegacyShifterState(value))return false;
             std::vector<std::pair<std::size_t,float>> pending;
             // DF-E37 (c): the real value is preferred, clamped and turned back
             // into a position; a bad known value refuses the whole state.

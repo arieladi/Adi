@@ -16,10 +16,10 @@ void* create(){auto* x=reinterpret_cast<Object*>(pd_new(klass)); x->signals = ne
 void destroy(Object* x){delete x->core; delete x->signals;}
 t_int* perform(t_int* w){auto* x=reinterpret_cast<Object*>(w[1]);x->core->process(reinterpret_cast<const float*>(w[2]),reinterpret_cast<const float*>(w[3]),reinterpret_cast<float*>(w[4]),reinterpret_cast<float*>(w[5]),static_cast<std::size_t>(w[6]));return w+7;}
 void dsp(Object* x,t_signal** s){x->signals->begin(s, 2, 2);x->core->prepare(s[0]->s_sr);report(x);t_int a[]={reinterpret_cast<t_int>(x),x->signals->at(0),x->signals->at(1),x->signals->at(2),x->signals->at(3),static_cast<t_int>(s[0]->s_n)};dsp_addv(perform,6,a); x->signals->end();}
-void parameter(Object* x,t_symbol*,int argc,t_atom* argv){if(argc!=2)return;const auto id=atom_getfloat(argv);if(!std::isfinite(id)||id<0||id>=static_cast<float>(adi::dsp::Shifter::Count))return;x->core->set(static_cast<adi::dsp::Shifter::Param>(static_cast<int>(id)),atom_getfloat(argv+1));report(x);}
-void tempo(Object* x,t_floatarg v){x->core->tempo(v);}
-void note(Object* x,t_symbol*,int n,t_atom* a){if(n==2)x->core->note(atom_getfloat(a),atom_getfloat(a+1));}
-void bend(Object* x,t_floatarg v){x->core->bend((v-8192)/8192);}
+void parameter(Object* x,t_symbol*,int argc,t_atom* argv){if(argc!=2)return;const auto id=atom_getfloat(argv);if(!std::isfinite(id)||id<0||id>=static_cast<float>(adi::dsp::Shifter::Count))return;x->core->set(static_cast<adi::dsp::Shifter::Param>(static_cast<int>(id)),static_cast<float>(atom_getfloat(argv+1)));report(x);}
+void tempo(Object* x,t_floatarg v){x->core->tempo(static_cast<float>(v));}
+void note(Object* x,t_symbol*,int n,t_atom* a){if(n==2)x->core->note(static_cast<float>(atom_getfloat(a)),static_cast<float>(atom_getfloat(a+1)));}
+void bend(Object* x,t_floatarg v){x->core->bend((static_cast<double>(static_cast<float>(v))-8192.0)/8192.0);}
 }
 extern "C" void adi_shifter_tilde_setup(){
     klass=class_new(gensym("adi.shifter~"),reinterpret_cast<t_newmethod>(create),reinterpret_cast<t_method>(destroy),sizeof(Object),CLASS_DEFAULT,A_NULL);

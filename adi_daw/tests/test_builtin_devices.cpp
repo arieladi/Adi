@@ -117,6 +117,81 @@ void paramsAndState() {
               !echo->paramValueFromText("6", "1/0").normalized,
               "Echo distinguishes free delay time from note divisions and refuses a zero denominator");
     }
+    {
+        const auto shifter = load("org.adidaw.builtin.shifter");
+        shifter->prepare(48000, 64);
+        check(shifter->latencySamples() == 1920, "Shifter host reports 1920 samples latency in default Pitch 80 ms");
+        // Pitch mode display & ranges
+        check(shifter->paramText("2", 0.0) == "-24.0 st" && shifter->paramText("2", 1.0) == "24.0 st",
+              "Shifter Pitch Coarse displays +/-24 st");
+        check(shifter->paramText("3", 0.0) == "-50 ct" && shifter->paramText("3", 1.0) == "50 ct",
+              "Shifter Pitch Fine displays +/-50 ct");
+        check(shifter->paramText("23", 1.0) == "24.0 st" && shifter->paramText("27", 0.0) == "-24.0 st",
+              "Shifter Pitch LFO/Env amounts display +/-24 st");
+        // Freq mode display & text parsing
+        check(shifter->setParam("1", ParamValue::fromNormalized(0.5)), "Shifter switches to Freq mode");
+        check(shifter->paramText("2", 0.0) == "-5.00 kHz" && shifter->paramText("2", 0.5) == "0.0 Hz" &&
+                  shifter->paramText("2", 1.0) == "5.00 kHz",
+              "Shifter Freq Coarse displays +/-5.00 kHz");
+        check(shifter->paramText("3", 0.0) == "-500.0 Hz" && shifter->paramText("3", 1.0) == "500.0 Hz",
+              "Shifter Freq Fine displays +/-500 Hz");
+        check(shifter->paramText("23", 1.0) == "5.00 kHz" && shifter->paramText("27", 0.0) == "-5.00 kHz" &&
+                  shifter->paramText("27", 1.0) == "5.00 kHz",
+              "Shifter Freq LFO/Env amounts display 0..5 kHz / +/-5 kHz (not 24 kHz)");
+        const auto parsedFreq = shifter->paramValueFromText("2", "1 kHz");
+        check(parsedFreq.normalized && shifter->paramText("2", *parsedFreq.normalized) == "1.00 kHz",
+              "Shifter Freq Coarse parses kHz text onto the curved scale");
+        // Ring mode display & text parsing
+        check(shifter->setParam("1", ParamValue::fromNormalized(1.0)), "Shifter switches to Ring mode");
+        check(shifter->paramText("2", 0.0) == "10.0 Hz" && shifter->paramText("2", 1.0) == "5.00 kHz",
+              "Shifter Ring Coarse displays 10.0 Hz .. 5.00 kHz");
+        const auto parsedRing = shifter->paramValueFromText("2", "440 Hz");
+        check(parsedRing.normalized && shifter->paramText("2", *parsedRing.normalized) == "440.0 Hz",
+              "Shifter Ring Coarse parses Hz text onto the log scale");
+        // Legacy saved-song migration (v1 state without mappingVersion):
+        // 1) Old Pitch state: Coarse +12 (on -48..48 -> norm 0.625), Fine +25 (on -100..100 -> norm 0.625), DelayRate 4 Hz (250 ms)
+        Payload legacyPitch = {
+            {"version", 1}, {"uid", "org.adidaw.builtin.shifter"},
+            {"params", {{"1", 0.0}, {"2", 0.625}, {"3", 0.625}, {"9", std::log(40.0) / std::log(10000.0)}}},
+            {"real", {{"1", 0.0}, {"2", 12.0}, {"3", 25.0}, {"9", 4.0}}},
+            {"units", {{"1", ""}, {"2", ""}, {"3", ""}, {"9", "Hz"}}}
+        };
+        check(shifter->loadState("state", Payload::to_cbor(legacyPitch)), "legacy v1 Pitch state loads");
+        check(std::abs(shifter->getParam("2").real - 12.0) < 1e-4 &&
+                  std::abs(shifter->getParam("3").real - 25.0) < 1e-4 &&
+                  std::abs(shifter->getParam("9").real - 250.0) < 0.5,
+              "legacy Pitch Coarse +12 st, Fine +25 ct, DelayRate 4 Hz map to +12 st, +25 ct, 250 ms");
+        // Re-save and reload must NOT double-migrate.
+        const auto resaved = shifter->saveState("state");
+        auto reloaded = load("org.adidaw.builtin.shifter");
+        check(reloaded->loadState("state", resaved) &&
+                  std::abs(reloaded->getParam("2").real - 12.0) < 1e-4 &&
+                  std::abs(reloaded->getParam("9").real - 250.0) < 0.5,
+              "re-saved Shifter state reloads without double migration");
+        // 2) Old Freq state: Coarse 0.25 (old 250 Hz), Fine 50 (old +50 Hz), LfoAmount 0.5 (old 500 Hz), EnvAmount -0.5 (old -500 Hz)
+        Payload legacyFreq = {
+            {"version", 1}, {"uid", "org.adidaw.builtin.shifter"},
+            {"params", {{"1", 0.5}, {"2", (0.25 + 48.0) / 96.0}, {"3", 0.75}, {"23", 0.5 / 24.0}, {"27", (-0.5 + 24.0) / 48.0}}},
+            {"real", {{"1", 1.0}, {"2", 0.25}, {"3", 50.0}, {"23", 0.5}, {"27", -0.5}}},
+            {"units", {{"1", ""}, {"2", ""}, {"3", ""}, {"23", ""}, {"27", ""}}}
+        };
+        check(shifter->loadState("state", Payload::to_cbor(legacyFreq)), "legacy v1 Freq state loads");
+        check(shifter->paramText("2", shifter->getParam("2").normalized) == "250.0 Hz" &&
+                  shifter->paramText("3", shifter->getParam("3").normalized) == "50.0 Hz" &&
+                  shifter->paramText("23", shifter->getParam("23").normalized) == "500.0 Hz" &&
+                  shifter->paramText("27", shifter->getParam("27").normalized) == "-500.0 Hz",
+              "legacy Freq Coarse/Fine/LFO/Env values map to exact equivalent Hz");
+        // 3) Old Ring state: Coarse 0.5 (old 500 Hz)
+        Payload legacyRing = {
+            {"version", 1}, {"uid", "org.adidaw.builtin.shifter"},
+            {"params", {{"1", 1.0}, {"2", (0.5 + 48.0) / 96.0}}},
+            {"real", {{"1", 2.0}, {"2", 0.5}}},
+            {"units", {{"1", ""}, {"2", ""}}}
+        };
+        check(shifter->loadState("state", Payload::to_cbor(legacyRing)), "legacy v1 Ring state loads");
+        check(shifter->paramText("2", shifter->getParam("2").normalized) == "500.0 Hz",
+              "legacy Ring Coarse 0.5 maps to 500.0 Hz");
+    }
     auto instance=load("org.adidaw.builtin.utility");
     check(instance->findParam("1")->shape==ParamShape::Switch && instance->findParam("3")->shape==ParamShape::Menu &&
           instance->findParam("11")->shape==ParamShape::Continuous && instance->findParam("11")->hasRealRange,"control shapes and real units follow declarations");
