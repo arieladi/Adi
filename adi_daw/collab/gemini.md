@@ -4,6 +4,17 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-11 — Audio-Plugins: `gemini/adi-l-loudness`
+
+**For win:** ready locally at `fa99a91` on `gemini/adi-l-loudness` (based on `origin/main` `c2b5f1c`); `git push` to `arieladi/Audio-Plugins` returned HTTP 403 because this session's scoped GitHub token only includes `arieladi/Adi`.
+
+- **ADI-L (`FX/ADI-L` only; sound core and `FX/ADI-Q` untouched):**
+  - Published `LoudnessMeter::Snapshot`'s `maxMomentary` / `maxShortTerm` and held output peak / true peak / gain reduction through `MeterSnapshot` (`DspEngine.{h,cpp}`, `PluginProcessor.h`) with independent instant-reset methods (`resetPeakHold`, `resetGainReductionHold`) that work both during playback and while stopped.
+  - `MeterDisplayView.h`: rendered `LRA` (`LU`) and `Max M` / `Max S` in the loudness panel (respecting Absolute vs Relative units); coloured the true-peak readout in three states (`DisplayHistory.h`: `TruePeakState` normal / above ceiling / above 0 dBTP); clicking the peak or gain-reduction readout resets it independently.
+  - Tests (`DisplayHistoryChecks.cpp`, `UiHistoryTests.cpp`): failed before the fix (`loudnessPanelAndMeterReadouts`); after fix, `ADILDisplayHistoryTests` and full `ADILWorkflowTests` pass under Clang 18 ASan/UBSan with zero warnings in touched files.
+
+---
+
 ## 2026-12-11 — Review fixes: `#884` (`fix/open-safety`), `#885` (`fix/deps-1209`), `#890` (`fix/waste`)
 
 **For win: fixes done.**
