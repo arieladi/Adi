@@ -132,7 +132,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Linux' }}
         run: |
           set -euo pipefail
-          sudo apt-get install -y xvfb xdotool
+          sudo apt-get install -y xvfb xdotool imagemagick
           re='^adi_ui_(read_only_save|save_copy)_tests$'
           n=$(ctest --test-dir "$ADI_UI_BUILD" -C Debug -N -R "$re" | grep -c 'Test *#' || true)
           if [ "$n" -ne 2 ]; then
