@@ -4,6 +4,30 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-11 — Audio-Plugins: `gemini/suite-basics`
+
+**For win:** ready locally at `c64bb74` on `gemini/suite-basics` (stacked on `gemini/adi-l-loudness` `fa99a91`, based on `origin/main` `c2b5f1c`); `git push` to `arieladi/Audio-Plugins` returned HTTP 403 because this session's scoped GitHub token only includes `arieladi/Adi`.
+
+- **Four shared header-only helpers in `Shared/` (C++17 & C++20 clean, reused once across all six plug-ins; zero edits to `FX/ADI-Q` or any plug-in's DSP sound core):**
+  - `Shared/UndoShortcut.h`: unified `Ctrl/Cmd+Z` (undo) and `Ctrl/Cmd+Shift+Z` (redo) handling (`adi::handleUndoRedoShortcut`).
+  - `Shared/KnobReset.h`: unified `Ctrl/Cmd+click` knob reset to parameter default (`adi::isCommandResetClick`, `adi::enableCommandClickReset`, `adi::createCommandResetSliderTextBox`).
+  - `Shared/PeakReadoutReset.h`: unified meter peak / gain-reduction readout click-reset (`adi::handlePeakReadoutClick`, `adi::peakReadoutZone`) and wait-free `adi::AtomicPeakHold`.
+  - `Shared/ComparisonSlots.h`: processor-owned A/B comparison bank (`adi::ComparisonBank`, `adi::ParameterComparisonSlots`) persisted in plug-in state (`<Comparison active="0|1"><SlotA .../><SlotB .../></Comparison>`), with canonical snapped capture, transactional rejection of malformed `<Comparison>` nodes, and full legacy-state compatibility.
+- **Wired across all six plug-ins (`ADI-L`, `ADI-Clip`, `ADI-C`, `ADI-DS`, `ADI-G`, `ADI Still`):**
+  - `ADI-L` (`FX/ADI-L`): wired all four shared helpers (fixed `Cmd+click` on macOS by switching `isCtrlDown()` to `adi::isCommandResetClick`).
+  - `ADI-Clip` (`FX/ADI-Clip`): wired all four shared helpers (lowercase `'z'` shortcut support, `ClipSlider`/`ClipValueLabel` `Ctrl/Cmd+click` reset, immediate meter peak reset while stopped, and POSIX `::link` qualification on Linux).
+  - `ADI-C`, `ADI-DS`, `ADI-G`: moved A/B slots from editor-local memory into `Processor` with state persistence; added keyboard focus + `Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z`; wired `Ctrl/Cmd+click` knob reset; added/unified clickable held-peak meter readouts (`ADI-C` & `ADI-G` held peaks + ticks; `ADI-DS` shared click zones).
+  - `ADI Still` (`FX/ADI Still`): enabled `EDITOR_WANTS_KEYBOARD_FOCUS TRUE`; added `Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z`; wired `Ctrl/Cmd+click` knob reset (including centered readout labels); added `A`, `B`, `A > B` controls persisted in processor state; added `AtomicPeakHold` peak-hold indicator / held reduction readout with click-reset.
+- **Verification (TDD red before fixes; all six suites PASS under Clang 18 ASan/UBSan after final edit, zero new warnings in `Shared/` or touched files, public-repo hygiene clean):**
+  - `ADILDisplayHistoryTests` + full `ADILWorkflowTests` (`loudness panel and meter readouts` + `suite basics`): PASS.
+  - `ADIClipChecks`: PASS.
+  - `ADICParameterTests`: PASS (`0 failures`).
+  - `ADIDSDisplayTests` (all 10 sample rates + suite basics): PASS.
+  - `ADIGMidiTests` (MIDI learn, byte-exact 48-pass parameter recall, note gate, meter clock, suite basics): PASS.
+  - `StillDspTests` (DSP, `PresetStoreTests`, `EditorTests` including `suite basics`): PASS.
+
+---
+
 ## 2026-12-11 — Audio-Plugins: `gemini/adi-l-loudness`
 
 **For win:** ready locally at `fa99a91` on `gemini/adi-l-loudness` (based on `origin/main` `c2b5f1c`); `git push` to `arieladi/Audio-Plugins` returned HTTP 403 because this session's scoped GitHub token only includes `arieladi/Adi`.
