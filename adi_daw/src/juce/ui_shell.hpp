@@ -729,6 +729,7 @@ class AdiRootComponent final : public juce::Component,
     // The current audio device's granted physical output channels, read on the message thread.
     // Empty when no device is running, and Cue Out offers the default 1/2.
     std::function<std::optional<engine::OutputChannelMap>()> physicalOutputChannels;
+    bool cueSwitchesAvailable() const;
     // Physical stereo pairs actually available in the audio device, with their configured names.
     std::function<std::span<const std::pair<int, std::string>>()> externalAudioOutputs;
     std::function<void()> configureMidiRouting;

@@ -566,7 +566,7 @@ inline TrackEdit setTrackDelay(const SnapshotTracks &tracks, int sampleRate, std
     const auto samples = trackDelaySamples(ms, sampleRate);
     if (samples != t->delaySamples)
         edit.ops.push_back(
-            track_edits_detail::op("mixer.setDelay", {{"id", id}, {"samples", samples}}, "Change Track Delay"));
+            track_edits_detail::op("mixer.setDelay", {{"id", id}, {"samples", samples}}, "Change Value"));
     return edit;
 }
 // A group's tracks back where the group stood, in their order, and the group removed; the first

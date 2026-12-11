@@ -46,6 +46,13 @@
 #include <vector>
 namespace adi::ui {
 namespace {
+bool hasSeparateCueOutput(const engine::OutputChannelMap &outputs) {
+    int pairs = 0;
+    for (int first = 0; first < engine::OutputChannelMap::maximumChannels; first += 2)
+        if (outputs.packedPair(first) >= 0 && ++pairs == 2)
+            return true;
+    return false;
+}
 bool deviceOrTrackEditCommand(int id) noexcept {
     return id == AppCommands::Cut || id == AppCommands::Copy || id == AppCommands::Paste ||
            id == AppCommands::Duplicate || id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack;
@@ -1344,7 +1351,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case CueSwitches:
         info.setTicked(active_ != nullptr && active_->current() &&
                        active_->current()->cue.cueMode == (id == CueSwitches));
-        info.setActive(active_ != nullptr && active_->current() != nullptr);
+        info.setActive(active_ != nullptr && active_->current() && active_->cueSwitchesAvailable());
         break;
     case ImportMidiFile:
         info.setActive(active_ != nullptr && active_->current() != nullptr);
@@ -2212,6 +2219,10 @@ void AdiRootComponent::frame() noexcept {
     // JUCE may paint after this callback, so it remains alive until the next frame.
     reader_.emplace(view_.current());
     const auto outputs = physicalOutputChannels ? physicalOutputChannels() : std::nullopt;
+    if (const auto *snapshot = reader_->get(); snapshot && snapshot->cue.cueMode && outputs && !hasSeparateCueOutput(*outputs)) {
+        if (submitCue(cueModeEdit(*snapshot, false), "Cue Switches need an open project."))
+            reader_.emplace(view_.current());
+    }
     std::optional<int> missingCue;
     if (const auto *snapshot = reader_->get(); snapshot != nullptr && outputs &&
                                               outputs->packedPair(snapshot->cue.firstOutputChannel) < 0)
@@ -5531,11 +5542,11 @@ bool AdiRootComponent::setAudioInput(std::int64_t id, std::string_view ref) {
         return fail("That external input is unavailable. Open Audio Settings to configure inputs.");
     if (track->audioInput) {
         return submitEdits({adi::setTrackAudioInput(id, std::nullopt),
-                            track_edits_detail::op("track.setInput", {{"id", id}, {"input", std::string(ref)}}, "Audio From")});
+                            track_edits_detail::op("track.setInput", {{"id", id}, {"input", std::string(ref)}}, "Change \"Routing\"")});
     }
     if (track->inputRef && *track->inputRef == ref)
         return true;
-    return submitEdit("track.setInput", {{"id", id}, {"input", std::string(ref)}}, "Audio From");
+    return submitEdit("track.setInput", {{"id", id}, {"input", std::string(ref)}}, "Change \"Routing\"");
 }
 bool AdiRootComponent::setMidiInput(std::int64_t id, std::string_view port, int channel) {
     const auto current = view_.current();
@@ -6567,8 +6578,17 @@ bool AdiRootComponent::submitCue(TrackEdit edit, const char *needs) {
     dirty_.mark(DirtySet::All);
     return true;
 }
+bool AdiRootComponent::cueSwitchesAvailable() const {
+    if (physicalOutputChannels) {
+        const auto channels = physicalOutputChannels();
+        return channels && hasSeparateCueOutput(*channels);
+    }
+    return externalAudioOutputs && externalAudioOutputs().size() >= 2;
+}
 bool AdiRootComponent::setCueMode(bool cue) {
     const auto current = view_.current();
+    if (current && !cueSwitchesAvailable())
+        return false;
     return submitCue(current ? cueModeEdit(*current, cue) : TrackEdit{}, "Cue Switches need an open project.");
 }
 bool AdiRootComponent::cueTrack(std::int64_t track) {
