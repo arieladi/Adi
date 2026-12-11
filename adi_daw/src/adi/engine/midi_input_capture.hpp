@@ -34,6 +34,11 @@ struct MidiCapturePacket {
     Event event;                    ///< typed input, frame relative to preceding Span
     std::uint64_t port = 0;         ///< stable identifier of the input endpoint
 };
+/// A key held on the input, with the port it came from.
+struct MidiHeldNote {
+    Event on;
+    std::uint64_t port = 0;
+};
 
 /// One recording at a time. The audio driver publishes packets, in order,
 /// after accepting a complete slice. The owner drains them and retains the
@@ -58,6 +63,9 @@ private:
     void beginSlice(const AudioIo&, const Transport&, std::uint64_t inputEpoch, RecordingPunch,
                     const RecordingPunchWindow&) noexcept;
     void record(std::int64_t scheduledSample, std::int64_t inputSample, const Event&, std::uint64_t port) noexcept;
+    // In the slice that starts the take, before its first event at or after `scheduledSample`: the keys
+    // already held begin the take (Live 12 keeps a note held when recording starts).
+    void seed(std::int64_t scheduledSample, std::span<const MidiHeldNote>) noexcept;
     void endSlice() noexcept;
     [[nodiscard]] bool overdubs(std::int64_t track) const noexcept; // driver, within a slice
 
@@ -78,7 +86,7 @@ private:
     double sampleRate_ = 0;
 
     std::uint64_t driverEpoch_ = 0;
-    bool active_ = false, started_ = false;
+    bool active_ = false, started_ = false, seed_ = false;
     std::uint64_t inputEpoch_ = 0, revision_ = 0, pass_ = 0;
     std::int64_t epochStart_ = 0, expectedStream_ = 0, expectedTimeline_ = 0;
     bool looping_ = false;

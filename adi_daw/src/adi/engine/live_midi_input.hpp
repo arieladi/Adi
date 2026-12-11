@@ -2,6 +2,7 @@
 #pragma once
 
 #include "adi/engine/host.hpp"
+#include "adi/engine/midi_input_capture.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include "adi/engine/midi_memory.hpp"
 #include "adi/engine/midi_monitoring.hpp"
@@ -121,6 +122,10 @@ private:
     std::uint64_t renderedEpoch_ = 1;
     std::uint64_t generation_ = 0;
     std::uint64_t voiceSerial_ = 0;
+    // Keys held on the input in this epoch, Record or not, for a take that starts while they are.
+    std::array<MidiHeldNote, 128> held_{};
+    std::size_t heldCount_ = 0;
+    void hold(const Timed&) noexcept;
 
     struct PreviewCommand {
         const Node* node = nullptr; // null is a release request
