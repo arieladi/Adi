@@ -1988,6 +1988,9 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     addMouseListener(&focusMarkClicks_, true);
 }
 AdiRootComponent::~AdiRootComponent() {
+    arrangement.dismissPopups();
+    clipView.dismissPopups();
+    juce::PopupMenu::dismissAllActiveMenus();
     removeMouseListener(&focusMarkClicks_);
     playbackProblemsWindow_.reset();
     juce::Desktop::getInstance().removeFocusChangeListener(this);
@@ -7331,7 +7334,9 @@ bool AdiRootComponent::command(int id) {
     if (id == AppCommands::QuantizeSettings) {
         if (!canQuantizeArrangement())
             return fail("Select a MIDI clip or its notes to use Quantize.");
-        return clipView.showQuantizeSettings([this] { return quantizeArrangement(); });
+        return clipView.showQuantizeSettings([safe = SafePointer<AdiRootComponent>(this)] {
+            return safe != nullptr && safe->quantizeArrangement();
+        });
     }
     // The editor's switches, from a menu, whenever it is on screen; the Clip View's full height
     // whenever it is open (manual 10.2).
