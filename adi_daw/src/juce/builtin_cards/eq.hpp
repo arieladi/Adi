@@ -19,7 +19,7 @@ using dsp::surge_eq::Coeff;
 constexpr int bands = 8;
 constexpr int paramsPerBand = 5;
 constexpr int modeId = 81, editId = 82, adaptiveId = 83, scaleId = 84, outputId = 85;
-constexpr int auditionId = 86, qualityId = 87;
+constexpr int qualityId = 87;
 constexpr double lowHz = 10., highHz = 22000., dbSpan = 30.;
 constexpr double axisLowHz = 20., axisHighHz = 20000.;
 constexpr double defaultRate = 48000.;
@@ -48,10 +48,6 @@ inline EqEight::Type filterType(double position) noexcept {
     return static_cast<EqEight::Type>(std::lround(std::clamp(position, 0., 1.) * 7.));
 }
 
-inline bool hasGain(EqEight::Type type) noexcept {
-    return type == EqEight::LowShelf || type == EqEight::Peak || type == EqEight::HighShelf;
-}
-
 struct BandResponse {
     std::array<Coeff, 4> sections;
     std::size_t size = 0;
@@ -60,12 +56,12 @@ struct BandResponse {
 // Mirror EqEight::update using the same coefficient functions as the processor.
 // Output Gain is a separate stage, so the graph plots the filter response.
 inline BandResponse bandResponse(const DevicePanelData &data, int curve, int band, double rate,
-                                 bool adaptive, double scale, int audition) noexcept {
+                                 bool adaptive, double scale) noexcept {
     const auto at = [&](BandOffset offset) {
         return value(data, numericId(parameter(curve, band, offset)));
     };
     BandResponse result{};
-    if (at(On) < .5 || (audition != 0 && audition != band + 1)) return result;
+    if (at(On) < .5) return result;
 
     const auto type = filterType(at(Type));
     const double db = (at(Gain) - .5) * dbSpan * scale;
@@ -125,10 +121,9 @@ inline Response response(const DevicePanelData &data, int curve, double rate) no
                                (value(data, numericId(qualityId)) >= .5 ? 2. : 1.);
     const bool adaptive = value(data, numericId(adaptiveId), 1.) >= .5;
     const double scale = 4. * value(data, numericId(scaleId), .75) - 2.;
-    const int audition = static_cast<int>(std::lround(8. * value(data, numericId(auditionId))));
     Response result{{}, effectiveRate};
     for (int band = 0; band < bands; ++band)
-        result.filters[static_cast<std::size_t>(band)] = bandResponse(data, curve, band, effectiveRate, adaptive, scale, audition);
+        result.filters[static_cast<std::size_t>(band)] = bandResponse(data, curve, band, effectiveRate, adaptive, scale);
     return result;
 }
 
@@ -192,7 +187,11 @@ inline std::string_view resolve(std::string_view id, const DevicePanelData &data
     return {};
 }
 
-inline bool controlEnabled(std::string_view id, const DevicePanelData &data, const Selection &) noexcept {
+inline bool controlEnabled(std::string_view id, const DevicePanelData &data, const Selection &selection) noexcept {
+    if (id == selectedGain) {
+        const auto type = filterType(value(data, numericId(parameter(bank(data), selectedBand(selection), Type))));
+        return EqEight::hasGain(type);
+    }
     return id != numericId(editId) || value(data, numericId(modeId)) > .25;
 }
 
@@ -234,8 +233,8 @@ inline std::size_t handles(const DevicePanelData &data, const Selection &, std::
         const auto vertical = std::clamp(filterResponse.ordinate(horizontal), .055, .945);
         const auto i = static_cast<std::size_t>(band);
         result[used++] = {.x = static_cast<float>(horizontal), .y = static_cast<float>(vertical),
-                          .xParameter = frequency, .yParameter = hasGain(type) ? gain : std::string_view{},
-                          .select = band, .colour = bandColours[i], .label = bandLabels[i], .relativeY = hasGain(type)};
+                          .xParameter = frequency, .yParameter = EqEight::hasGain(type) ? gain : std::string_view{},
+                          .select = band, .colour = bandColours[i], .label = bandLabels[i], .relativeY = EqEight::hasGain(type)};
     }
     return used;
 }

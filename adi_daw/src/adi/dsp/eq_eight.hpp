@@ -12,7 +12,10 @@ class EqEight {
     EqEight() noexcept;
     void prepare(double) noexcept;
     void set(Param, double) noexcept;
-    int latency() const noexcept { return p_[HiQuality] >= .5 ? 16 : 0; }
+    int latency() const noexcept;
+    static constexpr bool hasGain(Type type) noexcept {
+        return type == LowShelf || type == Peak || type == HighShelf;
+    }
     /// A parameter's current value, by index (0..Count-1); 0 past the end.
     [[nodiscard]] double value(std::size_t n) const noexcept { return n < p_.size() ? p_[n] : 0.0; }
     void process(const float *, const float *, float *, float *, std::size_t) noexcept;
@@ -32,7 +35,9 @@ class EqEight {
     std::array<std::array<double, 33>, 2> up_{}, down_{};
     std::size_t firPos_ = 0;
     double rate_ = 48000, smooth_ = 0, gain_ = 1;
-    bool dirty_ = true;
+    bool dirty_ = true, oversampling_ = false, flatHq_ = false;
+    // Return the selected band's parameter offset, or p_.size() when inactive.
+    std::size_t auditionedBand() const noexcept;
     void update(bool instant) noexcept;
     double channel(double, std::size_t) noexcept;
 };

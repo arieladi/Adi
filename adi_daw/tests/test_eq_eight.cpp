@@ -172,18 +172,62 @@ void measurements() {
     adapt.set(C::AdaptiveQ, 1);
     adapt.prepare(48000);
     check(bin(render(adapt, tone(1500, .1)), 1500) < wide, "Adaptive Q tightens boosted peak");
-    C controls;controls.set(C::AdaptiveQ,0);band(controls,0,C::Peak,1000,6);band(controls,1,C::Peak,1000,6);controls.set(C::Audition,1);controls.prepare(48000);
-    check(std::abs(bin(render(controls,x),1000)-.1*std::pow(10.,6./20))<1e-5,"audition excludes other bands");
-    controls.set(static_cast<C::Param>(0),0);controls.prepare(48000);check(render(controls,x)==x,"disabled audition band leaves dry signal");
-    controls.set(C::Output,-6);controls.prepare(48000);check(std::abs(bin(render(controls,x),1000)-.1*std::pow(10.,-6./20))<1e-5,"global output gain applies independently");
+    C controls;
+    controls.set(C::AdaptiveQ, 0);
+    band(controls, 0, C::Notch, 1000, 6);
+    band(controls, 1, C::Peak, 1000, 6);
+    controls.set(C::Audition, 1);
+    controls.prepare(48000);
+    check(std::abs(bin(render(controls, x), 1000) - .1) < 1e-5,
+          "audition passes the selected centre even for a notch");
+    check(bin(render(controls, tone(100, .1)), 100) < .02 &&
+              bin(render(controls, tone(10000, .1)), 10000) < .02,
+          "audition suppresses frequencies on both sides");
+    controls.set(C::Mode, 1);
+    controls.set(C::Edit, 1);
+    band(controls, 0, C::HighCut12, 2000, 0, .70710678, 1);
+    controls.prepare(48000);
+    const auto editB = tone(2000, .1);
+    controls.process(editB.data(), editB.data(), l.data(), r.data(), editB.size());
+    check(l == r && std::abs(bin(l, 2000) - .1) < 1e-5,
+          "both channels audition the edited curve's frequency");
+    controls.set(C::Mode, 0);
+    controls.set(static_cast<C::Param>(0), 0);
+    controls.set(static_cast<C::Param>(5), 0);
+    controls.prepare(48000);
+    check(render(controls, x) == x, "disabled audition band leaves dry signal");
+    controls.set(C::Output, -6);
+    controls.prepare(48000);
+    check(std::abs(bin(render(controls, x), 1000) - .1 * std::pow(10., -6. / 20)) < 1e-5,
+          "global output gain applies independently");
+
     C hq;
     hq.set(C::HiQuality, 1);
     hq.prepare(48000);
     std::vector<float> impulse(128);
     impulse[0] = 1;
+    check(hq.latency() == 0 && render(hq, impulse) == impulse,
+          "flat HQ passes an impulse unchanged and on time");
+    check(render(hq, tone(20000, .1)) == tone(20000, .1), "flat HQ preserves the top end");
+    band(hq, 0, C::Peak, 1000, 6);
+    hq.prepare(48000);
     auto delayed = render(hq, impulse);
     const auto at = std::max_element(delayed.begin(), delayed.end()) - delayed.begin();
-    check(at == hq.latency() && at == 16, "2x FIR latency matches actual impulse peak");
+    check(at == hq.latency() && at == 16, "non-flat HQ FIR latency matches its impulse peak");
+    hq.set(C::Scale, 0);
+    check(hq.latency() == 0 && render(hq, impulse) == impulse,
+          "returning to flat HQ clears the FIR delay without a tail");
+    band(hq, 0, C::LowCut12, 1000);
+    check(hq.latency() == 16, "a cut still oversamples at Scale zero");
+    C toggled;
+    band(toggled, 0, C::Peak, 1000, 6);
+    toggled.prepare(48000);
+    (void)render(toggled, x);
+    toggled.set(C::Scale, 0);
+    toggled.set(C::HiQuality, 1);
+    check(render(toggled, impulse) == impulse, "entering flat HQ bypasses native filter history");
+    toggled.set(C::HiQuality, 0);
+    check(render(toggled, impulse) == impulse, "leaving flat HQ does not replay old native filter history");
     for (int quality : {0, 1}) {
         C base;
         band(base, 0, C::Peak, 1200, 9);

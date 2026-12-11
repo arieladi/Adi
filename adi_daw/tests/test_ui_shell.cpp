@@ -28965,6 +28965,24 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
     builtin.records.push_back({.id = "frequency", .name = "Frequency", .text = "1.00 kHz"});
     builtin.resolved.entries.push_back({"frequency"});
 
+    const auto *eq = builtin_card::profileFor(builtin.uid);
+    check(eq && eq->enabled, "EQ Eight: the card enables controls according to the selected filter");
+    if (eq && eq->enabled) {
+        DevicePanelData curve;
+        curve.records.push_back({.id = "2", .name = "Band 1 type", .text = {}});
+        for (int type = 0; type != 8; ++type) {
+            curve.records.front().playing = static_cast<double>(type) / 7.;
+            const bool hasGain = type == 2 || type == 3 || type == 5;
+            check(eq->enabled("band-gain", curve, {}) == hasGain,
+                  "EQ Eight: Gain is enabled only for shelf and bell filters");
+        }
+        curve.records.push_back({.id = "81", .name = "Mode", .playing = .5, .text = {}});
+        curve.records.push_back({.id = "82", .name = "Edit", .playing = 1., .text = {}});
+        curve.records.push_back({.id = "52", .name = "Curve B band 3 type", .playing = 4. / 7., .text = {}});
+        check(!eq->enabled("band-gain", curve, {{{2, 0, 0}}}),
+              "EQ Eight: Gain follows the selected band on curve B");
+    }
+
     DevicePanelView panel(root.devices, hosted);
     panel.setSize(170, 180);
     const auto hasConfigure = [&] {

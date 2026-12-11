@@ -53,7 +53,6 @@ void EqEight::set(Param id, double v) noexcept {
 }
 void EqEight::prepare(double rate) noexcept {
     rate_ = std::isfinite(rate) ? std::clamp(rate, 8000., 384000.) : 48000.;
-    bands_ = {};
     up_ = {};
     down_ = {};
     firPos_ = 0;
@@ -70,17 +69,49 @@ void EqEight::prepare(double rate) noexcept {
         f /= sum;
     update(true);
 }
+std::size_t EqEight::auditionedBand() const noexcept {
+    if (p_[Audition] == 0)
+        return p_.size();
+    const std::size_t curve = p_[Mode] != 0 && p_[Edit] != 0 ? 40 : 0;
+    const auto selected = curve + (static_cast<std::size_t>(p_[Audition]) - 1) * 5;
+    return p_[selected] != 0 ? selected : p_.size();
+}
+int EqEight::latency() const noexcept {
+    if (p_[HiQuality] == 0)
+        return 0;
+    if (auditionedBand() != p_.size())
+        return 16;
+    const std::size_t end = p_[Mode] == 0 ? 40 : 80;
+    for (std::size_t base = 0; base < end; base += 5) {
+        if (p_[base] != 0 && (!hasGain(static_cast<Type>(p_[base + 1])) ||
+                             (p_[base + 3] != 0 && p_[Scale] != 0)))
+            return 16;
+    }
+    return 0;
+}
 void EqEight::update(bool instant) noexcept {
-    const double fs = rate_ * (latency() ? 2 : 1);
+    const bool hq = latency() != 0;
+    const bool flatHq = p_[HiQuality] != 0 && !hq;
+    const bool factorChanged = hq != oversampling_;
+    const bool resetBands = instant || factorChanged || flatHq != flatHq_;
+    if (resetBands)
+        bands_ = {};
+    if (factorChanged) {
+        up_ = {};
+        down_ = {};
+        firPos_ = 0;
+    }
+    oversampling_ = hq;
+    flatHq_ = flatHq;
+    const double fs = rate_ * (hq ? 2 : 1);
+    const auto audition = auditionedBand();
     smooth_ = std::exp(-1. / (.005 * fs));
     for (std::size_t c = 0; c < 2; ++c)
         for (std::size_t b = 0; b < 8; ++b) {
-            const auto n = (p_[Mode] == 0 ? 0 : c * 40) + b * 5;
+            const bool listening = audition != p_.size();
+            const auto n = listening ? audition : (p_[Mode] == 0 ? 0 : c * 40) + b * 5;
             auto &band = bands_[c][b];
-            band.targetWet = p_[n];
-            const int audition = static_cast<int>(p_[Audition]);
-            if (audition > 0 && static_cast<int>(b) + 1 != audition)
-                band.targetWet = 0;
+            band.targetWet = listening ? static_cast<double>(b == (audition % 40) / 5) : p_[n];
             const auto type = static_cast<int>(p_[n + 1]);
             const double gain = p_[n + 3] * p_[Scale] / 100;
             const double q = std::clamp(p_[n + 4] * (p_[AdaptiveQ] >= .5 && type == Peak
@@ -90,7 +121,13 @@ void EqEight::update(bool instant) noexcept {
             const double w = 2 * std::numbers::pi * std::min(p_[n + 2], fs * .475) / fs;
             for (std::size_t k = 0; k < 4; ++k) {
                 surge_eq::Coeff coeff;
-                if (type == LowCut48 || type == HighCut48) {
+                if (listening) {
+                    if (k == 0 && band.targetWet != 0) {
+                        const double alpha = std::sin(w) / (2 * p_[n + 4]);
+                        coeff = surge_eq::normalized(1 + alpha, -2 * std::cos(w), 1 - alpha,
+                                                     alpha, 0, -alpha);
+                    }
+                } else if (type == LowCut48 || type == HighCut48) {
                     const double butter =
                         1 /
                         (2 * std::cos(std::numbers::pi * (2 * static_cast<double>(k) + 1) / 16));
@@ -117,10 +154,10 @@ void EqEight::update(bool instant) noexcept {
                     }
                 }
                 band.section[k].target = coeff;
-                if (instant)
+                if (resetBands)
                     band.section[k].now = coeff;
             }
-            if (instant)
+            if (resetBands)
                 band.wet = band.targetWet;
         }
     if (instant)
@@ -166,7 +203,8 @@ void EqEight::process(const float *l, const float *r, float *ol, float *orr,
                       std::size_t n) noexcept {
     if (dirty_)
         update(false);
-    const bool hq = latency() != 0, ms = p_[Mode] == 2;
+    const bool hq = oversampling_;
+    const bool ms = p_[Mode] == 2 && !flatHq_;
     const int factor = hq ? 2 : 1;
     const double targetGain = std::pow(10., p_[Output] / 20);
     for (std::size_t i = 0; i < n; ++i) {
@@ -188,8 +226,10 @@ void EqEight::process(const float *l, const float *r, float *ol, float *orr,
                 x[1] = (x[0] - x[1]) * .5;
                 x[0] = mid;
             }
-            x[0] = channel(x[0], 0);
-            x[1] = channel(x[1], 1);
+            if (!flatHq_) {
+                x[0] = channel(x[0], 0);
+                x[1] = channel(x[1], 1);
+            }
             if (ms) {
                 const double left = x[0] + x[1];
                 x[1] = x[0] - x[1];
