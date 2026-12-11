@@ -5734,7 +5734,7 @@ void browserDefaultPresetStatus(AppCommands &commands, const std::filesystem::pa
 
 void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
-    auto document = ProjectDocument::open(dir / "browser-devices.adi", true, {}, error);
+    auto document = ProjectDocument::open(dir / "browser-devices.adi", true, device::withBuiltinDevices(), error);
     check(document != nullptr, "a project for the browser's devices");
     if (!document)
         return;
@@ -6116,7 +6116,7 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             root.status.onPlaybackProblems = [&](const std::vector<std::string> &problems) {
                 listedPlugIn = std::any_of(problems.begin(), problems.end(), [](const auto &problem) {
                     return problem.find("(Echo): kept as a placeholder") != std::string::npos &&
-                           problem.find("no device loader") != std::string::npos;
+                           problem.find("no external-format device loader") != std::string::npos;
                 });
             };
             root.status.setPlaybackProblems(document->session().problems());
@@ -6126,7 +6126,7 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             check(root.devices.panels.size() == 1, "the Device View contains the missing plug-in");
             if (root.devices.panels.size() == 1) {
                 auto &panel = *root.devices.panels.front();
-                check(panel.title.getTooltip().contains("Plug-in unavailable: no device loader") &&
+                check(panel.title.getTooltip().contains("Plug-in unavailable: no external-format device loader") &&
                           !panel.enabled.isEnabled() && !panel.enabled.getToggleState() &&
                           !panel.wrench.isEnabled(),
                       "the placeholder shows its load reason and has no live processing or editor controls");
