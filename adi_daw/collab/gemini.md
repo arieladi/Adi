@@ -4,6 +4,102 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-12 — First checks (`saturator`, `overdrive`, `echo`) & third/last checks (`suite-basics`, `shifter`, `redux`, `vocoder`, `resonators`, `chorus`, `delay`, `eq-eight`, `auto-filter`, `reverb`, `phaser-flanger`)
+
+Verification build environment (Linux x86_64):
+- `arieladi/Adi`: GCC 13.3.0, Debug, `-DADI_WERROR=ON -DADI_WITH_PD=ON` (plus strict `-Wall -Wextra -Wconversion -Wsign-conversion -Werror` checks including `-Wunused-parameter`), plus standalone C++ click/DSP probes compiled against each branch's DSP sources.
+- `arieladi/Audio-Plugins`: GCC 13.3.0 `MinSizeRel` (`-Os -Werror -fstack-usage -Wframe-larger-than=16384`) + Xvfb runtime verification and GitHub Actions CI run checks.
+
+---
+
+### Part A — First checks
+
+#### 1. `arieladi/Adi` — `codex/saturator-live` (`74ffc8321`, updated from `92b9b4dc3`, base `ebfebb57d`) — **LAND**
+
+- **Build & tests:** `validate_pd.py` PASS; `adi_saturator_tests` (`120/0`), `adi_saturator_pd_tests` (`30/0`), `adi_pd_native_devices_tests` (`291/0`), `adi_builtin_devices_tests` (`296/0`) — all PASS under `-DADI_WERROR=ON`.
+- **Verified working:** `Bass Shaper` shapes low-band excess above threshold (`-50..0 dB`), `Soft Sine` rounds cleanly without flat-topping, `Sinoid Fold` limits phase smoothly under extreme drive, `Saturator.pd` unchanged so old-song automation plays identically; `Drive`, `CurveType`, `Output`, `Mix`, `HiQuality`, `PreDC`, `PostClip`, and `BassThreshold` crossfade cleanly across the 5 ms path transition.
+- **DF2T Color retune fix verified (`8f72696f`, `74ffc832`):** On `92b9b4dc3`, moving `Frequency`/`Width`/`AmtHi`/`AmtLo` while `ColorOn = 1` left stale DF2T states in `current_` and produced up to `82.921` (`+38.4 dBFS`) on a `0.5`-amp `1 kHz` sine. `adi_daw/src/adi/dsp/saturator.cpp:197-200` now clears `lane.z = {}` whenever any `Color` filter parameter changes before copying `p_` into `current_.p_`. Re-probed on `74ffc8321`: `18.5 kHz -> 30 Hz, AmtHi = -24/+24 dB, Width = 0.1, Drive = +12 dB, HQ = 1` drops from `82.921 / 61.114` to **`0.979 / 0.979`** (`HQ = 0`: `0.978`; `Drive = 0 dB`: `0.499`; `1 kHz -> 100 Hz`: `1.002`; continuous 32-sample Color sweep: `pk = 1.160`). `test_saturator.cpp:392` leaves unused sweep params unnamed; strict `-Wunused-parameter -Wconversion -Werror` PASS.
+
+#### 2. `arieladi/Adi` — `codex/overdrive-live` (`b70f0c90c`, updated from `a9c35af48`, base `ebfebb57d`) — **LAND**
+
+- **Build & tests:** `validate_pd.py` PASS; `adi_overdrive_tests` (`44/0`), `adi_overdrive_pd_tests` (`18/0`), `adi_pd_native_devices_tests` (`291/0`), `adi_builtin_devices_tests` (`296/0`), `adi_builtin_value_tests` (`18/0`), `adi_param_automation_tests` (`173/0`) — all PASS under `-DADI_WERROR=ON`.
+- **Verified working:** `Frequency` `50 Hz..18.5 kHz` and `Bandwidth` `0.1..9 oct` match in `.pd`, DSP, and card plot (`overdrive.hpp`, `ui_builtin_cards.cpp.o` clean under `-DADI_WERROR=ON`); `Dynamics` stays `<= 1.0` (never lifts quiet tails); post-drive complementary `Tone` shelves at `1.6 kHz` are flat unity at `50%`; stationary-band crossfading (`overdrive.cpp:112-155`, `32389e77`) + 5 ms smoothing keep all 6 controls click-free (`Freq 18.5 kHz -> 50 Hz BW = 0.1 Drive = 0`: `ratio = 1.03x, pk = 0.004`; `BW`, `Drive`, `Tone`, `Dynamics`, `Mix`: `ratio <= 1.03x`; continuous 32-sample sweep clean); full v1 -> v2 migration of `plugin_params`, `macro_mappings`, `automation_lanes`, `automation_data`, `automation_segment_ranges`, and legacy presets (`store.cpp` + `builtin_values.cpp`), including read-only older-minor opens (`store.cpp:1048 <=`, tested at `user_version = 1023`). Strict `-Wunused-parameter -Wconversion -Werror` PASS.
+
+#### 3. `arieladi/Adi` — `kiro/echo-live` (`b49c86117`, on `217a136f`) — **LAND AFTER FIXES**
+
+- **Build & tests:** `validate_pd.py` PASS; `adi_echo_tests` (`67/0`), `adi_echo_pd_tests` (`64/0`), `adi_pd_native_devices_tests` (`291/0`), `adi_builtin_devices_tests` (`312/0`) — all PASS under `-DADI_WERROR=ON`.
+- **Verified fixed from round 1:** Cytomic TPT-SVF `LP`/`HP` sweeps at `80%`/`100%` resonance stay bounded (`pk <= 2.019`); `Mode`, `ReverbLocation`, `Mix`, `Output`, `Input`, `Distort`, `GateOn`, `DuckOn`, `Invert`, `FilterOn`, `Repitch`, `Fade`, `NoiseOn`, `WobbleOn`, `ModX4`, and `EqualLoudness` ramp cleanly; `Ping Pong` mono-sums input into Left first (`@480 L=0.5000 R=0.0000 -> @960 L=0.0000 R=0.2500 -> @1440 L=0.1250 R=0.0000`); `snapNote` removed so odd sixteenths (`3/16`, `5/16`, `7/16`), `1/60`, and `0.731 qn` stay exact; saved device states migrate via `mappingVersion: 2`.
+- **High — Old-song automation lanes, macro mappings, and `plugin_params` rows on `Input`, `Feedback`, and `LfoRate` are not migrated** (`adi_daw/pd/devices/Echo.pd:29, 33, 51`, `adi_daw/src/juce/builtin_host.cpp:77-132`): Widening `Input` (`-24..+24 -> -100..+39 dB`), `Feedback` (`0..95 -> 0..150%`), and `LfoRate` (`0.01..20 -> 0.01..40 Hz`) without `upgradeBuiltinRanges` in `store.cpp` (or a v1 wire domain in `builtin_host.cpp`) shifts every old song's normalized automation curve: old `Input = 0 dB` (`0.5`) plays **`-30.5 dB`**, old `Feedback = 95%` (`1.0`) jumps into **`150%` self-oscillation**, and `LfoRate = 0.45 Hz` (`0.5`) speeds up to **`0.63 Hz`**. **Fix:** Add `Echo` to `builtinCatalog` `oldRanges` + `upgradeBuiltinRanges` in `store.cpp` (matching `Overdrive`/`Vocoder`/`Resonators`) or keep a v1 wire domain in `builtin_host.cpp`.
+- **High — Unsmoothed `Wave` and `Phase` changes click up to `0.5423` (`36.6x` natural slope)** (`adi_daw/src/adi/dsp/echo.cpp:297-316`): `p_[Phase]` and the `Wave` switch jump `mod` instantaneously when `ModDelay > 0`. Measured on a `0.4`-amp `220 Hz` sine (`base = 0.0148..0.0200`): `Wave Sine -> Square` (`ModDelay = 100%, ModX4 = 1`) steps **`split = 0.5423`**, `Sine -> Random` **`0.4598`**, `Sine -> SawUp` **`0.1687`**, and `Phase 0 -> 180 deg` (`ModDelay = 100%`) steps **`split = 0.1336`**. **Fix:** Smooth `Phase` and slew/smooth `mod` (or `modulation`) over ~5-10 ms on `Wave`/`Phase` changes.
+
+---
+
+### Part B — Third (last) checks of listed faults + click sweeps
+
+#### 4. `arieladi/Audio-Plugins` — `gemini/suite-basics` (`cb37bc491`, on `8cd5e64bc`) — **LAND**
+
+- **Fix verified:** `FX/ADI-Clip/Tests/Checks.cpp` (`+46/-20`, only file touched) heap-allocates all `ClipProcessor` and `adiclip::Engine` instances with `std::make_unique` (`0` stack instances remaining). Compiled `Checks.cpp` with GCC 13 `-Os -Werror -fstack-usage -Wframe-larger-than=16384` (EXIT 0): `main()` stack frame dropped from `> 1.2 MB` to **`3,504 B`** (`3.4 KB`). Linked and ran `ADIClipChecks` under Xvfb (`PASS`, exit 0). GitHub Actions CI: `word guard` (`49018845249`) green; build run `49018845292` green on `windows-2022` (the previously overflowing leg) and `ubuntu-24.04` (`macos-15` still running at log time).
+
+#### 5. `arieladi/Adi` — `gemini/shifter-live` (`243c859e3`, on `7fdac62b5`) — **LAND**
+
+- **Build & tests:** `validate_pd.py` PASS; `adi_shifter_tests` (`118/0`), `adi_shifter_pd_tests` (`59/0`), `adi_pd_native_devices_tests` (`291/0`), `adi_builtin_devices_tests` (`315/0`) — all PASS under `-DADI_WERROR=ON`.
+- **Fix & click sweep verified:** `adi_daw/src/adi/dsp/shifter.cpp:319, 348, 461-463, 482-483` separates `widthRandom` from the shared `random` stream. Measured for both `S&G` (`Wave = 8`) and `S&H` (`Wave = 9`): `Phase = 0 deg` and `Spin = 0%` now output exact mono (`max|L-R| = 0.00000`), while `Width = 50%` stays active and decorrelated (`max|L-R| = 0.99936`/`0.99975`, `max|R-in| = 0.99997`/`0.99994`). Click sweep clean (`Freq/Ring -> Pitch`: `0.0144`, `Win 80 -> 20 +256 Coarse 0 -> 7`: `0.02159`, `StereoMode Phase -> Width`: `0.0144`).
+
+#### 6. `arieladi/Adi` — `gemini/redux-live` (`d57b55a3c`, on `8afb8139d`) — **LAND**
+
+- **Build & tests:** `validate_pd.py` PASS; `adi_redux_tests` (`100/0`), `adi_redux_pd_tests` (`28/0`), `adi_pd_native_devices_tests` (`291/0`), `adi_builtin_devices_tests` (`307/0`) — all PASS under `-DADI_WERROR=ON` (and strict `-Wunused-parameter -Wconversion -Werror`).
+- **Fix & click sweep verified:** `adi_daw/src/adi/dsp/redux.cpp:217-230` puts symmetric mid-tread (`round`) on `DC Shift = Off` and continuous bounded mid-rise on `DC Shift = On`. Measured at `Bits = 1`: `DC = 0` emits `{-1.0, 0.0, +1.0}`, `1e-6 -> 0` fading tail stays `0.0000` (`maxStep = 0.0000`), `Shape = 100%` maps `1.0 -> 1.0000` and `16.0 -> 16.0000`; `DC = 1` emits `{-0.5, +0.5}` with no zero-gate cliff (`1e-6 -> 0` tail stays `0.5000`, `maxStep = 0.0000`). Click sweep across all 9 parameters clean (`split <= 0.0142`).
+
+#### 7. `arieladi/Adi` — `codex/vocoder-live` (`44632d07f`, on `67d494530`) — **LAND**
+
+- **Build & tests:** `validate_pd.py` PASS; `adi_vocoder_tests` (`220/0`), `adi_vocoder_pd_tests` (`81/0`), `adi_pd_native_devices_tests` (`291/0`), `adi_builtin_devices_tests` (`296/0`), `adi_builtin_value_tests` (`17/0`), `adi_param_automation_tests` (`171/0`) — all PASS under `-DADI_WERROR=ON`.
+- **Fix & click sweep verified:** `ControlFade<VocoderPath>` (`adi_daw/src/adi/dsp/control_fade.hpp`, zero heap containers) and `excitation_` ramp eliminate all round-1 clicks on broadband input (`Enhance 0 -> 1`: `0.6742 -> 0.0043`, `Mix 100 -> 0%`: `0.3985 -> 0.0043`, `Depth 100 -> 0%`: `0.3702 -> 0.0043`, `Unvoiced 0 -> 100%`: `0.0043`, `Bands 40 -> 4`: `0.0793 -> 0.0022`). `store.cpp:1045` updated to `openedMinor <= kSchemaMinor`; `test_vocoder.cpp:368` leaves unused sweep params unnamed (strict `-Wunused-parameter -Wconversion -Werror` PASS).
+
+#### 8. `arieladi/Adi` — `codex/resonators-live` (`7fc9c05b4`, on `c0390ec19`) — **LAND**
+
+- **Build & tests:** `validate_pd.py` PASS; `adi_resonators_tests` (`133/0`), `adi_resonators_pd_tests` (`48/0`), `adi_pd_native_devices_tests` (`291/0`), `adi_builtin_devices_tests` (`296/0`), `adi_builtin_value_tests` (`17/0`), `adi_param_automation_tests` (`173/0`) — all PASS under `-DADI_WERROR=ON`.
+- **Fix & click sweep verified:** `adi_daw/src/adi/dsp/resonators.cpp:162, 192-282` crossfades stationary taps and `previousInput_` filters while keeping muted voices warm and ramping `mix_`, `filter_`, and voice gains. Click sweep clean across all controls/switches (`Mix 100 -> 0%`: `0.7483 -> 0.0036`, `FilterOn 1 -> 0`: `0.1650 -> 0.0039`, `0 -> 1`: `0.1339 -> 0.0036`, `On1 1 -> 0`: `0.1434 -> 0.0036`, `Note 48 -> 92`: `0.0036`). `store.cpp:1045` updated to `openedMinor <= kSchemaMinor`; `test_resonators.cpp:320` strict `-Wunused-parameter -Werror` PASS.
+
+#### 9. `arieladi/Adi` — `codex/chorus-live` (`eef1a2193`, on `68f1772e8`) — **LAND**
+
+- **Build & tests:** `validate_pd.py` PASS; `adi_chorus_ensemble_tests` (`67/0`), `adi_pd_native_devices_tests` (`291/0`), `adi_builtin_devices_tests` (`296/0`) — all PASS under `-DADI_WERROR=ON`.
+- **Fix & click sweep verified:** `adi_daw/src/adi/dsp/chorus_ensemble.cpp:73-147` shares the delay rings (`0` audio-thread allocations) and crossfades both output and ring feedback over 5 ms. Click sweep clean across all 16 controls/switches (`Mix 100 -> 0%`: `0.6103 -> 0.0004`, `Offset 0 -> 180 deg`: `0.4288 -> 0.0139`, `Time 5 -> 35 ms`: `0.3666 -> 0.0082`, `HighPassOn`: `0.3452 -> 0.0004`, `Invert`: `0.3047 -> 0.0025`, `Amount`: `0.2923 -> 0.0004`, `DelayAuto`: `0.2742 -> 0.0004`, `Mode`: `0.2707 -> 0.0004`, `Output`: `0.2523 -> 0.0004`, `Taps`: `0.2045 -> 0.0004`, `allocs = 0`). `test_chorus_ensemble.cpp:238` strict `-Wunused-parameter -Werror` PASS.
+
+#### 10. `arieladi/Adi` — `codex/delay-live` (`4e4848e39`, on `da70e81d2`) — **LAND**
+
+- **Build & tests:** `validate_pd.py` PASS; `adi_delay_tests` (`174/0`), `adi_pd_native_devices_tests` (`291/0`), `adi_builtin_devices_tests` (`296/0`) — all PASS under `-DADI_WERROR=ON`.
+- **Fix & click sweep verified:** `adi_daw/src/adi/dsp/live_delay.cpp:112-258` smooths `Mix`, `Feedback`, `EqualLoudness`, `Freeze`, `PingPong`, `Filter`, `Width`, `Freq`, `LfoFilter`, keeps the loop filter warm through bypass/Freeze, and crossfades large `Repitch` jumps while slewing small moves. Click sweep clean (`Mix 100 -> 0%`: `0.7893 -> 0.0084`, `Freeze 0 -> 1`: `0.4751 -> 0.0084`, `Filter 1 -> 0`: `0.3596 -> 0.0015`, `PingPong 0 -> 1`: `0.2223 -> 0.0084`, `Feedback 50 -> 95%`: `0.0624 -> 0.0084`, `EqualLoudness 1 -> 0`: `0.0533 -> 0.0045`, `LeftMs 20 -> 80 Repitch`: `0.0911 -> 0.0084`, `allocs = 0`). Strict `-Wunused-parameter -Wconversion -Werror` PASS.
+
+#### 11. `arieladi/Adi` — `codex/eq-eight-live` (`c0c583d51`, on `a798f1c58`) — **LAND**
+
+- **Build & tests:** `validate_pd.py` PASS; `adi_eq_eight_tests` (`77/0`), `adi_eq_eight_pd_tests` (`101/0`), `adi_pd_zero_delay_tests` (`102/0`), `adi_pd_native_devices_tests` (`291/0`), `adi_builtin_devices_tests` (`296/0`) — all PASS under `-DADI_WERROR=ON`.
+- **Fix & click sweep verified:** `adi_daw/src/adi/dsp/eq_eight.cpp:58-72, 225-266` replaces zero-order linear interpolation / raw decimation with a band-limited 129-tap polyphase half-band interpolator and decimator at fixed 64-sample latency (`latency() == 64` in both `HQ = 0` and `HQ = 1`; flat impulse is exact delta at `+64` with `0.000e+00` error and no latency-epoch bumps on HQ toggle), and clamps stacked extreme resonances to finite `float` range. Measured `HQ = 1` at `48 kHz` (`44.1 kHz`): `Notch 18 kHz Q = 4`: `-106.19 dB` (`-106.63 dB`, was `-6.0 dB`); `LowCut48 16 kHz @ 1 kHz / 12 kHz`: `-127.92 / -23.10 dB` (`-130.19 / -23.74 dB`); `Peak 18 kHz +-12 dB Q = 2`: `+-12.000 dB` (`+-12.000 dB`); `HighShelf 16 kHz +12 dB @ 21 kHz`: `+9.30 dB` (`+8.34 dB`); 8 stacked `Q = 18` cuts finite. Click sweep clean across `HiQuality`, `Mode`, `Audition`, `On`, `Type`, `Freq`, `Gain`, `Q`, `Scale`, `Output`, `AdaptiveQ`, and rapid mid-fade HQ flips (`ratio <= 1.00x` on reroutes). Strict `-Wunused-parameter -Wconversion -Werror` PASS.
+
+#### 12. `arieladi/Adi` — `codex/auto-filter-live` (`e677d75cb`, on `62eda69c6`) — **LAND**
+
+- **Build & tests:** `validate_pd.py` PASS; `adi_auto_filter_tests` (`339/0`), `adi_auto_filter_pd_tests` (`57/0`), `adi_pd_native_devices_tests` (`291/0`), `adi_builtin_devices_tests` (`304/0`) — all PASS under `-DADI_WERROR=ON`.
+- **Fix & click sweep verified:** `ControlFade<AutoFilterPath>` (`adi_daw/src/adi/dsp/control_fade.hpp`, `adi_daw/src/adi/dsp/auto_filter.hpp:69-78`) crossfades path changes over 5 ms, ramps `combFade` into `Comb` mode (`auto_filter.cpp:164-165`), and clears `sc1`/`sc2` on sidechain filter changes. Click sweep clean across all 10 filter types (including `Comb -> LP -> Comb` re-entry `ratio = 1.02x`), all 5 circuits, all 4 slopes, `Clip`, `SCListen`, `SCFilter`, `SCFrequency 18 kHz -> 50 Hz`, `LfoWave`, `LfoMode`, `StereoMode` (`ratio <= 1.20x`, `allocs = 0`), and continuous 32-sample `Frequency` sweep (`allocs = 0`). `test_auto_filter.cpp:411` leaves unused sweep params unnamed (strict `-Wunused-parameter -Wconversion -Werror` PASS).
+
+#### 13. `arieladi/Adi` — `codex/reverb-live` (`43aac0b91`, on `ad2e11e93`) — **LAND**
+
+- **Build & tests:** `validate_pd.py` PASS; `adi_reverb_tests` (`130/0`), `adi_pd_native_devices_tests` (`291/0`), `adi_builtin_devices_tests` (`311/0`) — all PASS under `-DADI_WERROR=ON`.
+- **Fix & click sweep verified:** `adi_daw/src/adi/dsp/live_reverb.cpp:150-266` shares `History` rings (`0` audio-thread allocations), clears input-filter `z1_`/`z2_` on filter moves, and crossfades both output and ring feedback (including zeroing inactive quality taps) over 5 ms (20/200 ms for `Size` Fast/Slow). Click sweep clean across all 24 tested controls/switches (`Mix`, `Predelay`, `Reflect`, `Diffuse`, `HighCutOn`, `LowCutOn`, `Freq 18 kHz -> 50 Hz`, `SpinOn`, `Stereo`, `Quality Eco <-> High`, `Size` Smooth `0/1/2`, `Freeze`, `Flat`, `Cut`, `ChorusOn`, `HighShelfOn`, `LowShelfOn`: all `ratio <= 1.13x`, `allocs = 0`). `adi_daw/src/juce/builtin_host.cpp:55-60, 351-363, 438-445` (`reverbBand`) preserves the active cutoff edge when v1 `LowCut > HighCut` (`2000 Hz > 1000 Hz`) and clamps modulation offsets to `[0, 1]`. Strict `-Wunused-parameter -Wconversion -Werror` PASS.
+
+#### 14. `arieladi/Adi` — `kiro/phaser-flanger-live` (`c32ea8a95`, on `3708bb2ef`) — **LAND AFTER FIXES**
+
+- **Build & tests:** `validate_pd.py` PASS; `adi_phaser_flanger_tests` (`79/0`), `adi_phaser_flanger_pd_tests` (`43/0`), `adi_pd_native_devices_tests` (`291/0`), `adi_builtin_devices_tests` (`298/0`), `adi_builtin_value_tests` (`17/0`), `adi_param_automation_tests` (`170/0`) — all PASS under `-DADI_WERROR=ON`.
+- **Fixes verified:**
+  - `readDelay` phantom 300 ms echo fixed (`adi_daw/src/adi/dsp/phaser_flanger.cpp:35`): clamping delay to `[2., ring.size() - 3]` keeps `Time = 0.1 ms, Amount = 100%, Feedback = 0%` at `tailPeak = 0.000000` at `44.1`, `48`, and `192 kHz` in both Flanger and Doubler modes.
+  - Previously listed smoothed controls/switches are now clean with `0` allocations (`Mode` all transitions `ratio <= 1.06x`, `Mix 100 -> 0%`: `1.00x`, `Feedback 0 -> 90%`: `0.94x`/`1.00x`, `Invert 0 -> 1`: `1.03x`/`0.91x`, `Notches 2 <-> 42`: `0.94x`/`1.02x`, `Output`: `0.72x`, `Warmth`: `0.53x`, `Spread`: `1.06x`, `SafeBassOn`: `0.94x`, `Amount`: `0.98x`, `EnvOn`: `1.04x`, `Phase`: `0.98x`, `Duty`: `0.95x`).
+  - Legacy `Notches` (`1..8 -> 1..42`) migration added for `automation_data`, `automation_lanes.default_value`, `automation_segment_ranges`, `macro_mappings` (including read-only older-minor opens via `store.cpp:1046 <=`), and position-only legacy states (`builtin_values.cpp:112-114`). Strict `-Wunused-parameter -Wconversion -Werror` PASS.
+- **High — `StereoMode` and `Wave` switches still click up to `0.7206` (`22.4x` natural slope) at sample `+0`** (`adi_daw/src/adi/dsp/phaser_flanger.cpp:241, 306, 315-337`): `p_[StereoMode]` gates `phaseDeg / 360` with an unsmoothed ternary (`p_[StereoMode] < .5 ? phaseDeg / 360 : 0`), and `p_[Wave]` switches `mod` instantaneously. Reproduced on a `0.5`-amp `220 Hz` sine (`Amount = 100%, Time = 10 ms, Rate = 2 Hz`):
+  - `Flanger StereoMode Phase -> Spin` (`Phase = 180 deg, Spin = 50%`): `ref = 0.0295`, **`sw = 0.6610 (@+0)` (`22.39x`)**; `Doubler StereoMode Phase -> Spin`: `ref = 0.0154`, **`sw = 0.2256 (@+0)` (`14.63x`)**.
+  - `Flanger Wave Sine -> SawUp` (`0 -> 5`): `ref = 0.0210`, **`sw = 0.4642 (@+0)` (`22.05x`)**; `Sine -> Square` (`0 -> 7`): `ref = 0.0181`, **`sw = 0.1799 (@+0)` (`9.93x`)**; `Sine -> S&H` (`0 -> 9`): `ref = 0.0222`, **`sw = 0.1382 (@+0)` (`6.23x`)**; `Sine -> AnalogSquare` (`0 -> 2`): `ref = 0.0273`, **`sw = 0.1370 (@+0)` (`5.02x`)**; `Doubler Wave Sine -> Square`: **`sw = 0.7206 (@+0)`**.
+  **Fix:** Smooth the right-channel phase offset when `StereoMode` toggles (ramp `phaseDeg * (stereoMode < 0.5 ? 1 : 0)`) and crossfade/slew `mod` over ~5 ms when `Wave` or `StereoMode` changes.
+- **Medium — `upgradeBuiltinRanges` omits `plugin_params`, so v1 rows without `real_value` overwrite migrated `Notches`** (`adi_daw/src/adi/store.cpp:305-326`): `upgradeBuiltinRanges` bumps `plugin_refs.version` from `'1'` to `'2'` without scaling `plugin_params.normalized_value` (unlike `codex/overdrive-live`'s `store.cpp:305, 324`). Because `plugin_editor_save.cpp:284` writes `plugin_params` rows with `real_value IS NULL`, `Session::restoreState` (`adi_daw/src/adi/engine/session.cpp:763-770`) sees `inst.getParam("2").normalized` (`7/41 = 0.1707`) differ from the unmigrated row (`1.0`) and calls `setParam("2", fromNormalized(1.0))`, overwriting `Notches = 8` with `Notches = 42`. **Fix:** Include `"plugin_params"` in the read-only `TEMP` shadow list and `UPDATE plugin_params SET normalized_value = max(0, min(1, normalized_value * ?4 + ?5))` for matching device/param IDs in `upgradeBuiltinRanges`.
+
+---
+
 ## 2026-12-12 — Final fix round (`shifter-live`, `redux-live`, `suite-basics`, `phaser-flanger-live`)
 
 **For win.** Every finding from `daea68aa` on these four branches was reproduced fail-first, fixed minimally, verified under `-DADI_WERROR=ON` + sanitizers, and pushed (no PRs opened or merged):
