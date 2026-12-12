@@ -54,7 +54,20 @@ void EqEight::set(Param id, double v) noexcept {
 void EqEight::prepare(double rate) noexcept {
     rate_ = std::isfinite(rate) ? std::clamp(rate, 8000., 384000.) : 48000.;
     current_ = {};
-    lastInput_ = {};
+    history_ = {};
+    cursor_ = 0;
+    // Windowed sinc at half-band. The even phase is a pure delay.
+    // Store just the interstitial phase, normalized to unity DC.
+    double sum = 0;
+    for (std::size_t i = 0; i < delay; ++i) {
+        const double t = (2 * double(i) + 1 - delay) * std::numbers::pi / 2;
+        const double a = 2 * t / delay;
+        const double window = .35875 + .48829 * std::cos(a) +
+                              .14128 * std::cos(2*a) + .01168 * std::cos(3*a);
+        half_[i] = window * std::sin(t) / t;
+        sum += half_[i];
+    }
+    for (double& tap : half_) tap /= sum;
     fade_ = 1;
     update(true);
 }
@@ -66,7 +79,7 @@ std::size_t EqEight::auditionedBand() const noexcept {
     return p_[selected] != 0 ? selected : p_.size();
 }
 int EqEight::latency() const noexcept {
-    return 0;
+    return static_cast<int>(delay);
 }
 void EqEight::update(bool instant) noexcept {
     const bool hq = p_[HiQuality] != 0;
@@ -208,11 +221,31 @@ void EqEight::process(const float *l, const float *r, float *ol, float *orr,
     for (std::size_t i = 0; i < n; ++i) {
         const std::array<double,2> input{l && std::isfinite(l[i]) ? l[i] : 0,
                                         r && std::isfinite(r[i]) ? r[i] : 0};
+        const Frame dry = history_[cursor_];
+        history_[cursor_] = input;
         const auto run = [&](Path &path) {
-            // At 2x, advance the filters through the interpolated half sample
-            // first. Take the output on the original phase at both rates.
-            if (path.hq) path.tick({(lastInput_[0]+input[0])*.5, (lastInput_[1]+input[1])*.5});
-            return path.tick(input);
+            if (!path.hq) return path.tick(dry);
+            // Polyphase interpolation and decimation. Filter the EQ
+            // difference so a flat bank nulls exactly against delayed dry.
+            const auto middle = (cursor_ + delay / 2) % delay;
+            const Frame even = history_[middle];
+            Frame odd{}, result = path.listening ? Frame{} : dry;
+            for (std::size_t k = 0; k < delay; ++k) {
+                const auto at = (cursor_ + delay - k) % delay;
+                const auto prev = (at + delay - 1) % delay;
+                for (std::size_t c = 0; c < 2; ++c) {
+                    odd[c] += half_[k] * history_[at][c];
+                    result[c] += .5 * half_[k] * path.odd[prev][c];
+                }
+            }
+            const auto y0 = path.tick(even);
+            const auto y1 = path.tick(odd);
+            for (std::size_t c = 0; c < 2; ++c) {
+                result[c] += .5 * path.even[middle][c];
+                path.even[cursor_][c] = path.listening ? y0[c] : y0[c] - even[c];
+                path.odd[cursor_][c] = path.listening ? y1[c] : y1[c] - odd[c];
+            }
+            return result;
         };
         auto out = run(current_);
         if (fade_ < 1) {
@@ -222,7 +255,7 @@ void EqEight::process(const float *l, const float *r, float *ol, float *orr,
                 out[c] = old[c] + fade_ * (out[c]-old[c]);
             if (fade_ == 1 && dirty_) update(false);
         }
-        lastInput_ = input;
+        cursor_ = (cursor_ + 1) % delay;
         gain_ = targetGain + smooth * (gain_ - targetGain);
         ol[i] = static_cast<float>(out[0] * gain_);
         orr[i] = static_cast<float>(out[1] * gain_);

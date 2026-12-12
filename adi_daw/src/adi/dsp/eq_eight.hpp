@@ -12,6 +12,8 @@ class EqEight {
     EqEight() noexcept;
     void prepare(double) noexcept;
     void set(Param, double) noexcept;
+    // Combined group delay of both 129-tap half-band stages at 2x.
+    static constexpr std::size_t delay = 64;
     int latency() const noexcept;
     static constexpr bool hasGain(Type type) noexcept {
         return type == LowShelf || type == Peak || type == HighShelf;
@@ -29,7 +31,9 @@ class EqEight {
         std::array<Section, 4> section;
         double wet = 0, targetWet = 0;
     };
+    using Frame = std::array<double, 2>;
     struct Path {
+        std::array<Frame, delay> odd{}, even{};
         std::array<std::array<Band, 8>, 2> bands{};
         double smooth = 0;
         int mode = 0, solo = -1;
@@ -38,7 +42,9 @@ class EqEight {
         std::array<double, 2> tick(std::array<double, 2> input) noexcept;
     };
     Path current_{}, previous_{};
-    std::array<double, 2> lastInput_{};
+    std::array<Frame, delay> history_{};
+    std::array<double, delay> half_{};
+    std::size_t cursor_ = 0;
     std::array<double, Count> p_{};
     double rate_ = 48000, gain_ = 1, fade_ = 1;
     bool dirty_ = true;

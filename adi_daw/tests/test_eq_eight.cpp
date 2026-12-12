@@ -89,6 +89,10 @@ double liveDefault(int id) {
     default: return .70710678;
     }
 }
+bool transparent(C& eq, const std::vector<float>& x) {
+    const auto y = render(eq, x);
+    return eq.latency() == 64 && std::equal(y.begin()+64, y.end(), x.begin());
+}
 void liveDefaults() {
     C eq;
     int wrong = 0;
@@ -101,7 +105,7 @@ void liveDefaults() {
     auto x = tone(1000, .1);
     C fresh;
     fresh.prepare(48000);
-    check(render(fresh, x) == x, "Live's default curve (all gains 0 dB) is bit-exact unity");
+    check(transparent(fresh, x), "Live's default curve (all gains 0 dB) is bit-exact unity");
 }
 void rapidModes() {
     C eq;
@@ -139,23 +143,41 @@ void liveEdits() {
                                   control == C::Audition ? 1 : 0;
             eq.set(control, target);
             run(12055, 2400);
-            const bool stable = eq.latency() == 0;
+            const bool stable = eq.latency() == 64;
             eq.set(control, control == 3 ? .1 : control == C::Scale ? 100 : control == C::HiQuality ? quality : 0);
             run(14455, 2400);
             double step = 0;
             for (std::size_t i=12055; i<16855; ++i)
                 step = std::max({step, std::abs(double(l[i])-l[i-1]), std::abs(double(r[i])-r[i-1])});
             std::printf("HQ %d control %d max step %.6f\n", quality, int(control), step);
-            check(stable && eq.latency() == 0 && step < (control == C::Scale ? .075 : .045),
+            check(stable && eq.latency() == 64 && step < (control == C::Scale ? .075 : .045),
                   "live edit keeps latency constant and avoids a discontinuity");
         }
     }
+}
+void highQualityResponse() {
+    auto db = [](C::Type type, double centre, double gain, double q, double hz) {
+        C eq;
+        eq.set(C::AdaptiveQ, 0);
+        eq.set(C::HiQuality, 1);
+        band(eq, 0, type, centre, gain, q);
+        eq.prepare(48000);
+        const double result = 20 * std::log10(bin(render(eq, tone(hz, .1)), hz) / .1);
+        std::printf("HQ type %d at %.0f Hz: %.3f dB\n", int(type), hz, result);
+        return result;
+    };
+    check(db(C::Notch, 18000, 0, 4, 18000) < -95, "18 kHz notch rejects its image");
+    check(db(C::LowCut48, 16000, 0, .70710678, 1000) < -100, "HQ low cut rejects the deep stopband");
+    check(db(C::LowCut48, 16000, 0, .70710678, 12000) < -22, "HQ low cut preserves its skirt");
+    for (double gain : {-12., 12.})
+        check(std::abs(db(C::Peak, 18000, gain, 2, 18000) - gain) < .05, "HQ peak centre gain");
+    check(db(C::HighShelf, 16000, 12, .70710678, 22000) > 9., "HQ keeps the upper shelf");
 }
 void measurements() {
     auto x = tone(1000, .1);
     C flat;
     flat.prepare(48000);
-    check(render(flat, x) == x, "zero-gain EQ is bit-exact unity");
+    check(transparent(flat, x), "zero-gain EQ is bit-exact unity");
     C peak;
     peak.set(C::AdaptiveQ, 0);
     band(peak, 0, C::Peak, 1000, 6);
@@ -170,7 +192,7 @@ void measurements() {
           "identical bands sum in dB");
     peak.set(C::Scale, 0);
     peak.prepare(48000);
-    check(render(peak, x) == x, "Scale zero neutralises gain bands");
+    check(transparent(peak, x), "Scale zero neutralises gain bands");
     auto magnitude = [&](int type, double hz) {
         C c;
         c.set(C::AdaptiveQ, 0);
@@ -258,7 +280,7 @@ void measurements() {
     controls.set(static_cast<C::Param>(0), 0);
     controls.set(static_cast<C::Param>(5), 0);
     controls.prepare(48000);
-    check(render(controls, x) == x, "disabled audition band leaves dry signal");
+    check(transparent(controls, x), "disabled audition band leaves dry signal");
     controls.set(C::Output, -6);
     controls.prepare(48000);
     check(std::abs(bin(render(controls, x), 1000) - .1 * std::pow(10., -6. / 20)) < 1e-5,
@@ -269,22 +291,25 @@ void measurements() {
     hq.prepare(48000);
     std::vector<float> impulse(128);
     impulse[0] = 1;
-    check(hq.latency() == 0 && render(hq, impulse) == impulse,
-          "flat HQ passes an impulse unchanged and on time");
-    check(render(hq, tone(20000, .1)) == tone(20000, .1), "flat HQ preserves the top end");
+    auto expected = impulse;
+    expected[0] = 0;
+    expected[64] = 1;
+    check(hq.latency() == 64 && render(hq, impulse) == expected,
+          "flat HQ is exactly the reported delay with no pre-echo");
+    check(transparent(hq, tone(20000, .1)), "flat HQ preserves the top end");
     band(hq, 0, C::Peak, 1000, 6);
     hq.prepare(48000);
     auto delayed = render(hq, impulse);
     const auto at = std::max_element(delayed.begin(), delayed.end()) - delayed.begin();
-    check(at == hq.latency() && at == 0, "non-flat HQ impulse stays on the original sample");
+    check(at == hq.latency() && at == 64, "non-flat HQ impulse aligns with the reported delay");
     check(std::abs(bin(render(hq, x), 1000) - .1 * std::pow(10., 6. / 20)) < .0002,
           "active HQ still applies the requested centre boost");
     hq.set(C::Scale, 0);
     (void)render(hq, x);
-    check(hq.latency() == 0 && render(hq, impulse) == impulse,
+    check(hq.latency() == 64 && transparent(hq, impulse),
           "settled flat HQ is transparent");
     band(hq, 0, C::LowCut12, 1000);
-    check(hq.latency() == 0, "a cut does not change HQ latency");
+    check(hq.latency() == 64, "a cut does not change HQ latency");
     C toggled;
     band(toggled, 0, C::Peak, 1000, 6);
     toggled.prepare(48000);
@@ -292,9 +317,9 @@ void measurements() {
     toggled.set(C::Scale, 0);
     toggled.set(C::HiQuality, 1);
     (void)render(toggled, x);
-    check(render(toggled, impulse) == impulse, "entering flat HQ settles to unity");
+    check(transparent(toggled, impulse), "entering flat HQ settles to unity");
     toggled.set(C::HiQuality, 0);
-    check(render(toggled, impulse) == impulse, "leaving flat HQ does not replay old native filter history");
+    check(transparent(toggled, impulse), "leaving flat HQ does not replay old native filter history");
     for (int quality : {0, 1}) {
         C base;
         band(base, 0, C::Peak, 1200, 9);
@@ -326,6 +351,7 @@ void measurements() {
 }
 } // namespace
 int main() {
+    highQualityResponse();
     liveDefaults();
     rapidModes();
     liveEdits();
