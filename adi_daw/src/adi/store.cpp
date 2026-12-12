@@ -1045,7 +1045,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
         err = store->synchronizedLocation() ? StoreError::SyncJournalUnavailable : StoreError::SqlError;
         return nullptr;
     }
-    if (major == kSchemaMajor && openedMinor == kSchemaMinor) {
+    if (major == kSchemaMajor && openedMinor <= kSchemaMinor) {
         try {
             upgradeBuiltinRanges(store->db(),effectiveReadOnly);
         } catch (const std::exception&) {

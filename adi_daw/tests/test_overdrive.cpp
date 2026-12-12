@@ -222,7 +222,12 @@ void oversampling() {
     check(folded < wanted * 1e-3, "the folded fifth harmonic stays 60 dB under the fundamental (base-rate shaping: 25 dB)");
 }
 } // namespace
+#include "control_sweep.hpp"
 int main() {
+    adi::test::sweepControls<C>("Overdrive.pd", [](C& d, C::Param p, std::size_t& warm, std::size_t& watch) {
+        (void)d;
+        (void)p;
+    }, check);
     liveControls();
     oversampling();
     measurements();

@@ -88,6 +88,8 @@ void Overdrive::prepare(double rate) noexcept {
     rate_ = std::isfinite(rate) ? std::clamp(rate, 8000., 384000.) : 48000.;
     lane_ = {};
     p_ = target_;
+    bandFade_ = 0;
+    bandLength_ = static_cast<int>(rate_ * .005);
     smooth_ = std::exp(-1. / (.005 * rate_));
     envelope_ = std::exp(-1. / (.02 * rate_));
     dc_ = std::exp(-2 * std::numbers::pi * 20 / rate_);
@@ -105,16 +107,32 @@ void Overdrive::process(const float *l, const float *r, float *ol, float *orr,
     const double g = std::tan(std::numbers::pi * 1600 / rate_);
     const double split = g / (1 + g);
     for (std::size_t i = 0; i < n; ++i) {
-        for (std::size_t p = 0; p < p_.size(); ++p) {
+        // A sweep across the carrier can be much louder than either
+        // endpoint. Crossfade stationary bands instead of sweeping poles.
+        if (!bandFade_ && (p_[Frequency] != target_[Frequency] || p_[Bandwidth] != target_[Bandwidth])) {
+            bandFade_ = bandLength_;
+            for (auto& lane : lane_) {
+                lane.oldBand = lane.bandpass;
+                lane.bandpass = {};
+            }
+            previousFrequency_ = p_[Frequency];
+            previousWidth_ = p_[Bandwidth];
+            p_[Frequency] = target_[Frequency];
+            p_[Bandwidth] = target_[Bandwidth];
+        }
+        for (std::size_t p = Drive; p < p_.size(); ++p) {
             p_[p] = target_[p] + smooth_ * (p_[p] - target_[p]);
             if (std::abs(p_[p] - target_[p]) < 1e-12) {
                 p_[p] = target_[p];
             }
         }
-        const double omega = 2 * std::numbers::pi * std::min(p_[Frequency], rate_ * .45) / rate_;
-        const double alpha = std::sin(omega) * std::sinh(std::log(2.) * .5 * p_[Bandwidth]);
-        const double b0 = alpha / (1 + alpha), a1 = -2 * std::cos(omega) / (1 + alpha),
-                     a2 = (1 - alpha) / (1 + alpha);
+        const auto coefficients = [&](double hz, double width) {
+            const double w = 2 * std::numbers::pi * std::min(hz, rate_ * .45) / rate_;
+            const double a = std::sin(w) * std::sinh(std::log(2.) * .5 * width);
+            return std::array{a / (1 + a), -2 * std::cos(w) / (1 + a), (1 - a) / (1 + a)};
+        };
+        const auto current = coefficients(p_[Frequency], p_[Bandwidth]);
+        const auto old = bandFade_ ? coefficients(previousFrequency_, previousWidth_) : current;
         const double tilt = p_[Tone] / 50 - 1;
         const double lowGain = std::exp2(-std::max(0., tilt));
         const double highGain = lowGain * std::exp2(2 * tilt);
@@ -125,9 +143,15 @@ void Overdrive::process(const float *l, const float *r, float *ol, float *orr,
         for (std::size_t c = 0; c < 2; ++c) {
             auto &s = lane_[c];
             const double dry = std::isfinite(input[c]) ? input[c] : 0;
-            const double band = b0 * dry + s.z1;
-            s.z1 = clean(-a1 * band + s.z2);
-            s.z2 = clean(-b0 * dry - a2 * band);
+            const auto tick = [dry](auto& state, const auto& coeff) {
+                const auto [b0, a1, a2] = coeff;
+                const double y = b0 * dry + state[0];
+                state[0] = clean(-a1 * y + state[1]);
+                state[1] = clean(-b0 * dry - a2 * y);
+                return y;
+            };
+            double band = tick(s.bandpass, current);
+            if (bandFade_) band += (tick(s.oldBand, old) - band) * bandFade_ / bandLength_;
             // 4x around the shaper: polyphase interpolation of the band signal,
             // the shaper at the 4x rate, decimation at phase 0.
             const auto &h = resamplingFilter();
@@ -165,6 +189,7 @@ void Overdrive::process(const float *l, const float *r, float *ol, float *orr,
             s.dryAt = (s.dryAt + 1) % s.dry.size();
             output[c][i] = static_cast<float>(late + mix * (wet * gain - late));
         }
+        if (bandFade_) --bandFade_;
     }
 }
 } // namespace adi::dsp

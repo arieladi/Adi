@@ -505,12 +505,20 @@ void checkReopenedBuiltin(const std::string& name, std::initializer_list<OldPara
         slice.exec();
         break;
     }
+    // Last minor before fade metadata. A read-only open must apply
+    // range translation only on this connection.
+    p.store->db().exec("PRAGMA user_version=1023");
     p.store.reset();
     StoreError readError{};
     p.store = Store::open(p.temp.path() / "p.adi", readError, true);
     check(p.store && p.store->db().execAndGet("SELECT version FROM plugin_refs").getInt() == expectedVersion &&
           p.store->db().execAndGet("SELECT version FROM main.plugin_refs").getInt() == 1,
           name + " read-only open leaves the file unchanged");
+    p.store.reset();
+    {
+        SQLite::Database file((p.temp.path() / "p.adi").string(), SQLite::OPEN_READWRITE);
+        file.exec("PRAGMA user_version=" + std::to_string(kUserVersion));
+    }
     for (int pass = 0; pass < 2; ++pass) {
         p.store.reset();
         StoreError error{};
