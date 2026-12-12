@@ -29,16 +29,21 @@ class EqEight {
         std::array<Section, 4> section;
         double wet = 0, targetWet = 0;
     };
-    std::array<std::array<Band, 8>, 2> bands_{};
+    struct Path {
+        std::array<std::array<Band, 8>, 2> bands{};
+        double smooth = 0;
+        int mode = 0, solo = -1;
+        bool hq = false, listening = false;
+        double channel(double x, std::size_t c) noexcept;
+        std::array<double, 2> tick(std::array<double, 2> input) noexcept;
+    };
+    Path current_{}, previous_{};
+    std::array<double, 2> lastInput_{};
     std::array<double, Count> p_{};
-    std::array<double, 33> fir_{};
-    std::array<std::array<double, 33>, 2> up_{}, down_{};
-    std::size_t firPos_ = 0;
-    double rate_ = 48000, smooth_ = 0, gain_ = 1;
-    bool dirty_ = true, oversampling_ = false, flatHq_ = false;
+    double rate_ = 48000, gain_ = 1, fade_ = 1;
+    bool dirty_ = true;
     // Return the selected band's parameter offset, or p_.size() when inactive.
     std::size_t auditionedBand() const noexcept;
     void update(bool instant) noexcept;
-    double channel(double, std::size_t) noexcept;
 };
 } // namespace adi::dsp

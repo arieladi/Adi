@@ -180,11 +180,11 @@ void run() {
     engine.sendParameter(87, 1);
     block(); // DEV-09: a parameter reaches Pd in the next locked tick, before its block
     engine.requestLatencyReport();
-    check(latency.latencySamples() == 16, "2x latency reaches host");
+    check(latency.latencySamples() == 0, "2x stays on time at the host");
     engine.sendParameter(4, 0);
     block();
     engine.requestLatencyReport();
-    check(latency.latencySamples() == 0, "flat HQ withdraws latency from the host");
+    check(latency.latencySamples() == 0, "flat HQ keeps host latency unchanged");
     for (int id = 1; id <= 87; ++id)
         check(engine.sendParameter(id, 0), "all band and global controls route");
     block();
