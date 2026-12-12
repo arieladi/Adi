@@ -310,7 +310,60 @@ void spreadTracker() {
         check(std::abs(v.trackedHz() - 90) < 1, "and the spread tracker still finds 90 Hz");
     }
 }
+void liveControls() {
+    const auto tone1k = tone(1000);
+    V v;
+    setup(v);
+    const auto unity = bin(external(v, tone1k, tone1k), 1000);
+    v.set(V::Band1, 12);
+    v.prepare(48000);
+    check(std::abs(bin(external(v, tone1k, tone1k), 1000) / unity - std::pow(10., .6)) < 1e-5,
+          "a band can add 12 dB");
+    for (int option = 5; option <= 9; ++option) {
+        V bank;
+        bank.set(V::Bands, option);
+        bank.set(V::High, 4000);
+        bank.set(V::Carrier, 2);
+        const int last = 4 * (option + 1) - 1;
+        for (int i = 0; i < last; ++i)
+            bank.set(static_cast<V::Param>(V::Band1 + i), -60);
+        bank.prepare(48000);
+        auto high = tone(4000);
+        high.resize(4096);
+        const auto out = render(bank, high);
+        check(*std::max_element(out.begin(), out.end()) > .001f, "last band in each 24-40 bank sounds");
+    }
+    for (auto id : {V::Low, V::High, V::Formant, V::Bandwidth, V::Level}) {
+        V running;
+        running.set(V::Carrier, 2);
+        running.prepare(48000);
+        std::vector<float> signal(tone1k.begin(), tone1k.begin() + 4131);
+        (void)render(running, signal);
+        V changed = running;
+        changed.set(id, id == V::High ? 1500 : id == V::Low ? 650 : id == V::Bandwidth ? 20 : 12);
+        auto partitioned = changed;
+        signal.resize(512);
+        const auto ref = render(running, signal);
+        const auto moved = render(changed, signal);
+        check(std::abs(ref[0] - moved[0]) < 1e-6 && ref != moved,
+              "filter and level automation ramps from the prior sample settings");
+        check(render(partitioned, signal, 19) == moved, "Vocoder ramp is independent of block boundaries");
+    }
+    V pitch;
+    pitch.set(V::Carrier, 3);
+    pitch.prepare(48000);
+    const auto a = tone(440);
+    double largest = 0;
+    for (std::size_t i = 0; i < 12000; ++i) {
+        const auto before = pitch.trackedHz();
+        float left{}, right{};
+        pitch.process(&a[i], &a[i], &left, &right, 1);
+        largest = std::max(largest, std::abs(pitch.trackedHz() - before));
+    }
+    check(largest < 2 && std::abs(pitch.trackedHz() - 440) < 2, "pitch carrier glides to a new reading");
+}
 int main() {
+    liveControls();
     spreadTracker();
     measurements();
     routing();

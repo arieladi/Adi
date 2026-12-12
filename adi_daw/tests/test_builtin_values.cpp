@@ -129,6 +129,14 @@ void testSetParamHonoursRealWhereItIsTrue() {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("adi_builtin_value_tests -- DF-E37 (c)\n");
+    const auto vocoder = declare("#N canvas 0 0 100 100 12;\n"
+        "#X obj 0 0 adi.param \\$0 12 0 9 4 - menu Bands 4 8 12 16 20 24 28 32 36 40;\n"
+        "#X obj 0 0 adi.param \\$0 25 -60 12 0 dB lin Band1;\n");
+    Payload old = {{"uid", "org.adidaw.builtin.vocoder"}, {"params", {{"12", 1.}, {"25", .8}}}};
+    std::vector<std::pair<std::size_t, float>> restored;
+    check(vocoder.size() == 2 && bv::read(old, vocoder, restored) &&
+          valueAfter(restored, vocoder, 0) == 4 && std::abs(valueAfter(restored, vocoder, 1) + 12.) < 1e-5,
+          "old Vocoder positions restore 20 bands and -12 dB");
     testARangeChangeKeepsTheValue();
     testSetParamHonoursRealWhereItIsTrue();
     std::printf("\n%s -- %d checks, %d failure(s)\n", failures ? "FAILED" : "PASS", checks, failures);

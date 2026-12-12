@@ -169,6 +169,7 @@ public:
                                                            : parameterNumber(text, declaration.unit);
         return {true, value ? std::optional{normalized(declaration, *value)} : std::nullopt};
     }
+    auto vocoderMeters() const noexcept { return native_->vocoderMeters(); }
     ReactivationGate& gateForTesting()noexcept{return gate_;}
     void prepare(double rate,std::int32_t frames)override {
         if(prepared_ && rate==rate_ && frames==frames_)return;
@@ -431,6 +432,12 @@ ReactivationGate* detail::builtinGateForTesting([[maybe_unused]] DeviceInstance&
     if(auto* builtin=dynamic_cast<BuiltinDevice*>(&instance))return &builtin->gateForTesting();
 #endif
     return nullptr;
+}
+std::shared_ptr<const VocoderMeters> builtinVocoderMeters(const DeviceInstance& instance) noexcept {
+#if ADI_WITH_PD
+    if (const auto* builtin = dynamic_cast<const BuiltinDevice*>(&instance)) return builtin->vocoderMeters();
+#endif
+    return {};
 }
 std::unique_ptr<DeviceInstance> makeBuiltinDevice(const engine::DeviceRequest& request,std::string& error) {
     try {

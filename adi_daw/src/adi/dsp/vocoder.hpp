@@ -78,6 +78,7 @@ class Vocoder {
         Band18,
         Band19,
         Band20,
+        Band40 = Band1 + 39,
         Count
     };
     Vocoder() noexcept;
@@ -100,14 +101,20 @@ class Vocoder {
 
   private:
     void update() noexcept;
+    void advanceRamp() noexcept;
+    std::array<VocoderBand, 40> modTarget_{}, carrierTarget_{};
+    std::array<double, 40> gainTarget_{};
+    double levelTarget_ = 1, pitchTarget_ = 220, pitchStep_ = 0;
+    int rampLeft_ = 0;
+    bool started_ = false;
     void track(double input) noexcept;
     void scan(std::size_t lags) noexcept;
     double correlation(std::size_t lag) noexcept;
     double random() noexcept;
     std::array<double, Count> p_{};
-    std::array<std::array<VocoderBand, 20>, 2> mod_{}, carrier_{};
-    std::array<std::array<double, 20>, 2> envelopes_{}, carrierPower_{};
-    std::array<double, 20> gains_{};
+    std::array<std::array<VocoderBand, 40>, 2> mod_{}, carrier_{};
+    std::array<std::array<double, 40>, 2> envelopes_{}, carrierPower_{};
+    std::array<double, 40> gains_{};
     std::array<double, 1024> pitchBuffer_{};
     // The window a scan reads, oldest first, taken when the scan starts.
     std::array<double, 1024> window_{};

@@ -9,6 +9,8 @@ namespace adi::device {
 /// Compose with any external-format loader. The returned value owns its
 /// fallback; headless sessions/renders can use this without JUCE.
 [[nodiscard]] engine::DeviceLoader withBuiltinDevices(engine::DeviceLoader fallback={});
+struct VocoderMeters;
+std::shared_ptr<const VocoderMeters> builtinVocoderMeters(const DeviceInstance&) noexcept;
 class ReactivationGate;
 namespace detail {
 // Lets host tests keep a simulated audio call admitted during a rebuild.

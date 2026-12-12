@@ -3,6 +3,7 @@
 
 #include "../ui_builtin_cards.hpp"
 #include "../ui_look.hpp"
+#include "adi/pd_builtins/native_devices.hpp"
 #include <algorithm>
 #include <cmath>
 
@@ -16,7 +17,7 @@ inline constexpr Control vocoderControls[] = {
     {"15", {386, 132, 99, 296}, Style::Knob, "Width"},
     {"24", {489, 124, 111, 313}, Style::Knob, "Dry / Wet"},
     {"1", {263, 499, 347, 73}, Style::Choices, {}, vocoderCarrierChoices},
-    {"12", {702, 499, 277, 73}, Style::Choices},
+    {"12", {629, 499, 350, 73}, Style::Menu, "Bands"},
     {"20", {22, 681, 101, 221}, Style::Mod, "Attack"},
     {"21", {144, 681, 101, 221}, Style::Mod, "Release"},
     {"13", {265, 681, 101, 221}, Style::Knob, "Low"},
@@ -32,14 +33,14 @@ inline constexpr Control vocoderControls[] = {
 };
 
 inline int vocoderBandCount(const DevicePanelData &data) noexcept {
-    return 4 * (1 + static_cast<int>(std::clamp(std::round(4. * value(data, "12", 1.)), 0., 4.)));
+    return 4 * (1 + static_cast<int>(std::clamp(std::round(9. * value(data, "12", 4. / 9.)), 0., 9.)));
 }
 
 inline constexpr float vocoderGraphInset = .045f;
 inline constexpr float vocoderGraphSpan = 1.f - 2.f * vocoderGraphInset;
 
 inline float vocoderBandPosition(const DevicePanelData &data, int band) noexcept {
-    return vocoderGraphInset + vocoderGraphSpan * static_cast<float>(value(data, numericId(25 + band), 1.));
+    return vocoderGraphInset + vocoderGraphSpan * static_cast<float>(value(data, numericId(25 + band), 60. / 72.));
 }
 
 inline std::size_t vocoderBandHandles(const DevicePanelData &data, const Selection &,
@@ -54,10 +55,23 @@ inline std::size_t vocoderBandHandles(const DevicePanelData &data, const Selecti
     return count;
 }
 
-inline double vocoderBandCurve(const DevicePanelData &data, const Selection &, double x) noexcept {
+inline void paintVocoderBands(juce::Graphics &graphics, juce::Rectangle<float> graph,
+                              const DevicePanelData &data, bool live) {
     const int bands = vocoderBandCount(data);
-    const auto band = std::clamp(static_cast<int>(x * bands), 0, bands - 1);
-    return vocoderBandPosition(data, band);
+    const auto width = graph.getWidth() / static_cast<float>(bands);
+    for (int b = 0; b < bands; ++b) {
+        const auto x = graph.getX() + width * static_cast<float>(b);
+        const auto bar = graph.withX(x).withWidth(width).reduced(.5f, 0.f);
+        if (live && data.vocoderMeters) {
+            const float power = data.vocoderMeters->power[static_cast<std::size_t>(b)].load(std::memory_order_relaxed);
+            const float level = std::clamp((10.f * std::log10(std::max(power, 1.e-6f)) + 60.f) / 72.f, 0.f, 1.f);
+            graphics.setColour(look::textDim);
+            graphics.fillRect(bar.withTop(bar.getBottom() - bar.getHeight() * level));
+        }
+        graphics.setColour(look::text);
+        graphics.fillRect(bar.withY(bar.getBottom() - bar.getHeight() * vocoderBandPosition(data, b) - 1.f)
+                             .withHeight(2.f));
+    }
 }
 
 inline double vocoderBandDrag(std::string_view, const DevicePanelData &, const Selection &,
@@ -71,18 +85,13 @@ inline void drawVocoderGroups(juce::Graphics &graphics, juce::Rectangle<float> b
     graphics.drawHorizontalLine(juce::roundToInt(bounds.getY() + .607f * bounds.getHeight()),
                                 bounds.getX() + .021f * bounds.getWidth(),
                                 bounds.getX() + .98f * bounds.getWidth());
-    graphics.setColour(look::textDim);
-    graphics.setFont(look::font(8.f, true));
-    graphics.drawText("BANDS", juce::Rectangle<float>(bounds.getX() + .629f * bounds.getWidth(),
-                      bounds.getY() + .499f * bounds.getHeight(), .071f * bounds.getWidth(),
-                      .073f * bounds.getHeight()), juce::Justification::centredLeft);
 }
 
 inline constexpr Profile vocoder{
     .uid = "org.adidaw.builtin.vocoder",
     .face = {.width = 520, .controls = vocoderControls, .graph = {629, 45, 349, 421},
              .meter = {24, 73, 27, 401}, .decoration = {0, 0, 1000, 1000}},
-    .curve = vocoderBandCurve,
+    .signal = Signal::None,
     .handles = vocoderBandHandles,
     .dragValue = vocoderBandDrag,
     .existingOpenedView = true,

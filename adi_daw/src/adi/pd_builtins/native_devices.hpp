@@ -3,6 +3,8 @@
 
 #include "adi/engine/graph.hpp"
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string_view>
@@ -24,6 +26,12 @@ struct PdTransport {
     double ticksInQuarter = 0.0;
 };
 
+// One independent value per bar. Only the owner thread takes a shared pointer.
+struct VocoderMeters {
+    static_assert(std::atomic<float>::is_always_lock_free);
+    std::array<std::atomic<float>, 40> power{};
+};
+
 // ADR-0203 d4: a shipped canvas can use the same native core as its compiled
 // Pd external, without introducing a second 64-sample scheduler. Construction
 // and prepare are off-thread; every other method is serialized on the audio
@@ -31,6 +39,7 @@ struct PdTransport {
 class NativePdDevice {
   public:
     virtual ~NativePdDevice() = default;
+    virtual std::shared_ptr<const VocoderMeters> vocoderMeters() const noexcept { return {}; }
     virtual void prepare(double sampleRate, int maxFrames) = 0;
     virtual void process(const engine::NodeIo&, const PdTransport* fallback = nullptr) noexcept = 0;
     virtual bool sendParameter(int id, float value) noexcept = 0;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "parameter_feed.hpp"
+#include "juce/builtin_host.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/engine/param_ops.hpp"
 #include <algorithm>
@@ -162,6 +163,8 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
             data.activatorAvailable = session.deviceActivatorAvailable(row.id);
             if (data.activatorAvailable)
                 data.playingEnabled = session.deviceActivatorPlaying(row.id);
+            if (data.available && data.uid == "org.adidaw.builtin.vocoder")
+                data.vocoderMeters = device::builtinVocoderMeters(*instance);
             data.latency = data.available ? instance->latencySamples() : 0;
             data.sidechainChannels = data.available ? instance->sidechainInputChannels() : 0;
             if (data.available)

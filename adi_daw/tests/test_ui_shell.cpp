@@ -12,6 +12,7 @@
 #include "../src/juce/ui_export_advanced.hpp"
 #include "../src/juce/ui_controls.hpp"
 #include "../src/juce/ui_builtin_cards.hpp"
+#include "../src/juce/builtin_cards/vocoder.hpp"
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
@@ -28947,6 +28948,26 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
     if (!document) return;
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "builtin-panel");
+
+    DevicePanelData vocoderData;
+    vocoderData.records.push_back({.id = "12", .name = "Bands", .playing = 1., .text = "40"});
+    auto meters = std::make_shared<device::VocoderMeters>();
+    vocoderData.vocoderMeters = meters;
+    std::array<builtin_card::Handle, 40> handles{};
+    check(builtin_card::vocoderBandHandles(vocoderData, {}, handles) == 40 &&
+              handles.back().yParameter == "64" &&
+              std::abs(builtin_card::vocoderBandDrag("64", vocoderData, {}, handles.back().y) - 60. / 72.) < 1.e-6,
+          "Vocoder: the last bar controls band 40 and starts at unity below +12 dB");
+    const auto barPixel = [&](bool live) {
+        juce::Image graph(juce::Image::ARGB, 400, 100, true);
+        juce::Graphics graphics(graph);
+        builtin_card::paintVocoderBands(graphics, graph.getBounds().toFloat(), vocoderData, live);
+        return graph.getPixelAt(395, 60);
+    };
+    const auto silent = barPixel(true);
+    meters->power[39].store(.1f);
+    check(barPixel(true) != silent && barPixel(false) == silent,
+          "Vocoder: the last meter responds to the live envelope and clears when stopped");
 
     DevicePanelData hosted;
     hosted.id = 17;
