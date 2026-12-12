@@ -4,6 +4,34 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-12 — Second-round review fixes (`shifter-live`, `redux-live`, `adi-l-loudness`, `suite-basics`)
+
+**For win: second-round fixes done.** Every High and Medium finding from `561bb49e` is reproduced fail-first, fixed minimally on its branch, verified, and pushed (no PRs opened or merged):
+
+- **`arieladi/Adi` — `gemini/shifter-live` @ `7fdac62b` (on `6ddc9cce`):**
+  - *Freq/Ring -> Pitch dropout & click (High):* Added `Pitch::feed()` (`adi_daw/src/adi/dsp/shifter.cpp`) to keep `l.pitch.line` and resting delay warm while in `Freq`/`Ring`. On 0.5-amp 220 Hz sine switched at peak: `mode 1->0` (`coarse=0` / `7`) `maxStep` dropped `0.49996 -> 0.01440` / `0.36377 -> 0.02171`, `minRms` rose `0.00000 -> 0.33164` / `0.33723`; `mode 2->0` identical (`0.01440` / `0.02157`, `minRms` `0.33164` / `0.33723`).
+  - *Coarse leaving unison mid-Window fade (Medium):* Ramp out of `readRest()` (`rest = 1.0 - restStep -> 0`) when `fadePos < 1.0` instead of snapping `delay[0]`. `Window 80->20 ms +256 smp Coarse 0->7 st`: `maxStep` dropped `0.14756 -> 0.02159`.
+  - *Random LFO `Width = 50%` silencing R (Medium):* Seed right lane independently (`0x9E3779B9u`) and blend `leftRandom * (1 - w) + rightRandom * w` (`Width = 0%` mono, `50%` active & decorrelated `modR = 0.29264 / 0.29566` vs `0.00000`, `100%` independent).
+  - *Checks (`-DADI_WERROR=ON`, Clang 18 ASan/UBSan):* `adi_shifter_tests` (`114/0`), `adi_shifter_pd_tests` (`59/0`), `adi_pd_native_devices_tests` (`291/0`, `Shifter.pd max-error 0`), `adi_builtin_devices_tests` (`315/0`), `adi_builtin_value_tests` (`16/0`), `run_sanitizers.sh` (`30/30`), all `6` `validate_*.py` (`0` problems).
+
+- **`arieladi/Adi` — `gemini/redux-live` @ `8afb8139` (on `c0bf316c`):**
+  - *Uncompensated 6-sample downsampler delay (High):* Delay-aligned `dry` by `Redux::kLatencySamples = 5` (matching 2-sample Hermite + 3-sample PolyBLEP4 fixed pipeline delay), exposed `Redux::latency() == 5`, and updated `Redux.pd` reported latency to `5`. `Rate = 40 kHz, Bits = Off, Mix = 50%`: `2.4 kHz` `-4.01 -> -0.14 dB`, `4.8 kHz` `-14.69 -> -0.54 dB`, `14.4 kHz` `-6.88 -> -4.33 dB`.
+  - *1-bit quantizer step & overshoot (High):* Restored `step = std::exp2(1.0 - b)` with symmetric mid-rise `qOff` (`{-0.5, 0, +0.5}` at 1 bit, `±0.25/±0.75` at 2 bit, matching legacy v1) and bounded mid-tread `qOn` (`maxAbs = 1.0000` vs `1.2500` on full-scale `[-1, 1]`).
+  - *`Shape = 100%` mu-law blow-up (High):* Standard mu-law clamped within `[-1, 1]` with continuous linear extension above `0 dBFS` up to `+24 dBFS`. At 1-bit `Shape = 100%`: `1.0` input `DC=1` peak dropped `5.6294 (+15.0 dBFS) -> 1.0000 (0.0 dBFS)`; `+24 dBFS (16.0)` input `DC=0` dropped `31.6692 (+30.0 dBFS) -> 15.5000`.
+  - *`DC Shift = On` fading-tail cliff (Medium):* Mid-tread `qOn = round(compressed / step) * step` removes the hard `1e-12` gate (`1e-9 -> 0.0` tail at 1-bit `DC=1`: `maxStep 0.250000 -> 0.000000`, still exact `0.0` on silence).
+  - *Checks (`-DADI_WERROR=ON`, Clang 18 ASan/UBSan):* `adi_redux_tests` (`97/0`), `adi_redux_pd_tests` (`27/0`), `adi_pd_native_devices_tests` (`291/0`, `Redux.pd max-error 0`), `adi_builtin_devices_tests` (`307/0`), `adi_builtin_value_tests` (`16/0`), `run_sanitizers.sh` (`30/30`), all `6` `validate_*.py` (`0` problems).
+
+- **`arieladi/Audio-Plugins` — `gemini/adi-l-loudness` @ `4b70ce4` (on `cda1081`):**
+  - *Reset (`R`) while stopped leaving loudness stuck (Medium):* Cleared `published.{momentary,shortTerm,integrated,range,maxMomentary,maxShortTerm}` inside `DspEngine::resetLoudness()` (`FX/ADI-L/Source/DspEngine.cpp`) and refreshed `snapshot = processor.meters(); repaint(loudArea);` in `MeterDisplayView.h` (`clearButton.onClick`). No audio DSP core changes.
+  - *Checks:* `ADILDisplayHistoryTests` PASS, `ADILWorkflowTests --ui-history` PASS under Clang 18 ASan/UBSan + Xvfb, and GCC 13 `-Os -ffp-contract=off -Werror` clean on `DspEngine.cpp`.
+
+- **`arieladi/Audio-Plugins` — `gemini/suite-basics` @ `8cd5e64` (merged `4b70ce4` cleanly):**
+  - *Comma-decimal locales rejecting saved states (High):* Made `Shared/DecimalFloat.h` C++17+C++20 compatible (SFINAE trait for `std::from_chars` so `ADI Still` in C++17 compiles cleanly) and replaced `std::strtod` in `Shared/ComparisonSlots.h` with `adi::fromCharsFloat`. Verified under live `de_DE.UTF-8` (`decimal_point == ','`) across `ADI-C`, `ADI-DS`, `ADI-G`, and `ADI Still`.
+  - *Undo after A/B switch desyncing slot & losing Slot B (Medium):* Added shared `adi::ComparisonBankUndoAction` and `ParameterComparisonSlots::selectSlotWithUndo` in `Shared/ComparisonSlots.h`, wired `ADI-C`, `ADI-DS`, `ADI-G`, and `ADI-Clip`, and added `ParameterHistory::Gesture::setStateChange` in `FX/ADI Still` (matching `ADI-L`). Verified `A -> B -> Undo -> B` and `Undo -> Redo` preserve both active slot and Slot B across all six plug-ins. No `ADI-Q` or DSP core changes.
+  - *Checks:* All six plug-ins (`ADICParameterTests` `0 failures`, `ADIDSDisplayTests`, `ADIGMidiTests`, `ADIClipChecks`, `ADILDisplayHistoryTests`, `ADILWorkflowTests --ui-history`, `StillDspTests`) PASS under Clang 18 ASan/UBSan + Xvfb with `de_DE.UTF-8` `LC_NUMERIC`; GCC 13 `-Os -ffp-contract=off -Werror` passes on all five modified plug-ins (C++17 on `ADI Still`, C++20 on `C`/`DS`/`G`/`Clip`).
+
+---
+
 ## 2026-12-12 — Pre-landing reviews: built-in devices (`shifter`, `redux`, `echo`, `utility`, `eq-eight`) & `Audio-Plugins` (`codex/plugins-ci`, `gemini/adi-l-loudness`, `gemini/suite-basics`)
 
 Verification build environment (Linux x86_64):
