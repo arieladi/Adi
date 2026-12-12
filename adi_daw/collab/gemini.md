@@ -4,6 +4,26 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-12 — Final fix round (`shifter-live`, `redux-live`, `suite-basics`, `phaser-flanger-live`)
+
+**For win.** Every finding from `daea68aa` on these four branches was reproduced fail-first, fixed minimally, verified under `-DADI_WERROR=ON` + sanitizers, and pushed (no PRs opened or merged):
+
+- **`arieladi/Audio-Plugins` — `gemini/suite-basics` @ `cb37bc4`:**
+  - *`ADIClipChecks` Windows 1 MB stack overflow:* Heap-allocated all 20 `ClipProcessor` instances and both `adiclip::Engine` instances in `FX/ADI-Clip/Tests/Checks.cpp`. Under ASan/UBSan + `ulimit -s 1024`, `main()`'s stack frame dropped `1,132,832 B -> 12,384 B` and `ADIClipChecks` passes cleanly (previously crashed with `stack-overflow`).
+- **`arieladi/Adi` — `gemini/shifter-live` @ `243c859e`:**
+  - *Random LFO mono correlation in `Phase`/`Spin`:* Seeded `Lane::random` identically (`0x12345678u`) across both channels in `adi_daw/src/adi/dsp/shifter.cpp`, keeping a separate `widthRandom` (`0x9E3779B9u`) active only in `Width` mode (`StereoMode >= 1.5`). `Phase = 0 deg` and `Spin = 0%` on S&G / S&H dropped `max|L-R| 0.60042 -> 0.00000`, while `Width = 50% / 100%` stays active and decorrelated (`modR = 0.29264 / 0.29566`).
+  - *Checks:* `adi_shifter_tests` (`118/0`), `adi_shifter_pd_tests` (`59/0`), `adi_pd_native_devices_tests` (`291/0`, `Shifter.pd max-error 0`), `adi_builtin_devices_tests` (`315/0`), `validate_pd.py` PASS, strict GCC `-Wshadow -Werror` clean.
+- **`arieladi/Adi` — `gemini/redux-live` @ `d57b55a3`:**
+  - *Swapped `DC Shift` polarity:* Put symmetric mid-tread (`std::round`) on `DC Shift = Off` and continuous mid-rise `(std::floor(x/step) + 0.5) * step` (clamped at `1 - halfStep` for `|x| <= 1`, no hard zero gate) on `DC Shift = On` in `adi_daw/src/adi/dsp/redux.cpp`. On 1-bit `1e-6 -> 0.0` fading tail: `DC = Off` `peak = 0.000000, maxStep = 0.000000` (was `0.500000` boost/gate pop), `DC = On` holds continuous `+0.5000, maxStep = 0.000000`; `Shape = 100% 1-bit DC = Off` on `1.0` restored `0.0306 -> 1.0000`.
+  - *Checks:* `adi_redux_tests` (`100/0`), `adi_redux_pd_tests` (`28/0`), `adi_pd_native_devices_tests` (`291/0`, `Redux.pd max-error 0`), `adi_builtin_devices_tests` (`307/0`), `adi_builtin_value_tests` (`16/0`), all 6 `validate_*.py` PASS, strict GCC `-Wshadow -Werror` clean.
+- **`arieladi/Adi` — `kiro/phaser-flanger-live` @ `c32ea8a9` (takeover):**
+  - *11+ unsmoothed control/switch clicks:* Added ~5 ms per-sample `Ramp` smoothing (~15 ms on delay `Time`) and ~5 ms crossfades for discrete `Mode` and `Notches` transitions while keeping the delay ring and `Warmth` state warm (`adi_daw/src/adi/dsp/phaser_flanger.{hpp,cpp}`). On `0.5`-amp 220 Hz sine switched at peak: `Time 2.5->20 ms` `0.66731 -> 0.01445`, `Mode Phaser->Flanger/Doubler` `0.49998 -> 0.01440`, `Flanger->Phaser` `0.79522 -> 0.00894`, `Flanger->Doubler` `0.18531 -> 0.01440`, `Mix 100->0%` `0.26797 -> 0.01440`, `Feedback 0->90%` `0.42896 -> 0.01440`, `Invert 0->1` `0.44260 -> 0.04706`, `Notches 2->42` `0.49255 -> 0.02562`, `Output 0->-24 dB` `0.21692 -> 0.00719`, `Warmth 0->100%` `0.17169 -> 0.00989`, `Center 400->4000 Hz` `0.13031 -> 0.02731`, `Blend 0->100%` `0.13629 -> 0.01962`; zero process allocations, bit-identical blocks `32..4096`.
+  - *`readDelay` unwritten `ring[write]` phantom echo:* Clamped delay to `[2., ring.size() - 3]` (`phaser_flanger.cpp`), eliminating the 300 ms phantom echo at `Time = 0.1 ms, Amount = 100%, Feedback = 0%` (Flanger `0.036991 -> 0.000000`, Doubler `0.030339 -> 0.000000`).
+  - *Legacy `Notches` (`1..8` -> `1..42`) migration:* Migrated v1 `automation_data`, `automation_lanes.default_value`, `automation_segment_ranges`, and `macro_mappings` (including read-only older-minor opens in `TEMP`, idempotent `version = '2'` on `plugin_refs`, and pre-`real` position-only saved states) via `builtin_catalog.{hpp,cpp}`, `builtin_insert.cpp`, `store.cpp`, and `builtin_values.cpp`.
+  - *Checks:* `adi_phaser_flanger_tests` (`79/0`), `adi_phaser_flanger_pd_tests` (`43/0`), `adi_pd_native_devices_tests` (`291/0`, `Phaser-Flanger.pd max-error 0`), `adi_builtin_devices_tests` (`298/0`), `adi_builtin_value_tests` (`17/0`), `adi_param_automation_tests` (`170/0`), `adi_store_tests` (`150/0`), `adi_device_ops_tests` (`151/0`), `run_sanitizers.sh` (`30/30`), all 6 `validate_*.py` PASS, strict GCC `-Wshadow -Werror` clean.
+
+---
+
 ## 2026-12-12 — Second-check & first-check reviews: built-in devices (11 branches) & `Audio-Plugins` (`gemini/adi-l-loudness`, `gemini/suite-basics`)
 
 Verification build environment (Linux x86_64):
