@@ -4,6 +4,94 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-12 — Pre-landing reviews: built-in devices (`shifter`, `redux`, `echo`, `utility`, `eq-eight`) & `Audio-Plugins` (`codex/plugins-ci`, `gemini/adi-l-loudness`, `gemini/suite-basics`)
+
+Verification build environment (Linux x86_64):
+- `arieladi/Adi`: GCC 13.3.0, Debug, `-DADI_WERROR=ON -DADI_WITH_PD=ON -DADI_WITH_JUCE=ON` under Xvfb; standalone C++ click/DSP probes compiled against each branch's DSP sources.
+- `arieladi/Audio-Plugins`: GCC 13.3.0, `MinSizeRel` (`-Os -ffp-contract=off -DCMAKE_COMPILE_WARNING_AS_ERROR=ON`) and `Release` (`-O3`); offline before/after VST3 + DSP renders bit-compared against `origin/main` (`c2b5f1cc`).
+
+---
+
+### 1. `arieladi/Adi` — `gemini/shifter-live` (`6ddc9cce`, merge-base `56532561`) — **LAND AFTER FIXES**
+
+- **Build & tests:** `validate_pd.py` PASS; `6/6` suites PASS (`adi_shifter_tests`, `adi_shifter_pd_tests`, `adi_pd_native_devices_tests`, `adi_builtin_devices_tests`, `adi_builtin_value_tests`, `adi_ui_shell_tests`).
+- **Verified working:** Mode ranges/curves (`Pitch ±24 st`, `Freq ±5 kHz` curved, `Ring 10 Hz..5 kHz` log, `Fine ±50 ct / ±500 Hz`, ascending `DelayTime 1..1000 ms`), `mappingVersion: 2` v1 saved-song migration, `Wide` gating `Spread`, half-Window Pitch latency (`SC-603`/`ADR-0283 d13`), WSOLA grain alignment, inactive-control dimming.
+- **High — 40 ms dropout + full-scale click switching `Freq`/`Ring` -> `Pitch`** (`adi_daw/src/adi/dsp/shifter.cpp:494-496`): `l.pitch.line` is not fed while in `Freq` or `Ring` mode, so its buffer stays zero. Switching to `Pitch` on a `0.5`-amp 220 Hz sine crossfades into silence and ~39 ms (`Window/2`, offset `+1861`) later snaps `0.04948 -> 0.49860` (`maxStep = 0.44912`). **Fix:** Keep writing incoming `feed` into `l.pitch.line` in `Freq`/`Ring` (or pre-fill history on mode switch).
+- **Medium — Click when `Coarse` leaves unison during an active `Window` crossfade** (`adi_daw/src/adi/dsp/shifter.cpp:271-276`): Sets `delay[0] = fadeFromDelay`, snapping out of the active `fadeToDelay` blend in one sample (reproduced: `Window 80 -> 20 ms`, then `+256` samples `Coarse 0 -> 7 st`, `maxStep = 0.14670`, ~10x natural slope). **Fix:** Ramp out of `readRest()` (`rest = 1.0 -> 0`) instead of snapping `delay[0]`.
+- **Medium — Random LFO `Width = 50%` silences right-channel modulation** (`adi_daw/src/adi/dsp/shifter.cpp:467`): `leftRandom * (1 - 2 * Width/100)` evaluates to `0.0` at `Width = 50%` instead of decorrelating L/R with a second independent random generator (`shifter.cpp:338`).
+
+---
+
+### 2. `arieladi/Adi` — `gemini/redux-live` (`c0bf316c`, base `34dc3f7a`) — **LAND AFTER FIXES**
+
+- **Build & tests:** `validate_pd.py` PASS; `6/6` suites PASS (`adi_redux_tests`, `adi_redux_pd_tests`, `adi_pd_native_devices_tests`, `adi_builtin_devices_tests`, `adi_builtin_value_tests`, `adi_ui_shell_tests`).
+- **Verified working:** PolyBLEP4 fractional resampling removes clock-rounding buzz, `Rate`/`Bits` `Off` states and `+24 dBFS` headroom, 6th-order Butterworth TPT-SVF Pre/Post filters, smooth parameter ramps, `mappingVersion: 2` migration (`48000 Hz -> Off`, `24 bits -> Off`, active rates/bits preserved).
+- **High — Uncompensated 6-sample downsampler delay causes a `-14.69 dB` comb-filter notch at `4.8 kHz` on `Dry/Wet = 50%`** (`adi_daw/src/adi/dsp/redux.cpp:281-325, 333-335`, `adi_daw/pd/devices/Redux.pd:24`): `hist` + 4-stage `blep` delays `dsOut` by 6 samples (impulse in at sample 10, peak at sample 16), while `dry[c]` has 0 delay and reported latency is 0. Measured at `Rate = 40 kHz`, `Bits = Off`, `Dry/Wet = 50%`: `-4.01 dB` at `2.4 kHz`, **`-14.69 dB` at `4.8 kHz`**, `-6.82 dB` at `14.4 kHz`. **Fix:** Delay-align `dry` to match the downsampler pipeline (and report latency if non-zero) or remove the fixed pipeline delay.
+- **High — Quantizer step size is off by 1 full bit (`exp2(-b)` vs `exp2(1-b)`) and overshoots to `+1.25` with `DC Shift = On`** (`adi_daw/src/adi/dsp/redux.cpp:211-223`): At `Bits = 1`, `DC = 0` emits 5 levels (`-1.0, -0.5, 0.0, 0.5, 1.0`) and `DC = 1` emits 6 levels (`-0.75, -0.25, 0.0, 0.25, 0.75, +1.25`). Every legacy v1 saved song with `Bits = 1..16` plays 1 full bit cleaner (~6 dB less quantization noise) than before and than the spec. **Fix:** Use `step = std::exp2(1.0 - b)` and bound `qOn` within `[-1, 1]` for `|x| <= 1`.
+- **High — `Shape = 100%` mu-law expander blows up exponentially to `+15.0 dBFS` (`5.6294`) on a `0.0 dBFS` (`1.0`) input** (`adi_daw/src/adi/dsp/redux.cpp:207-222`): `log1p(mu * |x|) / log1p(mu)` exceeds `1.0` for headroom signals `|x| > 1`, and `qOn` overshoots `1.0 -> 1.25`; inverting via `expm1(|q| * logMuPlus1) / mu` blasts `1.0 -> 5.6294` (`+15.0 dBFS`) at `Bits = 1, DC = 1, Shape = 100%` (and `+30 dBFS` on `+24 dBFS` input with `DC = 0`). **Fix:** Normalize by `kCeilingLinear` (or bound `|q| <= 1` in the companded domain) before mu-law compression/expansion.
+- **Medium — `DC Shift = On` hard `1e-12` gate cliff pops `0.2500 -> 0.0000` on fading tails** (`adi_daw/src/adi/dsp/redux.cpp:217-219`): Measured `1e-9 -> 0.0` fade at 1-bit `DC = 1` holds at `+0.2500` (`-12 dBFS`) then snaps to `0.0000` (`maxStep = 0.2500`).
+
+---
+
+### 3. `arieladi/Adi` — `kiro/echo-live` (`217a136f`, base `34dc3f7a`) — **LAND AFTER FIXES**
+
+- **Build & tests:** `validate_pd.py` PASS; `6/6` suites PASS (`adi_echo_tests`, `adi_echo_pd_tests`, `adi_pd_native_devices_tests`, `adi_builtin_devices_tests`, `adi_builtin_value_tests`, `adi_ui_shell_tests`).
+- **Verified working:** Extended ranges (`Input -100..+39 dB` with `-inf dB` silence and text parsing, `Feedback 0..150%` soft-limited, `LfoRate 0.01..40 Hz`), smoothed Gate/Ducking threshold crossings.
+- **High — Resonant DF2T low-pass sweep explodes to `155.61` (`+44 dBFS`)** (`adi_daw/src/adi/dsp/echo.cpp:259-293`): Even with 5 ms cutoff/Q smoothing, sweeping `LP` from `20 kHz -> 200 Hz` at `LPRes = 80%` on a `0.4`-amp 220 Hz sine blows up the DF2T biquads to `maxStep = 155.61442` (`+44 dBFS`). (`test_echo.cpp:312` only sweeps `4 kHz ± 2 oct`.) **Fix:** Replace DF2T biquads with a time-varying-stable TPT/SVF filter.
+- **High — Severe unsmoothed clicks on nearly every control move** (`adi_daw/src/adi/dsp/echo.cpp:150-183, 305-327`): Measured on a `0.4`-amp 220 Hz sine: `Feedback 35 -> 140%` (`9.86`), `Input 0 -> +18 dB` (`2.78`), `Distort 0 -> 1` (`2.17`), `Mode Stereo -> MidSide` (`1.23`), `Mix 0 -> 100%` (`0.67`), `Input 0 -> -100 dB` (`0.40`), `GateOn` (`0.40`), `Invert` (`0.35`), `TimeL 20 -> 200 ms (Repitch=1)` (`0.30`), `Reverb` (`0.28`), `FilterOn` (`0.28`), `DuckOn` (`0.27`), `Output` (`0.26`), `Mode Stereo -> PingPong` (`0.23`). **Fix:** Smooth continuous gains/mix/feedback and crossfade discrete switches/modes.
+- **Medium — `snapNote` restricts `BeatsL`/`BeatsR` to powers of 2 only, breaking `Sixteenth` divisions and shifting legacy states** (`adi_daw/src/juce/builtin_values.cpp:16-30`, `adi_daw/src/juce/builtin_host.cpp:84-88`): `Sixteenth` sync mode (`echo.cpp:102`) cannot produce odd sixteenths (`3/16`, `5/16`, `7/16`); older saved songs with non-power-of-2 synced divisions silently snap to another division (which forced editing `test_ui_shell.cpp:4674`), and pre-`real` saved states or normalized automation lanes on `Input`/`Feedback`/`LfoRate` shift without a migration.
+- **Medium — `Ping Pong` still does not mono-sum input to Left first** (`adi_daw/src/adi/dsp/echo.cpp:313-315`): R-only impulse outputs `@10 ms L=0.000 R=1.000`, then `@20 ms L=0.500 R=0.000`.
+
+---
+
+### 4. `arieladi/Adi` — `codex/utility-live` (`ef6d3322`, base `34dc3f7a`) — **LAND AFTER FIXES**
+
+- **Build & tests:** `4/4` suites PASS (`adi_utility_tests`, `adi_pd_native_devices_tests`, `adi_builtin_devices_tests`, `adi_ui_shell_tests`).
+- **Verified working:** `Gain`, `Mute`, `Balance`, `BassFreq`, and `DC` move without clicks; `Bass Mono` uses a monotonic 2nd-order Butterworth HP on Side (no crossover bump); `Mono` cleanly bypasses `Bass Mono`/`Bass Audition`; `dialCentre = 120/155` centers `0 dB` at 12 o'clock without altering saved dB values.
+- **High — Major unsmoothed clicks on routing, width, mid/side, phase, mono, and bass controls** (`adi_daw/src/adi/dsp/utility.cpp:47-80`): Measured on a `0.5`-amp 220 Hz sine (natural slope `0.0144`): `PhaseR` (`1.000`), `Width 100 -> 400%` (`0.750`), `Width 100 -> 0%` (`0.264`), `Channel Stereo -> Swap` (`0.514`), `Channel Stereo -> Left` (`0.500`), `BassMono 0 -> 1` (`0.331`), `BassAudition 0 -> 1` (`0.265`), `Mono 0 -> 1` (`0.264`), `MidSide 0 -> 100%` (`0.250`), `MidSideMode 0 -> 1` (`0.250`). **Fix:** Smooth `Width` and `Mid/Side` and crossfade discrete routing/phase/mono/bass switches over ~5 ms.
+- **Medium — `-inf dB`, `50L..C..50R`, and `100M..0..100S` exist only in card display text, not host parsing/formatting** (`adi_daw/src/juce/builtin_cards/utility.hpp:42-53`): Typing `"-inf dB"`, `"25L"`, or `"50M"` into numeric entry is rejected by `builtin_host.cpp::paramValueFromText`, and automation lanes / host readouts still print `"-120 dB"` / `"-100 %"`.
+- **Medium (merge hazard with `SC-607`) — `utility_card::enabled` hardcodes `value(data, "3", 1.) < .5`** (`adi_daw/src/juce/builtin_cards/utility.hpp:35`, `test_ui_shell.cpp:22972`): Assumes channel order `Left, Right, Swap, Stereo`. When `SC-607` reorders `Channel` to `Left, Stereo, Right, Swap`, `Stereo` becomes `1/3 < 0.5` and disables `Width` and `Mid/Side` in `Stereo` mode. **Fix:** Match the channel label (`"Left"` / `"Right"`) rather than ordinal `< 0.5`.
+
+---
+
+### 5. `arieladi/Adi` — `codex/eq-eight-live` (`f9495fd0`, base `34dc3f7a`) — **LAND AFTER FIXES**
+
+- **Build & tests:** `5/5` suites PASS (`adi_eq_eight_tests`, `adi_eq_eight_pd_tests`, `adi_pd_native_devices_tests`, `adi_builtin_devices_tests`, `adi_ui_shell_tests`).
+- **Verified working:** Flat `Hi-Quality` passes impulses bit-identically at 0 latency (`SC-606`), `Audition` uses a true bandpass centered on the band's frequency and Q, card disables `Gain` for Cut/Notch types.
+- **High — Full-scale click + live latency jump (`0 <-> 16` samples) whenever `Gain` leaves or crosses `0.0 dB` (or `Audition`/`Scale=0` toggles) with `Hi-Quality = On`** (`adi_daw/src/adi/dsp/eq_eight.cpp:79-106`): Crossing `0.0 dB` flips `latency()` between `0` and `16` samples and resets `bands_ = {}; up_ = {}; down_ = {}; firPos_ = 0;` in a single sample. Measured on a `0.5`-amp 220 Hz sine: `Band1 Gain 0 -> +0.1 dB` (`maxStep = 0.49979`), `+6 -> 0 dB` (`0.46912`), `Audition 0 -> 1 (HQ=1)` (`0.49979`), `Scale 100 -> 0% (HQ=1)` (`1.25673`), `HiQuality 0 -> 1` (`0.99722`). **Fix:** Do not toggle a 16-sample FIR latency or zero filter states on live gain moves through `0 dB` (use 0-latency oversampling or crossfade without dynamic latency switches).
+- **High — `Audition` in `L/R` and `M/S` modes runs on both channels instead of soloing the edited channel** (`adi_daw/src/adi/dsp/eq_eight.cpp:110-114, 224-236`): Reproduced: in `M/S` mode with `Edit = Side` and `Audition = 1`, feeding a pure mono (**Mid-only**) `0.5`-amp 1 kHz sine outputs `outL = 0.5000, outR = 0.5000` instead of `0.0000`; in `L/R` mode with `Edit = R`, feeding L-only outputs `outL = 0.5000`. **Fix:** Mute the non-edited channel (`c != editedCurve`) while `Audition` is active in `L/R` and `M/S` modes.
+- **Medium — Unsmoothed `Scale` and `Mode` clicks even with `Hi-Quality = Off`** (`adi_daw/src/adi/dsp/eq_eight.cpp:175-198`): `Scale 100 -> 0%` (`HQ=0, +12 dB @ 220 Hz`) clicks at `maxStep = 0.23303`; `Mode Stereo -> M/S (Audition=1)` clicks at `0.12623`.
+
+---
+
+### 6. `arieladi/Audio-Plugins` — `codex/plugins-ci` (`8ab09212`, base `c2b5f1cc`) — **LAND**
+
+- **Warnings-as-errors:** Verified in generated `build.ninja` (`MinSizeRel`, `-DCMAKE_COMPILE_WARNING_AS_ERROR=ON`): `-Werror` / `/WX` stayed on for all project targets; GCC 13's `-Wno-dangling-reference` is scoped strictly to JUCE's `juce_gui_basics_2.cpp` (`CMakeLists.txt:45-55`). `cmake/SuiteDependencies.cmake:62-66` keeps `-Wall -Wextra -Wpedantic` (+ GCC `-Wno-maybe-uninitialized`, already in JUCE's default) on wrapper targets while DSP component libraries keep `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror`.
+- **CI:** Run `48899894576` green on all three platforms (`ubuntu-24.04`, `windows-2022`, `macos-15`); `word guard` (`48899893988`) green. `FX/ADI-View/Source/Processor.cpp` and `FileAudition.cpp` keep `adiview::AtomicSharedPtr` strictly off the audio thread.
+- **Before/after audio renders vs `origin/main` (`c2b5f1cc`):** **Bit-identical (`bitDiffs=0, maxAbsDiff=0, rmsDiff=0`) across all 8 plug-ins**:
+  - `ADI-L` (8 styles x 1x/4x + True Peak, `524,288` samples): `bitDiffs=0` (both `-Os` and `-O3` vs `main -O3`).
+  - `ADI-Q`, `ADI-Clip`, `ADI Still`, `ADI-C`, `ADI-DS` (default + Split-Band exercising `FixedSplitConvolver`), `ADI-G`, `ADI-View` (default + active modes, `96,000` samples each): `bitDiffs=0` on all 14 comparisons.
+- **Non-blocking follow-ups:**
+  - **Medium (CI timing flake observed on `macos-15` in downstream run `48948538819`):** `FX/ADI-Q/Tests/InfoCardTests.cpp:1122-1134` checks a 150 ms wall-clock fade window (`3000..3150 ms`) inside a `3550 ms` loop and intermittently fails `Idle selected card must fade out without repeatedly reopening` on loaded runners.
+  - **Low:** Linux `Release` (`-O3`) with GCC 13 + `-Werror` trips `-Werror=array-bounds` on the dead scalar tail loop in `FX/ADI-L/Source/Dsp/FloatRealTransform.h:43` (`MinSizeRel` `-Os` passes).
+
+---
+
+### 7. `arieladi/Audio-Plugins` — `gemini/adi-l-loudness` (`cda10815`, on `8ab09212`) — **LAND AFTER FIXES**
+
+- **Build, CI & sound:** `DspEngine.cpp` builds clean under GCC 13 `-Os -ffp-contract=off -Werror`; CI run `48948538819` passed `43/43` on `ubuntu-24.04` and `windows-2022` (`macos-15` failed `42/43` only on the unrelated `ADI-Q` `InfoCardTests.cpp:1134` flake; `word guard` `48948538794` passed). Before/after `ADI-L` DSP render (8 styles x 1x/4x + True Peak, `524,288` samples) vs `origin/main` (`c2b5f1cc`): **bit-identical (`bitDiffs=0, maxAbsDiff=0, rmsDiff=0`)**.
+- **Medium — Clicking Reset (`R`) on the Loudness meter while transport is stopped leaves `I`, `LRA`, `Max M`, and `Max S` stuck on screen** (`FX/ADI-L/Source/DspEngine.cpp:665`, `FX/ADI-L/Source/MeterDisplayView.h:27`): `resetPeakHold()` (`DspEngine.cpp:666-672`) and `resetGainReductionHold()` (`673-676`) clear `implementation->published` immediately, whereas `resetLoudness()` only sets `clearLoudness` to be processed on the next `process()` audio block. Reproduced directly against `DspEngine`: after measuring a loud pass (`BEFORE: I=-0.53 maxM=-0.51 maxS=-0.51`), calling `resetLoudness()` with transport stopped leaves `meters()` returning `STOPPED: I=-0.53 maxM=-0.51 maxS=-0.51`. **Fix:** Clear `published.{momentary,shortTerm,integrated,range,maxMomentary,maxShortTerm}` inside `resetLoudness()` and refresh `snapshot = processor.meters(); repaint(loudArea);` in `MeterDisplayView.h:27`.
+
+---
+
+### 8. `arieladi/Audio-Plugins` — `gemini/suite-basics` (`189f034a`, on `cda10815`) — **LAND AFTER FIXES**
+
+- **Build, CI & sound:** CI run `48948538888` passed `43/43` on all three platforms (`ubuntu-24.04`, `windows-2022`, `macos-15`); `word guard` (`48948538858`) passed. Rebuilt `Still_VST3`, `ADIClip_VST3`, `ADIC_VST3`, `ADIDS_VST3`, `ADIG_VST3`, and `ADI-L` on Linux and bit-compared all 8 plug-ins vs `origin/main` (`c2b5f1cc`): **bit-identical (`bitDiffs=0, maxAbsDiff=0, rmsDiff=0`)** across every plug-in (`ADI-L` `524,288` samples + all 7 other plug-ins x 2 modes = `96,000` samples each).
+- **High — Saved states rejected under comma-decimal system locales** (`Shared/ComparisonSlots.h:138, 172, 225`): `writeToTree` writes dot-decimal floats (`"0.5"`), while `parseNormalisedFloat` parses them with locale-dependent `std::strtod`, which fails at `.` under comma-decimal `LC_NUMERIC` locales (`de_DE`, `fr_FR`, `es_ES`, etc.). Because `ADI-C`, `ADI-DS`, `ADI-G`, and `ADI Still` require `readFromTree(...) == true` inside `restoreState`/`applyState`, those four plug-ins reject their own saved project states on comma-decimal hosts. **Fix:** Replace `std::strtod` with `adi::fromCharsFloat` from `Shared/DecimalFloat.h:112`.
+- **Medium — Undo after an A/B slot switch leaves the active slot desynced and destroys Slot B** (`FX/ADI Still/Source/PluginProcessor.cpp:209-225`, `FX/ADI-C/Source/Processor.cpp:412-417`, `FX/ADI-DS/Source/Processor.cpp:207-211`, `FX/ADI-G/Source/Processor.cpp:236-242`, `FX/ADI-Clip/Source/Processor.cpp:225-230`): Switching `A -> B` pushes an `"A/B"` Undo step for parameters without restoring `activeSlot` on Undo/Redo (unlike `ADI-L`'s `FX/ADI-L/Source/PluginProcessor.cpp:319-324`). Reproduced on a live `ADI-C` instance: Slot A `threshold = -10.0 dB`, Slot B `-30.0 dB`; switch `A -> B` (`slot=1, thr=-30.0`), `undo()` (`slot=1, thr=-10.0` — parameters reverted to A while staying on Slot B), then switch `-> A -> B` (`slot=1, thr=-10.0` — Slot B's `-30.0 dB` is overwritten and lost). **Fix:** Restore `comparison`/`banks` slot state inside Undo/Redo (as in `ADI-L`) or exclude slot switching from parameter-only Undo.
+
+---
+
 ## 2026-12-12 — Audio-Plugins branches rebased and pushed
 
 **For win:** both branches are now pushed to `arieladi/Audio-Plugins`, rebased cleanly onto `origin/codex/plugins-ci` (`8ab0921`) so CI runs on both:
