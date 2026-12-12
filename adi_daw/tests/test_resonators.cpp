@@ -127,6 +127,8 @@ void measurements() {
     check(std::abs(r.decaySeconds(0) - 2 * std::sqrt(2.)) < 1e-9, "lower pitch rings longer");
     r.set(R::Const, 1);
     r.process(impulse.data(), impulse.data(), scratch.data(), scratch.data(), 64);
+    for (int i = 0; i < 3; ++i)
+        r.process(impulse.data(), impulse.data(), scratch.data(), scratch.data(), 64);
     check(r.decaySeconds(0) == 2, "Const keeps decay independent of pitch");
     setup(r);
     r.set(R::Fine1, 50);
@@ -169,7 +171,8 @@ void measurements() {
     check(std::abs(bin(gain, 440) / bin(base, 440) - std::pow(10., .3)) < 1e-4,
           "wet output gain in dB");
     r.set(R::Mix, 0);
-    check(render(r, steady) == steady, "dry endpoint ignores wet gain");
+    const auto dry = render(r, steady);
+    check(std::equal(dry.begin()+240, dry.end(), steady.begin()+240), "dry endpoint ignores wet gain after 5 ms");
     for (int type = 0; type < 4; ++type) {
         setup(r);
         r.set(R::FilterOn, 1);
@@ -210,7 +213,9 @@ void routing() {
     check(energy(l) == 0 && energy(rr) > 1e-5, "I accepts right independently");
     r.set(R::On1, 0);
     r.process(in.data(), in.data(), l.data(), rr.data(), in.size());
-    check(energy(l) == 0 && energy(rr) == 0, "disabled voices produce no output");
+    check(std::all_of(l.begin()+240, l.end(), [](float x) { return x == 0; }) &&
+          std::all_of(rr.begin()+240, rr.end(), [](float x) { return x == 0; }),
+          "disabled voices produce no output after 5 ms");
 }
 void partitions() {
     auto in = tone(173);
@@ -310,7 +315,13 @@ void liveControls() {
     }
 }
 } // namespace
+#include "control_sweep.hpp"
 int main() {
+    adi::test::sweepControls<R>("Resonators.pd", [](R& d, R::Param p, std::size_t& warm, std::size_t& watch) {
+        if (p == R::FilterType || p == R::Frequency) d.set(R::FilterOn, 1);
+        if (p != R::Frequency) d.set(R::Frequency, 250);
+        warm = 24000;
+    }, check);
     liveControls();
     measurements();
     routing();

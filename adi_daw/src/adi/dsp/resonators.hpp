@@ -87,13 +87,14 @@ class Resonators {
         std::array<Lane, 2> lanes;
         Controls current, target;
         double hz = 440, seconds = 2;
-        bool enabled = true;
     };
     void update() noexcept;
     void advanceRamp() noexcept;
     Biquad filterTarget_{};
     double gain_ = 1, gainTarget_ = 1, width_ = 1, widthTarget_ = 1;
-    int rampLeft_ = 0;
+    double mix_ = 0, filter_ = 0, mixTarget_ = 0, filterMixTarget_ = 0;
+    std::array<Biquad, 2> previousInput_{};
+    int rampLeft_ = 0, rampLength_ = 1;
     bool started_ = false;
     double sample(Voice &, Lane &, double) noexcept;
     std::array<double, Count> p_{};

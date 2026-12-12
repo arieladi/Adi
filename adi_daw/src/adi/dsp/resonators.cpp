@@ -136,7 +136,7 @@ double Resonators::decaySeconds(std::size_t voice) const noexcept {
     return voice < 5 ? voices_[voice].seconds : 0;
 }
 void Resonators::update() noexcept {
-    if (!dirty_)
+    if (!dirty_ || (started_ && rampLeft_))
         return;
     dirty_ = false;
     const double cutoff = 200 * std::pow(100., p_[Color] * .01);
@@ -159,8 +159,7 @@ void Resonators::update() noexcept {
         v.target.delay = std::clamp(period - phaseDelay, 2., sr_ / 2);
         v.target.g = (p_[Mode] >= .5 ? -1 : 1) * std::pow(.001, period / (sr_ * v.seconds));
         v.target.alpha = alpha;
-        v.target.gain = db(p_[gain[i]]);
-        v.enabled = p_[on[i]] >= .5;
+        v.target.gain = p_[on[i]] >= .5 ? db(p_[gain[i]]) : 0;
     }
     const double omega = 2 * pi * std::min(p_[Frequency], sr_ * .45) / sr_, cs = std::cos(omega),
                  sn = std::sin(omega), a = sn / (2 * .7071067811865476), den = 1 + a;
@@ -190,45 +189,55 @@ void Resonators::update() noexcept {
     filterTarget_ = {b0 / den, b1 / den, b2 / den, -2 * cs / den, (1 - a) / den};
     gainTarget_ = db(p_[Gain]);
     widthTarget_ = p_[Width] * .01;
-    rampLeft_ = started_ ? static_cast<int>(sr_ * .005) : 0;
+    mixTarget_ = p_[Mix] * .01;
+    filterMixTarget_ = p_[FilterOn] >= .5 ? 1 : 0;
+    rampLength_ = static_cast<int>(sr_ * .005);
+    rampLeft_ = started_ ? rampLength_ : 0;
+    previousInput_ = input_;
+    if (input_[0].b0 != filterTarget_.b0 || input_[0].b1 != filterTarget_.b1 ||
+        input_[0].a1 != filterTarget_.a1)
+        input_.fill(filterTarget_);
     if (!started_) {
         for (auto &voice : voices_) voice.current = voice.target;
         input_.fill(filterTarget_);
         gain_ = gainTarget_;
         width_ = widthTarget_;
+        filter_ = filterMixTarget_;
+        mix_ = mixTarget_;
     }
 }
 void Resonators::advanceRamp() noexcept {
     const double fraction = 1. / rampLeft_--;
     const auto move = [fraction](double &value, double target) { value += (target - value) * fraction; };
     for (auto &v : voices_) {
-        move(v.current.delay, v.target.delay);
+        if (!rampLeft_) v.current.delay = v.target.delay;
         move(v.current.g, v.target.g);
         move(v.current.alpha, v.target.alpha);
         move(v.current.gain, v.target.gain);
     }
-    for (auto &filter : input_) {
-        move(filter.b0, filterTarget_.b0);
-        move(filter.b1, filterTarget_.b1);
-        move(filter.b2, filterTarget_.b2);
-        move(filter.a1, filterTarget_.a1);
-        move(filter.a2, filterTarget_.a2);
-    }
+    move(mix_, mixTarget_);
+    move(filter_, filterMixTarget_);
     move(gain_, gainTarget_);
     move(width_, widthTarget_);
 }
 double Resonators::sample(Voice &v, Lane &l, double input) noexcept {
     const auto size = l.line.size();
-    double read = static_cast<double>(l.write) - v.current.delay;
-    if (read < 0)
-        read += static_cast<double>(size);
-    const auto index = static_cast<std::size_t>(read);
-    const double fraction = read - static_cast<double>(index);
-    const double a = l.line[(index + size - 1) % size], b = l.line[index],
-                 c = l.line[(index + 1) % size], d = l.line[(index + 2) % size];
-    const double delayed =
-        b + .5 * fraction *
-                (c - a + fraction * (2 * a - 5 * b + 4 * c - d + fraction * (3 * (b - c) + d - a)));
+    const auto tap = [&](double delay) {
+        double read = static_cast<double>(l.write) - delay;
+        if (read < 0)
+            read += static_cast<double>(size);
+        const auto index = static_cast<std::size_t>(read);
+        const double fraction = read - static_cast<double>(index);
+        const double a = l.line[(index + size - 1) % size], b = l.line[index],
+                     c = l.line[(index + 1) % size], d = l.line[(index + 2) % size];
+        return b + .5 * fraction *
+                    (c - a + fraction * (2 * a - 5 * b + 4 * c - d + fraction * (3 * (b - c) + d - a)));
+    };
+    // Crossfade stationary taps. Sweeping a read head by thousands
+    // of samples in 5 ms would turn a note change into a pitch burst.
+    double delayed = tap(v.current.delay);
+    if (rampLeft_ && v.current.delay != v.target.delay)
+        delayed += (tap(v.target.delay) - delayed) * (1. - double(rampLeft_) / rampLength_);
     l.lowpass += v.current.alpha * (delayed - l.lowpass);
     if (std::abs(l.lowpass) < 1e-30) {
         l.lowpass = 0;
@@ -252,19 +261,24 @@ void Resonators::process(const float *left, const float *right, float *outLeft, 
         return;
     }
     if (frames != 0) started_ = true;
-    const double mix = p_[Mix] * .01;
+
     for (std::size_t n = 0; n < frames; ++n) {
         const double dry[2] = {left ? left[n] : 0, right ? right[n] : 0};
-        const double in[2] = {p_[FilterOn] >= .5 ? input_[0].tick(dry[0]) : dry[0],
-                              p_[FilterOn] >= .5 ? input_[1].tick(dry[1]) : dry[1]};
-        double root[2] = {}, sides[2] = {};
-        if (voices_[0].enabled) {
-            root[0] = sample(voices_[0], voices_[0].lanes[0], in[0]);
-            root[1] = sample(voices_[0], voices_[0].lanes[1], in[1]);
+        if (dirty_ && !rampLeft_) update();
+        const double mix = mix_;
+        double in[2]{};
+        for (std::size_t c = 0; c < 2; ++c) {
+            double filtered = input_[c].tick(dry[c]);
+            if (rampLeft_)
+                filtered += (previousInput_[c].tick(dry[c]) - filtered) * rampLeft_ / rampLength_;
+            in[c] = dry[c] + (filtered - dry[c]) * filter_;
         }
+        // Keep muted resonators running so enabling a voice cannot
+        // expose an old delay line or a discontinuity one period later.
+        double root[2] = {}, sides[2] = {};
+        root[0] = sample(voices_[0], voices_[0].lanes[0], in[0]);
+        root[1] = sample(voices_[0], voices_[0].lanes[1], in[1]);
         for (std::size_t i = 1; i < 5; ++i) {
-            if (!voices_[i].enabled)
-                continue;
             const std::size_t c = (i - 1) % 2;
             sides[c] += sample(voices_[i], voices_[i].lanes[c], in[c]);
         }
