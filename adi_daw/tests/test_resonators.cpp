@@ -317,7 +317,7 @@ void liveControls() {
 } // namespace
 #include "control_sweep.hpp"
 int main() {
-    adi::test::sweepControls<R>("Resonators.pd", [](R& d, R::Param p, std::size_t& warm, std::size_t& watch) {
+    adi::test::sweepControls<R>("Resonators.pd", [](R& d, R::Param p, std::size_t& warm, std::size_t&) {
         if (p == R::FilterType || p == R::Frequency) d.set(R::FilterOn, 1);
         if (p != R::Frequency) d.set(R::Frequency, 250);
         warm = 24000;
