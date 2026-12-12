@@ -99,9 +99,12 @@ void feedback() {
     d.set(D::PingPong, 1);
     std::vector<float> in(512), zero(512), l(512), r(512);
     in[0] = 1;
-    d.process(in.data(), zero.data(), l.data(), r.data(), 512);
-    check(l[48] == 1 && r[96] == 0.5f && l[144] == 0.25f,
+    d.process(in.data(), in.data(), l.data(), r.data(), 512);
+    check(r[48] == 0 && l[96] == 0 && r[144] == 0 && l[48] == 1 && r[96] == 0.5f && l[144] == 0.25f,
           "Ping Pong alternates feedback between channels");
+    d.prepare(48000);
+    d.process(zero.data(), in.data(), l.data(), r.data(), 512);
+    check(l[48] == .5f && r[48] == 0 && r[96] == .25f, "Ping Pong folds a right-only impulse into the first left repeat");
     d.prepare(48000);
     d.set(D::PingPong, 0);
     d.process(in.data(), zero.data(), l.data(), r.data(), 512);
@@ -114,6 +117,49 @@ void feedback() {
     d.process(in.data(), in.data(), l.data(), r.data(), 512);
     check(l[64] == 1 && l[160] == 1 && l[256] == 1, "Freeze repeats without loss");
     check(r == zero, "Freeze rejects new input");
+}
+void editing() {
+    D d;
+    clean(d);
+    d.set(D::Transition, 1);
+    d.set(D::LeftMs, 50);
+    // Only the third read position sees the pulse. A stale 10 ms fade misses it.
+    std::vector<float> in(4800), left(in.size()), right(in.size());
+    std::fill_n(in.begin() + 2160, 480, 1.f);
+    const auto run = [&](std::size_t at, std::size_t n) {
+        d.process(in.data()+at, in.data()+at, left.data()+at, right.data()+at, n);
+    };
+    run(0, 2880);
+    d.set(D::LeftMs, 40);
+    run(2880, 240);
+    d.set(D::LeftMs, 20);
+    run(3120, 480);
+    check(left[3240] > .15f && left[3240] < .4f, "Fade follows an edit before the first fade finishes");
+    double step = 0;
+    for (std::size_t i=3120; i<3599; ++i)
+        step = std::max(step, std::abs(static_cast<double>(left[i])-left[i-1]));
+    check(step < .005, "retargeting Fade does not jump to the new head");
+
+    for (int wave : {5,6}) {
+        clean(d);
+        d.set(D::LeftMs, 2);
+        d.set(D::LfoDelay, 100);
+        d.set(D::RateHz, 40);
+        d.set(D::Wave, wave);
+        d.set(D::Morph, 0);
+        const auto low = render(d, in);
+        d.prepare(48000);
+        d.set(D::Morph, 100);
+        check(low == render(d, in), "Morph leaves S&H and Wander unchanged");
+    }
+    clean(d);
+    d.set(D::LfoDelay, 0);
+    d.set(D::LeftSync, 1);
+    d.set(D::LeftNotes, 7);
+    d.tempo(120);
+    in.assign(42001, 0);
+    in.front() = 1;
+    check(render(d,in).back() == 1, "a legacy seven-sixteenths delay still plays at the saved time");
 }
 void transitions() {
     std::vector<float> input(16384);
@@ -262,6 +308,7 @@ void liveDefault() {
 int main() {
     timing();
     feedback();
+    editing();
     transitions();
     partition();
     liveDefault();

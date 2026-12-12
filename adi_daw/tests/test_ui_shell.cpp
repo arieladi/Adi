@@ -28965,6 +28965,34 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
     builtin.records.push_back({.id = "frequency", .name = "Frequency", .text = "1.00 kHz"});
     builtin.resolved.entries.push_back({"frequency"});
 
+    {
+        DevicePanelData delay;
+        delay.id = 24;
+        delay.format = "internal";
+        delay.uid = "org.adidaw.builtin.delay";
+        delay.available = true;
+        delay.records = {{.id="5", .name="LeftNotes", .text={}, .shape=panel::Shape::Menu, .stepCount=16},
+                         {.id="6", .name="RightNotes", .text={}, .shape=panel::Shape::Menu, .stepCount=16},
+                         {.id="22", .name="Morph", .text={}}, {.id="21", .name="Wave", .text={}}};
+        for (const auto &r : delay.records) {
+            delay.declared.push_back({r.id,r.name});
+            delay.resolved.entries.push_back({r.id});
+        }
+        DevicePanelView view(root.devices, delay);
+        const std::array<int,8> choices{1,2,3,4,5,6,8,16};
+        for (std::size_t i : {0u,1u}) {
+            const auto &menu = view.controls.at(i)->menu;
+            bool correct = menu.getNumItems() == 8;
+            for (int j=0; j<8; ++j)
+                correct = correct && menu.getItemId(j) == choices[static_cast<std::size_t>(j)];
+            check(correct, "Delay offers Live's eight divisions with their saved IDs");
+        }
+        for (int wave : {5,6,4}) {
+            delay.records.back().playing = wave / 6.;
+            view.present(delay);
+            check(view.controls.at(2)->isEnabled() == (wave == 4), "Delay disables Morph on S&H and Wander");
+        }
+    }
     DevicePanelView panel(root.devices, hosted);
     panel.setSize(170, 180);
     const auto hasConfigure = [&] {

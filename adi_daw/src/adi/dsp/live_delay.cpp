@@ -33,8 +33,8 @@ void LiveDelay::prepare(double sr) {
     rate_ = std::isfinite(sr) && sr > 0 ? sr : 48000;
     for (auto &l : lanes_) {
         l.ring.assign(static_cast<std::size_t>(rate_ * 21) + 8, 0);
-        l.current = l.old = l.target = l.hp1 = l.hp2 = l.lp1 = l.lp2 = 0;
-        l.fade = 1;
+        l.current = l.hp1 = l.hp2 = l.lp1 = l.lp2 = 0;
+        l.remaining = 0;
     }
     write_ = 0;
     started_ = false;
@@ -127,7 +127,7 @@ void LiveDelay::process(const float *inL, const float *inR, float *outL, float *
         if (wave == 5)
             lfo = to_;
         if (wave == 6)
-            lfo = from_ + (to_ - from_) * phase;
+            lfo = from_ + (to_ - from_) * phase_;
         std::array<double, 2> wet{};
         for (std::size_t c = 0; c < 2; ++c) {
             auto &lane = lanes_[c];
@@ -139,32 +139,60 @@ void LiveDelay::process(const float *inL, const float *inR, float *outL, float *
                 std::clamp(seconds * offset * rate_ * (1 + 0.25 * p[LfoDelay] / 100 * lfo), 2.,
                            static_cast<double>(lane.ring.size() - 4));
             if (!started_)
-                lane.current = lane.target = lane.old = target;
+                lane.current = target;
             const int transition = static_cast<int>(std::round(p[Transition]));
+            if (transition != 1) lane.remaining = 0;
             if (transition == 0) {
                 lane.current += (target - lane.current) *
                                 (1 - std::exp(-1 / (rate_ * (p[HiQuality] >= 0.5 ? 0.02 : 0.005))));
                 wet[c] = read(lane, lane.current);
             } else if (transition == 1) {
-                if (lane.fade >= 1 && std::abs(target - lane.target) > 0.001) {
-                    lane.old = lane.target;
-                    lane.target = target;
-                    lane.fade = 0;
+                // A rolling 10 ms crossfade. Replace one tenth of the wet
+                // signal per ms, so a new target joins the fade within 1 ms
+                // without moving a head that still has audible weight.
+                if (!lane.remaining && std::abs(target - lane.current) > .001) {
+                    lane.heads.fill(lane.current);
+                    lane.next = 0;
+                    lane.elapsed = 0;
+                    lane.remaining = lane.heads.size();
                 }
-                lane.fade = std::min(1., lane.fade + 1 / (rate_ * 0.01));
-                wet[c] =
-                    read(lane, lane.old) * (1 - lane.fade) + read(lane, lane.target) * lane.fade;
-                lane.current = lane.target;
+                if (lane.remaining) {
+                    if (lane.elapsed == 0) {
+                        if (std::abs(target - lane.current) > .001) lane.remaining = lane.heads.size();
+                        lane.current = target;
+                    }
+                    const double frames = std::max(1., std::round(rate_ * .001));
+                    const double fade = ++lane.elapsed / frames;
+                    double last = lane.current, sample = read(lane, last), sum = sample * fade;
+                    for (std::size_t j = 0; j < lane.heads.size(); ++j) {
+                        if (lane.heads[j] != last) {
+                            last = lane.heads[j];
+                            sample = read(lane, last);
+                        }
+                        sum += sample * (j == lane.next ? 1 - fade : 1);
+                    }
+                    wet[c] = sum / static_cast<double>(lane.heads.size());
+                    if (lane.elapsed >= frames) {
+                        lane.elapsed = 0;
+                        lane.heads[lane.next] = lane.current;
+                        lane.next = (lane.next + 1) % lane.heads.size();
+                        --lane.remaining;
+                    }
+                } else {
+                    wet[c] = read(lane, lane.current);
+                }
             } else {
-                lane.current = lane.target = target;
+                lane.current = target;
                 wet[c] = read(lane, target);
             }
         }
         started_ = true;
         for (std::size_t c = 0; c < 2; ++c) {
             auto &lane = lanes_[c];
-            const double feedback = wet[p[PingPong] >= 0.5 ? 1 - c : c];
-            double value = p[Freeze] >= 0.5 ? feedback : input[c] + feedback * p[Feedback] / 100;
+            const bool ping = p[PingPong] >= 0.5;
+            const double feedback = wet[ping ? 1 - c : c];
+            const double feed = ping ? (c == 0 ? (input[0] + input[1]) * .5 : 0.) : input[c];
+            double value = p[Freeze] >= 0.5 ? feedback : feed + feedback * p[Feedback] / 100;
             if (p[Filter] >= 0.5 && p[Freeze] < 0.5) {
                 const double center = p[Freq] * std::exp2(4 * p[LfoFilter] / 100 * lfo);
                 const double lo = std::clamp(center * std::exp2(-p[Width] / 2), 10., rate_ * 0.45);
