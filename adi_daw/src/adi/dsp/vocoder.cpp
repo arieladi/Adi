@@ -54,11 +54,11 @@ double VocoderBand::step(double input) noexcept {
     b2 = clean(b2);
     return b2;
 }
-Vocoder::Vocoder() noexcept
+VocoderPath::VocoderPath() noexcept
     : p_{0, 48000, 100, 80, 1200, 0, 0, 0, 0, 50, 1, 4, 80, 12000, 100, 0, -96, 0, 100, 5, 100, 1,
          0, 100,   0,   0,  0,    0, 0, 0, 0, 0,  0, 0, 0,  0,     0,   0, 0,   0, 0,   0, 0,   0} {
 }
-void Vocoder::prepare(double sampleRate) noexcept {
+void VocoderPath::prepare(double sampleRate) noexcept {
     sr_ = std::isfinite(sampleRate) ? std::clamp(sampleRate, 8000., 384000.) : 48000.;
     mod_ = {};
     carrier_ = {};
@@ -75,6 +75,7 @@ void Vocoder::prepare(double sampleRate) noexcept {
     pitchHz_ = pitchTarget_ = 220;
     pitchStep_ = 1 - std::exp(-1 / (.005 * sr_));
     started_ = false;
+    excitation_ = 1;
     oscPhase_ = 0;
     noisePhase_ = 1;
     noise_ = pitchLP_ = 0;
@@ -82,7 +83,7 @@ void Vocoder::prepare(double sampleRate) noexcept {
     dirty_ = true;
     update();
 }
-void Vocoder::set(Param id, double value) noexcept {
+void VocoderPath::set(Param id, double value) noexcept {
     if (id < 0 || id >= Count || !std::isfinite(value))
         return;
     static constexpr std::array<double, Band1> lo = {
@@ -95,7 +96,7 @@ void Vocoder::set(Param id, double value) noexcept {
     p_[id] = value;
     dirty_ = true;
 }
-void Vocoder::update() noexcept {
+void VocoderPath::update() noexcept {
     if (!dirty_)
         return;
     dirty_ = false;
@@ -131,7 +132,7 @@ void Vocoder::update() noexcept {
     detectorRate_ = std::exp(-1 / (sr_ * (p_[Fast] >= .5 ? .005 : .05)));
 }
 // Ramp the filter coefficients, keeping both channels' delay states intact.
-void Vocoder::advanceRamp() noexcept {
+void VocoderPath::advanceRamp() noexcept {
     const double fraction = 1. / rampLeft_--;
     const auto move = [fraction](double &from, double to) { from += (to - from) * fraction; };
     const auto tune = [&](VocoderBand &filter, const VocoderBand &target) {
@@ -148,13 +149,13 @@ void Vocoder::advanceRamp() noexcept {
     }
     move(level_, levelTarget_);
 }
-double Vocoder::random() noexcept {
+double VocoderPath::random() noexcept {
     seed_ ^= seed_ << 13;
     seed_ ^= seed_ >> 17;
     seed_ ^= seed_ << 5;
     return static_cast<double>(seed_) / 2147483648. - 1;
 }
-void Vocoder::track(double input) noexcept {
+void VocoderPath::track(double input) noexcept {
     pitchLP_ += (1 - std::exp(-2 * pi * std::min(p_[PitchHigh] * 1.5, sr_ * .2) / sr_)) *
                 (input - pitchLP_);
     pitchLP_ = clean(pitchLP_);
@@ -194,7 +195,7 @@ void Vocoder::track(double input) noexcept {
     scanPace_ = static_cast<double>(scanLast_ - first + 1) / kScanSteps;
     scanCredit_ = 0;
 }
-double Vocoder::correlation(std::size_t lag) noexcept {
+double VocoderPath::correlation(std::size_t lag) noexcept {
     // The newest 512 samples against the 512 `lag` before them, newest first,
     // the order the whole scan summed in, so the pitch it finds is the same.
     // Indexed, not two pointers: MSVC unrolls the pointer form and spills an
@@ -209,7 +210,7 @@ double Vocoder::correlation(std::size_t lag) noexcept {
     trackerWork_ += 512;
     return xx > 1e-8 && yy > 1e-8 ? xy / std::sqrt(xx * yy) : 0.;
 }
-void Vocoder::scan(std::size_t lags) noexcept {
+void VocoderPath::scan(std::size_t lags) noexcept {
     for (std::size_t k = 0; k < lags && scanning_; ++k) {
         if (scanLag_ > scanLast_) {
             scanning_ = false;
@@ -230,7 +231,7 @@ void Vocoder::scan(std::size_t lags) noexcept {
         ++scanLag_;
     }
 }
-void Vocoder::process(const float *left, const float *right, float *outLeft, float *outRight,
+void VocoderPath::process(const float *left, const float *right, float *outLeft, float *outRight,
                       std::size_t frames, const float *carrierLeft,
                       const float *carrierRight) noexcept {
     update();
@@ -280,8 +281,9 @@ void Vocoder::process(const float *left, const float *right, float *outLeft, flo
             unvoiced_ = uv;
         }
         const double breath = random() * p_[Unvoiced] * .01 * unvoiced_;
-        car[0] += breath;
-        car[1] += breath;
+        excitation_ = std::min(1., excitation_ + 1 / (.006 * sr_));
+        car[0] = (car[0] + breath) * excitation_;
+        car[1] = (car[1] + breath) * excitation_;
         if (channels == 0)
             car[0] = car[1] = .5 * (car[0] + car[1]);
         double wet[2] = {};

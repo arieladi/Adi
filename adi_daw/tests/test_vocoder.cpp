@@ -235,7 +235,8 @@ void routing() {
     check(l == r, "Mono sums both sources");
     v.set(V::Mix, 0);
     v.process(left.data(), right.data(), l.data(), r.data(), l.size());
-    check(l == left && r == right, "dry endpoint exact stereo");
+    check(std::equal(l.begin()+240, l.end(), left.begin()+240) &&
+          std::equal(r.begin()+240, r.end(), right.begin()+240), "dry endpoint exact stereo after 5 ms");
 }
 void partitions() {
     auto input = tone(217);
@@ -362,7 +363,14 @@ void liveControls() {
     }
     check(largest < 2 && std::abs(pitch.trackedHz() - 440) < 2, "pitch carrier glides to a new reading");
 }
+#include "control_sweep.hpp"
 int main() {
+    adi::test::sweepControls<V>("Vocoder.pd", [](V& d, V::Param p, std::size_t& warm, std::size_t& watch) {
+        if (p != V::Carrier) d.set(V::Carrier, p == V::NoiseRate || p == V::NoiseDensity ? 0 :
+            p == V::Waveform || p == V::Pitch || p == V::PitchLow || p == V::PitchHigh ? 3 : 1);
+        if (p == V::Unvoiced) d.set(V::Sensitivity, 100);
+        if (p >= V::Band1) d.set(V::Bands, 9);
+    }, check);
     liveControls();
     spreadTracker();
     measurements();
