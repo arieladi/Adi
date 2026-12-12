@@ -131,6 +131,23 @@ void paramsAndState() {
     check(!instance->loadState("state",Payload::to_cbor(payload)) && instance->getParam("1").normalized==before,"bad later state value refuses before any parameter changes");
     check(!instance->setParam("missing",ParamValue{}) && !instance->setParam("11",ParamValue::fromNormalized(2)) &&
           !instance->loadState("state",{1,2,3}) && !instance->loadState("component",saved),"missing parameters, bad values and unsupported/malformed state refuse");
+    {
+        auto old = load("org.adidaw.builtin.auto-filter");
+        check(old->paramText("2",0) == "6" && old->paramText("2",1) == "48" &&
+              old->paramText("38",.8) == "BP", "v1 Auto Filter lanes retain their old choices");
+        auto ref = reference("org.adidaw.builtin.auto-filter");
+        ref.version = "2";
+        DeviceRequest req;
+        req.ref = &ref;
+        std::string why;
+        auto live = makeBuiltinDevice(req,why);
+        check(live && live->findParam("2")->shape == ParamShape::Menu && live->paramText("2",0) == "12" &&
+              live->paramText("2",1) == "24" && live->paramText("38",.8) == "Notch",
+              "new Auto Filter presents a two-item Slope menu and Notch");
+        check(old->setParam("2",ParamValue::fromNormalized(1./3)) && live &&
+              live->loadState("state",old->saveState("state")) && live->getParam("2").normalized == 0.,
+              "a v1 12 dB preset stays at 12 dB");
+    }
     auto restored=load("org.adidaw.builtin.utility");
     check(restored->loadState("state",saved) && restored->getParam("11").normalized==instance->getParam("11").normalized,"stored state restores parameter intent exactly");
     check(!restored->setExpressionRoute(RouteChoice::NoteExpression) && restored->setExpressionRoute(RouteChoice::MpeMidi),"format route supports its declared MIDI boundary");

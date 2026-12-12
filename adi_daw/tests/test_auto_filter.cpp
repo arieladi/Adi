@@ -58,6 +58,55 @@ double bin(const std::vector<float> &x, double hz) {
     }
     return 2 * std::abs(sum) / 48000;
 }
+void liveControls() {
+    const auto x = tone(1000,.2);
+    for (const auto type : {C::DJ, C::Vowel}) {
+        C filter;
+        filter.set(C::Type,type);
+        filter.set(C::Control,-40);
+        filter.prepare(48000);
+        const auto plain = render(filter,x);
+        for (const auto param : {C::LfoAmount, C::Envelope, C::Resonance}) {
+            filter.set(param,65);
+            filter.prepare(48000);
+            const auto changed = render(filter,x);
+            double energy = 0;
+            for (std::size_t i=48000; i<x.size(); ++i) {
+                const double delta = changed[i]-plain[i];
+                energy += delta*delta;
+            }
+            check(energy > .1, "DJ and Vowel respond to LFO, envelope and resonance");
+            filter.set(param,0);
+        }
+    }
+    C circuit;
+    circuit.prepare(48000);
+    const auto clean = render(circuit,x);
+    circuit.set(C::Circuit,1);
+    circuit.prepare(48000);
+    check(bin(render(circuit,x),3000) > bin(clean,3000)+1e-5, "DFM has character with Drive at zero");
+    C key;
+    key.set(C::SCListen,1);
+    key.set(C::SCFilter,1);
+    key.set(C::SCFrequency,1000);
+    key.set(C::SCType,4);
+    key.prepare(48000);
+    check(bin(render(key,x),1000)<1e-6 && bin(render(key,tone(100,.2)),100)>.19,
+          "sidechain Notch rejects its centre and passes the lows");
+    const auto sweep = [&](double rate, int steps) {
+        C filter;
+        filter.set(C::LfoAmount,70);
+        filter.set(C::Frequency,1000);
+        filter.set(C::LfoWave,2);
+        filter.set(C::LfoRate,rate);
+        filter.set(C::Quantize,1);
+        filter.set(C::Steps,steps);
+        filter.prepare(48000);
+        return render(filter,x);
+    };
+    check(sweep(.01,32)==sweep(.1,32) && sweep(40,32)!=sweep(60,32), "engine LFO rate spans 0.1 to 60 Hz");
+    check(sweep(1,1)==sweep(1,2) && sweep(1,32)!=sweep(1,64), "engine Steps spans 2 to 64");
+}
 void measurements() {
     auto x = tone(1000, .2);
     C dry;
@@ -358,6 +407,7 @@ void liveDefaultParity() {
 }
 } // namespace
 int main() {
+    liveControls();
     measurements();
     liveDefaultParity();
     std::printf("%d checks, %d failures\n", checks, failures);

@@ -99,6 +99,12 @@ void run() {
     const auto declarations = device::parsePdDeclarations(text.str());
     check(declarations.problems.empty(), "parameters parse cleanly");
     engine.prepare(48000, 64);
+    const auto &params = declarations.params;
+    check(params[1].items == std::vector<std::string>{"12","24"} && params[1].def == 1,
+          "Slope offers 12 and 24 dB with the measured 24 dB default");
+    check(params[37].items.at(4) == "Notch", "side-chain menu offers Notch");
+    check(params[11].min == .1 && params[11].max == 60 && params[21].min == 2 && params[21].max == 64,
+          "the published modulation limits match the engine");
     engine.bindParameters(declarations);
     engine.requestLatencyReport();
     check(latency.latencySamples() == 0, "zero intrinsic latency");
