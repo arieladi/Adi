@@ -284,13 +284,19 @@ private:
     void writeTap(std::atomic<ScopeTap*>& slot, const NodeIo& io,
                   const T* const* audio) noexcept;
     template <typename T>
-    void writeMeter(const NodeIo& io, const T* const* audio, const T* const* in = nullptr) noexcept;
+    void writeMeter(const NodeIo& io, const T* const* audio) noexcept;
 
     StripMeter meter_;
     // Audio thread only. Accumulate segments of one callback; offset zero
     // starts the next. Publication after each segment describes its prefix.
     std::array<double, StripMeter::kStereoChannels> meterChannelPeak_{}, meterChannelEnergy_{};
     double meterPeak_ = 0, meterEnergy_ = 0, meterCount_ = 0, meterFrames_ = 0;
+    /// What a switched-off group would give (SC-622), metered in processGains'
+    /// own sweep of the control grid at lastWould_; writeMeter adds it in.
+    struct WouldMeter {
+        double peak = 0, energy = 0;
+        std::array<double, StripMeter::kStereoChannels> channelPeak{}, channelEnergy{};
+    } would_;
 
     std::atomic<ScopeTap*> tap_{nullptr};
     std::atomic<ScopeTap*> preFaderTap_{nullptr};

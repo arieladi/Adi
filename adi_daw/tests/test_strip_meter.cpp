@@ -135,6 +135,15 @@ template<class T> void groupOff() {
     check(group.peak.load()==0.5f && group.rms.load()==0.5f && group.stereo[0].peak.load()==0.5f &&
           group.stereo[1].rms.load()==0.5f && group.takePeak()==0.5f,"its meter reads what its tracks would give at 0 dB centre");
     check(group.off.load(),"and is flagged as off");
+    // The flag is the activator's state, not whether a would-be sample was
+    // metered: asleep, stopped, or given no input, the group is still off.
+    StripNode& groupNode=*strips.stripFor(2);
+    groupNode.silenceTaps(io);
+    check(group.off.load(),"asleep, its falling meter stays grey");
+    groupNode.release();
+    check(group.off.load(),"stopped, too");
+    NodeIo none=io;none.in=nullptr;none.in64=nullptr;groupNode.process(none);
+    check(group.off.load() && group.peak.load()==0,"given no input, it reads silence and stays flagged");
     const StripMeter& track=strips.stripFor(3)->meter();
     check(play(3) && track.peak.load()==0 && !track.off.load(),"a plain track switched off reads silence, unflagged");
     model.tracks[1].muted=false;strips.sync(model,nullptr,{});

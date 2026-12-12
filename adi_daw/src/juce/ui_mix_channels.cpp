@@ -268,7 +268,9 @@ void MixChannelBrowser::setMembership(std::optional<std::vector<std::int64_t>> u
 
 float MixChannelBrowser::peak(std::int64_t track) const {
     const auto *meter = root_.mixer.meter ? root_.mixer.meter(track) : nullptr;
-    const float amplitude = meter ? meter->peak.load(std::memory_order_relaxed) : 0.f;
+    // SC-622: a switched-off group meters what it would give; it sounds nothing.
+    const bool heard = meter != nullptr && !meter->off.load(std::memory_order_relaxed);
+    const float amplitude = heard ? meter->peak.load(std::memory_order_relaxed) : 0.f;
     return std::isfinite(amplitude) ? amplitude : 0.f;
 }
 
