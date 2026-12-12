@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "adi/store.hpp"
+#include "adi/blob.hpp"
+#include "adi/builtin_catalog.hpp"
 #include "adi/appdata.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/media/publish_file.hpp"
@@ -283,6 +285,80 @@ std::vector<std::byte> toBytes(const void* p, std::size_t n) {
     std::vector<std::byte> v(n);
     if (n) std::memcpy(v.data(), p, n);
     return v;
+}
+
+// v1 stores normalized positions. Convert all scopes and trimmed curve sources
+// together with the reference version so a second open is a no-op.
+void upgradeBuiltinRanges(SQLite::Database& db, bool readOnly) {
+    if (!db.tableExists("plugin_refs")) return;
+    SQLite::Transaction tx(db);
+    bool shadowed = false;
+    for (const auto& info : builtinCatalog()) {
+        if (info.oldRanges.empty()) continue;
+        const std::string uid(info.uid);
+        SQLite::Statement legacy(db,"SELECT id FROM plugin_refs WHERE format='internal' AND uid=? AND version IN ('','1')");
+        legacy.bind(1,uid);
+        std::vector<std::int64_t> refs;
+        while (legacy.executeStep()) refs.push_back(legacy.getColumn(0).getInt64());
+        if (refs.empty()) continue;
+        if (readOnly && !shadowed) {
+            for (const std::string table : {"plugin_refs","automation_lanes","automation_data","automation_segment_ranges","macro_mappings"})
+                if (db.tableExists(table)) db.exec("CREATE TEMP TABLE " + table + " AS SELECT * FROM main." + table);
+            shadowed = true;
+        }
+        for (const auto ref : refs) {
+            SQLite::Statement mark(db,"UPDATE plugin_refs SET version='2' WHERE id=?");
+            mark.bind(1,ref);
+            mark.exec();
+        }
+        for (const auto ref : refs) for (const auto& r : info.oldRanges) {
+            const std::string devices = " IN (SELECT id FROM devices WHERE plugin_ref_id=?1)";
+            const std::string lanes = "SELECT id FROM automation_lanes WHERE owner_kind='device' AND owner_id" + devices +
+                " AND value_domain='normalized' AND param_ref NOT GLOB '*[^0-9]*' AND CAST(param_ref AS INTEGER) BETWEEN ?2 AND ?3";
+            auto run = [&](const std::string& sql) {
+                SQLite::Statement update(db,sql);
+                update.bind(1,ref); update.bind(2,r.first); update.bind(3,r.last);
+                update.bind(4,r.scale); update.bind(5,r.offset);
+                update.exec();
+            };
+            run("UPDATE macro_mappings SET range_min=max(0,min(1,range_min*?4+?5)),range_max=max(0,min(1,range_max*?4+?5))"
+                " WHERE target_device_id" + devices + " AND target_param_ref NOT GLOB '*[^0-9]*'"
+                " AND CAST(target_param_ref AS INTEGER) BETWEEN ?2 AND ?3");
+            run("UPDATE automation_lanes SET default_value=max(0,min(1,default_value*?4+?5)) WHERE id IN (" + lanes + ")");
+            run("UPDATE automation_segment_ranges SET source_first=source_first*?4+?5,source_last=source_last*?4+?5"
+                " WHERE data_id IN (SELECT id FROM automation_data WHERE lane_id IN (" + lanes + "))");
+            SQLite::Statement rows(db,"SELECT id,data FROM automation_data WHERE lane_id IN (" + lanes + ")");
+            rows.bind(1,ref); rows.bind(2,r.first); rows.bind(3,r.last);
+            while (rows.executeStep()) {
+                const auto id = rows.getColumn(0).getInt64();
+                const auto col = rows.getColumn(1);
+                auto bytes = toBytes(col.getBlob(),static_cast<std::size_t>(col.getBytes()));
+                StreamReader<AutomationPoint> reader(bytes,FourCC::Automation);
+                if (!reader.ok()) throw std::runtime_error("Invalid built-in envelope");
+                double previous = 0;
+                for (std::uint32_t i=0; i<reader.header().count; ++i) {
+                    const double raw = reader.at(i)->value*r.scale+r.offset;
+                    const double value = std::clamp(raw,0.,1.);
+                    // Clamp at playback, after interpolation. Clipping the endpoints
+                    // alone would change the slope even inside the supported range.
+                    if (i && (raw!=value || previous<0 || previous>1)) {
+                        SQLite::Statement slice(db,"INSERT INTO automation_segment_ranges"
+                            "(data_id,clip_id,record_index,progress_begin,progress_end,source_first,source_last)"
+                            " SELECT id,clip_id,?2,0,1,?3,?4 FROM automation_data WHERE id=?1 AND NOT EXISTS"
+                            "(SELECT 1 FROM automation_segment_ranges WHERE data_id=?1 AND record_index=?2)");
+                        slice.bind(1,id); slice.bind(2,i-1); slice.bind(3,previous); slice.bind(4,raw);
+                        slice.exec();
+                    }
+                    previous = raw;
+                    std::memcpy(bytes.data()+sizeof(StreamHeader)+std::size_t(i)*reader.header().rec_size+
+                                offsetof(AutomationPoint,value),&value,sizeof value);
+                }
+                SQLite::Statement write(db,"UPDATE automation_data SET data=? WHERE id=?");
+                write.bind(1,bytes.data(),static_cast<int>(bytes.size())); write.bind(2,id); write.exec();
+            }
+        }
+    }
+    tx.commit();
 }
 
 /// Every object in the embedded schema.sql, by name: its type and the exact
@@ -965,6 +1041,14 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
     if (!store->applySessionPragmas()) {
         err = store->synchronizedLocation() ? StoreError::SyncJournalUnavailable : StoreError::SqlError;
         return nullptr;
+    }
+    if (major == kSchemaMajor && openedMinor == kSchemaMinor) {
+        try {
+            upgradeBuiltinRanges(store->db(),effectiveReadOnly);
+        } catch (const std::exception&) {
+            err = StoreError::MigrationFailed;
+            return nullptr;
+        }
     }
     if (!effectiveReadOnly && major == kSchemaMajor && minor == kSchemaMinor) {
         try {

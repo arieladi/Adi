@@ -12,6 +12,7 @@ constexpr bool ready=true;
 #else
 constexpr bool ready=false;
 #endif
+constexpr BuiltinRange resonatorsRanges[]{{8,8,72./92.,0}, {9,9,2,-.5}, {14,14,2,-.5}, {18,18,2,-.5}, {22,22,2,-.5}, {26,26,2,-.5}, {28,28,2,0}};
 constexpr std::array<BuiltinInfo,21> entries={{
  {.uid="org.adidaw.builtin.adi-shaper",.name="ADI-Shaper",.category="ADI",.group="Audio Effects",
   .inputs=2,.available=ready,.usesTransportPosition=true,.resetMissingParameters=true},
@@ -27,7 +28,7 @@ constexpr std::array<BuiltinInfo,21> entries={{
  {"org.adidaw.builtin.overdrive","Overdrive","Audio Effects","Drive & Color",2,ready,false},
  {"org.adidaw.builtin.phaser-flanger","Phaser-Flanger","Audio Effects","Pitch & Modulation",2,ready,false},
  {"org.adidaw.builtin.redux","Redux","Audio Effects","Drive & Color",2,ready,false},
- {"org.adidaw.builtin.resonators","Resonators","Audio Effects","Reverb & Resonance",2,ready,false},
+ {"org.adidaw.builtin.resonators","Resonators","Audio Effects","Reverb & Resonance",2,ready,false,false,false,false,resonatorsRanges},
  {"org.adidaw.builtin.reverb","Reverb","Audio Effects","Reverb & Resonance",2,ready,false},
  {"org.adidaw.builtin.saturator","Saturator","Audio Effects","Drive & Color",2,ready,false},
  {"org.adidaw.builtin.shifter","Shifter","Audio Effects","Pitch & Modulation",2,ready,true},

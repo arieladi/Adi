@@ -816,7 +816,7 @@ int main() {
         testDeviceActivator();
         testOverrideAndReenable();
         checkReopenedBuiltin("resonators", {{8, 0, 72, .25, 1., true}, {9, -100, 100, .25, .75},
-                                              {28, 0, 200, .1, .45}});
+                                              {28, 0, 200, .1, .95}});
         testNamedAndPlaceholders();
         testRepublishedUnderTheCallback();
         testNonCanonicalLegacyOverrideAndDuplicate();
