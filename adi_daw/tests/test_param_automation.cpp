@@ -8,6 +8,8 @@
 
 #include "adi/audio/io_audit.hpp"
 #include "adi/blob.hpp"
+#include "adi/builtin_catalog.hpp"
+#include "juce/builtin_values.hpp"
 #include "adi/engine/param_automation.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/store.hpp"
@@ -447,6 +449,77 @@ struct Project {
     }
 };
 
+struct OldParameter {
+    int id;
+    double low, high, first, last;
+    bool stepped = false;
+};
+
+// A v1 song as written before the range change. The recorder observes the
+// actual event stream, including values interpolated between breakpoints.
+void checkReopenedBuiltin(const std::string& name, std::initializer_list<OldParameter> parameters) {
+    const auto uid = "org.adidaw.builtin." + name;
+    const auto canvas = builtinDeclarations(uid);
+    if (canvas.empty()) return; // no Pd in this build
+    const auto declarations = device::parsePdDeclarations(canvas);
+    Project p(name.c_str(), 48000., 512);
+    {
+        SQLite::Statement reference(p.store->db(), "UPDATE plugin_refs SET format='internal', uid=?, version='1'");
+        reference.bind(1, uid);
+        reference.exec();
+    }
+    p.store->db().exec("INSERT INTO macros(id,device_id,ord) VALUES(1,1,0)");
+    for (const auto& old : parameters) {
+        p.lane(old.id, {{0, old.first}, {480, old.last}}, std::to_string(old.id).c_str());
+        SQLite::Statement map(p.store->db(), "INSERT INTO macro_mappings(id,macro_id,target_device_id,"
+                              "target_param_ref,range_min,range_max,inverted) VALUES(?,1,1,?,?,?,1)");
+        map.bind(1, old.id);
+        map.bind(2, std::to_string(old.id));
+        map.bind(3, old.first);
+        map.bind(4, old.last);
+        map.exec();
+        if (old.stepped) {
+            device::ParamDescriptor menu;
+            menu.id = std::to_string(old.id);
+            menu.shape = device::ParamShape::Menu;
+            menu.automatable = true;
+            const auto& target = declarations.params.at(static_cast<std::size_t>(old.id - 1));
+            menu.stepCount = static_cast<std::int32_t>(target.max - target.min + 1);
+            p.declared.push_back(menu);
+        }
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        p.store.reset();
+        StoreError error{};
+        p.store = Store::open(p.temp.path() / "p.adi", error);
+        if (!p.store) throw std::runtime_error("reopen " + name);
+    }
+    p.load();
+    p.play(512);
+    for (const auto& old : parameters) {
+        const auto& target = declarations.params.at(static_cast<std::size_t>(old.id - 1));
+        const auto expected = [&](double position) {
+            return device::builtin_values::normalized(target, old.low + position * (old.high - old.low));
+        };
+        int count = 0;
+        bool same = true;
+        for (const auto& event : p.rec->seen) {
+            if (event.paramId != static_cast<std::uint32_t>(old.id)) continue;
+            const auto progress = old.stepped ? (event.sample < 480 ? 0. : 1.) : static_cast<double>(event.sample) / 480.;
+            const auto wanted = expected(old.first + progress * (old.last - old.first));
+            same &= std::abs(event.value - wanted) < 1.e-8;
+            ++count;
+        }
+        const auto label = name + " parameter " + std::to_string(old.id);
+        check(same && count >= (old.stepped ? 2 : 3), label + " plays its original curve after two opens");
+        SQLite::Statement mapping(p.store->db(), "SELECT range_min, range_max, inverted FROM macro_mappings WHERE id=?");
+        mapping.bind(1, old.id);
+        check(mapping.executeStep() && std::abs(mapping.getColumn(0).getDouble() - expected(old.first)) < 1.e-8 &&
+              std::abs(mapping.getColumn(1).getDouble() - expected(old.last)) < 1.e-8 && mapping.getColumn(2).getInt() == 1,
+              label + " keeps its inverted macro range");
+    }
+}
+
 void testThroughTheGraph() {
     section("ADR-0165 -- through the graph: every event on its own segment, at every rate and block size");
     g_allocations = 0;
@@ -742,6 +815,8 @@ int main() {
         testLegacySteppedDeviceLanes();
         testDeviceActivator();
         testOverrideAndReenable();
+        checkReopenedBuiltin("resonators", {{8, 0, 72, .25, 1., true}, {9, -100, 100, .25, .75},
+                                              {28, 0, 200, .1, .45}});
         testNamedAndPlaceholders();
         testRepublishedUnderTheCallback();
         testNonCanonicalLegacyOverrideAndDuplicate();
