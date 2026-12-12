@@ -233,7 +233,14 @@ void liveDefault() {
     check(vl[0] == 0.f, "Vibrato is all wet: no dry sample at 0");
 }
 } // namespace
+#include "control_sweep.hpp"
 int main() {
+    adi::test::sweepControls<C>("Chorus-Ensemble.pd", [](C& d, C::Param p, std::size_t& warm, std::size_t& watch) {
+        if (p == C::Time) d.set(C::DelayAuto, 0);
+        if (p == C::Offset || p == C::Shape) d.set(C::Mode, 2);
+        if (p == C::HighPass) d.set(C::HighPassOn, 1);
+        if (p == C::Invert) d.set(C::Feedback, 80);
+    }, check);
     measurements();
     partitions();
     liveDefault();

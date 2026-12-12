@@ -41,7 +41,9 @@ void ChorusEnsemble::prepare(double sr) {
     warm_ = {};
     feedback_ = {};
     phase_ = fastPhase_ = 0;
-    write_ = 0;
+    write_ = left_ = 0;
+    length_ = static_cast<std::size_t>(std::clamp(rate_ * .005, 1., 1920.));
+    started_ = false;
 }
 void ChorusEnsemble::set(Param id, double v) noexcept {
     constexpr std::array<double, Count> lo{0, 0, 20, 0, 0, 1, 1, 0, 0, 0.01, 0, 0, 0, -60, 0, 0},
@@ -49,9 +51,9 @@ void ChorusEnsemble::set(Param id, double v) noexcept {
     if (id < 0 || id >= Count || !std::isfinite(v))
         return;
     const auto i = static_cast<std::size_t>(id);
-    p_[i] = std::clamp(v, lo[i], hi[i]);
+    target_[i] = std::clamp(v, lo[i], hi[i]);
 }
-double ChorusEnsemble::read(std::size_t c, double delay) const noexcept {
+double ChorusPath::read(const Ring& ring_, std::size_t c, double delay) const noexcept {
     const auto &b = ring_[c];
     const double d = std::clamp(delay, 2., static_cast<double>(b.size() - 3));
     const auto whole = static_cast<std::size_t>(d);
@@ -68,6 +70,36 @@ void ChorusEnsemble::process(const float *il, const float *ir, float *ol, float 
         std::fill(orr, orr + n, 0.f);
         return;
     }
+    // Share the delay lines. Crossfade the feedback written into them
+    // as well as the outputs so the switch cannot recur one tap later.
+    float a = 0, b = 0;
+    while (n) {
+        if (!left_ && p_ != target_) {
+            if (started_) {
+                old_ = static_cast<const ChorusPath&>(*this);
+                left_ = length_;
+            }
+            p_ = target_;
+        }
+        started_ = true;
+        const auto count = left_ ? 1 : n;
+        if (left_) old_.render(il, ir, &a, &b, count, ring_, 1);
+        const double t = 1 - double(left_) / double(length_);
+        render(il, ir, ol, orr, count, ring_, t);
+        if (left_) {
+            *ol = static_cast<float>(a + t * (*ol - a));
+            *orr = static_cast<float>(b + t * (*orr - b));
+            --left_;
+        }
+        il += count;
+        ir += count;
+        ol += count;
+        orr += count;
+        n -= count;
+    }
+}
+void ChorusPath::render(const float *il, const float *ir, float *ol, float *orr,
+                        std::size_t n, Ring& ring_, double blend) noexcept {
     const int mode = static_cast<int>(std::round(p_[Mode]));
     const int taps = mode == 1 ? 3 : (mode == 2 ? 1 : static_cast<int>(std::round(p_[Taps])));
     const double amount = p_[Amount] / 100;
@@ -104,12 +136,14 @@ void ChorusEnsemble::process(const float *il, const float *ir, float *ol, float 
                 } else if (mode == 2) {
                     wave += (triangle - sine) * p_[Shape] / 100;
                 }
-                wet[c] += read(c, (base + depth * wave) * rate_ / 1000) / taps;
+                wet[c] += read(ring_, c, (base + depth * wave) * rate_ / 1000) / taps;
             }
             feedback_[c] =
                 mode == 2 ? 0 : wet[c] * p_[Feedback] / 100 * (p_[Invert] >= .5 ? -1 : 1);
             const double x = in[c] - bass[c] + feedback_[c];
-            ring_[c][write_] = static_cast<float>(std::clamp(clean(x), -4., 4.));
+            auto& slot = ring_[c][write_];
+            const auto value = static_cast<float>(std::clamp(clean(x), -4., 4.));
+            slot = blend == 1 ? value : static_cast<float>(slot + (value - slot) * blend);
             const double shaped =
                 warmth > 0 ? std::tanh(wet[c] * (1 + 3 * warmth)) / (1 + 3 * warmth) : wet[c];
             warm_[c] = clean(warm_[c] + lp * (shaped - warm_[c]));
