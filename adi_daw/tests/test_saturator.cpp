@@ -387,7 +387,18 @@ void parameterChangeConsistency() {
     }
 }
 } // namespace
+#include "control_sweep.hpp"
 int main() {
+    adi::test::sweepControls<C>("Saturator.pd", [](C& d, C::Param p, std::size_t& warm, std::size_t& watch) {
+        if (p >= C::ShaperDrive && p <= C::Period) {
+            d.set(C::CurveType, 7);
+            d.set(C::Depth, 30);
+        }
+        if (p == C::BassThreshold) d.set(C::CurveType, 2);
+        if (p == C::ColorOn) d.set(C::AmtLo, 12);
+        if (p == C::Frequency || p == C::Width) d.set(C::AmtHi, 12);
+        if (p == C::PostClip || p == C::Mix) d.set(C::Drive, 12);
+    }, check);
     curveBehaviour();
     transitions();
     rapidChanges();

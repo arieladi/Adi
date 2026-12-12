@@ -192,7 +192,11 @@ void Saturator::process(const float *il, const float *ir, float *ol, float *orr,
                         lane.up = lane.upDry = lane.down = {};
                         lane.pos = 0;
                     }
-                    if (rateChange || !current_.colorOn_)
+                    // The old transposed filter histories belong to the
+                    // old coefficients. Fade in fresh states after a retune.
+                    if (rateChange || !current_.colorOn_ || current_.p_[Frequency] != p_[Frequency] ||
+                        current_.p_[Width] != p_[Width] || current_.p_[AmtHi] != p_[AmtHi] ||
+                        current_.p_[AmtLo] != p_[AmtLo])
                         lane.z = {};
                     if (current_.curve_ != 2)
                         lane.low = lane.bass = 0;
