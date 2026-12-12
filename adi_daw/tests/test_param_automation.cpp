@@ -488,6 +488,16 @@ void checkReopenedBuiltin(const std::string& name, std::initializer_list<OldPara
             p.declared.push_back(menu);
         }
     }
+    // An explicit slice must keep its original progress and source values.
+    p.store->db().exec("INSERT INTO automation_segment_ranges(data_id,record_index,progress_begin,progress_end,source_first,source_last)"
+                        " SELECT a.id,0,0,1,m.range_min,m.range_max FROM automation_data a JOIN macro_mappings m ON m.id=a.lane_id"
+                        " WHERE m.id IN (9,25)");
+    p.store.reset();
+    StoreError readError{};
+    p.store = Store::open(p.temp.path() / "p.adi", readError, true);
+    check(p.store && p.store->db().execAndGet("SELECT version FROM plugin_refs").getInt() == 2 &&
+          p.store->db().execAndGet("SELECT version FROM main.plugin_refs").getInt() == 1,
+          name + " read-only migration leaves the file unchanged");
     for (int pass = 0; pass < 2; ++pass) {
         p.store.reset();
         StoreError error{};

@@ -7,12 +7,12 @@
 #endif
 namespace adi {
 namespace {
+constexpr BuiltinRange vocoderRanges[]{{12,12,4./9.,0}, {25,44,60./72.,0}};
 #if ADI_WITH_PD
 constexpr bool ready=true;
 #else
 constexpr bool ready=false;
 #endif
-constexpr BuiltinRange vocoderRanges[]{{12,12,4./9.,0}, {25,44,60./72.,0}};
 constexpr std::array<BuiltinInfo,21> entries={{
  {.uid="org.adidaw.builtin.adi-shaper",.name="ADI-Shaper",.category="ADI",.group="Audio Effects",
   .inputs=2,.available=ready,.usesTransportPosition=true,.resetMissingParameters=true},
@@ -33,7 +33,8 @@ constexpr std::array<BuiltinInfo,21> entries={{
  {"org.adidaw.builtin.saturator","Saturator","Audio Effects","Drive & Color",2,ready,false},
  {"org.adidaw.builtin.shifter","Shifter","Audio Effects","Pitch & Modulation",2,ready,true},
  {"org.adidaw.builtin.utility","Utility","Audio Effects","Utilities",2,ready,false},
- {"org.adidaw.builtin.vocoder","Vocoder","Audio Effects","Pitch & Modulation",4,ready,false,false,false,false,vocoderRanges},
+ {.uid="org.adidaw.builtin.vocoder",.name="Vocoder",.category="Audio Effects",.group="Pitch & Modulation",
+  .inputs=4,.available=ready,.oldRanges=vocoderRanges},
  // DEV-21: the first of the two authorized instruments; no audio in, notes in.
  {"org.adidaw.builtin.oneshot","OneShot","Instruments","Instruments",0,ready,true,true},
  // DEV-21: the second authorized instrument; its declarations are not a canvas.
