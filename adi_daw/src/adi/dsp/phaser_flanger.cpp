@@ -29,6 +29,20 @@ double clean(double x) noexcept {
     // before double denormals, independent of the host's floating-point mode.
     return std::abs(x) < 1e-30 ? 0 : x;
 }
+double readDelay(const std::vector<float> &ring, std::size_t write, double delay) noexcept {
+    delay = std::clamp(delay, 1., static_cast<double>(ring.size() - 2));
+    const auto whole = static_cast<std::size_t>(delay);
+    const double fraction = delay - static_cast<double>(whole);
+    const auto size = ring.size();
+    const auto at = (write + size - whole) % size;
+    const double newer = ring[(at + 1) % size], current = ring[at],
+                 older = ring[(at + size - 1) % size],
+                 oldest = ring[(at + size - 2) % size];
+    return current + .5 * fraction *
+                          (older - newer +
+                           fraction * (2 * newer - 5 * current + 4 * older - oldest +
+                                       fraction * (3 * (current - older) + oldest - newer)));
+}
 } // namespace
 void PhaserFlanger::prepare(double sr) {
     rate_ = std::isfinite(sr) && sr > 0 ? sr : 48000;
@@ -46,9 +60,10 @@ void PhaserFlanger::tempo(double v) noexcept {
 void PhaserFlanger::set(Param id, double v) noexcept {
     constexpr std::array<double, Count> lo{0, 1, 20,   0,    0, 0.1, 0,    0.01,   0.0625, 0,
                                            0, 0, -50,  -100, 0, 0,   0.01, 0.0625, 0,      0,
-                                           0, 0, -100, 0.1,  1, 0,   5,    -60,    0,      0},
-        hi{2, 8,  18000, 100, 1,  100, 1, 20,  16,   9,    1, 360,  50, 100, 100,
-           1, 20, 16,    100, 95, 1,   1, 100, 1000, 5000, 1, 3000, 12, 100, 100};
+                                           0, 0, -100, 0.1,  1, 0,   5,    -60,    0,      0,
+                                           0},
+        hi{2, 42, 18000, 100, 1,  100, 1, 40,  16,   9,    1, 360,  50, 100, 100,
+           1, 40, 16,    100, 99, 1,   1, 100, 1000, 5000, 1, 3000, 12, 100, 100, 360};
     if (id < 0 || id >= Count || !std::isfinite(v))
         return;
     const auto i = static_cast<std::size_t>(id);
@@ -74,7 +89,8 @@ void PhaserFlanger::process(const float *il, const float *ir, float *ol, float *
         std::array<double, 2> out{};
         for (std::size_t c = 0; c < 2; ++c) {
             auto &l = lane_[c];
-            l.phase += hz / rate_ * (c == 1 && p_[StereoMode] >= .5 ? 1 + p_[Spin] / 100 : 1);
+            l.phase += hz / rate_ *
+                       (c == 1 && p_[StereoMode] >= .5 && wave < 8 ? 1 + p_[Spin] / 100 : 1);
             if (l.phase >= 1) {
                 l.phase -= std::floor(l.phase);
                 l.randomFrom = l.randomTo;
@@ -91,6 +107,8 @@ void PhaserFlanger::process(const float *il, const float *ir, float *ol, float *
                 const double duty = .5 + p_[Duty] * .0049;
                 phase = phase < duty ? phase / (2 * duty) : .5 + (phase - duty) / (2 * (1 - duty));
             }
+            phase += p_[LfoOffset] / 360;
+            phase -= std::floor(phase);
             const double triangle = 1 - 4 * std::abs(phase - .5);
             double mod = std::sin(2 * pi * phase);
             if (wave == 1)
@@ -151,17 +169,19 @@ void PhaserFlanger::process(const float *il, const float *ir, float *ol, float *
                 // 12.4 notches at its default 100 % wet (-8.5 dB at 997 Hz in the
                 // research's render); the bare chain is all-pass and would not.
                 wet = .5 * (x + wet);
-            } else {
+            } else if (mode == 1) {
                 const double d = std::clamp(
-                    p_[Time] * (mode == 1 ? 1 - .9 * (mod + p_[Amount] / 100) * .5 : 1 + .8 * mod) *
-                        rate_ / 1000,
-                    1., static_cast<double>(l.ring.size() - 2));
-                const auto whole = static_cast<std::size_t>(d);
-                const double frac = d - static_cast<double>(whole);
-                const auto at = (write_ + l.ring.size() - whole) % l.ring.size();
-                wet = l.ring[at] * (1 - frac) +
-                      l.ring[(at + l.ring.size() - 1) % l.ring.size()] * frac;
+                    p_[Time] * (1 - .9 * (mod + p_[Amount] / 100) * .5) * rate_ / 1000, 1.,
+                    static_cast<double>(l.ring.size() - 2));
+                wet = readDelay(l.ring, write_, d);
                 l.ring[write_] = static_cast<float>(std::clamp(clean(x + wet * fb), -4., 4.));
+            } else {
+                // Doubler: its own short, bipolarly modulated delay. It has no
+                // feedback path and no all-pass/notch section.
+                const double d = std::clamp(p_[Time] * (1 + .8 * mod) * rate_ / 1000, 1.,
+                                            static_cast<double>(l.ring.size() - 2));
+                wet = readDelay(l.ring, write_, d);
+                l.ring[write_] = static_cast<float>(std::clamp(clean(x), -4., 4.));
             }
             if (warmth > 0) {
                 const double shaped = std::tanh(wet * (1 + 3 * warmth)) / (1 + 3 * warmth);

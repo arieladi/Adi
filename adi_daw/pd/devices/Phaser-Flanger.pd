@@ -4,7 +4,7 @@
 #X obj 20 180 dac~ 1 2;
 #X obj 300 20 adi.param \$0 1 0 2 0 - menu Mode Phaser Flanger Doubler;
 #X msg 300 60 p 0 \$1;
-#X obj 300 120 adi.param \$0 2 1 8 2 - int Notches;
+#X obj 300 120 adi.param \$0 2 1 42 2 - int Notches;
 #X msg 300 160 p 1 \$1;
 #X obj 300 220 adi.param \$0 3 70 18500 400 Hz log Center;
 #X msg 300 260 p 2 \$1;
@@ -67,6 +67,8 @@
 #X obj 20 340 s \$0-report_latency;
 #X obj 20 420 adi.transport \$0;
 #X msg 20 460 tempo \$1;
+#X obj 1500 420 adi.param \$0 31 0 360 0 deg lin LFO_1_Offset;
+#X msg 1500 460 p 30 \$1;
 #X connect 0 0 1 0;
 #X connect 0 1 1 1;
 #X connect 1 0 2 0;
@@ -135,3 +137,5 @@
 #X connect 64 0 65 0;
 #X connect 66 1 67 0;
 #X connect 67 0 1 0;
+#X connect 68 0 69 0;
+#X connect 69 0 1 0;
