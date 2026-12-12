@@ -5978,7 +5978,8 @@ void arrangementMidiRecordHeldNote(const std::filesystem::path &path) {
     auto &session = doc->session();
     check(session.enqueueMidiInput(200, {0, engine::EventType::NoteOn, 0, 60, 31, 0, 100 / 127.0}, 200) &&
               session.enqueueMidiInput(300, {0, engine::EventType::NoteOn, 0, 62, 32, 0, 1.0}, 300) &&
-              session.enqueueMidiInput(400, {0, engine::EventType::NoteOff, 0, 62, 32, 0, 0.5}, 400),
+              session.enqueueMidiInput(400, {0, engine::EventType::NoteOff, 0, 62, 32, 0, 0.5}, 400) &&
+              session.enqueueMidiInput(600, {0, engine::EventType::NoteOn, 0, 67, 35, 0, 1.0}, 600),
           "one key held and one released before Record");
     while (io.streamTimeSamples < 640)
         block();
@@ -5988,14 +5989,23 @@ void arrangementMidiRecordHeldNote(const std::filesystem::path &path) {
     }
     // Played in the block before the start, heard in the first recorded block.
     const std::int64_t start = 640;
+    const auto pitch = static_cast<std::uint16_t>(ExpressionDim::Pitch);
     check(session.enqueueMidiInput(start + 8, {0, engine::EventType::NoteOn, 0, 64, 33, 0, 90 / 127.0}, start - 10) &&
               session.enqueueMidiInput(start + 10, {0, engine::EventType::NoteOn, 0, 65, 34, 0, 1.0}, start - 8) &&
-              session.enqueueMidiInput(start + 12, {0, engine::EventType::NoteOff, 0, 65, 34, 0, 0.5}, start - 4),
+              session.enqueueMidiInput(start + 11, {0, engine::EventType::NoteExpression, 0, pitch, 35, 0, 5.0}, start - 12) &&
+              session.enqueueMidiInput(start + 12, {0, engine::EventType::NoteOff, 0, 65, 34, 0, 0.5}, start - 4) &&
+              session.enqueueMidiInput(start + 13, {0, engine::EventType::NoteExpression, 0, pitch, 33, 0, 2.0}, start + 13) &&
+              // Pressed before Record's block and released in the last block before the start: the key is held
+              // when the take begins on the driver, but its release was played before the start.
+              session.enqueueMidiInput(start + 14, {0, engine::EventType::NoteOff, 0, 67, 35, 0, 0.5}, start - 10) &&
+              session.enqueueMidiInput(start + 16, {0, engine::EventType::NoteOn, 0, 69, 36, 0, 1.0}, start - 6),
           "a key held and a key released in the block before the start, heard after it");
     block();
-    check(session.enqueueMidiInput(start + 200, {0, engine::EventType::NoteOff, 0, 60, 31, 0, 0.5}, start + 200) &&
+    // Played before the start, heard after the window has read the take's first block.
+    check(session.enqueueMidiInput(start + 70, {0, engine::EventType::NoteOff, 0, 69, 36, 0, 0.5}, start - 2) &&
+              session.enqueueMidiInput(start + 200, {0, engine::EventType::NoteOff, 0, 60, 31, 0, 0.5}, start + 200) &&
               session.enqueueMidiInput(start + 300, {0, engine::EventType::NoteOff, 0, 64, 33, 0, 0.5}, start + 300),
-          "both held keys release after the start");
+          "a key released before the start is heard a block later, and both held keys release after it");
     while (io.streamTimeSamples < start + 640)
         block();
     doc->stopRecording();
@@ -6021,6 +6031,12 @@ void arrangementMidiRecordHeldNote(const std::filesystem::path &path) {
           "the key played just before the start and heard after it starts the clip too");
     check(std::none_of(notes.begin(), notes.end(), [](const auto &note) { return note.key == 62 || note.key == 65; }),
           "keys released before the start are not recorded");
+    check(std::none_of(notes.begin(), notes.end(), [](const auto &note) { return note.key == 67 || note.key == 69; }),
+          "keys released before the start and heard after it are not recorded");
+    const auto &curves = read.clip->noteExpressions.curves;
+    check(notes.size() == 2 && curves.size() == 1 && curves.front().noteId == notes[1].id &&
+              curves.front().points.size() == 1 && curves.front().points.front().value == 2.0f,
+          "the bend of a key that stays keeps its note, and the dropped key's bend is gone");
 }
 void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) {
     std::string error;

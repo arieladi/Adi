@@ -86,7 +86,7 @@ private:
     double sampleRate_ = 0;
 
     std::uint64_t driverEpoch_ = 0;
-    bool active_ = false, started_ = false, seed_ = false;
+    bool active_ = false, started_ = false, seed_ = false, waitedForPunchIn_ = false;
     std::uint64_t inputEpoch_ = 0, revision_ = 0, pass_ = 0;
     std::int64_t epochStart_ = 0, expectedStream_ = 0, expectedTimeline_ = 0;
     bool looping_ = false;

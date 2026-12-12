@@ -783,6 +783,73 @@ void punchCapturesOnlyTheBrace() {
           "a sub-sample linear punch brace accepts neither audio nor MIDI");
     subSample.discard();
 }
+// SC-563. Live 12 keeps a key held when Record starts the take, also with Punch-In on when Record starts
+// at or past the punch-in point. A take that waits for Punch-In is left as it was (only Record's start
+// was measured): the keys held at the punch-in are not recorded, with or without Loop.
+void punchInKeepsHeldKeysOnlyAtRecord() {
+    test::TempDirectory directory{"audio_recording","punch-held"};
+    StoreError storeError{};
+    auto store=Store::createEmpty(directory.path()/"song.adi",storeError);
+    if(!store)throw std::runtime_error(toString(storeError));
+    store->db().exec("INSERT INTO tracks(id,kind,name,record_armed) VALUES(22,'midi','MIDI',1),(9,'master','Main',0)");
+    Session session;
+    if(!session.load(*store,{},SessionSpec{2,48000,128}))throw std::runtime_error(session.error());
+    constexpr std::int64_t punchIn=13,braceEnd=45;
+    OpRequest brace;
+    brace.opType="transport.setLoop";
+    const auto [startTick,endTick]=[&] {
+        auto clock=session.beginRender();
+        return std::pair{clock.tickAtSample(punchIn),clock.tickAtSample(braceEnd)};
+    }();
+    OpRequest punch;
+    punch.opType="transport.setPunch";
+    punch.payload={{"in",true},{"out",false}};
+    if(!OpJournal(*store).commit(punch).ok)
+        throw std::runtime_error("could not turn Punch-In on");
+    std::array<float,128> left{},right{};
+    float* outputs[]{left.data(),right.data()};
+    AudioIo io{outputs,nullptr,2,0,8,0};
+    const auto render=[&](std::int32_t frames) {
+        io.frames=frames;
+        session.process(io);
+        io.streamTimeSamples+=frames;
+    };
+    std::uint64_t key=800;
+    // Holds a key, starts the take with the playhead at `from` and reports whether the take begins with it.
+    const auto takeBeginsWithHeldKey=[&](bool looping,std::int64_t from) {
+        brace.payload={{"on",looping},{"start",startTick},{"end",endTick}};
+        if(!OpJournal(*store).commit(brace).ok || !session.refresh(*store))
+            throw std::runtime_error("could not set the loop brace");
+        ++key;
+        session.transport().play();
+        check(session.enqueueMidiInput(io.streamTimeSamples+2,{0,EventType::NoteOn,1,64,key,0,1.0}),"hold a key");
+        render(8);
+        session.transport().locate(from);
+        std::string reason;
+        if(!session.startMidiInputCapture(std::array<std::int64_t,1>{22},reason))
+            throw std::runtime_error(reason);
+        render(64);
+        session.midiInputCapture().stop();
+        render(8);
+        std::array<MidiCapturePacket,16> packets{};
+        bool held=false,spans=false;
+        while(const auto count=session.midiInputCapture().drain(packets))
+            for(const auto& packet:std::span(packets).first(count)) {
+                spans=spans||packet.kind==MidiCapturePacket::Kind::Span;
+                held=held||(packet.kind==MidiCapturePacket::Kind::Event && packet.event.noteId==key &&
+                            packet.event.type==EventType::NoteOn && packet.timelineSample==std::max(from,punchIn));
+            }
+        check(spans,"the take records");
+        check(session.enqueueMidiInput(io.streamTimeSamples,{0,EventType::NoteOff,1,64,key,0,0.0}),"release the key");
+        session.transport().play(false);
+        render(8);
+        return held;
+    };
+    check(takeBeginsWithHeldKey(false,punchIn),"Record at the punch-in point starts the take with the held key");
+    check(takeBeginsWithHeldKey(false,punchIn+4),"Record past the punch-in point starts the take with the held key");
+    check(!takeBeginsWithHeldKey(false,0),"a take that waits for Punch-In does not start with the held key");
+    check(!takeBeginsWithHeldKey(true,0),"a looped take that waits for Punch-In does not start with the held key");
+}
 void boundedOverflowWithoutGapCapacity() {
     for(const bool looping:{false,true}) {
     test::TempDirectory directory{"audio_recording","overflow"};AudioInputRecorder recorder;std::string error;auto request=spec(directory.path());request.maxFrames=8;request.ringFrames=8;request.targets={{21,{0}}};
@@ -1527,7 +1594,7 @@ int main() {
 #if defined(_WIN32)
         cancelReportsCleanupDenial();
 #endif
-        stoppedDriverReleasesRetiredCapture();actualSessionBothWidths();punchCapturesOnlyTheBrace();
+        stoppedDriverReleasesRetiredCapture();actualSessionBothWidths();punchCapturesOnlyTheBrace();punchInKeepsHeldKeysOnlyAtRecord();
         linearTakeStartsAfterTheCountIn();sessionLoopPasses();loopPunchKeepsEveryPass();loopClockChangeKeepsTheCapturedPrefix();
         loopBoundsAndCapacity();loopDiscontinuities();
     } catch(const std::exception& error) {
