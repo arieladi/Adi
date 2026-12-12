@@ -365,7 +365,7 @@ void liveControls() {
 }
 #include "control_sweep.hpp"
 int main() {
-    adi::test::sweepControls<V>("Vocoder.pd", [](V& d, V::Param p, std::size_t& warm, std::size_t& watch) {
+    adi::test::sweepControls<V>("Vocoder.pd", [](V& d, V::Param p, std::size_t&, std::size_t&) {
         if (p != V::Carrier) d.set(V::Carrier, p == V::NoiseRate || p == V::NoiseDensity ? 0 :
             p == V::Waveform || p == V::Pitch || p == V::PitchLow || p == V::PitchHigh ? 3 : 1);
         if (p == V::Unvoiced) d.set(V::Sensitivity, 100);
