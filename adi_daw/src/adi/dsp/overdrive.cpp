@@ -95,11 +95,15 @@ void Overdrive::prepare(double rate) noexcept {
 void Overdrive::set(Param id, double value) noexcept {
     if (id < 0 || id >= Count || !std::isfinite(value))
         return;
-    constexpr double lo[] = {50, .1, 0, 0, 0, 0}, hi[] = {12000, 6, 100, 100, 100, 100};
+    constexpr double lo[] = {50, .1, 0, 0, 0, 0}, hi[] = {18500, 9, 100, 100, 100, 100};
     target_[static_cast<std::size_t>(id)] = std::clamp(value, lo[id], hi[id]);
 }
 void Overdrive::process(const float *l, const float *r, float *ol, float *orr,
                         std::size_t n) noexcept {
+    // Complementary low/high shelves after the shaper. Tone at 50 is
+    // unity. Trim the bright side as it rises to keep some headroom.
+    const double g = std::tan(std::numbers::pi * 1600 / rate_);
+    const double split = g / (1 + g);
     for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t p = 0; p < p_.size(); ++p) {
             p_[p] = target_[p] + smooth_ * (p_[p] - target_[p]);
@@ -111,9 +115,9 @@ void Overdrive::process(const float *l, const float *r, float *ol, float *orr,
         const double alpha = std::sin(omega) * std::sinh(std::log(2.) * .5 * p_[Bandwidth]);
         const double b0 = alpha / (1 + alpha), a1 = -2 * std::cos(omega) / (1 + alpha),
                      a2 = (1 - alpha) / (1 + alpha);
-        const double tonePole =
-            std::exp(-2 * std::numbers::pi *
-                     std::min(400. * std::pow(40., p_[Tone] / 100), rate_ * .45) / rate_);
+        const double tilt = p_[Tone] / 50 - 1;
+        const double lowGain = std::exp2(-std::max(0., tilt));
+        const double highGain = lowGain * std::exp2(2 * tilt);
         const float drive = static_cast<float>(2 * std::pow(16., p_[Drive] / 100));
         const double dynamics = p_[Dynamics] / 100, mix = p_[Mix] / 100;
         const float input[] = {l ? l[i] : 0, r ? r[i] : 0};
@@ -142,14 +146,18 @@ void Overdrive::process(const float *l, const float *r, float *ol, float *orr,
                     for (std::size_t j = 0; j < static_cast<std::size_t>(kTaps); ++j)
                         shaped += h[j] * s.shaped[s.shapedAt + j];
             }
-            s.tone = clean((1 - tonePole) * shaped + tonePole * s.tone);
-            const double wet = s.tone - s.dcIn + dc_ * s.dcOut;
-            s.dcIn = s.tone;
+            const double low = s.tone + split * (shaped - s.tone);
+            s.tone = clean(2 * low - s.tone);
+            const double toned = low * lowGain + (shaped - low) * highGain;
+            const double wet = toned - s.dcIn + dc_ * s.dcOut;
+            s.dcIn = toned;
             s.dcOut = clean(wet);
             s.inputPower = clean((1 - envelope_) * band * band + envelope_ * s.inputPower);
             s.outputPower = clean((1 - envelope_) * wet * wet + envelope_ * s.outputPower);
+            // Only undo the extra level from distortion. Never apply
+            // makeup gain when the wet signal falls below its input.
             const double preserving =
-                std::clamp(std::sqrt((s.inputPower + 1e-12) / (s.outputPower + 1e-12)), 0., 4.);
+                std::min(1., std::sqrt((s.inputPower + 1e-12) / (s.outputPower + 1e-12)));
             const double gain = 1 + dynamics * (preserving - 1);
             // The dry path waits the reported 5 samples, so Mix stays coherent.
             s.dry[s.dryAt] = dry;

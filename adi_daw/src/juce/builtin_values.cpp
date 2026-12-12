@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "juce/builtin_values.hpp"
+#include "adi/builtin_catalog.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -84,6 +85,8 @@ bool read(const Payload& state, const std::vector<PdParamDecl>& declarations,
     if (!state.contains("params") || !state.at("params").is_object()) return false;
     const auto& params = state.at("params");
     const Payload* real = state.contains("real") && state.at("real").is_object() ? &state.at("real") : nullptr;
+    const auto* legacy = !real && state.contains("uid") && state.at("uid").is_string()
+        ? findBuiltin(state.at("uid").get_ref<const std::string&>()) : nullptr;
     const Payload* units = state.contains("units") && state.at("units").is_object() ? &state.at("units") : nullptr;
     for (std::size_t i = 0; i < declarations.size(); ++i) {
         const auto& declaration = declarations[i];
@@ -107,7 +110,12 @@ bool read(const Payload& state, const std::vector<PdParamDecl>& declarations,
         if (!p.is_number()) return false;
         const double position = p.get<double>();
         if (!std::isfinite(position) || position < 0 || position > 1) return false;
-        out.emplace_back(i, static_cast<float>(canonical(declaration, position)));
+        double restored = position;
+        if (legacy)
+            for (const auto& range : legacy->oldRanges)
+                if (declaration.id >= range.first && declaration.id <= range.last)
+                    restored = position * range.scale + range.offset;
+        out.emplace_back(i, static_cast<float>(canonical(declaration, restored)));
     }
     // Every saved position, known id or not, must be a number in 0..1, or the
     // state is refused before anything changes (as before).
