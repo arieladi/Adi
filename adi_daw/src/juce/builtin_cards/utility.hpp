@@ -32,7 +32,16 @@ inline std::string_view resolve(std::string_view id, const DevicePanelData &data
 
 inline bool enabled(std::string_view id, const DevicePanelData &data, const Selection &) noexcept {
     const bool mono = value(data, "7") >= .5;
-    const bool singleInput = value(data, "3", 1.) < .5; // saved Left and Right ordinals
+    std::string_view channel;
+    if (const auto *item = record(data, "3")) {
+        channel = item->text;
+        const auto &labels = item->choiceLabels;
+        if (!labels.empty()) {
+            const double last = static_cast<double>(labels.size() - 1);
+            channel = labels[static_cast<std::size_t>(std::round(std::clamp(item->playing, 0., 1.) * last))];
+        }
+    }
+    const bool singleInput = channel == "Left" || channel == "Right";
     if (id == "width-or-mid-side") return !mono && !singleInput;
     if (id == "5") return !singleInput;
     if (id == "8" || id == "9" || id == "10") return !mono;

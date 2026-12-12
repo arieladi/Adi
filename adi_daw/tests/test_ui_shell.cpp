@@ -22969,10 +22969,17 @@ void foldedBuiltinCardLook(AppCommands &commands, const std::filesystem::path &d
     check(profile && profile->enabled && !profile->enabled("width-or-mid-side", utility, selection) &&
           !profile->enabled("8", utility, selection), "SC-605: Mono disables Width and Bass Mono");
     utility.records[3].playing = 0.;
-    utility.records[0].playing = 1. / 3.;
-    check(profile && profile->enabled && !profile->enabled("width-or-mid-side", utility, selection) &&
-          !profile->enabled("5", utility, selection) && profile->enabled("8", utility, selection),
-          "SC-607: a single input disables Width and Mid/Side");
+    for (const auto &labels : {std::vector<std::string>{"Left","Right","Swap","Stereo"},
+                               std::vector<std::string>{"Left","Stereo","Right","Swap"}}) {
+        utility.records[0].choiceLabels = labels;
+        for (std::size_t choice = 0; choice < labels.size(); ++choice) {
+            utility.records[0].playing = static_cast<double>(choice) / 3.;
+            const bool stereo = labels[choice] == "Stereo" || labels[choice] == "Swap";
+            check(profile && profile->enabled && profile->enabled("width-or-mid-side", utility, selection) == stereo &&
+                  profile->enabled("5", utility, selection) == stereo && profile->enabled("8", utility, selection),
+                  "SC-607: Width and Mid/Side follow the Channel label across menu orders");
+        }
+    }
     check(profile && profile->sliderText && profile->sliderText("12", utility, selection) == "50R" &&
           profile->sliderText("11", utility, selection) == "-inf dB", "Utility labels balance and silent gain");
     utility.records[1].playing = 1.;

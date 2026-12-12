@@ -38,43 +38,43 @@ void Utility::process(const float *il, const float *ir, float *ol, float *orr,
                       std::size_t n) noexcept {
     const double target = p_[Mute] >= .5 || p_[Gain] <= -120 ? 0 : std::pow(10., p_[Gain] / 20),
                  pan = p_[Balance] / 100;
+    const int mode = static_cast<int>(std::round(p_[Channel]));
+    const bool mono = p_[Mono] >= .5, stereo = mode >= 2;
+    const bool ms = stereo && !mono && p_[MidSideMode] >= .5;
+    const bool bass = !mono && p_[BassMono] >= .5;
+    const bool listen = bass && p_[BassAudition] >= .5;
+    const double left = p_[PhaseL] >= .5 ? -1 : 1, right = p_[PhaseR] >= .5 ? -1 : 1;
+    const double m = ms ? 1 - std::max(0., p_[MidSide] / 100) : 1;
+    const double width = ms ? 1 + std::min(0., p_[MidSide] / 100) : p_[Width] / 100;
+    const double s = stereo ? width * (mode == 2 ? -.5 : .5) : 0;
+    const std::array<double, 7> next{
+        left * (stereo ? .5 * m : double(mode == 0)), right * (stereo ? .5 * m : double(mode == 1)),
+        left * s, -right * s, double(stereo && !mono && !bass), double(stereo && bass && !listen), double(listen)};
+    if (next != destination_) {
+        destination_ = next;
+        remaining_ = static_cast<int>(std::clamp(std::round(rate_ * .005), 1., 3840.));
+    }
     if (!started_) {
+        route_ = destination_;
+        remaining_ = 0;
         gain_ = target;
         balance_ = pan;
         started_ = true;
     }
     const double ramp = 1 - std::exp(-1 / (rate_ * 0.005));
     for (std::size_t i = 0; i < n; ++i) {
-        // Cache both inputs before writing: Pd may reuse signal buffers.
-        double l = il[i] * (p_[PhaseL] >= 0.5 ? -1 : 1), r = ir[i] * (p_[PhaseR] >= 0.5 ? -1 : 1);
-        const int mode = static_cast<int>(std::round(p_[Channel]));
-        if (mode == 0)
-            r = l;
-        else if (mode == 1)
-            l = r;
-        else if (mode == 2)
-            std::swap(l, r);
-        double mid = (l + r) * 0.5, side = (l - r) * 0.5;
-        const bool mono = p_[Mono] >= 0.5;
-        if (mode >= 2 && !mono) {
-            if (p_[MidSideMode] >= 0.5) {
-                mid *= 1 - std::max(0., p_[MidSide] / 100);
-                side *= 1 + std::min(0., p_[MidSide] / 100);
-            } else
-                side *= p_[Width] / 100;
+        if (remaining_ > 0) {
+            for (std::size_t j = 0; j < route_.size(); ++j)
+                route_[j] += (destination_[j] - route_[j]) / remaining_;
+            --remaining_;
         }
-        // Keep both filters warm. The mid passes unchanged in normal use.
-        const double bass = bassState_.step(bassLow_, mid);
-        const double highSide = sideState_.step(sideHigh_, side);
-        if (mono) {
-            side = 0;
-        } else if (p_[BassMono] >= 0.5) {
-            side = highSide;
-            if (p_[BassAudition] >= 0.5) {
-                mid = bass;
-                side = 0;
-            }
-        }
+        // Pd may reuse the input buffers. Keep both crossover paths warm.
+        double mid = il[i] * route_[0] + ir[i] * route_[1];
+        double side = il[i] * route_[2] + ir[i] * route_[3];
+        const double low = bassState_.step(bassLow_, mid);
+        const double high = sideState_.step(sideHigh_, side);
+        mid += (low - mid) * route_[6];
+        side = side * route_[4] + high * route_[5];
         std::array<double, 2> values{mid + side, mid - side};
         gain_ += (target - gain_) * ramp;
         balance_ += (pan - balance_) * ramp;

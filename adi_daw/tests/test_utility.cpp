@@ -36,51 +36,80 @@ std::array<float, 2> point(U &u, float l = 0.6f, float r = 0.2f) {
     return o;
 }
 bool near(double a, double b) { return std::abs(a - b) < 1e-6; }
+void switches() {
+    for (const auto param : {U::PhaseL, U::PhaseR, U::Width, U::Channel, U::Mono, U::BassMono,
+                             U::BassAudition, U::MidSide, U::MidSideMode}) {
+        U u;
+        u.prepare(48000);
+        if (param == U::BassAudition) u.set(U::BassMono, 1);
+        if (param == U::MidSideMode) u.set(U::MidSide, 100);
+        if (param == U::MidSide) u.set(U::MidSideMode, 1);
+        const auto input = [param](int i) {
+            return param == U::BassAudition ? static_cast<float>(.5 * std::cos(i * std::numbers::pi / 120)) : .5f;
+        };
+        std::array<float,2> last{};
+        for (int i=0; i<2400; ++i) last = point(u, input(i), -.1f);
+        const auto before = last;
+        u.set(param, param == U::Channel ? 2 : param == U::Width ? 400 : param == U::MidSide ? 100 : 1);
+        float step = 0;
+        for (int i=0; i<240; ++i) {
+            const auto now = point(u, input(i), -.1f);
+            step = std::max({step, std::abs(now[0]-last[0]), std::abs(now[1]-last[1])});
+            last = now;
+        }
+        check(step < .01f && std::abs(last[0]-before[0])+std::abs(last[1]-before[1]) > .09f,
+              "Utility route changes move continuously over 5 ms");
+    }
+}
 void routing() {
     U u;
     u.prepare(48000);
-    auto o = point(u);
+    const auto settled = [&] {
+        for (int i=0; i<239; ++i) point(u);
+        return point(u);
+    };
+    auto o = settled();
     check(near(o[0], .6) && near(o[1], .2), "default exact stereo unity");
     u.set(U::PhaseL, 1);
-    o = point(u);
+    o = settled();
     check(near(o[0], -.6) && near(o[1], .2), "independent left polarity");
     u.set(U::PhaseL, 0);
     u.set(U::PhaseR, 1);
-    o = point(u);
+    o = settled();
     check(near(o[0], .6) && near(o[1], -.2), "independent right polarity");
     u.set(U::PhaseR, 0);
     u.set(U::Channel, 0);
-    o = point(u);
+    o = settled();
     check(near(o[0], .6) && o[0] == o[1], "Left copies left to both");
     u.set(U::Width, 0);
     u.set(U::MidSideMode, 1);
     u.set(U::MidSide, 100);
-    o = point(u);
+    o = settled();
     check(near(o[0], .6) && o[0] == o[1], "Left bypasses Width and MidSide");
     u.set(U::Channel, 1);
-    o = point(u);
+    o = settled();
     check(near(o[0], .2) && o[0] == o[1], "Right bypasses Width and MidSide");
     u.set(U::MidSideMode, 0);
     u.set(U::Width, 100);
     u.set(U::Channel, 2);
-    o = point(u);
+    o = settled();
     check(near(o[0], .2) && near(o[1], .6), "Swap exchanges channels");
     u.set(U::Channel, 3);
     u.set(U::Width, 0);
-    o = point(u);
+    o = settled();
     check(near(o[0], .4) && o[0] == o[1], "zero width sums mono");
     u.set(U::Width, 200);
-    o = point(u);
+    o = settled();
     check(near(o[0], .8) && near(o[1], 0), "200 percent doubles side only");
     u.set(U::MidSideMode, 1);
     u.set(U::MidSide, -100);
-    o = point(u);
+    o = settled();
     check(near(o[0], .4) && o[0] == o[1], "100M retains mid only");
     u.set(U::MidSide, 100);
-    o = point(u);
+    o = settled();
     check(near(o[0], .2) && near(o[1], -.2), "100S retains opposite-polarity side only");
     u.set(U::Mono, 1);
-    o = point(u);
+    o = settled();
     check(near(o[0], .4) && o[0] == o[1], "Mono overrides Width and Mid/Side");
     U gain;
     gain.set(U::Gain, 35);
@@ -210,6 +239,7 @@ void partitions() {
 }
 } // namespace
 int main() {
+    switches();
     routing();
     filters();
     partitions();
