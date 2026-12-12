@@ -259,7 +259,7 @@ void SettingRow::paint(juce::Graphics &g) {
         g.setColour(look::accent);
         g.drawRect(control->getBounds().expanded(1), 1);
     }
-    g.setColour(setting.scope == Scope::App && available_ ? look::text : look::textDim);
+    g.setColour(setting.scope == Scope::App && available_ && isEnabled() ? look::text : look::textDim);
     g.setFont(look::font(look::fontHeading));
     int right = kControlX - 8;
     // The scope's mark beside the name when the value is not the application's (R-03).
@@ -464,17 +464,24 @@ SettingsPanel::SettingsPanel(settings::AppSettings &settingsStore,
     rescanPlugins.setTooltip("Scans the plug-in folders again, in the background.");
     rescanPlugins.setColour(juce::TextButton::buttonColourId, look::button);
     rescanPlugins.onClick = [this] {
-        if (onRescanPlugins) {
-            const auto why = onRescanPlugins();
-            setHelp(why.empty() ? juce::String("Scanning the plug-ins again; the Browser's Plug-Ins lists them when it is done.")
-                                : juce::String::fromUTF8(why.c_str()));
-        }
+        // A scan that starts shows as Cancel and the spinner (SC-651); one refused says why.
+        const auto why = onRescanPlugins ? onRescanPlugins() : std::string();
+        if (!why.empty())
+            setHelp(juce::String::fromUTF8(why.c_str()));
+    };
+    cancelPluginScan.setTooltip("Stops the plug-in scan.");
+    cancelPluginScan.setColour(juce::TextButton::buttonColourId, look::button);
+    cancelPluginScan.onClick = [this] {
+        if (onCancelPluginScan)
+            onCancelPluginScan();
     };
     scroll_.setViewedComponent(&content_, false);
     scroll_.setScrollBarsShown(true, false);
     for (auto *c : std::initializer_list<juce::Component *>{&search, &pageList, &scroll_, &defaults})
         addAndMakeVisible(c);
     addChildComponent(rescanPlugins);
+    addChildComponent(cancelPluginScan);
+    addChildComponent(pluginScanSpinner);
     if (!pageNames_.empty())
         showPage(pageNames_.front());
 }
@@ -580,8 +587,7 @@ void SettingsPanel::showPage(const std::string &name) {
                 headings_.pop_back();
             }
         }
-    defaults.setEnabled(true);
-    rescanPlugins.setVisible(name == "Plug-Ins" && onRescanPlugins != nullptr);
+    showPluginScan(true);
     scroll_.setViewPosition(0, 0);
     layoutRows();
     pageList.reveal();
@@ -621,14 +627,54 @@ void SettingsPanel::find(const juce::String &query) {
     if (shortcuts_)
         shortcuts_->setVisible(false);
     // Restoring defaults is a page's; the results are no page.
-    defaults.setEnabled(false);
-    rescanPlugins.setVisible(false);
+    showPluginScan(false);
     setHelp(rows_.empty() ? juce::String("Nothing matches.")
                           : juce::String(static_cast<int>(rows_.size())) +
                                 (rows_.size() == 1 ? " setting matches." : " settings match."));
     scroll_.setViewPosition(0, 0);
     layoutRows();
     pageList.repaint();
+}
+void SettingsPanel::setPluginScanning(bool scanning) {
+    if (scanning == pluginScanning_)
+        return;
+    pluginScanning_ = scanning;
+    showPluginScan(!finding());
+}
+void SettingsPanel::showPluginScan(bool onPage) {
+    // SC-651: while the plug-ins scan, Live 12's Plug-Ins page shows a spinner and Cancel in Rescan's place
+    // and greys its other controls, here or among a search's results.
+    const bool plugIns = onPage && page_ == "Plug-Ins";
+    rescanPlugins.setVisible(plugIns && !pluginScanning_ && onRescanPlugins != nullptr);
+    cancelPluginScan.setVisible(plugIns && pluginScanning_ && onCancelPluginScan != nullptr);
+    pluginScanSpinner.setVisible(cancelPluginScan.isVisible());
+    defaults.setEnabled(onPage && !(plugIns && pluginScanning_));
+    for (auto &row : rows_) {
+        row->setEnabled(!pluginScanning_ || tabOf(row->setting) != "Plug-Ins");
+        row->repaint();
+    }
+}
+void SettingsSpinner::paint(juce::Graphics &g) {
+    // Three quarters of a ring, turned an eighth at each step.
+    const auto area = getLocalBounds().toFloat().reduced(2.f);
+    const auto radius = std::min(area.getWidth(), area.getHeight()) / 2.f;
+    juce::Path arc;
+    arc.addCentredArc(area.getCentreX(), area.getCentreY(), radius, radius,
+                      juce::MathConstants<float>::twoPi * static_cast<float>(step_) / 8.f, 0.f,
+                      juce::MathConstants<float>::pi * 1.5f, true);
+    g.setColour(look::textDim);
+    g.strokePath(arc, juce::PathStrokeType(1.5f));
+}
+void SettingsSpinner::visibilityChanged() {
+    if (isVisible())
+        startTimerHz(12);
+    else
+        stopTimer();
+}
+void SettingsSpinner::timerCallback() {
+    step_ = (step_ + 1) % 8;
+    if (isShowing())
+        repaint();
 }
 void SettingsPanel::layoutRows() {
     const int width = std::max(0, scroll_.getWidth() - scroll_.getScrollBarThickness());
@@ -759,6 +805,8 @@ void SettingsPanel::resized() {
                       std::max(0, page.getHeight() - 36 - kHelpHeight));
     defaults.setBounds(page.getRight() - 133, page.getBottom() - 27, 120, 18);
     rescanPlugins.setBounds(page.getRight() - 133 - 8 - 80, page.getBottom() - 27, 80, 18);
+    cancelPluginScan.setBounds(rescanPlugins.getBounds());
+    pluginScanSpinner.setBounds(rescanPlugins.getX() - 22, page.getBottom() - 27, 18, 18);
     layoutRows();
 }
 void SettingsPanel::paint(juce::Graphics &g) {

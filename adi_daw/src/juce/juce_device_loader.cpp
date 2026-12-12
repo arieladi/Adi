@@ -125,6 +125,7 @@ DiscoveryProgress JuceDeviceLoader::discoveryProgress() const {
         result.hasCandidateTotal=true;
         result.total=batch->total.load(std::memory_order_relaxed);
         result.completed=batch->completed.load(std::memory_order_relaxed);
+        result.current=batch->current();
     }
     return result;
 }

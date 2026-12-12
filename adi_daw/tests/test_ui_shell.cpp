@@ -5843,6 +5843,13 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
         browser.setPluginScan(scan);
         check(browser.list.getSelectedRow() == 3 && browser.rows()[0].heading == "Scanning plug-ins: 12 of 150 files…",
               "a count changes the line only; the selected plug-in stays selected");
+        scan.format = "VST3";
+        scan.current = "Serum";
+        browser.setPluginScan(scan);
+        check(browser.rows()[0].heading == "Scanning plug-ins: 12 of 150 files…",
+              "SC-651: the Browser's line keeps its count; the plug-in's name is the Status Bar's");
+        scan.format.clear();
+        scan.current.clear();
         scan.phase = PluginScan::Phase::Done;
         scan.candidates = scan.completed = 0;
         ++scan.listed;
@@ -6260,6 +6267,25 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
         service.poll();
         check(service.running() && pluginScanStatus(service.state()) == "Scanning plug-ins: 12 of 150 files…",
               "its progress is read on the owner and said");
+        {
+            // SC-651: the Status Bar names the plug-in being scanned, as Live 12's does; the Browser's line
+            // keeps its count, and with no name known the Status Bar counts as before.
+            const int changesBefore = changes;
+            progress.format = "VST3";
+            progress.name = "Serum";
+            service.poll();
+            ScanStatusLine named;
+            check(changes == changesBefore + 1 &&
+                      named.next(service.state(), "").value_or("") == "Scanning plug-ins (13/150): VST3: Serum" &&
+                      pluginScanStatus(service.state()) == "Scanning plug-ins: 12 of 150 files…",
+                  "SC-651: the Status Bar names the plug-in being scanned; the Browser's line keeps its count");
+            progress.format.clear();
+            progress.name.clear();
+            service.poll();
+            ScanStatusLine unnamed;
+            check(unnamed.next(service.state(), "").value_or("") == "Scanning plug-ins: 12 of 150 files…",
+                  "SC-651: with no plug-in named the Status Bar counts the files as before");
+        }
         catalogue.plugins.pop_back();
         finish(Outcome::Published);
         service.poll();
@@ -6332,6 +6358,44 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
         finish(Outcome::Published);
         service.poll();
         check(opened == 4 && !service.running(), "and runs once the Refresh is adopted");
+        {
+            // SC-651: the Settings' Cancel stops the running scan, named as stopped; a later Rescan scans.
+            service.request(DiscoveryMode::Incremental);
+            const auto toCancel = service.job();
+            cancelled = 0;
+            service.cancel();
+            check(cancelled == toCancel && service.running(), "SC-651: Cancel stops the running job, adopted as it ends");
+            finish(Outcome::Cancelled);
+            service.poll();
+            check(!service.running() && service.state().phase == PluginScan::Phase::Done &&
+                      !service.state().listing.complete &&
+                      service.state().listing.stopped == "the scan was stopped before it finished",
+                  "SC-651: a cancelled scan is named as stopped");
+            // Over a Rescan that waits on the Incremental's stop: nothing queued starts, waiting opens run.
+            service.request(DiscoveryMode::Incremental);
+            int cancelOpens = 0;
+            service.settleThen([&] { ++cancelOpens; });
+            service.request(DiscoveryMode::Refresh);
+            const auto startedAtCancel = started.size();
+            service.cancel();
+            finish(Outcome::Cancelled);
+            service.poll();
+            check(!service.running() && started.size() == startedAtCancel && cancelOpens == 1 &&
+                      service.state().listing.stopped == "the scan was stopped before it finished",
+                  "SC-651: Cancel over a waiting Rescan starts nothing more, names the stop, and runs the opens");
+            service.request(DiscoveryMode::Incremental);
+            service.cancel();
+            finish(Outcome::Stale);
+            service.poll();
+            check(!service.running() && started.size() == startedAtCancel + 1,
+                  "SC-651: a cancelled job left stale by a folder change does not run again");
+            service.request(DiscoveryMode::Refresh);
+            check(service.running() && started.size() == startedAtCancel + 2 && started.back() == DiscoveryMode::Refresh,
+                  "SC-651: a Rescan after a Cancel scans as usual");
+            finish(Outcome::Published);
+            service.poll();
+            check(!service.running() && service.state().listing.complete, "and its list is complete again");
+        }
         // A Rescan whose stop comes too late (the Incremental had already finished): the Incremental is
         // adopted as it ended, and the Refresh follows once, not twice.
         bool acceptCancel = false;
@@ -40291,6 +40355,62 @@ void agentSettingsAvailability(const std::filesystem::path &dir) {
     check(saved.get("agent.tier") == "observe" && saved.get("agent.maxOpsPerRequest") == 12,
           "the AI controls persist the tier and request cap read by adi-mcp");
 }
+// SC-651: during a plug-in Rescan, Live 12's Plug-Ins page shows a spinner and a Cancel button in Rescan's
+// place and greys its other controls; a page change or a search keeps them greyed until the scan ends.
+void settingsPluginScan(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "settings-plugin-scan.json");
+    SettingsPanel panel(settings);
+    panel.setSize(560, 680);
+    int rescans = 0, cancels = 0;
+    std::string refusal;
+    panel.onRescanPlugins = [&] {
+        ++rescans;
+        return refusal;
+    };
+    panel.onCancelPluginScan = [&] { ++cancels; };
+    panel.showPage("Plug-Ins");
+    // Every Plug-Ins row enabled (`on`) or greyed with its control; at least one is listed.
+    const auto pluginRows = [&](bool on) {
+        int listed = 0;
+        for (const auto &row : panel.rows())
+            if (tabOf(row->setting) == "Plug-Ins") {
+                ++listed;
+                if (row->isEnabled() != on || (!on && row->control->isEnabled()))
+                    return false;
+            }
+        return listed > 0;
+    };
+    check(panel.rescanPlugins.isVisible() && !panel.cancelPluginScan.isVisible() &&
+              !panel.pluginScanSpinner.isVisible() && pluginRows(true) && panel.defaults.isEnabled(),
+          "SC-651: with no scan running the Plug-Ins page shows Rescan and its rows");
+    panel.setHelp({});
+    panel.rescanPlugins.onClick();
+    check(rescans == 1 && panel.help().isEmpty(), "SC-651: a Rescan that starts writes no help line");
+    refusal = "the plug-in scanner could not run (missing)";
+    panel.rescanPlugins.onClick();
+    check(rescans == 2 && panel.help() == "the plug-in scanner could not run (missing)", "a refused Rescan says why");
+    panel.setPluginScanning(true);
+    check(!panel.rescanPlugins.isVisible() && panel.cancelPluginScan.isVisible() &&
+              panel.cancelPluginScan.isEnabled() && panel.pluginScanSpinner.isVisible() &&
+              panel.pluginScanSpinner.turning() && pluginRows(false) && !panel.defaults.isEnabled(),
+          "SC-651: while the plug-ins scan, a spinner and Cancel stand in Rescan's place and the page is greyed");
+    panel.cancelPluginScan.onClick();
+    check(cancels == 1, "SC-651: Cancel asks the scan to stop, once");
+    panel.showPage("Audio");
+    check(!panel.cancelPluginScan.isVisible() && !panel.pluginScanSpinner.isVisible() && panel.defaults.isEnabled(),
+          "another page shows no Cancel and keeps its Restore Defaults");
+    panel.showPage("Plug-Ins");
+    check(panel.cancelPluginScan.isVisible() && pluginRows(false) && !panel.defaults.isEnabled(),
+          "SC-651: back on Plug-Ins during the scan, its rows are still greyed");
+    panel.find("VST3");
+    check(pluginRows(false), "SC-651: a search during the scan lists the Plug-Ins rows greyed");
+    panel.showPage("Plug-Ins");
+    panel.setPluginScanning(false);
+    check(panel.rescanPlugins.isVisible() && !panel.cancelPluginScan.isVisible() &&
+              !panel.pluginScanSpinner.isVisible() && !panel.pluginScanSpinner.turning() && pluginRows(true) &&
+              panel.defaults.isEnabled(),
+          "SC-651: once the scan ends Rescan and the page's controls come back");
+}
 void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     settings::AppSettings settings(appdata::App::Daw, dir / "settings-availability.json");
     SettingsPanel panel(settings);
@@ -46466,6 +46586,7 @@ int main(int argc, char **argv) {
     trace("recordingOptions", [&] { recordingOptions(commands, settings, temp.path()); });
     trace("agentSettingsAvailability", [&] { agentSettingsAvailability(temp.path()); });
     trace("settingsAvailabilityAndTestTone", [&] { settingsAvailabilityAndTestTone(temp.path()); });
+    trace("settingsPluginScan", [&] { settingsPluginScan(temp.path()); });
     trace("undoHistoryWindow", [&] { undoHistoryWindow(commands, temp.path()); });
     trace("undoHistoryKeptRedo", undoHistoryKeptRedo);
     trace("undoHistoryBudgetChoices", undoHistoryBudgetChoices);
