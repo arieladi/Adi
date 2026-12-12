@@ -108,11 +108,15 @@ void measurements() {
     c.prepare(48000);
     c.setBits(4);
     input = tone(1000, 0.005);
+    std::vector<float> aligned(input.size(), 0.f);
+    const auto lat = static_cast<std::size_t>(c.latency());
+    std::copy(input.begin(), input.end() - static_cast<std::ptrdiff_t>(lat),
+              aligned.begin() + static_cast<std::ptrdiff_t>(lat));
     auto linear = render(c, input);
     c.prepare(48000);
     c.setShape(100);
     auto shaped = render(c, input);
-    check(error(shaped, input) < error(linear, input) * 0.02,
+    check(error(shaped, aligned) < error(linear, aligned) * 0.02,
           "Shape improves quiet-signal resolution");
     c.prepare(48000);
     c.setShape(0);
@@ -122,14 +126,14 @@ void measurements() {
     c.prepare(48000);
     c.setMix(0);
     auto dry = render(c, input);
-    check(dry == input, "Dry/Wet zero is exact bypass");
+    check(dry == aligned, "Dry/Wet zero is exact latency-aligned bypass");
     c.prepare(48000);
     c.setMix(100);
     auto wet = render(c, input);
     c.prepare(48000);
     c.setMix(50);
     auto half = render(c, input);
-    check(error(half, input) < error(wet, input) * 0.251, "Dry/Wet interpolates amplitudes");
+    check(error(half, dry) < error(wet, dry) * 0.251, "Dry/Wet interpolates amplitudes");
     std::printf("METRIC alias %.8f fractional %.8f pre %.8f post-image %.8f\n", bin(alias, 1000),
                 bin(fractional, 1000), bin(pre, 1000), bin(post, 7000));
 }
@@ -177,9 +181,9 @@ void continuity() {
     check(std::all_of(left.begin(), left.end(), [](float v) { return std::isfinite(v); }),
           "invalid parameter messages cannot poison audio");
 }
-double largestStep(const std::vector<float> &x) {
+double largestStep(const std::vector<float> &x, std::size_t start = 1) {
     double result = 0;
-    for (std::size_t i = 1; i < x.size(); ++i)
+    for (std::size_t i = std::max<std::size_t>(1, start); i < x.size(); ++i)
         result = std::max(result, std::abs(static_cast<double>(x[i]) - x[i - 1]));
     return result;
 }
@@ -217,7 +221,8 @@ void automation() {
         check(out == expected, "automated sweep is identical for blocks 32 through 4096");
         check(out == right, "both channels advance parameter ramps only once per frame");
     }
-    const double sweepStep = largestStep(expected);
+    const double sweepStep =
+        largestStep(expected, static_cast<std::size_t>(Redux::kLatencySamples) + 1);
     check(sweepStep < 0.02, "automated sine sweep largest sample step stays below 0.02");
     std::ofstream file("redux-automation-render.wav", std::ios::binary);
     auto u16 = [&](std::uint16_t v) {
@@ -248,13 +253,15 @@ void automation() {
     for (double sr : {48000., 96000.}) {
         const auto ramp = static_cast<std::size_t>(sr * 0.005);
         std::vector<float> dc(ramp, 0.37f), a(ramp), b(ramp);
+        const std::vector<float> prime(static_cast<std::size_t>(Redux::kLatencySamples) + 1, 0.37f);
+        std::vector<float> pl(prime.size()), pr(prime.size());
         Redux mix;
         mix.prepare(sr);
         mix.setRate(48000);
         mix.setBits(1);
         mix.setMix(0);
         float value = 0.37f, l = 0, r = 0;
-        mix.process(&value, &value, &l, &r, 1);
+        mix.process(prime.data(), prime.data(), pl.data(), pr.data(), prime.size());
         mix.setMix(100);
         mix.process(dc.data(), dc.data(), a.data(), b.data(), ramp);
         check(std::abs(a.front() - value) < 0.001, "Dry/Wet first ramp sample is continuous");
@@ -263,7 +270,8 @@ void automation() {
         Redux bits;
         bits.prepare(sr);
         bits.setBits(24);
-        bits.process(&value, &value, &l, &r, 1);
+        bits.process(prime.data(), prime.data(), pl.data(), pr.data(), prime.size());
+        l = pl.back();
         bits.setBits(1);
         bits.process(dc.data(), dc.data(), a.data(), b.data(), ramp);
         check(std::abs(a.front() - l) < 0.001, "Bits first ramp sample is continuous");
@@ -354,9 +362,13 @@ void liveParityFaults() {
         c.setShape(100);
         c.setDcShift(1);
         const auto in = tone(1000, 0.4);
-        std::vector<float> l(in.size()), r(in.size());
+        std::vector<float> aligned(in.size(), 0.f), l(in.size()), r(in.size());
+        const auto lat = static_cast<std::size_t>(c.latency());
+        std::copy(in.begin(), in.end() - static_cast<std::ptrdiff_t>(lat),
+                  aligned.begin() + static_cast<std::ptrdiff_t>(lat));
         c.process(in.data(), in.data(), l.data(), r.data(), in.size());
-        check(l == in && r == in, "Rate Off (>40 kHz) and Bits Off (>16) bypass cleanly even with filters/Jitter/DC Shift on");
+        check(l == aligned && r == aligned,
+              "Rate Off (>40 kHz) and Bits Off (>16) bypass cleanly at reported latency even with filters/Jitter/DC Shift on");
     }
     // 3. No hard-clipping above 0 dBFS below headroom ceiling (+12 dBFS = 4.0).
     {
@@ -507,6 +519,105 @@ void liveParityFaults() {
         check(rateOffStep < 0.03, "Rate transition to Off is smoothed (no click)");
     }
 }
+void reviewRegressions() {
+    // 1. Dry/Wet = 50% at Rate = 40 kHz must not comb-notch at 4.8 kHz due to uncompensated pipeline delay.
+    {
+        auto mixGainDb = [](double hz) {
+            Redux c;
+            c.prepare(48000);
+            c.setRate(40000);
+            c.setBits(17);
+            c.setMix(50);
+            const auto in = tone(hz, 0.4);
+            const auto out = render(c, in);
+            return 20.0 * std::log10(std::max(bin(out, hz) / 0.4, 1e-12));
+        };
+        const double g2400 = mixGainDb(2400.0);
+        const double g4800 = mixGainDb(4800.0);
+        const double g14400 = mixGainDb(14400.0);
+        std::printf("METRIC Redux 40kHz Mix=50%%: 2.4k=%+.2f dB, 4.8k=%+.2f dB, 14.4k=%+.2f dB\n",
+                    g2400, g4800, g14400);
+        check(g2400 > -1.0, "40 kHz Dry/Wet 50% has no comb dip at 2.4 kHz");
+        check(g4800 > -1.5, "40 kHz Dry/Wet 50% has no -14.7 dB comb notch at 4.8 kHz");
+        check(g14400 > -5.5, "40 kHz Dry/Wet 50% stays aligned at 14.4 kHz");
+    }
+    // 2. Quantizer step size is exp2(1 - b) (1-bit DC=0 emits only +/-0.5 on [-1,1], 2-bit emits +/-0.25,+/-0.75)
+    //    and DC=1 stays bounded within [-1, 1] for |x| <= 1 (no overshoot to +1.25).
+    {
+        std::vector<float> ramp(2049);
+        for (std::size_t i = 0; i < ramp.size(); ++i)
+            ramp[i] = static_cast<float>(-1.0 + 2.0 * static_cast<double>(i) / 2048.0);
+        Redux c;
+        c.prepare(48000);
+        c.setRate(41000);
+        c.setBits(1);
+        c.setDcShift(0);
+        const auto out1Off = render(c, ramp);
+        bool onlyTwoLevels = true;
+        for (float v : out1Off)
+            onlyTwoLevels &= (v == 0.f || v == 0.5f || v == -0.5f);
+        check(onlyTwoLevels, "1-bit DC=0 on full-scale [-1, 1] emits only +/-0.5 (not 5 levels)");
+
+        c.prepare(48000);
+        c.setBits(2);
+        c.setDcShift(0);
+        const auto out2Off = render(c, ramp);
+        bool onlyFourLevels = true;
+        for (float v : out2Off)
+            onlyFourLevels &= (v == 0.f || std::abs(v) == 0.25f || std::abs(v) == 0.75f);
+        check(onlyFourLevels, "2-bit DC=0 on full-scale [-1, 1] emits only +/-0.25, +/-0.75 (step = exp2(1-b))");
+
+        c.prepare(48000);
+        c.setBits(1);
+        c.setDcShift(1);
+        const auto out1On = render(c, ramp);
+        float maxAbsOn = 0.f;
+        for (float v : out1On) maxAbsOn = std::max(maxAbsOn, std::abs(v));
+        std::printf("METRIC Redux 1-bit DC=1 full-scale maxAbs=%.4f\n", static_cast<double>(maxAbsOn));
+        check(maxAbsOn <= 1.0001f, "1-bit DC=1 stays bounded within [-1, 1] for |x| <= 1 (no +1.25 overshoot)");
+    }
+    // 3. Shape = 100% must never blow up above 0 dBFS on 0 dBFS input or above +24 dBFS on +24 dBFS input.
+    {
+        const std::vector<float> fullScale(256, 1.0f);
+        const std::vector<float> headroom(256, 16.0f);
+        for (const double dc : {0.0, 1.0}) {
+            Redux c;
+            c.prepare(48000);
+            c.setRate(41000);
+            c.setBits(1);
+            c.setDcShift(dc);
+            c.setShape(100);
+            const auto outFs = render(c, fullScale);
+            float peakFs = 0.f;
+            for (float v : outFs) peakFs = std::max(peakFs, std::abs(v));
+            std::printf("METRIC Redux Shape=100%% 1-bit DC=%.0f on 1.0: peak=%.4f\n", dc, static_cast<double>(peakFs));
+            check(peakFs <= 1.001f, "Shape=100% on 0 dBFS input never blows up above 0 dBFS");
+
+            c.prepare(48000);
+            const auto outHr = render(c, headroom);
+            float peakHr = 0.f;
+            for (float v : outHr) peakHr = std::max(peakHr, std::abs(v));
+            std::printf("METRIC Redux Shape=100%% 1-bit DC=%.0f on +24 dBFS (16.0): peak=%.4f\n",
+                        dc, static_cast<double>(peakHr));
+            check(peakHr <= 16.01f, "Shape=100% on +24 dBFS input never blows up exponentially");
+        }
+    }
+    // 4. DC Shift = On fading tail (1e-9 -> 0.0) at 1-bit must not pop on a hard 1e-12 gate cliff.
+    {
+        std::vector<float> tail(512, 0.f);
+        for (std::size_t i = 0; i < 256; ++i)
+            tail[i] = static_cast<float>(1e-9 * (1.0 - static_cast<double>(i) / 256.0));
+        Redux c;
+        c.prepare(48000);
+        c.setRate(41000);
+        c.setBits(1);
+        c.setDcShift(1);
+        const auto out = render(c, tail);
+        const double step = largestStep(out);
+        std::printf("METRIC Redux 1-bit DC=1 tail 1e-9->0 maxStep=%.6f\n", step);
+        check(step < 1e-5, "DC Shift=On fading tail has no hard 1e-12 gate cliff pop");
+    }
+}
 } // namespace
 int main() {
     measurements();
@@ -514,6 +625,7 @@ int main() {
     automation();
     crossedInPlace();
     liveParityFaults();
+    reviewRegressions();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

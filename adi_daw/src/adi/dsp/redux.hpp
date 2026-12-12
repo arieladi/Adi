@@ -20,6 +20,8 @@ class Redux {
     static constexpr double kBitsOffThreshold = 16.5;
     static constexpr double kBitsOffValue = 17.0;
     static constexpr double kCeilingLinear = 16.0; // +24 dBFS headroom ceiling
+    // Fixed downsampler pipeline delay (2-sample Hermite history + 3-sample PolyBLEP4).
+    static constexpr int kLatencySamples = 5;
 
     static bool isRateOff(double hz) noexcept {
         return !std::isfinite(hz) || hz > kRateOffThreshold;
@@ -34,6 +36,7 @@ class Redux {
         return std::clamp(bits, kBitsMin, kBitsMaxActive);
     }
 
+    int latency() const noexcept { return kLatencySamples; }
     void prepare(double sampleRate) noexcept;
     void setRate(double hz) noexcept;
     void setJitter(double percent) noexcept;
@@ -86,6 +89,7 @@ class Redux {
         Lowpass6 preFilter, postFilter;
         std::array<double, 6> hist{};
         std::array<double, 4> blep{};
+        std::array<double, static_cast<std::size_t>(kLatencySamples)> dryDelay{};
         double held = 0.0;
     };
 

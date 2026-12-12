@@ -112,7 +112,7 @@ void run() {
     engine.prepare(48000, 64);
     engine.bindParameters(declarations);
     engine.requestLatencyReport();
-    check(latency.latencySamples() == 0, "Redux reports zero intrinsic latency");
+    check(latency.latencySamples() == 5, "Redux reports 5-sample downsampler pipeline latency");
     // Silence with DC Shift on at 1 bit must output exact zero through real Redux.pd.
     {
         std::array<float, 64> zl{}, zr{}, zol{}, zorr{};

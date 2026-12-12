@@ -204,22 +204,34 @@ double Redux::quantize(double input, double bitsVal, double shapeVal, double dcV
     const bool useShape = shapeVal > 1e-6;
     const double logMuPlus1 = useShape ? kShapeMaxLogMu * shapeVal : 0.0;
     const double mu = useShape ? std::expm1(logMuPlus1) : 0.0;
+    // Standard mu-law companding on [-1, 1] with continuous linear extension above 0 dBFS
+    // so headroom signals up to +24 dBFS never trigger exponential mu-law expansion blow-ups.
+    const double absClamped = std::abs(clamped);
     const double compressed = useShape
-        ? std::copysign(std::log1p(mu * std::abs(clamped)) / logMuPlus1, clamped)
+        ? std::copysign(absClamped <= 1.0
+                            ? std::min(1.0, std::log1p(mu * absClamped) / logMuPlus1)
+                            : absClamped,
+                        clamped)
         : clamped;
 
     const auto quantizeInt = [&](double b) noexcept -> double {
-        const double step = std::exp2(-b);
-        // DC Shift off: mid-tread quantizer (exact zero at silence, quiet noise gated cleanly).
-        // DC Shift on: mid-rise quantizer preserving exact zero on silence (no DC offset on silence)
-        // while boosting quiet nonzero signals for added crunch, without clipping above 0 dBFS.
-        const double qOff = std::round(compressed / step) * step;
-        const double qOn = std::abs(compressed) < 1e-12
+        const double step = std::exp2(1.0 - b);
+        // DC Shift off: symmetric mid-rise quantizer (2^b levels in [-1, 1], step = 2^(1-b),
+        // exact 0 on silence, bounded within [-1, 1] for |x| <= 1, matching legacy v1).
+        // DC Shift on: half-step-shifted mid-tread quantizer (bounded within [-1, 1] for |x| <= 1,
+        // exact 0 on silence, and continuous around zero with no hard gate cliff on fading tails).
+        const double absComp = std::abs(compressed);
+        const double qOff = absComp == 0.0
             ? 0.0
-            : (std::floor(compressed / step) + 0.5) * step;
+            : std::copysign((std::ceil(absComp / step) - 0.5) * step, compressed);
+        const double qOn = std::round(compressed / step) * step;
         const double q = qOff + (qOn - qOff) * dcVal;
         if (!useShape) return q;
-        return std::copysign(std::expm1(std::abs(q) * logMuPlus1) / mu, q);
+        const double absQ = std::abs(q);
+        return std::copysign(absQ <= 1.0
+                                 ? std::min(1.0, std::expm1(absQ * logMuPlus1) / mu)
+                                 : absQ,
+                             q);
     };
 
     const double lower = std::floor(bitsVal);
@@ -266,18 +278,25 @@ void Redux::process(const float *left, const float *right, float *outLeft, float
 
         // Pd may recycle either inlet's signal vector for either outlet.
         // Capture both inputs before a crossed output overwrites one of them.
-        const std::array<double, 2> dry{sanitize(left[i]), sanitize(right[i])};
+        const std::array<double, 2> rawIn{sanitize(left[i]), sanitize(right[i])};
 
         const double preCut = std::clamp(std::min(rateHz, sampleRate_) * 0.45, 10.0, maxCutoff);
         const double postCut = std::clamp(preCut * std::exp2(octaveVal), 10.0, maxCutoff);
         const double preG = std::tan(piOverSr * preCut);
         const double postG = std::tan(piOverSr * postCut);
 
-        // Update Pre filters and fractional resampling history buffers for both channels.
+        // Delay-align dry with the fixed 5-sample downsampler pipeline (2 Hermite + 3 PolyBLEP4)
+        // and update Pre filters and fractional resampling history buffers for both channels.
+        std::array<double, 2> dry{};
         for (std::size_t c = 0; c < 2; ++c) {
             auto &ch = channels_[c];
-            const double preFiltered = ch.preFilter.process(dry[c], preG);
-            const double preOut = dry[c] + (preFiltered - dry[c]) * preVal;
+            dry[c] = ch.dryDelay[0];
+            for (std::size_t k = 0; k + 1 < static_cast<std::size_t>(kLatencySamples); ++k)
+                ch.dryDelay[k] = ch.dryDelay[k + 1];
+            ch.dryDelay[static_cast<std::size_t>(kLatencySamples - 1)] = rawIn[c];
+
+            const double preFiltered = ch.preFilter.process(rawIn[c], preG);
+            const double preOut = rawIn[c] + (preFiltered - rawIn[c]) * preVal;
             for (std::size_t k = 0; k < 5; ++k) ch.hist[k] = ch.hist[k + 1];
             ch.hist[5] = preOut;
         }
