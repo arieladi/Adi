@@ -7,6 +7,7 @@
 #endif
 namespace adi {
 namespace {
+constexpr BuiltinRange phaserFlangerRanges[]{{2, 2, 7. / 41., 0.}};
 #if ADI_WITH_PD
 constexpr bool ready=true;
 #else
@@ -25,7 +26,8 @@ constexpr std::array<BuiltinInfo,21> entries={{
  {"org.adidaw.builtin.hybrid-reverb","Hybrid Reverb","Audio Effects","Reverb & Resonance",2,ready,false},
  {"org.adidaw.builtin.multiband-dynamics","Multiband Dynamics","Audio Effects","Dynamics",4,ready,false},
  {"org.adidaw.builtin.overdrive","Overdrive","Audio Effects","Drive & Color",2,ready,false},
- {"org.adidaw.builtin.phaser-flanger","Phaser-Flanger","Audio Effects","Pitch & Modulation",2,ready,false},
+ {.uid="org.adidaw.builtin.phaser-flanger",.name="Phaser-Flanger",.category="Audio Effects",
+  .group="Pitch & Modulation",.inputs=2,.available=ready,.oldRanges=phaserFlangerRanges},
  {"org.adidaw.builtin.redux","Redux","Audio Effects","Drive & Color",2,ready,false},
  {"org.adidaw.builtin.resonators","Resonators","Audio Effects","Reverb & Resonance",2,ready,false},
  {"org.adidaw.builtin.reverb","Reverb","Audio Effects","Reverb & Resonance",2,ready,false},

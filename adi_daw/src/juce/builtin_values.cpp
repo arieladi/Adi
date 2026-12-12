@@ -107,7 +107,12 @@ bool read(const Payload& state, const std::vector<PdParamDecl>& declarations,
         if (!p.is_number()) return false;
         const double position = p.get<double>();
         if (!std::isfinite(position) || position < 0 || position > 1) return false;
-        out.emplace_back(i, static_cast<float>(canonical(declaration, position)));
+        // Before real-unit saves, Phaser-Flanger Notches ran 1..8 instead of 1..42.
+        double restored = canonical(declaration, position);
+        if (!real && state.contains("uid") && state.at("uid") == "org.adidaw.builtin.phaser-flanger") {
+            if (declaration.id == 2) restored = positionOfValue(declaration, std::round(1. + 7. * position));
+        }
+        out.emplace_back(i, static_cast<float>(restored));
     }
     // Every saved position, known id or not, must be a number in 0..1, or the
     // state is refused before anything changes (as before).
