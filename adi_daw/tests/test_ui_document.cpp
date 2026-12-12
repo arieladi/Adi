@@ -2777,6 +2777,72 @@ void builtinEqNameOnReopen(const std::filesystem::path &dir) {
 #endif
 }
 
+// SC-668: a Defaults folder kept in a song's own folder gives that song its own device defaults, ahead of the
+// User Library's, as in Live; with it removed the library's default applies again.
+void songFolderDevicePresets(const std::filesystem::path &dir) {
+    constexpr auto utilityUid = "org.adidaw.builtin.utility";
+    constexpr auto utilityGain = "11";
+    constexpr double libraryGain = .8125, songGain = .375;
+    constexpr std::int64_t audioTrack = 4;
+    using engine::ParamEventKind;
+    const auto *utility = findBuiltin(utilityUid);
+    if (!utility || !utility->available)
+        return;
+    const auto library = dir / "SC-668 Library";
+    const auto folder = dir / "sc668-song";
+    std::filesystem::create_directories(folder);
+    const auto loader = device::withBuiltinDevices(test::knobsLoader("cutoff", "clap"));
+    std::string error;
+    auto source = ui::ProjectDocument::open(dir / "sc668-source.adi", true, loader, error);
+    auto song = ui::ProjectDocument::open(folder / "song.adi", true, loader, error);
+    check(source && song, "SC-668: a source project and a song in its own folder");
+    if (!source || !song)
+        return;
+    const auto panelOn = [](ui::ProjectDocument &document, std::int64_t track) {
+        const auto feed = document.parameterFeed().current();
+        if (feed)
+            for (const auto &data : *feed)
+                if (data.track == track && data.uid == utilityUid)
+                    return std::optional{data};
+        return std::optional<ui::DevicePanelData>{};
+    };
+    const auto gainOf = [&](ui::ProjectDocument &document) {
+        const auto panel = panelOn(document, audioTrack);
+        const auto *instance = panel ? document.session().instanceFor(panel->id) : nullptr;
+        return instance && instance->loaded() ? instance->getParam(utilityGain).normalized : -1.;
+    };
+    // Save the Utility's default twice from the source: once into the song's folder, once into the library.
+    const bool inserted = source->insertBuiltin(utilityUid, audioTrack, {});
+    const auto saveAt = [&](double gain, const std::filesystem::path &root) {
+        const auto panel = panelOn(*source, audioTrack);
+        const auto *runtime = panel ? source->session().instanceFor(panel->id) : nullptr;
+        if (!panel || !runtime ||
+            !source->parameterGesture(panel->id, utilityGain, ParamEventKind::Begin, runtime->getParam(utilityGain).normalized) ||
+            !source->parameterGesture(panel->id, utilityGain, ParamEventKind::Value, gain) ||
+            !source->parameterGesture(panel->id, utilityGain, ParamEventKind::End, gain))
+            return false;
+        source->setParameterDemand(source.get(), {panel->id});
+        source->tick(0);
+        const auto edited = panelOn(*source, audioTrack);
+        return edited && source->saveDefaultDevicePreset(*edited, root);
+    };
+    check(inserted && saveAt(songGain, folder) && saveAt(libraryGain, library),
+          "SC-668: the Utility's default saved in the song's folder and in the User Library");
+    const auto insertedGain = [&] {
+        const bool ok = song->insertBuiltin(utilityUid, audioTrack, {});
+        const double gain = gainOf(*song);
+        const bool undone = ok && song->ops().undo().ok && song->synchronise();
+        return undone ? gain : -1.;
+    };
+    song->devicePresetLibrary = [library] { return library; };
+    check(std::abs(insertedGain() - songGain) < 1e-7, "SC-668: the song's own default comes ahead of the User Library's");
+    song->devicePresetLibrary = {};
+    check(std::abs(insertedGain() - songGain) < 1e-7, "SC-668: the song's own default applies with no User Library set");
+    std::filesystem::remove_all(folder / "Defaults");
+    song->devicePresetLibrary = [library] { return library; };
+    check(std::abs(insertedGain() - libraryGain) < 1e-7, "SC-668: without it the User Library's default applies again");
+}
+
 void deviceDefaultPresets(const std::filesystem::path &dir) {
     constexpr auto utilityUid = "org.adidaw.builtin.utility";
     constexpr auto utilityGain = "11";
@@ -9967,6 +10033,7 @@ int main(int argc, char **argv) {
     builtinEqPairedGesture(temp.path());
     builtinEqNameOnReopen(temp.path());
     deviceDefaultPresets(temp.path());
+    songFolderDevicePresets(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");
     capturedPluginState(temp.path());
     keptRedoReload(temp.path() / "kept-redo-reload.adi");
