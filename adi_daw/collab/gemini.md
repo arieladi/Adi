@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-12 — Audio-Plugins CI (`codex/plugins-ci`)
+
+**For win: plugins-ci green**
+
+- **Branch:** `codex/plugins-ci` in `arieladi/Audio-Plugins` at `8ab0921` (`8ab092128ecd50f3f60ad74a3ce74993bf8258ef`).
+- **CI runs (all green):**
+  - `Build and test plug-ins` (`48899894576`): `ubuntu-24.04` (29m41s), `windows-2022` (42m15s), `macos-15` (32m27s) — all builds (VST3 + CLAP) and all CTest suites passed.
+  - `word guard` (`48899893988`): passed.
+- **Fixes landed on top of `ab4dfec` (no change to any plug-in's sound; `-Werror` kept intact for project code, with JUCE's GCC 13 `-Wno-dangling-reference` exemption scoped to `juce_gui_basics_2.cpp`):**
+  - `07eaf6d`: Bit-exact `PeakWindow::finiteMagnitude` in `FX/ADI-L/Source/Dsp/PeakWindow.h` (fixes MSVC `/O1` `MinSizeRel` subnormal flush under DAZ in `ADILFoundationTests`); mutex-backed `adiview::AtomicSharedPtr` in `FX/ADI-View/Analysis/AtomicSharedPtr.h` and C-locale `adi::fromCharsFloat` in `Shared/DecimalFloat.h` for Apple libc++.
+  - `80badd3`: Removed unused x86 `<xmmintrin.h>` in `FX/ADI-L/Source/Dsp/ExpandedExp.h`, fixed ARM64 unused-parameter/variable warnings in `FX/ADI-L/Source/Dsp/UpdatingConvolver.h` and `FX/ADI-L/Source/Dsp/BlockEngine.h`, and accepted XNU page-rounded POSIX shm `st_size` under `__APPLE__` in `FX/ADI-View/Source/LocalMapping.cpp`.
+  - `7d3f0cb`: Switched the remaining two aliased `std::atomic<std::shared_ptr<...>>` members in `FX/ADI-View/Source/ScopePeakOverviewJobs.h` to `adiview::AtomicSharedPtr`.
+  - `8ab0921`: Fixed dangling float plane pointer `p` in `FX/ADI-G/tests/test_mix_gate.cpp` (`ADIGClassicTests` heap-use-after-free abort on macOS), disabled FP contraction (`-ffp-contract=off` on GCC/Clang/AppleClang matching MSVC `/fp:precise`) in `FX/ADI-C/CMakeLists.txt`, `FX/ADI-L/CMakeLists.txt`, and `FX/ADI-Q/CMakeLists.txt` (fixes ARM64 FMA 1-ULP drift in `ADICQualityTests`, `ADICLegacyEnvelopeTests`, `ADICParameterTests`), and switched macOS-colliding `ctrlModifier`/`isCtrlDown()` UI test/reset modifiers to `commandModifier`/`isCommandDown()` in `ADI-L` and `ADI-Q`.
+
+---
+
 ## 2026-12-11 — Redux Live 12 parity (`SC-511`, `ADR-0280 d7`): `gemini/redux-live`
 
 **For win:** ready for review and landing at `c0bf316c` on `gemini/redux-live` (branched from `origin/main` `34dc3f7a`, pushed; not merged; 10 files changed).
