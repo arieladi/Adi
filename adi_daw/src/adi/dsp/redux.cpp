@@ -214,17 +214,20 @@ double Redux::quantize(double input, double bitsVal, double shapeVal, double dcV
                         clamped)
         : clamped;
 
+    const double absComp = std::abs(compressed);
     const auto quantizeInt = [&](double b) noexcept -> double {
         const double step = std::exp2(1.0 - b);
-        // DC Shift off: symmetric mid-rise quantizer (2^b levels in [-1, 1], step = 2^(1-b),
-        // exact 0 on silence, bounded within [-1, 1] for |x| <= 1, matching legacy v1).
-        // DC Shift on: half-step-shifted mid-tread quantizer (bounded within [-1, 1] for |x| <= 1,
-        // exact 0 on silence, and continuous around zero with no hard gate cliff on fading tails).
-        const double absComp = std::abs(compressed);
-        const double qOff = absComp == 0.0
-            ? 0.0
-            : std::copysign((std::ceil(absComp / step) - 0.5) * step, compressed);
-        const double qOn = std::round(compressed / step) * step;
+        const double halfStep = 0.5 * step;
+        // DC Shift off: symmetric mid-tread quantizer (silence and quiet noise
+        // below half a step stay exact 0; bounded within [-1, 1] for |x| <= 1).
+        // DC Shift on: mid-rise quantizer without a hard zero gate (2^b levels
+        // in [-1, 1], bounded within [-1, 1] for |x| <= 1 and continuous across 0).
+        const double qOff = std::round(compressed / step) * step;
+        double qOn = (std::floor(compressed / step) + 0.5) * step;
+        if (absComp <= 1.0 && qOn > 1.0 - halfStep)
+            qOn = 1.0 - halfStep;
+        else if (qOn > kCeilingLinear)
+            qOn = kCeilingLinear - halfStep;
         const double q = qOff + (qOn - qOff) * dcVal;
         if (!useShape) return q;
         const double absQ = std::abs(q);

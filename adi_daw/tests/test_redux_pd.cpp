@@ -113,7 +113,8 @@ void run() {
     engine.bindParameters(declarations);
     engine.requestLatencyReport();
     check(latency.latencySamples() == 5, "Redux reports 5-sample downsampler pipeline latency");
-    // Silence with DC Shift on at 1 bit must output exact zero through real Redux.pd.
+    // Silence with DC Shift off (default mid-tread) at 1 bit must output exact zero through real Redux.pd;
+    // DC Shift on (mid-rise) holds +0.5 without a zero-gate snap.
     {
         std::array<float, 64> zl{}, zr{}, zol{}, zorr{};
         std::array<const float *, 2> zin{zl.data(), zr.data()};
@@ -122,13 +123,18 @@ void run() {
         zio.in = zin.data(); zio.out = zout.data(); zio.channels = 2; zio.frames = 64;
         engine.sendParameter(1, 41000);
         engine.sendParameter(3, 1);
-        engine.sendParameter(8, 1);
-        float peak = 0;
+        engine.sendParameter(8, 0);
+        float peakOff = 0;
         for (int b = 0; b < 8; ++b) {
             engine.process(zio);
-            for (std::size_t i = 0; i < 64; ++i) peak = std::max({peak, std::abs(zol[i]), std::abs(zorr[i])});
+            for (std::size_t i = 0; i < 64; ++i) peakOff = std::max({peakOff, std::abs(zol[i]), std::abs(zorr[i])});
         }
-        check(peak == 0.f, "Redux.pd DC Shift on silence at 1 bit produces zero DC");
+        check(peakOff == 0.f, "Redux.pd DC Shift off on silence at 1 bit produces zero DC");
+        engine.sendParameter(8, 1);
+        for (int b = 0; b < 8; ++b)
+            engine.process(zio);
+        check(std::abs(zol[63] - 0.5f) < 1e-4f && std::abs(zorr[63] - 0.5f) < 1e-4f,
+              "Redux.pd DC Shift on silence at 1 bit holds mid-rise +0.5");
         engine.sendParameter(8, 0);
     }
     check(engine.sendParameter(1, 8000), "Rate parameter routes to external");

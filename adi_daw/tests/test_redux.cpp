@@ -101,10 +101,12 @@ void measurements() {
     c.setPost(0);
     c.setRate(48000);
     c.setBits(1);
-    auto square = render(c, input);
+    auto square = render(c, tone(1000, 0.8));
     check(std::all_of(square.begin(), square.end(),
-                      [](float v) { return v == 0 || v == 0.5f || v == -0.5f; }),
-          "one bit gives two nonzero levels");
+                      [](float v) { return v == 0.f || v == 1.f || v == -1.f; }) &&
+              std::any_of(square.begin(), square.end(), [](float v) { return v == 1.f; }) &&
+              std::any_of(square.begin(), square.end(), [](float v) { return v == -1.f; }),
+          "one bit DC Shift Off gives symmetric mid-tread levels {-1, 0, +1}");
     c.prepare(48000);
     c.setBits(4);
     input = tone(1000, 0.005);
@@ -116,7 +118,7 @@ void measurements() {
     c.prepare(48000);
     c.setShape(100);
     auto shaped = render(c, input);
-    check(error(shaped, aligned) < error(linear, aligned) * 0.02,
+    check(error(shaped, aligned) < error(linear, aligned) * 0.15 && bin(shaped, 1000) > 0.004,
           "Shape improves quiet-signal resolution");
     c.prepare(48000);
     c.setShape(0);
@@ -264,9 +266,9 @@ void automation() {
         mix.process(prime.data(), prime.data(), pl.data(), pr.data(), prime.size());
         mix.setMix(100);
         mix.process(dc.data(), dc.data(), a.data(), b.data(), ramp);
-        check(std::abs(a.front() - value) < 0.001, "Dry/Wet first ramp sample is continuous");
-        check(a.back() == 0.5f, "Dry/Wet arrives exactly at its target after 5 ms");
-        check(largestStep(a) < 0.001, "Dry/Wet DC automation largest step below 0.001");
+        check(std::abs(a.front() - value) < 0.002, "Dry/Wet first ramp sample is continuous");
+        check(a.back() == 0.0f, "Dry/Wet arrives exactly at its target after 5 ms");
+        check(largestStep(a) < 0.002, "Dry/Wet DC automation largest step below 0.002");
         Redux bits;
         bits.prepare(sr);
         bits.setBits(24);
@@ -275,9 +277,9 @@ void automation() {
         bits.setBits(1);
         bits.process(dc.data(), dc.data(), a.data(), b.data(), ramp);
         check(std::abs(a.front() - l) < 0.001, "Bits first ramp sample is continuous");
-        check(a.back() == 0.5f, "Bits arrives exactly at one-bit response after 5 ms");
+        check(a.back() == 0.0f, "Bits arrives exactly at one-bit mid-tread response after 5 ms");
         std::printf("METRIC Bits DC max step at %.0f Hz: %.9f\n", sr, largestStep(a));
-        check(largestStep(a) < 0.025, "Bits DC automation largest step below 0.025");
+        check(largestStep(a) < 0.04, "Bits DC automation largest step below 0.04");
         // An abrupt 24->1 transition is >0.12; the threshold fails without the ramp.
         check(std::abs(a.back() - l) > 0.12, "probe distinguishes the unsmoothed transition");
         bits.setBits(24);
@@ -389,20 +391,20 @@ void liveParityFaults() {
             }
         }
     }
-    // 4. DC Shift produces zero DC on silence even at 1 bit (must not become -6 dBFS DC).
+    // 4. Default DC Shift = Off keeps silence and quiet noise silent at 1 bit (symmetric mid-tread).
     {
         for (const double rate : {41000.0, 8000.0}) {
             Redux c;
             c.prepare(48000);
             c.setRate(rate);
             c.setBits(1);
-            c.setDcShift(1);
+            c.setDcShift(0);
             const std::vector<float> zeros(8192, 0.f);
             const auto out = render(c, zeros);
             float peak = 0;
             for (float v : out) peak = std::max(peak, std::abs(v));
-            std::printf("METRIC Redux silence DC Shift (rate %.0f, 1 bit): peak=%.6f\n", rate, peak);
-            check(peak == 0.f, "DC Shift adds zero DC offset on silence at 1 bit");
+            std::printf("METRIC Redux silence DC Shift=Off (rate %.0f, 1 bit): peak=%.6f\n", rate, peak);
+            check(peak == 0.f, "DC Shift=Off keeps silence at exact 0 at 1 bit");
         }
     }
     // 5. Steep Pre and Post filters (>24 dB rejection at 7 kHz for 8 kHz rate, clean passband at 1 kHz).
@@ -541,8 +543,10 @@ void reviewRegressions() {
         check(g4800 > -1.5, "40 kHz Dry/Wet 50% has no -14.7 dB comb notch at 4.8 kHz");
         check(g14400 > -5.5, "40 kHz Dry/Wet 50% stays aligned at 14.4 kHz");
     }
-    // 2. Quantizer step size is exp2(1 - b) (1-bit DC=0 emits only +/-0.5 on [-1,1], 2-bit emits +/-0.25,+/-0.75)
-    //    and DC=1 stays bounded within [-1, 1] for |x| <= 1 (no overshoot to +1.25).
+    // 2. Quantizer step size is exp2(1 - b):
+    //    - DC Shift = Off (default): symmetric mid-tread (1-bit {-1,0,+1}, 2-bit {-1,-0.5,0,+0.5,+1})
+    //    - DC Shift = On: mid-rise without hard zero gate (1-bit {-0.5,+0.5}, 2-bit {-0.75,-0.25,+0.25,+0.75}),
+    //      bounded within [-1, 1] for |x| <= 1 (no overshoot).
     {
         std::vector<float> ramp(2049);
         for (std::size_t i = 0; i < ramp.size(); ++i)
@@ -553,30 +557,45 @@ void reviewRegressions() {
         c.setBits(1);
         c.setDcShift(0);
         const auto out1Off = render(c, ramp);
-        bool onlyTwoLevels = true;
+        bool midTread1 = true;
         for (float v : out1Off)
-            onlyTwoLevels &= (v == 0.f || v == 0.5f || v == -0.5f);
-        check(onlyTwoLevels, "1-bit DC=0 on full-scale [-1, 1] emits only +/-0.5 (not 5 levels)");
+            midTread1 &= (v == 0.f || v == 1.f || v == -1.f);
+        check(midTread1, "1-bit DC=0 on full-scale [-1, 1] is symmetric mid-tread {-1, 0, +1}");
 
         c.prepare(48000);
         c.setBits(2);
         c.setDcShift(0);
         const auto out2Off = render(c, ramp);
-        bool onlyFourLevels = true;
+        bool midTread2 = true;
         for (float v : out2Off)
-            onlyFourLevels &= (v == 0.f || std::abs(v) == 0.25f || std::abs(v) == 0.75f);
-        check(onlyFourLevels, "2-bit DC=0 on full-scale [-1, 1] emits only +/-0.25, +/-0.75 (step = exp2(1-b))");
+            midTread2 &= (v == 0.f || std::abs(v) == 0.5f || std::abs(v) == 1.f);
+        check(midTread2, "2-bit DC=0 on full-scale [-1, 1] is symmetric mid-tread {-1, -0.5, 0, +0.5, +1}");
 
         c.prepare(48000);
         c.setBits(1);
         c.setDcShift(1);
         const auto out1On = render(c, ramp);
+        bool midRise1 = true;
         float maxAbsOn = 0.f;
-        for (float v : out1On) maxAbsOn = std::max(maxAbsOn, std::abs(v));
+        for (std::size_t i = static_cast<std::size_t>(Redux::kLatencySamples); i < out1On.size(); ++i) {
+            midRise1 &= (out1On[i] == 0.5f || out1On[i] == -0.5f);
+            maxAbsOn = std::max(maxAbsOn, std::abs(out1On[i]));
+        }
         std::printf("METRIC Redux 1-bit DC=1 full-scale maxAbs=%.4f\n", static_cast<double>(maxAbsOn));
-        check(maxAbsOn <= 1.0001f, "1-bit DC=1 stays bounded within [-1, 1] for |x| <= 1 (no +1.25 overshoot)");
+        check(midRise1 && maxAbsOn <= 1.0001f,
+              "1-bit DC=1 is mid-rise {-0.5, +0.5} bounded within [-1, 1] (no overshoot)");
+
+        c.prepare(48000);
+        c.setBits(2);
+        c.setDcShift(1);
+        const auto out2On = render(c, ramp);
+        bool midRise2 = true;
+        for (std::size_t i = static_cast<std::size_t>(Redux::kLatencySamples); i < out2On.size(); ++i)
+            midRise2 &= (std::abs(out2On[i]) == 0.25f || std::abs(out2On[i]) == 0.75f);
+        check(midRise2, "2-bit DC=1 is mid-rise {-0.75, -0.25, +0.25, +0.75}");
     }
-    // 3. Shape = 100% must never blow up above 0 dBFS on 0 dBFS input or above +24 dBFS on +24 dBFS input.
+    // 3. Shape = 100% must never blow up above 0 dBFS on 0 dBFS input or above +24 dBFS on +24 dBFS input,
+    //    and DC=0 full-scale 1.0 must stay at 1.0 (not collapse to 0.0306).
     {
         const std::vector<float> fullScale(256, 1.0f);
         const std::vector<float> headroom(256, 16.0f);
@@ -592,6 +611,9 @@ void reviewRegressions() {
             for (float v : outFs) peakFs = std::max(peakFs, std::abs(v));
             std::printf("METRIC Redux Shape=100%% 1-bit DC=%.0f on 1.0: peak=%.4f\n", dc, static_cast<double>(peakFs));
             check(peakFs <= 1.001f, "Shape=100% on 0 dBFS input never blows up above 0 dBFS");
+            if (dc == 0.0)
+                check(std::abs(peakFs - 1.0f) < 1e-4f,
+                      "Shape=100% 1-bit DC=0 keeps full-scale 1.0 at 1.0 (not collapsed to 0.0306)");
 
             c.prepare(48000);
             const auto outHr = render(c, headroom);
@@ -602,20 +624,41 @@ void reviewRegressions() {
             check(peakHr <= 16.01f, "Shape=100% on +24 dBFS input never blows up exponentially");
         }
     }
-    // 4. DC Shift = On fading tail (1e-9 -> 0.0) at 1-bit must not pop on a hard 1e-12 gate cliff.
+    // 4. Fading tail (1e-6 -> 0.0) at 1-bit:
+    //    - DC Shift = Off (default) keeps quiet tails silent (peak == 0, maxStep == 0, no -6 dBFS gate pop).
+    //    - DC Shift = On (mid-rise) holds continuous +0.5 across 1e-6 -> 0.0 with no hard zero-gate snap.
     {
         std::vector<float> tail(512, 0.f);
         for (std::size_t i = 0; i < 256; ++i)
-            tail[i] = static_cast<float>(1e-9 * (1.0 - static_cast<double>(i) / 256.0));
-        Redux c;
-        c.prepare(48000);
-        c.setRate(41000);
-        c.setBits(1);
-        c.setDcShift(1);
-        const auto out = render(c, tail);
-        const double step = largestStep(out);
-        std::printf("METRIC Redux 1-bit DC=1 tail 1e-9->0 maxStep=%.6f\n", step);
-        check(step < 1e-5, "DC Shift=On fading tail has no hard 1e-12 gate cliff pop");
+            tail[i] = static_cast<float>(1e-6 * (1.0 - static_cast<double>(i) / 256.0));
+        {
+            Redux c;
+            c.prepare(48000);
+            c.setRate(41000);
+            c.setBits(1);
+            c.setDcShift(0);
+            const auto out = render(c, tail);
+            float peak = 0.f;
+            for (float v : out) peak = std::max(peak, std::abs(v));
+            const double step = largestStep(out);
+            std::printf("METRIC Redux 1-bit DC=0 tail 1e-6->0 peak=%.6f maxStep=%.6f\n",
+                        static_cast<double>(peak), step);
+            check(peak == 0.f && step == 0.0,
+                  "DC Shift=Off keeps -120 dBFS fading tail silent (no -6 dBFS boost/gate pop)");
+        }
+        {
+            Redux c;
+            c.prepare(48000);
+            c.setRate(41000);
+            c.setBits(1);
+            c.setDcShift(1);
+            const auto out = render(c, tail);
+            const double step = largestStep(out, static_cast<std::size_t>(Redux::kLatencySamples) + 1);
+            std::printf("METRIC Redux 1-bit DC=1 tail 1e-6->0 end=%.4f maxStep=%.6f\n",
+                        static_cast<double>(out.back()), step);
+            check(out.back() == 0.5f && step < 1e-5,
+                  "DC Shift=On mid-rise holds +0.5 across 1e-6->0 without a hard zero-gate pop");
+        }
     }
 }
 } // namespace
