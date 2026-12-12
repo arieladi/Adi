@@ -51,17 +51,86 @@ void LiveReverb::prepare(double sr) {
     size_ = p_[Size] / 100;
     spin_ = chorus_ = low_ = high_ = 0;
     started_ = false;
+    dirty_ = true;
+    sizeDirty_ = true;
+    cachedSize_ = -1;
 }
 void LiveReverb::set(Param key, double v) noexcept {
-    if (key >= 0 && key < Count && std::isfinite(v))
-        p_[static_cast<std::size_t>(key)] = std::clamp(v, ranges[key].low, ranges[key].high);
+    if (key >= 0 && key < Count && std::isfinite(v)) {
+        const double clamped = std::clamp(v, ranges[key].low, ranges[key].high);
+        if (clamped != p_[static_cast<std::size_t>(key)]) {
+            p_[static_cast<std::size_t>(key)] = clamped;
+            dirty_ = true;
+        }
+    }
+}
+void LiveReverb::updateParameters() noexcept {
+    const auto &p = p_;
+    count_ = static_cast<std::size_t>(4 << static_cast<int>(std::round(p[Density])));
+    lowCoefficient_ = 1 - std::exp(-2 * pi * p[LowCut] / rate_);
+    highCoefficient_ = 1 - std::exp(-2 * pi * std::min(p[HighCut], rate_ * 0.45) / rate_);
+    lowShelf_ = 1 - std::exp(-2 * pi * p[LowShelfFreq] / rate_);
+    highShelf_ = 1 - std::exp(-2 * pi * std::min(p[HighShelfFreq], rate_ * 0.45) / rate_);
+    reflectGain_ = std::pow(10., p[Reflect] / 20);
+    diffuseScaled_ = std::pow(10., p[Diffuse] / 20) / std::sqrt(static_cast<double>(count_));
+    smooth_ = static_cast<int>(std::round(p[Smooth]));
+    targetSize_ = p[Size] / 100;
+    smoothAlpha_ = smooth_ == 0 ? 1. : 1 - std::exp(-1 / (rate_ * (smooth_ == 1 ? 0.02 : 0.2)));
+    predelayFrames_ = p[Predelay] * rate_ / 1000;
+    injectedDelay_ = predelayFrames_ + rate_ * 0.04 * p[Shape] / 100;
+    diffusion_ = 0.7 * p[Diffusion] / 100;
+    stereoScale_ = p[Stereo] / 120;
+    const double shapeRate = 0.1 + 0.5 * p[Shape] / 100;
+    for (int t = 0; t < 8; ++t)
+        earlyGain_[static_cast<std::size_t>(t)] = std::exp(-static_cast<double>(t) * shapeRate) / 4;
+    for (std::size_t t = 0; t < count_; ++t) {
+        const double pan = -1 + 2 * static_cast<double>(t) / static_cast<double>(count_ - 1);
+        panL_[t] = std::sqrt(0.5 - 0.495 * pan);
+        panR_[t] = std::sqrt(0.5 + 0.495 * pan);
+    }
+    // DEV-22: Live 12.4's Dry/Wet is sin/cos. Its Reverb's dry impulse at the
+    // default 55 % is 0.64945 = cos(0.55 pi/2) (measured; the square-root
+    // law would give 0.6708). Exact at both ends.
+    const double mix = p[Mix] / 100;
+    dry_ = mix <= 0 ? 1 : mix >= 1 ? 0 : std::cos(mix * std::numbers::pi / 2);
+    wet_ = mix <= 0 ? 0 : mix >= 1 ? 1 : std::sin(mix * std::numbers::pi / 2);
+    dirty_ = false;
+    sizeDirty_ = true;
+}
+void LiveReverb::updateSizeCache() noexcept {
+    const auto &p = p_;
+    const double scaleRate = size_ * p[Scale] * rate_ / 48000;
+    diffuserDelay_[0] = std::max(1., 149. * scaleRate);
+    diffuserDelay_[1] = std::max(1., 211. * scaleRate);
+    const double sizeRate = size_ * rate_ / 48000;
+    const double decayFrames = rate_ * p[Decay];
+    const bool freeze = p[Freeze] >= 0.5;
+    const bool flat = freeze && p[Flat] >= 0.5;
+    const bool highOn = !flat && p[HighShelfOn] >= 0.5;
+    const bool lowOn = !flat && p[LowShelfOn] >= 0.5;
+    const double highExp = 1 / p[HighShelfDecay] - 1;
+    const double lowExp = 1 / p[LowShelfDecay] - 1;
+    for (std::size_t t = 0; t < count_; ++t) {
+        // Round static lengths to integer samples: no unintended interpolation
+        // damping when Chorus is off. Decay gain uses this actual length.
+        const double time =
+            std::max(1., std::round(static_cast<double>(delays[t]) / 256 * sizeRate));
+        cachedTimes_[t] = time;
+        cachedHighRel_[t] = highOn ? std::pow(0.001, time / decayFrames * highExp) : 1.;
+        cachedLowRel_[t] = lowOn ? std::pow(0.001, time / decayFrames * lowExp) : 1.;
+        cachedDecayGain_[t] = freeze ? 1. : std::pow(0.001, time / decayFrames);
+    }
+    cachedSize_ = size_;
+    sizeDirty_ = false;
 }
 double LiveReverb::read(const std::vector<float> &ring, double delay) const noexcept {
-    delay = std::clamp(delay, 0., static_cast<double>(ring.size() - 2));
+    const auto size = ring.size();
+    delay = std::clamp(delay, 0., static_cast<double>(size - 2));
     const auto whole = static_cast<std::size_t>(delay);
     const double fraction = delay - static_cast<double>(whole);
-    const auto at = (write_ + ring.size() - whole) % ring.size();
-    return ring[at] * (1 - fraction) + ring[(at + ring.size() - 1) % ring.size()] * fraction;
+    const auto at = write_ >= whole ? write_ - whole : write_ + size - whole;
+    const auto prev = at == 0 ? size - 1 : at - 1;
+    return ring[at] * (1 - fraction) + ring[prev] * fraction;
 }
 void LiveReverb::process(const float *inL, const float *inR, float *outL, float *outR,
                          std::size_t n) noexcept {
@@ -70,122 +139,100 @@ void LiveReverb::process(const float *inL, const float *inR, float *outL, float 
         std::fill(outR, outR + n, 0.f);
         return;
     }
-    auto &p = p_;
-    const auto count = static_cast<std::size_t>(4 << static_cast<int>(std::round(p[Density])));
-    const double lowCoefficient = 1 - std::exp(-2 * pi * p[LowCut] / rate_),
-                 highCoefficient =
-                     1 - std::exp(-2 * pi * std::min(p[HighCut], rate_ * 0.45) / rate_);
-    const double lowShelf = 1 - std::exp(-2 * pi * p[LowShelfFreq] / rate_),
-                 highShelf =
-                     1 - std::exp(-2 * pi * std::min(p[HighShelfFreq], rate_ * 0.45) / rate_);
-    const double reflectGain = std::pow(10., p[Reflect] / 20),
-                 diffuseGain = std::pow(10., p[Diffuse] / 20);
+    if (dirty_)
+        updateParameters();
+    const auto &p = p_;
+    const auto count = count_;
+    const auto ringSize = predelay_.size();
+    const bool lowCutOn = p[LowCutOn] >= 0.5;
+    const bool highCutOn = p[HighCutOn] >= 0.5;
+    const bool spinOn = p[SpinOn] >= 0.5;
+    const bool chorusOn = p[ChorusOn] >= 0.5;
+    const bool freeze = p[Freeze] >= 0.5;
+    const bool freezeCut = freeze && p[Cut] >= 0.5;
+    const bool flat = freeze && p[Flat] >= 0.5;
+    const bool highShelfOn = !flat && p[HighShelfOn] >= 0.5;
+    const bool lowShelfOn = !flat && p[LowShelfOn] >= 0.5;
+    const double spinStep = p[SpinRate] / rate_;
+    const double chorusStep = p[ChorusRate] / rate_;
+    const double spinScale = p[SpinAmount] * rate_ / 1000;
+    const double chorusScale = p[ChorusAmount] * rate_ / 1000;
+    const double invCount = 1. / static_cast<double>(count);
     for (std::size_t frame = 0; frame < n; ++frame) {
         const double inputL = inL[frame], inputR = inR[frame];
         double input = 0.5 * (inputL + inputR);
-        low_ = clean(low_ + (input - low_) * lowCoefficient);
-        if (p[LowCutOn] >= 0.5)
+        low_ = clean(low_ + (input - low_) * lowCoefficient_);
+        if (lowCutOn)
             input -= low_;
-        high_ = clean(high_ + (input - high_) * highCoefficient);
-        if (p[HighCutOn] >= 0.5)
+        high_ = clean(high_ + (input - high_) * highCoefficient_);
+        if (highCutOn)
             input = high_;
         predelay_[write_] = static_cast<float>(input);
-        const int smooth = static_cast<int>(std::round(p[Smooth]));
-        const double target = p[Size] / 100;
-        if (!started_ || smooth == 0)
-            size_ = target;
-        else
-            size_ += (target - size_) * (1 - std::exp(-1 / (rate_ * (smooth == 1 ? 0.02 : 0.2))));
+        if (!started_ || smooth_ == 0)
+            size_ = targetSize_;
+        else if (size_ != targetSize_)
+            size_ += (targetSize_ - size_) * smoothAlpha_;
         started_ = true;
-        spin_ += p[SpinRate] / rate_;
+        if (sizeDirty_ || size_ != cachedSize_)
+            updateSizeCache();
+        spin_ += spinStep;
         spin_ -= std::floor(spin_);
-        chorus_ += p[ChorusRate] / rate_;
+        chorus_ += chorusStep;
         chorus_ -= std::floor(chorus_);
-        const double predelay = p[Predelay] * rate_ / 1000;
         double earlyL = 0, earlyR = 0;
+        const double earlyStep = size_ * rate_ * 0.005;
         for (int t = 0; t < 8; ++t) {
-            const double shift = p[SpinOn] >= 0.5
-                                     ? p[SpinAmount] * rate_ / 1000 *
-                                           std::sin(2 * pi * (spin_ + static_cast<double>(t) / 8))
-                                     : 0;
-            const double time =
-                predelay + size_ * rate_ * 0.005 * static_cast<double>(t) + std::max(0., shift);
-            const double gain =
-                std::exp(-static_cast<double>(t) * (0.1 + 0.5 * p[Shape] / 100)) / 4;
-            const double echo = read(predelay_, time) * gain;
+            const double shift =
+                spinOn ? spinScale * std::sin(2 * pi * (spin_ + static_cast<double>(t) / 8)) : 0;
+            const double time = predelayFrames_ + earlyStep * static_cast<double>(t) + std::max(0., shift);
+            const double echo = read(predelay_, time) * earlyGain_[static_cast<std::size_t>(t)];
             earlyL += echo * (t % 2 == 0 ? 1 : 0.3);
             earlyR += echo * (t % 2 == 0 ? 0.3 : 1);
         }
-        double injected = read(predelay_, predelay + rate_ * 0.04 * p[Shape] / 100);
-        const double diffusion = 0.7 * p[Diffusion] / 100;
+        double injected = read(predelay_, injectedDelay_);
         for (std::size_t d = 0; d < 2; ++d) {
-            const double delay =
-                std::max(1., (d == 0 ? 149. : 211.) * size_ * p[Scale] * rate_ / 48000);
-            const double old = read(diffusers_[d], delay);
-            const double value = injected - diffusion * old;
+            const double old = read(diffusers_[d], diffuserDelay_[d]);
+            const double value = injected - diffusion_ * old;
             diffusers_[d][write_] = static_cast<float>(clean(value));
-            injected = old + diffusion * value;
+            injected = old + diffusion_ * value;
         }
-        if (p[Freeze] >= 0.5 && p[Cut] >= 0.5)
+        if (freezeCut)
             injected = 0;
-        std::array<double, 16> out{}, times{};
+        std::array<double, 16> out{};
         double sum = 0;
         for (std::size_t t = 0; t < count; ++t) {
             auto &tap = taps_[t];
-            // Round static lengths to integer samples: no unintended interpolation
-            // damping when Chorus is off. Decay gain uses this actual length.
-            times[t] = std::max(
-                1., std::round(static_cast<double>(delays[t]) / 256 * size_ * rate_ / 48000));
             const double modulation =
-                p[ChorusOn] >= 0.5
-                    ? p[ChorusAmount] * rate_ / 1000 *
-                          std::sin(2 * pi *
-                                   (chorus_ + static_cast<double>(t) / static_cast<double>(count)))
-                    : 0;
-            double value = read(tap.ring, times[t] + modulation);
-            const bool flat = p[Freeze] >= 0.5 && p[Flat] >= 0.5;
-            if (!flat && p[HighShelfOn] >= 0.5) {
-                tap.high = clean(tap.high + (value - tap.high) * highShelf);
-                const double relative =
-                    std::pow(0.001, times[t] / (rate_ * p[Decay]) * (1 / p[HighShelfDecay] - 1));
-                value = tap.high + (value - tap.high) * relative;
+                chorusOn ? chorusScale * std::sin(2 * pi * (chorus_ + static_cast<double>(t) * invCount)) : 0;
+            double value = read(tap.ring, cachedTimes_[t] + modulation);
+            if (highShelfOn) {
+                tap.high = clean(tap.high + (value - tap.high) * highShelf_);
+                value = tap.high + (value - tap.high) * cachedHighRel_[t];
             }
-            if (!flat && p[LowShelfOn] >= 0.5) {
-                tap.low = clean(tap.low + (value - tap.low) * lowShelf);
-                const double relative =
-                    std::pow(0.001, times[t] / (rate_ * p[Decay]) * (1 / p[LowShelfDecay] - 1));
-                value -= tap.low * (1 - relative);
+            if (lowShelfOn) {
+                tap.low = clean(tap.low + (value - tap.low) * lowShelf_);
+                value -= tap.low * (1 - cachedLowRel_[t]);
             }
             out[t] = value;
             sum += value;
         }
         // Surge's unitary Householder reflection, -2/N times the tap sum.
-        const double feedback = -2 * sum / static_cast<double>(count) + injected * 0.25;
+        const double feedback = -2 * sum * invCount + injected * 0.25;
         double lateL = 0, lateR = 0;
         for (std::size_t t = 0; t < count; ++t) {
-            const double gain =
-                p[Freeze] >= 0.5 ? 1 : std::pow(0.001, times[t] / (rate_ * p[Decay]));
-            taps_[t].ring[write_] = static_cast<float>(clean((out[t] + feedback) * gain));
-            const double pan = -1 + 2 * static_cast<double>(t) / static_cast<double>(count - 1);
-            lateL += out[t] * std::sqrt(0.5 - 0.495 * pan);
-            lateR += out[t] * std::sqrt(0.5 + 0.495 * pan);
+            taps_[t].ring[write_] = static_cast<float>(clean((out[t] + feedback) * cachedDecayGain_[t]));
+            lateL += out[t] * panL_[t];
+            lateR += out[t] * panR_[t];
         }
-        double l =
-            earlyL * reflectGain + lateL * diffuseGain / std::sqrt(static_cast<double>(count));
-        double r =
-            earlyR * reflectGain + lateR * diffuseGain / std::sqrt(static_cast<double>(count));
-        const double mid = (l + r) * 0.5, side = (l - r) * 0.5 * p[Stereo] / 120;
+        double l = earlyL * reflectGain_ + lateL * diffuseScaled_;
+        double r = earlyR * reflectGain_ + lateR * diffuseScaled_;
+        const double mid = (l + r) * 0.5, side = (l - r) * 0.5 * stereoScale_;
         l = mid + side;
         r = mid - side;
-        // DEV-22: Live 12.4's Dry/Wet is sin/cos. Its Reverb's dry impulse at the
-        // default 55 % is 0.64945 = cos(0.55 pi/2) (measured; the square-root
-        // law would give 0.6708). Exact at both ends.
-        const double mix = p[Mix] / 100;
-        const double dry = mix <= 0 ? 1 : mix >= 1 ? 0 : std::cos(mix * std::numbers::pi / 2);
-        const double wet = mix <= 0 ? 0 : mix >= 1 ? 1 : std::sin(mix * std::numbers::pi / 2);
-        outL[frame] = static_cast<float>(inputL * dry + l * wet);
-        outR[frame] = static_cast<float>(inputR * dry + r * wet);
-        write_ = (write_ + 1) % predelay_.size();
+        outL[frame] = static_cast<float>(inputL * dry_ + l * wet_);
+        outR[frame] = static_cast<float>(inputR * dry_ + r * wet_);
+        if (++write_ == ringSize)
+            write_ = 0;
     }
 }
 } // namespace adi::dsp

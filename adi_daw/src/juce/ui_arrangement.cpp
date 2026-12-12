@@ -333,7 +333,11 @@ void ArrangementOverview::mouseDrag(const juce::MouseEvent &e) {
     view.geometry.pan(quarters * view.geometry.scale);
     // Vertically zooms around what is in the middle of the screen.
     view.geometry.zoom(std::exp(-d.y * .02), view.canvas.getWidth() / 2.);
-    view.changed();
+    view.changed(ArrangementView::Persist::OnRelease);
+}
+void ArrangementOverview::mouseUp(const juce::MouseEvent &) {
+    if (std::exchange(pressMoved_, false))
+        view.root.flushPersist();
 }
 void ArrangementOverview::mouseDoubleClick(const juce::MouseEvent &) { view.fit(false); }
 void ArrangementOverview::mouseMagnify(const juce::MouseEvent &e, float factor) {
@@ -1740,11 +1744,14 @@ void ArrangementView::mouseDrag(const juce::MouseEvent &e) {
         geometry.pan(*elapsedTimeRulerDragX_ - e.position.x);
         elapsedTimeRulerDragX_ = e.position.x;
         followPaused = true;
-        changed();
+        changed(Persist::OnRelease);
     }
 }
 void ArrangementView::mouseUp(const juce::MouseEvent &) {
+    const bool flush = elapsedTimeRulerDragX_.has_value() && std::exchange(elapsedTimeRulerMoved_, false);
     elapsedTimeRulerDragX_.reset();
+    if (flush)
+        root.flushPersist();
 }
 void ArrangementView::paint(juce::Graphics &g) {
     // The arrangement's frame is Live's dark band; the rulers and the header column's
@@ -1897,7 +1904,7 @@ void ArrangementView::dragZoomedLane(int height) {
         root.mixer.repaint();
     }
 }
-void ArrangementView::changed() {
+void ArrangementView::changed(Persist persist) {
     auto &state = root.state();
     state.timelineLeft = geometry.left;
     state.pixelsPerQuarter = geometry.scale;
@@ -1911,7 +1918,10 @@ void ArrangementView::changed() {
     state.gridTriplet = geometry.grid.triplet;
     state.gridNarrow = geometry.grid.narrow;
     state.gridFixedQuarters = geometry.grid.fixedQuarters;
-    root.persist();
+    if (persist == Persist::Now)
+        root.persist();
+    else
+        root.deferPersist(persist == Persist::OnRelease);
     root.publishSelection(AdiRootComponent::SelectionOrigin::Arrangement);
     // The mixer's rows follow these lanes: re-place them on the next frame.
     root.mark(DirtySet::Layout);
@@ -4672,7 +4682,7 @@ void ArrangementView::mouseWheelMove(const juce::MouseEvent &e, const juce::Mous
         geometry.scrollY =
             std::clamp(geometry.scrollY - static_cast<int>(w.deltaY * 300), 0, geometry.maxScroll(reader()));
     }
-    changed();
+    changed(Persist::Debounced);
 }
 void ArrangementView::mouseMagnify(const juce::MouseEvent &e, float factor) {
     if (!std::isfinite(factor) || factor <= 0.f || factor == 1.f)
@@ -4697,7 +4707,7 @@ void ArrangementView::mouseMagnify(const juce::MouseEvent &e, float factor) {
     } else {
         geometry.zoom(factor, inLanes.position.x);
     }
-    changed();
+    changed(Persist::Debounced);
 }
 void TimelineRuler::paint(juce::Graphics &g) {
     // The beat-time ruler draws plain labels above thin ticks. A signature change starts a new
@@ -4840,7 +4850,11 @@ void TimelineRuler::mouseDrag(const juce::MouseEvent &e) {
     if (d.y != 0.f && view.root.commands().zoomInRuler())
         view.geometry.zoom(std::exp(d.y * .02), e.position.x);
     last = e.position;
-    view.changed();
+    view.changed(ArrangementView::Persist::OnRelease);
+}
+void TimelineRuler::mouseUp(const juce::MouseEvent &) {
+    if (std::exchange(pressMoved_, false))
+        view.root.flushPersist();
 }
 void TimelineRuler::mouseDoubleClick(const juce::MouseEvent &e) {
     if (!e.mods.isPopupMenu()) view.fit(view.geometry.selection.start != view.geometry.selection.end);

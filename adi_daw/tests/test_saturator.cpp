@@ -275,12 +275,47 @@ void partitions() {
     counting = false;
     check(allocations == 0, "HQ process allocates nothing");
 }
+void parameterChangeConsistency() {
+    auto x = tone(613, 0.6);
+    x.resize(2048);
+    auto run = [&](std::size_t block) {
+        C c;
+        c.set(C::HiQuality, 1);
+        c.set(C::CurveType, 2);
+        c.set(C::BassThreshold, -18);
+        c.set(C::Mix, 50);
+        c.set(C::Drive, 12);
+        c.set(C::ColorOn, 1);
+        c.set(C::AmtLo, 6);
+        c.set(C::AmtHi, -4);
+        c.prepare(48000);
+        std::vector<float> l(x.size()), r(x.size());
+        for (std::size_t i = 0; i < x.size(); i += block) {
+            if (i == 512) {
+                c.set(C::BassThreshold, -6);
+                c.set(C::Drive, 20);
+                c.set(C::Mix, 100);
+                c.set(C::AmtHi, 8);
+                c.set(C::Output, -3);
+            }
+            const auto n = std::min(block, x.size() - i);
+            c.process(x.data() + i, x.data() + i, l.data() + i, r.data() + i, n);
+        }
+        return std::pair{l, r};
+    };
+    const auto [refL, refR] = run(1);
+    for (std::size_t block : {16u, 64u, 256u}) {
+        const auto [l, r] = run(block);
+        check(l == refL && r == refR, "Saturator stays bit-identical across block sizes and mid-stream parameter changes");
+    }
+}
 } // namespace
 int main() {
     liveDefaults();
     partialMix();
     measurements();
     partitions();
+    parameterChangeConsistency();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

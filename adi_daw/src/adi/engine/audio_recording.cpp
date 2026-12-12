@@ -214,7 +214,7 @@ class WaveSink final:public AudioRecordingSink {
     audio::WavWriter writer_;
 public:
     WaveSink(const fs::path& file,std::uint32_t rate,std::uint16_t channels,audio::WavFormat format):writer_(file,rate,channels,format){}
-    void write(std::span<const float> values,std::uint32_t frames)override{writer_.write(values.data(),frames);}
+    void write(std::span<const float> values,std::uint32_t frames)override{writer_.write(values.data(),frames);writer_.flush();}
     void close()override{writer_.close();}
 };
 fs::path reserve(const fs::path& parent) {

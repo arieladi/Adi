@@ -69,12 +69,37 @@ HybridReverb::HybridReverb() : fft_(static_cast<std::int32_t>(HybridImpulse::fft
         p_[static_cast<std::size_t>(i)] = ranges[i].initial;
 }
 void HybridReverb::set(Param p, double v) noexcept {
-    if (p >= 0 && p < Count && std::isfinite(v))
-        p_[static_cast<std::size_t>(p)] = std::clamp(v, ranges[p].low, ranges[p].high);
+    if (p >= 0 && p < Count && std::isfinite(v)) {
+        const double clamped = std::clamp(v, ranges[p].low, ranges[p].high);
+        if (clamped != p_[static_cast<std::size_t>(p)]) {
+            p_[static_cast<std::size_t>(p)] = clamped;
+            dirty_ = true;
+        }
+    }
 }
 void HybridReverb::tempo(double v) noexcept {
-    if (std::isfinite(v))
-        bpm_ = std::clamp(v, 20., 999.);
+    if (std::isfinite(v)) {
+        const double clamped = std::clamp(v, 20., 999.);
+        if (clamped != bpm_) {
+            bpm_ = clamped;
+            dirty_ = true;
+        }
+    }
+}
+void HybridReverb::updateParameters() noexcept {
+    algorithm_.set(LiveReverb::Decay, p_[Decay]);
+    algorithm_.set(LiveReverb::Size, p_[Size]);
+    algorithm_.set(LiveReverb::Predelay, p_[AlgoDelay]);
+    algorithm_.set(LiveReverb::Freeze, p_[Freeze]);
+    algorithm_.set(LiveReverb::Cut, p_[FreezeIn] > .5 ? 0 : 1);
+    route_ = static_cast<int>(std::round(p_[Route]));
+    send_ = std::pow(10., p_[Send] / 20);
+    widthScale_ = p_[Width] / 100;
+    delay_ =
+        std::min(predelay_[0].size() - 1,
+                 static_cast<std::size_t>(std::llround(
+                     (p_[Sync] > .5 ? 60 / bpm_ * p_[Beats] : p_[Predelay] * .001) * rate_)));
+    dirty_ = false;
 }
 void HybridReverb::prepare(double rate) {
     rate_ = std::isfinite(rate) && rate >= 1000 && rate <= 768000 ? rate : 48000;
@@ -96,6 +121,9 @@ void HybridReverb::prepare(double rate) {
     pendingIr_ = nullptr;
     mix_ = p_[Mix] / 100;
     blend_ = p_[Blend] / 100;
+    smoothing_ = 1 - std::exp(-1 / (.005 * rate_));
+    cachedMix_ = -1;
+    dirty_ = true;
 }
 void HybridReverb::accumulatePartition(std::size_t p) noexcept {
     // Partition p (from 1) of the NEXT block: the block p blocks before the
@@ -161,8 +189,12 @@ void HybridReverb::partition(const HybridImpulse *ir) noexcept {
         auto &accumulated = pending_[c];
         if (pendingIr_ && !pendingIr_->spectra[c].empty()) {
             const auto &kernel = pendingIr_->spectra[c][0];
-            for (std::size_t k = 0; k < accumulated.size(); ++k)
-                accumulated[k] += std::complex<double>(newest[k]) * std::complex<double>(kernel[k]);
+            for (std::size_t k = 0; k < accumulated.size(); ++k) {
+                const double ar = newest[k].real(), ai = newest[k].imag();
+                const double br = kernel[k].real(), bi = kernel[k].imag();
+                accumulated[k] = {accumulated[k].real() + (ar * br - ai * bi),
+                                  accumulated[k].imag() + (ar * bi + ai * br)};
+            }
         }
         HybridImpulse::Spectrum sum{};
         for (std::size_t k = 0; k < sum.size(); ++k)
@@ -193,68 +225,74 @@ void HybridReverb::process(const float *left, const float *right, float *outL, f
         std::fill_n(outR, frames, 0.f);
         return;
     }
-    algorithm_.set(LiveReverb::Decay, p_[Decay]);
-    algorithm_.set(LiveReverb::Size, p_[Size]);
-    algorithm_.set(LiveReverb::Predelay, p_[AlgoDelay]);
-    algorithm_.set(LiveReverb::Freeze, p_[Freeze]);
-    algorithm_.set(LiveReverb::Cut, p_[FreezeIn] > .5 ? 0 : 1);
-    const auto route = static_cast<int>(std::round(p_[Route]));
-    const double send = std::pow(10., p_[Send] / 20), smoothing = 1 - std::exp(-1 / (.005 * rate_));
-    const auto delay =
-        std::min(predelay_[0].size() - 1,
-                 static_cast<std::size_t>(std::llround(
-                     (p_[Sync] > .5 ? 60 / bpm_ * p_[Beats] : p_[Predelay] * .001) * rate_)));
-    for (std::size_t i = 0; i < frames; ++i) {
-        const double in[2]{left ? left[i] : 0, right ? right[i] : 0};
-        float algoIn[2]{}, algoOut[2]{};
-        double convolution[2]{}, dry[2]{};
-        for (std::size_t c = 0; c < 2; ++c) {
-            dry[c] = dry_[c][cursor_];
-            dry_[c][cursor_] = in[c];
-            const auto position = (delayAt_ + predelay_[c].size() - delay) % predelay_[c].size();
-            const double old = predelay_[c][position];
-            const double drive = in[c] * send + (delay ? old * p_[Feedback] : 0);
-            predelay_[c][delayAt_] = static_cast<float>(clean(drive));
-            const double wet = delay ? old : drive;
-            convolution[c] = output_[c][cursor_];
-            input_[c][cursor_] = wet;
-            algoIn[c] = static_cast<float>(route == 0 ? convolution[c] : aligned_[c][cursor_]);
-            aligned_[c][cursor_] = wet;
-        }
-        if (p_[Freeze] > .5 && p_[FreezeIn] < .5)
-            algoIn[0] = algoIn[1] = 0;
-        algorithm_.process(&algoIn[0], &algoIn[1], &algoOut[0], &algoOut[1], 1);
-        mix_ += (p_[Mix] / 100 - mix_) * smoothing;
-        {
-            const double target = p_[Mix] / 100;
-            if (std::abs(target - mix_) < 1e-12) {
-                mix_ = target;
+    if (dirty_)
+        updateParameters();
+    const auto route = route_;
+    const double send = send_, smoothing = smoothing_, feedback = p_[Feedback], widthScale = widthScale_;
+    const auto delay = delay_;
+    const auto predelaySize = predelay_[0].size();
+    const bool freezeNoIn = p_[Freeze] > .5 && p_[FreezeIn] < .5;
+    const double targetMix = p_[Mix] / 100, targetBlend = p_[Blend] / 100;
+    std::array<float, 256> algoInL{}, algoInR{}, algoOutL{}, algoOutR{};
+    std::array<std::array<double, 256>, 2> convBuf{}, dryBuf{};
+    for (std::size_t base = 0; base < frames;) {
+        const auto chunk = std::min(frames - base, std::size_t{256} - cursor_);
+        for (std::size_t j = 0; j < chunk; ++j) {
+            const auto pos = cursor_ + j;
+            const double in[2]{left ? left[base + j] : 0, right ? right[base + j] : 0};
+            const auto position = delayAt_ >= delay ? delayAt_ - delay : delayAt_ + predelaySize - delay;
+            for (std::size_t c = 0; c < 2; ++c) {
+                dryBuf[c][j] = dry_[c][pos];
+                dry_[c][pos] = in[c];
+                const double old = predelay_[c][position];
+                const double drive = in[c] * send + (delay ? old * feedback : 0);
+                predelay_[c][delayAt_] = static_cast<float>(clean(drive));
+                const double wet = delay ? old : drive;
+                const double conv = output_[c][pos];
+                convBuf[c][j] = conv;
+                input_[c][pos] = wet;
+                const float algoSample = freezeNoIn ? 0.f : static_cast<float>(route == 0 ? conv : aligned_[c][pos]);
+                (c == 0 ? algoInL : algoInR)[j] = algoSample;
+                aligned_[c][pos] = wet;
             }
+            if (++delayAt_ == predelaySize)
+                delayAt_ = 0;
         }
-        blend_ += (p_[Blend] / 100 - blend_) * smoothing;
-        {
-            const double target = p_[Blend] / 100;
-            if (std::abs(target - blend_) < 1e-12) {
-                blend_ = target;
+        algorithm_.process(algoInL.data(), algoInR.data(), algoOutL.data(), algoOutR.data(), chunk);
+        for (std::size_t j = 0; j < chunk; ++j) {
+            if (mix_ != targetMix) {
+                mix_ += (targetMix - mix_) * smoothing;
+                if (std::abs(targetMix - mix_) < 1e-12)
+                    mix_ = targetMix;
             }
+            if (blend_ != targetBlend) {
+                blend_ += (targetBlend - blend_) * smoothing;
+                if (std::abs(targetBlend - blend_) < 1e-12)
+                    blend_ = targetBlend;
+            }
+            if (mix_ != cachedMix_) {
+                cachedMix_ = mix_;
+                // DEV-22: sin/cos, as Live 12.4 measures (dry 0.7071 at its 50 % default).
+                dryGain_ = mix_ <= 0 ? 1 : mix_ >= 1 ? 0 : std::cos(mix_ * std::numbers::pi / 2);
+                wetGain_ = mix_ <= 0 ? 0 : mix_ >= 1 ? 1 : std::sin(mix_ * std::numbers::pi / 2);
+            }
+            const double algo[2]{algoOutL[j], algoOutR[j]};
+            double wet[2]{};
+            for (std::size_t c = 0; c < 2; ++c)
+                wet[c] = route == 2   ? algo[c]
+                         : route == 3 ? convBuf[c][j]
+                                      : (1 - blend_) * convBuf[c][j] + blend_ * algo[c];
+            const double mid = (wet[0] + wet[1]) * .5, side = (wet[0] - wet[1]) * .5 * widthScale;
+            outL[base + j] = static_cast<float>(dryBuf[0][j] * dryGain_ + (mid + side) * wetGain_);
+            outR[base + j] = static_cast<float>(dryBuf[1][j] * dryGain_ + (mid - side) * wetGain_);
         }
-        double wet[2]{};
-        for (std::size_t c = 0; c < 2; ++c)
-            wet[c] = route == 2   ? algoOut[c]
-                     : route == 3 ? convolution[c]
-                                  : (1 - blend_) * convolution[c] + blend_ * algoOut[c];
-        const double mid = (wet[0] + wet[1]) * .5, side = (wet[0] - wet[1]) * .5 * p_[Width] / 100;
-        // DEV-22: sin/cos, as Live 12.4 measures (dry 0.7071 at its 50 % default).
-        const double dryGain = mix_ <= 0 ? 1 : mix_ >= 1 ? 0 : std::cos(mix_ * std::numbers::pi / 2);
-        const double wetGain = mix_ <= 0 ? 0 : mix_ >= 1 ? 1 : std::sin(mix_ * std::numbers::pi / 2);
-        outL[i] = static_cast<float>(dry[0] * dryGain + (mid + side) * wetGain);
-        outR[i] = static_cast<float>(dry[1] * dryGain + (mid - side) * wetGain);
-        delayAt_ = (delayAt_ + 1) % predelay_[0].size();
-        accumulate(++cursor_, ir);
+        cursor_ += chunk;
+        accumulate(cursor_, ir);
         if (cursor_ == 256) {
             partition(ir);
             cursor_ = 0;
         }
+        base += chunk;
     }
 }
 } // namespace adi::dsp

@@ -1153,6 +1153,146 @@ void arrangementRulerNavigation(const std::filesystem::path &dir) {
           "SC-366: dragging the time ruler sideways pans at its current zoom and pauses Follow");
     arrangement.mouseUp(pressAt(arrangement, elapsedSideways));
 }
+void arrangementScrollZoomPersistBudget(const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "arrangement-persist-budget.adi", true, {}, error);
+    check(document != nullptr, "a project for Arrangement scroll/zoom persist budget");
+    if (!document)
+        return;
+    settings::AppSettings settings(appdata::App::Daw, dir / "arrangement-persist-settings.json");
+    AppCommands commands(settings);
+    const auto totalChanges = [&] {
+        return sqlite3_total_changes64(document->store().db().getHandle());
+    };
+    double expectedLeft = 0, expectedScale = 0;
+    sqlite3_int64 rulerDragWrites = 0, rulerUpWrites = 0;
+    sqlite3_int64 overviewDragWrites = 0, overviewUpWrites = 0;
+    sqlite3_int64 elapsedDragWrites = 0, elapsedUpWrites = 0;
+    sqlite3_int64 wheelBurstWrites = 0, wheelFlushWrites = 0;
+    sqlite3_int64 magnifyBurstWrites = 0, closeFlushWrites = 0;
+    double dragWheelMs = 0;
+    sqlite3_int64 closeMark = 0;
+    {
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                              document->sessionState(), "arrangement-persist-budget");
+        root.setSize(1400, 900);
+        root.frame();
+        auto &arrangement = root.arrangement;
+        auto &geometry = arrangement.geometry;
+        auto &ruler = arrangement.ruler;
+        auto &overview = arrangement.overview;
+        auto &canvas = arrangement.canvas;
+        constexpr auto primary = juce::ModifierKeys::leftButtonModifier;
+        geometry.left = 8.;
+        geometry.scale = 64.;
+        arrangement.changed();
+
+        const auto t0 = std::chrono::steady_clock::now();
+        // 1. TimelineRuler drag (60 events) + release.
+        const juce::Point<float> rulerAt{192.f, 8.f};
+        ruler.mouseDown(pressAt(ruler, rulerAt, primary));
+        auto mark = totalChanges();
+        juce::Point<float> pos = rulerAt;
+        for (int i = 1; i <= 60; ++i) {
+            pos = rulerAt.translated(-static_cast<float>(i) * 2.f, static_cast<float>(i) * 0.25f);
+            ruler.mouseDrag(dragAt(ruler, rulerAt, pos, primary));
+        }
+        rulerDragWrites = totalChanges() - mark;
+        mark = totalChanges();
+        ruler.mouseUp(dragAt(ruler, rulerAt, pos));
+        rulerUpWrites = totalChanges() - mark;
+        const auto afterRuler = document->views().load("arrangement-persist-budget");
+        check(std::abs(afterRuler.timelineLeft - geometry.left) < 1e-6 &&
+                  std::abs(afterRuler.pixelsPerQuarter - geometry.scale) < 1e-6,
+              "ruler drag persists final position and zoom on release");
+
+        // 2. ArrangementOverview drag (60 events) + release.
+        const juce::Point<float> overAt{200.f, 16.f};
+        overview.mouseDown(pressAt(overview, overAt, primary));
+        mark = totalChanges();
+        pos = overAt;
+        for (int i = 1; i <= 60; ++i) {
+            pos = overAt.translated(static_cast<float>(i) * 2.f, static_cast<float>(i) * 0.2f);
+            overview.mouseDrag(dragAt(overview, overAt, pos, primary));
+        }
+        overviewDragWrites = totalChanges() - mark;
+        mark = totalChanges();
+        overview.mouseUp(dragAt(overview, overAt, pos));
+        overviewUpWrites = totalChanges() - mark;
+        const auto afterOverview = document->views().load("arrangement-persist-budget");
+        check(std::abs(afterOverview.timelineLeft - geometry.left) < 1e-6 &&
+                  std::abs(afterOverview.pixelsPerQuarter - geometry.scale) < 1e-6,
+              "overview drag persists final position and zoom on release");
+
+        // 3. Elapsed-time ruler drag (60 events) + release.
+        const juce::Point<float> elapsedAt{static_cast<float>(canvas.getX()) + 192.f,
+                                           static_cast<float>(canvas.getBottom()) + 8.f};
+        arrangement.mouseDown(pressAt(arrangement, elapsedAt, primary));
+        mark = totalChanges();
+        pos = elapsedAt;
+        for (int i = 1; i <= 60; ++i) {
+            pos = elapsedAt.translated(-static_cast<float>(i) * 2.f, 0.f);
+            arrangement.mouseDrag(dragAt(arrangement, elapsedAt, pos, primary));
+        }
+        elapsedDragWrites = totalChanges() - mark;
+        mark = totalChanges();
+        arrangement.mouseUp(dragAt(arrangement, elapsedAt, pos));
+        elapsedUpWrites = totalChanges() - mark;
+        const auto afterElapsed = document->views().load("arrangement-persist-budget");
+        check(std::abs(afterElapsed.timelineLeft - geometry.left) < 1e-6,
+              "elapsed-time ruler drag persists final position on release");
+
+        // 4. Mouse wheel pan burst (60 events), flushed on frame() after debounce window.
+        mark = totalChanges();
+        for (int i = 0; i < 60; ++i)
+            arrangement.mouseWheelMove(pressAt(arrangement, {300.f, 200.f}, juce::ModifierKeys::shiftModifier),
+                                       {0.f, -0.05f, false, false, false});
+        wheelBurstWrites = totalChanges() - mark;
+        const auto t1 = std::chrono::steady_clock::now();
+        dragWheelMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        std::this_thread::sleep_for(std::chrono::milliseconds(260));
+        mark = totalChanges();
+        root.frame();
+        wheelFlushWrites = totalChanges() - mark;
+        const auto afterWheel = document->views().load("arrangement-persist-budget");
+        check(std::abs(afterWheel.timelineLeft - geometry.left) < 1e-6,
+              "debounced wheel pan flushes final position once the gesture settles");
+
+        // 5. Pinch magnify burst (60 events), flushed on root teardown before timer expires.
+        mark = totalChanges();
+        for (int i = 0; i < 60; ++i)
+            arrangement.mouseMagnify(pressAt(arrangement, {300.f, 200.f}), 1.005f);
+        magnifyBurstWrites = totalChanges() - mark;
+        expectedLeft = geometry.left;
+        expectedScale = geometry.scale;
+        closeMark = totalChanges();
+    }
+    closeFlushWrites = totalChanges() - closeMark;
+    const auto totalWrites = rulerDragWrites + rulerUpWrites + overviewDragWrites + overviewUpWrites +
+                             elapsedDragWrites + elapsedUpWrites + wheelBurstWrites + wheelFlushWrites +
+                             magnifyBurstWrites + closeFlushWrites;
+    const auto afterClose = document->views().load("arrangement-persist-budget");
+    std::printf("METRIC Arrangement scroll/zoom 300 events: drag=(%lld,%lld,%lld) up=(%lld,%lld,%lld) "
+                "wheel=(%lld+%lld) magnify=(%lld+%lld) total=%lld (240-event burst %.2f ms)\n",
+                static_cast<long long>(rulerDragWrites), static_cast<long long>(overviewDragWrites),
+                static_cast<long long>(elapsedDragWrites), static_cast<long long>(rulerUpWrites),
+                static_cast<long long>(overviewUpWrites), static_cast<long long>(elapsedUpWrites),
+                static_cast<long long>(wheelBurstWrites), static_cast<long long>(wheelFlushWrites),
+                static_cast<long long>(magnifyBurstWrites), static_cast<long long>(closeFlushWrites),
+                static_cast<long long>(totalWrites), dragWheelMs);
+    check(rulerDragWrites == 0 && rulerUpWrites == 1,
+          "TimelineRuler drag defers SQLite view writes until mouseUp");
+    check(overviewDragWrites == 0 && overviewUpWrites == 1,
+          "ArrangementOverview drag defers SQLite view writes until mouseUp");
+    check(elapsedDragWrites == 0 && elapsedUpWrites == 1,
+          "elapsed-time ruler drag defers SQLite view writes until mouseUp");
+    check(wheelBurstWrites <= 1 && wheelFlushWrites <= 1 && wheelBurstWrites + wheelFlushWrites >= 1,
+          "wheel pan burst writes SQLite view state at most once after settling");
+    check(magnifyBurstWrites <= 1 &&
+              std::abs(afterClose.timelineLeft - expectedLeft) < 1e-6 &&
+              std::abs(afterClose.pixelsPerQuarter - expectedScale) < 1e-6,
+          "magnify burst defers SQLite writes and flushes on close without losing zoom");
+}
 void selectedTrackScrollsIntoView(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError error{};
     auto store = Store::createEmpty(dir / "track-reveal.adi", error);
@@ -41962,6 +42102,7 @@ int main(int argc, char **argv) {
         trace("sharedValueSlider", [&] { sharedValueSlider(temp.path()); });
         trace("classicScopeValueControl", [&] { classicScopeValueControl(commands); });
         trace("arrangementRulerNavigation", [&] { arrangementRulerNavigation(temp.path()); });
+        trace("arrangementScrollZoomPersistBudget", [&] { arrangementScrollZoomPersistBudget(temp.path()); });
         trace("liveParity", [&] { liveParity(commands, temp.path(), false); });
         trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
         trace("undoRedoControlBar", [&] { undoRedoControlBar(temp.path()); });
@@ -46167,6 +46308,7 @@ int main(int argc, char **argv) {
     trace("sharedValueSlider", [&] { sharedValueSlider(temp.path()); });
     trace("classicScopeValueControl", [&] { classicScopeValueControl(commands); });
     trace("arrangementRulerNavigation", [&] { arrangementRulerNavigation(temp.path()); });
+    trace("arrangementScrollZoomPersistBudget", [&] { arrangementScrollZoomPersistBudget(temp.path()); });
     trace("heldOutputKeepsInput", [&] { heldOutputKeepsInput(temp.path()); });
     trace("deviceOutputGrantPublication", deviceOutputGrantPublication);
     trace("missingCueOutputStatus", [&] { missingCueOutputStatus(commands, temp.path()); });

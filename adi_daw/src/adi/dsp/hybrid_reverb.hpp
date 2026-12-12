@@ -76,5 +76,11 @@ class HybridReverb {
     std::size_t pendingDone_ = 0, pendingParts_ = 0;
     const HybridImpulse *pendingIr_ = nullptr;
     double rate_ = 48000, bpm_ = 120, mix_ = 0.5, blend_ = 0.5;
+    bool dirty_ = true;
+    int route_ = 0;
+    double send_ = 1, smoothing_ = 0, widthScale_ = 1;
+    std::size_t delay_ = 0;
+    double cachedMix_ = -1, dryGain_ = 1, wetGain_ = 0;
+    void updateParameters() noexcept;
 };
 } // namespace adi::dsp

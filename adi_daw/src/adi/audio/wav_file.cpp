@@ -105,6 +105,13 @@ void WavWriter::header() {
     file_.seekp(offset(dataOffset_-4)); put(file_,promoted_?sentinel:dataBytes_,4);
     if(factOffset_) { file_.seekp(offset(factOffset_)); put(file_,std::min(dataBytes_/(channels_*bytes_),sentinel),4); }
     file_.flush(); file_.seekp(offset(end));
+    headerBytes_=dataBytes_;
+}
+void WavWriter::flush() {
+    if(file_.is_open()) file_.flush();
+}
+void WavWriter::flushHeader() {
+    if(file_.is_open() && headerBytes_!=dataBytes_) header();
 }
 double WavWriter::uniform() noexcept {
     // SplitMix64, specified unsigned arithmetic; no library distribution whose
@@ -128,7 +135,7 @@ template<class Sample> void WavWriter::writeSamples(const Sample* input, std::ui
     require(samples<=std::numeric_limits<std::size_t>::max());
     const auto count=samples*bytes_;
     require(count<=static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())-dataOffset_-dataBytes_-1);
-    std::array<char,65536> buffer{};
+    std::array<char,65536> buffer;
     const std::size_t capacity=buffer.size()/bytes_;
     for(std::uint64_t pos=0;pos<samples;) {
         const auto n=static_cast<std::size_t>(std::min<std::uint64_t>(capacity,samples-pos));
@@ -145,7 +152,9 @@ template<class Sample> void WavWriter::writeSamples(const Sample* input, std::ui
         }
         file_.write(buffer.data(),static_cast<std::streamsize>(n*bytes_)); pos+=n;
     }
-    dataBytes_+=count; header();
+    dataBytes_+=count;
+    const auto riff=dataOffset_+dataBytes_+(dataBytes_&1U)-8;
+    if(!promoted_ && (dataBytes_>=threshold_ || riff>=sentinel)) header();
 }
 void WavWriter::close() { if(file_.is_open()) { header(); file_.close(); } }
 

@@ -173,9 +173,28 @@ void big(const std::filesystem::path& p) {
  check(std::filesystem::file_size(p)>(std::uint64_t{1}<<32),"real file exceeds 4GiB");
  WavReader r(p);check(r.frames()==frames,"real ds64 frame count");r.seek(frames-block);std::vector<float> out(block);check(r.read(out.data(),block)==block && out==buf,"real >4GiB tail seek/read");
 }
+void deferredHeaderWrites(const std::filesystem::path& p) {
+ constexpr std::uint32_t block=256, blocks=128;
+ std::vector<float> audio(static_cast<std::size_t>(block)*blocks*2);
+ for(std::size_t i=0;i<audio.size();++i) audio[i]=static_cast<float>(static_cast<int>(i%31)-15)/32.0f;
+ const auto oneShot=p.parent_path()/"oneshot.wav";
+ {WavWriter w(oneShot,48000,2,WavFormat::Float32);w.write(audio.data(),block*blocks);w.close();}
+ std::uint64_t midWriteHeaderDataBytes=0, flushedHeaderDataBytes=0;
+ {WavWriter w(p,48000,2,WavFormat::Float32);
+  for(std::uint32_t i=0;i<blocks;++i) w.write(audio.data()+static_cast<std::size_t>(i)*block*2,block);
+  const auto mid=load(p);
+  midWriteHeaderDataBytes=le(mid,chunk(mid,"data")+4,4);
+  w.flushHeader();
+  const auto flushed=load(p);
+  flushedHeaderDataBytes=le(flushed,chunk(flushed,"data")+4,4);
+  w.close();}
+ check(midWriteHeaderDataBytes==0,"normal writes below threshold do not rewrite the header on every block");
+ check(flushedHeaderDataBytes==audio.size()*4,"flushHeader() updates the on-disk header on demand");
+ check(load(p)==load(oneShot),"deferred header close produces byte-identical WAV output");
+}
 }
 int main() {
- try {adi::test::TempDirectory tmp("wav_file","suite");auto p=tmp.path()/"test.wav";roundTrips(p);auto b=promotion(p);corrupt(p,b);shortSizes(p,b);metadata(p);doubleQuantization(p);dither(p);big(p);}
+ try {adi::test::TempDirectory tmp("wav_file","suite");auto p=tmp.path()/"test.wav";roundTrips(p);auto b=promotion(p);corrupt(p,b);shortSizes(p,b);metadata(p);doubleQuantization(p);dither(p);deferredHeaderWrites(p);big(p);}
  catch(const std::exception& e){check(false,e.what());}
  std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;
 }

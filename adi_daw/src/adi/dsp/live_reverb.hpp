@@ -72,6 +72,21 @@ class LiveReverb {
     std::size_t write_ = 0;
     double rate_ = 48000, size_ = 1, spin_ = 0, chorus_ = 0, low_ = 0, high_ = 0;
     bool started_ = false;
+    bool dirty_ = true, sizeDirty_ = true;
+    std::size_t count_ = 16;
+    int smooth_ = 1;
+    double lowCoefficient_ = 0, highCoefficient_ = 0, lowShelf_ = 0, highShelf_ = 0;
+    double reflectGain_ = 1, diffuseScaled_ = 0.25;
+    double targetSize_ = 1, smoothAlpha_ = 0;
+    double predelayFrames_ = 0, injectedDelay_ = 0, diffusion_ = 0;
+    double stereoScale_ = 100.0 / 120.0, dry_ = 1, wet_ = 0;
+    double cachedSize_ = -1;
+    std::array<double, 8> earlyGain_{};
+    std::array<double, 2> diffuserDelay_{};
+    std::array<double, 16> panL_{}, panR_{};
+    std::array<double, 16> cachedTimes_{}, cachedHighRel_{}, cachedLowRel_{}, cachedDecayGain_{};
+    void updateParameters() noexcept;
+    void updateSizeCache() noexcept;
     double read(const std::vector<float> &, double) const noexcept;
 };
 } // namespace adi::dsp

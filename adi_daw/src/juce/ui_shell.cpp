@@ -1995,6 +1995,9 @@ AdiRootComponent::~AdiRootComponent() {
     playbackProblemsWindow_.reset();
     juce::Desktop::getInstance().removeFocusChangeListener(this);
     releaseComputerMidiKeys();
+    try {
+        (void)flushPersist();
+    } catch (...) {}
     mixViewPanel.stack.persistWindowControls();
     commands_.detach(*this);
     setLookAndFeel(nullptr);
@@ -2284,6 +2287,11 @@ void AdiRootComponent::frame() noexcept {
     if (infoResetDue_ && juce::Time::getCurrentTime() >= *infoResetDue_) {
         infoResetDue_.reset();
         resetInfoAnalyser();
+    }
+    if (persistDeferred_ && persistDue_ && std::chrono::steady_clock::now() >= *persistDue_) {
+        try {
+            (void)flushPersist();
+        } catch (...) {}
     }
     if (infoSpectrum.isVisible()) {
         const auto &analysis = mixViewPanel.analysis;
@@ -2945,12 +2953,33 @@ void AdiRootComponent::resizeBrowser(int width) {
         resized();
 }
 bool AdiRootComponent::persist() {
+    persistDeferred_ = false;
+    persistFirst_.reset();
+    persistDue_.reset();
     if (persistence_.save(window_, state_, error_))
         return true;
     if (onStatusMessage && !error_.empty())
         onStatusMessage(error_);
     dirty_.mark(DirtySet::Status);
     return false;
+}
+void AdiRootComponent::deferPersist(bool waitForEnd) noexcept {
+    persistDeferred_ = true;
+    if (waitForEnd) {
+        persistFirst_.reset();
+        persistDue_.reset();
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!persistFirst_)
+        persistFirst_ = now;
+    persistDue_ = std::min(now + std::chrono::milliseconds(250),
+                           *persistFirst_ + std::chrono::milliseconds(500));
+}
+bool AdiRootComponent::flushPersist() {
+    if (!persistDeferred_)
+        return true;
+    return persist();
 }
 juce::PopupMenu AdiRootComponent::mixerOptionsMenu(bool viewMenu) {
     // Live 12's order (manual 18.1, the Mixer View Control's options menu). Volume always shows in

@@ -18,9 +18,11 @@ struct Input {
     std::vector<float> pcm;
     WarpSourceRange requested;
     bool readOutsideRange = false;
+    std::size_t reads = 0;
 
     static float read(void* context, std::int64_t frame, std::uint16_t) noexcept {
         auto& input = *static_cast<Input*>(context);
+        ++input.reads;
         if (frame < input.requested.first || frame >= input.requested.last)
             input.readOutsideRange = true;
         return input.pcm[static_cast<std::size_t>(frame)];
@@ -264,6 +266,31 @@ bool reverseTextureReadAhead() {
     // The high rate outside this block cannot use all eight source slots.
     return audible && !input.readOutsideRange && widestSteady > 0 && widestSteady < 16384;
 }
+bool rePitchTapCap() {
+    constexpr std::int64_t sourceFrames = 200000;
+    const std::array markers{WarpMarker{0, 0}, WarpMarker{sourceFrames, sourceFrames}};
+    WarpRenderPlan plan;
+    plan.mode = WarpMode::RePitch;
+    plan.sourceFrames = static_cast<std::uint64_t>(sourceFrames);
+    const StreamingWarp player(plan, markers, outputRate, 1);
+    Input input{std::vector<float>(plan.sourceFrames, 0.25f), {}, false, 0};
+    for (const double stride : {16.0, 256.0}) {
+        const Clock clock{stride};
+        const auto midFrame = static_cast<std::int64_t>(100000.0 / stride);
+        input.requested = player.sourceRange(midFrame, midFrame, clock.callbacks());
+        input.readOutsideRange = false;
+        input.reads = 0;
+        std::array<float, 1> output{};
+        const bool ok = player.renderFrame(midFrame, {&input, Input::read}, clock.callbacks(), output);
+        const auto span = input.requested.last - input.requested.first;
+        std::printf("Re-Pitch stride %.0f: %zu taps/frame, sourceRange %lld, dc %.6f\n",
+                    stride, input.reads, static_cast<long long>(span), output[0]);
+        if (!ok || input.readOutsideRange || input.reads > 1200 || span > 1200 ||
+            !std::isfinite(output[0]) || std::abs(output[0] - 0.25f) > 1e-4f)
+            return false;
+    }
+    return true;
+}
 } // namespace
 
 int main() {
@@ -278,6 +305,7 @@ int main() {
     passed &= unusedPcm();
     passed &= rePitchRatios();
     passed &= rePitchReadAhead();
+    passed &= rePitchTapCap();
     passed &= reverseTextureReadAhead();
     return passed ? 0 : 1;
 }

@@ -53,6 +53,12 @@ class Saturator {
     // Waveshaper Drive 100 %, High Quality on.
     std::array<double, Count> p_{0, 0, -50, 0, 1, 0, 0, 1000, 1, 0, 100, 100, 0, 0, 50, 0, 1, 1, 0};
     double rate_ = 48000;
+    bool dirty_ = true;
+    bool hq_ = true, colorOn_ = true, preDc_ = false;
+    int factor_ = 4, curve_ = 0, postClip_ = 0;
+    double drive_ = 1, gain_ = 1, mix_ = 1, bassThreshold_ = 1, dc_ = 0;
+    std::array<Filter, 4> f_{};
+    void updateParameters() noexcept;
     double shape(double) const noexcept;
     static double filter(double, const Filter &, std::array<double, 2> &) noexcept;
 };
