@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <vector>
 namespace adi::dsp {
-class LiveReverb {
+class ReverbPath {
   public:
     enum Param {
         LowCutOn,
@@ -56,19 +56,13 @@ class LiveReverb {
         {0, 2, 1},       {.22, 500, 100},     {.1, 60, 1.2},  {0, 1, 0},
         {0, 1, 1},       {0, 1, 1},          {0, 120, 100},   {0, 2, 2},
         {-120, 6, 0},     {-120, 6, 0},        {0, 100, 55}, {0, 100, 100}};   // Dry/Wet: Live's default 55 %
-    LiveReverb();
-    void prepare(double);
-    void set(Param, double) noexcept;
-    void process(const float *, const float *, float *, float *, std::size_t) noexcept;
-
-  private:
-    struct Tap {
-        std::vector<float> ring;
-        double low = 0, high = 0;
+    struct History {
+        std::array<std::vector<float>, 16> lines;
+        std::array<std::vector<float>, 2> diffusers, predelay;
     };
-    std::array<Tap, 16> taps_;
-    std::array<std::vector<float>, 2> diffusers_;
-    std::array<std::vector<float>, 2> predelay_;
+    void render(const float *, const float *, float *, float *, std::size_t, History&, double) noexcept;
+    struct Tap { double low = 0, high = 0; };
+    std::array<Tap, 16> taps_{};
     surge_eq::Coeff inputBand_;
     std::array<double, 2> z1_{}, z2_{};
     double density_ = 1, reflection_ = 0;
@@ -76,15 +70,12 @@ class LiveReverb {
     std::size_t write_ = 0;
     double rate_ = 48000, size_ = 1, spin_ = 0, chorus_ = 0;
     bool started_ = false;
-    bool dirty_ = true, sizeDirty_ = true;
+    bool dirty_ = true;
     std::size_t count_ = 16;
-    int smooth_ = 1;
     double lowShelf_ = 0, highShelf_ = 0;
     double reflectGain_ = 1, diffuseScaled_ = 0.25;
-    double targetSize_ = 1, smoothAlpha_ = 0;
     double predelayFrames_ = 0, injectedDelay_ = 0, diffusion_ = 0;
     double stereoScale_ = 100.0 / 120.0, dry_ = 1, wet_ = 0;
-    double cachedSize_ = -1;
     std::array<double, 8> earlyGain_{};
     std::array<double, 2> diffuserDelay_{};
     std::array<double, 16> panL_{}, panR_{};
@@ -92,5 +83,18 @@ class LiveReverb {
     void updateParameters() noexcept;
     void updateSizeCache() noexcept;
     double read(const std::vector<float> &, double) const noexcept;
+};
+class LiveReverb : public ReverbPath {
+  public:
+    LiveReverb();
+    void prepare(double);
+    void set(Param, double) noexcept;
+    void process(const float *, const float *, float *, float *, std::size_t) noexcept;
+
+  private:
+    History history_;
+    ReverbPath old_;
+    std::array<double, Count> target_{};
+    std::size_t length_ = 1, left_ = 0;
 };
 } // namespace adi::dsp

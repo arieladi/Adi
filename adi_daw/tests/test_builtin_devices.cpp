@@ -144,6 +144,28 @@ void paramsAndState() {
                   std::abs(live->getParam("2").real * std::exp2(live->getParam("4").real *
                       (lowOnly ? -.5 : .5)) - (lowOnly ? 2000. : 1000.)) < .01,
                   "a crossed v1 cutoff preserves the active edge");
+            auto impulse = [lowOnly](DeviceInstance& device, bool automate) {
+                std::array<float,512> input{}, left{}, right{};
+                input.front() = 1;
+                float* in[]{input.data(),input.data()};
+                float* out[]{left.data(),right.data()};
+                NodeIo io;
+                io.in=in; io.out=out; io.channels=2; io.frames=512;
+                Event mod{};
+                mod.type=EventType::ParamMod; mod.paramId=lowOnly ? 2u : 4u;
+                mod.value=lowOnly ? 1. : -1.;
+                if (automate) io.events={&mod,1};
+                device.prepare(48000,512);
+                device.process(io);
+                device.release();
+                return left;
+            };
+            const auto before = impulse(*old,true);
+            const auto after = impulse(*live,false);
+            check(std::abs(before[120]) > .001f &&
+                  std::equal(before.begin(),before.end(),after.begin(),
+                             [](float a,float b) { return std::abs(a-b) < 1.e-5f; }),
+                  "v1 edge modulation clamps and sounds like the imported preset");
         }
         check(live && live->findParam("23")->maxReal == 60 && live->findParam("2")->name == "Freq" &&
               live->findParam("4")->name == "Width" && live->paramText("29",0) == "-inf dB" &&

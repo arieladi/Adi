@@ -50,6 +50,14 @@ void reverbV1(std::vector<PdParamDecl>& params) {
     params.at(22).max = 20;
     params.at(28).min = params.at(29).min = -60;
 }
+// A disabled edge may lie on the wrong side of the active one. Keep
+// the audible cutoff fixed even when Width hits either end of its range.
+std::pair<double,double> reverbBand(double low, double high, bool lowOn, bool highOn) {
+    const double width = std::clamp(std::log2(high / low), .1, 10.);
+    const double spread = std::exp2(.5 * width);
+    const double centre = highOn && !lowOn ? high / spread : low * spread;
+    return {centre, width};
+}
 bool echoNoteTime(const BuiltinInfo& info, const PdParamDecl& declaration) noexcept {
     return info.uid == "org.adidaw.builtin.echo" && declaration.unit == "qn";
 }
@@ -340,16 +348,19 @@ public:
                 reverbV1(old);
                 if (!builtin_values::read(value,old,pending)) return false;
                 double low = 100, high = 12000;
+                bool lowOn = true, highOn = false;
                 for (auto& [i,position] : pending) {
                     const auto real = natural(old[i], position);
+                    if (i == 0) lowOn = real >= .5;
+                    if (i == 2) highOn = real >= .5;
                     if (i == 1) low = real;
                     if (i == 3) high = real;
                     position = static_cast<float>(normalized(declarations_.params[i], real));
                 }
-                for (auto& [i,position] : pending) {
-                    if (i == 1) position = static_cast<float>(normalized(declarations_.params[i], std::sqrt(low*high)));
-                    if (i == 3) position = static_cast<float>(normalized(declarations_.params[i], std::log2(high/low)));
-                }
+                const auto [centre,width] = reverbBand(low,high,lowOn,highOn);
+                std::erase_if(pending, [](const auto& item) { return item.first == 1 || item.first == 3; });
+                pending.emplace_back(1,static_cast<float>(normalized(declarations_.params[1],centre)));
+                pending.emplace_back(3,static_cast<float>(normalized(declarations_.params[3],width)));
             } else if(!builtin_values::read(value,declarations_.params,pending))return false;
             // DF-E57: a parameter the state set (by its position or by its
             // real value) keeps that value; every one it did not set returns
@@ -424,12 +435,13 @@ private:
     }
     /// The value in force plus any modulation offset, through the declaration's curve.
     void send(std::size_t i)noexcept {
-        if (legacyReverb_ && (i == 1 || i == 3)) {
-            const auto low = natural(declarations_.params[1], current_[1]+offset_[1]);
-            const auto high = natural(declarations_.params[3], current_[3]+offset_[3]);
-            native_->sendParameter(2,static_cast<float>(std::sqrt(low*high)));
-            native_->sendParameter(4,static_cast<float>(std::log2(high/low)));
-            return;
+        if (legacyReverb_ && i < 4) {
+            const auto position = [this](std::size_t j) { return std::clamp(current_[j]+offset_[j],0.,1.); };
+            const auto [centre,width] = reverbBand(natural(declarations_.params[1],position(1)),
+                natural(declarations_.params[3],position(3)),position(0)>=.5,position(2)>=.5);
+            native_->sendParameter(2,static_cast<float>(centre));
+            native_->sendParameter(4,static_cast<float>(width));
+            if (i == 1 || i == 3) return;
         }
         const double value=std::clamp(current_[i]+offset_[i],0.0,1.0);
         (void)native_->sendParameter(declarations_.params[i].id,static_cast<float>(natural(declarations_.params[i],value)));
