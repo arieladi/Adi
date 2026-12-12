@@ -457,7 +457,8 @@ struct OldParameter {
 
 // A v1 song as written before the range change. The recorder observes the
 // actual event stream, including values interpolated between breakpoints.
-void checkReopenedBuiltin(const std::string& name, std::initializer_list<OldParameter> parameters) {
+void checkReopenedBuiltin(const std::string& name, std::initializer_list<OldParameter> parameters,
+                          int expectedVersion = 1) {
     const auto uid = "org.adidaw.builtin." + name;
     const auto canvas = builtinDeclarations(uid);
     if (canvas.empty()) return; // no Pd in this build
@@ -488,6 +489,24 @@ void checkReopenedBuiltin(const std::string& name, std::initializer_list<OldPara
             p.declared.push_back(menu);
         }
     }
+    // Trim the first continuous segment by 10%. The original source and
+    // progress must survive even if the device's normalized range changed.
+    for (const auto& old : parameters) {
+        if (old.stepped) continue;
+        SQLite::Statement slice(p.store->db(), "INSERT INTO automation_segment_ranges(data_id,record_index,"
+            "progress_begin,progress_end,source_first,source_last) SELECT id,0,.1,1,?,? FROM automation_data WHERE lane_id=?");
+        slice.bind(1, (old.first - .1 * old.last) / .9);
+        slice.bind(2, old.last);
+        slice.bind(3, old.id);
+        slice.exec();
+        break;
+    }
+    p.store.reset();
+    StoreError readError{};
+    p.store = Store::open(p.temp.path() / "p.adi", readError, true);
+    check(p.store && p.store->db().execAndGet("SELECT version FROM plugin_refs").getInt() == expectedVersion &&
+          p.store->db().execAndGet("SELECT version FROM main.plugin_refs").getInt() == 1,
+          name + " read-only open leaves the file unchanged");
     for (int pass = 0; pass < 2; ++pass) {
         p.store.reset();
         StoreError error{};
