@@ -70,6 +70,15 @@ public:
         :info_(info),declarations_(parsePdDeclarations(builtinDeclarations(info.uid))),
          native_(nativeFor(info)) {
         if(!native_)throw std::runtime_error("canonical built-in factory did not create "+std::string(info.name));
+        // V1 envelopes and macro ranges address four slope positions and a
+        // band-pass sidechain. Decode those positions only at the DSP boundary.
+        legacyAutoFilter_ = info.uid == "org.adidaw.builtin.auto-filter" && reference.version == "1";
+        if (legacyAutoFilter_) {
+            auto& slope = declarations_.params.at(1);
+            slope.max = 3; slope.def = 2;
+            slope.items = {"6","12","24","48"};
+            declarations_.params.at(37).items.at(4) = "BP";
+        }
         identity_={reference.format,reference.uid,reference.name,reference.vendor,reference.version};
         targets_=std::make_unique<std::atomic<float>[]>(declarations_.params.size());
         edits_=std::make_unique<std::atomic<std::uint64_t>[]>(declarations_.params.size());
@@ -85,6 +94,8 @@ public:
             else if(declaration.curve==PdCurve::Menu || declaration.curve==PdCurve::Int) {
                 descriptor.stepCount=static_cast<std::int32_t>(declaration.max-declaration.min+1);
                 descriptor.shape=descriptor.stepCount==2?ParamShape::Switch:ParamShape::Menu;descriptor.domain=ParamDomain::Enum;
+                if (info.uid == "org.adidaw.builtin.auto-filter" && declaration.id == 2)
+                    descriptor.shape = ParamShape::Menu;
                 if (descriptor.shape == ParamShape::Menu && declaration.curve == PdCurve::Menu)
                     descriptor.choiceLabels = declaration.items;
             }
@@ -284,6 +295,7 @@ public:
             return {};
         }
         auto value=extra_;value["version"]=1;value["uid"]=info_.uid;
+        if (info_.parameterVersion != "1") value["parameterVersion"] = identity_.version == "1" ? 1 : 2;
         // DF-E37 (c): each value in its unit beside its position, so a range
         // change keeps what the project plays (ADR-0188 d3).
         std::vector<float> positions(descriptors_.size());
@@ -312,6 +324,16 @@ public:
             const auto& uid=value.at("uid");
             if(value.at("version")!=1 || !uid.is_string() || uid.get_ref<const std::string&>()!=info_.uid || !value.at("params").is_object())return false;
             std::vector<std::pair<std::size_t,float>> pending;
+            // A v1 preset imported into a new instance stores menu ordinals
+            // as both positions and real values. Rebase both representations.
+            if (info_.uid == "org.adidaw.builtin.auto-filter" && !legacyAutoFilter_ &&
+                value.value("parameterVersion",1) == 1 && value.at("params").contains("2")) {
+                const double old = value.at("params").at("2").get<double>();
+                if (!std::isfinite(old) || old < 0 || old > 1) return false;
+                const double slope = old < .5 ? 0 : 1;
+                value["params"]["2"] = slope;
+                if (value.contains("real") && value.at("real").contains("2")) value["real"]["2"] = slope;
+            }
             // DF-E37 (c): the real value is preferred, clamped and turned back
             // into a position; a bad known value refuses the whole state.
             if(!builtin_values::read(value,declarations_.params,pending))return false;
@@ -389,6 +411,18 @@ private:
     /// The value in force plus any modulation offset, through the declaration's curve.
     void send(std::size_t i)noexcept {
         const double value=std::clamp(current_[i]+offset_[i],0.0,1.0);
+        if (legacyAutoFilter_) {
+            const auto& declaration = declarations_.params[i];
+            if (declaration.id == 2) {
+                constexpr float slopes[]{2,0,1,3}; // legacy 6, 12, 24, legacy 48
+                native_->sendParameter(2,slopes[static_cast<std::size_t>(natural(declaration,value))]);
+                return;
+            }
+            if (declaration.id == 38 && natural(declaration,value) == 4) {
+                native_->sendParameter(38,6); // legacy Band Pass
+                return;
+            }
+        }
         (void)native_->sendParameter(declarations_.params[i].id,static_cast<float>(natural(declarations_.params[i],value)));
     }
     /// An event's paramId is the declaration's id (the lane's param_ref, parsed).
@@ -402,6 +436,7 @@ private:
         if(latency_.exchange(latency,std::memory_order_relaxed)!=latency)epoch_.fetch_add(1,std::memory_order_relaxed);
     }
     engine::ExpressionRoute desiredRoute()const noexcept{return route_.load(std::memory_order_acquire);}
+    bool legacyAutoFilter_ = false;
     const BuiltinInfo& info_;DeviceIdentity identity_;PdDeclarations declarations_;
     std::unique_ptr<NativePdDevice> native_;std::vector<ParamDescriptor> descriptors_;
     std::unique_ptr<std::atomic<float>[]> targets_;

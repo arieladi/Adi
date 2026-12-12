@@ -113,7 +113,7 @@ void measurements() {
     dry.set(C::Mix, 0);
     dry.prepare(48000);
     check(render(dry, x) == x, "zero wet is exact dry");
-    auto magnitude = [&](int type, double hz, int slope = 1) {
+    auto magnitude = [&](int type, double hz, int slope = C::Twelve) {
         C c;
         c.set(C::Type, type);
         c.set(C::Slope, slope);
@@ -127,7 +127,7 @@ void measurements() {
           "HP passes above and rejects below cutoff");
     check(magnitude(C::BP, 1000) > magnitude(C::BP, 100) * 5, "BP isolates cutoff region");
     check(magnitude(C::Notch, 1000) < 1e-6, "notch rejects cutoff");
-    check(magnitude(C::LP, 8000, 2) < magnitude(C::LP, 8000, 1) * .1,
+    check(magnitude(C::LP, 8000, C::TwentyFour) < magnitude(C::LP, 8000, C::Twelve) * .1,
           "24 dB cascades attenuate more than 12");
     C dj;
     dj.set(C::Type, C::DJ);
@@ -259,7 +259,7 @@ void measurements() {
     }
     for (int circuit = 0; circuit < 4; ++circuit) {
         double last = 1;
-        for (int slope = 0; slope < 4; ++slope) {
+        for (const auto slope : {C::LegacySix, C::Twelve, C::TwentyFour, C::LegacyFortyEight}) {
             C c;
             c.set(C::Type, C::MorphFilter);
             c.set(C::Circuit, circuit);
@@ -295,15 +295,15 @@ void measurements() {
     C quant;
     quant.set(C::LfoAmount, 100);
     quant.set(C::Quantize, 1);
-    quant.set(C::Steps, 1); // Sine sampled only at phase zero: no frequency modulation.
+    quant.set(C::Steps, 2); // Sine sampled at its two zero crossings.
     quant.prepare(48000);
     C constant;
     constant.prepare(48000);
     check(render(quant, x) == render(constant, x),
-          "one-step sine quantization holds phase-zero value");
+          "two-step sine quantization holds the zero crossings");
     C negative;
     negative.set(C::Frequency, 1000);   // the settings this oracle was written for
-    negative.set(C::Slope, 1);
+    negative.set(C::Slope, C::Twelve);
     negative.set(C::Resonance, 29.2893);
     negative.set(C::External, 1);
     negative.set(C::Envelope, -100);

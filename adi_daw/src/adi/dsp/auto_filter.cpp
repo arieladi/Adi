@@ -33,12 +33,12 @@ void AutoFilter::set(Param id, double v) noexcept {
     if (n >= p_.size() || !std::isfinite(v))
         return;
     constexpr double lo[] = {0,       0,    20,      0, 0, -100, -24,     0,   0,   0, 0,
-                             .01,     0,    .015625, 0, 0, 0,    0,       0,   0,   0, 1,
+                             .1,      0,    .015625, 0, 0, 0,    0,       0,   0,   0, 2,
                              .015625, -100, .1,      0, 1, 0,    .015625, 0,   -24, 0, 0,
                              0,       -24,  0,       0, 0, 20,   .1,      -24, 0};
-    constexpr double hi[] = {9,  3,   22000, 100, 100, 100, 24, 4,  3,  100, 100,   40, 3,    64,
-                             7,  100, 1,     360, 100, 360, 2,  32, 16, 100, 1000,  1,  3000, 1,
-                             16, 1,   24,    100, 1,   100, 24, 1,  1,  5,   22000, 18, 24,   1};
+    constexpr double hi[] = {9,  3,   22000, 100, 100, 100, 24, 4,  3,  100, 100,   60, 3,    64,
+                             7,  100, 1,     360, 100, 360, 2,  64, 16, 100, 1000,  1,  3000, 1,
+                             16, 1,   24,    100, 1,   100, 24, 1,  1,  6,   22000, 18, 24,   1};
     v = std::clamp(v, lo[n], hi[n]);
     switch (id) {
     case Type:
@@ -132,18 +132,22 @@ double AutoFilter::lfo(Lane &s, std::size_t channel) noexcept {
     }
     return value;
 }
-double AutoFilter::filter(Lane &s, double x, double freq) noexcept {
-    const int type = static_cast<int>(p_[Type]), slope = static_cast<int>(p_[Slope]),
+double AutoFilter::filter(Lane &s, double x, double freq, double modulation) noexcept {
+    constexpr int poles[]{1, 2, 0, 3}; // old algorithm indices for 12/24 and legacy 6/48
+    const int type = static_cast<int>(p_[Type]), slope = poles[static_cast<int>(p_[Slope])],
               circuit = static_cast<int>(p_[Circuit]);
     const double res = std::min(.98, p_[Resonance] / 100), m = p_[Morph] / 100,
                  drive = p_[Drive] / 100;
     if (type == DJ) {
-        const double control = p_[Control] / 100;
+        // The bipolar DJ travel spans 20 Hz to 20 kHz on each side.
+        const double control = std::clamp(p_[Control] / 100 + modulation / std::log2(1000.), -1., 1.);
         if (std::abs(control) < 1e-8)
             return x;
         freq = control < 0 ? 20000 * std::pow(.001, -control) : 20 * std::pow(1000., control);
-        const auto out = s.svf[0].process(x, freq, .25 + std::abs(control) * .65, rate_);
-        return control < 0 ? out.low : out.high;
+        const double base = .25 + std::abs(control) * .65;
+        const auto out = s.svf[0].process(x, freq, base + (.98 - base) * res, rate_);
+        const double filtered = control < 0 ? out.low : out.high;
+        return x + std::min(1., std::abs(control) * 50) * (filtered - x);
     }
     if (type == Comb) {
         if (s.comb.empty())
@@ -176,12 +180,12 @@ double AutoFilter::filter(Lane &s, double x, double freq) noexcept {
                                           {325, 700, 2530}};
         const auto a = static_cast<std::size_t>(p_[Formant]), b = std::min<std::size_t>(4, a + 1);
         const double blend = p_[Formant] - static_cast<double>(a),
-                     pitch = std::pow(2., p_[Pitch] / 12);
+                     pitch = std::exp2(p_[Pitch] / 12 + modulation);
         double sum = 0;
         for (std::size_t i = 0; i < 3; ++i) {
             const double f = (centres[a][i] * (1 - blend) + centres[b][i] * blend) * pitch;
             const double weight = i == 0 ? .55 : i == 1 ? .3 : .15;
-            sum += s.svf[i].process(x, f, .9, rate_).band * (weight * (1 - m) + m / 3);
+            sum += s.svf[i].process(x, f, .9 + .08 * res, rate_).band * (weight * (1 - m) + m / 3);
         }
         return sum;
     }
@@ -194,8 +198,11 @@ double AutoFilter::filter(Lane &s, double x, double freq) noexcept {
     }
     const double driven = x + drive * (std::tanh(x * std::pow(16., drive)) - x);
     double y = driven;
-    if (circuit == 1 && drive > 0)
-        y += drive * (std::tanh(y + s.feedback * drive * .5) - y);
+    if (circuit == 1) {
+        // DFM keeps a soft saturation knee even at minimum drive.
+        const double colour = .25 + .75 * drive;
+        y += colour * (std::tanh(y + s.feedback * drive * .5) - y);
+    }
     // A six-dB endpoint needs one pole; the two/four-pole circuit cores cannot supply it.
     if (type == MorphFilter && slope == 0) {
         const double pole = std::exp(-2 * std::numbers::pi * freq / rate_);
@@ -307,7 +314,10 @@ void AutoFilter::process(const float *l, const float *r, float *ol, float *orr, 
             case 5:
                 sc = surge_eq::cut(w, q, p_[SCType] == 5);
                 break;
-            default: {
+            case 4:
+                sc = surge_eq::notch(w, q);
+                break;
+            default: { // v1 Band Pass
                 const double alpha = std::sin(w) / (2 * q);
                 sc = surge_eq::normalized(1 + alpha, -2 * std::cos(w), 1 - alpha, alpha, 0, -alpha);
                 break;
@@ -361,7 +371,7 @@ void AutoFilter::process(const float *l, const float *r, float *ol, float *orr, 
                 lfo(s, c) * p_[LfoAmount] / 25 + std::clamp(env, 0., 1.) * p_[Envelope] / 25;
             const double frequency =
                 std::clamp(p_[Frequency] * std::pow(2., modulation), 20., rate_ * .475);
-            double wet = filter(s, input[c], frequency);
+            double wet = filter(s, input[c], frequency, modulation);
             if (p_[Clip] >= .5)
                 wet = std::tanh(wet);
             wet *= std::pow(10., p_[Output] / 20);

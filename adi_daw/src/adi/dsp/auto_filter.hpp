@@ -54,6 +54,8 @@ class AutoFilter {
         SCMono,
         Count
     };
+    // The last two values are only addressed by v1 Morph automation.
+    enum SlopeChoice { Twelve, TwentyFour, LegacySix, LegacyFortyEight };
     enum Filter { LP, HP, BP, Notch, MorphFilter, DJ, Comb, Resampling, NotchLP, Vowel };
     void prepare(double);
     void set(Param, double) noexcept;
@@ -76,7 +78,7 @@ class AutoFilter {
     std::array<Lane, 2> lane_;
     // Live 12.4's Auto Filter default (DEV-22): LP, 24 dB, 10 kHz, no resonance,
     // Clean; envelope 1 ms / 250 ms; sidechain EQ at 200 Hz.
-    std::array<double, Count> target_{0,   2, 10000, 0,  0,   0,    0,         0, 0, 0,   0,
+    std::array<double, Count> target_{0,   1, 10000, 0,  0,   0,    0,         0, 0, 0,   0,
                                       1,   0, 1,     0,  50,  0,    0,         0, 0, 0,   8,
                                       .25, 0, 1,     0,  250, 0,    .25,       0, 0, 100, 0,
                                       100, 0, 0,     0,  4,   200,  .70710678, 0, 1},
@@ -89,6 +91,6 @@ class AutoFilter {
     void settle() noexcept;
     static double random(std::uint64_t) noexcept;
     double lfo(Lane &, std::size_t) noexcept;
-    double filter(Lane &, double, double) noexcept;
+    double filter(Lane &, double, double, double) noexcept;
 };
 } // namespace adi::dsp
