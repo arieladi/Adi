@@ -61,9 +61,11 @@ std::shared_ptr<const TelemetryFrame> sample(const MeterTaps& taps, std::uint64_
     frame->strips.reserve(taps.strips.size());
     for (const auto& [track, meter] : taps.strips) {
         if (!meter) continue;
-        // The same relaxed loads the mixer panel makes every frame.
-        frame->strips.push_back({track, meter->peak.load(std::memory_order_relaxed),
-                                 meter->rms.load(std::memory_order_relaxed)});
+        // The same relaxed loads the mixer panel makes every frame. A group
+        // switched off meters what it would give (SC-622); its output is silent.
+        const bool off = meter->off.load(std::memory_order_relaxed);
+        frame->strips.push_back({track, off ? 0.0f : meter->peak.load(std::memory_order_relaxed),
+                                 off ? 0.0f : meter->rms.load(std::memory_order_relaxed)});
     }
     if (taps.main) {
         LoudnessReading m;

@@ -1553,7 +1553,9 @@ void MixerStrip::paintMeter(juce::Graphics &g, juce::Rectangle<int> area) const 
         const auto &level = levels_[channel];
         g.setColour(look::display);
         g.fillRect(column);
-        g.setColour(look::meterLevel);
+        // SC-622: a group switched off shows, in grey, the level its tracks would give.
+        const bool off = meter_ != nullptr && meter_->off.load(std::memory_order_relaxed);
+        g.setColour(off ? look::mutedClip : look::meterLevel);
         g.fillRect(column.withTrimmedTop(depth(level.rms)));
         if (level.peak > 1.e-6f) {
             g.setColour(level.peak >= 1 ? look::record : look::meterPeak);

@@ -45076,7 +45076,22 @@ int main(int argc, char **argv) {
                 check(meters.getPixelAt(x + 1, 30) == look::meterLevel &&
                           meters.getPixelAt(x + 6, 30) == look::display,
                       "a left-only signal lights the left meter column and leaves the right dark");
+                // SC-622: a group switched off still shows the level its tracks would give, in grey
+                // (Live 12); the strip's engine meter flags it.
+                fixed.off.store(true);
                 meterOfTwo = &fixed;
+                MixerStrip offRow(mixer);
+                offRow.setSize(400, 80);
+                offRow.bind(2);
+                juce::Image grey(juce::Image::ARGB, offRow.getWidth(), offRow.getHeight(), true,
+                                 juce::SoftwareImageType{});
+                {
+                    juce::Graphics g(grey);
+                    offRow.paint(g);
+                }
+                check(grey.getPixelAt(x + 1, 30) == look::mutedClip && offRow.peak(0) == .5f,
+                      "SC-622: a group switched off draws the level it would give in grey, not the meter's green");
+                fixed.off.store(false);
             }
             // A refresh finds the meter again (a track's strip arrives with the session's next sync,
             // after the row was bound): what the lookup now gives is drawn, five seconds on so the

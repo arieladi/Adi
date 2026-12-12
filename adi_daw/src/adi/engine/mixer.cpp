@@ -172,6 +172,7 @@ StripNode::Gains StripNode::desired(const StripLanes* lanes, std::int32_t frame)
         if (lanes->mute != nullptr) unmuted = heldValueAt(*lanes->mute, at, unmuted ? 0.0 : 1.0) < 0.5;
     }
     const bool heard = (gates & kAudible) != 0 && unmuted;
+    activatorOff_ = (gates & kAudible) != 0 && !unmuted;
     vol = std::min(vol, volumeCeiling_.load(std::memory_order_relaxed));
     if (!std::isfinite(vol) && !(vol < 0.0)) vol = 0.0;
     if (!std::isfinite(pan)) pan = 0.0;
@@ -182,7 +183,8 @@ StripNode::Gains StripNode::desired(const StripLanes* lanes, std::int32_t frame)
     if (haveLast_ && vol == lastVol_ && pan == lastPan_ && law == lastLaw_ && heard == lastHeard_ &&
         mode==lastPanMode_ && left==lastPanLeft_ && right==lastPanRight_)
         return lastGains_;
-    const double fader = heard ? faderGain(vol) : 0.0;
+    // The gains as if heard, kept for a switched-off group's meter; silence after.
+    const double fader = faderGain(vol);
     const StereoGainWide w = panGainsWide(pan, static_cast<PanLaw>(law));
     const StereoGain g = panGains(pan, static_cast<PanLaw>(law));
     Gains out;
@@ -201,6 +203,9 @@ StripNode::Gains StripNode::desired(const StripLanes* lanes, std::int32_t frame)
         out.w[3]=fader*r.left;out.w[4]=fader*l.right;
         for(int k=0;k<5;++k)out.g[k]=static_cast<float>(out.w[k]);
     }
+    lastWould_ = out;
+    if (!heard)
+        for (int k = 0; k < 5; ++k) { out.g[k] = 0.0f; out.w[k] = 0.0; }
     lastPanMode_=mode;lastPanLeft_=left;lastPanRight_=right;
     lastVol_ = vol;
     lastPan_ = pan;
@@ -275,13 +280,13 @@ void StripNode::process(const NodeIo& io) noexcept {
         writeTap<double>(preFaderTap_, io, io.in64);
         processGains<double>(io, io.in64, io.out64);
         writeTap<double>(tap_, io, io.out64);
-        writeMeter<double>(io, io.out64);
+        writeMeter<double>(io, io.out64, io.in64);
         return;
     }
     writeTap<float>(preFaderTap_, io, io.in);
     processGains<float>(io, io.in, io.out);
     writeTap<float>(tap_, io, io.out);
-    writeMeter<float>(io, io.out);
+    writeMeter<float>(io, io.out, io.in);
 }
 
 void StripNode::silenceTaps(const NodeIo& io) noexcept {
@@ -300,6 +305,7 @@ void StripNode::silenceTaps(const NodeIo& io) noexcept {
 void StripNode::release() {
     meter_.peak.store(0, std::memory_order_relaxed);
     meter_.rms.store(0, std::memory_order_relaxed);
+    meter_.off.store(false, std::memory_order_relaxed);
     for (auto& channel : meter_.stereo) {
         channel.peak.store(0, std::memory_order_relaxed);
         channel.rms.store(0, std::memory_order_relaxed);
@@ -307,8 +313,18 @@ void StripNode::release() {
 }
 
 template <typename T>
-void StripNode::writeMeter(const NodeIo& io, const T* const* audio) noexcept {
+void StripNode::writeMeter(const NodeIo& io, const T* const* audio, const T* const* in) noexcept {
     if (io.frames <= 0 || io.channels <= 0) return;
+    // SC-622: a group its activator alone silences meters what it would give on,
+    // its input at its own fader and pan, read on processGains' control grid.
+    const StripLanes* lanes = lanesFor(io);
+    const auto gates = hearingGates_.load(std::memory_order_relaxed);
+    const bool would = in != nullptr && meterWhenOff_.load(std::memory_order_relaxed) && (gates & kAudible) != 0 &&
+                       ((gates & kUnmuted) == 0 || (lanes != nullptr && lanes->mute != nullptr));
+    bool off = false;
+    const auto input = [&](std::int32_t ch, std::int32_t frame) {
+        return ch < io.channels && in[ch] != nullptr ? static_cast<double>(in[ch][io.blockOffset + frame]) : 0.0;
+    };
     if (io.blockOffset == 0) {
         meterPeak_ = meterEnergy_ = meterCount_ = meterFrames_ = 0;
         meterChannelPeak_.fill(0);
@@ -320,7 +336,14 @@ void StripNode::writeMeter(const NodeIo& io, const T* const* audio) noexcept {
         if (audio == nullptr || audio[c] == nullptr) continue;
         double channelPeak = 0, channelEnergy = 0;
         for (std::int32_t i = 0; i < io.frames; ++i) {
-            const double sample = static_cast<double>(audio[c][io.blockOffset+i]);
+            if (would && (i == 0 || (io.blockOffset + i) % kControlFrames == 0)) (void)desired(lanes, io.blockOffset + i);
+            double sample = static_cast<double>(audio[c][io.blockOffset+i]);
+            if (would && activatorOff_) {
+                const double* w = lastWould_.w;
+                sample = c == 0 ? input(0, i) * w[0] + input(1, i) * w[3]
+                       : c == 1 ? input(1, i) * w[1] + input(0, i) * w[4] : input(c, i) * w[2];
+                off = true;
+            }
             // Bound only the readout, never the audio. Wide audio can exceed
             // float's range; neither that nor a bad device may publish NaN/Inf.
             const double magnitude = std::isnan(sample) ? 0.0 : std::min(std::abs(sample), ceiling);
@@ -337,6 +360,7 @@ void StripNode::writeMeter(const NodeIo& io, const T* const* audio) noexcept {
     meterPeak_ = std::max(meterPeak_, segmentPeak);
     meterCount_ += static_cast<double>(io.frames) * io.channels;
     meterFrames_ += io.frames;
+    meter_.off.store(off, std::memory_order_relaxed);
     meter_.peak.store(static_cast<float>(meterPeak_), std::memory_order_relaxed);
     meter_.rms.store(static_cast<float>(std::sqrt(meterEnergy_ / meterCount_)), std::memory_order_relaxed);
     for (std::size_t channel = 0; channel < meter_.stereo.size(); ++channel) {
@@ -832,6 +856,7 @@ void MixerStrips::sync(const rows::Model& model, const Transport* transport,
         // stage without -- set together, so they move as one.
         const auto heard = audible.find(node.trackId);
         strip->configure(config, heard != audible.end() && heard->second, transport);
+        strip->setMeterWhenOff(node.kind == PlannedKind::Group);
         if (const auto it = postSendsOf.find(node.trackId); it != postSendsOf.end())
             for (SendNode* send : it->second) send->setSource(config, transport, node.trackId != flags.referenceTrack);
     }

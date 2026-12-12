@@ -1074,6 +1074,10 @@ void testTelemetry() {
     check(masking && t.at("semantics").value("strips", "").find("not held") != std::string::npos,
           "what is not measured is listed, and what is measured says it is not held");
     check(telemetryJson(nullptr, 0, true).value("available", true) == false, "live but no frame yet: unavailable");
+    kick.off.store(true);   // SC-622: a group switched off meters what it would give; its output is silent
+    const auto offFrame = sample(taps, 8, 1000);
+    check(offFrame->strips.at(0).peak == 0 && offFrame->strips.at(0).rms == 0,
+          "a switched-off group reports its silent post-fader output, not the mixer's grey level");
 
     ProjectFile f("telemetry");
     auto live = std::make_shared<LiveProject>(openHeadless(f.path), board);

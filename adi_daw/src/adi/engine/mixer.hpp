@@ -144,6 +144,9 @@ struct StripConfig {
 /// Linear post-fader levels, independent relaxed loads for readers.
 /// The scalar peak is the largest channel magnitude and scalar RMS averages
 /// all samples. The mixer reads the first two channels individually.
+/// While `off`, a group switched off by its activator, the levels are what it
+/// would give switched on (Live 12 shows them in grey, SC-622); its output is
+/// silent, and a reader wanting the post-fader output reads zero.
 struct StripMeter {
     struct Channel {
         std::atomic<float> peak{0}, rms{0};
@@ -151,6 +154,7 @@ struct StripMeter {
     static constexpr std::size_t kStereoChannels = 2;
     std::array<Channel, kStereoChannels> stereo{};
     std::atomic<float> peak{0}, rms{0};
+    std::atomic<bool> off{false};
     /// Highest linear post-fader peak published since the previous take.
     /// One consuming UI reader fans this value out to its widgets. Callback
     /// boundaries, silence and stopping do not discard an unread transient.
@@ -184,6 +188,9 @@ public:
     /// cannot override; `unmuted` is the authored Track Activator fallback.
     void setStatic(double volumeDb, double pan, PanLaw law, bool audible, bool unmuted = true) noexcept;
     void setPanMode(PanMode mode, double left, double right) noexcept;
+    /// Message thread: a group's strip meters, while its activator alone
+    /// silences it, what it would give on (SC-622, StripMeter::off).
+    void setMeterWhenOff(bool on) noexcept { meterWhenOff_.store(on, std::memory_order_relaxed); }
     /// Message thread. Sends use their existing ceiling for both static and
     /// automated gain; ordinary strips retain the unlimited default.
     void setVolumeCeiling(double db) noexcept { volumeCeiling_.store(std::isfinite(db) ? db : 60.0, std::memory_order_relaxed); }
@@ -277,7 +284,7 @@ private:
     void writeTap(std::atomic<ScopeTap*>& slot, const NodeIo& io,
                   const T* const* audio) noexcept;
     template <typename T>
-    void writeMeter(const NodeIo& io, const T* const* audio) noexcept;
+    void writeMeter(const NodeIo& io, const T* const* audio, const T* const* in = nullptr) noexcept;
 
     StripMeter meter_;
     // Audio thread only. Accumulate segments of one callback; offset zero
@@ -332,6 +339,7 @@ private:
     static constexpr std::uint8_t kAudible = 1, kUnmuted = 2;
     std::atomic<std::uint8_t> hearingGates_{kAudible | kUnmuted};
     std::atomic<bool> restart_{false};
+    std::atomic<bool> meterWhenOff_{false};
     std::atomic<const StripLanes*> lanes_{nullptr};
     std::shared_ptr<void> keepAlive_;   ///< message thread only
     std::atomic<const Transport*> transport_{nullptr};
@@ -344,6 +352,8 @@ private:
     double lastPanLeft_ = -1.0, lastPanRight_ = 1.0;
     bool lastHeard_ = true;
     Gains lastGains_{};
+    Gains lastWould_{};          ///< lastGains_ as if heard: what a switched-off group meters
+    bool activatorOff_ = false;  ///< the last desired(): audible, but its activator off
     bool haveLast_ = false;
     Ramp<float> ramp32_;
     Ramp<double> ramp64_;

@@ -115,6 +115,34 @@ template<class T> void concurrent() {
     check(valid && highest==1.25f,"concurrent render publication and UI consumes retain a finite actual peak");
     check(meter.takePeak()==0 && meter.peak.load()==1.25f,"final consume empties the hold without disturbing the render meter");
 }
+// SC-622: a group switched off by its activator still meters what its tracks
+// would give it, flagged so the mixer draws it grey; its sound stays off.
+template<class T> void groupOff() {
+    adi::rows::Model model;
+    const auto add=[&](std::int64_t id,const char* kind,bool muted){adi::rows::Track t;t.id=id;t.kind=kind;t.muted=muted;model.tracks.push_back(t);};
+    add(1,"master",false);add(2,"group",true);add(3,"audio",true);add(4,"group",false);add(5,"audio",false);
+    MixerStrips strips;
+    std::array<T,8> left{},right{},outL{},outR{};left.fill(T{0.5});right.fill(T{0.5});
+    const T* in[]{left.data(),right.data()};T* out[]{outL.data(),outR.data()};
+    NodeIo io;io.channels=2;io.frames=8;
+    if constexpr(std::is_same_v<T,float>){io.in=in;io.out=out;}
+    else {io.in64=in;io.out64=out;}
+    const auto play=[&](std::int64_t id){StripNode& s=*strips.stripFor(id);s.prepare(48000,8);s.restart();outL.fill(T{1});outR.fill(T{1});s.process(io);
+        bool silent=true;for(std::size_t i=0;i<8;++i)silent=silent && outL[i]==T{0} && outR[i]==T{0};return silent;};
+    strips.sync(model,nullptr,{});
+    const StripMeter& group=strips.stripFor(2)->meter();
+    check(play(2),"a group switched off plays silence");
+    check(group.peak.load()==0.5f && group.rms.load()==0.5f && group.stereo[0].peak.load()==0.5f &&
+          group.stereo[1].rms.load()==0.5f && group.takePeak()==0.5f,"its meter reads what its tracks would give at 0 dB centre");
+    check(group.off.load(),"and is flagged as off");
+    const StripMeter& track=strips.stripFor(3)->meter();
+    check(play(3) && track.peak.load()==0 && !track.off.load(),"a plain track switched off reads silence, unflagged");
+    model.tracks[1].muted=false;strips.sync(model,nullptr,{});
+    check(!play(2) && outL[0]==T{0.5} && group.peak.load()==0.5f && !group.off.load(),"switched back on, it plays and meters its output, unflagged");
+    model.tracks[4].soloed=true;strips.sync(model,nullptr,{});
+    const StripMeter& soloedAway=strips.stripFor(4)->meter();
+    check(play(4) && soloedAway.peak.load()==0 && !soloedAway.off.load(),"a group silenced by another's solo reads silence, unflagged");
+}
 void access() {
     adi::rows::Model model;adi::rows::Track track;track.id=9;track.kind="master";model.tracks.push_back(track);
     MixerStrips strips;strips.sync(model,nullptr,{});const auto& reader=strips;
@@ -123,4 +151,4 @@ void access() {
     check(reader.stripFor(9)==strip,"meter address survives an ordinary graph rebuild");
 }
 }
-int main(){run<float>();run<double>();held<float>();held<double>();concurrent<float>();concurrent<double>();access();std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
+int main(){run<float>();run<double>();held<float>();held<double>();concurrent<float>();concurrent<double>();groupOff<float>();groupOff<double>();access();std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
