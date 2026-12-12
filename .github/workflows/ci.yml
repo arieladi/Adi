@@ -226,7 +226,8 @@ jobs:
 
   research-assets:
     name: Windows research acceptance fixtures
-    runs-on: windows-latest
+    runs-on: ${{ vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]') || 'windows-latest' }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -239,11 +240,11 @@ jobs:
 
   validators:
     name: validators (py${{ matrix.python }} · ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_RUNNER == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
     # Not `needs: plan`: the validators run for every change, Markdown
     # included, and waiting for plan would only delay them. The draft rule is
     # the one plan has, stated again here.
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !github.event.pull_request.draft && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     strategy:
       fail-fast: false
       matrix:
@@ -303,10 +304,10 @@ jobs:
   # ---------------------------------------------------------------------------
   build:
     name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_RUNNER == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
     needs: plan
     # Skipped for a pull request of Markdown no leg reads (plan's `code` is 'false').
-    if: needs.plan.outputs.code != 'false'
+    if: needs.plan.outputs.code != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix:
@@ -628,13 +629,13 @@ jobs:
   # ---------------------------------------------------------------------------
   strict:
     name: '${{ matrix.name }}'
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && vars.MAC_RUNNER == 'self' && fromJSON('["self-hosted","macOS","mac-self"]') || matrix.os }}
     # A healthy sweep takes 31 to 41 minutes (main, 30 November). Before this
     # line a hang held the runner to GitHub's six-hour limit.
     timeout-minutes: 120
     needs: plan
     # Skipped for a pull request of Markdown no leg reads (plan's `code` is 'false').
-    if: needs.plan.outputs.code != 'false'
+    if: needs.plan.outputs.code != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix:
@@ -1097,10 +1098,10 @@ jobs:
   # ---------------------------------------------------------------------------
   juce:
     name: 'JUCE on · ${{ matrix.name }}'
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_RUNNER == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
     # needs plan only for its answers: not on a draft, not for Markdown alone
     needs: plan
-    if: needs.plan.outputs.code != 'false'
+    if: needs.plan.outputs.code != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix:
