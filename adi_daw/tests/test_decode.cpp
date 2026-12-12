@@ -157,15 +157,13 @@ void formats(const fs::path& root) {
     bool exact = u8.frames() == 2400 && u8.rate == 48000;
     for (std::size_t i = 0; exact && i < u8.frames(); ++i) {
         // The fixture's byte is the 16-bit source's top byte plus 128. dr_wav
-        // maps an unsigned byte u to u / 127.5 - 1 (ADR-0156 d5), as a
-        // multiply and a subtract that a compiler may fuse (Apple clang on
-        // arm64 does), so the last bit of the float is the compiler's: the
-        // check allows 1e-6, far under the 1/128 step of 8-bit audio.
+        // 0.14.6+ maps an unsigned byte u to (u - 128) / 128 so silence (128)
+        // maps to exact 0.0 without DC bias.
         const auto v16 = static_cast<long>(std::lround(src16.samples[2 * i] * 32768.0f));
         const double u = static_cast<double>(((v16 >> 8) + 128) & 255);
-        exact = std::fabs(static_cast<double>(u8.samples[i]) - (u / 127.5 - 1.0)) <= 1e-6;
+        exact = std::fabs(static_cast<double>(u8.samples[i]) - ((u - 128.0) / 128.0)) <= 1e-6;
     }
-    check(exact, "8-bit WAV the reader refuses: decoded to dr_wav's u8 mapping");
+    check(exact, "8-bit WAV the reader refuses: decoded to dr_wav's zero-centred u8 mapping");
 
     long lag = 0;
     const auto mp3 = load(cache.playable(fixture("tone.mp3")));
@@ -240,6 +238,39 @@ void refusals(const fs::path& root) {
         out.write(bytes, static_cast<std::streamsize>(sizeof bytes - 1));
     }
     check(problemOf([&] { (void)cache.playable(damaged); }) == DecodeProblem::Corrupt, "a FLAC with no audio in it is refused as decode.corrupt");
+    {
+        // dr_wav 0.14.5 negated INT64_MIN (UBSan) when an AIFF COMM chunk carried
+        // an 80-bit negative extended sample rate with exponent == 63.
+        const auto badAiff = root / "bad-rate.aiff";
+        const unsigned char bytes[] = {
+            'F','O','R','M', 0,0,0,46, 'A','I','F','F',
+            'C','O','M','M', 0,0,0,18, 0,1, 0,0,0,1, 0,16,
+            0xC0,0x3E, 0x80,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+            'S','S','N','D', 0,0,0,10, 0,0,0,0, 0,0,0,0, 0,0
+        };
+        {
+            std::ofstream out(badAiff, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes), static_cast<std::streamsize>(sizeof bytes));
+        }
+        std::string msg;
+        const auto p = problemOf([&] { (void)cache.playable(badAiff); }, &msg);
+        check(p == DecodeProblem::Corrupt || p == DecodeProblem::Unsupported,
+              "an AIFF with an out-of-range extended sample rate is refused cleanly: " + msg);
+    }
+    {
+        const auto badOgg = root / "damaged.ogg";
+        const unsigned char bytes[] = {
+            'O','g','g','S', 0, 2, 0,0,0,0,0,0,0,0, 1,0,0,0, 0,0,0,0, 0,0,0,0, 1, 7,
+            1,'v','o','r','b','i','s'
+        };
+        {
+            std::ofstream out(badOgg, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes), static_cast<std::streamsize>(sizeof bytes));
+        }
+        std::string msg;
+        check(problemOf([&] { (void)cache.playable(badOgg); }, &msg) == DecodeProblem::Corrupt,
+              "a truncated Ogg Vorbis header is refused as decode.corrupt: " + msg);
+    }
     check(cache.entries().size() == cached && leftovers(folder) == 0, "a refused decode leaves no file in the cache, not even a partial one");
     check(std::string(toString(DecodeProblem::AudioThread)) == "decode.audio_thread", "problem names");
 }

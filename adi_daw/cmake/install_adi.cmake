@@ -39,6 +39,8 @@ adi_install_dependency_notice(clap/LICENSE CLAP.txt)
 adi_install_dependency_notice(miniz/LICENSE miniz.txt)
 adi_install_dependency_notice(utf8proc/LICENSE.md utf8proc.md)
 adi_install_dependency_notice(dr_libs/LICENSE dr_libs.txt)
+adi_install_dependency_notice(ogg/COPYING libogg.txt)
+adi_install_dependency_notice(vorbis/COPYING libvorbis.txt)
 # The pinned PFFFT tree carries its notices at the head of the compiled files.
 install(FILES "${ADI_THIRD_PARTY}/pffft/pffft.c" "${ADI_THIRD_PARTY}/pffft/fftpack.c"
     DESTINATION "${_adi_license_dir}/pffft" COMPONENT adi_base)

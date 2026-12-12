@@ -1739,6 +1739,7 @@ if(ADI_WITH_JUCE)
     # layouts depend on this flag, so all targets in a configuration must agree.
     add_compile_definitions("$<$<CONFIG:Debug>:JUCE_LOG_ASSERTIONS=1>")
     add_subdirectory("${ADI_JUCE_DIR}" "${CMAKE_BINARY_DIR}/third_party/JUCE" EXCLUDE_FROM_ALL SYSTEM)
+    target_compile_definitions(juce_audio_formats INTERFACE JUCE_USE_OGGVORBIS=0 JUCE_USE_OPUS=0)
     include(src/juce/wasapi_input_loss.cmake)
 
     target_link_libraries(adi_plugin_scanner PRIVATE juce::juce_audio_processors_headless)
@@ -2527,14 +2528,79 @@ add_test(NAME adi_precision_tests COMMAND adi_precision_tests)
 # ADR-0156: one decoder for imported audio, into the decoding cache. The
 # libraries' implementations compile once, as C, outside the warning wall;
 # adi_core's clip worker asks the decoder for a playable file.
-foreach(source dr_libs/dr_flac.h dr_libs/dr_mp3.h dr_libs/dr_wav.h miniaudio/extras/stb_vorbis.c)
+foreach(source
+    dr_libs/dr_flac.h dr_libs/dr_mp3.h dr_libs/dr_wav.h
+    ogg/include/ogg/ogg.h ogg/include/ogg/config_types.h.in ogg/src/bitwise.c ogg/src/framing.c
+    vorbis/include/vorbis/vorbisfile.h vorbis/lib/vorbisfile.c)
     if(NOT EXISTS "${ADI_THIRD_PARTY}/${source}")
         message(FATAL_ERROR "Missing ${source}; run tools/fetch_external.sh --build-only")
     endif()
 endforeach()
+set(INCLUDE_INTTYPES_H 0)
+set(INCLUDE_STDINT_H 1)
+set(INCLUDE_SYS_TYPES_H 0)
+set(SIZE16 int16_t)
+set(USIZE16 uint16_t)
+set(SIZE32 int32_t)
+set(USIZE32 uint32_t)
+set(SIZE64 int64_t)
+set(USIZE64 uint64_t)
+configure_file(
+    "${ADI_THIRD_PARTY}/ogg/include/ogg/config_types.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/ogg/include/ogg/config_types.h"
+    @ONLY)
+add_library(adi_ogg STATIC
+    "${ADI_THIRD_PARTY}/ogg/src/bitwise.c"
+    "${ADI_THIRD_PARTY}/ogg/src/framing.c")
+target_include_directories(adi_ogg SYSTEM PUBLIC
+    "${ADI_THIRD_PARTY}/ogg/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/ogg/include")
+# ogg_sync_pageseek (framing.c) computes oy->data + oy->returned when oy->data
+# is NULL and returned == 0 on initial open before the first read; ASan and the
+# rest of UBSan remain enabled on adi_ogg, and pinned upstream source is unedited.
+if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    target_compile_options(adi_ogg PRIVATE -fno-sanitize=pointer-overflow)
+endif()
+add_library(adi_vorbis STATIC
+    "${ADI_THIRD_PARTY}/vorbis/lib/mdct.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/smallft.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/block.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/envelope.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/window.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/lsp.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/lpc.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/analysis.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/synthesis.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/psy.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/info.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/floor1.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/floor0.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/res0.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/mapping0.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/registry.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/codebook.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/sharedbook.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/lookup.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/bitrate.c"
+    "${ADI_THIRD_PARTY}/vorbis/lib/vorbisfile.c")
+target_include_directories(adi_vorbis SYSTEM PUBLIC "${ADI_THIRD_PARTY}/vorbis/include")
+target_include_directories(adi_vorbis PRIVATE "${ADI_THIRD_PARTY}/vorbis/lib")
+target_link_libraries(adi_vorbis PUBLIC adi_ogg)
+if(MSVC)
+    target_compile_definitions(adi_vorbis PRIVATE
+        _CRT_SECURE_NO_WARNINGS _CRT_SECURE_NO_DEPRECATE _CRT_NONSTDC_NO_DEPRECATE)
+elseif(UNIX)
+    target_link_libraries(adi_vorbis PRIVATE m)
+endif()
+# libvorbis 1.3.7 shifts into bit 31 of a signed int in vorbis_book_init_decode
+# (sharedbook.c:425, fixed upstream after v1.3.7); ASan and the rest of UBSan
+# remain enabled on adi_vorbis, and the pinned upstream source is unedited.
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(adi_vorbis PRIVATE -fno-sanitize=shift-base)
+endif()
 add_library(adi_decoders STATIC src/adi/audio/decode_libs.c)
-target_include_directories(adi_decoders SYSTEM PUBLIC
-    "${ADI_THIRD_PARTY}/dr_libs" "${ADI_THIRD_PARTY}/miniaudio/extras")
+target_include_directories(adi_decoders SYSTEM PUBLIC "${ADI_THIRD_PARTY}/dr_libs")
+target_link_libraries(adi_decoders PUBLIC adi_vorbis)
 target_sources(adi_core PRIVATE src/adi/audio/decode.cpp src/adi/audio/progressive_decode.cpp)
 target_link_libraries(adi_core PRIVATE adi_decoders)
 add_executable(adi_decode_tests tests/test_decode.cpp)

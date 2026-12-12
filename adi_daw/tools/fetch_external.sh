@@ -73,8 +73,9 @@ THIRD_PARTY=(
   # Read-only sample tags; the gitlink pins UTF8-CPP used by the parser.
   "taglib/taglib taglib LGPL-2.1-or-MPL-1.1 v2.3.2 deadc2990767dfbda0701e0ab35fdeea653db08f build submodules"
   "BLAKE3-team/BLAKE3          BLAKE3      CC0-1.0/Apache-2.0 1.8.7 f3149ec5bb5449af877ba20377a11008ff499fa2 build"
-  "mackron/dr_libs             dr_libs     Unlicense/MIT-0 wav-0.14.5 fa931f3285ced10ace628f7f1ac951e1951e7ea6 build"
-  "mackron/miniaudio           miniaudio   MIT/PD    0.11.25   9634bedb5b5a2ca38c1ee7108a9358a4e233f14d  build"
+  "mackron/dr_libs             dr_libs     Unlicense/MIT-0 wav-0.14.6 35b5c392cc15456736c440a68dbe073178bbffe0 build"
+  "xiph/ogg                    ogg         BSD-3-Clause v1.3.6   be05b13e98b048f0b5a0f5fa8ce514d56db5f822  build"
+  "xiph/vorbis                 vorbis      BSD-3-Clause v1.3.7   0657aee69dec8508a0011f47f3b69d7538e9d262  build"
   "richgel999/miniz            miniz       MIT       3.1.2     77d0dce8627735138c51770d1799a1ef48f2117d build"
   # SQLite 3.53.4 in this release contains the upstream WAL-reset fix.
   "SRombauts/SQLiteCpp          SQLiteCpp   MIT       3.4.0     df0a28ca9733f687ab7ce77f070c0df84368a45e  build"
@@ -128,7 +129,7 @@ THIRD_PARTY=(
   # equality there before moving the URL back. Nothing here reaches into bungee's
   # submodule -- a dependency two levels down that nobody fetched is not a pin.
   "bungee-audio-stretch/pffft   pffft       PFFFT/FFTPACK-BSD v1.0.0 02fe7715a5bf8bfd914681c53429600f94e0f536  build"
-  "juce-framework/JUCE          JUCE        AGPL-3.0  9.0.5     d60b7a78030661574a615b586d9325ba7a7fa7dd  juce"
+  "juce-framework/JUCE          JUCE        AGPL-3.0  9.0.7     ae9ad0d7bc5f7a96d11c69b23c1560132aadb99a  juce"
 )
 
 # NOTE: helio is helio-fm/helio-sequencer, NOT Ahornberg/helio-workstation --

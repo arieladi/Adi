@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Windows capture-position overlay for JUCE 9.0.5 (d60b7a78). The shared
+# Windows capture-position overlay for JUCE 9.0.7 (ae9ad0d7b). The shared
 # fetched tree, public JUCE headers and other backend sources stay pristine.
 if(NOT WIN32)
     return()
@@ -27,8 +27,8 @@ function(adi_wasapi_overlay)
     string(SHA256 module_hash "${module_text}")
     string(SHA256 native_hash "${native_text}")
     if(NOT module_hash STREQUAL "51efed3d547eb430e4ceb6fd7ee002c26ff9f431662f1efb929dd4606d4a9c8f" OR
-       NOT native_hash STREQUAL "35c848a34005c41f7a91072d71b919ff302291d6579ec7024f2f3be52cd4dede")
-        message(FATAL_ERROR "Pinned JUCE 9.0.5 WASAPI sources changed; review the capture overlay")
+       NOT native_hash STREQUAL "591f112418f96991b68ce3633c9eb58423605a60baf54d51395284228ac88654")
+        message(FATAL_ERROR "Pinned JUCE 9.0.7 WASAPI sources changed; review the capture overlay")
     endif()
 
     set(overlay "${CMAKE_CURRENT_BINARY_DIR}/juce-wasapi-input-loss")
@@ -41,7 +41,7 @@ function(adi_wasapi_overlay)
     adi_wasapi_replace(module_text "#include \"${module_dir}/native/juce_WASAPI_windows.cpp\""
         "#include \"${CMAKE_CURRENT_FUNCTION_LIST_DIR}/wasapi_input_loss.hpp\"\n  #include \"${generated_native}\"")
 
-    # The private SDK-compatible enum in JUCE 9.0.5 has only its first two bits.
+    # The private SDK-compatible enum in JUCE 9.0.7 has only its first two bits.
     adi_wasapi_replace(native_text "    AUDCLNT_BUFFERFLAGS_SILENT = 2\n"
         "    AUDCLNT_BUFFERFLAGS_SILENT = 2,\n    AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR = 4\n")
 

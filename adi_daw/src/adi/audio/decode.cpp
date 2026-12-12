@@ -16,9 +16,8 @@
 #include "dr_mp3.h"
 #define DR_WAV_NO_STDIO
 #include "dr_wav.h"
-#define STB_VORBIS_NO_PUSHDATA_API
-#define STB_VORBIS_HEADER_ONLY
-#include "stb_vorbis.c"
+#define OV_EXCLUDE_STATIC_CALLBACKS
+#include <vorbis/vorbisfile.h>
 
 #include <algorithm>
 #include <array>
@@ -32,6 +31,7 @@
 #include <random>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #if defined(_WIN32)
 #include <share.h>
 #endif
@@ -57,19 +57,6 @@ const char* toString(DecodeProblem p) {
 
 DecodeError::DecodeError(DecodeProblem problem, const std::string& detail)
     : std::runtime_error(std::string(toString(problem)) + ": " + detail), problem_(problem) {}
-
-// DF-E65: stb_vorbis keeps one process-wide CRC table. Every open rewrites it
-// (start_decoder calls crc32_init), and finding a page reads it, which only
-// stb_vorbis_stream_length_in_samples and the seek functions do here (the push
-// API is compiled out). Rewriting it with the same values is still a data race,
-// so every stb_vorbis call that can reach the table holds this one lock, and the
-// fetched copy stays unpatched. Header parsing and the bounded end-of-stream
-// length probe run one at a time; decoding packets never touches the table and
-// stays parallel.
-std::mutex& stbVorbisTableLock() {
-    static std::mutex lock;
-    return lock;
-}
 
 namespace {
 void cancelled(std::stop_token stop) {
@@ -227,61 +214,112 @@ private:
 
 class VorbisDecoder final : public Decoder {
 public:
-    // stb owns the cursor, this wrapper owns the native file. No whole-file
-    // compressed allocation; its existing 2 GiB seek bound remains explicit.
+    // libvorbisfile reads through FILE* callbacks while this wrapper owns the
+    // native handle, streaming without retaining the compressed file in memory.
     explicit VorbisDecoder(const fs::path& p) {
         std::error_code ec;
         const auto size = fs::file_size(p, ec);
         if (ec) throw DecodeError(DecodeProblem::Unreadable, display(p) + ": " + ec.message());
-        if (size > static_cast<std::uintmax_t>(INT_MAX))
+        if (size > static_cast<std::uintmax_t>(std::numeric_limits<long>::max()))
             throw DecodeError(DecodeProblem::Unsupported, display(p) + ": an Ogg file over 2 GiB");
-        std::FILE* native=nullptr;
+        std::FILE* native = nullptr;
         fileIoPoint();
 #if defined(_WIN32)
         // Not _wfopen_s: its secure mode denies every other writer while this
         // stream is open, a lock POSIX fopen and the ifstream FLAC/MP3/WAV
         // readers never take. Share as they do; the cache and progressive jobs
         // re-hash the source after decoding and refuse one that changed.
-        native=_wfsopen(p.c_str(),L"rb",_SH_DENYNO);
+        native = _wfsopen(p.c_str(), L"rb", _SH_DENYNO);
 #else
-        native=std::fopen(p.c_str(),"rb");
+        native = std::fopen(p.c_str(), "rb");
 #endif
         file_.reset(native);
-        if(!file_)throw DecodeError(DecodeProblem::Unreadable,display(p)+": cannot open Ogg");
-        int error = 0;
-        stb_vorbis_info info{};
-        unsigned int length = 0;
-        {
-            const std::lock_guard<std::mutex> lock(stbVorbisTableLock());
-            vorbis_ = stb_vorbis_open_file_section(file_.get(),0,&error,nullptr,static_cast<unsigned int>(size));
-            if (vorbis_) {
-                info = stb_vorbis_get_info(vorbis_);
-                length = stb_vorbis_stream_length_in_samples(vorbis_);
-            }
+        if (!file_) throw DecodeError(DecodeProblem::Unreadable, display(p) + ": cannot open Ogg");
+        const ov_callbacks callbacks{&readCb, &seekCb, nullptr, &tellCb};
+        const int rc = ov_open_callbacks(file_.get(), &vf_, nullptr, 0, callbacks);
+        if (rc != 0)
+            throw DecodeError(DecodeProblem::Corrupt,
+                display(p) + ": not a readable Ogg Vorbis stream (libvorbis error " + std::to_string(rc) + ")");
+        open_ = true;
+        const vorbis_info* info = ov_info(&vf_, -1);
+        if (!info || info->channels <= 0 || info->rate <= 0) {
+            ov_clear(&vf_);
+            open_ = false;
+            throw DecodeError(DecodeProblem::Corrupt, display(p) + ": invalid Ogg Vorbis stream header");
         }
-        if (!vorbis_) throw DecodeError(DecodeProblem::Corrupt, display(p) + ": not a readable Ogg Vorbis stream (stb_vorbis error " + std::to_string(error) + ")");
-        channels = static_cast<std::uint32_t>(info.channels); rate = info.sample_rate;
-        frames = length;
+        const ogg_int64_t total = ov_pcm_total(&vf_, -1);
+        if (total < 0) {
+            ov_clear(&vf_);
+            open_ = false;
+            throw DecodeError(DecodeProblem::Corrupt, display(p) + ": unreadable Ogg Vorbis stream length");
+        }
+        channels = static_cast<std::uint32_t>(info->channels);
+        rate = static_cast<std::uint32_t>(info->rate);
+        frames = static_cast<std::uint64_t>(total);
     }
-    ~VorbisDecoder() override { stb_vorbis_close(vorbis_); }
-    // Decoding packets never reads the CRC table. A future stb_vorbis_seek or
-    // stb_vorbis_seek_frame call, or another stream-length call, must hold
-    // stbVorbisTableLock(), as must any further open.
+    ~VorbisDecoder() override {
+        if (open_) ov_clear(&vf_);
+    }
     std::uint64_t read(float* out, std::uint64_t n) override {
         fileIoPoint();
         std::uint64_t done = 0;
+        int holes = 0;
         while (done < n) {
-            const auto want = static_cast<int>(std::min<std::uint64_t>(n - done, 4096) * channels);
-            const int got = stb_vorbis_get_samples_float_interleaved(vorbis_, static_cast<int>(channels), out + static_cast<std::size_t>(done) * channels, want);
-            if (got <= 0) break;
+            float** pcm = nullptr;
+            int section = 0;
+            const int want = static_cast<int>(std::min<std::uint64_t>(n - done, 4096));
+            const long got = ov_read_float(&vf_, &pcm, want, &section);
+            if (got == 0) break;
+            if (got == OV_HOLE) {
+                if (++holes > 64) break;
+                continue;
+            }
+            if (got < 0) break;
+            holes = 0;
+            if (section != lastSection_) {
+                const vorbis_info* info = ov_info(&vf_, section);
+                if (!info || static_cast<std::uint32_t>(info->channels) != channels ||
+                    static_cast<std::uint32_t>(info->rate) != rate) {
+                    throw DecodeError(DecodeProblem::Unsupported,
+                                      "chained Ogg Vorbis stream changed sample rate or channel count");
+                }
+                lastSection_ = section;
+            }
+            const auto count = static_cast<std::size_t>(got);
+            float* dst = out + static_cast<std::size_t>(done) * channels;
+            for (std::size_t i = 0; i < count; ++i) {
+                for (std::uint32_t ch = 0; ch < channels; ++ch)
+                    dst[i * channels + ch] = pcm[ch][i];
+            }
             done += static_cast<std::uint64_t>(got);
         }
         return done;
     }
 private:
+    static std::size_t readCb(void* ptr, std::size_t size, std::size_t nmemb, void* datasource) {
+        return std::fread(ptr, size, nmemb, static_cast<std::FILE*>(datasource));
+    }
+    static int seekCb(void* datasource, ogg_int64_t offset, int whence) {
+#if defined(_WIN32)
+        return _fseeki64(static_cast<std::FILE*>(datasource), offset, whence);
+#else
+        return fseeko(static_cast<std::FILE*>(datasource), static_cast<off_t>(offset), whence);
+#endif
+    }
+    static long tellCb(void* datasource) {
+#if defined(_WIN32)
+        const auto pos = _ftelli64(static_cast<std::FILE*>(datasource));
+#else
+        const auto pos = ftello(static_cast<std::FILE*>(datasource));
+#endif
+        if (pos < 0 || pos > static_cast<std::remove_cv_t<decltype(pos)>>(std::numeric_limits<long>::max())) return -1L;
+        return static_cast<long>(pos);
+    }
     struct Close {void operator()(std::FILE* file)const noexcept{if(file)std::fclose(file);}};
     std::unique_ptr<std::FILE,Close> file_;
-    stb_vorbis* vorbis_ = nullptr;
+    OggVorbis_File vf_{};
+    bool open_ = false;
+    int lastSection_ = -1;
 };
 
 /// Ogg holds Vorbis or FLAC; the first packet says which.
