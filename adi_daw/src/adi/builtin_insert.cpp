@@ -310,7 +310,7 @@ static PreparedBuiltinInsert prepareBuiltin(Store& store,std::string_view uid,st
         return result;
     }
     rows::PluginRef ref;
-    ref.format="internal";ref.uid=uid;ref.name=info->name;ref.vendor="ADI";ref.version="1";
+    ref.format="internal";ref.uid=uid;ref.name=info->name;ref.vendor="ADI";ref.version=info->parameterVersion;
     ref.subtype=info->instrument?"instrument":"effect";
     return prepareInsert(store,ref,track,before,retainedDeviceId,newTrack,exclusiveArm,nullptr,replace);
 }

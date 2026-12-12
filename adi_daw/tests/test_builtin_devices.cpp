@@ -31,6 +31,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <map>
 #include <utility>
 #include <vector>
 namespace {
@@ -128,6 +129,12 @@ void paramsAndState() {
         req.ref = &ref;
         std::string why;
         auto live = makeBuiltinDevice(req,why);
+        check(old->setParam("23",ParamValue::fromNormalized(.5)) &&
+              live && live->loadState("state",old->saveState("state")) &&
+              std::abs(live->getParam("23").real-std::sqrt(2.)) < 1e-5 &&
+              std::abs(live->getParam("2").real-std::sqrt(1200000.)) < .01 &&
+              std::abs(live->getParam("4").real-std::log2(120.)) < 1e-4,
+              "v1 Reverb preset keeps decay and the original input band edges");
         check(live && live->findParam("23")->maxReal == 60 && live->findParam("2")->name == "Freq" &&
               live->findParam("4")->name == "Width" && live->paramText("29",0) == "-inf dB" &&
               live->paramValueFromText("30","-inf dB").normalized == 0., "new Reverb uses Live ranges and silence");
@@ -561,10 +568,60 @@ std::vector<std::byte> constantLane(double normalized) {
                                         StreamFlags::SortedByTime|StreamFlags::TimeIsNanos);
 }
 #endif
+#if ADI_WITH_PD
+// Reopen a pre-change session with its original normalized lanes still on disk.
+std::vector<float> reopenLanes(const char *uid, const std::map<int,double>& lanes, const std::vector<float>& mono) {
+    Project project;
+    {
+        auto& store = *project.store;
+        auto& db = store.db();
+        const auto prepared = prepareBuiltinInsert(store,uid,1);
+        check(commitBuiltinInsert(store,prepared).ok && db.execAndGet("SELECT version FROM plugin_refs").getInt()==2,
+              "new insert records the new declaration version");
+        db.exec("UPDATE plugin_refs SET version='1'");
+        std::vector<float> samples;
+        for (const auto x : mono) { samples.push_back(x); samples.push_back(x); }
+        audio::WavWriter writer(project.temporary.path()/"audio.wav",48000,2,audio::WavFormat::Float32);
+        writer.write(samples.data(),4096);
+        writer.close();
+        db.exec("INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(1,'test','audio.wav','wav')");
+        db.exec("INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(1,1,'audio',1,0,1000000000)");
+        db.exec("INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(1,1,0,4096)");
+        for (const auto& [id,position] : lanes) {
+            SQLite::Statement lane(db,"INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain)"
+                                      " VALUES(?,'device',?,?,1,'normalized')");
+            lane.bind(1,id); lane.bind(2,prepared.deviceId); lane.bind(3,std::to_string(id)); lane.exec();
+            check(store.putAutomationData(id,std::nullopt,constantLane(position)),"write old normalized lane");
+        }
+    }
+    project.store.reset();
+    StoreError error{};
+    project.store = Store::open(project.temporary.path()/"song.adi",error);
+    SessionSpec spec{2,48000,512};
+    spec.offline=true;
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!project.store || !session.load(*project.store,withBuiltinDevices(),spec)) throw std::runtime_error("reopen v1 song");
+    session.transport().play();
+    std::vector<float> left(4096), right(4096);
+    for (std::size_t at=0; at<left.size(); at+=512) {
+        if (!session.clips()->prime()) throw std::runtime_error("prime v1 song");
+        float* out[]{left.data()+at,right.data()+at};
+        AudioIo io; io.out=out; io.numOut=2; io.frames=512; session.process(io);
+    }
+    return left;
+}
+#endif
 // DF-E50 through the product: a lane on Utility's Gain at 0 dB, over a stored
 // +6 dB, in an ordinary Session (live) and in an offline export (a render).
 void automatedSession() {
 #if ADI_WITH_PD
+    {
+        std::vector<float> impulse(4096);
+        impulse[256]=1;
+        const auto wet = reopenLanes("org.adidaw.builtin.reverb",{{1,0},{5,0},{20,0},{27,1},{29,60./66},{31,1}},impulse);
+        check(std::abs(wet[256]-.25f)<1e-5f, "reopened Reflect automation still plays v1 zero dB");
+    }
     for(const bool render:{false,true}) {
         Project project;auto& store=*project.store;auto& db=store.db();
         const auto prepared=prepareBuiltinInsert(store,"org.adidaw.builtin.utility",1);check(commitBuiltinInsert(store,prepared).ok,"automation fixture inserts Utility");

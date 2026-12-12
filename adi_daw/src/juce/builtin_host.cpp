@@ -36,6 +36,20 @@ std::unique_ptr<NativePdDevice> nativeFor(const BuiltinInfo& info) {
     }
     return makeNativePdDevice(builtinCanvas(info.uid), info.inputs, 2);
 }
+// Keep v1 wire positions (including envelopes and macro endpoints) in
+// their original domains. Only the two coupled band edges need translating
+// on the way to the DSP, after both lanes have been evaluated.
+void reverbV1(std::vector<PdParamDecl>& params) {
+    auto& low = params.at(1);
+    low.name = "LowCut"; low.max = 2000; low.def = 100;
+    auto& high = params.at(3);
+    high.name = "HighCut"; high.min = 1000; high.max = 20000; high.def = 12000;
+    high.curve = PdCurve::Log; high.unit = "Hz";
+    params.at(15).min = .5; params.at(15).max = 2;
+    params.at(21).min = 10; params.at(21).max = 400;
+    params.at(22).max = 20;
+    params.at(28).min = params.at(29).min = -60;
+}
 bool echoNoteTime(const BuiltinInfo& info, const PdParamDecl& declaration) noexcept {
     return info.uid == "org.adidaw.builtin.echo" && declaration.unit == "qn";
 }
@@ -71,6 +85,8 @@ public:
          native_(nativeFor(info)) {
         if(!native_)throw std::runtime_error("canonical built-in factory did not create "+std::string(info.name));
         identity_={reference.format,reference.uid,reference.name,reference.vendor,reference.version};
+        legacyReverb_ = info.uid == "org.adidaw.builtin.reverb" && reference.version == "1";
+        if (legacyReverb_) reverbV1(declarations_.params);
         targets_=std::make_unique<std::atomic<float>[]>(declarations_.params.size());
         edits_=std::make_unique<std::atomic<std::uint64_t>[]>(declarations_.params.size());
         appliedEdits_.assign(declarations_.params.size(),0);
@@ -150,6 +166,8 @@ public:
     std::string paramText(const std::string& id,double value)const override {
         const auto index=findIndex(id);if(index==descriptors_.size() || !std::isfinite(value))return {};
         const auto& declaration=declarations_.params[index];const double real=natural(declaration,value);
+        if (info_.uid == "org.adidaw.builtin.reverb" && (id == "29" || id == "30") && real <= -120)
+            return "-inf dB";
         if (echoNoteTime(info_, declaration)) {
             if (auto division = echoNoteFraction(real); !division.empty())
                 return division;
@@ -165,6 +183,8 @@ public:
         if (index == descriptors_.size())
             return {};
         const auto& declaration = declarations_.params[index];
+        if (info_.uid == "org.adidaw.builtin.reverb" && declaration.min == -120 &&
+            (id == "29" || id == "30") && (text == "-inf" || text == "-inf dB")) return {true, 0.};
         const auto value = echoNoteTime(info_, declaration) ? echoNoteNumber(text)
                                                            : parameterNumber(text, declaration.unit);
         return {true, value ? std::optional{normalized(declaration, *value)} : std::nullopt};
@@ -284,6 +304,7 @@ public:
             return {};
         }
         auto value=extra_;value["version"]=1;value["uid"]=info_.uid;
+        if (info_.parameterVersion != "1") value["parameterVersion"] = identity_.version == "1" ? 1 : 2;
         // DF-E37 (c): each value in its unit beside its position, so a range
         // change keeps what the project plays (ADR-0188 d3).
         std::vector<float> positions(descriptors_.size());
@@ -314,7 +335,22 @@ public:
             std::vector<std::pair<std::size_t,float>> pending;
             // DF-E37 (c): the real value is preferred, clamped and turned back
             // into a position; a bad known value refuses the whole state.
-            if(!builtin_values::read(value,declarations_.params,pending))return false;
+            if (info_.uid == "org.adidaw.builtin.reverb" && !legacyReverb_ && value.value("parameterVersion",1) == 1) {
+                auto old = declarations_.params;
+                reverbV1(old);
+                if (!builtin_values::read(value,old,pending)) return false;
+                double low = 100, high = 12000;
+                for (auto& [i,position] : pending) {
+                    const auto real = natural(old[i], position);
+                    if (i == 1) low = real;
+                    if (i == 3) high = real;
+                    position = static_cast<float>(normalized(declarations_.params[i], real));
+                }
+                for (auto& [i,position] : pending) {
+                    if (i == 1) position = static_cast<float>(normalized(declarations_.params[i], std::sqrt(low*high)));
+                    if (i == 3) position = static_cast<float>(normalized(declarations_.params[i], std::log2(high/low)));
+                }
+            } else if(!builtin_values::read(value,declarations_.params,pending))return false;
             // DF-E57: a parameter the state set (by its position or by its
             // real value) keeps that value; every one it did not set returns
             // to its default, for every built-in: a newer version's added
@@ -389,6 +425,13 @@ private:
     /// The value in force plus any modulation offset, through the declaration's curve.
     void send(std::size_t i)noexcept {
         const double value=std::clamp(current_[i]+offset_[i],0.0,1.0);
+        if (legacyReverb_ && (i == 1 || i == 3)) {
+            const auto low = natural(declarations_.params[1], current_[1]+offset_[1]);
+            const auto high = natural(declarations_.params[3], current_[3]+offset_[3]);
+            native_->sendParameter(2,static_cast<float>(std::sqrt(low*high)));
+            native_->sendParameter(4,static_cast<float>(std::log2(high/low)));
+            return;
+        }
         (void)native_->sendParameter(declarations_.params[i].id,static_cast<float>(natural(declarations_.params[i],value)));
     }
     /// An event's paramId is the declaration's id (the lane's param_ref, parsed).
@@ -402,6 +445,7 @@ private:
         if(latency_.exchange(latency,std::memory_order_relaxed)!=latency)epoch_.fetch_add(1,std::memory_order_relaxed);
     }
     engine::ExpressionRoute desiredRoute()const noexcept{return route_.load(std::memory_order_acquire);}
+    bool legacyReverb_ = false;
     const BuiltinInfo& info_;DeviceIdentity identity_;PdDeclarations declarations_;
     std::unique_ptr<NativePdDevice> native_;std::vector<ParamDescriptor> descriptors_;
     std::unique_ptr<std::atomic<float>[]> targets_;

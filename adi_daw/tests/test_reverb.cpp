@@ -130,8 +130,8 @@ void liveSound() {
     check(tail(40) != tail(40.5), "fractional Density changes the tank independently of Quality");
     r.set(R::LowCutOn,1);
     r.set(R::HighCutOn,1);
-    r.set(static_cast<R::Param>(1), 1000);
-    r.set(static_cast<R::Param>(3), 1);
+    r.set(R::Freq, 1000);
+    r.set(R::Width, 1);
     r.set(R::Reflect,0);
     r.set(R::Diffuse,-120);
     const auto response = [&](double hz) {
@@ -169,9 +169,9 @@ void controls() {
     check(l == right, "zero Stereo folds wet image to mono");
     for (int density = 0; density < 3; ++density) {
         r.prepare(48000);
-        r.set(R::Density, density);
+        r.set(R::Quality, density);
         auto tail = render(r, in);
-        check(energy(tail, 4800) > 1e-5, "every Density has a late tail");
+        check(energy(tail, 4800) > 1e-5, "every Quality has a late tail");
     }
     r.prepare(48000);
     r.set(R::Reflect, -60);
@@ -229,7 +229,8 @@ void freezeAndFilters() {
     auto unfiltered = render(r, input);
     r.prepare(48000);
     r.set(R::HighCutOn, 1);
-    r.set(R::HighCut, 1000);
+    r.set(R::Freq, 500);
+    r.set(R::Width, 2);
     auto filtered = render(r, input);
     check(energy(filtered) < energy(unfiltered) * 0.03,
           "input high cut rejects high frequency before wet paths");

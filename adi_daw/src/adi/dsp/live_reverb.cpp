@@ -44,12 +44,13 @@ void LiveReverb::prepare(double sr) {
         t.ring.assign(length, 0);
         t.low = t.high = 0;
     }
-    predelay_.assign(length, 0);
+    for (auto &line : predelay_) line.assign(length, 0);
     for (auto &d : diffusers_)
         d.assign(length, 0);
     write_ = 0;
     size_ = p_[Size] / 100;
-    spin_ = chorus_ = low_ = high_ = 0;
+    spin_ = chorus_ = 0;
+    z1_ = z2_ = {};
     started_ = false;
     dirty_ = true;
     sizeDirty_ = true;
@@ -66,13 +67,27 @@ void LiveReverb::set(Param key, double v) noexcept {
 }
 void LiveReverb::updateParameters() noexcept {
     const auto &p = p_;
-    count_ = static_cast<std::size_t>(4 << static_cast<int>(std::round(p[Density])));
-    lowCoefficient_ = 1 - std::exp(-2 * pi * p[LowCut] / rate_);
-    highCoefficient_ = 1 - std::exp(-2 * pi * std::min(p[HighCut], rate_ * 0.45) / rate_);
+    count_ = static_cast<std::size_t>(4 << static_cast<int>(std::round(p[Quality])));
+    // Unit-length Householder normal: sparse independent echoes at
+    // zero, the original equal coupling between all taps at 100%.
+    density_ = p[Density] / 100;
+    reflection_ = -2 / (1 + static_cast<double>(count_-1) * density_ * density_);
+    const bool lo = p[LowCutOn] >= .5, hi = p[HighCutOn] >= .5;
+    const double spread = std::exp2(p[Width] * .5);
+    const auto omega = [this](double hz) { return 2*pi*std::min(hz / rate_, .475); };
+    inputBand_ = {};
+    if (lo && hi) {
+        const double w = omega(p[Freq]);
+        const double alpha = .5 * std::sin(w) * (spread - 1/spread);
+        inputBand_ = surge_eq::normalized(1+alpha, -2*std::cos(w), 1-alpha, alpha, 0, -alpha);
+    } else if (lo || hi) {
+        const double edge = lo ? p[Freq] / spread : p[Freq] * spread;
+        inputBand_ = surge_eq::cut(omega(edge), 1/std::numbers::sqrt2, lo);
+    }
     lowShelf_ = 1 - std::exp(-2 * pi * p[LowShelfFreq] / rate_);
     highShelf_ = 1 - std::exp(-2 * pi * std::min(p[HighShelfFreq], rate_ * 0.45) / rate_);
-    reflectGain_ = std::pow(10., p[Reflect] / 20);
-    diffuseScaled_ = std::pow(10., p[Diffuse] / 20) / std::sqrt(static_cast<double>(count_));
+    reflectGain_ = p[Reflect] <= -120 ? 0 : std::pow(10., p[Reflect] / 20);
+    diffuseScaled_ = p[Diffuse] <= -120 ? 0 : std::pow(10., p[Diffuse] / 20) / std::sqrt(static_cast<double>(count_));
     smooth_ = static_cast<int>(std::round(p[Smooth]));
     targetSize_ = p[Size] / 100;
     smoothAlpha_ = smooth_ == 0 ? 1. : 1 - std::exp(-1 / (rate_ * (smooth_ == 1 ? 0.02 : 0.2)));
@@ -134,7 +149,7 @@ double LiveReverb::read(const std::vector<float> &ring, double delay) const noex
 }
 void LiveReverb::process(const float *inL, const float *inR, float *outL, float *outR,
                          std::size_t n) noexcept {
-    if (predelay_.empty()) {
+    if (predelay_[0].empty()) {
         std::fill(outL, outL + n, 0.f);
         std::fill(outR, outR + n, 0.f);
         return;
@@ -143,9 +158,7 @@ void LiveReverb::process(const float *inL, const float *inR, float *outL, float 
         updateParameters();
     const auto &p = p_;
     const auto count = count_;
-    const auto ringSize = predelay_.size();
-    const bool lowCutOn = p[LowCutOn] >= 0.5;
-    const bool highCutOn = p[HighCutOn] >= 0.5;
+    const auto ringSize = predelay_[0].size();
     const bool spinOn = p[SpinOn] >= 0.5;
     const bool chorusOn = p[ChorusOn] >= 0.5;
     const bool freeze = p[Freeze] >= 0.5;
@@ -160,14 +173,14 @@ void LiveReverb::process(const float *inL, const float *inR, float *outL, float 
     const double invCount = 1. / static_cast<double>(count);
     for (std::size_t frame = 0; frame < n; ++frame) {
         const double inputL = inL[frame], inputR = inR[frame];
-        double input = 0.5 * (inputL + inputR);
-        low_ = clean(low_ + (input - low_) * lowCoefficient_);
-        if (lowCutOn)
-            input -= low_;
-        high_ = clean(high_ + (input - high_) * highCoefficient_);
-        if (highCutOn)
-            input = high_;
-        predelay_[write_] = static_cast<float>(input);
+        const auto &f = inputBand_;
+        for (std::size_t c = 0; c < 2; ++c) {
+            const double x = c == 0 ? inputL : inputR;
+            const double y = f.b0 * x + z1_[c];
+            z1_[c] = clean(f.b1 * x - f.a1 * y + z2_[c]);
+            z2_[c] = clean(f.b2 * x - f.a2 * y);
+            predelay_[c][write_] = static_cast<float>(y);
+        }
         if (!started_ || smooth_ == 0)
             size_ = targetSize_;
         else if (size_ != targetSize_)
@@ -185,11 +198,11 @@ void LiveReverb::process(const float *inL, const float *inR, float *outL, float 
             const double shift =
                 spinOn ? spinScale * std::sin(2 * pi * (spin_ + static_cast<double>(t) / 8)) : 0;
             const double time = predelayFrames_ + earlyStep * static_cast<double>(t) + std::max(0., shift);
-            const double echo = read(predelay_, time) * earlyGain_[static_cast<std::size_t>(t)];
-            earlyL += echo * (t % 2 == 0 ? 1 : 0.3);
-            earlyR += echo * (t % 2 == 0 ? 0.3 : 1);
+            const double gain = earlyGain_[static_cast<std::size_t>(t)];
+            earlyL += read(predelay_[0], time) * gain * (t % 2 == 0 ? 1 : 0.3);
+            earlyR += read(predelay_[1], time) * gain * (t % 2 == 0 ? 0.3 : 1);
         }
-        double injected = read(predelay_, injectedDelay_);
+        double injected = .5 * (read(predelay_[0], injectedDelay_) + read(predelay_[1], injectedDelay_));
         for (std::size_t d = 0; d < 2; ++d) {
             const double old = read(diffusers_[d], diffuserDelay_[d]);
             const double value = injected - diffusion_ * old;
@@ -204,7 +217,7 @@ void LiveReverb::process(const float *inL, const float *inR, float *outL, float 
             auto &tap = taps_[t];
             const double modulation =
                 chorusOn ? chorusScale * std::sin(2 * pi * (chorus_ + static_cast<double>(t) * invCount)) : 0;
-            double value = read(tap.ring, cachedTimes_[t] + modulation);
+            double value = read(tap.ring, std::max(1., cachedTimes_[t] + modulation));
             if (highShelfOn) {
                 tap.high = clean(tap.high + (value - tap.high) * highShelf_);
                 value = tap.high + (value - tap.high) * cachedHighRel_[t];
@@ -214,12 +227,12 @@ void LiveReverb::process(const float *inL, const float *inR, float *outL, float 
                 value -= tap.low * (1 - cachedLowRel_[t]);
             }
             out[t] = value;
-            sum += value;
+            sum += t == 0 ? value : density_ * value;
         }
-        // Surge's unitary Householder reflection, -2/N times the tap sum.
-        const double feedback = -2 * sum * invCount + injected * 0.25;
+        const double reflected = reflection_ * sum;
         double lateL = 0, lateR = 0;
         for (std::size_t t = 0; t < count; ++t) {
+            const double feedback = (t == 0 ? reflected : density_ * reflected) + injected * .25;
             taps_[t].ring[write_] = static_cast<float>(clean((out[t] + feedback) * cachedDecayGain_[t]));
             lateL += out[t] * panL_[t];
             lateR += out[t] * panR_[t];
