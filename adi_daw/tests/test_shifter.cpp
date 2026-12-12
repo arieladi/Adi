@@ -426,6 +426,18 @@ void reviewRegressions(){
             std::printf("METRIC Random LFO shape=%d Width=100%%: modR=%.5f stereoDiff=%.5f\n",shape,modR100,stereo100);
             check(modR100>0.10,"Random LFO Width=100% keeps right-channel modulation active");
             check(stereo100>0.10,"Random LFO Width=100% decorrelates left and right independently");
+
+            // Phase (0 deg) and Spin (0%) must share the left random stream (mono in -> mono out).
+            for(const int stereoMode:{0,1}){
+                S sm;sm.prepare(48000);sm.set(S::Mode,1);sm.set(S::LfoShape,shape);sm.set(S::LfoRate,20);
+                sm.set(S::LfoAmount,12);sm.set(S::StereoMode,stereoMode);sm.set(S::Phase,0);sm.set(S::Spin,0);
+                std::vector<float> lm(probe.size()),rm(probe.size());
+                sm.process(probe.data(),probe.data(),lm.data(),rm.data(),probe.size());
+                double maxDiff=0.0;
+                for(std::size_t i=0;i<lm.size();++i)maxDiff=std::max(maxDiff,static_cast<double>(std::abs(lm[i]-rm[i])));
+                std::printf("METRIC Random LFO shape=%d stereoMode=%d (zero offset): max|L-R|=%.5f\n",shape,stereoMode,maxDiff);
+                check(lm==rm,"Random LFO shares left stream in Phase (0 deg) and Spin (0%) modes");
+            }
         }
     }
 }

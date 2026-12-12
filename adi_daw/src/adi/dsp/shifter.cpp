@@ -315,8 +315,8 @@ struct Lane {
     shifter_detail::HilbertTransformMonoFloat hilbert;
     Pitch pitch;
     CrossfadeDelay delay,dry;
-    double oscillator=0,lfo=0,envelope=0,tone=0,randomFrom=0,randomTo=0,lastWet=0,modeFromWet=0;
-    std::uint32_t random=0x12345678u;
+    double oscillator=0,lfo=0,envelope=0,tone=0,randomFrom=0,randomTo=0,widthRandomFrom=0,widthRandomTo=0,lastWet=0,modeFromWet=0;
+    std::uint32_t random=0x12345678u,widthRandom=0x9E3779B9u;
 };
 }
 struct Shifter::State {
@@ -344,8 +344,8 @@ void Shifter::prepare(double rate){
         l.pitch.prepare(ranges[Window].high*s.rate/1000.0);
         l.delay.prepare(delayCap);
         l.dry.prepare(dryCap);
-        l.oscillator=l.lfo=l.envelope=l.tone=l.randomFrom=l.randomTo=l.lastWet=l.modeFromWet=0;
-        l.random=c==0?0x12345678u:0x9E3779B9u;
+        l.oscillator=l.lfo=l.envelope=l.tone=l.randomFrom=l.randomTo=l.widthRandomFrom=l.widthRandomTo=l.lastWet=l.modeFromWet=0;
+        l.random=0x12345678u;l.widthRandom=0x9E3779B9u;
     }
     s.noteCurrent=s.noteTarget;s.clock=0;s.modeFade=1.0;
     s.activeMode=static_cast<int>(std::round(s.p[Mode]));
@@ -458,6 +458,9 @@ void Shifter::process(const float* inL,const float* inR,float* outL,float* outR,
                 l.lfo=wrap(l.lfo);l.randomFrom=l.randomTo;
                 l.random^=l.random<<13;l.random^=l.random>>17;l.random^=l.random<<5;
                 l.randomTo=2.0*static_cast<double>(l.random)/4294967295.0-1.0;
+                l.widthRandomFrom=l.widthRandomTo;
+                l.widthRandom^=l.widthRandom<<13;l.widthRandom^=l.widthRandom>>17;l.widthRandom^=l.widthRandom<<5;
+                l.widthRandomTo=2.0*static_cast<double>(l.widthRandom)/4294967295.0-1.0;
             }
             double phase=wrap(l.lfo+(p[LfoSync]>=0.5?p[Offset]/360.0:0.0)+(channel==1 && p[StereoMode]<0.5?p[Phase]/360.0:0.0));
             const double duty=p[Duty]/100.0;
@@ -476,7 +479,8 @@ void Shifter::process(const float* inL,const float* inR,float* outL,float* outR,
                 if(channel==0)leftRandom=modulation;
                 else if(p[StereoMode]>=1.5){
                     const double w=p[Width]/100.0;
-                    modulation=leftRandom*(1.0-w)+modulation*w;
+                    const double indep=shape==8?l.widthRandomFrom+(l.widthRandomTo-l.widthRandomFrom)*phase:l.widthRandomTo;
+                    modulation=leftRandom*(1.0-w)+indep*w;
                 }
             }
             const double target=std::abs(input);
