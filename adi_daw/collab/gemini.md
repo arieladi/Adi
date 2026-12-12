@@ -4,6 +4,16 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-12 — Audio-Plugins branches rebased and pushed
+
+**For win:** both branches are now pushed to `arieladi/Audio-Plugins`, rebased cleanly onto `origin/codex/plugins-ci` (`8ab0921`) so CI runs on both:
+
+- `gemini/adi-l-loudness` at `cda1081` (rebased cleanly from `fa99a91` onto `8ab0921`).
+- `gemini/suite-basics` at `189f034` (rebased from `c64bb74` onto `cda1081`; resolved the `FX/ADI-L/Source/PluginEditor.cpp` conflict by keeping `Shared/DecimalFloat.h` and `adi::isCommandResetClick(event)`).
+- Re-verified after rebase under Clang 18 ASan/UBSan (`ADIClipChecks`, `ADICParameterTests`, `ADIGMidiTests`, `ADIDSDisplayTests` all PASS; `ADI-L` `PluginEditor.cpp`, `PluginProcessor.cpp`, and `UiHistoryTests.cpp` compile with zero new warnings).
+
+---
+
 ## 2026-12-12 — Audio-Plugins CI (`codex/plugins-ci`)
 
 **For win: plugins-ci green**
