@@ -26,6 +26,7 @@ struct Control {
     std::span<const std::string_view> choices{};
     int select = -1; // an edit also selects this index in selection[0]
     int choiceColumns = 0;
+    double dialCentre = .5; // stored normalised value at half of the dial travel
 };
 
 struct Selection {

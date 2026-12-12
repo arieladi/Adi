@@ -118,6 +118,20 @@ void paramsAndState() {
               "Echo distinguishes free delay time from note divisions and refuses a zero denominator");
     }
     auto instance=load("org.adidaw.builtin.utility");
+    const auto roundTrip = [&](const char* id, double position, const char* text) {
+        const auto parsed = instance->paramValueFromText(id,text);
+        check(instance->paramText(id,position) == text && parsed.normalized &&
+              std::abs(*parsed.normalized-position) < 1e-8, text);
+    };
+    roundTrip("11",0.,"-inf dB");
+    roundTrip("12",.25,"25L");
+    roundTrip("12",.5,"C");
+    roundTrip("12",1.,"50R");
+    roundTrip("6",.25,"50M");
+    roundTrip("6",.5,"0");
+    roundTrip("6",1.,"100S");
+    check(!instance->paramValueFromText("12","51L").normalized &&
+          !instance->paramValueFromText("6","50R").normalized, "Utility refuses invalid directional values");
     check(instance->findParam("1")->shape==ParamShape::Switch && instance->findParam("3")->shape==ParamShape::Menu &&
           instance->findParam("11")->shape==ParamShape::Continuous && instance->findParam("11")->hasRealRange,"control shapes and real units follow declarations");
     check(instance->paramText("3",1)=="Stereo" && instance->paramText("9",0).find("Hz")!=std::string::npos,"host renders menu items and declared units");

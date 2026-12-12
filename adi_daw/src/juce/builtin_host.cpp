@@ -150,6 +150,15 @@ public:
     std::string paramText(const std::string& id,double value)const override {
         const auto index=findIndex(id);if(index==descriptors_.size() || !std::isfinite(value))return {};
         const auto& declaration=declarations_.params[index];const double real=natural(declaration,value);
+        if (info_.uid == "org.adidaw.builtin.utility") {
+            if (id == "11" && real <= -120) return "-inf dB";
+            if (id == "12" || id == "6") {
+                const bool pan = id == "12";
+                const auto amount = std::lround(pan ? real * .5 : real);
+                if (!amount) return pan ? "C" : "0";
+                return std::to_string(std::abs(amount)) + (pan ? (amount < 0 ? "L" : "R") : (amount < 0 ? "M" : "S"));
+            }
+        }
         if (echoNoteTime(info_, declaration)) {
             if (auto division = echoNoteFraction(real); !division.empty())
                 return division;
@@ -165,6 +174,21 @@ public:
         if (index == descriptors_.size())
             return {};
         const auto& declaration = declarations_.params[index];
+        if (info_.uid == "org.adidaw.builtin.utility") {
+            if (id == "11" && (text == "-inf dB" || text == "-inf")) return {true, 0.};
+            if (id == "12" && text == "C") return {true, .5};
+            if ((id == "12" || id == "6") && !text.empty()) {
+                const bool pan = id == "12";
+                const char suffix = text.back();
+                const bool negative = suffix == (pan ? 'L' : 'M');
+                if (negative || suffix == (pan ? 'R' : 'S')) {
+                    const auto amount = parameterNumber(std::string_view(text).substr(0, text.size()-1), {});
+                    if (!amount || *amount < 0 || *amount > (pan ? 50 : 100)) return {true, std::nullopt};
+                    const double real = *amount * (pan ? 2 : 1) * (negative ? -1 : 1);
+                    return {true, normalized(declaration, real)};
+                }
+            }
+        }
         const auto value = echoNoteTime(info_, declaration) ? echoNoteNumber(text)
                                                            : parameterNumber(text, declaration.unit);
         return {true, value ? std::optional{normalized(declaration, *value)} : std::nullopt};
