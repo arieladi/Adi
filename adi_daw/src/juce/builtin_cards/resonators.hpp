@@ -56,10 +56,15 @@ inline bool resonatorControlEnabled(std::string_view id, const DevicePanelData &
 }
 
 inline juce::String resonatorValueText(std::string_view id, const DevicePanelData &data, const Selection &) {
-    if (id != "8") return {};
+    int note = static_cast<int>(std::lround(92. * value(data, "8", 48. / 92.)));
+    if (id != "8") {
+        if (id != "13" && id != "17" && id != "21" && id != "25") return {};
+        note += static_cast<int>(std::lround(48. * value(data, id, .5))) - 24;
+    }
     constexpr std::array<const char *, 12> notes{"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
-    const auto note = static_cast<int>(std::clamp(std::round(72. * value(data, id, 2. / 3.)), 0., 72.));
-    return juce::String(notes[static_cast<std::size_t>(note % 12)]) + juce::String(note / 12 - 2);
+    // Offset by two octaves so negative transpositions use floor division.
+    const auto shifted = std::clamp(note, -24, 116) + 24;
+    return juce::String(notes[static_cast<std::size_t>(shifted % 12)]) + juce::String(shifted / 12 - 4);
 }
 
 inline void drawResonatorGroups(juce::Graphics &graphics, juce::Rectangle<float> bounds,

@@ -28942,6 +28942,20 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
 }
 void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
+    const auto *resonators = builtin_card::profileFor("org.adidaw.builtin.resonators");
+    DevicePanelData notes;
+    notes.records = {{.id = "8", .name = "Note", .playing = 1., .text = {}},
+                     {.id = "13", .name = "Pitch2", .playing = 0., .text = {}},
+                     {.id = "17", .name = "Pitch3", .playing = .25, .text = {}},
+                     {.id = "21", .name = "Pitch4", .playing = .5, .text = {}},
+                     {.id = "25", .name = "Pitch5", .playing = 1., .text = {}}};
+    if (resonators && resonators->sliderText) {
+        const auto note = [&](std::string_view id) { return resonators->sliderText(id, notes, {}); };
+        check(note("8") == "G#5" && note("13") == "G#3" && note("17") == "G#4" &&
+                  note("21") == "G#5" && note("25") == "G#7", "Resonators: II-V show the resulting notes");
+        notes.records.front().playing = 0.;
+        check(note("13") == "C-4", "Resonators: transposition can reach below the root range");
+    } else check(false, "Resonators: note readout installed");
     auto document = ProjectDocument::open(dir / "builtin-panel.adi", true, {}, error);
     check(document != nullptr, "SC-454: a project for the Device View");
     if (!document) return;

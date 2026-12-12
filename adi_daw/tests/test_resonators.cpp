@@ -261,8 +261,57 @@ void upstream() {
     }
     check(match, "integer comb echoes match Surge read-feedback-softclip-write recurrence");
 }
+void liveControls() {
+    R root;
+    setup(root);
+    root.set(R::Note, 92);
+    std::vector<float> signal = tone(440, .01);
+    signal.resize(512);
+    (void)render(root, signal);
+    check(std::abs(root.frequency(0) - 440 * std::exp2(23. / 12)) < 1.e-6,
+          "Note reaches G#5");
+    for (auto fine : {R::Fine1, R::Fine2, R::Fine3, R::Fine4, R::Fine5}) {
+        R tuned;
+        setup(tuned);
+        tuned.set(fine, 100);
+        (void)render(tuned, signal);
+        const auto voice = fine == R::Fine1 ? 0u : 1u + static_cast<unsigned>(fine - R::Fine2) / 4u;
+        const auto upper = tuned.frequency(voice);
+        tuned.set(fine, -100);
+        (void)render(tuned, signal);
+        check(std::abs(1200 * std::log2(upper / tuned.frequency(voice)) - 100.) < 1.e-6,
+              "each Fine control spans -50 to +50 cents");
+    }
+    R wide;
+    setup(wide);
+    wide.set(R::On1, 0);
+    wide.set(R::On2, 1);
+    wide.set(R::Width, 200);
+    std::vector<float> l(512), r(512);
+    wide.process(signal.data(), nullptr, l.data(), r.data(), signal.size());
+    check(energy(l) > 0 && energy(r) == 0, "Width stops at 100 percent");
+    for (auto param : {R::Note, R::Frequency, R::Decay, R::Gain, R::Gain1}) {
+        R running;
+        setup(running);
+        running.set(R::FilterOn, 1);
+        (void)render(running, signal);
+        auto changed = running;
+        const double value = param == R::Note ? 57 : param == R::Frequency ? 100 : param == R::Decay ? .05 : 12;
+        changed.set(param, value);
+        auto partitioned = changed;
+        signal[0] = .05f; // excite the filter on the very first automated sample
+        const auto ref = render(running, signal);
+        const auto moved = render(changed, signal);
+        // Frequency and feedback first reach the output after a comb delay.
+        const std::size_t first = param == R::Frequency || param == R::Decay ? 108 : 0;
+        check(ref[first] == moved[first] && ref != moved,
+              "automation starts at the old setting, including changes heard through the delay");
+        check(render(partitioned, signal, 19) == moved, "automation ramps span audio blocks");
+    }
+}
 } // namespace
 int main() {
+    liveControls();
     measurements();
     routing();
     partitions();

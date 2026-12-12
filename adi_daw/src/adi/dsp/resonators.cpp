@@ -99,6 +99,7 @@ void Resonators::prepare(double sampleRate) {
             l.lowpass = 0;
         }
     input_ = {};
+    started_ = false;
     prepared_ = true;
     dirty_ = true;
     update();
@@ -107,11 +108,11 @@ void Resonators::set(Param id, double value) noexcept {
     if (id < 0 || id >= Count || !std::isfinite(value))
         return;
     static constexpr std::array<double, Count> lo = {
-        0, 0,   20,   0,   0.05, 0,   0,    0,   -100, 0,   -60,  0,   -24, -100, -60,
-        0, -24, -100, -60, 0,    -24, -100, -60, 0,    -24, -100, -60, 0,   -60,  0};
+        0, 0,   20,   0,   0.05, 0,   0,    0,   -50, 0,   -60,  0,   -24, -50, -60,
+        0, -24, -50, -60, 0,    -24, -50, -60, 0,    -24, -50, -60, 0,   -60,  0};
     static constexpr std::array<double, Count> hi = {
-        1, 3,  20000, 1,  20, 1,  100, 72, 100, 1,  12,  1,  24,  100, 12,
-        1, 24, 100,   12, 1,  24, 100, 12, 1,   24, 100, 12, 200, 24,  100};
+        1, 3, 20000, 1, 20, 1, 100, 92, 50, 1, 12, 1, 24, 50, 12,
+        1, 24, 50, 12, 1, 24, 50, 12, 1, 24, 50, 12, 100, 24, 100};
     p_[id] = std::clamp(value, lo[id], hi[id]);
     dirty_ = true;
 }
@@ -155,10 +156,10 @@ void Resonators::update() noexcept {
         const double omega = 2 * pi * v.hz / sr_;
         const double phaseDelay =
             std::atan2((1 - alpha) * std::sin(omega), 1 - (1 - alpha) * std::cos(omega)) / omega;
-        v.delay = std::clamp(period - phaseDelay, 2., sr_ / 2);
-        v.g = (p_[Mode] >= .5 ? -1 : 1) * std::pow(.001, period / (sr_ * v.seconds));
-        v.alpha = alpha;
-        v.gain = db(p_[gain[i]]);
+        v.target.delay = std::clamp(period - phaseDelay, 2., sr_ / 2);
+        v.target.g = (p_[Mode] >= .5 ? -1 : 1) * std::pow(.001, period / (sr_ * v.seconds));
+        v.target.alpha = alpha;
+        v.target.gain = db(p_[gain[i]]);
         v.enabled = p_[on[i]] >= .5;
     }
     const double omega = 2 * pi * std::min(p_[Frequency], sr_ * .45) / sr_, cs = std::cos(omega),
@@ -186,17 +187,39 @@ void Resonators::update() noexcept {
         b2 = 1;
         break;
     }
-    for (auto &f : input_) {
-        f.b0 = b0 / den;
-        f.b1 = b1 / den;
-        f.b2 = b2 / den;
-        f.a1 = -2 * cs / den;
-        f.a2 = (1 - a) / den;
+    filterTarget_ = {b0 / den, b1 / den, b2 / den, -2 * cs / den, (1 - a) / den};
+    gainTarget_ = db(p_[Gain]);
+    widthTarget_ = p_[Width] * .01;
+    rampLeft_ = started_ ? static_cast<int>(sr_ * .005) : 0;
+    if (!started_) {
+        for (auto &voice : voices_) voice.current = voice.target;
+        input_.fill(filterTarget_);
+        gain_ = gainTarget_;
+        width_ = widthTarget_;
     }
+}
+void Resonators::advanceRamp() noexcept {
+    const double fraction = 1. / rampLeft_--;
+    const auto move = [fraction](double &value, double target) { value += (target - value) * fraction; };
+    for (auto &v : voices_) {
+        move(v.current.delay, v.target.delay);
+        move(v.current.g, v.target.g);
+        move(v.current.alpha, v.target.alpha);
+        move(v.current.gain, v.target.gain);
+    }
+    for (auto &filter : input_) {
+        move(filter.b0, filterTarget_.b0);
+        move(filter.b1, filterTarget_.b1);
+        move(filter.b2, filterTarget_.b2);
+        move(filter.a1, filterTarget_.a1);
+        move(filter.a2, filterTarget_.a2);
+    }
+    move(gain_, gainTarget_);
+    move(width_, widthTarget_);
 }
 double Resonators::sample(Voice &v, Lane &l, double input) noexcept {
     const auto size = l.line.size();
-    double read = static_cast<double>(l.write) - v.delay;
+    double read = static_cast<double>(l.write) - v.current.delay;
     if (read < 0)
         read += static_cast<double>(size);
     const auto index = static_cast<std::size_t>(read);
@@ -206,17 +229,17 @@ double Resonators::sample(Voice &v, Lane &l, double input) noexcept {
     const double delayed =
         b + .5 * fraction *
                 (c - a + fraction * (2 * a - 5 * b + 4 * c - d + fraction * (3 * (b - c) + d - a)));
-    l.lowpass += v.alpha * (delayed - l.lowpass);
+    l.lowpass += v.current.alpha * (delayed - l.lowpass);
     if (std::abs(l.lowpass) < 1e-30) {
         l.lowpass = 0;
     }
     // COMBquad: d=softclip(in+DBRead*feedback), write d, return wet DBRead.
-    double value = softclip(input + v.g * l.lowpass);
+    double value = softclip(input + v.current.g * l.lowpass);
     if (std::abs(value) < 1e-30)
         value = 0;
     l.line[l.write] = value;
     l.write = (l.write + 1) % size;
-    return delayed * v.gain;
+    return delayed * v.current.gain;
 }
 void Resonators::process(const float *left, const float *right, float *outLeft, float *outRight,
                          std::size_t frames) noexcept {
@@ -228,7 +251,8 @@ void Resonators::process(const float *left, const float *right, float *outLeft, 
         }
         return;
     }
-    const double gain = db(p_[Gain]), mix = p_[Mix] * .01, width = p_[Width] * .01;
+    if (frames != 0) started_ = true;
+    const double mix = p_[Mix] * .01;
     for (std::size_t n = 0; n < frames; ++n) {
         const double dry[2] = {left ? left[n] : 0, right ? right[n] : 0};
         const double in[2] = {p_[FilterOn] >= .5 ? input_[0].tick(dry[0]) : dry[0],
@@ -244,9 +268,10 @@ void Resonators::process(const float *left, const float *right, float *outLeft, 
             const std::size_t c = (i - 1) % 2;
             sides[c] += sample(voices_[i], voices_[i].lanes[c], in[c]);
         }
-        const double mid = .5 * (sides[0] + sides[1]), side = .5 * (sides[0] - sides[1]) * width;
-        outLeft[n] = static_cast<float>(dry[0] * (1 - mix) + gain * mix * (root[0] + mid + side));
-        outRight[n] = static_cast<float>(dry[1] * (1 - mix) + gain * mix * (root[1] + mid - side));
+        const double mid = .5 * (sides[0] + sides[1]), side = .5 * (sides[0] - sides[1]) * width_;
+        outLeft[n] = static_cast<float>(dry[0] * (1 - mix) + gain_ * mix * (root[0] + mid + side));
+        outRight[n] = static_cast<float>(dry[1] * (1 - mix) + gain_ * mix * (root[1] + mid - side));
+        if (rampLeft_ > 0) advanceRamp();
     }
 }
 } // namespace adi::dsp

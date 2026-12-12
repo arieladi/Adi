@@ -85,6 +85,7 @@ bool read(const Payload& state, const std::vector<PdParamDecl>& declarations,
     const auto& params = state.at("params");
     const Payload* real = state.contains("real") && state.at("real").is_object() ? &state.at("real") : nullptr;
     const Payload* units = state.contains("units") && state.at("units").is_object() ? &state.at("units") : nullptr;
+    const bool legacyResonators = !real && state.contains("uid") && state.at("uid") == "org.adidaw.builtin.resonators";
     for (std::size_t i = 0; i < declarations.size(); ++i) {
         const auto& declaration = declarations[i];
         const auto id = std::to_string(declaration.id);
@@ -105,7 +106,18 @@ bool read(const Payload& state, const std::vector<PdParamDecl>& declarations,
         if (!params.contains(id)) continue;
         const auto& p = params.at(id);
         if (!p.is_number()) return false;
-        const double position = p.get<double>();
+        double position = p.get<double>();
+        // Position-only Resonators presets used a 72-note span, +/-100 ct and 200% Width.
+        if (legacyResonators && position >= 0 && position <= 1) {
+            switch (declaration.id) {
+            case 8: position = normalized(declaration, std::round(72 * position)); break;
+            case 9: case 14: case 18: case 22: case 26:
+                position = normalized(declaration, 200 * position - 100);
+                break;
+            case 28: position = normalized(declaration, 200 * position); break;
+            default: break;
+            }
+        }
         if (!std::isfinite(position) || position < 0 || position > 1) return false;
         out.emplace_back(i, static_cast<float>(canonical(declaration, position)));
     }

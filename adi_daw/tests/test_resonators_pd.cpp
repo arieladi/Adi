@@ -98,6 +98,9 @@ void run() {
     text << f.rdbuf();
     const auto declarations = device::parsePdDeclarations(text.str());
     check(declarations.problems.empty(), "parameters parse cleanly");
+    check(declarations.params.size() == 30 && declarations.params[7].max == 92 &&
+              declarations.params[8].min == -50 && declarations.params[25].max == 50 &&
+              declarations.params[27].max == 100, "Pd declares Live Note, Fine and Width limits");
     engine.prepare(48000, 64);
     engine.bindParameters(declarations);
     engine.requestLatencyReport();

@@ -106,6 +106,18 @@ void testARangeChangeKeepsTheValue() {
           "a version-1 state with positions only keeps its positions (documented loss)");
 }
 
+void testResonatorsPositions() {
+    const auto resonators = declare("#N canvas 0 0 100 100 12;\n"
+        "#X obj 0 0 adi.param \\$0 8 0 92 48 MIDI int Note;\n"
+        "#X obj 0 0 adi.param \\$0 9 -50 50 0 ct lin Fine1;\n"
+        "#X obj 0 0 adi.param \\$0 28 0 100 100 % lin Width;\n");
+    Payload old = {{"uid", "org.adidaw.builtin.resonators"}, {"params", {{"8", 1.}, {"9", .625}, {"28", .75}}}};
+    std::vector<std::pair<std::size_t, float>> restored;
+    check(resonators.size() == 3 && bv::read(old, resonators, restored) &&
+              valueAfter(restored, resonators, 0) == 72 && valueAfter(restored, resonators, 1) == 25 &&
+              valueAfter(restored, resonators, 2) == 100, "old positions keep C4 and 25 cents, Width clamps to 100");
+}
+
 void testSetParamHonoursRealWhereItIsTrue() {
     std::printf("\n[DF-E37 c -- setParam honours a real value where the engine's real is the true one]\n");
     const auto after = declare(kAfter);
@@ -131,6 +143,7 @@ int main() {
     std::printf("adi_builtin_value_tests -- DF-E37 (c)\n");
     testARangeChangeKeepsTheValue();
     testSetParamHonoursRealWhereItIsTrue();
+    testResonatorsPositions();
     std::printf("\n%s -- %d checks, %d failure(s)\n", failures ? "FAILED" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }
