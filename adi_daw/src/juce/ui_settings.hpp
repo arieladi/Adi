@@ -82,15 +82,25 @@ class SettingsPageList final : public juce::Component {
     int scroll_ = 0;
 };
 // SC-651: Live 12's busy wheel beside Cancel on the Plug-Ins page while the plug-ins are scanned; it
-// turns only while it shows.
+// turns only while it shows, its window's closing and opening included.
 class SettingsSpinner final : public juce::Component, private juce::Timer {
   public:
     void paint(juce::Graphics &) override;
-    void visibilityChanged() override;
     bool turning() const { return isTimerRunning(); }
 
   private:
     void timerCallback() override;
+    void follow();
+    struct Watch final : juce::ComponentMovementWatcher {
+        explicit Watch(SettingsSpinner &s) : ComponentMovementWatcher(&s), spinner(s) {}
+        using ComponentMovementWatcher::componentMovedOrResized;
+        using ComponentMovementWatcher::componentVisibilityChanged;
+        void componentMovedOrResized(bool, bool) override {}
+        void componentPeerChanged() override { spinner.follow(); }
+        void componentVisibilityChanged() override { spinner.follow(); }
+        SettingsSpinner &spinner;
+    };
+    Watch watch_{*this};
     int step_ = 0;
 };
 // Live's Settings window (ADR-0203 d11, Master Reference V.1): the page chooser on the

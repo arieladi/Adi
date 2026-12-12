@@ -5848,6 +5848,20 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
         browser.setPluginScan(scan);
         check(browser.rows()[0].heading == "Scanning plug-ins: 12 of 150 files…",
               "SC-651: the Browser's line keeps its count; the plug-in's name is the Status Bar's");
+        {
+            // SC-651: choosing Plug-Ins during the scan says the Status Bar's own line, so the line goes on
+            // naming the plug-in being scanned.
+            ScanStatusLine statusLine;
+            const auto named = statusLine.next(scan, "").value_or("");
+            browser.choose(plugIns);
+            check(named == "Scanning plug-ins (13/150): VST3: Serum" && root.error() == named,
+                  "SC-651: choosing Plug-Ins during the scan says the Status Bar's line, naming the plug-in");
+            scan.completed = 13;
+            scan.current = "Massive";
+            browser.setPluginScan(scan);
+            check(statusLine.next(scan, root.error()).value_or("") == "Scanning plug-ins (14/150): VST3: Massive",
+                  "SC-651: and the Status Bar goes on naming the plug-in being scanned");
+        }
         scan.format.clear();
         scan.current.clear();
         scan.phase = PluginScan::Phase::Done;
@@ -40361,6 +40375,11 @@ void settingsPluginScan(const std::filesystem::path &dir) {
     settings::AppSettings settings(appdata::App::Daw, dir / "settings-plugin-scan.json");
     SettingsPanel panel(settings);
     panel.setSize(560, 680);
+    UiPeerRoot host; // the spinner turns only while it shows
+    host.setSize(560, 680);
+    host.addAndMakeVisible(panel);
+    host.setVisible(true);
+    host.addToDesktop(0);
     int rescans = 0, cancels = 0;
     std::string refusal;
     panel.onRescanPlugins = [&] {
@@ -40394,6 +40413,26 @@ void settingsPluginScan(const std::filesystem::path &dir) {
               panel.cancelPluginScan.isEnabled() && panel.pluginScanSpinner.isVisible() &&
               panel.pluginScanSpinner.turning() && pluginRows(false) && !panel.defaults.isEnabled(),
           "SC-651: while the plug-ins scan, a spinner and Cancel stand in Rescan's place and the page is greyed");
+    host.setVisible(false);
+    check(panel.pluginScanSpinner.isVisible() && !panel.pluginScanSpinner.turning(),
+          "SC-651: with its window closed the spinner stops turning");
+    host.setVisible(true);
+    check(panel.pluginScanSpinner.turning(), "SC-651: and turns again when the window shows");
+    {
+        SettingsPanel later(settings);
+        later.setSize(560, 680);
+        later.onCancelPluginScan = [] {};
+        later.showPage("Plug-Ins");
+        later.setPluginScanning(true);
+        UiPeerRoot laterHost;
+        laterHost.setSize(560, 680);
+        laterHost.addAndMakeVisible(later);
+        check(later.pluginScanSpinner.isVisible() && !later.pluginScanSpinner.turning(),
+              "SC-651: a window made during the scan does not turn its spinner before it shows");
+        laterHost.setVisible(true);
+        laterHost.addToDesktop(0);
+        check(later.pluginScanSpinner.turning(), "SC-651: and turns it once it shows");
+    }
     panel.cancelPluginScan.onClick();
     check(cancels == 1, "SC-651: Cancel asks the scan to stop, once");
     panel.showPage("Audio");

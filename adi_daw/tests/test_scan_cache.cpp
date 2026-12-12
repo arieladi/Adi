@@ -877,9 +877,29 @@ void parallelProbeGate(const fs::path& self) {
     }
 }
 
+// SC-651: the count and the name of the candidate probed next change together. When the next name is
+// asked for, the count still pairs with the name before it, never the new count with the old name.
+void progressNamesWithCount(const fs::path& self) {
+    Fixture f(self);
+    BatchProgress progress;
+    f.config.progress = &progress;
+    f.config.workers = 1;
+    bool paired = true;
+    const auto name = [&](std::size_t i) {
+        if (i > 0)
+            paired = paired && progress.seen() == std::pair<std::size_t, std::string>(i - 1, "named-" + std::to_string(i - 1));
+        return "named-" + std::to_string(i);
+    };
+    const auto probe = [](Scanner&, std::size_t) { return Result{}; };
+    const auto visit = [](std::size_t, const Result&) { return true; };
+    const auto completed = scan::detail::visitProbes(3, f.config, probe, visit, f.error, nullptr, name);
+    check(completed && paired && progress.seen() == std::pair<std::size_t, std::string>(3, "named-2"),
+          "SC-651: the count and the next candidate's name are published together");
+}
+
 int entry(const std::vector<std::string>& args) {
     if(args.size()==4 && args[1]=="--scan")return helper(args);
-    try {const auto self=fs::absolute(native(args[0]));reuseAndChanges(self);refreshMetadata(self);refreshSafety(self);refreshStrikes(self);rescanLiftsBlocks(self);validationAndRaces(self);readOnlyWarmSuccess(self);warmRowRecheck(self);stampsAndTransaction(self);migration(self);helperIdentity(self);uncacheableBundle(self);negativeCache(self);strikesAndAbandonment(self);infrastructureFailures(self);retryAliases(self);failureTransactions(self);waitsForRegistryWriter(self);parallelProbeGate(self);}
+    try {const auto self=fs::absolute(native(args[0]));reuseAndChanges(self);refreshMetadata(self);refreshSafety(self);refreshStrikes(self);rescanLiftsBlocks(self);validationAndRaces(self);readOnlyWarmSuccess(self);warmRowRecheck(self);stampsAndTransaction(self);migration(self);helperIdentity(self);uncacheableBundle(self);negativeCache(self);strikesAndAbandonment(self);infrastructureFailures(self);retryAliases(self);failureTransactions(self);waitsForRegistryWriter(self);parallelProbeGate(self);progressNamesWithCount(self);}
     catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;
 }

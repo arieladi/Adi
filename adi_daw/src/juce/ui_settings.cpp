@@ -665,11 +665,11 @@ void SettingsSpinner::paint(juce::Graphics &g) {
     g.setColour(look::textDim);
     g.strokePath(arc, juce::PathStrokeType(1.5f));
 }
-void SettingsSpinner::visibilityChanged() {
-    if (isVisible())
-        startTimerHz(12);
-    else
+void SettingsSpinner::follow() {
+    if (!isShowing())
         stopTimer();
+    else if (!isTimerRunning())
+        startTimerHz(12);
 }
 void SettingsSpinner::timerCallback() {
     step_ = (step_ + 1) % 8;
