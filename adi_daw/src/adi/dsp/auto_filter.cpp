@@ -13,7 +13,7 @@ void flush(double &v) noexcept {
     }
 }
 } // namespace
-void AutoFilter::prepare(double rate) {
+void AutoFilterPath::prepare(double rate) {
     rate_ = std::isfinite(rate) ? std::clamp(rate, 8000., 384000.) : 48000.;
     p_ = target_;
     smooth_ = std::exp(-1. / (.005 * rate_));
@@ -24,11 +24,11 @@ void AutoFilter::prepare(double rate) {
         s.comb.assign(static_cast<std::size_t>(std::ceil(rate_ / 20)) + 4, 0);
     }
 }
-void AutoFilter::tempo(double bpm) noexcept {
+void AutoFilterPath::tempo(double bpm) noexcept {
     if (std::isfinite(bpm))
         bpm_ = std::clamp(bpm, 20., 999.);
 }
-void AutoFilter::set(Param id, double v) noexcept {
+void AutoFilterPath::set(Param id, double v) noexcept {
     const auto n = static_cast<std::size_t>(id);
     if (n >= p_.size() || !std::isfinite(v))
         return;
@@ -65,14 +65,14 @@ void AutoFilter::set(Param id, double v) noexcept {
     }
     target_[n] = v;
 }
-double AutoFilter::random(std::uint64_t n) noexcept {
+double AutoFilterPath::random(std::uint64_t n) noexcept {
     n += 0x9e3779b97f4a7c15ULL;
     n = (n ^ (n >> 30)) * 0xbf58476d1ce4e5b9ULL;
     n = (n ^ (n >> 27)) * 0x94d049bb133111ebULL;
     n ^= n >> 31;
     return static_cast<double>(n >> 11) * (2. / 9007199254740992.) - 1;
 }
-double AutoFilter::lfo(Lane &s, std::size_t channel) noexcept {
+double AutoFilterPath::lfo(Lane &s, std::size_t channel) noexcept {
     const int wave = static_cast<int>(p_[LfoWave]);
     double hz = p_[LfoMode] == 0   ? p_[LfoRate]
                 : p_[LfoMode] == 1 ? 1 / p_[LfoRate]
@@ -132,7 +132,7 @@ double AutoFilter::lfo(Lane &s, std::size_t channel) noexcept {
     }
     return value;
 }
-double AutoFilter::filter(Lane &s, double x, double freq, double modulation) noexcept {
+double AutoFilterPath::filter(Lane &s, double x, double freq, double modulation) noexcept {
     constexpr int poles[]{1, 2, 0, 3}; // old algorithm indices for 12/24 and legacy 6/48
     const int type = static_cast<int>(p_[Type]), slope = poles[static_cast<int>(p_[Slope])],
               circuit = static_cast<int>(p_[Circuit]);
@@ -159,7 +159,10 @@ double AutoFilter::filter(Lane &s, double x, double freq, double modulation) noe
                    b = (a + s.comb.size() - 1) % s.comb.size();
         const double delayed = s.comb[a] * (1 - fraction) + s.comb[b] * fraction,
                      polarity = 1 - 2 * m;
-        const double w = x + delayed * .95 * res * polarity;
+        // Avoid recording an abrupt start into the comb, which would
+        // click one full period after the type change.
+        s.combFade = std::min(1., s.combFade + 1 / (.005 * rate_));
+        const double w = x * s.combFade + delayed * .95 * res * polarity;
         s.comb[s.write] = std::abs(w) < 1e-30 ? 0 : w; // -600 dB tail floor
         s.write = (s.write + 1) % s.comb.size();
         return .5 * (x + polarity * delayed);
@@ -278,7 +281,7 @@ double AutoFilter::filter(Lane &s, double x, double freq, double modulation) noe
     s.feedback = y;
     return y;
 }
-void AutoFilter::process(const float *l, const float *r, float *ol, float *orr, std::size_t n,
+void AutoFilterPath::process(const float *l, const float *r, float *ol, float *orr, std::size_t n,
                          const float *scLeft, const float *scRight) noexcept {
     for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t p = 0; p < p_.size(); ++p) {
@@ -384,7 +387,7 @@ void AutoFilter::process(const float *l, const float *r, float *ol, float *orr, 
         }
     }
 }
-void AutoFilter::settle() noexcept {
+void AutoFilterPath::settle() noexcept {
     // The vendored filter states settle on exact 0 (a found defect: flushed
     // at the end of each block, they made the output depend on the host's
     // block size).

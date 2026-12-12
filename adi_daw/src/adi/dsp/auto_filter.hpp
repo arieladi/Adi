@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "control_fade.hpp"
 #include "surge_auto_filters.hpp"
 #include "surge_eq_coefficients.hpp"
 #include <array>
@@ -7,7 +8,7 @@
 #include <cstdint>
 #include <vector>
 namespace adi::dsp {
-class AutoFilter {
+class AutoFilterPath {
   public:
     enum Param {
         Type,
@@ -64,6 +65,18 @@ class AutoFilter {
     void process(const float *, const float *, float *, float *, std::size_t,
                  const float *scLeft = nullptr, const float *scRight = nullptr) noexcept;
 
+  protected:
+    void beginTransition(const AutoFilterPath& old) noexcept {
+        for (auto& lane : lane_) {
+            if (p_[Type] == double(Comb) && old.p_[Type] != double(Comb)) lane.combFade = 0;
+            if (target_[SCFrequency] != old.target_[SCFrequency] || p_[SCType] != old.p_[SCType])
+                lane.sc1 = lane.sc2 = 0;
+        }
+        p_[Morph] = target_[Morph];
+        p_[Pitch] = target_[Pitch];
+        p_[SCFrequency] = target_[SCFrequency];
+    }
+
   private:
     struct Lane {
         std::array<surge_auto::SVF, 4> svf;
@@ -71,7 +84,7 @@ class AutoFilter {
         std::array<surge_auto::Ladder, 2> ladder;
         std::vector<double> comb;
         std::size_t write = 0;
-        double phase = 0, env = 0, envHeld = 0, holdPeak = 0, holdSamples = 0, quantLfo = 0,
+        double combFade = 1, phase = 0, env = 0, envHeld = 0, holdPeak = 0, holdSamples = 0, quantLfo = 0,
                randomSmooth = 0, lastLfoSlot = -1, lastEnvSlot = -1, holdPhase = 1, held = 0,
                feedback = 0, onePole = 0, onePoleBand = 0, sc1 = 0, sc2 = 0;
     };
@@ -93,4 +106,5 @@ class AutoFilter {
     double lfo(Lane &, std::size_t) noexcept;
     double filter(Lane &, double, double, double) noexcept;
 };
+class AutoFilter : public ControlFade<AutoFilterPath> {};
 } // namespace adi::dsp

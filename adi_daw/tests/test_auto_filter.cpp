@@ -406,7 +406,18 @@ void liveDefaultParity() {
     check(at == 2 && std::abs(r[at] - 0.2942240834) < 1e-3, "Live 12.4 default: impulse peak at +2, 0.2942");
 }
 } // namespace
+#include "control_sweep.hpp"
 int main() {
+    adi::test::sweepControls<C>("AutoFilter.pd", [](C& d, C::Param p, std::size_t& warm, std::size_t& watch) {
+        if (p != C::Frequency) d.set(C::Frequency, 300);
+        if (p == C::Circuit || p == C::Clip) d.set(C::Drive, 80);
+        if (p == C::Pitch || p == C::Formant) d.set(C::Type, C::Vowel);
+        if (p == C::Morph) d.set(C::Type, C::MorphFilter);
+        if (p >= C::SCMix) d.set(C::External, 1);
+        if (p >= C::SCFilter) d.set(C::SCListen, 1);
+        if (p >= C::SCType) d.set(C::SCFilter, 1);
+        if (p >= C::LfoRate && p <= C::LfoSH) d.set(C::LfoAmount, 20);
+    }, check);
     liveControls();
     measurements();
     liveDefaultParity();
