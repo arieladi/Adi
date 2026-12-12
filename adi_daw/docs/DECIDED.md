@@ -256,10 +256,12 @@ backlog; ADR-0064's six rules above apply to every item.
 
 - A clip selected as a clip is its own colour, brighter, with a thin bright outline (sheet fades-1); a time selection over a clip keeps the selection colour behind its contents. ADR-0281 d1 (his answer). State: built.
 
-- After a clip is selected Play starts as Live's does: the title bar selects the whole clip and Play starts at its start; a click inside starts there. ADR-0280 d6. State: planned (SC-508).
+- A clip is picked as a clip, and dragged, by its title bar or the top of its body: the taller of the bar and about 18 % of the clip (his "15-20% of the top"), always leaving room below for a time selection; in Automation Mode and on a clip showing its volume curve, only the bar. ADR-0285 d4 (adds to ADR-0280 d6, ADR-0281 d1). State: built (#870, #874).
+
+- After a clip is selected Play starts as Live's does: a clip picked as a whole (by its title bar or the top of its body) plays from its start; a click lower in the clip starts there. ADR-0280 d6, ADR-0285 d4. State: built (#870, #874; SC-508).
 
 - Clips are drawn as Live 12 draws them. ADR-0245 d7. State: built.
-- A click in a clip's body places the insert marker. ADR-0258 d12. State: built.
+- A click in a clip's body places the insert marker, below the top of the body that picks the clip. ADR-0258 d12 as narrowed by ADR-0285 d4. State: built.
 - Moving or pasting a clip over another replaces the covered material, as Live. ADR-0217 d1. State: built.
 - Delete Overlaps: with it off, a clip moved onto another keeps the overlap. ADR-0255 d9. State: deferred (DF-E17).
 - Paste refuses a MIDI clip on an audio track and an audio clip on a MIDI track, as Live. ADR-0255 d7. State: built.
@@ -270,6 +272,8 @@ backlog; ADR-0064's six rules above apply to every item.
 - Slip the audio inside a clip without moving its edges, with Live's modifier (Ctrl+Shift-drag; Shift+Option on macOS), unwarped audio included. ADR-0115 d2 as amended by ADR-0217. State: planned (ED-05).
 - Ripple editing is one visible switch: Off, Per track, All tracks. ADR-0217 d4. State: planned (ED-07).
 - Live 12's navigation and zoom gestures are the checklist. ADR-0129. State: planned (ED rows); pinch zoom in the Note Editor planned (SC-451).
+- Auto-zoom, as Bitwig 6: Shift+Z, or the button beside H and W, draws the selected track or automation lane at the zoom size and every other at its own height; resizing it sets the size for the next; kept with the window, no step of Undo; a switch he turns on, so ADR-0280 d4's "no automatic zoom" is not crossed (the seat's reading). It replaces Use Large Track Height, his button of 28 October. ADR-0285 d1. State: built (#870, #874).
+- No arrow over the lanes when more tracks lie below; the scroll bar shows it, as in Live. ADR-0285 d2 (replaces SC-91's sign). State: built (#870).
 - On macOS, Control and the scroll wheel zoom time at the pointer, like a pinch; Cmd and the wheel keep Live's zoom around the selection. ADR-0278 d13 (adds to ADR-0203 d7). State: in work (`basics/navigation-chain`; SC-490); a reading in Live owed (DF-W75).
 - Resetting a control is Live's: Delete or a double-click; Shift while dragging is a fixed finer resolution; a value is typed in the control's units; his addition: Ctrl+click on Windows and Cmd+click on macOS also reset, and on a Mac Ctrl+click stays the context menu. It holds for every value control. ADR-0278 d11. State: in work (`basics/navigation-chain`; SC-82, SC-289, SC-496).
 - The Overview gets edge handles, an addition built after parity. ADR-0129 d2. State: planned (PLAN §2, the table of P2 and P3 rulings).
@@ -320,11 +324,11 @@ backlog; ADR-0064's six rules above apply to every item.
 
 ## Session View
 
-- Three main views, each a window of its own: LIVE (Session View), ARRANGEMENT and MIX VIEW, with the same three cards at the top of all three, LIVE to the left of ARRANGEMENT; inside LIVE a card switches to the Cubase-style full mixer, and LIVE remembers the last one shown. Replaces ADR-0269 d2 and the main-window centre of the line below; win's reading, his to strike: Tab and F3 keep their jobs. ADR-0280 d1. State: deferred (DF-W76), after the plug-ins and the Mix View (ADR-0280 d2).
+- Three main views, each a window of its own: LIVE (Session View), ARRANGEMENT and MIX VIEW, with the same three cards at the top of all three, LIVE to the left of ARRANGEMENT; inside LIVE a card switches to the Cubase-style full mixer, and LIVE remembers the last one shown. Replaces ADR-0269 d2 (the two-button switch at the top right of the tracks) and the part of ADR-0273 d23 and ADR-0203 d6 that put Session View in the centre of the main window; win's reading, his to strike: Tab and F3 keep their jobs from ADR-0203 d6 and move between the LIVE and ARRANGEMENT windows. ADR-0280 d1. State: deferred (DF-W76), after the plug-ins and the Mix View (ADR-0280 d2).
 
-- Session View is back, inside ADI: it takes the centre of the main window in place of the Arrangement, switched as Live switches (Tab, and the switch at the top right), and detaches freely into a window of its own; F3 shows it. ADR-0101 d1, ADR-0117 §1, ADR-0203 d6, d10, ADR-0269 d2, ADR-0273 d23 (replace ADR-0037's removal). State: planned (TM-SV-05); in work (session window chain, held).
-- A Cubase-style MixConsole view sits inside the Session View, with its button. ADR-0101 d3, ADR-0117 §1, ADR-0273 d23. State: planned (TM-SV-05; its priority reads P3 in the plan and P2 elsewhere).
-- Its sheet is agreed for now and is redrawn with F3, the detaching and the MixConsole view. ADR-0269 d1, ADR-0273 d23. State: in work.
+- Session View is back, inside ADI, as the LIVE window of the line above; F3 shows it and Tab switches between it and the Arrangement, as Live's Tab does. ADR-0101 d1, ADR-0117 §1, ADR-0203 d6, d10, ADR-0273 d23 (replace ADR-0037's removal), amended by ADR-0280 d1. State: deferred (DF-W76) for the window; planned (TM-SV-05, whose text still puts it in the centre of the main window); in work (session window chain, held).
+- A Cubase-style MixConsole view sits inside the Session View; a card inside LIVE switches to it, and LIVE remembers which of the two was shown last. ADR-0101 d3, ADR-0117 §1, ADR-0273 d23, ADR-0280 d1 (a card in place of its button). State: deferred (DF-W76); planned (TM-SV-05; its priority reads P3 in the plan and P2 elsewhere).
+- Its sheet is agreed for now; win redraws it as the LIVE window's sheet, with F3 and the MixConsole view, before the LIVE window is built. ADR-0269 d1, ADR-0273 d23, ADR-0280 d1, d2. State: deferred (DF-W76).
 - Session clips mirror Live's scenes, slots and launch settings. ADR-0101 d2, ADR-0117 §2. State: in work (session seat).
 - Session View takes the next step of the stored format: minor 1.25, after the fade system's 1.24. ADR-0272 d8, ADR-0278 d9. State: in work (session seat, whose chain still numbers it 1.24 and renumbers when it comes up to main).
 - Session View is P2, with the crossfader. ADR-0203 d10. State: planned (TM-SV-01 to TM-SV-05, MX-15); the seats are already on it.
@@ -367,7 +371,8 @@ backlog; ADR-0064's six rules above apply to every item.
 - Reverb and Delay gain a Duck control, off by default. ADR-0254 d6. State: in work (suite S2 chain; DEV-33).
 - Multiband Dynamics keeps its strip for dragging band edges. ADR-0267 d5. State: planned (SC-455).
 - One Auto Filter cuts lows and highs at once (Low + High). ADR-0267 d6. State: planned (SC-480).
-- Shifter keeps Live's uncompensated latency. ADR-0247 d9. State: built.
+- Redux and Shifter are in ADI; each is to be measured against Live and matched to it, sound and behaviour first. Today Redux does not act as Live's, and Shifter's range does not work well. ADR-0169 d4, d5; ADR-0280 d7 (widens the parity lists of ADR-0267 to every device); his note with ADR-0283 d13. State: built (the two devices); deferred (DF-E119) and planned (SC-511, SC-512) for the measuring and matching.
+- Shifter reports its Pitch mode's half-Window delay, so compensation lines the track up, and changing Window changes the track's delay; Live's Shifter reports none, and that is not copied. ADR-0247 d9 as replaced by ADR-0283 d13. State: planned (SC-603).
 - Pd devices first, starting with Shifter, Redux, Delay and Reverb. ADR-0187 d1, ADR-0188 d8. State: built.
 - The vocoder is Live's one Vocoder and the frequency shifter is a mode of Shifter, both native devices. ADR-0062, ADR-0169 d4, ADR-0203 d8. State: built.
 - A native grid-locked volume shaper. ADR-0062. State: planned (DEV-31).
@@ -392,7 +397,7 @@ backlog; ADR-0064's six rules above apply to every item.
 
 - ADI-Vital and ADI-Surge become frozen snapshots owned by ADI, never synced upstream; the AI stays in ADI; a monthly bot checks and reports; after his effects, the Mix View and the rest of P1. ADR-0280 d9. State: deferred (DF-E120).
 
-- OneShot (Live's Simpler under ADI's name), Sampler, Redux, Shifter and Utility, as Live's. ADR-0169 d4, d5. State: built.
+- OneShot (Live's Simpler under ADI's name), Sampler and Utility, as Live's. ADR-0169 d4, d5. State: built.
 - OneShot and Sampler must be at least as good as Live's Simpler and Sampler. ADR-0272 d9. State: in work (OneShot and Sampler chains).
 - ADI-Shaper, OneShot and Sampler are measured feature by feature against their models before more is drawn or built. ADR-0267 d8. State: planned (SC-481 to SC-483).
 - OneShot is listed in the Browser's Instruments. ADR-0256 d2. State: built.
@@ -465,7 +470,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - No channel strip carries a button for a Mix View function. ADR-0243 d2. State: built.
 - The Mix View takes the whole window, with no Browser or Device View; only for the agent does the Browser's column slide in over it. ADR-0243 d4, ADR-0244 d10, ADR-0262 d3. State: deferred (DF-M47, DF-M49).
 - Its tool panels look like Pro-Q's instance list, the limiter like ADI-L. ADR-0243 d5. State: deferred (DF-M48).
-- STACK shows each track's own devices in an instance view with a fisheye zoom; its rows grow under the pointer as a lens, with a slider for how many show. ADR-0212 Q-B, ADR-0244 d11. State: built (STACK); deferred (DF-M50) for the lens.
+- STACK shows each track's own devices in an instance view, with a slider for how many rows fit; no row grows, moves or resizes under the pointer: ADR-0280 d4 withdraws the lens of ADR-0244 d11 (and, read so, ADR-0212 d2's fisheye, since nothing grows). ADR-0212 d2, ADR-0244 d11, ADR-0280 d4. State: built (STACK, the slider); deferred (DF-M50, DF-W77) for taking the lens out: main's STACK still enlarges the row under the pointer, its Auto Zoom on by default.
 - Every chain ends with a "+"; a plug-in is a chip that opens its editor; "Sounding now" is a snapshot filter. ADR-0244 d13 to d15. State: built.
 - Focus works on two or more channels with one main, and solos lead into it; Hear What Is Removed and Align Apply as the seat recommended. ADR-0244 d17, ADR-0248 d14, ADR-0247 d8. State: deferred (DF-M54).
 - Listening-only tools (the Limiter's Audition and Unity, the Clip's Delta and band Solo, and Hear Difference) are never saved or rendered; for the four named in ADR-0272 d7 this was the lead's own step, told to the director, not his word. ADR-0269 d3, ADR-0272 d7, ADR-0273 d21. State: built.
@@ -523,6 +528,7 @@ backlog; ADR-0064's six rules above apply to every item.
 ## Analysers and meters
 
 - The Info box's analyser has its own four-way switch, spectrogram by default. ADR-0244 d7, ADR-0257 d12. State: built.
+- A double-click on the Info box opens the analysers, never a single click; a single click starts the box's picture again (the building seat's reading, his to strike). ADR-0244 d7 as amended by ADR-0285 d3 (and SC-466's click). State: built (#870, #874); the analysers' own window planned (SC-466).
 - Analysers run on Main mostly, boxed in the Info box and on the Mix View's Analysers page, never as device-area tabs. ADR-0237 d5, ADR-0244 d7, d18. State: built.
 - The Analysers page shows all analysers, and one page each. ADR-0244 d18. State: built.
 - An analyser window follows the current channel and leads to the Mix View on that channel. ADR-0237 d9. State: built (in part); deferred (DF-M25).
@@ -574,15 +580,15 @@ backlog; ADR-0064's six rules above apply to every item.
 
 ## Suite plug-ins
 
-- The director's measurement clones (ADI-Q, ADI-L, ADI Still, ADI Prism) join the suite, and measurement clones are always welcome. ADR-0204 d1, d3. State: planned (DEV-26).
+- The director's own plug-ins, built from measurements under his names, join the suite, and plug-ins built from measurements are always welcome. ADR-0204 d1 named ADI-Q, ADI-L, ADI Still and ADI Prism; the ones built now are the eight of ADR-0278 d14, which leave ADI Prism out, and no entry says whether it still joins. ADR-0204 d1, d3, ADR-0278 d14. State: planned (DEV-26).
 - No reserved slots and no separate built-in ADI-Q or ADI-L on every channel. ADR-0212 d1 (replaces ADR-0204 d1's channel slots). State: deferred (DF-M26, removing the leftover code).
 - ADI-Clip is the clipper and ADI-C the compressor. ADR-0236 d5 (replaces ADR-0208 d2). State: built.
 - ADI Still stays an ordinary plug-in. ADR-0240 d4 (settles ADR-0237 d2). State: planned (DEV-26).
 - ADI-Shaper, a Pd multiband shaper measured against its reference, with a stage named "Sweep". ADR-0247 d5, d7, ADR-0248 d11. State: built.
 - ADI-Shaper is first measured against its model, feature by feature; it then takes the clones seat's curve editor into its chain and builds its pitch stage on the Shifter's kernel. ADR-0267 d8, ADR-0272 d9. State: in work (clones seat).
 - Other products' behaviour may be cloned; their names never ship. ADR-0093 d4. State: built.
-- After what is cooking lands, his eight stand-alone plug-ins are built as VST3 and CLAP from their sheets in his private plug-ins repository: ADI-Q, ADI-L, ADI-Clip, ADI-Still, ADI-C, ADI-DS, ADI-G, and ADI-View with ADI-View Send. ADR-0278 d14. State: in work (a session in the private repository).
-- ADI-View's own rules are recorded with its sheet in the private plug-ins repository; nothing in them changes ADI, whose Mix View Reference is a track of its own, not a side-chain. ADR-0278 d15. State: planned (the private repository's sheets).
+- After what is cooking lands, his eight stand-alone plug-ins are built as VST3 and CLAP from their sheets in the plug-ins' own repository, which is public since 6 December: ADI-Q, ADI-L, ADI-Clip, ADI-Still, ADI-C, ADI-DS, ADI-G, and ADI-View with ADI-View Send. Rebuilding the repositories no longer waits for them; it runs beside them. ADR-0278 d14 as amended by ADR-0284 d2, d8. State: in work (a session in the plug-ins' repository).
+- ADI-View's own rules are recorded with its sheet in the plug-ins' repository, not here; that repository is public since 6 December, and a sheet that does not yet pass ADR-0284 d4 stays in the old one until it does. Nothing in them changes ADI, whose Mix View Reference is a track of its own, not a side-chain. ADR-0278 d15, ADR-0284 d2, d3. State: planned (the plug-ins' repository's sheets).
 - The Airwindows keep list follows the director's five rules: 160 of 524. ADR-0170 rules 1 to 5. State: built.
 - Airwindows ships as eleven suites, the algorithm chosen inside, with a 5 ms crossfade and auto gain; the Consoles suite left for the mixer and the colour algorithms became the eleventh suite. ADR-0171 d1 to d5, ADR-0173 d1. State: built.
 - The eleven suites get a custom interface instead of host sliders. ADR-0171 d6; the seat that was to draw it was retired (ADR-0202). State: deferred (DF-W70).
@@ -739,7 +745,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - No second copy of the repository or of the lead's machine is made until the director says; later, to his own cloud storage. ADR-0274 d14. State: deferred (DF-R4).
 - All seven chains gathered on 28 November land behind the basics, one at a time, each after a full check: the engine seat's, the Mix View seat's and the window lane's gathered work, Session View's window, the agent's cards, the plug-in server and the suite's second wave; the agent's and the server's chains go back to their seats. ADR-0275 d13, ADR-0258 d20. State: in work (win's landing stacks; `collab/SEATS.md`).
 - The director's sentence on what ADI is goes into the README and the plan's principles: "A DAW whose entire project state is understandable and editable by both humans and machines, without giving either one a hidden mutation path." ADR-0275 d12. State: planned (PLAN Â§1.1); in work (README).
-- The source of the director's own plug-ins goes into a private repository of its own: source only, no build output, no installers, nothing of another maker's, nothing from his research folders; it was private until 6 December and is public since, in a repository made from a snapshot (ADR-0284 d2). DF-R4's second copy of everything else still waits for his word. ADR-0275 d14, ADR-0276 d3, ADR-0284 d2. State: in work (DF-R1, DF-R14); deferred (DF-R4) for the rest.
+- The source of the director's own plug-ins goes into a repository of its own: source only, no build output, no installers, nothing of another maker's, nothing from his research folders. It was private until 6 December and is public since: a new repository made from a snapshot and read before it was published, and what does not pass stays in the old one until it does. DF-R4's second copy of everything else still waits for his word. ADR-0275 d14 as amended by ADR-0276 d3 and ADR-0284 d2, d3. State: in work (DF-R1, DF-R14); deferred (DF-R4) for the rest.
 - The repositories are rebuilt because the director asked on 6 December: each built again from a snapshot with structured folders, correct names and what he does not want public left out; see "Repositories and publication". ADR-0276 d3 as amended by ADR-0284 d2, d3. State: in work (DF-R1).
 - The standing rule: Live's behaviour unless Live lacks the ability; additions are first-class; the director's deliberate deviations are named. ADR-0203 d1, d2, d12. State: planned (PLAN §1.1).
 - In the engine layer, ADI copies whichever DAW does it best, not Live by default. ADR-0205 d10. State: planned (PLAN §1.1).
@@ -747,7 +753,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - Behaviour matches the reference DAW one to one before additions; a step closes with his signed side-by-side session. ADR-0108 d1 to d5. State: planned (WTS-09).
 - The basics of the sanity check come first. ADR-0257 d1. State: in work.
 - After the pause: his plug-ins built and tested, then the Mix View's work, then the rest of P1 and the testing. ADR-0280 d2. State: in work (the plug-ins).
-- New features of ADI pause: what is cooking is finished and landed, then the director's eight plug-ins are built; rebuilding the repositories runs beside them since 6 December (ADR-0284 d8); win's reading, his to strike: a fix to a fault of the basics is not a new feature. ADR-0278 d14 (ADR-0276 d3 stands). State: in work (`collab/SEATS.md`).
+- New features of ADI pause: what is cooking is finished and landed, then the director's eight plug-ins are built; rebuilding the repositories runs beside them since 6 December; win's reading, his to strike: a fix to a fault of the basics is not a new feature. ADR-0278 d14 as amended by ADR-0284 d8. State: in work (`collab/SEATS.md`).
 - A lock on main: a GitHub ruleset refuses a merge while checks are red, for every account, his own included; it is switched on only once the gate check reports on every pull request, and the director makes the change. ADR-0278 d5. State: deferred (DF-R13).
 - The landing rules of 30 November: a landing pull request carries `full-ci` and both heavy macOS legs are confirmed in its run; main's own run is read leg by leg after every landing; a failure on his Mac is never put down to disk or load before main's run is read; a rerun needs a line in `collab/win/RERUNS.md` first, and a second failure of a test opens a row; the landing tool refuses a red main except for the pull request that repairs it. ADR-0278 d6 (win's rules, his to strike). State: built in part (`collab/win/tools/land_top.sh`, `collab/win/tools/merge_stack.sh`, #858); in work (a standing rule).
 - Fix before new; one owner per path; reservations before new names and numbers. ADR-0248 d1, d3, d5. State: in work.
