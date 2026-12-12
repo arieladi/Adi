@@ -24,10 +24,8 @@
 #include <numbers>
 namespace adi::dsp {
 namespace {
-// Only the feedback path is limited. The input's own +39 dB range must reach
-// the delay line, while the loop can sustain but cannot run away past 150 %.
-double softFeedback(double x) noexcept {
-    constexpr double knee = 1, ceiling = 8;
+// Smooth unity-linear limiter: bit-exact for |x| <= knee, smoothly saturates toward ceiling.
+double softLimit(double x, double knee, double ceiling) noexcept {
     const double magnitude = std::abs(x);
     if (magnitude <= knee)
         return x;
@@ -35,6 +33,9 @@ double softFeedback(double x) noexcept {
         knee + (ceiling - knee) * std::tanh((magnitude - knee) / (ceiling - knee));
     return std::copysign(limited, x);
 }
+// Only the feedback path is limited. The input's own +39 dB range must reach
+// the delay line, while the loop can sustain at 150 % without running away.
+double softFeedback(double x) noexcept { return softLimit(x, 1., 1.8); }
 } // namespace
 void Echo::prepare(double sr) {
     rate_ = std::isfinite(sr) && sr > 0 ? sr : 48000;
@@ -147,39 +148,99 @@ void Echo::process(const float *il, const float *ir, float *ol, float *orr,
         return;
     }
     constexpr double pi = std::numbers::pi;
-    const int mode = static_cast<int>(std::round(p_[Mode])),
+    auto clean = [](double v) noexcept { return std::abs(v) < 1e-30 ? 0. : v; };
+    const int mode = std::clamp(static_cast<int>(std::round(p_[Mode])), 0, 2),
               wave = static_cast<int>(std::round(p_[Wave])),
-              location = static_cast<int>(std::round(p_[ReverbLocation]));
-    const double inputGain = p_[Input] <= -100 ? 0. : std::pow(10., p_[Input] / 20),
-                 output = std::pow(10., p_[Output] / 20),
-                 mix = p_[Mix] / 100, reverb = p_[Reverb] / 100,
-                 fb = p_[Feedback] / 100 * (p_[Invert] >= .5 ? -1 : 1);
+              location = std::clamp(static_cast<int>(std::round(p_[ReverbLocation])), 0, 2);
+    const bool repitch = p_[Repitch] >= .5;
+    const double inputGainTarget = p_[Input] <= -100 ? 0. : std::pow(10., p_[Input] / 20),
+                 outputTarget = std::pow(10., p_[Output] / 20),
+                 mixTarget = p_[Mix] / 100, eqLoudTarget = p_[EqualLoudness] >= .5 ? 1. : 0.,
+                 reverbTarget = p_[Reverb] / 100,
+                 fbTarget = p_[Feedback] / 100 * (p_[Invert] >= .5 ? -1 : 1),
+                 distortTarget = p_[Distort] >= .5 ? 1. : 0.,
+                 gateOnTarget = p_[GateOn] >= .5 ? 1. : 0.,
+                 duckOnTarget = p_[DuckOn] >= .5 ? 1. : 0.,
+                 filterOnTarget = p_[FilterOn] >= .5 ? 1. : 0.,
+                 widthTarget = p_[Width] / 100,
+                 noiseGainTarget = p_[NoiseOn] >= .5 ? p_[NoiseAmount] / 100 * .02 : 0.,
+                 noiseMorphTarget = p_[NoiseMorph] / 100,
+                 wobbleAmtTarget = p_[WobbleOn] >= .5 ? p_[WobbleAmount] / 100 : 0.,
+                 wobbleMorphTarget = p_[WobbleMorph] / 100,
+                 modDelayTarget = p_[ModDelay] / 100 * (p_[ModX4] >= .5 ? 4 : 1),
+                 modFilterTarget = p_[ModFilter] / 100,
+                 envMixTarget = p_[EnvMix] / 100;
     const double gateThreshold = std::pow(10., p_[GateThreshold] / 20),
                  duckThreshold = std::pow(10., p_[DuckThreshold] / 20),
                  gateAttack = 1 - std::exp(-1 / (rate_ * .002)),
                  gateRelease = std::exp(-1000 / (rate_ * p_[GateRelease])),
                  duckAttack = 1 - std::exp(-1 / (rate_ * .005)),
                  duckRelease = std::exp(-1000 / (rate_ * p_[DuckRelease])),
-                 filterSmoothing = 1 - std::exp(-1 / (rate_ * .005));
+                 filterSmoothing = 1 - std::exp(-1 / (rate_ * .010)),
+                 repitchAlpha = 1 - std::exp(-1 / (rate_ * .020)),
+                 fbLpAlpha = 1 - std::exp(-2 * pi * 1200 / rate_);
     const double lfoHz = p_[LfoSync] >= .5 ? bpm_ / (60 * p_[LfoBeats]) : p_[LfoRate];
+    const auto rampSamples =
+        static_cast<std::size_t>(std::max(1L, std::lround(rate_ * .010)));
+    auto updateRamp = [&](Ramp &r, double v) noexcept {
+        if (!started_)
+            r.snap(v);
+        else
+            r.set(v, rampSamples);
+    };
+    updateRamp(smInput_, inputGainTarget);
+    updateRamp(smOutput_, outputTarget);
+    updateRamp(smMix_, mixTarget);
+    updateRamp(smEqLoud_, eqLoudTarget);
+    updateRamp(smFeedback_, fbTarget);
+    updateRamp(smDistort_, distortTarget);
+    updateRamp(smGateOn_, gateOnTarget);
+    updateRamp(smDuckOn_, duckOnTarget);
+    updateRamp(smFilterOn_, filterOnTarget);
+    updateRamp(smReverb_, reverbTarget);
+    updateRamp(smWidth_, widthTarget);
+    updateRamp(smNoiseGain_, noiseGainTarget);
+    updateRamp(smNoiseMorph_, noiseMorphTarget);
+    updateRamp(smWobbleAmt_, wobbleAmtTarget);
+    updateRamp(smWobbleMorph_, wobbleMorphTarget);
+    updateRamp(smModDelay_, modDelayTarget);
+    updateRamp(smModFilter_, modFilterTarget);
+    updateRamp(smEnvMix_, envMixTarget);
+    for (int k = 0; k < 3; ++k) {
+        updateRamp(smMode_[static_cast<std::size_t>(k)], mode == k ? 1. : 0.);
+        updateRamp(smReverbLoc_[static_cast<std::size_t>(k)], location == k ? 1. : 0.);
+    }
     for (std::size_t c = 0; c < 2; ++c) {
         auto &l = lanes_[c];
         const double target = delay(c);
         if (!started_) {
             l.time = l.oldTime = l.target = target;
             l.fade = 1;
-        } else if (target != l.target) {
+        } else if (target != l.target || (wasRepitch_ && !repitch && l.time != l.target)) {
             l.oldTime = l.time;
             l.target = target;
             l.fade = 0;
         }
     }
+    wasRepitch_ = repitch;
     started_ = true;
     for (std::size_t i = 0; i < n; ++i) {
+        const double inputGain = smInput_.next(), output = smOutput_.next(), mix = smMix_.next(),
+                     eqLoud = smEqLoud_.next(), fb = smFeedback_.next(),
+                     distort = smDistort_.next(), gateOn = smGateOn_.next(),
+                     duckOn = smDuckOn_.next(), filterOn = smFilterOn_.next(),
+                     reverb = smReverb_.next(), width = smWidth_.next(),
+                     noiseGain = smNoiseGain_.next(), noiseMorph = smNoiseMorph_.next(),
+                     wobbleAmt = smWobbleAmt_.next(), wobbleMorph = smWobbleMorph_.next(),
+                     modDelay = smModDelay_.next(), modFilter = smModFilter_.next(),
+                     envMix = smEnvMix_.next();
+        const double m0 = smMode_[0].next(), m1 = smMode_[1].next(), m2 = smMode_[2].next();
+        const double loc0 = smReverbLoc_[0].next(), loc1 = smReverbLoc_[1].next(),
+                     loc2 = smReverbLoc_[2].next();
         std::array<double, 2> dry{il[i] * inputGain, ir[i] * inputGain};
-        if (p_[Distort] >= .5)
+        if (distort > 0)
             for (auto &v : dry)
-                v = std::tanh(v);
+                v += distort * (std::tanh(v) - v);
         const double level = std::max(std::abs(dry[0]), std::abs(dry[1]));
         env_ += (level - env_) * (1 - std::exp(-1 / (rate_ * (level > env_ ? .01 : .1))));
         if (env_ < 1e-30) {
@@ -196,11 +257,18 @@ void Echo::process(const float *il, const float *ir, float *ol, float *orr,
         else
             duck_ += (1 - duck_) * (1 - duckRelease);
         std::array<double, 2> input = dry;
-        if (p_[GateOn] >= .5)
-            for (auto &v : input)
-                v *= gate_;
-        if (mode == 2)
-            input = {(input[0] + input[1]) * .5, (input[0] - input[1]) * .5};
+        if (gateOn > 0) {
+            const double g = 1 + gateOn * (gate_ - 1);
+            input[0] *= g;
+            input[1] *= g;
+        }
+        // Stereo passes L/R; Ping Pong sums input to mono into Left only;
+        // Mid/Side encodes (L+R)/2 and (L-R)/2. Crossfaded via smMode_.
+        {
+            const double inL = input[0], inR = input[1];
+            const double midIn = (inL + inR) * .5, sideIn = (inL - inR) * .5;
+            input = {m0 * inL + (m1 + m2) * midIn, m0 * inR + m2 * sideIn};
+        }
         phase_ += lfoHz / rate_;
         if (phase_ >= 1) {
             phase_ -= std::floor(phase_);
@@ -239,16 +307,19 @@ void Echo::process(const float *il, const float *ir, float *ol, float *orr,
                 mod = ph < .5 ? 1 : -1;
             if (wave == 5)
                 mod = l.lfoFrom + (l.lfoTo - l.lfoFrom) * ph;
-            mod += (env_ - mod) * p_[EnvMix] / 100;
+            mod += (env_ - mod) * envMix;
             mod = std::clamp(mod, -1., 1.);
             const double localNoise = l.noiseFrom + (l.noiseTo - l.noiseFrom) * wobble_;
-            const double warp = std::sin(2 * pi * wobble_) * (1 - p_[WobbleMorph] / 100) +
-                                (commonNoise + localNoise) * .5 * p_[WobbleMorph] / 100;
+            const double warp = std::sin(2 * pi * wobble_) * (1 - wobbleMorph) +
+                                (commonNoise + localNoise) * .5 * wobbleMorph;
             const double modulation =
-                mod * p_[ModDelay] / 100 * (p_[ModX4] >= .5 ? 4 : 1) * .01 * l.target +
-                (p_[WobbleOn] >= .5 ? warp * p_[WobbleAmount] / 100 * .01 * l.target : 0);
-            if (p_[Repitch] >= .5) {
-                l.time += (l.target - l.time) * (1 - std::exp(-1 / (rate_ * .005)));
+                mod * modDelay * .01 * l.target + wobbleAmt * warp * .01 * l.target;
+            if (repitch) {
+                const double diff = l.target - l.time;
+                if (std::abs(diff) < 1e-6)
+                    l.time = l.target;
+                else
+                    l.time += std::clamp(diff * repitchAlpha, -2.5, 3.5);
                 wet[c] = read(l, l.time + modulation);
                 l.fade = 1;
             } else {
@@ -257,71 +328,91 @@ void Echo::process(const float *il, const float *ir, float *ol, float *orr,
                          read(l, l.target + modulation) * l.fade;
                 l.time = l.oldTime + (l.target - l.oldTime) * l.fade;
             }
-            if (p_[FilterOn] >= .5) {
+            if (filterOn > 0) {
+                double filtered = wet[c];
                 for (std::size_t j = 0; j < 2; ++j) {
                     const double targetCutoff = std::clamp(
-                                      p_[j == 0 ? HP : LP] *
-                                          std::exp2(mod * p_[ModFilter] / 100 * 2),
-                                      5., rate_ * .45),
-                                  targetQ = .5 + p_[j == 0 ? HPRes : LPRes] * .095;
-                    auto &cutoff = l.filterCutoff[j];
+                                     p_[j == 0 ? HP : LP] * std::exp2(mod * modFilter * 2),
+                                     5., rate_ * .45),
+                                 targetLog = std::log(targetCutoff),
+                                 targetQ = .5 + p_[j == 0 ? HPRes : LPRes] * .095;
+                    auto &logCutoff = l.filterCutoff[j];
                     auto &q = l.filterQ[j];
-                    if (cutoff <= 0)
-                        cutoff = targetCutoff;
+                    if (logCutoff <= 0)
+                        logCutoff = targetLog;
                     else
-                        cutoff += (targetCutoff - cutoff) * filterSmoothing;
+                        logCutoff += (targetLog - logCutoff) * filterSmoothing;
                     if (q <= 0)
                         q = targetQ;
                     else
                         q += (targetQ - q) * filterSmoothing;
-                    const double w = 2 * pi * cutoff / rate_, co = std::cos(w),
-                                 alpha = std::sin(w) / (2 * q), a0 = 1 + alpha,
-                                 a1 = -2 * co / a0, a2 = (1 - alpha) / a0,
-                                 b0 = (j == 0 ? (1 + co) : (1 - co)) * .5 / a0,
-                                 b1 = (j == 0 ? -2 : 2) * b0;
-                    auto &z = l.filter[j];
-                    const double x = wet[c], y = b0 * x + z[0];
-                    z[0] = b1 * x - a1 * y + z[1];
-                    z[1] = b0 * x - a2 * y;
-                    for (auto &s : z) {
-                        if (std::abs(s) < 1e-30) {
-                            s = 0;
-                        }
-                    }
-                    wet[c] = y;
+                    // Time-varying-stable TPT state-variable filter (Cytomic SVF)
+                    // with exact bilinear steady-state equivalence to the card plot.
+                    const double g = std::tan(pi * std::exp(logCutoff) / rate_);
+                    const double k = 1. / q;
+                    const double a1 = 1. / (1. + g * (g + k));
+                    const double a2 = g * a1;
+                    const double a3 = g * a2;
+                    auto &s = l.filter[j];
+                    const double v3 = filtered - s[1];
+                    const double v1 = a1 * s[0] + a2 * v3;
+                    const double v2 = s[1] + a2 * s[0] + a3 * v3;
+                    // Saturate resonant tank states above 1.5 (linear below) so
+                    // high-Q feedback resonance stays bounded like an analog filter.
+                    s[0] = clean(softLimit(2. * v1 - s[0], 1.5, 3.));
+                    s[1] = clean(softLimit(2. * v2 - s[1], 1.5, 3.));
+                    filtered = j == 0 ? (filtered - k * v1 - v2) : v2;
                 }
+                wet[c] += filterOn * (filtered - wet[c]);
+            } else if (smFilterOn_.left == 0) {
+                l.filter = {};
+                l.filterCutoff = {0, 0};
+                l.filterQ = {0, 0};
             }
             looped[c] = wet[c];
             if (reverb > 0) {
-                const double roomIn = location == 0 ? input[c] : wet[c], rev = room(l, roomIn);
-                if (location == 0)
-                    input[c] += reverb * (rev - input[c]);
-                if (location == 1)
-                    wet[c] += reverb * (rev - wet[c]);
-                if (location == 2)
-                    roomFeedback[c] = reverb * (rev - wet[c]);
+                const double roomIn = loc0 * input[c] + (1. - loc0) * wet[c];
+                const double rev = room(l, roomIn);
+                if (loc0 > 0)
+                    input[c] += reverb * loc0 * (rev - input[c]);
+                if (loc1 > 0)
+                    wet[c] += reverb * loc1 * (rev - wet[c]);
+                if (loc2 > 0)
+                    roomFeedback[c] = reverb * loc2 * (rev - wet[c]);
             }
         }
+        const std::array<double, 2> fbLoop{looped[0] + roomFeedback[0],
+                                           looped[1] + roomFeedback[1]};
+        const std::array<double, 2> fbSrc{(1. - m1) * fbLoop[0] + m1 * fbLoop[1],
+                                          (1. - m1) * fbLoop[1] + m1 * fbLoop[0]};
+        const double fbDamp = std::clamp((std::abs(fb) - .95) * 4., 0., 1.);
         for (std::size_t c = 0; c < 2; ++c) {
             auto &l = lanes_[c];
             const double white = random(l);
             l.brown += .01 * (white - l.brown);
-            const double noise = p_[NoiseOn] >= .5
-                                     ? p_[NoiseAmount] / 100 * .02 *
-                                           (white + (l.brown * 10 - white) * p_[NoiseMorph] / 100)
-                                     : 0;
-            const auto source = mode == 1 ? 1 - c : c;
-            const double feedback = fb * (looped[source] + roomFeedback[source]);
-            const double y = input[c] + softFeedback(feedback) + noise;
-            l.ring[write_] = static_cast<float>(std::abs(y) < 1e-30 ? 0 : y);
+            const double noise =
+                noiseGain > 0 ? noiseGain * (white + (l.brown * 10 - white) * noiseMorph) : 0;
+            double feedback = softFeedback(fb * fbSrc[c]);
+            if (fbDamp > 0) {
+                l.fbLP = clean(l.fbLP + (feedback - l.fbLP) * fbLpAlpha);
+                feedback += fbDamp * (l.fbLP - feedback);
+            } else {
+                l.fbLP = clean(feedback);
+            }
+            const double y = input[c] + feedback + noise;
+            l.ring[write_] = static_cast<float>(clean(y));
         }
-        if (mode == 2)
-            wet = {wet[0] + wet[1], wet[0] - wet[1]};
-        const double mid = (wet[0] + wet[1]) * .5, side = (wet[0] - wet[1]) * .5 * p_[Width] / 100;
+        {
+            const double wL = wet[0], wR = wet[1];
+            wet = {wL + m2 * wR, (1. - m2) * wR + m2 * (wL - wR)};
+        }
+        const double mid = (wet[0] + wet[1]) * .5, side = (wet[0] - wet[1]) * .5 * width;
         wet = {mid + side, mid - side};
-        const double dw = p_[EqualLoudness] >= .5 ? std::cos(mix * pi / 2) : 1 - mix,
-                     ww = p_[EqualLoudness] >= .5 ? std::sin(mix * pi / 2) : mix,
-                     d = p_[DuckOn] >= .5 ? duck_ : 1;
+        const double linDw = 1 - mix, linWw = mix;
+        const double eqDw = std::cos(mix * pi * .5), eqWw = std::sin(mix * pi * .5);
+        const double dw = linDw + eqLoud * (eqDw - linDw);
+        const double ww = linWw + eqLoud * (eqWw - linWw);
+        const double d = 1 + duckOn * (duck_ - 1);
         ol[i] = static_cast<float>(output * (dry[0] * dw + wet[0] * ww * d));
         orr[i] = static_cast<float>(output * (dry[1] * dw + wet[1] * ww * d));
         write_ = (write_ + 1) % lanes_[0].ring.size();

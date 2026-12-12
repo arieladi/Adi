@@ -101,21 +101,23 @@ void paramsAndState() {
         for (const auto* id : {"6", "7", "25"}) {
             const auto note = echo->paramValueFromText(id, "1/60");
             check(note.normalized && echo->setParam(id, ParamValue::fromNormalized(*note.normalized)) &&
-                  echo->paramText(id, echo->getParam(id).normalized) == "1/64",
-                  "Echo snaps an unsupported 1/60 synced value to a Live note division");
-            const auto dotted = echo->paramValueFromText(id, "3/16");
-            check(dotted.normalized && echo->setParam(id, ParamValue::fromNormalized(*dotted.normalized)) &&
-                  echo->paramText(id, echo->getParam(id).normalized) == "1/4",
-                  "Echo snaps a non-division quarter-note value to the nearest Live note");
+                  echo->paramText(id, echo->getParam(id).normalized) == "1/60",
+                  "Echo's Pd note time accepts and displays a 1/60 division");
+            for (const char* odd : {"3/16", "5/16", "7/16"}) {
+                const auto div = echo->paramValueFromText(id, odd);
+                check(div.normalized && echo->setParam(id, ParamValue::fromNormalized(*div.normalized)) &&
+                      echo->paramText(id, echo->getParam(id).normalized) == odd,
+                      "Echo preserves odd-sixteenth note divisions without snapping to powers of two");
+            }
             const auto eighth = echo->paramValueFromText(id, "1/8");
             check(eighth.normalized && echo->setParam(id, ParamValue::fromNormalized(*eighth.normalized)) &&
                   echo->paramText(id, echo->getParam(id).normalized) == "1/8",
                   "Echo keeps a standard 1/8 synced value at 1/8");
         }
         const auto freeNote = echo->paramValueFromText("6", "0.731 qn");
-        check(freeNote.normalized && echo->paramText("6", *freeNote.normalized) == "1/4" &&
+        check(freeNote.normalized && echo->paramText("6", *freeNote.normalized) == "0.731 qn" &&
               echo->paramText("6", -1.0) == "1/64" && echo->paramText("6", 2.0) == "1/1",
-              "Echo snaps free synced positions into the declared note range");
+              "Echo keeps an unmatched quarter-note value and clamps positions to the declared range");
         check(echo->paramText("2", echo->getParam("2").normalized).ends_with(" ms") &&
               !echo->paramValueFromText("2", "1/60").normalized &&
               !echo->paramValueFromText("6", "1/0").normalized,
@@ -136,20 +138,83 @@ void paramsAndState() {
 
         // A song saved before the Live 12 ranges stores old positions and the
         // real values beside them. The real values must win, not be rescaled by
-        // the new normalized ranges (ADR-0188 d3).
+        // the new normalized ranges (ADR-0188 d3), and non-power-of-2 synced
+        // divisions (such as 3/16 = 0.75 qn) must stay exact.
         Payload old = Payload::object();
         old["version"] = 1;
         old["uid"] = "org.adidaw.builtin.echo";
-        old["params"] = {{"6", .5}, {"13", 1.}, {"15", 1.}, {"24", 1.}};
-        old["real"] = {{"6", .5}, {"13", 24.}, {"15", 95.}, {"24", 20.}};
+        old["params"] = {{"6", std::log(0.75 / 0.0625) / std::log(4.0 / 0.0625)},
+                         {"13", 1.}, {"15", 1.}, {"24", 1.}};
+        old["real"] = {{"6", .75}, {"13", 24.}, {"15", 95.}, {"24", 20.}};
         old["units"] = {{"6", "qn"}, {"13", "dB"}, {"15", "%"}, {"24", "Hz"}};
         const auto restored = load("org.adidaw.builtin.echo");
         check(restored->loadState("state", Payload::to_cbor(old)) &&
               std::abs(restored->getParam("13").real - 24.) < .001 &&
               std::abs(restored->getParam("15").real - 95.) < .001 &&
               std::abs(restored->getParam("24").real - 20.) < .001 &&
-              std::abs(restored->getParam("6").real - .5) < .001,
-              "old Echo state keeps its input, feedback, LFO rate and note values under the new ranges");
+              std::abs(restored->getParam("6").real - .75) < .001 &&
+              restored->paramText("6", restored->getParam("6").normalized) == "3/16",
+              "old Echo state keeps its input, feedback, LFO rate and odd-sixteenth note values under the new ranges");
+
+        // Pre-real legacy v1 state (positions only, no mappingVersion): must
+        // migrate old -24..+24 dB, 0..95%, 0.01..20 Hz positions to the same
+        // real values, and re-saving must not double-migrate.
+        Payload preReal = Payload::object();
+        preReal["version"] = 1;
+        preReal["uid"] = "org.adidaw.builtin.echo";
+        preReal["params"] = {{"6", std::log(0.75 / 0.0625) / std::log(4.0 / 0.0625)},
+                             {"13", 0.5}, {"15", 1.0}, {"24", 1.0}};
+        const auto migrated = load("org.adidaw.builtin.echo");
+        check(migrated->loadState("state", Payload::to_cbor(preReal)) &&
+              std::abs(migrated->getParam("13").real - 0.0) < 1e-3 &&
+              std::abs(migrated->getParam("15").real - 95.0) < 1e-3 &&
+              std::abs(migrated->getParam("24").real - 20.0) < 1e-2 &&
+              std::abs(migrated->getParam("6").real - 0.75) < 1e-4,
+              "pre-real legacy Echo state migrates Input 0 dB, Feedback 95%, LfoRate 20 Hz and BeatsL 3/16");
+        const auto resaved = migrated->saveState("state");
+        const auto reloaded = load("org.adidaw.builtin.echo");
+        check(reloaded->loadState("state", resaved) &&
+              std::abs(reloaded->getParam("13").real - 0.0) < 1e-3 &&
+              std::abs(reloaded->getParam("15").real - 95.0) < 1e-3 &&
+              std::abs(reloaded->getParam("24").real - 20.0) < 1e-2 &&
+              std::abs(reloaded->getParam("6").real - 0.75) < 1e-4,
+              "re-saved Echo state reloads without double migration");
+
+        // Automation on BeatsL (param 6) must hit odd sixteenths (3/16 = 0.75 qn
+        // = 18000 samples at 120 BPM, 48 kHz), never snapping to 1/4 (24000).
+        const auto automated = load("org.adidaw.builtin.echo");
+        check(automated->setParam("4", ParamValue::fromNormalized(1.0)) &&
+              automated->setParam("5", ParamValue::fromNormalized(1.0)) &&
+              automated->setParam("15", ParamValue::fromNormalized(0.0)) &&
+              automated->setParam("49", ParamValue::fromNormalized(1.0)),
+              "Echo configured for synced impulse automation check");
+        automated->prepare(48000, 64);
+        const auto threeSixteenths = automated->paramValueFromText("6", "3/16");
+        std::vector<float> inL(25600), inR(25600), outL(25600), outR(25600);
+        inL[0] = 1.0f;
+        inR[0] = 1.0f;
+        TransportInfo transport;
+        transport.bpm = 120.0;
+        transport.playing = true;
+        Event ev{};
+        ev.frame = 0;
+        ev.type = EventType::ParamValue;
+        ev.paramId = 6;
+        ev.value = threeSixteenths.normalized.value_or(0.0);
+        for (std::size_t pos = 0; pos < inL.size(); pos += 64) {
+            const float* inPtrs[2]{inL.data() + pos, inR.data() + pos};
+            float* outPtrs[2]{outL.data() + pos, outR.data() + pos};
+            NodeIo io;
+            io.in = inPtrs;
+            io.out = outPtrs;
+            io.channels = 2;
+            io.frames = 64;
+            io.transport = &transport;
+            if (pos == 0) io.events = EventSpan{&ev, 1};
+            automated->process(io);
+        }
+        check(std::abs(outL[18000] - 1.0f) < 1e-4f && std::abs(outL[24000]) < 1e-5f,
+              "Echo BeatsL automation plays exact 3/16 delay (18000 samples) without snapping to 1/4");
     }
     auto instance=load("org.adidaw.builtin.utility");
     check(instance->findParam("1")->shape==ParamShape::Switch && instance->findParam("3")->shape==ParamShape::Menu &&

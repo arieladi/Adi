@@ -74,6 +74,62 @@ std::string echoNoteFraction(double quarters) {
     }
     return {};
 }
+bool migrateLegacyEchoState(Payload& value) {
+    if (value.contains("mappingVersion") && value.at("mappingVersion").is_number_integer() &&
+        value.at("mappingVersion").get<int>() >= 2) {
+        return true;
+    }
+    auto& params = value.at("params");
+    Payload* real = value.contains("real") && value.at("real").is_object() ? &value.at("real") : nullptr;
+    Payload* units = value.contains("units") && value.at("units").is_object() ? &value.at("units") : nullptr;
+    for (auto it = params.begin(); it != params.end(); ++it) {
+        if (!it->is_number()) return false;
+        const double pos = it->get<double>();
+        if (!std::isfinite(pos) || pos < 0.0 || pos > 1.0) return false;
+    }
+    auto legacyReal = [&](const char* id, const char* expectedUnit, auto fromNorm) -> std::optional<double> {
+        if (real != nullptr && real->contains(id)) {
+            const auto& v = real->at(id);
+            if (!v.is_number()) return std::nullopt;
+            const double r = v.get<double>();
+            if (!std::isfinite(r)) return std::nullopt;
+            const bool sameUnit = units == nullptr || !units->contains(id) ||
+                                  (units->at(id).is_string() &&
+                                   units->at(id).get_ref<const std::string&>() == expectedUnit);
+            if (sameUnit) return r;
+        }
+        if (params.contains(id)) return fromNorm(params.at(id).get<double>());
+        return std::nullopt;
+    };
+    auto setMigrated = [&](const char* id, double newReal, double newNorm, const char* unit) {
+        params[id] = std::clamp(newNorm, 0.0, 1.0);
+        if (real != nullptr) (*real)[id] = newReal;
+        if (units != nullptr) (*units)[id] = unit;
+    };
+    // id 13: Input (old -24..+24 dB lin -> -100..+39 dB lin)
+    if ((real != nullptr && real->contains("13")) || params.contains("13")) {
+        const auto old = legacyReal("13", "dB", [](double u) { return -24.0 + 48.0 * u; });
+        if (!old) return false;
+        const double clamped = std::clamp(*old, -100.0, 39.0);
+        setMigrated("13", clamped, (clamped + 100.0) / 139.0, "dB");
+    }
+    // id 15: Feedback (old 0..95 % lin -> 0..150 % lin)
+    if ((real != nullptr && real->contains("15")) || params.contains("15")) {
+        const auto old = legacyReal("15", "%", [](double u) { return 95.0 * u; });
+        if (!old) return false;
+        const double clamped = std::clamp(*old, 0.0, 150.0);
+        setMigrated("15", clamped, clamped / 150.0, "%");
+    }
+    // id 24: LfoRate (old 0.01..20 Hz log -> 0.01..40 Hz log)
+    if ((real != nullptr && real->contains("24")) || params.contains("24")) {
+        const auto old = legacyReal("24", "Hz", [](double u) { return 0.01 * std::pow(2000.0, u); });
+        if (!old || !(*old > 0.0)) return false;
+        const double clamped = std::clamp(*old, 0.01, 40.0);
+        setMigrated("24", clamped, std::log(clamped / 0.01) / std::log(4000.0), "Hz");
+    }
+    value["mappingVersion"] = 2;
+    return true;
+}
 class BuiltinDevice final:public DeviceInstance {
 public:
     BuiltinDevice(const BuiltinInfo& info,const rows::PluginRef& reference)
@@ -81,11 +137,6 @@ public:
          native_(nativeFor(info)) {
         if(!native_)throw std::runtime_error("canonical built-in factory did not create "+std::string(info.name));
         identity_={reference.format,reference.uid,reference.name,reference.vendor,reference.version};
-        if (info_.uid == "org.adidaw.builtin.echo") {
-            for (auto& declaration : declarations_.params)
-                declaration.noteDivisions =
-                    declaration.id == 6 || declaration.id == 7 || declaration.id == 25;
-        }
         targets_=std::make_unique<std::atomic<float>[]>(declarations_.params.size());
         edits_=std::make_unique<std::atomic<std::uint64_t>[]>(declarations_.params.size());
         appliedEdits_.assign(declarations_.params.size(),0);
@@ -305,6 +356,7 @@ public:
             return {};
         }
         auto value=extra_;value["version"]=1;value["uid"]=info_.uid;
+        if(info_.uid=="org.adidaw.builtin.echo")value["mappingVersion"]=2;
         // DF-E37 (c): each value in its unit beside its position, so a range
         // change keeps what the project plays (ADR-0188 d3).
         std::vector<float> positions(descriptors_.size());
@@ -332,6 +384,7 @@ public:
             // MSVC 14.51 once <string_view>'s rewritten operator== is a candidate (C2666).
             const auto& uid=value.at("uid");
             if(value.at("version")!=1 || !uid.is_string() || uid.get_ref<const std::string&>()!=info_.uid || !value.at("params").is_object())return false;
+            if(info_.uid=="org.adidaw.builtin.echo" && !migrateLegacyEchoState(value))return false;
             std::vector<std::pair<std::size_t,float>> pending;
             // DF-E37 (c): the real value is preferred, clamped and turned back
             // into a position; a bad known value refuses the whole state.
