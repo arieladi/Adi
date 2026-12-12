@@ -269,12 +269,13 @@ struct Pitch {
             }
         }else{
             if(resting){
-                const double startD=fadePos>=1.0?restDelay:fadeFromDelay;
+                const bool fadingWindow=fadePos<1.0;
+                const double startD=fadingWindow?fadeToDelay:restDelay;
                 phase=0.5;
                 delay[0]=startD;
                 alignGrain(1,ratio,windowSamples,sampleRate);
                 resting=false;
-                rest=0.0;
+                rest=fadingWindow?std::max(0.0,1.0-restStep):0.0;
             }else if(rest>0.0){
                 rest=std::max(0.0,rest-restStep);
             }
@@ -298,6 +299,15 @@ struct Pitch {
         }
         write=(write+1)%line.size();
         return static_cast<float>(out);
+    }
+
+    void feed(float in,double windowSamples) noexcept {
+        line[write]=in;
+        const double targetRestDelay=windowSamples*0.5;
+        restDelay=fadeFromDelay=fadeToDelay=targetRestDelay;
+        delay={targetRestDelay,targetRestDelay};
+        phase=0.5;rest=0.0;fadePos=1.0;resting=true;initialized=true;
+        write=(write+1)%line.size();
     }
 };
 
@@ -335,7 +345,7 @@ void Shifter::prepare(double rate){
         l.delay.prepare(delayCap);
         l.dry.prepare(dryCap);
         l.oscillator=l.lfo=l.envelope=l.tone=l.randomFrom=l.randomTo=l.lastWet=l.modeFromWet=0;
-        l.random=0x12345678u;
+        l.random=c==0?0x12345678u:0x9E3779B9u;
     }
     s.noteCurrent=s.noteTarget;s.clock=0;s.modeFade=1.0;
     s.activeMode=static_cast<int>(std::round(s.p[Mode]));
@@ -464,7 +474,10 @@ void Shifter::process(const float* inL,const float* inR,float* outL,float* outR,
             if(shape>=8){
                 modulation=shape==8?l.randomFrom+(l.randomTo-l.randomFrom)*phase:l.randomTo;
                 if(channel==0)leftRandom=modulation;
-                else if(p[StereoMode]>=1.5)modulation=leftRandom*(1.0-2.0*p[Width]/100.0);
+                else if(p[StereoMode]>=1.5){
+                    const double w=p[Width]/100.0;
+                    modulation=leftRandom*(1.0-w)+modulation*w;
+                }
             }
             const double target=std::abs(input);
             const double time=target>l.envelope?p[Attack]:p[Release];
@@ -495,6 +508,7 @@ void Shifter::process(const float* inL,const float* inR,float* outL,float* outR,
                 const double ratio=shift==0.0?1.0:std::exp2(std::clamp(shift,-48.0,48.0)/12.0);
                 wet=l.pitch.sample(static_cast<float>(feed),ratio,windowSamples,s.rate,restStep);
             }else{
+                l.pitch.feed(static_cast<float>(feed),windowSamples);
                 const double minHz=mode==2?0.0:-s.rate*0.45;
                 const double oscHz=std::clamp(shift,minHz,s.rate*0.45);
                 l.oscillator=wrap(l.oscillator+oscHz/s.rate);

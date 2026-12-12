@@ -338,4 +338,95 @@ void nonFinite(){
         }
     }
 }
-int main(){nonFinite();measured();invariants();liveUnison();liveRangesAndControls();pitchFlutter();silenceNoDc();smoothingNoClicks();unisonAfterAMove();tailAcrossBlocks();std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
+// Second-round review regressions:
+// 1. Freq/Ring -> Pitch must keep Pitch's history warm (no 40 ms dropout or snap click).
+// 2. Leaving unison during an active Window crossfade must ramp smoothly instead of snapping.
+// 3. Random LFO StereoMode=Width must decorrelate R with an independent RNG (not silence R at 50%).
+void reviewRegressions(){
+    auto sine220=[](std::size_t n){
+        std::vector<float> a(n);
+        for(std::size_t i=0;i<n;++i)a[i]=static_cast<float>(0.5*std::sin(2.0*std::numbers::pi*220.0*static_cast<double>(i)/48000.0));
+        return a;
+    };
+    const auto x=sine220(48000);
+    // 1. Freq/Ring -> Pitch dropout & click (switch near sine peak at sample 24055)
+    constexpr std::size_t kSwitch=24055;
+    for(const int fromMode:{1,2}){
+        for(const double coarse:{0.0,7.0}){
+            S s;s.prepare(48000);s.set(S::Mode,fromMode);s.set(S::Window,80);s.set(S::Coarse,coarse);
+            std::vector<float> l(x.size()),r(x.size());
+            s.process(x.data(),x.data(),l.data(),r.data(),kSwitch);
+            s.set(S::Mode,0);
+            s.process(x.data()+kSwitch,x.data()+kSwitch,l.data()+kSwitch,r.data()+kSwitch,x.size()-kSwitch);
+            double maxStep=0.0;
+            for(std::size_t i=kSwitch;i<kSwitch+8000;++i){
+                maxStep=std::max(maxStep,static_cast<double>(std::abs(l[i]-l[i-1])));
+                maxStep=std::max(maxStep,static_cast<double>(std::abs(r[i]-r[i-1])));
+            }
+            double minRms=1e9;
+            for(std::size_t start=kSwitch+512;start+256<=kSwitch+8000;start+=256){
+                double sum=0.0;
+                for(std::size_t k=0;k<256;++k)sum+=static_cast<double>(l[start+k])*l[start+k];
+                minRms=std::min(minRms,std::sqrt(sum/256.0));
+            }
+            std::printf("METRIC mode %d->0 (coarse=%.0f): maxStep %.5f minRms %.5f\n",fromMode,coarse,maxStep,minRms);
+            check(maxStep<0.04,"switching Freq/Ring to Pitch produces no snap click");
+            check(minRms>0.20,"switching Freq/Ring to Pitch produces no 40 ms dropout");
+        }
+    }
+    // 2. Coarse leaving unison during active Window crossfade
+    {
+        S s;s.prepare(48000);s.set(S::Mode,0);s.set(S::Window,80);s.set(S::Coarse,0);
+        std::vector<float> l(x.size()),r(x.size());
+        s.process(x.data(),x.data(),l.data(),r.data(),kSwitch);
+        s.set(S::Window,20);
+        s.process(x.data()+kSwitch,x.data()+kSwitch,l.data()+kSwitch,r.data()+kSwitch,256);
+        s.set(S::Coarse,7);
+        s.process(x.data()+kSwitch+256,x.data()+kSwitch+256,l.data()+kSwitch+256,r.data()+kSwitch+256,x.size()-kSwitch-256);
+        double maxStep=0.0;
+        for(std::size_t i=kSwitch;i<kSwitch+8000;++i){
+            maxStep=std::max(maxStep,static_cast<double>(std::abs(l[i]-l[i-1])));
+            maxStep=std::max(maxStep,static_cast<double>(std::abs(r[i]-r[i-1])));
+        }
+        std::printf("METRIC Window 80->20 ms +256 smp Coarse 0->7 st: maxStep %.5f\n",maxStep);
+        check(maxStep<0.04,"Coarse leaving unison mid-Window crossfade does not click");
+    }
+    // 3. Random LFO Width = 0%, 50%, 100%
+    {
+        const auto probe=tone(1000,48000);
+        S ref;ref.prepare(48000);ref.set(S::Mode,1);ref.set(S::Coarse,0);ref.set(S::LfoAmount,0);
+        std::vector<float> refL(probe.size()),refR(probe.size());
+        ref.process(probe.data(),probe.data(),refL.data(),refR.data(),probe.size());
+        auto rmsDiff=[](const std::vector<float>& a,const std::vector<float>& b){
+            double sum=0.0;
+            for(std::size_t i=8192;i<a.size();++i){const double d=static_cast<double>(a[i])-b[i];sum+=d*d;}
+            return std::sqrt(sum/static_cast<double>(a.size()-8192));
+        };
+        for(const int shape:{8,9}){
+            S s0;s0.prepare(48000);s0.set(S::Mode,1);s0.set(S::LfoShape,shape);s0.set(S::LfoRate,20);
+            s0.set(S::LfoAmount,12);s0.set(S::StereoMode,2);s0.set(S::Width,0);
+            std::vector<float> l0(probe.size()),r0(probe.size());
+            s0.process(probe.data(),probe.data(),l0.data(),r0.data(),probe.size());
+            check(l0==r0,"Random LFO Width=0% keeps L and R identical");
+
+            S s50;s50.prepare(48000);s50.set(S::Mode,1);s50.set(S::LfoShape,shape);s50.set(S::LfoRate,20);
+            s50.set(S::LfoAmount,12);s50.set(S::StereoMode,2);s50.set(S::Width,50);
+            std::vector<float> l50(probe.size()),r50(probe.size());
+            s50.process(probe.data(),probe.data(),l50.data(),r50.data(),probe.size());
+            const double modR50=rmsDiff(r50,refR),stereo50=rmsDiff(l50,r50);
+            std::printf("METRIC Random LFO shape=%d Width=50%%: modR=%.5f stereoDiff=%.5f\n",shape,modR50,stereo50);
+            check(modR50>0.10,"Random LFO Width=50% keeps right-channel modulation active");
+            check(stereo50>0.05,"Random LFO Width=50% decorrelates left and right");
+
+            S s100;s100.prepare(48000);s100.set(S::Mode,1);s100.set(S::LfoShape,shape);s100.set(S::LfoRate,20);
+            s100.set(S::LfoAmount,12);s100.set(S::StereoMode,2);s100.set(S::Width,100);
+            std::vector<float> l100(probe.size()),r100(probe.size());
+            s100.process(probe.data(),probe.data(),l100.data(),r100.data(),probe.size());
+            const double modR100=rmsDiff(r100,refR),stereo100=rmsDiff(l100,r100);
+            std::printf("METRIC Random LFO shape=%d Width=100%%: modR=%.5f stereoDiff=%.5f\n",shape,modR100,stereo100);
+            check(modR100>0.10,"Random LFO Width=100% keeps right-channel modulation active");
+            check(stereo100>0.10,"Random LFO Width=100% decorrelates left and right independently");
+        }
+    }
+}
+int main(){nonFinite();measured();invariants();liveUnison();liveRangesAndControls();pitchFlutter();silenceNoDc();smoothingNoClicks();unisonAfterAMove();tailAcrossBlocks();reviewRegressions();std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
