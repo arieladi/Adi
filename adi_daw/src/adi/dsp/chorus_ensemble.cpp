@@ -40,12 +40,12 @@ void ChorusEnsemble::prepare(double sr) {
     low_ = {};
     warm_ = {};
     feedback_ = {};
-    phase_ = 0;
+    phase_ = fastPhase_ = 0;
     write_ = 0;
 }
 void ChorusEnsemble::set(Param id, double v) noexcept {
     constexpr std::array<double, Count> lo{0, 0, 20, 0, 0, 1, 1, 0, 0, 0.01, 0, 0, 0, -60, 0, 0},
-        hi{2, 1, 2000, 200, 1, 40, 2, 180, 100, 20, 100, 95, 1, 12, 100, 100};
+        hi{2, 1, 2000, 200, 1, 40, 2, 180, 100, 20, 100, 99, 1, 6, 100, 100};
     if (id < 0 || id >= Count || !std::isfinite(v))
         return;
     const auto i = static_cast<std::size_t>(id);
@@ -71,7 +71,10 @@ void ChorusEnsemble::process(const float *il, const float *ir, float *ol, float 
     const int mode = static_cast<int>(std::round(p_[Mode]));
     const int taps = mode == 1 ? 3 : (mode == 2 ? 1 : static_cast<int>(std::round(p_[Taps])));
     const double amount = p_[Amount] / 100;
-    const double base = (p_[DelayAuto] >= .5 ? 2 + 18 * amount : p_[Time]);
+    // Ensemble: about 0.9 Hz and 6 Hz at the default. Give the faster
+    // modulation proportionally less excursion for similar pitch depth.
+    constexpr double fastRatio = 6.5;
+    const double base = (mode != 0 || p_[DelayAuto] >= .5 ? 2 + 18 * amount : p_[Time]);
     const double depth = std::min(base * .9, amount * (mode == 2 ? 8 : 4));
     const double hp = 1 - std::exp(-2 * std::numbers::pi * p_[HighPass] / rate_);
     const double warmth = p_[Warmth] / 100;
@@ -94,7 +97,13 @@ void ChorusEnsemble::process(const float *il, const float *ir, float *ol, float 
                 ph -= std::floor(ph);
                 const double sine = std::sin(2 * std::numbers::pi * ph),
                              triangle = 1 - 4 * std::abs(ph - .5);
-                const double wave = mode == 2 ? sine + (triangle - sine) * p_[Shape] / 100 : sine;
+                double wave = sine;
+                if (mode == 1) {
+                    const double fast = fastPhase_ - static_cast<double>(t) / taps + (c == 1 ? .25 : 0.);
+                    wave = (fastRatio * sine + std::sin(2 * std::numbers::pi * fast)) / (fastRatio + 1);
+                } else if (mode == 2) {
+                    wave += (triangle - sine) * p_[Shape] / 100;
+                }
                 wet[c] += read(c, (base + depth * wave) * rate_ / 1000) / taps;
             }
             feedback_[c] =
@@ -114,6 +123,8 @@ void ChorusEnsemble::process(const float *il, const float *ir, float *ol, float 
         write_ = (write_ + 1) % ring_[0].size();
         phase_ += p_[Rate] / rate_;
         phase_ -= std::floor(phase_);
+        fastPhase_ += fastRatio * p_[Rate] / rate_;
+        fastPhase_ -= std::floor(fastPhase_);
     }
 }
 } // namespace adi::dsp

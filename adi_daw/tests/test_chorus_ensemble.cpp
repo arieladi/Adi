@@ -79,6 +79,15 @@ void measurements() {
     check(o[480] == 1, "fixed 10 ms delay exact at 48 kHz");
     check(std::count_if(o.begin(), o.end(), [](float v) { return v != 0; }) == 1,
           "zero feedback impulse has one delayed event");
+    c.set(C::Feedback, 99);
+    c.prepare(48000);
+    c.process(impulse.data(), impulse.data(), o.data(), r.data(), o.size());
+    check(std::abs(o[960] - .99f) < 1e-6, "the patch's 99% feedback reaches the second echo");
+    c.set(C::Output, 12);
+    c.prepare(48000);
+    c.process(impulse.data(), impulse.data(), o.data(), r.data(), o.size());
+    check(std::abs(o[480] - std::pow(10., .3)) < 1e-6, "Output stops at the patch's +6 dB");
+    c.set(C::Output, 0);
     c.set(C::Feedback, 50);
     c.prepare(48000);
     c.process(impulse.data(), impulse.data(), o.data(), r.data(), o.size());
@@ -130,6 +139,25 @@ void measurements() {
     c.set(C::Amount, 50);
     c.prepare(48000);
     auto ensemble = render(c, input);
+    // A single 2 Hz LFO repeats exactly each half second on this 1 kHz tone.
+    // A second, faster one must both break that repetition and leave slow movement.
+    double halfCycle = 0;
+    for (std::size_t i=72000; i<input.size(); ++i)
+        halfCycle += std::abs(ensemble[i] - ensemble[i - 24000]);
+    check(halfCycle / 24000 > .001 && bin(ensemble, 1006) > .001,
+          "Ensemble combines the three slow phases with an independent fast modulation");
+    for (int mode : {1,2}) {
+        c.set(C::Mode, mode);
+        c.set(C::Time, 1);
+        c.set(C::DelayAuto, 0);
+        c.prepare(48000);
+        const auto manual = render(c, input);
+        c.set(C::DelayAuto, 1);
+        c.prepare(48000);
+        check(render(c, input) == manual, "manual Chorus time does not affect Ensemble or Vibrato");
+    }
+    c.set(C::DelayAuto, 0);
+    c.set(C::Time, 10);
     c.set(C::Mode, 0);
     c.prepare(48000);
     check(error(ensemble, render(c, input)) > .001,

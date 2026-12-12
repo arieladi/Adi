@@ -35,7 +35,7 @@ class ChorusEnsemble {
     std::array<std::vector<float>, 2> ring_;
     std::array<double, 2> low_{}, warm_{}, feedback_{};
     std::size_t write_ = 0;
-    double rate_ = 48000, phase_ = 0;
+    double rate_ = 48000, phase_ = 0, fastPhase_ = 0;
     double read(std::size_t, double) const noexcept;
 };
 } // namespace adi::dsp

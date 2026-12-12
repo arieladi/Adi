@@ -28948,6 +28948,25 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "builtin-panel");
 
+    const auto *chorus = builtin_card::profileFor("org.adidaw.builtin.chorus-ensemble");
+    check(chorus && chorus->enabled, "Chorus-Ensemble has mode-sensitive controls");
+    if (chorus && chorus->enabled) {
+        DevicePanelData modes;
+        modes.records = {{.id="1", .name="Mode", .text={}}, {.id="5", .name="Auto", .text={}}};
+        const auto enabled = [&](const char *id) { return chorus->enabled(id, modes, {}); };
+        for (int mode : {0,1,2}) {
+            modes.records[0].playing = mode / 2.;
+            for (const auto id : {"4","12","13","16"})
+                check(enabled(id) == (mode != 2), "Vibrato disables Width, Feedback, Invert and Mix");
+            for (const auto id : {"8","9"})
+                check(enabled(id) == (mode == 2), "Offset and Shape only apply to Vibrato");
+            for (const auto id : {"5","6","7"})
+                check(enabled(id) == (mode == 0), "Auto, Time and Taps only apply to Chorus");
+        }
+        modes.records[0].playing = 0;
+        modes.records[1].playing = 1;
+        check(!enabled("6"), "Auto still disables manual Chorus time");
+    }
     DevicePanelData hosted;
     hosted.id = 17;
     hosted.name = "Hosted device";

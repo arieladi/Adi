@@ -28,7 +28,12 @@ inline constexpr Control chorusEnsembleControls[] = {
 inline bool chorusControlEnabled(std::string_view id, const DevicePanelData &data,
                                  const Selection &) noexcept {
     if (id == "3") return value(data, "2") >= .5;
-    if (id == "6") return value(data, "5", 1.) < .5;
+    const auto mode = value(data, "1");
+    const bool chorus = mode < .25, vibrato = mode >= .75;
+    if (id == "4" || id == "12" || id == "13" || id == "16") return !vibrato;
+    if (id == "8" || id == "9") return vibrato;
+    if (id == "5" || id == "7") return chorus;
+    if (id == "6") return chorus && value(data, "5", 1.) < .5;
     return true;
 }
 
