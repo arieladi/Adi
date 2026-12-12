@@ -235,7 +235,7 @@ void liveDefault() {
 } // namespace
 #include "control_sweep.hpp"
 int main() {
-    adi::test::sweepControls<C>("Chorus-Ensemble.pd", [](C& d, C::Param p, std::size_t& warm, std::size_t& watch) {
+    adi::test::sweepControls<C>("Chorus-Ensemble.pd", [](C& d, C::Param p, std::size_t&, std::size_t&) {
         if (p == C::Time) d.set(C::DelayAuto, 0);
         if (p == C::Offset || p == C::Shape) d.set(C::Mode, 2);
         if (p == C::HighPass) d.set(C::HighPassOn, 1);
