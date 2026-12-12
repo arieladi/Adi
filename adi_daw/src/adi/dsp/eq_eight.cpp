@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <limits>
 // A band at 0 dB (Live's default curve, or Scale 0) must be bit-exact unity:
 // x*b1 - a1*y cancels only when both products round alike, so no fused
 // multiply-adds (cmake/devices/eq_eight.cmake also passes -ffp-contract=off,
@@ -257,8 +258,11 @@ void EqEight::process(const float *l, const float *r, float *ol, float *orr,
         }
         cursor_ = (cursor_ + 1) % delay;
         gain_ = targetGain + smooth * (gain_ - targetGain);
-        ol[i] = static_cast<float>(out[0] * gain_);
-        orr[i] = static_cast<float>(out[1] * gain_);
+        // Eight coincident 48 dB cuts at maximum Q can exceed the
+        // float wire range even for finite input. Narrow only in range.
+        constexpr double limit = std::numeric_limits<float>::max();
+        ol[i] = static_cast<float>(std::clamp(out[0] * gain_, -limit, limit));
+        orr[i] = static_cast<float>(std::clamp(out[1] * gain_, -limit, limit));
     }
 }
 } // namespace adi::dsp

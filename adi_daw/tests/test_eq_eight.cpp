@@ -155,6 +155,18 @@ void liveEdits() {
         }
     }
 }
+void stackedCutoffs() {
+    for (int quality : {0, 1}) {
+        C eq;
+        eq.set(C::HiQuality, quality);
+        for (int i = 0; i < 8; ++i)
+            band(eq, i, C::HighCut48, 1000, 0, 18);
+        eq.prepare(48000);
+        const auto out = render(eq, tone(1000, .5));
+        check(std::all_of(out.begin(), out.end(), [](float v) { return std::isfinite(v); }),
+              "stacked resonances cannot overflow the float output");
+    }
+}
 void highQualityResponse() {
     auto db = [](C::Type type, double centre, double gain, double q, double hz) {
         C eq;
@@ -351,6 +363,7 @@ void measurements() {
 }
 } // namespace
 int main() {
+    stackedCutoffs();
     highQualityResponse();
     liveDefaults();
     rapidModes();
