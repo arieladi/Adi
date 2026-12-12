@@ -100,6 +100,12 @@ void run() {
     const auto declarations = device::parsePdDeclarations(text.str());
     check(declarations.problems.empty(), "Reverb parameter declarations valid");
     engine.prepare(48000, 64);
+    const auto &params = declarations.params;
+    check(params.size() == 32 && params[27].name == "Quality" && params[27].items == std::vector<std::string>{"Eco","Mid","High"} &&
+          params[31].name == "Density" && params[31].max == 100, "Quality and continuous Density have separate IDs");
+    check(params[1].name == "Freq" && params[3].name == "Width" && params[22].max == 60 &&
+          params[15].max == 8 && params[21].max == 500 && params[21].min == .22 &&
+          params[28].min < -60 && params[29].min < -60, "Live input band, time, scale and level ranges");
     engine.bindParameters(declarations);
     engine.requestLatencyReport();
     check(latency.latencySamples() == 0, "Reverb reports zero intrinsic latency");
@@ -146,7 +152,7 @@ void run() {
           "real wet reverb produces sound rather than bypass or silence");
     std::printf("METRIC LibPd Reverb peak %.9f far %.12f\n", peak, floor);
     wav(audio);
-    for (int id = 1; id <= 31; ++id)
+    for (int id = 1; id <= 32; ++id)
         check(engine.sendParameter(id, 0), "every declared control accepts a host update");
     block();
     const auto console = engine.consoleLines();

@@ -93,6 +93,57 @@ void decay() {
 void plain(R& r) {
     for (auto p : {R::LowCutOn, R::SpinOn, R::ChorusOn, R::HighShelfOn}) r.set(p, 0);
 }
+void liveSound() {
+    R r;
+    plain(r);
+    r.set(R::Mix, 100);
+    r.set(R::Stereo, 120);
+    r.set(R::Predelay, 0);
+    r.set(R::Diffuse, -120);
+    std::vector<float> x(48000), z(x.size()), l(x.size()), right(x.size());
+    x[0] = 1;
+    r.prepare(48000);
+    r.process(x.data(), z.data(), l.data(), right.data(), x.size());
+    check(l[0] > right[0] && energy(right) == 0, "left input keeps its position in early reflections");
+    r.prepare(48000);
+    r.process(z.data(), x.data(), l.data(), right.data(), x.size());
+    check(right[0] > l[0] && energy(l) == 0, "right input keeps its position in early reflections");
+    r.set(R::Reflect, -120);
+    r.prepare(48000);
+    check(energy(render(r,x)) == 0, "both wet level floors are exact silence");
+    check(R::ranges[R::Scale].low == .1 && R::ranges[R::Scale].high == 8 &&
+          R::ranges[R::Size].low == .22 && R::ranges[R::Size].high == 500, "Live Scale and Size limits");
+    r.set(R::Diffuse, 0);
+    r.set(R::Decay, 60);
+    r.prepare(8000);
+    std::vector<float> impulse(480000);
+    impulse[0] = 1;
+    const auto seconds = rt60(render(r, impulse), 8000);
+    std::printf("METRIC long decay %.3f s\n", seconds);
+    check(std::abs(seconds-60) < 3, "60 second decay reaches the tank");
+    r.set(R::Decay, 1.2);
+    const auto tail = [&](double density) {
+        r.set(R::Density, density);
+        r.prepare(48000);
+        return render(r,x);
+    };
+    check(tail(40) != tail(40.5), "fractional Density changes the tank independently of Quality");
+    r.set(R::LowCutOn,1);
+    r.set(R::HighCutOn,1);
+    r.set(static_cast<R::Param>(1), 1000);
+    r.set(static_cast<R::Param>(3), 1);
+    r.set(R::Reflect,0);
+    r.set(R::Diffuse,-120);
+    const auto response = [&](double hz) {
+        for (std::size_t i=0; i<x.size(); ++i)
+            x[i]=static_cast<float>(std::sin(2*std::numbers::pi*hz*static_cast<double>(i)/48000));
+        r.prepare(48000);
+        return energy(render(r,x),24000);
+    };
+    const auto centre = response(1000);
+    check(centre > 100 && response(100) < centre*.01 && response(10000) < centre*.01,
+          "one-octave input band-pass rejects signals on both sides of Freq");
+}
 void controls() {
     std::vector<float> in(96000);
     in[0] = 1;
@@ -278,6 +329,7 @@ void parameterChangeConsistency() {
     }
 }
 int main() {
+    liveSound();
     liveDefault();
     liveDefaultControls();
     decay();

@@ -117,6 +117,21 @@ void paramsAndState() {
               !echo->paramValueFromText("6", "1/0").normalized,
               "Echo distinguishes free delay time from note divisions and refuses a zero denominator");
     }
+    {
+        auto old = load("org.adidaw.builtin.reverb");
+        check(old->findParam("23")->maxReal == 20 && old->findParam("2")->name == "LowCut" &&
+              old->findParam("4")->name == "HighCut" && old->findParam("29")->minReal == -60,
+              "v1 Reverb automation retains its original normalized domains");
+        auto ref = reference("org.adidaw.builtin.reverb");
+        ref.version = "2";
+        DeviceRequest req;
+        req.ref = &ref;
+        std::string why;
+        auto live = makeBuiltinDevice(req,why);
+        check(live && live->findParam("23")->maxReal == 60 && live->findParam("2")->name == "Freq" &&
+              live->findParam("4")->name == "Width" && live->paramText("29",0) == "-inf dB" &&
+              live->paramValueFromText("30","-inf dB").normalized == 0., "new Reverb uses Live ranges and silence");
+    }
     auto instance=load("org.adidaw.builtin.utility");
     check(instance->findParam("1")->shape==ParamShape::Switch && instance->findParam("3")->shape==ParamShape::Menu &&
           instance->findParam("11")->shape==ParamShape::Continuous && instance->findParam("11")->hasRealRange,"control shapes and real units follow declarations");
