@@ -224,7 +224,7 @@ void oversampling() {
 } // namespace
 #include "control_sweep.hpp"
 int main() {
-    adi::test::sweepControls<C>("Overdrive.pd", [](C& d, C::Param p, std::size_t& warm, std::size_t& watch) {
+    adi::test::sweepControls<C>("Overdrive.pd", [](C& d, C::Param p, std::size_t&, std::size_t&) {
         (void)d;
         (void)p;
     }, check);
