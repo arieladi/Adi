@@ -408,7 +408,7 @@ void liveDefaultParity() {
 } // namespace
 #include "control_sweep.hpp"
 int main() {
-    adi::test::sweepControls<C>("AutoFilter.pd", [](C& d, C::Param p, std::size_t& warm, std::size_t& watch) {
+    adi::test::sweepControls<C>("AutoFilter.pd", [](C& d, C::Param p, std::size_t&, std::size_t&) {
         if (p != C::Frequency) d.set(C::Frequency, 300);
         if (p == C::Circuit || p == C::Clip) d.set(C::Drive, 80);
         if (p == C::Pitch || p == C::Formant) d.set(C::Type, C::Vowel);
