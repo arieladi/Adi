@@ -424,7 +424,6 @@ private:
     }
     /// The value in force plus any modulation offset, through the declaration's curve.
     void send(std::size_t i)noexcept {
-        const double value=std::clamp(current_[i]+offset_[i],0.0,1.0);
         if (legacyReverb_ && (i == 1 || i == 3)) {
             const auto low = natural(declarations_.params[1], current_[1]+offset_[1]);
             const auto high = natural(declarations_.params[3], current_[3]+offset_[3]);
@@ -432,6 +431,7 @@ private:
             native_->sendParameter(4,static_cast<float>(std::log2(high/low)));
             return;
         }
+        const double value=std::clamp(current_[i]+offset_[i],0.0,1.0);
         (void)native_->sendParameter(declarations_.params[i].id,static_cast<float>(natural(declarations_.params[i],value)));
     }
     /// An event's paramId is the declaration's id (the lane's param_ref, parsed).
@@ -445,9 +445,9 @@ private:
         if(latency_.exchange(latency,std::memory_order_relaxed)!=latency)epoch_.fetch_add(1,std::memory_order_relaxed);
     }
     engine::ExpressionRoute desiredRoute()const noexcept{return route_.load(std::memory_order_acquire);}
-    bool legacyReverb_ = false;
     const BuiltinInfo& info_;DeviceIdentity identity_;PdDeclarations declarations_;
     std::unique_ptr<NativePdDevice> native_;std::vector<ParamDescriptor> descriptors_;
+    bool legacyReverb_ = false;
     std::unique_ptr<std::atomic<float>[]> targets_;
     /// DF-E61: per parameter, how many times its stored value has changed
     /// (message side), and the count the audio thread last applied.
