@@ -329,7 +329,15 @@ void parameterChangeConsistency() {
         check(l == refL && rr == refR, "LiveReverb stays bit-identical across block sizes and mid-stream parameter changes");
     }
 }
+#include "control_sweep.hpp"
 int main() {
+    adi::test::sweepControls<R>("Reverb.pd", [](R& d, R::Param p, std::size_t& warm, std::size_t& watch) {
+        warm = 36000;
+        watch = 18000;
+        if (p == R::Freq || p == R::Width) d.set(R::HighCutOn, 1);
+        if (p == R::Flat || p == R::Cut) d.set(R::Freeze, 1);
+        if (p == R::LowShelfFreq || p == R::LowShelfDecay) d.set(R::LowShelfOn, 1);
+    }, check);
     liveSound();
     liveDefault();
     liveDefaultControls();

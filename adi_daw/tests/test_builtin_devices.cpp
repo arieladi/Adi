@@ -135,6 +135,16 @@ void paramsAndState() {
               std::abs(live->getParam("2").real-std::sqrt(1200000.)) < .01 &&
               std::abs(live->getParam("4").real-std::log2(120.)) < 1e-4,
               "v1 Reverb preset keeps decay and the original input band edges");
+        for (bool lowOnly : {false, true}) {
+            old->setParam("1", ParamValue::fromNormalized(lowOnly ? 1 : 0));
+            old->setParam("2", ParamValue::fromNormalized(1));
+            old->setParam("3", ParamValue::fromNormalized(lowOnly ? 0 : 1));
+            old->setParam("4", ParamValue::fromNormalized(0));
+            check(live && live->loadState("state",old->saveState("state")) &&
+                  std::abs(live->getParam("2").real * std::exp2(live->getParam("4").real *
+                      (lowOnly ? -.5 : .5)) - (lowOnly ? 2000. : 1000.)) < .01,
+                  "a crossed v1 cutoff preserves the active edge");
+        }
         check(live && live->findParam("23")->maxReal == 60 && live->findParam("2")->name == "Freq" &&
               live->findParam("4")->name == "Width" && live->paramText("29",0) == "-inf dB" &&
               live->paramValueFromText("30","-inf dB").normalized == 0., "new Reverb uses Live ranges and silence");
