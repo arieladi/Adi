@@ -389,7 +389,7 @@ void parameterChangeConsistency() {
 } // namespace
 #include "control_sweep.hpp"
 int main() {
-    adi::test::sweepControls<C>("Saturator.pd", [](C& d, C::Param p, std::size_t& warm, std::size_t& watch) {
+    adi::test::sweepControls<C>("Saturator.pd", [](C& d, C::Param p, std::size_t&, std::size_t&) {
         if (p >= C::ShaperDrive && p <= C::Period) {
             d.set(C::CurveType, 7);
             d.set(C::Depth, 30);
