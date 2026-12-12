@@ -59,13 +59,16 @@ class LiveDelay {
   private:
     struct Lane {
         std::vector<float> ring;
-        double current = 0, elapsed = 0;
+        double current = 0, elapsed = 0, previous = 0;
+        int fade = 0;
         std::array<double,10> heads{};
         std::size_t next = 0, remaining = 0;
         double hp1 = 0, hp2 = 0, lp1 = 0, lp2 = 0;   ///< the loop filter's two SVFs
     };
     std::array<Lane, 2> lanes_;
     std::array<double, Count> p_{};
+    std::array<double, Count> smooth_{};
+    int length_ = 1, left_ = 0;
     double rate_ = 48000, bpm_ = 120, phase_ = 0, from_ = 0, to_ = 0;
     std::uint32_t random_ = 0x12345678u;
     std::size_t write_ = 0;

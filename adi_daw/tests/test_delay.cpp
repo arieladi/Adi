@@ -110,12 +110,14 @@ void feedback() {
     d.process(in.data(), zero.data(), l.data(), r.data(), 512);
     check(r == zero, "ordinary feedback stays independent");
     d.prepare(48000);
-    d.set(D::LeftMs, 2);
+    // Keep the repeat beyond the 5 ms transition.
+    d.set(D::LeftMs, 8);
     d.process(in.data(), zero.data(), l.data(), r.data(), 32);
     d.set(D::Freeze, 1);
+    d.process(zero.data(), zero.data(), l.data(), r.data(), 240);
     std::fill(in.begin(), in.end(), 0.25f);
     d.process(in.data(), in.data(), l.data(), r.data(), 512);
-    check(l[64] == 1 && l[160] == 1 && l[256] == 1, "Freeze repeats without loss");
+    check(l[112] == 1 && l[496] == 1, "Freeze repeats without loss");
     check(r == zero, "Freeze rejects new input");
 }
 void editing() {
@@ -305,7 +307,17 @@ void liveDefault() {
     check(worstDb < 0.35 && worstDeg < 2.0, "Live default: six tones within 0.35 dB and 2 degrees");
 }
 } // namespace
+#include "control_sweep.hpp"
 int main() {
+    adi::test::sweepControls<D>("Delay.pd", [](D& d, D::Param p, std::size_t& warm, std::size_t& watch) {
+        d.set(D::Link, 0);
+        d.set(D::LeftSync, p == D::LeftNotes);
+        d.set(D::RightSync, p == D::RightNotes);
+        d.set(D::LeftMs, 20);
+        d.set(D::RightMs, 30);
+        if (p <= D::RightNotes) warm = watch = 252000;
+        if (p >= D::RateMode && p <= D::Morph) d.set(D::LfoDelay, 10);
+    }, check);
     timing();
     feedback();
     editing();

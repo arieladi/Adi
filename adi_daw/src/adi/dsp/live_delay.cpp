@@ -35,7 +35,10 @@ void LiveDelay::prepare(double sr) {
         l.ring.assign(static_cast<std::size_t>(rate_ * 21) + 8, 0);
         l.current = l.hp1 = l.hp2 = l.lp1 = l.lp2 = 0;
         l.remaining = 0;
+        l.fade = 0;
     }
+    length_ = static_cast<int>(std::clamp(rate_ * .005, 1., 1920.));
+    left_ = 0;
     write_ = 0;
     started_ = false;
     phase_ = from_ = to_ = 0;
@@ -45,6 +48,7 @@ void LiveDelay::set(Param key, double v) noexcept {
     if (key < 0 || key >= Count || !std::isfinite(v))
         return;
     v = std::clamp(v, ranges[key].low, ranges[key].high);
+    if (p_[static_cast<std::size_t>(key)] != v) left_ = length_;
     p_[static_cast<std::size_t>(key)] = v;
     if (p_[Link] >= 0.5) {
         if (key == LeftMs)
@@ -89,6 +93,10 @@ void LiveDelay::process(const float *inL, const float *inR, float *outL, float *
         std::fill(outR, outR + n, 0.f);
         return;
     }
+    if (!started_) {
+        smooth_ = p_;
+        left_ = 0;
+    }
     auto &p = p_;
     const int rateMode = static_cast<int>(std::round(p[RateMode]));
     double hz = rateMode == 0   ? p[RateHz]
@@ -101,6 +109,11 @@ void LiveDelay::process(const float *inL, const float *inR, float *outL, float *
     if (rateMode == 5)
         hz *= 4;
     for (std::size_t i = 0; i < n; ++i) {
+        if (left_) {
+            for (auto id : {Mix, Feedback, EqualLoudness, Freeze, PingPong, Filter, Width, Freq, LfoFilter})
+                smooth_[id] += (p[id] - smooth_[id]) / left_;
+            --left_;
+        }
         const std::array<double, 2> input{inL[i], inR[i]};
         phase_ += hz / rate_;
         if (phase_ >= 1) {
@@ -143,9 +156,23 @@ void LiveDelay::process(const float *inL, const float *inR, float *outL, float *
             const int transition = static_cast<int>(std::round(p[Transition]));
             if (transition != 1) lane.remaining = 0;
             if (transition == 0) {
-                lane.current += (target - lane.current) *
-                                (1 - std::exp(-1 / (rate_ * (p[HiQuality] >= 0.5 ? 0.02 : 0.005))));
+                // Limit playback speed during Repitch. For a large edit,
+                // blend to a second head rather than race through the ring.
+                const double delta = target - lane.current;
+                if (!lane.fade && std::abs(delta) >= rate_ * .01) {
+                    lane.previous = lane.current;
+                    lane.current = target;
+                    lane.fade = length_;
+                } else {
+                    const double move = delta *
+                        (1 - std::exp(-1 / (rate_ * (p[HiQuality] >= 0.5 ? 0.02 : 0.005))));
+                    lane.current += std::clamp(move, -.35, .35);
+                }
                 wet[c] = read(lane, lane.current);
+                if (lane.fade) {
+                    wet[c] += (read(lane, lane.previous) - wet[c]) * lane.fade / length_;
+                    --lane.fade;
+                }
             } else if (transition == 1) {
                 // A rolling 10 ms crossfade. Replace one tenth of the wet
                 // signal per ms, so a new target joins the fade within 1 ms
@@ -189,14 +216,16 @@ void LiveDelay::process(const float *inL, const float *inR, float *outL, float *
         started_ = true;
         for (std::size_t c = 0; c < 2; ++c) {
             auto &lane = lanes_[c];
-            const bool ping = p[PingPong] >= 0.5;
-            const double feedback = wet[ping ? 1 - c : c];
-            const double feed = ping ? (c == 0 ? (input[0] + input[1]) * .5 : 0.) : input[c];
-            double value = p[Freeze] >= 0.5 ? feedback : feed + feedback * p[Feedback] / 100;
-            if (p[Filter] >= 0.5 && p[Freeze] < 0.5) {
-                const double center = p[Freq] * std::exp2(4 * p[LfoFilter] / 100 * lfo);
-                const double lo = std::clamp(center * std::exp2(-p[Width] / 2), 10., rate_ * 0.45);
-                const double hi = std::clamp(center * std::exp2(p[Width] / 2), lo, rate_ * 0.49);
+            const double ping = smooth_[PingPong];
+            const double feedback = wet[c] + ping * (wet[1 - c] - wet[c]);
+            const double mono = c == 0 ? (input[0] + input[1]) * .5 : 0.;
+            const double feed = input[c] + ping * (mono - input[c]);
+            const double direct = feed + feedback * smooth_[Feedback] / 100;
+            double value = direct;
+            {   // Keep the loop filter warm through bypass and Freeze.
+                const double center = smooth_[Freq] * std::exp2(4 * smooth_[LfoFilter] / 100 * lfo);
+                const double lo = std::clamp(center * std::exp2(-smooth_[Width] / 2), 10., rate_ * 0.45);
+                const double hi = std::clamp(center * std::exp2(smooth_[Width] / 2), lo, rate_ * 0.49);
                 // DEV-22: 12 dB/oct each side, as Live 12.4's Delay measures (at
                 // 71 Hz its loop filter turns the phase +79 degrees; one pole
                 // gives +41): a Butterworth high-pass then low-pass, TPT SVFs.
@@ -217,12 +246,14 @@ void LiveDelay::process(const float *inL, const float *inR, float *outL, float *
                 };
                 value = svf(svf(value, lo, lane.hp1, lane.hp2, true), hi, lane.lp1, lane.lp2, false);
             }
+            value = direct + smooth_[Filter] * (value - direct);
+            value += smooth_[Freeze] * (feedback - value);
             lane.ring[write_] = static_cast<float>(std::abs(value) < 1e-30 ? 0 : value);
-            const double mix = p[Mix] / 100;
-            const float result = static_cast<float>(
-                p[EqualLoudness] >= 0.5 ? input[c] * std::cos(mix * std::numbers::pi / 2) +
-                                              wet[c] * std::sin(mix * std::numbers::pi / 2)
-                                        : input[c] * (1 - mix) + wet[c] * mix);
+            const double mix = smooth_[Mix] / 100;
+            const double linear = input[c] * (1 - mix) + wet[c] * mix;
+            const double equal = input[c] * std::cos(mix * std::numbers::pi / 2) +
+                                 wet[c] * std::sin(mix * std::numbers::pi / 2);
+            const float result = static_cast<float>(linear + smooth_[EqualLoudness] * (equal - linear));
             if (c == 0)
                 outL[i] = result;
             else
