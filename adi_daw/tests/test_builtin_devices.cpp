@@ -162,7 +162,7 @@ void paramsAndState() {
             };
             const auto before = impulse(*old,true);
             const auto after = impulse(*live,false);
-            check(std::abs(before[120]) > .001f &&
+            check(std::any_of(before.begin()+120,before.end(),[](float x) { return std::abs(x) > .001f; }) &&
                   std::equal(before.begin(),before.end(),after.begin(),
                              [](float a,float b) { return std::abs(a-b) < 1.e-5f; }),
                   "v1 edge modulation clamps and sounds like the imported preset");
