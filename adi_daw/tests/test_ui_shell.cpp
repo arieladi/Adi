@@ -4717,6 +4717,99 @@ void echoReadouts(AppCommands &commands, const std::filesystem::path &dir) {
 #endif
 }
 
+void phaserFlangerCard(AppCommands &commands, const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    (void)commands;
+    std::string error;
+    auto document = ProjectDocument::open(dir / "phaser-flanger-card.adi", true,
+                                          device::withBuiltinDevices(), error);
+    check(document && document->insertBuiltin("org.adidaw.builtin.phaser-flanger", 4, {}),
+          "Phaser-Flanger card: a real built-in instance");
+    if (!document) return;
+    document->prepare(48000, 64);
+    document->tick(1000);
+    const auto published = document->parameterFeed().current();
+    if (!published || published->empty()) return;
+    const auto entry = std::find_if(published->begin(), published->end(), [](const auto &device) {
+        return device.uid == "org.adidaw.builtin.phaser-flanger";
+    });
+    if (entry == published->end()) return;
+    const auto deviceId = entry->id;
+    const int demandToken = 0;
+    document->setParameterDemand(&demandToken, {deviceId});
+    document->tick(1000);
+    const auto edit = [&](const std::string &id, double value) {
+        const auto snapshot = document->parameterFeed().current();
+        if (!snapshot) return false;
+        const auto device = std::find_if(snapshot->begin(), snapshot->end(),
+                                         [&](const auto &item) { return item.id == deviceId; });
+        if (device == snapshot->end()) return false;
+        const auto *record = builtin_card::record(*device, id);
+        return record && document->parameterGesture(deviceId, id, engine::ParamEventKind::Begin,
+                                                   record->playing) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::Value, value) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::End, value);
+    };
+    const auto *profile = builtin_card::profileFor("org.adidaw.builtin.phaser-flanger");
+    const auto refresh = [&] {
+        document->tick(1000);
+        return document->parameterFeed().current();
+    };
+    check(profile != nullptr, "Phaser-Flanger has an authored card");
+    if (!profile) return;
+    check(profile->opened.complete, "Phaser-Flanger's opened view contains every Live control");
+    check(!profile->existingOpenedView, "Phaser-Flanger has no unlabelled generic remainder grid");
+
+    const std::set<std::string> expected{
+        "1", "2", "3", "4", "5", "7", "8", "10", "11", "12", "14", "15", "16",
+        "lfo2-rate", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29",
+        "30", "lfo1-offset"};
+    std::set<std::string> actual;
+    for (const auto &control : profile->opened.controls)
+        actual.insert(std::string(control.id));
+    check(actual == expected, "Phaser-Flanger's opened card declares exactly Live's controls");
+    const auto slot = [&](std::string_view id) -> const builtin_card::Control * {
+        const auto found = std::find_if(profile->opened.controls.begin(), profile->opened.controls.end(),
+                                        [id](const auto &control) { return control.id == id; });
+        return found == profile->opened.controls.end() ? nullptr : &*found;
+    };
+    check(slot("lfo1-offset") && slot("lfo1-offset")->label == "Offset",
+          "Phaser-Flanger exposes LFO 1 Offset on the device");
+    check(slot("29") && slot("29")->label == "Warmth", "Phaser-Flanger exposes Warmth on the device");
+
+    auto current = refresh();
+    if (!current || current->empty()) return;
+    const auto enabled = [&](std::string_view id) {
+        if (!current) return false;
+        const auto device = std::find_if(current->begin(), current->end(),
+                                         [&](const auto &item) { return item.id == deviceId; });
+        return device != current->end() && profile->enabled &&
+               profile->enabled(id, *device, {});
+    };
+    check(enabled("4") && enabled("5"), "Spread and Blend are active in Phaser mode");
+    check(edit("1", .5), "Phaser-Flanger card: select Flanger");
+    current = refresh();
+    check(!enabled("4") && !enabled("5") && enabled("20") && enabled("21"),
+          "Spread and Blend grey outside Phaser while Feedback stays active in Flanger");
+    check(edit("1", 1.), "Phaser-Flanger card: select Doubler");
+    current = refresh();
+    check(!enabled("20") && !enabled("21"), "Feedback and its invert switch grey in Doubler");
+
+    check(edit("11", 1.) && edit("10", 0.), "Phaser-Flanger card: select Spin and a regular wave");
+    current = refresh();
+    check(enabled("12"), "Spin is active for a regular waveform");
+    check(edit("10", 8. / 9.), "Phaser-Flanger card: select Random");
+    current = refresh();
+    check(!enabled("12"), "Spin greys for Random");
+    check(edit("10", 1.), "Phaser-Flanger card: select Random S&H");
+    current = refresh();
+    check(!enabled("12"), "Spin greys for Random S&H");
+#else
+    (void)commands;
+    (void)dir;
+#endif
+}
+
 int captureBuiltinCard(AppCommands &commands, const std::filesystem::path &dir, const std::string &uid,
                        const juce::File &output, bool opened) {
     const auto failCapture = [](const std::string &reason) {
@@ -46285,6 +46378,7 @@ int main(int argc, char **argv) {
     trace("timeCommands", [&] { timeCommands(commands, temp.path()); });
     trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });
     trace("echoReadouts", [&] { echoReadouts(commands, temp.path()); });
+    trace("phaserFlangerCard", [&] { phaserFlangerCard(commands, temp.path()); });
     trace("oneShotTile", [&] { oneShotTile(commands, temp.path()); });
     trace("rangeSelection", [&] { rangeSelection(commands, temp.path()); });
     trace("playBoundedSelection", [&] { playBoundedSelection(commands, temp.path()); });

@@ -98,7 +98,7 @@ void measurements() {
     c.set(C::Invert, 1);
     c.prepare(48000);
     c.process(impulse.data(), impulse.data(), a.data(), b.data(), a.size());
-    check(a[1920] == -.5f, "negative feedback alternates echo polarity");
+    check(a[1920] == 0, "Doubler has no feedback repeat");
     c.set(C::Amount, 40);
     c.set(C::Feedback, 0);
     c.set(C::Sync, 1);
@@ -144,6 +144,122 @@ void measurements() {
         auto y = render(c, x);
         check(std::all_of(y.begin(), y.end(), [](float v) { return std::isfinite(v); }),
               "all ten waveforms remain finite at duty endpoint");
+    }
+}
+void liveRangesAndModes() {
+    {
+        auto renderNotches = [&](double notches) {
+            C c;
+            c.set(C::Notches, notches);
+            c.set(C::Amount, 0);
+            c.set(C::Center, 400);
+            c.set(C::Spread, 0);
+            c.set(C::Blend, 0);
+            c.set(C::Mix, 100);
+            c.prepare(48000);
+            return render(c, tone(1000));
+        };
+        check(error(renderNotches(42), renderNotches(8)) > 1e-8,
+              "Phaser reaches Live's 42 notches instead of stopping at eight");
+    }
+    {
+        auto renderRate = [&](double rate) {
+            C c;
+            c.set(C::Mode, 1);
+            c.set(C::Time, 2);
+            c.set(C::Amount, 100);
+            c.set(C::Feedback, 0);
+            c.set(C::Wave, 0);
+            c.set(C::Rate, rate);
+            c.prepare(48000);
+            return render(c, tone(440));
+        };
+        check(error(renderRate(40), renderRate(20)) > 1e-6,
+              "the modulation rate reaches 40 Hz instead of stopping at 20 Hz");
+    }
+    {
+        C c;
+        c.set(C::Mode, 1);
+        c.set(C::Time, 10);
+        c.set(C::Amount, 0);
+        c.set(C::Feedback, 99);
+        c.set(C::Mix, 100);
+        c.set(C::Wave, 0);
+        c.prepare(48000);
+        std::vector<float> impulse(48000), left(48000), right(48000);
+        impulse[0] = 1;
+        c.process(impulse.data(), impulse.data(), left.data(), right.data(), impulse.size());
+        check(std::abs(left[24000]) > .5, "Feedback reaches Live's 99% instead of stopping at 95%");
+    }
+    {
+        auto renderDoubler = [&](double feedback, double notches, double spread, double blend) {
+            C c;
+            c.set(C::Mode, 2);
+            c.set(C::Time, 20);
+            c.set(C::Amount, 0);
+            c.set(C::Feedback, feedback);
+            c.set(C::Invert, 1);
+            c.set(C::Notches, notches);
+            c.set(C::Spread, spread);
+            c.set(C::Blend, blend);
+            c.set(C::Wave, 0);
+            c.set(C::Mix, 100);
+            c.prepare(48000);
+            std::vector<float> impulse(4000), left(4000), right(4000);
+            impulse[0] = 1;
+            c.process(impulse.data(), impulse.data(), left.data(), right.data(), impulse.size());
+            return left;
+        };
+        const auto plain = renderDoubler(0, 2, 35, 0);
+        const auto changed = renderDoubler(99, 42, 100, 1);
+        check(plain[960] == 1, "Doubler keeps its own short 20 ms delay");
+        check(plain[1920] == 0, "Doubler has no feedback repeat");
+        check(plain == changed, "Doubler ignores Feedback, Notches, Spread and Blend");
+    }
+    {
+        auto renderRight = [&](int wave, double spin) {
+            C c;
+            c.set(C::Mode, 0);
+            c.set(C::Notches, 2);
+            c.set(C::Amount, 100);
+            c.set(C::Center, 400);
+            c.set(C::Spread, 0);
+            c.set(C::Blend, 0);
+            c.set(C::Feedback, 0);
+            c.set(C::Mix, 100);
+            c.set(C::Wave, wave);
+            c.set(C::Rate, 1);
+            c.set(C::StereoMode, 1);
+            c.set(C::Spin, spin);
+            c.prepare(48000);
+            const auto input = tone(440);
+            std::vector<float> left(input.size()), right(input.size());
+            for (std::size_t i = 0; i < input.size(); i += 64)
+                c.process(input.data() + i, input.data() + i, left.data() + i, right.data() + i,
+                          std::min<std::size_t>(64, input.size() - i));
+            return right;
+        };
+        check(renderRight(8, 0) == renderRight(8, 50),
+              "Spin is inert on the Random waveform, as Live's greyed control shows");
+        check(renderRight(9, 0) == renderRight(9, 50),
+              "Spin is inert on Random S&H, as Live's greyed control shows");
+        check(renderRight(1, 0) != renderRight(1, 50),
+              "Spin still detunes the two LFOs on a regular waveform");
+    }
+    for (const int mode : {1, 2}) {
+        C c;
+        c.set(C::Mode, mode);
+        c.set(C::Time, 10.03);
+        c.set(C::Amount, 0);
+        c.set(C::Feedback, 0);
+        c.set(C::Wave, 0);
+        c.set(C::Mix, 100);
+        c.prepare(48000);
+        const auto output = render(c, tone(12000));
+        const double ratio = bin(output, 12000) / .4;
+        check(ratio > .85, mode == 1 ? "Flanger delay interpolation preserves swept highs"
+                                     : "Doubler delay interpolation preserves swept highs");
+        std::printf("METRIC Phaser-Flanger mode %d 12 kHz delay ratio %.9f\n", mode, ratio);
     }
 }
 void partitions() {
@@ -195,6 +311,7 @@ void liveDefault() {
 int main() {
     liveDefault();
     measurements();
+    liveRangesAndModes();
     partitions();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
