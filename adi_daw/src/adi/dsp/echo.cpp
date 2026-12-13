@@ -222,9 +222,23 @@ void Echo::process(const float *il, const float *ir, float *ol, float *orr,
             l.fade = 0;
         }
     }
+    const Lfo requested{wave, p_[Phase] / 360};
+    if (!started_) {
+        oldLfo_ = lfo_ = requested;
+        lfoFade_.snap(1.);
+    }
     wasRepitch_ = repitch;
     started_ = true;
     for (std::size_t i = 0; i < n; ++i) {
+        // Finish both tap reads before accepting a newer target. Even rapid
+        // automation then starts the next fade at the audible position.
+        if (!lfoFade_.left && (requested.wave != lfo_.wave || requested.offset != lfo_.offset)) {
+            oldLfo_ = lfo_;
+            lfo_ = requested;
+            lfoFade_.snap(0.);
+            lfoFade_.set(1., std::max<std::size_t>(1, rampSamples / 2));
+        }
+        const double blend = lfoFade_.next();
         const double inputGain = smInput_.next(), output = smOutput_.next(), mix = smMix_.next(),
                      eqLoud = smEqLoud_.next(), fb = smFeedback_.next(),
                      distort = smDistort_.next(), gateOn = smGateOn_.next(),
@@ -294,38 +308,44 @@ void Echo::process(const float *il, const float *ir, float *ol, float *orr,
         std::array<double, 2> wet{}, roomFeedback{}, looped{};
         for (std::size_t c = 0; c < 2; ++c) {
             auto &l = lanes_[c];
-            double ph = phase_ + (c == 1 ? p_[Phase] / 360 : 0);
-            ph -= std::floor(ph);
-            double mod = std::sin(2 * pi * ph);
-            if (wave == 1)
-                mod = 1 - 4 * std::abs(ph - .5);
-            if (wave == 2)
-                mod = 2 * ph - 1;
-            if (wave == 3)
-                mod = 1 - 2 * ph;
-            if (wave == 4)
-                mod = ph < .5 ? 1 : -1;
-            if (wave == 5)
-                mod = l.lfoFrom + (l.lfoTo - l.lfoFrom) * ph;
-            mod += (env_ - mod) * envMix;
-            mod = std::clamp(mod, -1., 1.);
+            const auto sampleLfo = [&](Lfo shape) {
+                double ph = phase_ + (c == 1 ? shape.offset : 0);
+                ph -= std::floor(ph);
+                double v = 0;
+                switch (shape.wave) {
+                case 1: v = 1 - 4 * std::abs(ph - .5); break;
+                case 2: v = 2 * ph - 1; break;
+                case 3: v = 1 - 2 * ph; break;
+                case 4: v = ph < .5 ? 1 : -1; break;
+                case 5: v = l.lfoFrom + (l.lfoTo - l.lfoFrom) * ph; break;
+                default: v = std::sin(2 * pi * ph); break;
+                }
+                return std::clamp(v + (env_ - v) * envMix, -1., 1.);
+            };
+            const double next = sampleLfo(lfo_), prior = blend < 1 ? sampleLfo(oldLfo_) : next;
+            const double mod = prior + (next - prior) * blend;
             const double localNoise = l.noiseFrom + (l.noiseTo - l.noiseFrom) * wobble_;
             const double warp = std::sin(2 * pi * wobble_) * (1 - wobbleMorph) +
                                 (commonNoise + localNoise) * .5 * wobbleMorph;
-            const double modulation =
-                mod * modDelay * .01 * l.target + wobbleAmt * warp * .01 * l.target;
+            const auto tap = [&](double time) {
+                const auto at = [&](double v) {
+                    const double offset = v * modDelay * .01 * l.target + wobbleAmt * warp * .01 * l.target;
+                    return read(l, time + offset);
+                };
+                return blend < 1 ? at(prior) * (1 - blend) + at(next) * blend : at(next);
+            };
             if (repitch) {
                 const double diff = l.target - l.time;
                 if (std::abs(diff) < 1e-6)
                     l.time = l.target;
                 else
                     l.time += std::clamp(diff * repitchAlpha, -2.5, 3.5);
-                wet[c] = read(l, l.time + modulation);
+                wet[c] = tap(l.time);
                 l.fade = 1;
             } else {
                 l.fade = std::min(1., l.fade + 1 / (rate_ * .01));
-                wet[c] = read(l, l.oldTime + modulation) * (1 - l.fade) +
-                         read(l, l.target + modulation) * l.fade;
+                wet[c] = tap(l.oldTime) * (1 - l.fade) +
+                         tap(l.target) * l.fade;
                 l.time = l.oldTime + (l.target - l.oldTime) * l.fade;
             }
             if (filterOn > 0) {

@@ -7,6 +7,9 @@
 #endif
 namespace adi {
 namespace {
+// Input and Feedback are linear. LfoRate keeps its log floor at .01 Hz,
+// so its positions scale by log(20/.01) / log(40/.01).
+constexpr BuiltinRange echoRanges[]{{13,13,48./139.,76./139.}, {15,15,95./150.,0.}, {24,24,0.9164283780978891,0.}};
 #if ADI_WITH_PD
 constexpr bool ready=true;
 #else
@@ -21,7 +24,8 @@ constexpr std::array<BuiltinInfo,21> entries={{
  {"org.adidaw.builtin.color-cab","Color Cab","ADI","Audio Effects",2,ready,false},
  {"org.adidaw.builtin.delay","Delay","Audio Effects","Delay & Loop",2,ready,false},
  {kBuiltinEqUid,kBuiltinEqName,"Audio Effects","EQ & Filters",2,ready,false},
- {"org.adidaw.builtin.echo","Echo","Audio Effects","Delay & Loop",2,ready,false},
+ {.uid="org.adidaw.builtin.echo",.name="Echo",.category="Audio Effects",.group="Delay & Loop",
+  .inputs=2,.available=ready,.oldRanges=echoRanges},
  {"org.adidaw.builtin.hybrid-reverb","Hybrid Reverb","Audio Effects","Reverb & Resonance",2,ready,false},
  {"org.adidaw.builtin.multiband-dynamics","Multiband Dynamics","Audio Effects","Dynamics",4,ready,false},
  {"org.adidaw.builtin.overdrive","Overdrive","Audio Effects","Drive & Color",2,ready,false},

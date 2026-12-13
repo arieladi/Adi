@@ -414,6 +414,14 @@ void controlMovesAreClickFree() {
         check(std::isfinite(maxStep) && maxStep < limit, label);
     };
     std::size_t at = 0;
+    const auto modulated = [](C &c) {
+        c.set(C::Mix, 100);
+        c.set(C::Feedback, 0);
+        c.set(C::ModDelay, 100);
+        c.set(C::Phase, 0);
+    };
+    verify("Wave sine -> saw", measureMove(modulated, [](C &c) { c.set(C::Wave, 2); }), .024);
+    verify("Phase 0 -> 180", measureMove(modulated, [](C &c) { c.set(C::Phase, 180); }), .024);
     verify("Feedback 35 -> 140%",
            measureMove([](C &c) { c.set(C::Mix, 100); }, [](C &c) { c.set(C::Feedback, 140); }, false, &at),
            .30, at);

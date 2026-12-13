@@ -110,6 +110,9 @@ class Echo {
                                  0, 35,  0,   0, 100, 0,   12000, 0,   0,   0,   0.5, 4, 180,
                                  0, 0,   0,   0, 0,   -40, 100,   0,   -24, 200, 0,   0, 0,
                                  0, 0,   0,   1, 0,   1,   1.5,   100, 0,   50,  0};
+    struct Lfo { int wave = 0; double offset = 0; };
+    Lfo oldLfo_, lfo_;
+    Ramp lfoFade_;
     Ramp smInput_, smOutput_, smMix_, smEqLoud_, smFeedback_, smDistort_, smGateOn_, smDuckOn_,
         smFilterOn_, smReverb_, smWidth_, smNoiseGain_, smNoiseMorph_, smWobbleAmt_, smWobbleMorph_,
         smModDelay_, smModFilter_, smEnvMix_;
