@@ -845,6 +845,8 @@ int main() {
         checkReopenedBuiltin("eq-eight", {{4, -15, 15, .15, .85}});
         testDeviceActivator();
         testOverrideAndReenable();
+        checkReopenedBuiltin("resonators", {{8, 0, 72, .25, 1., true}, {9, -100, 100, .25, .75},
+                                              {28, 0, 200, .1, .95}}, 2);
         testNamedAndPlaceholders();
         testRepublishedUnderTheCallback();
         testNonCanonicalLegacyOverrideAndDuplicate();
