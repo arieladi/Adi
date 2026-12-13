@@ -10,6 +10,7 @@
 #include "ui_controls.hpp"
 #include <array>
 #include <cstddef>
+#include <cmath>
 #include <cstdint>
 #include <span>
 #include <utility>
@@ -19,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 namespace adi::engine {
 struct StripMeter; // adi/engine/mixer.hpp: the engine's post-fader peak and RMS
@@ -112,7 +114,12 @@ class MixerStrip final : public juce::Component,
     // negative value pre-delaying; its "ms" unit box beside it. Shown by Live's Track Options: on
     // the row after the sends in the track controls, and as the section under the mixer in the
     // Mixer View.
-    ValueSlider delay;
+    class DelaySlider final : public ValueSlider {
+        double snapValue(double value, DragMode mode) override {
+            return mode == notDragging ? value : std::round(value);
+        }
+    };
+    DelaySlider delay;
     void setDelayTooltip(const juce::String &tip);
     // Cue Volume on Main in both views. One transport op at release or when typed, outside undo.
     ValueSlider cueVolume;
@@ -125,9 +132,7 @@ class MixerStrip final : public juce::Component,
     // figure): Keep Monitoring Latency in Recorded Audio, lit from the snapshot (#397, N31), on a
     // track that records.
     juce::TextButton keepLatency{"Keep Latency"};
-    // The drag's travel: the box's 2000 ms over this many pixels, 0.1 ms a pixel (PROVISIONAL,
-    // Live's step is M1-06).
-    static constexpr int kDelayDragPixels = 20000;
+    static constexpr int kDelayDragPixels = 4000;
     MixerMenuButton active, solo{"S"};
     bool cueMode_ = false; // the Solo button is the Cue button (Options > Cue Switches)
     bool cueDragging_ = false;
@@ -246,6 +251,9 @@ class MixerStrip final : public juce::Component,
     void paintMixerInOut(juce::Graphics &) const;
     // Live's "ms" unit box beside the Track Delay's value box, lit as Live's.
     void paintDelayUnit(juce::Graphics &) const;
+    juce::Rectangle<int> delayUnitBounds() const;
+    bool delayInSamples() const;
+    void showDelay(std::int64_t samples, int rate);
     // The Mixer View strip's meter, under its fader.
     juce::Rectangle<int> meterArea() const noexcept;
     void panMenu();
@@ -448,6 +456,7 @@ class MixerPanel final : public juce::Component {
     int scrollX_ = 0;
     // The columns share one window into Main's return order. Each track has its own eligible returns.
     std::vector<std::int64_t> sendReturns_, nextSendReturns_;
+    std::unordered_set<std::int64_t> sampleDelayUnits_;
     std::size_t sendOffset_ = 0;
     float sendWheelFraction_ = 0.f;
     std::optional<TitleDrop> trackDrop_;

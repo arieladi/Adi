@@ -1917,7 +1917,7 @@ void DevicePanelView::updateTitleTooltip() {
     auto hint = juce::String("Double-click to fold; right-click for device commands.");
     if (!d.available)
         hint += "\nThis device is unavailable.";
-    else if (!isColorCab(d))
+    else if (!isColorCab(d) && strip.root.commands().delayCompensation())
         hint += "\nLatency: " + juce::String(d.latency) + " samples.";
     if (nativeFunction()) hint += "\nNative Mix View function; drag the name to move it within this channel.";
     if (mixCard_ && eqPresentation(d))
@@ -3712,6 +3712,12 @@ void DeviceChainStrip::frame(std::int64_t track) {
         releaseOutputMeters();
         if (current()) updateParameterDemand({});
         return;
+    }
+    const bool compensated = root.commands().delayCompensation();
+    if (showCompensatedLatency_ != compensated) {
+        showCompensatedLatency_ = compensated;
+        for (auto &panel : panels)
+            panel->updateTitleTooltip();
     }
     // A wrench is lit while its window is open, however it closed (its own button, the host).
     for (auto &p : panels)
