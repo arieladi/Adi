@@ -307,6 +307,7 @@ void paintGlyph(juce::Graphics &g, G kind, juce::Rectangle<float> r, juce::Colou
 juce::String formatPosition(BarPosition at, const char *separator) {
     return juce::String(at.bar) + separator + juce::String(at.beat) + separator + juce::String(at.sixteenth);
 }
+} // namespace
 std::int64_t adjustedPosition(std::int64_t tick, const std::vector<textproj::Meter> &meters, int part, int steps) {
     if (part == 0) {
         auto at = barPosition(tick, meters);
@@ -333,7 +334,6 @@ std::int64_t adjustedPosition(std::int64_t tick, const std::vector<textproj::Met
     }
     return tick;
 }
-} // namespace
 BarItem::BarItem(const juce::String &t, Glyph gl, bool b, bool d)
     : juce::Button(t), text(t), glyph(gl), boxed(b), dropdown(d) {}
 void BarItem::setText(const juce::String &t) {
@@ -413,32 +413,32 @@ void BarItem::focusLost(FocusChangeType cause) {
     ring_ = false;
     juce::Button::focusLost(cause);
 }
-BarValue::BarValue(const juce::String &value, char separator, int parts)
+BarValue::BarValue(const juce::String &value, char separator, int parts, bool wholeBpmDrag)
     : text(value), separator_(separator), parts_(parts) {
     setMouseClickGrabsKeyboardFocus(true);
     setSliderStyle(juce::Slider::RotaryVerticalDrag);
     setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-    // A drag accumulates steps from zero. The selected digit determines their units.
-    setRange(-2048., 2048., .001);
-    setMouseDragSensitivity(16384);
+    // A tempo drag steps by one BPM every three pixels, including over the decimals.
+    setRange(-2048., 2048., wholeBpmDrag ? 1. : .001);
+    setMouseDragSensitivity(wholeBpmDrag ? 3 * 4096 : 16384);
     setSliderSnapsToMousePosition(false);
     setScrollWheelEnabled(false);
     enableValueEdits(std::nullopt, 1.);
     setTypedEntryOnClick(true);
     onDragStart = [this] { setValue(0., juce::dontSendNotification); };
-    onValueChange = [this] {
+    onValueChange = [this, wholeBpmDrag] {
         if (isValueDragging() && !isDiscreteEdit() && adjust) {
-            preview_ = adjust(part_, getValue(), false);
+            preview_ = adjust(wholeBpmDrag ? 0 : part_, getValue(), false);
             repaint();
         }
     };
-    onDragEnd = [this] {
+    onDragEnd = [this, wholeBpmDrag] {
         const auto steps = getValue();
         setValue(0., juce::dontSendNotification);
         preview_.clear();
         repaint();
         if (!isDiscreteEdit() && adjust && steps != 0.)
-            adjust(part_, steps, true);
+            adjust(wholeBpmDrag ? 0 : part_, steps, true);
     };
     onValueStep = [this](double steps) {
         if (!adjust)
@@ -605,8 +605,8 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
     const Info infos[] = {
         {&link, "Link", "Unavailable until the app can join a Link session.", false},
         {&tap, "Tap Tempo", "Click once every beat: the tempo follows your clicking."},
-        {&tempo, "Tempo", "The tempo at the play location, from 20 to 999 BPM. Drag, scroll or use Up and Down "
-                          "to adjust whole BPM or hundredths. Click to type."},
+        {&tempo, "Tempo", "The tempo at the play location, from 20 to 999 BPM. Drag anywhere to adjust whole BPM. "
+                          "Scroll or use Up and Down to adjust whole BPM or hundredths. Click to type."},
         {&nudgeDown, "Nudge Down", "Unavailable until playback supports temporary tempo changes.", false},
         {&nudgeUp, "Nudge Up", "Unavailable until playback supports temporary tempo changes.", false},
         {&signature, "Time Signature", "Drag, scroll or use Up and Down to adjust the numerator or denominator "
@@ -616,7 +616,7 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         {&undo, "Undo", "Nothing to Undo"},
         {&redo, "Redo", "Nothing to Redo"},
         {&follow, "Follow", "The arrangement follows the playhead while it plays. An edit, a "
-                            "sideways scroll or a click on the ruler pauses it. Ctrl+Shift+F "
+                            "sideways scroll or a click on the ruler pauses it. Alt+Shift+F "
                             "(Option+Shift+F on the Mac)."},
         {&position, "Arrangement Position", "Drag, scroll or use Up and Down on a number to move the insert marker "
                                             "by bars, beats or sixteenths. Click to type a position such as 5.2.3."},
