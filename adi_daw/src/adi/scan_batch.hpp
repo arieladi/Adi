@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <future>
 #include <type_traits>
 #include <utility>
@@ -16,7 +17,7 @@ namespace adi::scan::detail {
 // At most one validated result per worker waits for the owner.
 template<class Probe, class Visit>
 bool visitProbes(std::size_t count, const Config& config, Probe probe, Visit visit, std::string& error,
-                 State* openFailure = nullptr) {
+                 State* openFailure = nullptr, const std::function<std::string(std::size_t)>& name = {}) {
     if (audio::onAudioThread) return false;
     error.clear();
     if (config.workers == 0 || config.workers > kMaximumProbeWorkers) {
@@ -25,14 +26,16 @@ bool visitProbes(std::size_t count, const Config& config, Probe probe, Visit vis
     }
     const auto progress = config.progress;
     if (progress) {
-        progress->completed.store(0, std::memory_order_relaxed);
         progress->total.store(count, std::memory_order_relaxed);
+        progress->advance(0, name && count > 0 ? name(0) : std::string());
         progress->enumerated.store(true, std::memory_order_release);
     }
     if (count == 0) return true;
     const auto deliver = [&](std::size_t index, auto&& row) {
         const bool accepted = visit(index, std::forward<decltype(row)>(row));
-        if (progress) progress->completed.store(index + 1, std::memory_order_relaxed);
+        // SC-651: the count and the next candidate's name change together.
+        if (progress)
+            progress->advance(index + 1, name && index + 1 < count ? std::optional(name(index + 1)) : std::nullopt);
         return accepted;
     };
     try {

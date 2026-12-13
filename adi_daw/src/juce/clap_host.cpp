@@ -2147,7 +2147,11 @@ scan::Report ClapHost::scan(const std::vector<std::string>& paths,const scan::Co
     };
     std::string error;
     auto openFailure=scan::State::Unavailable;
-    report.complete = scan::detail::visitProbes(bundles.size(), config, probe, accept, error, &openFailure);
+    const auto stem = [&](std::size_t index) {
+        const auto bytes = std::filesystem::path(std::u8string(bundles[index].begin(), bundles[index].end())).stem().u8string();
+        return std::string(bytes.begin(), bytes.end());
+    };
+    report.complete = scan::detail::visitProbes(bundles.size(), config, probe, accept, error, &openFailure, stem);
     if (!report.complete) {
         if (!error.empty()) report.failures.push_back({"", std::move(error), openFailure});
         return report;

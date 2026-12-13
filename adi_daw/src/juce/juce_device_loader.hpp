@@ -62,6 +62,7 @@ struct DiscoveryProgress {
     bool hasCandidateTotal = false;
     std::size_t completed = 0;
     std::size_t total = 0;
+    std::string current{}; // SC-651: the stem of the file probed now; empty when not known
 };
 
 enum class DiscoveryStart { Started, Busy, Invalid, Unavailable, CallbackRefused };
