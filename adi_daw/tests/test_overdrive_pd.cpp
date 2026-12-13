@@ -99,6 +99,8 @@ void run() {
     const auto declarations = device::parsePdDeclarations(text.str());
     check(declarations.problems.empty(), "parameters parse cleanly");
     engine.prepare(48000, 64);
+    check(declarations.params.size() == 6 && declarations.params[0].max == 18500 &&
+              declarations.params[1].max == 9, "Frequency reaches 18.5 kHz and Bandwidth reaches 9 octaves");
     engine.bindParameters(declarations);
     engine.requestLatencyReport();
     check(latency.latencySamples() == 5, "reports Live 12.4's 5 samples");

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "juce/pd_builtins.hpp"
 #include "juce/pd_engine.hpp"
+#include "adi/pd_builtins/native_devices.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -98,6 +99,8 @@ void run() {
     text << f.rdbuf();
     const auto declarations = device::parsePdDeclarations(text.str());
     check(declarations.problems.empty(), "parameters parse cleanly");
+    check(declarations.params.size() == 64 && declarations.params[11].max == 9 &&
+              declarations.params.back().max == 12, "40 bands and +12 dB available in Pd");
     engine.prepare(48000, 64);
     engine.bindParameters(declarations);
     engine.requestLatencyReport();
@@ -125,6 +128,18 @@ void run() {
     };
     for (int i = 0; i < 750; ++i)
         block();
+    auto native = device::makeNativePdDevice(text.str(), 4, 2);
+    check(native != nullptr, "native Vocoder recognized");
+    if (native) {
+        native->prepare(48000, 64);
+        native->sendParameter(12, 9);
+        native->sendParameter(14, 1000);
+        const auto meters = native->vocoderMeters();
+        check(meters && meters->power[39].load() == 0, "fortieth live band starts silent");
+        for (int i = 0; i < 100; ++i) native->process(io);
+        check(meters && meters->power[39].load() > meters->power[0].load(),
+              "fortieth band reports a stronger envelope than the bottom band");
+    }
     std::vector<float> audio(96000);
     bool stereo = true;
     allocations = 0;
@@ -148,7 +163,7 @@ void run() {
         block();
     check(std::all_of(ol.begin(), ol.end(), [](float x) { return std::abs(x) < 1e-7f; }),
           "missing sidechain becomes silence, not main input");
-    for (int id = 1; id <= 44; ++id)
+    for (int id = 1; id <= 64; ++id)
         check(engine.sendParameter(id, 0), "all controls route");
     block();
     const auto console = engine.consoleLines();

@@ -222,11 +222,11 @@ void testLatencyAndInstances() {
     check(device.loaded(), "native EQEight loads through PdDevice");
     device.prepare(48000, 64);
     raw->bindParameters(decls);
-    check(device.latencySamples() == 0, "PdDevice initially reports core latency only");
+    check(device.latencySamples() == 64, "PdDevice initially reports core latency only");
     const auto epoch = device.latencyEpoch();
     check(raw->sendParameter(87, 1.f), "native high-quality switch routes");
-    check(device.latencySamples() == 16, "PdDevice reports 16, not 80, in high quality");
-    check(device.latencyEpoch() > epoch, "intrinsic latency change reaches the coalescer epoch");
+    check(device.latencySamples() == 64, "HQ keeps the reported core delay");
+    check(device.latencyEpoch() == epoch, "quality changes do not request a realignment");
     const auto changed = device.latencyEpoch();
     check(raw->sendParameter(87, 1.f), "repeated high-quality setting accepted");
     check(device.latencyEpoch() == changed, "unchanged intrinsic latency does not bump epoch");
@@ -239,7 +239,7 @@ void testLatencyAndInstances() {
     other.prepare(48000, 64);
     other.bindParameters(decls);
     other.requestLatencyReport();
-    check(otherLatency.latencySamples() == 0, "second instance does not inherit first latency");
+    check(otherLatency.latencySamples() == 64, "a second instance starts at the fixed alignment");
     check(other.sendParameter(4, -11.f), "second instance accepts independent gain");
     check(raw->sendParameter(4, 9.f), "first instance accepts independent gain");
 
@@ -316,7 +316,7 @@ void testNativeLifecycle() {
     check(engine.sendParameter(4, 12.f), "lifecycle fixture acquires nondefault DSP state");
     Audio playing(128);
     engine.process(playing.io(0, 128));
-    check(latency.latencySamples() == 16, "lifecycle fixture reports its live delay");
+    check(latency.latencySamples() == 64, "lifecycle fixture reports its live delay");
 
     engine.close();
     check(!engine.isNative() && engine.adapterLatencySamples() == 0,
@@ -348,7 +348,7 @@ void testNativeLifecycle() {
 
     engine.prepare(48000, 64);
     engine.bindParameters(decls);
-    check(latency.latencySamples() == 0, "reopened default core starts with zero intrinsic delay");
+    check(latency.latencySamples() == 64, "reopened default core reports its fixed delay");
     adi::dsp::EqEight reference;
     setDefaults(reference, decls);
     reference.prepare(48000);

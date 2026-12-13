@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "adi/dsp/shifter.hpp"
 #include "../ui_builtin_cards.hpp"
 #include "../ui_look.hpp"
 #include <cmath>
 
 namespace adi::ui::builtin_card {
 
-inline constexpr std::string_view shifterModes[]{"Pitch", "Frequency", "Ring"};
+inline constexpr std::string_view shifterModes[]{"Pitch", "Freq", "Ring"};
 inline constexpr Control shifterControls[] = {
     {"2", {86, 68, 230, 423}, Style::Main, "Coarse"},
     {"3", {337, 127, 131, 302}, Style::Knob, "Fine"},
@@ -31,6 +32,10 @@ inline constexpr Control shifterControls[] = {
     {"29", {850, 743, 112, 219}, Style::Knob, "Drive"},
 };
 
+inline int shifterMode(const DevicePanelData &data) noexcept {
+    return static_cast<int>(std::clamp(std::round(2. * value(data, "1")), 0., 2.));
+}
+
 inline std::string_view shifterControl(std::string_view id, const DevicePanelData &data,
                                        const Selection &) noexcept {
     if (id == "9" && value(data, "8") >= .5)
@@ -42,27 +47,67 @@ inline std::string_view shifterControl(std::string_view id, const DevicePanelDat
 
 inline bool shifterControlEnabled(std::string_view id, const DevicePanelData &data,
                                    const Selection &) noexcept {
-    if (id == "9" || id == "10" || id == "11") return value(data, "7") >= .5;
+    const int mode = shifterMode(data);
+    const bool midiMode = value(data, "31") >= .5;
+    if (id == "2" || id == "3") return !midiMode;
+    if (id == "6") return mode == 0;
+    if (id == "4") return value(data, "5") >= .5;
+    if (id == "8" || id == "9" || id == "10" || id == "11" || id == "12") return value(data, "7") >= .5;
     if (id == "25" || id == "26" || id == "27") return value(data, "24") >= .5;
-    if (id == "29") return value(data, "28") >= .5;
+    if (id == "28") return mode == 2;
+    if (id == "29") return mode == 2 && value(data, "28") >= .5;
+    const int shape = static_cast<int>(std::clamp(std::round(9. * value(data, "13")), 0., 9.));
+    const int stereo = static_cast<int>(std::clamp(std::round(2. * value(data, "15")), 0., 2.));
+    if (id == "14") return shape < 8;
+    if (id == "16") return stereo == 0;
+    if (id == "17") return stereo == 1 && shape < 8;
+    if (id == "18") return stereo == 2 && shape >= 8;
+    if (id == "20") return value(data, "19") >= .5;
+    if (id == "32" || id == "33") return midiMode;
     return true;
 }
 
+inline juce::String shifterFormatHz(double hz) {
+    if (std::abs(hz) < 0.05) hz = 0.0;
+    if (std::abs(hz) >= 999.95) return juce::String(hz / 1000., 2) + " kHz";
+    return juce::String(hz, 1) + " Hz";
+}
+
 inline juce::String shifterValueText(std::string_view id, const DevicePanelData &data, const Selection &) {
-    const bool pitchMode = value(data, "1") < .25;
-    const auto interpreted = [pitchMode](double amount, const char *pitchUnit, const char *frequencyUnit,
-                                          int decimals = 0) {
-        return juce::String(amount, decimals) + (pitchMode ? pitchUnit : frequencyUnit);
+    const int mode = shifterMode(data);
+    const auto formatSt = [](double st) {
+        if (std::abs(st) < 0.05) st = 0.0;
+        return juce::String(st, 1) + " st";
     };
-    if (id == "2") return interpreted(96. * value(data, id, .5) - 48., " st", " kHz", 1);
-    if (id == "3") return interpreted(200. * value(data, id, .5) - 100., " ct", " Hz");
-    if (id == "4") return interpreted(100. * value(data, id), " ct", " Hz");
-    if (id == "23") return interpreted(24. * value(data, id), " st", " kHz", 1);
-    if (id == "27") return interpreted(48. * value(data, id, .5) - 24., " st", " kHz", 1);
+    const auto formatCt = [](double ct) {
+        if (std::abs(ct) < 0.5) ct = 0.0;
+        return juce::String(ct, 0) + " ct";
+    };
+    if (id == "2") {
+        const double raw = 48. * value(data, id, .5) - 24.;
+        if (mode == 0) return formatSt(raw);
+        if (mode == 1) return shifterFormatHz(dsp::Shifter::freqCoarseHz(raw));
+        return shifterFormatHz(dsp::Shifter::ringCoarseHz(raw));
+    }
+    if (id == "3") {
+        const double raw = 100. * value(data, id, .5) - 50.;
+        return mode == 0 ? formatCt(raw) : shifterFormatHz(dsp::Shifter::fineHz(raw));
+    }
+    if (id == "4") {
+        const double raw = 100. * value(data, id);
+        return mode == 0 ? formatCt(raw) : shifterFormatHz(raw);
+    }
+    if (id == "23") {
+        const double raw = 24. * value(data, id);
+        return mode == 0 ? formatSt(raw) : shifterFormatHz(dsp::Shifter::freqLfoAmountHz(raw));
+    }
+    if (id == "27") {
+        const double raw = 48. * value(data, id, .5) - 24.;
+        return mode == 0 ? formatSt(raw) : shifterFormatHz(dsp::Shifter::freqEnvAmountHz(raw));
+    }
     if (id == "9" && value(data, "8") < .5) {
-        const auto delayRate = .1 * std::pow(10000.,
-            value(data, id, std::log(40.) / std::log(10000.)));
-        return juce::String(1000. / delayRate, 1) + " ms";
+        const double ms = std::pow(1000., value(data, id, std::log(250.) / std::log(1000.)));
+        return juce::String(ms, 1) + " ms";
     }
     return {};
 }

@@ -417,7 +417,15 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
         if (sample) sample->setCardPresentation(false);
         for (auto &list : card.selectors)
             for (auto &button : list) button->setVisible(false);
-        for (auto &control : controls) control->setCardControl(nullptr);
+        for (auto &control : controls) {
+            control->setCardControl(nullptr);
+            if (!folded && data && card.profile->enabled) {
+                const auto declaration = std::find_if(data->declarations().begin(), data->declarations().end(),
+                    [&](const auto &item) { return item.id == control->parameter; });
+                const bool writable = declaration != data->declarations().end() && declaration->modifiable;
+                control->setEnabled(writable && card.profile->enabled(control->parameter, *data, card.selection));
+            }
+        }
         card.graph = card.decoration = card.meter = {};
         return false;
     }
@@ -497,7 +505,8 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
         if (layout == view->controls.end()) {
             control->setCardControl(nullptr);
             control->setVisible(showRemainder);
-            control->setEnabled(writable);
+            const bool active = !card.profile->enabled || card.profile->enabled(control->parameter, *data, card.selection);
+            control->setEnabled(writable && active);
             if (showRemainder) {
                 control->setBounds(body.getRight() + (remaining / rows) * ParameterControl::kWidth,
                     kTitleHeight + 2 + (remaining % rows) * ParameterControl::kHeight,
@@ -638,8 +647,10 @@ bool DevicePanelView::paintBuiltinCard(juce::Graphics &graphics) {
             if (card.profile->snapshotCurve(*data, snapshot.get(), values)) paintCurve(graphics, graph, values, curveTint);
         } else if (card.profile->curve) render(card.profile->curve, curveTint);
         if (card.profile->secondCurve) render(card.profile->secondCurve, cardBlue);
-        if (card.profile->handles) {
-            std::array<Handle, 32> handles{};
+        if (card.profile == &builtin_card::vocoder) {
+            builtin_card::paintVocoderBands(graphics, graph, *data, card.reading != nullptr);
+        } else if (card.profile->handles) {
+            std::array<Handle, 40> handles{};
             const auto count = std::min(handles.size(), card.profile->handles(*data, card.selection, handles));
             for (std::size_t index = 0; index < count; ++index) {
                 const auto &handle = handles[index];
@@ -727,7 +738,7 @@ bool DevicePanelView::pressBuiltinGraph(juce::Point<float> point) {
         !builtinCard_->graph.toFloat().expanded(5.f).contains(point)) return false;
     const SafePointer<DevicePanelView> safe(this);
     auto &card = *builtinCard_;
-    std::array<Handle, 32> handles{};
+    std::array<Handle, 40> handles{};
     const auto count = std::min(handles.size(), card.profile->handles(*data, card.selection, handles));
     float distance = 13.f;
     const Handle *hit = nullptr;

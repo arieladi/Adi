@@ -58,13 +58,62 @@ double bin(const std::vector<float> &x, double hz) {
     }
     return 2 * std::abs(sum) / 48000;
 }
+void liveControls() {
+    const auto x = tone(1000,.2);
+    for (const auto type : {C::DJ, C::Vowel}) {
+        C filter;
+        filter.set(C::Type,type);
+        filter.set(C::Control,-40);
+        filter.prepare(48000);
+        const auto plain = render(filter,x);
+        for (const auto param : {C::LfoAmount, C::Envelope, C::Resonance}) {
+            filter.set(param,65);
+            filter.prepare(48000);
+            const auto changed = render(filter,x);
+            double energy = 0;
+            for (std::size_t i=48000; i<x.size(); ++i) {
+                const double delta = changed[i]-plain[i];
+                energy += delta*delta;
+            }
+            check(energy > .1, "DJ and Vowel respond to LFO, envelope and resonance");
+            filter.set(param,0);
+        }
+    }
+    C circuit;
+    circuit.prepare(48000);
+    const auto clean = render(circuit,x);
+    circuit.set(C::Circuit,1);
+    circuit.prepare(48000);
+    check(bin(render(circuit,x),3000) > bin(clean,3000)+1e-5, "DFM has character with Drive at zero");
+    C key;
+    key.set(C::SCListen,1);
+    key.set(C::SCFilter,1);
+    key.set(C::SCFrequency,1000);
+    key.set(C::SCType,4);
+    key.prepare(48000);
+    check(bin(render(key,x),1000)<1e-6 && bin(render(key,tone(100,.2)),100)>.19,
+          "sidechain Notch rejects its centre and passes the lows");
+    const auto sweep = [&](double rate, int steps) {
+        C filter;
+        filter.set(C::LfoAmount,70);
+        filter.set(C::Frequency,1000);
+        filter.set(C::LfoWave,2);
+        filter.set(C::LfoRate,rate);
+        filter.set(C::Quantize,1);
+        filter.set(C::Steps,steps);
+        filter.prepare(48000);
+        return render(filter,x);
+    };
+    check(sweep(.01,32)==sweep(.1,32) && sweep(40,32)!=sweep(60,32), "engine LFO rate spans 0.1 to 60 Hz");
+    check(sweep(1,1)==sweep(1,2) && sweep(1,32)!=sweep(1,64), "engine Steps spans 2 to 64");
+}
 void measurements() {
     auto x = tone(1000, .2);
     C dry;
     dry.set(C::Mix, 0);
     dry.prepare(48000);
     check(render(dry, x) == x, "zero wet is exact dry");
-    auto magnitude = [&](int type, double hz, int slope = 1) {
+    auto magnitude = [&](int type, double hz, int slope = C::Twelve) {
         C c;
         c.set(C::Type, type);
         c.set(C::Slope, slope);
@@ -78,7 +127,7 @@ void measurements() {
           "HP passes above and rejects below cutoff");
     check(magnitude(C::BP, 1000) > magnitude(C::BP, 100) * 5, "BP isolates cutoff region");
     check(magnitude(C::Notch, 1000) < 1e-6, "notch rejects cutoff");
-    check(magnitude(C::LP, 8000, 2) < magnitude(C::LP, 8000, 1) * .1,
+    check(magnitude(C::LP, 8000, C::TwentyFour) < magnitude(C::LP, 8000, C::Twelve) * .1,
           "24 dB cascades attenuate more than 12");
     C dj;
     dj.set(C::Type, C::DJ);
@@ -210,7 +259,7 @@ void measurements() {
     }
     for (int circuit = 0; circuit < 4; ++circuit) {
         double last = 1;
-        for (int slope = 0; slope < 4; ++slope) {
+        for (const auto slope : {C::LegacySix, C::Twelve, C::TwentyFour, C::LegacyFortyEight}) {
             C c;
             c.set(C::Type, C::MorphFilter);
             c.set(C::Circuit, circuit);
@@ -246,15 +295,15 @@ void measurements() {
     C quant;
     quant.set(C::LfoAmount, 100);
     quant.set(C::Quantize, 1);
-    quant.set(C::Steps, 1); // Sine sampled only at phase zero: no frequency modulation.
+    quant.set(C::Steps, 2); // Sine sampled at its two zero crossings.
     quant.prepare(48000);
     C constant;
     constant.prepare(48000);
     check(render(quant, x) == render(constant, x),
-          "one-step sine quantization holds phase-zero value");
+          "two-step sine quantization holds the zero crossings");
     C negative;
     negative.set(C::Frequency, 1000);   // the settings this oracle was written for
-    negative.set(C::Slope, 1);
+    negative.set(C::Slope, C::Twelve);
     negative.set(C::Resonance, 29.2893);
     negative.set(C::External, 1);
     negative.set(C::Envelope, -100);
@@ -357,7 +406,19 @@ void liveDefaultParity() {
     check(at == 2 && std::abs(r[at] - 0.2942240834) < 1e-3, "Live 12.4 default: impulse peak at +2, 0.2942");
 }
 } // namespace
+#include "control_sweep.hpp"
 int main() {
+    adi::test::sweepControls<C>("AutoFilter.pd", [](C& d, C::Param p, std::size_t&, std::size_t&) {
+        if (p != C::Frequency) d.set(C::Frequency, 300);
+        if (p == C::Circuit || p == C::Clip) d.set(C::Drive, 80);
+        if (p == C::Pitch || p == C::Formant) d.set(C::Type, C::Vowel);
+        if (p == C::Morph) d.set(C::Type, C::MorphFilter);
+        if (p >= C::SCMix) d.set(C::External, 1);
+        if (p >= C::SCFilter) d.set(C::SCListen, 1);
+        if (p >= C::SCType) d.set(C::SCFilter, 1);
+        if (p >= C::LfoRate && p <= C::LfoSH) d.set(C::LfoAmount, 20);
+    }, check);
+    liveControls();
     measurements();
     liveDefaultParity();
     std::printf("%d checks, %d failures\n", checks, failures);
