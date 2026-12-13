@@ -860,7 +860,7 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto &track = *row.track;
             if (track.kind == "vca")
                 continue;
-            ExportTrack line{track.kind == "master" ? 0 : track.id, displayName(track.name, row.number()),
+            ExportTrack line{track.kind == "master" ? 0 : track.id, titleOf(root_->reader().tracks(), track, row.number()),
                              std::find(selected.begin(), selected.end(), track.id) != selected.end(),
                              hasStemAudio(track, document_->session().model())};
             // The advanced side's list: kind, depth under groups, the colour the Arrangement shows, frozen.

@@ -4638,6 +4638,20 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                   submitter.nextUndo()->label == "Move Track" && moved != nullptr &&
                   moved->active.getButtonText() == "A" && firstSend() == 6,
               "B Delay's title dragged above A Reverb's: first of the returns, lettered A, its send first; Main last");
+        // Its name starts with its new letter, as Live's (SC-612): the title, the Status Bar and the
+        // rename field, which holds the name without its letter.
+        check(shownName(root.arrangement.geometry, root.reader(), 6) == "A Delay" &&
+                  shownName(root.arrangement.geometry, root.reader(), 5) == "B Reverb",
+              "the moved returns' titles follow their letters: A Delay, B Reverb");
+        check(headers.beginRename(6) && headers.editor.getText() == "Delay", "its rename field holds Delay");
+        headers.editor.setText("Verb", false);
+        headers.editor.keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+        root.frame();
+        check(shownName(root.arrangement.geometry, root.reader(), 6) == "A Verb" &&
+                  value(*store, "SELECT name FROM tracks WHERE id=6") == "A Verb",
+              "renamed Verb, it shows A Verb");
+        root.command(AppCommands::Undo);
+        root.frame();
         render("adi-return-move.png");
         root.command(AppCommands::Undo);
         root.mark(DirtySet::All);
@@ -30688,7 +30702,8 @@ void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &di
         const auto *source = root.reader().findTrack(sourceId);
         if (!source)
             return false;
-        const auto name = juce::String::fromUTF8(source->name.c_str());
+        // As the menu names it: a return with its letter in front (SC-612).
+        const auto name = juce::String::fromUTF8(letteredName(root.reader().tracks(), *source).c_str());
         for (juce::PopupMenu::MenuItemIterator item(menu); item.next();)
             if (item.getItem().subMenu && item.getItem().text == name)
                 return true;

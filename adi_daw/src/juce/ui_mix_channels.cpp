@@ -191,7 +191,9 @@ bool MixChannelBrowser::rebuildGroups(const SnapshotReader &reader, std::int64_t
         const auto &track = tree_[place.at];
         const auto colour = track.colour >= 0 ? look::paletteColour(track.colour) : look::trackColour(place.at);
         // The name as the track's header shows it: a stored "# Audio" shows its number (walk-B B3).
-        const auto shown = place.number != 0 ? displayName(track.name, place.number) : track.name;
+        const auto *node = track.ret ? reader.findTrack(place.id) : nullptr; // a return by its letter (SC-612)
+        const auto shown = node != nullptr ? letteredName(reader.tracks(), *node)
+                         : place.number != 0 ? displayName(track.name, place.number) : track.name;
         entries_.push_back({place.id, juce::String::fromUTF8(shown.c_str()), colour, place.depth, place.group});
         if (!place.group) continue;
         const auto old = std::find_if(groups_.begin(), groups_.end(), [&place](const Group &g) { return g.track == place.id; });

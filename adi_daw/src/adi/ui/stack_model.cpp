@@ -521,7 +521,10 @@ void tracksFromSnapshot(const SnapshotReader &reader, const ArrangementGeometry 
                     : roleName == "vocal" ? role::Vocal
                                           : std::uint8_t{0};
         // As its header shows it (walk-B B13). `names` was sized with `tracks`, so the view stays valid.
-        assignDisplayName(out.names[i], node.name, row.number());
+        if (node.kind == "return")
+            assignLetteredName(out.names[i], reader.tracks(), node); // its letter by its place (SC-612)
+        else
+            assignDisplayName(out.names[i], node.name, row.number());
         track.name = out.names[i];
         track.itemBegin = static_cast<std::uint32_t>(out.items.size());
         auto at = std::lower_bound(out.chainOrder.begin(), out.chainOrder.end(),

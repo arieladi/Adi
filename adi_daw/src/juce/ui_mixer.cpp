@@ -946,7 +946,7 @@ void MixerStrip::paint(juce::Graphics &g) {
                 g.setColour(look::ink);
                 g.setFont(look::font(look::fontBody, true));
                 const int badgeSpace = track->frozen ? 14 : 0;
-                g.drawText(juce::String::fromUTF8(displayName(track->name, number_).c_str()), 4, 0,
+                g.drawText(juce::String::fromUTF8(titleOf(panel_.root.reader().tracks(), *track, number_).c_str()), 4, 0,
                            w - 8 - badgeSpace, 17, juce::Justification::centredLeft);
                 if (track->frozen)
                     controls::frozenTrackBadge(g, {static_cast<float>(w - 14), 3, 11, 11});
@@ -1059,7 +1059,7 @@ std::optional<rows::TrackAudioInput> MixerStrip::trackAudioInput() const {
 juce::String MixerStrip::audioInputSourceLabel() const {
     if (const auto input = trackAudioInput())
         if (const auto *track = panel_.root.reader().findTrack(input->sourceTrack))
-            return juce::String::fromUTF8(track->name.c_str());
+            return juce::String::fromUTF8(letteredName(panel_.root.reader().tracks(), *track).c_str());
     return audioInputIsResampling() ? "Resampling" : "Ext. In";
 }
 bool MixerStrip::onAudioInputChannel(juce::Point<int> at) const noexcept {
@@ -1118,7 +1118,8 @@ juce::PopupMenu MixerStrip::audioInputMenu(bool tapOnly) {
     if (!trackChoices.empty()) {
         for (const auto &source : panel_.root.reader().tracks()) {
             if (!source || !std::ranges::binary_search(trackChoices, source->id)) continue;
-            menu.addSubMenu(juce::String::fromUTF8(source->name.c_str()), taps(source->id), true, nullptr,
+            menu.addSubMenu(juce::String::fromUTF8(letteredName(panel_.root.reader().tracks(), *source).c_str()),
+                            taps(source->id), true, nullptr,
                             track->audioInput && track->audioInput->sourceTrack == source->id);
         }
     }
@@ -1480,7 +1481,7 @@ juce::String MixerStrip::audioDestinationLabel(const engine::TrackNode &destinat
         return "Main";
     if (const auto *track = panel_.root.reader().findTrack(track_); track && track->parent == destination.id)
         return "Group";
-    return juce::String::fromUTF8(destination.name.c_str());
+    return juce::String::fromUTF8(letteredName(panel_.root.reader().tracks(), destination).c_str());
 }
 juce::String MixerStrip::outputLabel() const {
     if (kind_ == "master")

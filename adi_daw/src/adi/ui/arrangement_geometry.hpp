@@ -2,6 +2,7 @@
 #pragma once
 #include "adi/textproj.hpp"
 #include "meters.hpp"
+#include "send_edits.hpp"
 #include "session_state.hpp"
 #include "snapshot_reader.hpp"
 #include "track_order.hpp"
@@ -56,6 +57,11 @@ inline void assignDisplayName(std::string &out, const std::string &name, std::si
         out.push_back(digits[--n]);
     out.append(name, hashes, std::string::npos);
 }
+// What a track's title shows: a return's name with its letter (letteredName, SC-612), any other's
+// displayName at its Live number.
+inline std::string titleOf(const SnapshotTracks &tracks, const engine::TrackNode &t, std::size_t number) {
+    return t.kind == "return" ? letteredName(tracks, t) : displayName(t.name, number);
+}
 // Track `id`'s name as its header shows it (displayName at its Live number), for what is named after a
 // track (a recorded take, Live 12 manual 19.2). Builds the order once: for commands, not for painting.
 inline std::string shownTrackName(const SnapshotReader &reader, std::int64_t id) {
@@ -65,7 +71,7 @@ inline std::string shownTrackName(const SnapshotReader &reader, std::int64_t id)
     order.build(reader, rows);
     for (const auto &place : order.places())
         if (place.id == id)
-            return displayName(reader.tracks()[place.at]->name, place.number);
+            return titleOf(reader.tracks(), *reader.tracks()[place.at], place.number);
     return {};
 }
 // Every track's name as its header shows it, by id (walk-B B13): the order built once, for what lists
@@ -77,7 +83,7 @@ inline std::map<std::int64_t, std::string> shownTrackNames(const SnapshotReader 
     order.build(reader, rows);
     std::map<std::int64_t, std::string> out;
     for (const auto &place : order.places())
-        out.emplace(place.id, displayName(reader.tracks()[place.at]->name, place.number));
+        out.emplace(place.id, titleOf(reader.tracks(), *reader.tracks()[place.at], place.number));
     return out;
 }
 // What Live shows for the grid's spacing (manual §6.10): "1/16", "1/8T", "1 Bar", "2 Bars". A bar
@@ -711,6 +717,6 @@ struct ArrangementGeometry {
 inline std::string shownName(const ArrangementGeometry &geometry, const SnapshotReader &reader, std::int64_t id) {
     const auto rows = geometry.rows(reader);
     const auto at = rows.find(id);
-    return at < rows.size() ? displayName(rows[at].track->name, rows[at].number()) : std::string();
+    return at < rows.size() ? titleOf(reader.tracks(), *rows[at].track, rows[at].number()) : std::string();
 }
 } // namespace adi::ui

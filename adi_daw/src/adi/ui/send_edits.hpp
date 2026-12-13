@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 namespace adi::ui {
@@ -102,6 +104,47 @@ inline std::size_t returnLetter(const SnapshotTracks &tracks, std::int64_t ret, 
     out[0] = initial;
     out[1] = letter;
     return 2;
+}
+// A return's name without the letter it was stored with (SC-612): Live keeps the letter out of the
+// name, so "B Delay" is "Delay", and a name with no letter in front is kept whole. Its rename field
+// opens on this.
+inline std::string_view bareReturnName(std::string_view name) noexcept {
+    std::size_t caps = 0;
+    while (caps < 2 && caps < name.size() && name[caps] >= 'A' && name[caps] <= 'Z')
+        ++caps;
+    return caps > 0 && caps < name.size() && name[caps] == ' ' ? name.substr(caps + 1) : name;
+}
+// Track `t`'s name as Live shows it: a return's with the letter its place gives in front ("A Delay"
+// once Return A is gone), any other's as stored. Written into `out`, nothing allocated when it
+// already holds a name as long (walk-B B13).
+inline void assignLetteredName(std::string &out, const SnapshotTracks &tracks, const engine::TrackNode &t) {
+    if (t.kind != "return") {
+        if (out != t.name)
+            out.assign(t.name);
+        return;
+    }
+    std::array<char, 2> letter{};
+    const auto n = returnLetter(tracks, t.id, letter);
+    const auto bare = bareReturnName(t.name);
+    out.assign(letter.data(), n);
+    out.push_back(' ');
+    out.append(bare);
+}
+inline std::string letteredName(const SnapshotTracks &tracks, const engine::TrackNode &t) {
+    std::string out;
+    assignLetteredName(out, tracks, t);
+    return out;
+}
+// What a rename stores (renamedTrackName): for a return, its current letter in front of what was
+// typed, so renamed "Verb" it shows "A Verb", and a typed "FX Bus" is never taken for a letter.
+inline std::string renamedName(const SnapshotTracks &tracks, const engine::TrackNode &t, const std::string &text) {
+    auto name = renamedTrackName(t, text);
+    if (t.kind == "return" && text.find_first_not_of(" \t") != std::string::npos) {
+        std::array<char, 2> letter{};
+        const auto n = returnLetter(tracks, t.id, letter);
+        name.insert(0, 1, ' ').insert(0, letter.data(), n);
+    }
+    return name;
 }
 // The send from track `source` to track `destination`: of its rows, the first by `order`, then by
 // id (the snapshot keeps them by id). Null when there is none.

@@ -660,12 +660,15 @@ void StackTab::frameAt(const SnapshotReader &reader, stack::TimeMs time) {
         if (const auto at = rows.find(track); at < rows.size())
             number = rows[at].number();
     }
+    std::array<char, 2> letter{}; // a return's letter follows its place (SC-612): compared as its number
+    if (selected && selected->kind == "return" && returnLetter(reader.tracks(), track, letter) != 0)
+        number = static_cast<unsigned char>(letter[0]) * 256u + static_cast<unsigned char>(letter[1]);
     const std::string_view stored = selected ? std::string_view(selected->name) : std::string_view{};
     if (!state_->addTooltipReady || trackChanged || state_->addAvailable != available ||
         state_->addStored != stored || state_->addNumber != number) {
         state_->addStored.assign(stored);
         state_->addNumber = number;
-        state_->addName = selected ? displayName(selected->name, number) : std::string{};
+        state_->addName = selected ? titleOf(reader.tracks(), *selected, number) : std::string{};
         addFunction.setEnabled(available);
         addFunction.setTooltip(selected ? "Add a Mix View function to " + juce::String::fromUTF8(state_->addName.c_str())
                                         : "Select a channel to add a Mix View function.");
@@ -1491,7 +1494,8 @@ void StackTab::beginRename(stack::RowRef row) {
     state_->interaction = capture.ref;
     const auto at = model().shownIndex(row.track);
     if (!at) { endInteraction(); return; }
-    const auto name = model().trackName(row.track);
+    const auto *node = root.reader().findTrack(row.track); // a return's field holds it without its letter
+    const auto name = node && node->kind == "return" ? bareReturnName(node->name) : model().trackName(row.track);
     state_->rename.setText(juce::String::fromUTF8(name.data(), static_cast<int>(name.size())), false);
     state_->rename.setBounds(rect(model().chip(*at).chip).toNearestInt());
     state_->rename.setVisible(true);
@@ -1510,7 +1514,7 @@ void StackTab::endRename(bool commit) {
         const auto current = root.current();
         const auto *track = current ? current->findTrack(capture->target.row.track) : nullptr;
         // An empty name gives the track its default name back, as Live (walk-A A34).
-        if (const auto name = track ? renamedTrackName(*track, text) : std::string(); track && track->name != name)
+        if (const auto name = track ? renamedName(current->tracks, *track, text) : std::string(); track && track->name != name)
             root.submitEdit("track.rename", {{"id", track->id}, {"name", name}}, "Rename Track");
     }
     endInteraction();

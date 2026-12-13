@@ -2010,6 +2010,56 @@ void insertReturnTrackStandsBeforeMain() {
           "Group Tracks on that file: no index shared, Main last");
 }
 
+void aReturnsNameStartsWithItsLetter() {
+    section("a return's name starts with its current letter: delete, move, rename (SC-612, Live 12)");
+    adi::test::TempDirectory temp("ui_seams", "return-letters");
+    StoreError err = StoreError::Ok;
+    auto store = test::createProjectWithReturns(temp.path() / "p.adi", err);
+    check(store != nullptr, "a saved project with two returns");
+    if (!store) return;
+    engine::ProjectView view;
+    ui::OpSubmitter sub(*store, view);
+    view.refresh(*store);
+    auto submit = [&sub](ui::TrackEdit edit) { return edit.refusal.empty() && sub.submit(std::move(edit.ops)).ok; };
+    auto raw = [&sub](const char* type, Payload payload) {
+        OpRequest r;
+        r.opType = type;
+        r.payload = std::move(payload);
+        r.label = "Edit";
+        return sub.submit(std::move(r)).ok;
+    };
+    auto shown = [&view](std::int64_t id) { return ui::shownTrackName(ui::SnapshotReader(view.current()), id); };
+    auto all = [&view] { return ui::shownTrackNames(ui::SnapshotReader(view.current())); };
+    check(shown(6) == "A Reverb" && shown(7) == "B Delay", "A Reverb 6, B Delay 7");
+    check(raw("track.delete", {{"id", 6}}) && shown(7) == "A Delay" && all()[7] == "A Delay",
+          "Return A deleted: B Delay shows A Delay");
+    check(submit(ui::insertReturnTrack(view.current()->tracks, 0, 8)) && shown(7) == "A Delay" && shown(8) == "B Return",
+          "the next return shows B: no two returns show one letter");
+    check(sub.undo().ok && sub.undo().ok && shown(6) == "A Reverb", "undo, twice");
+    check(submit(ui::moveTracks(view.current()->tracks, {7}, ui::TrackDrop{0, 6})) && shown(7) == "A Delay" &&
+              shown(6) == "B Reverb",
+          "B Delay moved above A Reverb: A Delay, B Reverb; the letters follow the places");
+    check(sub.undo().ok && shown(6) == "A Reverb", "undo");
+    check(raw("track.rename", {{"id", 6}, {"name", "Verb"}}) && shown(6) == "A Verb",
+          "a return stored without a letter (an older file, the control API) shows its letter in front");
+    check(raw("track.rename", {{"id", 6}, {"name", "B Verb"}}) && shown(6) == "A Verb",
+          "the letter it was stored with gives way to its place's");
+    check(ui::bareReturnName("B Delay") == "Delay" && ui::bareReturnName("GA Return") == "Return" &&
+              ui::bareReturnName("Reverb") == "Reverb" && ui::bareReturnName("Group Return") == "Group Return" &&
+              ui::bareReturnName("FX") == "FX",
+          "its rename field holds the name without the letter it was stored with");
+    const auto *ret = view.current()->findTrack(6);
+    check(ret != nullptr && ui::renamedName(view.current()->tracks, *ret, "Verb") == "A Verb" &&
+              ui::renamedName(view.current()->tracks, *ret, "FX Bus") == "A FX Bus" &&
+              ui::renamedName(view.current()->tracks, *ret, "") == ret->name,
+          "a rename stores its current letter in front of what was typed; an empty one keeps the name");
+    check(raw("track.rename", {{"id", 6}, {"name", ui::renamedName(view.current()->tracks, *ret, "FX Bus")}}) &&
+              shown(6) == "A FX Bus",
+          "renamed FX Bus, it shows A FX Bus: what was typed is never taken for a letter");
+    check(submit(ui::groupTracks(view.current()->tracks, {4, 5}, 10)) &&
+              submit(ui::insertReturnTrack(view.current()->tracks, 10, 11)) && shown(11) == "GA Return",
+          "a group's return shows the group's initial and its place");
+}
 void referenceTapAndHold() {
     section("the Reference's [REF] and Shift+R: a tap latches, a hold auditions (ADR-0209 d9)");
     ui::ReferenceAudition ref;
@@ -2835,6 +2885,7 @@ int main() {
     undoHistoryRestores();
     recordingDefaultsRideTheBatch();
     insertReturnTrackStandsBeforeMain();
+    aReturnsNameStartsWithItsLetter();
 
     std::printf("%s -- %d checks, %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;

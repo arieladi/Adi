@@ -5022,7 +5022,7 @@ void TrackHeaderList::paint(juce::Graphics &g) {
             const int badgeSpace = t->frozen ? 14 : 0;
             g.setColour(look::ink);
             g.setFont(look::font(look::fontBody, true));
-            g.drawText(juce::String::fromUTF8(displayName(t->name, row.number()).c_str()), x + 23, y + 2,
+            g.drawText(juce::String::fromUTF8(titleOf(view.reader().tracks(), *t, row.number()).c_str()), x + 23, y + 2,
                        std::max(0, titleEnd - x - 25 - badgeSpace), 15, juce::Justification::centredLeft);
             if (t->frozen)
                 controls::frozenTrackBadge(g, {static_cast<float>(titleEnd - 14), static_cast<float>(y + 3), 11, 11});
@@ -5206,7 +5206,8 @@ bool TrackHeaderList::beginRename(std::int64_t track, bool selectTrack) {
     editor.setBounds(x, y + 3, std::max(0, getWidth() - x - 4), 24);
     if (!editor.isVisible() || editor.getName() != juce::String(track)) {
         editor.setName(juce::String(track));
-        editor.setText(juce::String::fromUTF8(t->name.c_str()), false);
+        const auto name = t->kind == "return" ? bareReturnName(t->name) : std::string_view(t->name); // SC-612
+        editor.setText(juce::String::fromUTF8(name.data(), static_cast<int>(name.size())), false);
         editor.selectAll();
     }
     editor.setVisible(true);
@@ -5224,7 +5225,7 @@ bool TrackHeaderList::commitRename() {
     if (t == nullptr)
         return true;
     // An empty name gives the track its default name back, as Live (walk-A A34).
-    const auto text = renamedTrackName(*t, editor.getText().toStdString());
+    const auto text = renamedName(now->tracks, *t, editor.getText().toStdString());
     if (t->name == text)
         return true;
     return view.root.submitEdit("track.rename", {{"id", id}, {"name", text}}, "Rename Track");
