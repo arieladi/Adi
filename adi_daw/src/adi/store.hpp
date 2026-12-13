@@ -45,7 +45,7 @@ void remember(Store&) noexcept;
 void validate(Store&, bool source);
 std::vector<std::int64_t> staleVolumeTracks(Store&);
 }
-namespace detail {struct AppliedDomain; struct AppliedSourceAccess;}
+namespace detail {struct AppliedDomain; struct AppliedSourceAccess; void hardenProjectDatabase(SQLite::Database&) noexcept;}
 namespace gesture::detail {struct Domain; struct DomainAccess; class NavigationPermit;}
 
 // SPEC §2. 0x41444931 == 'ADI1'.

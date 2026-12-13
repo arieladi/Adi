@@ -449,6 +449,12 @@ void linkedOutputFolder() {
 }
 void legacy(Fixture& f, bool upgraded, bool badSecond = false) {
     auto& db = f.store->db();
+    std::vector<std::string> mediaTriggers;
+    if (upgraded) {
+        SQLite::Statement q(db, "SELECT sql FROM sqlite_master WHERE type='trigger' AND name IN "
+                                "('media_never_embedded_insert','media_never_embedded_update','media_blobs_forbidden')");
+        while (q.executeStep()) mediaTriggers.push_back(q.getColumn(0).getString());
+    }
     db.exec("DROP TRIGGER media_never_embedded_insert; DROP TRIGGER media_never_embedded_update; DROP TRIGGER media_blobs_forbidden;");
     for (const std::int64_t id : {10,11}) {
         const auto name = std::to_string(id) + ".wav";
@@ -470,10 +476,7 @@ void legacy(Fixture& f, bool upgraded, bool badSecond = false) {
     const auto added = adi::tablesAddedAfter(1);
     for (auto t = added.rbegin(); t != added.rend(); ++t) db.exec("DROP TABLE " + *t);
     db.exec(upgraded ? "PRAGMA user_version=1001" : "PRAGMA user_version=1000");
-    if (upgraded) db.exec(
-        "CREATE TRIGGER media_never_embedded_insert BEFORE INSERT ON media_files WHEN NEW.embedded<>0 BEGIN SELECT RAISE(ABORT,'no embedded'); END;"
-        "CREATE TRIGGER media_never_embedded_update BEFORE UPDATE OF embedded ON media_files WHEN NEW.embedded<>0 BEGIN SELECT RAISE(ABORT,'no embedded'); END;"
-        "CREATE TRIGGER media_blobs_forbidden BEFORE INSERT ON media_blobs BEGIN SELECT RAISE(ABORT,'no blobs'); END;");
+    for (const auto& sql : mediaTriggers) db.exec(sql);
 }
 void extraction(bool upgraded) {
     Fixture f; legacy(f, upgraded);
