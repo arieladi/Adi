@@ -4,6 +4,16 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-13 — Rebased `fix/open-safety` (#884) onto newest `main`
+
+**For win.** Force-pushed `fix/open-safety` @ `866fe721` (was `8b10b649`; rebased onto `origin/main` @ `bbbb067b`; no PR opened or merged).
+
+- **Rebased commits (4 -> 4):** `1530d3dd` (`Harden project open, media paths, parsers, and pin SQLite 3.55.0`), `0b32b37b` (`Start a run that carries full-ci`), `00518ae0` (`Address #884 review: hash-verified media paths, same-share NAS, SQLite 3.55.0 & CI fixes`), `866fe721` (`Write canonical abs_path_hint in rebasePaths and compare with fs::equivalent`).
+- **Conflict resolution (no behaviour change):** Only two conflicts, both on commit 1: `snapshot.cpp` (kept `fix/open-safety`'s `ORDER BY pos_ticks, id` and tempo row validation while keeping `main`'s removal of the swallowed `catch` block) and `test_store.cpp` (kept both `main`'s `testCloseChecksCheckpointAndJournalMode()` and `fix/open-safety`'s `testOpenSafetyHardening()`). Verified all 24 non-overlapping files are byte-identical to pre-rebase `8b10b649`, and `CMakeLists.txt`/`fetch_external.sh`/`ci.yml`/`store.cpp` preserve pinned SQLite 3.55.0 (`d1ae05ff834b`) alongside `main`'s libogg/libvorbis, `closeFinalized()` checks, and runner-switch workflows.
+- **Checks (`-DADI_WERROR=ON`, Clang 18 ASan/UBSan against pinned SQLite 3.55.0):** All `19/19` touched suites PASS (`adi_store_tests`, `adi_project_files_tests`, `adi_check_tests`, `adi_snapshots_tests`, `adi_migrate_tests`, `adi_scan_cache_tests`, `adi_sample_slots_tests`, `adi_transport_info_tests`, `adi_session_warp_integration_tests`, `adi_media_ops_tests`, `adi_collect_export_tests`, `adi_recording_commands_tests`, `adi_clip_playback_tests`, `adi_render_queue_tests`, `adi_smf_tests`, `adi_mp4_aac_tests` [53/0 with `ASAN_OPTIONS=detect_leaks=0`, matching CI], `adi_freeze_commands_tests`, `adi_freeze_group_tests`, `adi_track_bounce_tests`) plus `adi_tool`; `run_sanitizers.sh` (`30/30`) PASS; CI sqlite pin check PASS; all 6 `validate_*.py` PASS (`0` problems).
+
+---
+
 ## 2026-12-13 — Integration branch `land/sc-research-13-December-2026`
 
 **For win.** Pushed `land/sc-research-13-December-2026` @ `44259f69` (from `origin/main` @ `bbbb067b`; no PR opened or merged).
