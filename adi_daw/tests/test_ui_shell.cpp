@@ -38073,6 +38073,32 @@ void mixChannelNavigation(AppCommands &commands, const std::filesystem::path &di
         check(nav.refreshSounding.isShowing() && nav.trackAt(0) == 11 && nav.trackAt(1) == 13 && nav.trackAt(2) == 0 &&
                   mix.stack.model().shownIndex(11) && mix.stack.model().shownIndex(13) && !mix.stack.model().shownIndex(1),
               "Sounding now samples current post-fader peaks, including the threshold and leaving silent Main out");
+        {
+            // SC-622: a group switched off meters, for the mixer strip, what it would give; its
+            // output is silent, so the Stack row meter stays dark and Sounding now leaves it out.
+            published[1].rms.store(.5f);
+            published[1].off.store(true);
+            root.frame();
+            StackRow *offRow = nullptr;
+            for (const auto &r : mix.stack.rows()) if (r->track() == 11) offRow = r.get();
+            const int rowHeight = offRow ? std::max(1, offRow->getHeight()) : 1;
+            juce::Image rowImage(juce::Image::ARGB, offRow ? std::max(1, offRow->getWidth()) : 1, rowHeight, true,
+                                 juce::SoftwareImageType{});
+            if (offRow) {
+                juce::Graphics rowGraphics(rowImage);
+                offRow->paint(rowGraphics);
+            }
+            const int bottom = rowHeight - look::border - 1;
+            check(offRow && rowImage.getPixelAt(1, bottom) == look::display &&
+                      rowImage.getPixelAt(look::border - 1, bottom) == look::display,
+                  "SC-622: a switched-off group's Stack row meter reads its silent output");
+            nav.refreshSounding.onClick();
+            check(nav.trackAt(0) == 13 && nav.trackAt(1) == 0, "SC-622: Sounding now leaves a switched-off group out");
+            published[1].off.store(false);
+            published[1].rms.store(0.f);
+            nav.refreshSounding.onClick();
+            check(nav.trackAt(0) == 11 && nav.trackAt(1) == 13 && nav.trackAt(2) == 0, "switched on, it sounds again");
+        }
         published[1].peak.store(0.f);
         published[2].peak.store(0.f);
         published[3].peak.store(.25f);
@@ -45273,7 +45299,22 @@ int main(int argc, char **argv) {
                 check(meters.getPixelAt(x + 1, 30) == look::meterLevel &&
                           meters.getPixelAt(x + 6, 30) == look::display,
                       "a left-only signal lights the left meter column and leaves the right dark");
+                // SC-622: a group switched off still shows the level its tracks would give, in grey
+                // (Live 12); the strip's engine meter flags it.
+                fixed.off.store(true);
                 meterOfTwo = &fixed;
+                MixerStrip offRow(mixer);
+                offRow.setSize(400, 80);
+                offRow.bind(2);
+                juce::Image grey(juce::Image::ARGB, offRow.getWidth(), offRow.getHeight(), true,
+                                 juce::SoftwareImageType{});
+                {
+                    juce::Graphics g(grey);
+                    offRow.paint(g);
+                }
+                check(grey.getPixelAt(x + 1, 30) == look::mutedClip && offRow.peak(0) == .5f,
+                      "SC-622: a group switched off draws the level it would give in grey, not the meter's green");
+                fixed.off.store(false);
             }
             // A refresh finds the meter again (a track's strip arrives with the session's next sync,
             // after the row was bound): what the lookup now gives is drawn, five seconds on so the
