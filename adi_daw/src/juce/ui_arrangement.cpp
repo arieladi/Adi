@@ -10658,7 +10658,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         movingToNewTrack_ = !several && inEmptyTrackArea(e.getPosition());
         if (const auto *over = view.geometry.trackAt(view.reader(), e.y); over != nullptr && !several) {
             if (const auto *source = view.reader().findTrack(movingSource_);
-                source != nullptr && over->id != movingTrack_ && canTakeClip(*over, *source))
+                source != nullptr && over->id != movingTrack_ && view.root.takesContent(over->id, isMidiTrack(*source)))
                 movingTrack_ = over->id;
         } else if (over != nullptr) {
             std::vector<std::int64_t> lanes;
@@ -12301,7 +12301,7 @@ void ArrangementCanvas::fileDragMove(const juce::StringArray &files, int x, int 
     const auto midiFiles = static_cast<int>(std::count_if(files.begin(), files.end(), isMidiFileDrop));
     if (midiFiles > 0 && view.reader().get()) {
         const auto [track, lane] = dropLane(y);
-        if (!track || isMidiTrack(*track)) {
+        if (!track || view.root.takesContent(track->id, true)) {
             const int left = static_cast<int>(view.geometry.drawableX(tick));
             setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds())});
             return;
@@ -12315,7 +12315,8 @@ void ArrangementCanvas::previewSampleDrop(int y, std::int64_t tick, int files, b
         clearDropPreview();
         return;
     }
-    if (track && track->kind != "audio") {
+    // SC-567: on a lane, an empty MIDI track takes the files by becoming an audio track.
+    if (track && track->kind != "audio" && (existingTrackOnly || !view.root.takesContent(track->id, false))) {
         if (files == 1 && view.root.loadSampleInstrument && view.root.sampleInstrumentTarget(track->id))
             setDropPreview({lane, true});
         else
@@ -12389,7 +12390,7 @@ void ArrangementCanvas::filesDropped(const juce::StringArray &files, int x, int 
     const auto at = audioDropTick(x);
     const bool separate = juce::ModifierKeys::currentModifiers.isCommandDown();
     if (!audio.isEmpty())
-        view.root.dropAudioPaths(audio, !midi.empty() && onMidi ? 0 : on, at, separate);
+        view.root.dropAudioPaths(audio, !midi.empty() && onMidi ? 0 : on, at, separate, true);
     if (!midi.empty())
         view.root.dropMidiFiles(midi, !audio.isEmpty() && !onMidi ? 0 : on, at, separate);
 }

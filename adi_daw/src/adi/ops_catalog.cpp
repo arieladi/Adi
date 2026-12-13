@@ -114,6 +114,8 @@ constexpr ScalarSpec kScalars[] = {
      "input", FieldType::Text, EngineImpact::GraphRebuild, false},
     {"track.setTimeBase", "Switch a track between musical and linear time",
      "tracks", "id", "time_base", "base", FieldType::Int, EngineImpact::Snapshot, false},
+    {"track.setKind", "Turn an empty audio track into a MIDI track, or back", "tracks", "id", "kind", "kind",
+     FieldType::Text, EngineImpact::GraphRebuild, false},
     {"track.setColor", "Recolour a track", "tracks", "id", "color", "color",
      FieldType::Int, EngineImpact::None, false},
     {"track.setLocked", "Lock or unlock a track", "tracks", "id", "locked",
@@ -209,10 +211,32 @@ bool otherMainOutput(SQLite::Database& db, std::int64_t track, std::int64_t rout
     return other.executeStep();
 }
 
+// SC-567 (ADR-0283 d2): Live turns an empty audio track into a MIDI track, and an empty MIDI one
+// into an audio track, when content of the other kind lands on it. Undo and Redo restore any of the
+// three kinds exactly; a new submission makes only those two changes, and only on a track holding no
+// clip (in any lane or slot) and no device (a chain left by a deleted device holds nothing).
+void checkKindChange(const OpContext& c, const Payload& p) {
+    const auto& kind = p.at("kind").get_ref<const std::string&>();
+    SQLite::Statement row(c.db, "SELECT kind, EXISTS(SELECT 1 FROM clips WHERE track_id=?1) OR EXISTS(SELECT 1 "
+                                "FROM devices JOIN device_chains ON device_chains.id=devices.chain_id "
+                                "WHERE device_chains.track_id=?1) FROM tracks WHERE id=?1");
+    row.bind(1, p.at("id").get<std::int64_t>());
+    if (!row.executeStep()) throw std::runtime_error("no such track");
+    const auto old = row.getColumn(0).getString();
+    const auto plays = [](std::string_view k) { return k == "audio" || k == "midi" || k == "instrument"; };
+    if (!plays(old) || !plays(kind)) throw std::runtime_error("only an audio, MIDI or instrument track changes kind");
+    if (c.replay) return;
+    if ((old == "audio") == (kind == "audio") || kind == "instrument")
+        throw std::runtime_error("an audio track becomes a MIDI track, and a MIDI track an audio track");
+    if (row.getColumn(1).getInt() != 0) throw std::runtime_error("a track that holds clips or devices keeps its kind");
+}
+
 template <std::size_t I>
 bool scalarApply(OpContext& c, const Payload& p, std::string& err) {
     constexpr auto& S = kScalars[I];
     try {
+        if constexpr (std::string_view(S.op) == "track.setKind")
+            checkKindChange(c, p);
         if constexpr (std::string_view(S.op) == "routing.setEnabled") {
             if (!c.replay && p.at("enabled").get<bool>()) {
                 const auto id = detail::signedInteger(p.at("id"));
