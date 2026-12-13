@@ -4644,6 +4644,41 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                   shownName(root.arrangement.geometry, root.reader(), 5) == "B Reverb",
               "the moved returns' titles follow their letters: A Delay, B Reverb");
         check(headers.beginRename(6) && headers.editor.getText() == "Delay", "its rename field holds Delay");
+        // Left as it is, the field renames nothing, as Live's: no step, the stored name kept.
+        headers.editor.keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+        root.frame();
+        check(submitter.nextUndo()->label == "Move Track" && value(*store, "SELECT name FROM tracks WHERE id=6") == "B Delay" &&
+                  shownName(root.arrangement.geometry, root.reader(), 6) == "A Delay",
+              "its field's Delay committed unchanged: no Rename Track step, the name kept");
+        // The Mix View names it so too, and its rename field, left as it is, renames nothing.
+        {
+            StackTab mix(root);
+            mix.setSize(900, 460);
+            root.arrangement.geometry.selection.track = 6;
+            mix.frameAt(root.reader(), 100);
+            check(mix.model().trackName(6) == "A Delay" &&
+                      mix.addFunction.getTooltip() == "Add a Mix View function to A Delay",
+                  "the Mix View's row and its add tooltip name it A Delay");
+            mix.focus(6);
+            mix.keyPressed(juce::KeyPress('r', juce::ModifierKeys::commandModifier, 0));
+            RenameEditor *field = nullptr;
+            const auto findField = [&field](const auto &walk, juce::Component &parent) -> void {
+                for (auto *child : parent.getChildren()) {
+                    if (auto *editor = dynamic_cast<RenameEditor *>(child); editor && editor->isVisible())
+                        field = editor;
+                    walk(walk, *child);
+                }
+            };
+            findField(findField, mix);
+            check(field != nullptr && field->getText() == "Delay", "the Mix View's rename field holds Delay");
+            if (field)
+                field->keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+            root.frame();
+            check(submitter.nextUndo()->label == "Move Track" &&
+                      value(*store, "SELECT name FROM tracks WHERE id=6") == "B Delay",
+                  "the Mix View's Delay committed unchanged: no Rename Track step, the name kept");
+        }
+        check(headers.beginRename(6), "its rename field again");
         headers.editor.setText("Verb", false);
         headers.editor.keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
         root.frame();

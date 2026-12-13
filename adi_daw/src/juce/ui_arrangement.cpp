@@ -5226,7 +5226,7 @@ bool TrackHeaderList::commitRename() {
         return true;
     // An empty name gives the track its default name back, as Live (walk-A A34).
     const auto text = renamedName(now->tracks, *t, editor.getText().toStdString());
-    if (t->name == text)
+    if (renameKeepsName(now->tracks, *t, text))
         return true;
     return view.root.submitEdit("track.rename", {{"id", id}, {"name", text}}, "Rename Track");
 }

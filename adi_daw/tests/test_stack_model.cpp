@@ -2716,6 +2716,8 @@ void adapter() {
     };
     check(in(3).depth == 1 && in(3).parent == 2 && !in(4).inView && in(6).reference && in(2).group && in(5).main,
           "T45: depth, the project view, the Reference, groups and Main");
+    check(in(4).name == "A Reverb" && in(1).name == "Drums",
+          "T45: a return's row name starts with the letter its place gives, as its header (SC-612)");
     const auto input = out.input(reader.seq());
     check(out.items.empty() && input.kinds.empty() && input.modules.empty(),
           "T45: a device-free snapshot has only channel rows");

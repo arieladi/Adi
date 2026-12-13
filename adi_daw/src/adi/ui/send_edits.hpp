@@ -146,6 +146,11 @@ inline std::string renamedName(const SnapshotTracks &tracks, const engine::Track
     }
     return name;
 }
+// Whether `name` (what renamedName gave) leaves track `t` as it was: its stored name, or for a return
+// the name it already shows, so an untouched rename field adds no step, as Live's (SC-612).
+inline bool renameKeepsName(const SnapshotTracks &tracks, const engine::TrackNode &t, const std::string &name) {
+    return name == t.name || (t.kind == "return" && name == letteredName(tracks, t));
+}
 // The send from track `source` to track `destination`: of its rows, the first by `order`, then by
 // id (the snapshot keeps them by id). Null when there is none.
 inline const engine::SendRoute *findSend(const SnapshotSends &sends, std::int64_t source,

@@ -1514,7 +1514,7 @@ void StackTab::endRename(bool commit) {
         const auto current = root.current();
         const auto *track = current ? current->findTrack(capture->target.row.track) : nullptr;
         // An empty name gives the track its default name back, as Live (walk-A A34).
-        if (const auto name = track ? renamedName(current->tracks, *track, text) : std::string(); track && track->name != name)
+        if (const auto name = track ? renamedName(current->tracks, *track, text) : std::string(); track && !renameKeepsName(current->tracks, *track, name))
             root.submitEdit("track.rename", {{"id", track->id}, {"name", name}}, "Rename Track");
     }
     endInteraction();

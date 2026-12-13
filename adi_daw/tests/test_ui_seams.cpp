@@ -2059,6 +2059,24 @@ void aReturnsNameStartsWithItsLetter() {
     check(submit(ui::groupTracks(view.current()->tracks, {4, 5}, 10)) &&
               submit(ui::insertReturnTrack(view.current()->tracks, 10, 11)) && shown(11) == "GA Return",
           "a group's return shows the group's initial and its place");
+    check(submit(ui::insertReturnTrack(view.current()->tracks, 10, 12)) && shown(12) == "GB Return" &&
+              raw("track.delete", {{"id", 11}}) && shown(12) == "GA Return",
+          "the group's Return A deleted: its GB Return shows GA Return");
+    check(sub.undo().ok && shown(11) == "GA Return" &&
+              submit(ui::moveTracks(view.current()->tracks, {12}, ui::TrackDrop{10, 11})) && shown(12) == "GA Return" &&
+              shown(11) == "GB Return",
+          "the group's GB Return moved above its GA Return: GA Return, GB Return; the letters follow the places");
+    check(sub.undo().ok && raw("track.rename", {{"id", 10}, {"name", "Keys"}}) && shown(11) == "KA Return" &&
+              shown(12) == "KB Return",
+          "the group renamed Keys: its returns show KA Return, KB Return");
+    // An unchanged rename field keeps the name (Live adds no step): what it holds, lettered, is what shows.
+    check(raw("track.rename", {{"id", 6}, {"name", "Reverb"}}) && shown(6) == "A Reverb",
+          "A Reverb stored as an older file's Reverb");
+    const auto *bare = view.current()->findTrack(6);
+    check(bare != nullptr && ui::renameKeepsName(view.current()->tracks, *bare, ui::renamedName(view.current()->tracks, *bare, "Reverb")) &&
+              ui::renameKeepsName(view.current()->tracks, *bare, ui::renamedName(view.current()->tracks, *bare, "")) &&
+              !ui::renameKeepsName(view.current()->tracks, *bare, ui::renamedName(view.current()->tracks, *bare, "Verb")),
+          "its field's Reverb, lettered A Reverb, is no rename; Verb is");
 }
 void referenceTapAndHold() {
     section("the Reference's [REF] and Shift+R: a tap latches, a hold auditions (ADR-0209 d9)");
