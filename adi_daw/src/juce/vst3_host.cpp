@@ -117,7 +117,8 @@ scan::Report scanVst3Files(const std::vector<juce::String>& files,juce::KnownPlu
     };
     std::string error;
     auto openFailure=scan::State::Unavailable;
-    report.complete = scan::detail::visitProbes(files.size(), config, probe, accept, error, &openFailure);
+    const auto stem = [&](std::size_t index) { return juce::File(files[index]).getFileNameWithoutExtension().toStdString(); };
+    report.complete = scan::detail::visitProbes(files.size(), config, probe, accept, error, &openFailure, stem);
     if (!report.complete) {
         if (!error.empty()) report.failures.push_back({"", std::move(error), openFailure});
         return report;

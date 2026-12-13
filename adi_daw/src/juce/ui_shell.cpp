@@ -3263,6 +3263,9 @@ bool AdiRootComponent::placeClips(const std::vector<ClipPlace> &places, const ch
     const auto current = view_.current();
     if (!current || places.empty())
         return fail("Select a clip to move.");
+    auto changes = landingKindChanges(places, label);
+    if (!changes)
+        return false;
     std::vector<edit_plan::Move> moves;
     moves.reserve(places.size());
     for (const auto &place : places)
@@ -3280,7 +3283,7 @@ bool AdiRootComponent::placeClips(const std::vector<ClipPlace> &places, const ch
             prepared.error != "change or detach the take lane explicitly before moving it" &&
             prepared.error != edit_plan::toString(edit_plan::PlacementError::OverlappingIncoming))
             return commitEdit(std::move(prepared));
-        std::vector<OpRequest> ops;
+        std::vector<OpRequest> ops = std::move(*changes);
         for (const auto &place : places) {
             OpRequest op;
             op.opType = "clip.move";
@@ -3294,6 +3297,7 @@ bool AdiRootComponent::placeClips(const std::vector<ClipPlace> &places, const ch
         say("Moved, keeping what the clips land on: the engine does not place them here yet (" + why + ").");
         return true;
     }
+    prepared.requests.insert(prepared.requests.begin(), changes->begin(), changes->end());
     if (!prepared.requests.empty())
         prepared.requests.front().label = label;
     return commitEdit(std::move(prepared));
@@ -3304,6 +3308,9 @@ std::vector<std::int64_t> AdiRootComponent::copyClips(const std::vector<ClipPlac
         fail("Select a clip to copy.");
         return {};
     }
+    const auto changes = landingKindChanges(places, label);
+    if (!changes)
+        return {};
     std::vector<clip_edit::ClipPlacement> copies;
     std::vector<std::int64_t> ids;
     auto id = audio_drop_detail::newClipId(*current);
@@ -3313,11 +3320,37 @@ std::vector<std::int64_t> AdiRootComponent::copyClips(const std::vector<ClipPlac
     }
     auto prepared = clip_edit::prepareDuplicates(submitter_.store(), copies,
                                                  {editRate(), edit_plan::capturePolicy(commands_.settings())});
+    if (prepared.ok)
+        prepared.requests.insert(prepared.requests.begin(), changes->begin(), changes->end());
     if (prepared.ok && !prepared.requests.empty())
         prepared.requests.front().label = label;
     if (!commitEdit(std::move(prepared)))
         return {};
     return ids;
+}
+std::optional<std::vector<OpRequest>> AdiRootComponent::landingKindChanges(const std::vector<ClipPlace> &places,
+                                                                           const char *label) {
+    const auto current = view_.current();
+    std::map<std::int64_t, std::pair<bool, bool>> landing; // what lands on each track: audio, MIDI
+    for (const auto &place : places)
+        for (const auto &t : current->tracks)
+            if (t && (std::ranges::any_of(t->clips, [&](const auto &c) { return c && c->id == place.clip; }) ||
+                      std::ranges::any_of(t->takeClips, [&](const auto &c) { return c && c->id == place.clip; })))
+                (isMidiTrack(*t) ? landing[place.track].second : landing[place.track].first) = true;
+    std::vector<OpRequest> changes;
+    for (const auto &[track, family] : landing) {
+        const auto *to = current->findTrack(track);
+        if (to == nullptr || (to->kind != "audio" && !isMidiTrack(*to)) || !(isMidiTrack(*to) ? family.first : family.second))
+            continue;
+        auto change = family.first && family.second ? std::nullopt
+                                                    : kindChangeFor(submitter_.store(), *current, track, family.second, label);
+        if (!change) {
+            fail("Audio clips go on an audio track and MIDI clips on a MIDI track, or on an empty one of either.");
+            return std::nullopt;
+        }
+        changes.insert(changes.end(), change->begin(), change->end());
+    }
+    return changes;
 }
 bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip, std::int64_t position, bool copy) {
     const auto current = view_.current();
@@ -4699,12 +4732,12 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
     const auto current = view_.current();
     if (!current || files.empty())
         return fail("Choose a MIDI file to import.");
-    if (track != 0) {
-        const auto *destination = current->findTrack(track);
-        if (destination == nullptr || !isMidiTrack(*destination))
-            return fail("Drop the MIDI file on a MIDI track or below the tracks.");
-    }
     const char *label = "Import MIDI File";
+    // SC-567: an empty audio track becomes a MIDI track in the import's own batch.
+    auto kindChange = track != 0 ? kindChangeFor(submitter_.store(), *current, track, true, label)
+                                 : std::vector<OpRequest>{};
+    if (!kindChange)
+        return fail("Drop the MIDI file on a MIDI track, an empty audio track or below the tracks.");
     constexpr std::int64_t limit = std::int64_t{1} << 50;
     try {
         auto &store = submitter_.store();
@@ -4797,6 +4830,7 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
             batch.insert(batch.begin(), std::make_move_iterator(splice.requests.begin()),
                          std::make_move_iterator(splice.requests.end()));
         }
+        batch.insert(batch.begin(), kindChange->begin(), kindChange->end());
         batch.front().selBefore = session_.advisory();
         if (!edited(submitter_.commitPrepared(batch, [&](Store &destination, Actor) {
                 return OpJournal(destination).commit(batch, options);
@@ -4873,7 +4907,7 @@ bool AdiRootComponent::dropAudio(const std::string &utf8Path, std::int64_t track
     return dropAudioFiles({{utf8Path, name}}, track, pos, false);
 }
 bool AdiRootComponent::dropAudioPaths(const juce::StringArray &paths, std::int64_t track, std::int64_t pos,
-                                     bool separate) {
+                                     bool separate, bool lane) {
     if (paths.isEmpty())
         return false;
     std::vector<std::pair<std::string, std::string>> files;
@@ -4884,7 +4918,7 @@ bool AdiRootComponent::dropAudioPaths(const juce::StringArray &paths, std::int64
         const auto utf8 = path.toStdString();
         files.emplace_back(utf8, media::pathUtf8(media::pathFromUtf8(utf8).stem()));
     }
-    return dropAudioFiles(files, track, pos, separate);
+    return dropAudioFiles(files, track, pos, separate, lane);
 }
 bool AdiRootComponent::sampleInstrumentTarget(std::int64_t track) const {
     const auto current = view_.current();
@@ -4905,12 +4939,15 @@ bool AdiRootComponent::loadSampleAsInstrument(std::int64_t track, const std::fil
     return true;
 }
 bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, std::string>> &files,
-                                      std::int64_t track, std::int64_t pos, bool separate) {
+                                      std::int64_t track, std::int64_t pos, bool separate, bool lane) {
     // Where it lands is checked before anything is asked or read.
     const auto current = view_.current();
     if (!current)
         return fail("Dropping audio needs an open project.");
-    if (const auto *target = current->findTrack(track); target && isMidiTrack(*target)) {
+    // ADR-0283 d2: on an Arrangement lane an empty MIDI track becomes an audio track (SC-567); a
+    // MIDI track holding anything, or one dropped on elsewhere, makes an instrument (SC-283).
+    if (const auto *target = current->findTrack(track);
+        target && isMidiTrack(*target) && !(lane && kindChangeFor(submitter_.store(), *current, track, false, ""))) {
         if (files.size() != 1)
             return fail("Drop one sample at a time to make an instrument.");
         return loadSampleAsInstrument(track, media::pathFromUtf8(files.front().first));
@@ -5153,6 +5190,11 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     if (track != 0) {
+        // SC-567: an empty MIDI track becomes an audio track in the drop's own batch.
+        auto change = kindChangeFor(submitter_.store(), *view_.current(), track, false, edit.ops.front().label.c_str());
+        if (!change)
+            return fail("A MIDI track that holds anything takes no audio file.");
+        edit.ops.insert(edit.ops.begin(), change->begin(), change->end());
         const edit_plan::Options options{editRate(), edit_plan::capturePolicy(commandSettings())};
         auto cleared = clip_edit::prepareAudioDropReplacement(submitter_.store(), track,
             {0, std::max<std::int64_t>(0, pos)}, {0, edit.endOnTarget}, options, edit.lastClip);

@@ -8,6 +8,7 @@
 //   * DETERMINISM -- identical payloads encode to identical bytes, or ADR-0007's
 //     text projection and ADR-0021's replay test both become impossible.
 
+#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/history.hpp"
@@ -846,6 +847,84 @@ void testSetParentRefusesACycle() {
     check(!j.commit(self).ok, "a track cannot be its own parent either");
 }
 
+// SC-567 (ADR-0283 d2): an empty audio track becomes a MIDI track and an empty MIDI one an audio
+// track, as Live; one that holds anything keeps its kind, and Undo restores the kind exactly.
+void testSetKind() {
+    section("SC-567 -- track.setKind: only an empty track changes family; Undo restores it");
+    Scratch s("set_kind");
+    auto st = freshProject(s / "p.adi");
+    if (!st) return;
+    test::applySessionSchema(st->db());
+    OpJournal j(*st);
+    const auto commit = [&](const char* type, Payload payload) {
+        OpRequest r;
+        r.opType = type;
+        r.payload = std::move(payload);
+        return j.commit(r);
+    };
+    for (auto [id, kind] : {std::tuple<std::int64_t, const char*>{1, "audio"}, {2, "instrument"}, {3, "group"},
+                            {4, "audio"}, {5, "audio"}, {6, "midi"}})
+        commit("track.create", {{"id", id}, {"kind", kind}, {"name", kind}});
+    const auto kind = [&](int id) {
+        return st->db().execAndGet("SELECT kind FROM tracks WHERE id=" + std::to_string(id)).getString();
+    };
+    History h(*st);
+    check(commit("track.setKind", {{"id", 1}, {"kind", "midi"}}).ok && kind(1) == "midi",
+          "an empty audio track becomes a MIDI track");
+    check(h.undo().ok && kind(1) == "audio" && h.redo().ok && kind(1) == "midi", "Undo and Redo");
+    check(commit("track.setKind", {{"id", 2}, {"kind", "audio"}}).ok && kind(2) == "audio" && h.undo().ok &&
+              kind(2) == "instrument",
+          "an empty instrument track becomes audio, and Undo restores 'instrument' exactly");
+    check(!commit("track.setKind", {{"id", 1}, {"kind", "midi"}}).ok &&
+              !commit("track.setKind", {{"id", 2}, {"kind", "midi"}}).ok &&
+              !commit("track.setKind", {{"id", 4}, {"kind", "instrument"}}).ok &&
+              !commit("track.setKind", {{"id", 3}, {"kind", "audio"}}).ok &&
+              !commit("track.setKind", {{"id", 4}, {"kind", "group"}}).ok &&
+              !commit("track.setKind", {{"id", 99}, {"kind", "midi"}}).ok && kind(4) == "audio" && kind(3) == "group",
+          "only audio to MIDI and MIDI to audio; never a group, never into a group, never a missing track");
+    commit("clip.create", {{"id", 10}, {"track", 4}, {"kind", "audio"}, {"pos", 0}, {"length", 960}});
+    const auto clipRefusal = commit("track.setKind", {{"id", 4}, {"kind", "midi"}});
+    check(!clipRefusal.ok && kind(4) == "audio", "a track holding a clip keeps its kind: " + clipRefusal.error);
+    commit("clip.create", {{"id", 11}, {"track", 5}, {"kind", "audio"}, {"pos", 0}, {"length", 960}});
+    commit("scene.create", {{"id", 100}, {"ord", 0}});
+    check(commit("session.setSlotClip", {{"track", 5}, {"scene", 100}, {"clip", 11}}).ok &&
+              !commit("track.setKind", {{"id", 5}, {"kind", "midi"}}).ok && kind(5) == "audio",
+          "so does one holding a clip in a Session slot");
+    st->db().exec("INSERT INTO device_chains(id, track_id) VALUES (50, 6)");
+    st->db().exec("INSERT INTO devices(id, chain_id, name) VALUES (51, 50, 'Synth')");
+    check(!commit("track.setKind", {{"id", 6}, {"kind", "audio"}}).ok && kind(6) == "midi",
+          "and one holding a device");
+    st->db().exec("DELETE FROM devices WHERE id = 51");
+    check(commit("track.setKind", {{"id", 6}, {"kind", "audio"}}).ok && kind(6) == "audio",
+          "the empty chain a deleted device leaves holds nothing");
+    // On its own it never leaves what the old kind routed on the new kind: an audio track's input and
+    // Audio From, a MIDI track's MIDI To. Cleared first, the track changes kind.
+    if (!st->db().tableExists("track_inputs"))
+        st->db().exec("CREATE TABLE track_inputs(track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE, "
+                      "source_track_id INTEGER NOT NULL REFERENCES tracks(id), tap TEXT NOT NULL CHECK (tap IN "
+                      "('pre_fx','post_fx','post_mixer')), CHECK (track_id <> source_track_id)) STRICT");
+    for (auto [id, name] : {std::tuple<std::int64_t, const char*>{7, "audio"}, {8, "midi"}, {9, "audio"}})
+        commit("track.create", {{"id", id}, {"kind", name}, {"name", name}});
+    check(commit("routing.setTrackAudioInput", {{"id", 7}, {"source", 9}, {"tap", "post_mixer"}}).ok &&
+              commit("track.setInput", {{"id", 7}, {"input", "ext:mono:2"}}).ok &&
+              commit("routing.connect", {{"id", 70}, {"srcKind", "track"}, {"src", 8}, {"dstKind", "hw_out"},
+                                         {"dst", 0}, {"kind", "main"}, {"midiPort", "out:hardware"},
+                                         {"midiChannel", 2}}).ok,
+          "7 Audio hears 9 Audio and an external input; 8 MIDI plays to MIDI hardware");
+    const auto routed = commit("track.setKind", {{"id", 7}, {"kind", "midi"}});
+    check(!routed.ok && kind(7) == "audio", "an audio track with an Audio From keeps its kind: " + routed.error);
+    check(commit("routing.setTrackAudioInput", {{"id", 7}}).ok && !commit("track.setKind", {{"id", 7}, {"kind", "midi"}}).ok &&
+              kind(7) == "audio",
+          "and so does one with an input");
+    check(commit("track.setInput", {{"id", 7}, {"input", nullptr}}).ok &&
+              commit("track.setKind", {{"id", 7}, {"kind", "midi"}}).ok && kind(7) == "midi",
+          "with both cleared it becomes a MIDI track");
+    check(!commit("track.setKind", {{"id", 8}, {"kind", "audio"}}).ok && kind(8) == "midi" &&
+              commit("routing.disconnect", {{"id", 70}}).ok && commit("track.setKind", {{"id", 8}, {"kind", "audio"}}).ok &&
+              kind(8) == "audio",
+          "a MIDI track playing to MIDI hardware keeps its kind until that route goes");
+}
+
 }  // namespace
 
 int runAll() {
@@ -874,6 +953,7 @@ int runAll() {
     testSetParentLeavesUserRouting();
     testSetParentUndoRestoresBoth();
     testSetParentRefusesACycle();
+    testSetKind();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;

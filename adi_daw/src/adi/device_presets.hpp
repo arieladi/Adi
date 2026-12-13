@@ -39,6 +39,7 @@ struct Entry {
 [[nodiscard]] std::filesystem::path write(const std::filesystem::path &library, const Preset &);
 // A User Library has at most one default for an exact device identity. It is separate from the
 // Browser's list of named presets. A missing default returns nullopt, and an invalid file throws.
+// A song's own folder is read the same way, before the User Library (SC-668).
 [[nodiscard]] std::optional<Preset> readDefault(const std::filesystem::path &library, const Identity &);
 // Atomically create or replace the device's default.
 [[nodiscard]] std::filesystem::path writeDefault(const std::filesystem::path &library, const Preset &);

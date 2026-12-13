@@ -20,6 +20,7 @@
 #include <future>
 #include <optional>
 #include <thread>
+#include <tuple>
 #include <string>
 #include <utility>
 
@@ -124,14 +125,15 @@ DiscoveryProgress JuceDeviceLoader::discoveryProgress() const {
     if(batch && batch->enumerated.load(std::memory_order_acquire)) {
         result.hasCandidateTotal=true;
         result.total=batch->total.load(std::memory_order_relaxed);
-        result.completed=batch->completed.load(std::memory_order_relaxed);
+        std::tie(result.completed,result.current)=batch->seen();
     }
     return result;
 }
 
 bool JuceDeviceLoader::cancelDiscovery(std::uint64_t id) noexcept {
+    // The phase alone: discoveryProgress copies the name, which can throw.
     if(audio::onAudioThread || !discoveryJob_ || discoveryJob_->id!=id ||
-        discoveryProgress().phase==DiscoveryPhase::Ready)return false;
+        discoveryJob_->result.wait_for(std::chrono::seconds(0))==std::future_status::ready)return false;
     discoveryJob_->cancelled.store(true,std::memory_order_relaxed);
     return true;
 }
