@@ -381,6 +381,16 @@ public:
     std::string paramText(const std::string& id,double value)const override {
         const auto index=findIndex(id);if(index==descriptors_.size() || !std::isfinite(value))return {};
         const auto& declaration=declarations_.params[index];const double real=natural(declaration,value);
+        if (info_.uid == "org.adidaw.builtin.multiband-dynamics" && declaration.id >= 23 && declaration.id <= 28) {
+            // Above and Below store opposite signed departures from unity slope.
+            const double slope = declaration.id < 26 ? 1 + real : 1 - real;
+            if (slope <= 0) return "inf:1";
+            const double ratio = slope > 1 ? slope : 1 / slope;
+            auto number = formatFixed(ratio, 2, "");
+            while (number.back() == '0') number.pop_back();
+            if (number.back() == '.') number.pop_back();
+            return slope > 1 ? "1:" + number : number + ":1";
+        }
         if (info_.uid == "org.adidaw.builtin.utility") {
             if (id == "11" && real <= -120) return "-inf dB";
             if (id == "12" || id == "6") {
@@ -436,6 +446,19 @@ public:
         if (index == descriptors_.size())
             return {};
         const auto& declaration = declarations_.params[index];
+        if (info_.uid == "org.adidaw.builtin.multiband-dynamics" && declaration.id >= 23 && declaration.id <= 28) {
+            const bool above = declaration.id < 26;
+            if (text == "inf:1" || text == "inf") return {true, above ? 0. : 1.};
+            const auto colon = text.find(':');
+            const auto left = parameterNumber(std::string_view(text).substr(0, colon), {});
+            const auto right = colon == std::string::npos ? std::optional<double>{1.} :
+                               parameterNumber(std::string_view(text).substr(colon + 1), {});
+            if (!left || !right || *left <= 0 || *right <= 0) return {true, std::nullopt};
+            const double slope = *right / *left;
+            const double real = above ? slope - 1 : 1 - slope;
+            if (real < declaration.min || real > declaration.max) return {true, std::nullopt};
+            return {true, normalized(declaration, real)};
+        }
         if (info_.uid == "org.adidaw.builtin.utility") {
             if (id == "11" && (text == "-inf dB" || text == "-inf")) return {true, 0.};
             if (id == "12" && text == "C") return {true, .5};
@@ -517,6 +540,7 @@ public:
                                                            : parameterNumber(text, declaration.unit);
         return {true, value ? std::optional{normalized(declaration, *value)} : std::nullopt};
     }
+    auto multibandMonitor() const noexcept { return native_->multibandMonitor(); }
     auto vocoderMeters() const noexcept { return native_->vocoderMeters(); }
     ReactivationGate& gateForTesting()noexcept{return gate_;}
     void prepare(double rate,std::int32_t frames)override {
@@ -834,6 +858,12 @@ ReactivationGate* detail::builtinGateForTesting([[maybe_unused]] DeviceInstance&
     if(auto* builtin=dynamic_cast<BuiltinDevice*>(&instance))return &builtin->gateForTesting();
 #endif
     return nullptr;
+}
+std::shared_ptr<dsp::MultibandMonitor> builtinMultibandMonitor(const DeviceInstance& instance) noexcept {
+#if ADI_WITH_PD
+    if (const auto* builtin = dynamic_cast<const BuiltinDevice*>(&instance)) return builtin->multibandMonitor();
+#endif
+    return {};
 }
 std::shared_ptr<const VocoderMeters> builtinVocoderMeters(const DeviceInstance& instance) noexcept {
 #if ADI_WITH_PD

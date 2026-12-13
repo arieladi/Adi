@@ -165,6 +165,8 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                 data.playingEnabled = session.deviceActivatorPlaying(row.id);
             if (data.available && data.uid == "org.adidaw.builtin.vocoder")
                 data.vocoderMeters = device::builtinVocoderMeters(*instance);
+            if (data.available && data.uid == "org.adidaw.builtin.multiband-dynamics")
+                data.multibandMonitor = device::builtinMultibandMonitor(*instance);
             data.latency = data.available ? instance->latencySamples() : 0;
             data.sidechainChannels = data.available ? instance->sidechainInputChannels() : 0;
             if (data.available)

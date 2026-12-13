@@ -4,6 +4,7 @@
 #include "ui_shell.hpp"
 #include "adi/ui/shared_analysis.hpp"
 #include "builtin_cards/eq.hpp"
+#include "builtin_cards/multiband_dynamics.hpp"
 #include "builtin_cards/utility.hpp"
 #include "builtin_cards/overdrive.hpp"
 #include "builtin_cards/redux.hpp"
@@ -61,7 +62,7 @@ std::string_view numericId(int index) noexcept {
                            digits[static_cast<std::size_t>(index)].length) : std::string_view();
 }
 const Profile *profileFor(std::string_view uid) noexcept {
-    static constexpr std::array profiles{&eq, &utility, &overdrive, &redux, &echo, &hybridReverb, &chorusEnsemble,
+    static constexpr std::array profiles{&eq, &multibandDynamics, &utility, &overdrive, &redux, &echo, &hybridReverb, &chorusEnsemble,
         &phaserFlanger, &shifter, &resonators, &vocoder, &shaper, &oneShot, &sampler, &chordComb, &colorCab};
     const auto found = std::find_if(profiles.begin(), profiles.end(), [&](const auto *item) { return item->uid == uid; });
     return found != profiles.end() ? *found : nullptr;
@@ -303,6 +304,8 @@ struct DevicePanelView::BuiltinCard {
     bool opened = false;
     std::uint64_t instance = 0;
     CardButton expand;
+    std::array<std::unique_ptr<CardButton>, 3> mutes;
+    std::unique_ptr<CardButton> sidechain;
     std::array<std::vector<std::unique_ptr<CardButton>>, 3> selectors;
     juce::Rectangle<int> graph, decoration, meter;
     std::weak_ptr<SharedAnalysis> broker;
@@ -414,6 +417,8 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
     card.expand.setBounds(getWidth() - (hotSwapButton.isVisible() ? 37 : 20), 1, 16, 15);
     if (card.expand.isVisible()) title.setBounds(title.getBounds().withTrimmedRight(17));
     if (!view || folded || !data) {
+        if (card.sidechain) card.sidechain->setVisible(false);
+        for (auto &button : card.mutes) if (button) button->setVisible(false);
         if (sample) sample->setCardPresentation(false);
         for (auto &list : card.selectors)
             for (auto &button : list) button->setVisible(false);
@@ -431,6 +436,52 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
     }
     if (sample && data->uid == "org.adidaw.builtin.sampler") card.selection.index[2] = sample->slot - 1;
     const auto body = juce::Rectangle<int>{0, kTitleHeight, authoredWidth(*view, getHeight()), getHeight() - kTitleHeight};
+    if (card.profile == &builtin_card::multibandDynamics) {
+        for (std::size_t b = 0; b < card.mutes.size(); ++b) {
+            auto &button = card.mutes[b];
+            if (!button) {
+                button = std::make_unique<CardButton>();
+                button->setButtonText("M");
+                button->setTitle(b == 0 ? "Mute Low" : b == 1 ? "Mute Mid" : "Mute High");
+                button->setTooltip("Mute this band for monitoring until the device reloads.");
+                button->setClickingTogglesState(true);
+                button->onClick = [this, b] {
+                    if (validTarget() && data && builtinCard_ && data->multibandMonitor)
+                        data->multibandMonitor->mute[b].store(builtinCard_->mutes[b]->getToggleState(),
+                                                             std::memory_order_relaxed);
+                };
+                addChildComponent(*button);
+            }
+            button->setVisible(true);
+            button->setEnabled(data->multibandMonitor != nullptr);
+            button->setToggleState(data->multibandMonitor && data->multibandMonitor->mute[b].load(std::memory_order_relaxed),
+                                   juce::dontSendNotification);
+            button->setBounds(place(body, builtin_card::dynamics_card::mute(2 - static_cast<int>(b))));
+        }
+        if (!card.sidechain) {
+            card.sidechain = std::make_unique<CardButton>();
+            card.sidechain->setTitle("Sidechain Input");
+            card.sidechain->onClick = [this] {
+                if (!builtinCard_ || !beginInteraction(Interaction::Menu)) return;
+                auto safe = SafePointer<DevicePanelView>(this);
+                const auto epoch = menuEpoch_;
+                sidechainMenu().showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(builtinCard_->sidechain.get()),
+                    [safe, epoch](int) {
+                        if (safe && safe->menuEpoch_ == epoch) safe->endInteraction(Interaction::Menu);
+                    });
+            };
+            addChildComponent(*card.sidechain);
+        }
+        juce::String source = "Audio From";
+        const bool routing = strip.keyChoices && strip.setKey && builtin_card::value(*data, "35") >= .5;
+        if (routing)
+            for (const auto &choice : strip.keyChoices(*data))
+                if (choice.current && choice.source) source = juce::String::fromUTF8(choice.name.c_str());
+        card.sidechain->setButtonText(source);
+        card.sidechain->setVisible(true);
+        card.sidechain->setEnabled(routing);
+        card.sidechain->setBounds(place(body, builtin_card::dynamics_card::source));
+    }
     card.graph = place(body, view->graph);
     card.decoration = place(body, view->decoration);
     card.meter = place(body, view->meter);
@@ -692,6 +743,7 @@ bool DevicePanelView::paintBuiltinCard(juce::Graphics &graphics) {
     if (card.profile->decorate && !card.decoration.isEmpty()) {
         const auto snapshot = strip.root.current();
         auto selection = card.selection;
+        if (card.profile == &builtin_card::multibandDynamics) selection.index[2] = card.reading ? 1 : 0;
         if (sample && data->uid == "org.adidaw.builtin.sampler") selection.index[2] = sample->slot - 1;
         card.profile->decorate(graphics, card.decoration.toFloat(), *data, selection, snapshot.get());
     }
@@ -731,7 +783,8 @@ void DevicePanelView::frameBuiltinCard(const std::shared_ptr<SharedAnalysis> &se
     if (now - card.updateMs > 250) reading.reset();
     if (reading == card.reading) return;
     card.reading = std::move(reading);
-    repaint(card.graph.getUnion(card.meter));
+    if (card.profile == &builtin_card::multibandDynamics) repaint(card.decoration);
+    else repaint(card.graph.getUnion(card.meter));
 }
 bool DevicePanelView::pressBuiltinGraph(juce::Point<float> point) {
     if (!builtinCardView() || !data || !validTarget() || !builtinCard_->profile->handles ||

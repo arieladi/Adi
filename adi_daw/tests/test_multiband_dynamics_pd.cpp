@@ -2,6 +2,8 @@
 // The real MultibandDynamics.pd in libpd: declarations, routing, sidechain, no allocation.
 #include "juce/pd_builtins.hpp"
 #include "juce/pd_engine.hpp"
+#include "adi/pd_builtins/native_devices.hpp"
+#include "adi/dsp/multiband_dynamics.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -102,6 +104,34 @@ void run() {
         }
         return std::sqrt(e / (64.0 * blocks));
     };
+    {
+        auto native = device::makeNativePdDevice(text.str(), 4, 2);
+        auto monitor = native ? native->multibandMonitor() : nullptr;
+        check(monitor != nullptr, "native Multiband Dynamics publishes a monitor");
+        if (monitor) {
+            native->prepare(48000, 64);
+            native->sendParameter(24, -.75f);
+            native->sendParameter(41, 1.f);
+            const auto run = [&] {
+                for (int b = 0; b < 200; ++b) {
+                    for (std::size_t i = 0; i < l.size(); ++i)
+                        l[i] = r[i] = static_cast<float>(.5 * std::sin(2 * std::numbers::pi *
+                            (static_cast<double>(b) * 64 + static_cast<double>(i)) / 48));
+                    native->process(io);
+                }
+                double power = 0;
+                for (const auto v : ol) power += v * v;
+                return power;
+            };
+            check(run() > .01 && monitor->level[1].load() > .2f && monitor->reductionDb[1].load() > 3 &&
+                  monitor->level[0].load() == 0 && monitor->level[2].load() == 0,
+                  "mid Solo reports its input and compression independently of the other bands");
+            monitor->mute[1].store(true);
+            check(run() < 1.e-12, "muting the soloed band is silent");
+            monitor->mute[1].store(false);
+            check(run() > .01 && monitor->level[0].load() == 0, "unmute preserves Solo");
+        }
+    }
     // Live's fresh device is 1:1 everywhere: transparent to within the crossover's ripple
     for (int i = 0; i < 200; ++i)
         block();

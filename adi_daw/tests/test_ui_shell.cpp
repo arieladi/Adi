@@ -13,6 +13,7 @@
 #include "../src/juce/ui_controls.hpp"
 #include "../src/juce/ui_builtin_cards.hpp"
 #include "../src/juce/builtin_cards/vocoder.hpp"
+#include "adi/dsp/multiband_dynamics.hpp"
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
@@ -4966,6 +4967,123 @@ void shifterCardControls(AppCommands &commands, const std::filesystem::path &dir
     check(edit("31", 1.), "SC-512: enable MIDI pitch mode");
     refresh();
     check(!enabled("2") && !enabled("3"), "SC-512: MIDI mode greys out Coarse and Fine");
+#else
+    (void)commands;
+    (void)dir;
+#endif
+}
+
+void multibandCardControls(AppCommands &commands, const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    std::string error;
+    auto document = ProjectDocument::open(dir / "multiband-card.adi", true, device::withBuiltinDevices(), error);
+    check(document && document->insertBuiltin("org.adidaw.builtin.multiband-dynamics", 4, {}), "a real Pd Multiband Dynamics");
+    if (!document) return;
+    const auto published = document->parameterFeed().current();
+    if (!published || published->empty()) return;
+    const auto deviceId = published->front().id;
+    const auto *profile = builtin_card::profileFor("org.adidaw.builtin.multiband-dynamics");
+    UiPeerRoot peer;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "multiband-card");
+    peer.setSize(1600, 900);
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    root.setBounds(peer.getLocalBounds());
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+        document->setParameterDemand(owner, ids);
+    };
+    check(root.setDetailViews(false, true), "open Device View");
+    root.resizeDevices(247 + 2 * look::border);
+    root.arrangement.geometry.selection.track = 4;
+    root.publishSelection();
+    const auto refresh = [&] {
+        document->tick(1000);
+        root.frame();
+    };
+    refresh();
+    refresh();
+    if (!profile || root.devices.panels.size() != 1) {
+        check(false, "the authored Multiband Dynamics card is visible");
+        return;
+    }
+    const auto edit = [&](const std::string &id, double value) {
+        const auto snapshot = document->parameterFeed().current();
+        const auto *record = builtin_card::record(snapshot->front(), id);
+        return record && document->parameterGesture(deviceId, id, engine::ParamEventKind::Begin, record->playing) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::Value, value) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::End, value);
+    };
+    auto &panel = *root.devices.panels.front();
+    const auto control = [&](std::string_view id) -> ParameterControl * {
+        const auto at = std::find_if(panel.controls.begin(), panel.controls.end(),
+                                     [id](const auto &item) { return item->parameter == id; });
+        return at == panel.controls.end() ? nullptr : at->get();
+    };
+    const auto enabled = [&](std::string_view id) {
+        const auto *item = control(id);
+        return item && item->isEnabled();
+    };
+    auto data = document->parameterFeed().current();
+    const auto monitor = data->front().multibandMonitor;
+    check(monitor && profile->face.complete && profile->handles && profile->dragValue && profile->decorate,
+          "Multiband Dynamics publishes the live three-band card");
+    if (!monitor || !profile->handles || !profile->dragValue || !profile->decorate) return;
+    const auto button = [&](const juce::String &title) -> juce::TextButton * {
+        for (auto *child : panel.getChildren())
+            if (auto *b = dynamic_cast<juce::TextButton *>(child); b && b->getTitle() == title) return b;
+        return nullptr;
+    };
+    const auto visible = [&](std::string_view id) {
+        auto *item = control(id);
+        return item && item->isVisible() && !item->getBounds().isEmpty();
+    };
+    const auto *ratio = builtin_card::record(data->front(), "25");
+    check(visible("17") && visible("25") && !visible("26") && !visible("33") &&
+          ratio && ratio->text == "1:1", "Above opens with threshold and ratio");
+    std::array<bool, 43> reached{};
+    for (const auto *page : {"Below", "Time", "Above"}) {
+        auto *choice = button(page);
+        check(choice && choice->isVisible(), "Multiband page selector is available");
+        if (!choice) continue;
+        choice->onClick();
+        for (std::size_t i = 0; i < reached.size(); ++i)
+            reached[i] |= visible(std::to_string(i + 1));
+        check(visible("20") == (std::string_view(page) == "Below") &&
+              visible("29") == (std::string_view(page) == "Time") &&
+              visible("17") == (std::string_view(page) == "Above"), "only the chosen columns are visible");
+    }
+    check(std::all_of(reached.begin(), reached.end(), [](bool shown) { return shown; }),
+          "the three views reach all 43 controls without a raw dial tail");
+    std::array<builtin_card::Handle, 2> edges{};
+    check(profile->handles(data->front(), {}, edges) == 2 && edges[0].x < edges[1].x,
+          "the two crossover edges start in frequency order");
+    for (const auto &edge : edges)
+        check(std::abs(profile->dragValue(edge.xParameter, data->front(), {}, edge.x) -
+                       builtin_card::value(data->front(), edge.xParameter)) < 1.e-6,
+              "crossover dragging inverts the strip's logarithmic scale");
+    if (auto *mute = button("Mute Mid")) {
+        mute->setToggleState(true, juce::sendNotificationSync);
+        check(monitor->mute[1].load() && !monitor->mute[0].load(), "mute addresses the chosen band");
+        mute->setToggleState(false, juce::sendNotificationSync);
+    } else check(false, "mid mute is visible");
+    const auto pixels = [&](bool live) {
+        juce::Image image(juce::Image::ARGB, 1000, 1000, true);
+        juce::Graphics graphics(image);
+        profile->decorate(graphics, image.getBounds().toFloat(), data->front(), {{{1, 0, int(live)}}}, nullptr);
+        return std::array{image.getPixelAt(371, 500), image.getPixelAt(461, 550), image.getPixelAt(371, 320)};
+    };
+    const auto dark = pixels(true);
+    monitor->level[1].store(.5f);
+    monitor->reductionDb[1].store(12.f);
+    const auto lit = pixels(true);
+    check(lit[0] != dark[0] && lit[1] != dark[1] && lit[2] == dark[2] && pixels(false) == dark,
+          "the mid input and reduction bars respond independently and clear on stop");
+    check(!enabled("36") && !enabled("37") && !enabled("43") && edit("35", 1.), "enable the sidechain");
+    refresh();
+    check(enabled("36") && enabled("37") && enabled("43"), "sidechain exposes Gain, Dry/Wet and Listen");
 #else
     (void)commands;
     (void)dir;
@@ -46768,6 +46886,7 @@ int main(int argc, char **argv) {
     trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });
     trace("echoReadouts", [&] { echoReadouts(commands, temp.path()); });
     trace("shifterCardControls", [&] { shifterCardControls(commands, temp.path()); });
+    trace("multibandCardControls", [&] { multibandCardControls(commands, temp.path()); });
     trace("reduxCardControls", [&] { reduxCardControls(commands, temp.path()); });
     trace("oneShotTile", [&] { oneShotTile(commands, temp.path()); });
     trace("rangeSelection", [&] { rangeSelection(commands, temp.path()); });

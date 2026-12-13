@@ -611,13 +611,17 @@ void engineering() {
     for (std::size_t i = 0; i < x.size(); ++i)
         x[i] = static_cast<float>(0.5 * std::sin(2 * std::numbers::pi * 997 * static_cast<double>(i) / 48000) *
                                   (i % 9000 < 4500 ? 1.0 : 0.05));
-    auto run = [&](std::size_t block) {
+    auto run = [&](std::size_t block, adi::dsp::MultibandMonitor *monitor = nullptr) {
         MD m;
+        m.attachMonitor(monitor);
         m.set(MD::AboveRatioLow, -0.75), m.set(MD::AboveRatioMid, -0.5), m.set(MD::BelowRatioHigh, 0.5);
         m.prepare(48000);
         return render(m, mono(x), block);
     };
     const auto ref = run(64);
+    adi::dsp::MultibandMonitor monitor;
+    const auto observed = run(64, &monitor);
+    check(observed.l == ref.l && observed.r == ref.r, "the card meters leave every rendered sample unchanged");
     bool same = true;
     for (std::size_t b : {1u, 32u, 333u, 4096u})
         same &= run(b).l == ref.l;
@@ -626,6 +630,7 @@ void engineering() {
     m.prepare(48000);
     std::vector<float> l(4096), r(4096), sl(4096), sr(4096), ol(4096), orr(4096);
     m.set(MD::SidechainOn, 1);
+    m.attachMonitor(&monitor);
     allocations = 0;
     countAllocations = true;
     m.set(MD::MasterOutput, -6);

@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <vector>
 namespace adi::dsp {
+// The card observes the existing split and gain computer. Mute is a
+// per-instance monitor switch, independent of saved Solo and Active.
+struct MultibandMonitor {
+    static_assert(std::atomic<float>::is_always_lock_free && std::atomic<bool>::is_always_lock_free);
+    std::array<std::atomic<float>, 3> level{}, reductionDb{};
+    std::array<std::atomic<bool>, 3> mute{};
+};
 // Ableton Live's Multiband Dynamics, rebuilt from measurements of Live 11.2.7
 // (collab/mac/2026-10-03-multiband-dynamics-pd.md). Everything runs at twice the
 // host rate between a polyphase IIR half-band upsampler and downsampler.
@@ -66,6 +74,7 @@ class MultibandDynamics {
         5,   300,  200, 100, 0,   0,   100, 1, 1,   0,   0,   0,   0};
 
     MultibandDynamics();
+    void attachMonitor(MultibandMonitor *monitor) noexcept { monitor_ = monitor; }
     void prepare(double sampleRate);
     void reset() noexcept;
     // For the host's device On switch, which Live handles outside the device
@@ -173,6 +182,8 @@ class MultibandDynamics {
     std::array<HalfbandDown, 2> down_{};
     std::array<BandSplit, 2> split_{}, splitSc_{};
     std::array<Detector, 3> detector_{};
+    MultibandMonitor *monitor_ = nullptr;
+    std::array<float, 3> audible_{1, 1, 1};
     double rate_ = 48000, designedLow_ = -1, designedHigh_ = -1;
     std::size_t smoothing_ = 94, activeSmoothers_ = 0;
     int redesignCountdown_ = 0;

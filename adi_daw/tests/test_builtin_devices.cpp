@@ -98,6 +98,22 @@ void catalogueAndHost() {
 void paramsAndState() {
 #if ADI_WITH_PD
     {
+        const auto dynamics = load("org.adidaw.builtin.multiband-dynamics");
+        for (const auto *id : {"23", "24", "25", "26", "27", "28"}) {
+            const bool above = std::stoi(id) <= 25;
+            const auto four = dynamics->paramValueFromText(id, "4:1");
+            const auto limit = dynamics->paramValueFromText(id, "inf:1");
+            check(dynamics->paramText(id, above ? .5 : .75) == "1:1" &&
+                  dynamics->paramText(id, above ? .125 : .9375) == "4:1" &&
+                  four.normalized && *four.normalized == (above ? .125 : .9375) &&
+                  limit.normalized && *limit.normalized == (above ? 0. : 1.) &&
+                  dynamics->paramText(id, *limit.normalized) == "inf:1", "Multiband ratios round-trip in both directions");
+            const auto expand = dynamics->paramValueFromText(id, "1:2");
+            check(expand.normalized && dynamics->paramText(id, *expand.normalized) == "1:2" &&
+                  !dynamics->paramValueFromText(id, "1:0").normalized, "expansion ratios and invalid input");
+        }
+    }
+    {
         const auto echo = load("org.adidaw.builtin.echo");
         for (const auto* id : {"6", "7", "25"}) {
             const auto note = echo->paramValueFromText(id, "1/60");

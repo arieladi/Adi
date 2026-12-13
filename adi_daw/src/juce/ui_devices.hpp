@@ -261,6 +261,7 @@ class DevicePanelView final : public juce::Component,
     void configure();
     // The title bar's menu, in Live's order: the editing commands, then the device's own.
     juce::PopupMenu commands();
+    juce::PopupMenu sidechainMenu();
     void contextMenu(juce::Point<int>);
     // Rename (Ctrl/Cmd+R, the menu): edit the name in the title bar, as Live does.
     bool beginRename();
