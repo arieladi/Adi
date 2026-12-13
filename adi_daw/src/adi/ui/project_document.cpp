@@ -2871,16 +2871,22 @@ bool ProjectDocument::finishInsert(PreparedBuiltinInsert prepared, const preset:
         error_ = prepared.error.empty() ? "The device could not be loaded." : prepared.error;
         return false;
     }
-    if (devicePresetLibrary) {
-        try {
-            const auto library = devicePresetLibrary();
-            if (!library.empty())
-                if (auto saved = preset::readDefault(library, identity))
+    // A Defaults folder in the song's own folder comes first, then the User Library's (SC-668, as Live).
+    std::filesystem::path songFolder;
+    try {
+        songFolder = media::projectFolder(*store_);
+    } catch (const std::exception &) {
+        // A song kept only in memory has no folder of its own.
+    }
+    try {
+        std::filesystem::path roots[] = {songFolder, devicePresetLibrary ? devicePresetLibrary() : std::filesystem::path{}};
+        for (const auto &root : roots)
+            if (!root.empty())
+                if (auto saved = preset::readDefault(root, identity))
                     return finishDevicePreset(std::move(prepared), std::move(*saved), PresetLoad::Default) != 0;
-        } catch (const std::exception &e) {
-            error_ = std::string("The default device preset could not be read. ") + e.what();
-            return false;
-        }
+    } catch (const std::exception &e) {
+        error_ = std::string("The default device preset could not be read. ") + e.what();
+        return false;
     }
     const auto newTrack = prepared.newTrack;
     if (newTrack)
