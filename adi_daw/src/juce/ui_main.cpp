@@ -3128,6 +3128,10 @@ class AdiApplication final : public juce::JUCEApplication,
                 job = document_->materialBatchJob(files, track, pos, separate, choices, commands_->recordingDefaults(), now);
                 job.defaultsIndex = appdata::libraryIndexFile();
                 job.batch.placementPolicy = edit_plan::capturePolicy(*settings_);
+                if (choices.warp) {
+                    const auto policy = library::sampleWarpPolicyFromSettings(settings_->stored());
+                    for (auto &item : job.batch.imports) item.shortSamplePolicy = policy;
+                }
             } catch (const std::exception &error) {
                 done(0, 0, error.what());
                 return true;
@@ -4936,7 +4940,10 @@ class AdiApplication final : public juce::JUCEApplication,
             chooserHistory_ = std::make_unique<CopyHistoryChoice>();
             chooser_ = std::make_unique<juce::FileChooser>(
                 zip ? "Collect and export ADI project as" : "Save a copy of the ADI project as",
-                zip ? current.withFileExtension("zip") : current, zip ? "*.zip" : "*.adi",
+                // Live suggests "<name> Copy" beside the song (SC-667), so Enter makes the copy.
+                zip ? current.withFileExtension("zip")
+                    : current.getSiblingFile(current.getFileNameWithoutExtension() + " Copy.adi"),
+                zip ? "*.zip" : "*.adi",
                 false, false, window_.get());
             const auto generation = installGeneration_;
             chooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,

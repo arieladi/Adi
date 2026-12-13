@@ -1270,7 +1270,7 @@ class AdiRootComponent final : public juce::Component,
     std::int64_t referenceTrack(const SnapshotReader &) const noexcept;
     std::vector<std::int64_t> trackAutomationLanes(std::int64_t track);
     bool deleteAutomationLanes(const std::vector<std::int64_t> &, const char *label);
-    enum class TrackRenderAction { Freeze, Unfreeze, Flatten, BounceToNewTrack, BounceInPlace };
+    enum class TrackRenderAction { Freeze, Unfreeze, BounceToNewTrack, BounceInPlace };
     bool canRenderTrack(TrackRenderAction, const engine::TrackNode &) const;
     bool renderTrack(TrackRenderAction, std::int64_t);
     ProjectDocument *trackRenderDocument_ = nullptr;
@@ -1397,6 +1397,8 @@ class AdiRootComponent final : public juce::Component,
     bool drawBeforeLatch_ = false, trimBeforeDrawLatch_ = false;
     bool automationBeforeLatch_ = false;
     TapTempo tap_;
+    std::uint16_t tapsToPlay_ = 0;
+    std::optional<std::int64_t> tapPlayAtMs_;
     std::int64_t tapStep_ = 0; // the undo step the tap run made
     double tapBpm_ = 0;
 };

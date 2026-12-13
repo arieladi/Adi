@@ -43,10 +43,18 @@ ShortSampleWarpPlan planShortSampleWarp(ShortSampleWarpTrigger trigger, std::str
 
     const auto fallbackBpm = validTempo(tempoHint) ? tempoHint : kShortSampleWarpTempoHint;
     const auto referenceBpm = sample.bpm && validTempo(*sample.bpm) ? *sample.bpm : fallbackBpm;
-    if (mode == "warpedOneShot")
-        return {Action::WarpedOneShot, referenceBpm, {}};
-
     const auto barBpm = 60.0 * kShortLoopBeatsPerBar * rate / static_cast<double>(frames);
+    if (mode == "warpedOneShot" || mode == "warpedLoop") {
+        const auto beatBpm = barBpm / kShortLoopBeatsPerBar;
+        auto beats = std::exp2(std::round(std::log2(referenceBpm / beatBpm)));
+        if (beats * beatBpm >= 1000.0) beats *= 0.5;
+        const auto bpm = beats * beatBpm;
+        if (mode == "warpedOneShot")
+            return {Action::WarpedOneShot, bpm, {}};
+        const std::array<WarpMarker, 2> markers{{{0, 0},
+            {static_cast<std::int64_t>(frames), std::llround(beats * textproj::kPPQ)}}};
+        return {Action::WarpedLoop, bpm, markers};
+    }
     const auto bars = sample.bars && std::ranges::find(kShortLoopBarCounts, *sample.bars) != kShortLoopBarCounts.end()
         ? *sample.bars : chooseBars(barBpm, referenceBpm);
     const auto endTick = static_cast<std::int64_t>(bars) * kShortLoopBeatsPerBar * textproj::kPPQ;

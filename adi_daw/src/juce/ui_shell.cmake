@@ -270,6 +270,10 @@ if(ADI_WITH_JUCE)
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_read_only_save_probe.py"
                     "$<TARGET_FILE:adi_app>" "$<TARGET_FILE:adi_ui_document_tests>")
         set_tests_properties(adi_ui_read_only_save_tests PROPERTIES TIMEOUT 60)
+        add_test(NAME adi_ui_save_copy_tests
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_save_copy_probe.py"
+                    "$<TARGET_FILE:adi_app>" "$<TARGET_FILE:adi_ui_document_tests>")
+        set_tests_properties(adi_ui_save_copy_tests PROPERTIES TIMEOUT 60)
     endif()
     if(_adi_proc_incs)
         target_include_directories(adi_app SYSTEM PRIVATE ${_adi_proc_incs})

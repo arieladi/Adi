@@ -38,7 +38,7 @@ double wrap(double x){return x-std::floor(x);}
 /// Recursive states settle on exact zero instead of decaying into subnormals.
 double clean(double x) noexcept {return std::abs(x)<1e-30?0:x;}
 // Pitch mode, after Live 12.4 as measured (the director's research, DV-06):
-// the device reports no latency, its Window runs 10..350 ms, and at unison its
+// its Window runs 10..350 ms, and at unison its
 // output is a clean copy of the input exactly half the Window late (240, 1920
 // and 8400 samples at 10, 80 and 350 ms, 48 kHz), compensated or not. A
 // rotating-tap delay line has that property by construction: two read taps
@@ -123,7 +123,8 @@ void Shifter::prepare(double rate){
     for(std::size_t c=0;c<2;++c){auto& l=s.lanes[c];
         l.hilbert.setSampleRate(static_cast<float>(s.rate));
         l.pitch.prepare(ranges[Window].high*s.rate/1000);
-        l.delay.assign(static_cast<std::size_t>(s.rate*30)+2,0);l.dry.assign(8193,0);
+        l.delay.assign(static_cast<std::size_t>(s.rate*30)+2,0);
+        l.dry.assign(static_cast<std::size_t>(std::ceil(ranges[Window].high*s.rate/2000))+2,0);
         l.write=l.dryWrite=0;l.oscillator=l.lfo=l.envelope=l.tone=l.randomFrom=l.randomTo=0;
         l.random=0x12345678u+static_cast<std::uint32_t>(c);
     }s.noteCurrent=s.noteTarget;s.clock=0;s.prepared=true;
@@ -135,13 +136,17 @@ void Shifter::set(Param p,double value) noexcept {
 void Shifter::tempo(double bpm) noexcept {if(std::isfinite(bpm))state_->bpm=std::clamp(bpm,20.,999.);}
 void Shifter::note(double n,double velocity) noexcept {if(std::isfinite(n)&&velocity>0)state_->noteTarget=std::clamp(n,0.,127.);}
 void Shifter::bend(double v) noexcept {if(std::isfinite(v))state_->bendValue=std::clamp(v,-1.,1.);}
-// Live 12.4 reports no latency for Shifter in any mode (DV-06), and leaves the
-// half-Window delay of Pitch mode uncompensated; so does ADI (ADR-0203 d4).
-int Shifter::latency()const noexcept{return 0;}
+// ADR-0283 d13: compensate the half-window delay in Pitch mode.
+int Shifter::latency()const noexcept {
+    return std::round(state_->p[Mode]) == 0 ? static_cast<int>(std::lround(state_->window() * 0.5)) : 0;
+}
 void Shifter::process(const float* inL,const float* inR,float* outL,float* outR,std::size_t frames) noexcept {
     auto& s=*state_;auto& p=s.p;
     if(!s.prepared){std::fill(outL,outL+frames,0.f);std::fill(outR,outR+frames,0.f);return;}
     const int mode=static_cast<int>(std::round(p[Mode]));
+    const double dryDelay = mode == 0 ? s.window() * 0.5 : 0;
+    const auto drySamples = static_cast<std::size_t>(dryDelay);
+    const double dryFraction = dryDelay - static_cast<double>(drySamples);
     const double lfoHz=p[LfoSync]>=0.5?s.bpm/(60*p[LfoBeats]):p[LfoRate];
     const double delaySamples=std::min(s.rate*29,(p[DelaySync]>=0.5?60*p[DelayBeats]/s.bpm:1/p[DelayRate])*s.rate);
     for(std::size_t frame=0;frame<frames;++frame){
@@ -158,7 +163,9 @@ void Shifter::process(const float* inL,const float* inR,float* outL,float* outR,
         for(std::size_t channel=0;channel<2;++channel){auto& l=s.lanes[channel];
             const double input=inputs[channel];
             l.dry[l.dryWrite]=static_cast<float>(input);
-            const double dry=l.dry[(l.dryWrite+l.dry.size()-static_cast<std::size_t>(latency()))%l.dry.size()];
+            const auto dryAt = (l.dryWrite + l.dry.size() - drySamples) % l.dry.size();
+            const double dry = l.dry[dryAt] * (1 - dryFraction) +
+                               l.dry[(dryAt + l.dry.size() - 1) % l.dry.size()] * dryFraction;
             l.dryWrite=(l.dryWrite+1)%l.dry.size();
             const double speed=lfoHz*(channel==1 && p[StereoMode]>=0.5 && p[StereoMode]<1.5?1+p[Spin]/100:1);
             l.lfo+=speed/s.rate;

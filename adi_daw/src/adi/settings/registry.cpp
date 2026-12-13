@@ -217,6 +217,7 @@ void liveSections(std::vector<Setting>& r) {
         {"record.warpDetectTempoChanges", "Warp/Fades"},
         {"record.warpInsertFrom", "Warp/Fades"},
         {"record.startPlaybackWithRecord", "Launch"},
+        {"record.startPlaybackWithTapTempo", "Launch"},
         // Licenses & Updates (ADR-0203 d11: Privacy is a group of it)
         {"privacy.diagnosticLog", "Privacy"},
         {"privacy.crashReports", "Privacy"},
@@ -532,6 +533,8 @@ void catalogueSettings(std::vector<Setting>& r) {
                        {"none", "1/32", "1/16", "1/8", "1/4", "1/2", "1 bar"}, "1/16"));
     r.push_back(make("record.startPlaybackWithRecord", Type::Bool, "Record, Warp & Launch", "Start Playback with Record",
                      "Pressing Record also starts playback.", true));
+    r.push_back(make("record.startPlaybackWithTapTempo", Type::Bool, "Record, Warp & Launch", "Start Playback with Tap Tempo",
+                     "Tapping one bar of beats starts playback on the next beat.", false));
     r.push_back(choice("record.shortSampleMode", "Record, Warp & Launch", "Loop/Warp Short Samples",
                        "Live's four choices for a short sample: Unwarped One Shot, Warped One Shot, "
                        "Warped Loop, or Auto (Live's classifier). Nothing runs on drop: every drop "

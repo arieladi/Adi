@@ -16,6 +16,8 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 
 #include <algorithm>
+#include <bit>
+#include <fstream>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -133,6 +135,54 @@ void throughProducers() {
     check(store->db().execAndGet("SELECT bpm FROM tempo_map LIMIT 1").getDouble() == 127,
           "classification and short Warp never apply tempo to the song");
 
+    // The same eight-beat loop, with several ACID tempi and with no ACID chunk.
+    for (const int taggedTempo : {0, 100, 90, 50}) {
+        const auto file = temp.path() / ("eight-beats-" + std::to_string(taggedTempo) + ".wav");
+        const auto period = rate * 3 / 5;
+        std::vector<float> beats(8 * period);
+        for (std::size_t beat = 0; beat < 8; ++beat) beats[beat * period] = 0.9f;
+        {
+            WavWriter writer(file, rate, 1, WavFormat::Pcm16);
+            writer.write(beats.data(), static_cast<std::uint32_t>(beats.size()));
+        }
+        if (taggedTempo) {
+            // The WAV writer reserves 28 payload bytes in its leading JUNK chunk.
+            std::fstream riff(file, std::ios::in | std::ios::out | std::ios::binary);
+            riff.seekp(12);
+            riff.write("acid", 4);
+            riff.seekp(40);
+            const auto bits = std::bit_cast<std::uint32_t>(static_cast<float>(taggedTempo));
+            for (unsigned i = 0; i < 4; ++i) riff.put(static_cast<char>((bits >> (8*i)) & 0xffu));
+        }
+        auto imported = options;
+        imported.warp = false;
+        imported.source = file;
+        imported.clipId = imported.mediaId = 20 + taggedTempo;
+        auto material = clip_edit::prepareImportAudio(*store, imported, rate);
+        const bool placed = clip_edit::commitMaterial(*store, material).ok;
+        const auto warp = clip_edit::prepareSetWarp(*store, imported.clipId, button, rate);
+        const auto where = " WHERE id=" + std::to_string(imported.clipId);
+        check(placed && clip_edit::commitPrepared(*store, warp).ok &&
+                  store->db().execAndGet("SELECT loop_len_ticks FROM clips" + where).getInt64() == 8 * textproj::kPPQ,
+              "SC-561: pressing Warp fits the 4.8 s loop to eight beats regardless of its ACID tempo");
+        const auto read = analysis.read(media::blake3File(file).hex);
+        check(read && (!taggedTempo || (read.analysis->tempoBpm == taggedTempo &&
+              read.analysis->tempoSource == SampleKindSource::Acid)), "the library still exposes the ACID tempo");
+        if (read && taggedTempo == 50) {
+            const auto record = cache.readByHash(read.hash);
+            if (!record) throw std::runtime_error("missing short sample analysis");
+            auto previous = record.data->sections.at("ALIB");
+            previous.configuration = 2;
+            std::string why;
+            check(cache.update(record.data->identity, "ALIB", previous, why) == media::AnalysisCacheProblem::None,
+                  "load a previously cached ACID sample");
+            const auto rebuilt = analysis.analyze(file, read.hash);
+            check(rebuilt && !rebuilt.fromCache && rebuilt.analysis->tempoBpm == 50 &&
+                      rebuilt.analysis->classification.bpm == 100,
+                  "SC-561: reopen a cached ACID loop with its independent audio timing");
+        }
+    }
+
     const auto crash = temp.path() / "single-crash.wav";
     std::uint32_t random = 29;
     float previous = 0;
@@ -207,8 +257,8 @@ int main() {
         check(shot.action == ShortSampleWarpAction::WarpedOneShot && shot.sourceBpm == 100.0 && !shot.loopMarkers,
               "forced Warped One Shot gives ordinary Warp the known source clock and keeps loop off");
         const auto shotWithHint = planShortSampleWarp(trigger, "warpedOneShot", oneShot, frames, rate, 127.0);
-        check(shotWithHint.action == ShortSampleWarpAction::WarpedOneShot && shotWithHint.sourceBpm == 127.0,
-              "forced Warped One Shot can use a source tempo hint");
+        check(shotWithHint.action == ShortSampleWarpAction::WarpedOneShot && shotWithHint.sourceBpm == 100.0,
+              "forced Warped One Shot fits the nearest power-of-two beat length to a tempo hint");
         const auto forced = planShortSampleWarp(trigger, "warpedLoop", unknown, 8ull * rate, rate, 118.0);
         check(forced.action == ShortSampleWarpAction::WarpedLoop && forced.sourceBpm == 120.0 &&
                   forced.loopMarkers == std::array<WarpMarker, 2>{{{0, 0}, {8 * rate, 4 * textproj::kWhole}}},
@@ -217,12 +267,21 @@ int main() {
         check(planShortSampleWarp(trigger, "auto", taggedLoop, 8ull * rate, rate).loopMarkers == forced.loopMarkers,
               "an authoritative loop tag also works without measured timing");
     }
+    for (const auto mode : {"warpedOneShot", "warpedLoop"}) {
+        for (const auto& [seconds, beats] : std::array{std::pair{1u, 2}, std::pair{5u, 8}}) {
+            const auto plan = planShortSampleWarp(press, mode, unknown, seconds * rate, rate);
+            const bool looped = std::string_view(mode) == "warpedLoop";
+            check(plan.sourceBpm == 60.0 * beats / seconds && plan.loopMarkers.has_value() == looped &&
+                      (!looped || plan.loopMarkers->back().tick == beats * textproj::kPPQ),
+                  "SC-560: a 1 s sample fits two beats and a 5 s sample fits eight in either forced mode");
+        }
+    }
     check(planShortSampleWarp(press, "badSetting", loop, frames, rate).action == ShortSampleWarpAction::Invalid,
           "unknown mode names are rejected");
     check(planShortSampleWarp(press, "auto", loop, 0, rate).action == ShortSampleWarpAction::Invalid,
           "empty sources are rejected");
     check(planShortSampleWarp(press, "warpedOneShot", oneShot, frames, rate,
-              std::numeric_limits<double>::quiet_NaN()).sourceBpm == kShortSampleWarpTempoHint,
+              std::numeric_limits<double>::quiet_NaN()).sourceBpm == 100.0,
           "non-finite tempo hints fall back to the provisional default");
     {
         const CallbackScope callback;

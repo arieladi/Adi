@@ -181,9 +181,20 @@ void measurements() {
     hq.prepare(48000);
     std::vector<float> impulse(128);
     impulse[0] = 1;
+    check(render(hq, impulse) == impulse && hq.latency() == 0,
+          "SC-606: a flat high-quality EQ passes an impulse bit-exactly at zero latency");
+    band(hq, 0, C::Peak, 1000, 6);
+    hq.prepare(48000);
     auto delayed = render(hq, impulse);
     const auto at = std::max_element(delayed.begin(), delayed.end()) - delayed.begin();
     check(at == hq.latency() && at == 16, "2x FIR latency matches actual impulse peak");
+    hq.set(C::Scale, 0);
+    check(hq.latency() == 0 && render(hq, impulse) == impulse,
+          "SC-606: returning the last effective gain to zero restores the undelayed flat path");
+    band(hq, 1, C::Notch, 1000, 0, .70710678, 1);
+    check(hq.latency() == 0, "the unused B curve cannot engage oversampling in stereo mode");
+    hq.set(C::Mode, 1);
+    check(hq.latency() == 16, "a zero-gain notch is active on the right in L/R mode");
     for (int quality : {0, 1}) {
         C base;
         band(base, 0, C::Peak, 1200, 9);

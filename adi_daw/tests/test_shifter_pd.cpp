@@ -58,7 +58,7 @@ void run() {
     std::ifstream f(std::string(ADI_SHIFTER_PATCH_DIR)+"/Shifter.pd");std::stringstream text;text<<f.rdbuf();
     const auto declarations=device::parsePdDeclarations(text.str());check(declarations.problems.empty(),"Shifter parameter declarations valid");
     engine.prepare(48000,64);engine.bindParameters(declarations);engine.requestLatencyReport();
-    check(latency.latencySamples()==0,"Pitch reports no latency, as Live 12.4 (DV-06)");
+    check(latency.latencySamples()==1920,"SC-603: the default Pitch window reports 40 ms to the host");
     check(engine.sendParameter(1,1),"Mode parameter routes to external");
     check(engine.sendParameter(2,1),"Coarse parameter routes to external");
     std::array<float,64> l{},r{},ol{},orr{};std::array<const float*,2> in{l.data(),r.data()};std::array<float*,2> out{ol.data(),orr.data()};
@@ -66,6 +66,7 @@ void run() {
     std::size_t position=0;
     auto block=[&]{for(std::size_t i=0;i<64;++i){l[i]=static_cast<float>(0.4*std::sin(2*std::numbers::pi*7000*static_cast<double>(position++)/48000));r[i]=l[i];}engine.process(io);};
     for(int i=0;i<750;++i)block();
+    check(latency.latencySamples()==0,"SC-603: switching to Freq clears the host delay");
     std::vector<float> audio(96000);bool stereo=true;float stereoError=0;
     allocations=0;countAllocations=true;
     for(std::size_t i=0;i<audio.size();i+=64){block();std::copy(ol.begin(),ol.end(),audio.begin()+static_cast<std::ptrdiff_t>(i));for(std::size_t c=0;c<64;++c){stereoError=std::max(stereoError,std::abs(ol[c]-orr[c]));stereo &= ol[c]==orr[c];}}
@@ -85,6 +86,9 @@ void run() {
     check(bin(audio,1234)<1e-6,"Pitch far bin checked first");
     check(bin(audio,14000)>0.01,"Pitch raises 7 kHz by an octave through real patch");
 
+    check(engine.sendParameter(6,350),"the Window parameter routes to the processor");
+    block();
+    check(latency.latencySamples()==8400,"SC-603: changing Window updates the host delay");
     for(int id=1;id<=33;++id)check(engine.sendParameter(id,0),"every declared control accepts a host update");
     block();
     const auto console=engine.consoleLines();for(const auto& line:console)std::printf("PD %s\n",line.c_str());

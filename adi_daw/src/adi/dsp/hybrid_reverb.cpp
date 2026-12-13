@@ -36,7 +36,7 @@ HybridImpulse prepareHybridImpulse(std::span<const float> samples, int channels,
     std::array<float, HybridImpulse::fftSize> frame{};
     for (std::size_t c = 0; c < 2; ++c) {
         auto &spectra = ir.spectra[c];
-        spectra.resize((ir.frames + 255) / 256);
+        spectra.resize((ir.frames - 1) / HybridImpulse::partition);
         for (std::size_t i = 0; i < ir.frames; ++i) {
             const double pos = static_cast<double>(i) / options.size;
             const auto a = std::min(sourceFrames - 1, static_cast<std::size_t>(pos)),
@@ -51,7 +51,10 @@ HybridImpulse prepareHybridImpulse(std::span<const float> samples, int channels,
             if (options.decaySeconds > 0)
                 value *= std::exp(-std::log(1000.) * static_cast<double>(i) /
                                   (options.decaySeconds * rate));
-            spectra[i / 256][i % 256] = static_cast<float>(value);
+            if (i < HybridImpulse::partition)
+                ir.first[c][i] = static_cast<float>(value);
+            else
+                spectra[i / HybridImpulse::partition - 1][i % HybridImpulse::partition] = static_cast<float>(value);
         }
         for (auto &spectrum : spectra) {
             // The first partition samples temporarily hold the shaped IR.
@@ -113,8 +116,6 @@ void HybridReverb::prepare(double rate) {
     input_ = {};
     output_ = {};
     overlap_ = {};
-    dry_ = {};
-    aligned_ = {};
     cursor_ = head_ = used_ = delayAt_ = 0;
     pending_ = {};
     pendingDone_ = pendingParts_ = 0;
@@ -228,6 +229,7 @@ void HybridReverb::process(const float *left, const float *right, float *outL, f
     if (dirty_)
         updateParameters();
     const auto route = route_;
+    const auto firstTaps = ir && ir->sampleRate == rate_ ? std::min(ir->frames, HybridImpulse::partition) : 0;
     const double send = send_, smoothing = smoothing_, feedback = p_[Feedback], widthScale = widthScale_;
     const auto delay = delay_;
     const auto predelaySize = predelay_[0].size();
@@ -242,18 +244,20 @@ void HybridReverb::process(const float *left, const float *right, float *outL, f
             const double in[2]{left ? left[base + j] : 0, right ? right[base + j] : 0};
             const auto position = delayAt_ >= delay ? delayAt_ - delay : delayAt_ + predelaySize - delay;
             for (std::size_t c = 0; c < 2; ++c) {
-                dryBuf[c][j] = dry_[c][pos];
-                dry_[c][pos] = in[c];
+                dryBuf[c][j] = in[c];
                 const double old = predelay_[c][position];
                 const double drive = in[c] * send + (delay ? old * feedback : 0);
                 predelay_[c][delayAt_] = static_cast<float>(clean(drive));
                 const double wet = delay ? old : drive;
-                const double conv = output_[c][pos];
-                convBuf[c][j] = conv;
+                double conv = output_[c][pos];
                 input_[c][pos] = wet;
-                const float algoSample = freezeNoIn ? 0.f : static_cast<float>(route == 0 ? conv : aligned_[c][pos]);
+                for (std::size_t tap = 0; tap < firstTaps; ++tap) {
+                    const auto at = (pos + HybridImpulse::partition - tap) & (HybridImpulse::partition - 1);
+                    conv += input_[c][at] * ir->first[c][tap];
+                }
+                convBuf[c][j] = conv;
+                const float algoSample = freezeNoIn ? 0.f : static_cast<float>(route == 0 ? conv : wet);
                 (c == 0 ? algoInL : algoInR)[j] = algoSample;
-                aligned_[c][pos] = wet;
             }
             if (++delayAt_ == predelaySize)
                 delayAt_ = 0;
