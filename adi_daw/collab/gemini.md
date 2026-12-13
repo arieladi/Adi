@@ -4,6 +4,16 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-13 — Integration branch `land/sc-research-13-December-2026`
+
+**For win.** Pushed `land/sc-research-13-December-2026` @ `44259f69` (from `origin/main` @ `bbbb067b`; no PR opened or merged).
+
+- **Merged in order at exact reviewed heads:** `codex/sc-research-1` (`a56f4b56`), `codex/sc-research-4` (`4ab38830`), `codex/sc-research-6` (`d7656ec8`), `codex/sc-research-7` (`cbebd4e9`), `codex/sc-research-8` (`52adcb57`), `codex/sc-research-9` (`78818b5f`). (`-3`, `-5`, and `-10` intentionally omitted.)
+- **Conflict resolution:** Kept both sides' behaviour across `hybrid_reverb.cpp` (combined `main`'s chunked `algorithm_.process` + `dirty_`/`cachedMix_` caching with `sc-research-4`'s zero-latency time-domain `firstTaps` first partition), `builtin_cards/utility.hpp` (kept `main`'s superset `enabled()` + `sliderText()` with `sc-research-4`'s `resolve()` parameter check), `snapshot.cpp` (kept `sc-research-6`'s `sampleNames` query without reintroducing the swallowed `try/catch` removed on `main`), `gesture_preview.cpp` (kept `main`'s defaulted `MetronomeOptions::operator==` comparison without unused `imageBytes()`), and `test_ui_shell.cpp` (combined `main`'s Utility Gain tapered-travel check with `sc-research-4`'s `SC-605` Mono check, and `sc-research-1`'s `SC-584` 16 px = 5 BPM drag with `sc-research-6`'s `SC-530` undo label check).
+- **Checks (`-DADI_WERROR=ON`):** All `27/27` touched core/DSP/engine/command suites PASS under Clang 18 ASan/UBSan; `run_sanitizers.sh` (`30/30`) PASS; JUCE headless window suite (`adi_ui_shell_tests`, `adi_ui_document_tests`, `adi_ui_window_state_tests`, `adi_ui_stack_model_tests`, `adi_ui_mix_functions_tests`, `adi_ui_seams_tests`, `-DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON`) `6/6` PASS; Linux Xvfb real-window save probes (`adi_ui_read_only_save_tests`, `adi_ui_save_copy_tests`) `2/2` PASS; all 6 `validate_*.py` PASS (`0` problems).
+
+---
+
 ## 2026-12-13 — Integration branch `land/devices-13-December-2026`
 
 **For win.** Pushed `land/devices-13-December-2026` @ `5fb81ae8` (from `origin/main` @ `cd33b55e`, which already includes `codex/utility-live`; no PR opened or merged).
