@@ -4,6 +4,56 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-13 — Pre-landing review: `gemini/adi-view-fixes`, `kiro/echo-live`, `kiro/phaser-flanger-live` (and `land/second-13-December-2026` status)
+
+Verification build environment (Linux x86_64):
+- `arieladi/Audio-Plugins`: GCC 13.3.0, `MinSizeRel` (`-Os -Werror`), Xvfb runtime verification + standalone C++ probe against `ADIView` and `adi_view_analysis` + GitHub Actions CI run checks.
+- `arieladi/Adi`: GCC 13.3.0, Debug, `-DADI_WERROR=ON -DADI_WITH_PD=ON`, strict `-Wall -Wextra -Wconversion -Wshadow -Wunused-parameter -Werror` DSP checks + standalone multi-phase click probes.
+
+---
+
+### 1. `arieladi/Audio-Plugins` — `gemini/adi-view-fixes` (`d473e66b0`, base `main` `bb36c0fde`) — **LAND**
+
+- **Build & tests:** Built `ADIView`, `ADIView_VST3`, `ADIView_CLAP`, and all ADI-View test targets cleanly under `-Werror`; **16/16** ADI-View ctest suites PASS under Xvfb (`ADIViewSendRingTests`, `ADIViewDiscoveryTests`, `ADIViewSendProcessTests`, `ADIViewDiscoveryProcess`, `ADIViewBandAnalysisContracts`, `ADIViewAlignmentContracts`, `ADIViewClassicContracts`, `ADIViewFileProfileContracts`, `ADIViewReviewContracts`, `ADIViewAnalysisContracts`, `ADIViewScopePitchContracts`, `ADIViewSpectralScopePitchContracts`, `ADIViewScopeShapeContracts`, `ADIViewScopePitchSharingContracts`, `ADIViewScopeAudioHistoryContracts`, `ADIViewFrozenPhraseContracts`). GitHub Actions `word guard` (`49091640107`) and `Build and test plug-ins` (`49091640118`) both green.
+- **All six audited faults verified gone:**
+  1. *Reset and bypass tails* (`FX/ADI-View/Source/Processor.cpp:62-80, 128-142`, `ReferenceMonitor.cpp:81-108`, `FileAudition.cpp:786-794`): `reset()` flags `resetPending` for audio-thread `resetAudioState()`, and `processBlockBypassed()` passes input untouched, clears MIDI and extra channels, and calls `resetAudioState()`. Standalone probe (exact 2026-12-09 proving inputs: 10 blocks of `0.8`-peak 1 kHz sine -> `reset()` or 20 silent bypassed blocks -> silence): Band `500–2000 Hz`, `SpectrumListen` `1000 Hz`, `MeterFilter` A, and `FileAudition` all measure **`post-silence peak = 0.00000000`**.
+  2. *Monitor switch clicks* (`FX/ADI-View/Source/ReferenceMonitor.cpp:254-368`): crossfades `MeterSolo`, `filterListen`, and `ReferenceMonitor <-> Meter` transitions over 5 ms (`fadeSamples`) and defers `resetReferenceAudio()` until `--meterFadeLeft == 0`. Standalone probe (exact 2026-12-09 200 Hz `0.7`-peak quadrature stereo sweep, `base = 0.01832`): `MeterSolo stereo->right` **`1.13x`** (`0.02079`, was `52.7x`), `stereo->mid` **`1.02x`** (`0.01868`, was `26.6x`), `stereo->side` **`0.84x`** (`0.01537`, was `7.5x`), mid-fade `stereo->left->right` **`1.13x`** (`0.02079`); `filterListen Off->A` **`0.92x`** (`0.01693`, was `24.9x`), `Off->Flat` **`0.92x`** (`0.01691`, was `18.7x`), `A->C`/`A->Flat` **`1.06x`**, `K->Off` **`1.57x`**; `Band(1k-4k) -> MeterSolo::left` **`0.01832`** (was `0.60626`), `Band -> filterListen A` **`0.31x`** (`0.00237`), `Mono -> Side` **`0.90x`**. *(Pre-existing non-blocking note, unchanged from `main`: switching directly from `FileAudition` `Hear B` to `Level Meter` `Listen` still cuts B on sample 0 via `Processor.cpp:92` `offline || selection.localListen()` per `ReferenceMonitorCases.h:175-184`, measuring `0.59954` / `25.45x` on a `0.6`-peak B vs silent A.)*
+  3. *Audio-thread `notify_one` calls* (`FX/ADI-View/Source/FileAudition.cpp:316, 511, 845-847`, `ReferenceSync.cpp:215`): verified zero `notify_one`/`notify_all`/wait calls remain on any audio-thread path; workers wake on `wait_for(2-8 ms)` and synced seek/interrupt recovery passes.
+  4. *`prepare` clearing options* (`FX/ADI-View/Source/ReferenceMonitor.cpp:109-118`): `prepare()` calls `clearSelection()` (`desired.store(0)`), clearing `MonitorOptions`, `SpectrumListen`, and `MeterSolo`/`filterListen` uniformly.
+  5. *Denormals* (`FX/ADI-View/Source/Processor.cpp:130, 139`, `FileAudition.cpp:798`, `ReferenceMonitor.cpp:270, 390`): `juce::ScopedNoDenormals` active across all audio paths and proven by `scopedNoDenormalsActive`.
+  6. *`SendRing` under 1-sample callbacks* (`FX/ADI-View/Source/SendRing.h:76-81`, `formatVersion = 3`): `packetsFor(frames) = frames`; verified across 44.1–768 kHz filling the full 500 ms frame ring without exhausting headers.
+- **New Spectrum and Spectrogram options & default/UI parity:**
+  - Every option works as named (`FX/ADI-View/Analysis/ViewAnalysis.{h,cpp}`, `Source/SpectrumDisplay.h`, `SpectrumSnapshot.h`, `SpectrogramImage.h`, `Worker.{h,cpp}`, `Editor.cpp`): Spectrum `Channels` (`Stereo` / `Left / Right` / `Mid / Side`: L/R isolation `133 dB`, M/S `> 20 dB`), `FFT size` (`Auto` / `1024..65536`: exact `rate / fftSize` `binHz`), `Averaging` (`Off` / `50 ms..5 s`: 0.5 s post-burst decay `-200.0` / `-48.2` / `-7.7 dBFS`), `Smoothing` (`Off` / `1/12` / `1/6` / `1/3` oct, flat-preserving linear-power prefix integral), `Peak hold` + `Reset peak hold`, note+cents in the cursor readout (`440 Hz -> A4 0c`), and Spectrogram `Spectrogram range...` (`lowHz`/`highHz` + `floorDb`/`ceilingDb`), `Speed` (`10..120 col/s`: `10`/`28`/`110` cols over 1 s after initial 4096-smp fill), `Freeze / Resume spectrogram` (stores calibrated `0.01 dB` float bins so re-ranging frozen snapshots works; `scopeMetadataLimit = 1 MB` fits inside `decodeSpectrum`/`decodeSpectrogram` limits).
+  - *Defaults & pane-menu-only visibility:* Left at defaults, `customSpectrum()` and `customSpectrogram()` are false and the default `Lane` FFT/sonogram/LUT/ruler paths are unchanged from `main` (only hovering the Spectrum plot with `Cursor` active adds note+cents as requested). Every new control lives strictly inside the existing Spectrum and Spectrogram pane menus; headless `ViewEditor` paints cleanly with the exact same `14` child components on the default `Main` screen.
+
+---
+
+### 2. `arieladi/Adi` — `kiro/echo-live` (`4cb21bd64`, on `b49c86117`) — **LAND** *(see join note)*
+
+- **Build & tests (`-DADI_WERROR=ON`):** **6/6** `validate_*.py` PASS (`0` problems); `adi_echo_tests` (`69/0`), `adi_echo_pd_tests` (`64/0`), `adi_builtin_devices_tests` (`312/0`), `adi_param_automation_tests` (`182/0`), `adi_pd_native_devices_tests` (`291/0`, `Echo.pd max-error 0`). `echo.cpp` compiles clean under strict `-Wall -Wextra -Wconversion -Wshadow -Wunused-parameter -Werror`.
+- **Requested fixes verified:**
+  - *Old-song migration (`adi_daw/src/adi/builtin_catalog.{hpp,cpp}`, `builtin_insert.cpp:313`, `store.cpp:292-366, 1049-1056`):* `echoRanges` (`13: 48/139, 76/139`; `15: 95/150, 0`; `24: log(2000)/log(4000) = 0.9164283780978891, 0`) matches all three widened `Echo.pd` ranges and migrates `plugin_params`, `macro_mappings`, `automation_lanes.default_value`, `automation_data`, and `automation_segment_ranges` across read-only older-minor opens (`TEMP` shadow leaving `main` untouched), read-write opens, and idempotent reopens (`plugin_refs.version = '2'`).
+  - *`Wave` and `Phase` clicks (`adi_daw/src/adi/dsp/echo.cpp:225-241, 311-348`):* crossfades dual delay tap reads and filter `mod` over ~5 ms (`rampSamples / 2`), deferring new targets until `!lfoFade_.left`. Standalone click sweep on `0.4`-amp `220 Hz` quadrature sine (`ModDelay = 100%, ModX4 = 1`, both `Repitch = 0` and `1`): `Wave Sine->Square` `0.01267` (`bnd = 0.00881`, `1.08x`, was `0.5423`), `Sine->Random` `0.01189` (`1.01x`, was `0.4598`), `Sine->SawUp` `0.01196` (`1.02x`, was `0.1687`), `Sine->Tri`/`SawDown`/`Square->Sine`/mid-fade `0.83x..1.06x`; `Phase 0->180` `0.01300` (`bnd = 0.00814`, was `0.1336`); continuous 32-sample `Phase 0->360` `0.01122`; full 2 Hz LFO period multi-phase sweep `worstBnd <= 0.01272`.
+- **Join note for `land/second-13-December-2026`:** Standalone `kiro/echo-live` (based on `34dc3f7a`) passes because `builtin_values.cpp` does not yet apply `oldRanges`. When joined onto `land/devices-13-December-2026` (where `adi_daw/src/juce/builtin_values.cpp:89, 114-117` applies `legacy->oldRanges` whenever `!real`), keeping `migrateLegacyEchoState` in `adi_daw/src/juce/builtin_host.cpp:77-132, 387` merges without textual conflict and **double-migrates** pre-real position-only Echo CBOR states (`Input 0 dB -> +10.5 dB`, `Feedback 95% -> 60.2%`, `LfoRate 20 Hz -> 10.6 Hz`; caught by `test_builtin_devices.cpp:162-173`). Remove `migrateLegacyEchoState` during the join so `builtin_values.cpp`'s generic `oldRanges` handles Echo once.
+
+---
+
+### 3. `arieladi/Adi` — `kiro/phaser-flanger-live` (`232802683`, on `c32ea8a95`) — **LAND** *(see join note)*
+
+- **Build & tests (`-DADI_WERROR=ON`):** **6/6** `validate_*.py` PASS (`0` problems); `adi_phaser_flanger_tests` (`91/0`), `adi_phaser_flanger_pd_tests` (`43/0`), `adi_builtin_devices_tests` (`298/0`), `adi_builtin_value_tests` (`17/0`), `adi_param_automation_tests` (`172/0`), `adi_pd_native_devices_tests` (`291/0`, `Phaser-Flanger.pd max-error 0`). `phaser_flanger.cpp` compiles clean under strict `-Wall -Wextra -Wconversion -Wshadow -Wunused-parameter -Werror`.
+- **Requested fixes verified:**
+  - *`plugin_params` migration (`adi_daw/src/adi/store.cpp:305, 325-327`):* shadows `plugin_params` on read-only opens and scales `normalized_value` for `Notches` (`7/41`) alongside `macro_mappings` and automation; verified across read-only, read-write, and idempotent second opens in `adi_param_automation_tests`.
+  - *`Wave` and `StereoMode` clicks (`adi_daw/src/adi/dsp/phaser_flanger.cpp:258-281, 356-390`):* holds outgoing `l.heldLfo = l.lastLfo`, ramps `spinWeight_` and `lfoFade_` over 5 ms (`rampSamples_`), and crossfades dual delay taps in Flanger and Doubler (`0` allocations). Standalone click sweep on `0.5`-amp `220 Hz` sine (`Amount = 100%, Time = 10 ms, Rate = 2 Hz, Phase = 180 deg, Spin = 50%`): `StereoMode Phase->Spin` Flanger **`0.01198` (`0.92x`)** (was `0.6610 / 22.39x`), Doubler **`0.01491` (`0.93x`)** (was `0.2256 / 14.63x`), Phaser **`0.02077` (`1.28x`)**; `Wave Sine->SawUp/Square/S&H/AnalogSq` across all 3 modes `bnd <= 0.01600` (was up to `0.7206`); full 2 Hz LFO period switch sweep `worstBnd <= 0.03010` (`worst5msFade <= 0.03417` outside Square's own natural half-period step).
+- **Join note for `land/second-13-December-2026`:** When resolving the conflict in `adi_daw/src/juce/builtin_values.cpp:111-114` against `land/devices-13-December-2026`, drop the Phaser-Flanger special case and let `legacy->oldRanges` (`phaserFlangerRanges = {{2, 2, 7./41., 0.}}`) handle it uniformly (exact match to `test_builtin_values.cpp:135-143`, avoiding double-migration).
+
+---
+
+### 4. `arieladi/Adi` — `land/second-13-December-2026` — **NOT YET PUSHED**
+
+- Checked `origin` through 2026-12-13 13:42 UTC; `land/second-13-December-2026` has not yet been pushed. Ready to verify once pushed.
+
+---
+
 ## 2026-12-13 — Pre-landing review: six Claude `sc-research` / `sc-big` branches & both 13 December join branches
 
 Verification build environment (Linux x86_64): GCC 13.3.0, Debug, `-DADI_WERROR=ON -DADI_WITH_PD=ON` (both headless and `-DADI_WITH_JUCE=ON` under Xvfb; note the container has no `~/Documents`, so `adi_ui_shell_tests`'s two unrelated `untitledProjects` environment checks fail identically to `main` and are noted explicitly alongside zero product failures / zero real JUCE assertions).
