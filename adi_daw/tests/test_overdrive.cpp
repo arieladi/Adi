@@ -58,6 +58,50 @@ double bin(const std::vector<float> &x, double hz) {
     }
     return 2 * std::abs(sum) / 48000;
 }
+void liveControls() {
+    C c;
+    c.set(C::Dynamics, 0);
+    c.set(C::Drive, 0);
+    auto level = [&](double centre, double width, double hz, double toneAmount = 50.) {
+        c.set(C::Frequency, centre);
+        c.set(C::Bandwidth, width);
+        c.set(C::Tone, toneAmount);
+        c.prepare(48000);
+        return bin(render(c, tone(hz, .01)), hz);
+    };
+    check(level(18500, .1, 18500) > 10 * level(12000, .1, 18500), "the narrow band tunes to 18.5 kHz");
+    check(level(1000, 9, 80) > 1.4 * level(1000, 6, 80), "nine octaves passes more bass than six");
+    const double mid = level(8000, 3, 8000);
+    check(std::abs(mid - .02) < .0002 && level(8000, 3, 8000, 100) > 1.5 * mid &&
+              level(8000, 3, 8000, 0) < .6 * mid,
+          "centred Tone is flat and its shelf boosts and cuts high frequencies");
+    auto tail = tone(8000, .0001);
+    c.set(C::Tone, 0);
+    c.prepare(48000);
+    const auto raw = render(c, tail);
+    c.set(C::Dynamics, 100);
+    c.prepare(48000);
+    const auto preserved = render(c, tail);
+    bool bounded = true;
+    for (std::size_t i = 0; i < tail.size(); ++i)
+        bounded &= std::abs(preserved[i]) <= std::abs(raw[i]) + 1e-9;
+    check(bounded && bin(preserved, 8000) > .00001, "Dynamics never lifts a quiet tail or gates it away");
+    for (int id = 0; id < C::Count; ++id) {
+        C running;
+        running.prepare(48000);
+        auto x = tone(773, .04);
+        x.resize(4096);
+        render(running, x);
+        C unchanged = running;
+        constexpr double limits[] = {18500, 9, 100, 100, 100, 0};
+        running.set(static_cast<C::Param>(id), limits[id]);
+        const auto moved = render(running, x, 17);
+        const auto baseline = render(unchanged, x);
+        check(std::abs(moved.front() - baseline.front()) < .01 &&
+                  std::abs(moved.back() - baseline.back()) > 1e-5,
+              "each automated control moves smoothly from its previous output");
+    }
+}
 void measurements() {
     auto x = tone(1000);
     C c;
@@ -178,7 +222,13 @@ void oversampling() {
     check(folded < wanted * 1e-3, "the folded fifth harmonic stays 60 dB under the fundamental (base-rate shaping: 25 dB)");
 }
 } // namespace
+#include "control_sweep.hpp"
 int main() {
+    adi::test::sweepControls<C>("Overdrive.pd", [](C& d, C::Param p, std::size_t&, std::size_t&) {
+        (void)d;
+        (void)p;
+    }, check);
+    liveControls();
     oversampling();
     measurements();
     std::printf("%d checks, %d failures\n", checks, failures);

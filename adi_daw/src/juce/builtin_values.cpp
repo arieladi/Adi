@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "juce/builtin_values.hpp"
+#include "adi/builtin_catalog.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -84,8 +85,9 @@ bool read(const Payload& state, const std::vector<PdParamDecl>& declarations,
     if (!state.contains("params") || !state.at("params").is_object()) return false;
     const auto& params = state.at("params");
     const Payload* real = state.contains("real") && state.at("real").is_object() ? &state.at("real") : nullptr;
+    const auto* legacy = !real && state.contains("uid") && state.at("uid").is_string()
+        ? findBuiltin(state.at("uid").get_ref<const std::string&>()) : nullptr;
     const Payload* units = state.contains("units") && state.at("units").is_object() ? &state.at("units") : nullptr;
-    const bool legacyResonators = !real && state.contains("uid") && state.at("uid") == "org.adidaw.builtin.resonators";
     for (std::size_t i = 0; i < declarations.size(); ++i) {
         const auto& declaration = declarations[i];
         const auto id = std::to_string(declaration.id);
@@ -106,27 +108,14 @@ bool read(const Payload& state, const std::vector<PdParamDecl>& declarations,
         if (!params.contains(id)) continue;
         const auto& p = params.at(id);
         if (!p.is_number()) return false;
-        double position = p.get<double>();
-        // Position-only Resonators presets used a 72-note span, +/-100 ct and 200% Width.
-        if (legacyResonators && position >= 0 && position <= 1) {
-            switch (declaration.id) {
-            case 8: position = normalized(declaration, std::round(72 * position)); break;
-            case 9: case 14: case 18: case 22: case 26:
-                position = normalized(declaration, 200 * position - 100);
-                break;
-            case 28: position = normalized(declaration, 200 * position); break;
-            default: break;
-            }
-        }
+        const double position = p.get<double>();
         if (!std::isfinite(position) || position < 0 || position > 1) return false;
-        // Before real-unit saves, Vocoder had five bank sizes and a 0 dB ceiling.
-        double restored = canonical(declaration, position);
-        if (!real && state.contains("uid") && state.at("uid") == "org.adidaw.builtin.vocoder") {
-            if (declaration.id == 12) restored = positionOfValue(declaration, std::round(4 * position));
-            if (declaration.id >= 25 && declaration.id <= 44)
-                restored = positionOfValue(declaration, -60 + 60 * position);
-        }
-        out.emplace_back(i, static_cast<float>(restored));
+        double restored = position;
+        if (legacy)
+            for (const auto& range : legacy->oldRanges)
+                if (declaration.id >= range.first && declaration.id <= range.last)
+                    restored = position * range.scale + range.offset;
+        out.emplace_back(i, static_cast<float>(canonical(declaration, restored)));
     }
     // Every saved position, known id or not, must be a number in 0..1, or the
     // state is refused before anything changes (as before).

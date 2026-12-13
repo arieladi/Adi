@@ -53,6 +53,21 @@ double valueAfter(const std::vector<std::pair<std::size_t, float>>& read, const 
     return std::nan("");
 }
 
+void testOverdrive() {
+    const auto after = declare("#N canvas 0 0 100 100 12;\n"
+        "#X obj 0 0 adi.param \\$0 1 50 18500 1000 Hz log Frequency;\n"
+        "#X obj 0 0 adi.param \\$0 2 .1 9 3 oct log Bandwidth;\n");
+    Payload old = {{"uid", "org.adidaw.builtin.overdrive"}, {"params", {{"1", .5}, {"2", 1.}}}};
+    std::vector<std::pair<std::size_t, float>> read;
+    check(bv::read(old, after, read) && std::abs(valueAfter(read, after, 0) - std::sqrt(50. * 12000)) < .001 &&
+              std::abs(valueAfter(read, after, 1) - 6.) < .00001,
+          "legacy positions restore the original Overdrive Hz and octaves");
+    const float positions[] = {1, 1};
+    bv::write(old, after, positions);
+    check(bv::read(old, after, read) && valueAfter(read, after, 0) == 18500 && valueAfter(read, after, 1) == 9,
+          "new Overdrive endpoints survive a save and reload");
+}
+
 void testARangeChangeKeepsTheValue() {
     std::printf("\n[DF-E37 c -- a value saved under one range plays the same under another]\n");
     const auto before = declare(kBefore), after = declare(kAfter);
@@ -139,6 +154,7 @@ void testSetParamHonoursRealWhereItIsTrue() {
 }  // namespace
 
 int main() {
+    testOverdrive();
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("adi_builtin_value_tests -- DF-E37 (c)\n");
     const auto vocoder = declare("#N canvas 0 0 100 100 12;\n"

@@ -8,6 +8,9 @@
 namespace adi {
 namespace {
 constexpr BuiltinRange vocoderRanges[]{{12,12,4./9.,0}, {25,44,60./72.,0}};
+// The lower endpoints stay fixed, so both expanded logarithmic ranges
+// scale positions by log(oldMax/min) / log(newMax/min).
+constexpr BuiltinRange overdriveRanges[]{{1,1,0.9268007335273929,0}, {2,2,0.9098928315164927,0}};
 #if ADI_WITH_PD
 constexpr bool ready=true;
 #else
@@ -27,7 +30,8 @@ constexpr std::array<BuiltinInfo,21> entries={{
  {"org.adidaw.builtin.echo","Echo","Audio Effects","Delay & Loop",2,ready,false},
  {"org.adidaw.builtin.hybrid-reverb","Hybrid Reverb","Audio Effects","Reverb & Resonance",2,ready,false},
  {"org.adidaw.builtin.multiband-dynamics","Multiband Dynamics","Audio Effects","Dynamics",4,ready,false},
- {"org.adidaw.builtin.overdrive","Overdrive","Audio Effects","Drive & Color",2,ready,false},
+ {.uid="org.adidaw.builtin.overdrive",.name="Overdrive",.category="Audio Effects",.group="Drive & Color",
+  .inputs=2,.available=ready,.oldRanges=overdriveRanges},
  {"org.adidaw.builtin.phaser-flanger","Phaser-Flanger","Audio Effects","Pitch & Modulation",2,ready,false},
  {"org.adidaw.builtin.redux","Redux","Audio Effects","Drive & Color",2,ready,false},
  {.uid="org.adidaw.builtin.resonators",.name="Resonators",.category="Audio Effects",.group="Reverb & Resonance",

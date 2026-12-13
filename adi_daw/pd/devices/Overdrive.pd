@@ -2,9 +2,9 @@
 #X obj 20 20 adc~ 1 2;
 #X obj 20 100 adi.overdrive~;
 #X obj 20 180 dac~ 1 2;
-#X obj 300 20 adi.param \$0 1 50 12000 1000 Hz log Frequency;
+#X obj 300 20 adi.param \$0 1 50 18500 1000 Hz log Frequency;
 #X msg 300 60 p 0 \$1;
-#X obj 300 120 adi.param \$0 2 .1 6 3 oct log Bandwidth;
+#X obj 300 120 adi.param \$0 2 .1 9 3 oct log Bandwidth;
 #X msg 300 160 p 1 \$1;
 #X obj 300 220 adi.param \$0 3 0 100 50 % lin Drive;
 #X msg 300 260 p 2 \$1;

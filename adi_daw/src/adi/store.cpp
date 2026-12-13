@@ -302,7 +302,7 @@ void upgradeBuiltinRanges(SQLite::Database& db, bool readOnly) {
         while (legacy.executeStep()) refs.push_back(legacy.getColumn(0).getInt64());
         if (refs.empty()) continue;
         if (readOnly && !shadowed) {
-            for (const std::string table : {"plugin_refs","automation_lanes","automation_data","automation_segment_ranges","macro_mappings"})
+            for (const std::string table : {"plugin_refs","plugin_params","automation_lanes","automation_data","automation_segment_ranges","macro_mappings"})
                 if (db.tableExists(table)) db.exec("CREATE TEMP TABLE " + table + " AS SELECT * FROM main." + table);
             shadowed = true;
         }
@@ -321,6 +321,9 @@ void upgradeBuiltinRanges(SQLite::Database& db, bool readOnly) {
                 update.bind(4,r.scale); update.bind(5,r.offset);
                 update.exec();
             };
+            run("UPDATE plugin_params SET normalized_value=max(0,min(1,normalized_value*?4+?5))"
+                " WHERE device_id" + devices + " AND param_id NOT GLOB '*[^0-9]*'"
+                " AND CAST(param_id AS INTEGER) BETWEEN ?2 AND ?3");
             run("UPDATE macro_mappings SET range_min=max(0,min(1,range_min*?4+?5)),range_max=max(0,min(1,range_max*?4+?5))"
                 " WHERE target_device_id" + devices + " AND target_param_ref NOT GLOB '*[^0-9]*'"
                 " AND CAST(target_param_ref AS INTEGER) BETWEEN ?2 AND ?3");
