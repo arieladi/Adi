@@ -859,13 +859,13 @@ ReactivationGate* detail::builtinGateForTesting([[maybe_unused]] DeviceInstance&
 #endif
     return nullptr;
 }
-std::shared_ptr<dsp::MultibandMonitor> builtinMultibandMonitor(const DeviceInstance& instance) noexcept {
+std::shared_ptr<dsp::MultibandMonitor> builtinMultibandMonitor([[maybe_unused]] const DeviceInstance& instance) noexcept {
 #if ADI_WITH_PD
     if (const auto* builtin = dynamic_cast<const BuiltinDevice*>(&instance)) return builtin->multibandMonitor();
 #endif
     return {};
 }
-std::shared_ptr<const VocoderMeters> builtinVocoderMeters(const DeviceInstance& instance) noexcept {
+std::shared_ptr<const VocoderMeters> builtinVocoderMeters([[maybe_unused]] const DeviceInstance& instance) noexcept {
 #if ADI_WITH_PD
     if (const auto* builtin = dynamic_cast<const BuiltinDevice*>(&instance)) return builtin->vocoderMeters();
 #endif
