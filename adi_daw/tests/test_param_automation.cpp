@@ -833,6 +833,7 @@ int main() {
         checkReopenedBuiltin("utility", {{11, -120, 35, .5, .9}});
         testThroughTheGraph();
         testLegacySteppedDeviceLanes();
+        checkReopenedBuiltin("eq-eight", {{4, -15, 15, .15, .85}});
         testDeviceActivator();
         testOverrideAndReenable();
         testNamedAndPlaceholders();
