@@ -3898,6 +3898,17 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
     const auto track = contextTrack != 0 ? contextTrack : geometry.selection.track;
     if (track == 0)
         return menu;
+    // Main's name in the Mixer (Live 12, SC-623): the inserts and the colours, no track edits.
+    // Live's Edit Info Text is left out: a track has no info text in ADI yet (RE-03).
+    if (const auto *context = reader().findTrack(contextTrack); context != nullptr && context->kind == "master") {
+        menu.addCommandItem(&commands.manager, AppCommands::InsertReturnTrack);
+        menu.addSeparator();
+        menu.addCustomItem(1, std::make_unique<ColourChooser>([safe = SafePointer<ArrangementView>(this)](int colour) {
+            if (safe != nullptr)
+                safe->recolour(colour);
+        }, colourIndex(track)), nullptr, "Colour");
+        return menu;
+    }
     const auto addTrackAction = [&](int command, const char *name, bool enabled, std::function<void()> action) {
         juce::PopupMenu::Item item(name);
         const auto keys = commands.manager.getKeyMappings()->getKeyPressesAssignedToCommand(command);
