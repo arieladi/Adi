@@ -40607,7 +40607,11 @@ void windowPlaces(const std::filesystem::path &dir) {
     PlaceWatch watch;
     if (!juce::Desktop::getInstance().isHeadless()) {
         juce::DocumentWindow owner("Main", look::frame, juce::DocumentWindow::allButtons);
-        owner.centreWithSize(830, 700);
+        // Leave room for the native title bar and both moves inside the work area.
+        // On a short Mac display AppKit otherwise shifts the frame above the Dock
+        // after JUCE has centred the content rectangle.
+        const int workHeight = owner.getParentMonitorArea().getHeight();
+        owner.centreWithSize(830, std::min(700, workHeight - 96));
         owner.setTopLeftPosition(owner.getPosition() + juce::Point<int>{-24, 16});
         owner.setVisible(true);
         const auto centred = [&](const SettingsWindow &window) {
@@ -40617,6 +40621,7 @@ void windowPlaces(const std::filesystem::path &dir) {
         settings::AppSettings settings(appdata::App::Daw, dir / "settings-place.json");
         SettingsWindow preferences(settings, {}, &owner);
         preferences.quiet = true;
+        preferences.setSize(preferences.getWidth(), std::min(preferences.getHeight(), std::max(576, workHeight - 112)));
         preferences.setVisible(true);
         check(centred(preferences), "SC-666: Settings opens centred on the main window");
         preferences.setTopLeftPosition(preferences.getPosition() + juce::Point<int>{24, 17});
