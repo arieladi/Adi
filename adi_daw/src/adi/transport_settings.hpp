@@ -2,13 +2,24 @@
 #pragma once
 #include "adi/launch_quantization.hpp"
 #include "adi/textproj.hpp"
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
 namespace adi {
 class Store;
-enum class MetronomeSound : std::uint8_t { Classic, Wood, Bell };
-inline constexpr auto kMetronomeEighthNoteTicks = textproj::kWhole / 8;
+enum class MetronomeSound : std::uint8_t { Classic, Wood, Click };
+enum class MetronomeRhythm : std::uint8_t { Auto, Bar, Half, HalfTriplet, Quarter, QuarterTriplet,
+                                           Eighth, EighthTriplet, Sixteenth, SixteenthTriplet };
+struct MetronomeDivision { const char *name; std::int64_t ticks; };
+inline constexpr std::array<MetronomeDivision, 10> metronomeDivisions{{
+    {"Auto", 0}, {"1 Bar", 0}, {"1/2", textproj::kWhole/2}, {"1/2T", textproj::kWhole/3},
+    {"1/4", textproj::kWhole/4}, {"1/4T", textproj::kWhole/6}, {"1/8", textproj::kWhole/8},
+    {"1/8T", textproj::kWhole/12}, {"1/16", textproj::kWhole/16}, {"1/16T", textproj::kWhole/24}}};
+[[nodiscard]] constexpr bool metronomeRhythmFits(MetronomeRhythm rhythm, std::int64_t barTicks) noexcept {
+    const auto ticks = metronomeDivisions[static_cast<std::size_t>(rhythm)].ticks;
+    return ticks == 0 || barTicks % ticks == 0;
+}
 inline constexpr double kMetronomeMinLevelDb = -70.0;
 inline constexpr double kMetronomeMaxLevelDb = 12.0;
 [[nodiscard]] constexpr bool validMetronomeLevelDb(double levelDb) noexcept {
@@ -18,12 +29,9 @@ inline constexpr double kMetronomeMaxLevelDb = 12.0;
 [[nodiscard]] inline double metronomeLevelGain(double levelDb) noexcept {
     return levelDb <= kMetronomeMinLevelDb ? 0. : std::pow(10., levelDb / 20.);
 }
-[[nodiscard]] constexpr bool metronomeEighthNotesFit(std::int64_t barTicks) noexcept {
-    return barTicks > 0 && barTicks % kMetronomeEighthNoteTicks == 0;
-}
 struct MetronomeOptions {
     bool recordingOnly = false;
-    bool eighthNotes = false;
+    MetronomeRhythm rhythm = MetronomeRhythm::Auto;
     MetronomeSound sound = MetronomeSound::Classic;
     double levelDb = 0.0;
     friend bool operator==(const MetronomeOptions&, const MetronomeOptions&) = default;

@@ -1021,9 +1021,9 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.addDefaultKeypress('r', cmd | juce::ModifierKeys::altModifier);
         info.setTicked(active_ != nullptr && !active_->state().hideReturns);
         break;
-    case ToggleSends: // §42.1: Hide/Show Sends, Ctrl/Cmd+Alt+S
+    case ToggleSends: // The Sends shortcut acts on the open Mixer.
         info.addDefaultKeypress('s', cmd | juce::ModifierKeys::altModifier);
-        info.setTicked(active_ != nullptr && active_->state().sends);
+        info.setTicked(active_ != nullptr && active_->state().mixerView && active_->state().mixerSends);
         break;
     case ToggleTrackMixer:
         info.setTicked(active_ != nullptr && active_->state().trackMixer);
@@ -1031,7 +1031,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case ToggleMixerInOut: // Live 12's Mixer Controls In/Out: the Mixer View's own; no key of its own
         info.setTicked(active_ != nullptr && active_->state().mixerInOut);
         break;
-    case ToggleMixerSends: // Live 12's Mixer Controls Sends: the Mixer View's own; Ctrl/Cmd+Alt+S is the track controls'
+    case ToggleMixerSends: // Live 12's Mixer Controls > Sends
         info.setTicked(active_ != nullptr && active_->state().mixerSends);
         break;
     case ToggleTrackOptions: // Live's Track Options (manual 18.7): the track controls' Track Delay; no key
@@ -1224,15 +1224,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.setTicked(active_ != nullptr && active_->state().autoZoom);
         break;
     case Follow:
-        // §6.2: the control bar's switch and the Options menu's command. The manual gives
-        // Windows two keys, Ctrl+Shift+F (§42.11, §42.12, §42.16) and Alt+Shift+F (§42.9);
-        // both are bound until win measures Live. The Mac's is Option+Shift+F throughout.
-#if JUCE_MAC
         info.addDefaultKeypress('f', alt | shift);
-#else
-        info.addDefaultKeypress('f', cmd | shift);
-        info.addDefaultKeypress('f', alt | shift);
-#endif
         info.setTicked(active_ != nullptr && active_->state().follow);
         break;
     // §42.16's Arrangement View keys that need no op.
@@ -1506,7 +1498,14 @@ bool AppCommands::perform(const InvocationInfo &info) {
     // A command the root refuses has still been handled: the Status Bar says why.
     if (active_ == nullptr)
         return false;
-    active_->command(info.commandID);
+    auto id = info.commandID;
+    if (info.invocationMethod == InvocationInfo::fromKeyPress) {
+        if ((id == ToggleSends || id == ToggleMixerSends) && !active_->state().mixerView)
+            return true;
+        if (id == ToggleInOut && active_->state().mixerView)
+            id = ToggleMixerInOut;
+    }
+    active_->command(id);
     return true;
 }
 StatusBar::StatusBar(AdiRootComponent &root) : root_(root) {
@@ -1609,6 +1608,10 @@ void StatusBar::setMissingCueOutput(std::optional<int> firstChannel) {
     repaint();
 }
 juce::String StatusBar::messageText() const {
+    if (canShowDropFeedback()) {
+        const auto drop = root_.arrangement.canvas.dropStatusText();
+        if (drop.isNotEmpty()) return drop;
+    }
     auto text = audioDeviceProblem_;
     if (!root_.error().empty()) {
         if (text.isNotEmpty())
@@ -1757,6 +1760,9 @@ void StatusBar::setExportedFile(std::filesystem::path output) {
     resized();
     repaint();
 }
+bool StatusBar::canShowDropFeedback() const {
+    return audioDeviceProblem_.isEmpty() && cueOutputProblem_.isEmpty() && root_.error().empty();
+}
 void StatusBar::paint(juce::Graphics &g) {
     g.fillAll(look::frame);
     const int w = getWidth();
@@ -1767,6 +1773,11 @@ void StatusBar::paint(juce::Graphics &g) {
         g.fillRect(r);
         g.setColour(look::panel);
         g.fillRect(r.reduced(3));
+    }
+    const bool showDropHint = root_.arrangement.canvas.multiFilePreview() && canShowDropFeedback();
+    if (showDropHint) {
+        g.setColour(look::accent);
+        g.fillRect(message.reduced(3));
     }
     // The Mixer View Control's arrow, pointing down to its menu.
     // The Clip View Selector: the shown clip's notes in miniature, in its colour; lit while the
@@ -1830,7 +1841,9 @@ void StatusBar::paint(juce::Graphics &g) {
     if (trackRenderProgress_.isNotEmpty())
         g.drawText(trackRenderProgress_, textArea.removeFromLeft(std::max(250, textArea.getWidth() / 2)),
                    juce::Justification::centredLeft);
+    if (showDropHint) g.setColour(look::ink);
     g.drawText(messageText(), textArea, juce::Justification::centredLeft);
+    g.setColour(look::text);
     // The selected track's name, as Live shows it at the right.
     const auto rows = root_.arrangement.geometry.rows(root_.reader());
     if (const auto i = rows.find(root_.arrangement.geometry.selection.track); i < rows.size()) {
@@ -1935,6 +1948,8 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     setFocusContainerType(FocusContainerType::keyboardFocusContainer);
     addAndMakeVisible(transport);
     addAndMakeVisible(status);
+    addChildComponent(undoHistory);
+    undoHistory.setAlwaysOnTop(true);
     addAndMakeVisible(browser);
     addChildComponent(browserResizer);
     addChildComponent(browserShow);
@@ -1955,7 +1970,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     // and Lock Envelopes.
     namesBar.flip.onClick = [this] { command(AppCommands::SwapPanels); };
     namesBar.inOut.onClick = [this] { command(AppCommands::ToggleInOut); };
-    namesBar.sends.onClick = [this] { command(AppCommands::ToggleSends); };
+    namesBar.sends.onClick = [this] { command(AppCommands::ToggleMixerSends); };
     namesBar.returns.onClick = [this] { command(AppCommands::ToggleReturnTracks); };
     namesBar.mixer.onClick = [this] { command(AppCommands::ToggleTrackMixer); };
     namesBar.delay.onClick = [this] { command(AppCommands::ToggleTrackOptions); };
@@ -2036,6 +2051,40 @@ void AdiRootComponent::showPlaybackProblems() {
     playbackProblemsWindow_->setVisible(true);
     playbackProblemsWindow_->toFront(true);
 }
+bool AdiRootComponent::loadDeviceWithStatus(std::string factoryName, const std::function<bool()> &load) {
+    // Browser insertion allocates a new device ID above the project's existing devices.
+    const auto newest = [this]() -> const rows::Device * {
+        if (!trackRenderDocument_)
+            return nullptr;
+        const auto &deviceRows = trackRenderDocument_->session().model().devices;
+        const auto found = std::ranges::max_element(deviceRows, {}, &rows::Device::id);
+        return found == deviceRows.end() ? nullptr : &*found;
+    };
+    const auto *previous = newest();
+    const auto before = previous ? previous->id : 0;
+    const auto previousMessage = error_;
+    const juce::Component::SafePointer<AdiRootComponent> alive(this);
+    if (!load())
+        return false;
+    if (!alive)
+        return true;
+    // With no new device to name, a successful load still clears an older status, as before; a word
+    // the load wrote itself (a plug-in kept as a bypassed placeholder says why) stays.
+    const auto *added = trackRenderDocument_ ? newest() : nullptr;
+    const auto *entry = added && added->id > before ? trackRenderDocument_->session().entryFor(added->id) : nullptr;
+    if (!entry || entry->placeholder) {
+        if (error_ == previousMessage)
+            say({});
+        return true;
+    }
+    if (!added->presetName.empty())
+        factoryName = added->presetName;
+    auto message = "Using Default Preset " + factoryName + ".";
+    if (!error_.empty() && error_ != previousMessage)
+        message += " " + error_;
+    say(std::move(message));
+    return true;
+}
 bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
     const auto *info = findBuiltin(uid);
     const std::string name = info != nullptr ? std::string(info->name) : std::string("the device");
@@ -2045,10 +2094,9 @@ bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, 
     if (track != 0 && (!current || current->findTrack(track) == nullptr))
         return fail("Select a track to load " + name + " onto.");
     const juce::Component::SafePointer<AdiRootComponent> alive(this);
-    if (!loadBuiltin(uid, track, before))
+    if (!loadDeviceWithStatus(name, [&] { return loadBuiltin(uid, track, before); }))
         return false;
     if (alive) {
-        say({});
         // The strip updates on the next frame and the browser keeps focus.
         devices.repaint();
     }
@@ -2071,6 +2119,10 @@ bool AdiRootComponent::openPluginWindow(std::int64_t device) {
     followPluginWindows();
     if (auto *window = pluginHost->window(pluginWindowKey(device))) window->toFront(true);
     return true;
+}
+std::string AdiRootComponent::pluginWindowTitle(const DevicePanelData &device) const {
+    const auto *track = reader().findTrack(device.track);
+    return track ? device.name + "/" + shownName(arrangement.geometry, reader(), track->id) : device.name;
 }
 bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
     if (!isEnabled())
@@ -2115,13 +2167,12 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
                 return false;
         }
     }
-    // Titled as Live titles it: the track, then the device.
     std::string title;
     if (const auto feed = devices.publication ? devices.publication() : nullptr)
         for (const auto &d : *feed)
             if (d.id == device) {
-                const auto *t = reader().findTrack(d.track);
-                title = (t != nullptr ? shownName(arrangement.geometry, reader(), t->id) + "/" : std::string()) + d.name; // B13
+                title = pluginWindowTitle(d);
+                break;
             }
     auto frameEditor = std::move(editor.frame);
     auto gone = std::move(editor.gone);
@@ -2195,8 +2246,14 @@ void AdiRootComponent::followPluginWindows() {
         std::int64_t track = 0;
         if (feed)
             for (const auto &d : *feed)
-                if (d.id == id)
+                if (d.id == id) {
                     track = d.track;
+                    if (auto *window = pluginHost->window(key)) {
+                        const juce::String title(pluginWindowTitle(d));
+                        if (window->getName() != title) window->setName(title);
+                    }
+                    break;
+                }
         const bool show = pluginWindowsShown_ && (!commands_.autoHidePluginWindows() || track == selected);
         if (pluginHost->shown(key) != show)
             pluginHost->show(key, show);
@@ -2214,6 +2271,14 @@ void AdiRootComponent::frame() noexcept {
     // Root owns exactly one reader for the presented frame; descendants borrow it.
     // JUCE may paint after this callback, so it remains alive until the next frame.
     reader_.emplace(view_.current());
+    if (tapPlayAtMs_) {
+        if (mailbox_.desiredPlaying() || !flag(commands_.settings(), "record.startPlaybackWithTapTempo", false))
+            tapPlayAtMs_.reset();
+        else if (input.ms() >= *tapPlayAtMs_) {
+            tapPlayAtMs_.reset();
+            command(AppCommands::PlayStop);
+        }
+    }
     const auto outputs = physicalOutputChannels ? physicalOutputChannels() : std::nullopt;
     std::optional<int> missingCue;
     if (const auto *snapshot = reader_->get(); snapshot != nullptr && outputs &&
@@ -2250,8 +2315,11 @@ void AdiRootComponent::frame() noexcept {
     const double rate = mailbox_.sampleRate();
     if (playing != playing_ || position != position_ || rate != sampleRate_) {
         // Follow starts again whenever playback starts or stops (§6.2).
-        if (playing != playing_)
+        if (playing != playing_) {
             arrangement.followPaused = false;
+            if (playing)
+                mixerView.resetPeakLevels();
+        }
         if (arrangement.selectedLocator != 0 && (playing != playing_ || !playing))
             arrangement.repaint(arrangement.topButton(ArrangementView::TopButton::Set).getSmallestIntegerContainer());
         sampleRate_ = rate;
@@ -2341,7 +2409,9 @@ void AdiRootComponent::frame() noexcept {
     // In its own window the floating host drives its frame.
     if (mixViewPanel.isVisible() && mixViewPanel.getParentComponent() == this)
         mixViewPanel.frame(reader());
-    transport.position.setCountInPosition(mailbox_.countInPosition());
+    const auto countIn = mailbox_.countInPosition();
+    transport.position.setCountInPosition(countIn);
+    transport.play.setCountInPulse(countIn.bar < 0, countIn.bar < 0 && countIn.sixteenth == 1);
     if (lastDrain_ & DirtySet::Transport) {
         transport.refresh();
         transport.repaint();
@@ -2364,15 +2434,24 @@ void AdiRootComponent::hover(juce::Component *c, juce::Point<int> position) {
         (target == &arrangement.canvas && !arrangement.canvas.hasInfoAt(target->getLocalPoint(c, position))) ||
         (target == &browser && !browser.hasInfoAt(target->getLocalPoint(c, position))))
         target = nullptr;
-    if (target == hovered_)
+    juce::String mixerTitle;
+    if (c) {
+        auto *strip = dynamic_cast<MixerStrip *>(c);
+        if (!strip) strip = c->findParentComponentOfClass<MixerStrip>();
+        if (strip) mixerTitle = strip->infoTitleAt(c, strip->getLocalPoint(c, position));
+    }
+    if (target == hovered_ && mixerTitle == mixerInfoTitle_)
         return;
+    mixerInfoTitle_ = mixerTitle;
     hovered_ = target;
     refreshHoveredInfo();
 }
 void AdiRootComponent::refreshHoveredInfo() {
     auto *client = dynamic_cast<juce::TooltipClient *>(hovered_);
     const auto description = client ? client->getTooltip() : juce::String{};
-    infoText_ = description.isNotEmpty() ? hovered_->getTitle() + "\n" + description : juce::String{};
+    infoText_ = mixerInfoTitle_;
+    if (description.isNotEmpty())
+        infoText_ = (mixerInfoTitle_.isNotEmpty() ? mixerInfoTitle_ : hovered_->getTitle()) + "\n" + description;
     infoSpectrum.setVisible(!infoArea_.isEmpty() && infoText_.isEmpty());
     dirty_.mark(DirtySet::Content);
 }
@@ -2482,6 +2561,8 @@ void AdiRootComponent::resized() {
     status.setBounds(0, h - look::statusBarHeight, w, look::statusBarHeight);
     const int top = look::controlBarHeight, bottom = h - look::statusBarHeight;
     const int body = std::max(0, bottom - top);
+    const int historyWidth = std::min(w, 320);
+    undoHistory.setBounds(w - historyWidth, top, historyWidth, body);
     // The docked Mix View is a workspace switch. The Arrangement retains
     // its geometry and panel preferences while the workspace is hidden.
     mixViewDock_ = {0, top, w, body};
@@ -2613,8 +2694,8 @@ void AdiRootComponent::resized() {
     // Live's Mixer View sits at the foot of the arrangement, its full width (§18.1); swapped,
     // under the lanes.
     const int mvh = state_.mixerView
-                        ? std::clamp(state_.mixerViewHeight, 120,
-                                     std::max(120, mid - arrangement.topHeight() - 64))
+                        ? std::clamp(state_.mixerViewHeight, WindowState::kMixerViewMinimum,
+                                     std::max(WindowState::kMixerViewMinimum, mid - arrangement.topHeight() - 64))
                         : 0;
     mixerViewArea_ = mvh > 0 && mid > mvh
                          ? juce::Rectangle<int>(browserLeft ? centreX : lanesX, top + mid - mvh,
@@ -2629,7 +2710,7 @@ void AdiRootComponent::resized() {
     namesBar.flip.setToggleState(!browserLeft, juce::dontSendNotification);
     namesBar.autoZoom.setToggleState(state_.autoZoom, juce::dontSendNotification);
     namesBar.inOut.setToggleState(state_.inOut, juce::dontSendNotification);
-    namesBar.sends.setToggleState(state_.sends, juce::dontSendNotification);
+    namesBar.sends.setToggleState(state_.mixerSends, juce::dontSendNotification);
     namesBar.mixer.setToggleState(state_.trackMixer, juce::dontSendNotification);
     namesBar.returns.setToggleState(!state_.hideReturns, juce::dontSendNotification);
     namesBar.delay.setToggleState(state_.trackOptions, juce::dontSendNotification);
@@ -2873,10 +2954,24 @@ bool canUseComputerMidiKeys() {
 bool AdiRootComponent::playComputerMidiKey(const juce::KeyPress &key) {
     if (!computerMidiEnabled_ || key.getModifiers().isAnyModifierKeyDown() || !canUseComputerMidiKeys())
         return false;
-    return computerMidi_.press(computerMidiKeyCode(key), [this](const engine::Event &event) {
-        if (sendComputerMidi)
-            sendComputerMidi(event);
-    });
+    const int physical = computerMidiKeyCode(key);
+    if (!computerMidi_.press(physical, [this](const engine::Event &event) {
+            if (sendComputerMidi)
+                sendComputerMidi(event);
+        }))
+        return false;
+    switch (std::tolower(static_cast<unsigned char>(physical))) {
+    case 'z':
+    case 'x':
+        say("Computer Keyboard: Your current octave is " + noteName(computerMidi_.baseNote()) + " to " +
+            noteName(computerMidi_.baseNote() + 14) + ".");
+        break;
+    case 'c':
+    case 'v':
+        say("Computer Keyboard: Your current velocity is " + std::to_string(computerMidi_.velocity()) + ".");
+        break;
+    }
+    return true;
 }
 juce::KeyPress AdiRootComponent::computerMidiShortcut(const juce::KeyPress &key) const {
     if (computerMidiEnabled_ && key.getModifiers().getRawFlags() == juce::ModifierKeys::shiftModifier &&
@@ -2912,8 +3007,8 @@ void AdiRootComponent::globalFocusChanged(juce::Component *focused) {
 void AdiRootComponent::resizeMixerView(int height) {
     const int body = getHeight() - look::controlBarHeight - look::statusBarHeight - deviceArea_.getHeight();
     state_.mixerViewHeight =
-        std::clamp(height, 120,
-                   std::max(120, body - arrangement.topHeight() - state_.laneHeight));
+        std::clamp(height, WindowState::kMixerViewMinimum,
+                   std::max(WindowState::kMixerViewMinimum, body - arrangement.topHeight() - state_.laneHeight));
     resized();
 }
 void AdiRootComponent::resizeClipView(int height) {
@@ -3002,20 +3097,12 @@ juce::PopupMenu AdiRootComponent::mixerOptionsMenu(bool viewMenu) {
     return menu;
 }
 juce::PopupMenu AdiRootComponent::trackControlsMenu() {
-    // Live 12's Arrangement Track Controls submenu (the View menu; manual 6.1: "You can customize
-    // which controls are shown"; 18.7: Track Options holds Track Delay): the track controls' In/Out
-    // and Sends, with their keys. Volume is also the M selector; Track Options is the rows' Track Delay
-    // box, the D selector's (Live 11's). Live 12's full list is to be measured: its 6.1 says track
-    // delays are the mixer's only. First, ADI's side panel of track controls, shown or hidden whole,
-    // which the View menu held as "Arrangement Track Controls" before the submenu.
     commands_.activate(*this);
     juce::PopupMenu menu;
-    menu.addCommandItem(&commands_.manager, AppCommands::ToggleMixer, "Hide/Show Track Controls");
-    menu.addSeparator();
     menu.addCommandItem(&commands_.manager, AppCommands::ToggleInOut);
-    menu.addCommandItem(&commands_.manager, AppCommands::ToggleSends);
     menu.addCommandItem(&commands_.manager, AppCommands::ToggleTrackMixer, "Volume");
     menu.addCommandItem(&commands_.manager, AppCommands::ToggleTrackOptions);
+    menu.addCommandItem(&commands_.manager, AppCommands::ToggleReturnTracks);
     return menu;
 }
 void AdiRootComponent::setMixProvider(const MixViewProvider &provider) {
@@ -3326,7 +3413,7 @@ bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip
         const auto index = static_cast<std::int64_t>(beforeFoot - order.begin());
         auto drop = detail::copyTrackForClipDrop(submitter_.store().db(), source, clip, copy, track->parent, index,
                                                 retainedDeviceId ? retainedDeviceId() : 0);
-        const char *label = copy ? "Copy Clip to New Track" : "Move Clip to New Track";
+        const char *label = copy ? "Copy Clip to New Track" : "Drop Clip(s)";
         std::vector<OpRequest> ops;
         ops.push_back(op("track.create", {{"id", drop.id}, {"kind", track->kind}, {"name", track->name},
                                            {"contents", std::move(drop.contents)}}, label));
@@ -4375,10 +4462,6 @@ bool AdiRootComponent::canRenderTrack(TrackRenderAction action, const engine::Tr
         if (!regular || !track.frozen)
             return false;
         break;
-    case TrackRenderAction::Flatten:
-        if (!regular || !cached)
-            return false;
-        break;
     case TrackRenderAction::BounceToNewTrack:
         if ((!regular && track.kind != "group") || (track.frozen && !cached) || running)
             return false;
@@ -4423,7 +4506,6 @@ void AdiRootComponent::addTrackRenderItems(juce::PopupMenu &menu, std::int64_t i
             add("Unfreeze Track", TrackRenderAction::Unfreeze);
         else
             add("Freeze Track", TrackRenderAction::Freeze);
-        add("Flatten Track", TrackRenderAction::Flatten);
     }
     add("Bounce to New Track", TrackRenderAction::BounceToNewTrack);
     if (regular)
@@ -4443,9 +4525,6 @@ bool AdiRootComponent::renderTrack(TrackRenderAction action, std::int64_t id) {
         break;
     case TrackRenderAction::Unfreeze:
         ok = trackRenderDocument_->unfreezeTrack(id);
-        break;
-    case TrackRenderAction::Flatten:
-        ok = trackRenderDocument_->flattenTrack(id);
         break;
     case TrackRenderAction::BounceToNewTrack:
         ok = trackRenderDocument_->bounceTrackToNewTrack(id);
@@ -4481,8 +4560,9 @@ juce::String AdiRootComponent::selectionText() const {
     const auto *tempo = reader_->tempo();
     const auto timeAt = [tempo](std::int64_t tick) { return tempo ? tempo->ticksToSeconds(tick) : 0.; };
     const auto seconds = [](double elapsed) {
-        const auto t = static_cast<std::int64_t>(elapsed);
-        return juce::String(t / 60) + ":" + juce::String(t % 60).paddedLeft('0', 2);
+        const auto ms = static_cast<std::int64_t>(std::llround(elapsed * 1000.));
+        return juce::String(ms / 60000) + ":" + juce::String(ms / 1000 % 60).paddedLeft('0', 2) + ":" +
+               juce::String(ms % 1000).paddedLeft('0', 3);
     };
     if (s.start != s.end) {
         const auto a = std::min(s.start, s.end), b = std::max(s.start, s.end);
@@ -4491,8 +4571,9 @@ juce::String AdiRootComponent::selectionText() const {
                juce::String(length.bar) + "." + juce::String(length.beat) + "." +
                juce::String(length.sixteenth) + "   (Duration: " + seconds(timeAt(b) - timeAt(a)) + ")";
     }
-    return "Insert Mark " + where(s.marked ? s.insert : 0) + " (Time: " +
-           seconds(timeAt(s.marked ? s.insert : 0)) + ")";
+    const auto insert = s.marked ? s.insert : 0;
+    const auto offGrid = arrangement.geometry.snap(insert, false) != insert;
+    return "Insert Mark " + where(insert) + (offGrid ? "+ (Time: " : " (Time: ") + seconds(timeAt(insert)) + ")";
 }
 bool AdiRootComponent::recordingHoldsHistory() const {
     return kHoldHistoryUntilArrangementTakeLands && (isRecording() || (landingRecording && landingRecording()));
@@ -4586,7 +4667,15 @@ bool AdiRootComponent::insertReturnTrack(std::int64_t group) {
     if (!current)
         return fail("Inserting a return needs an open project.");
     RowIds ids(submitter_.store().db()); // DF-E16: never an id a remark still holds
-    auto edit = ::adi::ui::insertReturnTrack(current->tracks, group, ids.next("tracks"));
+    auto context = group;
+    if (group == 0) {
+        const auto *selected = current->findTrack(arrangement.geometry.selection.track);
+        if (selected && selected->kind == "return") {
+            context = selected->id;
+            group = selected->parent;
+        }
+    }
+    auto edit = ::adi::ui::insertReturnTrack(current->tracks, context, ids.next("tracks"));
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     const auto id = edit.select;
@@ -4708,10 +4797,13 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         std::int64_t clearUntil = 0;
         auto tracks = current->tracks;
         auto insertAfter = track;
+        std::size_t fileIndex = 0;
         auto newTrack = [&]() {
             auto made = ::adi::ui::insertTrack(tracks, insertAfter, true, &commands_.recordingDefaults(), trackIds.next("tracks"));
             for (auto &request : made.ops) {
                 if (request.opType == "track.create") {
+                    const auto &fileName = files[fileIndex].second;
+                    if (existingTrack == 0 && !fileName.empty()) request.payload["name"] = fileName;
                     auto added = std::make_shared<engine::TrackNode>();
                     added->id = made.select;
                     added->kind = "midi";
@@ -4738,7 +4830,7 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         std::int64_t firstTrack = 0, firstClip = 0, firstLength = 0;
         position = std::max<std::int64_t>(0, position);
         auto at = position;
-        for (std::size_t fileIndex = 0; fileIndex < files.size(); ++fileIndex) {
+        for (; fileIndex < files.size(); ++fileIndex) {
             const auto &[path, name] = files[fileIndex];
             const auto midi = interchange::readMidiClipFile(media::pathFromUtf8(path));
             if (!midi.error.empty())
@@ -5204,6 +5296,15 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
     publishSelection();
     return true;
 }
+bool AdiRootComponent::returnHeardDuringSolo(const engine::TrackNode &track) const {
+    if (reader().soloInPlace() || !reader().anySoloed()) return true;
+    if (trackRenderDocument_) {
+        if (const auto *strip = trackRenderDocument_->session().strips().stripFor(track.id))
+            return strip->captureControls().audible;
+    }
+    return track.soloed;
+}
+
 bool AdiRootComponent::soloTrack(std::int64_t id, bool add) {
     // From the CURRENT cell (ADR-0201); the batch is one undo step.
     const auto current = view_.current();
@@ -6691,12 +6792,17 @@ bool AdiRootComponent::toggleMetronomeWhileRecording() {
         return fail("The metronome needs an open project.");
     return submitTransport(::adi::ui::setMetronomeOptions({{"recordingOnly", !current->transport.metronomeOptions.recordingOnly}}));
 }
-bool AdiRootComponent::setMetronomeEighthNotes(bool eighthNotes) {
+bool AdiRootComponent::setCpuOverloadWarning(bool on) {
+    auto &settings = commands_.writableSettings();
+    std::string why;
+    return (settings.set("audio.warnOnCurrentCpuOverload", on, {}, why) && settings.save(why)) || fail(why);
+}
+bool AdiRootComponent::setMetronomeRhythm(MetronomeRhythm rhythm) {
     const auto current = view_.current();
     if (!current)
         return fail("The metronome needs an open project.");
-    return current->transport.metronomeOptions.eighthNotes == eighthNotes ||
-           submitTransport(::adi::ui::setMetronomeOptions({{"eighthNotes", eighthNotes}}));
+    return current->transport.metronomeOptions.rhythm == rhythm ||
+           submitTransport(::adi::ui::setMetronomeOptions({{"rhythm", static_cast<int>(rhythm)}}));
 }
 bool AdiRootComponent::setMetronomeSound(MetronomeSound sound) {
     const auto current = view_.current();
@@ -6744,10 +6850,13 @@ bool AdiRootComponent::toggleLoop() {
     return submitTransport(setLoop(t, !t.loopEnabled, loopOf(t)));
 }
 bool AdiRootComponent::setLoopRange(LoopRange range) {
+    return setLoopRange(range, std::nullopt);
+}
+bool AdiRootComponent::setLoopRange(LoopRange range, std::optional<bool> enabled) {
     const auto current = view_.current();
     if (!current)
         return fail("The loop needs an open project.");
-    return submitTransport(setLoop(current->transport, current->transport.loopEnabled, range));
+    return submitTransport(setLoop(current->transport, enabled.value_or(current->transport.loopEnabled), range));
 }
 bool AdiRootComponent::loopSelection() {
     const auto current = view_.current();
@@ -7055,6 +7164,16 @@ bool AdiRootComponent::setMeterAtPlay(const std::string &text) {
 bool AdiRootComponent::tapTempo(std::int64_t nowMs) {
     const auto bpm = tap_.tap(nowMs);
     if (!bpm) {
+        tapPlayAtMs_.reset();
+        const auto current = view_.current();
+        tapsToPlay_ = current ? meterAt(timelineTick(), current->meters).numerator : 0;
+    }
+    if (tapsToPlay_ > 0 && --tapsToPlay_ == 0 && !mailbox_.desiredPlaying() &&
+        flag(commands_.settings(), "record.startPlaybackWithTapTempo", false)) {
+        const auto tempo = std::clamp(bpm.value_or(this->bpm()), kMinTempo, kMaxTempo);
+        tapPlayAtMs_ = nowMs + std::llround(60000. / tempo);
+    }
+    if (!bpm) {
         tapStep_ = 0;
         tapBpm_ = 0;
         return true;
@@ -7072,8 +7191,10 @@ bool AdiRootComponent::tapTempo(std::int64_t nowMs) {
         arrangement.followPaused = paused;
     }
     const auto before = submitter_.nextUndo();
-    if (!setTempoAtPlay(juce::String(value, 2).toStdString(), "Tap Tempo"))
+    if (!setTempoAtPlay(juce::String(value, 2).toStdString(), "Tap Tempo")) {
+        tapPlayAtMs_.reset();
         return false;
+    }
     tapBpm_ = value;
     if (const auto after = submitter_.nextUndo(); after && (!before || after->txnId != before->txnId))
         tapStep_ = after->txnId;
@@ -7316,6 +7437,12 @@ juce::File AdiRootComponent::writeKeyboardReference() const {
     const auto file = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("ADI Keyboard Shortcuts.html");
     return file.replaceWithText(html, false, false, "\n") ? file : juce::File();
 }
+void AdiRootComponent::showUndoHistory() {
+    undoHistory.refresh();
+    undoHistory.setVisible(true);
+    undoHistory.toFront(false);
+    focusIfShowing(undoHistory.list);
+}
 bool AdiRootComponent::command(int id) {
     if (!isEnabled())
         return false;
@@ -7445,6 +7572,8 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::PlayStop:
     case AppCommands::Stop:
     case AppCommands::ContinuePlay: {
+        tapsToPlay_ = 0;
+        tapPlayAtMs_.reset();
         // Space starts at the selection's left edge or at the insert marker. Shift+Space continues from the stop point.
         const bool wasPlaying = mailbox_.desiredPlaying();
         const bool rewind = id == AppCommands::Stop && !wasPlaying;
@@ -7650,15 +7779,18 @@ bool AdiRootComponent::command(int id) {
         break;
     case AppCommands::ToggleOverview:
     case AppCommands::ToggleInOut:
-    case AppCommands::ToggleSends:
     case AppCommands::ToggleTrackMixer:
     case AppCommands::ToggleMixerInOut:
     case AppCommands::ToggleMixerSends:
     case AppCommands::ToggleTrackOptions:
-    case AppCommands::ToggleMixerTrackOptions: {
+    case AppCommands::ToggleMixerTrackOptions:
+    case AppCommands::ToggleSends: {
+        const bool mixerWasOpen = state_.mixerView;
+        if (id == AppCommands::ToggleMixerSends || id == AppCommands::ToggleSends)
+            state_.mixerView = true;
         auto &shown = id == AppCommands::ToggleOverview  ? state_.overview
                       : id == AppCommands::ToggleInOut   ? state_.inOut
-                      : id == AppCommands::ToggleSends   ? state_.sends
+                      : id == AppCommands::ToggleSends   ? state_.mixerSends
                       : id == AppCommands::ToggleTrackMixer ? state_.trackMixer
                       : id == AppCommands::ToggleMixerSends ? state_.mixerSends
                       : id == AppCommands::ToggleTrackOptions ? state_.trackOptions
@@ -7667,6 +7799,7 @@ bool AdiRootComponent::command(int id) {
         shown = !shown;
         if (!persist()) {
             shown = !shown;
+            state_.mixerView = mixerWasOpen;
             return fail(error_);
         }
         // The lanes, and the track controls' rows level with them, move with the Overview;
@@ -7679,7 +7812,7 @@ bool AdiRootComponent::command(int id) {
                 row->repaint();
             }
         namesBar.inOut.setToggleState(state_.inOut, juce::dontSendNotification);
-        namesBar.sends.setToggleState(state_.sends, juce::dontSendNotification);
+        namesBar.sends.setToggleState(state_.mixerSends, juce::dontSendNotification);
         namesBar.delay.setToggleState(state_.trackOptions, juce::dontSendNotification);
         break;
     }
@@ -7916,12 +8049,10 @@ bool AdiRootComponent::command(int id) {
         commands_.manager.commandStatusChanged();
         return true;
     case AppCommands::UndoHistory:
-        // The app puts the list in a window of its own (ui_main.cpp); headless, it is read as it is.
-        undoHistory.refresh();
         if (applicationCommand)
             applicationCommand(AppCommands::UndoHistory);
-        if (undoHistory.isShowing())
-            focusIfShowing(undoHistory.list);
+        else
+            showUndoHistory();
         return true;
     // The metronome and the loop are complete on their own too (submitTransport).
     case AppCommands::Metronome:
@@ -8446,7 +8577,7 @@ AdiRootComponent::ImportPrompt::ImportPrompt(std::size_t files, const ImportChoi
       answer_(std::move(reply)) {
     for (auto *b : {&warp, &fades, &copy, &stopAsking})
         addAndMakeVisible(*b);
-    stopAsking.setTooltip("To show this prompt again, set Audio import options to Ask in Settings > Editing.");
+    stopAsking.setTooltip("To show this prompt again, restore warnings in Settings > Display & Input.");
     warp.setToggleState(choices.warp, juce::dontSendNotification);
     fades.setToggleState(choices.edgeFades, juce::dontSendNotification);
     copy.setToggleState(choices.copyIn, juce::dontSendNotification);

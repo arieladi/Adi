@@ -3,6 +3,7 @@
 #include "adi/ui/track_edits.hpp"
 #include <algorithm>
 #include <array>
+#include <string_view>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -223,6 +224,16 @@ inline bool returnTapMixed(const engine::Snapshot &snapshot, std::int64_t ret) n
     const auto *r = track_edits_detail::find(snapshot.tracks, ret);
     return r != nullptr && r->returnSendTap && r->returnSendTap->legacyMixed;
 }
+inline std::string sendLevelLabel(const SnapshotTracks &tracks, std::int64_t destination) {
+    const auto *ret = track_edits_detail::find(tracks, destination);
+    if (!ret || ret->kind != "return") return "Change Value";
+    std::array<char, 2> letters{};
+    const auto count = returnLetter(tracks, destination, letters);
+    const std::string letter(letters.data(), count);
+    std::string_view name(ret->name);
+    if (name.starts_with(letter + " ")) name.remove_prefix(count + 1);
+    return "Change \"" + letter + "-" + (name.empty() ? "Return" : std::string(name)) + "\"";
+}
 // The send from `source` to `destination` set to `db`, as one batch: the row's level when the row
 // exists; else the row, then its level (a new row starts at the format's 0 dB, and the batch lands
 // whole or not at all). The batch reads the snapshot an action lands on: its sends for the rows, its
@@ -231,7 +242,7 @@ inline bool returnTapMixed(const engine::Snapshot &snapshot, std::int64_t ret) n
 // fully down. A new row with no id left is refused, with the reason.
 inline TrackEdit setSend(const engine::Snapshot &snapshot, std::int64_t source, std::int64_t destination, double db) {
     using namespace send_edits_detail;
-    constexpr const char *label = "Change Send Level";
+    const auto label = sendLevelLabel(snapshot.tracks, destination);
     TrackEdit edit;
     const auto *s = findSend(snapshot.sends, source, destination);
     if (written(db) == (s != nullptr ? s->gainDb : kSendSilenceDb))
@@ -242,10 +253,10 @@ inline TrackEdit setSend(const engine::Snapshot &snapshot, std::int64_t source, 
             edit.refusal = kSendNoIdLeft;
             return edit;
         }
-        edit.ops.push_back(connect(id, source, destination, label));
-        follow(edit, snapshot.findTrack(destination), id, label); // a new send follows its return's switch
+        edit.ops.push_back(connect(id, source, destination, label.c_str()));
+        follow(edit, snapshot.findTrack(destination), id, label.c_str()); // a new send follows its return's switch
     }
-    edit.ops.push_back(track_edits_detail::op("routing.setGain", {{"id", id}, {"db", written(db)}}, label));
+    edit.ops.push_back(track_edits_detail::op("routing.setGain", {{"id", id}, {"db", written(db)}}, label.c_str()));
     return edit;
 }
 namespace send_edits_detail {

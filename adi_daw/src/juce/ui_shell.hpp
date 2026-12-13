@@ -490,6 +490,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
 
   private:
     void setExportedFile(std::filesystem::path);
+    bool canShowDropFeedback() const;
     AdiRootComponent &root_;
     juce::String audioDeviceProblem_;
     std::vector<std::string> playbackProblems_;
@@ -642,6 +643,7 @@ class AdiRootComponent final : public juce::Component,
     // the engine refresh after an edit belong to whoever owns the document.
     std::function<bool(int)> applicationCommand;
     std::function<void()> openAudioSettings;
+    bool setCpuOverloadWarning(bool);
     bool needsFirstSave = false;
     std::function<void(const juce::File &)> openProjectFile;
     std::function<void()> afterEdit;
@@ -856,6 +858,7 @@ class AdiRootComponent final : public juce::Component,
     // Live's Undo History (manual 5.4.2; A5): View › Undo History and Ctrl/Cmd+Alt+Z. Its own window
     // in the app (ui_main.cpp); not a child of this one.
     UndoHistoryPanel undoHistory;
+    void showUndoHistory();
     // Puts the project back to just after the history's step `txnId` (`OpSubmitter::restore`): one
     // refresh, Follow paused as by an undo, the session re-reading the project after it.
     bool restoreStep(std::int64_t txnId);
@@ -885,6 +888,7 @@ class AdiRootComponent final : public juce::Component,
     static std::string pluginWindowKey(std::int64_t device);
     // Each frame: Auto-Hide and Show/Hide applied, Always on Top followed.
     void followPluginWindows();
+    std::string pluginWindowTitle(const DevicePanelData &) const;
     // The window's vblank clock runs the frame from inside JUCE's VBlankThread::handleAsyncUpdate, which
     // walks its listener list by reference; a window opened there (Auto-Open) adds its peer's listener
     // to that list and crashed ADI (walk-A A28). So a vblank frame leaves the plug-in windows to a
@@ -908,6 +912,7 @@ class AdiRootComponent final : public juce::Component,
     // `kindGuessed`: the reference's subtype is the Browser's guess (a VST3 before N58), which a kind the
     // project already holds for the plug-in overrides. Unset outside the application.
     std::function<bool(rows::PluginRef, std::int64_t track, std::optional<std::int64_t> before, bool kindGuessed)> loadPlugin;
+    bool loadDeviceWithStatus(std::string factoryName, const std::function<bool()> &load);
     bool insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before);
     DeviceChainStrip devices;
     DockResizer dockResizer;
@@ -1031,6 +1036,7 @@ class AdiRootComponent final : public juce::Component,
     std::function<bool(const std::filesystem::path &editor, std::int64_t mediaId, bool copy)> launchSampleEditor;
     // Live's Solo on track `id` (a switch, or S on the selection), with Exclusive Solo, Ctrl/Cmd for
     // several (`add`), and the selected tracks together; one undo step.
+    bool returnHeardDuringSolo(const engine::TrackNode &track) const;
     bool soloTrack(std::int64_t id, bool add);
     // Live's Arm on track `id` (MX-09; manual 21.1), with Exclusive Arm, Ctrl/Cmd for several (`add`),
     // and the selected tracks together; and its monitoring switch In, Auto, Off (manual 21.4). Each
@@ -1158,7 +1164,7 @@ class AdiRootComponent final : public juce::Component,
     bool setMeterAtPlay(const std::string &text);
     // The control bar's Tempo field (manual 9.1.1): the tempo in force at the play location takes the
     // value typed, 20 to 999 BPM, one step.
-    bool setTempoAtPlay(const std::string &text, const char *label = "Change Tempo");
+    bool setTempoAtPlay(const std::string &text, const char *label = R"(Change "Song Tempo")");
     // Live's Tap Tempo (manual 9.1.2): a tap at a time in milliseconds; from a run's second tap the
     // tempo follows the taps. A run is one undo step ("Tap Tempo"): each tap replaces the run's step
     // while it is still the latest.
@@ -1174,7 +1180,7 @@ class AdiRootComponent final : public juce::Component,
     bool setMetronome(bool on);
     bool toggleMetronome();
     bool toggleMetronomeWhileRecording();
-    bool setMetronomeEighthNotes(bool eighthNotes);
+    bool setMetronomeRhythm(MetronomeRhythm rhythm);
     bool setMetronomeSound(MetronomeSound sound);
     bool setMetronomeLevel(double db);
     bool setCountIn(int bars);
@@ -1188,6 +1194,7 @@ class AdiRootComponent final : public juce::Component,
     bool clickLoopSwitch();
     bool toggleLoop();
     bool setLoopRange(LoopRange range);
+    bool setLoopRange(LoopRange range, std::optional<bool> enabled);
     bool loopSelection();
     bool braceKey(BraceKey key, bool command);
     bool setLoopStartAt(const std::string &text);
@@ -1270,7 +1277,7 @@ class AdiRootComponent final : public juce::Component,
     std::int64_t referenceTrack(const SnapshotReader &) const noexcept;
     std::vector<std::int64_t> trackAutomationLanes(std::int64_t track);
     bool deleteAutomationLanes(const std::vector<std::int64_t> &, const char *label);
-    enum class TrackRenderAction { Freeze, Unfreeze, Flatten, BounceToNewTrack, BounceInPlace };
+    enum class TrackRenderAction { Freeze, Unfreeze, BounceToNewTrack, BounceInPlace };
     bool canRenderTrack(TrackRenderAction, const engine::TrackNode &) const;
     bool renderTrack(TrackRenderAction, std::int64_t);
     ProjectDocument *trackRenderDocument_ = nullptr;
@@ -1370,6 +1377,7 @@ class AdiRootComponent final : public juce::Component,
         bool operator==(const HistoryControlState &) const = default;
     };
     std::optional<HistoryControlState> historyControlState_;
+    juce::String mixerInfoTitle_;
     juce::Rectangle<int> clipArea_, deviceArea_, infoArea_, browserArea_, mixerArea_,
         mixerViewArea_, mixViewArea_, mixViewDock_;
     int leftWidth_ = 0, rightWidth_ = 0;
@@ -1397,6 +1405,8 @@ class AdiRootComponent final : public juce::Component,
     bool drawBeforeLatch_ = false, trimBeforeDrawLatch_ = false;
     bool automationBeforeLatch_ = false;
     TapTempo tap_;
+    std::uint16_t tapsToPlay_ = 0;
+    std::optional<std::int64_t> tapPlayAtMs_;
     std::int64_t tapStep_ = 0; // the undo step the tap run made
     double tapBpm_ = 0;
 };

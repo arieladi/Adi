@@ -270,8 +270,8 @@ void testRulings() {
               fileType->choices == std::vector<Value>{"wav", "aiff", "flac", "mp3", "aac"},
           "export: WAV, AIFF, FLAC, MP3 or AAC, WAV by default");
     check(depth && depth->choices == std::vector<Value>{16, 24, 32} && depth->defaultValue == 24 &&
-              dither && dither->defaultValue == "none" && dither->choices.size() == 6,
-          "SC-469: 24-bit export starts with No Dither, with all six dither choices available");
+              dither && dither->defaultValue == "triangular" && dither->choices.size() == 6,
+          "SC-535: 24-bit export starts with Triangular, with all six dither choices available");
     check(normalize && normalize->choices == std::vector<Value>{"off", "peak", "loudness"} &&
               normalize->defaultValue == "off" && dflt("export.loudnessTargetLufs") == -14.0 &&
               dflt("export.truePeakCeilingDb") == -1.0 && dflt("export.nameTemplate") == "{project} - {track}",
@@ -306,6 +306,9 @@ void testM0Records() {
     section("the M0 records: R-e's registry rows (PLAN 6.2; ADR-0203 d4, d9; ADR-0214; ADR-0232)");
     std::string why;
     // ADR-0214 d3: Live's four choices, Auto by default; nothing runs on drop (d1).
+    const auto* tap = find("record.startPlaybackWithTapTempo");
+    check(tap && tap->type == Type::Bool && tap->page == "Record, Warp & Launch" && tap->section == "Launch",
+          "SC-586: Start Playback with Tap Tempo is a launch preference");
     const auto* shortSamples = find("record.shortSampleMode");
     check(shortSamples && shortSamples->page == "Record, Warp & Launch" && shortSamples->section == "Warp/Fades" &&
               shortSamples->choices == std::vector<Value>{"unwarpedOneShot", "warpedOneShot", "warpedLoop", "auto"} &&

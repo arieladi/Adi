@@ -30,8 +30,8 @@ inline constexpr double kShortSampleWarpTempoHint = 120.0;
 // A Drop stays clean. Long explicit requests delegate to the ordinary Auto-Warp
 // path. WarpedOneShot gives that producer an explicit source BPM; WarpedLoop
 // gives the caller a full-source map and a clock consistent with its end tick.
-// A known loop without bar timing and a forced loop use the nearest permitted
-// bar count to the source or tempo hint. The hint never changes project tempo.
+// The forced Warp modes fit the nearest power-of-two beat length. Auto fits
+// whole bars for a classified loop. The hint never changes project tempo.
 [[nodiscard]] ShortSampleWarpPlan planShortSampleWarp(ShortSampleWarpTrigger,
     std::string_view mode, const SampleClassification&, std::uint64_t frames,
     std::uint32_t rate, double tempoHint = kShortSampleWarpTempoHint) noexcept;

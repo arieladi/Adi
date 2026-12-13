@@ -139,7 +139,8 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
         state.pixelsPerQuarter = j.value("pixelsPerQuarter", 48.);
         state.laneHeight = j.value("laneHeight", 88);
         state.mixerView = j.value("mixerView", false);
-        state.mixerViewHeight = std::clamp(j.value("mixerViewHeight", 220), 120, 4000);
+        state.mixerViewHeight = std::clamp(j.value("mixerViewHeight", WindowState::kMixerViewDefault),
+                                           WindowState::kMixerViewMinimum, 4000);
         state.mixView = j.value("mixView", false);
         state.mixViewTab = std::clamp(j.value("mixViewTab", 1), 0, 6);
         state.mixViewDetached = j.value("mixViewDetached", false);
