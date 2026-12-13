@@ -1604,7 +1604,9 @@ bool BrowserPanel::loadPluginEntry(const PluginEntry &p, std::int64_t track, std
     // N58: with the kind unknown, a MIDI track takes an instrument and an audio track takes an effect.
     // Copy the reference first: the load can refill the list this row points into.
     const bool midi = target && (target->kind == "midi" || target->kind == "instrument");
-    return root_.loadPlugin(pluginReference(p, midi), track, before, p.kind == PluginEntry::Kind::Unknown);
+    const auto ref = pluginReference(p, midi);
+    const bool guessed = p.kind == PluginEntry::Kind::Unknown;
+    return root_.loadDeviceWithStatus(p.name, [&] { return root_.loadPlugin(ref, track, before, guessed); });
 }
 bool BrowserPanel::loadHotSwap(const Row &row) {
     if (!row.heading.isEmpty())

@@ -380,10 +380,12 @@ void BarItem::paintButton(juce::Graphics &g, bool over, bool down) {
                        juce::MathConstants<float>::halfPi, look::text);
         content = r.withTrimmedRight(10);
     }
-    if (glyph != Glyph::None)
-        paintGlyph(g, glyph, content,
-                   !isEnabled() ? look::text.withMultipliedAlpha(.4f) :
-                   getToggleState() ? (boxed ? look::ink : look::accent) : look::text);
+    if (glyph != Glyph::None) {
+        const auto colour = countIn_ ? look::play.withMultipliedAlpha(pulse_ ? 1.f : .35f) :
+            !isEnabled() ? look::text.withMultipliedAlpha(.4f) :
+            getToggleState() ? (boxed ? look::ink : look::accent) : look::text;
+        paintGlyph(g, glyph, content, colour);
+    }
     if (text.isNotEmpty()) {
         g.setColour(boxed && getToggleState() ? look::ink : look::text);
         g.setFont(look::font(look::fontBody));
@@ -402,6 +404,12 @@ void BarItem::paintButton(juce::Graphics &g, bool over, bool down) {
         g.setColour(look::accent);
         g.drawRect(getLocalBounds(), 1);
     }
+}
+void BarItem::setCountInPulse(bool counting, bool downbeat) {
+    if (countIn_ == counting && pulse_ == downbeat) return;
+    countIn_ = counting;
+    pulse_ = downbeat;
+    repaint();
 }
 void BarItem::focusGained(FocusChangeType cause) {
     ring_ = cause != focusChangedByMouseClick;
@@ -492,7 +500,7 @@ int BarValue::partAt(float x) const {
 }
 void BarValue::paint(juce::Graphics &g) {
     const auto bounds = getLocalBounds().toFloat();
-    auto fill = look::field;
+    auto fill = countIn_.bar < 0 ? juce::Colour(0xff56c4bf) : look::field;
     if (isValueDragging())
         fill = fill.darker(.15f);
     else if (isMouseOver())
@@ -504,7 +512,7 @@ void BarValue::paint(juce::Graphics &g) {
     if (countIn_.bar < 0) {
         char position[48];
         std::snprintf(position, sizeof(position), "%d.  %d.  %d", countIn_.bar, countIn_.beat, countIn_.sixteenth);
-        g.setColour(look::value);
+        g.setColour(juce::Colour(0xff193f5a));
         g.drawText(juce::String(position), bounds, juce::Justification::centred);
     } else {
         g.drawText(displayText(), bounds, juce::Justification::centred);
@@ -902,25 +910,24 @@ juce::PopupMenu TransportBar::metronomeMenu() const {
     });
     juce::PopupMenu sounds;
     constexpr std::array soundChoices{std::pair{MetronomeSound::Classic, "Classic"},
-                                      std::pair{MetronomeSound::Wood, "Wood"},
-                                      std::pair{MetronomeSound::Bell, "Bell"}};
+                                      std::pair{MetronomeSound::Click, "Click"},
+                                      std::pair{MetronomeSound::Wood, "Wood"}};
     for (const auto &[sound, label] : soundChoices)
         sounds.addItem(label, enabled, enabled && options.sound == sound, [safe, value = sound] {
             if (safe)
                 safe->setMetronomeSound(value);
         });
     menu.addSubMenu("Sound", sounds, enabled);
-    const bool eighthNotesFit = current && metronomeEighthNotesFit(meterAt(root_.timelineTick(), current->meters).barTicks());
-    const bool playsEighthNotes = options.eighthNotes && eighthNotesFit;
+    const auto barTicks = enabled ? meterAt(root_.timelineTick(), current->meters).barTicks() : 0;
+    const auto effective = metronomeRhythmFits(options.rhythm, barTicks) ? options.rhythm : MetronomeRhythm::Auto;
     juce::PopupMenu rhythms;
-    rhythms.addItem("Auto", enabled, enabled && !playsEighthNotes, [safe] {
-        if (safe)
-            safe->setMetronomeEighthNotes(false);
-    });
-    rhythms.addItem("1/8", eighthNotesFit, playsEighthNotes, [safe] {
-        if (safe)
-            safe->setMetronomeEighthNotes(true);
-    });
+    for (std::size_t i = 0; i < metronomeDivisions.size(); ++i) {
+        const auto rhythm = static_cast<MetronomeRhythm>(i);
+        rhythms.addItem(metronomeDivisions[i].name, enabled && metronomeRhythmFits(rhythm, barTicks),
+                        enabled && rhythm == effective, [safe, rhythm] {
+            if (safe) safe->setMetronomeRhythm(rhythm);
+        });
+    }
     menu.addSubMenu("Rhythm", rhythms, enabled);
     menu.addSeparator();
     menu.addSectionHeader("Count-In");
@@ -996,15 +1003,14 @@ void TransportBar::refresh() {
     // Re-Enable Automation lights from the frame's snapshot (manual 25.4).
     reEnable.setToggleState(root_.reader().automationOverridden(), juce::dontSendNotification);
 }
-void TransportBar::setCpuLoad(std::optional<CpuLoad> load) {
-    if (!load || load->deviceReset)
-        setCpuOverload(false);
-    if (load && load->missedDeadline)
-        setCpuOverload(true);
+void TransportBar::setCpuLoad(std::optional<CpuLoad> load, bool audioEngineOn) {
+    audioEngineOn_ = audioEngineOn;
     cpuLoad_ = load;
     refreshCpuMeter();
 }
 void TransportBar::refreshCpuMeter() {
+    const auto overloaded = cpuLoad_ && (cpuLoad_->missedDeadline || cpuLoad_->current > 1.f);
+    setCpuOverload(cpuMode_ != CpuMode::Off && overloaded && root_.commandSettings().get("audio.warnOnCurrentCpuOverload") == true);
     int percent = -1;
     if (cpuLoad_ && cpuMode_ != CpuMode::Off) {
         const double fraction = cpuMode_ == CpuMode::Current ? cpuLoad_->current : cpuLoad_->average;
@@ -1021,7 +1027,7 @@ void TransportBar::setCpuOverload(bool on) {
     if (cpu.overloadLed == on)
         return;
     cpu.overloadLed = on;
-    cpu.setTooltip(on ? "CPU Load Meter. Audio processing missed a buffer deadline. Open the menu to clear the warning."
+    cpu.setTooltip(on ? "CPU Load Meter. Audio processing missed a buffer deadline."
                       : "CPU Load Meter. How much of the audio thread's time is used.");
     cpu.repaint();
 }
@@ -1039,13 +1045,17 @@ juce::PopupMenu TransportBar::cpuMenu() {
     addMode("Average", CpuMode::Average);
     addMode("Current", CpuMode::Current);
     addMode("Off", CpuMode::Off);
-    if (cpu.overloadLed) {
-        menu.addSeparator();
-        menu.addItem("Clear Overload Warning", [safe] {
-            if (safe)
-                safe->setCpuOverload(false);
-        });
-    }
+    menu.addSeparator();
+    const bool warn = root_.commandSettings().get("audio.warnOnCurrentCpuOverload") == true;
+    menu.addItem("Warn on Current CPU Overload", true, warn, [safe, warn] {
+        if (safe && safe->root_.setCpuOverloadWarning(!warn)) safe->refreshCpuMeter();
+    });
+    menu.addItem("Audio Engine On", static_cast<bool>(root_.applicationCommand), audioEngineOn_, [safe] {
+        if (safe) safe->root_.command(AppCommands::AudioEngine);
+    });
+    menu.addItem("Configure Audio", static_cast<bool>(root_.openAudioSettings), false, [safe] {
+        if (safe && safe->root_.openAudioSettings) safe->root_.openAudioSettings();
+    });
     return menu;
 }
 void TransportBar::paint(juce::Graphics &g) {
