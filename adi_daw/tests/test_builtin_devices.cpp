@@ -391,6 +391,33 @@ void paramsAndState() {
               live->findParam("4")->name == "Width" && live->paramText("29",0) == "-inf dB" &&
               live->paramValueFromText("30","-inf dB").normalized == 0., "new Reverb uses Live ranges and silence");
     }
+    {
+        const auto phaser = load("org.adidaw.builtin.phaser-flanger");
+        const auto *notches = phaser->findParam("2");
+        const auto *rate = phaser->findParam("8");
+        const auto *feedback = phaser->findParam("20");
+        const auto *offset = phaser->findParam("31");
+        const auto *warmth = phaser->findParam("29");
+        check(notches && notches->maxReal == 42 && rate && rate->maxReal == 40 &&
+              feedback && feedback->maxReal == 99 && warmth && warmth->maxReal == 100 &&
+              offset && offset->name == "LFO 1 Offset" && offset->maxReal == 360,
+              "Phaser-Flanger exposes Live's notches, rate, feedback, LFO offset and Warmth ranges");
+
+        Payload old = Payload::object();
+        old["version"] = 1;
+        old["uid"] = "org.adidaw.builtin.phaser-flanger";
+        old["params"] = {{"2", 1.}, {"8", 1.}, {"20", 1.}, {"29", .5}};
+        old["real"] = {{"2", 8.}, {"8", 20.}, {"20", 95.}, {"29", 50.}};
+        old["units"] = {{"2", ""}, {"8", "Hz"}, {"20", "%"}, {"29", "%"}};
+        const auto restored = load("org.adidaw.builtin.phaser-flanger");
+        check(restored->loadState("state", Payload::to_cbor(old)) &&
+              std::abs(restored->getParam("2").real - 8.) < .001 &&
+              std::abs(restored->getParam("8").real - 20.) < .001 &&
+              std::abs(restored->getParam("20").real - 95.) < .001 &&
+              std::abs(restored->getParam("29").real - 50.) < .001 &&
+              restored->getParam("31").real == 0,
+              "old Phaser-Flanger state keeps its ranges and defaults the newly exposed LFO Offset");
+    }
     auto instance=load("org.adidaw.builtin.utility");
     const auto roundTrip = [&](const char* id, double position, const char* text) {
         const auto parsed = instance->paramValueFromText(id,text);

@@ -870,6 +870,7 @@ int main() {
         checkReopenedBuiltin("vocoder", {{12, 0, 4, .25, 1., true}, {25, -60, 0, .15, 1.}}, 2);
         checkReopenedBuiltin("overdrive", {{1, 50, 12000, .2, 1.}, {2, .1, 6, .15, 1.}}, 2);
         checkReopenedBuiltin("echo", {{13, -24, 24, .2, 1.}, {15, 0, 95, .15, 1.}, {24, .01, 20, .25, 1.}}, 2);
+        checkReopenedBuiltin("phaser-flanger", {{2, 1., 8., .5, 1.}}, 2);
         testLegacySteppedDeviceLanes();
         checkReopenedBuiltin("eq-eight", {{4, -15, 15, .15, .85}});
         testDeviceActivator();

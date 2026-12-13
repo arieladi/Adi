@@ -28,6 +28,36 @@ inline constexpr Control phaserFlangerControls[] = {
     {"29", {899, 726, 87, 238}, Style::Knob, "Warmth"},
 };
 
+inline constexpr Control phaserFlangerOpened[] = {
+    {"1", {20, 20, 250, 70}, Style::Choices},
+    {"11", {290, 20, 180, 70}, Style::Choices, {}, phaserStereoChoices},
+    {"10", {490, 20, 200, 70}, Style::Menu, "Wave"},
+    {"26", {710, 40, 100, 55}, Style::Switch, "Safe Bass"},
+    {"27", {820, 20, 160, 180}, Style::Knob, "Safe Bass"},
+    {"3", {20, 220, 180, 200}, Style::Main},
+    {"2", {210, 220, 120, 200}, Style::Knob, "Notches"},
+    {"4", {340, 220, 120, 200}, Style::Knob, "Spread"},
+    {"5", {470, 220, 120, 200}, Style::Knob, "Blend"},
+    {"19", {600, 220, 120, 200}, Style::Mod, "Amount"},
+    {"20", {730, 220, 120, 200}, Style::Knob, "Feedback"},
+    {"21", {860, 250, 120, 60}, Style::Switch, "Invert"},
+    {"8", {20, 440, 150, 200}, Style::Mod, "Rate"},
+    {"7", {180, 470, 100, 60}, Style::Switch, "Sync"},
+    {"lfo1-offset", {300, 440, 150, 200}, Style::Mod, "Offset"},
+    {"12", {470, 440, 150, 200}, Style::Mod, "Phase / Spin"},
+    {"14", {640, 440, 150, 200}, Style::Mod, "Duty"},
+    {"29", {810, 440, 150, 200}, Style::Knob, "Warmth"},
+    {"15", {20, 660, 150, 200}, Style::Mod, "LFO 2 Mix"},
+    {"lfo2-rate", {190, 660, 150, 200}, Style::Mod, "LFO 2 Rate"},
+    {"16", {360, 690, 100, 60}, Style::Switch, "Sync 2"},
+    {"23", {480, 660, 140, 200}, Style::Mod, "Env"},
+    {"22", {640, 690, 100, 60}, Style::Switch, "Env Fol"},
+    {"24", {750, 660, 110, 200}, Style::Mod, "Attack"},
+    {"25", {870, 660, 110, 200}, Style::Mod, "Release"},
+    {"28", {20, 880, 150, 110}, Style::Knob, "Output"},
+    {"30", {190, 880, 150, 110}, Style::Knob, "Dry / Wet"},
+};
+
 inline int phaserMode(const DevicePanelData &data) noexcept {
     return static_cast<int>(std::round(2. * value(data, "1")));
 }
@@ -37,13 +67,22 @@ inline std::string_view phaserControl(std::string_view id, const DevicePanelData
     if (id == "3" && phaserMode(data) != 0) return "6";
     if (id == "8" && value(data, "7") >= .5) return "9";
     if (id == "12" && value(data, "11") >= .5) return "13";
+    if (id == "lfo2-rate") return value(data, "16") >= .5 ? "18" : "17";
+    if (id == "lfo1-offset") return "31";
     return id;
 }
 
 inline bool phaserControlEnabled(std::string_view id, const DevicePanelData &data,
                                  const Selection &) noexcept {
     if (id == "2") return phaserMode(data) == 0;
+    if (id == "4" || id == "5") return phaserMode(data) == 0;
+    if (id == "20" || id == "21") return phaserMode(data) != 2;
     if (id == "23") return value(data, "22", 1.) >= .5;
+    if (id == "12") {
+        const bool spin = value(data, "11") >= .5;
+        const int wave = static_cast<int>(std::round(9. * value(data, "10")));
+        return !spin || wave < 8;
+    }
     return true;
 }
 
@@ -61,12 +100,12 @@ inline void phaserResponse(const DevicePanelData &data, const Selection &, doubl
     if (response.empty()) return;
     const double rate = std::isfinite(sampleRate) && sampleRate >= 100. ? sampleRate : 48000.;
     const int mode = phaserMode(data);
-    const auto stages = static_cast<int>(std::clamp(std::round(1. + 7. * value(data, "2", 1. / 7.)), 1., 8.));
+    const auto stages = static_cast<int>(std::clamp(std::round(1. + 41. * value(data, "2", 1. / 41.)), 1., 42.));
     const double centre = std::clamp(70. * std::pow(18500. / 70.,
         value(data, "3", std::log(400. / 70.) / std::log(18500. / 70.))), 20., 18000.);
     const double spread = value(data, "4", .3515625);
     const double quality = .5 + 4. * spread;
-    std::array<AllPass, 8> filters{};
+    std::array<AllPass, 42> filters{};
     if (mode == 0) {
         for (int stage = 0; stage < stages; ++stage) {
             const double offset = static_cast<double>(stage) - static_cast<double>(stages - 1) * .5;
@@ -83,7 +122,7 @@ inline void phaserResponse(const DevicePanelData &data, const Selection &, doubl
                                     1., .3 * rate + 2.);
     const double whole = std::floor(delay);
     const double fraction = delay - whole;
-    const double fb = std::min(.95, .99 * value(data, "20")) * (value(data, "21") >= .5 ? -1. : 1.);
+    const double fb = mode == 2 ? 0. : .99 * value(data, "20") * (value(data, "21") >= .5 ? -1. : 1.);
     const double mix = value(data, "30", 1.);
     const double warmth = value(data, "29");
     const double dbGain = std::clamp(-60. + 66. * value(data, "28", 60. / 66.), -60., 12.);
@@ -121,8 +160,8 @@ inline constexpr Profile phaserFlanger{
     .uid = "org.adidaw.builtin.phaser-flanger",
     .face = {.width = 465, .controls = phaserFlangerControls, .graph = {24, 607, 592, 349},
              .meter = {26, 73, 28, 402}},
+    .opened = {.width = 1000, .controls = phaserFlangerOpened, .complete = true},
     .resolve = phaserControl,
-    .existingOpenedView = true,
     .enabled = phaserControlEnabled,
     .tint = phaserTint,
     .curveSamples = phaserResponse,

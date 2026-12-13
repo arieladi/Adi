@@ -14,6 +14,7 @@ constexpr BuiltinRange overdriveRanges[]{{1,1,0.9268007335273929,0}, {2,2,0.9098
 // Input and Feedback are linear. LfoRate keeps its log floor at .01 Hz,
 // so its positions scale by log(20/.01) / log(40/.01).
 constexpr BuiltinRange echoRanges[]{{13,13,48./139.,76./139.}, {15,15,95./150.,0.}, {24,24,0.9164283780978891,0.}};
+constexpr BuiltinRange phaserFlangerRanges[]{{2, 2, 7. / 41., 0.}};
 #if ADI_WITH_PD
 constexpr bool ready=true;
 #else
@@ -36,7 +37,8 @@ constexpr std::array<BuiltinInfo,21> entries={{
  {"org.adidaw.builtin.multiband-dynamics","Multiband Dynamics","Audio Effects","Dynamics",4,ready,false},
  {.uid="org.adidaw.builtin.overdrive",.name="Overdrive",.category="Audio Effects",.group="Drive & Color",
   .inputs=2,.available=ready,.oldRanges=overdriveRanges},
- {"org.adidaw.builtin.phaser-flanger","Phaser-Flanger","Audio Effects","Pitch & Modulation",2,ready,false},
+ {.uid="org.adidaw.builtin.phaser-flanger",.name="Phaser-Flanger",.category="Audio Effects",
+  .group="Pitch & Modulation",.inputs=2,.available=ready,.oldRanges=phaserFlangerRanges},
  {"org.adidaw.builtin.redux","Redux","Audio Effects","Drive & Color",2,ready,false},
  {.uid="org.adidaw.builtin.resonators",.name="Resonators",.category="Audio Effects",.group="Reverb & Resonance",
   .inputs=2,.available=ready,.oldRanges=resonatorsRanges},
