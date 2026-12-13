@@ -40,6 +40,28 @@ std::unique_ptr<NativePdDevice> nativeFor(const BuiltinInfo& info) {
     }
     return makeNativePdDevice(builtinCanvas(info.uid), info.inputs, 2);
 }
+// Keep v1 wire positions (including envelopes and macro endpoints) in
+// their original domains. Only the two coupled band edges need translating
+// on the way to the DSP, after both lanes have been evaluated.
+void reverbV1(std::vector<PdParamDecl>& params) {
+    auto& low = params.at(1);
+    low.name = "LowCut"; low.max = 2000; low.def = 100;
+    auto& high = params.at(3);
+    high.name = "HighCut"; high.min = 1000; high.max = 20000; high.def = 12000;
+    high.curve = PdCurve::Log; high.unit = "Hz";
+    params.at(15).min = .5; params.at(15).max = 2;
+    params.at(21).min = 10; params.at(21).max = 400;
+    params.at(22).max = 20;
+    params.at(28).min = params.at(29).min = -60;
+}
+// A disabled edge may lie on the wrong side of the active one. Keep
+// the audible cutoff fixed even when Width hits either end of its range.
+std::pair<double,double> reverbBand(double low, double high, bool lowOn, bool highOn) {
+    const double width = std::clamp(std::log2(high / low), .1, 10.);
+    const double spread = std::exp2(.5 * width);
+    const double centre = highOn && !lowOn ? high / spread : low * spread;
+    return {centre, width};
+}
 bool echoNoteTime(const BuiltinInfo& info, const PdParamDecl& declaration) noexcept {
     return info.uid == "org.adidaw.builtin.echo" && declaration.unit == "qn";
 }
@@ -276,6 +298,8 @@ public:
             declarations_.params.at(37).items.at(4) = "BP";
         }
         identity_={reference.format,reference.uid,reference.name,reference.vendor,reference.version};
+        legacyReverb_ = info.uid == "org.adidaw.builtin.reverb" && reference.version == "1";
+        if (legacyReverb_) reverbV1(declarations_.params);
         targets_=std::make_unique<std::atomic<float>[]>(declarations_.params.size());
         edits_=std::make_unique<std::atomic<std::uint64_t>[]>(declarations_.params.size());
         appliedEdits_.assign(declarations_.params.size(),0);
@@ -395,6 +419,8 @@ public:
             if (declaration.id == 1) return formatReduxRate(real);
             if (declaration.id == 3) return formatReduxBits(real);
         }
+        if (info_.uid == "org.adidaw.builtin.reverb" && (id == "29" || id == "30") && real <= -120)
+            return "-inf dB";
         if (echoNoteTime(info_, declaration)) {
             if (auto division = echoNoteFraction(real); !division.empty())
                 return division;
@@ -485,6 +511,8 @@ public:
                 return {true, parsed ? std::optional{normalized(declaration, *parsed)} : std::nullopt};
             }
         }
+        if (info_.uid == "org.adidaw.builtin.reverb" && declaration.min == -120 &&
+            (id == "29" || id == "30") && (text == "-inf" || text == "-inf dB")) return {true, 0.};
         const auto value = echoNoteTime(info_, declaration) ? echoNoteNumber(text)
                                                            : parameterNumber(text, declaration.unit);
         return {true, value ? std::optional{normalized(declaration, *value)} : std::nullopt};
@@ -649,7 +677,25 @@ public:
             }
             // DF-E37 (c): the real value is preferred, clamped and turned back
             // into a position; a bad known value refuses the whole state.
-            if(!builtin_values::read(value,declarations_.params,pending))return false;
+            if (info_.uid == "org.adidaw.builtin.reverb" && !legacyReverb_ && value.value("parameterVersion",1) == 1) {
+                auto old = declarations_.params;
+                reverbV1(old);
+                if (!builtin_values::read(value,old,pending)) return false;
+                double low = 100, high = 12000;
+                bool lowOn = true, highOn = false;
+                for (auto& [i,position] : pending) {
+                    const auto real = natural(old[i], position);
+                    if (i == 0) lowOn = real >= .5;
+                    if (i == 2) highOn = real >= .5;
+                    if (i == 1) low = real;
+                    if (i == 3) high = real;
+                    position = static_cast<float>(normalized(declarations_.params[i], real));
+                }
+                const auto [centre,width] = reverbBand(low,high,lowOn,highOn);
+                std::erase_if(pending, [](const auto& item) { return item.first == 1 || item.first == 3; });
+                pending.emplace_back(1,static_cast<float>(normalized(declarations_.params[1],centre)));
+                pending.emplace_back(3,static_cast<float>(normalized(declarations_.params[3],width)));
+            } else if(!builtin_values::read(value,declarations_.params,pending))return false;
             // DF-E57: a parameter the state set (by its position or by its
             // real value) keeps that value; every one it did not set returns
             // to its default, for every built-in: a newer version's added
@@ -723,6 +769,14 @@ private:
     }
     /// The value in force plus any modulation offset, through the declaration's curve.
     void send(std::size_t i)noexcept {
+        if (legacyReverb_ && i < 4) {
+            const auto position = [this](std::size_t j) { return std::clamp(current_[j]+offset_[j],0.,1.); };
+            const auto [centre,width] = reverbBand(natural(declarations_.params[1],position(1)),
+                natural(declarations_.params[3],position(3)),position(0)>=.5,position(2)>=.5);
+            native_->sendParameter(2,static_cast<float>(centre));
+            native_->sendParameter(4,static_cast<float>(width));
+            if (i == 1 || i == 3) return;
+        }
         const double value=std::clamp(current_[i]+offset_[i],0.0,1.0);
         if (legacyAutoFilter_) {
             const auto& declaration = declarations_.params[i];
@@ -752,6 +806,7 @@ private:
     bool legacyAutoFilter_ = false;
     const BuiltinInfo& info_;DeviceIdentity identity_;PdDeclarations declarations_;
     std::unique_ptr<NativePdDevice> native_;std::vector<ParamDescriptor> descriptors_;
+    bool legacyReverb_ = false;
     std::unique_ptr<std::atomic<float>[]> targets_;
     /// DF-E61: per parameter, how many times its stored value has changed
     /// (message side), and the count the audio thread last applied.
