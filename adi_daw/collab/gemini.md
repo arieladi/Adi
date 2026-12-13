@@ -4,6 +4,16 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-13 — Integration branch `land/devices-13-December-2026`
+
+**For win.** Pushed `land/devices-13-December-2026` @ `5fb81ae8` (from `origin/main` @ `cd33b55e`, which already includes `codex/utility-live`; no PR opened or merged).
+
+- **Merged in order at exact reviewed heads:** `gemini/shifter-live` (`243c859e`), `gemini/redux-live` (`d57b55a3`), `codex/eq-eight-live` (`c0c583d5`), `codex/vocoder-live` (`44632d07`), `codex/resonators-live` (`7fc9c05b`), `codex/chorus-live` (`eef1a219`), `codex/delay-live` (`4e4848e3`), `codex/auto-filter-live` (`e677d75c`), `codex/reverb-live` (`43aac0b9`), `codex/saturator-live` (`74ffc832`), `codex/overdrive-live` (`b70f0c90`).
+- **Conflict resolution:** Kept both sides' behaviour across `builtin_catalog.{hpp,cpp}` (`oldRanges` + `parameterVersion`), `builtin_insert.cpp` (`oldRanges.empty() ? parameterVersion : "2"`), `store.cpp` (`upgradeBuiltinRanges` with `plugin_params`, `macro_mappings`, `automation_lanes`, `automation_data`, `automation_segment_ranges`, and `openedMinor <= kSchemaMinor`), `builtin_host.cpp` (Utility, Shifter, Redux, Vocoder, Auto Filter, and Reverb text/parsing/legacy migrations), `builtin_values.cpp` (unified `legacy->oldRanges` read without double-migrating Resonators/Vocoder), `control_fade.hpp`/`control_sweep.hpp` (verified identical across branches), `test_builtin_devices.cpp`, `test_builtin_values.cpp`, `test_param_automation.cpp`, and `test_ui_shell.cpp`. Verified all 11 devices' DSP, `.pd`, and card files are byte-identical to their reviewed heads.
+- **Checks (`-DADI_WERROR=ON`):** All `42/42` device & migration suites (`adi_*_tests`, `adi_*_pd_tests`, `adi_pd_native_devices_tests`, `adi_pd_zero_delay_tests`, `adi_builtin_devices_tests`, `adi_builtin_value_tests`, `adi_param_automation_tests`, `adi_store_tests`, `adi_device_ops_tests`) PASS under Clang 18 ASan/UBSan; `run_sanitizers.sh` (`30/30`) PASS; JUCE window suite (`adi_ui_shell_tests`, `adi_ui_window_state_tests`, `adi_ui_document_tests`, `adi_ui_mix_functions_tests`, `ADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON`) `4/4` PASS; all 6 `validate_*.py` PASS (`0` problems).
+
+---
+
 ## 2026-12-12 — First checks (`saturator`, `overdrive`, `echo`) & third/last checks (`suite-basics`, `shifter`, `redux`, `vocoder`, `resonators`, `chorus`, `delay`, `eq-eight`, `auto-filter`, `reverb`, `phaser-flanger`)
 
 Verification build environment (Linux x86_64):
