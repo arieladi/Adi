@@ -29459,7 +29459,7 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
               std::abs(builtin_card::vocoderBandDrag("64", vocoderData, {}, handles.back().y) - 60. / 72.) < 1.e-6,
           "Vocoder: the last bar controls band 40 and starts at unity below +12 dB");
     const auto barPixel = [&](bool live) {
-        juce::Image graph(juce::Image::ARGB, 400, 100, true);
+        juce::Image graph(juce::Image::ARGB, 400, 100, true, juce::SoftwareImageType{});
         juce::Graphics graphics(graph);
         builtin_card::paintVocoderBands(graphics, graph.getBounds().toFloat(), vocoderData, live);
         return graph.getPixelAt(395, 60);
