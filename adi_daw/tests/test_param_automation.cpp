@@ -479,6 +479,10 @@ void checkReopenedBuiltin(const std::string& name, std::initializer_list<OldPara
         map.bind(3, old.first);
         map.bind(4, old.last);
         map.exec();
+        SQLite::Statement saved(p.store->db(), "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(1,?,?)");
+        saved.bind(1, std::to_string(old.id));
+        saved.bind(2, old.first);
+        saved.exec();
         if (old.stepped) {
             device::ParamDescriptor menu;
             menu.id = std::to_string(old.id);
@@ -513,6 +517,11 @@ void checkReopenedBuiltin(const std::string& name, std::initializer_list<OldPara
             const auto expected = [&](double position) {
                 return device::builtin_values::normalized(target, old.low + position * (old.high - old.low));
             };
+            SQLite::Statement roParam(p.store->db(), "SELECT t.normalized_value,m.normalized_value FROM plugin_params t"
+                                      " JOIN main.plugin_params m USING(device_id,param_id) WHERE t.device_id=1 AND t.param_id=?");
+            roParam.bind(1, std::to_string(old.id));
+            check(roParam.executeStep() && std::abs(roParam.getColumn(0).getDouble() - expected(old.first)) < 1.e-8 &&
+                  roParam.getColumn(1).getDouble() == old.first, name + " read-only open migrates plugin_params only in TEMP");
             SQLite::Statement roMap(p.store->db(), "SELECT range_min, range_max FROM macro_mappings WHERE id=?");
             roMap.bind(1, old.id);
             check(roMap.executeStep() && std::abs(roMap.getColumn(0).getDouble() - expected(old.first)) < 1.e-8 &&
@@ -549,6 +558,10 @@ void checkReopenedBuiltin(const std::string& name, std::initializer_list<OldPara
         }
         const auto label = name + " parameter " + std::to_string(old.id);
         check(same && count >= (old.stepped ? 2 : 3), label + " plays its original curve after two opens");
+        SQLite::Statement saved(p.store->db(), "SELECT normalized_value FROM plugin_params WHERE device_id=1 AND param_id=?");
+        saved.bind(1, std::to_string(old.id));
+        check(saved.executeStep() && std::abs(saved.getColumn(0).getDouble() - expected(old.first)) < 1.e-8,
+              label + " keeps the saved plugin_params value after two opens");
         SQLite::Statement mapping(p.store->db(), "SELECT range_min, range_max, inverted FROM macro_mappings WHERE id=?");
         mapping.bind(1, old.id);
         check(mapping.executeStep() && std::abs(mapping.getColumn(0).getDouble() - expected(old.first)) < 1.e-8 &&

@@ -77,7 +77,7 @@ class PhaserFlanger {
         std::array<std::array<double, 2>, 42> ap{};
         std::array<std::array<double, 2>, 42> apPrev{};
         double phase = 0, phase2 = 0, env = 0, low = 0, warm = 0, feedback = 0, feedbackPrev = 0,
-               randomFrom = 0, randomTo = 0, analog = 0;
+               randomFrom = 0, randomTo = 0, analog = 0, lastLfo = 0, heldLfo = 0;
         std::uint32_t random = 1;
         std::vector<float> ring;
     };
@@ -98,6 +98,9 @@ class PhaserFlanger {
     bool primed_ = false;
     Ramp centerLog_, spread_, blend_, time_, amount_, fb_, envAmt_, lfo2Mix_, duty_, phase_, spin_,
         lfoOffset_, safeBassOn_, safeBassLog_, gain_, warmth_, mix_;
+    int wave_ = 0;
+    bool spinMode_ = false;
+    Ramp lfoFade_, spinWeight_;
     int modeFrom_ = 0, modeTo_ = 0, modePending_ = 0;
     double modeFade_ = 1;
     int notchesFrom_ = 2, notchesTo_ = 2, notchesPending_ = 2;

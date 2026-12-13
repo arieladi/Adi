@@ -358,6 +358,17 @@ void reviewRegressions() {
             check(maxStep < maxAllowed, label);
         };
 
+        for (const int mode : {0, 1, 2}) {
+            const auto modulated = [mode](C &c) {
+                c.set(C::Mode, mode);
+                c.set(C::Time, 8);
+                c.set(C::Amount, 90);
+                c.set(C::Phase, 180);
+                c.set(C::Spin, 35);
+            };
+            measureClick(modulated, [](C &c) { c.set(C::StereoMode, 1); }, "StereoMode Phase->Spin", .03);
+            measureClick(modulated, [](C &c) { c.set(C::Wave, 7); }, "Wave triangle->square", .03);
+        }
         measureClick([](C &c) { c.set(C::Mode, 1); c.set(C::Time, 2.5); c.set(C::Amount, 75); },
                      [](C &c) { c.set(C::Time, 20.0); },
                      "Time 2.5->20 ms (Flanger)", 0.05);

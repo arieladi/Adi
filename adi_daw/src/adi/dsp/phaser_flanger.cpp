@@ -235,16 +235,35 @@ void PhaserFlanger::process(const float *il, const float *ir, float *ol, float *
         std::fill(orr, orr + n, 0.f);
         return;
     }
-    if (n > 0)
-        primed_ = true;
     constexpr double pi = std::numbers::pi;
-    const int wave = static_cast<int>(std::round(p_[Wave]));
+    const int requestedWave = static_cast<int>(std::round(p_[Wave]));
+    const bool requestedSpin = p_[StereoMode] >= .5;
+    if (!primed_) {
+        wave_ = requestedWave;
+        spinMode_ = requestedSpin;
+        lfoFade_.snap(1.);
+        spinWeight_.snap(spinMode_ && wave_ < 8 ? 1. : 0.);
+        primed_ = n > 0;
+    }
     const double hz = p_[Sync] >= .5 ? bpm_ / (60 * p_[Beats]) : p_[Rate],
                  hz2 = p_[Sync2] >= .5 ? bpm_ / (60 * p_[Beats2]) : p_[Rate2];
     const double steadyHp = 1 - std::exp(-2 * pi * p_[SafeBass] / rate_);
     const double fadeStep = 1. / static_cast<double>(std::max<std::size_t>(1, rampSamples_));
     const double maxDelay = static_cast<double>(lane_[0].ring.size() - 3);
     for (std::size_t i = 0; i < n; ++i) {
+        // Hold the outgoing modulation for the fade. Wait for the current
+        // pair of taps to finish before starting another switch.
+        if (!lfoFade_.left && (requestedWave != wave_ || requestedSpin != spinMode_)) {
+            for (auto &l : lane_)
+                l.heldLfo = l.lastLfo;
+            wave_ = requestedWave;
+            spinMode_ = requestedSpin;
+            spinWeight_.retarget(spinMode_ && wave_ < 8 ? 1. : 0., rampSamples_, true);
+            lfoFade_.snap(0.);
+            lfoFade_.retarget(1., rampSamples_, true);
+        }
+        const int wave = wave_;
+        const double spinWeight = spinWeight_.next(), lfoFade = lfoFade_.next();
         const double center = centerLog_.left > 0 ? std::exp(centerLog_.next()) : p_[Center];
         const double spread = spread_.next();
         const double blend = blend_.next();
@@ -292,7 +311,7 @@ void PhaserFlanger::process(const float *il, const float *ir, float *ol, float *
         for (std::size_t c = 0; c < 2; ++c) {
             auto &l = lane_[c];
             l.phase += hz / rate_ *
-                       (c == 1 && p_[StereoMode] >= .5 && wave < 8 ? 1 + spinPct / 100 : 1);
+                       (c == 1 ? 1 + spinWeight * spinPct / 100 : 1);
             if (l.phase >= 1) {
                 l.phase -= std::floor(l.phase);
                 l.randomFrom = l.randomTo;
@@ -303,7 +322,7 @@ void PhaserFlanger::process(const float *il, const float *ir, float *ol, float *
             }
             l.phase2 += hz2 / rate_;
             l.phase2 -= std::floor(l.phase2);
-            double phase = l.phase + (c == 1 && p_[StereoMode] < .5 ? phaseDeg / 360 : 0);
+            double phase = l.phase + (c == 1 && !spinMode_ ? phaseDeg / 360 : 0);
             phase -= std::floor(phase);
             if (wave < 8) {
                 const double duty = .5 + dutyParam * .0049;
@@ -334,11 +353,17 @@ void PhaserFlanger::process(const float *il, const float *ir, float *ol, float *
                 mod = l.randomFrom + (l.randomTo - l.randomFrom) * phase;
             if (wave == 9)
                 mod = l.randomTo;
-            mod += (1 - 4 * std::abs(l.phase2 - .5) - mod) * lfo2Mix;
+            l.lastLfo = mod;
             const double envTarget = std::abs(in[c]),
                          ms = envTarget > l.env ? p_[Attack] : p_[Release];
             l.env = clean(l.env + (envTarget - l.env) * (1 - std::exp(-1000 / (rate_ * ms))));
-            mod = std::clamp(mod * amount + l.env * envAmt, -1., 1.);
+            const auto modulation = [&](double v) {
+                v += (1 - 4 * std::abs(l.phase2 - .5) - v) * lfo2Mix;
+                return std::clamp(v * amount + l.env * envAmt, -1., 1.);
+            };
+            const double next = modulation(mod);
+            const double prior = lfoFade < 1 ? modulation(l.heldLfo) : next;
+            mod = prior + (next - prior) * lfoFade;
             l.low = clean(l.low + hp * (in[c] - l.low));
             const double bass = safeBassOn * l.low, x = in[c] - bass;
 
@@ -351,17 +376,18 @@ void PhaserFlanger::process(const float *il, const float *ir, float *ol, float *
                     wetPhaser = prev + (wetPhaser - prev) * nFade;
                 }
             }
-            if (needFlanger) {
-                const double d = std::clamp(
-                    timeMs * (1 - .9 * (mod + amount) * .5) * rate_ / 1000, 2., maxDelay);
-                wetFlanger = readDelay(l.ring, write_, d);
-            }
-            if (needDoubler) {
-                // Doubler: its own short, bipolarly modulated delay. It has no
-                // feedback path and no all-pass/notch section.
-                const double d = std::clamp(timeMs * (1 + .8 * mod) * rate_ / 1000, 2., maxDelay);
-                wetDoubler = readDelay(l.ring, write_, d);
-            }
+            // Fade between reads rather than sweeping through intervening samples.
+            const auto tap = [&](bool doubler) {
+                const auto at = [&](double v) {
+                    const double factor = doubler ? 1 + .8 * v : 1 - .9 * (v + amount) * .5;
+                    return readDelay(l.ring, write_, std::clamp(timeMs * factor * rate_ / 1000, 2., maxDelay));
+                };
+                return lfoFade < 1 ? at(prior) * (1 - lfoFade) + at(next) * lfoFade : at(next);
+            };
+            if (needFlanger)
+                wetFlanger = tap(false);
+            if (needDoubler)
+                wetDoubler = tap(true);
             const auto modeWet = [&](int m) noexcept -> double {
                 return m == 0 ? wetPhaser : (m == 1 ? wetFlanger : wetDoubler);
             };
