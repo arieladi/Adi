@@ -80,12 +80,22 @@ class Resonators {
         std::size_t write = 0;
         double lowpass = 0;
     };
+    struct Controls {
+        double delay = 100, g = 0, alpha = 1, gain = 1;
+    };
     struct Voice {
         std::array<Lane, 2> lanes;
-        double delay = 100, g = 0, alpha = 1, gain = 1, hz = 440, seconds = 2;
-        bool enabled = true;
+        Controls current, target;
+        double hz = 440, seconds = 2;
     };
     void update() noexcept;
+    void advanceRamp() noexcept;
+    Biquad filterTarget_{};
+    double gain_ = 1, gainTarget_ = 1, width_ = 1, widthTarget_ = 1;
+    double mix_ = 0, filter_ = 0, mixTarget_ = 0, filterMixTarget_ = 0;
+    std::array<Biquad, 2> previousInput_{};
+    int rampLeft_ = 0, rampLength_ = 1;
+    bool started_ = false;
     double sample(Voice &, Lane &, double) noexcept;
     std::array<double, Count> p_{};
     std::array<double, 5> tuningHz_{};

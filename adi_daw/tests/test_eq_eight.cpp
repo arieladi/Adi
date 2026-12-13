@@ -89,6 +89,10 @@ double liveDefault(int id) {
     default: return .70710678;
     }
 }
+bool transparent(C& eq, const std::vector<float>& x) {
+    const auto y = render(eq, x);
+    return eq.latency() == 64 && std::equal(y.begin()+64, y.end(), x.begin());
+}
 void liveDefaults() {
     C eq;
     int wrong = 0;
@@ -101,13 +105,91 @@ void liveDefaults() {
     auto x = tone(1000, .1);
     C fresh;
     fresh.prepare(48000);
-    check(render(fresh, x) == x, "Live's default curve (all gains 0 dB) is bit-exact unity");
+    check(transparent(fresh, x), "Live's default curve (all gains 0 dB) is bit-exact unity");
+}
+void rapidModes() {
+    C eq;
+    band(eq, 0, C::Peak, 220, 6);
+    eq.set(C::Audition, 1);
+    eq.prepare(48000);
+    auto x = tone(220, .5);
+    std::vector<float> l(x.size()), r(x.size()), zero(x.size());
+    eq.process(x.data(), zero.data(), l.data(), r.data(), 12000);
+    for (std::size_t block=0; block<12; ++block) {
+        eq.set(C::Mode, block % 2 == 0 ? 2 : 0);
+        const auto offset = 12000 + 64 * block;
+        eq.process(x.data()+offset, zero.data(), l.data()+offset, r.data()+offset, 64);
+    }
+    double step = 0;
+    for (std::size_t i=12000; i<12768; ++i)
+        step = std::max(step, std::abs(double(r[i])-r[i-1]));
+    check(step < .025, "repeated Mode edits keep the active crossfade continuous");
+}
+void liveEdits() {
+    for (int quality : {0, 1}) {
+        for (const auto control : {static_cast<C::Param>(3), C::Audition, C::Scale, C::Mode, C::HiQuality}) {
+            C eq;
+            eq.set(C::HiQuality, quality);
+            band(eq, 0, C::Peak, 220, control == C::Scale ? 12 : control == C::Audition ? 0 : 6);
+            if (control == C::Mode) eq.set(C::Audition, 1);
+            eq.prepare(48000);
+            const auto x = tone(220, .5);
+            std::vector<float> l(x.size()), r(x.size()), zero(x.size());
+            const auto run = [&](std::size_t at, std::size_t count) {
+                eq.process(x.data()+at, zero.data()+at, l.data()+at, r.data()+at, count);
+            };
+            run(0, 12055);
+            const double target = control == C::HiQuality ? 1-quality : control == C::Mode ? 2 :
+                                  control == C::Audition ? 1 : 0;
+            eq.set(control, target);
+            run(12055, 2400);
+            const bool stable = eq.latency() == 64;
+            eq.set(control, control == 3 ? .1 : control == C::Scale ? 100 : control == C::HiQuality ? quality : 0);
+            run(14455, 2400);
+            double step = 0;
+            for (std::size_t i=12055; i<16855; ++i)
+                step = std::max({step, std::abs(double(l[i])-l[i-1]), std::abs(double(r[i])-r[i-1])});
+            std::printf("HQ %d control %d max step %.6f\n", quality, int(control), step);
+            check(stable && eq.latency() == 64 && step < (control == C::Scale ? .075 : .045),
+                  "live edit keeps latency constant and avoids a discontinuity");
+        }
+    }
+}
+void stackedCutoffs() {
+    for (int quality : {0, 1}) {
+        C eq;
+        eq.set(C::HiQuality, quality);
+        for (int i = 0; i < 8; ++i)
+            band(eq, i, C::HighCut48, 1000, 0, 18);
+        eq.prepare(48000);
+        const auto out = render(eq, tone(1000, .5));
+        check(std::all_of(out.begin(), out.end(), [](float v) { return std::isfinite(v); }),
+              "stacked resonances cannot overflow the float output");
+    }
+}
+void highQualityResponse() {
+    auto db = [](C::Type type, double centre, double gain, double q, double hz) {
+        C eq;
+        eq.set(C::AdaptiveQ, 0);
+        eq.set(C::HiQuality, 1);
+        band(eq, 0, type, centre, gain, q);
+        eq.prepare(48000);
+        const double result = 20 * std::log10(bin(render(eq, tone(hz, .1)), hz) / .1);
+        std::printf("HQ type %d at %.0f Hz: %.3f dB\n", int(type), hz, result);
+        return result;
+    };
+    check(db(C::Notch, 18000, 0, 4, 18000) < -95, "18 kHz notch rejects its image");
+    check(db(C::LowCut48, 16000, 0, .70710678, 1000) < -100, "HQ low cut rejects the deep stopband");
+    check(db(C::LowCut48, 16000, 0, .70710678, 12000) < -22, "HQ low cut preserves its skirt");
+    for (double gain : {-12., 12.})
+        check(std::abs(db(C::Peak, 18000, gain, 2, 18000) - gain) < .05, "HQ peak centre gain");
+    check(db(C::HighShelf, 16000, 12, .70710678, 22000) > 9., "HQ keeps the upper shelf");
 }
 void measurements() {
     auto x = tone(1000, .1);
     C flat;
     flat.prepare(48000);
-    check(render(flat, x) == x, "zero-gain EQ is bit-exact unity");
+    check(transparent(flat, x), "zero-gain EQ is bit-exact unity");
     C peak;
     peak.set(C::AdaptiveQ, 0);
     band(peak, 0, C::Peak, 1000, 6);
@@ -122,7 +204,7 @@ void measurements() {
           "identical bands sum in dB");
     peak.set(C::Scale, 0);
     peak.prepare(48000);
-    check(render(peak, x) == x, "Scale zero neutralises gain bands");
+    check(transparent(peak, x), "Scale zero neutralises gain bands");
     auto magnitude = [&](int type, double hz) {
         C c;
         c.set(C::AdaptiveQ, 0);
@@ -172,18 +254,84 @@ void measurements() {
     adapt.set(C::AdaptiveQ, 1);
     adapt.prepare(48000);
     check(bin(render(adapt, tone(1500, .1)), 1500) < wide, "Adaptive Q tightens boosted peak");
-    C controls;controls.set(C::AdaptiveQ,0);band(controls,0,C::Peak,1000,6);band(controls,1,C::Peak,1000,6);controls.set(C::Audition,1);controls.prepare(48000);
-    check(std::abs(bin(render(controls,x),1000)-.1*std::pow(10.,6./20))<1e-5,"audition excludes other bands");
-    controls.set(static_cast<C::Param>(0),0);controls.prepare(48000);check(render(controls,x)==x,"disabled audition band leaves dry signal");
-    controls.set(C::Output,-6);controls.prepare(48000);check(std::abs(bin(render(controls,x),1000)-.1*std::pow(10.,-6./20))<1e-5,"global output gain applies independently");
+    C controls;
+    controls.set(C::AdaptiveQ, 0);
+    band(controls, 0, C::Notch, 1000, 6);
+    band(controls, 1, C::Peak, 1000, 6);
+    controls.set(C::Audition, 1);
+    controls.prepare(48000);
+    check(std::abs(bin(render(controls, x), 1000) - .1) < 1e-5,
+          "audition passes the selected centre even for a notch");
+    check(bin(render(controls, tone(100, .1)), 100) < .02 &&
+              bin(render(controls, tone(10000, .1)), 10000) < .02,
+          "audition suppresses frequencies on both sides");
+    controls.set(C::Mode, 1);
+    controls.set(C::Edit, 1);
+    band(controls, 0, C::HighCut12, 2000, 0, .70710678, 1);
+    controls.prepare(48000);
+    const auto editB = tone(2000, .1);
+    controls.process(editB.data(), editB.data(), l.data(), r.data(), editB.size());
+    check(bin(l, 2000) == 0 && std::abs(bin(r, 2000) - .1) < 1e-5,
+          "L/R auditions the edited right channel alone");
+    controls.set(C::Edit, 0);
+    controls.prepare(48000);
+    controls.process(x.data(), x.data(), l.data(), r.data(), x.size());
+    check(bin(r, 1000) == 0 && bin(l, 1000) > .099, "L/R can solo the left channel");
+    controls.set(C::Mode, 2);
+    controls.set(C::Edit, 1);
+    controls.prepare(48000);
+    controls.process(editB.data(), editB.data(), l.data(), r.data(), editB.size());
+    check(bin(l, 2000) == 0 && bin(r, 2000) == 0, "Side audition rejects pure Mid");
+    controls.process(x.data(), anti.data(), l.data(), r.data(), x.size());
+    check(bin(l, 1000) > .01 && l[48001] == -r[48001], "Side audition retains opposite polarity");
+    controls.set(C::Edit, 0);
+    controls.prepare(48000);
+    controls.process(x.data(), anti.data(), l.data(), r.data(), x.size());
+    check(bin(l, 1000) == 0 && bin(r, 1000) == 0, "Mid audition rejects pure Side");
+    controls.set(C::Mode, 0);
+    controls.set(static_cast<C::Param>(0), 0);
+    controls.set(static_cast<C::Param>(5), 0);
+    controls.prepare(48000);
+    check(transparent(controls, x), "disabled audition band leaves dry signal");
+    controls.set(C::Output, -6);
+    controls.prepare(48000);
+    check(std::abs(bin(render(controls, x), 1000) - .1 * std::pow(10., -6. / 20)) < 1e-5,
+          "global output gain applies independently");
+
     C hq;
     hq.set(C::HiQuality, 1);
     hq.prepare(48000);
     std::vector<float> impulse(128);
     impulse[0] = 1;
+    auto expected = impulse;
+    expected[0] = 0;
+    expected[64] = 1;
+    check(hq.latency() == 64 && render(hq, impulse) == expected,
+          "flat HQ is exactly the reported delay with no pre-echo");
+    check(transparent(hq, tone(20000, .1)), "flat HQ preserves the top end");
+    band(hq, 0, C::Peak, 1000, 6);
+    hq.prepare(48000);
     auto delayed = render(hq, impulse);
     const auto at = std::max_element(delayed.begin(), delayed.end()) - delayed.begin();
-    check(at == hq.latency() && at == 16, "2x FIR latency matches actual impulse peak");
+    check(at == hq.latency() && at == 64, "non-flat HQ impulse aligns with the reported delay");
+    check(std::abs(bin(render(hq, x), 1000) - .1 * std::pow(10., 6. / 20)) < .0002,
+          "active HQ still applies the requested centre boost");
+    hq.set(C::Scale, 0);
+    (void)render(hq, x);
+    check(hq.latency() == 64 && transparent(hq, impulse),
+          "settled flat HQ is transparent");
+    band(hq, 0, C::LowCut12, 1000);
+    check(hq.latency() == 64, "a cut does not change HQ latency");
+    C toggled;
+    band(toggled, 0, C::Peak, 1000, 6);
+    toggled.prepare(48000);
+    (void)render(toggled, x);
+    toggled.set(C::Scale, 0);
+    toggled.set(C::HiQuality, 1);
+    (void)render(toggled, x);
+    check(transparent(toggled, impulse), "entering flat HQ settles to unity");
+    toggled.set(C::HiQuality, 0);
+    check(transparent(toggled, impulse), "leaving flat HQ does not replay old native filter history");
     for (int quality : {0, 1}) {
         C base;
         band(base, 0, C::Peak, 1200, 9);
@@ -215,7 +363,11 @@ void measurements() {
 }
 } // namespace
 int main() {
+    stackedCutoffs();
+    highQualityResponse();
     liveDefaults();
+    rapidModes();
+    liveEdits();
     measurements();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

@@ -12,6 +12,7 @@
 #include "../src/juce/ui_export_advanced.hpp"
 #include "../src/juce/ui_controls.hpp"
 #include "../src/juce/ui_builtin_cards.hpp"
+#include "../src/juce/builtin_cards/vocoder.hpp"
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
@@ -4851,6 +4852,204 @@ void echoReadouts(AppCommands &commands, const std::filesystem::path &dir) {
         }
         check(independent, "SC-505: adjacent Character readouts stay in their own compact columns");
     }
+#else
+    (void)commands;
+    (void)dir;
+#endif
+}
+
+void shifterCardControls(AppCommands &commands, const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    std::string error;
+    auto document = ProjectDocument::open(dir / "shifter-card.adi", true, device::withBuiltinDevices(), error);
+    check(document && document->insertBuiltin("org.adidaw.builtin.shifter", 4, {}), "SC-512: a real Pd Shifter");
+    if (!document) return;
+    const auto published = document->parameterFeed().current();
+    if (!published || published->empty()) return;
+    const auto deviceId = published->front().id;
+    const auto *profile = builtin_card::profileFor("org.adidaw.builtin.shifter");
+    UiPeerRoot peer;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "shifter-card");
+    peer.setSize(1600, 900);
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    root.setBounds(peer.getLocalBounds());
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+        document->setParameterDemand(owner, ids);
+    };
+    check(root.setDetailViews(false, true), "SC-512: open Device View");
+    root.resizeDevices(247 + 2 * look::border);
+    root.arrangement.geometry.selection.track = 4;
+    root.publishSelection();
+    const auto refresh = [&] {
+        document->tick(1000);
+        root.frame();
+    };
+    refresh();
+    refresh();
+    if (!profile || root.devices.panels.size() != 1) {
+        check(false, "SC-512: the authored Shifter card is visible");
+        return;
+    }
+    const auto edit = [&](const std::string &id, double value) {
+        const auto snapshot = document->parameterFeed().current();
+        const auto *record = builtin_card::record(snapshot->front(), id);
+        return record && document->parameterGesture(deviceId, id, engine::ParamEventKind::Begin, record->playing) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::Value, value) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::End, value);
+    };
+    auto &panel = *root.devices.panels.front();
+    const auto control = [&](std::string_view id) -> ParameterControl * {
+        const auto at = std::find_if(panel.controls.begin(), panel.controls.end(),
+                                     [id](const auto &item) { return item->parameter == id; });
+        return at == panel.controls.end() ? nullptr : at->get();
+    };
+    const auto enabled = [&](std::string_view id) {
+        const auto *item = control(id);
+        return item && item->isEnabled();
+    };
+    // Mode labels match Live 12: Pitch, Freq, Ring (not Frequency).
+    const auto modeSpec = std::find_if(profile->face.controls.begin(), profile->face.controls.end(),
+                                       [](const auto &slot) { return slot.id == "1"; });
+    check(modeSpec != profile->face.controls.end() && modeSpec->choices.size() == 3 &&
+              modeSpec->choices[0] == "Pitch" && modeSpec->choices[1] == "Freq" && modeSpec->choices[2] == "Ring",
+          "SC-512: Shifter mode buttons read Pitch / Freq / Ring");
+    // Default Pitch mode: Window enabled; Spread (Wide off), Tone/Time/Feedback (Delay off),
+    // Env controls (Env off), DriveOn and Drive (not Ring) are all greyed out.
+    check(enabled("2") && enabled("3") && enabled("6") && !enabled("4") && !enabled("12") &&
+              !enabled("9") && !enabled("11") && !enabled("25") && !enabled("26") && !enabled("27") &&
+              !enabled("28") && !enabled("29"),
+          "SC-512: Pitch defaults enable Window and grey out Spread, Delay/Tone, Env, and Drive");
+    // Enabling Wide activates Spread; enabling Delay activates Tone, Time, Feedback.
+    check(edit("5", 1.) && edit("7", 1.), "SC-512: enable Wide and Delay");
+    refresh();
+    check(enabled("4") && enabled("12") && enabled("9") && enabled("11"),
+          "SC-512: enabling Wide and Delay activates Spread, Tone, Time, and Feedback");
+    // Freq mode greys out Window and keeps DriveOn/Drive greyed out; displays curved +/-5 kHz & +/-500 Hz.
+    check(edit("1", .5) && edit("2", 1.) && edit("3", 1.) && edit("23", 1.) && edit("27", 1.),
+          "SC-512: switch to Freq and max Coarse/Fine/LFO/Env");
+    refresh();
+    auto data = document->parameterFeed().current();
+    check(!enabled("6") && !enabled("28") && !enabled("29"),
+          "SC-512: Freq mode greys out Window and Drive");
+    check(profile->sliderText("2", data->front(), {}) == "5.00 kHz" &&
+              profile->sliderText("3", data->front(), {}) == "500.0 Hz" &&
+              profile->sliderText("23", data->front(), {}) == "5.00 kHz" &&
+              profile->sliderText("27", data->front(), {}) == "5.00 kHz",
+          "SC-512: Freq card readouts show 5.00 kHz and 500.0 Hz");
+    // Ring mode keeps Window greyed out, enables DriveOn, greys Drive until DriveOn is enabled;
+    // Coarse at 0 reads 10.0 Hz and at 1 reads 5.00 kHz.
+    check(edit("1", 1.) && edit("2", 0.), "SC-512: switch to Ring and set Coarse to min");
+    refresh();
+    data = document->parameterFeed().current();
+    check(!enabled("6") && enabled("28") && !enabled("29") &&
+              profile->sliderText("2", data->front(), {}) == "10.0 Hz",
+          "SC-512: Ring mode activates DriveOn, keeps Drive greyed while off, shows 10.0 Hz at min");
+    check(edit("28", 1.) && edit("2", 1.), "SC-512: enable Drive and set Ring Coarse to max");
+    refresh();
+    data = document->parameterFeed().current();
+    check(enabled("29") && profile->sliderText("2", data->front(), {}) == "5.00 kHz",
+          "SC-512: Ring Drive activates with DriveOn and Coarse max shows 5.00 kHz");
+    // Unsynced delay time readout increases monotonically as knob goes 0 -> 1.
+    check(edit("9", 0.), "SC-512: set unsynced delay to min");
+    refresh();
+    const double lowMs = juce::String(profile->sliderText("9", document->parameterFeed().current()->front(), {})).getDoubleValue();
+    check(edit("9", 1.), "SC-512: set unsynced delay to max");
+    refresh();
+    const double highMs = juce::String(profile->sliderText("9", document->parameterFeed().current()->front(), {})).getDoubleValue();
+    check(lowMs < 5. && highMs > 900. && highMs > lowMs,
+          "SC-512: unsynced delay card readout increases forward from 1 ms to 1000 ms");
+    // MIDI mode greys out Coarse and Fine.
+    check(edit("31", 1.), "SC-512: enable MIDI pitch mode");
+    refresh();
+    check(!enabled("2") && !enabled("3"), "SC-512: MIDI mode greys out Coarse and Fine");
+#else
+    (void)commands;
+    (void)dir;
+#endif
+}
+
+void reduxCardControls(AppCommands &commands, const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    std::string error;
+    auto document = ProjectDocument::open(dir / "redux-card.adi", true, device::withBuiltinDevices(), error);
+    check(document && document->insertBuiltin("org.adidaw.builtin.redux", 4, {}), "SC-511: a real Pd Redux");
+    if (!document) return;
+    const auto published = document->parameterFeed().current();
+    if (!published || published->empty()) return;
+    const auto deviceId = published->front().id;
+    const auto *profile = builtin_card::profileFor("org.adidaw.builtin.redux");
+    UiPeerRoot peer;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "redux-card");
+    peer.setSize(1600, 900);
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    root.setBounds(peer.getLocalBounds());
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+        document->setParameterDemand(owner, ids);
+    };
+    check(root.setDetailViews(false, true), "SC-511: open Device View");
+    root.resizeDevices(247 + 2 * look::border);
+    root.arrangement.geometry.selection.track = 4;
+    root.publishSelection();
+    const auto refresh = [&] {
+        document->tick(1000);
+        root.frame();
+    };
+    refresh();
+    refresh();
+    if (!profile || root.devices.panels.size() != 1) {
+        check(false, "SC-511: the authored Redux card is visible");
+        return;
+    }
+    const auto edit = [&](const std::string &id, double value) {
+        const auto snapshot = document->parameterFeed().current();
+        const auto *record = builtin_card::record(snapshot->front(), id);
+        return record && document->parameterGesture(deviceId, id, engine::ParamEventKind::Begin, record->playing) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::Value, value) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::End, value);
+    };
+    auto &panel = *root.devices.panels.front();
+    const auto control = [&](std::string_view id) -> ParameterControl * {
+        const auto at = std::find_if(panel.controls.begin(), panel.controls.end(),
+                                     [id](const auto &item) { return item->parameter == id; });
+        return at == panel.controls.end() ? nullptr : at->get();
+    };
+    const auto enabled = [&](std::string_view id) {
+        const auto *item = control(id);
+        return item && item->isEnabled();
+    };
+    auto data = document->parameterFeed().current();
+    // Default Rate = Off and Bits = Off: readouts say "Off"; Jitter/Pre/Post/Octave/Shape/DC Shift greyed out.
+    check(profile->sliderText && profile->sliderText("1", data->front(), {}) == "Off" &&
+              profile->sliderText("3", data->front(), {}) == "Off",
+          "SC-511: Redux defaults show Off for Rate and Bits");
+    check(enabled("1") && enabled("3") && enabled("9") && !enabled("2") && !enabled("5") &&
+              !enabled("6") && !enabled("7") && !enabled("4") && !enabled("8"),
+          "SC-511: Rate Off and Bits Off grey out Jitter, Pre, Post, Octave, Shape, and DC Shift");
+    // Activate Rate (mid-range): Jitter, Pre, Post activate; Octave stays greyed out while Post is off!
+    check(edit("1", .5), "SC-511: activate Redux Rate");
+    refresh();
+    check(enabled("2") && enabled("5") && enabled("6") && !enabled("7"),
+          "SC-511: active Rate enables Jitter/Pre/Post while Octave stays greyed out with Post off");
+    // Turn Post on -> Octave enables; turn Post back off -> Octave greys out again.
+    check(edit("6", 1.), "SC-511: enable Post filter");
+    refresh();
+    check(enabled("7"), "SC-511: enabling Post activates Octave");
+    check(edit("6", 0.), "SC-511: disable Post filter");
+    refresh();
+    check(!enabled("7"), "SC-511: disabling Post greys out Octave");
+    // Activate Bits -> Shape and DC Shift enable; turn Rate back Off -> Jitter/Pre/Post/Octave grey out.
+    check(edit("3", .5) && edit("6", 1.) && edit("1", 1.), "SC-511: activate Bits and return Rate to Off");
+    refresh();
+    check(enabled("4") && enabled("8") && !enabled("2") && !enabled("5") && !enabled("6") && !enabled("7"),
+          "SC-511: active Bits enables Shape/DC Shift; Rate Off greys out downsampler controls including Octave");
 #else
     (void)commands;
     (void)dir;
@@ -29123,12 +29322,45 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
 }
 void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
+    const auto *resonators = builtin_card::profileFor("org.adidaw.builtin.resonators");
+    DevicePanelData notes;
+    notes.records = {{.id = "8", .name = "Note", .playing = 1., .text = {}},
+                     {.id = "13", .name = "Pitch2", .playing = 0., .text = {}},
+                     {.id = "17", .name = "Pitch3", .playing = .25, .text = {}},
+                     {.id = "21", .name = "Pitch4", .playing = .5, .text = {}},
+                     {.id = "25", .name = "Pitch5", .playing = 1., .text = {}}};
+    if (resonators && resonators->sliderText) {
+        const auto note = [&](std::string_view id) { return resonators->sliderText(id, notes, {}); };
+        check(note("8") == "G#5" && note("13") == "G#3" && note("17") == "G#4" &&
+                  note("21") == "G#5" && note("25") == "G#7", "Resonators: II-V show the resulting notes");
+        notes.records.front().playing = 0.;
+        check(note("13") == "C-4", "Resonators: transposition can reach below the root range");
+    } else check(false, "Resonators: note readout installed");
     auto document = ProjectDocument::open(dir / "builtin-panel.adi", true, {}, error);
     check(document != nullptr, "SC-454: a project for the Device View");
     if (!document) return;
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "builtin-panel");
 
+    const auto *chorus = builtin_card::profileFor("org.adidaw.builtin.chorus-ensemble");
+    check(chorus && chorus->enabled, "Chorus-Ensemble has mode-sensitive controls");
+    if (chorus && chorus->enabled) {
+        DevicePanelData modes;
+        modes.records = {{.id="1", .name="Mode", .text={}}, {.id="5", .name="Auto", .text={}}};
+        const auto enabled = [&](const char *id) { return chorus->enabled(id, modes, {}); };
+        for (int mode : {0,1,2}) {
+            modes.records[0].playing = mode / 2.;
+            for (const auto id : {"4","12","13","16"})
+                check(enabled(id) == (mode != 2), "Vibrato disables Width, Feedback, Invert and Mix");
+            for (const auto id : {"8","9"})
+                check(enabled(id) == (mode == 2), "Offset and Shape only apply to Vibrato");
+            for (const auto id : {"5","6","7"})
+                check(enabled(id) == (mode == 0), "Auto, Time and Taps only apply to Chorus");
+        }
+        modes.records[0].playing = 0;
+        modes.records[1].playing = 1;
+        check(!enabled("6"), "Auto still disables manual Chorus time");
+    }
     DevicePanelData hosted;
     hosted.id = 17;
     hosted.name = "Hosted device";
@@ -29146,6 +29378,34 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
     builtin.records.push_back({.id = "frequency", .name = "Frequency", .text = "1.00 kHz"});
     builtin.resolved.entries.push_back({"frequency"});
 
+    {
+        DevicePanelData delay;
+        delay.id = 24;
+        delay.format = "internal";
+        delay.uid = "org.adidaw.builtin.delay";
+        delay.available = true;
+        delay.records = {{.id="5", .name="LeftNotes", .text={}, .shape=panel::Shape::Menu, .stepCount=16},
+                         {.id="6", .name="RightNotes", .text={}, .shape=panel::Shape::Menu, .stepCount=16},
+                         {.id="22", .name="Morph", .text={}}, {.id="21", .name="Wave", .text={}}};
+        for (const auto &r : delay.records) {
+            delay.declared.push_back({r.id,r.name});
+            delay.resolved.entries.push_back({r.id});
+        }
+        DevicePanelView view(root.devices, delay);
+        const std::array<int,8> choices{1,2,3,4,5,6,8,16};
+        for (std::size_t i : {0u,1u}) {
+            const auto &menu = view.controls.at(i)->menu;
+            bool correct = menu.getNumItems() == 8;
+            for (int j=0; j<8; ++j)
+                correct = correct && menu.getItemId(j) == choices[static_cast<std::size_t>(j)];
+            check(correct, "Delay offers Live's eight divisions with their saved IDs");
+        }
+        for (int wave : {5,6,4}) {
+            delay.records.back().playing = wave / 6.;
+            view.present(delay);
+            check(view.controls.at(2)->isEnabled() == (wave == 4), "Delay disables Morph on S&H and Wander");
+        }
+    }
     DevicePanelView panel(root.devices, hosted);
     panel.setSize(170, 180);
     const auto hasConfigure = [&] {
@@ -29165,10 +29425,49 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
     check(panel.controls.size() == 1 && panel.controls.front()->getTitle() == "Frequency" &&
               panel.controls.front()->slider.isVisible(),
           "SC-454: the built-in panel displays its declared control");
+
+    const auto *eq = builtin_card::profileFor(builtin.uid);
+    check(eq && eq->enabled, "EQ Eight: the card enables controls according to the selected filter");
+    if (eq && eq->enabled) {
+        DevicePanelData curve;
+        curve.records.push_back({.id = "2", .name = "Band 1 type", .text = {}});
+        for (int type = 0; type != 8; ++type) {
+            curve.records.front().playing = static_cast<double>(type) / 7.;
+            const bool hasGain = type == 2 || type == 3 || type == 5;
+            check(eq->enabled("band-gain", curve, {}) == hasGain,
+                  "EQ Eight: Gain is enabled only for shelf and bell filters");
+        }
+        curve.records.push_back({.id = "81", .name = "Mode", .playing = .5, .text = {}});
+        curve.records.push_back({.id = "82", .name = "Edit", .playing = 1., .text = {}});
+        curve.records.push_back({.id = "52", .name = "Curve B band 3 type", .playing = 4. / 7., .text = {}});
+        check(!eq->enabled("band-gain", curve, {{{2, 0, 0}}}),
+              "EQ Eight: Gain follows the selected band on curve B");
+    }
+
     DevicePanelView builtinPanel(root.devices, builtin);
     builtinPanel.configure();
     check(!builtinPanel.configuring && !builtinPanel.search.isVisible(),
           "SC-454: direct Configure does not open on the built-in");
+
+    DevicePanelData vocoderData;
+    vocoderData.records.push_back({.id = "12", .name = "Bands", .playing = 1., .text = "40"});
+    auto meters = std::make_shared<device::VocoderMeters>();
+    vocoderData.vocoderMeters = meters;
+    std::array<builtin_card::Handle, 40> handles{};
+    check(builtin_card::vocoderBandHandles(vocoderData, {}, handles) == 40 &&
+              handles.back().yParameter == "64" &&
+              std::abs(builtin_card::vocoderBandDrag("64", vocoderData, {}, handles.back().y) - 60. / 72.) < 1.e-6,
+          "Vocoder: the last bar controls band 40 and starts at unity below +12 dB");
+    const auto barPixel = [&](bool live) {
+        juce::Image graph(juce::Image::ARGB, 400, 100, true);
+        juce::Graphics graphics(graph);
+        builtin_card::paintVocoderBands(graphics, graph.getBounds().toFloat(), vocoderData, live);
+        return graph.getPixelAt(395, 60);
+    };
+    const auto silent = barPixel(true);
+    meters->power[39].store(.1f);
+    check(barPixel(true) != silent && barPixel(false) == silent,
+          "Vocoder: the last meter responds to the live envelope and clears when stopped");
 }
 void chordCombInfo(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -46468,6 +46767,8 @@ int main(int argc, char **argv) {
     trace("timeCommands", [&] { timeCommands(commands, temp.path()); });
     trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });
     trace("echoReadouts", [&] { echoReadouts(commands, temp.path()); });
+    trace("shifterCardControls", [&] { shifterCardControls(commands, temp.path()); });
+    trace("reduxCardControls", [&] { reduxCardControls(commands, temp.path()); });
     trace("oneShotTile", [&] { oneShotTile(commands, temp.path()); });
     trace("rangeSelection", [&] { rangeSelection(commands, temp.path()); });
     trace("playBoundedSelection", [&] { playBoundedSelection(commands, temp.path()); });

@@ -30,15 +30,15 @@ void dsp(Object* x,t_signal** s) {
         x->signals->at(3),static_cast<t_int>(s[0]->s_n)};
     dsp_addv(perform,6,args); x->signals->end();
 }
-void rate(Object* x,t_floatarg v) { x->core->setRate(v); }
-void jitter(Object* x,t_floatarg v) { x->core->setJitter(v); }
-void bits(Object* x,t_floatarg v) { x->core->setBits(v); }
-void shape(Object* x,t_floatarg v) { x->core->setShape(v); }
-void pre(Object* x,t_floatarg v) { x->core->setPre(v); }
-void postFilter(Object* x,t_floatarg v) { x->core->setPost(v); }
-void octave(Object* x,t_floatarg v) { x->core->setOctave(v); }
-void dc(Object* x,t_floatarg v) { x->core->setDcShift(v); }
-void mix(Object* x,t_floatarg v) { x->core->setMix(v); }
+void rate(Object* x,t_floatarg v) { x->core->setRate(static_cast<float>(v)); }
+void jitter(Object* x,t_floatarg v) { x->core->setJitter(static_cast<float>(v)); }
+void bits(Object* x,t_floatarg v) { x->core->setBits(static_cast<float>(v)); }
+void shape(Object* x,t_floatarg v) { x->core->setShape(static_cast<float>(v)); }
+void pre(Object* x,t_floatarg v) { x->core->setPre(static_cast<float>(v)); }
+void postFilter(Object* x,t_floatarg v) { x->core->setPost(static_cast<float>(v)); }
+void octave(Object* x,t_floatarg v) { x->core->setOctave(static_cast<float>(v)); }
+void dc(Object* x,t_floatarg v) { x->core->setDcShift(static_cast<float>(v)); }
+void mix(Object* x,t_floatarg v) { x->core->setMix(static_cast<float>(v)); }
 }
 extern "C" void adi_redux_tilde_setup() {
     klass=class_new(gensym("adi.redux~"),reinterpret_cast<t_newmethod>(create),

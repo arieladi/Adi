@@ -21,6 +21,7 @@
 #include "adi/dsp/shifter.hpp"
 #include "adi/dsp/utility.hpp"
 #include "adi/dsp/vocoder.hpp"
+#include <type_traits>
 #include "adi/engine/graph.hpp"
 #include "adi/engine/mpe_output.hpp"
 #include "adi/pd_builtins/colorcab_sample.hpp"
@@ -242,7 +243,11 @@ template <class Core> using PositionHandler = void (*)(Core&, const engine::Node
 
 template <class Core> class NativeDevice final : public NativePdDevice {
   public:
-    NativeDevice(int inputs, PositionHandler<Core> position) : inputs_(inputs), position_(position) {}
+    NativeDevice(int inputs, PositionHandler<Core> position) : inputs_(inputs), position_(position) {
+        if constexpr (std::is_same_v<Core, dsp::Vocoder>)
+            meters_ = std::make_shared<VocoderMeters>();
+    }
+    std::shared_ptr<const VocoderMeters> vocoderMeters() const noexcept override { return meters_; }
     void prepare(double sampleRate, int maxFrames) override {
         capacity_ = static_cast<std::size_t>(std::max(1, maxFrames));
         for (auto& buffer : buffers_) buffer.assign(capacity_, 0.0f);
@@ -318,8 +323,15 @@ template <class Core> class NativeDevice final : public NativePdDevice {
             }
             done += count;
         }
+        if constexpr (std::is_same_v<Core, dsp::Vocoder>) {
+            for (std::size_t b = 0; b < meters_->power.size(); ++b) {
+                const auto power = std::max(core_.envelope(b), core_.envelope(b, 1));
+                meters_->power[b].store(static_cast<float>(power), std::memory_order_relaxed);
+            }
+        }
     }
   private:
+    std::shared_ptr<VocoderMeters> meters_;
     Core core_;
     int inputs_;
     PositionHandler<Core> position_;

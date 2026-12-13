@@ -4,7 +4,7 @@
 #X obj 20 180 dac~ 1 2;
 #X obj 300 20 adi.param \$0 1 0 9 0 - menu Type LP HP BP Notch Morph DJ Comb Resampling NotchLP Vowel;
 #X msg 300 55 p 0 \$1;
-#X obj 300 100 adi.param \$0 2 0 3 2 - menu Slope 6 12 24 48;
+#X obj 300 100 adi.param \$0 2 0 1 1 - menu Slope 12 24;
 #X msg 300 135 p 1 \$1;
 #X obj 300 180 adi.param \$0 3 20 20000 10000 Hz log Frequency;
 #X msg 300 215 p 2 \$1;
@@ -76,7 +76,7 @@
 #X msg 1050 455 p 35 \$1;
 #X obj 1050 500 adi.param \$0 37 0 1 0 - int SCFilter;
 #X msg 1050 535 p 36 \$1;
-#X obj 1050 580 adi.param \$0 38 0 5 4 - menu SCType LowShelf Peak HighShelf LP BP HP;
+#X obj 1050 580 adi.param \$0 38 0 5 4 - menu SCType LowShelf Peak HighShelf LP Notch HP;
 #X msg 1050 615 p 37 \$1;
 #X obj 1050 660 adi.param \$0 39 30 15000 200 Hz log SCFrequency;
 #X msg 1050 695 p 38 \$1;
