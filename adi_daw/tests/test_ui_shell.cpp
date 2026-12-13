@@ -4504,8 +4504,8 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
 
             // SC-623: Main's name gives Live 12's short menu: Insert Audio, MIDI and Return Track, then
             // the colours. Edit Info Text is left out: ADI has no info text on a track yet.
-            if (auto *mainStrip = rowOf(root.mixerView, 7)) {
-                mainStrip->mouseDown(pressAt(*mainStrip, {20.f, 8.f}, right));
+            if (auto *mainNameStrip = rowOf(root.mixerView, 7)) {
+                mainNameStrip->mouseDown(pressAt(*mainNameStrip, {20.f, 8.f}, right));
                 juce::StringArray items;
                 for (juce::PopupMenu::MenuItemIterator it(shown); it.next();)
                     if (!it.getItem().isSeparator)
@@ -4528,9 +4528,9 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                               ids.back() == 7 && ids[ids.size() - 2] == added &&
                               root.reader().findTrack(ids[ids.size() - 3])->kind == "return",
                           "SC-623: the new return stands after the other returns and before Main, selected");
-                    const bool undone = root.command(AppCommands::Undo);
+                    const bool returnUndone = root.command(AppCommands::Undo);
                     root.frame();
-                    check(undone && root.reader().findTrack(added) == nullptr,
+                    check(returnUndone && root.reader().findTrack(added) == nullptr,
                           "SC-623: one Undo takes the new return away");
                 } else
                     check(false, "SC-623: Insert Return Track from Main's menu");
