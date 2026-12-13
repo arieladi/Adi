@@ -593,8 +593,14 @@ void catalogueSettings(std::vector<Setting>& r) {
                        "The port may be MIDI-mapped. Stored per port.", false));
     r.push_back(device("midi.port.mpe", Type::Bool, "Tempo & MIDI", "MPE",
                        "The port carries MPE. The route per plug-in is ADR-0134 d7's. Stored per port.", false));
-    r.push_back(device("midi.port.clockSyncDelayMs", Type::Real, "Tempo & MIDI", "MIDI Clock Sync Delay",
-                       "Milliseconds of clock offset, in and out (Bitwig). Stored per port.", 0.0));
+    {
+        // SC-670: Live holds the delay between -300 and +300 ms.
+        Setting s = device("midi.port.clockSyncDelayMs", Type::Real, "Tempo & MIDI", "MIDI Clock Sync Delay",
+                           "Milliseconds of clock offset, -300 to +300, in and out (Bitwig). Stored per port.", 0.0);
+        s.min = -300.0;
+        s.max = 300.0;
+        r.push_back(std::move(s));
+    }
     r.push_back(device("midi.port.syncType", Type::Choice, "Tempo & MIDI", "Sync Type",
                        "MIDI clock or MIDI timecode. Stored per port.", "clock", {"clock", "mtc"}));
     r.push_back(device("midi.port.mtcFrameRate", Type::Choice, "Tempo & MIDI", "MTC Frame Rate",

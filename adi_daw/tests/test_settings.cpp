@@ -342,6 +342,27 @@ void testM0Records() {
           "midi.ports: an App record on Tempo & MIDI's MIDI Ports section, empty by default (SRF-05)");
     check(ports && validate(*ports, Value({{"in-1", {{"track", true}, {"syncType", "mtc"}, {"clockSyncDelayMs", -2.5}}}}), why),
           "a port's record of midi.port.* fields is legal: " + why);
+    {
+        // SC-670: Live holds a port's MIDI Clock Sync Delay between -300 and +300 ms.
+        const auto* delay = find("midi.port.clockSyncDelayMs");
+        check(delay && delay->type == Type::Real && delay->min == -300.0 && delay->max == 300.0,
+              "the MIDI Clock Sync Delay runs from -300 to +300 ms, as Live's does (SC-670)");
+        for (const double ms : {300.0, -300.0, 0.0}) {
+            check(ports && validate(*ports, Value({{"out:x", {{"clockSyncDelayMs", ms}}}}), why),
+                  "a delay at or inside Live's ends is legal: " + why);
+        }
+        for (const double ms : {1000.0, -1000.0, 300.5}) {
+            why.clear();
+            check(ports && !validate(*ports, Value({{"out:x", {{"clockSyncDelayMs", ms}}}}), why) &&
+                      why.find("between -300 and 300") != std::string::npos,
+                  "a delay past Live's ends is refused, naming the range: " + why);
+        }
+        adi::test::TempDirectory temp("settings", "sc670");
+        AppSettings s(appdata::App::Daw, temp.path() / "settings.json");
+        check(!s.set("midi.ports", Value({{"out:x", {{"clockSyncDelayMs", 1000.0}}}}), kUser, why) &&
+                  s.get("midi.ports") == Value::object(),
+              "the settings file never holds a delay past Live's ends (SC-670)");
+    }
     check(ports && !validate(*ports, Value({{"in-1", {{"syncType", "smpte"}}}}), why),
           "each field is validated by its own row: " + why);
     check(ports && !validate(*ports, Value({{"in-1", {{"nonsense", 1}}}}), why),
