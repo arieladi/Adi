@@ -26,6 +26,8 @@ struct BuiltinInfo {
     // reopens a parameter its state omits at the default: DF-E57.)
     bool resetMissingParameters=false;
     std::span<const BuiltinRange> oldRanges{};
+    // Normalized automation and macro ranges belong to this declaration version.
+    std::string_view parameterVersion="1";
 };
 [[nodiscard]] std::span<const BuiltinInfo> builtinCatalog() noexcept;
 [[nodiscard]] const BuiltinInfo* findBuiltin(std::string_view uid) noexcept;
