@@ -800,7 +800,9 @@ class AdiRootComponent final : public juce::Component,
     // the drop area below the tracks (`track` 0), which makes a new audio track. One undo step;
     // the new clip and its track are selected. A refusal goes to the Status Bar.
     bool dropAudio(const std::string &utf8Path, std::int64_t track, std::int64_t pos, const std::string &name);
-    bool dropAudioPaths(const juce::StringArray &, std::int64_t track, std::int64_t pos, bool separate = false);
+    // `lane`: dropped on an Arrangement lane, where an empty MIDI track becomes an audio track (SC-567).
+    bool dropAudioPaths(const juce::StringArray &, std::int64_t track, std::int64_t pos, bool separate = false,
+                        bool lane = false);
     bool dropMidiFiles(const std::vector<std::pair<std::string, std::string>> &files,
                        std::int64_t track, std::int64_t position, bool separate);
     std::int64_t midiClipForExport() const noexcept;
@@ -811,7 +813,13 @@ class AdiRootComponent final : public juce::Component,
     bool dropWithChoices(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
                          std::int64_t pos, bool separate, const ImportChoices &);
     bool dropAudioFiles(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
-                        std::int64_t pos, bool separate);
+                        std::int64_t pos, bool separate, bool lane = false);
+    // SC-567: whether `track` takes content of the family `midi` names: one of that family, or an
+    // empty one of the other, which changes kind (`kindChangeFor`).
+    bool takesContent(std::int64_t track, bool midi) {
+        const auto current = view_.current();
+        return current && kindChangeFor(submitter_.store(), *current, track, midi, "").has_value();
+    }
     bool sampleInstrumentTarget(std::int64_t track) const;
     bool loadSampleAsInstrument(std::int64_t track, const std::filesystem::path &);
     // The window's own interface zoom (ADR-0203 d6, A5-01): each window keeps its
@@ -1063,6 +1071,9 @@ class AdiRootComponent final : public juce::Component,
     // stay, each copy clears what it lands on (`clip_edit::prepareDuplicates`), one undo step named
     // `label`. The copies' ids, in the order given; none when refused, which is said.
     std::vector<std::int64_t> copyClips(const std::vector<ClipPlace> &, const char *label);
+    // SC-567: the kind changes that let each track take the clips placed on it, first in their batch;
+    // nullopt, with the refusal said, when one can't (it holds anything, or both kinds land on it).
+    std::optional<std::vector<OpRequest>> landingKindChanges(const std::vector<ClipPlace> &, const char *label);
     bool dropClipOnNewTrack(std::int64_t source, std::int64_t clip, std::int64_t position, bool copy);
     // Live's Automation Mode (AU-01; manual 25.2): each track's Volume envelope drawn on its lane, and its
     // breakpoints edited there, each edit one undo step. Off in a new window, as Live's.

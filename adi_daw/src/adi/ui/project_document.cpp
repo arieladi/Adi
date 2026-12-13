@@ -12,6 +12,7 @@
 #include "adi/media/collect_export.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/midi_capture.hpp"
+#include "adi/midi_output_route.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/mix_function_edit.hpp"
 #include "adi/plugin_editor_save.hpp"
@@ -3414,6 +3415,30 @@ std::int64_t ProjectDocument::commitMaterial(clip_edit::MaterialEdit &material, 
     error_.clear();
     return job.clipId;
 }
+std::optional<std::vector<OpRequest>> kindChangeFor(Store &store, const engine::Snapshot &snapshot, std::int64_t track,
+                                                    bool midi, const char *label) {
+    const auto *to = snapshot.findTrack(track);
+    if (to == nullptr || (to->kind != "audio" && !isMidiTrack(*to)))
+        return std::nullopt;
+    if (isMidiTrack(*to) == midi)
+        return std::vector<OpRequest>{};
+    auto &db = store.db();
+    SQLite::Statement holds(db, "SELECT EXISTS(SELECT 1 FROM clips WHERE track_id=?1) OR EXISTS(SELECT 1 FROM devices "
+                                "JOIN device_chains ON device_chains.id=devices.chain_id WHERE device_chains.track_id=?1)");
+    holds.bind(1, track);
+    if (!convertsToTake(*to, midi, holds.executeStep() && holds.getColumn(0).getInt() != 0))
+        return std::nullopt;
+    std::vector<std::int64_t> midiTo;
+    SQLite::Statement routes(db, "SELECT id, channel_map FROM routing WHERE src_kind='track' AND src_id=? AND "
+                                 "dst_kind='hw_out' AND channel_map IS NOT NULL");
+    routes.bind(1, track);
+    while (isMidiTrack(*to) && routes.executeStep()) {
+        const auto blob = routes.getColumn(1);
+        if (rows::decodeMidiOutput({static_cast<const std::byte *>(blob.getBlob()), static_cast<std::size_t>(blob.getBytes())}))
+            midiTo.push_back(routes.getColumn(0).getInt64());
+    }
+    return kindChangeOps(*to, midiTo, label);
+}
 ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
         const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track, std::int64_t atTicks,
         bool separate, const ImportChoices &choices, const RecordingDefaults &defaults, std::int64_t nowUtc) const {
@@ -3428,6 +3453,13 @@ ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
     job.rate = engineRate_ > 0 ? engineRate_ : 48000.0;
     job.batch.expectedHead = OpJournal(*store_).headSeq();
     job.batch.consecutive = !separate;
+    // SC-567: an empty MIDI track becomes an audio track in the import's own batch.
+    if (track != 0) {
+        auto change = kindChangeFor(*store_, *current, track, false, "Import Audio");
+        if (!change)
+            throw std::runtime_error("A MIDI track that holds anything takes no audio file.");
+        job.batch.createTracks = std::move(*change);
+    }
     auto index = static_cast<std::int64_t>(current->tracks.size());
     RowIds rows(store_->db());
     const auto addTrack = [&] {

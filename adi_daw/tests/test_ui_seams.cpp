@@ -49,6 +49,8 @@
 #include "adi/ui/track_tree.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
+#include <array>
 
 #include <cstdio>
 #include <filesystem>
@@ -1404,9 +1406,10 @@ void audioDropAsOneStep() {
     check(made, "an audio track, a MIDI track, a return and Main");
     const auto& snap = *view.current();
     check(ui::audioDropRefusal(snap, 1).empty() && ui::audioDropRefusal(snap, 0).empty() &&
-              !ui::audioDropRefusal(snap, 2).empty() && !ui::audioDropRefusal(snap, 3).empty() &&
+              ui::audioDropRefusal(snap, 2).empty() && !ui::audioDropRefusal(snap, 3).empty() &&
               !ui::audioDropRefusal(snap, 4).empty() && !ui::audioDropRefusal(snap, 99).empty(),
-          "an audio track or the drop area takes the file; MIDI, a return, Main or no track refuses it");
+          "an audio track, an empty MIDI track (SC-567) or the drop area takes the file; a return, Main or no "
+          "track refuses it");
     // Half a second at 44.1 kHz: a beat at the default 120 BPM.
     const auto wav = temp.path() / "snare.wav";
     {
@@ -1456,8 +1459,8 @@ void audioDropAsOneStep() {
     check(sub.undo().ok && view.current()->findTrack(5) == nullptr, "undo takes the new track away with its clip");
     check(sub.undo().ok && view.current()->findTrack(1)->clips.empty(), "and the first drop");
     check(ui::dropAudio(*view.current(), 1, 0, "x", ui::AudioImport{}).refusal == "That file holds no audio ADI can play." &&
-              !ui::dropAudio(*view.current(), 2, 0, "x", capture(3)).refusal.empty(),
-          "no audio, or a MIDI track, is refused with the reason");
+              !ui::dropAudio(*view.current(), 3, 0, "x", capture(3)).refusal.empty(),
+          "no audio, or a return track, is refused with the reason");
 }
 
 void rangeEditsSplitCrossingClips() {
@@ -2378,6 +2381,66 @@ void midiTrackMixer() {
           "never from a MIDI track onto an audio one, or back");
     check(!ui::canTakeClip(group, audioTrack) && !ui::canTakeClip(ret, audioTrack) && !ui::canTakeClip(main, midiTrack),
           "never onto a group, a return or Main");
+    // SC-567 (ADR-0283 d2, measured in Live 12): an empty track of the other family turns into one
+    // of the content's to take it; one that holds anything keeps its kind.
+    check(ui::convertsToTake(midiTrack, false) && ui::convertsToTake(instrumentTrack, false) &&
+              ui::convertsToTake(audioTrack, true),
+          "SC-567: an empty MIDI track takes audio, and an empty audio track MIDI, by changing kind");
+    auto held = audioTrack, taken = midiTrack;
+    held.clips.push_back(std::make_shared<engine::ClipNode>());
+    taken.takeClips.push_back(std::make_shared<engine::ClipNode>());
+    check(!ui::convertsToTake(held, true) && !ui::convertsToTake(taken, false) &&
+              !ui::convertsToTake(midiTrack, false, true) && !ui::convertsToTake(audioTrack, false) &&
+              !ui::convertsToTake(midiTrack, true) && !ui::convertsToTake(group, true) &&
+              !ui::convertsToTake(ret, false) && !ui::convertsToTake(main, false),
+          "SC-567: a clip in any lane or a device keeps the kind; content of its own family, a group, a "
+          "return or Main changes nothing");
+    auto routedAudio = audioTrack, routedMidi = midiTrack;
+    routedAudio.audioInput = rows::TrackAudioInput{1, engine::Tap::PostMixer};
+    routedAudio.inputRef = "ext:mono:2";
+    routedMidi.inputRef = "midi:All Ins:1";
+    const auto toMidi = ui::kindChangeOps(routedAudio, {}, "Import MIDI File");
+    check(toMidi.size() == 3 && toMidi[0].opType == "routing.setTrackAudioInput" && toMidi[0].payload == Payload{{"id", 2}} &&
+              toMidi[1].opType == "track.setInput" && toMidi[1].payload == Payload{{"id", 2}, {"input", nullptr}} &&
+              toMidi[2].opType == "track.setKind" && toMidi[2].payload == Payload{{"id", 2}, {"kind", "midi"}} &&
+              std::ranges::all_of(toMidi, [](const OpRequest &r) { return r.label == "Import MIDI File"; }),
+          "SC-567: an audio track lets go of its Audio From route and input, then becomes MIDI, under the drop's name");
+    const std::array<std::int64_t, 1> midiTo{40};
+    const auto toAudio = ui::kindChangeOps(routedMidi, midiTo, "Move Clip");
+    check(toAudio.size() == 3 && toAudio[0].opType == "routing.disconnect" && toAudio[0].payload == Payload{{"id", 40}} &&
+              toAudio[1].opType == "track.setInput" && toAudio[1].payload == Payload{{"id", 1}, {"input", nullptr}} &&
+              toAudio[2].payload == Payload{{"id", 1}, {"kind", "audio"}} && toAudio[2].label == "Move Clip",
+          "SC-567: a MIDI track lets go of its MIDI To route and input, then becomes audio");
+    const auto plain = ui::kindChangeOps(instrumentTrack, {}, "Move Clip");
+    check(plain.size() == 1 && plain[0].payload == Payload{{"id", 3}, {"kind", "audio"}},
+          "SC-567: a track with nothing routed changes only its kind");
+    // Several clips dragged across tracks together take an empty track of the other kind too, but
+    // only when the store agrees (`takes`): the snapshot carries neither devices nor Session clips.
+    ui::SnapshotTracks across;
+    for (const auto &[id, kind, clip] : {std::tuple<std::int64_t, const char *, std::int64_t>{1, "audio", 11},
+                                         {2, "audio", 12}, {3, "midi", 0}, {4, "midi", 0}}) {
+        auto t = std::make_shared<engine::TrackNode>();
+        t->id = id;
+        t->kind = kind;
+        if (clip != 0) {
+            auto c = std::make_shared<engine::ClipNode>();
+            c->id = clip;
+            t->clips.push_back(std::move(c));
+        }
+        across.push_back(std::move(t));
+    }
+    const std::vector<std::int64_t> shown{1, 2, 3, 4};
+    const auto anyTakes = [](std::int64_t, bool) { return true; };
+    const auto threeHolds = [](std::int64_t track, bool) { return track != 3; };
+    const auto oneDown = ui::clipsAcross(across, shown, {11, 12}, 1, anyTakes);
+    const auto twoDown = ui::clipsAcross(across, shown, {11, 12}, 2, anyTakes);
+    check(oneDown && *oneDown == ui::ClipTracks{{11, 2}, {12, 3}} && twoDown &&
+              *twoDown == ui::ClipTracks{{11, 3}, {12, 4}},
+          "SC-567: two audio clips dragged down land on the empty MIDI tracks below them, which change kind");
+    check(!ui::clipsAcross(across, shown, {11, 12}, 1, threeHolds) &&
+              !ui::clipsAcross(across, shown, {11, 12}, 2, threeHolds) &&
+              ui::clipsAcross(across, shown, {12}, 2, threeHolds) == ui::ClipTracks{{12, 4}},
+          "SC-567: a MIDI track the store says holds something (an instrument, a Session clip) takes none");
 }
 
 // Live's Solo rules (manual 18.1, §42.19): Exclusive Solo, Ctrl/Cmd for several, the selected tracks
