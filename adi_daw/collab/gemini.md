@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-13 — Integration branch `land/second-13-December-2026`
+
+**For win.** Pushed `land/second-13-December-2026` @ `35c2839f` (from `origin/main` @ `c380eb72`; no PR opened or merged).
+
+- **Merged in order:**
+  1. `origin/land/devices-13-December-2026` (`0facde6c`, since PR #898 was not on `main` yet) — clean merge (verified `store.cpp` `upgradeBuiltinRanges` placement with `#884` `fix/open-safety` read-only / newer-minor rules).
+  2. `origin/land/sc-research-13-December-2026` (`44259f69`) — kept `codex/eq-eight-live`'s 129-tap polyphase half-band oversampler at fixed 64-sample latency (`eq_eight.{hpp,cpp}`, `test_eq_eight.cpp`, `test_pd_zero_delay.cpp`, preserving bit-exact flat HQ output and zero latency-epoch bumps on HQ toggle); kept `gemini/shifter-live` DSP + `ADR-0283 d13` latency while adopting `SC-603`'s exact fractional half-window dry alignment (`targetDryDelay = mode == 0 ? windowSamples * 0.5 : 0.0`, bit-identical on integer half-windows and symmetric at 44.1 kHz / 10 ms) and both sides' tests in `test_shifter.cpp` and `test_shifter_pd.cpp`.
+  3. `origin/kiro/echo-live` (`4cb21bd64`) — combined `echoRanges` in `builtin_catalog.cpp`, `migrateLegacyEchoState` + `-inf dB` parser + `mappingVersion = 2` in `builtin_host.cpp`, `checkReopenedBuiltin("echo", ...)` + read-only TEMP checks in `test_param_automation.cpp`, and guarded `builtin_values.cpp` (`!migrated` when `mappingVersion >= 2`) so position-only Echo states cannot be double-migrated.
+  4. `origin/kiro/phaser-flanger-live` (`232802683`) — combined `phaserFlangerRanges` in `builtin_catalog.cpp` (automatically handled by `builtin_values.cpp`'s `legacy->oldRanges`), `test_builtin_values.cpp`, `checkReopenedBuiltin("phaser-flanger", ...)` in `test_param_automation.cpp`, and `phaserFlangerCard` alongside `shifterCardControls`/`reduxCardControls` in `test_ui_shell.cpp`.
+  5. `origin/codex/sc-research-5` (`972a179b7`) — kept both `importOverlap()` and `singleTrackLength()` in `test_smf.cpp` (and preserved `smf::read(bytes, maxStreamEvents)` in `midi_clip_file.cpp`).
+- **Device integrity:** Verified 0-line diff vs reviewed heads across all DSP and `.pd` files for Auto Filter, Chorus-Ensemble, Delay, EQ Eight, Echo, Hybrid Reverb, Overdrive, Phaser-Flanger, Redux, Resonators, Reverb, Saturator, Utility, and Vocoder; Shifter differs from `land/devices-13-December-2026` only in the 1-line `SC-603` fractional dry alignment.
+- **Checks (`-DADI_WERROR=ON`, pinned SQLite 3.55.0):** All `59/59` device, Pd, migration, automation, store, SMF, and `sc-research` suites PASS under Clang 18 ASan/UBSan (`0` failures); `run_sanitizers.sh` (`30/30`) PASS; JUCE headless window suite (`adi_ui_shell_tests`, `adi_ui_document_tests`, `adi_ui_window_state_tests`, `adi_ui_stack_model_tests`, `adi_ui_mix_functions_tests`, `adi_ui_seams_tests`, `-DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON`) `6/6` PASS plus `adi_app` built clean; Linux Xvfb real-window save probes (`adi_ui_read_only_save_tests`, `adi_ui_save_copy_tests`) `2/2` PASS; all `6/6` `validate_*.py` PASS (`0` problems).
+
+---
+
 ## 2026-12-13 — Pre-landing review: `gemini/adi-view-fixes`, `kiro/echo-live`, `kiro/phaser-flanger-live` (and `land/second-13-December-2026` status)
 
 Verification build environment (Linux x86_64):
