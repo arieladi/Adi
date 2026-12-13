@@ -4005,9 +4005,11 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             column->delay.mouseDrag(dragAt(column->delay, centre, centre.translated(0.f, -1.f)));
             check(boxAt(column->delay, 10.), "SC-617: the first pixel of a Track Delay drag changes nothing");
             column->delay.mouseDrag(dragAt(column->delay, centre, up));
-            const double displayed = column->delay.getValue();
+            // JUCE snaps to -1000 + n * 0.01. With fused multiply-add (Apple Silicon)
+            // that can differ from a whole millisecond by a few ulps.
+            const double displayed = std::round(column->delay.getValue());
             const bool held = column->dragging() && displayed >= 20. && displayed <= 30. &&
-                              displayed == std::round(displayed) &&
+                              boxAt(column->delay, displayed) &&
                               root.reader().findTrack(3) != nullptr && root.reader().findTrack(3)->delaySamples == 441;
             column->delay.mouseUp(dragAt(column->delay, centre, up));
             root.frame();
