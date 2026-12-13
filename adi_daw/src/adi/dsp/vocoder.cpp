@@ -54,11 +54,11 @@ double VocoderBand::step(double input) noexcept {
     b2 = clean(b2);
     return b2;
 }
-Vocoder::Vocoder() noexcept
+VocoderPath::VocoderPath() noexcept
     : p_{0, 48000, 100, 80, 1200, 0, 0, 0, 0, 50, 1, 4, 80, 12000, 100, 0, -96, 0, 100, 5, 100, 1,
          0, 100,   0,   0,  0,    0, 0, 0, 0, 0,  0, 0, 0,  0,     0,   0, 0,   0, 0,   0, 0,   0} {
 }
-void Vocoder::prepare(double sampleRate) noexcept {
+void VocoderPath::prepare(double sampleRate) noexcept {
     sr_ = std::isfinite(sampleRate) ? std::clamp(sampleRate, 8000., 384000.) : 48000.;
     mod_ = {};
     carrier_ = {};
@@ -72,7 +72,10 @@ void Vocoder::prepare(double sampleRate) noexcept {
     decimation_ = static_cast<unsigned>(std::max(1., std::floor(sr_ / 12000.)));
     decimationPhase_ = trackerClock_ = 0;
     seed_ = 0x12345678u;
-    pitchHz_ = 220;
+    pitchHz_ = pitchTarget_ = 220;
+    pitchStep_ = 1 - std::exp(-1 / (.005 * sr_));
+    started_ = false;
+    excitation_ = 1;
     oscPhase_ = 0;
     noisePhase_ = 1;
     noise_ = pitchLP_ = 0;
@@ -80,27 +83,24 @@ void Vocoder::prepare(double sampleRate) noexcept {
     dirty_ = true;
     update();
 }
-void Vocoder::set(Param id, double value) noexcept {
+void VocoderPath::set(Param id, double value) noexcept {
     if (id < 0 || id >= Count || !std::isfinite(value))
         return;
-    static constexpr std::array<double, Count> lo = {
-        0,   100,  0,   40,  100, 0,   -48, 0,   0,   0,   0,   0,   40,  1000, 10,
-        0,   -120, -60, 0,   0.1, 1,   0,   -24, 0,   -60, -60, -60, -60, -60,  -60,
-        -60, -60,  -60, -60, -60, -60, -60, -60, -60, -60, -60, -60, -60, -60};
-    static constexpr std::array<double, Count> hi = {
-        3, 48000, 100, 1000, 4000, 3,    48, 1,  100, 100, 1, 4, 4000, 20000, 200,
-        1, 0,     24,  200,  1000, 5000, 2,  24, 100, 0,   0, 0, 0,    0,     0,
-        0, 0,     0,   0,    0,    0,    0,  0,  0,   0,   0, 0, 0,    0};
-    value = std::clamp(value, lo[id], hi[id]);
+    static constexpr std::array<double, Band1> lo = {
+        0, 100, 0, 40, 100, 0, -48, 0, 0, 0, 0, 0, 40, 1000, 10, 0, -120, -60, 0, .1, 1, 0, -24, 0};
+    static constexpr std::array<double, Band1> hi = {
+        3, 48000, 100, 1000, 4000, 3, 48, 1, 100, 100, 1, 9, 4000, 20000, 200, 1, 0, 24, 200, 1000, 5000, 2, 24, 100};
+    value = id >= Band1 ? std::clamp(value, -60., 12.) : std::clamp(value, lo[id], hi[id]);
     if (id == Carrier || id == Waveform || id == Bands || id == Channels)
         value = std::round(value);
     p_[id] = value;
     dirty_ = true;
 }
-void Vocoder::update() noexcept {
+void VocoderPath::update() noexcept {
     if (!dirty_)
         return;
     dirty_ = false;
+    const auto oldBands = bands_;
     bands_ = 4 + 4 * static_cast<int>(p_[Bands]);
     const double low = std::min(p_[Low], p_[High]), high = std::max(p_[Low], p_[High]);
     const double ratio = std::pow(high / low, 1. / (bands_ - 1));
@@ -110,26 +110,52 @@ void Vocoder::update() noexcept {
         const auto b = static_cast<std::size_t>(i);
         const double hz = low * std::pow(ratio, i);
         const double tilt = p_[Retro] >= .5 ? std::sqrt(hz / low) : 1.;
-        for (std::size_t c = 0; c < 2; ++c) {
-            mod_[c][b].coefficients(hz, baseQ * tilt, sr_);
-            carrier_[c][b].coefficients(hz * std::exp2(p_[Formant] / 12), baseQ * tilt, sr_);
+        modTarget_[b].coefficients(hz, baseQ * tilt, sr_);
+        carrierTarget_[b].coefficients(hz * std::exp2(p_[Formant] / 12), baseQ * tilt, sr_);
+        gainTarget_[b] = (p_[Band1 + b] <= -60 ? 0 : db(p_[Band1 + b])) * std::sqrt(tilt);
+        if (!started_ || i >= oldBands) {
+            for (std::size_t c = 0; c < 2; ++c) {
+                mod_[c][b] = modTarget_[b];
+                carrier_[c][b] = carrierTarget_[b];
+                envelopes_[c][b] = carrierPower_[c][b] = 0;
+            }
+            gains_[b] = gainTarget_[b];
         }
-        gains_[b] = (p_[Band1 + b] <= -60 ? 0 : db(p_[Band1 + b])) * std::sqrt(tilt);
     }
     attack_ = std::exp(-1 / (sr_ * p_[Attack] * .001));
     release_ = std::exp(-1 / (sr_ * p_[Release] * .001));
     gate_ = db(p_[Gate]);
     gate_ *= gate_;
-    level_ = db(p_[Level]);
+    levelTarget_ = db(p_[Level]);
+    if (!started_) level_ = levelTarget_;
+    rampLeft_ = started_ ? static_cast<int>(sr_ * .005) : 0;
     detectorRate_ = std::exp(-1 / (sr_ * (p_[Fast] >= .5 ? .005 : .05)));
 }
-double Vocoder::random() noexcept {
+// Ramp the filter coefficients, keeping both channels' delay states intact.
+void VocoderPath::advanceRamp() noexcept {
+    const double fraction = 1. / rampLeft_--;
+    const auto move = [fraction](double &from, double to) { from += (to - from) * fraction; };
+    const auto tune = [&](VocoderBand &filter, const VocoderBand &target) {
+        move(filter.f1, target.f1);
+        move(filter.f2, target.f2);
+        move(filter.q, target.q);
+    };
+    for (std::size_t b = 0; b < static_cast<std::size_t>(bands_); ++b) {
+        for (std::size_t c = 0; c < 2; ++c) {
+            tune(mod_[c][b], modTarget_[b]);
+            tune(carrier_[c][b], carrierTarget_[b]);
+        }
+        move(gains_[b], gainTarget_[b]);
+    }
+    move(level_, levelTarget_);
+}
+double VocoderPath::random() noexcept {
     seed_ ^= seed_ << 13;
     seed_ ^= seed_ >> 17;
     seed_ ^= seed_ << 5;
     return static_cast<double>(seed_) / 2147483648. - 1;
 }
-void Vocoder::track(double input) noexcept {
+void VocoderPath::track(double input) noexcept {
     pitchLP_ += (1 - std::exp(-2 * pi * std::min(p_[PitchHigh] * 1.5, sr_ * .2) / sr_)) *
                 (input - pitchLP_);
     pitchLP_ = clean(pitchLP_);
@@ -169,7 +195,7 @@ void Vocoder::track(double input) noexcept {
     scanPace_ = static_cast<double>(scanLast_ - first + 1) / kScanSteps;
     scanCredit_ = 0;
 }
-double Vocoder::correlation(std::size_t lag) noexcept {
+double VocoderPath::correlation(std::size_t lag) noexcept {
     // The newest 512 samples against the 512 `lag` before them, newest first,
     // the order the whole scan summed in, so the pitch it finds is the same.
     // Indexed, not two pointers: MSVC unrolls the pointer form and spills an
@@ -184,7 +210,7 @@ double Vocoder::correlation(std::size_t lag) noexcept {
     trackerWork_ += 512;
     return xx > 1e-8 && yy > 1e-8 ? xy / std::sqrt(xx * yy) : 0.;
 }
-void Vocoder::scan(std::size_t lags) noexcept {
+void VocoderPath::scan(std::size_t lags) noexcept {
     for (std::size_t k = 0; k < lags && scanning_; ++k) {
         if (scanLag_ > scanLast_) {
             scanning_ = false;
@@ -196,7 +222,7 @@ void Vocoder::scan(std::size_t lags) noexcept {
             const double delta = std::abs(denominator) > 1e-12 ? .5 * (scanA_ - c) / denominator : 0.;
             const double f = scanRate_ / (static_cast<double>(scanLag_) + std::clamp(delta, -.5, .5));
             if (f >= scanLow_ && f <= scanHigh_)
-                pitchHz_ = f;
+                pitchTarget_ = f;
             scanning_ = false;
             break;
         }
@@ -205,17 +231,20 @@ void Vocoder::scan(std::size_t lags) noexcept {
         ++scanLag_;
     }
 }
-void Vocoder::process(const float *left, const float *right, float *outLeft, float *outRight,
+void VocoderPath::process(const float *left, const float *right, float *outLeft, float *outRight,
                       std::size_t frames, const float *carrierLeft,
                       const float *carrierRight) noexcept {
     update();
     trackerWork_ = 0;
+    if (frames != 0) started_ = true;
     for (std::size_t n = 0; n < frames; ++n) {
         const double dry[2] = {left ? left[n] : 0, right ? right[n] : 0};
         const double mid = .5 * (dry[0] + dry[1]);
         const int mode = static_cast<int>(p_[Carrier]), channels = static_cast<int>(p_[Channels]);
-        if (mode == 3)
+        if (mode == 3) {
             track(mid);
+            pitchHz_ += pitchStep_ * (pitchTarget_ - pitchHz_);
+        }
         noisePhase_ += std::min(p_[NoiseRate], sr_) / sr_;
         if (noisePhase_ >= 1) {
             noisePhase_ -= std::floor(noisePhase_);
@@ -252,8 +281,9 @@ void Vocoder::process(const float *left, const float *right, float *outLeft, flo
             unvoiced_ = uv;
         }
         const double breath = random() * p_[Unvoiced] * .01 * unvoiced_;
-        car[0] += breath;
-        car[1] += breath;
+        excitation_ = std::min(1., excitation_ + 1 / (.006 * sr_));
+        car[0] = (car[0] + breath) * excitation_;
+        car[1] = (car[1] + breath) * excitation_;
         if (channels == 0)
             car[0] = car[1] = .5 * (car[0] + car[1]);
         double wet[2] = {};
@@ -285,6 +315,7 @@ void Vocoder::process(const float *left, const float *right, float *outLeft, flo
         const double mix = p_[Mix] * .01;
         outLeft[n] = static_cast<float>(dry[0] * (1 - mix) + 4 * wet[0] * mix * level_);
         outRight[n] = static_cast<float>(dry[1] * (1 - mix) + 4 * wet[1] * mix * level_);
+        if (rampLeft_ > 0) advanceRamp();
     }
 }
 } // namespace adi::dsp

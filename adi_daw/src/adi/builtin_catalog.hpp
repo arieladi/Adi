@@ -13,6 +13,7 @@ inline constexpr std::string_view kLegacyBuiltinEqName = "EQ Eight";
 // Keep authored labels and hosted plug-in names, aliasing the previous built-in name for display.
 [[nodiscard]] std::string_view builtinDisplayName(std::string_view format, std::string_view uid,
                                                   std::string_view savedName) noexcept;
+struct BuiltinRange { int first, last; double scale, offset; };
 struct BuiltinInfo {
     std::string_view uid,name,category,group;
     int inputs=2;
@@ -24,6 +25,7 @@ struct BuiltinInfo {
     // Its audio is held while a whole state applies. (Every built-in now
     // reopens a parameter its state omits at the default: DF-E57.)
     bool resetMissingParameters=false;
+    std::span<const BuiltinRange> oldRanges{};
 };
 [[nodiscard]] std::span<const BuiltinInfo> builtinCatalog() noexcept;
 [[nodiscard]] const BuiltinInfo* findBuiltin(std::string_view uid) noexcept;

@@ -107,7 +107,14 @@ bool read(const Payload& state, const std::vector<PdParamDecl>& declarations,
         if (!p.is_number()) return false;
         const double position = p.get<double>();
         if (!std::isfinite(position) || position < 0 || position > 1) return false;
-        out.emplace_back(i, static_cast<float>(canonical(declaration, position)));
+        // Before real-unit saves, Vocoder had five bank sizes and a 0 dB ceiling.
+        double restored = canonical(declaration, position);
+        if (!real && state.contains("uid") && state.at("uid") == "org.adidaw.builtin.vocoder") {
+            if (declaration.id == 12) restored = positionOfValue(declaration, std::round(4 * position));
+            if (declaration.id >= 25 && declaration.id <= 44)
+                restored = positionOfValue(declaration, -60 + 60 * position);
+        }
+        out.emplace_back(i, static_cast<float>(restored));
     }
     // Every saved position, known id or not, must be a number in 0..1, or the
     // state is refused before anything changes (as before).
