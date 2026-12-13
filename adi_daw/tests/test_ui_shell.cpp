@@ -5072,8 +5072,10 @@ void multibandCardControls(AppCommands &commands, const std::filesystem::path &d
     } else check(false, "mid mute is visible");
     const auto pixels = [&](bool live) {
         juce::Image image(juce::Image::ARGB, 1000, 1000, true);
-        juce::Graphics graphics(image);
-        profile->decorate(graphics, image.getBounds().toFloat(), data->front(), {{{1, 0, int(live)}}}, nullptr);
+        { // Direct2D must finish drawing before pixel readback.
+            juce::Graphics graphics(image);
+            profile->decorate(graphics, image.getBounds().toFloat(), data->front(), {{{1, 0, int(live)}}}, nullptr);
+        }
         return std::array{image.getPixelAt(371, 500), image.getPixelAt(461, 550), image.getPixelAt(371, 320)};
     };
     const auto dark = pixels(true);
@@ -29579,8 +29581,10 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
           "Vocoder: the last bar controls band 40 and starts at unity below +12 dB");
     const auto barPixel = [&](bool live) {
         juce::Image graph(juce::Image::ARGB, 400, 100, true);
-        juce::Graphics graphics(graph);
-        builtin_card::paintVocoderBands(graphics, graph.getBounds().toFloat(), vocoderData, live);
+        { // Direct2D must finish drawing before pixel readback.
+            juce::Graphics graphics(graph);
+            builtin_card::paintVocoderBands(graphics, graph.getBounds().toFloat(), vocoderData, live);
+        }
         return graph.getPixelAt(395, 60);
     };
     const auto silent = barPixel(true);
