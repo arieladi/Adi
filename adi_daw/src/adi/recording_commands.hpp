@@ -225,7 +225,8 @@ private:
 /// Add each pass to one destination per track. Takes on a track share their
 /// candidate clip, timeline start and length. Notes and controls use that common
 /// start and have already been closed and quantized within their recorded pass;
-/// a note held across the loop end keeps its whole held length.
+/// a note held across the loop end keeps its whole held length, except in a longer
+/// existing clip, where it still ends at the loop end.
 /// Each pass with changes across all tracks is one Undo step.
 [[nodiscard]] RecordingEdit prepareMidiLoopOverdub(Store&,std::span<const MidiLoopOverdubPass>,double sampleRate);
 /// Owner preparation for a new MIDI loop recording. Creates a real take lane

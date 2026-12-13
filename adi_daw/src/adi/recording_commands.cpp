@@ -811,7 +811,28 @@ void addLoopMidiNotes(Store& store,LoopMidiTrack& track,const MidiLinearTake& ta
                       std::vector<OpRequest>& requests) {
     if(take.notes.empty())return;
     auto& landing=track.landing;
-    const auto& children=image.at("children");
+    auto children=image.at("children");
+    // Merged into a longer clip, a held note still ends at the loop end, so nothing past the braces changes (SC-565).
+    const bool merged=landing.clip!=take.clip;
+    std::map<std::uint64_t,std::int64_t> ends;
+    for(const auto& note:take.notes)ends.emplace(note.id,merged?std::min(note.duration,take.length-note.start):note.duration);
+    if(merged && children.contains("note_expression")) {
+        auto rows=Payload::array();
+        for(auto row:children.at("note_expression")) {
+            const auto id=row.at("note_id").get<std::uint64_t>();
+            const auto dimension=row.at("dimension").get<int>();
+            const auto lane=std::find_if(take.expression.begin(),take.expression.end(),[&](const auto& found) {
+                return found.noteId==id && static_cast<int>(found.dimension)==dimension;
+            });
+            std::vector<ExpressionPoint> points;
+            std::copy_if(lane->points.begin(),lane->points.end(),std::back_inserter(points),
+                         [&](const auto& point) { return point.time_ticks<=ends.at(id); });
+            if(points.empty())continue;
+            row["data"]=binary(writeStream<ExpressionPoint>(FourCC::Expression,points));
+            rows.push_back(std::move(row));
+        }
+        children["note_expression"]=std::move(rows);
+    }
     std::map<std::uint64_t,std::uint64_t> expressionIds;
     if(children.contains("note_expression"))
         for(const auto& row:children.at("note_expression"))expressionIds.emplace(row.at("note_id").get<std::uint64_t>(),0);
@@ -820,6 +841,7 @@ void addLoopMidiNotes(Store& store,LoopMidiTrack& track,const MidiLinearTake& ta
     std::string error;
     for(auto note:take.notes) {
         const auto expression=expressionIds.find(note.id);
+        note.duration=ends.at(note.id);
         note.id=++track.highestNote;
         note.start+=landing.sourceStart;
         note.flags&=~static_cast<std::uint32_t>(NoteFlags::HasExpression);

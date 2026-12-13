@@ -662,6 +662,39 @@ void midiLoopHeldNoteKeepsLength() {
           edit.ok?"SC-565: a loop pass keeps a note held past the loop end at its whole length":edit.error.c_str());
 }
 
+// SC-565: merged into a longer clip, a held note still ends at the loop end, so nothing past the braces changes.
+void midiLoopMergeEndsHeldNoteAtLoopEnd() {
+    Fixture fixture;
+    auto& store=*fixture.store;
+    store.db().exec("INSERT INTO tracks(id,kind,name) VALUES(27,'midi','Longer'),(28,'midi','Empty')");
+    const std::array<notes::NoteValues,1> existing{{{.start=100,.duration=60,.id=1,.key=48,.velocity=80}}};
+    const std::array<recording::MidiLinearTake,1> seed{{{27,13,0,7680,"Longer",existing,{},false}}};
+    auto seeded=recording::prepareMidiLinearCommit(store,seed,48000);
+    if(!seeded.ok || !recording::commit(store,seeded).ok)throw std::runtime_error("could not seed the longer MIDI clip");
+    // Bars 3-4 braced; the key goes down at .8 of the loop and comes up at .3 of the next pass.
+    const std::array<notes::NoteValues,1> held{{{.start=768,.duration=480,.id=1,.key=60,.velocity=90,.releaseVelocity=64}}};
+    const std::array<ExpressionPoint,2> bend{{{0,1.f,0.f,0,0,{}},{300,2.f,0.f,0,0,{}}}};
+    const std::array<ExpressionPoint,1> lateTimbre{{{250,.5f,0.f,0,0,{}}}};
+    const std::array<recording::MidiExpressionLane,2> expression{{{1,ExpressionDim::Pitch,bend},{1,ExpressionDim::Timbre,lateTimbre}}};
+    const std::array<recording::MidiLinearTake,2> take{{
+        {27,14,1920,960,"Longer",held,expression,true},
+        {28,15,1920,960,"Empty",held,expression,true},
+    }};
+    const std::array<recording::MidiLoopOverdubPass,1> passes{{{take}}};
+    auto edit=recording::prepareMidiLoopOverdub(store,passes,48000);
+    const bool landed=edit.ok && recording::commit(store,edit).ok;
+    if(!landed)std::printf("loop merge: %s\n",edit.error.c_str());
+    const auto merged=readClipDetails(store,13,true,true).clip;
+    check(landed && merged && merged->notes.size()==2 && merged->notes[1].startTicks==1920+768 &&
+          merged->notes[1].durationTicks==960-768 && merged->noteExpressions.curves.size()==1 &&
+          merged->noteExpressions.curves[0].points.size()==1 && merged->noteExpressions.curves[0].points[0].value==1.f,
+          "SC-565: a loop pass merged into a longer clip ends a held note and its expression at the loop end");
+    const auto created=readClipDetails(store,15,true,true).clip;
+    check(landed && created && created->notes.size()==1 && created->notes[0].startTicks==768 &&
+          created->notes[0].durationTicks==480 && created->noteExpressions.curves.size()==2,
+          "SC-565: a loop pass into a new clip keeps the held note and its expression at their whole length");
+}
+
 void saveAsRecoveryContract() {
     Fixture fixture;
     auto& store=*fixture.store;
@@ -2483,7 +2516,7 @@ int main(int argc,char** argv){try{
     latencyCompensationKeepsPunchProtection();
     repeatedPunchCrossfade();
     midiLinearTakes();midiOverdub();midiControllerOnlyTake();mixedLinearTake();linearTakeOverwritesSourceAndAlias();
-    midiLoopTakes();midiLoopOverdubPasses();midiLoopHeldNoteKeepsLength();
+    midiLoopTakes();midiLoopOverdubPasses();midiLoopHeldNoteKeepsLength();midiLoopMergeEndsHeldNoteAtLoopEnd();
     if(argc!=1 && (argc!=3 || std::string(argv[1])!="--cross-volume-work-folder"))throw std::runtime_error("usage: recording tests [--cross-volume-work-folder PATH]");
     publicationStagingOwnership();forcedCrossDevicePublication();heardPlacementAndHistory();numberedRecordingFiles();linearTakeReplacesWhatItCovers();rollbackNeverDeletesLaterWriter();lateSqlAndOwnedReuse();existingMediaAndHistoryPaths();groupDedupAndGuards();loopPublicationRefusesFlattening();
     stagedPublicationAndRefresh();stagedPublicationRefusesChangedContent();
