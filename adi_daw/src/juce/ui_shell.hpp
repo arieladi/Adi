@@ -490,6 +490,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
 
   private:
     void setExportedFile(std::filesystem::path);
+    bool canShowDropFeedback() const;
     AdiRootComponent &root_;
     juce::String audioDeviceProblem_;
     std::vector<std::string> playbackProblems_;
@@ -1033,6 +1034,7 @@ class AdiRootComponent final : public juce::Component,
     std::function<bool(const std::filesystem::path &editor, std::int64_t mediaId, bool copy)> launchSampleEditor;
     // Live's Solo on track `id` (a switch, or S on the selection), with Exclusive Solo, Ctrl/Cmd for
     // several (`add`), and the selected tracks together; one undo step.
+    bool returnHeardDuringSolo(const engine::TrackNode &track) const;
     bool soloTrack(std::int64_t id, bool add);
     // Live's Arm on track `id` (MX-09; manual 21.1), with Exclusive Arm, Ctrl/Cmd for several (`add`),
     // and the selected tracks together; and its monitoring switch In, Auto, Off (manual 21.4). Each
@@ -1372,6 +1374,7 @@ class AdiRootComponent final : public juce::Component,
         bool operator==(const HistoryControlState &) const = default;
     };
     std::optional<HistoryControlState> historyControlState_;
+    juce::String mixerInfoTitle_;
     juce::Rectangle<int> clipArea_, deviceArea_, infoArea_, browserArea_, mixerArea_,
         mixerViewArea_, mixViewArea_, mixViewDock_;
     int leftWidth_ = 0, rightWidth_ = 0;
