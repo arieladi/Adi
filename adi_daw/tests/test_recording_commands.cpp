@@ -643,6 +643,25 @@ void midiLoopOverdubPasses() {
     check(history.redo().ok && history.redo().ok && digestProject(store).text==after,"Redo restores both native MIDI pass groups exactly");
 }
 
+// SC-565: a key held across the loop end keeps its whole played length in the recorded clip.
+void midiLoopHeldNoteKeepsLength() {
+    Fixture fixture;
+    auto& store=*fixture.store;
+    store.db().exec("INSERT INTO tracks(id,kind,name) VALUES(26,'midi','Held')");
+    const std::array<notes::NoteValues,1> held{{{.start=200,.duration=300,.id=1,.key=60,.velocity=90,.releaseVelocity=64}}};
+    const std::array<recording::MidiLinearTake,1> take{{{26,12,0,240,"Held",held,{},false}}};
+    const auto linear=recording::prepareMidiLinearCommit(store,take,48000);
+    check(!linear.ok && linear.error.find("outside the take")!=std::string::npos,
+          "a linear take still refuses a note past its end");
+    const std::array<recording::MidiLoopOverdubPass,1> passes{{{take}}};
+    auto edit=recording::prepareMidiLoopOverdub(store,passes,48000);
+    const bool landed=edit.ok && recording::commit(store,edit).ok;
+    const auto clip=readClipDetails(store,12,true,true).clip;
+    check(landed && clip && clip->notes.size()==1 && clip->notes[0].startTicks==200 &&
+          clip->notes[0].durationTicks==300 && clip->notes[0].releaseVelocity==64,
+          edit.ok?"SC-565: a loop pass keeps a note held past the loop end at its whole length":edit.error.c_str());
+}
+
 void saveAsRecoveryContract() {
     Fixture fixture;
     auto& store=*fixture.store;
@@ -2464,7 +2483,7 @@ int main(int argc,char** argv){try{
     latencyCompensationKeepsPunchProtection();
     repeatedPunchCrossfade();
     midiLinearTakes();midiOverdub();midiControllerOnlyTake();mixedLinearTake();linearTakeOverwritesSourceAndAlias();
-    midiLoopTakes();midiLoopOverdubPasses();
+    midiLoopTakes();midiLoopOverdubPasses();midiLoopHeldNoteKeepsLength();
     if(argc!=1 && (argc!=3 || std::string(argv[1])!="--cross-volume-work-folder"))throw std::runtime_error("usage: recording tests [--cross-volume-work-folder PATH]");
     publicationStagingOwnership();forcedCrossDevicePublication();heardPlacementAndHistory();numberedRecordingFiles();linearTakeReplacesWhatItCovers();rollbackNeverDeletesLaterWriter();lateSqlAndOwnedReuse();existingMediaAndHistoryPaths();groupDedupAndGuards();loopPublicationRefusesFlattening();
     stagedPublicationAndRefresh();stagedPublicationRefusesChangedContent();

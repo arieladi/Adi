@@ -420,7 +420,7 @@ bool validExpressionValue(ExpressionDim dimension, float value) {
     return static_cast<unsigned>(dimension) >= 64;
 }
 
-Payload recordedMidiImage(Store& store, const MidiLinearTake& take, clip_edit::CopyIds& allocated) {
+Payload recordedMidiImage(Store& store, const MidiLinearTake& take, clip_edit::CopyIds& allocated, bool loopPass = false) {
     if (take.track <= 0 || take.clip <= 0 || take.start < 0 || take.length <= 0 ||
         take.start > std::numeric_limits<std::int64_t>::max() - take.length)
         throw std::runtime_error("invalid linear MIDI recording placement");
@@ -435,7 +435,9 @@ Payload recordedMidiImage(Store& store, const MidiLinearTake& take, clip_edit::C
     struct NoteExtent { std::int64_t duration; bool expressed = false; };
     std::map<std::uint64_t, NoteExtent> extents;
     for (const auto& note : take.notes) {
-        if (note.start < 0 || note.start >= take.length || note.duration <= 0 || note.duration > take.length - note.start)
+        // A loop pass keeps a key held across the loop end at its whole length (SC-565).
+        if (note.start < 0 || note.start >= take.length || note.duration <= 0 ||
+            note.duration > (loopPass ? (std::int64_t{1} << 50) - take.start : take.length) - note.start)
             throw std::runtime_error("MIDI recorded note lies outside the take");
         if (note.id == 0 || !extents.emplace(note.id, NoteExtent{note.duration}).second)
             throw std::runtime_error("MIDI recorded notes need distinct assigned identities");
@@ -909,7 +911,7 @@ std::vector<std::vector<OpRequest>> prepareMidiLoopPasses(Store& store,std::span
         if(take.notes.empty() && take.expression.empty() && take.controllers.empty())continue;
         auto& track=tracks[trackIndices.at(take.track)];
         auto& requests=groups[pass];
-        const auto image=recordedMidiImage(store,take,ids);
+        const auto image=recordedMidiImage(store,take,ids,true);
         if(track.landing.track==0) {
             const auto site=findOverdubSite(store,take,track.noteCount!=0);
             if(!captureLoopMidiSource(store,site,track,ids))createLoopMidiDestination(store,track,site,image,ids,requests);
