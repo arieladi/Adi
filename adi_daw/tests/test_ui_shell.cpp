@@ -114,7 +114,8 @@ void check(bool ok, const char *what) {
     ++checks;
     if (!ok) {
         ++failures;
-        std::printf("FAIL %s\n", what);
+        const bool actions = juce::SystemStats::getEnvironmentVariable("GITHUB_ACTIONS", {}) == "true";
+        std::printf("%sFAIL %s\n", actions ? "::error::" : "", what);
     }
 }
 // One value from the store, or empty when the query finds no row.
