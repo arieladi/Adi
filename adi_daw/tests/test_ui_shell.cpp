@@ -17801,6 +17801,63 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
     check(trackOf(11) == 2 && routedAudio->kind == "audio" && routedAudio->audioInput &&
               routedAudio->audioInput->sourceTrack == 3 && routedAudio->inputRef == "ext:mono:2",
           "SC-567: one Undo restores the audio track with its Audio From and input");
+    // Several clips dragged together take an empty track of the other kind as one does, and the
+    // preview asks the store: a MIDI track holding an instrument keeps its kind, and the clips still
+    // move in time on their own tracks.
+    OpRequest fifth;
+    fifth.opType = "track.create";
+    fifth.payload = {{"id", 5}, {"kind", "midi"}, {"name", "5 MIDI"}, {"index", 4}};
+    fifth.label = "Create track";
+    OpRequest fourteen;
+    fourteen.opType = "clip.create";
+    fourteen.payload = {{"id", 14}, {"track", 4}, {"kind", "audio"}, {"pos", 5 * bar}, {"length", bar}};
+    fourteen.label = "Create clip";
+    check(submitter.submit(std::move(fifth)).ok && submitter.submit(std::move(fourteen)).ok,
+          "SC-567: a fifth track, MIDI, and an audio clip in bar 6 of 4 Audio");
+    store->db().exec("INSERT INTO device_chains(id, track_id) VALUES (500, 5)");
+    store->db().exec("INSERT INTO devices(id, chain_id, name) VALUES (501, 500, 'Synth')");
+    root.arrangement.geometry.resizeTrack(5, 48);
+    root.mark(DirtySet::All);
+    root.frame();
+    const auto posOf = [&root](std::int64_t clipId) -> std::int64_t {
+        for (const auto &t : root.reader().tracks())
+            for (const auto &c : t->clips)
+                if (c->id == clipId)
+                    return c->posTicks;
+        return -1;
+    };
+    const juce::Point<float> on13{x(3 * bar) + 6, barOf(3)}, on14{x(5 * bar) + 6, barOf(4)};
+    const juce::Point<float> rowDown{x(4 * bar) + 6, lane(4)};
+    const auto dragBoth = [&] {
+        canvas.mouseDown(pressAt(canvas, on13));
+        canvas.mouseUp(pressAt(canvas, on13));
+        canvas.mouseDown(pressAt(canvas, on14, juce::ModifierKeys::commandModifier));
+        canvas.mouseUp(pressAt(canvas, on14, juce::ModifierKeys::commandModifier));
+        root.frame();
+        const bool picked = geo.selection.clip == 13 && geo.selection.pickedClips == std::vector<std::int64_t>{14};
+        canvas.mouseDown(pressAt(canvas, on13));
+        canvas.mouseDrag(dragAt(canvas, on13, rowDown));
+        const auto over = canvas.movingTrack();
+        canvas.mouseUp(dragAt(canvas, on13, rowDown));
+        root.frame();
+        return picked ? over : std::int64_t{-1};
+    };
+    check(dragBoth() == 3, "SC-567: both dragged a row down: 14 would land on the MIDI track with an instrument, so "
+                           "neither changes track");
+    check(trackOf(13) == 3 && trackOf(14) == 4 && posOf(13) == 4 * bar && posOf(14) == 6 * bar && kindOf(5) == "midi" &&
+              root.error().empty() && submitter.nextUndo()->label == "Move Clips",
+          "SC-567: released, both move a bar later on their own tracks, and the MIDI track keeps its kind");
+    check(posOf(13) == 4 * bar && root.command(AppCommands::Undo), "undo");
+    store->db().exec("DELETE FROM devices WHERE id = 501");
+    root.frame();
+    check(dragBoth() == 4, "SC-567: with the instrument gone, both would land a row down, 14 on the empty MIDI track");
+    check(trackOf(13) == 4 && trackOf(14) == 5 && posOf(14) == 6 * bar && kindOf(5) == "audio" && root.error().empty() &&
+              submitter.nextUndo()->label == "Move Clips",
+          "SC-567: released, the empty MIDI track is an audio track holding 14, one step");
+    check(trackOf(14) == 5 && root.command(AppCommands::Undo), "undo");
+    root.frame();
+    check(trackOf(13) == 3 && trackOf(14) == 4 && posOf(13) == 3 * bar && kindOf(5) == "midi",
+          "SC-567: one Undo puts both back and the track is MIDI again");
 }
 void movedAudioSelection(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError error{};

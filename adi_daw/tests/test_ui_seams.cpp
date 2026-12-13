@@ -2414,6 +2414,33 @@ void midiTrackMixer() {
     const auto plain = ui::kindChangeOps(instrumentTrack, {}, "Move Clip");
     check(plain.size() == 1 && plain[0].payload == Payload{{"id", 3}, {"kind", "audio"}},
           "SC-567: a track with nothing routed changes only its kind");
+    // Several clips dragged across tracks together take an empty track of the other kind too, but
+    // only when the store agrees (`takes`): the snapshot carries neither devices nor Session clips.
+    ui::SnapshotTracks across;
+    for (const auto &[id, kind, clip] : {std::tuple<std::int64_t, const char *, std::int64_t>{1, "audio", 11},
+                                         {2, "audio", 12}, {3, "midi", 0}, {4, "midi", 0}}) {
+        auto t = std::make_shared<engine::TrackNode>();
+        t->id = id;
+        t->kind = kind;
+        if (clip != 0) {
+            auto c = std::make_shared<engine::ClipNode>();
+            c->id = clip;
+            t->clips.push_back(std::move(c));
+        }
+        across.push_back(std::move(t));
+    }
+    const std::vector<std::int64_t> shown{1, 2, 3, 4};
+    const auto anyTakes = [](std::int64_t, bool) { return true; };
+    const auto threeHolds = [](std::int64_t track, bool) { return track != 3; };
+    const auto oneDown = ui::clipsAcross(across, shown, {11, 12}, 1, anyTakes);
+    const auto twoDown = ui::clipsAcross(across, shown, {11, 12}, 2, anyTakes);
+    check(oneDown && *oneDown == ui::ClipTracks{{11, 2}, {12, 3}} && twoDown &&
+              *twoDown == ui::ClipTracks{{11, 3}, {12, 4}},
+          "SC-567: two audio clips dragged down land on the empty MIDI tracks below them, which change kind");
+    check(!ui::clipsAcross(across, shown, {11, 12}, 1, threeHolds) &&
+              !ui::clipsAcross(across, shown, {11, 12}, 2, threeHolds) &&
+              ui::clipsAcross(across, shown, {12}, 2, threeHolds) == ui::ClipTracks{{12, 4}},
+          "SC-567: a MIDI track the store says holds something (an instrument, a Session clip) takes none");
 }
 
 // Live's Solo rules (manual 18.1, §42.19): Exclusive Solo, Ctrl/Cmd for several, the selected tracks

@@ -897,6 +897,32 @@ void testSetKind() {
     st->db().exec("DELETE FROM devices WHERE id = 51");
     check(commit("track.setKind", {{"id", 6}, {"kind", "audio"}}).ok && kind(6) == "audio",
           "the empty chain a deleted device leaves holds nothing");
+    // On its own it never leaves what the old kind routed on the new kind: an audio track's input and
+    // Audio From, a MIDI track's MIDI To. Cleared first, the track changes kind.
+    if (!st->db().tableExists("track_inputs"))
+        st->db().exec("CREATE TABLE track_inputs(track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE, "
+                      "source_track_id INTEGER NOT NULL REFERENCES tracks(id), tap TEXT NOT NULL CHECK (tap IN "
+                      "('pre_fx','post_fx','post_mixer')), CHECK (track_id <> source_track_id)) STRICT");
+    for (auto [id, name] : {std::tuple<std::int64_t, const char*>{7, "audio"}, {8, "midi"}, {9, "audio"}})
+        commit("track.create", {{"id", id}, {"kind", name}, {"name", name}});
+    check(commit("routing.setTrackAudioInput", {{"id", 7}, {"source", 9}, {"tap", "post_mixer"}}).ok &&
+              commit("track.setInput", {{"id", 7}, {"input", "ext:mono:2"}}).ok &&
+              commit("routing.connect", {{"id", 70}, {"srcKind", "track"}, {"src", 8}, {"dstKind", "hw_out"},
+                                         {"dst", 0}, {"kind", "main"}, {"midiPort", "out:hardware"},
+                                         {"midiChannel", 2}}).ok,
+          "7 Audio hears 9 Audio and an external input; 8 MIDI plays to MIDI hardware");
+    const auto routed = commit("track.setKind", {{"id", 7}, {"kind", "midi"}});
+    check(!routed.ok && kind(7) == "audio", "an audio track with an Audio From keeps its kind: " + routed.error);
+    check(commit("routing.setTrackAudioInput", {{"id", 7}}).ok && !commit("track.setKind", {{"id", 7}, {"kind", "midi"}}).ok &&
+              kind(7) == "audio",
+          "and so does one with an input");
+    check(commit("track.setInput", {{"id", 7}, {"input", nullptr}}).ok &&
+              commit("track.setKind", {{"id", 7}, {"kind", "midi"}}).ok && kind(7) == "midi",
+          "with both cleared it becomes a MIDI track");
+    check(!commit("track.setKind", {{"id", 8}, {"kind", "audio"}}).ok && kind(8) == "midi" &&
+              commit("routing.disconnect", {{"id", 70}}).ok && commit("track.setKind", {{"id", 8}, {"kind", "audio"}}).ok &&
+              kind(8) == "audio",
+          "a MIDI track playing to MIDI hardware keeps its kind until that route goes");
 }
 
 }  // namespace

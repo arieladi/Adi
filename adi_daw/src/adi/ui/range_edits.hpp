@@ -3,7 +3,7 @@
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/ui/track_edits.hpp"
 #include <algorithm>
-#include <map>
+#include <functional>
 #include <optional>
 #include <cstddef>
 #include <cstdint>
@@ -160,12 +160,14 @@ inline TrackEdit deactivateClips(const SnapshotTracks &tracks, const std::vector
 // tracks, in the lanes' order) plus `rows`, as (clip, track) for each clip that changes track.
 // Empty, and none moves across, when any would leave the lanes or land on a track that can't take
 // it (`canTakeClip`: MIDI to MIDI, audio to audio; or an empty track of the other kind, which
-// changes kind, SC-567, unless clips of both kinds would land on it).
+// changes kind, SC-567, when the store says it takes the clip, `takes`, as the snapshot carries
+// neither devices nor Session clips; none without it). As each shown track lands on its own row,
+// clips of both kinds never land on one track.
 using ClipTracks = std::vector<std::pair<std::int64_t, std::int64_t>>;
 inline std::optional<ClipTracks> clipsAcross(const SnapshotTracks &tracks, const std::vector<std::int64_t> &lanes,
-                                             const std::vector<std::int64_t> &ids, std::int64_t rows) {
+                                             const std::vector<std::int64_t> &ids, std::int64_t rows,
+                                             const std::function<bool(std::int64_t, bool)> &takes = {}) {
     ClipTracks out;
-    std::map<std::int64_t, std::pair<bool, bool>> landing; // what lands on each track: audio, MIDI
     for (const auto id : ids)
         for (const auto &t : tracks)
             if (t)
@@ -179,15 +181,13 @@ inline std::optional<ClipTracks> clipsAcross(const SnapshotTracks &tracks, const
                             return std::nullopt;
                         const auto target = lanes[static_cast<std::size_t>(place)];
                         const auto *to = track_edits_detail::find(tracks, target);
-                        if (to == nullptr || !(canTakeClip(*to, *t) || convertsToTake(*to, isMidiTrack(*t))))
+                        const bool midiClip = isMidiTrack(*t);
+                        if (to == nullptr || !(canTakeClip(*to, *t) || (takes && convertsToTake(*to, midiClip) &&
+                                                                        takes(target, midiClip))))
                             return std::nullopt;
-                        (isMidiTrack(*t) ? landing[target].second : landing[target].first) = true;
                         if (target != t->id)
                             out.emplace_back(id, target);
                     }
-    for (const auto &[track, family] : landing)
-        if (family.first && family.second)
-            return std::nullopt;
     return out;
 }
 // The selected clips moved together by `delta` ticks, as Live drags several selected clips (§6.7):

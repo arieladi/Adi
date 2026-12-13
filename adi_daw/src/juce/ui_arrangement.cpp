@@ -10673,7 +10673,10 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
                 }
             if (from >= 0 && to >= 0)
                 if (const auto current = view.root.current())
-                    if (auto landed = clipsAcross(current->tracks, lanes, view.geometry.selectedClips(), to - from)) {
+                    if (auto landed = clipsAcross(current->tracks, lanes, view.geometry.selectedClips(), to - from,
+                                                  [&](std::int64_t landing, bool asMidi) {
+                                                      return view.root.takesContent(landing, asMidi);
+                                                  })) {
                         movingAcross_ = std::move(*landed);
                         movingTrack_ = over->id;
                     }

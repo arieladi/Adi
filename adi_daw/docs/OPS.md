@@ -504,8 +504,9 @@ empty MIDI or instrument track into an audio track, as Live 12 does when a clip
 or file of the other kind lands on it (SC-567, ADR-0283 d2). A new submission
 refuses any other change, and a track that holds a clip (in any lane or Session
 slot) or a device; a chain left after its last device was deleted holds nothing.
-The caller clears what the old kind routed in the same batch first: an Audio From
-route and input on an audio track, a MIDI To route and input on a MIDI track. Its
+It also refuses a track whose old kind's routing is still set (its input, an audio
+track's Audio From route, a MIDI track's MIDI To route), which the caller clears in
+the same batch first, so no store holds a route its new kind cannot carry. Its
 symmetric inverse restores the old kind exactly (`audio`, `midi` or
 `instrument`), and Undo and Redo apply it without the emptiness check, since the
 batch's own clips are undone first.

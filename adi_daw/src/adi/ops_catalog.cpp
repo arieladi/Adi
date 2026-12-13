@@ -46,6 +46,7 @@
 #include "adi/transport_settings.hpp"
 #include "adi/auto_fades.hpp"
 #include "adi/marker_ops.hpp"
+#include "adi/midi_output_route.hpp"
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "adi/track_recording.hpp"
@@ -217,10 +218,11 @@ bool otherMainOutput(SQLite::Database& db, std::int64_t track, std::int64_t rout
 // clip (in any lane or slot) and no device (a chain left by a deleted device holds nothing).
 void checkKindChange(const OpContext& c, const Payload& p) {
     const auto& kind = p.at("kind").get_ref<const std::string&>();
+    const auto id = p.at("id").get<std::int64_t>();
     SQLite::Statement row(c.db, "SELECT kind, EXISTS(SELECT 1 FROM clips WHERE track_id=?1) OR EXISTS(SELECT 1 "
                                 "FROM devices JOIN device_chains ON device_chains.id=devices.chain_id "
-                                "WHERE device_chains.track_id=?1) FROM tracks WHERE id=?1");
-    row.bind(1, p.at("id").get<std::int64_t>());
+                                "WHERE device_chains.track_id=?1), input_ref FROM tracks WHERE id=?1");
+    row.bind(1, id);
     if (!row.executeStep()) throw std::runtime_error("no such track");
     const auto old = row.getColumn(0).getString();
     const auto plays = [](std::string_view k) { return k == "audio" || k == "midi" || k == "instrument"; };
@@ -229,6 +231,23 @@ void checkKindChange(const OpContext& c, const Payload& p) {
     if ((old == "audio") == (kind == "audio") || kind == "instrument")
         throw std::runtime_error("an audio track becomes a MIDI track, and a MIDI track an audio track");
     if (row.getColumn(1).getInt() != 0) throw std::runtime_error("a track that holds clips or devices keeps its kind");
+    // What the old kind routed would be invalid on the new one, so it goes first, in the same batch:
+    // the input, an audio track's Audio From, a MIDI track's MIDI To.
+    bool routed = !row.getColumn(2).isNull();
+    if (old == "audio" && c.db.tableExists("track_inputs")) {
+        SQLite::Statement audioFrom(c.db, "SELECT 1 FROM track_inputs WHERE track_id=?");
+        audioFrom.bind(1, id);
+        routed = routed || audioFrom.executeStep();
+    }
+    SQLite::Statement midiTo(c.db, "SELECT channel_map FROM routing WHERE src_kind='track' AND src_id=? AND "
+                                   "dst_kind='hw_out' AND dst_id=0 AND kind='main' AND channel_map IS NOT NULL");
+    midiTo.bind(1, id);
+    while (old != "audio" && !routed && midiTo.executeStep()) {
+        const auto channels = midiTo.getColumn(0);
+        routed = rows::decodeMidiOutput({static_cast<const std::byte*>(channels.getBlob()),
+                                         static_cast<std::size_t>(channels.getBytes())}).has_value();
+    }
+    if (routed) throw std::runtime_error("clear the track's input and its Audio From or MIDI To before it changes kind");
 }
 
 template <std::size_t I>
