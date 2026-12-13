@@ -53,6 +53,7 @@ class BarItem : public juce::Button {
     Glyph glyph;
     bool boxed, dropdown;
     bool workspaceSegment = false;
+    bool pausedFollow = false;
     // Live's automation LED in a field's upper left corner (manual 6.5: the time signature fields
     // show one "when the Arrangement contains time signature changes").
     bool automationLed = false;
@@ -103,6 +104,7 @@ class TransportBar final : public juce::Component {
     void resized() override;
     // Refreshes the live fields: the tempo, the position, the transport's state.
     void refresh();
+    void refreshFollow();
     juce::PopupMenu metronomeMenu() const;
     struct CpuLoad {
         float current, average;
