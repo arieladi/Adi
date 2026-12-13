@@ -101,7 +101,7 @@ struct FloatingHost::Entry {
     // bar button, minimised and back with it, above it. The Mix View's window is a normal one.
     bool ownedKind = false, byOwner = false;
     std::string title; // the window's title, where it is not the key
-    std::uint64_t drains = 0;
+    std::uint64_t drains = 0, pluginOpenOrder = 0;
     juce::Component::SafePointer<juce::Component> component, dock;
     juce::Rectangle<int> dockBounds, first;
     std::unique_ptr<juce::Component> owned;
@@ -263,6 +263,7 @@ bool FloatingHost::install(std::unique_ptr<Entry> e) {
     }
     const auto key = e->key;
     auto *raw = e.get();
+    if (key.starts_with(kPluginWindowPrefix)) raw->pluginOpenOrder = ++pluginOpenOrder_;
     entries_[key] = std::move(e);
     const juce::ScopedValueSetter<bool> installing(raw->installing, true);
     raw->window = std::make_unique<Entry::Window>(*this, *raw);
@@ -281,21 +282,34 @@ bool FloatingHost::install(std::unique_ptr<Entry> e) {
             // never resized, to lie on the monitor it stands on.
             raw->window->setBounds(fromPlace(window_place::wholly(toPlace(raw->window->getBounds()), asPlaces(currentMonitors()))));
         }
-        else if (const auto screens = currentMonitors(); !screens.empty()) {
-            // Never placed: cascaded off the windows already open, from the main display's corner (WIN-03).
-            auto home = screens.front();
-            for (const auto &m : screens)
-                if (m.main) {
-                    home = m;
-                    break;
-                }
-            std::vector<window_place::Rect> others;
-            for (const auto &[k, other] : entries_)
-                if (other.get() != raw && other->window)
-                    others.push_back(toPlace(other->window->getBounds()));
-            const auto corner = home.usable.getPosition() + juce::Point<int>(2 * window_place::kCascade, 2 * window_place::kCascade);
-            const auto start = toPlace(raw->window->getBounds().withPosition(corner));
-            raw->window->setTopLeftPosition(fromPlace(window_place::cascade(start, others, toPlace(home.usable))).getTopLeft());
+        else {
+            const auto screens = currentMonitors();
+            const Entry *previous = nullptr;
+            if (raw->pluginOpenOrder)
+                for (const auto &[otherKey, other] : entries_)
+                    if (other.get() != raw && other->pluginOpenOrder && other->window && shown(otherKey) &&
+                        (!previous || other->pluginOpenOrder > previous->pluginOpenOrder))
+                        previous = other.get();
+            if (previous) {
+                const auto corner = previous->window->getPosition() + juce::Point<int>(7, 12);
+                const auto bounds = raw->window->getBounds().withPosition(corner);
+                raw->window->setTopLeftPosition(screens.empty() ? corner :
+                    fromPlace(window_place::wholly(toPlace(bounds), asPlaces(screens))).getTopLeft());
+            } else if (!screens.empty()) {
+                auto home = screens.front();
+                for (const auto &m : screens)
+                    if (m.main) {
+                        home = m;
+                        break;
+                    }
+                std::vector<window_place::Rect> others;
+                for (const auto &[k, other] : entries_)
+                    if (other.get() != raw && other->window)
+                        others.push_back(toPlace(other->window->getBounds()));
+                const auto corner = home.usable.getPosition() + juce::Point<int>(2 * window_place::kCascade, 2 * window_place::kCascade);
+                const auto start = toPlace(raw->window->getBounds().withPosition(corner));
+                raw->window->setTopLeftPosition(fromPlace(window_place::cascade(start, others, toPlace(home.usable))).getTopLeft());
+            }
         }
         updateVisibility(*raw);
         save(*raw, true);

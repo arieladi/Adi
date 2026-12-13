@@ -2064,6 +2064,10 @@ bool AdiRootComponent::openPluginWindow(std::int64_t device) {
     if (auto *window = pluginHost->window(pluginWindowKey(device))) window->toFront(true);
     return true;
 }
+std::string AdiRootComponent::pluginWindowTitle(const DevicePanelData &device) const {
+    const auto *track = reader().findTrack(device.track);
+    return track ? device.name + "/" + shownName(arrangement.geometry, reader(), track->id) : device.name;
+}
 bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
     if (!isEnabled())
         return false;
@@ -2107,13 +2111,12 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
                 return false;
         }
     }
-    // Titled as Live titles it: the track, then the device.
     std::string title;
     if (const auto feed = devices.publication ? devices.publication() : nullptr)
         for (const auto &d : *feed)
             if (d.id == device) {
-                const auto *t = reader().findTrack(d.track);
-                title = (t != nullptr ? shownName(arrangement.geometry, reader(), t->id) + "/" : std::string()) + d.name; // B13
+                title = pluginWindowTitle(d);
+                break;
             }
     auto frameEditor = std::move(editor.frame);
     auto gone = std::move(editor.gone);
@@ -2187,8 +2190,14 @@ void AdiRootComponent::followPluginWindows() {
         std::int64_t track = 0;
         if (feed)
             for (const auto &d : *feed)
-                if (d.id == id)
+                if (d.id == id) {
                     track = d.track;
+                    if (auto *window = pluginHost->window(key)) {
+                        const juce::String title(pluginWindowTitle(d));
+                        if (window->getName() != title) window->setName(title);
+                    }
+                    break;
+                }
         const bool show = pluginWindowsShown_ && (!commands_.autoHidePluginWindows() || track == selected);
         if (pluginHost->shown(key) != show)
             pluginHost->show(key, show);
@@ -3340,7 +3349,7 @@ bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip
         const auto index = static_cast<std::int64_t>(beforeFoot - order.begin());
         auto drop = detail::copyTrackForClipDrop(submitter_.store().db(), source, clip, copy, track->parent, index,
                                                 retainedDeviceId ? retainedDeviceId() : 0);
-        const char *label = copy ? "Copy Clip to New Track" : "Move Clip to New Track";
+        const char *label = copy ? "Copy Clip to New Track" : "Drop Clip(s)";
         std::vector<OpRequest> ops;
         ops.push_back(op("track.create", {{"id", drop.id}, {"kind", track->kind}, {"name", track->name},
                                            {"contents", std::move(drop.contents)}}, label));
@@ -4594,7 +4603,15 @@ bool AdiRootComponent::insertReturnTrack(std::int64_t group) {
     if (!current)
         return fail("Inserting a return needs an open project.");
     RowIds ids(submitter_.store().db()); // DF-E16: never an id a remark still holds
-    auto edit = ::adi::ui::insertReturnTrack(current->tracks, group, ids.next("tracks"));
+    auto context = group;
+    if (group == 0) {
+        const auto *selected = current->findTrack(arrangement.geometry.selection.track);
+        if (selected && selected->kind == "return") {
+            context = selected->id;
+            group = selected->parent;
+        }
+    }
+    auto edit = ::adi::ui::insertReturnTrack(current->tracks, context, ids.next("tracks"));
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     const auto id = edit.select;
@@ -4716,10 +4733,13 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         std::int64_t clearUntil = 0;
         auto tracks = current->tracks;
         auto insertAfter = track;
+        std::size_t fileIndex = 0;
         auto newTrack = [&]() {
             auto made = ::adi::ui::insertTrack(tracks, insertAfter, true, &commands_.recordingDefaults(), trackIds.next("tracks"));
             for (auto &request : made.ops) {
                 if (request.opType == "track.create") {
+                    const auto &fileName = files[fileIndex].second;
+                    if (existingTrack == 0 && !fileName.empty()) request.payload["name"] = fileName;
                     auto added = std::make_shared<engine::TrackNode>();
                     added->id = made.select;
                     added->kind = "midi";
@@ -4746,7 +4766,7 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         std::int64_t firstTrack = 0, firstClip = 0, firstLength = 0;
         position = std::max<std::int64_t>(0, position);
         auto at = position;
-        for (std::size_t fileIndex = 0; fileIndex < files.size(); ++fileIndex) {
+        for (; fileIndex < files.size(); ++fileIndex) {
             const auto &[path, name] = files[fileIndex];
             const auto midi = interchange::readMidiClipFile(media::pathFromUtf8(path));
             if (!midi.error.empty())

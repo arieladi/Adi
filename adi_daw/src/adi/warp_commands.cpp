@@ -445,8 +445,8 @@ PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenc
 }
 PreparedEdit prepareWarpMarkerEdit(Store& store,std::int64_t clipId,WarpMarkerChange change,
                                   WarpMarker marker,double referenceRate) {
-    const auto* label=change==WarpMarkerChange::Add?"Add Warp Marker":
-        change==WarpMarkerChange::Move?"Move Warp Marker":"Delete Warp Marker";
+    const auto* label=change==WarpMarkerChange::Add?"Insert Warp Marker(s)":
+        change==WarpMarkerChange::Move?"Move Warp Marker(s)":"Delete Warp Marker";
     return prepareWarpMapEdit(store,clipId,referenceRate,label,[&](auto& markers,const Payload&,Payload&,edit::RowEdits&) {
         if(marker.sourceFrame<=0 || marker.sourceFrame>=markers.back().sourceFrame)
             throw std::runtime_error("The Warp map's first and last anchors are fixed.");
