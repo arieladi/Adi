@@ -179,6 +179,28 @@ struct ProjectDocument::MidiRecording {
         }
     }
 
+    // Live 12 starts the clip with a key held when recording starts, but not with one released before it.
+    // That release can be heard after the key began the take.
+    void dropNote(Track &track, LiveMidiTake &take, std::map<std::uint64_t, Track::Held>::iterator held) {
+        const auto index = held->second.index;
+        track.held.erase(held);
+        auto &notes = track.capture.notes;
+        notes.erase(notes.begin() + static_cast<std::ptrdiff_t>(index));
+        take.notes.erase(take.notes.begin() + static_cast<std::ptrdiff_t>(track.previewOffset + index));
+        // A note's id is its place in the pass, which also keys its expression.
+        for (auto later = index; later < notes.size(); ++later)
+            notes[later].id = later + 1;
+        for (auto &entry : track.held)
+            if (entry.second.index > index)
+                --entry.second.index;
+        decltype(track.capture.expression) expression;
+        for (auto &[lane, points] : track.capture.expression)
+            if (lane.first != index + 1)
+                expression.emplace(std::pair{lane.first > index + 1 ? lane.first - 1 : lane.first, lane.second},
+                                   std::move(points));
+        track.capture.expression = std::move(expression);
+    }
+
     void ingest(const engine::MidiCapturePacket &packet) {
         if (packet.kind == engine::MidiCapturePacket::Kind::Span) {
             const bool wrapped = started && packet.pass != pass;
@@ -239,13 +261,16 @@ struct ProjectDocument::MidiRecording {
                 auto &lane = track.capture.controllerPoints[{event.channel, static_cast<int>(address)}];
                 lane.push_back({lane.size() + 1, at - take.start, controlValue});
             } else if (event.type == engine::EventType::NoteOn) {
-                if (held != track.held.end() || (!monitored && packet.inputSample < firstStreamSample))
+                if (held != track.held.end())
                     continue;
                 const auto index = track.capture.notes.size();
                 const auto velocity = static_cast<int>(std::lround(std::clamp(event.value, 0.0, 1.0) * 127.0));
                 track.held.emplace(event.noteId, Track::Held{index, monitored});
                 track.capture.notes.push_back({at - take.start, 1, index + 1, event.dim, std::max(1, velocity), 0, event.channel});
                 take.notes.push_back({at, capturedEnd, event.dim});
+            } else if (event.type == engine::EventType::NoteOff && held != track.held.end() && !monitored &&
+                       packet.inputSample < firstStreamSample) {
+                dropNote(track, take, held);
             } else if (held != track.held.end()) {
                 auto &note = track.capture.notes[held->second.index];
                 auto &shown = take.notes[track.previewOffset + held->second.index];

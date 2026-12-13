@@ -5946,6 +5946,98 @@ void arrangementMidiRecord(const std::filesystem::path &path, bool mixed, bool q
         check(doc->ops().redo().ok && doc->ops().nextUndo()->label == "Record Quantize" && clipCount() == before + expected,
               "redo reapplies Record Quantize as a separate step");
 }
+// SC-563. Live 12 keeps a note already held when recording starts: the new clip begins with it and
+// it lasts until its release. Notes released before the start, even ones heard a block later, are not
+// recorded. The track does not monitor, so its notes land where they were played.
+void arrangementMidiRecordHeldNote(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "a project for a note held when MIDI recording starts");
+    if (!doc)
+        return;
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    check(set("track.setArm", {{"id", 2}, {"armed", true}}) && set("track.setMonitorMode", {{"id", 2}, {"mode", 0}}) &&
+              doc->synchronise(), "an armed MIDI track that does not monitor");
+    doc->prepare(48000, 64);
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    auto &session = doc->session();
+    check(session.enqueueMidiInput(200, {0, engine::EventType::NoteOn, 0, 60, 31, 0, 100 / 127.0}, 200) &&
+              session.enqueueMidiInput(300, {0, engine::EventType::NoteOn, 0, 62, 32, 0, 1.0}, 300) &&
+              session.enqueueMidiInput(400, {0, engine::EventType::NoteOff, 0, 62, 32, 0, 0.5}, 400) &&
+              session.enqueueMidiInput(600, {0, engine::EventType::NoteOn, 0, 67, 35, 0, 1.0}, 600),
+          "one key held and one released before Record");
+    while (io.streamTimeSamples < 640)
+        block();
+    if (!doc->startRecording(0, 0, false)) {
+        check(false, "MIDI recording starts with a key held");
+        return;
+    }
+    // Played in the block before the start, heard in the first recorded block.
+    const std::int64_t start = 640;
+    const auto pitch = static_cast<std::uint16_t>(ExpressionDim::Pitch);
+    check(session.enqueueMidiInput(start + 8, {0, engine::EventType::NoteOn, 0, 64, 33, 0, 90 / 127.0}, start - 10) &&
+              session.enqueueMidiInput(start + 10, {0, engine::EventType::NoteOn, 0, 65, 34, 0, 1.0}, start - 8) &&
+              session.enqueueMidiInput(start + 11, {0, engine::EventType::NoteExpression, 0, pitch, 35, 0, 5.0}, start - 12) &&
+              session.enqueueMidiInput(start + 12, {0, engine::EventType::NoteOff, 0, 65, 34, 0, 0.5}, start - 4) &&
+              session.enqueueMidiInput(start + 13, {0, engine::EventType::NoteExpression, 0, pitch, 33, 0, 2.0}, start + 13) &&
+              // Pressed before Record's block and released in the last block before the start: the key is held
+              // when the take begins on the driver, but its release was played before the start.
+              session.enqueueMidiInput(start + 14, {0, engine::EventType::NoteOff, 0, 67, 35, 0, 0.5}, start - 10) &&
+              session.enqueueMidiInput(start + 16, {0, engine::EventType::NoteOn, 0, 69, 36, 0, 1.0}, start - 6),
+          "a key held and a key released in the block before the start, heard after it");
+    block();
+    // Played before the start, heard after the window has read the take's first block.
+    check(session.enqueueMidiInput(start + 70, {0, engine::EventType::NoteOff, 0, 69, 36, 0, 0.5}, start - 2) &&
+              session.enqueueMidiInput(start + 200, {0, engine::EventType::NoteOff, 0, 60, 31, 0, 0.5}, start + 200) &&
+              session.enqueueMidiInput(start + 300, {0, engine::EventType::NoteOff, 0, 64, 33, 0, 0.5}, start + 300),
+          "a key released before the start is heard a block later, and both held keys release after it");
+    while (io.streamTimeSamples < start + 640)
+        block();
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "the take with held notes settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && landed->clips.size() == 1, "one clip lands");
+    if (!landed || !landed->ok || landed->clips.size() != 1)
+        return;
+    const auto read = engine::readClipDetails(doc->store(), landed->clips.front(), true, true);
+    check(read.clip && read.clip->kind == "midi", "the landed clip is MIDI");
+    if (!read.clip)
+        return;
+    std::vector<engine::ClipNote> notes(read.clip->notes.begin(), read.clip->notes.end());
+    std::sort(notes.begin(), notes.end(), [](const auto &a, const auto &b) { return a.key < b.key; });
+    const auto ticks = [](std::int64_t samples) { return samples * textproj::kPPQ / 24000; };
+    check(notes.size() == 2 && notes[0].key == 60 && notes[0].startTicks == 0 && notes[0].durationTicks == ticks(200) &&
+              notes[0].velocity == 100,
+          "the key held before Record starts the clip and lasts until its release");
+    check(notes.size() == 2 && notes[1].key == 64 && notes[1].startTicks == 0 && notes[1].durationTicks == ticks(300) &&
+              notes[1].velocity == 90,
+          "the key played just before the start and heard after it starts the clip too");
+    check(std::none_of(notes.begin(), notes.end(), [](const auto &note) { return note.key == 62 || note.key == 65; }),
+          "keys released before the start are not recorded");
+    check(std::none_of(notes.begin(), notes.end(), [](const auto &note) { return note.key == 67 || note.key == 69; }),
+          "keys released before the start and heard after it are not recorded");
+    const auto &curves = read.clip->noteExpressions.curves;
+    check(notes.size() == 2 && curves.size() == 1 && curves.front().noteId == notes[1].id &&
+              curves.front().points.size() == 1 && curves.front().points.front().value == 2.0f,
+          "the bend of a key that stays keeps its note, and the dropped key's bend is gone");
+}
 void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) {
     std::string error;
     constexpr int upstream = 16;
@@ -8712,6 +8804,12 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--midi-held-note-only") {
+        test::TempDirectory directory("ui_document", "record-midi-held");
+        arrangementMidiRecordHeldNote(directory.path() / "held.adi");
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--midi-loop-only") {
         test::TempDirectory directory("ui_document", "midi-loop");
         arrangementMidiLoopRecord(directory.path() / "midi-only.adi", false);
@@ -8837,6 +8935,7 @@ int main(int argc, char **argv) {
         arrangementRecord(recordDir.path());
         test::TempDirectory midiRecordingDir("ui_document", "record-midi");
         arrangementMidiRecord(midiRecordingDir.path() / "midi.adi", false);
+        arrangementMidiRecordHeldNote(midiRecordingDir.path() / "held.adi");
         adi::test::TempDirectory midiFilterDir("ui_document", "midi-input-filter");
         arrangementMidiRecord(midiFilterDir.path() / "midi.adi", false, false, true);
         test::TempDirectory mixedRecordingDir("ui_document", "record-mixed");
