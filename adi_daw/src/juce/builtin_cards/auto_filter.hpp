@@ -99,10 +99,15 @@ inline bool enabled(std::string_view id, const DevicePanelData &d, const Selecti
     if (id == "2" || id == "legacy") return type(d) <= Filter::MorphFilter || type(d) == Filter::NotchLP;
     if (id == "4" || id == "res") return type(d) != Filter::Resampling;
     if (id == "9" || id == "10") return type(d) <= Filter::MorphFilter;
+    if (id == "16" || id == "19") {
+        const int wave = juce::roundToInt(value(d,"15") * 7);
+        // S&H uses Shape for smoothing. Neither random waveform uses Spin.
+        return id == "16" ? wave != 6 : wave < 6;
+    }
     if (id == "20") return value(d,"13") >= .5;
     if (id == "22") return value(d,"21") >= .25;
     if (id == "29") return value(d,"28") >= .5;
-    if (id == "34") return value(d,"33") >= .5;
+    if (id == "34" || id == "35") return value(d,"33") >= .5;
     if (id == "38" || id == "39" || id == "40" || id == "41")
         return value(d,"37") >= .5 && (id != "41" || value(d,"38") < .5);
     return true;

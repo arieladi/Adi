@@ -29968,6 +29968,22 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
         check(filterCard->resolve("legacy", data, {}) == "2" && filterCard->resolve("2", data, {}).empty(),
               "a v1 Auto Filter keeps the four-position slope menu");
     }
+    check(filterCard && filterCard->enabled, "Auto Filter has mode-sensitive controls");
+    if (filterCard && filterCard->enabled) {
+        DevicePanelData data;
+        data.records = {{.id="15", .name="LfoWave", .text={}}, {.id="17", .name="StereoMode", .playing=1., .text={}},
+                        {.id="33", .name="External", .text={}}, {.id="37", .name="SCFilter", .playing=1., .text={}}};
+        const auto enabled = [&](const char *id) { return filterCard->enabled(id, data, {{1,0,0}}); };
+        for (int wave = 0; wave <= 7; ++wave) {
+            data.records.front().playing = wave / 7.;
+            check(enabled("19") == (wave < 6), "Auto Filter disables Spin on Wander and S&H");
+            check(enabled("16") == (wave != 6), "Wander disables Shape and S&H still uses it for smoothing");
+        }
+        check(!enabled("34") && !enabled("35") && enabled("36") && enabled("41"),
+              "internal sidechain disables source Mix and Gain but retains Listen and EQ gain");
+        data.records[2].playing = 1.;
+        check(enabled("34") && enabled("35"), "External enables sidechain Mix and Gain");
+    }
     const auto *delayCard = builtin_card::profileFor("org.adidaw.builtin.delay");
     check(delayCard && delayCard->resolve && delayCard->handles && delayCard->curveSamples,
           "Delay has a filter graph and independent channel controls");
