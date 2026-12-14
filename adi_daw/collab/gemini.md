@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-14 — `gemini/df-e121` (`f939fe74` on `f9e63b7c4`, Finding 1 fixed)
+
+- **For win:** `gemini/df-e121` (`f939fe74`) is pushed and ready for a second look (no PR opened, not merged).
+- **Finding 1 fix (product `+125/-37`, test `+221/-0`):**
+  - `adi_daw/src/adi/media/publish_file.cpp`: `removePublishedPosix` checks parent directory writability via `::faccessat(directory.value, ".", W_OK | X_OK, AT_EACCESS)` before calling `detail::blake3Read`, returning `permission_denied` / `operation_not_permitted` / `read_only_file_system` without reading or hashing the file.
+  - `adi_daw/src/adi/project_files.cpp`, `store.hpp`: `Store::switchToCopy`'s Untitled cleanup retires permanent errors (`state_not_recoverable`, `permission_denied`, `operation_not_permitted`, `read_only_file_system`, while preserving retry on Windows `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION`); dropped unused `Store::restoreUntitledCleanup`.
+  - `adi_daw/src/adi/ui/project_document.{hpp,cpp}`: `ProjectDocument::tick()` never runs `store_->finishUntitledSave()` synchronously on the UI thread; deferred or retried Untitled cleanup runs via `UntitledCleanupJob` on a background worker (`std::async`) with bounded retries (`maxAttempts = 8`) and a `250 ms` pause between attempts.
+- **Failing-first tests (`adi_daw/tests/test_ui_document.cpp`):**
+  - `unwritableUntitledCleanupRetires` (Case A, `0555` old `Samples/Recorded`, 32 MiB file) and `deferredUntitledCleanupRunsOffUiThread` (Case B, second handle held across retirement, 32 MiB file): failed `5/5` new checks on `f9e63b7c4` (`1520 checks, 5 failures`) and pass `0` failures after the fix.
+- **Verification (`-DADI_WERROR=ON`, GCC 13 + Clang 18 ASan/UBSan):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); public-repo hygiene clean; `-Wshadow` (`0` hits across all 8 modified TUs on GCC) and Clang `-Wshadow-all` (`0` new hits on all 4 modified `.cpp` files) clean.
+  - GCC 13 (`adi_daw/build-ui`): `8/8` suites PASS (`adi_collect_export_tests`, `adi_project_replace_tests`, `adi_project_files_tests`, `adi_recording_commands_tests`, `adi_store_tests`, `adi_settings_tests`, `adi_render_queue_tests`, `adi_ui_document_tests`; `91.12 s`).
+  - Clang 18 ASan/UBSan (`adi_daw/build-sanitize`): all `8/8` suites PASS (`126.28 s`).
+
+---
+
 ## 2026-12-14 — Pre-landing review: `gemini/sc-auto-record` (`7093f18f` on `land/second-13-December-2026` `a9b78bdc6`; SC-546, SC-548, SC-549)
 
 - **Verdict:** **LAND AFTER FIXES**
