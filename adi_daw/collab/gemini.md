@@ -4,6 +4,78 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-14 — Pre-landing reviews: `gemini/preset-bar` (`20ca778`), `codex/device-cards` (`b786646a0`, MBD fixes + merge), `claude/sc-big-537` (`a87b75581`), `gemini/df-e121` (`f9e63b7c4`)
+
+Verification build environment (Linux x86_64):
+- `arieladi/Audio-Plugins`: GCC 13.3.0, MinSizeRel, Xvfb headless tests + GitHub Actions CI inspection.
+- `arieladi/Adi`: GCC 13.3.0, `-DADI_WERROR=ON -DADI_WITH_PD=ON -DADI_WITH_JUCE=ON`, Xvfb headless UI tests, standalone C++ verification probes, local mutation test, and GitHub Actions CI inspection.
+
+### 1. `arieladi/Audio-Plugins` — `gemini/preset-bar` (reviewed at `20ca778`; only the two requested fixes since `4f99cda`)
+
+- **Verdict:** **LAND**
+- **Build & tests:** Locally rebuilt `ADIView` and its test executables; `ctest -R '^ADIView'` passed `17/17` (`ADIViewPresetBarContracts` `0.19s`, `ADIViewReviewContracts` `1.97s`, total `128.55s`) under Xvfb. GitHub Actions runs `49275931259` (`word guard`) and `49275931252` (`Build and test plug-ins`) both `completed/success`.
+- **Verified fixes:**
+  1. **Stepping past unreadable files and finding other instances' presets (`Shared/PresetBar.h:458-460, 739-766`):** `stepPrevious()`/`stepNext()` route through `stepBy(delta)`, which calls `refresh()` first, wraps up to `hasActive ? count - 1 : count` entries modulo `count`, and skips corrupt/unreadable files cleanly without altering `activeIdx`, session metadata, or `dirty`. `updateButtons()` keeps `<`/`>` enabled whenever `cfg.applyState && cfg.captureState && (!items.empty() || cfg.directory != juce::File{})` so an instance with one preset can discover presets saved by another instance.
+  2. **`Sources` routing kept on preset load and kept out of preset files (`FX/ADI-View/Source/Editor.cpp:62-99, 468-470, 971-995`):** `isSessionRoutingProperty()` covers all `"View"` root session/routing keys (`id`, `shown`, `name`, `colour`, `enabled`, `target`, `delay*`, `scopeChannels*` except local `scopeChannels0`). `capturePresetState()` strips them on a copy from `Processor::settings()` (`FX/ADI-View/Source/Processor.cpp:245`) and writes `"id" = "1"` so saved files stay valid and contain no routing keys. `applyPresetState()` strips foreign routing from parsed bytes, overlays live session routing, and revalidates. `stripVolatilePresetProperties()` strips them on `"View"` so changing `Sources` routing never marks the preset dirty. Both fixes are covered by non-hollow checks in `FX/ADI-View/Tests/PresetBarTests.cpp`.
+- **Findings:** None.
+
+---
+
+### 2. `arieladi/Adi` — `codex/device-cards` (reviewed at `b786646a0`; only the five Multiband Dynamics fixes `84acc1fd4..a8a43a7c9` and the merge of `main` `6dfd156a`; Auto Filter excluded)
+
+- **Verdict:** **LAND** (for the five Multiband Dynamics fixes and the merge of `main`)
+- **Build & tests (`-DADI_WERROR=ON`):** `6/6` `adi_daw/tools/validate_*.py` (`0` problems), `adi_builtin_devices_tests` (`5.21s`), `adi_multiband_dynamics_tests` (`7.48s`), `adi_multiband_dynamics_pd_tests` (`0.41s`), `adi_pd_native_devices_tests` (`2.73s`), and `adi_ui_shell_tests` (`155.93s` under Xvfb) all PASS locally. GitHub Actions `Step 7 UI` (`49281654226`) and `adi_daw` (`49281660367`) both `completed/success`.
+- **Verified fixes & merge:**
+  1. `84acc1fd4` (Mute removed): `card.mutes`, `MultibandMonitor::mute`, and `audible_`/`heardBand` are completely removed; `git diff 6dfd156a..b786646a0 -- adi_daw/src/adi/dsp/multiband_dynamics.*` confirms `process()` only writes read-only relaxed telemetry atomics (`level`, `gainChangeDb`), leaving audio output bit-identical to `main`.
+  2. `955e2e389` (Listen): `adi_daw/src/juce/cards/multiband_dynamics.hpp:67` removes `"43"` from the `"35"` gate so `Listen` stays enabled with Sidechain off (internal detector audition works and Listen cannot be trapped on).
+  3. `4a32d494d` (signed gain meter): `MultibandMonitor::gainChangeDb` stores signed `g * kDbPerOctave` (largest magnitude excursion per block); `multiband_dynamics.hpp:138-140` paints cuts left of centre and boosts right, covered across all four dynamics quadrants plus unity in `test_multiband_dynamics.cpp` and pixel checks in `test_ui_shell.cpp`.
+  4. `616ceb65a` (disabled split rows): `multiband_dynamics.hpp:65-68, 134` disables the Low (`1/14/40/11/8/low-*`) or High (`2/16/42/13/10/high-*`) row and hides its meter/markers when split `38`/`39` is bypassed (`ui_builtin_cards.cpp:553` passes `layout->id`).
+  5. `a8a43a7c9` (ratios as the reference device shows them): `adi_daw/src/juce/builtin_host.cpp:384-388, 445-456` formats `"1 : inf"`, `"1 : 4.00"`, `"1 : 0.50"`, `"1 : 0.25"` and parses `"1 : 4.00"`, `"1:4"`, `"4"`, `"1 : inf"`, `"inf"` while rejecting `"4:1"`, `"1:0"`, garbage, and out-of-range `"1:0.25"` on Above.
+  6. Merge of `main` (`b786646a0` merging `6dfd156a`): single conflict in `adi_daw/tests/test_ui_shell.cpp:30124` cleanly preserves both `juce::SoftwareImageType{}` from `main` and scoped `juce::Graphics` from `codex/device-cards`.
+- **Findings:** None (in the reviewed Multiband Dynamics + merge scope).
+
+---
+
+### 3. `arieladi/Adi` — `claude/sc-big-537` (reviewed at `a87b75581` on `5c46551d`; SC-537, Create Fades on Clip Edges)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`):** `6/6` `adi_daw/tools/validate_*.py` (`0` problems), `adi_recording_commands_tests` (`19.88s`), `adi_clip_edit_tests` (`17.86s`), `adi_edit_plan_tests` (`16.03s`), `adi_ui_document_tests` (`72.94s`), and `adi_ui_shell_tests` (`150.14s` under Xvfb) all PASS locally. GitHub Actions `Step 7 UI` (`49301649489`) `completed/success`.
+- **Findings:**
+  - **High — Pressing Delete on a zero-length fade handle with the switch on deletes the entire audio clip (`adi_daw/src/juce/ui_arrangement.cpp:11849`):** `fadeHandlePoint()` (`ui_arrangement.cpp:8588`) always draws and hits the corner fade squares even when a clip's fade length is `0` (for example, a clip created before turning the switch on, a fade dragged to `0`, or after `Create -> Delete Fades`). Clicking that handle sets `selectedFade_` (`:10208`), and pressing `Delete`/`Backspace` fails `(h.in ? clip->fadeInTicks : clip->fadeOutTicks) > 0` at `:11849`, falling through to `editMaterialSelection(false)` (`:12041`) and deleting the clip instead of restoring the 4 ms default fade.
+    - *Reproduced (standalone UI probe under Xvfb):* two audio clips on track 4 (`fadeBefore=0`), `record.importEdgeFades=true`, click corner fade-in handle (`handleShown=1`, `hadSelectedFade=1`), send `deleteKey` -> `clipsAfter=1`, `firstIdAfter=2`, `undoLabel='Delete Clip'`.
+    - *Fix:* Inside `if (stillChosen)` check `edit_plan::capturePolicy(view.root.commandSettings()).edgeFades` before gating on `> 0`; when on, always run `prepareDefaultFade` and consume the key; keep `> 0` only for the switch-off branch.
+  - **Medium — `Complete Fragmentary Bar` leaves split audio edges bare (`adi_daw/src/adi/clip_commands.cpp:1206`, `adi_daw/src/juce/ui_arrangement.cpp:847`):** `prepareCompleteFragmentaryBar()` calls `prepareInsertion(..., true, false)` with no `edgeFades` option, so audio clips split at the fragmentary bar's start get no 4 ms fade even when the switch is on (while `Delete Fragmentary Bar Time` on `:848` passes `edgeFades` and keeps its `"Delete Fragmentary Bar Time"` Undo label).
+    - *Reproduced (standalone probe):* `[FRAG_COMPLETE] ok=1 leftOut=0 rightIn=0`.
+    - *Fix:* Pass `edgeFades` (via an `edit_plan::Options` overload or `bool edgeFades = false`) through `prepareCompleteFragmentaryBar` and from `ScrubArea::repairFragmentaryBar`.
+  - **Low — `preparePasteRange(..., bool insertTime, bool edgeFades)` ignores `edgeFades` when `insertTime == false` (`adi_daw/src/adi/clip_commands.cpp:1687-1689`):** forwards `edit_plan::Options{referenceRate, {}}` without setting `policy.edgeFades = edgeFades` (no current UI caller invokes this overload with `insertTime == false`, only C++ callers).
+    - *Reproduced (standalone probe):* `[PASTE_RANGE_OVERLOAD] ok=1 in=0 out=0`.
+- **Verified requirements & scope (360 vs 230 product lines):**
+  - Off by default (`adi_daw/src/adi/settings/registry.cpp:955`, verified `defaultOff=1`).
+  - With the switch off, every covered path writes the same ops as `main` (verified `split=1 delTime=1 insSil=1 rev=1 cutTime=1 dupTime=1` requests, zero fades).
+  - With the switch on, every wired path (import/drop, split, reverse range, delete/cut/paste/duplicate/move range, insert silence, delete/cut/paste/duplicate time, insert-time range paste, linear & loop recording keeping punch crossfades, take-to-main & choose-take comping, left-edge trim cutting an earlier clip) writes the 4 ms S-curve only on newly cut/created audio edges in one Undo step, leaving outer untouched edges and MIDI clips unchanged.
+  - `ADR-0283 d9` holds: splits produce two separate 4 ms fades meeting at the cut with zero overlap (`leftEnd=11531520 rightStart=11531520 L=(0,46127) R=(46126,0)`), and adjacent touching duplicates add no automatic crossfade (`clip8_out=0 clip9=(46126,0)`).
+  - **Line count (`360` changed product lines: `+279 / -81` across 16 files vs initial `230` plan):** None of it is unneeded scope. The initial `230`-line plan excluded the Time commands; the lead accepted expanding to `~350` lines to include Cut/Paste/Duplicate Time and insert-time Paste Range (`+59` lines, including `appendPlannedFades` reading inserted `tempo_map` points). Only ~6 lines in `preparePasteRange` (`clip_commands.cpp:1707-1712`) duplicate `mergePrepared`'s loop body.
+
+---
+
+### 4. `arieladi/Adi` — `gemini/df-e121` (reviewed at `f9e63b7c4` on `6dfd156a`; DF-E121)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`):** `6/6` `adi_daw/tools/validate_*.py` (`0` problems), `adi_store_tests` (`4.00s`), `adi_project_files_tests` (`16.90s`), `adi_project_replace_tests` (`5.87s`, `73/73`, zero `NOTE:` skips), `adi_collect_export_tests` (`9.87s`, `179/179`, zero `NOTE:` skips), `adi_recording_commands_tests` (`16.11s`), and `adi_ui_document_tests` (`77.30s`) all PASS locally.
+- **Finding:**
+  - **High — Deferred/retried `Untitled` cleanup still hashes on the UI thread in `ProjectDocument::tick()`, and freezes the UI permanently on an unwritable old `Untitled` folder (`adi_daw/src/adi/ui/project_document.cpp:1162-1166, 1292-1305, 1831-1832`, `adi_daw/src/adi/project_files.cpp:1843-1865`, `adi_daw/src/adi/media/publish_file.cpp:425-445`):**
+    - On the happy path of async First Save (`ProjectDocument::startSave`), `SaveJob::retirement` takes `untitledCleanup` and runs it off the UI thread. However, whenever `cleanup()` returns `false` on the worker, `finishRetirement` puts `remainingCleanup` back onto `store_` via `restoreUntitledCleanup()`, and `ProjectDocument::tick()` (`:1831-1832`) calls `store_->finishUntitledSave()` **synchronously on the UI thread on every tick** (and similarly if `job.readersSwitched == false` at `:1292`).
+    - *Case A (permanent UI-thread freeze):* If the old `Untitled/Samples/Recorded` directory is read-only (`0555`, or `EPERM`/`EROFS`), `removePublishedPosix` (`publish_file.cpp:425-445`) opens the file `O_RDONLY`, hashes the entire file with BLAKE3, and only then fails `stage.create()` with `EACCES`. Because `project_files.cpp:1853-1859` retires only `state_not_recoverable` and `no_such_file_or_directory`, the entry remains in `files` and every UI tick re-hashes the whole file forever. *Reproduced (standalone probe, 256 MiB WAV, `chmod 0555` on old `Samples/Recorded`):* after First Save succeeded, UI ticks 1–5 each blocked the UI thread for `3626.14 ms`, `3656.51 ms`, `3670.38 ms`, `3599.92 ms`, `3587.12 ms` (Debug `-O0`; `~233 ms` per 16 ms tick in Release `-O2` = permanent UI freeze) with `oldExists=1`.
+    - *Case B (single-tick UI-thread stall on transient lock):* If a second `Store` briefly holds `Untitled.adi` open during `retirement`, cleanup returns `false`, restores to `store_`, and the first `ProjectDocument::tick()` after the second handle closes hashes all old media synchronously on the UI thread. *Reproduced (standalone probe, 64 MiB WAV):* `UI tick() after other closed blocked 899.61 ms` (matching a raw 64 MiB `blake3FileNoBlock` pass of `901.76 ms`).
+    - *Fix:* Never run `store_->finishUntitledSave()` synchronously on the UI thread from `ProjectDocument::tick()` (dispatch any retry onto a background worker with bounded retries/backoff), and retire non-transient filesystem permission/read-only errors (`permission_denied`, `operation_not_permitted`, `read_only_file_system`) in `project_files.cpp:1853-1860` (avoiding full-file BLAKE3 hashing before knowing the parent directory is writable).
+- **Verified against the 4 & 5 December checklist and cost:**
+  - Every new test genuinely reaches its case (zero `NOTE:` skips); `untitledCleanupUsesDigest` runs `finishUntitledSave()`, `untitledRollbackUsesDigest` exercises `~UntitledMedia`, `swapAfterRenameIsRefused` tests both regular-file and symlink-to-moved-original swaps against `identityAtNoFollow`, and `collectUnderLowFdLimit` runs 80-file Collect and Save plus 80-file rollback under `RLIMIT_NOFILE = 64` (zero descriptors held across calls).
+  - All POSIX rollback and `blake3FileNoBlock` opens use `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`. Local mutation proof: removing `O_NONBLOCK` from `publish_file.cpp:425` caused `adi_collect_export_tests` (`digestRemovalAndFifo`, FIFO's real `lstat` identity + `alarm(2)`) to fail deterministically (`rc=1`, `179 checks, 1 failure`).
+  - `switchToCopy` (`project_files.cpp:1797-1818`) validates `pending` source revision under `writerGate` before `Store::open(output)` so a stale copy keeps its bytes and digest intact for `RetryOwnCopy` (proven by `adi_project_files_tests` and live retry in probe). Windows keeps its exclusive `DELETE` handle path (`captureCopyDigest = false`).
+  - **256 MiB cost (`~19 ms -> ~233 ms`):** Confirmed that on the happy path of async First Save, the extra 1-pass BLAKE3 verification (`~233 ms` in `-O2`, `~902 ms` per 64 MiB in `-O0`) runs on `SaveJob::retirement`'s background worker (`maxUiTickMs = 47.49 ms` in Debug) rather than the UI thread, while keeping the uncancellable `"Finishing the save…"` progress window up (blocking Export / Quit / next Save) for that extra read pass (~0.2 s on warm-cached local SSD for 256 MiB, scaling to several seconds on multi-GiB songs or USB/network storage). That off-UI-thread guarantee breaks on retry/fallback paths via the High finding above.
+
+---
+
 ## 2026-12-14 — `gemini/df-e121` (DF-E121: POSIX rollback and Untitled cleanup digest verification)
 
 - **For win:** `gemini/df-e121` (`f9e63b7c4`, branched from `origin/main` at `6dfd156a`) is pushed and ready for review. No PR opened, not merged. Nothing visible changes.
