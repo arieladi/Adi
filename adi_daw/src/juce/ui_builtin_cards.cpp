@@ -441,7 +441,8 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
     }
     if (sample && data->uid == "org.adidaw.builtin.sampler") card.selection.index[2] = sample->slot - 1;
     const auto body = juce::Rectangle<int>{0, kTitleHeight, authoredWidth(*view, getHeight()), getHeight() - kTitleHeight};
-    if (card.profile == &builtin_card::multibandDynamics) {
+    const bool filterSidechain = card.profile == &builtin_card::autoFilter && card.selection.index[0] == 1;
+    if (card.profile == &builtin_card::multibandDynamics || filterSidechain) {
         if (!card.sidechain) {
             card.sidechain = std::make_unique<CardButton>();
             card.sidechain->setTitle("Sidechain Input");
@@ -457,14 +458,18 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
             addChildComponent(*card.sidechain);
         }
         juce::String source = "Audio From";
-        const bool routing = strip.keyChoices && strip.setKey && builtin_card::value(*data, "35") >= .5;
+        const bool external = builtin_card::value(*data, filterSidechain ? "33" : "35") >= .5;
+        const bool routing = strip.keyChoices && strip.setKey && external;
         if (routing)
             for (const auto &choice : strip.keyChoices(*data))
                 if (choice.current && choice.source) source = juce::String::fromUTF8(choice.name.c_str());
         card.sidechain->setButtonText(source);
         card.sidechain->setVisible(true);
         card.sidechain->setEnabled(routing);
-        card.sidechain->setBounds(place(body, builtin_card::dynamics_card::source));
+        card.sidechain->setBounds(place(body, filterSidechain ? builtin_card::filter_card::source
+                                                              : builtin_card::dynamics_card::source));
+    } else if (card.sidechain) {
+        card.sidechain->setVisible(false);
     }
     card.graph = place(body, view->graph);
     card.decoration = place(body, view->decoration);

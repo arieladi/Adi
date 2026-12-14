@@ -30035,6 +30035,47 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
         modes.records[1].playing = 1;
         check(!enabled("6"), "Auto still disables manual Chorus time");
     }
+    {
+        DevicePanelData filter;
+        filter.id = 25;
+        filter.uid = "org.adidaw.builtin.auto-filter";
+        filter.format = "internal";
+        filter.available = true;
+        filter.records = {{.id="33", .name="External", .text={}, .shape=panel::Shape::Switch},
+                          {.id="24", .name="Envelope", .text={}}, {.id="34", .name="Mix", .text={}},
+                          {.id="35", .name="Gain", .text={}}, {.id="36", .name="Listen", .text={}}};
+        for (const auto &r : filter.records) {
+            filter.declared.push_back({r.id, r.name});
+            filter.resolved.entries.push_back({r.id});
+        }
+        DeviceChainStrip strip(root);
+        strip.keyChoices = [](const DevicePanelData &) {
+            return std::vector<DeviceKeyChoice>{{.source=2, .name="Drums", .current=true}};
+        };
+        strip.setKey = [](const DevicePanelData &, const DeviceKeyChoice &) { return true; };
+        DevicePanelView view(strip, filter);
+        view.setSize(892, 247);
+        const auto button = [&](const juce::String &title) -> juce::TextButton * {
+            for (auto *child : view.getChildren())
+                if (auto *b = dynamic_cast<juce::TextButton *>(child); b && b->getTitle() == title && b->isVisible())
+                    return b;
+            return nullptr;
+        };
+        check(!button("Sidechain Input"), "the Auto Filter envelope starts without a source chooser");
+        if (auto *tab = button("Sidechain")) tab->onClick();
+        auto *source = button("Sidechain Input");
+        check(source && !source->isEnabled() && source->getButtonText() == "Audio From",
+              "Auto Filter Sidechain shows Audio From disabled until External is on");
+        filter.records.front().playing = 1.;
+        view.present(filter);
+        source = button("Sidechain Input");
+        check(source && source->isEnabled() && source->getButtonText() == "Drums" &&
+              !source->getBounds().isEmpty() && std::none_of(view.controls.begin(), view.controls.end(),
+                  [&](const auto &c) { return c->isVisible() && c->getBounds().intersects(source->getBounds()); }),
+              "Auto Filter shows the current external source clear of the other controls");
+        if (auto *tab = button("Envelope")) tab->onClick();
+        check(!button("Sidechain Input"), "returning to Envelope hides Audio From");
+    }
     DevicePanelData hosted;
     hosted.id = 17;
     hosted.name = "Hosted device";

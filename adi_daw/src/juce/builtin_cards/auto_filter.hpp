@@ -13,6 +13,7 @@ namespace filter_card {
 using Filter = dsp::AutoFilterPath;
 inline constexpr std::string_view pages[]{"Envelope","Sidechain"};
 inline constexpr Selector tabs[]{{{10,22,226,102},0,pages}};
+inline constexpr Area source{10, 248, 226, 92};
 inline constexpr std::string_view slopes[]{"12 dB","24 dB"};
 inline constexpr std::string_view stereo[]{"Phase","Spin"};
 inline constexpr Control controls[]{
@@ -23,16 +24,16 @@ inline constexpr Control controls[]{
     {"28", {126, 782, 110, 91}, Style::Switch, "S&H"},
     {"29", {10, 886, 226, 93}, Style::Field, "Interval"},
 
-    {"33", {10, 163, 108, 92}, Style::Switch, "External"},
-    {"36", {120, 163, 116, 92}, Style::Switch, "Listen"},
-    {"34", {10, 272, 110, 270}, Style::Knob, "Mix"},
-    {"35", {126, 272, 110, 270}, Style::Knob, "Gain"},
-    {"42", {10, 553, 76, 95}, Style::Switch, "Mono"},
-    {"37", {86, 553, 56, 95}, Style::Switch, "EQ"},
-    {"38", {142, 553, 94, 95}, Style::Menu, " "},
-    {"39", {10, 690, 78, 281}, Style::Knob, "Freq"},
-    {"40", {88, 690, 68, 281}, Style::Knob, "Q"},
-    {"41", {156, 690, 80, 281}, Style::Knob, "Gain"},
+    {"33", {10, 142, 108, 92}, Style::Switch, "External"},
+    {"36", {120, 142, 116, 92}, Style::Switch, "Listen"},
+    {"34", {10, 350, 110, 241}, Style::Knob, "Mix"},
+    {"35", {126, 350, 110, 241}, Style::Knob, "Gain"},
+    {"42", {10, 600, 76, 95}, Style::Switch, "Mono"},
+    {"37", {86, 600, 56, 95}, Style::Switch, "EQ"},
+    {"38", {142, 600, 94, 95}, Style::Menu, " "},
+    {"39", {10, 705, 78, 281}, Style::Knob, "Freq"},
+    {"40", {88, 705, 68, 281}, Style::Knob, "Q"},
+    {"41", {156, 705, 80, 281}, Style::Knob, "Gain"},
 
     {"1", {266, 22, 130, 102}, Style::Menu, "Type"},
     {"2", {399, 22, 134, 102}, Style::Choices, {}, slopes},
