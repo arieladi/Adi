@@ -6624,6 +6624,28 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
     const std::uint8_t curve = stepped || target.stepped ? 0 : 1;
     const auto valueAt = [&](double value) { return writtenAutomationValue(target, value); };
     constexpr const char *label = "Draw Automation";
+    // SC-550: with the grid off a stroke is one segment and a bend, as Live stores it. ADI's Bezier has
+    // the area 1/2 - t/3 under its unit curve (ADR-0159 d4), so the stroke's own area gives the tension.
+    std::uint8_t bend = curve;
+    float fitted = 0.f;
+    std::map<std::int64_t, double> ends;
+    if (curve == 1 && points.size() > 2) {
+        ends = {*points.begin(), *points.rbegin()};
+        const auto from = points.begin()->first, to = points.rbegin()->first;
+        const auto low = valueAt(points.begin()->second), high = valueAt(points.rbegin()->second);
+        double area = 0, previousX = 0, previousU = 0;
+        for (const auto &[tick, value] : points) {
+            const auto x = static_cast<double>(tick - from) / static_cast<double>(to - from);
+            const auto u = high == low ? x : (valueAt(value) - low) / (high - low);
+            area += (x - previousX) * (u + previousU) / 2;
+            previousX = x;
+            previousU = u;
+        }
+        fitted = high == low ? 0.f : static_cast<float>(std::clamp(1.5 - 3 * area, -1., 1.));
+        if (fitted != 0.f)
+            bend = static_cast<std::uint8_t>(engine::CurveShape::Bezier);
+    }
+    const auto &drawn = ends.empty() ? points : ends;
     if (env.lane) {
         // A mouse click at a close zoom can span less than one rendered
         // sample. Give the stroke at least one sample before splicing.
@@ -6635,9 +6657,11 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
         if (std::llround(until) <= std::llround(at))
             end = std::max(end, current->tempo->secondsToTicks(static_cast<double>(std::llround(at) + 1) / rate));
         std::vector<automation::NativeSpliceKnot> knots;
-        knots.reserve(points.size() + 1);
-        for (const auto &[tick, value] : points)
+        knots.reserve(drawn.size() + 1);
+        for (const auto &[tick, value] : drawn)
             knots.push_back({{tick, valueAt(value), 0.f, curve, 0, 0, 0}, {}});
+        knots.front().point.curve = bend;
+        knots.front().point.tension = fitted;
         knots.push_back({{end, knots.back().point.value, 0.f, curve, 0, 0, 0}, {}});
         return replaceAutomationRange(env.lane->id, begin, end, knots, label);
     }
@@ -6647,13 +6671,14 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
     const auto base = valueAt(automationCurrent(target));
     auto knots = Payload::array();
     std::uint64_t pointId = 1;
-    auto addPoint = [&](std::int64_t tick, double value, std::uint8_t kind) {
-        knots.push_back({{"id", pointId++}, {"time", tick}, {"value", value}, {"curve", kind}, {"tension", 0.0}});
+    auto addPoint = [&](std::int64_t tick, double value, std::uint8_t kind, float tension = 0.f) {
+        knots.push_back({{"id", pointId++}, {"time", tick}, {"value", value}, {"curve", kind},
+                         {"tension", static_cast<double>(tension)}});
     };
     if (begin > 0)
         addPoint(0, base, 0);
-    for (const auto &[tick, value] : points)
-        addPoint(tick, valueAt(value), curve);
+    for (const auto &[tick, value] : drawn)
+        addPoint(tick, valueAt(value), tick == begin ? bend : curve, tick == begin ? fitted : 0.f);
     if (curve != 0 && points.rbegin()->first < end - 1)
         addPoint(end - 1, valueAt(points.rbegin()->second), 0);
     addPoint(end, base, 0);

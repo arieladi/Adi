@@ -39284,6 +39284,105 @@ void automationShiftStretch(AppCommands &commands, const std::filesystem::path &
     check(undone(), "one Undo restores the Pan envelope after the plain stretch");
 }
 
+// SC-550: a freehand stroke in Draw Mode with the grid off is one curved segment, as Live stores it: two
+// breakpoints and a bend. The bend is ADI's Bezier (ADR-0159 d4), whose area under the unit curve is
+// 1/2 - t/3, so the stroke's own area gives its tension. A stroke along u = x^2 sampled by 8 drags has a
+// trapezoid area of 1/3 + 1/384, so t = 1.5 - 3A is about 0.492.
+void automationFreehandCurve(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "automation-freehand-curve.adi", true, {}, error);
+    check(document != nullptr, "a project for a freehand stroke");
+    if (!document)
+        return;
+
+    constexpr std::int64_t track = 2;
+    constexpr auto bar = textproj::kWhole;
+    const auto pan = panTarget(track);
+    auto write = automation::writePoints(47, 37, nullptr,
+        Payload::array({{{"id", 7}, {"time", 4 * bar}, {"value", 0.}, {"curve", 1}, {"tension", 0.}}}));
+    const bool authored =
+        document->ops().submit({automation::createLane(automationLaneSpec(pan, 0, 37)), std::move(write)}).ok &&
+        document->synchronise();
+    check(authored, "a flat Pan envelope with one breakpoint at bar 4");
+    if (!authored)
+        return;
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "automation-freehand-curve");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(track, 112);
+    geometry.scale = 48;
+    geometry.left = 0;
+    geometry.grid.snap = false;
+    root.arrangement.changed();
+    root.showAutomation(track, pan);
+    root.command(AppCommands::DrawMode);
+    root.frame();
+    check(root.automationMode() && root.drawMode(), "Automation Mode and Draw Mode are on");
+
+    auto &canvas = root.arrangement.canvas;
+    const auto bodies = canvas.laneBodies();
+    const auto body = std::find_if(bodies.begin(), bodies.end(), [&](const auto &item) {
+        return item.track->id == track && item.target == pan;
+    });
+    check(body != bodies.end(), "the Pan envelope's body is on screen");
+    if (body == bodies.end())
+        return;
+    const auto readPoints = [&]() -> std::vector<engine::AutomationPointNode> {
+        const auto current = root.current();
+        const auto envelope = current ? envelopeOf(*current, pan) : TrackEnvelope{};
+        return envelope.data ? envelope.data->points : std::vector<engine::AutomationPointNode>{};
+    };
+    const auto xOf = [&](double fraction) {
+        return static_cast<float>(geometry.x(bar)) + static_cast<float>(fraction) * static_cast<float>(geometry.x(2 * bar) - geometry.x(bar));
+    };
+    const auto yOf = [&](double value) {
+        return body->scaleBottom - static_cast<float>((value + 1.) / 2.) * (body->scaleBottom - body->top);
+    };
+    const juce::ModifierKeys plain(juce::ModifierKeys::leftButtonModifier);
+    // A stroke from Pan -.5 to +.5 across bar 1 to 2, the value at fraction x given by `shape`.
+    const auto stroke = [&](auto shape) {
+        const juce::Point<float> from{xOf(0.), yOf(-.5 + shape(0.))};
+        canvas.mouseDown(pressAt(canvas, from, plain));
+        juce::Point<float> last = from;
+        for (int step = 1; step <= 8; ++step) {
+            const double fraction = step / 8.;
+            last = {xOf(fraction), yOf(-.5 + shape(fraction))};
+            canvas.mouseDrag(dragAt(canvas, from, last, plain));
+        }
+        canvas.mouseUp(dragAt(canvas, from, last, plain));
+        root.frame();
+    };
+    const auto rawBegin = geometry.tick(xOf(0.)), rawEnd = geometry.tick(xOf(1.));
+    // The stroke's own breakpoints: the splice's edge guards, which hold the old value, are left out.
+    const auto inStroke = [&] {
+        std::vector<engine::AutomationPointNode> inside;
+        for (const auto &p : readPoints())
+            if (p.time >= rawBegin && p.time <= rawEnd && p.curve != 0)
+                inside.push_back(p);
+        return inside;
+    };
+    const auto original = readPoints();
+
+    stroke([](double fraction) { return fraction * fraction; });
+    const auto curved = inStroke();
+    check(curved.size() == 2 && curved[0].time == rawBegin && curved[0].curve == 5 &&
+              std::abs(curved[0].tension - .5f) < .02f && curved[1].time == rawEnd &&
+              std::abs(curved[1].value - .5) < .02 && root.undoTitle(false) == "Undo Draw Automation",
+          "SC-550: a freehand stroke along u = x^2 is two breakpoints and a Bezier bend of about 0.5");
+    check(root.command(AppCommands::Undo) && readPoints() == original,
+          "SC-550: one Undo restores the envelope after the curved stroke");
+    root.frame();
+
+    stroke([](double fraction) { return fraction; });
+    const auto straight = inStroke();
+    check(straight.size() == 2 && straight[0].time == rawBegin && straight[0].curve == 1 &&
+              straight[1].time == rawEnd && std::abs(straight[1].value - .5) < .02,
+          "SC-550: a straight freehand stroke is two breakpoints and a straight segment");
+}
+
 // SC-513: Insert Shape on a Volume lane makes the named shape on the fader's scale, the lane's own: each
 // point sits at the height the shape gives it between the lane's foot and top. A Pan lane is unchanged.
 void automationFaderShapes(AppCommands &commands, const std::filesystem::path &dir) {
@@ -48424,6 +48523,7 @@ int main(int argc, char **argv) {
     trace("automationInactiveDraft", [&] { automationInactiveDraft(commands, temp.path()); });
     trace("automationFaderTransforms", [&] { automationFaderTransforms(commands, temp.path()); });
     trace("automationShiftStretch", [&] { automationShiftStretch(commands, temp.path()); });
+    trace("automationFreehandCurve", [&] { automationFreehandCurve(commands, temp.path()); });
     trace("automationFaderShapes", [&] { automationFaderShapes(commands, temp.path()); });
     trace("automationTempoAxis", [&] { automationTempoAxis(commands, temp.path()); });
     trace("automationShapeMenu", [&] { automationShapeMenu(commands, temp.path()); });
