@@ -29511,6 +29511,35 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
                   "each transfer stays inside the plot");
         }
     }
+    const auto *filterCard = builtin_card::profileFor("org.adidaw.builtin.auto-filter");
+    check(filterCard && filterCard->curveSamples && filterCard->handles && filterCard->resolve,
+          "Auto Filter has a response and a paired handle");
+    if (filterCard && filterCard->curveSamples && filterCard->handles && filterCard->resolve) {
+        DevicePanelData data;
+        data.records = {{.id="1", .name="Type", .text={}}, {.id="3", .name="Frequency", .playing=.55, .text={}},
+                        {.id="4", .name="Resonance", .playing=.35, .text={}}};
+        std::array<float,161> response{};
+        std::array<builtin_card::Handle,1> point{};
+        check(filterCard->handles(data, {}, point) == 1 && point[0].xParameter == "3" &&
+              point[0].yParameter == "4" && point[0].x == .55f && point[0].y == .35f,
+              "Auto Filter drags frequency and resonance together");
+        for (int i = 0; i < 10; ++i) {
+            data.records.front().playing = i / 9.;
+            filterCard->curveSamples(data, {}, 48000., response);
+            if (i <= 1) check(i ? response[10] < response[145] : response[10] > response[145],
+                              "Auto Filter passband follows low/high pass");
+            for (int page : {0,1}) {
+                const builtin_card::Selection s{{page,0,0}};
+                check(cardLayout(*filterCard, data, s, 42) > 20 &&
+                      filterCard->resolve("33", data, s).empty() == (page == 0) &&
+                      filterCard->resolve("24", data, s).empty() == (page == 1),
+                      "Auto Filter switches between envelope and side-chain without moving the LFO");
+            }
+        }
+        data.records.push_back({.id="2", .name="Slope", .text={}, .stepCount=4});
+        check(filterCard->resolve("legacy", data, {}) == "2" && filterCard->resolve("2", data, {}).empty(),
+              "a v1 Auto Filter keeps the four-position slope menu");
+    }
     const auto *resonators = builtin_card::profileFor("org.adidaw.builtin.resonators");
     DevicePanelData notes;
     notes.records = {{.id = "8", .name = "Note", .playing = 1., .text = {}},

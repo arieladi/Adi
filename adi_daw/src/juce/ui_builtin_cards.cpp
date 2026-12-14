@@ -20,6 +20,7 @@
 #include "builtin_cards/sampler.hpp"
 #include "builtin_cards/chord_comb.hpp"
 #include "builtin_cards/color_cab.hpp"
+#include "builtin_cards/auto_filter.hpp"
 #include "builtin_cards/saturator.hpp"
 #include "builtin_cards/reverb.hpp"
 
@@ -65,7 +66,7 @@ std::string_view numericId(int index) noexcept {
 }
 const Profile *profileFor(std::string_view uid) noexcept {
     static constexpr std::array profiles{&eq, &multibandDynamics, &utility, &overdrive, &redux, &echo, &hybridReverb, &chorusEnsemble,
-        &phaserFlanger, &shifter, &resonators, &vocoder, &shaper, &oneShot, &sampler, &chordComb, &reverb, &saturator, &colorCab};
+        &phaserFlanger, &shifter, &resonators, &vocoder, &shaper, &oneShot, &sampler, &chordComb, &reverb, &saturator, &autoFilter, &colorCab};
     const auto found = std::find_if(profiles.begin(), profiles.end(), [&](const auto *item) { return item->uid == uid; });
     return found != profiles.end() ? *found : nullptr;
 }
