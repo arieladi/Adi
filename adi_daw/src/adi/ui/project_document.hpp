@@ -596,7 +596,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     void refreshReportedLatenciesForSave();
     void updateDailyHistory(bool closing = false);
     bool followSaveAs(const StoreFileResult &, bool keptTake);
+    void scheduleUntitledCleanup(std::function<bool()> cleanup, bool delayFirst);
+    void pollUntitledCleanup(bool synced);
     struct SaveJob;
+    struct UntitledCleanupJob;
     std::unique_ptr<Store> store_;
     std::mutex formatMutex_;                 // SC-384
     std::string formatProblem_;              // the last one said
@@ -685,5 +688,6 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::map<std::int64_t, ReductionSource> limiterReductionSources_;
     std::int64_t limiterReductionPublication_ = 0;
     std::unique_ptr<SaveJob> saveJob_;
+    std::unique_ptr<UntitledCleanupJob> untitledCleanup_;
 };
 } // namespace adi::ui

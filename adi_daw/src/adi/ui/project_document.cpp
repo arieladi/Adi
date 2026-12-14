@@ -445,6 +445,17 @@ struct ProjectDocument::SaveJob {
         return {display, progress.pagesCopied, progress.totalPages, switched};
     }
 };
+struct ProjectDocument::UntitledCleanupJob {
+    // Bounded retries with a pause between passes so deferred Untitled cleanup
+    // runs only on a background worker and never spins or hashes on the UI thread.
+    static constexpr int maxAttempts = 8;
+    static constexpr auto retryInterval = std::chrono::milliseconds(250);
+    std::function<bool()> pending;
+    std::future<std::function<bool()>> worker;
+    std::chrono::steady_clock::time_point nextAttempt{};
+    int attempts = 0;
+    bool active() const noexcept { return static_cast<bool>(pending) || worker.valid(); }
+};
 struct ProjectDocument::TrackRenderWork {
     using Result = std::variant<std::string, freeze::FreezeEdit, clip_edit::TrackBounce>;
     AppliedSource source;
@@ -1159,12 +1170,8 @@ void ProjectDocument::advanceSave() {
         job.phase = Phase::succeeded;
     };
     const auto finishRetirement = [&](SaveJob::RetirementResult retired) {
-        if (job.kind == SaveKind::firstSave && job.readersSwitched) {
-            if (retired.remainingCleanup)
-                store_->restoreUntitledCleanup(std::move(retired.remainingCleanup));
-            else
-                store_->finishUntitledSave();
-        }
+        if (job.kind == SaveKind::firstSave && job.readersSwitched && retired.remainingCleanup)
+            scheduleUntitledCleanup(std::move(retired.remainingCleanup), true);
         warning_ = std::move(job.adoptionWarning);
         if (!retired.warning.empty()) {
             if (!warning_.empty()) warning_ += ' ';
@@ -1289,25 +1296,30 @@ void ProjectDocument::advanceSave() {
         job.phase = Phase::finishing;
         job.readersSwitched = followSaveAs(adopted, job.keptTake);
         job.adoptionWarning = std::move(warning_);
-        auto untitledCleanup = job.kind == SaveKind::firstSave && job.readersSwitched
-            ? store_->takeUntitledCleanup()
-            : std::function<bool()>{};
-        auto retire = [file = &job.file, source = waveformSource_, oldPath = std::move(oldPath),
-                       cleanup = std::move(untitledCleanup)]() mutable -> SaveJob::RetirementResult {
-            source->waitForReader(oldPath);
-            auto warning = file->closeReplacedProject();
-            if (cleanup) {
-                try {
-                    if (cleanup())
-                        cleanup = {};
-                } catch (...) {}
-            }
-            return {std::move(warning), std::move(cleanup)};
-        };
+        auto pendingCleanup = std::make_shared<std::function<bool()>>(
+            job.kind == SaveKind::firstSave && job.readersSwitched ? store_->takeUntitledCleanup()
+                                                                   : std::function<bool()>{});
         try {
-            job.retirement = std::async(std::launch::async, retire);
+            job.retirement = std::async(std::launch::async,
+                [file = &job.file, source = waveformSource_, oldPath,
+                 pendingCleanup]() mutable -> SaveJob::RetirementResult {
+                    source->waitForReader(oldPath);
+                    auto retireWarning = file->closeReplacedProject();
+                    std::function<bool()> remaining;
+                    if (pendingCleanup && *pendingCleanup) {
+                        try {
+                            if (!(*pendingCleanup)())
+                                remaining = std::move(*pendingCleanup);
+                        } catch (...) {
+                            remaining = std::move(*pendingCleanup);
+                        }
+                    }
+                    return {std::move(retireWarning), std::move(remaining)};
+                });
         } catch (const std::system_error &) {
-            finishRetirement(retire());
+            waveformSource_->waitForReader(oldPath);
+            finishRetirement({job.file.closeReplacedProject(),
+                              pendingCleanup ? std::move(*pendingCleanup) : std::function<bool()>{}});
         }
     } catch (const std::exception &error) {
         if (job.phase == Phase::finishing) {
@@ -1823,13 +1835,71 @@ bool ProjectDocument::markStalePluginStates(std::span<const std::int64_t> stale,
         return false;
     }
 }
+void ProjectDocument::scheduleUntitledCleanup(std::function<bool()> cleanup, bool delayFirst) {
+    if (!cleanup) return;
+    if (!untitledCleanup_)
+        untitledCleanup_ = std::make_unique<UntitledCleanupJob>();
+    if (untitledCleanup_->worker.valid())
+        return;
+    untitledCleanup_->pending = std::move(cleanup);
+    untitledCleanup_->attempts = 0;
+    untitledCleanup_->nextAttempt = delayFirst
+        ? std::chrono::steady_clock::now() + UntitledCleanupJob::retryInterval
+        : std::chrono::steady_clock::time_point{};
+}
+void ProjectDocument::pollUntitledCleanup(bool synced) {
+    if (synced && (!saveJob_ || saveJob_->terminal()) && (!untitledCleanup_ || !untitledCleanup_->active())) {
+        if (auto taken = store_->takeUntitledCleanup())
+            scheduleUntitledCleanup(std::move(taken), false);
+    }
+    if (!untitledCleanup_) return;
+    auto &cleanupJob = *untitledCleanup_;
+    if (cleanupJob.worker.valid()) {
+        if (cleanupJob.worker.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+            return;
+        std::function<bool()> remaining;
+        try {
+            remaining = cleanupJob.worker.get();
+        } catch (...) {}
+        if (!remaining || cleanupJob.attempts >= UntitledCleanupJob::maxAttempts) {
+            untitledCleanup_.reset();
+            return;
+        }
+        cleanupJob.pending = std::move(remaining);
+        cleanupJob.nextAttempt = std::chrono::steady_clock::now() + UntitledCleanupJob::retryInterval;
+        return;
+    }
+    if (!cleanupJob.pending || cleanupJob.attempts >= UntitledCleanupJob::maxAttempts) {
+        untitledCleanup_.reset();
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < cleanupJob.nextAttempt) return;
+    auto task = std::make_shared<std::function<bool()>>(std::move(cleanupJob.pending));
+    ++cleanupJob.attempts;
+    try {
+        cleanupJob.worker = std::async(std::launch::async, [task]() -> std::function<bool()> {
+            try {
+                if (*task && (*task)())
+                    return {};
+            } catch (...) {}
+            return std::move(*task);
+        });
+    } catch (const std::system_error &) {
+        if (cleanupJob.attempts >= UntitledCleanupJob::maxAttempts) {
+            untitledCleanup_.reset();
+            return;
+        }
+        cleanupJob.pending = std::move(*task);
+        cleanupJob.nextAttempt = now + UntitledCleanupJob::retryInterval;
+    }
+}
 void ProjectDocument::tick(std::int64_t milliseconds) {
     if (exporting()) return;
     const bool synced = synchronise();
     session_.tick(milliseconds);
     advanceAutomationWrites();
-    if (synced && (!saveJob_ || saveJob_->terminal()))
-        store_->finishUntitledSave();
+    pollUntitledCleanup(synced);
     if (!limiterReductionSources_.empty() &&
         limiterReductionPublication_ != session_.graph().stats().published)
         refreshLimiterReductionSources();

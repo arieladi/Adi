@@ -1823,11 +1823,24 @@ StoreFileResult Store::switchToCopy(const fs::path& output, const CopyState& cop
         if(sourceLease) {
             const auto& oldFolder = pending->data_->sourceFolder;
             const bool privateFolder = oldFolder.filename() == path_.stem();
-            cleanup=[sourceLease=std::move(sourceLease),oldFolder,privateFolder,
+            const auto permanentCleanupError = [](const std::error_code& code) noexcept {
+                if (code == std::errc::state_not_recoverable) return true;
+#if defined(_WIN32)
+                // Win32 ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33) can compare equal to
+                // permission_denied in MSVC's system_category yet clear once another reader closes the file.
+                if (code.category() == std::system_category() && (code.value() == 32 || code.value() == 33))
+                    return false;
+#endif
+                return code == std::errc::permission_denied ||
+                       code == std::errc::operation_not_permitted ||
+                       code == std::errc::read_only_file_system;
+            };
+            cleanup=[sourceLease=std::move(sourceLease),oldFolder,privateFolder,permanentCleanupError,
                               sourceRevision=pending->data_->sourceRevision, files=copied.originalMedia]() mutable {
                 std::error_code cleanupError;
                 if(sourceLease) {
-                    if(projectDestinationReady(sourceLease->path()))return false;
+                    if(const auto readyError=projectDestinationReady(sourceLease->path()))
+                        return permanentCleanupError(readyError);
                     const auto validate=[&]() -> std::error_code {
                         if(const auto sidecars=projectDestinationReady(sourceLease->path()))return sidecars;
                         SQLite::Database source(media::pathUtf8(sourceLease->path()),SQLite::OPEN_READONLY);
@@ -1835,8 +1848,8 @@ StoreFileResult Store::switchToCopy(const fs::path& output, const CopyState& cop
                         return {};
                     };
                     if(!sourceLease->removeCreated(cleanupError,validate)){
-                        // A durable edit appeared since the backup. Keep its project and media.
-                        return cleanupError==std::errc::state_not_recoverable;
+                        // A durable edit appeared since the backup, or the folder cannot be written.
+                        return permanentCleanupError(cleanupError);
                     }
                     sourceLease.reset();
                 }
@@ -1850,9 +1863,9 @@ StoreFileResult Store::switchToCopy(const fs::path& output, const CopyState& cop
                     if(privateFolder)
                         cleanupError=media::removePublishedFile(path,file->second.identity,file->second.digest);
 #endif
-                    if(cleanupError==std::errc::state_not_recoverable) {
-                        // A different file, link or special file occupies this name now:
-                        // keep it untouched and do not re-check it on future ticks.
+                    if(permanentCleanupError(cleanupError)) {
+                        // A different file, link, special file, or unwritable/read-only folder:
+                        // keep it untouched and retire the entry so later retries never re-hash it.
                         file=files.erase(file);
                         continue;
                     }
@@ -1894,10 +1907,6 @@ StoreFileResult Store::switchToCopy(const fs::path& output, const CopyState& cop
 }
 std::function<bool()> Store::takeUntitledCleanup() noexcept {
     return std::exchange(untitledCleanup_, {});
-}
-void Store::restoreUntitledCleanup(std::function<bool()> cleanup) noexcept {
-    untitledCleanupReady_ = true;
-    if (!untitledCleanup_) untitledCleanup_ = std::move(cleanup);
 }
 void Store::finishUntitledSave() noexcept {
     untitledCleanupReady_=true;

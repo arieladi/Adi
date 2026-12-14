@@ -435,6 +435,12 @@ std::error_code removePublishedPosix(const fs::path& path, const FileIdentity& e
         if (!S_ISREG(before.st_mode)) return std::make_error_code(std::errc::state_not_recoverable);
         const FileIdentity current{static_cast<std::uint64_t>(before.st_dev), static_cast<std::uint64_t>(before.st_ino)};
         if (current != expected) return std::make_error_code(std::errc::state_not_recoverable);
+        // Check that the parent directory can accept a rollback rename before reading the whole file.
+        if (::faccessat(directory.value, ".", W_OK | X_OK, AT_EACCESS) != 0) {
+            const auto accessError = nativeError();
+            if (accessError != std::errc::function_not_supported && accessError != std::errc::invalid_argument)
+                return accessError;
+        }
         const auto initialDigest = detail::blake3Read(&precheck.value, readDigestChunk, {});
         if (!initialDigest) return std::make_error_code(std::errc::io_error);
         if (initialDigest.hex != expectedDigest) return std::make_error_code(std::errc::state_not_recoverable);
