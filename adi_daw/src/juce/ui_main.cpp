@@ -1574,6 +1574,8 @@ class AdiApplication final : public juce::JUCEApplication,
     void startPluginCatalogue() {
         catalogue_ = std::make_unique<PluginCatalogueService>(discoveryPort());
         catalogue_->onChange = [this] {
+            if (catalogue_ && settingsWindow_)
+                settingsWindow_->panel().setPluginScanning(catalogue_->running()); // SC-651
             if (!root_ || !catalogue_)
                 return;
             const auto &state = catalogue_->state();
@@ -1625,7 +1627,12 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         p.progress = [this] {
             const auto progress = loader_.discoveryProgress();
-            return DiscoveryProgressRead{progress.job, progress.hasCandidateTotal, progress.completed, progress.total};
+            DiscoveryProgressRead seen{progress.job, progress.hasCandidateTotal, progress.completed, progress.total};
+            if (!progress.current.empty()) { // SC-651: the file probed now, named in the Status Bar
+                seen.format = progress.phase == device::DiscoveryPhase::Clap ? "CLAP" : "VST3";
+                seen.name = progress.current;
+            }
+            return seen;
         };
         p.adopt = [this](std::uint64_t job) -> std::optional<DiscoveryEnd> {
             const auto result = loader_.adoptDiscovery(job);
@@ -3947,6 +3954,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (diagnosticLog_)
             diagnosticLog_->write("Saved project as", file.getFileName().toStdString());
         window_->setName("ADI - " + file.getFileNameWithoutExtension());
+        root_->undoHistory.projectSavedAs(file.getFileName().toStdString());
         // As a Save As that succeeded: nothing to say unless a plug-in's state could not be read.
         if (const auto &warning = document_->pluginStateWarning(); !warning.empty())
             root_->say(withWarning("Project saved.", warning));
@@ -4064,6 +4072,7 @@ class AdiApplication final : public juce::JUCEApplication,
             if (diagnosticLog_)
                 diagnosticLog_->write("Saved project as", projectSave_->file.getFileName().toStdString());
             window_->setName("ADI - " + projectSave_->file.getFileNameWithoutExtension());
+            root_->undoHistory.projectSavedAs(projectSave_->file.getFileName().toStdString());
             if (saveProgress_)
                 saveProgress_->disableCancel();
         }
@@ -5006,7 +5015,12 @@ class AdiApplication final : public juce::JUCEApplication,
                 // A change applies at once: the commands re-read what they keep of the
                 // settings, and every open window follows at its next frame.
                 // Live's Rescan on the Plug-Ins page (DF-W34): a Refresh discovery, in the background.
-                if (catalogue_)
+                if (catalogue_) {
+                    // SC-651: Cancel stops the scan; the page shows it while one runs.
+                    settingsWindow_->panel().onCancelPluginScan = [this] {
+                        if (catalogue_)
+                            catalogue_->cancel();
+                    };
                     settingsWindow_->panel().onRescanPlugins = [this] {
                         if (!catalogue_)
                             return std::string();
@@ -5016,6 +5030,8 @@ class AdiApplication final : public juce::JUCEApplication,
                                    ? std::string()
                                    : pluginScanStatus(catalogue_->state());
                     };
+                    settingsWindow_->panel().setPluginScanning(catalogue_->running());
+                }
                 // Live's MIDI Ports table on the Tempo & MIDI page (SRF-05).
                 if (midiPorts_)
                     settingsWindow_->panel().midiPorts = [this]() -> std::unique_ptr<juce::Component> {

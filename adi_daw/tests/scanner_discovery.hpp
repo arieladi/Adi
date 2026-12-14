@@ -494,6 +494,7 @@ inline void asynchronousDiscovery() {
     require(!gate.ranOnCaller && progress.job==startup.job && progress.phase==DiscoveryPhase::Vst3 &&
         progress.hasCandidateTotal && progress.total==1 && progress.completed==0 &&
         !loader.adoptDiscovery(startup.job) && !loader.catalogue(),"startup progress is visible while the worker is held");
+    require(progress.current==text(original.stem()),"SC-651: progress names the held candidate by its file's stem");
     require(loader.startDiscovery(DiscoveryMode::Refresh).status==DiscoveryStart::Busy,
         "startup and Rescan share one worker owner");
     rows::PluginRef ref;ref.format="clap";ref.uid="org.adi.catalogue.runtime";ref.pathHint=text(clap);

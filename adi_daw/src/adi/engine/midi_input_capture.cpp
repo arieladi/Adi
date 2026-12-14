@@ -81,7 +81,7 @@ void MidiInputCapture::beginSlice(const AudioIo& io, const Transport& transport,
     if (driverEpoch_ != current) {
         driverEpoch_ = current;
         active_ = true;
-        started_ = false;
+        started_ = waitedForPunchIn_ = false;
     }
     if (!active_) return;
     if (started_ && inputEpoch != inputEpoch_) {
@@ -97,6 +97,7 @@ void MidiInputCapture::beginSlice(const AudioIo& io, const Transport& transport,
         finish(MidiCaptureState::Complete);
         return;
     }
+    if (!started_ && punch == RecordingPunch::Before) waitedForPunchIn_ = true;
     if (!transport.playing() || punch != RecordingPunch::Within) return;
     if (io.streamTimeSamples < 0 ||
         io.streamTimeSamples > std::numeric_limits<std::int64_t>::max() - io.frames) {
@@ -105,6 +106,8 @@ void MidiInputCapture::beginSlice(const AudioIo& io, const Transport& transport,
     }
     if (!started_) {
         started_ = true;
+        // Only the start of Record was measured in Live 12, not a take that waited for Punch-In.
+        seed_ = !waitedForPunchIn_;
         epochStart_ = expectedStream_ = io.streamTimeSamples;
         expectedTimeline_ = transport.sampleAt(0);
         revision_ = transport.revision();
@@ -201,6 +204,15 @@ void MidiInputCapture::record(std::int64_t scheduledSample, std::int64_t inputSa
     captured.frame = static_cast<std::int32_t>(streamSample - span.streamSample);
     (void)append({MidiCapturePacket::Kind::Event, driverEpoch_, pass_, streamSample,
                   span.timelineSample + captured.frame, inputSample, 0, captured, port});
+}
+void MidiInputCapture::seed(std::int64_t scheduledSample, std::span<const MidiHeldNote> notes) noexcept {
+    if (!seed_ || scheduledSample < epochStart_) return;
+    seed_ = false;
+    for (const auto& note : notes) {
+        auto on = note.on;
+        on.frame = 0;
+        record(sliceStream_, sliceStream_, on, note.port);
+    }
 }
 void MidiInputCapture::endSlice() noexcept {
     if (!transport_) return;

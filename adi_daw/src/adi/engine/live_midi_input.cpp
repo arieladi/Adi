@@ -222,6 +222,17 @@ void LiveMidiInput::drainPending(const GraphHost::RenderBlock& block, const Rout
     }
 }
 
+void LiveMidiInput::hold(const Timed& item) noexcept {
+    const auto first = held_.begin(), last = first + static_cast<std::ptrdiff_t>(heldCount_);
+    const auto found = std::find_if(first, last, [&](const MidiHeldNote& note) { return note.on.noteId == item.event.noteId; });
+    if (item.event.type == EventType::NoteOff && found != last) {
+        std::move(found + 1, last, found);
+        --heldCount_;
+    } else if (item.event.type == EventType::NoteOn && found == last && heldCount_ < held_.size()) {
+        held_[heldCount_++] = {item.event, item.port};
+    }
+}
+
 void LiveMidiInput::render(const GraphHost::RenderBlock& block, const AudioIo& io,
                           std::span<const Route> routes, std::span<const std::shared_ptr<History>> histories,
                           const Transport& transport, const PlayClock& clock,
@@ -246,6 +257,7 @@ void LiveMidiInput::render(const GraphHost::RenderBlock& block, const AudioIo& i
         if (route.slot != kInvalidNode && (state.flush || state.retry)) release(block, route, 0);
     }
     generation_ = generation;
+    if (epoch != renderedEpoch_) heldCount_ = 0;
     renderedEpoch_ = epoch;
 
     if (io.streamTimeSamples < 0 ||
@@ -272,6 +284,8 @@ void LiveMidiInput::render(const GraphHost::RenderBlock& block, const AudioIo& i
         const auto& item = ring_[next % capacity];
         if (item.epoch < epoch) continue;
         if (item.epoch != epoch || item.sample >= end) break;
+        if (capture) capture->seed(item.sample, std::span(held_).first(heldCount_));
+        hold(item);
         if (capture || !histories.empty()) {
             auto event = item.event;
             event.frame = eventFrame(item);
@@ -281,6 +295,7 @@ void LiveMidiInput::render(const GraphHost::RenderBlock& block, const AudioIo& i
                     history->memory.push(event, io.streamTimeSamples + event.frame);
         }
     }
+    if (capture) capture->seed(end, std::span(held_).first(heldCount_));
     for (const auto& history : histories) history->memory.advance(end);
     if (changesHistory) historyRevision_.fetch_add(1);
     // Only monitoring is gated. Recording above sees the original input regardless of the track's Monitor switch.

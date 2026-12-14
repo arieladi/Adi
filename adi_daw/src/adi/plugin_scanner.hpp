@@ -3,9 +3,11 @@
 #include "adi/scan_process.hpp"
 #include "adi/plugin_registry.hpp"
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace adi::scan {
 struct Plugin {
@@ -29,6 +31,22 @@ struct BatchProgress {
     std::atomic<std::size_t> total{0};
     std::atomic<std::size_t> completed{0};
     std::atomic<bool> enumerated{false};
+    // SC-651: the count and the candidate probed next in input order, by its file's stem, for the Status
+    // Bar; stored and read together so the two agree. No `next` keeps the name.
+    void advance(std::size_t done, std::optional<std::string> next) {
+        const std::lock_guard lock(mutex_);
+        completed.store(done, std::memory_order_relaxed);
+        if (next)
+            current_ = std::move(*next);
+    }
+    std::pair<std::size_t, std::string> seen() const {
+        const std::lock_guard lock(mutex_);
+        return {completed.load(std::memory_order_relaxed), current_};
+    }
+
+  private:
+    mutable std::mutex mutex_;
+    std::string current_;
 };
 struct Config {
     std::filesystem::path executable; // empty => sibling adi_plugin_scanner[.exe]

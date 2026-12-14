@@ -451,6 +451,7 @@ the five existing relational scale tables. No schema/binary-layout change.
 | `track.restoreRecording` | e | S | cap | P1 |
 | `track.setInput` | e | G | sym | P0 |
 | `track.setTimeBase` | e | S | sym | P0 |
+| `track.setKind` | e | G | sym | P1 |
 | `track.setAutomationMode` | e | N | sym | P2 |
 | `track.setLocked` | e | N | sym | P1 |
 | `lane.create` | e | S | pair `lane.restore` | P1 |
@@ -497,6 +498,18 @@ new-track batch appends trackRecordingDefaults(id, record.quantize choice,
 keepMonitoringLatency) with values already read from settings; replay never
 reads app preferences. The recording writer and live Play-Q scheduling are
 separate work, not claimed implemented by these policy ops.
+
+`track.setKind {id, kind}` turns an empty audio track into a MIDI track, or an
+empty MIDI or instrument track into an audio track, as Live 12 does when a clip
+or file of the other kind lands on it (SC-567, ADR-0283 d2). A new submission
+refuses any other change, and a track that holds a clip (in any lane or Session
+slot) or a device; a chain left after its last device was deleted holds nothing.
+It also refuses a track whose old kind's routing is still set (its input, an audio
+track's Audio From route, a MIDI track's MIDI To route), which the caller clears in
+the same batch first, so no store holds a route its new kind cannot carry. Its
+symmetric inverse restores the old kind exactly (`audio`, `midi` or
+`instrument`), and Undo and Redo apply it without the emptiness check, since the
+batch's own clips are undone first.
 
 `track.setRole {id, role?}` assigns `kick`, `bass`, `vocal` or `reference`;
 omission or explicit null clears it. It targets an audio/MIDI/instrument/group/
