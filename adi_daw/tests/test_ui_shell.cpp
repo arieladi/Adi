@@ -5074,14 +5074,19 @@ void multibandCardControls(AppCommands &commands, const std::filesystem::path &d
             juce::Graphics graphics(image);
             profile->decorate(graphics, image.getBounds().toFloat(), data->front(), {{{1, 0, int(live)}}}, nullptr);
         }
-        return std::array{image.getPixelAt(371, 500), image.getPixelAt(461, 550), image.getPixelAt(371, 320)};
+        return std::array{image.getPixelAt(371, 500), image.getPixelAt(340, 550),
+                          image.getPixelAt(412, 550), image.getPixelAt(371, 320)};
     };
     const auto dark = pixels(true);
     monitor->level[1].store(.5f);
-    monitor->reductionDb[1].store(12.f);
-    const auto lit = pixels(true);
-    check(lit[0] != dark[0] && lit[1] != dark[1] && lit[2] == dark[2] && pixels(false) == dark,
-          "the mid input and reduction bars respond independently and clear on stop");
+    monitor->gainChangeDb[1].store(-12.f);
+    const auto cut = pixels(true);
+    monitor->gainChangeDb[1].store(12.f);
+    const auto boost = pixels(true);
+    check(cut[0] != dark[0] && cut[1] != dark[1] && cut[2] == dark[2] &&
+          boost[0] == cut[0] && boost[1] == dark[1] && boost[2] != dark[2] &&
+          cut[3] == dark[3] && boost[3] == dark[3] && pixels(false) == dark,
+          "the same mid meter draws cuts left and boosts right and clears on stop");
     check(!enabled("36") && !enabled("37") && enabled("43"), "Listen is available for the internal detector");
     check(edit("35", 1.), "enable the sidechain");
     refresh();

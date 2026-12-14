@@ -8,7 +8,7 @@ namespace adi::dsp {
 // The card observes the existing split and gain computer without affecting audio.
 struct MultibandMonitor {
     static_assert(std::atomic<float>::is_always_lock_free);
-    std::array<std::atomic<float>, 3> level{}, reductionDb{};
+    std::array<std::atomic<float>, 3> level{}, gainChangeDb{};
 };
 // Ableton Live's Multiband Dynamics, rebuilt from measurements of Live 11.2.7
 // (collab/mac/2026-10-03-multiband-dynamics-pd.md). Everything runs at twice the

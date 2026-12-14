@@ -762,7 +762,7 @@ void MultibandDynamics::process(const float *inL, const float *inR, float *outL,
     const bool peak = value_[PeakMode] >= 0.5, knee = value_[SoftKnee] >= 0.5;
     const bool sidechainWanted = value_[SidechainOn] >= 0.5;
     const bool listenOn = value_[SidechainListen] >= 0.5;
-    std::array<float, 3> levels{}, reduction{};
+    std::array<float, 3> levels{}, gainChange{};
     for (std::size_t i = 0; i < n; ++i) {
         if (activeSmoothers_ > 0) {
             std::size_t moving = 0;
@@ -911,7 +911,11 @@ void MultibandDynamics::process(const float *inL, const float *inR, float *outL,
                                                belowR_[bi], knee);
                 const float gain = fastExp2(g);
                 const float yl = l * gain, yr = r * gain;
-                if (monitor_) reduction[bi] = std::max(reduction[bi], -g * kDbPerOctave);
+                if (monitor_) {
+                    // Keep the sign of the largest excursion in this block.
+                    const float change = g * kDbPerOctave;
+                    if (std::abs(change) > std::abs(gainChange[bi])) gainChange[bi] = change;
+                }
                 sum[0] += yl * outGain_[bi];
                 sum[1] += yr * outGain_[bi];
             }
@@ -933,7 +937,7 @@ void MultibandDynamics::process(const float *inL, const float *inR, float *outL,
     if (monitor_)
         for (std::size_t b = 0; b < 3; ++b) {
             monitor_->level[b].store(levels[b], std::memory_order_relaxed);
-            monitor_->reductionDb[b].store(reduction[b], std::memory_order_relaxed);
+            monitor_->gainChangeDb[b].store(gainChange[b], std::memory_order_relaxed);
         }
 }
 } // namespace adi::dsp

@@ -117,7 +117,7 @@ inline void paint(juce::Graphics &g, juce::Rectangle<float> area, const DevicePa
     };
     title(12, 224, 142, "BAND ON");
     title(157, 224, 96, "INPUT");
-    title(260, 224, 230, "LEVEL  /  GR");
+    title(260, 224, 230, "LEVEL  /  GAIN");
     title(733, 224, 91, "OUTPUT");
     const bool time = selection.index[0] == 2;
     title(500, 244, 120, time ? "ATTACK" : "THRESHOLD");
@@ -125,18 +125,19 @@ inline void paint(juce::Graphics &g, juce::Rectangle<float> area, const DevicePa
     for (int row = 0; row < 3; ++row) {
         const auto band = static_cast<std::size_t>(2 - row);
         const auto level = box(264, 313 + row * 172, 224, 45);
-        const auto reduction = box(264, 368 + row * 172, 224, 31);
+        const auto change = box(264, 368 + row * 172, 224, 31);
         g.setColour(juce::Colour(0xff101116));
         g.fillRoundedRectangle(level, 2.f);
-        g.fillRoundedRectangle(reduction, 2.f);
+        g.fillRoundedRectangle(change, 2.f);
         if (data.multibandMonitor && selection.index[2] && data.enabledNow()) {
             const auto peak = data.multibandMonitor->level[band].load(std::memory_order_relaxed);
-            const auto db = data.multibandMonitor->reductionDb[band].load(std::memory_order_relaxed);
+            const auto db = data.multibandMonitor->gainChangeDb[band].load(std::memory_order_relaxed);
             const float amount = std::clamp(1.f + std::log10(std::max(peak, .0001f)) / 4.f, 0.f, 1.f);
             g.setColour(juce::Colour(mid));
             g.fillRect(level.withWidth(amount * level.getWidth()));
-            g.setColour(juce::Colour(low));
-            g.fillRect(reduction.withTrimmedLeft((1.f - std::clamp(db / 24.f, 0.f, 1.f)) * reduction.getWidth()));
+            const float width = std::clamp(std::abs(db) / 24.f, 0.f, 1.f) * change.getWidth() * .5f;
+            g.setColour(juce::Colour(db < 0 ? low : high));
+            g.fillRect(change.withX(change.getCentreX() - (db < 0 ? width : 0.f)).withWidth(width));
         }
         // The markers follow both thresholds even while editing attack/release.
         for (int base : {20, 17}) {

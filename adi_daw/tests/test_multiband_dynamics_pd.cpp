@@ -123,7 +123,7 @@ void run() {
                 for (const auto v : ol) power += v * v;
                 return power;
             };
-            check(run() > .01 && monitor->level[1].load() > .2f && monitor->reductionDb[1].load() > 3 &&
+            check(run() > .01 && monitor->level[1].load() > .2f && monitor->gainChangeDb[1].load() < -3 &&
                   monitor->level[0].load() == 0 && monitor->level[2].load() == 0,
                   "mid Solo reports its input and compression independently of the other bands");
         }
