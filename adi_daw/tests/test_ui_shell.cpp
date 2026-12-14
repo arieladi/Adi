@@ -5068,6 +5068,29 @@ void multibandCardControls(AppCommands &commands, const std::filesystem::path &d
     check(!button("Mute Low") && !button("Mute Mid") && !button("Mute High") &&
           visible("40") && visible("41") && visible("42"),
           "Multiband rows have Solo and no extra Mute switches");
+    for (const auto *split : {"38", "39"}) {
+        const bool low = std::string_view(split) == "38";
+        check(edit(split, 0.), "bypass a Multiband split");
+        refresh();
+        for (const auto *page : {"Below", "Time", "Above"}) {
+            if (auto *choice = button(page)) choice->onClick();
+            const auto rowEnabled = [&](int band, bool expected) {
+                const int first = std::string_view(page) == "Time" ? 29 : std::string_view(page) == "Above" ? 17 : 20;
+                const int second = first == 29 ? 32 : first + 6;
+                for (int base : {14, 40, 11, first, second, 8}) {
+                    const auto id = std::to_string(base + band);
+                    if (!visible(id) || enabled(id) != expected) return false;
+                }
+                return true;
+            };
+            check(enabled(split) && !enabled(low ? "1" : "2") && rowEnabled(0, !low) &&
+                  rowEnabled(1, true) && rowEnabled(2, low),
+                  "bypassing a split disables just its entire band on each page");
+        }
+        check(edit(split, 1.), "restore the crossover");
+        refresh();
+        check(enabled(low ? "40" : "42"), "restoring a split restores its Solo switch");
+    }
     const auto pixels = [&](bool live) {
         juce::Image image(juce::Image::ARGB, 1000, 1000, true);
         { // Direct2D must finish drawing before pixel readback.

@@ -62,8 +62,10 @@ inline std::string_view resolve(std::string_view id, const DevicePanelData &, co
 }
 
 inline bool enabled(std::string_view id, const DevicePanelData &data, const Selection &) noexcept {
-    if (id == "1") return value(data, "38", 1) >= .5;
-    if (id == "2") return value(data, "39", 1) >= .5;
+    if (id == "1" || id == "14" || id == "40" || id == "11" || id == "8" || id.starts_with("low-"))
+        return value(data, "38", 1) >= .5;
+    if (id == "2" || id == "16" || id == "42" || id == "13" || id == "10" || id.starts_with("high-"))
+        return value(data, "39", 1) >= .5;
     if (id == "36" || id == "37") return value(data, "35") >= .5;
     return true;
 }
@@ -129,6 +131,7 @@ inline void paint(juce::Graphics &g, juce::Rectangle<float> area, const DevicePa
         g.setColour(juce::Colour(0xff101116));
         g.fillRoundedRectangle(level, 2.f);
         g.fillRoundedRectangle(change, 2.f);
+        if (!enabled(numericId(14 + 2 - row), data, selection)) continue;
         if (data.multibandMonitor && selection.index[2] && data.enabledNow()) {
             const auto peak = data.multibandMonitor->level[band].load(std::memory_order_relaxed);
             const auto db = data.multibandMonitor->gainChangeDb[band].load(std::memory_order_relaxed);
