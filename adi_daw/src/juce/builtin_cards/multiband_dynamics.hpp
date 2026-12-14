@@ -64,7 +64,7 @@ inline std::string_view resolve(std::string_view id, const DevicePanelData &, co
 inline bool enabled(std::string_view id, const DevicePanelData &data, const Selection &) noexcept {
     if (id == "1") return value(data, "38", 1) >= .5;
     if (id == "2") return value(data, "39", 1) >= .5;
-    if (id == "36" || id == "37" || id == "43") return value(data, "35") >= .5;
+    if (id == "36" || id == "37") return value(data, "35") >= .5;
     return true;
 }
 

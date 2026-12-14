@@ -5082,9 +5082,13 @@ void multibandCardControls(AppCommands &commands, const std::filesystem::path &d
     const auto lit = pixels(true);
     check(lit[0] != dark[0] && lit[1] != dark[1] && lit[2] == dark[2] && pixels(false) == dark,
           "the mid input and reduction bars respond independently and clear on stop");
-    check(!enabled("36") && !enabled("37") && !enabled("43") && edit("35", 1.), "enable the sidechain");
+    check(!enabled("36") && !enabled("37") && enabled("43"), "Listen is available for the internal detector");
+    check(edit("35", 1.), "enable the sidechain");
     refresh();
     check(enabled("36") && enabled("37") && enabled("43"), "sidechain exposes Gain, Dry/Wet and Listen");
+    check(edit("43", 1.) && edit("35", 0.), "turn off the external sidechain while listening");
+    refresh();
+    check(enabled("43") && edit("43", 0.), "Listen can be stopped after switching off Sidechain");
 #else
     (void)commands;
     (void)dir;
