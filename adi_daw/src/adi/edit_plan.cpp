@@ -248,6 +248,7 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
         // The interval resolver has already cleared every mask before this
         // owner adapter stages a single incoming image.
         edit::RowEdits rows(store.db());Description description;description.scope=scope;description.policy=options.policy;
+        std::vector<OpRequest> fades;
         for(const auto& original:resolved.originals) {
             if(original.relocated)continue;
             auto image=images.at(original.id);
@@ -278,6 +279,8 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
                     auto survivor=index==0?image:clip_edit::cloneImage(image,ids.next("clips"),ids,
                         clip_edit::ClonePurpose::SplitPiece);
                     detail::trimFrozenImage(survivor,begin,end,time,options.referenceRate);
+                    if(options.policy.edgeFades)detail::appendEdgeFades(fades,survivor.at("row"),span.begin!=original.original.begin,
+                                                                        span.end!=original.original.end,time,label);
                     const auto actual=interval(survivor,1,time);
                     // Checked native-clock conversion may leave a harmless gap.
                     // It must never put material back inside a cleared mask.
@@ -330,6 +333,7 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
             OpRequest request;request.opType="arranger.splice";request.payload={{"id",0},{"changes",changes}};
             request.label=label;request.targetKind="clip";result.requests.push_back(std::move(request));
         }
+        for(auto& fade:fades)result.requests.push_back(std::move(fade));
         result.ok=true;bindDescription(result,std::move(description));
     } catch(const std::exception& error) {result.ok=false;result.error=error.what();result.requests.clear();result.description.reset();}
     return result;

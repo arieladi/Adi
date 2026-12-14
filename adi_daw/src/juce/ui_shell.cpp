@@ -4153,7 +4153,8 @@ std::optional<std::pair<std::int64_t, std::int64_t>> AdiRootComponent::playbackS
 bool AdiRootComponent::insertSilence(std::int64_t at, std::int64_t length) {
     if (at < 0 || length <= 0 || at > std::numeric_limits<std::int64_t>::max() - length)
         return fail("Enter a positive time in bars, beats and sixteenths.");
-    if (!commitEdit(clip_edit::prepareInsertSilence(submitter_.store(), at, length, editRate())))
+    if (!commitEdit(clip_edit::prepareInsertSilence(submitter_.store(), at, length,
+                                                    {editRate(), edit_plan::capturePolicy(commandSettings())})))
         return false;
     auto &sel = arrangement.geometry.selection;
     sel.clip = 0;
@@ -4262,7 +4263,7 @@ bool AdiRootComponent::timeCommand(int id) {
         return done();
     }
     case AppCommands::DeleteTime: {
-        if (!commitEdit(clip_edit::prepareDeleteTime(store, from, to, rate)))
+        if (!commitEdit(clip_edit::prepareDeleteTime(store, from, to, {rate, edit_plan::capturePolicy(commandSettings())})))
             return false;
         select(from, from);
         return done();
@@ -4283,7 +4284,8 @@ bool AdiRootComponent::reverseAudio() {
     if (!current)
         return fail("Reverse needs an open project.");
     const auto targets = reverseTargets(*current, arrangement.geometry, reader());
-    return commitEdit(clip_edit::prepareReverse(submitter_.store(), targets.clips, targets.range, editRate()));
+    return commitEdit(clip_edit::prepareReverse(submitter_.store(), targets.clips, targets.range,
+                                                {editRate(), edit_plan::capturePolicy(commandSettings())}));
 }
 bool AdiRootComponent::splitAtMarker() {
     const auto current = view_.current();
@@ -4340,8 +4342,8 @@ bool AdiRootComponent::splitAtMarker() {
     if (cuts.empty())
         return fail(timeSelection ? "No clip crosses the time selection's edges: there is nothing to split."
                                   : "Place the insert marker inside a clip to split it.");
-    auto prepared = clip_edit::prepareSplits(submitter_.store(), cuts, editRate());
-    const auto done = prepared.edit.requests.size();
+    auto prepared = clip_edit::prepareSplits(submitter_.store(), cuts, {editRate(), edit_plan::capturePolicy(commandSettings())});
+    const auto done = static_cast<std::size_t>(std::ranges::count(prepared.edit.requests, std::string("clip.split"), &OpRequest::opType));
     const bool anchorSplit = clipsChosen && std::ranges::any_of(prepared.edit.requests, [&](const auto &request) {
         return request.targetId == sel.clip;
     });

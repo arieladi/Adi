@@ -57,5 +57,8 @@ struct FadeClipboard {
 [[nodiscard]] FadeClipboard copyFades(Store &, std::int64_t clip);
 [[nodiscard]] PreparedEdit preparePasteFades(Store &, std::span<const std::int64_t> clips, const FadeClipboard &);
 [[nodiscard]] PreparedEdit prepareRemoveFades(Store &, std::span<const std::int64_t> clips, FadeEdge);
+// Delete on a chosen fade with Create Fades on Clip Edges on: that side goes back to the
+// 4 ms S-curve (at most half the clip). Nothing is prepared when it already is that fade.
+[[nodiscard]] PreparedEdit prepareDefaultFade(Store &, std::int64_t clip, bool in);
 
 } // namespace adi::clip_edit

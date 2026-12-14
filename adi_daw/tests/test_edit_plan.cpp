@@ -961,6 +961,8 @@ void automationAdmissionAndPolicy() {
     app.setLogUserChanges(false);std::string error;
     check(app.set("editing.automationFollowsClips",false,{},error) && !capturePolicy(app).automationFollowsClips,
           "effective Lock setting is read from the supplied application settings snapshot");
+    check(!defaults.edgeFades && app.set("record.importEdgeFades",true,{},error) && capturePolicy(app).edgeFades,
+          "SC-537: Create Fades on Clip Edges is off by default and reaches the edit policy");
     for(const std::int64_t owner:{21,22,23})for(const bool crossing:{false,true}) {
         Project p;auto& store=*p.store;addClip(store,7,21,0,2*q,q);
         store.db().exec("INSERT INTO mixer_strip(track_id,pan) VALUES(22,-0.5)");

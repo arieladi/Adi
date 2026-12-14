@@ -76,10 +76,17 @@ struct PreparedSplits {
 /// Allocate all new clip and child identities against one snapshot. Each clip
 /// can supply one or two cuts. Commit edit once for one Undo of all valid cuts.
 [[nodiscard]] PreparedSplits prepareSplits(Store&,std::span<const ClipSplit>,double referenceRate);
+/// With policy.edgeFades, each new audio edge also gets the 4 ms default fade (clip.setFades, same Undo).
+[[nodiscard]] PreparedSplits prepareSplits(Store&,std::span<const ClipSplit>,const edit_plan::Options&);
+[[nodiscard]] PreparedEdit prepareSplit(Store&,std::int64_t sourceId,std::int64_t rightId,TimePoint,const edit_plan::Options&);
+[[nodiscard]] PreparedEdit prepareSplit(Store&,std::int64_t sourceId,std::int64_t middleId,std::int64_t rightId,
+                                        TimePoint begin,TimePoint end,const edit_plan::Options&);
 /// Reverse the selected audio, splitting at the optional timeline range edges.
 /// All selected clips and new pieces commit as one undoable arrangement edit.
 [[nodiscard]] PreparedEdit prepareReverse(Store&,std::span<const std::int64_t> clipIds,
     std::optional<std::pair<std::int64_t,std::int64_t>> range,double referenceRate);
+[[nodiscard]] PreparedEdit prepareReverse(Store&,std::span<const std::int64_t> clipIds,
+    std::optional<std::pair<std::int64_t,std::int64_t>> range,const edit_plan::Options&);
 /// Shift each selected audio clip's own authored volume curve in one Undo.
 /// Grading varies the delta linearly from zero at the first physical project
 /// start to the full delta at the last. Equal starts receive the same change.
@@ -89,12 +96,14 @@ struct PreparedSplits {
 /// Musical length; linear objects move by the held tempo immediately before it.
 [[nodiscard]] PreparedEdit prepareInsertSilence(Store&,std::int64_t atTicks,
                                                std::int64_t ticks,double referenceRate);
+[[nodiscard]] PreparedEdit prepareInsertSilence(Store&,std::int64_t atTicks,std::int64_t ticks,const edit_plan::Options&);
 /// Insert the missing time at the start of a short bar, keeping its opening meter marker in place.
 [[nodiscard]] PreparedEdit prepareCompleteFragmentaryBar(Store&,std::int64_t atTicks,
                                                         std::int64_t missingTicks,double referenceRate);
 /// Remove time across the Set, preserving the old context at the join.
 [[nodiscard]] PreparedEdit prepareDeleteTime(Store&,std::int64_t beginTicks,
                                             std::int64_t endTicks,double referenceRate);
+[[nodiscard]] PreparedEdit prepareDeleteTime(Store&,std::int64_t beginTicks,std::int64_t endTicks,const edit_plan::Options&);
 struct RangeSelection {
     std::vector<std::int64_t> tracks; // source order; paste supplies matching destinations
     TimePoint begin,end;

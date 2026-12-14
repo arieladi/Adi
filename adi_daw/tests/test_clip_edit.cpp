@@ -794,6 +794,95 @@ void clipboardAndSplits() {
     check(!foreign.ok,"clipboard cannot confuse media ids from another project");
 }
 
+// SC-537, ADR-0283 d9: with Create Fades on Clip Edges on, every new audio edge
+// gets #892's 4 ms S-curve, measured in time; two fades meet at a cut, never a crossfade.
+// 4 ms is 46126.08 ticks at 120 BPM: #892's rule gives 46126 after an edge, 46127 before one.
+void edgeFadesOnSplit() {
+    constexpr std::int64_t q=5765760;
+    edit_plan::Options on;on.policy.edgeFades=true;
+    const auto value=[](SQLite::Database& db,const std::string& sql){return db.execAndGet(sql).getInt64();};
+    {
+        Project p;auto& db=p.store->db();
+        db.exec("INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(70,'edge-fades',48000,48000);"
+                "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,70,48000)");
+        const engine::FadeShape authored{{0,0,0},{0.4,0.7,0},{1,1,0}};
+        check(p.fade({{"id",7},{"in",{{"ticks",200}}},{"out",{{"ticks",500}}}}) &&
+              p.fade({{"id",7},{"in",{{"shape",clip_fade_shapes::payload(authored)}}},{"out",{{"shape",clip_fade_shapes::payload(authored)}}}}),
+              "outer fades with authored shapes on the clip to split");
+        check(clip_edit::prepareSplit(*p.store,7,17,{0,q/2},edit_plan::Options{}).requests.size()==1,
+              "with the switch off a split is the split alone");
+        const auto split=clip_edit::prepareSplit(*p.store,7,17,{0,q/2},on);
+        check(split.ok && split.requests.size()==3 && clip_edit::commitPrepared(*p.store,split).ok,"the split and its two edge fades commit");
+        check(value(db,"SELECT count(*) FROM clips WHERE id=7 AND fade_in_ticks=200 AND fade_out_ticks=46127 AND fade_out_curve=4")==1 &&
+              value(db,"SELECT count(*) FROM clips WHERE id=17 AND fade_in_ticks=46126 AND fade_in_curve=4 AND fade_out_ticks=500")==1,
+              "SC-537: each side of the cut gets the 4 ms S-curve; the outer fades stay");
+        check(value(db,"SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND in_begin_ns IS NOT NULL AND out_begin_ns IS NULL")==1 &&
+              value(db,"SELECT count(*) FROM clip_playback_details WHERE clip_id=17 AND in_begin_ns IS NULL AND out_begin_ns IS NOT NULL")==1,
+              "the new fades keep no stale clock from the original's outer edges");
+        check(clip_fade_shapes::read(db,7)[0]==authored && clip_fade_shapes::read(db,7)[1].empty() &&
+              clip_fade_shapes::read(db,17)[0].empty() && clip_fade_shapes::read(db,17)[1]==authored,
+              "the authored shapes stay on the outer edges only");
+        check(History(*p.store).undo().ok && value(db,"SELECT count(*) FROM clips WHERE id=17")==0 &&
+              value(db,"SELECT count(*) FROM clips WHERE id=7 AND length_ticks=5765760 AND fade_in_ticks=200 AND fade_out_ticks=500")==1 &&
+              clip_fade_shapes::read(db,7)[1]==authored,"one Undo takes the split and both fades back");
+        const auto bad=std::array{clip_edit::ClipSplit{7,{0,q/2},{}},clip_edit::ClipSplit{7,{0,q/4},{}}};
+        const auto grouped=clip_edit::prepareSplits(*p.store,bad,on);
+        check(grouped.edit.ok && grouped.refused.size()==1 && grouped.edit.requests.size()==3 &&
+              std::ranges::all_of(grouped.edit.requests,[](const OpRequest& request){return request.label=="Split Clip";}) &&
+              clip_edit::commitPrepared(*p.store,grouped.edit).ok && value(db,"SELECT fade_out_ticks FROM clips WHERE id=7")==46127,
+              "a refused clip in a grouped split leaves the accepted split and its fades");
+        const auto again=clip_edit::prepareDefaultFade(*p.store,7,false);
+        check(again.ok && again.requests.empty(),"Delete on a fade that already is the default changes nothing");
+        check(p.fade({{"id",7},{"out",{{"ticks",500},{"curve",1}}}}),"a drawn fade out");
+        const auto reset=clip_edit::prepareDefaultFade(*p.store,7,false);
+        check(reset.ok && reset.requests.size()==1 && clip_edit::commitPrepared(*p.store,reset).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE id=7 AND fade_out_ticks=46127 AND fade_out_curve=4 AND fade_in_ticks=200")==1,
+              "SC-537: Delete on a fade puts the 4 ms S-curve back");
+    }
+    {
+        Project p;auto& db=p.store->db();
+        db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(2882880,60);"
+                "UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,pos_ns=0,length_ns=500000000 WHERE id=9;"
+                "UPDATE clips SET fade_in_ticks=20000 WHERE id=7");
+        const auto linear=clip_edit::prepareSplit(*p.store,9,19,{1,250000000},on);
+        check(linear.ok && clip_edit::commitPrepared(*p.store,linear).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE id=9 AND fade_out_ticks=46127")==1 &&
+              value(db,"SELECT count(*) FROM clips WHERE id=19 AND fade_in_ticks=23063")==1,
+              "SC-537: a split under a tempo change holds 4 ms in time on each side");
+        const auto shortPiece=clip_edit::prepareSplit(*p.store,7,17,{0,34560},on);
+        check(shortPiece.ok && clip_edit::commitPrepared(*p.store,shortPiece).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE id=7 AND fade_in_ticks=20000 AND fade_out_ticks=14560")==1 &&
+              value(db,"SELECT count(*) FROM clips WHERE id=17 AND fade_in_ticks=46126")==1,
+              "a piece under 8 ms gets at most half of it, within what its outer fade leaves");
+        const auto midi=clip_edit::prepareSplit(*p.store,8,18,{0,q/2},on);
+        check(midi.ok && midi.requests.size()==1 && clip_edit::commitPrepared(*p.store,midi).ok,"a MIDI split writes no fade");
+    }
+    {
+        Project p;auto& db=p.store->db();
+        const auto erased=clip_edit::prepareDeleteRange(*p.store,{{21},{0,q/2},{0,q}},on);
+        check(erased.ok && clip_edit::commitPrepared(*p.store,erased).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND length_ticks=2882880 AND fade_out_ticks=46127 AND fade_out_curve=4")==2,
+              "SC-537: a range Delete leaves the 4 ms fade on each survivor's new edge");
+    }
+    {
+        Project p;auto& db=p.store->db();
+        db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(5765760,240)");
+        const auto inserted=clip_edit::prepareInsertSilence(*p.store,q/2,q,on);
+        check(inserted.ok && clip_edit::commitPrepared(*p.store,inserted).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=0 AND fade_out_ticks=46127")==2 &&
+              value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=8648640 AND fade_in_ticks=46126")==2,
+              "SC-537: Insert Silence measures each right piece's fade where it lands");
+    }
+    {
+        Project p;auto& db=p.store->db();
+        const auto removed=clip_edit::prepareDeleteTime(*p.store,q/4,q/2,on);
+        check(removed.ok && clip_edit::commitPrepared(*p.store,removed).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=0 AND fade_out_ticks=46127")==2 &&
+              value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=1441440 AND fade_in_ticks=46126")==2,
+              "SC-537: Delete Time gives both sides of the join their own fade");
+    }
+}
+
 void silenceAndCurves() {
     constexpr std::int64_t q=5765760;
     for(int curve=0;curve<=5;++curve) {
@@ -2304,4 +2393,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

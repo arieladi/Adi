@@ -28,6 +28,7 @@ struct EditPolicy {
     bool deleteOverlaps=true;
     bool automationFollowsClips=true;
     bool mutedClipsAsDeleted=false;
+    bool edgeFades=false; // record.importEdgeFades: Create Fades on Clip Edges (ADR-0283 d9)
     Preset preset=Preset::Live;
     Ripple ripple=Ripple::Off;
 };
@@ -126,5 +127,8 @@ void trimFrozenImage(Payload&,std::int64_t nativeBegin,std::int64_t nativeEnd,
 void resizeFrozenEnd(Payload&,std::int64_t nativeEnd,const edit::TimeMap&,double);
 void trimFrozenStart(Payload&,std::int64_t nativeBegin,const edit::TimeMap&,double);
 void retainImageDetails(edit::RowEdits&,const Payload&);
+/// SC-537: append the clip.setFades giving an audio row's new in/out edges #892's
+/// 4 ms S-curve, measured in time where the row lies. MIDI gets nothing.
+void appendEdgeFades(std::vector<OpRequest>&,const Payload& row,bool in,bool out,const edit::TimeMap&,const char* label);
 }
 } // namespace adi::edit_plan

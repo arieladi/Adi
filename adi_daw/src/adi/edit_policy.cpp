@@ -6,6 +6,7 @@ namespace adi::edit_plan {
 EditPolicy capturePolicy(const settings::AppSettings& settings) {
     EditPolicy result;result.deleteOverlaps=settings.get("editing.deleteOverlaps").get<bool>();
     result.automationFollowsClips=settings.get("editing.automationFollowsClips").get<bool>();
-    result.mutedClipsAsDeleted=settings.get("editing.mutedClipsAsDeleted").get<bool>();return result;
+    result.mutedClipsAsDeleted=settings.get("editing.mutedClipsAsDeleted").get<bool>();
+    result.edgeFades=settings.get("record.importEdgeFades").get<bool>();return result;
 }
 } // namespace adi::edit_plan

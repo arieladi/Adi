@@ -22695,7 +22695,7 @@ void returnInGroup(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     document->release();
 }
-void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
+void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "fades.adi", true, {}, error);
     check(document != nullptr, "a new project for the fades");
@@ -22896,7 +22896,43 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
     check(canvas.selectedFade().has_value() && canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)), "Delete on the chosen fade");
     root.frame();
     check(clips()[0]->fadeInTicks == 0 && clips().size() == 2, "the fade is deleted; the clip stays");
-    check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "undo the delete and the drag");
+    check(root.command(AppCommands::Undo), "undo the delete");
+    root.frame();
+    // SC-537: with Create Fades on Clip Edges on, Delete puts the 4 ms S-curve back, and Delete
+    // on that default fade changes nothing (it does not fall through to deleting the clip).
+    std::string why;
+    check(appSettings.set("record.importEdgeFades", true, {}, why), "Create Fades on Clip Edges on");
+    for (int press = 0; press < 2; ++press) {
+        const auto square = canvas.fadeHandlePoint(Handle{first, 4, true, false});
+        check(square.has_value(), "SC-537: the fade-in square is shown");
+        if (!square)
+            break;
+        canvas.mouseDown(pressAt(canvas, *square));
+        canvas.mouseUp(pressAt(canvas, *square));
+        const auto head = OpJournal(document->store()).headSeq();
+        check(canvas.selectedFade().has_value() && canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+              "SC-537: Delete on the chosen fade with the switch on");
+        root.frame();
+        check(clips().size() == 2 && clips()[0]->fadeInTicks == 46126 && clips()[0]->fadeInCurve == 4 &&
+                  (press == 0 ? document->ops().nextUndo()->label == "Delete Fade"
+                              : OpJournal(document->store()).headSeq() == head),
+              press == 0 ? "SC-537: the fade goes back to 4 ms with the S-curve; the clip stays"
+                         : "SC-537: Delete on the default fade changes nothing; the clip stays");
+    }
+    // One split with the switch on reports no count, though the step also holds the cut's fades.
+    sel = {};
+    sel.track = 4;
+    sel.insert = bar / 2;
+    sel.marked = true;
+    root.frame();
+    check(root.command(AppCommands::Split), "SC-537: Split at half a bar with the switch on");
+    root.frame();
+    check(clips().size() == 3 && clips()[0]->fadeOutTicks == 46127 && document->ops().nextUndo()->label == "Split Clip" &&
+              root.error().find("clips split") == std::string::npos,
+          "SC-537: the left piece fades out over 4 ms, and one split is not reported as several");
+    check(appSettings.set("record.importEdgeFades", false, {}, why), "Create Fades on Clip Edges off again");
+    check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
+          "undo the split, the default fade and the drag");
     root.frame();
     // Both clips chosen: dragging the first clip's fade-out square gives both the same fade out, one step.
     sel = {};
@@ -47065,7 +47101,7 @@ int main(int argc, char **argv) {
     trace("clipWarpSwitchWithOnsets", [&] { clipWarpSwitchWithOnsets(commands, temp.path()); });
     trace("sampleEditorMouse", [&] { sampleEditorMouse(commands, settings, temp.path()); });
     trace("reverseAudioSelection", [&] { reverseAudioSelection(commands, temp.path()); });
-    trace("clipFades", [&] { clipFades(commands, temp.path()); });
+    trace("clipFades", [&] { clipFades(commands, settings, temp.path()); });
     trace("relinkMissingSample", [&] { relinkMissingSample(commands, temp.path()); });
     trace("showcase", [&] { showcase(commands, temp.path()); });
     trace("returnInGroup", [&] { returnInGroup(commands, temp.path()); });
