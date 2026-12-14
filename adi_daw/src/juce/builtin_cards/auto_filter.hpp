@@ -43,8 +43,8 @@ inline constexpr Control controls[]{
     {"7", {266, 560, 121, 303}, Style::Main, "Pitch"},
     {"res", {387, 560, 178, 303}, Style::Knob, "Resonance"},
     {"4", {387, 560, 91, 303}, Style::Knob, "Res"},
+    {"8", {387, 560, 91, 303}, Style::Knob, "Formant"},
     {"5", {478, 560, 87, 303}, Style::Knob, "Morph"},
-    {"8", {478, 560, 87, 303}, Style::Knob, "Formant"},
     {"10", {565, 560, 85, 303}, Style::Knob, "Drive"},
     {"30", {266, 886, 79, 93}, Style::Switch, "Clip"},
     {"31", {345, 886, 148, 93}, Style::Field, "Output"},
@@ -85,9 +85,9 @@ inline std::string_view resolve(std::string_view id, const DevicePanelData &d, c
     if (id == "2" && legacy(d)) return {};
     const bool extra = t == Filter::MorphFilter || t == Filter::NotchLP || t == Filter::Comb || t == Filter::Vowel;
     if (id == "res") return extra ? "" : "4";
-    if (id == "4" && !extra) return {};
+    if (id == "4" && (!extra || t == Filter::Vowel)) return {};
     if ((id == "3" || id == "6" || id == "7") && id != horizontal(t)) return {};
-    if (id == "5" && t != Filter::MorphFilter && t != Filter::NotchLP && t != Filter::Comb) return {};
+    if (id == "5" && !extra) return {};
     if (id == "8" && t != Filter::Vowel) return {};
     if ((id == "12" || id == "14") && (id == "14") != (value(d,"13") >= .5)) return {};
     if ((id == "18" || id == "19") && (id == "19") != (value(d,"17") >= .5)) return {};
@@ -108,9 +108,10 @@ inline bool enabled(std::string_view id, const DevicePanelData &d, const Selecti
 }
 inline std::size_t handles(const DevicePanelData &d, const Selection &, std::span<Handle> out) noexcept {
     if (out.empty()) return 0;
-    const auto x = horizontal(type(d));
-    const bool res = type(d) != Filter::Resampling;
-    out[0] = {static_cast<float>(value(d,x)), res ? static_cast<float>(value(d,"4")) : .5f, x, res ? "4" : ""};
+    const int t = type(d);
+    const auto x = horizontal(t);
+    const std::string_view y = t == Filter::Vowel ? "8" : t == Filter::Resampling ? "" : "4";
+    out[0] = {static_cast<float>(value(d,x)), static_cast<float>(value(d,y,.5)), x, y};
     return 1;
 }
 // Measure the unmodulated path, including the selected circuit. Reuse the

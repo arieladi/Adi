@@ -29955,6 +29955,15 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
                       "Auto Filter switches between envelope and side-chain without moving the LFO");
             }
         }
+        data.records.front().playing = 1.; // Vowel
+        data.records.push_back({.id="7", .name="Pitch", .playing=.25, .text={}});
+        data.records.push_back({.id="8", .name="Formant", .playing=.75, .text={}});
+        check(filterCard->resolve("7", data, {}) == "7" && filterCard->resolve("8", data, {}) == "8" &&
+              filterCard->resolve("5", data, {}) == "5" && filterCard->resolve("4", data, {}).empty() &&
+              filterCard->resolve("res", data, {}).empty(), "Vowel shows Pitch, Formant and Morph without Resonance");
+        check(filterCard->handles(data, {}, point) == 1 && point[0].xParameter == "7" &&
+              point[0].yParameter == "8" && point[0].x == .25f && point[0].y == .75f,
+              "the Vowel point drags Pitch and Formant");
         data.records.push_back({.id="2", .name="Slope", .text={}, .stepCount=4});
         check(filterCard->resolve("legacy", data, {}) == "2" && filterCard->resolve("2", data, {}).empty(),
               "a v1 Auto Filter keeps the four-position slope menu");
