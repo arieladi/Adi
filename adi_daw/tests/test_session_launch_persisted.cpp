@@ -87,7 +87,7 @@ OpRequest scene(std::int64_t id, std::uint64_t stamp) {
 struct Render {
     Session& session;
     std::int64_t stream = 0;
-    std::array<LaunchTransition, 4> edges{};
+    std::array<LaunchTransition, 8> edges{};
     std::size_t size = 0;
     std::array<float, blockSize> left{}, right{};
 
@@ -570,6 +570,127 @@ void ramModes(Fixture& fixture) {
         static_cast<unsigned long long>(resident->bytes()),
         static_cast<unsigned long long>(paged->pageReader()->pageBytesCeiling()));
 }
+
+void relaunchReenablesClipAutomation() {
+    Fixture fixture;
+    auto& db = fixture.store->db();
+    db.exec(
+        "INSERT INTO mixer_strip(track_id,volume_db,pan) VALUES(1,0.0,0.25);"
+        "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain,default_value) VALUES"
+        "(1,'track',1,'volume',1,'real',0.0),(2,'track',1,'pan',1,'real',0.0);"
+        "UPDATE clip_launch SET launch_quant=1 WHERE clip_id=102;");
+    const auto writeConstant = [&](std::int64_t laneId, std::optional<std::int64_t> clipId, double value) {
+        AutomationPoint pt{};
+        pt.point_id = 1;
+        pt.time = 0;
+        pt.value = value;
+        pt.curve = 1;
+        const auto blob = writeStream<AutomationPoint>(
+            FourCC::Automation, std::span<const AutomationPoint>(&pt, 1), 1,
+            StreamFlags::SortedByTime | StreamFlags::TimeIsNanos);
+        require(fixture.store->putAutomationData(laneId, clipId, blob), "store automation data");
+    };
+    constexpr double kMinus6Db = -6.020599913279624;
+    constexpr double kMinus12Db = -12.041199826559248;
+    // Track 1 has Arrangement automation on Volume (-6 dB) and Pan (+0.5).
+    // Session clip 101 contains automation for Volume only; clip 102 has none.
+    writeConstant(1, std::nullopt, kMinus6Db);
+    writeConstant(2, std::nullopt, 0.5);
+    writeConstant(1, 101, kMinus6Db);
+
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*fixture.store, {}, SessionSpec{2, 48000, blockSize}))
+        throw std::runtime_error(session.error());
+    const auto incarnation = session.launchIncarnation();
+    require(incarnation != 0 && session.problems().empty(), "SC-549: load persisted Session fixture");
+    Render render{session};
+
+    const auto slotPress = [&](std::int64_t sceneId, std::int64_t clipId) {
+        LaunchRequest req;
+        req.kind = LaunchRequestKind::SlotPress;
+        req.track = 1;
+        req.scene = sceneId;
+        req.clip = clipId;
+        req.incarnation = incarnation;
+        require(session.postLaunchGesture(std::array{req}), "SC-549: post SlotPress");
+    };
+
+    // Initial launch of clip 101 from stopped starts playback immediately at sample 0.
+    slotPress(10, 101);
+    render.block();
+    require(session.transport().playing() && render.size == 1 && render.edges[0].newClip == 101,
+            "SC-549: initial launch starts clip 101");
+
+    // Override Volume (-12 dB) and Pan (0.0) AFTER launch, BEFORE any tick().
+    OpRequest volOp, panOp;
+    volOp.opType = "mixer.setVolume";
+    volOp.payload = {{"id", 1}, {"db", kMinus12Db}};
+    panOp.opType = "mixer.setPan";
+    panOp.payload = {{"id", 1}, {"pan", 0.0}};
+    require(OpJournal(*fixture.store).commit(std::array{volOp, panOp}).ok && session.refresh(*fixture.store),
+            "SC-549: manual edits override Volume and Pan");
+    require(session.overriddenLanes().contains(1) && session.overriddenLanes().contains(2),
+            "SC-549: both Volume and Pan lanes are overridden");
+    session.tick(0);
+    require(session.overriddenLanes().contains(1) && session.overriddenLanes().contains(2),
+            "SC-549: tick after an earlier launch does not clear a newer manual override");
+    render.block();
+    render.block();
+    require(std::abs(render.left.back() - 0.125f) < 0.002f,
+            "SC-549: overridden Volume plays at manual -12 dB");
+
+    // Launching clip 102 (no automation) leaves both overrides intact.
+    slotPress(20, 102);
+    render.block();
+    session.tick(1);
+    require(render.size == 2 && render.edges[1].newClip == 102 &&
+                session.overriddenLanes().contains(1) && session.overriddenLanes().contains(2),
+            "SC-549: launching a Session clip with no automation leaves overrides standing");
+
+    // Queue quantized relaunch of clip 101 (global bar grid = frame 96000).
+    // Before the bar boundary, the clip has not launched yet so Volume stays overridden.
+    slotPress(10, 101);
+    render.block();
+    session.tick(2);
+    require(render.size == 2 && session.overriddenLanes().contains(1) && session.overriddenLanes().contains(2),
+            "SC-549: quantized launch does not clear override before the grid boundary");
+
+    // Advance past bar boundary so clip 101 relaunches; tick() hands Volume back to automation,
+    // while Pan (not automated by clip 101) stays overridden.
+    const auto beforeRelaunch = render.size;
+    while (session.transport().position() < barFrames + blockSize) render.block();
+    require(render.size > beforeRelaunch && render.edges[render.size - 1].newClip == 101,
+            "SC-549: clip 101 relaunches on bar boundary");
+    session.tick(3);
+    require(!session.overriddenLanes().contains(1) && session.overriddenLanes().contains(2),
+            "SC-549: relaunching clip 101 re-enables Volume automation and keeps unrelated Pan overridden");
+    render.block();
+    render.block();
+    require(std::abs(render.left.back() - 0.25f) < 0.002f,
+            "SC-549: Volume plays automated -6 dB again after clip 101 relaunch");
+
+    // Override Volume again while clip 101 is ALREADY running, then relaunch clip 101 via ScenePress.
+    volOp.payload = {{"id", 1}, {"db", -18.0}};
+    require(OpJournal(*fixture.store).commit(std::array{volOp}).ok && session.refresh(*fixture.store),
+            "SC-549: override Volume while clip 101 is running");
+    require(session.overriddenLanes().contains(1), "SC-549: Volume is overridden again");
+    require(OpJournal(*fixture.store).commit(std::array{scene(10, incarnation)}).ok,
+            "SC-549: queue scene 10 relaunch of running clip 101");
+    const auto beforeSceneRelaunch = render.size;
+    while (session.transport().position() < 2 * barFrames + blockSize) render.block();
+    require(render.size > beforeSceneRelaunch &&
+                render.edges[render.size - 1].oldClip == 101 &&
+                render.edges[render.size - 1].newClip == 101 &&
+                render.edges[render.size - 1].newRun != render.edges[render.size - 1].oldRun,
+            "SC-549: scene relaunch starts a fresh run of already-running clip 101");
+    session.tick(4);
+    require(!session.overriddenLanes().contains(1) && session.overriddenLanes().contains(2),
+            "SC-549: relaunching already-running clip 101 hands Volume back to automation again");
+    require(allocations == 0 && audio::callbackFileIo == 0,
+            "SC-549: launch callback allocates nothing and touches no files");
+    std::printf("PASS -- SC-549 Session clip relaunch re-enables only that clip's automated lanes, 0 callback allocs\n");
+}
 } // namespace
 
 int main() {
@@ -584,6 +705,7 @@ int main() {
         pagedLegato(legato);
         Fixture immediateLegato;
         pagedLegatoWithoutLead(immediateLegato);
+        relaunchReenablesClipAutomation();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL -- %s\n", error.what());
         return 1;

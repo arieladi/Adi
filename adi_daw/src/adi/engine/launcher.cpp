@@ -685,6 +685,16 @@ bool Launcher::transition(Track& track, const LaunchBlock& block, const LaunchVi
         track.run.velocity,track.run.fade,oldLap.startFrame >= 0 ? oldLap.tickAt(0) : previous.pcmAnchorTick,elapsed,
         previous.frames,previous.velocity,previous.fade,previous.anchorTick,previous.anchorSourceTick,
         oldLap.originFrame()};
+    if (edge.newClip != 0) {
+        const auto write = launchedWritten_.load(std::memory_order_relaxed);
+        if (write - launchedRead_.load(std::memory_order_acquire) < launchedClips_.size()) {
+            launchedClips_[static_cast<std::size_t>(write % launchedClips_.size())] =
+                {block.incarnation, edge.track, edge.newClip, edge.newRun};
+            launchedWritten_.store(write + 1, std::memory_order_release);
+        } else {
+            launchedOverflow_.store(true, std::memory_order_release);
+        }
+    }
     if (sink.transition) sink.transition(sink.context,edge);
     if (block.followActionsEnabled && sink.followOnLaunch && edge.newClip != 0) {
         const auto follow = sink.followOnLaunch(sink.context,edge);
@@ -1407,6 +1417,18 @@ bool Launcher::readStatus(std::span<LaunchTrackStatus> out, LaunchStatusHeader& 
         return fits;
     }
     return false;
+}
+
+std::size_t Launcher::drainLaunchedClips(std::span<LaunchedClip> out, bool* overflowed) noexcept {
+    auto read = launchedRead_.load(std::memory_order_relaxed);
+    const auto write = launchedWritten_.load(std::memory_order_acquire);
+    std::size_t count = 0;
+    while (read != write && count < out.size())
+        out[count++] = launchedClips_[static_cast<std::size_t>(read++ % launchedClips_.size())];
+    launchedRead_.store(read, std::memory_order_release);
+    if (overflowed)
+        *overflowed = read == write && launchedOverflow_.exchange(false, std::memory_order_acq_rel);
+    return count;
 }
 
 } // namespace adi::engine

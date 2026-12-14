@@ -1814,6 +1814,7 @@ void ProjectDocument::tick(std::int64_t milliseconds) {
     if (exporting()) return;
     const bool synced = synchronise();
     session_.tick(milliseconds);
+    followOverrides();
     advanceAutomationWrites();
     if (synced && (!saveJob_ || saveJob_->terminal()))
         store_->finishUntitledSave();

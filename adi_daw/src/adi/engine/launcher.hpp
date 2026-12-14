@@ -103,6 +103,12 @@ struct LaunchTransition {
     std::int64_t oldPhysicalSourceAnchorFrame = -1;
 };
 
+struct LaunchedClip {
+    std::uint64_t incarnation = 0;
+    std::int64_t track = 0, clip = 0;
+    std::uint64_t run = 0;
+};
+
 struct LaunchFollowRequest {
     LaunchRequest request;
     std::int64_t tick = 0;
@@ -214,6 +220,9 @@ public:
     /// is short, fills header with the required trackCount and leaves rows alone.
     /// Returns false before publication, on contention or on short storage.
     [[nodiscard]] bool readStatus(std::span<LaunchTrackStatus>, LaunchStatusHeader&) const noexcept;
+    /// Owner only. Drain Session clips whose playback started on the driver.
+    [[nodiscard]] std::size_t drainLaunchedClips(std::span<LaunchedClip>,
+                                                 bool* overflowed = nullptr) noexcept;
     /// Driver only, at a graph boundary before consuming the next gestures.
     [[nodiscard]] bool anyRunningClip(const void*,
         bool (*matches)(const void*, std::int64_t track, std::int64_t clip, std::uint64_t run) noexcept) const noexcept;
@@ -325,6 +334,12 @@ private:
     std::array<RegionRequest, LaunchGestureQueue::capacity> regionMailbox_{};
     alignas(64) std::atomic<std::uint64_t> regionWritten_{0};
     alignas(64) std::atomic<std::uint64_t> regionRead_{0};
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+    static_assert(std::atomic<bool>::is_always_lock_free);
+    std::array<LaunchedClip, 256> launchedClips_{};
+    alignas(64) std::atomic<std::uint64_t> launchedWritten_{0};
+    alignas(64) std::atomic<std::uint64_t> launchedRead_{0};
+    std::atomic<bool> launchedOverflow_{false};
     std::vector<Track> tracks_, scratch_;
     Track* activeTracks_ = nullptr;
     Track* spareTracks_ = nullptr;
