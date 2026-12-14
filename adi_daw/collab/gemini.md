@@ -4,6 +4,37 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-14 — `gemini/df-e121` (DF-E121: POSIX rollback and Untitled cleanup digest verification)
+
+- **For win:** `gemini/df-e121` (`f9e63b7c4`, branched from `origin/main` at `6dfd156a`) is pushed and ready for review. No PR opened, not merged. Nothing visible changes.
+- **Design built (addressing `adi_daw/docs/DEFERRED.md` DF-E121 and every finding from the 4/5 Dec reviews of `basics/kiro-audit-859` and PR #873):**
+  - `adi_daw/src/adi/media/publish_file.{hpp,cpp}`:
+    - Added `blake3FileNoBlock()` (`O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` + `S_ISREG` on POSIX; `FILE_FLAG_OPEN_REPARSE_POINT` + `rejectReparse` on Windows; refuses `audio::onAudioThread`).
+    - Added 3-arg `removePublishedFile(path, expected, expectedDigest)` (refuses empty digest on POSIX; delegates to exclusive `DELETE` handle on Windows). On POSIX, `removePublishedPosix` opens `directory/leaf` directly with `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` (no preceding `fstatat` short-circuit, so FIFOs genuinely hit `O_NONBLOCK`), verifies `S_ISREG`, identity, and BLAKE3 **before** creating `.adi-rollback-*` or moving the entry (zero displacement of an inode-reusing or replaced file), keeps that single local `precheck` descriptor open only across `renameExclusiveAt` into `.adi-rollback-*` (pinning the inode against recycling during capture; zero descriptors held after return), checks `checkPublicationIdentity(stage)` and `st_size`/`st_mtim` unchanged (re-hashing inside `stage` with `O_NONBLOCK | O_NOFOLLOW` only if modified), then unlinks.
+    - Verified published destinations in `publishedResult()` via `identityAtNoFollow()` (`::lstat` on POSIX; `FILE_FLAG_OPEN_REPARSE_POINT` + bounded `transientRename` retries on Windows), failing only on definitive mismatch/symlink/missing file (preserving `PublishStatus::published` with `durabilityConfirmed = false` and warning if a Windows sharing error persists).
+    - Added opt-in `digest` / `captureDigest` / `expectedDigest` on `PublishHooks`/`ReplaceHooks`/`PublishResult` so callers with an existing BLAKE3 do zero extra publish hashing, and POSIX `RetryOwnCopy` clears its prior copy via 3-arg `removePublishedFile`.
+  - `adi_daw/src/adi/media/published_rollback.hpp`, `collect_export.cpp`, `recording_commands.cpp`, `project_files.cpp`:
+    - Stored BLAKE3 digests in `PublishedRollback::File`, `UntitledMedia::Publication`, and `Store::CopyState::OriginalMedia`; all media publishers pass their already-computed BLAKE3 via `hooks.digest` (zero extra publish hashing).
+    - Fixed `UntitledMedia::~UntitledMedia()` and `Store::switchToCopy()`'s `Untitled` `originalMedia` cleanup to use 3-arg `removePublishedFile` on POSIX; definitively refused (`state_not_recoverable`) Untitled entries are erased from the retry map so `ProjectDocument::tick()` never spins re-hashing them.
+    - Captured `CopyState::digest` only on POSIX `saveAs`/`firstSave` inside `writeFileCopy` (off the UI thread; zero dead hashing on `Save a Copy`, `Backup`, `sessionCopy`, `templateInstance`, or Windows), and checked `pending` source revision under `writerGate` ahead of `Store::open(output)` in `switchToCopy` so a stale copy is not rewritten by a WAL toggle before `RetryOwnCopy`.
+  - `adi_daw/src/adi/store.hpp`, `project_files.cpp`, `ui/project_document.cpp`:
+    - Moved `Untitled` cleanup off the UI thread into `ProjectDocument::advanceSave()`'s existing `SaveJob::retirement` background worker via `Store::takeUntitledCleanup()` / `Store::restoreUntitledCleanup()`.
+- **Failing-first and mutation proof (zero skipped or hollow tests):**
+  - On unmodified `origin/main` (`6dfd156a`), the new tests reached every case with zero `NOTE:` skips and failed: `adi_collect_export_tests` (`4` failures: `inodeReuseDuringCollectRollback` x2, `swapAfterRenameIsRefused` regular swap + symlink-to-moved-original swap) and `adi_project_replace_tests` (`3` failures: `untitledCleanupUsesDigest` inode reuse + symlink after calling `finishUntitledSave()`, `untitledRollbackUsesDigest` `~UntitledMedia` inode reuse).
+  - `digestRemovalAndFifo` (forked child + `alarm(2)` watchdog with the FIFO's real `lstat` `(st_dev, st_ino)`): temporary mutation removing `O_NONBLOCK` from `removePublishedPosix` failed in 2 s (`exit=1`), and removing `O_NONBLOCK` from `blake3FileNoBlock` also failed in 2 s (`exit=1`).
+  - `collectUnderLowFdLimit` exercises both 80-file Collect and Save success and 80-file full rollback under `RLIMIT_NOFILE = 64`.
+- **Large-song benchmark (16 x 16 MiB = 256 MiB audio, 300 clips, RelWithDebInfo `-O2` Clang 18 ASan/UBSan, back-to-back median of 3):**
+  - Async First Save (`ProjectDocument::startSave`): UI total `214.5 ms -> 199.8 ms`, UI max tick `122.0 ms -> 124.2 ms` (zero 256 MiB hashing on UI thread), wall `1284.7 ms -> 1480.0 ms` (+195.3 ms on background retirement worker).
+  - Async Save As (`ProjectDocument::startSave`): UI total `132.7 ms -> 124.9 ms`, UI max tick `120.6 ms -> 116.3 ms`, wall `264.8 ms -> 245.2 ms`.
+  - Sync First Save (`Store::saveUntitledAs` + `finishUntitledSave`): save `2378.5 ms -> 2355.4 ms`, `finishUntitledSave` `18.8 ms -> 232.6 ms` (1-pass 256 MiB BLAKE3 verification, run off the UI thread in async First Save).
+  - Sync Save As (`Store::saveAs`): `159.6 ms -> 156.0 ms`.
+- **Verification (`-DADI_WERROR=ON` on Clang 18 and GCC 13, `-Wshadow` clean across all 7 modified TUs):**
+  - Clang 18 ASan/UBSan (`adi_daw/build-sanitize`): `adi_collect_export_tests` (`179/179`), `adi_project_replace_tests` (`73/73`), `adi_project_files_tests`, `adi_recording_commands_tests`, `adi_store_tests`, `adi_settings_tests`, `adi_render_queue_tests`, `adi_ui_document_tests` all PASS; `bash adi_daw/tools/run_sanitizers.sh` `30/30` PASS (`16.65s`).
+  - GCC 13 (`adi_daw/build-ui`): all `8/8` suites above PASS (`adi_collect_export_tests` `179/179`, `adi_project_replace_tests` `73/73`).
+  - Validators: all `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+
+---
+
 ## 2026-12-14 — Pre-landing reviews: PR #900 (`land/second-13-December-2026`), `codex/device-cards` (4 cards), `claude/sc-big-565`
 
 Verification build environment (Linux x86_64):
