@@ -6616,9 +6616,21 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
     for (const auto &body : laneBodies()) {
         const auto &target = body.target;
         const bool active = editingLane && editingLane->first == body.track->id && editingLane->second == target;
-        const auto envelopeColour = active ? look::record : look::automationInactive;
         const auto range = automationRange(target);
         const auto env = envelopeOf(*current, target);
+        // An overridden lane (moved by hand) is drawn dashed and grey until re-enabled, as Live draws it.
+        const bool overridden = env.lane != nullptr && env.lane->overridden;
+        const auto envelopeColour = overridden ? look::textDim : active ? look::record : look::automationInactive;
+        const auto strokeEnvelope = [&](const juce::Path &path) {
+            if (!overridden) {
+                g.strokePath(path, automationLineStroke());
+                return;
+            }
+            const float dash[] = {4.f, 3.f};
+            juce::Path dashes;
+            automationLineStroke().createDashedStroke(dashes, path, dash, 2);
+            g.fillPath(dashes);
+        };
         const AutomationCurveProjection projection{geo, range, body.top, body.scaleBottom,
             automationFloor(target)};
         const auto curvePreview = automationCurvePreview(body, env);
@@ -6687,7 +6699,7 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
                 g.drawLine(0, y, right, y, kAutomationLineWidth);
                 return;
             }
-            g.strokePath(projection.path(points, 0, right), automationLineStroke());
+            strokeEnvelope(projection.path(points, 0, right));
             if (chosenSegment_ && active && env.lane && env.data &&
                 chosenSegment_->left.lane == env.lane->id && chosenSegment_->left.data == env.data->id) {
                 for (std::size_t i = 1; i < points.size(); ++i) {
@@ -6722,7 +6734,7 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
             }
             // The draft is part of this lane's envelope: pale when the lane is not the one being edited.
             g.setColour(envelopeColour);
-            g.strokePath(projection.path(draft, left, std::max(rightEdge, left + 1.f)), automationLineStroke());
+            strokeEnvelope(projection.path(draft, left, std::max(rightEdge, left + 1.f)));
         };
         if (dragLane && drag->spliceBounds && drag->valueDelta != 0) {
             std::vector<AutomationMark> draft;

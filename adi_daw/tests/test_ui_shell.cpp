@@ -38155,6 +38155,104 @@ void reenableArrangementEnvelope(AppCommands &commands, const std::filesystem::p
     document->release();
 }
 
+void overriddenEnvelopeDashed(AppCommands &commands, const std::filesystem::path &dir) {
+    // SC-544, SC-554: while a control's automation is overridden its envelope is drawn dashed and grey, and
+    // solid in its own colour again once re-enabled.
+    std::string error;
+    auto document = ProjectDocument::open(dir / "overridden-envelope-dashed.adi", true, {}, error);
+    check(document != nullptr, "SC-544: a project for an overridden envelope");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "overridden-envelope-dashed");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.reenableLane = [&](std::int64_t lane) { return document->reenableAutomation(lane); };
+    root.setSize(1440, 900);
+    constexpr std::int64_t track = 2;
+    constexpr auto tick = textproj::kWhole;
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(track, 112);
+    geometry.left = 0;
+    geometry.scale = 48;
+    root.arrangement.changed();
+    const auto pan = panTarget(track);
+    root.showAutomation(track, pan);
+    const bool madePan = root.addAutomationPoint(track, pan, tick, 0., true);
+    root.frame();
+    auto &canvas = root.arrangement.canvas;
+    std::optional<ArrangementCanvas::LaneBody> panBody;
+    for (const auto &body : canvas.laneBodies())
+        if (body.track->id == track && body.target == pan)
+            panBody = body;
+    check(madePan && panBody.has_value(), "SC-544: a flat Pan envelope at the centre of its lane");
+    if (!madePan || !panBody)
+        return;
+    // A click in the lane marks a position there, so this lane is the one being edited (full colour).
+    const auto x0 = static_cast<int>(geometry.x(tick));
+    const juce::Point<float> markAt{static_cast<float>(x0 - 40), panBody->bottom - 6.f};
+    canvas.mouseDown(pressAt(canvas, markAt, {}));
+    canvas.mouseUp(pressAt(canvas, markAt, {}));
+    root.frame();
+
+    document->prepare(48000, 64);
+    OpRequest panOverride;
+    panOverride.opType = "mixer.setPan";
+    panOverride.payload = {{"id", track}, {"pan", -.5}};
+    const bool submitted = document->ops().submit(panOverride).ok && document->synchronise();
+    root.frame();
+    const auto overriddenNow = root.current();
+    const auto envelope = envelopeOf(*overriddenNow, pan);
+    const bool overridden = submitted && envelope.lane && envelope.lane->overridden;
+    check(overridden, "SC-544: moving Pan by hand overrides its envelope");
+    if (!overridden)
+        return;
+    const auto laneId = envelope.lane->id;
+
+    struct LineColumns {
+        int grey = 0, red = 0, gaps = 0;
+    };
+    const auto closeColour = [](juce::Colour pixel, juce::Colour wanted) {
+        return std::abs(static_cast<int>(pixel.getRed()) - static_cast<int>(wanted.getRed())) <= 24 &&
+               std::abs(static_cast<int>(pixel.getGreen()) - static_cast<int>(wanted.getGreen())) <= 24 &&
+               std::abs(static_cast<int>(pixel.getBlue()) - static_cast<int>(wanted.getBlue())) <= 24;
+    };
+    const auto lineColumns = [&] {
+        juce::Image image(juce::Image::RGB, canvas.getWidth(), canvas.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics g(image);
+            canvas.paintEntireComponent(g, true);
+        }
+        const int lineY = juce::roundToInt((panBody->top + panBody->scaleBottom) / 2.f);
+        LineColumns columns;
+        for (int column = x0 + 10; column < x0 + 210; ++column) {
+            bool grey = false, red = false;
+            for (int row = lineY - 1; row <= lineY + 1; ++row) {
+                const auto colour = image.getPixelAt(column, row);
+                grey = grey || closeColour(colour, look::textDim);
+                red = red || closeColour(colour, look::record);
+            }
+            columns.grey += grey ? 1 : 0;
+            columns.red += red ? 1 : 0;
+            columns.gaps += grey || red ? 0 : 1;
+        }
+        return columns;
+    };
+    const auto dashed = lineColumns();
+    check(dashed.gaps > 20 && dashed.grey > 20 && dashed.red == 0,
+          "SC-544: the overridden Pan envelope is drawn dashed and grey, with no red");
+    if (dashed.gaps <= 20 || dashed.grey <= 20 || dashed.red != 0)
+        std::cerr << "    overridden: grey " << dashed.grey << ", red " << dashed.red << ", gaps " << dashed.gaps << '\n';
+
+    const bool reenabled = root.reenableLane(laneId);
+    root.frame();
+    const auto solid = lineColumns();
+    check(reenabled && solid.gaps == 0 && solid.red == 200,
+          "SC-544: once re-enabled the Pan envelope is solid red again");
+    if (solid.gaps != 0 || solid.red != 200)
+        std::cerr << "    re-enabled: grey " << solid.grey << ", red " << solid.red << ", gaps " << solid.gaps << '\n';
+    document->release();
+}
+
 void lockEnvelopes(const std::filesystem::path &parent) {
     const auto dir = parent / "lock-envelopes";
     std::filesystem::create_directories(dir);
@@ -48531,6 +48629,7 @@ int main(int argc, char **argv) {
     trace("automationRangeEdits", [&] { automationRangeEdits(commands, temp.path()); });
     trace("automationKeyboardEdits", [&] { automationKeyboardEdits(commands, temp.path()); });
     trace("reenableArrangementEnvelope", [&] { reenableArrangementEnvelope(commands, temp.path()); });
+    trace("overriddenEnvelopeDashed", [&] { overriddenEnvelopeDashed(commands, temp.path()); });
     trace("lockEnvelopes", [&] { lockEnvelopes(temp.path()); });
     trace("sendKnobs", [&] { sendKnobs(commands, temp.path()); });
     trace("mixerSendOverflow", [&] { mixerSendOverflow(commands, temp.path()); });
