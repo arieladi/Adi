@@ -29540,6 +29540,34 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
         check(filterCard->resolve("legacy", data, {}) == "2" && filterCard->resolve("2", data, {}).empty(),
               "a v1 Auto Filter keeps the four-position slope menu");
     }
+    const auto *delayCard = builtin_card::profileFor("org.adidaw.builtin.delay");
+    check(delayCard && delayCard->resolve && delayCard->handles && delayCard->curveSamples,
+          "Delay has a filter graph and independent channel controls");
+    if (delayCard && delayCard->resolve && delayCard->handles && delayCard->curveSamples) {
+        DevicePanelData data;
+        for (int i=1; i<=27; ++i)
+            data.records.push_back({.id=std::to_string(i), .name={}, .playing=.5, .text={}});
+        for (int state=0; state<8; ++state) {
+            data.records[2].playing = state & 1;
+            data.records[3].playing = (state >> 1) & 1;
+            data.records[8].playing = (state >> 2) & 1;
+            check(cardLayout(*delayCard, data, {}, 27) == (state < 4 ? 23u : 21u),
+                  "Delay Link shares time and Sync, both offset controls remain");
+        }
+        for (const auto &slot : delayCard->face.controls) {
+            if (slot.id != "5" && slot.id != "6") continue;
+            check(slot.choices.size() == 8 && slot.choiceValue(6,8) == 7./15 && slot.choiceValue(7,8) == 1.,
+                  "Delay beat buttons retain sparse wire positions for eight and sixteen");
+        }
+        std::array<builtin_card::Handle,1> point{};
+        std::array<float,161> response{};
+        delayCard->curveSamples(data, {}, 48000., response);
+        check(delayCard->handles(data, {}, point) == 1 && point[0].xParameter == "13" &&
+              point[0].yParameter == "14" && response[80] > response.front() && response[80] > response.back(),
+              "Delay filter point edits the centre and width of the passband");
+        data.records[11].playing = 0.;
+        check(delayCard->handles(data, {}, point) == 0, "a bypassed Delay filter has no drag point");
+    }
     const auto *resonators = builtin_card::profileFor("org.adidaw.builtin.resonators");
     DevicePanelData notes;
     notes.records = {{.id = "8", .name = "Note", .playing = 1., .text = {}},

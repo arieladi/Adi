@@ -20,6 +20,7 @@
 #include "builtin_cards/sampler.hpp"
 #include "builtin_cards/chord_comb.hpp"
 #include "builtin_cards/color_cab.hpp"
+#include "builtin_cards/delay.hpp"
 #include "builtin_cards/auto_filter.hpp"
 #include "builtin_cards/saturator.hpp"
 #include "builtin_cards/reverb.hpp"
@@ -66,7 +67,7 @@ std::string_view numericId(int index) noexcept {
 }
 const Profile *profileFor(std::string_view uid) noexcept {
     static constexpr std::array profiles{&eq, &multibandDynamics, &utility, &overdrive, &redux, &echo, &hybridReverb, &chorusEnsemble,
-        &phaserFlanger, &shifter, &resonators, &vocoder, &shaper, &oneShot, &sampler, &chordComb, &reverb, &saturator, &autoFilter, &colorCab};
+        &phaserFlanger, &shifter, &resonators, &vocoder, &shaper, &oneShot, &sampler, &chordComb, &reverb, &saturator, &autoFilter, &delay, &colorCab};
     const auto found = std::find_if(profiles.begin(), profiles.end(), [&](const auto *item) { return item->uid == uid; });
     return found != profiles.end() ? *found : nullptr;
 }
@@ -206,9 +207,9 @@ void ParameterControl::setCardControl(const Control *style, std::uint32_t tint, 
                 : index < record->choiceLabels.size() ? juce::String(record->choiceLabels[index]) : juce::String(choiceIndex + 1));
             option->setTitle(option->getButtonText());
             option->addMouseListener(this, false);
-            option->onClick = [this, choiceIndex, count] {
+            option->onClick = [this, amount = style->choiceValue(index, static_cast<std::size_t>(count))] {
                 const SafePointer<ParameterControl> safe(this);
-                setOnce(static_cast<double>(choiceIndex) / static_cast<double>(count - 1));
+                setOnce(amount);
                 if (safe) refreshCardChoices();
             };
             addAndMakeVisible(*option);
@@ -258,7 +259,10 @@ void ParameterControl::refreshCardChoices() {
     for (std::size_t index = 0; index < cardControl_->choices.size(); ++index) {
         auto &button = *cardControl_->choices[index];
         button.tint = cardControl_->tint;
-        button.setToggleState(index == selected, juce::dontSendNotification);
+        const auto positions = cardControl_->style->positions;
+        const bool active = positions.size() == cardControl_->choices.size()
+            ? std::abs(positions[index] - record->playing) < 1.e-5 : index == selected;
+        button.setToggleState(active, juce::dontSendNotification);
     }
 }
 void ParameterControl::paintCardControl(juce::Graphics &graphics) {
