@@ -240,7 +240,7 @@ jobs:
 
   validators:
     name: validators (py${{ matrix.python }} · ${{ matrix.os }})
-    runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_RUNNER == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
+    runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_LIGHT == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
     # Not `needs: plan`: the validators run for every change, Markdown
     # included, and waiting for plan would only delay them. The draft rule is
     # the one plan has, stated again here.
@@ -304,7 +304,7 @@ jobs:
   # ---------------------------------------------------------------------------
   build:
     name: ${{ matrix.name }}
-    # Two switches for the self-hosted Mac: MAC_RUNNER sends it the light macOS jobs (validators, JUCE on);
+    # Two switches for the self-hosted Mac: MAC_LIGHT sends it the light macOS jobs (validators, JUCE on);
     # MAC_RUNNER_HEAVY sends it the big builds (this job, strict, and the GUI shell in ui.yml), which need far more disk.
     runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_RUNNER_HEAVY == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
     needs: plan
@@ -1106,7 +1106,7 @@ jobs:
   # ---------------------------------------------------------------------------
   juce:
     name: 'JUCE on · ${{ matrix.name }}'
-    runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_RUNNER == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
+    runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_LIGHT == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
     # needs plan only for its answers: not on a draft, not for Markdown alone
     needs: plan
     if: needs.plan.outputs.code != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
