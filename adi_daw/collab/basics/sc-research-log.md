@@ -422,3 +422,4 @@ Drafted read-only against main `ff98a3dc0`. A skeptic checked each draft against
   - Whether Ext. Out counts as a custom destination that grouping keeps.
   - For SC-615: whether the mono sum is ×0.5 or exactly −6 dB.
 - The full proposals, with every citation, are in `adi_daw/collab/basics/sc-adr-proposals.md`.
+- SC-537: `a87b75581` (Cut, Paste and Duplicate Time) is pushed to `claude/sc-big-537`; its review found nothing, and the full headless suite is still running. **Not ready yet**: wait for the next line here before landing the branch.
