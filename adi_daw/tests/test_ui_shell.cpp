@@ -3820,8 +3820,8 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         }
         int ink = 0, pale = 0;
         for (int y = 0; y < image.getHeight(); ++y)
-            for (int x = 0; x < image.getWidth(); ++x)
-                if (const auto pixel = image.getPixelAt(x, y); pixel.getAlpha() == 255) {
+            for (int px = 0; px < image.getWidth(); ++px)
+                if (const auto pixel = image.getPixelAt(px, y); pixel.getAlpha() == 255) {
                     ink += pixel.getBrightness() < .3f;
                     pale += pixel.getSaturation() < .1f && pixel.getBrightness() > .75f;
                 }
@@ -47342,17 +47342,17 @@ int main(int argc, char **argv) {
             check(held.held == .5f && sounding->peak(0) == .5f && sounding->rms(0) == halfSineRms,
                   "reset and ten seconds on, the strip is back at the engine's value");
             {
-                engine::Transport driver;
-                driver.play(false);
-                document->mailbox().publish(driver);
+                engine::Transport restartDriver;
+                restartDriver.play(false);
+                document->mailbox().publish(restartDriver);
                 integrated.frame();
                 publish(fixed, .1f, .07f);
-                driver.play(true);
-                document->mailbox().publish(driver);
+                restartDriver.play(true);
+                document->mailbox().publish(restartDriver);
                 integrated.frame();
                 check(held.held == .1f, "SC-639: restarting playback clears the previous pass's peak");
-                driver.play(false);
-                document->mailbox().publish(driver);
+                restartDriver.play(false);
+                document->mailbox().publish(restartDriver);
                 publish(fixed, .5f, halfSineRms);
                 integrated.frame();
             }
