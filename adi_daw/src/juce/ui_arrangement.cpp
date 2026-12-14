@@ -7277,6 +7277,7 @@ constexpr float kAutomationTransformMinSize = 24.f;
 constexpr float kAutomationTransformHandleSize = 7.f;
 constexpr float kAutomationTransformHandleHit = 6.f;
 constexpr float kAutomationTransformFineScale = .1f;
+constexpr double kAutomationFineValueScale = 1. / 25.; // SC-551: Live's measured Shift drag
 constexpr double kAutomationTransformMinSpanningValue = .01;
 } // namespace
 
@@ -7911,10 +7912,10 @@ void ArrangementCanvas::updateAutomationDrag(const juce::MouseEvent &e) {
             updateOverwrittenAutomationPoints(drag, *current);
         }
     }
-    // Use the same fine resolution as Draw Mode. Integrating pointer steps
+    // Shift moves values finely, as measured in Live. Integrating pointer steps
     // keeps the value steady when Shift is pressed or released mid-drag.
     const auto vertical = -static_cast<double>(step.y) / std::max(1.f, drag.height);
-    drag.valueDelta = std::clamp(drag.valueDelta + vertical * (e.mods.isShiftDown() ? .1 : 1.),
+    drag.valueDelta = std::clamp(drag.valueDelta + vertical * (e.mods.isShiftDown() ? kAutomationFineValueScale : 1.),
                                  minimumValue, maximumValue);
     if (!drag.movesSelection && !drag.verticalOnly) {
         const auto &lane = drag.lanes.front();

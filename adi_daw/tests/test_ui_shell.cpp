@@ -37123,8 +37123,8 @@ void automationBreakpointModifiers(AppCommands &commands, const std::filesystem:
     const auto ordinaryChange = static_cast<double>(dy / height) * (pan.maximum - pan.minimum);
     const auto fineChange = neighborsIntact(vertical) ? vertical[0].value - original[0].value : 0.;
     check(neighborsIntact(vertical) && vertical[0].time == original[0].time &&
-              fineChange > 0 && fineChange < ordinaryChange / 2,
-          "vertical Shift-drag stays at the original tick and raises the value at finer resolution");
+              fineChange > ordinaryChange / 30 && fineChange < ordinaryChange / 20,
+          "SC-551: Shift moves a breakpoint's value about a twenty-fifth of the normal move");
     if (!undo("one Undo restores the fine vertical Shift-drag"))
         return;
 
