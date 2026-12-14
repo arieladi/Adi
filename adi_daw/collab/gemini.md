@@ -4,6 +4,69 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-14 — Pre-landing reviews: PR #900 (`land/second-13-December-2026`), `codex/device-cards` (4 cards), `claude/sc-big-565`
+
+Verification build environment (Linux x86_64):
+- `arieladi/Adi`: GCC 13.3.0, `-DADI_WERROR=ON -DADI_WITH_PD=ON -DADI_WITH_JUCE=ON` (and headless `-DADI_WERROR=ON -DADI_WITH_PD=ON` for `claude/sc-big-565`), Xvfb headless UI tests + standalone C++ DSP/recording probes + GitHub Actions CI inspection.
+
+### 1. `arieladi/Adi` — PR #900 (`land/second-13-December-2026`, reviewed at `b685f160f` since `273cbfd29`; follow-up `a9b78bdc6` also checked)
+
+- **Verdict:** **LAND AFTER FIXES** at `b685f160f`; **LAND** at `a9b78bdc6` (which fixes the one blocker below, pending completion of its Windows CI leg).
+- **Build & tests (`-DADI_WERROR=ON`, at `b685f160f`):** `adi_ops_tests` (`3.34s`), `adi_strip_meter_tests` (`0.34s`), `adi_mixer_tests` (`26.03s`), `adi_ui_seams_tests` (`17.53s`), `adi_ui_document_tests` (`132.68s`), `adi_ui_shell_tests` (`161.73s`, `7,854` checks / `0` failures via `ctest` under Xvfb), and `6/6` `adi_daw/tools/validate_*.py` (`0` problems) all PASS locally. CI on `b685f160f`: `GUI shell / ubuntu-latest`, `GUI shell / macos-latest`, `sanitizer suites (clang · ASan + UBSan)`, `operator new suites (gcc · ASan)`, `zero warnings + hardened libstdc++ (gcc & clang)`, `ubuntu x86_64` (gcc & clang), `ubuntu arm64`, `ubuntu i386`, `s390x`, `Windows research acceptance fixtures`, and all validator legs PASS; `GUI shell / windows-latest` (job `151598432599`, run `49273726551`) FAILED in `test_ui_shell.cpp` only (`adi_ui_shell.lib` itself built with `0` warnings under MSVC `/W4 /WX`).
+- **Finding at `b685f160f` (High — breaks Windows MSVC `/W4 /WX` build; fixed in `a9b78bdc6`):**
+  1. `adi_daw/tests/test_ui_shell.cpp:3823` (`for (int x = 0; ...)` hides `const int x` at `:3674`) and `adi_daw/tests/test_ui_shell.cpp:47345` (`engine::Transport driver;` hides `engine::Transport driver;` at `:43838`): MSVC `/W4 /WX` fails with `C4456` / `C2220`. Confirmed in job `151598432599` logs. Commit `a9b78bdc6` renames them to `px` and `restartDriver` inside their own blocks with no other change.
+- **Verified both sides' behaviour survived across all 6 merged files (`c5fb64019` + `b685f160f`):**
+  - `adi_daw/src/adi/ui/project_document.cpp:2873-2900` (`finishInsert`): keeps both `SC-668` song-folder-first `Defaults` search and non-internal default preset `parameters`/`state` clearing.
+  - `adi_daw/src/juce/ui_arrangement.cpp:756-856, 10703-10729, 12384-12407, 12474-12477`: `b685f160f` removes the shadowed `safe` in `ScrubArea::menu` (`:841`), reusing outer `safe` (`:775`); `mouseDrag` keeps both `SC-575` `moveOntoReturn` and `SC-567` `takesContent` / `clipsAcross`; `previewSampleDrop` and `filesDropped` keep both `SC-567` empty-track conversion and mixed audio+MIDI drops.
+  - `adi_daw/src/juce/ui_mixer.cpp:1661-1698` (`paintMeter`): combines `SC-640`/`SC-644` two-tone peak + clamped `RMS * sqrt(2)` gradient and red clip cap with `SC-622` switched-off group grey metering (no red clip cap when `off`).
+  - `adi_daw/src/juce/ui_settings.cpp:464-490, 596-597, 637-638, 652-664, 814-818`: keeps `restoreWarnings` (`Display & Input`) alongside `SC-651` `cancelPluginScan` and `pluginScanSpinner` (`Plug-Ins`).
+  - `adi_daw/src/juce/ui_shell.cpp:2295-2308, 4846-4988`: `frame()` keeps both `tapPlayAtMs_` and `hasSeparateCueOutput`. The one new product change in `dropMidiFiles` (`:4878`: `first->id == existingTrack ||`) safely allows a single- or multi-track MIDI drop onto an empty audio track: non-empty audio / return / group / master tracks are rejected by `kindChangeFor` at `:4854`, valid empty audio tracks prepend `kindChange` before clip creation at `:4968` inside one atomic Undo step (`"Import MIDI File"`), subsequent SMF tracks land on following MIDI tracks (skipping other audio tracks) or new MIDI tracks via `newTrack()`, and multi-file `separate` drops clear `destinations` for `fileIndex > 0`.
+  - `adi_daw/tests/test_ui_shell.cpp`: keeps both `SC-671` + `SC-567` in `midiFileDrop`, `SC-574` + `SC-567` in `audioDrop`, `SC-567` `"Drop Clip(s)"` in `clipToTrack`, `SC-622` + `SC-640/644` in mixer meters, and `juce::SoftwareImageType{}` on the Vocoder meter.
+
+---
+
+### 2. `arieladi/Adi` — `codex/device-cards` (4 commits `8f142ed8e..c57d84109` on `641aa917b`; Multiband Dynamics left out) — **LAND AFTER FIXES**
+
+- **Per-card verdicts:**
+  - **Reverb (`8f142ed8e`) — LAND**
+  - **Saturator (`888e2c2eb`) — LAND**
+  - **Auto Filter (`eb62b566b`) — LAND AFTER FIXES**
+  - **Delay (`c57d84109`) — LAND**
+- **Sound path & legacy parity:** `git diff 641aa917..c57d8410 -- adi_daw/src/adi/ adi_daw/pd/` is empty (`0` lines changed; only 7 UI/test files touched), so audio output is byte-identical before and after on all four devices.
+- **Build & tests (`-DADI_WERROR=ON`):** All `11/11` device/host suites PASS (`adi_auto_filter_tests`, `adi_auto_filter_pd_tests`, `adi_delay_tests`, `adi_delay_pd_tests`, `adi_reverb_tests`, `adi_reverb_pd_tests`, `adi_saturator_tests`, `adi_saturator_pd_tests`, `adi_builtin_devices_tests`, `adi_builtin_value_tests`, `adi_pd_native_devices_tests`), `adi_ui_shell_tests` PASS (`153.12s` via `ctest` under Xvfb), `6/6` `validate_*.py` PASS (`0` problems); GitHub Actions `adi_daw` (`49244468000`) and `Step 7 UI` (`49244462687`, macOS/Windows/Ubuntu) all green.
+- **Verified clean:**
+  - **Reverb (`8f142ed8e`, `adi_daw/src/juce/builtin_cards/reverb.hpp`):** All 32 `Reverb.pd` parameters reachable with zero overlap; three paired gesture pads (Input Low/High Cut, Spin Rate/Amount, Diffusion Low/High Shelf) invert drag axes cleanly; `Freeze` + `Flat` disables and flattens both shelves; v1 `separateEdges` (`LowCut`/`HighCut` independent frequency lanes) preserved with 5 handles (`all=5`, `loOnly=4`, `hiOnly=4` verified by probe).
+  - **Saturator (`888e2c2eb`, `adi_daw/src/juce/builtin_cards/saturator.hpp`):** All 19 `Saturator.pd` parameters reachable across all 8 curves; `Bass Shaper` reveals `Threshold`, `Waveshaper` reveals the 6 shaper controls while narrowing the Colour row; `Colour` gates `Base`/`Freq`/`Width`/`Depth`; `DC` and `HQ` follow the existing card convention for context-menu toggles; transfer curve stays in `[0, 1]` across all 24 `(curve x post-clip)` combinations.
+  - **Delay (`c57d84109`, `adi_daw/src/juce/builtin_cards/delay.hpp`, `ui_builtin_cards.{hpp,cpp}`):** All 27 `Delay.pd` parameters reachable across all 8 `{Link, LSync, RSync}` states and all 6 `RateMode`s; `L Offset` and `R Offset` stay independent when linked; sparse `positions` (`0, 1/15..5/15, 7/15, 1`) expose the 8 standard beat buttons (`1,2,3,4,5,6,8,16`) while preserving older songs' 16-step wire scale (e.g. `7` sixteenths `6/15` keeps playing and lights no wrong button); `Morph` disables on `S&H` and `Wander`; `Filter` off disables `Freq`/`Width`/`Filter Mod` and removes the drag handle; filter drag inversion exact (`< 1e-5`).
+- **Auto Filter (`eb62b566b`) findings (all reproduced via standalone probe against `auto_filter.hpp` and `AutoFilterPath`):**
+  1. **High — `Vowel` mode hides `Morph` (`"5"`) completely and binds the display handle's Y axis to `Res` (`"4"`) instead of `Formant` (`"8"`):**
+     - `adi_daw/src/juce/builtin_cards/auto_filter.hpp:61-65` (`filter_card::resolve`) omits `Filter::Vowel` from the `id == "5"` condition (`if (id == "5" && t != Filter::MorphFilter && t != Filter::NotchLP && t != Filter::Comb) return {};`), while `face.complete = true` suppresses the fallback dial strip. In `Vowel` mode (`Type = 9`), `Morph` (`"5"`) is unreachable on both tabs (`VOWEL_MORPH_REACHABLE: 0`), and `Res` (`"4"`) + `Formant` (`"8"`) are shown instead of `Formant` + `Morph`. Yet `AutoFilterPath` actively uses `Morph` in Vowel mode to normalize formant gain (`adi_daw/src/adi/dsp/auto_filter.cpp:173-185`: `weight * (1 - m) + m / 3`; measured on an `800 Hz + 2900 Hz` input at Formant `0`: `rms(Morph=0%) = 0.848092` vs `rms(Morph=100%) = 0.713459`, `diff = 0.134633`), matching the reference manual where `Vowel` replaces `Resonance` with `Formant` and includes `Morph`.
+     - `adi_daw/src/juce/builtin_cards/auto_filter.hpp:82-86` (`filter_card::handles`) binds Y to `"4"` (`Resonance`) for every type except `Resampling`, so in `Vowel` mode dragging the display point vertically edits `Res` instead of `Formant` (`VOWEL_HANDLE: x='7' y='4'`). In the reference device, Vowel's handle drags `Pitch` and `Formant`.
+     - **Fix:** In `Vowel` mode (`t == Filter::Vowel`), bind the two right-of-Pitch slots to `Formant` (`"8"`) and `Morph` (`"5"`) (instead of `Res` and `Formant`), and set the handle's Y parameter to `"8"` (`Formant`).
+  2. **High — Sidechain tab has no `Audio From` source selector on the card:**
+     - `adi_daw/src/juce/builtin_cards/auto_filter.hpp:25-35` and `adi_daw/src/juce/ui_builtin_cards.cpp:447-490`: `card.sidechain` (`Audio From` popup button opening `sidechainMenu()`) is only built and placed inside `if (card.profile == &builtin_card::multibandDynamics)`. Auto Filter declares `.inputs = 4` (`adi_daw/src/adi/builtin_catalog.cpp:24`) and presents a `Sidechain` tab with `External` (`"33"`), `Listen`, `Mix`, `Gain`, `Mono`, and sidechain EQ, but turning `External` ON shows no source chooser or active-source readout on the card (reachable only through the title-bar right-click menu).
+     - **Fix:** Expose the `Audio From` sidechain selector button on Auto Filter's Sidechain tab (`s.index[0] == 1`), enabled when `External` (`"33"`) is on.
+  3. **Medium — Inactive modulation and sidechain controls stay enabled despite having zero effect in DSP:**
+     - `adi_daw/src/juce/builtin_cards/auto_filter.hpp:70-80` (`filter_card::enabled`): `Spin` (`"19"`) stays enabled when `LfoWave` (`"15"`) is `Wander` or `S&H`, and `Shape` (`"16"`) stays enabled on `Wander`, even though `adi_daw/src/adi/dsp/auto_filter.cpp:76, 85, 114, 290` ignores them completely (`dspDiff = 0.000000000` across `0%` vs `100%`; the reference manual notes `Spin` is greyed out on `Wander`/`S&H`, and `Shape` becomes `Smooth` on `S&H`). Likewise `SCGain` (`"35"`) stays enabled when `External` (`"33"`) is off, even though `adi_daw/src/adi/dsp/auto_filter.cpp:259-262` multiplies `scGain` by `external = 0` (`dspMaxDiff = 0.000000000` between `-24 dB` and `+24 dB`).
+     - **Fix:** In `filter_card::enabled`, disable `"19"` when `wave >= 6`, disable `"16"` when `wave == 6`, and disable `"35"` when `value(d, "33") < .5`.
+
+---
+
+### 3. `arieladi/Adi` — `claude/sc-big-565` (`294885ee8`, on `76a640094`) — **LAND**
+
+- **Build & tests (`-DADI_WERROR=ON`):** `adi_recording_commands_tests` (`17.42s`), `adi_ui_document_tests` (`93.42s`), and `6/6` `adi_daw/tools/validate_*.py` (`0` problems) all PASS locally; GitHub Actions `Step 7 UI` (`49142262237`, macOS/Ubuntu/Windows) green.
+- **Verified (`SC-565`):**
+  - `adi_daw/src/adi/ui/project_document.cpp:96, 144-166, 191-194, 258-282` and `adi_daw/src/adi/recording_commands.cpp:423, 438-440, 814-844, 936`: `Track::Held::pass` preserves held-note ownership across wraps; `owner`, `shownIndex`, and `unwrap` compute exact played duration, release velocity, and post-wrap expression timestamps across one or multiple wraps; `recordedMidiImage(..., loopPass = true)` relaxes only the loop-pass upper bound while keeping linear takes strictly bounded; `addLoopMidiNotes` trims duration and filters post-end `note_expression` points to `take.length - note.start` whenever `landing.clip != take.clip` (merged into an existing clip).
+  - Standalone adversarial probe against `ProjectDocument` + `Session` verified all 6 cases:
+    1. Multi-wrap hold across 2 loop passes (`0.8` beat onset, pass-2 `0.1` expression, pass-2 `0.2` release): recorded `clipLen = 1.0`, `start = 0.8`, `dur = 1.4` beats, `relVel = 64`, `expr0_t = 1.3` beats.
+    2. Playback before and after clip extension: unextended clip cuts cleanly at sample `24000` (`1.0` beat); after turning clip loop off and resizing to `3.0` beats, playback sounds onset at `19200` and releases at exact sample `52800` (`2.2` beats) with `relVel = 0.504` (`64/127`).
+    3. Stop while still held in pass 1 (`1.2667` beats): closed at Stop (`dur = 0.4667` beats, `relVel = 0`, `expr0_t = 0.3`).
+    4. Record Quantize (`1/16`) + wrap: onset snapped to `0.75`, full played duration `0.40` and expression `0.30` preserved.
+    5. Pre-loop start (`0`, loop `[1, 2]`, onset `0.5`, release `0.2` into pass 1): `clipLen = 2.0`, `dur = 1.7` beats, `relVel = 64`.
+    6. Merge into existing same-length clip: duration clipped to `0.2` beats and post-wrap expression dropped (`exprCurves = 0`); linear `prepareMidiLinearCommit` still rejects overlong notes (`"MIDI recorded note lies outside the take"`).
+
+---
+
 ## 2026-12-14 — `gemini/replace-test-chance` (`adi_project_replace_tests` DF-E12 (c) flake)
 
 **For win.** Pushed `gemini/replace-test-chance` @ `0acc7145` (from `origin/main` @ `6dfd156a`; no PR, no merge).
