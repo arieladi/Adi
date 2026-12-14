@@ -13,28 +13,27 @@ inline constexpr std::string_view pages[]{"Below", "Above", "Time"};
 inline constexpr std::string_view detection[]{"RMS", "Peak"};
 inline constexpr Selector views[]{{{500, 153, 230, 94}, 0, pages}};
 inline constexpr Area source{109, 840, 154, 119};
-inline constexpr Area mute(int row) { return {84, 300 + 172 * row, 35, 116}; }
 inline constexpr Control controls[]{
     {"38", {12, 24, 66, 110}, Style::Switch, "Low"},
     {"1", {79, 24, 96, 110}, Style::Field, " "},
     {"2", {661, 24, 96, 110}, Style::Field, " "},
     {"39", {758, 24, 66, 110}, Style::Switch, "High"},
 
-    {"16", {12, 300, 72, 116}, Style::Switch, "High"},
+    {"16", {12, 300, 102, 116}, Style::Switch, "High"},
     {"42", {119, 300, 35, 116}, Style::Switch, "S"},
     {"13", {157, 300, 96, 116}, Style::Field, " "},
     {"high-left", {500, 300, 120, 116}, Style::Field, " "},
     {"high-right", {621, 300, 109, 116}, Style::Field, " "},
     {"10", {733, 300, 91, 116}, Style::Field, " "},
 
-    {"15", {12, 472, 72, 116}, Style::Switch, "Mid"},
+    {"15", {12, 472, 102, 116}, Style::Switch, "Mid"},
     {"41", {119, 472, 35, 116}, Style::Switch, "S"},
     {"12", {157, 472, 96, 116}, Style::Field, " "},
     {"mid-left", {500, 472, 120, 116}, Style::Field, " "},
     {"mid-right", {621, 472, 109, 116}, Style::Field, " "},
     {"9", {733, 472, 91, 116}, Style::Field, " "},
 
-    {"14", {12, 644, 72, 116}, Style::Switch, "Low"},
+    {"14", {12, 644, 102, 116}, Style::Switch, "Low"},
     {"40", {119, 644, 35, 116}, Style::Switch, "S"},
     {"11", {157, 644, 96, 116}, Style::Field, " "},
     {"low-left", {500, 644, 120, 116}, Style::Field, " "},

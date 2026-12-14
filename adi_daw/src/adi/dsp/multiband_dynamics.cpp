@@ -763,15 +763,7 @@ void MultibandDynamics::process(const float *inL, const float *inR, float *outL,
     const bool sidechainWanted = value_[SidechainOn] >= 0.5;
     const bool listenOn = value_[SidechainListen] >= 0.5;
     std::array<float, 3> levels{}, reduction{};
-    std::array<bool, 3> muted{};
-    if (monitor_)
-        for (std::size_t b = 0; b < 3; ++b)
-            muted[b] = monitor_->mute[b].load(std::memory_order_relaxed);
-    const float fade = static_cast<float>(1. / (.005 * rate_));
     for (std::size_t i = 0; i < n; ++i) {
-        if (monitor_)
-            for (std::size_t b = 0; b < 3; ++b)
-                audible_[b] = std::clamp(audible_[b] + (muted[b] ? -fade : fade), 0.f, 1.f);
         if (activeSmoothers_ > 0) {
             std::size_t moving = 0;
             for (auto &s : smooth_)
@@ -866,12 +858,9 @@ void MultibandDynamics::process(const float *inL, const float *inR, float *outL,
                     const float input = std::max(std::abs(band[0][b]), std::abs(band[1][b]));
                     levels[bi] = std::max(levels[bi], active[bi] ? input * inGain_[bi] : input);
                 }
-                const auto heardBand = [&](float sample) {
-                    return audible_[bi] == 1.f ? sample : sample * audible_[bi];
-                };
                 if (!active[bi]) {
-                    sum[0] += heardBand(band[0][b]);
-                    sum[1] += heardBand(band[1][b]);
+                    sum[0] += band[0][b];
+                    sum[1] += band[1][b];
                     continue;
                 }
                 const float l = band[0][b] * inGain_[bi], r = band[1][b] * inGain_[bi];
@@ -886,8 +875,8 @@ void MultibandDynamics::process(const float *inL, const float *inR, float *outL,
                 // all bands inactive exactly 0; with Live's crossovers every lis_* probe of
                 // battery D is then bit-exact.
                 if (listen) {
-                    heard[0][k] += heardBand(dl);
-                    heard[1][k] += heardBand(dr);
+                    heard[0][k] += dl;
+                    heard[1][k] += dr;
                 }
                 float d;
                 if (peak) {
@@ -923,8 +912,8 @@ void MultibandDynamics::process(const float *inL, const float *inR, float *outL,
                 const float gain = fastExp2(g);
                 const float yl = l * gain, yr = r * gain;
                 if (monitor_) reduction[bi] = std::max(reduction[bi], -g * kDbPerOctave);
-                sum[0] += heardBand(yl * outGain_[bi]);
-                sum[1] += heardBand(yr * outGain_[bi]);
+                sum[0] += yl * outGain_[bi];
+                sum[1] += yr * outGain_[bi];
             }
             for (int c = 0; c < 2; ++c)
                 out[c][k] = sum[c];

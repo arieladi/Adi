@@ -126,10 +126,6 @@ void run() {
             check(run() > .01 && monitor->level[1].load() > .2f && monitor->reductionDb[1].load() > 3 &&
                   monitor->level[0].load() == 0 && monitor->level[2].load() == 0,
                   "mid Solo reports its input and compression independently of the other bands");
-            monitor->mute[1].store(true);
-            check(run() < 1.e-12, "muting the soloed band is silent");
-            monitor->mute[1].store(false);
-            check(run() > .01 && monitor->level[0].load() == 0, "unmute preserves Solo");
         }
     }
     // Live's fresh device is 1:1 everywhere: transparent to within the crossover's ripple

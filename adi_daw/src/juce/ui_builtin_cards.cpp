@@ -311,7 +311,6 @@ struct DevicePanelView::BuiltinCard {
     bool opened = false;
     std::uint64_t instance = 0;
     CardButton expand;
-    std::array<std::unique_ptr<CardButton>, 3> mutes;
     std::unique_ptr<CardButton> sidechain;
     std::array<std::vector<std::unique_ptr<CardButton>>, 3> selectors;
     juce::Rectangle<int> graph, decoration, meter;
@@ -425,7 +424,6 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
     if (card.expand.isVisible()) title.setBounds(title.getBounds().withTrimmedRight(17));
     if (!view || folded || !data) {
         if (card.sidechain) card.sidechain->setVisible(false);
-        for (auto &button : card.mutes) if (button) button->setVisible(false);
         if (sample) sample->setCardPresentation(false);
         for (auto &list : card.selectors)
             for (auto &button : list) button->setVisible(false);
@@ -444,27 +442,6 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
     if (sample && data->uid == "org.adidaw.builtin.sampler") card.selection.index[2] = sample->slot - 1;
     const auto body = juce::Rectangle<int>{0, kTitleHeight, authoredWidth(*view, getHeight()), getHeight() - kTitleHeight};
     if (card.profile == &builtin_card::multibandDynamics) {
-        for (std::size_t b = 0; b < card.mutes.size(); ++b) {
-            auto &button = card.mutes[b];
-            if (!button) {
-                button = std::make_unique<CardButton>();
-                button->setButtonText("M");
-                button->setTitle(b == 0 ? "Mute Low" : b == 1 ? "Mute Mid" : "Mute High");
-                button->setTooltip("Mute this band for monitoring until the device reloads.");
-                button->setClickingTogglesState(true);
-                button->onClick = [this, b] {
-                    if (validTarget() && data && builtinCard_ && data->multibandMonitor)
-                        data->multibandMonitor->mute[b].store(builtinCard_->mutes[b]->getToggleState(),
-                                                             std::memory_order_relaxed);
-                };
-                addChildComponent(*button);
-            }
-            button->setVisible(true);
-            button->setEnabled(data->multibandMonitor != nullptr);
-            button->setToggleState(data->multibandMonitor && data->multibandMonitor->mute[b].load(std::memory_order_relaxed),
-                                   juce::dontSendNotification);
-            button->setBounds(place(body, builtin_card::dynamics_card::mute(2 - static_cast<int>(b))));
-        }
         if (!card.sidechain) {
             card.sidechain = std::make_unique<CardButton>();
             card.sidechain->setTitle("Sidechain Input");

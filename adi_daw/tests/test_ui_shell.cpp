@@ -5065,11 +5065,9 @@ void multibandCardControls(AppCommands &commands, const std::filesystem::path &d
         check(std::abs(profile->dragValue(edge.xParameter, data->front(), {}, edge.x) -
                        builtin_card::value(data->front(), edge.xParameter)) < 1.e-6,
               "crossover dragging inverts the strip's logarithmic scale");
-    if (auto *mute = button("Mute Mid")) {
-        mute->setToggleState(true, juce::sendNotificationSync);
-        check(monitor->mute[1].load() && !monitor->mute[0].load(), "mute addresses the chosen band");
-        mute->setToggleState(false, juce::sendNotificationSync);
-    } else check(false, "mid mute is visible");
+    check(!button("Mute Low") && !button("Mute Mid") && !button("Mute High") &&
+          visible("40") && visible("41") && visible("42"),
+          "Multiband rows have Solo and no extra Mute switches");
     const auto pixels = [&](bool live) {
         juce::Image image(juce::Image::ARGB, 1000, 1000, true);
         { // Direct2D must finish drawing before pixel readback.
