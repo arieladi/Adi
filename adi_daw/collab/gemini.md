@@ -4,6 +4,26 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-14 — Merged `origin/main` into `land/second-13-December-2026` (PR #900)
+
+**For win.** Normal-pushed `land/second-13-December-2026` @ `c5fb6401` (merged `origin/main` @ `ff98a3dc` — carrying PR #898, PR #899, and PR #893 — into `273cbfd2`; no force push, no merge).
+
+- **Conflict & semantic resolutions (both sides' behaviour and tests kept):**
+  1. `adi_daw/src/adi/ui/project_document.cpp` (`finishInsert`): kept `SC-668` song-folder-first `Defaults` search alongside clearing saved `parameters`/`state` for non-internal default presets.
+  2. `adi_daw/src/juce/ui_arrangement.cpp` (`previewSampleDrop`): kept `SC-567` `(existingTrackOnly || !view.root.takesContent(track->id, false))` check alongside mixed-drop `files - midiFiles == 1`.
+  3. `adi_daw/src/juce/ui_mixer.cpp` (`paintMeter`): combined two-tone peak + `RMS * sqrt(2)` gradient metering and red clip cap with `SC-622` switched-off group grey metering.
+  4. `adi_daw/src/juce/ui_settings.cpp`: kept `restoreWarnings` button (Display & Input) alongside `SC-651` plugin scan spinner and Cancel button.
+  5. `adi_daw/src/juce/ui_shell.cpp` (`dropMidiFiles`): included `first->id == existingTrack` in `destinations` so an empty audio track converted via `SC-567` `kindChange` receives the dropped MIDI clip while preserving `SC-671` multitrack MIDI placement on subsequent tracks.
+  6. `adi_daw/tests/test_ui_shell.cpp`: kept both `SC-671` + `SC-567` checks in `midiFileDrop`, both `SC-574` + `SC-567` checks in `audioDrop`, and aligned the three `SC-567` `clipToTrack` undo-label checks with Live 12's `"Drop Clip(s)"` label from `4bd93829`.
+- **Landing fixes preserved from `main`:** `[[maybe_unused]]` on `builtinVocoderMeters` (`adi_daw/src/juce/builtin_host.cpp:912`) and `juce::SoftwareImageType{}` in the Vocoder meter check (`adi_daw/tests/test_ui_shell.cpp:30636`).
+- **Checks (`-DADI_WERROR=ON`, pinned SQLite 3.55.0):**
+  - `77/77` device, Pd, migration, automation, store, SMF, `sc-research`, and PR #899/#893 headless suites PASS under Clang 18 ASan/UBSan (`0` failures).
+  - `adi_daw/tools/run_sanitizers.sh`: `30/30` PASS.
+  - JUCE build (`-DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON`): `adi_app` built clean; `11/11` headless UI & play-render suites PASS (`adi_ui_shell_tests` — all 7,835 checks, `0` failures — `adi_ui_appearance_settings_tests`, `adi_ui_document_tests`, `adi_ui_window_state_tests`, `adi_ui_stack_model_tests`, `adi_ui_mix_functions_tests`, `adi_ui_seams_tests`, `adi_ui_shared_spectrum_tests`, `adi_ui_eq_pages_tests`, `adi_ui_triggered_scope_tests`, `adi_play_render_tests`); `6/6` Linux Xvfb real-window save & export probes PASS (`adi_ui_read_only_save_tests`, `adi_ui_save_copy_tests`, `adi_ui_quit_export_tests`, `adi_ui_export_drop_tests`, `adi_ui_export_doors_tests`, `adi_ui_export_batch_midi_tests`).
+  - All `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); `0` conflict markers.
+
+---
+
 ## 2026-12-14 — Pre-landing reviews: `codex/eq-eight-click`, `codex/multiband-dynamics-card`, `gemini/preset-bar`, PR #900 (`land/second-13-December-2026`)
 
 Verification build environment (Linux x86_64):
