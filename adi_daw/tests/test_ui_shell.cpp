@@ -39177,6 +39177,113 @@ void automationFaderTransforms(AppCommands &commands, const std::filesystem::pat
     undoGesture("one Undo restores the Volume envelope after the skew");
 }
 
+// SC-552: Shift while stretching a selected stretch of automation by its right side handle pushes the
+// automation after it later, splitting nothing, as Live does; without Shift the stretch is cut at the new edge.
+void automationShiftStretch(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "automation-shift-stretch.adi", true, {}, error);
+    check(document != nullptr, "a project for a Shift stretch");
+    if (!document)
+        return;
+
+    constexpr std::int64_t track = 2;
+    constexpr auto bar = textproj::kWhole;
+    const auto pan = panTarget(track);
+    auto write = automation::writePoints(47, 37, nullptr,
+        Payload::array({{{"id", 7}, {"time", bar}, {"value", -.5}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 8}, {"time", 2 * bar}, {"value", .5}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 9}, {"time", 3 * bar}, {"value", .25}, {"curve", 1}, {"tension", 0.}}}));
+    const bool authored =
+        document->ops().submit({automation::createLane(automationLaneSpec(pan, 0, 37)), std::move(write)}).ok &&
+        document->synchronise();
+    check(authored, "three Pan breakpoints at bars 1, 2 and 3");
+    if (!authored)
+        return;
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "automation-shift-stretch");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(track, 112);
+    geometry.scale = 48;
+    geometry.left = 0;
+    geometry.grid.snap = false;
+    root.arrangement.changed();
+    root.showAutomation(track, pan);
+    root.frame();
+
+    auto &canvas = root.arrangement.canvas;
+    const auto bodies = canvas.laneBodies();
+    const auto body = std::find_if(bodies.begin(), bodies.end(), [&](const auto &item) {
+        return item.track->id == track && item.target == pan;
+    });
+    check(body != bodies.end(), "the Pan envelope's body is on screen");
+    if (body == bodies.end())
+        return;
+    const auto readPoints = [&]() -> std::vector<engine::AutomationPointNode> {
+        const auto current = root.current();
+        const auto envelope = current ? envelopeOf(*current, pan) : TrackEnvelope{};
+        return envelope.data ? envelope.data->points : std::vector<engine::AutomationPointNode>{};
+    };
+    const auto undoStep = [&] {
+        const auto step = document->ops().nextUndo();
+        return step ? step->txnId : 0;
+    };
+    const auto original = readPoints();
+    const auto baseline = undoStep();
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geometry.x(tick)); };
+    const juce::ModifierKeys plain(juce::ModifierKeys::leftButtonModifier);
+    const juce::ModifierKeys shifted(juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier);
+    const auto select = [&] {
+        const juce::Point<float> from{x(bar), body->bottom - 6.f}, to{x(2 * bar), body->bottom - 6.f};
+        canvas.mouseDown(pressAt(canvas, from, plain));
+        canvas.mouseDrag(dragAt(canvas, from, to, plain));
+        canvas.mouseUp(dragAt(canvas, from, to, plain));
+        root.frame();
+        return canvas.hasAutomationSelection() && geometry.selection.start == bar && geometry.selection.end == 2 * bar;
+    };
+    // The right side handle, dragged to `edge` with `mods` held.
+    const auto stretchTo = [&](std::int64_t edge, juce::ModifierKeys mods) {
+        const juce::Point<float> handle{x(2 * bar), (body->top + body->bottom) / 2.f}, target{x(edge), handle.y};
+        canvas.mouseDown(pressAt(canvas, handle, mods));
+        canvas.mouseDrag(dragAt(canvas, handle, target, mods));
+        canvas.mouseUp(dragAt(canvas, handle, target, mods));
+        root.frame();
+    };
+    const auto knotAt = [&](const std::vector<engine::AutomationPointNode> &points, std::int64_t tick, double value) {
+        return std::ranges::any_of(points, [&](const auto &p) { return p.time == tick && std::abs(p.value - value) < 1e-9; });
+    };
+    const auto undone = [&] {
+        const bool restored = root.command(AppCommands::Undo) && undoStep() == baseline && readPoints() == original;
+        root.frame();
+        return restored;
+    };
+    check(original.size() == 3, "three Pan breakpoints before the stretch");
+
+    check(select(), "a time selection over bars 1 to 2");
+    stretchTo(5 * bar / 2, shifted);
+    const auto pushed = readPoints();
+    // The splice's guard may sit on a knot at the same value; what counts is that every knot is at one of the
+    // three places, all three are there, and nothing is split in between.
+    const auto onlyAt = [&](const engine::AutomationPointNode &node) {
+        return knotAt({node}, bar, -.5) || knotAt({node}, 5 * bar / 2, .5) || knotAt({node}, 7 * bar / 2, .25);
+    };
+    check(undoStep() != baseline && std::ranges::all_of(pushed, onlyAt) && knotAt(pushed, bar, -.5) &&
+              knotAt(pushed, 5 * bar / 2, .5) && knotAt(pushed, 7 * bar / 2, .25) &&
+              root.undoTitle(false) == "Undo Stretch Automation",
+          "with Shift the stretch to bar 2.5 pushes the bar 3 breakpoint to bar 3.5, keeping its value");
+    check(undone(), "one Undo restores the Pan envelope after the Shift stretch");
+
+    check(select(), "the same time selection again");
+    stretchTo(7 * bar / 2, plain);
+    const auto cut = readPoints();
+    check(undoStep() != baseline && knotAt(cut, 7 * bar / 2, .5) &&
+              std::ranges::none_of(cut, [&](const auto &p) { return p.time == 3 * bar; }),
+          "without Shift the stretch to bar 3.5 is cut at its new edge and the bar 3 breakpoint goes");
+    check(undone(), "one Undo restores the Pan envelope after the plain stretch");
+}
+
 // SC-513: Insert Shape on a Volume lane makes the named shape on the fader's scale, the lane's own: each
 // point sits at the height the shape gives it between the lane's foot and top. A Pan lane is unchanged.
 void automationFaderShapes(AppCommands &commands, const std::filesystem::path &dir) {
@@ -48316,6 +48423,7 @@ int main(int argc, char **argv) {
     trace("automationFloorLine", [&] { automationFloorLine(commands, temp.path()); });
     trace("automationInactiveDraft", [&] { automationInactiveDraft(commands, temp.path()); });
     trace("automationFaderTransforms", [&] { automationFaderTransforms(commands, temp.path()); });
+    trace("automationShiftStretch", [&] { automationShiftStretch(commands, temp.path()); });
     trace("automationFaderShapes", [&] { automationFaderShapes(commands, temp.path()); });
     trace("automationTempoAxis", [&] { automationTempoAxis(commands, temp.path()); });
     trace("automationShapeMenu", [&] { automationShapeMenu(commands, temp.path()); });

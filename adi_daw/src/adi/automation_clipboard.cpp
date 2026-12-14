@@ -409,7 +409,7 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
     const AutomationTransform& transform,double rate,std::string_view label,
     std::optional<Payload> selection) {
     try {
-        const auto [sourceBegin,sourceEnd,destinationBegin,destinationEnd,values]=transform;
+        const auto [sourceBegin,sourceEnd,destinationBegin,destinationEnd,values,pushLater]=transform;
         if(sourceBegin<0 || sourceEnd<=sourceBegin || destinationBegin<0 || destinationEnd<=destinationBegin ||
            !std::isfinite(rate) || rate<=0 || rate>768000)
             throw std::runtime_error("automation transform needs positive time spans and a supported rate");
@@ -626,14 +626,37 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
         }
 
         const auto begin=std::min(sourceBegin,destinationBegin);
-        const auto end=std::max(sourceEnd,destinationEnd);
+        auto end=std::max(sourceEnd,destinationEnd);
+        // SC-552: with pushLater the envelope after the source span follows
+        // its end, its curves kept, and nothing after it is cut.
+        const auto lastTime=decode(copy.at("row"),0).points.back().time;
+        if(pushLater && destinationEnd!=sourceEnd && lastTime>sourceEnd) {
+            const auto tail=copyLane(db,*lane,time,sourceEnd,lastTime+1,rate,false);
+            auto after=decode({{"data",tail.at("data")}},0);
+            for(const auto& range:tail.at("ranges"))addRange(after,range);
+            after.points.pop_back();
+            // The tail's first knot carries its outgoing curve, so it takes
+            // the place of the span's last knot unless the two make a step.
+            const auto joined=incoming.back().point.value;
+            if(std::abs(after.points.front().value-joined)<=1e-9*std::max(1.,std::abs(joined)))
+                incoming.pop_back();
+            for(std::size_t i=0;i<after.points.size();++i) {
+                auto point=after.points[i];
+                point.time+=destinationEnd;
+                point.point_id=0;
+                const auto slice=after.ranges.contains(i)
+                    ? std::optional<engine::CurveSlice>(sliceAt(after,i)) : std::nullopt;
+                incoming.push_back({point,slice});
+            }
+            end=lastTime+std::max<std::int64_t>(0,destinationEnd-sourceEnd);
+        }
         if(begin<destinationBegin) {
             AutomationPoint hold{};
             hold.time=begin;
             hold.value=incoming.front().point.value;
             incoming.insert(incoming.begin(),automation::NativeSpliceKnot{hold,{}});
         }
-        if(end>destinationEnd) {
+        if(end>incoming.back().point.time) {
             AutomationPoint hold{};
             hold.time=end;
             hold.value=incoming.back().point.value;

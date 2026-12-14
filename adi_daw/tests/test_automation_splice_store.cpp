@@ -822,6 +822,24 @@ void rangeTransforms(const std::filesystem::path &directory) {
           close(engine::valueAt(contractedProgram,at(3*quarter)+1),engine::valueAt(originalProgram,at(3*quarter)+1)),
           "compression fills vacated time from the transformed endpoint and preserves the curve after the old span");
     check(History(*store).undo().ok && rows(*store)==before,"one Undo restores complete old compression rows");
+
+    // SC-552: with pushLater the envelope after the span moves by the change of its end, curves kept.
+    edit::AutomationTransform push{quarter,3*quarter,quarter,4*quarter,{}};
+    push.pushLater=true;
+    const auto pushing=edit::prepareAutomationTransform(*store,2,push,rate,"Stretch Automation");
+    check(pushing.ok && pushing.requests.size()==1,"a pushing stretch prepares one sealed edit");
+    if(!pushing.ok || pushing.requests.empty())return;
+    check(OpJournal(*store).commit(pushing.requests).ok,"a pushing stretch commits");
+    const auto pushed=decoded(*store,0);
+    const auto pushedProgram=program(pushed, beats);
+    check(std::any_of(pushed.begin(),pushed.end(),[&](const auto &k){return k.point.time==7*quarter && k.point.value==0.25;}) &&
+          std::none_of(pushed.begin(),pushed.end(),[&](const auto &k){return k.point.time==6*quarter;}) &&
+          close(value(pushedProgram,9*quarter/2),0.8) &&
+          close(value(pushedProgram,17*quarter/4),value(originalProgram,13*quarter/4)) &&
+          close(value(pushedProgram,6*quarter),value(originalProgram,5*quarter)) &&
+          close(value(pushedProgram,5*quarter/2),0.55),
+          "the stretch keeps its interior knot's phase and every later knot and curve moves a quarter later");
+    check(History(*store).undo().ok && rows(*store)==before,"one Undo restores complete old rows after a push");
 }
 // SPEC §6.3.3: a Volume lane plays a segment from a knot at silence (-150 dB)
 // up from its -70 dB floor. Stretch and Skew must fit their curve slices to

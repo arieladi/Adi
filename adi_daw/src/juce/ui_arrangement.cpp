@@ -7433,7 +7433,10 @@ void ArrangementCanvas::finishAutomationTransform(const juce::MouseEvent &e) {
         drag.bounds.begin != bounds->begin || drag.bounds.end != bounds->end)
         return;
 
-    edit::AutomationTransform transform{bounds->begin, bounds->end, drag.begin, drag.end, std::nullopt};
+    // SC-552: Shift on a side handle pushes the automation after the selection instead of cutting it, as Live.
+    const bool pushLater = e.mods.isShiftDown() && (drag.handle == AutomationTransformHandle::Left ||
+                                                    drag.handle == AutomationTransformHandle::Right);
+    edit::AutomationTransform transform{bounds->begin, bounds->end, drag.begin, drag.end, std::nullopt, pushLater};
     if (drag.values != std::array<double, 4>{0.0, 1.0, 0.0, 1.0}) {
         const auto range = automationRange(bounds->target.second);
         // The handles move by the lane's own height; a fader's lane is drawn on the fader's scale (SC-513),
