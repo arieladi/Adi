@@ -3047,7 +3047,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 settings_->get("audio.driverErrorCompensationMs").get<double>());
             const auto recordFolder = settings_->get("files.recordFolder").get<std::string>();
             const auto format = recordingWavFormat(settings_->get("record.bitDepth").get<int>());
-            if (!document_->startRecording(insertTick, inputs, playing, correction, recordFolder, format, overdub)) {
+            if (!document_->startRecording(insertTick, inputs, playing, correction, recordFolder, format, overdub,
+                                           settings_->get("record.importEdgeFades").get<bool>())) {
                 root_->say(document_->error());
                 return false;
             }

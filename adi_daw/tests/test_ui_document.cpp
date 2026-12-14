@@ -3470,7 +3470,8 @@ void externalInputRecording(const std::filesystem::path &dir) {
     io.numOut = 2;
     io.frames = frames;
     doc->prepare(48000, frames);
-    const bool started = doc->startRecording(0, io.numIn, false);
+    // SC-537: started with Create Fades on Clip Edges on.
+    const bool started = doc->startRecording(0, io.numIn, false, 0, {}, audio::WavFormat::Float32, false, true);
     check(started, "SC-23: record one mono input and one stereo pair at the same time");
     if (!started) {
         doc->release();
@@ -3491,6 +3492,9 @@ void externalInputRecording(const std::filesystem::path &dir) {
     check(doc->settleRecording(), "SC-23: settle the recorded inputs");
     const auto landed = doc->takeLanded();
     check(landed && landed->ok && landed->clips.size() == 2, "SC-23: both input takes land");
+    check(doc->store().db().execAndGet("SELECT count(*) FROM clips WHERE fade_in_ticks>0 AND fade_out_ticks>0 "
+                                       "AND fade_in_curve=4 AND fade_out_curve=4").getInt() == 2,
+          "SC-537: with Create Fades on Clip Edges on, both takes land with the 4 ms S-curve on each edge");
     const auto recorded = [&](int track, std::size_t firstInput, std::uint16_t channels) {
         SQLite::Statement path(doc->store().db(),
                                "SELECT m.rel_path FROM clips c JOIN audio_clips a ON c.id=a.clip_id "

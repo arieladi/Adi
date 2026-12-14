@@ -2263,10 +2263,11 @@ bool ArrangementView::copyTakeSelectionToMain(std::optional<std::int64_t> wholeA
     const auto selected = *takeSelection;
     if (selected.start == selected.end)
         return false;
+    const bool edgeFades = edit_plan::capturePolicy(root.commandSettings()).edgeFades;
     auto prepared = wholeAudioClip
-        ? clip_edit::prepareChooseTake(root.editStore(), *wholeAudioClip, root.editRate())
+        ? clip_edit::prepareChooseTake(root.editStore(), *wholeAudioClip, root.editRate(), edgeFades)
         : clip_edit::prepareTakeToMain(root.editStore(), selected.track, selected.lane,
-              {0, selected.start}, {0, selected.end}, root.editRate());
+              {0, selected.start}, {0, selected.end}, root.editRate(), edgeFades);
     if (!root.commitEdit(std::move(prepared)))
         return false;
     if (const auto active = auditionedTakes.find(selected.track); active != auditionedTakes.end())

@@ -56,7 +56,7 @@ private:
     friend struct RecordingEdit;
     friend StagedTake stageTake(const engine::AudioRecordingResult&,const std::filesystem::path&,std::stop_token);
     friend RecordingEdit prepareStagedCommit(Store&,const StagedTake&,std::span<const ClipIds>,
-        std::span<const MidiLinearTake>,std::int64_t);
+        std::span<const MidiLinearTake>,std::int64_t,bool);
 };
 /// File worker only: stage and hash the closed native WAVs on the destination
 /// filesystem. No access to the document or its SQLite connection.
@@ -125,7 +125,7 @@ private:
         std::span<const ClipIds>,RecordingEdit&,std::span<const std::size_t> sourceIndices = {},
         const StagedTake* = nullptr);
     static RecordingEdit prepareLinear(Store&,const engine::AudioRecordingResult*,std::span<const ClipIds>,
-        std::span<const MidiLinearTake>,double,std::int64_t,const StagedTake* = nullptr);
+        std::span<const MidiLinearTake>,double,std::int64_t,const StagedTake* = nullptr,bool edgeFades = false);
     static std::vector<std::int64_t> prepareSlotFiles(Store&, std::string_view sourceProject,
         const engine::AudioRecordingResult*, std::span<const ClipIds>, RecordingEdit&, const StagedTake*);
     static std::int64_t slotTickAt(const engine::TempoMap&, std::int64_t sample, std::uint32_t rate);
@@ -136,18 +136,18 @@ private:
     const Store* owner_=nullptr;
     std::string client_;
     friend RecordingEdit prepareStagedCommit(Store&,const StagedTake&,std::span<const ClipIds>,
-        std::span<const MidiLinearTake>,std::int64_t);
+        std::span<const MidiLinearTake>,std::int64_t,bool);
     friend bool publishStagedTake(RecordingEdit&,std::stop_token);
     friend std::string cleanupStagedTake(RecordingEdit&);
     friend StagedRefresh refreshStagedCommit(Store&,const StagedTake&,RecordingEdit&,std::span<const ClipIds>,
-        std::span<const MidiLinearTake>,std::int64_t);
+        std::span<const MidiLinearTake>,std::int64_t,bool);
     friend RecordingEdit prepareCommit(Store&,const engine::AudioRecordingResult&,std::span<const ClipIds>,
-        std::span<const MidiLinearTake>,std::int64_t);
+        std::span<const MidiLinearTake>,std::int64_t,bool);
     friend RecordingEdit prepareMidiLinearCommit(Store&,std::span<const MidiLinearTake>,double);
     friend RecordingEdit prepareSlotCommit(Store&,const engine::launch::SlotRecordingResult&,
         std::span<const ClipIds>,const engine::TempoMap&,const StagedTake*);
     friend RecordingEdit prepareLoopCommit(Store&,const engine::AudioRecordingResult&,std::span<const LoopTrackIds>,
-        std::span<const std::optional<Payload>>,std::span<const MidiLoopOverdubPass>);
+        std::span<const std::optional<Payload>>,std::span<const MidiLoopOverdubPass>,bool);
     friend RecordingEdit prepareMidiLoopOverdub(Store&,std::span<const MidiLoopOverdubPass>,double);
     friend RecordingEdit prepareMidiLoopCommit(Store&,const MidiLoopPlacement&,std::span<const MidiTakePass>);
     friend CommitResult commit(Store&,RecordingEdit&,Actor);
@@ -171,8 +171,9 @@ private:
 [[nodiscard]] RecordingEdit prepareCommit(Store&,const engine::AudioRecordingResult&,std::span<const ClipIds>,
     std::int64_t placementOffsetSamples=0);
 /// Publish a linear audio and MIDI take together in one placement and Undo.
+/// With edgeFades (Create Fades on Clip Edges), each new audio edge gets the 4 ms default fade.
 [[nodiscard]] RecordingEdit prepareCommit(Store&,const engine::AudioRecordingResult&,std::span<const ClipIds>,
-    std::span<const MidiLinearTake>,std::int64_t placementOffsetSamples=0);
+    std::span<const MidiLinearTake>,std::int64_t placementOffsetSamples=0,bool edgeFades=false);
 /// Prepare a linear take on each destination's Arrangement main lane. The
 /// caller assigns distinct clip IDs and closes held notes at the take's end.
 /// Empty notes are allowed for a take with a positive recorded length.
@@ -190,7 +191,7 @@ private:
 [[nodiscard]] RecordingEdit prepareStagedCommit(Store&,const StagedTake&,std::span<const ClipIds>,
     std::int64_t placementOffsetSamples=0);
 [[nodiscard]] RecordingEdit prepareStagedCommit(Store&,const StagedTake&,std::span<const ClipIds>,
-    std::span<const MidiLinearTake>,std::int64_t placementOffsetSamples=0);
+    std::span<const MidiLinearTake>,std::int64_t placementOffsetSamples=0,bool edgeFades=false);
 /// File worker: publish verified files atomically. The owner calls commit
 /// after success, or reads edit.error. No SQLite access on the worker.
 [[nodiscard]] bool publishStagedTake(RecordingEdit&,std::stop_token = {});
@@ -200,7 +201,7 @@ private:
 [[nodiscard]] StagedRefresh refreshStagedCommit(Store&,const StagedTake&,RecordingEdit&,std::span<const ClipIds>,
     std::int64_t placementOffsetSamples=0);
 [[nodiscard]] StagedRefresh refreshStagedCommit(Store&,const StagedTake&,RecordingEdit&,std::span<const ClipIds>,
-    std::span<const MidiLinearTake>,std::int64_t placementOffsetSamples=0);
+    std::span<const MidiLinearTake>,std::int64_t placementOffsetSamples=0,bool edgeFades=false);
 /// File worker, after a successful staged commit: remove private recovery
 /// files no longer needed by history. Empty means there is no cleanup warning.
 [[nodiscard]] std::string cleanupStagedTake(RecordingEdit&);
@@ -221,7 +222,7 @@ private:
 /// automation unchanged. First-visible reuse is ADI's deterministic policy;
 /// exact reference-DAW selection among several eligible lanes remains unmeasured.
 [[nodiscard]] RecordingEdit prepareLoopCommit(Store&,const engine::AudioRecordingResult&,std::span<const LoopTrackIds>,
-    std::span<const std::optional<Payload>> selectionsBefore={},std::span<const MidiLoopOverdubPass> midi={});
+    std::span<const std::optional<Payload>> selectionsBefore={},std::span<const MidiLoopOverdubPass> midi={},bool edgeFades=false);
 /// Add each pass to one destination per track. Takes on a track share their
 /// candidate clip, timeline start and length. Notes and controls use that common
 /// start and have already been closed and quantized within their recorded pass.

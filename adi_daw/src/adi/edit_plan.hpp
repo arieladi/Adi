@@ -130,5 +130,7 @@ void retainImageDetails(edit::RowEdits&,const Payload&);
 /// SC-537: append the clip.setFades giving an audio row's new in/out edges #892's
 /// 4 ms S-curve, measured in time where the row lies. MIDI gets nothing.
 void appendEdgeFades(std::vector<OpRequest>&,const Payload& row,bool in,bool out,const edit::TimeMap&,const char* label);
+/// The same fade written into a new clip's image, for a clip that no op has created yet.
+void writeEdgeFades(Payload& image,bool in,bool out,const edit::TimeMap&);
 }
 } // namespace adi::edit_plan

@@ -1341,7 +1341,7 @@ enum class RangeCapture { Clipboard, Move };
 RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double referenceRate,ClipLaneScope scope,
                         std::optional<std::int64_t> lane={},std::span<const std::int64_t> selectedClips={},
                         bool copyClipEnvelopes=false,RangeCapture purpose=RangeCapture::Clipboard,
-                        const edit::TimeMap* compClock=nullptr) {
+                        const edit::TimeMap* compClock=nullptr,bool edgeFades=false) {
     RangeCopy result;result.selection=selection;result.clearsRange=selectedClips.empty();
     try {
         validRange(selection);validRate(referenceRate);Read read(store.db());
@@ -1380,6 +1380,7 @@ RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double refe
                 const bool cutOut=result.clearsRange && last>end;
                 if(cutIn)image=splitImage(store,image,ids.next("clips"),{base,begin},time,referenceRate,ids);
                 if(cutOut)(void)splitImage(store,image,ids.next("clips"),{base,end},time,referenceRate,ids);
+                if(edgeFades)edit_plan::detail::writeEdgeFades(image,cutIn,cutOut,time);
                 image["row"][position]=detail::signedInteger(image.at("row").at(position))-begin;
                 if(copyClipEnvelopes)
                     result.clipEnvelopes.push_back(edit::copyAutomationMaterial(store,time,selection.tracks[track],
@@ -1406,7 +1407,8 @@ RangeCopy copyRange(Store& store,const RangeSelection& selection,const edit_plan
     RangeCopy result;
     try {
         Read read(store.db());
-        result=copyRangeImpl(store,selection,options.referenceRate,ClipLaneScope::MainLane);
+        result=copyRangeImpl(store,selection,options.referenceRate,ClipLaneScope::MainLane,{},{},false,
+                             RangeCapture::Clipboard,nullptr,options.policy.edgeFades);
         if(result.ok && options.policy.automationFollowsClips) {
             const edit::TimeMap time(store.db());
             captureRangeEnvelopes(store,result,time,options.referenceRate);
@@ -1801,7 +1803,7 @@ PreparedEdit prepareMoveRange(Store& store,const RangeSelection& selection,TimeP
         const edit::TimeMap time(store.db());
         if(coordinate(at,selection.begin.base,time)!=selection.begin.value) {
             auto copy=copyRangeImpl(store,selection,options.referenceRate,ClipLaneScope::MainLane,{}, {},
-                                    false,RangeCapture::Move);
+                                    false,RangeCapture::Move,nullptr,options.policy.edgeFades);
             if(!copy.ok)throw std::runtime_error(copy.error);
             if(!copy.images.empty()) {
                 if(options.policy.automationFollowsClips)
@@ -1814,7 +1816,7 @@ PreparedEdit prepareMoveRange(Store& store,const RangeSelection& selection,TimeP
     return result;
 }
 PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane,TimePoint begin,TimePoint end,
-                               double referenceRate) {
+                               double referenceRate,bool edgeFades) {
     try {
         Read read(store.db());
         const auto row = edit::row(store.db(), "lanes", lane);
@@ -1824,13 +1826,14 @@ PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane
         const RangeSelection selection{{track}, begin, end};
         const edit::TimeMap clock(store.db(),edit::TimeMap::Prelude::Playback);
         const auto copy = copyRangeImpl(store,selection,referenceRate,ClipLaneScope::OneTake,lane,{},false,
-                                       RangeCapture::Clipboard,&clock);
+                                       RangeCapture::Clipboard,&clock,edgeFades);
         if (!copy.ok)
             throw std::runtime_error(copy.error);
         if (copy.images.empty())
             throw std::runtime_error("the selected take range has no clips");
         edit_plan::Options options{referenceRate, {}};
         options.policy.automationFollowsClips = false;
+        options.policy.edgeFades = edgeFades;
         return prepareRangePlacement(store,copy,selection.tracks,begin,options,false,
                                      "Copy Take to Main Lane",&clock);
     } catch (const std::exception& error) {
@@ -1839,7 +1842,7 @@ PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane
         return refused;
     }
 }
-PreparedEdit prepareChooseTake(Store& store,std::int64_t takeClip,double referenceRate) {
+PreparedEdit prepareChooseTake(Store& store,std::int64_t takeClip,double referenceRate,bool edgeFades) {
     try {
         Read read(store.db());
         const auto row=edit::row(store.db(),"clips",takeClip);
@@ -1852,7 +1855,9 @@ PreparedEdit prepareChooseTake(Store& store,std::int64_t takeClip,double referen
         const auto lane=detail::signedInteger(row->at("lane_id"));
         const edit_plan::EditScope scope{base==0?edit_plan::PlacementClock::Ticks:edit_plan::PlacementClock::Nanoseconds,
             {{track,std::nullopt},{track,lane}},{begin,end},edit_plan::Domains::Clips};
-        return edit_plan::prepareCompTake(store,scope,takeClip,{referenceRate,{}});
+        edit_plan::Options options{referenceRate,{}};
+        options.policy.edgeFades=edgeFades;
+        return edit_plan::prepareCompTake(store,scope,takeClip,options);
     } catch(const std::exception& error) {
         PreparedEdit refused;
         refused.error=error.what();
@@ -2116,6 +2121,26 @@ void appendEdgeFades(std::vector<OpRequest>& fades,const Payload& row,bool in,bo
     if(request.payload.size()==1)return;
     request.targetKind="clip";request.targetId=adi::detail::signedInteger(row.at("id"));
     fades.push_back(std::move(request));
+}
+void writeEdgeFades(Payload& image,bool in,bool out,const edit::TimeMap& time) {
+    // A new clip holds the fade in its own rows, cleared as clip.setFades clears that side.
+    std::vector<OpRequest> fades;
+    appendEdgeFades(fades,image.at("row"),in,out,time,"");
+    if(fades.empty())return;
+    auto& children=image.at("children");
+    const auto clear=[&](const char* table,const std::vector<std::string>& columns) {
+        if(children.contains(table))for(auto& child:children.at(table))for(const auto& column:columns)child[column]=nullptr;
+    };
+    for(const std::string side:{"in","out"})if(fades.front().payload.contains(side)) {
+        const auto& fade=fades.front().payload.at(side);
+        image.at("row")["fade_"+side+"_ticks"]=fade.at("ticks");image.at("row")["fade_"+side+"_curve"]=fade.at("curve");
+        clear("clip_playback_details",{side+"_begin_ns",side+"_end_ns",side+"_tension"});
+        clear("clip_warp_fade_domains",{side+"_begin_ticks",side+"_end_ticks"});
+        clear("clip_fade_shapes",{side+"_shape"});
+    }
+    if(children.contains("clip_fade_shapes") && !children.at("clip_fade_shapes").empty() &&
+       children.at("clip_fade_shapes")[0].at("in_shape").is_null() && children.at("clip_fade_shapes")[0].at("out_shape").is_null())
+        children["clip_fade_shapes"]=Payload::array();
 }
 void trimFrozenImage(Payload& image,std::int64_t begin,std::int64_t end,const edit::TimeMap& time,double rate) {
     const auto base=static_cast<int>(adi::detail::signedInteger(image.at("row").at("time_base")));

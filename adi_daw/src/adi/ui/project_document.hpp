@@ -277,9 +277,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     // `inputs` is the device's input channel count, `insertTick` where a stopped transport starts.
     // The driver's round-trip latency and signed driver error are supplied in samples at the recording's rate.
     // A nonempty `recordFolder` keeps the recoverable capture there until publication into the song.
+    // `edgeFades` (Create Fades on Clip Edges) gives the take's new audio edges the 4 ms default fade.
     bool startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                         std::int64_t deviceLatencySamples = 0, const std::string &recordFolder = {},
-                        audio::WavFormat format = audio::WavFormat::Float32, bool overdub = false);
+                        audio::WavFormat format = audio::WavFormat::Float32, bool overdub = false,
+                        bool edgeFades = false);
     // The application owns launch discovery. Headless and transient document
     // hosts do not create entries in the application's recording registry.
     void enableRecordingRecovery() noexcept { recordingRecoveryEnabled_ = true; }
@@ -639,6 +641,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Discards a take that is not kept; what the Status Bar adds when its files stay (DF-E44), else empty.
     std::string discardTake(engine::AudioRecordingResult &);
     bool recording_ = false, landing_ = false;
+    bool recordEdgeFades_ = false; // the take's Create Fades on Clip Edges, as Record started
     bool recordingRecoveryEnabled_ = false;
     std::unique_ptr<RecoveryWork> recoveryWork_;
     std::unique_ptr<MidiRecording> midiRecording_;

@@ -1647,6 +1647,82 @@ void loopSinglePassBoundaries() {
             "single loop pass still owns one complete Undo group");
     }
 }
+// SC-537, ADR-0283 d9: with Create Fades on Clip Edges on, a recorded pass gets the
+// 4 ms S-curve on both edges and a clip it cuts gets it on the new edge. A punch
+// edge with a handle keeps its crossfade. 4 ms is 46126 or 46127 ticks at 120 BPM.
+void edgeFadesOnRecordedPasses() {
+    {
+        Fixture f;
+        auto& db=f.store->db();
+        const auto faded=[&] {
+            return db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL AND fade_in_ticks BETWEEN 46126 AND 46127 "
+                                 "AND fade_out_ticks BETWEEN 46126 AND 46127 AND fade_in_curve=4 AND fade_out_curve=4").getInt();
+        };
+        const auto first=f.capture(false,Precision::Float32,false,2100,{},128);
+        const std::array<recording::ClipIds,1> firstIds={{{7,8,"First"}}};
+        auto prepared=recording::prepareCommit(*f.store,first,firstIds,{},0,true);
+        check(prepared.ok && recording::commit(*f.store,prepared).ok && faded()==1,
+              "SC-537: a recorded pass gets the 4 ms S-curve on both edges");
+        const auto second=f.capture(false,Precision::Float32,false,960,{},640);
+        const std::array<recording::ClipIds,1> secondIds={{{17,18,"Second"}}};
+        prepared=recording::prepareCommit(*f.store,second,secondIds,{},0,true);
+        check(prepared.ok && recording::commit(*f.store,prepared).ok && faded()==3,
+              "SC-537: the take and both pieces of the clip it cuts have the fade on every edge");
+        const auto plain=f.capture(false,Precision::Float32,false,960,{},3000);
+        const std::array<recording::ClipIds,1> plainIds={{{27,28,"Plain"}}};
+        prepared=recording::prepareCommit(*f.store,plain,plainIds);
+        check(prepared.ok && recording::commit(*f.store,prepared).ok &&
+              db.execAndGet("SELECT fade_in_ticks+fade_out_ticks FROM clips WHERE id=27").getInt64()==0,
+              "with the switch off a recorded pass has no fade");
+    }
+    {
+        Fixture f;
+        auto& db=f.store->db();
+        const auto old=f.capture(false,Precision::Float32,false,2100,{},128);
+        const std::array<recording::ClipIds,1> oldIds{{{7,8,"Surrounding source"}}};
+        auto original=recording::prepareCommit(*f.store,old,oldIds);
+        if(!recording::commit(*f.store,original).ok) throw std::runtime_error("cannot land the surrounding source");
+        const auto tempo=SnapshotBuilder::fromStore(*f.store)->tempo;
+        const auto tickAt=[&](std::int64_t samplePosition) {
+            return tempo->secondsToTicks(static_cast<double>(samplePosition)/48000);
+        };
+        OpRequest brace;
+        brace.opType="transport.setLoop";
+        brace.payload={{"on",false},{"start",tickAt(512)},{"end",tickAt(1792)}};
+        OpRequest punch;
+        punch.opType="transport.setPunch";
+        punch.payload={{"in",true},{"out",true}};
+        if(!OpJournal(*f.store).commit(brace).ok || !OpJournal(*f.store).commit(punch).ok)
+            throw std::runtime_error("cannot enable the two punch edges");
+        const auto take=f.capture(true,Precision::Float32,false,1600,{},384);
+        const std::array<recording::ClipIds,2> ids{{{17,18,"Punched"},{27,28,"Over silence"}}};
+        auto prepared=recording::prepareCommit(*f.store,take,ids,{},0,true);
+        if(!prepared.ok)std::printf("punch: %s\n",prepared.error.c_str());
+        const auto field=[&](std::int64_t id,const std::string& column) {
+            return db.execAndGet("SELECT "+column+" FROM clips WHERE id="+std::to_string(id)).getInt64();
+        };
+        check(prepared.ok && recording::commit(*f.store,prepared).ok &&
+              field(17,"fade_in_ticks")==tickAt(992)-tickAt(512) && field(17,"fade_in_curve")==3 &&
+              field(17,"fade_out_ticks")==tickAt(1792)-tickAt(1312) && field(17,"fade_out_curve")==3 &&
+              field(7,"fade_out_curve")==3,
+              "SC-537: a punch edge with a handle keeps its crossfade over the default fade");
+        check(field(27,"fade_in_ticks")>=46126 && field(27,"fade_in_ticks")<=46127 && field(27,"fade_in_curve")==4 &&
+              field(27,"fade_out_ticks")>=46126 && field(27,"fade_out_ticks")<=46127 && field(27,"fade_out_curve")==4,
+              "SC-537: a punched take over silence gets the 4 ms S-curve on both edges");
+    }
+    {
+        Fixture f;
+        const auto recorded=f.capture(false,Precision::Float32,true,448,{},512,false,audio::WavFormat::Float32,960);
+        auto prepared=recording::prepareLoopCommit(*f.store,recorded,loopIds(recorded),{},{},true);
+        auto& db=f.store->db();
+        check(prepared.ok && recording::commit(*f.store,prepared).ok &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL AND fade_in_ticks BETWEEN 46126 AND 46127 "
+                            "AND fade_out_ticks BETWEEN 46126 AND 46127 AND fade_in_curve=4 AND fade_out_curve=4").getInt()==1 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NOT NULL AND fade_in_ticks+fade_out_ticks=0").getInt()==1,
+              "SC-537: a loop pass's main-lane copy gets the fade; its raw take stays as recorded");
+    }
+}
+
 void loopEmptyCorrectedTrack() {
     Fixture fixture;
     auto previous=fixture.capture(false,Precision::Float32,false,100);
@@ -2463,6 +2539,7 @@ int main(int argc,char** argv){try{
     recordedTakeFollowsTempo();
     latencyCompensationKeepsPunchProtection();
     repeatedPunchCrossfade();
+    edgeFadesOnRecordedPasses();
     midiLinearTakes();midiOverdub();midiControllerOnlyTake();mixedLinearTake();linearTakeOverwritesSourceAndAlias();
     midiLoopTakes();midiLoopOverdubPasses();
     if(argc!=1 && (argc!=3 || std::string(argv[1])!="--cross-volume-work-folder"))throw std::runtime_error("usage: recording tests [--cross-volume-work-folder PATH]");

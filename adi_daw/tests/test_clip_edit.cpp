@@ -883,6 +883,61 @@ void edgeFadesOnSplit() {
     }
 }
 
+// SC-537: new clips get the same 4 ms fade in their own rows: the cut edges of a
+// copied or moved piece and of a comp copy, with the clips the comp cuts.
+void edgeFadesOnNewClips() {
+    constexpr std::int64_t q=5765760;
+    edit_plan::Options on;on.policy.edgeFades=true;
+    const auto value=[](SQLite::Database& db,const std::string& sql){return db.execAndGet(sql).getInt64();};
+    {
+        Project p;auto& db=p.store->db();
+        db.exec("DELETE FROM clips WHERE id<>7;INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(70,'edge-copies',48000,48000);"
+                "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,70,48000)");
+        const engine::FadeShape authored{{0,0,0},{0.4,0.7,0},{1,1,0}};
+        check(p.fade({{"id",7},{"in",{{"ticks",200},{"tension",0.5}}},{"out",{{"ticks",500},{"tension",0.5}}}}) &&
+              p.fade({{"id",7},{"in",{{"shape",clip_fade_shapes::payload(authored)}}},{"out",{{"shape",clip_fade_shapes::payload(authored)}}}}),
+              "outer fades with tension and authored shapes on the clip to copy");
+        const clip_edit::RangeSelection tail{{21},{0,q/2},{0,q}};
+        const auto bare=clip_edit::copyRange(*p.store,tail,edit_plan::Options{});
+        check(bare.ok && bare.images.size()==1 && bare.images[0].at("row").at("fade_in_ticks")==0,
+              "with the switch off a copied piece keeps its bare cut");
+        const auto copied=clip_edit::copyRange(*p.store,tail,on);
+        check(copied.ok && copied.images.size()==1,"the switch on still copies the piece");
+        const auto& row=copied.images.at(0).at("row");
+        const auto& clocks=copied.images.at(0).at("children").at("clip_playback_details").at(0);
+        check(row.at("fade_in_ticks")==46126 && row.at("fade_in_curve")==4 && row.at("fade_out_ticks")==500 &&
+              clocks.at("in_begin_ns").is_null() && !clocks.at("out_begin_ns").is_null() &&
+              clocks.at("in_tension").is_null() && clocks.at("out_tension")==0.5,
+              "SC-537: a copied piece takes the 4 ms S-curve on its cut edge only");
+        const auto pasted=clip_edit::preparePasteRange(*p.store,copied,{21},{0,2*q},on);
+        check(pasted.ok && clip_edit::commitPrepared(*p.store,pasted).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=11531520 AND fade_in_ticks=46126 "
+                       "AND fade_in_curve=4 AND fade_out_ticks=500")==1,
+              "SC-537: the pasted pieces keep that fade");
+        const auto pastedId=value(db,"SELECT coalesce(max(id),0) FROM clips WHERE pos_ticks=11531520");
+        check(clip_fade_shapes::read(db,pastedId)[0].empty() && clip_fade_shapes::read(db,pastedId)[1]==authored,
+              "the cut edge loses the authored shape; the outer edge keeps it");
+        const auto moved=clip_edit::prepareMoveRange(*p.store,{{21},{0,q/4},{0,q/2}},{0,3*q},on);
+        check(moved.ok && clip_edit::commitPrepared(*p.store,moved).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=17297280 AND fade_in_ticks=46126 "
+                       "AND fade_out_ticks=46127 AND fade_in_curve=4 AND fade_out_curve=4")==1,
+              "SC-537: a moved time selection's pieces get the fade on both cut edges");
+    }
+    {
+        Project p;auto& db=p.store->db();
+        db.exec("DELETE FROM clips;INSERT INTO lanes(id,track_id,ord,name,kind) VALUES(301,21,0,'Take 1','take');"
+                "INSERT INTO clips(id,track_id,lane_id,kind,pos_ticks,length_ticks) VALUES"
+                "(40,21,301,'audio',0,23063040),(41,21,NULL,'audio',0,5765760)");
+        const auto comp=clip_edit::prepareTakeToMain(*p.store,21,301,{0,q/2},{0,3*q},48000,true);
+        check(comp.ok && clip_edit::commitPrepared(*p.store,comp).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE id=41 AND length_ticks=2882880 AND fade_out_ticks=46127 AND fade_out_curve=4")==1 &&
+              value(db,"SELECT count(*) FROM clips WHERE lane_id IS NULL AND pos_ticks=2882880 AND fade_in_ticks=46126 "
+                       "AND fade_out_ticks=46127 AND fade_in_curve=4 AND fade_out_curve=4")==1 &&
+              value(db,"SELECT fade_in_ticks+fade_out_ticks FROM clips WHERE id=40")==0,
+              "SC-537: a comp copy and the clip it cuts get the fade; the take stays as it was");
+    }
+}
+
 void silenceAndCurves() {
     constexpr std::int64_t q=5765760;
     for(int curve=0;curve<=5;++curve) {
@@ -2393,4 +2448,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

@@ -533,6 +533,7 @@ clip_edit::PreparedEdit prepareCompTake(Store& store, const EditScope& scope,
         clip_edit::CopyIds ids(store.db());
         auto copy = clip_edit::cloneImage(image, ids.next("clips"), ids);
         copy["row"]["lane_id"] = nullptr;
+        if (options.policy.edgeFades) detail::writeEdgeFades(copy, begin > native.begin, end < native.end, time);
         detail::PlacementBatch batch;
         batch.incoming.push_back(std::move(copy));
         return detail::prepareCaptured(store, scope, std::move(batch), compOptions, ids, "Comp Take",&time);
