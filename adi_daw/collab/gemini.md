@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-14 — `gemini/replace-test-chance` (`adi_project_replace_tests` DF-E12 (c) flake)
+
+**For win.** Pushed `gemini/replace-test-chance` @ `0acc7145` (from `origin/main` @ `6dfd156a`; no PR, no merge).
+
+- **Reproduced before fix (overlayfs over ext4 `/tmp`; `/dev/shm` tmpfs uses monotonic inodes and skips DF-E12 cleanly with `63/63`):**
+  - Unmodified `adi_project_replace_tests` alone: `0/15` failures on Clang 18 ASan/UBSan (`5.8–6.3 s`), `0/10` on GCC 13 non-ASan (`5.4–6.3 s`).
+  - Unmodified binary under load: **`3/15` failures** on Clang 18 ASan/UBSan (`4` CPU + `4 x 1 MB` `fsync` + `2` concurrent `adi_project_files_tests`), and **`1/10` failures** on GCC 13 non-ASan (`4` CPU + `8 x 2 MB` `fsync`, zero other ADI processes), all tripping `"a project created on the inode number a replace's rename freed opens at once, during its folder sync"`.
+  - Isolated diagnostic probe separating `Store::create` open status vs elapsed time vs direct `ProjectFileLease::createShared` (`210` iterations across alone, CPU+`fsync` only, concurrent `adi_project_files_tests` only, and combined load): `Store::create` on the freed inode had **`0` open failures** (`186/186` reused attempts opened with `StoreError::Ok`), while **`22` attempts exceeded `500 ms`** (`502–726 ms`, including `1/40` with CPU+`fsync` only and `21/84` under combined load). Direct `ProjectFileLease::createShared` on the freed inode during `syncDirectory` succeeded `206/206` times with **`0` failures and `max = 0 ms`**.
+  - Matches both CI logs: Dec 9 (`48304961283` attempt 1, `gcc`) took `4.59 s` vs `3.68 s` (`+0.91 s`, ruling out a `2 s` lease wait timeout) while `adi_project_files_tests` slowed `6.81 s -> 15.08 s`; Dec 14 (`49248054966` attempt 1, hardened `clang`) took `7.78 s` vs `4.34 s` while `adi_project_files_tests` slowed `8.49 s -> 12.98 s`.
+- **Verdict & fix (test only — product is sound):** `media::replaceFile` (`publish_file.cpp:975`) already releases the freed inode's exclusive lease before `syncDirectory`, and no real song fails to open. Only the test's `< 500 ms` wall-clock assertion on full `Store::create()` (which executes 72-table `schema.sql` DDL + journal/WAL `fsync`s) was wrong. Updated `adi_daw/tests/test_project_replace.cpp` (`createDuringSync` / `recycledInodes`) to probe the freed inode's existing `.lock` file directly with non-blocking `flock(LOCK_EX | LOCK_NB)` (without `O_CREAT`, so it cannot steal the freed inode) at entry to `syncDirectory` before `Store::create()`, asserting `createDuringSyncLeaseFree && createDuringSyncOpened`.
+- **Verification (`-DADI_WERROR=ON`, pinned SQLite 3.55.0):**
+  - Mutation check: temporarily disabling `lease.reset()` at `publish_file.cpp:975` still fails the exact check immediately (`FAIL -- 66 checks, 1 failure(s)`).
+  - Post-fix stress: **`20/20` PASS** (`0` failures, all 66 checks) on Clang 18 ASan/UBSan under the exact load that failed `3/15`; **`15/15` PASS** (`0` failures, all 66 checks) on GCC 13 non-ASan under the exact `fsync` load that failed `1/10`; clean on `/dev/shm` tmpfs (`63/63`).
+  - Compiles with zero warnings on Clang 18 (`-DADI_WERROR=ON` + `-Wshadow`) and GCC 13 (`-DADI_WERROR=ON`); `adi_project_replace_tests` + `adi_project_files_tests` PASS on both; `run_sanitizers.sh` `30/30` PASS; `6/6` `validate_*.py` PASS (`0` problems).
+
+---
+
 ## 2026-12-14 — Merged `origin/main` into `land/second-13-December-2026` (PR #900)
 
 **For win.** Normal-pushed `land/second-13-December-2026` @ `c5fb6401` (merged `origin/main` @ `ff98a3dc` — carrying PR #898, PR #899, and PR #893 — into `273cbfd2`; no force push, no merge).
