@@ -305,7 +305,7 @@ jobs:
   build:
     name: ${{ matrix.name }}
     # Two switches for the self-hosted Mac: MAC_LIGHT sends it the light macOS jobs (validators, JUCE on);
-    # MAC_RUNNER_HEAVY sends it the big builds (this job, strict, and the GUI shell in ui.yml), which need far more disk.
+    # MAC_RUNNER_HEAVY sends it the big builds (this job and strict), which need far more disk. The GUI shell in ui.yml has its own switch, MAC_GUI.
     runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_RUNNER_HEAVY == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
     needs: plan
     # Skipped for a pull request of Markdown no leg reads (plan's `code` is 'false').
