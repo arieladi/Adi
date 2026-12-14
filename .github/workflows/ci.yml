@@ -304,7 +304,9 @@ jobs:
   # ---------------------------------------------------------------------------
   build:
     name: ${{ matrix.name }}
-    runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_RUNNER == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
+    # Two switches for the self-hosted Mac: MAC_RUNNER sends it the light macOS jobs (validators, JUCE on);
+    # MAC_RUNNER_HEAVY sends it the big builds (this job, strict, and the GUI shell in ui.yml), which need far more disk.
+    runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_RUNNER_HEAVY == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
     needs: plan
     # Skipped for a pull request of Markdown no leg reads (plan's `code` is 'false').
     if: needs.plan.outputs.code != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -629,7 +631,7 @@ jobs:
   # ---------------------------------------------------------------------------
   strict:
     name: '${{ matrix.name }}'
-    runs-on: ${{ matrix.os == 'macos-latest' && vars.MAC_RUNNER == 'self' && fromJSON('["self-hosted","macOS","mac-self"]') || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && vars.MAC_RUNNER_HEAVY == 'self' && fromJSON('["self-hosted","macOS","mac-self"]') || matrix.os }}
     # A healthy sweep takes 31 to 41 minutes (main, 30 November). Before this
     # line a hang held the runner to GitHub's six-hour limit.
     timeout-minutes: 120
