@@ -6056,8 +6056,9 @@ bool sameAutomationLaneStructure(const engine::Snapshot *a, const engine::Snapsh
         return true;
     if (!a || !b)
         return false;
+    // A track's name names the lanes of the sends to it (SC-547).
     const auto sameTrack = [](const auto &left, const auto &right) {
-        return left == right || (left && right && left->id == right->id);
+        return left == right || (left && right && left->id == right->id && left->name == right->name);
     };
     const auto sameSend = [](const auto &left, const auto &right) {
         return left == right || (left && right && left->id == right->id && left->sourceKind == right->sourceKind &&
@@ -6105,8 +6106,13 @@ std::optional<std::pair<std::int64_t, AutomationTarget>> additionalLaneTarget(
         if (send == snapshot.sends.end())
             return std::nullopt;
         track = (*send)->sourceId;
-        if (lane.paramRef == "gain_db")
+        // A send's lane is named by its return as it is now, as the chooser names it (SC-547).
+        if (lane.paramRef == "gain_db") {
+            for (auto &choice : ::adi::ui::automationChoices(snapshot, track, nullptr))
+                if (choice.ownerKind == "routing" && choice.ownerId == lane.ownerId)
+                    return std::pair{track, std::move(choice)};
             return std::pair{track, sendTarget(lane.ownerId, lane.paramName.empty() ? "Send" : lane.paramName)};
+        }
     } else if (lane.ownerKind == "device" && devices) {
         const auto dev = std::find_if(devices->begin(), devices->end(), [&](const auto &entry) {
             return entry.id == lane.ownerId;
@@ -6626,22 +6632,30 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
     constexpr const char *label = "Draw Automation";
     // SC-550: with the grid off a stroke is one segment and a bend, as Live stores it. ADI's Bezier has
     // the area 1/2 - t/3 under its unit curve (ADR-0159 d4), so the stroke's own area gives the tension.
+    // A fader's lane draws and plays its segments in meter depth (SC-513), so the fit runs there.
     std::uint8_t bend = curve;
     float fitted = 0.f;
     std::map<std::int64_t, double> ends;
     if (curve == 1 && points.size() > 2) {
         ends = {*points.begin(), *points.rbegin()};
+        const bool fader = automationFloor(target) != engine::kNoFloor;
+        const auto played = [&](double value) {
+            return fader ? engine::meterDepth(valueAt(value)) : valueAt(value);
+        };
         const auto from = points.begin()->first, to = points.rbegin()->first;
-        const auto low = valueAt(points.begin()->second), high = valueAt(points.rbegin()->second);
+        const auto low = played(points.begin()->second), high = played(points.rbegin()->second);
         double area = 0, previousX = 0, previousU = 0;
         for (const auto &[tick, value] : points) {
             const auto x = static_cast<double>(tick - from) / static_cast<double>(to - from);
-            const auto u = high == low ? x : (valueAt(value) - low) / (high - low);
+            const auto u = high == low ? x : (played(value) - low) / (high - low);
             area += (x - previousX) * (u + previousU) / 2;
             previousX = x;
             previousU = u;
         }
         fitted = high == low ? 0.f : static_cast<float>(std::clamp(1.5 - 3 * area, -1., 1.));
+        // A bend under a thousandth is the rounding of the pointer's positions, not a drawn curve.
+        if (std::abs(fitted) < 1e-3f)
+            fitted = 0.f;
         if (fitted != 0.f)
             bend = static_cast<std::uint8_t>(engine::CurveShape::Bezier);
     }

@@ -840,6 +840,23 @@ void rangeTransforms(const std::filesystem::path &directory) {
           close(value(pushedProgram,5*quarter/2),0.55),
           "the stretch keeps its interior knot's phase and every later knot and curve moves a quarter later");
     check(History(*store).undo().ok && rows(*store)==before,"one Undo restores complete old rows after a push");
+
+    // SC-552: a pushing stretch that shortens the span pulls the later envelope in and leaves nothing
+    // where it used to end.
+    edit::AutomationTransform pull{quarter,3*quarter,quarter,2*quarter,{}};
+    pull.pushLater=true;
+    const auto pulling=edit::prepareAutomationTransform(*store,2,pull,rate,"Stretch Automation");
+    check(pulling.ok && pulling.requests.size()==1,"a pulling stretch prepares one sealed edit");
+    if(!pulling.ok || pulling.requests.empty())return;
+    check(OpJournal(*store).commit(pulling.requests).ok,"a pulling stretch commits");
+    const auto pulled=decoded(*store,0);
+    const auto pulledProgram=program(pulled, beats);
+    check(std::any_of(pulled.begin(),pulled.end(),[&](const auto &k){return k.point.time==5*quarter && k.point.value==0.25;}) &&
+          std::none_of(pulled.begin(),pulled.end(),[&](const auto &k){return k.point.time>5*quarter;}) &&
+          close(value(pulledProgram,5*quarter),value(originalProgram,6*quarter)) &&
+          close(value(pulledProgram,4*quarter),value(originalProgram,5*quarter)),
+          "a pulling stretch moves every later knot a quarter earlier and leaves none where the envelope ended");
+    check(History(*store).undo().ok && rows(*store)==before,"one Undo restores complete old rows after a pull");
 }
 // SPEC §6.3.3: a Volume lane plays a segment from a knot at silence (-150 dB)
 // up from its -70 dB floor. Stretch and Skew must fit their curve slices to

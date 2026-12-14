@@ -35239,6 +35239,24 @@ void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &di
               "and a Send A envelope");
         check(root.automationTarget(4).paramName == "A-Reverb",
               "SC-547: Send A's lane is named by its return, A-Reverb, as Live names it");
+        // Its lane row was written as "Send A"; shown in a lane of its own it is still named by its return,
+        // as it is now.
+        const auto extraSendName = [&] {
+            const auto &extraLanes = root.additionalAutomationLanes(4);
+            const auto extra = std::find_if(extraLanes.begin(), extraLanes.end(), [&](const auto &extraLane) {
+                return extraLane.target.ownerKind == "routing" && extraLane.target.ownerId == sendA->id;
+            });
+            return extra == extraLanes.end() ? std::string() : extra->target.paramName;
+        };
+        check(root.addAutomationLane(4, sendTarget(sendA->id, "Send A")) && document->synchronise() &&
+                  extraSendName() == "A-Reverb",
+              "SC-547: Send A's own lane is named by its return, A-Reverb, as the chooser names it");
+        const bool renamed =
+            root.submitEdit("track.rename", {{"id", returnA}, {"name", "Hall"}}, "Rename Track") && document->synchronise();
+        root.frame();
+        check(renamed && extraSendName() == "A-Hall", "SC-547: renaming the return renames Send A's own lane, A-Hall");
+        check(root.command(AppCommands::Undo) && document->synchronise(), "Undo the return's rename");
+        root.frame();
     }
     // Live's Mixer on Main (manual 25): Track Panning, then Track Volume; Main has no Speaker On.
     const auto mainChoices = root.automationChoices(1);
@@ -36468,17 +36486,48 @@ void automationChooserControls(AppCommands &commands, const std::filesystem::pat
                                                          "Show Automated Parameters Only"} &&
               !automatedOnly().second,
           "the Device chooser lists None, the devices in chain order, then Mixer, then Show Automated Parameters Only");
+    // The action of the Device chooser's first item named `pickText`.
+    const auto deviceChoice = [&headers](const juce::String &pickText) {
+        const auto pickMenu = headers.automationChooserMenu(2, true);
+        for (juce::PopupMenu::MenuItemIterator pickEntry(pickMenu); pickEntry.next();)
+            if (pickEntry.getItem().text == pickText)
+                return pickEntry.getItem().action;
+        return std::function<void()>();
+    };
     if (const auto narrowOn = automatedOnly(); narrowOn.first) {
         narrowOn.first();
         check(automatedOnly().second &&
                   chooserOrder(true) == std::vector<std::string>{"None", "UI knobs", "Show Automated Parameters Only"} &&
                   chooserOrder(false).empty(),
               "Show Automated Parameters Only keeps only the automated device and parameters");
+        if (const auto narrowed = deviceChoice("UI knobs"))
+            narrowed();
+        check(root.automationTarget(2).ownerId == 3 && chooserOrder(false) == std::vector<std::string>{"Cutoff"},
+              "SC-553: the narrowed Parameter chooser keeps the automated device's automated Cutoff");
         if (const auto narrowOff = automatedOnly(); narrowOff.first)
             narrowOff.first();
         check(!automatedOnly().second && chooserOrder(true).size() == 5 && chooserOrder(false).size() == 1,
               "turning Show Automated Parameters Only off lists everything again");
     }
+    // The Device chooser's Mixer opens Track Volume, though Speaker On leads the Mixer's parameters; with
+    // Show Automated Parameters Only it opens the Mixer's first automated parameter.
+    if (devices.size() == 2 && devices[1])
+        devices[1]();
+    if (const auto mixer = deviceChoice("Mixer"))
+        mixer();
+    check(root.automationTarget(2) == volumeTarget(2), "SC-547: the Device chooser's Mixer opens Track Volume");
+    root.showAutomation(2, panTarget(2));
+    const bool panAuthored = root.addAutomationPoint(2, 0, .25);
+    if (devices.size() == 2 && devices[1])
+        devices[1]();
+    if (const auto mixerNarrowOn = automatedOnly(); mixerNarrowOn.first)
+        mixerNarrowOn.first();
+    if (const auto mixer = deviceChoice("Mixer"))
+        mixer();
+    check(panAuthored && root.automationTarget(2) == panTarget(2),
+          "SC-553: with Show Automated Parameters Only the Device chooser's Mixer opens its automated Track Panning");
+    if (const auto mixerNarrowOff = automatedOnly(); mixerNarrowOff.first)
+        mixerNarrowOff.first();
 
     root.frame();
     const auto &strips = root.mixer.strips();
@@ -39517,6 +39566,64 @@ void automationFreehandCurve(AppCommands &commands, const std::filesystem::path 
     check(straight.size() == 2 && straight[0].time == rawBegin && straight[0].curve == 1 &&
               straight[1].time == rawEnd && std::abs(straight[1].value - .5) < .02,
           "SC-550: a straight freehand stroke is two breakpoints and a straight segment");
+
+    // A Volume lane draws and plays its segments on the fader's scale (SC-513), the scale the stroke is
+    // drawn on, so a line drawn straight on screen, to or from the foot's silence, stays straight.
+    const auto volume = volumeTarget(track);
+    auto volumeWrite = automation::writePoints(48, 38, nullptr,
+        Payload::array({{{"id", 8}, {"time", 4 * bar}, {"value", 0.}, {"curve", 1}, {"tension", 0.}}}));
+    const bool madeVolume = document->ops()
+                                .submit({automation::createLane(automationLaneSpec(volume, 0, 38)),
+                                         std::move(volumeWrite)})
+                                .ok &&
+                            document->synchronise();
+    root.showAutomation(track, volume);
+    root.frame();
+    const auto volumeBodies = canvas.laneBodies();
+    const auto volumeBody = std::find_if(volumeBodies.begin(), volumeBodies.end(), [&](const auto &lane) {
+        return lane.track->id == track && lane.target == volume;
+    });
+    check(madeVolume && volumeBody != volumeBodies.end(), "SC-550: a flat Volume envelope on screen");
+    if (!madeVolume || volumeBody == volumeBodies.end())
+        return;
+    const auto volumePoints = [&]() -> std::vector<engine::AutomationPointNode> {
+        const auto snapshot = root.current();
+        const auto shown = snapshot ? envelopeOf(*snapshot, volume) : TrackEnvelope{};
+        std::vector<engine::AutomationPointNode> drawnPoints;
+        if (shown.data)
+            for (const auto &knot : shown.data->points)
+                if (knot.time >= rawBegin && knot.time <= rawEnd && knot.curve != 0)
+                    drawnPoints.push_back(knot);
+        return drawnPoints;
+    };
+    const auto zeroHeight = automationLevel(automationRange(volume), 0.);
+    // A line straight on screen from height `fromHeight` to `toHeight` across bar 1 to 2, in 8 drags.
+    const auto straightStroke = [&](double fromHeight, double toHeight) {
+        const auto at = [&](double fraction) {
+            const auto height = fromHeight + (toHeight - fromHeight) * fraction;
+            return juce::Point<float>{xOf(fraction), volumeBody->scaleBottom -
+                static_cast<float>(height) * (volumeBody->scaleBottom - volumeBody->top)};
+        };
+        canvas.mouseDown(pressAt(canvas, at(0.), plain));
+        for (int drag = 1; drag <= 8; ++drag)
+            canvas.mouseDrag(dragAt(canvas, at(0.), at(drag / 8.), plain));
+        canvas.mouseUp(dragAt(canvas, at(0.), at(1.), plain));
+        root.frame();
+    };
+    const auto volumeBefore = volumePoints();
+    straightStroke(zeroHeight, 0.);
+    const auto falling = volumePoints();
+    check(falling.size() == 2 && falling[0].curve == 1 && falling[0].tension == 0.f &&
+              std::abs(falling[0].value) < .5 && falling[1].value < -100.,
+          "SC-550: a straight stroke on a Volume lane from 0 dB down to its foot is a straight segment");
+    check(root.command(AppCommands::Undo) && volumePoints() == volumeBefore,
+          "SC-550: one Undo restores the Volume envelope");
+    root.frame();
+    straightStroke(0., zeroHeight);
+    const auto rising = volumePoints();
+    check(rising.size() == 2 && rising[0].curve == 1 && rising[0].tension == 0.f && rising[0].value < -100. &&
+              std::abs(rising[1].value) < .5,
+          "SC-550: a straight stroke on a Volume lane from its foot up to 0 dB is a straight segment");
 }
 
 // SC-513: Insert Shape on a Volume lane makes the named shape on the fader's scale, the lane's own: each

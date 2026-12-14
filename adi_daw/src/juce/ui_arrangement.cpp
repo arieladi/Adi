@@ -5371,10 +5371,24 @@ juce::PopupMenu TrackHeaderList::automationChooserMenu(std::int64_t track, bool 
             item.image = std::move(dot);
         }
         auto choice = target;
+        // A device opens on its first parameter the list shows, and Mixer on Track Volume (SC-547, SC-553).
+        const auto opening = [&](auto &&usable) {
+            const auto volume = std::find_if(choices.begin(), choices.end(), [&](const auto &candidate) {
+                return candidate.ownerKind == "track" && candidate.paramRef == "volume" && usable(candidate);
+            });
+            return volume != choices.end() ? volume : std::find_if(choices.begin(), choices.end(), usable);
+        };
+        const auto listed = [&](const auto &candidate) {
+            return inDevice(candidate) && (!showAutomatedOnly_ || hasAutomationPoints(*current, candidate));
+        };
+        if (device) {
+            if (const auto first = opening(listed); first != choices.end())
+                choice = *first;
+        }
         if (device && !overlay && view.root.automationLanesExpanded(track)) {
             const auto &pinned = view.root.additionalAutomationLanes(track);
-            const auto available = std::find_if(choices.begin(), choices.end(), [&](const auto &candidate) {
-                return inDevice(candidate) && std::none_of(pinned.begin(), pinned.end(), [&](const auto &lane) {
+            const auto available = opening([&](const auto &candidate) {
+                return listed(candidate) && std::none_of(pinned.begin(), pinned.end(), [&](const auto &lane) {
                     return lane.target == candidate;
                 });
             });

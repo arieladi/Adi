@@ -42,11 +42,13 @@ struct PreparedEnvelopeSplice {
 /// trailer/SQL columns survive; future layouts refuse before any write. Outside
 /// original point IDs survive literally, incoming and guard IDs are fresh in
 /// this stream; split range rows retain their identity on at most one piece.
+/// With `endsAt`, no knot after that native time is kept: the envelope ends there.
 [[nodiscard]] PreparedEnvelopeSplice
 prepareEnvelopeSplice(Store &, std::int64_t laneId, std::int64_t begin, std::int64_t end,
                       std::span<const NativeSpliceKnot> replacement, double sampleRate,
                       std::size_t pointBudget = kSplicePointBudget,
-                      std::string_view label = "Replace Automation", std::optional<Payload> selection = {});
+                      std::string_view label = "Replace Automation", std::optional<Payload> selection = {},
+                      std::optional<std::int64_t> endsAt = {});
 /// One breakpoint cut into the segment of the lane's stream that holds `at` (native clock), strictly
 /// between two points, at the value the engine plays there, as one sealed edit (SC-518). Both pieces
 /// keep their part of the segment's curve in a retained range, so the lane plays as before; every

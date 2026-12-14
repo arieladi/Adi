@@ -627,6 +627,7 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
 
         const auto begin=std::min(sourceBegin,destinationBegin);
         auto end=std::max(sourceEnd,destinationEnd);
+        std::optional<std::int64_t> endsAt;
         // SC-552: with pushLater the envelope after the source span follows
         // its end, its curves kept, and nothing after it is cut.
         const auto lastTime=decode(copy.at("row"),0).points.back().time;
@@ -649,6 +650,8 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
                 incoming.push_back({point,slice});
             }
             end=lastTime+std::max<std::int64_t>(0,destinationEnd-sourceEnd);
+            // Pulled in, the envelope ends at its moved last knot: nothing stays where it used to end.
+            endsAt=lastTime+(destinationEnd-sourceEnd);
         }
         if(begin<destinationBegin) {
             AutomationPoint hold{};
@@ -663,7 +666,7 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
             incoming.push_back({hold,{}});
         }
         return automation::prepareEnvelopeSplice(store,laneId,begin,end,incoming,rate,
-            automation::kSplicePointBudget,label,std::move(selection));
+            automation::kSplicePointBudget,label,std::move(selection),endsAt);
     } catch(const std::exception& error) {
         return {false,error.what(),{}};
     }
