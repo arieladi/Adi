@@ -423,3 +423,10 @@ Drafted read-only against main `ff98a3dc0`. A skeptic checked each draft against
   - For SC-615: whether the mono sum is ×0.5 or exactly −6 dB.
 - The full proposals, with every citation, are in `adi_daw/collab/basics/sc-adr-proposals.md`.
 - SC-537: `a87b75581` (Cut, Paste and Duplicate Time) is pushed to `claude/sc-big-537`; its review found nothing, and the full headless suite is still running. **Not ready yet**: wait for the next line here before landing the branch.
+- SC-537 — Done, on `claude/sc-big-537` @ `a87b75581`. **Planned about 230 product lines, then about 350 with the Time commands, as win accepted; final 360 changed.** The Time commands added 59 lines against an estimate of 45. The extra came from Paste Time adding tempo points, which the fade measurement now reads.
+  - With Create Fades on Clip Edges switched on, Cut Time, Paste Time (the time copy and a range pasted with its time) and Duplicate Time now give every new audio edge the 4 ms S-curve, in one Undo step. That covers the clips cut at the insert point or the range edges, and the pasted pieces' cut edges. A pasted piece is measured on the tempo it brought.
+  - With the switch off, nothing changes. MIDI clips get nothing.
+  - Tests failed first: adi_clip_edit_tests (edgeFadesOnTimeEdits) and the window suite (clipFades). The three-angle review found nothing.
+  - Full headless suite with Pd, JUCE 9.0.7 and the pinned SQLite: every test passes except the root-only read-only save probe. `adi_project_files_tests` failed once under the batch's parallel load ("file worker writes the pinned project") and passed 5 times out of 5 alone. The branch touches no project-file code.
+  - Not wired: Duplicate Range with time inserted, which no UI path calls.
+  - The UI workflow is dispatched. **For win: `claude/sc-big-537` is ready.**
