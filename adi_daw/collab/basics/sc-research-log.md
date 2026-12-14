@@ -430,3 +430,4 @@ Drafted read-only against main `ff98a3dc0`. A skeptic checked each draft against
   - Full headless suite with Pd, JUCE 9.0.7 and the pinned SQLite: every test passes except the root-only read-only save probe. `adi_project_files_tests` failed once under the batch's parallel load ("file worker writes the pinned project") and passed 5 times out of 5 alone. The branch touches no project-file code.
   - Not wired: Duplicate Range with time inserted, which no UI path calls.
   - The UI workflow is dispatched. **For win: `claude/sc-big-537` is ready.**
+- Windows: the UI workflow (MSVC `/W4 /WX`, macOS, Ubuntu) is green on `claude/sc-big-537` at `a87b75581`.
