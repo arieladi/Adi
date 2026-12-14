@@ -172,6 +172,7 @@ StripNode::Gains StripNode::desired(const StripLanes* lanes, std::int32_t frame)
         if (lanes->mute != nullptr) unmuted = heldValueAt(*lanes->mute, at, unmuted ? 0.0 : 1.0) < 0.5;
     }
     const bool heard = (gates & kAudible) != 0 && unmuted;
+    activatorOff_ = (gates & kAudible) != 0 && !unmuted;
     vol = std::min(vol, volumeCeiling_.load(std::memory_order_relaxed));
     if (!std::isfinite(vol) && !(vol < 0.0)) vol = 0.0;
     if (!std::isfinite(pan)) pan = 0.0;
@@ -182,7 +183,8 @@ StripNode::Gains StripNode::desired(const StripLanes* lanes, std::int32_t frame)
     if (haveLast_ && vol == lastVol_ && pan == lastPan_ && law == lastLaw_ && heard == lastHeard_ &&
         mode==lastPanMode_ && left==lastPanLeft_ && right==lastPanRight_)
         return lastGains_;
-    const double fader = heard ? faderGain(vol) : 0.0;
+    // The gains as if heard, kept for a switched-off group's meter; silence after.
+    const double fader = faderGain(vol);
     const StereoGainWide w = panGainsWide(pan, static_cast<PanLaw>(law));
     const StereoGain g = panGains(pan, static_cast<PanLaw>(law));
     Gains out;
@@ -201,6 +203,9 @@ StripNode::Gains StripNode::desired(const StripLanes* lanes, std::int32_t frame)
         out.w[3]=fader*r.left;out.w[4]=fader*l.right;
         for(int k=0;k<5;++k)out.g[k]=static_cast<float>(out.w[k]);
     }
+    lastWould_ = out;
+    if (!heard)
+        for (int k = 0; k < 5; ++k) { out.g[k] = 0.0f; out.w[k] = 0.0; }
     lastPanMode_=mode;lastPanLeft_=left;lastPanRight_=right;
     lastVol_ = vol;
     lastPan_ = pan;
@@ -334,9 +339,22 @@ void StripNode::writeMeter(const NodeIo& io, const T* const* audio) noexcept {
             meterChannelEnergy_[channel] += channelEnergy;
         }
     }
+    // SC-622: what a switched-off group would give, metered by processGains;
+    // `off` is its activator's state, asleep or given no input included.
+    segmentPeak = std::max(segmentPeak, would_.peak);
+    meterEnergy_ += would_.energy;
+    for (std::size_t channel = 0; channel < meter_.stereo.size(); ++channel) {
+        meterChannelPeak_[channel] = std::max(meterChannelPeak_[channel], would_.channelPeak[channel]);
+        meterChannelEnergy_[channel] += would_.channelEnergy[channel];
+    }
+    would_ = {};
+    const bool off = meterWhenOff_.load(std::memory_order_relaxed) &&
+                     (hearingGates_.load(std::memory_order_relaxed) & kAudible) != 0 &&
+                     !midiAudibleRun(io, io.blockOffset + io.frames - 1).audible;
     meterPeak_ = std::max(meterPeak_, segmentPeak);
     meterCount_ += static_cast<double>(io.frames) * io.channels;
     meterFrames_ += io.frames;
+    meter_.off.store(off, std::memory_order_relaxed);
     meter_.peak.store(static_cast<float>(meterPeak_), std::memory_order_relaxed);
     meter_.rms.store(static_cast<float>(std::sqrt(meterEnergy_ / meterCount_)), std::memory_order_relaxed);
     for (std::size_t channel = 0; channel < meter_.stereo.size(); ++channel) {
@@ -372,6 +390,19 @@ void StripNode::processGains(const NodeIo& io, const T* const* in, T* const* out
                         (lanes->volume != nullptr || lanes->pan != nullptr || lanes->mute != nullptr ||
                          lanes->panLeft != nullptr || lanes->panRight != nullptr);
     const std::int32_t off = io.blockOffset;
+    // SC-622: a group its activator alone silences meters, on this same sweep
+    // of the control grid, its input at the gains it would have on.
+    const bool would = meterWhenOff_.load(std::memory_order_relaxed) && in != nullptr;
+    const auto meterWould = [this](std::size_t c, double sample) {
+        const double m = std::isnan(sample) ? 0.0 : std::min(std::abs(sample), double{std::numeric_limits<float>::max()});
+        would_.peak = std::max(would_.peak, m);
+        would_.energy += m * m;
+        if (c < would_.channelPeak.size()) {
+            would_.channelPeak[c] = std::max(would_.channelPeak[c], m);
+            would_.channelEnergy[c] += m * m;
+        }
+    };
+    would_ = {};
     auto gainIndex = [](std::int32_t c) { return c < 2 ? c : 2; };
     handover<T>();
     if (restart_.load(std::memory_order_relaxed) && restart_.exchange(false, std::memory_order_acq_rel)) {
@@ -388,7 +419,7 @@ void StripNode::processGains(const NodeIo& io, const T* const* in, T* const* out
 
     retargetAt(off);
 
-    if (!moving && r.remaining == 0 && r.cur[3]==T{0} && r.cur[4]==T{0}) {
+    if (!moving && !(would && activatorOff_) && r.remaining == 0 && r.cur[3]==T{0} && r.cur[4]==T{0}) {
         // Steady: one gain per channel for the whole segment.
         for (std::int32_t c = 0; c < io.channels; ++c) {
             T* o = out[c] + off;
@@ -421,9 +452,17 @@ void StripNode::processGains(const NodeIo& io, const T* const* in, T* const* out
             T value=right*r.cur[1];if(r.cur[4]!=T{0})value+=left*r.cur[4];
             out[1][off+i]=value;
         }
+        const bool switchedOff = would && activatorOff_;
+        if (switchedOff) {
+            const double* w = lastWould_.w;
+            const double a = static_cast<double>(left), b = static_cast<double>(right);
+            if (io.channels > 0) meterWould(0, a * w[0] + b * w[3]);
+            if (io.channels > 1) meterWould(1, b * w[1] + a * w[4]);
+        }
         for (std::int32_t c = 2; c < io.channels; ++c) {
             const T x = (in != nullptr && in[c] != nullptr) ? in[c][off + i] : T{0};
             out[c][off + i] = x * r.cur[2];
+            if (switchedOff) meterWould(static_cast<std::size_t>(c), static_cast<double>(x) * lastWould_.w[2]);
         }
     }
 }
@@ -832,6 +871,7 @@ void MixerStrips::sync(const rows::Model& model, const Transport* transport,
         // stage without -- set together, so they move as one.
         const auto heard = audible.find(node.trackId);
         strip->configure(config, heard != audible.end() && heard->second, transport);
+        strip->setMeterWhenOff(node.kind == PlannedKind::Group);
         if (const auto it = postSendsOf.find(node.trackId); it != postSendsOf.end())
             for (SendNode* send : it->second) send->setSource(config, transport, node.trackId != flags.referenceTrack);
     }

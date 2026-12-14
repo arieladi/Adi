@@ -4191,6 +4191,9 @@ TransportInfo Session::TimingView::at(const Transport& transport) const noexcept
     for (std::size_t i = 0; i < signatures.size(); ++i) {
         const auto& meter = signatures[i];
         if (meter.posTicks > ticks) break;
+        if (meter.posTicks < start || meter.numerator <= 0 || meter.numerator > 255 ||
+            meter.denominator <= 0 || meter.denominator > 128 || (whole % meter.denominator) != 0)
+            continue;
         const auto span = meter.posTicks - start;
         barsBefore += span / barTicks + (span % barTicks != 0 ? 1 : 0);
         start = meter.posTicks;
@@ -4199,7 +4202,7 @@ TransportInfo Session::TimingView::at(const Transport& transport) const noexcept
         barTicks = whole * meter.numerator / meter.denominator;
     }
     const auto into = ticks - start;
-    const auto beatTicks = whole / info.timeSigDenominator;
+    const auto beatTicks = std::max<std::int64_t>(1, whole / info.timeSigDenominator);
     info.bar = barsBefore + into / barTicks + 1;
     info.beat = (into % barTicks) / beatTicks + 1;
     return info;
@@ -4308,6 +4311,9 @@ DeviceTransport Session::TimingView::deviceAt(std::int64_t sample) const noexcep
     for (std::size_t i = 0; i < signatures.size(); ++i) {
         const auto& meter = signatures[i];
         if (meter.posTicks > tick) break;
+        if (meter.posTicks < start || meter.numerator <= 0 || meter.numerator > 255 ||
+            meter.denominator <= 0 || meter.denominator > 128 || (textproj::kWhole % meter.denominator) != 0)
+            continue;
         const auto span = meter.posTicks - start;
         barsBefore += span / barTicks + (span % barTicks != 0 ? 1 : 0);
         start = meter.posTicks;
@@ -5252,7 +5258,11 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
             const auto tick = tempo.secondsToTicks(static_cast<double>(sample) / rate);
             const auto* nextMeter = std::upper_bound(firstMeter, endOfMeters, tick,
                 [](auto at, const auto& meter) { return at < meter.posTicks; });
-            const auto meter = nextMeter == firstMeter ? rows::TimeSignature{} : *(nextMeter - 1);
+            const auto rawMeter = nextMeter == firstMeter ? rows::TimeSignature{} : *(nextMeter - 1);
+            const bool validMeter = rawMeter.numerator > 0 && rawMeter.numerator <= 255 &&
+                                    rawMeter.denominator > 0 && rawMeter.denominator <= 128 &&
+                                    (textproj::kWhole % rawMeter.denominator) == 0 && rawMeter.posTicks >= 0;
+            const auto meter = validMeter ? rawMeter : rows::TimeSignature{};
             const auto signatureBeat = textproj::kWhole / meter.denominator;
             const auto barTicks = signatureBeat * meter.numerator;
             const auto barStart = tick - (tick - meter.posTicks) % barTicks;

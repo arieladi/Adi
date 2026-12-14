@@ -41,6 +41,7 @@
 #include "adi/ui/export_preferences.hpp"
 #include "adi/ui/export_presets.hpp"
 #include "adi/ui/midi_tracks.hpp"
+#include "adi/track_audio_input.hpp"
 #include "adi/ui/library_folder_settings.hpp"
 #include "adi/ui/library_listing.hpp"
 #include "adi/ui/starter_drums.hpp"
@@ -1525,6 +1526,21 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     check(mixed && order() == tree,
           "the lanes in Live's order: each group, then what it holds, at its depth; Main last");
     check(lanes.trackAt(root.reader(), 1)->id == 10, "the first lane is the first group's");
+    const auto audioTo = [&](std::int64_t track) {
+        for (const auto &strip : root.mixer.strips())
+            if (strip->track() == track)
+                return strip->outputLabel();
+        return juce::String{};
+    };
+    check(audioTo(11) == "Drums" && audioTo(17) == "Fx And Hits",
+          "SC-614: Audio To names the nearest group, including inside a nested group");
+    check(root.submitEdit("track.rename", {{"id", 10}, {"name", "# Group"}}, "Rename Track"),
+          "SC-614: restore the first group's numbered name");
+    root.frame();
+    check(audioTo(11) == "1-Group", "SC-614: Audio To shows the group's current number and default name");
+    check(root.command(AppCommands::Undo), "SC-614: undo the group rename");
+    root.frame();
+    check(audioTo(11) == "Drums", "SC-614: the routing label follows a group rename");
     auto shownStrips = [](const MixerPanel &panel) {
         std::vector<std::int64_t> out;
         for (const auto &s : panel.strips())
@@ -1863,16 +1879,16 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
         refresh();
         check(order() == tree, "and the tree is as it was");
         // Live's group rows (manual 18.3): a group records nothing, so its In/Out shows its output
-        // only; a grouped track's Audio To is its group, shown as Live's "Group".
+        // only; a grouped track's Audio To names its nearest group (SC-614).
         auto outputOf = [&root](std::int64_t id) -> std::string {
             for (const auto &strip : root.mixer.strips())
                 if (strip->isVisible() && strip->track() == id)
                     return strip->outputLabel().toStdString();
             return {};
         };
-        check(outputOf(10) == "Main" && outputOf(11) == "Group" && outputOf(16) == "Group" && outputOf(17) == "Group" &&
-                  outputOf(1) == "1/2",
-              "Drums plays to Main, the nested tracks play to their group, and Main plays to 1/2");
+        check(outputOf(10) == "Main" && outputOf(11) == "Drums" && outputOf(16) == "Body" &&
+                  outputOf(17) == "Fx And Hits" && outputOf(1) == "1/2",
+              "Drums plays to Main, the nested tracks play to their own group, named, and Main plays to 1/2");
         // Live's group strip (manual 18.3, the figure of a group's strip): no Arm, and its Solo half
         // coloured while a track inside it is soloed.
         auto stripOf = [&root](std::int64_t id) -> MixerStrip * {
@@ -3315,6 +3331,21 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
           "3 Audio has a send for each return, A then B");
     if (audio == nullptr || audio->sendKnobs().size() != 2)
         return;
+    const auto checkSendTravel = [](const juce::Slider &send) {
+        const auto measuredTravel = std::array<std::pair<double, double>, 9>{{
+            {0., kSendFloorDb}, {.10, -53.}, {.248, -35.}, {.50, -19.}, {.575, -17.},
+            {.745, -10.2}, {.857, -5.7}, {.945, -2.2}, {1., kSendTopDb}}};
+        const auto range = send.getNormalisableRange();
+        for (const auto &[position, db] : measuredTravel)
+            check(std::abs(range.convertFrom0to1(position) - db) < .01 &&
+                      std::abs(range.convertTo0to1(db) - position) < .0001,
+                  "a send maps knob travel to the measured Live level and back");
+        constexpr auto midpoint = (.248 + .50) / 2.;
+        check(std::abs(range.convertFrom0to1(midpoint) + 27.) < .01 &&
+                  std::abs(range.convertTo0to1(-27.) - midpoint) < .0001 && std::abs(range.interval - .01) < .0001,
+              "send travel interpolates between readings and keeps hundredth-dB edits");
+    };
+    checkSendTravel(*audio->sendKnobs()[0]);
     auto &a = *audio->sendKnobs()[0];
     auto &b = *audio->sendKnobs()[1];
     auto takesClicks = [](juce::Component &c) {
@@ -3600,6 +3631,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
               "the mixer begins under the sends");
         check(std::abs(column->sendKnobs()[0]->getValue() + 12.0) < 1.e-9,
               "and send A reads the same row as the track controls");
+        checkSendTravel(*column->sendKnobs()[0]);
         auto *mainColumn = rowOf(root.mixerView, 7);
         check(mainColumn != nullptr && mainColumn->sendKnobs().empty() && mainColumn->sendsShown() == 2 &&
                   mainColumn->volume.getY() == column->volume.getY(),
@@ -3701,6 +3733,23 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             commands.getCommandInfo(id, info);
             return (info.flags & juce::ApplicationCommandInfo::isTicked) != 0;
         };
+        const auto originalGrant = root.physicalOutputChannels;
+        engine::OutputChannelMap grant{0b110000}; // only physical outputs 5/6
+        root.physicalOutputChannels = [&] { return std::optional{grant}; };
+        const auto enabled = [&](int id) {
+            juce::ApplicationCommandInfo info(id);
+            commands.getCommandInfo(id, info);
+            return (info.flags & juce::ApplicationCommandInfo::isDisabled) == 0;
+        };
+        const auto opCount = [&] { return submitter.store().db().execAndGet("SELECT count(*) FROM ops").getInt64(); };
+        const auto before = opCount();
+        check(!enabled(AppCommands::SoloSwitches) && !enabled(AppCommands::CueSwitches) &&
+                  !root.command(AppCommands::CueSwitches) && !root.current()->cue.cueMode && opCount() == before,
+              "SC-625: one physical output pair disables both options and refuses the Cue switch without an edit");
+        grant.enabled = 0b110011; // two nonadjacent physical pairs, 1/2 and 5/6
+        root.command(AppCommands::SoloSwitches);
+        check(enabled(AppCommands::SoloSwitches) && enabled(AppCommands::CueSwitches) && root.setCueOutput(4),
+              "SC-625: distinct sparse pairs enable the Solo and Cue choices");
         check(ticked(AppCommands::SoloSwitches) && !ticked(AppCommands::CueSwitches), "Solo Switches by default");
         check(root.command(AppCommands::CueSwitches) && root.current()->cue.cueMode && ticked(AppCommands::CueSwitches) &&
                   !ticked(AppCommands::SoloSwitches) && root.undoTitle(false) == title,
@@ -3766,6 +3815,12 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         column = rowOf(root.mixerView, 3);
         check(column != nullptr && column->solo.getButtonText() == "S" && column->solo.getTitle() == "Solo",
               "the Solo button is Solo's again");
+        check(root.command(AppCommands::CueSwitches), "use Cue with both output pairs");
+        grant.enabled = 0b110000;
+        root.frame();
+        check(!root.current()->cue.cueMode && !enabled(AppCommands::CueSwitches),
+              "SC-625: reducing the device to one pair restores ordinary Solo switches");
+        root.physicalOutputChannels = originalGrant;
         root.say({});
     }
     check(root.keyPressed(sendsKey) && root.state().sends && a.isVisible() && a.getY() == 37,
@@ -3967,6 +4022,11 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
               mainStrip != nullptr && mainStrip->showsTrackDelay() && mainStrip->delay.isVisible(),
           "the section under the mixer, which moves up for it: 0.00 on 3 Audio and on Main, both sends kept");
     if (column != nullptr && column->delay.isVisible()) {
+        check(column->delay.getTextFromValue(99.25) == "99.25" &&
+                  column->delay.getTextFromValue(-100.) == "-100.0" &&
+                  column->delay.getTextFromValue(250.) == "250.0" &&
+                  column->delay.getTextFromValue(1000.) == "1000",
+              "SC-631: Track Delay displays fewer decimals at 100 and 1000 ms");
         const auto stepUndelayed = submitter.nextUndo() ? submitter.nextUndo()->txnId : 0;
         column->delay.setValue(column->delay.getValueFromText("10 ms"), juce::sendNotificationSync);
         root.frame();
@@ -3974,7 +4034,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         const auto *delayed = root.reader().findTrack(3);
         const auto stepTen = submitter.nextUndo() ? submitter.nextUndo()->txnId : 0;
         check(column != nullptr && delayed != nullptr && root.reader().sampleRate() == 44100 && delayed->delaySamples == 441 &&
-                  stepTen != stepUndelayed && submitter.nextUndo()->label == "Change Track Delay" &&
+                  stepTen != stepUndelayed && submitter.nextUndo()->label == "Change Value" &&
                   submitter.nextUndo()->opCount == 1 && boxAt(column->delay, 10.) &&
                   column->delay.getTextFromValue(column->delay.getValue()) == "10.00",
               "10 ms typed at 44.1 kHz writes 441 samples in one undo step and reads back 10.00 ms");
@@ -4082,24 +4142,27 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                   "10.01 ms typed is the same sample on the grid: nothing written, the box back at 10.00");
         }
         if (column != nullptr) {
-            // Dragged up or down, as Live's value fields are (manual 6.3, 7.1), not sideways: 20 px
-            // up from 10.00 is 12.00 ms at 0.1 ms a pixel (PROVISIONAL, M1-06), 529 samples at
-            // 44.1 kHz, written once at the drag's end.
+            // The first pixel leaves the delay alone. Further motion changes whole milliseconds.
             const auto centre = column->delay.getLocalBounds().getCentre().toFloat();
             const auto up = centre.translated(0.f, -20.f);
             column->delay.mouseDown(pressAt(column->delay, centre));
+            column->delay.mouseDrag(dragAt(column->delay, centre, centre.translated(0.f, -1.f)));
+            check(boxAt(column->delay, 10.), "SC-617: the first pixel of a Track Delay drag changes nothing");
             column->delay.mouseDrag(dragAt(column->delay, centre, up));
-            const bool held = column->dragging() && boxAt(column->delay, 12.) &&
+            // JUCE snaps to -1000 + n * 0.01. With fused multiply-add (Apple Silicon)
+            // that can differ from a whole millisecond by a few ulps.
+            const double displayed = std::round(column->delay.getValue());
+            const bool held = column->dragging() && displayed >= 20. && displayed <= 30. &&
+                              boxAt(column->delay, displayed) &&
                               root.reader().findTrack(3) != nullptr && root.reader().findTrack(3)->delaySamples == 441;
             column->delay.mouseUp(dragAt(column->delay, centre, up));
             root.frame();
             column = rowOf(root.mixerView, 3);
             const auto *dragged = root.reader().findTrack(3);
-            check(held && column != nullptr && dragged != nullptr && dragged->delaySamples == 529 &&
-                      submitter.nextUndo()->txnId != stepTen && submitter.nextUndo()->label == "Change Track Delay" &&
-                      submitter.nextUndo()->opCount == 1 &&
-                      column->delay.getTextFromValue(column->delay.getValue()) == "12.00",
-                  "20 px up drags 10.00 to 12.00 ms, nothing written until the drag ends, then 529 samples in one step");
+            check(held && column != nullptr && dragged != nullptr && dragged->delaySamples == std::lround(displayed * 44.1) &&
+                      submitter.nextUndo()->txnId != stepTen && submitter.nextUndo()->label == "Change Value" &&
+                      submitter.nextUndo()->opCount == 1,
+                  "SC-617: a 20-pixel drag adds 10 to 20 whole milliseconds and commits once on release");
             check(root.command(AppCommands::Undo), "undo the drag");
             root.frame();
             column = rowOf(root.mixerView, 3);
@@ -4120,9 +4183,9 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                 root.frame();
                 return handled;
             };
-            check(pressDelay(juce::KeyPress::upKey) && samples() == 445 &&
-                      submitter.nextUndo()->label == "Change Track Delay" && submitter.nextUndo()->opCount == 1,
-                  "SC-289: Track Delay Up nudges a tenth of a millisecond in one edit on the sample grid");
+            check(pressDelay(juce::KeyPress::upKey) && samples() == 485 &&
+                      submitter.nextUndo()->label == "Change Value" && submitter.nextUndo()->opCount == 1,
+                  "SC-616: Track Delay Up nudges one millisecond in one edit on the sample grid");
             check(pressDelay(juce::KeyPress::downKey) && samples() == 441,
                   "SC-289: Track Delay Down nudges back to the original delay");
             if (auto *shown = rowOf(root.mixerView, 3))
@@ -4130,9 +4193,28 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                       "invalid Track Delay text leaves the delay alone");
             check(pressDelay(juce::KeyPress::deleteKey) && samples() == 0 && undoDelay() && samples() == 441,
                   "SC-289: Track Delay resets to zero and Undo restores the delay");
-            check(undoDelay() && samples() == 445 && undoDelay() && samples() == 441 &&
+            check(undoDelay() && samples() == 485 && undoDelay() && samples() == 441 &&
                       submitter.nextUndo()->txnId == stepTen,
                   "SC-289: each Track Delay nudge has its own Undo");
+            const auto toggleDelayUnit = [&] {
+                auto *shown = rowOf(root.mixerView, 3);
+                if (shown == nullptr) return;
+                const auto field = shown->delay.getBounds();
+                const juce::Point<float> unit(static_cast<float>(field.getRight() + 10),
+                                               static_cast<float>(field.getCentreY()));
+                const juce::ModifierKeys left{juce::ModifierKeys::leftButtonModifier};
+                shown->mouseDown(pressAt(*shown, unit, left));
+                shown->mouseUp(pressAt(*shown, unit, left));
+            };
+            toggleDelayUnit();
+            check(pressDelay(juce::KeyPress::upKey) && samples() == 442,
+                  "SC-616: the same arrow advances one sample with the unit set to samples");
+            check(pressDelay(juce::KeyPress::downKey) && samples() == 441,
+                  "SC-616: Down removes one sample in sample units");
+            check(undoDelay() && samples() == 442 && undoDelay() && samples() == 441 &&
+                      submitter.nextUndo()->txnId == stepTen,
+                  "SC-616: each sample nudge has its own Undo, back to the 10 ms step");
+            toggleDelayUnit();
         }
     }
     check(root.command(AppCommands::ToggleMixerTrackOptions) && !root.state().mixerTrackOptions, "Track Options off again");
@@ -5378,6 +5460,7 @@ void deviceOutputMeters(AppCommands &commands, const std::filesystem::path &dir)
         data.chain = 70;
         data.available = true;
         data.name = "Effect";
+        data.latency = 128;
         publication->push_back(std::move(data));
     }
     std::int64_t now = 2000;
@@ -5402,6 +5485,15 @@ void deviceOutputMeters(AppCommands &commands, const std::filesystem::path &dir)
           "SC-290: two gaps observe the outputs of their preceding devices");
     if (strip.panels.size() != 3)
         return;
+    const auto titleHint = [&] { return strip.panels.front()->title.getTooltip(); };
+    check(titleHint().contains("Latency: 128 samples"), "SC-634: the compensated device title reports its delay");
+    check(root.command(AppCommands::DelayCompensation), "switch Delay Compensation off");
+    root.frame();
+    check(!titleHint().containsIgnoreCase("latency") && titleHint().contains("Double-click to fold"),
+          "SC-634: the open device's title keeps its help and drops its latency with compensation off");
+    check(root.command(AppCommands::DelayCompensation), "switch Delay Compensation on");
+    root.frame();
+    check(titleHint().contains("Latency: 128 samples"), "SC-634: restoring compensation shows the device delay again");
     const auto meterAt = [&](std::size_t i) {
         return strip.getLocalPoint(strip.panels[i].get(), juce::Point<int>{-8, strip.getHeight() / 2 - 12});
     };
@@ -6193,6 +6285,27 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
         browser.setPluginScan(scan);
         check(browser.list.getSelectedRow() == 3 && browser.rows()[0].heading == "Scanning plug-ins: 12 of 150 files…",
               "a count changes the line only; the selected plug-in stays selected");
+        scan.format = "VST3";
+        scan.current = "Serum";
+        browser.setPluginScan(scan);
+        check(browser.rows()[0].heading == "Scanning plug-ins: 12 of 150 files…",
+              "SC-651: the Browser's line keeps its count; the plug-in's name is the Status Bar's");
+        {
+            // SC-651: choosing Plug-Ins during the scan says the Status Bar's own line, so the line goes on
+            // naming the plug-in being scanned.
+            ScanStatusLine statusLine;
+            const auto named = statusLine.next(scan, "").value_or("");
+            browser.choose(plugIns);
+            check(named == "Scanning plug-ins (13/150): VST3: Serum" && root.error() == named,
+                  "SC-651: choosing Plug-Ins during the scan says the Status Bar's line, naming the plug-in");
+            scan.completed = 13;
+            scan.current = "Massive";
+            browser.setPluginScan(scan);
+            check(statusLine.next(scan, root.error()).value_or("") == "Scanning plug-ins (14/150): VST3: Massive",
+                  "SC-651: and the Status Bar goes on naming the plug-in being scanned");
+        }
+        scan.format.clear();
+        scan.current.clear();
         scan.phase = PluginScan::Phase::Done;
         scan.candidates = scan.completed = 0;
         ++scan.listed;
@@ -6610,6 +6723,25 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
         service.poll();
         check(service.running() && pluginScanStatus(service.state()) == "Scanning plug-ins: 12 of 150 files…",
               "its progress is read on the owner and said");
+        {
+            // SC-651: the Status Bar names the plug-in being scanned, as Live 12's does; the Browser's line
+            // keeps its count, and with no name known the Status Bar counts as before.
+            const int changesBefore = changes;
+            progress.format = "VST3";
+            progress.name = "Serum";
+            service.poll();
+            ScanStatusLine named;
+            check(changes == changesBefore + 1 &&
+                      named.next(service.state(), "").value_or("") == "Scanning plug-ins (13/150): VST3: Serum" &&
+                      pluginScanStatus(service.state()) == "Scanning plug-ins: 12 of 150 files…",
+                  "SC-651: the Status Bar names the plug-in being scanned; the Browser's line keeps its count");
+            progress.format.clear();
+            progress.name.clear();
+            service.poll();
+            ScanStatusLine unnamed;
+            check(unnamed.next(service.state(), "").value_or("") == "Scanning plug-ins: 12 of 150 files…",
+                  "SC-651: with no plug-in named the Status Bar counts the files as before");
+        }
         catalogue.plugins.pop_back();
         finish(Outcome::Published);
         service.poll();
@@ -6682,6 +6814,44 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
         finish(Outcome::Published);
         service.poll();
         check(opened == 4 && !service.running(), "and runs once the Refresh is adopted");
+        {
+            // SC-651: the Settings' Cancel stops the running scan, named as stopped; a later Rescan scans.
+            service.request(DiscoveryMode::Incremental);
+            const auto toCancel = service.job();
+            cancelled = 0;
+            service.cancel();
+            check(cancelled == toCancel && service.running(), "SC-651: Cancel stops the running job, adopted as it ends");
+            finish(Outcome::Cancelled);
+            service.poll();
+            check(!service.running() && service.state().phase == PluginScan::Phase::Done &&
+                      !service.state().listing.complete &&
+                      service.state().listing.stopped == "the scan was stopped before it finished",
+                  "SC-651: a cancelled scan is named as stopped");
+            // Over a Rescan that waits on the Incremental's stop: nothing queued starts, waiting opens run.
+            service.request(DiscoveryMode::Incremental);
+            int cancelOpens = 0;
+            service.settleThen([&] { ++cancelOpens; });
+            service.request(DiscoveryMode::Refresh);
+            const auto startedAtCancel = started.size();
+            service.cancel();
+            finish(Outcome::Cancelled);
+            service.poll();
+            check(!service.running() && started.size() == startedAtCancel && cancelOpens == 1 &&
+                      service.state().listing.stopped == "the scan was stopped before it finished",
+                  "SC-651: Cancel over a waiting Rescan starts nothing more, names the stop, and runs the opens");
+            service.request(DiscoveryMode::Incremental);
+            service.cancel();
+            finish(Outcome::Stale);
+            service.poll();
+            check(!service.running() && started.size() == startedAtCancel + 1,
+                  "SC-651: a cancelled job left stale by a folder change does not run again");
+            service.request(DiscoveryMode::Refresh);
+            check(service.running() && started.size() == startedAtCancel + 2 && started.back() == DiscoveryMode::Refresh,
+                  "SC-651: a Rescan after a Cancel scans as usual");
+            finish(Outcome::Published);
+            service.poll();
+            check(!service.running() && service.state().listing.complete, "and its list is complete again");
+        }
         // A Rescan whose stop comes too late (the Incremental had already finished): the Incremental is
         // adopted as it ended, and the Refresh follows once, not twice.
         bool acceptCancel = false;
@@ -9790,6 +9960,42 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     check(onNew.clip && onNew.clip->trackId != 2 && onNew.clip->name == "Scale" && count() == 2 &&
               root.reader().tracks().size() == tracksBefore + 1,
           "with no MIDI track selected, the double-click imports the file on a new MIDI track");
+    // SC-567 (ADR-0283 d2, measured in Live 12): dropped on an empty audio track, the file turns it
+    // into a MIDI track holding the clip, and one Undo takes both back; an audio track holding a clip
+    // refuses it and stays as it was.
+    auto &db = document->store().db();
+    const auto audioTrack =
+        db.execAndGet("SELECT coalesce(min(id), 0) FROM tracks WHERE kind='audio' AND id NOT IN (SELECT track_id FROM clips)")
+            .getInt64();
+    const auto kindOf = [&](std::int64_t id) {
+        return db.execAndGet("SELECT kind FROM tracks WHERE id=" + std::to_string(id)).getString();
+    };
+    const auto clipsOn = [&](std::int64_t id) {
+        return db.execAndGet("SELECT count(*) FROM clips WHERE track_id=" + std::to_string(id)).getInt();
+    };
+    check(audioTrack > 0, "SC-567: the new project has an empty audio track");
+    if (audioTrack == 0)
+        return;
+    root.say({});
+    root.frame();
+    arrangement.canvas.filesDropped(drop, x, laneTop(root, audioTrack) + 10);
+    root.frame();
+    check(kindOf(audioTrack) == "midi" && clipsOn(audioTrack) == 1 && root.error().empty() &&
+              document->ops().nextUndo() && document->ops().nextUndo()->label == "Import MIDI File",
+          "SC-567: a MIDI file dropped on an empty audio track turns it into a MIDI track holding the clip");
+    check(clipsOn(audioTrack) == 1 && root.command(AppCommands::Undo) && kindOf(audioTrack) == "audio" &&
+              clipsOn(audioTrack) == 0,
+          "SC-567: one Undo takes the clip away and the track is an audio track again");
+    check(root.submitEdit("clip.create", {{"id", 900}, {"track", audioTrack}, {"kind", "audio"}, {"pos", 0}, {"length", beat}},
+                          "Create clip"),
+          "an audio track holding a clip");
+    root.frame();
+    const auto historyBefore = document->ops().nextUndo();
+    arrangement.canvas.filesDropped(drop, x, laneTop(root, audioTrack) + 10);
+    root.frame();
+    check(kindOf(audioTrack) == "audio" && clipsOn(audioTrack) == 1 && !root.error().empty() &&
+              document->ops().nextUndo() && historyBefore && document->ops().nextUndo()->txnId == historyBefore->txnId,
+          "SC-567: an audio track holding a clip refuses the MIDI file and stays as it was");
 }
 void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
@@ -9875,8 +10081,8 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-38: the sample landing line snaps to bar 2, ahead of the pointer");
     canvas.fileDragMove(files, x, midiY);
     check(renderedPixel(canvas, sampleMark) != look::dropTarget &&
-              renderedPixel(canvas, {sampleMark.x, midiY}) != look::dropTarget,
-          "SC-38: an audio sample has no landing line over a MIDI track");
+              renderedPixel(canvas, {sampleMark.x, midiY}) == look::dropTarget,
+          "SC-567: over an empty MIDI track, the sample's landing line snaps to bar 2 there");
     canvas.fileDragMove(files, x, audioY);
     canvas.filesDropped(files, x, audioY);
     root.frame();
@@ -9893,10 +10099,28 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::SelectAll) && geometry.selection.clip == drums->clips[0]->id &&
               geometry.selection.toTrack == 0 && geometry.selection.start == bar2,
           "Select All with one clip selects that clip");
+    // SC-567 (ADR-0283 d2, measured in Live 12): dropped on the empty MIDI track, the sample turns it
+    // into an audio track holding the clip, with no instrument; one Undo takes both back.
+    canvas.filesDropped(juce::StringArray{path}, x, midiY);
+    root.frame();
+    const auto *keys = root.reader().findTrack(2);
+    check(keys->kind == "audio" && keys->clips.size() == 1 && keys->clips[0]->name == "Kick 808" &&
+              keys->clips[0]->posTicks == bar2 && root.error().empty() && submitter.nextUndo() &&
+              submitter.nextUndo()->label == "Insert Audio Clip",
+          "SC-567: a sample dropped on an empty MIDI track turns it into an audio track holding the clip");
+    check(keys->kind == "audio" && root.command(AppCommands::Undo), "undo");
+    root.frame();
+    check(root.reader().findTrack(2)->kind == "midi" && root.reader().findTrack(2)->clips.empty() &&
+              root.reader().findTrack(1)->clips.size() == 1,
+          "SC-567: one Undo takes the clip away and the track is MIDI again");
+    // SC-283's instrument from a dropped sample is for a MIDI track that holds an instrument.
+    store->db().exec("INSERT INTO device_chains(id, track_id) VALUES (500, 2)");
+    store->db().exec("INSERT INTO devices(id, chain_id, name) VALUES (501, 500, 'Synth')");
     canvas.filesDropped(juce::StringArray{path}, x, laneTop(root, 2) + 10);
     root.frame();
-    check(root.reader().findTrack(2)->clips.empty() && root.error().find("needs the application") != std::string::npos,
-          "outside the application a sample drop on MIDI explains how it loads");
+    check(root.reader().findTrack(2)->kind == "midi" && root.reader().findTrack(2)->clips.empty() &&
+              root.error().find("needs the application") != std::string::npos,
+          "outside the application a sample drop on a MIDI track with an instrument explains how it loads");
     std::vector<std::pair<std::int64_t, std::filesystem::path>> instruments;
     root.loadSampleInstrument = [&](std::int64_t track, const std::filesystem::path &file, std::string &) {
         instruments.emplace_back(track, file);
@@ -9910,10 +10134,12 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     canvas.filesDropped(juce::StringArray{path}, x, midiY);
     check(instruments.size() == 1 && instruments.back() == std::pair<std::int64_t, std::filesystem::path>{2, wav} &&
               root.reader().findTrack(2)->clips.empty() && root.error().empty(),
-          "SC-283: dropping on a MIDI lane loads the sample as an instrument rather than a clip");
+          "SC-283: dropping on the lane of a MIDI track with an instrument loads the sample as an instrument");
     canvas.filesDropped(juce::StringArray{path, path}, x, midiY);
     check(instruments.size() == 1 && root.error().find("one sample at a time") != std::string::npos,
           "dropping multiple samples on MIDI is refused with an explanation");
+    // The Device View and the Browser load a sample as an instrument on an empty MIDI track too.
+    store->db().exec("DELETE FROM devices WHERE id = 501");
     geometry.selection.track = 2;
     root.frame();
     auto &devices = root.devices;
@@ -17926,6 +18152,10 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
     if (!store)
         return;
     store->db().exec("INSERT INTO project(id,name) VALUES(1,'Clip To Track')");
+    if (!store->db().tableExists("track_inputs")) {
+        std::ifstream routing(ADI_TRACK_ROUTING_SCHEMA);
+        store->db().exec(std::string{std::istreambuf_iterator<char>(routing), std::istreambuf_iterator<char>()});
+    }
     engine::ProjectView view;
     view.refresh(*store);
     OpSubmitter submitter(*store, view);
@@ -17934,22 +18164,27 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
     SessionState session(*store);
     const auto bar = textproj::kWhole;
     bool madeAll = true;
-    for (const auto &[id, kind] : {std::pair<std::int64_t, const char *>{1, "midi"}, {2, "midi"}, {3, "audio"}}) {
+    for (const auto &[id, kind] :
+         {std::pair<std::int64_t, const char *>{1, "midi"}, {2, "midi"}, {3, "audio"}, {4, "audio"}}) {
         OpRequest r;
         r.opType = "track.create";
         r.payload = {{"id", id}, {"kind", kind}, {"name", kind == std::string("midi") ? "# MIDI" : "# Audio"}, {"index", id - 1}};
         r.label = "Create track";
         madeAll = submitter.submit(std::move(r)).ok && madeAll;
     }
-    OpRequest clip;
-    clip.opType = "clip.create";
-    clip.payload = {{"id", 11}, {"track", 1}, {"kind", "midi"}, {"pos", bar}, {"length", bar}};
-    clip.label = "Create clip";
-    madeAll = submitter.submit(std::move(clip)).ok && madeAll;
-    check(madeAll, "two MIDI tracks and an audio track; a MIDI clip in bar 2 of the first");
+    for (const auto &[id, track, kind, pos] : {std::tuple<std::int64_t, std::int64_t, const char *, std::int64_t>{11, 1, "midi", bar},
+                                               {13, 3, "audio", 3 * bar}}) {
+        OpRequest clip;
+        clip.opType = "clip.create";
+        clip.payload = {{"id", id}, {"track", track}, {"kind", kind}, {"pos", pos}, {"length", bar}};
+        clip.label = "Create clip";
+        madeAll = submitter.submit(std::move(clip)).ok && madeAll;
+    }
+    check(madeAll, "two MIDI tracks and two audio tracks; a MIDI clip in bar 2 of the first, an audio clip in bar 4 "
+                   "of the third");
     AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "clip-to-track");
     root.setSize(1200, 720);
-    for (std::int64_t id = 1; id <= 3; ++id)
+    for (std::int64_t id = 1; id <= 4; ++id)
         root.arrangement.geometry.resizeTrack(id, 48);
     root.mark(DirtySet::All);
     root.frame();
@@ -17984,9 +18219,9 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
         if (auto stream = file.createOutputStream())
             juce::PNGImageFormat{}.writeImageToStream(picture, *stream);
     }
-    // Over the audio track it stays on 2 MIDI: Live keeps MIDI clips on MIDI tracks.
+    // Over an audio track holding a clip it stays on 2 MIDI (SC-567: only an empty one changes kind).
     canvas.mouseDrag(dragAt(canvas, {x(bar) + 6, barOf(1)}, {x(bar) + 6, lane(3)}));
-    check(canvas.movingTrack() == 2, "over the audio track it stays on the last MIDI track");
+    check(canvas.movingTrack() == 2, "over an audio track holding a clip it stays on the last MIDI track");
     canvas.mouseUp(dragAt(canvas, {x(bar) + 6, barOf(1)}, {x(bar) + 6, lane(3)}));
     root.frame();
     check(trackOf(11) == 2 && root.reader().findTrack(2)->clips.front()->posTicks == bar &&
@@ -18003,6 +18238,145 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::Undo), "undo");
     root.frame();
     check(trackOf(11) == 2 && root.reader().findTrack(2)->clips.front()->posTicks == bar, "and undo puts it back");
+    // SC-567 (ADR-0283 d2, measured in Live 12): an audio clip dragged onto an empty MIDI track turns
+    // it into an audio track holding the clip, and a MIDI clip onto an empty audio track turns that
+    // into a MIDI track; one Undo takes both back. A track holding a clip keeps its kind.
+    const auto kindOf = [&root](std::int64_t id) { return root.reader().findTrack(id)->kind; };
+    const juce::Point<float> audioBar{x(3 * bar) + 6, barOf(3)};
+    canvas.mouseDown(pressAt(canvas, audioBar));
+    canvas.mouseUp(pressAt(canvas, audioBar));
+    canvas.mouseDown(pressAt(canvas, audioBar));
+    canvas.mouseDrag(dragAt(canvas, audioBar, {audioBar.x, lane(2)}));
+    check(canvas.movingTrack() == 3, "SC-567: over a MIDI track holding a clip, the audio clip stays on its track");
+    canvas.mouseDrag(dragAt(canvas, audioBar, {audioBar.x, lane(1)}));
+    check(canvas.movingTrack() == 1, "SC-567: over the empty MIDI track, the audio clip would land there");
+    canvas.mouseUp(dragAt(canvas, audioBar, {audioBar.x, lane(1)}));
+    root.frame();
+    check(trackOf(13) == 1 && kindOf(1) == "audio" && submitter.nextUndo()->label == "Move Clip" && root.error().empty(),
+          "SC-567: released, the empty MIDI track is an audio track holding the clip, one step named Move Clip");
+    check(trackOf(13) == 1 && root.command(AppCommands::Undo), "undo");
+    root.frame();
+    check(trackOf(13) == 3 && kindOf(1) == "midi", "SC-567: one Undo puts the clip back and the track is MIDI again");
+#if JUCE_MAC
+    const juce::ModifierKeys copyKey = juce::ModifierKeys::altModifier;
+#else
+    const juce::ModifierKeys copyKey = juce::ModifierKeys::ctrlModifier;
+#endif
+    canvas.mouseDown(pressAt(canvas, audioBar, copyKey));
+    canvas.mouseDrag(dragAt(canvas, audioBar, {audioBar.x, lane(1)}, copyKey));
+    canvas.mouseUp(dragAt(canvas, audioBar, {audioBar.x, lane(1)}, copyKey));
+    root.frame();
+    check(trackOf(13) == 3 && kindOf(1) == "audio" && root.reader().findTrack(1)->clips.size() == 1 &&
+              submitter.nextUndo()->label == "Copy Clip",
+          "SC-567: Ctrl+dragged there, its copy turns the empty MIDI track into an audio track; the original stays");
+    check(root.reader().findTrack(1)->clips.size() == 1 && root.command(AppCommands::Undo), "undo the copy");
+    root.frame();
+    check(kindOf(1) == "midi" && root.reader().findTrack(1)->clips.empty(),
+          "SC-567: one Undo takes the copy away and the track is MIDI again");
+    // What its old kind routed goes with it, and comes back with Undo: MIDI To and MIDI From on a
+    // MIDI track, Audio From on an audio one.
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest r;
+        r.opType = type;
+        r.payload = std::move(payload);
+        r.label = "Route";
+        return submitter.submit(std::move(r)).ok;
+    };
+    const auto midiIn = engine::midiInputRef({"in:keys", 1});
+    check(set("routing.connect", {{"id", 70}, {"srcKind", "track"}, {"src", 1}, {"dstKind", "hw_out"}, {"dst", 0},
+                                  {"kind", "main"}, {"midiPort", "out:hardware"}, {"midiChannel", 2}}) &&
+              set("track.setInput", {{"id", 1}, {"input", midiIn}}) &&
+              submitter.submit(adi::setTrackAudioInput(4, rows::TrackAudioInput{3, engine::Tap::PostMixer})).ok &&
+              set("track.setInput", {{"id", 4}, {"input", "ext:mono:2"}}),
+          "SC-567: 1 MIDI plays to MIDI hardware from a MIDI input; 4 Audio hears 3 Audio and an external input");
+    root.frame();
+    canvas.mouseDown(pressAt(canvas, audioBar));
+    canvas.mouseDrag(dragAt(canvas, audioBar, {audioBar.x, lane(1)}));
+    canvas.mouseUp(dragAt(canvas, audioBar, {audioBar.x, lane(1)}));
+    root.frame();
+    const auto *routedMidi = root.reader().findTrack(1);
+    check(trackOf(13) == 1 && routedMidi->kind == "audio" && !routedMidi->midiOutput && !routedMidi->inputRef &&
+              store->db().execAndGet("SELECT count(*) FROM routing WHERE id=70").getInt() == 0,
+          "SC-567: the routed MIDI track becomes audio, letting go of its MIDI To and MIDI From");
+    check(trackOf(13) == 1 && root.command(AppCommands::Undo), "undo");
+    root.frame();
+    routedMidi = root.reader().findTrack(1);
+    check(trackOf(13) == 3 && routedMidi->kind == "midi" && routedMidi->midiOutput &&
+              routedMidi->midiOutput->port == "out:hardware" && routedMidi->inputRef == midiIn,
+          "SC-567: one Undo restores the MIDI track with both routes");
+    const juce::Point<float> midiBar{x(bar) + 6, barOf(2)};
+    canvas.mouseDown(pressAt(canvas, midiBar));
+    canvas.mouseUp(pressAt(canvas, midiBar));
+    canvas.mouseDown(pressAt(canvas, midiBar));
+    canvas.mouseDrag(dragAt(canvas, midiBar, {midiBar.x, lane(4)}));
+    canvas.mouseUp(dragAt(canvas, midiBar, {midiBar.x, lane(4)}));
+    root.frame();
+    const auto *routedAudio = root.reader().findTrack(4);
+    check(trackOf(11) == 4 && routedAudio->kind == "midi" && !routedAudio->audioInput && !routedAudio->inputRef,
+          "SC-567: a MIDI clip turns the empty audio track into a MIDI track, letting go of its Audio From");
+    check(trackOf(11) == 4 && root.command(AppCommands::Undo), "undo");
+    root.frame();
+    routedAudio = root.reader().findTrack(4);
+    check(trackOf(11) == 2 && routedAudio->kind == "audio" && routedAudio->audioInput &&
+              routedAudio->audioInput->sourceTrack == 3 && routedAudio->inputRef == "ext:mono:2",
+          "SC-567: one Undo restores the audio track with its Audio From and input");
+    // Several clips dragged together take an empty track of the other kind as one does, and the
+    // preview asks the store: a MIDI track holding an instrument keeps its kind, and the clips still
+    // move in time on their own tracks.
+    OpRequest fifth;
+    fifth.opType = "track.create";
+    fifth.payload = {{"id", 5}, {"kind", "midi"}, {"name", "5 MIDI"}, {"index", 4}};
+    fifth.label = "Create track";
+    OpRequest fourteen;
+    fourteen.opType = "clip.create";
+    fourteen.payload = {{"id", 14}, {"track", 4}, {"kind", "audio"}, {"pos", 5 * bar}, {"length", bar}};
+    fourteen.label = "Create clip";
+    check(submitter.submit(std::move(fifth)).ok && submitter.submit(std::move(fourteen)).ok,
+          "SC-567: a fifth track, MIDI, and an audio clip in bar 6 of 4 Audio");
+    store->db().exec("INSERT INTO device_chains(id, track_id) VALUES (500, 5)");
+    store->db().exec("INSERT INTO devices(id, chain_id, name) VALUES (501, 500, 'Synth')");
+    root.arrangement.geometry.resizeTrack(5, 48);
+    root.mark(DirtySet::All);
+    root.frame();
+    const auto posOf = [&root](std::int64_t clipId) -> std::int64_t {
+        for (const auto &t : root.reader().tracks())
+            for (const auto &c : t->clips)
+                if (c->id == clipId)
+                    return c->posTicks;
+        return -1;
+    };
+    const juce::Point<float> on13{x(3 * bar) + 6, barOf(3)}, on14{x(5 * bar) + 6, barOf(4)};
+    const juce::Point<float> rowDown{x(4 * bar) + 6, lane(4)};
+    const auto dragBoth = [&] {
+        canvas.mouseDown(pressAt(canvas, on13));
+        canvas.mouseUp(pressAt(canvas, on13));
+        canvas.mouseDown(pressAt(canvas, on14, juce::ModifierKeys::commandModifier));
+        canvas.mouseUp(pressAt(canvas, on14, juce::ModifierKeys::commandModifier));
+        root.frame();
+        const bool picked = geo.selection.clip == 13 && geo.selection.pickedClips == std::vector<std::int64_t>{14};
+        canvas.mouseDown(pressAt(canvas, on13));
+        canvas.mouseDrag(dragAt(canvas, on13, rowDown));
+        const auto over = canvas.movingTrack();
+        canvas.mouseUp(dragAt(canvas, on13, rowDown));
+        root.frame();
+        return picked ? over : std::int64_t{-1};
+    };
+    check(dragBoth() == 3, "SC-567: both dragged a row down: 14 would land on the MIDI track with an instrument, so "
+                           "neither changes track");
+    check(trackOf(13) == 3 && trackOf(14) == 4 && posOf(13) == 4 * bar && posOf(14) == 6 * bar && kindOf(5) == "midi" &&
+              root.error().empty() && submitter.nextUndo()->label == "Move Clips",
+          "SC-567: released, both move a bar later on their own tracks, and the MIDI track keeps its kind");
+    check(posOf(13) == 4 * bar && root.command(AppCommands::Undo), "undo");
+    store->db().exec("DELETE FROM devices WHERE id = 501");
+    root.frame();
+    check(dragBoth() == 4, "SC-567: with the instrument gone, both would land a row down, 14 on the empty MIDI track");
+    check(trackOf(13) == 4 && trackOf(14) == 5 && posOf(14) == 6 * bar && kindOf(5) == "audio" && root.error().empty() &&
+              submitter.nextUndo()->label == "Move Clips",
+          "SC-567: released, the empty MIDI track is an audio track holding 14, one step");
+    check(trackOf(14) == 5 && root.command(AppCommands::Undo), "undo");
+    root.frame();
+    check(trackOf(13) == 3 && trackOf(14) == 4 && posOf(13) == 3 * bar && kindOf(5) == "midi",
+          "SC-567: one Undo puts both back and the track is MIDI again");
 }
 void movedAudioSelection(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError error{};
@@ -20585,6 +20959,21 @@ void undoHistoryWindow(AppCommands &commands, const std::filesystem::path &dir) 
     check(rows.size() == 4 && rows[0].label == "Rename Drums" && rows[1].label == "Rename Pads" &&
               rows[2].label == "Rename Keys" && rows[3].root && rows[3].label == history.rootLabel && !rows[3].current,
           "the Undo History lists the steps newest first, the project as opened last");
+    {
+        // SC-522: after Save As the last row names the file the project is now saved as; its verb stays.
+        const auto opened = history.rootLabel;
+        history.rootLabel = "Open Project: \u201cA.adi\u201d";
+        history.projectSavedAs("Song.adi");
+        check(!history.rows().empty() && history.rows().back().root &&
+                  history.rows().back().label == "Open Project: \u201cSong.adi\u201d",
+              "SC-522: after Save As the Undo History's last row names the new file");
+        history.rootLabel = "New Project: \u201cUntitled.adi\u201d";
+        history.projectSavedAs("First Song.adi");
+        check(history.rootLabel == "New Project: \u201cFirst Song.adi\u201d",
+              "SC-522: after a new song's first save it names the file the song is saved as");
+        history.rootLabel = opened;
+        history.refresh();
+    }
     check(!rows[0].applied && rows[1].applied && rows[1].current && rows[2].applied && history.list.getSelectedRow() == 1,
           "the undone step is greyed; the current one selected");
     check(rows[0].detail.find("Before drums") != std::string::npos,
@@ -29735,7 +30124,7 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
               std::abs(builtin_card::vocoderBandDrag("64", vocoderData, {}, handles.back().y) - 60. / 72.) < 1.e-6,
           "Vocoder: the last bar controls band 40 and starts at unity below +12 dB");
     const auto barPixel = [&](bool live) {
-        juce::Image graph(juce::Image::ARGB, 400, 100, true);
+        juce::Image graph(juce::Image::ARGB, 400, 100, true, juce::SoftwareImageType{});
         { // Direct2D must finish drawing before pixel readback.
             juce::Graphics graphics(graph);
             builtin_card::paintVocoderBands(graphics, graph.getBounds().toFloat(), vocoderData, live);
@@ -30902,6 +31291,7 @@ void externalAudioInputMenus(AppCommands &commands, const std::filesystem::path 
         const auto *track = root.current()->findTrack(4);
         check(requests == 1 && track && track->inputRef && *track->inputRef == ref,
               "SC-23: clicking the chooser writes the selected physical input");
+        check(root.undoTitle(false) == "Undo Change \"Routing\"", "SC-526: choosing an audio input quotes Routing in Undo");
     };
     auto *horizontal = findAudio(root.mixer);
     check(horizontal != nullptr, "SC-23: the Arrangement exposes 3 Audio's input");
@@ -31133,6 +31523,14 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     host.refresh();
     check(!host.ports().front().open && noteOff.load(std::memory_order_acquire) == 0x20863c00u,
           "SC-404: turning Track off releases sounding notes and closes the output");
+    check(root.submitEdit("track.create", {{"id", 20}, {"kind", "group"}, {"name", "Drums"}, {"index", 0}}, "Group Tracks") &&
+              root.submitEdit("track.setParent", {{"id", audioId}, {"parent", 20}}, "Group Tracks"),
+          "SC-614: put the audio track in Drums");
+    root.frame();
+    choose(row(root.mixerView, audioId), {12.f, 110.f}, Chooser::AudioTo, "Drums", "Main");
+    root.frame();
+    choose(row(root.mixerView, audioId), {12.f, 110.f}, Chooser::AudioTo, "Main", "Drums");
+    check(!root.current()->findTrack(audioId)->audioOutput, "SC-614: choosing the named group restores the default output");
     document->release();
 }
 void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &dir) {
@@ -31242,6 +31640,7 @@ void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &di
     const bool tapped = root.setTrackAudioInput(4, rows::TrackAudioInput{5, engine::Tap::PostMixer});
     check(tapped, "SC-277: the staged project taps a track that already receives an Audio To route");
     if (tapped) {
+        check(root.undoTitle(false) == "Undo Change \"Routing\"", "SC-526: a track audio input uses the same routing label");
         root.frame();
         const auto outputChoices = root.audioOutputChoices(4);
         check(std::ranges::find(outputChoices, 5) == outputChoices.end() &&
@@ -31260,6 +31659,9 @@ void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &di
         const bool inputRefused = !root.setTrackAudioInput(10, rows::TrackAudioInput{4, engine::Tap::PostMixer});
         check(outputRefused && inputRefused && OpJournal(document->store()).headSeq() == journalHead,
               "SC-277: stale Audio To and Audio From actions that would cause feedback write no Undo entry");
+        check(root.setAudioInput(4, kResamplingInput) && root.undoTitle(false) == "Undo Change \"Routing\"" &&
+                  root.command(AppCommands::Undo) && root.current()->findTrack(4)->audioInput.has_value(),
+              "SC-526: replacing the track tap with Resampling is one named routing edit");
     }
     document->release();
 }
@@ -33929,8 +34331,8 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
             return document->store().db().execAndGet("SELECT pan FROM mixer_strip WHERE track_id = 4").getDouble();
         };
         const auto centred = panOf();
-        check(drag(three->pan, {0, -20}) && panOf() > centred && root.undoTitle(false) == "Undo Change Track Panning",
-              "the Pan box dragged up goes right");
+        check(drag(three->pan, {0, -20}) && panOf() > centred && root.undoTitle(false) == "Undo Change \"Track Panning\"",
+              "SC-524: a pan drag goes right and quotes Track Panning in Undo");
         check(!three->sendKnobs().empty(), "3 Audio has a send");
         if (!three->sendKnobs().empty()) {
             auto &send = *three->sendKnobs()[0];
@@ -33945,6 +34347,19 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
               "undone, 3 Audio is back at -9 dB, centred");
         root.frame();
     }
+    const auto panKey = [&](int key, int presses) {
+        for (int i = 0; i < presses; ++i)
+            three->pan.keyPressed(juce::KeyPress(key));
+        root.frame();
+        return three->pan.getTextFromValue(three->pan.getValue());
+    };
+    check(panKey(juce::KeyPress::upKey, 25) == "20R" && root.undoTitle(false) == "Undo Change \"Track Panning\"",
+          "SC-637: 25 Up presses on a centred pan read 20R");
+    check(panKey(juce::KeyPress::upKey, 37) == "49R" && panKey(juce::KeyPress::upKey, 1) == "50R",
+          "SC-637: the 63rd press reaches full right");
+    check(panKey(juce::KeyPress::downKey, 63) == "C", "SC-637: 63 Down presses return pan to centre");
+    three->pan.setValue(0., juce::sendNotificationSync);
+    root.frame();
     // Esc while dragging puts the value back, and the release commits nothing.
     const auto stepBefore = document->ops().nextUndo() ? document->ops().nextUndo()->txnId : 0;
     press();
@@ -33969,7 +34384,7 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
     letGo();
     three->pan.onDragEnd();
     root.frame();
-    check(root.undoTitle(false) == "Undo Change Track Panning" &&
+    check(root.undoTitle(false) == "Undo Change \"Track Panning\"" &&
               std::abs(document->store().db().execAndGet("SELECT pan FROM mixer_strip WHERE track_id = 4").getDouble() + .5) < 1e-9,
           "a pan drag is one step too");
     // A click with no move on an off-grid value, two tracks selected: nothing is written.
@@ -38635,6 +39050,32 @@ void mixChannelNavigation(AppCommands &commands, const std::filesystem::path &di
         check(nav.refreshSounding.isShowing() && nav.trackAt(0) == 11 && nav.trackAt(1) == 13 && nav.trackAt(2) == 0 &&
                   mix.stack.model().shownIndex(11) && mix.stack.model().shownIndex(13) && !mix.stack.model().shownIndex(1),
               "Sounding now samples current post-fader peaks, including the threshold and leaving silent Main out");
+        {
+            // SC-622: a group switched off meters, for the mixer strip, what it would give; its
+            // output is silent, so the Stack row meter stays dark and Sounding now leaves it out.
+            published[1].rms.store(.5f);
+            published[1].off.store(true);
+            root.frame();
+            StackRow *offRow = nullptr;
+            for (const auto &r : mix.stack.rows()) if (r->track() == 11) offRow = r.get();
+            const int rowHeight = offRow ? std::max(1, offRow->getHeight()) : 1;
+            juce::Image rowImage(juce::Image::ARGB, offRow ? std::max(1, offRow->getWidth()) : 1, rowHeight, true,
+                                 juce::SoftwareImageType{});
+            if (offRow) {
+                juce::Graphics rowGraphics(rowImage);
+                offRow->paint(rowGraphics);
+            }
+            const int bottom = rowHeight - look::border - 1;
+            check(offRow && rowImage.getPixelAt(1, bottom) == look::display &&
+                      rowImage.getPixelAt(look::border - 1, bottom) == look::display,
+                  "SC-622: a switched-off group's Stack row meter reads its silent output");
+            nav.refreshSounding.onClick();
+            check(nav.trackAt(0) == 13 && nav.trackAt(1) == 0, "SC-622: Sounding now leaves a switched-off group out");
+            published[1].off.store(false);
+            published[1].rms.store(0.f);
+            nav.refreshSounding.onClick();
+            check(nav.trackAt(0) == 11 && nav.trackAt(1) == 13 && nav.trackAt(2) == 0, "switched on, it sounds again");
+        }
         published[1].peak.store(0.f);
         published[2].peak.store(0.f);
         published[3].peak.store(.25f);
@@ -40908,6 +41349,87 @@ void agentSettingsAvailability(const std::filesystem::path &dir) {
     const settings::AppSettings saved(appdata::App::Daw, file);
     check(saved.get("agent.tier") == "observe" && saved.get("agent.maxOpsPerRequest") == 12,
           "the AI controls persist the tier and request cap read by adi-mcp");
+}
+// SC-651: during a plug-in Rescan, Live 12's Plug-Ins page shows a spinner and a Cancel button in Rescan's
+// place and greys its other controls; a page change or a search keeps them greyed until the scan ends.
+void settingsPluginScan(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "settings-plugin-scan.json");
+    SettingsPanel panel(settings);
+    panel.setSize(560, 680);
+    UiPeerRoot host; // the spinner turns only while it shows
+    host.setSize(560, 680);
+    host.addAndMakeVisible(panel);
+    host.setVisible(true);
+    host.addToDesktop(0);
+    int rescans = 0, cancels = 0;
+    std::string refusal;
+    panel.onRescanPlugins = [&] {
+        ++rescans;
+        return refusal;
+    };
+    panel.onCancelPluginScan = [&] { ++cancels; };
+    panel.showPage("Plug-Ins");
+    // Every Plug-Ins row enabled (`on`) or greyed with its control; at least one is listed.
+    const auto pluginRows = [&](bool on) {
+        int listed = 0;
+        for (const auto &row : panel.rows())
+            if (tabOf(row->setting) == "Plug-Ins") {
+                ++listed;
+                if (row->isEnabled() != on || (!on && row->control->isEnabled()))
+                    return false;
+            }
+        return listed > 0;
+    };
+    check(panel.rescanPlugins.isVisible() && !panel.cancelPluginScan.isVisible() &&
+              !panel.pluginScanSpinner.isVisible() && pluginRows(true) && panel.defaults.isEnabled(),
+          "SC-651: with no scan running the Plug-Ins page shows Rescan and its rows");
+    panel.setHelp({});
+    panel.rescanPlugins.onClick();
+    check(rescans == 1 && panel.help().isEmpty(), "SC-651: a Rescan that starts writes no help line");
+    refusal = "the plug-in scanner could not run (missing)";
+    panel.rescanPlugins.onClick();
+    check(rescans == 2 && panel.help() == "the plug-in scanner could not run (missing)", "a refused Rescan says why");
+    panel.setPluginScanning(true);
+    check(!panel.rescanPlugins.isVisible() && panel.cancelPluginScan.isVisible() &&
+              panel.cancelPluginScan.isEnabled() && panel.pluginScanSpinner.isVisible() &&
+              panel.pluginScanSpinner.turning() && pluginRows(false) && !panel.defaults.isEnabled(),
+          "SC-651: while the plug-ins scan, a spinner and Cancel stand in Rescan's place and the page is greyed");
+    host.setVisible(false);
+    check(panel.pluginScanSpinner.isVisible() && !panel.pluginScanSpinner.turning(),
+          "SC-651: with its window closed the spinner stops turning");
+    host.setVisible(true);
+    check(panel.pluginScanSpinner.turning(), "SC-651: and turns again when the window shows");
+    {
+        SettingsPanel later(settings);
+        later.setSize(560, 680);
+        later.onCancelPluginScan = [] {};
+        later.showPage("Plug-Ins");
+        later.setPluginScanning(true);
+        UiPeerRoot laterHost;
+        laterHost.setSize(560, 680);
+        laterHost.addAndMakeVisible(later);
+        check(later.pluginScanSpinner.isVisible() && !later.pluginScanSpinner.turning(),
+              "SC-651: a window made during the scan does not turn its spinner before it shows");
+        laterHost.setVisible(true);
+        laterHost.addToDesktop(0);
+        check(later.pluginScanSpinner.turning(), "SC-651: and turns it once it shows");
+    }
+    panel.cancelPluginScan.onClick();
+    check(cancels == 1, "SC-651: Cancel asks the scan to stop, once");
+    panel.showPage("Audio");
+    check(!panel.cancelPluginScan.isVisible() && !panel.pluginScanSpinner.isVisible() && panel.defaults.isEnabled(),
+          "another page shows no Cancel and keeps its Restore Defaults");
+    panel.showPage("Plug-Ins");
+    check(panel.cancelPluginScan.isVisible() && pluginRows(false) && !panel.defaults.isEnabled(),
+          "SC-651: back on Plug-Ins during the scan, its rows are still greyed");
+    panel.find("VST3");
+    check(pluginRows(false), "SC-651: a search during the scan lists the Plug-Ins rows greyed");
+    panel.showPage("Plug-Ins");
+    panel.setPluginScanning(false);
+    check(panel.rescanPlugins.isVisible() && !panel.cancelPluginScan.isVisible() &&
+              !panel.pluginScanSpinner.isVisible() && !panel.pluginScanSpinner.turning() && pluginRows(true) &&
+              panel.defaults.isEnabled(),
+          "SC-651: once the scan ends Rescan and the page's controls come back");
 }
 void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     settings::AppSettings settings(appdata::App::Daw, dir / "settings-availability.json");
@@ -45835,7 +46357,22 @@ int main(int argc, char **argv) {
                 check(meters.getPixelAt(x + 1, 30) == look::meterLevel &&
                           meters.getPixelAt(x + 6, 30) == look::display,
                       "a left-only signal lights the left meter column and leaves the right dark");
+                // SC-622: a group switched off still shows the level its tracks would give, in grey
+                // (Live 12); the strip's engine meter flags it.
+                fixed.off.store(true);
                 meterOfTwo = &fixed;
+                MixerStrip offRow(mixer);
+                offRow.setSize(400, 80);
+                offRow.bind(2);
+                juce::Image grey(juce::Image::ARGB, offRow.getWidth(), offRow.getHeight(), true,
+                                 juce::SoftwareImageType{});
+                {
+                    juce::Graphics g(grey);
+                    offRow.paint(g);
+                }
+                check(grey.getPixelAt(x + 1, 30) == look::mutedClip && offRow.peak(0) == .5f,
+                      "SC-622: a group switched off draws the level it would give in grey, not the meter's green");
+                fixed.off.store(false);
             }
             // A refresh finds the meter again (a track's strip arrives with the session's next sync,
             // after the row was bound): what the lookup now gives is drawn, five seconds on so the
@@ -47087,6 +47624,7 @@ int main(int argc, char **argv) {
     trace("recordingOptions", [&] { recordingOptions(commands, settings, temp.path()); });
     trace("agentSettingsAvailability", [&] { agentSettingsAvailability(temp.path()); });
     trace("settingsAvailabilityAndTestTone", [&] { settingsAvailabilityAndTestTone(temp.path()); });
+    trace("settingsPluginScan", [&] { settingsPluginScan(temp.path()); });
     trace("undoHistoryWindow", [&] { undoHistoryWindow(commands, temp.path()); });
     trace("undoHistoryKeptRedo", undoHistoryKeptRedo);
     trace("undoHistoryBudgetChoices", undoHistoryBudgetChoices);

@@ -77,8 +77,11 @@ enum class Issue {
     InvalidEndOfTrack,
     MissingEndOfTrack,
     DataAfterEndOfTrack,
-    ChunkSizeOverflow
+    ChunkSizeOverflow,
+    TooManyEvents
 };
+
+inline constexpr std::size_t kDefaultMaxEvents = 1u << 20;
 
 struct Error {
     Issue issue;
@@ -86,7 +89,8 @@ struct Error {
 };
 
 [[nodiscard]] std::string_view issueName(Issue issue) noexcept;
-[[nodiscard]] std::variant<File, Error> read(std::span<const std::uint8_t> bytes);
+[[nodiscard]] std::variant<File, Error> read(std::span<const std::uint8_t> bytes,
+                                             std::size_t maxEvents = kDefaultMaxEvents);
 [[nodiscard]] std::variant<Bytes, Error> write(const File &file);
 
 } // namespace adi::interchange::smf

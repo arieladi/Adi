@@ -5,6 +5,7 @@
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <string_view>
 namespace adi::audio { class DecodeCache; }
 namespace adi::media {
 struct AudioInfo {
@@ -54,6 +55,18 @@ std::filesystem::path projectFolder(const Store&);
 std::filesystem::path projectFolder(const SQLite::Database&);
 std::string pathUtf8(const std::filesystem::path&);
 std::filesystem::path pathFromUtf8(const std::string&);
+// Syntactic classification and project-scoped network/UNC checks for paths read
+// from a project file. Rejects foreign UNC/network/device/drive-relative paths
+// without touching the filesystem.
+bool isDevicePath(std::string_view raw) noexcept;
+bool isDriveRelativePath(std::string_view raw) noexcept;
+bool isUncPath(std::string_view raw) noexcept;
+bool hasParentComponent(std::string_view raw) noexcept;
+bool isAbsolutePathText(std::string_view raw, const std::filesystem::path& parsed) noexcept;
+bool isProjectNetworkLocation(const std::filesystem::path& folder) noexcept;
+bool pathAllowedFromProject(const std::filesystem::path& folder,
+                            const std::filesystem::path& candidate,
+                            std::string_view rawText, std::string& error);
 // Resolve by content, trying the relative location first. A distinct original
 // location can recover a link when moving the project changes the relative base.
 std::filesystem::path resolveMedia(const std::filesystem::path& folder,

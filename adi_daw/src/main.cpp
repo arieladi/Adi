@@ -289,6 +289,7 @@ int cmdPropose(const char* file, const char* changesetPath, bool doApply) {
     if (!doApply) {
         try {
             SQLite::Database peek(path.string(), SQLite::OPEN_READONLY);
+            detail::hardenProjectDatabase(peek);
             const int uv = peek.execAndGet("PRAGMA user_version").getInt();
             if (uv / 1000 == kSchemaMajor && uv % 1000 < kSchemaMinor) {
                 std::fprintf(stderr,

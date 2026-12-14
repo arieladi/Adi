@@ -120,11 +120,14 @@ bool validChannelData(View data) {
     return std::all_of(data.begin(), data.end(), [](std::uint8_t b) { return b < 0x80; });
 }
 
-std::variant<Track, Error> readTrack(Cursor input) {
+std::variant<Track, Error> readTrack(Cursor input, std::size_t &remaining) {
     Track track;
     std::uint64_t tick = 0;
     std::uint8_t running = 0;
     while (!input.empty()) {
+        if (remaining == 0)
+            return Error{Issue::TooManyEvents, input.offset()};
+        --remaining;
         const auto delta = readVlq(input);
         if (const auto *error = std::get_if<Error>(&delta))
             return *error;
@@ -258,14 +261,16 @@ std::string_view issueName(Issue issue) noexcept {
     case Issue::MissingEndOfTrack: return "missing end-of-track event";
     case Issue::DataAfterEndOfTrack: return "data after end-of-track event";
     case Issue::ChunkSizeOverflow: return "chunk size exceeds 32 bits";
+    case Issue::TooManyEvents: return "too many MIDI events";
     }
     return "unknown MIDI file issue";
 }
 
-std::variant<File, Error> read(View bytes) {
+std::variant<File, Error> read(View bytes, std::size_t maxEvents) {
     Cursor input{bytes};
     File file;
     std::size_t declaredTracks = 0, actualTracks = 0;
+    std::size_t remainingEvents = maxEvents;
     bool seenHeader = false;
     while (!input.empty()) {
         const auto chunkOffset = input.offset();
@@ -300,7 +305,9 @@ std::variant<File, Error> read(View bytes) {
         if (!seenHeader)
             return Error{Issue::MissingHeader, chunkOffset};
         if (id == trackId) {
-            auto parsed = readTrack(Cursor{*body, bodyOffset});
+            if (!validTrackCount(file.format, declaredTracks) || actualTracks >= declaredTracks)
+                return Error{Issue::TrackCountMismatch, 10};
+            auto parsed = readTrack(Cursor{*body, bodyOffset}, remainingEvents);
             if (const auto *error = std::get_if<Error>(&parsed))
                 return *error;
             file.chunks.emplace_back(std::get<Track>(std::move(parsed)));

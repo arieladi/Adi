@@ -134,7 +134,7 @@ const char* trackAudioTapLabel(engine::Tap tap) noexcept {
 OpRequest setTrackAudioInput(std::int64_t destination, std::optional<rows::TrackAudioInput> route) {
     OpRequest request;
     request.opType = opName;
-    request.label = "Set Audio From";
+    request.label = "Change \"Routing\"";
     request.targetKind = "track";
     request.targetId = destination;
     request.payload = {{"id", destination}};

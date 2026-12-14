@@ -574,6 +574,7 @@ class DeviceChainStrip final : public juce::Component,
     std::vector<std::unique_ptr<DevicePanelView>> panels;
 
   private:
+    bool showCompensatedLatency_ = true;
     struct OutputMeter;
     juce::Rectangle<int> outputMeterBounds(std::size_t gap) const noexcept;
     void frameOutputMeters();

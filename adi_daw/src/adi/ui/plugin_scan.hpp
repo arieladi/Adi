@@ -37,6 +37,7 @@ struct PluginScan {
     Phase phase = Phase::NotStarted;
     std::size_t candidates = 0; // the files and bundles the running scan probes; 0 until counted
     std::size_t completed = 0;  // of those, the ones probed so far
+    std::string format{}, current{}; // SC-651: the format ("VST3", "CLAP") and file stem probed now; empty unknown
     std::uint64_t listed = 0;   // counts each change of `listing`: a state with the same count lists the same
     PluginListing listing;      // what is listed: the last scan's, the previous list while one runs
     bool skipped = false;       // SC-327: Alt was held as ADI started, so the startup scan did not run
@@ -73,6 +74,14 @@ inline std::string pluginScanStatus(const PluginScan &scan) {
                " could not be scanned; the rest are listed.";
     return {};
 }
+// SC-651: the Status Bar's line names the plug-in being scanned, as Live 12's does ("Scanning plug-ins
+// (2/5): VST3: name"); the Browser's line counts the files only. With no name known, the count as before.
+inline std::string pluginScanStatusLine(const PluginScan &scan) {
+    if (scan.phase != PluginScan::Phase::Scanning || scan.current.empty() || scan.candidates == 0)
+        return pluginScanStatus(scan);
+    return "Scanning plug-ins (" + std::to_string(std::min(scan.completed + 1, scan.candidates)) + "/" +
+           std::to_string(scan.candidates) + "): " + scan.format + ": " + scan.current;
+}
 // SC-330: the scan's line in the Status Bar. The newest message wins: a scan that starts takes the bar
 // (a note said before it, such as the audio buffer's, gives way), and its progress then stands there
 // until another message is said; at its end the line goes, or says what went wrong. `next` takes the
@@ -87,7 +96,7 @@ class ScanStatusLine {
                 yielded_ = true;
                 return std::nullopt;
             }
-            line_ = pluginScanStatus(scan);
+            line_ = pluginScanStatusLine(scan);
             return line_;
         }
         yielded_ = false;
@@ -114,6 +123,7 @@ struct DiscoveryProgressRead {
     std::uint64_t job = 0;
     bool hasTotal = false;
     std::size_t completed = 0, total = 0;
+    std::string format{}, name{}; // the format and the file stem probed now; empty when not known
 };
 struct DiscoveryEnd {
     enum class Outcome { Published, Missing, Legacy, Failed, Cancelled, Stale };
@@ -204,15 +214,30 @@ class PluginCatalogueService {
             const auto p = port_.progress();
             if (p.job == job_) {
                 const auto total = p.hasTotal ? p.total : 0;
-                if (total != state_.candidates || p.completed != state_.completed) {
+                if (total != state_.candidates || p.completed != state_.completed || p.format != state_.format ||
+                    p.name != state_.current) {
                     state_.candidates = total;
                     state_.completed = p.completed;
+                    state_.format = p.format;
+                    state_.current = p.name;
                     changed();
                 }
             }
         }
         if (auto end = port_.adopt(job_))
             finish(*end);
+    }
+    // SC-651: the person's Cancel on the Settings' Plug-Ins page. The running job stops and is named as
+    // stopped; nothing queued behind it starts, and the opens waiting for it run. Unlike `stop`, a later
+    // request scans as usual.
+    void cancel() {
+        if (!running())
+            return;
+        pending_.reset();
+        quietCancel_ = false;
+        userCancel_ = true;
+        if (port_.cancel)
+            port_.cancel(job_);
     }
     // Quit: the running job is cancelled and nothing more starts; the loader's own teardown ends its
     // worker. Opens waiting for the job are dropped with it.
@@ -265,6 +290,8 @@ class PluginCatalogueService {
         state_.skipped = false; // a scan asked for later runs, and the line says so
         state_.phase = PluginScan::Phase::Scanning;
         state_.candidates = state_.completed = 0;
+        state_.format.clear();
+        state_.current.clear();
         changed();
     }
     void finish(const DiscoveryEnd &end) {
@@ -272,8 +299,10 @@ class PluginCatalogueService {
         const bool quiet = quietCancel_;
         quietCancel_ = false;
         using O = DiscoveryEnd::Outcome;
+        // A job the person cancelled is stopped, even one a folder change left stale: it does not run again.
+        const auto outcome = std::exchange(userCancel_, false) && end.outcome == O::Stale ? O::Cancelled : end.outcome;
         auto listing = port_.listing ? port_.listing() : state_.listing;
-        switch (end.outcome) {
+        switch (outcome) {
         case O::Published:
         case O::Missing: // nothing stored yet: what the catalogue holds, with no failure to name
         case O::Legacy:
@@ -295,7 +324,7 @@ class PluginCatalogueService {
             listing.complete = false;
             listing.failed = 0;
             if (listing.stopped.empty() || listing.stopped == "the scan did not finish")
-                listing.stopped = end.outcome == O::Cancelled ? std::string("the scan was stopped before it finished")
+                listing.stopped = outcome == O::Cancelled ? std::string("the scan was stopped before it finished")
                                   : end.error.empty()           ? std::string("the scan did not finish")
                                                                 : "the scan failed (" + end.error + ")";
             state_.listing = std::move(listing);
@@ -303,10 +332,12 @@ class PluginCatalogueService {
             break;
         }
         state_.candidates = state_.completed = 0;
+        state_.format.clear();
+        state_.current.clear();
         // Between jobs: the opens that waited run now, with no job beside them, before the next job
         // starts. A stale job's opens wait for its run on the new folders instead, and those of a job
         // stopped for a Refresh wait for that Refresh: the stopped job published nothing.
-        if (end.outcome != O::Stale && !(quiet && end.outcome == O::Cancelled))
+        if (outcome != O::Stale && !(quiet && outcome == O::Cancelled))
             runOpens();
         if (pending_ && !stopped_) {
             startQueued();
@@ -336,6 +367,7 @@ class PluginCatalogueService {
     DiscoveryMode mode_ = DiscoveryMode::Incremental;
     std::optional<DiscoveryMode> pending_;
     bool quietCancel_ = false;
+    bool userCancel_ = false; // SC-651: the running job was cancelled by the person
     bool stopped_ = false;
     std::vector<std::function<void()>> settled_;
     PluginScan state_;

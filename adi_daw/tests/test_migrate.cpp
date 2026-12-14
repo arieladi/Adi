@@ -318,18 +318,14 @@ void testFailureLeavesTheOldFile() {
 }
 
 void testProjectDefaultMigration() {
-    section("1.9 changes the default, preserving project values and extension indexes/triggers");
+    section("1.9 changes the default, preserving project values without executing untrusted triggers");
     adi::test::TempDirectory temp("migrate", "project-default");
     const auto p = buildOld(temp.path(), 8);
     {
         SQLite::Database db(media::pathUtf8(p), SQLite::OPEN_READWRITE);
         db.exec("UPDATE project SET sample_rate=96000, ppq=123456, length_ticks=700, "
                 "timecode_origin_ns=800, frame_rate_num=30000,frame_rate_den=1001,"
-                "render_bit_depth=16,author='Author',notes='Notes';"
-                "CREATE INDEX project_author ON project(author);"
-                "CREATE TABLE project_audit(n INTEGER);"
-                "CREATE TRIGGER project_insert AFTER INSERT ON project BEGIN "
-                "INSERT INTO project_audit VALUES(1); END;");
+                "render_bit_depth=16,author='Author',notes='Notes';");
     }
     StoreError error{};
     auto s = Store::open(p, error);
@@ -340,13 +336,22 @@ void testProjectDefaultMigration() {
         "AND sample_rate=96000 AND ppq=123456 AND length_ticks=700 AND timecode_origin_ns=800 "
         "AND frame_rate_num=30000 AND frame_rate_den=1001 AND render_bit_depth=16 "
         "AND author='Author' AND notes='Notes'").getInt() == 1, "every stored project value is preserved");
-    check(db.execAndGet("SELECT count(*) FROM sqlite_master WHERE name IN ('project_author','project_insert')").getInt() == 2 &&
-          db.execAndGet("SELECT count(*) FROM project_audit").getInt() == 0,
-          "extension indexes and triggers survive, without running an insert trigger during migration");
     db.exec("DELETE FROM project; INSERT INTO project(id,name) VALUES(1,'Again');");
-    check(db.execAndGet("SELECT sample_rate FROM project").getInt() == 44100 &&
-          db.execAndGet("SELECT count(*) FROM project_audit").getInt() == 1,
-          "an omitted rate really defaults to 44100 and the restored trigger works");
+    check(db.execAndGet("SELECT sample_rate FROM project").getInt() == 44100,
+          "an omitted rate really defaults to 44100");
+
+    // A 1.8 project carrying an untrusted trigger on project must be refused on open.
+    adi::test::TempDirectory trigTemp("migrate", "project-trigger");
+    const auto withTrig = buildOld(trigTemp.path(), 8);
+    {
+        SQLite::Database raw(media::pathUtf8(withTrig), SQLite::OPEN_READWRITE);
+        raw.exec("CREATE TABLE project_audit(n INTEGER);"
+                 "CREATE TRIGGER project_insert AFTER INSERT ON project BEGIN "
+                 "INSERT INTO project_audit VALUES(1); END;");
+    }
+    const auto before = readFile(withTrig);
+    check(!Store::open(withTrig, error) && error == StoreError::SchemaCorrupt && readFile(withTrig) == before,
+          "a 1.8 project with an untrusted trigger is refused untouched");
 }
 
 void testProjectMigrationRefusesDataLoss() {
@@ -821,6 +826,46 @@ void testFadeTablesInANewProject() {
           "and says it is schema 1.24");
 }
 
+void testUpgradeSafety() {
+    section("upgrade safety: never execute sqlite_master SQL, and check essential extensions before upgrading");
+    // 1. Direct minor-9 migration must not execute SQL stored in sqlite_master for project.
+    {
+        adi::test::TempDirectory temp("migrate", "no-master-sql");
+        const auto p = buildOld(temp.path(), 8);
+        SQLite::Database db(media::pathUtf8(p), SQLite::OPEN_READWRITE);
+        db.exec("CREATE INDEX project_custom_idx ON project(author);"
+                "CREATE TABLE marker_log(n INTEGER);"
+                "CREATE TRIGGER project_custom_trig AFTER INSERT ON project BEGIN "
+                "INSERT INTO marker_log VALUES(1); END;");
+        std::string err;
+        check(migrateToCurrent(db, 8, err), "direct minor-8 migration succeeds without executing master SQL");
+        check(db.execAndGet("SELECT count(*) FROM sqlite_master WHERE name IN "
+                            "('project_custom_idx','project_custom_trig')").getInt() == 0,
+              "migration rebuilds project from ADI's own schema instead of re-executing sqlite_master SQL");
+        check(db.execAndGet("SELECT count(*) FROM marker_log").getInt() == 0,
+              "untrusted trigger on project never ran");
+    }
+    // 2. Older minor with an unknown essential extension must not be upgraded on open.
+    {
+        adi::test::TempDirectory temp("migrate", "ext-before-upgrade");
+        const auto p = buildOld(temp.path(), 23);
+        {
+            SQLite::Database db(media::pathUtf8(p), SQLite::OPEN_READWRITE);
+            db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
+                    "VALUES('example.addon','future','essential',1099)");
+        }
+        const auto before = readFile(p);
+        StoreError error{};
+        auto s = Store::open(p, error);
+        check(s != nullptr && error == StoreError::Ok && s->readOnly() && !s->upgradedFromMinor() &&
+                  s->lastError().find("example.addon/future") != std::string::npos,
+              "older minor with unsupported essential extension opens read-only without upgrading");
+        s.reset();
+        check(userVersion(p) == 1023 && readFile(p) == before,
+              "the older minor file is byte-identical on disk");
+    }
+}
+
 int runAll() {
     std::printf("adi_migrate_tests -- ADR-0144, SPEC 11\n\n");
     testUpgradeEachMinor();
@@ -839,6 +884,7 @@ int runAll() {
     testReservedSessionSchema();
     testFadeMigration();
     testFadeTablesInANewProject();
+    testUpgradeSafety();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;
