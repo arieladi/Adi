@@ -248,7 +248,6 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
         // The interval resolver has already cleared every mask before this
         // owner adapter stages a single incoming image.
         edit::RowEdits rows(store.db());Description description;description.scope=scope;description.policy=options.policy;
-        std::vector<OpRequest> fades;
         for(const auto& original:resolved.originals) {
             if(original.relocated)continue;
             auto image=images.at(original.id);
@@ -279,8 +278,8 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
                     auto survivor=index==0?image:clip_edit::cloneImage(image,ids.next("clips"),ids,
                         clip_edit::ClonePurpose::SplitPiece);
                     detail::trimFrozenImage(survivor,begin,end,time,options.referenceRate);
-                    if(options.policy.edgeFades)detail::appendEdgeFades(fades,survivor.at("row"),span.begin!=original.original.begin,
-                                                                        span.end!=original.original.end,time,label);
+                    if(options.policy.edgeFades)detail::writeEdgeFades(survivor,span.begin!=original.original.begin,
+                                                                       span.end!=original.original.end,time);
                     const auto actual=interval(survivor,1,time);
                     // Checked native-clock conversion may leave a harmless gap.
                     // It must never put material back inside a cleared mask.
@@ -288,6 +287,9 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
                         throw std::runtime_error("placement cut intrudes into a cleared mask after native-clock conversion");
                     effect.after.push_back(state(survivor,base,time));
                     if(index==0)retain(rows,survivor);else clip_edit::createImage(rows,survivor);
+                    // A kept row's new fade drops its authored shape there, as clip.setFades would (SC-537).
+                    if(const auto& children=survivor.at("children");index==0 && options.policy.edgeFades && children.contains("clip_fade_shapes"))
+                        rows.set("clip_fade_shapes",original.id,children.at("clip_fade_shapes").empty()?std::nullopt:std::optional<Payload>(children.at("clip_fade_shapes")[0]));
                 }
             }
             description.effects.push_back(std::move(effect));
@@ -333,7 +335,6 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
             OpRequest request;request.opType="arranger.splice";request.payload={{"id",0},{"changes",changes}};
             request.label=label;request.targetKind="clip";result.requests.push_back(std::move(request));
         }
-        for(auto& fade:fades)result.requests.push_back(std::move(fade));
         result.ok=true;bindDescription(result,std::move(description));
     } catch(const std::exception& error) {result.ok=false;result.error=error.what();result.requests.clear();result.description.reset();}
     return result;

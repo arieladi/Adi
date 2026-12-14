@@ -541,7 +541,6 @@ void eraseRange(Store& store,edit::RowEdits& plan,CopyIds& ids,const RangeSelect
                 keepRight(image,cut);
                 plan.set("clips",id,image.at("row"));retainDetails(plan,image);
             }
-            // The pieces are measured here: Delete Time moves the right one onto a clock that matches this one.
             if(fades)edit_plan::detail::appendEdgeFades(*fades,image.at("row"),first>=begin,first<begin,time,"Delete Time");
         }
     }
@@ -1096,6 +1095,17 @@ void writeTimeEditLoop(SQLite::Database &db, edit::RowEdits &plan, CopyIds &ids,
     const auto id = loop.rowId ? *loop.rowId : ids.next("extensions");
     plan.set("extensions", id, arranger_loop::makeLoopRow(db, id, region));
 }
+// SC-537: each new edge's fade, measured again where its piece finally lies, on the tempo map the edit leaves.
+void appendPlannedFades(SQLite::Database& db,edit::RowEdits& plan,const std::vector<OpRequest>& fades,std::vector<OpRequest>& requests) {
+    engine::TempoMap tempo;SQLite::Statement points(db,"SELECT id FROM tempo_map");
+    while(points.executeStep())if(const auto point=plan.current("tempo_map",points.getColumn(0).getInt64()))
+        tempo.events.push_back({detail::signedInteger(point->at("pos_ticks")),point->at("bpm").get<double>(),
+            static_cast<int>(detail::signedInteger(point->at("curve"))),point->at("tension").is_null()?0.0:point->at("tension").get<double>()});
+    std::ranges::sort(tempo.events,{},&engine::TempoEvent::posTicks);
+    const edit::TimeMap time(std::move(tempo));
+    for(const auto& fade:fades)if(const auto row=plan.current("clips",fade.targetId.value()))
+        edit_plan::detail::appendEdgeFades(requests,*row,fade.payload.contains("in"),fade.payload.contains("out"),time,fade.label.c_str());
+}
 
 PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t ticks,double referenceRate,
                               std::optional<std::int64_t> exactNanos,bool keepMeterAtStart=false,bool edgeFades=false) {
@@ -1129,7 +1139,6 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
             } else {
                 auto right=splitImage(store,image,ids.next("clips"),{base,at},time,referenceRate,ids);
                 if(edgeFades) {
-                    // Measured at the cut: past it the new clock is this one, moved by the inserted time.
                     edit_plan::detail::appendEdgeFades(fades,image.at("row"),false,true,time,"Insert Silence");
                     edit_plan::detail::appendEdgeFades(fades,right.at("row"),true,false,time,"Insert Silence");
                 }
@@ -1180,7 +1189,7 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
             writeTimeEditLoop(db, plan, ids, *loop, region);
         }
         packet(store,result,"arranger.splice","Insert Silence",0,plan);
-        for(auto& fade:fades)result.requests.push_back(std::move(fade));
+        appendPlannedFades(db,plan,fades,result.requests);
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -1322,7 +1331,7 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
             disableLoop = removed;
         }
         packet(store,result,"arranger.splice","Delete Time",0,plan);
-        for(auto& fade:fades)result.requests.push_back(std::move(fade));
+        appendPlannedFades(db,plan,fades,result.requests);
         if (disableLoop) {
             // Keep the existing positive brace and disable the switch only on the original edit.
             OpRequest disable;
@@ -1341,7 +1350,7 @@ enum class RangeCapture { Clipboard, Move };
 RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double referenceRate,ClipLaneScope scope,
                         std::optional<std::int64_t> lane={},std::span<const std::int64_t> selectedClips={},
                         bool copyClipEnvelopes=false,RangeCapture purpose=RangeCapture::Clipboard,
-                        const edit::TimeMap* compClock=nullptr,bool edgeFades=false) {
+                        const edit::TimeMap* compClock=nullptr) {
     RangeCopy result;result.selection=selection;result.clearsRange=selectedClips.empty();
     try {
         validRange(selection);validRate(referenceRate);Read read(store.db());
@@ -1380,7 +1389,7 @@ RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double refe
                 const bool cutOut=result.clearsRange && last>end;
                 if(cutIn)image=splitImage(store,image,ids.next("clips"),{base,begin},time,referenceRate,ids);
                 if(cutOut)(void)splitImage(store,image,ids.next("clips"),{base,end},time,referenceRate,ids);
-                if(edgeFades)edit_plan::detail::writeEdgeFades(image,cutIn,cutOut,time);
+                image["cutIn"]=cutIn;image["cutOut"]=cutOut; // SC-537: a paste may fade these edges where they land
                 image["row"][position]=detail::signedInteger(image.at("row").at(position))-begin;
                 if(copyClipEnvelopes)
                     result.clipEnvelopes.push_back(edit::copyAutomationMaterial(store,time,selection.tracks[track],
@@ -1407,8 +1416,7 @@ RangeCopy copyRange(Store& store,const RangeSelection& selection,const edit_plan
     RangeCopy result;
     try {
         Read read(store.db());
-        result=copyRangeImpl(store,selection,options.referenceRate,ClipLaneScope::MainLane,{},{},false,
-                             RangeCapture::Clipboard,nullptr,options.policy.edgeFades);
+        result=copyRangeImpl(store,selection,options.referenceRate,ClipLaneScope::MainLane);
         if(result.ok && options.policy.automationFollowsClips) {
             const edit::TimeMap time(store.db());
             captureRangeEnvelopes(store,result,time,options.referenceRate);
@@ -1770,6 +1778,7 @@ PreparedEdit prepareRangePlacement(Store& store,const RangeCopy& copy,const std:
             auto& row=image["row"];const auto native=static_cast<int>(detail::signedInteger(row.at("time_base")));
             const char* position=native==0?"pos_ticks":"pos_ns";
             row[position]=edit::addTime(coordinate(at,native,time),detail::signedInteger(row.at(position)));
+            if(options.policy.edgeFades)edit_plan::detail::writeEdgeFades(image,original.value("cutIn",false),original.value("cutOut",false),time);
             const auto first=detail::signedInteger(row.at(position));
             const auto last=edit::addTime(first,detail::signedInteger(row.at(native==0?"length_ticks":"length_ns")));
             scopeBegin=std::min(scopeBegin,coordinate({native,first},1,time));
@@ -1803,7 +1812,7 @@ PreparedEdit prepareMoveRange(Store& store,const RangeSelection& selection,TimeP
         const edit::TimeMap time(store.db());
         if(coordinate(at,selection.begin.base,time)!=selection.begin.value) {
             auto copy=copyRangeImpl(store,selection,options.referenceRate,ClipLaneScope::MainLane,{}, {},
-                                    false,RangeCapture::Move,nullptr,options.policy.edgeFades);
+                                    false,RangeCapture::Move);
             if(!copy.ok)throw std::runtime_error(copy.error);
             if(!copy.images.empty()) {
                 if(options.policy.automationFollowsClips)
@@ -1826,7 +1835,7 @@ PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane
         const RangeSelection selection{{track}, begin, end};
         const edit::TimeMap clock(store.db(),edit::TimeMap::Prelude::Playback);
         const auto copy = copyRangeImpl(store,selection,referenceRate,ClipLaneScope::OneTake,lane,{},false,
-                                       RangeCapture::Clipboard,&clock,edgeFades);
+                                       RangeCapture::Clipboard,&clock);
         if (!copy.ok)
             throw std::runtime_error(copy.error);
         if (copy.images.empty())

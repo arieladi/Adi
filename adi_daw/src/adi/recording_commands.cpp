@@ -1415,7 +1415,7 @@ void addPunchOverlaps(Store& store, clip_edit::PreparedEdit& placement, const ed
     if (edges.empty()) return;
     const auto model = rows::readModel(store);
     const edit::TimeMap time(store.db());
-    if (placement.requests.empty() || placement.requests.front().opType != "arranger.splice")
+    if (placement.requests.size() != 1 || placement.requests.front().opType != "arranger.splice")
         throw std::runtime_error("unexpected recording placement for a punch transition");
     auto& changes = placement.requests.front().payload.at("changes");
     std::vector<OpRequest> fades;
@@ -1820,6 +1820,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         std::vector<std::vector<RecordedPiece>> main(ids.size());Payload previous=Payload::array();
         edit_plan::Options placement{static_cast<double>(recorded.sampleRate),{}};
         placement.policy.automationFollowsClips=false; // Audio recording does not rewrite authored automation.
+        placement.policy.edgeFades=edgeFades; // the clips a pass cuts, in its own Undo
         for(std::size_t pass=0;pass<passes.size();++pass) {
             // Each track's pass as it was heard: the round-trip correction reads the file later.
             std::vector<std::optional<engine::RecordedPass>> heard(ids.size());
@@ -1867,7 +1868,9 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                     }
                     RecordedPiece take{wanted.clip,captured->timelineStartSample,captured->timelineEndSample,captured->sourceStartFrame,name};
                     edit::RowEdits takeRows(store.db());
-                    clip_edit::createImage(takeRows,recordedImage(store,tempo,take,trackId,mediaByTrack[track],recorded.sampleRate,laneId));
+                    auto takeImage=recordedImage(store,tempo,take,trackId,mediaByTrack[track],recorded.sampleRate,laneId);
+                    if(edgeFades)edit_plan::detail::writeEdgeFades(takeImage,true,true,placementClock);
+                    clip_edit::createImage(takeRows,takeImage);
                     OpRequest clip;clip.opType="clip.duplicate";clip.payload={{"id",wanted.clip},{"changes",takeRows.changes()}};
                     clip.targetKind="clip";clip.targetId=wanted.clip;result.requests.push_back(std::move(clip));
                     take.id=allocated.next("clips");replaceRecordedSpan(main[track],std::move(take),allocated);

@@ -1718,8 +1718,35 @@ void edgeFadesOnRecordedPasses() {
         check(prepared.ok && recording::commit(*f.store,prepared).ok &&
               db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL AND fade_in_ticks BETWEEN 46126 AND 46127 "
                             "AND fade_out_ticks BETWEEN 46126 AND 46127 AND fade_in_curve=4 AND fade_out_curve=4").getInt()==1 &&
-              db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NOT NULL AND fade_in_ticks+fade_out_ticks=0").getInt()==1,
-              "SC-537: a loop pass's main-lane copy gets the fade; its raw take stays as recorded");
+              db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NOT NULL AND fade_in_ticks BETWEEN 46126 AND 46127 "
+                            "AND fade_out_ticks BETWEEN 46126 AND 46127 AND fade_in_curve=4").getInt()==1,
+              "SC-537: a loop pass's main-lane copy and its take-lane clip get the fade");
+    }
+    {
+        // Two loop passes inside an existing clip: its pieces, both takes and a chosen take are faded.
+        Fixture f;
+        auto& db=f.store->db();
+        const auto old=f.capture(false,Precision::Float32,false,1600,{},0);
+        const std::array<recording::ClipIds,1> oldIds{{{7,8,"Around"}}};
+        auto original=recording::prepareCommit(*f.store,old,oldIds);
+        if(!recording::commit(*f.store,original).ok) throw std::runtime_error("cannot land the clip to loop over");
+        const auto recorded=f.capture(false,Precision::Float32,true,896,{},512,false,audio::WavFormat::Float32,960);
+        auto prepared=recording::prepareLoopCommit(*f.store,recorded,loopIds(recorded),{},{},true);
+        if(!prepared.ok)std::printf("loop over a clip: %s\n",prepared.error.c_str());
+        const auto count=[&](const std::string& where) {
+            return db.execAndGet("SELECT count(*) FROM clips WHERE "+where).getInt();
+        };
+        const std::string inFade="fade_in_ticks BETWEEN 46126 AND 46127 AND fade_in_curve=4";
+        const std::string outFade="fade_out_ticks BETWEEN 46126 AND 46127 AND fade_out_curve=4";
+        check(prepared.ok && recording::commit(*f.store,prepared).ok &&
+              count("id=7 AND fade_in_ticks=0 AND "+outFade)==1 && count("name='Around' AND id<>7 AND fade_out_ticks=0 AND "+inFade)==1,
+              "SC-537: a loop pass gives the clip it cuts the fade on both new edges");
+        check(count("lane_id IS NOT NULL AND "+inFade+" AND "+outFade)==2,"SC-537: each take-lane pass gets the fade");
+        const auto chosen=clip_edit::prepareChooseTake(*f.store,db.execAndGet("SELECT min(id) FROM clips WHERE lane_id IS NOT NULL").getInt64(),
+                                                       48000,true);
+        check(chosen.ok && clip_edit::commitPrepared(*f.store,chosen).ok &&
+              count("lane_id IS NULL AND name='Take 1' AND "+inFade+" AND "+outFade)==1,
+              "SC-537: Choose Take puts the whole pass down with its fades");
     }
 }
 

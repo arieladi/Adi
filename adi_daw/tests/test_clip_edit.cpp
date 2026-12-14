@@ -9,6 +9,7 @@
 #include "adi/controller_maps.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/edit_rows.hpp"
+#include "adi/edit_time.hpp"
 #include "adi/fade_commands.hpp"
 #include "adi/blob.hpp"
 #include "adi/digest.hpp"
@@ -859,10 +860,30 @@ void edgeFadesOnSplit() {
     }
     {
         Project p;auto& db=p.store->db();
+        const engine::FadeShape authored{{0,0,0},{0.4,0.7,0},{1,1,0}};
+        check(p.fade({{"id",9},{"out",{{"ticks",500},{"shape",clip_fade_shapes::payload(authored)}}}}),"an authored fade out to trim away");
         const auto erased=clip_edit::prepareDeleteRange(*p.store,{{21},{0,q/2},{0,q}},on);
         check(erased.ok && clip_edit::commitPrepared(*p.store,erased).ok &&
               value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND length_ticks=2882880 AND fade_out_ticks=46127 AND fade_out_curve=4")==2,
               "SC-537: a range Delete leaves the 4 ms fade on each survivor's new edge");
+        check(clip_fade_shapes::read(db,9)[1].empty(),"the trimmed clip's new fade out has no authored shape");
+    }
+    {
+        // A ramp from 60 to 180 BPM over bars 1-8: Delete Time and Insert Silence move its end point.
+        for(const bool insert:{false,true}) {
+            Project p;auto& db=p.store->db();
+            db.exec("DELETE FROM tempo_map;INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,60,1),(184504320,180,0);"
+                    "UPDATE clips SET length_ticks=161441280 WHERE id=7");
+            const auto edited=insert?clip_edit::prepareInsertSilence(*p.store,4*q,4*q,on):clip_edit::prepareDeleteTime(*p.store,4*q,24*q,on);
+            check(edited.ok && clip_edit::commitPrepared(*p.store,edited).ok,"a time edit inside a tempo ramp");
+            const edit::TimeMap after(db);
+            const auto right=insert?8*q:4*q;
+            const auto fadeIn=after.ticks(after.nanos(right)+4'000'000)-right,fadeOut=4*q-after.ticks(after.nanos(4*q)-4'000'000);
+            check(value(db,"SELECT fade_out_ticks FROM clips WHERE id=7")==fadeOut &&
+                  value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks="+std::to_string(right)+
+                           " AND fade_in_ticks="+std::to_string(fadeIn))==1,
+                  "SC-537: each piece's fade is 4 ms on the tempo map the edit leaves");
+        }
     }
     {
         Project p;auto& db=p.store->db();
@@ -903,25 +924,37 @@ void edgeFadesOnNewClips() {
               "with the switch off a copied piece keeps its bare cut");
         const auto copied=clip_edit::copyRange(*p.store,tail,on);
         check(copied.ok && copied.images.size()==1,"the switch on still copies the piece");
-        const auto& row=copied.images.at(0).at("row");
-        const auto& clocks=copied.images.at(0).at("children").at("clip_playback_details").at(0);
-        check(row.at("fade_in_ticks")==46126 && row.at("fade_in_curve")==4 && row.at("fade_out_ticks")==500 &&
-              clocks.at("in_begin_ns").is_null() && !clocks.at("out_begin_ns").is_null() &&
-              clocks.at("in_tension").is_null() && clocks.at("out_tension")==0.5,
-              "SC-537: a copied piece takes the 4 ms S-curve on its cut edge only");
-        const auto pasted=clip_edit::preparePasteRange(*p.store,copied,{21},{0,2*q},on);
+        const auto off=clip_edit::preparePasteRange(*p.store,copied,{21},{0,2*q},edit_plan::Options{});
+        check(off.ok && clip_edit::commitPrepared(*p.store,off).ok &&
+              value(db,"SELECT fade_in_ticks FROM clips WHERE pos_ticks=11531520")==0 && History(*p.store).undo().ok,
+              "SC-537: a paste with the switch off writes no fade, wherever the copy was made");
+        const auto pasted=clip_edit::preparePasteRange(*p.store,bare,{21},{0,2*q},on);
         check(pasted.ok && clip_edit::commitPrepared(*p.store,pasted).ok &&
               value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=11531520 AND fade_in_ticks=46126 "
                        "AND fade_in_curve=4 AND fade_out_ticks=500")==1,
-              "SC-537: the pasted pieces keep that fade");
+              "SC-537: a paste with the switch on gives the piece's cut edge the 4 ms S-curve");
         const auto pastedId=value(db,"SELECT coalesce(max(id),0) FROM clips WHERE pos_ticks=11531520");
-        check(clip_fade_shapes::read(db,pastedId)[0].empty() && clip_fade_shapes::read(db,pastedId)[1]==authored,
-              "the cut edge loses the authored shape; the outer edge keeps it");
+        check(clip_fade_shapes::read(db,pastedId)[0].empty() && clip_fade_shapes::read(db,pastedId)[1]==authored &&
+              value(db,"SELECT count(*) FROM clip_playback_details WHERE clip_id="+std::to_string(pastedId)+
+                       " AND in_begin_ns IS NULL AND out_begin_ns IS NOT NULL AND in_tension IS NULL AND out_tension=0.5")==1,
+              "the cut edge loses the authored shape, clock and tension; the outer edge keeps them");
         const auto moved=clip_edit::prepareMoveRange(*p.store,{{21},{0,q/4},{0,q/2}},{0,3*q},on);
         check(moved.ok && clip_edit::commitPrepared(*p.store,moved).ok &&
               value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=17297280 AND fade_in_ticks=46126 "
                        "AND fade_out_ticks=46127 AND fade_in_curve=4 AND fade_out_curve=4")==1,
               "SC-537: a moved time selection's pieces get the fade on both cut edges");
+    }
+    {
+        // 120 BPM up to bar 3, 60 BPM after it: the moved piece's fades are 4 ms where it lands.
+        Project p;auto& db=p.store->db();
+        db.exec("DELETE FROM clips WHERE id<>7;UPDATE clips SET length_ticks=23063040 WHERE id=7;"
+                "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(46126080,60);"
+                "INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(70,'edge-tempo',48000,48000);"
+                "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,70,48000)");
+        const auto moved=clip_edit::prepareMoveRange(*p.store,{{21},{0,q},{0,2*q}},{0,10*q},on);
+        check(moved.ok && clip_edit::commitPrepared(*p.store,moved).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE pos_ticks=57657600 AND fade_in_ticks=23063 AND fade_out_ticks BETWEEN 23063 AND 23064")==1,
+              "SC-537: a piece moved onto another tempo gets 4 ms fades measured there");
     }
     {
         Project p;auto& db=p.store->db();
