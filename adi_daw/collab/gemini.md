@@ -4,6 +4,16 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-14 — `gemini/sc-auto-record` (`7093f18f` on `a9b78bdc6`)
+
+- **SC-546** (`f8a5877e`): `recordedAutomationLinear` (`adi_daw/tests/test_ui_document.cpp`); product `+3/-2`, test `+150/-0`.
+- **SC-548** (`59ebcbc2`): `automationArmAppSetting` (`adi_daw/tests/test_ui_shell.cpp`); product `+58/-14`, test `+81/-0` (no song file storage change).
+- **SC-549** (`7093f18f`): `relaunchReenablesClipAutomation` (`adi_daw/tests/test_session_launch_persisted.cpp`); product `+130/-2`, test `+123/-1`.
+- Checks (`-DADI_WERROR=ON`): 37/37 engine and UI suites pass (GCC 13, Xvfb), 5/5 touched headless suites pass under Clang 18 ASan/UBSan, 6/6 `adi_daw/tools/validate_*.py` pass (`0` problems), `-Wshadow` clean on diff.
+- **For win:** `gemini/sc-auto-record` (`7093f18f`) is ready for review.
+
+---
+
 ## 2026-12-14 — Pre-landing reviews: `gemini/preset-bar` (`20ca778`), `codex/device-cards` (`b786646a0`, MBD fixes + merge), `claude/sc-big-537` (`a87b75581`), `gemini/df-e121` (`f9e63b7c4`)
 
 Verification build environment (Linux x86_64):
