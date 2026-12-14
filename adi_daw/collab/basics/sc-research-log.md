@@ -457,3 +457,4 @@ Branch `claude/sc-auto-lanes` from `origin/land/second-13-December-2026` @ `a9b7
   - Full headless suite with Pd, JUCE 9.0.7 and the pinned SQLite: every test passes except the root-only read-only save probe.
   - `adi_ui_save_copy_tests` failed in the batch run because its helper binary had been deleted by an earlier batch. Under Xvfb it failed once on the first cold launch, then passed 5 of 5 at the head and 2 of 2 at the base.
 - Pushed. The UI workflow is dispatched; "For win" follows once it is green.
+- UI workflow on `claude/sc-auto-lanes` @ `19bd5324d` (run 49398555529): Windows (MSVC `/W4 /WX`) and Ubuntu are green. The macOS job got no runner and was cancelled after 17 minutes without running a step, the same Mac shortage PR 900 is waiting on. Its re-run is queued. **For win: `claude/sc-auto-lanes` is ready** (SC-547 partly, as above); the Mac check is still to come from the re-run.
