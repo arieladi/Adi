@@ -20,6 +20,7 @@
 #include "builtin_cards/sampler.hpp"
 #include "builtin_cards/chord_comb.hpp"
 #include "builtin_cards/color_cab.hpp"
+#include "builtin_cards/reverb.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -63,7 +64,7 @@ std::string_view numericId(int index) noexcept {
 }
 const Profile *profileFor(std::string_view uid) noexcept {
     static constexpr std::array profiles{&eq, &multibandDynamics, &utility, &overdrive, &redux, &echo, &hybridReverb, &chorusEnsemble,
-        &phaserFlanger, &shifter, &resonators, &vocoder, &shaper, &oneShot, &sampler, &chordComb, &colorCab};
+        &phaserFlanger, &shifter, &resonators, &vocoder, &shaper, &oneShot, &sampler, &chordComb, &reverb, &colorCab};
     const auto found = std::find_if(profiles.begin(), profiles.end(), [&](const auto *item) { return item->uid == uid; });
     return found != profiles.end() ? *found : nullptr;
 }
@@ -698,6 +699,7 @@ bool DevicePanelView::paintBuiltinCard(juce::Graphics &graphics) {
             if (card.profile->snapshotCurve(*data, snapshot.get(), values)) paintCurve(graphics, graph, values, curveTint);
         } else if (card.profile->curve) render(card.profile->curve, curveTint);
         if (card.profile->secondCurve) render(card.profile->secondCurve, cardBlue);
+        if (card.profile == &builtin_card::reverb) builtin_card::reverb_card::paint(graphics, graph, *data);
         if (card.profile == &builtin_card::vocoder) {
             builtin_card::paintVocoderBands(graphics, graph, *data, card.reading != nullptr);
         } else if (card.profile->handles) {

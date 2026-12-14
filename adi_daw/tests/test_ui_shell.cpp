@@ -29443,6 +29443,53 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
 }
 void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
+    const auto cardLayout = [](const builtin_card::Profile &profile, const DevicePanelData &data,
+                               builtin_card::Selection selection, int parameterCount) {
+        std::vector<builtin_card::Area> placed;
+        std::vector<std::string_view> parameters;
+        for (const auto &slot : profile.face.controls) {
+            const auto id = profile.resolve ? profile.resolve(slot.id, data, selection) : slot.id;
+            if (id.empty()) continue;
+            const auto area = slot.area;
+            check(std::find(parameters.begin(), parameters.end(), id) == parameters.end() &&
+                      std::stoi(std::string(id)) >= 1 && std::stoi(std::string(id)) <= parameterCount,
+                  "device card binds each visible slot to a distinct parameter in the patch");
+            check(area.x >= 0 && area.y >= 0 && area.w > 0 && area.h > 0 &&
+                      area.x + area.w <= 1000 && area.y + area.h <= 1000 &&
+                      std::none_of(placed.begin(), placed.end(), [&](auto p) {
+                          return p.x < area.x + area.w && p.x + p.w > area.x &&
+                                 p.y < area.y + area.h && p.y + p.h > area.y;
+                      }), "device card controls fit without overlap");
+            placed.push_back(area);
+            parameters.push_back(id);
+        }
+        return parameters.size();
+    };
+    const auto *reverb = builtin_card::profileFor("org.adidaw.builtin.reverb");
+    check(reverb && reverb->handles && reverb->dragValue && cardLayout(*reverb, {}, {}, 32) == 32,
+          "Reverb places every patch parameter on its card");
+    if (reverb && reverb->handles && reverb->dragValue) {
+        DevicePanelData data;
+        std::array<builtin_card::Handle, 4> points{};
+        for (int i = 1; i <= 32; ++i)
+            data.records.push_back({.id=std::to_string(i), .name={}, .playing=.65, .text={}});
+        data.records[23].playing = 0.;
+        check(reverb->handles(data, {}, points) == 4 && points[0].xParameter == "2" &&
+              points[0].yParameter == "4" && points[1].xParameter == "7" && points[1].yParameter == "6" &&
+              points[2].xParameter == "13" && points[3].xParameter == "10",
+              "Reverb exposes input, Spin, low and high shelf gestures");
+        for (const auto &point : points)
+            check(std::abs(reverb->dragValue(point.xParameter, data, {}, point.x) - .65) < 1.e-5 &&
+                  std::abs(reverb->dragValue(point.yParameter, data, {}, point.y) - .65) < 1.e-5,
+                  "Reverb dragging in each subgraph inverts the displayed axes");
+        data.records[23].playing = 1.;
+        check(reverb->handles(data, {}, points) == 2, "Freeze with Flat bypasses both shelves");
+        data.records[3].name = "HighCut";
+        check(reverb->handles(data, {}, points) == 3 && points[0].xParameter == "2" &&
+              points[1].xParameter == "4" && points[0].yParameter.empty() && points[1].yParameter.empty() &&
+              std::abs(reverb->dragValue("4", data, {}, points[1].x) - .65) < 1.e-5,
+              "v1 Reverb keeps its two independent frequency lanes");
+    }
     const auto *resonators = builtin_card::profileFor("org.adidaw.builtin.resonators");
     DevicePanelData notes;
     notes.records = {{.id = "8", .name = "Note", .playing = 1., .text = {}},
