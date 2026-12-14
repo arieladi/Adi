@@ -59,7 +59,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     static std::unique_ptr<ProjectDocument> open(const std::filesystem::path &, bool create,
                                                  engine::DeviceLoader, std::string &error,
                                                  const RecordingDefaults *defaults = nullptr,
-                                                 const std::filesystem::path &templatePath = {});
+                                                 const std::filesystem::path &templatePath = {},
+                                                 bool initialAutomationArmed = true);
     // A candidate remains private until its graph and view agree. Advance and
     // destroy this job on the document owner, between message loop turns.
     class OpenJob {
@@ -76,13 +77,14 @@ class ProjectDocument final : public engine::BlockProcessor {
       private:
         friend class ProjectDocument;
         OpenJob(std::filesystem::path, bool, engine::DeviceLoader, const RecordingDefaults *,
-                std::filesystem::path templatePath);
+                std::filesystem::path templatePath, bool initialAutomationArmed);
         void prepare();
         void fail(std::string reason);
 
         std::filesystem::path path_;
         std::filesystem::path templatePath_;
         bool create_;
+        bool automationArmed_ = true;
         engine::DeviceLoader loader_;
         std::optional<RecordingDefaults> defaults_;
         std::unique_ptr<ProjectDocument> document_;
@@ -95,7 +97,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     };
     static std::unique_ptr<OpenJob> startOpen(const std::filesystem::path &, bool create, engine::DeviceLoader,
                                               const RecordingDefaults *defaults = nullptr,
-                                              const std::filesystem::path &templatePath = {});
+                                              const std::filesystem::path &templatePath = {},
+                                              bool initialAutomationArmed = true);
     struct HistoryReload {
         std::unique_ptr<ProjectDocument> document;
         std::string error;

@@ -31532,6 +31532,86 @@ void automationArm(AppCommands &commands, const std::filesystem::path &dir) {
           "Automation Arm remains unavailable without a session");
     document->release();
 }
+void automationArmAppSetting(const std::filesystem::path &dir) {
+    const auto settingsFile = dir / "sc548-settings.json";
+    const auto songA = dir / "sc548-a.adi";
+    const auto songB = dir / "sc548-b.adi";
+    const auto songSessionStateCount = [](ProjectDocument &doc) {
+        return doc.store().db().execAndGet("SELECT count(*) FROM session_state").getInt();
+    };
+    {
+        settings::AppSettings settings(appdata::App::Daw, settingsFile);
+        AppCommands commands(settings);
+        std::string error;
+        auto docA = ProjectDocument::open(songA, true, {}, error, nullptr, {}, commands.automationArmed());
+        check(docA != nullptr, "SC-548: open first song");
+        if (!docA)
+            return;
+        AdiRootComponent root(docA->view(), docA->ops(), docA->mailbox(), commands, docA->views(),
+                              docA->sessionState(), "sc548-a");
+        root.automationArmed = [&] { return docA->automationArmed(); };
+        root.armAutomation = [&](bool armed) { docA->setAutomationArmed(armed); };
+        root.setSize(1440, 900);
+        root.frame();
+        check(docA->automationArmed() && root.transport.automationArm.getToggleState(),
+              "SC-548: Automation Arm starts on by default");
+        const auto headBefore = OpJournal(docA->store()).headSeq();
+        const auto stateBefore = songSessionStateCount(*docA);
+        root.transport.automationArm.onClick();
+        root.frame();
+        check(!docA->automationArmed() && !root.transport.automationArm.getToggleState(),
+              "SC-548: clicking Automation Arm turns it off");
+        check(OpJournal(docA->store()).headSeq() == headBefore && songSessionStateCount(*docA) == stateBefore,
+              "SC-548: toggling Automation Arm writes nothing into the song");
+        const auto *entry = settings::find(settings::kAutomationArmedKey);
+        check(entry != nullptr && entry->scope == settings::Scope::App && entry->page.empty() &&
+                  settings::search("Automation Arm").empty(),
+              "SC-548: Automation Arm is an internal app setting with no extra Settings row");
+        check(!commands.automationArmed() && settings.get(settings::kAutomationArmedKey) == false,
+              "SC-548: turning Automation Arm off persists to application settings");
+
+        // Opening another song in the same running app keeps Automation Arm off.
+        auto docB = ProjectDocument::open(songB, true, {}, error, nullptr, {}, commands.automationArmed());
+        check(docB != nullptr, "SC-548: open second song");
+        if (docB) {
+            check(!docB->automationArmed() && !docB->session().automationArmed(),
+                  "SC-548: opening another song keeps Automation Arm off");
+            docB->release();
+        }
+        docA->release();
+    }
+    {
+        // Simulated restart: fresh AppSettings and AppCommands read the same settings.json.
+        settings::AppSettings restarted(appdata::App::Daw, settingsFile);
+        AppCommands commands(restarted);
+        check(!commands.automationArmed() && restarted.get(settings::kAutomationArmedKey) == false,
+              "SC-548: Automation Arm stays off after restart");
+        std::string error;
+        auto docA = ProjectDocument::open(songA, false, {}, error, nullptr, {}, commands.automationArmed());
+        check(docA != nullptr, "SC-548: reopen first song after restart");
+        if (!docA)
+            return;
+        AdiRootComponent root(docA->view(), docA->ops(), docA->mailbox(), commands, docA->views(),
+                              docA->sessionState(), "sc548-restart");
+        root.automationArmed = [&] { return docA->automationArmed(); };
+        root.armAutomation = [&](bool armed) { docA->setAutomationArmed(armed); };
+        root.setSize(1440, 900);
+        root.frame();
+        check(!docA->automationArmed() && !root.transport.automationArm.getToggleState(),
+              "SC-548: reopened song shows Automation Arm off after restart");
+        root.transport.automationArm.onClick();
+        root.frame();
+        check(docA->automationArmed() && root.transport.automationArm.getToggleState(),
+              "SC-548: turning Automation Arm back on updates the button and session");
+        docA->release();
+    }
+    {
+        settings::AppSettings restartedAgain(appdata::App::Daw, settingsFile);
+        AppCommands commands(restartedAgain);
+        check(commands.automationArmed() && restartedAgain.get(settings::kAutomationArmedKey) == true,
+              "SC-548: Automation Arm stays on after a second restart");
+    }
+}
 void deviceAutomationPlayback(AppCommands &commands, const std::filesystem::path &dir) {
     constexpr auto utilityUid = "org.adidaw.builtin.utility";
     constexpr auto gain = "11";
@@ -48278,6 +48358,7 @@ int main(int argc, char **argv) {
     trace("chordCombInfo", [&] { chordCombInfo(commands, temp.path()); });
     trace("pluginConfigureTouches", [&] { pluginConfigureTouches(commands, temp.path()); });
     trace("automationArm", [&] { automationArm(commands, temp.path()); });
+    trace("automationArmAppSetting", [&] { automationArmAppSetting(temp.path()); });
     trace("deviceAutomationPlayback", [&] { deviceAutomationPlayback(commands, temp.path()); });
     trace("armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
     trace("routingChooserMenus", [&] { routingChooserMenus(commands, temp.path()); });

@@ -686,9 +686,10 @@ ProjectDocument::~ProjectDocument() {
 std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::path &path,
                                                        bool create, engine::DeviceLoader loader,
                                                        std::string &error, const RecordingDefaults *defaults,
-                                                       const std::filesystem::path &templatePath) {
+                                                       const std::filesystem::path &templatePath,
+                                                       bool initialAutomationArmed) {
     try {
-        auto job = startOpen(path, create, std::move(loader), defaults, templatePath);
+        auto job = startOpen(path, create, std::move(loader), defaults, templatePath, initialAutomationArmed);
         while (job->phase() != OpenJob::Phase::ready && job->phase() != OpenJob::Phase::failed)
             job->advance();
         error = job->error();
@@ -700,8 +701,10 @@ std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::pa
 }
 
 ProjectDocument::OpenJob::OpenJob(std::filesystem::path path, bool create, engine::DeviceLoader loader,
-                                 const RecordingDefaults *defaults, std::filesystem::path templatePath)
-    : path_(std::move(path)), templatePath_(std::move(templatePath)), create_(create), loader_(std::move(loader)) {
+                                 const RecordingDefaults *defaults, std::filesystem::path templatePath,
+                                 bool initialAutomationArmed)
+    : path_(std::move(path)), templatePath_(std::move(templatePath)), create_(create),
+      automationArmed_(initialAutomationArmed), loader_(std::move(loader)) {
     if (defaults) defaults_ = *defaults;
 }
 
@@ -710,8 +713,10 @@ ProjectDocument::OpenJob::~OpenJob() = default;
 std::unique_ptr<ProjectDocument::OpenJob> ProjectDocument::startOpen(const std::filesystem::path &path,
                                                                     bool create, engine::DeviceLoader loader,
                                                                     const RecordingDefaults *defaults,
-                                                                    const std::filesystem::path &templatePath) {
-    return std::unique_ptr<OpenJob>(new OpenJob(path, create, std::move(loader), defaults, templatePath));
+                                                                    const std::filesystem::path &templatePath,
+                                                                    bool initialAutomationArmed) {
+    return std::unique_ptr<OpenJob>(
+        new OpenJob(path, create, std::move(loader), defaults, templatePath, initialAutomationArmed));
 }
 
 ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRestoreTarget target,
@@ -769,7 +774,7 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
     updateDailyHistory();
     const auto opening = store_->openingHistory();
     const auto reopen = [&](std::string& error) {
-        auto document = open(store_->path(), false, renderLoader_, error);
+        auto document = open(store_->path(), false, renderLoader_, error, nullptr, {}, automationArmed());
         if (document && opening)
             document->store_->retainOpeningHistory(opening->seq);
         return document;
@@ -858,6 +863,7 @@ void ProjectDocument::OpenJob::prepare() {
     }
     engine::SessionSpec spec;
     spec.sampleRate = doc.view_.current()->sampleRate;
+    spec.automationArmed = automationArmed_;
     doc.renderLoader_ = loader_;
     // A template attempt gets its own loader copy so a fallback can use the original.
     if (!doc.session_.beginLoad(*doc.store_, templateIdentity_ ? loader_ : std::move(loader_), spec)) {

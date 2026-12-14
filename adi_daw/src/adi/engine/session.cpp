@@ -2831,6 +2831,7 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
         if(!registered.ok()) {error_=registered.message;return false;}
     }
     spec_ = spec;
+    automationArmed_ = spec_.automationArmed;
     transport_.setPlaybackBlocker(!borrowedSnapshot && spec.performanceState && !spec.exporting && !spec.offline
                                       ? render::heavyJobBlocksPlayback : nullptr);
     graph_.setPrecision(spec_.precision);   // ADR-0207 d2
