@@ -331,3 +331,93 @@ Each row appears once. Branch results below report the last recorded run before 
 ### Win's answers of 14 December, and what follows
 - SC-537: finish the Time commands on `claude/sc-big-537`, about 350 lines in all. The crossfade question is settled by ADR-0273 d7: a split leaves two separate fades meeting at the cut, as built. LIVE-REFERENCE.md stays as it is. SC-610 stays parked until a new Live reading. SC-562, SC-607 and SC-628 get an ADR proposal each in this log before any code.
 - SC-537, Time commands — plan. Live: with the switch on, Cut Time, Paste Time, Duplicate Time and a range paste that inserts time give every new audio edge the 4 ms S-curve, like Delete Time and Insert Silence. ADI: `prepareCutTime`, `preparePasteTime`, `prepareDuplicateTime` and `preparePasteRange(..., insertTime)` take only a rate, so their cuts stay bare. Change: a trailing `bool edgeFades=false` on each; Cut Time goes through the policy form of Delete Time; Paste Time and the insert-time paste fade the clips `prepareInsertion` cuts and the pasted pieces' marked cut edges, measured with `appendPlannedFades` after the edit; `ui_shell`'s `timeCommand` passes `capturePolicy(...)`. Files: `clip_commands.{hpp,cpp}`, `ui_shell.cpp`; tests in `test_clip_edit.cpp` and the window suite. Expected size: about 45 product lines (branch about 350). Risk: Paste Time's merge of two prepared edits (mergePrepared) must keep the fade ops in order and in one Undo; with the switch off nothing may change.
+
+### ADR proposals for SC-562, SC-607 and SC-628 (14 December) — For win
+Drafted read-only against main `ff98a3dc0`. A skeptic checked each draft against the code and the format rules (11, 12 and 14 problems found), and each was revised after that. Each proposal uses Live 12's behaviour as the design and the smallest format change that carries it. All three would take the next free ADR number (0286 by RESERVATIONS.md:50), so they would be 0286, 0287 and 0288 in the order win reserves them. Nothing is coded.
+
+#### SC-562 — Record Quantization's nine choices
+- **Why it needs an ADR:** today's grids are a CHECK on a shipped table: `track_recording_options.record_grid IN ('1/4','1/8','1/16','1/32')` (schema.sql:261). Widening it changes existing DDL (ADR-0144 d3; validate_schema check 9). It would also break older builds: their `trackRecordingGridTicks` gives 0 for an unknown token, so Rec-Q would silently stop working.
+- **Stored, in minor 1.32 (the next free one; 1.25–1.31 are reserved):** one new STRICT table `track_record_quantize_triplets(track_id PRIMARY KEY REFERENCES track_recording_options(track_id) ON DELETE CASCADE, grid CHECK IN ('1/8T','1/8+1/8T','1/16T','1/16+1/16T'))`, with no trigger.
+  - `record_grid` always keeps the straight base ('1/8' or '1/16'), so its CHECK is untouched.
+  - The effective choice is: Off if record_enabled=0; otherwise the triplet row when its base matches record_grid; otherwise record_grid. A row whose base does not match is ignored.
+  - `track.setRecordQuantize` gains an optional `triplets: "only"|"with"`, and its inverse gains the row. It is still one op and one Undo step.
+  - No essential marker: Rec-Q acts only when a take lands, never on playback (the Auto Fades precedent, SPEC.md:1785).
+  - The Settings list `record.quantize` grows to the nine values, default still 1/16. It is the settings file, not the song.
+- **An older song on load:** unchanged. 1/4, 1/8, 1/16 and 1/32 stay themselves, off stays Free, and a missing options row stays 1/16 on. No value maps to a triplet choice and no note moves. A writable open adds the empty table; a read-only open sees it as empty.
+- **A build without the change, with a newer song:** it opens read-write, as SPEC §11 says for any newer minor, and keeps the unknown table. It degrades only Rec-Q: a 1/8T or 1/8+1/8T track records at straight 1/8 there, and 1/16T or 1/16+1/16T at straight 1/16. Playback and export are identical. Headless `apply` refuses, as for any newer minor.
+  - Limits written into the ADR: a stale row comes back if that build moves the grid away and back, or turns Rec-Q off and on. An older build's Undo of a triplet-only step does nothing to the row.
+- **Tests (failing first):**
+  - adi_track_recording_tests: nineChoices, tripletRefusals, tripletToStraight, retainOnToggle, staleTripletIgnored, olderUndoSimulated, tripletFollowsTrack, defaults.
+  - adi_migrate_tests: an older file upgrades to the same values plus an empty table.
+  - adi_recording_commands_tests: notes land on the triplet and union positions.
+  - adi_ui_document_tests: a linear take and a loop pass on triplet grids.
+  - adi_settings_tests: the nine values.
+  - Window suite: the Rec-Q menu shows Free plus eight grids, one Undo step each.
+  - Guards: validate_schema check 9, Play-Q still Off plus four, and the newer-minor tests.
+- **Size:** about 300–400 product lines, about 300 test lines.
+- **Ordering:** 1.32 lands only after 1.25–1.31, which need frozen history files. If it must land sooner, renumbering it 1.26 is win's call, and 1.25 is the director's because of ADR-0278 d9.
+- **Open (a Live reading):**
+  - What "1/8 + 1/8T" does to a played note. The ADR adopts ADI's Clip View rule: the nearest line of the union of the straight and triplet grids, with an exact tie going to the later line.
+  - Live's exact menu labels.
+
+#### SC-607 — Utility's Channel Mode order
+- **State on main:** the "disabled" half is done. Width and Mid/Side grey out in Left and Right (ef6d3322f, b88d41d7b). Only the order is wrong: Utility.pd declares Left, Right, Swap, Stereo, default 3.
+- **Why it needs an ADR:** every stored value is a position from 0 to 1 over that list: plugin_params, the device state, automation and clip envelopes, macro ranges, ops and presets. The reorder is a permutation (0→0, 1→2, 2→3, 3→1), so rewriting stored values cannot keep a ramp or a macro range sounding the same. Rewriting them also breaks SPEC.md:1666 and ADR-0144 d5.
+- **Stored, with no schema minor and no DDL:** a per-device parameter version, using the mechanism main already has for Auto Filter's Slope (`BuiltinInfo::parameterVersion`, 62eda69c6).
+  - A new Utility ref gets `plugin_refs.version = '2'` and Live's order: Left 0, Stereo 1/3, Right 2/3, Swap 1, default Stereo.
+  - A ref with version '1' or '' stays v1. The host keeps the old list for it and remaps at the DSP.
+  - The state carries `parameterVersion`.
+  - One essential project marker, `org.adidaw.builtin.utility/parameter_version`, is written and removed inside the existing pluginRef.register op and its inverse, in the `extensions` table. Its min_reader is 0, accepted by name. That departs from SPEC §9.1 rule 4 and is recorded, because no schema version can interpret it.
+- **An older song on load:** the file is untouched. Its Utilities keep the old list and sound exactly as before, including lanes, macros, envelopes, Undo and replay.
+  - Presets carry over by their version. A v1 preset loaded into a v2 Utility is converted (Stereo stays Stereo), and the reverse too. Preset files are never rewritten.
+- **A build without the change, with a newer song:** a song that holds a v2 Utility ref carries the marker. Older builds open it read-only and refuse to play or render it, naming the marker. Headless `apply` refuses.
+  - The reason: without the marker, an older build reads the v2 default Stereo (position 1/3, real value 1) as Right. Every default Utility would silently play only the right channel.
+- **Decisions for win:**
+  - D1 — marker or no marker. Recommended: a marker. Auto Filter and Reverb v2 shipped without one.
+  - D2 — new Utilities in an older song (or a template) that already has a v1 ref stay v1, unlike Live. That is because a song holds one ref per device type. Alternative: bump an unused v1 ref to v2 on insert, about 30 more lines.
+  - D3 — the marker lasts as long as the ref, that is the life of the song, even after the last Utility is deleted.
+- **Tests (failing first):**
+  - adi_utility_tests: the new codes and default, and a sweep giving Left, Stereo, Right, Swap.
+  - adi_utility_pd_tests: the declaration and default.
+  - adi_builtin_devices_tests: v2 text and default; '' read as v1; presets converted both ways; insert, Undo and Redo writing and removing one marker; a reused v1 ref writing none; a new utilityReopen with distinct L and R.
+  - adi_store_tests: the marker accepted, an unknown sibling refused.
+  - adi_ui_document_tests: preset and default-preset conversion, templates holding v1 or v2.
+  - Guards: v1 sound unchanged, and a 1.24 song byte-identical.
+- **Size:** about 110–130 product lines, about 200–250 test lines.
+- **Also for win, outside this row:**
+  - upgradeBuiltinRanges (store.cpp:293-363) rewrites rows at open with no ADR.
+  - Auto Filter and Reverb v2 have no marker.
+  - A '' version is read inconsistently: builtin_host.cpp:293/301/637 against store.cpp:302.
+
+#### SC-628 — Audio To as Live's (Ext. Out, no No Output)
+- **Stored:** no new minor. The change folds into the staged, unreleased 1.31 (`docs/format/pending/track-routing-1.31.sql`). Its step was never switched on, so no real file holds `track_outputs`. Because 1.31 is staged, not frozen, ADR-0144 d3 does not apply.
+  - `track_outputs.mode` CHECK becomes `IN ('sends_only','ext_out')`.
+  - A new nullable `output_ref` holds `ext:stereo:L` or `ext:mono:N`: 1-based physical channels, the same grammar Ext. In already uses in `tracks.input_ref`. Two CHECKs: the ref is set exactly for ext_out, and it is well formed.
+  - The staged essential marker is renamed `audio_routes` → `audio_io` (still min_reader 1031). That way the dev builds that know the old key treat every new 1.31 song as unknown. No triggers.
+  - NoOutput leaves the enum, the readers, the plan's send-dropping branch and the menu. Normal stays "no row". Configure... stores nothing. Sends keep feeding returns under Ext. Out (open question).
+  - SPEC §6.7 gets a stated exception: a track's hardware audio output lives in track_outputs, not in routing. Legacy audio track→hw_out routing rows stay outside the plan, so older songs do not change sound.
+- **What a stored No Output becomes:** no song holds one. No production path can write track_outputs (the step is off), so no conversion is written. A hand-made fixture with one would load as Normal and report a problem. The earlier idea, "Main with the track deactivated", is dropped.
+  - An older song (1.30 or older; every real song is 1.24 or older) upgrades to empty tables plus the marker, and every track's Audio To and sound are exactly as before.
+- **A build without the change, with a newer song:** every older build, including today's main, finds the unknown essential `audio_io`, opens the song read-only, and refuses to play or render it (SPEC §9.1 rule 3).
+  - Degrading would be wrong audio: the old reader would drop `ext_out` and send the track to Main.
+  - A later minor that adds a mode must rebuild the table under its own ADR.
+- **Ext. Out channels:** a stored pair the device or Output Config lacks (including above 64) is kept, shown greyed, and the track is silent, not sent to Main. That is the Ext. In and hardware-endpoint rule.
+  - Mono refs are valid in the format, so SC-615 needs no minor for tracks. Until SC-615 builds the L+R sum at −6 dB, the op refuses them and the menu lists only enabled stereo pairs.
+- **Tests (failing first):**
+  - validate_schema [9e]: the new CHECKs, the marker and the cascade.
+  - adi_plan_tests: Ext. Out drops the main edge and keeps the send.
+  - adi_session_tests: Ext. Out in the Undo sequence. A new testTrackExternalOutput: the tone on 3/4 and nothing on Main, an even pair, an absent pair silent and kept, mono refused, Undo back to the saved route.
+  - adi_track_delete_tests: duplicate, delete and reopen; the older-reader problem names audio_io.
+  - adi_store_tests: audio_io read-write; the retired key read-only.
+  - Window suite: Audio To in Live's order with no No Output, the Ext. Out pair list, the label, and one Undo step.
+  - adi_render_queue_tests: an Ext. Out track refused offline, by ADI's existing hardware-audio rule.
+- **Size:** about 850–1,000 lines with tests, about 45% of them tests. The engine's per-track hardware output is the largest part, about 150–220.
+- **Bookkeeping:** 1.31 belongs to the routing seat (RESERVATIONS.md:33), so win and that seat record the scope change.
+- **Open (Live readings):**
+  - A stored Ext. Out pair the device lacks: greyed and kept, and silent?
+  - Output Config splitting or joining a pair.
+  - Whether sends still feed returns under Ext. Out.
+  - Export with a track on Ext. Out.
+  - What Configure... opens.
+  - Whether Ext. Out counts as a custom destination that grouping keeps.
+  - For SC-615: whether the mono sum is ×0.5 or exactly −6 dB.
