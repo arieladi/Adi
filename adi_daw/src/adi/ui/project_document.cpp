@@ -421,8 +421,12 @@ struct ProjectDocument::SaveJob {
     StoreFileSave file;
     mutable std::mutex progressMutex;
     StoreSaveProgress progress;
+    struct RetirementResult {
+        std::string warning;
+        std::function<bool()> remainingCleanup;
+    };
     std::future<StoreFileResult> copy;
-    std::future<std::string> retirement;
+    std::future<RetirementResult> retirement;
 
     SaveJob(std::filesystem::path output, SaveKind operation, bool recording, StoreFileCollision collisionMode,
             const media::FileIdentity *confirmedTarget, bool keepUndo)
@@ -1154,13 +1158,17 @@ void ProjectDocument::advanceSave() {
         error_.clear();
         job.phase = Phase::succeeded;
     };
-    const auto finishRetirement = [&](std::string warning) {
-        if (job.kind == SaveKind::firstSave && job.readersSwitched)
-            store_->finishUntitledSave();
+    const auto finishRetirement = [&](SaveJob::RetirementResult retired) {
+        if (job.kind == SaveKind::firstSave && job.readersSwitched) {
+            if (retired.remainingCleanup)
+                store_->restoreUntitledCleanup(std::move(retired.remainingCleanup));
+            else
+                store_->finishUntitledSave();
+        }
         warning_ = std::move(job.adoptionWarning);
-        if (!warning.empty()) {
+        if (!retired.warning.empty()) {
             if (!warning_.empty()) warning_ += ' ';
-            warning_ += warning;
+            warning_ += retired.warning;
         }
         finish();
     };
@@ -1281,9 +1289,20 @@ void ProjectDocument::advanceSave() {
         job.phase = Phase::finishing;
         job.readersSwitched = followSaveAs(adopted, job.keptTake);
         job.adoptionWarning = std::move(warning_);
-        const auto retire = [file = &job.file, source = waveformSource_, oldPath = std::move(oldPath)] {
+        auto untitledCleanup = job.kind == SaveKind::firstSave && job.readersSwitched
+            ? store_->takeUntitledCleanup()
+            : std::function<bool()>{};
+        auto retire = [file = &job.file, source = waveformSource_, oldPath = std::move(oldPath),
+                       cleanup = std::move(untitledCleanup)]() mutable -> SaveJob::RetirementResult {
             source->waitForReader(oldPath);
-            return file->closeReplacedProject();
+            auto warning = file->closeReplacedProject();
+            if (cleanup) {
+                try {
+                    if (cleanup())
+                        cleanup = {};
+                } catch (...) {}
+            }
+            return {std::move(warning), std::move(cleanup)};
         };
         try {
             job.retirement = std::async(std::launch::async, retire);
@@ -1292,7 +1311,7 @@ void ProjectDocument::advanceSave() {
         }
     } catch (const std::exception &error) {
         if (job.phase == Phase::finishing) {
-            finishRetirement(std::string("Saved, but could not close the old project: ") + error.what());
+            finishRetirement({std::string("Saved, but could not close the old project: ") + error.what(), {}});
         } else {
             failCopy(error.what());
         }

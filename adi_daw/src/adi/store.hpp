@@ -391,6 +391,8 @@ private:
         std::unique_ptr<Store>& retired, const StoreFileSave* pending = nullptr);
     StoreFileResult saveAsImpl(const std::filesystem::path&,StoreFileCollision,StoreSaveKind,
                                const media::FileIdentity* expectedTarget);
+    [[nodiscard]] std::function<bool()> takeUntitledCleanup() noexcept;
+    void restoreUntitledCleanup(std::function<bool()>) noexcept;
     std::function<bool()> untitledCleanup_;
     bool untitledCleanupReady_=false;
     bool applySessionPragmas();

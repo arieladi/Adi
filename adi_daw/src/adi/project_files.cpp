@@ -32,6 +32,7 @@
 #include <set>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace adi {
@@ -117,15 +118,17 @@ bool localPath(const fs::path& relative) {
 }
 std::string collectionNameKey(const fs::path& filename);
 struct UntitledMedia {
-    struct Reuse { media::FileRevision source, target; };
+    struct Reuse { media::FileRevision source, target; std::string hash; };
     struct Move {
         std::optional<media::FileIdentity> identity;
         fs::path destination;
         std::optional<Reuse> reused;
+        std::string hash;
     };
     struct Publication {
         fs::path path;
         std::optional<media::FileIdentity> identity;
+        std::string digest;
     };
     fs::path staged, canonicalSource, targetFolder;
     bool privateFolder;
@@ -159,11 +162,11 @@ struct UntitledMedia {
         const auto sourceRevision=media::readFileRevision(source,error);
         if(!targetRevision || targetRevision->identity!=previous->second || !sourceRevision ||
            sourceRevision->size!=targetRevision->size)return {};
-        const auto sourceHash=media::blake3File(source), targetHash=media::blake3File(target);
+        const auto sourceHash=media::blake3FileNoBlock(source), targetHash=media::blake3FileNoBlock(target);
         if(!sourceHash || !targetHash || sourceHash.hex!=targetHash.hex ||
            media::readFileRevision(source,error)!=sourceRevision ||
            media::readFileRevision(target,error)!=targetRevision)return {};
-        return Reuse{*sourceRevision,*targetRevision};
+        return Reuse{*sourceRevision,*targetRevision,sourceHash.hex};
     }
     Move& reserveDestination(const fs::path& relative,const fs::path& source) {
         if(const auto found=sources.find(relative);found!=sources.end())return found->second;
@@ -186,7 +189,7 @@ struct UntitledMedia {
                 candidate=relative.parent_path()/name;
             }
         }
-        return sources.emplace(relative,Move{std::nullopt,std::move(candidate),reused}).first->second;
+        return sources.emplace(relative,Move{std::nullopt,std::move(candidate),std::move(reused),{}}).first->second;
     }
     void stage(const fs::path& source,Move& move) {
         if(move.identity)return;
@@ -197,16 +200,18 @@ struct UntitledMedia {
             if(media::readFileRevision(source,identityError)!=move.reused->source)
                 throw std::runtime_error("project media changed during first-save retry");
             move.identity=move.reused->source.identity;
+            move.hash=move.reused->hash;
             return;
         }
         const auto copy=staged/move.destination;
         fs::create_directories(copy.parent_path());
         fs::copy_file(source,copy);
-        const auto originalHash=media::blake3File(source),copiedHash=media::blake3File(copy);
+        const auto originalHash=media::blake3FileNoBlock(source),copiedHash=media::blake3FileNoBlock(copy);
         if(!originalHash || !copiedHash || originalHash.hex!=copiedHash.hex ||
            media::readFileIdentity(source,identityError)!=identity)
             throw std::runtime_error("project media changed during first save: "+media::pathUtf8(source));
         move.identity=identity;
+        move.hash=originalHash.hex;
     }
     bool relocate(Payload& paths,const fs::path& oldFolder,const fs::path& primary) {
         const auto relative=primary.lexically_relative(oldFolder);
@@ -237,13 +242,16 @@ struct UntitledMedia {
                 continue;
             }
             makeDirectory(destination.parent_path());
-            published.push_back({destination,{}});
-            const auto result=media::publishFile(staged/move.destination,destination);
+            published.push_back({destination,{},{}});
+            media::PublishHooks hooks;
+            hooks.digest=move.hash;
+            const auto result=media::publishFile(staged/move.destination,destination,hooks);
             if(result.status!=media::PublishStatus::published){
                 published.pop_back();
                 throw std::runtime_error("publish project media: "+result.error);
             }
             published.back().identity=result.identity;
+            published.back().digest=result.digest;
             durable=durable && result.durabilityConfirmed;
         }
         for (const auto &directory : createdDirectories)
@@ -254,8 +262,14 @@ struct UntitledMedia {
         // This save owns the paths it published and the directories it
         // created. Exclude a file that has been replaced in the meantime.
         if(keepPublished)return;
-        for(const auto& file:published)
+        for(const auto& file:published) {
+#if defined(_WIN32)
             if(file.identity)(void)media::removePublishedFile(file.path,*file.identity);
+#else
+            if(file.identity && !file.digest.empty())
+                (void)media::removePublishedFile(file.path,*file.identity,file.digest);
+#endif
+        }
         for(auto at=createdDirectories.rbegin();at!=createdDirectories.rend();++at){
             std::error_code ec;
             fs::remove(*at,ec);
@@ -616,10 +630,13 @@ fs::path publishCollectedMedia(const fs::path& directory, const fs::path& stage,
             fs::copy_file(source, staged);
             if (!matches(staged)) throw std::runtime_error("hash mismatch or unreadable media: " + media::pathUtf8(source));
         }
-        owned.files.push_back({target, {}});
-        const auto result = media::publishFile(staged, target, {}, media::PublishPolicy::VerifiedCopyFallback);
+        owned.files.push_back({target, {}, {}});
+        media::PublishHooks hooks;
+        hooks.digest = hash;
+        const auto result = media::publishFile(staged, target, hooks, media::PublishPolicy::VerifiedCopyFallback);
         if (result.status == media::PublishStatus::published) {
             owned.files.back().identity = result.identity;
+            owned.files.back().digest = result.digest;
             names.emplace(key, target);
             return target;
         }
@@ -635,8 +652,13 @@ fs::path publishCollectedMedia(const fs::path& directory, const fs::path& stage,
 }
 }
 struct Store::CopyState : StoreFileResult {
+    struct OriginalMedia {
+        media::FileIdentity identity;
+        std::string digest;
+    };
     std::optional<media::FileIdentity> identity;
-    std::map<fs::path,media::FileIdentity> originalMedia;
+    std::string digest;
+    std::map<fs::path,OriginalMedia> originalMedia;
     // Owned media that a later attempt can reuse while this copy remains playable.
     std::map<fs::path,media::FileIdentity> publishedMedia;
     bool durable=false;
@@ -799,6 +821,10 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
                !previous->retryTargetRevision || previous->target!=state->target ||
                previous->kind!=kind || !previous->owner.sameConnection(owner))
                 throw std::runtime_error("the previous save cannot be retried here");
+#if !defined(_WIN32)
+            if(previous->copy->digest.empty())
+                throw std::runtime_error("the previous save cannot be retried here");
+#endif
             state->previousCopy=previous->copy;
             state->retryTargetRevision=previous->retryTargetRevision;
         }
@@ -1649,10 +1675,18 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
         if (progress) progress({StoreSavePhase::publishing});
         checkSaveCancellation(stop);
         media::PublishResult result;
+#if !defined(_WIN32)
+        const bool captureCopyDigest = pending && (kind == StoreSaveKind::saveAs || kind == StoreSaveKind::firstSave);
+#else
+        constexpr bool captureCopyDigest = false;
+#endif
         if(collision==StoreFileCollision::ReplaceConfirmed){
             bool mediaPublished=false;
             media::ReplaceHooks hooks;
             hooks.rename = rename;
+            hooks.stop = stop;
+            hooks.captureDigest = captureCopyDigest;
+            if (previous) hooks.expectedDigest = previous->digest;
             hooks.validateTarget=[&](const fs::path& destination){
                 auto error=projectDestinationReady(destination);
                 if(!error && previous && media::readFileRevision(destination,error)!=pending->data_->retryTargetRevision)
@@ -1669,7 +1703,10 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
         }else{
             if(projectDestinationReady(target))return {false,"destination acquired unrecovered SQLite sidecars",{}};
             if(mediaToMove)mediaToMove->publish();
-            result=media::publishFile(staged,target,{},media::PublishPolicy::AtomicOnly);
+            media::PublishHooks hooks;
+            hooks.stop = stop;
+            hooks.captureDigest = captureCopyDigest;
+            result=media::publishFile(staged,target,hooks,media::PublishPolicy::AtomicOnly);
         }
         if(result.status!=media::PublishStatus::published)return {false,"publish project: "+result.error,{}};
         if(mediaToMove)mediaToMove->keepPublished=true;
@@ -1677,13 +1714,14 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
         warning=joinedWarning(std::move(warning),result.warning);
         if(!result.durabilityConfirmed && result.warning.empty())warning=joinedWarning(std::move(warning),"file published; durability could not be confirmed");
         CopyState copied{true,{},std::move(warning),result.identity};
+        copied.digest=std::move(result.digest);
         copied.durable=result.durabilityConfirmed && (!mediaToMove || mediaToMove->durable);
         if(firstSave && targetFolder.has_relative_path() &&
            media::syncPublishedDirectory(targetFolder.parent_path()))
             copied.durable=false;
         if(mediaToMove && privateFolder)
             for(const auto& [relative,move]:mediaToMove->sources)
-                if(move.identity)copied.originalMedia.emplace(relative,*move.identity);
+                if(move.identity)copied.originalMedia.emplace(relative,CopyState::OriginalMedia{*move.identity,move.hash});
         if(mediaToMove) {
             for(const auto& file:mediaToMove->published)
                 if(file.identity)copied.publishedMedia.emplace(file.path,*file.identity);
@@ -1748,22 +1786,18 @@ StoreFileResult Store::adoptFileSave(StoreFileSave& job) {
 
 StoreFileResult Store::switchToCopy(const fs::path& output, const CopyState& copied,
     gesture::detail::NavigationPermit& permit, std::unique_ptr<Store>& retired, const StoreFileSave* pending) {
-    StoreError error{};
-    auto replacement=Store::open(fs::absolute(output),error);
-    if(!replacement || error!=StoreError::Ok || replacement->readOnly())
-        return {false,"copy saved but could not switch projects: "+std::string(toString(error)),{}};
-    if(!copied.identity || !replacement->fileLease_ || replacement->fileLease_->identity()!=*copied.identity)
-        return {false,"copy saved but destination changed before switching",copied.warning};
     StoreFileResult saved{true, {}, copied.warning};
+    std::unique_ptr<Store> replacement;
     std::unique_ptr<SQLite::Database> admission;
     std::optional<SQLite::Transaction> writerGate;
     std::function<bool()> cleanup;
     try {
-        detail::prepareAppliedReplacement(*replacement,*this);
         if (pending) {
             const auto& source = *pending->data_;
             // Refuse a competing writer immediately without changing the
-            // active Store's normal busy timeout or transaction state.
+            // active Store's normal busy timeout or transaction state, and
+            // check the source before opening the copy so a stale copy keeps
+            // its published bytes and digest intact for RetryOwnCopy.
             if (!readOnly_) {
                 admission = std::make_unique<SQLite::Database>(media::pathUtf8(source.sourcePath), SQLite::OPEN_READWRITE, 0);
                 writerGate.emplace(*admission, SQLite::TransactionBehavior::IMMEDIATE);
@@ -1774,9 +1808,16 @@ StoreFileResult Store::switchToCopy(const fs::path& output, const CopyState& cop
                 !stamp || source.stamp != *stamp || !fileLease_ ||
                 fileLease_->identity() != source.sourceIdentity || !pathHasIdentity(source.sourcePath, source.sourceIdentity))
                 return {false, kSourceChangedBeforeSwitch, copied.warning};
-            if (!pathHasIdentity(output, *copied.identity))
-                return {false, "copy saved but destination changed before switching", copied.warning};
         }
+        StoreError error{};
+        replacement=Store::open(fs::absolute(output),error);
+        if(!replacement || error!=StoreError::Ok || replacement->readOnly())
+            return {false,"copy saved but could not switch projects: "+std::string(toString(error)),{}};
+        if(!copied.identity || !replacement->fileLease_ || replacement->fileLease_->identity()!=*copied.identity)
+            return {false,"copy saved but destination changed before switching",copied.warning};
+        detail::prepareAppliedReplacement(*replacement,*this);
+        if (pending && !pathHasIdentity(output, *copied.identity))
+            return {false, "copy saved but destination changed before switching", copied.warning};
         auto sourceLease = pending && pending->data_->kind == StoreSaveKind::firstSave && copied.durable
             ? fileLease_ : nullptr;
         if(sourceLease) {
@@ -1801,15 +1842,25 @@ StoreFileResult Store::switchToCopy(const fs::path& output, const CopyState& cop
                 }
                 for(auto file=files.begin();file!=files.end();) {
                     const auto path=oldFolder/file->first;
+                    cleanupError.clear();
 #if defined(_WIN32)
-                    cleanupError=media::removePublishedFile(path,file->second);
+                    cleanupError=media::removePublishedFile(path,file->second.identity);
 #else
                     // Linux and macOS only remove owned recordings in the app-created Untitled folder.
-                    if(privateFolder && media::readFileIdentity(path,cleanupError)==file->second)fs::remove(path,cleanupError);
+                    if(privateFolder)
+                        cleanupError=media::removePublishedFile(path,file->second.identity,file->second.digest);
 #endif
+                    if(cleanupError==std::errc::state_not_recoverable) {
+                        // A different file, link or special file occupies this name now:
+                        // keep it untouched and do not re-check it on future ticks.
+                        file=files.erase(file);
+                        continue;
+                    }
                     if(cleanupError && cleanupError!=std::errc::no_such_file_or_directory){++file;continue;}
-                    for(auto parent=path.parent_path();parent!=oldFolder;parent=parent.parent_path()){
-                        if(!fs::remove(parent,cleanupError) || cleanupError)break;
+                    if(privateFolder) {
+                        for(auto parent=path.parent_path();parent!=oldFolder;parent=parent.parent_path()){
+                            if(!fs::remove(parent,cleanupError) || cleanupError)break;
+                        }
                     }
                     file=files.erase(file);
                 }
@@ -1840,6 +1891,13 @@ StoreFileResult Store::switchToCopy(const fs::path& output, const CopyState& cop
     // The separate writer gate rolls back before the retired handle can be
     // sent to a cleanup worker.
     return saved;
+}
+std::function<bool()> Store::takeUntitledCleanup() noexcept {
+    return std::exchange(untitledCleanup_, {});
+}
+void Store::restoreUntitledCleanup(std::function<bool()> cleanup) noexcept {
+    untitledCleanupReady_ = true;
+    if (!untitledCleanup_) untitledCleanup_ = std::move(cleanup);
 }
 void Store::finishUntitledSave() noexcept {
     untitledCleanupReady_=true;

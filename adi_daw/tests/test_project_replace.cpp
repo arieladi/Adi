@@ -131,6 +131,123 @@ void missingMediaReservations() {
               pathFor(10) == missingPath && pathFor(11) == presentPath,
           "media restored from history keeps the same destinations as the current rows");
 }
+#if !defined(_WIN32)
+bool recreateWithSameInode(const fs::path& target, const std::string& content) {
+    struct stat before{};
+    if (::lstat(target.c_str(), &before) != 0) return false;
+    std::error_code ec;
+    fs::remove(target, ec);
+    if (ec) return false;
+    const auto dir = target.parent_path();
+    std::vector<fs::path> probes;
+    fs::path matched;
+    for (int i = 0; i < 64; ++i) {
+        const auto probe = dir / (".inode-probe-" + std::to_string(i));
+        write(probe, content);
+        struct stat st{};
+        if (::lstat(probe.c_str(), &st) == 0 && st.st_dev == before.st_dev && st.st_ino == before.st_ino) {
+            matched = probe;
+            break;
+        }
+        probes.push_back(probe);
+    }
+    if (!matched.empty()) fs::rename(matched, target, ec);
+    for (const auto& probe : probes) fs::remove(probe, ec);
+    if (matched.empty()) return false;
+    struct stat after{};
+    return ::lstat(target.c_str(), &after) == 0 && after.st_dev == before.st_dev && after.st_ino == before.st_ino;
+}
+void untitledCleanupUsesDigest() {
+    bool exercised = false;
+    for (int attempt = 0; attempt < 16 && !exercised; ++attempt) {
+        test::TempDirectory temp{"project_replace", "untitled-digest"};
+        const auto source = temp.path() / "Untitled";
+        const auto target = temp.path() / "Song";
+        const auto untouched = fs::path("Samples") / "Recorded" / "Untouched.wav";
+        const auto reused = fs::path("Samples") / "Recorded" / "Reused.wav";
+        const auto linked = fs::path("Samples") / "Recorded" / "Linked.wav";
+        fs::create_directories(source / untouched.parent_path());
+        fs::create_directories(target);
+        auto active = project(source / "Untitled.adi", "Untitled");
+        write(source / untouched, "untouched original audio");
+        write(source / reused, "original audio " + std::to_string(attempt));
+        write(source / linked, "linked original audio");
+        if (!media::importMedia(*active, untouched, 10, 1).ok ||
+            !media::importMedia(*active, reused, 11, 2).ok ||
+            !media::importMedia(*active, linked, 12, 3).ok)
+            throw std::runtime_error("import untitled cleanup fixture");
+
+        const auto saved = active->saveUntitledAs(target / "Song.adi");
+        if (!saved.ok) { check(false, "saveUntitledAs fixture succeeds"); return; }
+
+        if (!recreateWithSameInode(source / reused, "other file reusing inode")) {
+            active->finishUntitledSave();
+            continue;
+        }
+        const auto movedLinked = temp.path() / "MovedLinked.wav";
+        fs::rename(source / linked, movedLinked);
+        fs::create_symlink(movedLinked, source / linked);
+
+        // Actually run the deferred Untitled cleanup (unlike a hollow test that leaves it unexecuted).
+        active->finishUntitledSave();
+        exercised = true;
+        check(!fs::exists(source / "Untitled.adi") && !fs::exists(source / untouched),
+              "Untitled cleanup actually runs and removes the old project and untouched original media");
+        check(fs::exists(source / reused) && read(source / reused) == "other file reusing inode",
+              "Untitled cleanup preserves a different file recreated under the original media's inode");
+        check(fs::is_symlink(fs::symlink_status(source / linked)) && read(movedLinked) == "linked original audio",
+              "Untitled cleanup does not follow or remove a symlink to the original media");
+        check(read(target / untouched) == "untouched original audio" &&
+                  read(target / reused) == "original audio " + std::to_string(attempt),
+              "saved project keeps the copied media intact");
+        // Retrying finishUntitledSave (as ProjectDocument::tick does) must be a no-op once replaced entries are retired.
+        write(source / reused, "original audio " + std::to_string(attempt));
+        active->finishUntitledSave();
+        check(fs::exists(source / reused),
+              "Untitled cleanup retires refused entries instead of re-checking them on later ticks");
+    }
+    if (!exercised)
+        std::printf("NOTE: this filesystem did not reuse the freed inode; DF-E121 untitled cleanup test not exercised\n");
+}
+fs::path untitledRollbackMediaPath;
+bool untitledRollbackReused = false;
+std::error_code untitledRollbackRename(const fs::path&, const fs::path&) {
+    untitledRollbackReused = recreateWithSameInode(untitledRollbackMediaPath, "reused during untitled rollback");
+    return std::make_error_code(std::errc::permission_denied);
+}
+void untitledRollbackUsesDigest() {
+    bool exercised = false;
+    for (int attempt = 0; attempt < 50 && !exercised; ++attempt) {
+        test::TempDirectory temp{"project_replace", "untitled-rollback"};
+        const auto source = temp.path() / "Untitled";
+        const auto target = temp.path() / "Song";
+        const auto rel = fs::path("Samples") / "Recorded" / "Clip.wav";
+        fs::create_directories(source / rel.parent_path());
+        fs::create_directories(target);
+        auto active = project(source / "Untitled.adi", "Untitled");
+        project(target / "Song.adi", "Old").reset();
+        write(source / rel, "original untitled clip " + std::to_string(attempt));
+        if (!media::importMedia(*active, rel, 10, 1).ok)
+            throw std::runtime_error("import untitled rollback fixture");
+
+        StoreFileSave job;
+        const auto prepared = active->prepareFileSave(target / "Song.adi", StoreSaveKind::firstSave, job,
+                                                      StoreFileCollision::ReplaceConfirmed);
+        if (!prepared.ok) { check(false, "prepareFileSave fixture for untitled rollback"); return; }
+        untitledRollbackMediaPath = target / rel;
+        untitledRollbackReused = false;
+        const auto written = job.write({}, {}, untitledRollbackRename);
+        if (!untitledRollbackReused) continue;
+        exercised = true;
+        check(!written.ok, "failed first save triggers UntitledMedia rollback");
+        check(fs::exists(untitledRollbackMediaPath) &&
+                  read(untitledRollbackMediaPath) == "reused during untitled rollback",
+              "UntitledMedia rollback preserves a different file recreated under the published media's inode");
+    }
+    if (!exercised)
+        std::printf("NOTE: this filesystem did not reuse the freed inode; DF-E121 untitled rollback test not exercised\n");
+}
+#endif
 std::error_code fail(const fs::path&){return std::make_error_code(std::errc::io_error);}
 std::error_code refuse(const fs::path&,const fs::path&){return std::make_error_code(std::errc::permission_denied);}
 std::vector<unsigned> waits;unsigned renames=0;bool eventually=false;
@@ -439,7 +556,11 @@ int main([[maybe_unused]] int argc,char** argv){
 #if !defined(_WIN32)
 if(argc==3 && std::string(argv[1])=="--writer")return writerResult(media::pathFromUtf8(argv[2]));
 #endif
-executable=fs::absolute(argv[0]);try{stores();discardKeepsUnownedSidecars();missingMediaReservations();publication();publicationRetries();
+executable=fs::absolute(argv[0]);try{stores();discardKeepsUnownedSidecars();missingMediaReservations();
+#if !defined(_WIN32)
+untitledCleanupUsesDigest();untitledRollbackUsesDigest();
+#endif
+publication();publicationRetries();
 #if !defined(_WIN32)
 processes();
 #endif
