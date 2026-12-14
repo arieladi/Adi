@@ -36441,6 +36441,35 @@ void automationChooserControls(AppCommands &commands, const std::filesystem::pat
         devices[1]();
         checkCutoff(4, false);
     }
+    const auto chooserOrder = [&headers](bool deviceList) {
+        std::vector<std::string> texts;
+        const auto chooser = headers.automationChooserMenu(2, deviceList);
+        for (juce::PopupMenu::MenuItemIterator entry(chooser); entry.next();)
+            texts.push_back(entry.getItem().text.toStdString());
+        return texts;
+    };
+    const auto automatedOnly = [&headers] {
+        const auto chooser = headers.automationChooserMenu(2, true);
+        for (juce::PopupMenu::MenuItemIterator entry(chooser); entry.next();)
+            if (entry.getItem().text == "Show Automated Parameters Only")
+                return std::make_pair(entry.getItem().action, entry.getItem().isTicked);
+        return std::make_pair(std::function<void()>(), false);
+    };
+    check(chooserOrder(true) == std::vector<std::string>{"None", "UI knobs", "UI knobs", "Mixer",
+                                                         "Show Automated Parameters Only"} &&
+              !automatedOnly().second,
+          "the Device chooser lists None, the devices in chain order, then Mixer, then Show Automated Parameters Only");
+    if (const auto narrowOn = automatedOnly(); narrowOn.first) {
+        narrowOn.first();
+        check(automatedOnly().second &&
+                  chooserOrder(true) == std::vector<std::string>{"None", "UI knobs", "Show Automated Parameters Only"} &&
+                  chooserOrder(false).empty(),
+              "Show Automated Parameters Only keeps only the automated device and parameters");
+        if (const auto narrowOff = automatedOnly(); narrowOff.first)
+            narrowOff.first();
+        check(!automatedOnly().second && chooserOrder(true).size() == 5 && chooserOrder(false).size() == 1,
+              "turning Show Automated Parameters Only off lists everything again");
+    }
 
     root.frame();
     const auto &strips = root.mixer.strips();

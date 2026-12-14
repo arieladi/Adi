@@ -5332,7 +5332,9 @@ juce::PopupMenu TrackHeaderList::automationChooserMenu(std::int64_t track, bool 
     if (!device && !overlay)
         return menu;
     const auto shown = view.root.automationTarget(track);
-    const auto choices = view.root.automationChoices(track);
+    // Live lists the devices in chain order before Mixer.
+    auto choices = view.root.automationChoices(track);
+    std::stable_partition(choices.begin(), choices.end(), [](const auto &t) { return t.ownerKind == "device"; });
     const juce::Component::SafePointer<TrackHeaderList> safe(this);
     if (device)
         menu.addItem("None", true, !overlay, [safe, track] {
@@ -5353,6 +5355,8 @@ juce::PopupMenu TrackHeaderList::automationChooserMenu(std::int64_t track, bool 
                 return inDevice(parameter) && hasAutomationPoints(*current, parameter);
             })
             : hasAutomationPoints(*current, target);
+        if (showAutomatedOnly_ && !authored)
+            continue;
         if (authored) {
             auto dot = std::make_unique<juce::DrawablePath>();
             juce::Path circle;
@@ -5383,6 +5387,11 @@ juce::PopupMenu TrackHeaderList::automationChooserMenu(std::int64_t track, bool 
         };
         menu.addItem(std::move(item));
     }
+    if (device)
+        menu.addItem("Show Automated Parameters Only", true, showAutomatedOnly_, [safe] {
+            if (safe)
+                safe->showAutomatedOnly_ = !safe->showAutomatedOnly_;
+        });
     return menu;
 }
 juce::PopupMenu TrackHeaderList::quantizeMenu(std::int64_t track, bool record) {
