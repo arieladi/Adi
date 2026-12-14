@@ -101,16 +101,26 @@ void paramsAndState() {
         const auto dynamics = load("org.adidaw.builtin.multiband-dynamics");
         for (const auto *id : {"23", "24", "25", "26", "27", "28"}) {
             const bool above = std::stoi(id) <= 25;
-            const auto four = dynamics->paramValueFromText(id, "4:1");
-            const auto limit = dynamics->paramValueFromText(id, "inf:1");
-            check(dynamics->paramText(id, above ? .5 : .75) == "1:1" &&
-                  dynamics->paramText(id, above ? .125 : .9375) == "4:1" &&
+            const auto four = dynamics->paramValueFromText(id, "1 : 4.00");
+            const auto limit = dynamics->paramValueFromText(id, "1 : inf");
+            check(dynamics->paramText(id, above ? .5 : .75) == "1 : 1.00" &&
+                  dynamics->paramText(id, above ? .125 : .9375) == "1 : 4.00" &&
                   four.normalized && *four.normalized == (above ? .125 : .9375) &&
+                  dynamics->paramValueFromText(id, "1:4").normalized == four.normalized &&
+                  dynamics->paramValueFromText(id, "4").normalized == four.normalized &&
                   limit.normalized && *limit.normalized == (above ? 0. : 1.) &&
-                  dynamics->paramText(id, *limit.normalized) == "inf:1", "Multiband ratios round-trip in both directions");
-            const auto expand = dynamics->paramValueFromText(id, "1:2");
-            check(expand.normalized && dynamics->paramText(id, *expand.normalized) == "1:2" &&
-                  !dynamics->paramValueFromText(id, "1:0").normalized, "expansion ratios and invalid input");
+                  dynamics->paramText(id, *limit.normalized) == "1 : inf",
+                  "Multiband compression reads and types Live's 1 : ratio");
+            const auto expand = dynamics->paramValueFromText(id, "1 : 0.50");
+            check(expand.normalized && *expand.normalized == (above ? 1. : .5) &&
+                  dynamics->paramText(id, *expand.normalized) == "1 : 0.50" &&
+                  !dynamics->paramValueFromText(id, "1:0").normalized &&
+                  !dynamics->paramValueFromText(id, "4:1").normalized &&
+                  !dynamics->paramValueFromText(id, "1 : nonsense").normalized,
+                  "Multiband expansion uses fractional ratios and rejects inverted or invalid input");
+            const auto quarter = dynamics->paramValueFromText(id, "1:0.25");
+            check(above ? !quarter.normalized : quarter.normalized && *quarter.normalized == 0. &&
+                  dynamics->paramText(id, 0.) == "1 : 0.25", "only Below reaches 1 : 0.25");
         }
     }
     {

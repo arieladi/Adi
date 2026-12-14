@@ -5043,7 +5043,7 @@ void multibandCardControls(AppCommands &commands, const std::filesystem::path &d
     };
     const auto *ratio = builtin_card::record(data->front(), "25");
     check(visible("17") && visible("25") && !visible("26") && !visible("33") &&
-          ratio && ratio->text == "1:1", "Above opens with threshold and ratio");
+          ratio && ratio->text == "1 : 1.00", "Above opens with threshold and ratio");
     std::array<bool, 43> reached{};
     for (const auto *page : {"Below", "Time", "Above"}) {
         auto *choice = button(page);

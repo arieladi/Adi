@@ -384,12 +384,7 @@ public:
         if (info_.uid == "org.adidaw.builtin.multiband-dynamics" && declaration.id >= 23 && declaration.id <= 28) {
             // Above and Below store opposite signed departures from unity slope.
             const double slope = declaration.id < 26 ? 1 + real : 1 - real;
-            if (slope <= 0) return "inf:1";
-            const double ratio = slope > 1 ? slope : 1 / slope;
-            auto number = formatFixed(ratio, 2, "");
-            while (number.back() == '0') number.pop_back();
-            if (number.back() == '.') number.pop_back();
-            return slope > 1 ? "1:" + number : number + ":1";
+            return slope <= 0 ? "1 : inf" : "1 : " + formatFixed(1 / slope, 2, "");
         }
         if (info_.uid == "org.adidaw.builtin.utility") {
             if (id == "11" && real <= -120) return "-inf dB";
@@ -448,13 +443,16 @@ public:
         const auto& declaration = declarations_.params[index];
         if (info_.uid == "org.adidaw.builtin.multiband-dynamics" && declaration.id >= 23 && declaration.id <= 28) {
             const bool above = declaration.id < 26;
-            if (text == "inf:1" || text == "inf") return {true, above ? 0. : 1.};
-            const auto colon = text.find(':');
-            const auto left = parameterNumber(std::string_view(text).substr(0, colon), {});
-            const auto right = colon == std::string::npos ? std::optional<double>{1.} :
-                               parameterNumber(std::string_view(text).substr(colon + 1), {});
-            if (!left || !right || *left <= 0 || *right <= 0) return {true, std::nullopt};
-            const double slope = *right / *left;
+            // Live uses 1 : ratio for both directions. Bare numbers edit the right side.
+            auto number = trimSpaces(text);
+            if (const auto colon = number.find(':'); colon != std::string_view::npos) {
+                if (parameterNumber(number.substr(0, colon), {}) != 1.) return {true, std::nullopt};
+                number = trimSpaces(number.substr(colon + 1));
+            }
+            if (equalsIgnoreCase(number, "inf")) return {true, above ? 0. : 1.};
+            const auto ratio = parameterNumber(number, {});
+            if (!ratio || *ratio <= 0) return {true, std::nullopt};
+            const double slope = 1 / *ratio;
             const double real = above ? slope - 1 : 1 - slope;
             if (real < declaration.min || real > declaration.max) return {true, std::nullopt};
             return {true, normalized(declaration, real)};
