@@ -421,3 +421,4 @@ Drafted read-only against main `ff98a3dc0`. A skeptic checked each draft against
   - What Configure... opens.
   - Whether Ext. Out counts as a custom destination that grouping keeps.
   - For SC-615: whether the mono sum is ×0.5 or exactly −6 dB.
+- The full proposals, with every citation, are in `adi_daw/collab/basics/sc-adr-proposals.md`.
