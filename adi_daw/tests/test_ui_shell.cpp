@@ -31486,10 +31486,11 @@ void automationArm(AppCommands &commands, const std::filesystem::path &dir) {
                 return t.ownerKind == kind && t.ownerId == owner && t.paramRef == ref;
             });
         };
-        check(choices.size() >= 3 && choices[0].paramRef == "volume" && choices[1].paramRef == "pan" &&
-                  has("device", 3, "7") && !has("device", 3, "gain") && root.automationTarget(2).paramRef == "volume",
-              "1 MIDI's chooser: Mixer Volume and Pan, then UI knobs' Cutoff; Gain, whose id the engine cannot bind, "
-              "is not offered; Volume shows until another is chosen");
+        check(choices.size() >= 4 && choices[0].paramRef == "mute" && choices[1].paramRef == "pan" &&
+                  choices[2].paramRef == "volume" && has("device", 3, "7") && !has("device", 3, "gain") &&
+                  root.automationTarget(2).paramRef == "volume",
+              "1 MIDI's chooser: Mixer Speaker On, Track Panning and Track Volume, then UI knobs' Cutoff; Gain, "
+              "whose id the engine cannot bind, is not offered; Volume shows until another is chosen");
         root.setAutomationMode(false);
         check(root.showDeviceAutomation(3, "7") && root.automationMode() && root.automationTarget(2).ownerKind == "device" &&
                   root.automationTarget(2).paramName == "Cutoff" && root.automationTarget(2).device == "UI knobs",
@@ -35236,7 +35237,15 @@ void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &di
         check(root.addAutomationPoint(4, 0, -40) && root.addAutomationPoint(4, textproj::kWhole, -10) &&
                   document->synchronise(),
               "and a Send A envelope");
+        check(root.automationTarget(4).paramName == "A-Reverb",
+              "SC-547: Send A's lane is named by its return, A-Reverb, as Live names it");
     }
+    // Live's Mixer on Main (manual 25): Track Panning, then Track Volume; Main has no Speaker On.
+    const auto mainChoices = root.automationChoices(1);
+    check(mainChoices.size() >= 2 && mainChoices[0].paramRef == "pan" && mainChoices[1].paramRef == "volume" &&
+              std::none_of(mainChoices.begin(), mainChoices.end(),
+                           [](const AutomationTarget &t) { return t.paramRef == "mute"; }),
+          "SC-547: Main's Mixer offers Track Panning, then Track Volume, and no Speaker On");
     root.setAutomationMode(false);
     const auto strip = [&](MixerPanel &panel) -> const MixerStrip * {
         for (const auto &s : panel.strips())
@@ -35682,10 +35691,10 @@ void automationParameterDemand(AppCommands &commands, const std::filesystem::pat
         const auto &entry = item.getItem();
         if (entry.text == "Cutoff")
             chooseCutoff = entry.action;
-        if (entry.text == "Track Activator")
+        if (entry.text == "Speaker On")
             chooseActivator = entry.action;
-        offersVolume |= entry.text == "Volume";
-        offersPan |= entry.text == "Pan";
+        offersVolume |= entry.text == "Track Volume";
+        offersPan |= entry.text == "Track Panning";
         offersMeter |= entry.text == "Meter";
     }
     const std::vector<std::int64_t> menuTracks{lastTrack};

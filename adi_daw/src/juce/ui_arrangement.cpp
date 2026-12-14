@@ -3939,6 +3939,9 @@ bool ArrangementView::deleteTakeHeader() {
     changed();
     return true;
 }
+namespace {
+juce::String automationChooserLabel(const AutomationTarget &target, bool device);
+}
 juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
     auto &commands = root.commands();
     commands.activate(root);
@@ -4027,7 +4030,7 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
             const auto key = t.ownerKind == "device" ? t.device + "#" + std::to_string(t.ownerId) : std::string("Mixer");
             if (!byDevice.count(key))
                 order.push_back(key);
-            auto label = juce::String::fromUTF8(t.paramName.c_str());
+            auto label = automationChooserLabel(t, false);
             if (t.lastTouched) label += " (last touched)";
             byDevice[key].addItem(label, true, t == shown,
                                   [safe = SafePointer<ArrangementView>(this), track, t,
@@ -4930,6 +4933,8 @@ juce::String automationChooserLabel(const AutomationTarget &target, bool device)
             return "Track Volume";
         if (target.paramRef == "pan")
             return "Track Panning";
+        if (target.paramRef == "mute")
+            return "Speaker On";
     }
     return juce::String::fromUTF8(target.paramName.c_str());
 }
