@@ -4176,6 +4176,7 @@ bool AdiRootComponent::timeCommand(int id) {
     auto &board = commands_.clipClipboard();
     auto &store = submitter_.store();
     const auto rate = editRate();
+    const bool edgeFades = edit_plan::capturePolicy(commandSettings()).edgeFades; // SC-537: Create Fades on Clip Edges
     const auto from = std::max<std::int64_t>(0, std::min(sel.start, sel.end)), to = std::max(sel.start, sel.end);
     const auto length = to - from;
     if (id == AppCommands::InsertSilence && length == 0 && sel.marked && promptInsertSilence) {
@@ -4221,7 +4222,7 @@ bool AdiRootComponent::timeCommand(int id) {
     }
     case AppCommands::CutTime: {
         // The copy is kept only once the cut is in.
-        auto cut = clip_edit::prepareCutTime(store, from, to, rate);
+        auto cut = clip_edit::prepareCutTime(store, from, to, rate, edgeFades);
         if (!cut.copy.ok)
             return fail(cut.copy.error);
         if (!commitEdit(std::move(cut.edit)))
@@ -4241,7 +4242,7 @@ bool AdiRootComponent::timeCommand(int id) {
             // The engine takes a Time copy only at the rate it was copied at.
             if (time->referenceRate != rate)
                 return fail("The sample rate changed since the time was copied: copy it again (Ctrl/Cmd+Shift+C).");
-            if (!commitEdit(clip_edit::preparePasteTime(store, *time, at, rate)))
+            if (!commitEdit(clip_edit::preparePasteTime(store, *time, at, rate, edgeFades)))
                 return false;
             select(at, at + time->ticks);
             return done();
@@ -4249,7 +4250,8 @@ bool AdiRootComponent::timeCommand(int id) {
         if (const auto *range = std::get_if<clip_edit::RangeCopy>(&board.held); range && range->clearsRange) {
             // A time range's material, with its length of time inserted across the whole Set first
             // (every track, the locators, the loop); the material lands on the tracks it came from.
-            if (!commitEdit(clip_edit::preparePasteRange(store, *range, range->selection.tracks, {0, at}, rate, true)))
+            if (!commitEdit(clip_edit::preparePasteRange(store, *range, range->selection.tracks, {0, at}, rate, true,
+                                                         edgeFades)))
                 return false;
             select(at, at + (range->selection.end.value - range->selection.begin.value));
             return done();
@@ -4257,7 +4259,7 @@ bool AdiRootComponent::timeCommand(int id) {
         return fail("A clip's copy has no time to paste: use Paste (Ctrl/Cmd+V), or Copy Time.");
     }
     case AppCommands::DuplicateTime: {
-        if (!commitEdit(clip_edit::prepareDuplicateTime(store, from, to, rate)))
+        if (!commitEdit(clip_edit::prepareDuplicateTime(store, from, to, rate, edgeFades)))
             return false;
         select(to, to + length);
         return done();

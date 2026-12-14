@@ -1097,8 +1097,11 @@ void writeTimeEditLoop(SQLite::Database &db, edit::RowEdits &plan, CopyIds &ids,
 }
 // SC-537: each new edge's fade, measured again where its piece finally lies, on the tempo map the edit leaves.
 void appendPlannedFades(SQLite::Database& db,edit::RowEdits& plan,const std::vector<OpRequest>& fades,std::vector<OpRequest>& requests) {
-    engine::TempoMap tempo;SQLite::Statement points(db,"SELECT id FROM tempo_map");
-    while(points.executeStep())if(const auto point=plan.current("tempo_map",points.getColumn(0).getInt64()))
+    if(fades.empty())return;
+    engine::TempoMap tempo;std::set<std::int64_t> tempoIds;SQLite::Statement points(db,"SELECT id FROM tempo_map");
+    while(points.executeStep())tempoIds.insert(points.getColumn(0).getInt64());
+    for(const auto& change:plan.changes())if(change.at("table")=="tempo_map")tempoIds.insert(detail::signedInteger(change.at("id"))); // Paste Time adds points
+    for(const auto id:tempoIds)if(const auto point=plan.current("tempo_map",id))
         tempo.events.push_back({detail::signedInteger(point->at("pos_ticks")),point->at("bpm").get<double>(),
             static_cast<int>(detail::signedInteger(point->at("curve"))),point->at("tension").is_null()?0.0:point->at("tension").get<double>()});
     std::ranges::sort(tempo.events,{},&engine::TempoEvent::posTicks);
@@ -1682,7 +1685,7 @@ PreparedEdit prepareAudioDropReplacement(Store& store,std::int64_t track,TimePoi
     return result;
 }
 PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vector<std::int64_t>& tracks,
-                                TimePoint at,double referenceRate,bool insertTime) {
+                                TimePoint at,double referenceRate,bool insertTime,bool edgeFades) {
     if(!insertTime)return preparePasteRange(store,copy,tracks,at,edit_plan::Options{referenceRate,{}});
     PreparedEdit result;
     try {
@@ -1695,12 +1698,13 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
         const auto begin=coordinate(at,copy.selection.begin.base,time);
         const auto span=copy.selection.end.value-copy.selection.begin.value;
         RangeSelection destination{tracks,{copy.selection.begin.base,begin},{copy.selection.begin.base,edit::addTime(begin,span)}};
-        validRange(destination);
+        validRange(destination);std::vector<OpRequest> fades; // SC-537: measured when the plan is complete
         if(insertTime) {
             if(copy.selection.begin.base!=0)throw std::runtime_error("Paste Time requires a musical time selection");
-            const auto insertion=prepareInsertSilence(store,begin,span,referenceRate);
+            const auto insertion=prepareInsertion(store,begin,span,referenceRate,std::nullopt,false,edgeFades);
             if(!insertion.ok)throw std::runtime_error(insertion.error);
-            for(const auto& request:insertion.requests)for(const auto& change:request.payload.at("changes")) {
+            for(const auto& request:insertion.requests)if(request.opType=="clip.setFades")fades.push_back(request);
+            else for(const auto& change:request.payload.at("changes")) {
                 const auto table=change.at("table").get<std::string>();const auto id=detail::signedInteger(change.at("id"));
                 plan.set(table,id,change.at("after").is_null()?std::optional<Payload>{}:std::optional<Payload>{change.at("after")});
                 if(!change.at("after").is_null() && std::string(edit::rowSpec(table).key)=="id")ids.reserve(table,id);
@@ -1719,8 +1723,11 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
             core[position]=edit::addTime(coordinate(at,base,time),detail::signedInteger(core.at(position)));
             core["track_id"]=tracks[index];core["lane_id"]=nullptr; // source comp lanes do not belong to a destination track
             createImage(plan,image);
+            if(edgeFades)edit_plan::detail::appendEdgeFades(fades,core,original.value("cutIn",false),original.value("cutOut",false),time,"");
         }
         packet(store,result,"arranger.splice",insertTime?"Paste Time":"Paste Material",0,plan);
+        for(auto& fade:fades)fade.label="Paste Time";
+        appendPlannedFades(store.db(),plan,fades,result.requests);
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -1934,9 +1941,10 @@ void placeMap(edit::RowEdits& plan,const Payload& image,std::int64_t id,std::int
         }
     }
 }
-void mergePrepared(edit::RowEdits& plan,CopyIds& ids,const PreparedEdit& prepared) {
+void mergePrepared(edit::RowEdits& plan,CopyIds& ids,const PreparedEdit& prepared,std::vector<OpRequest>& fades) {
     if(!prepared.ok)throw std::runtime_error(prepared.error);
     for(const auto& request:prepared.requests) {
+        if(request.opType=="clip.setFades"){fades.push_back(request);continue;} // SC-537: measured when the plan is complete
         for(const auto& change:request.payload.at("changes")) {
             const auto table=change.at("table").get<std::string>();const auto& key=change.at("id");const auto& value=change.at("after");
             const std::optional<Payload> after=value.is_null()?std::optional<Payload>{}:std::optional<Payload>{value};
@@ -2005,17 +2013,18 @@ TimeCopy copyTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,dou
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
-TimeCut prepareCutTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate) {
+TimeCut prepareCutTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate,bool edgeFades) {
     TimeCut result;
     try {
         Read read(store.db());result.copy=copyTime(store,beginTicks,endTicks,referenceRate);
         if(!result.copy.ok)throw std::runtime_error(result.copy.error);
-        result.edit=prepareDeleteTime(store,beginTicks,endTicks,referenceRate);
+        edit_plan::Options options{referenceRate,{}};options.policy.edgeFades=edgeFades;
+        result.edit=prepareDeleteTime(store,beginTicks,endTicks,options);
         for(auto& request:result.edit.requests)request.label="Cut Time";
     } catch(const std::exception& exception){result.edit.ok=false;result.edit.error=exception.what();}
     return result;
 }
-PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atTicks,double referenceRate) {
+PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atTicks,double referenceRate,bool edgeFades) {
     PreparedEdit result;
     try {
         if(!copy.ok)throw std::runtime_error(copy.error);
@@ -2032,8 +2041,8 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
         for(const auto& key:copy.timeline.at("tuningKeys"))
             if(tuningKey(store,detail::signedInteger(key.at("row").at("id")))!=key)throw std::runtime_error("time clipboard tuning identity changed");
         edit::TimeMap time(db);const auto atNs=time.nanos(atTicks);(void)edit::addTime(atNs,copy.nanos);
-        edit::RowEdits plan(db);CopyIds ids(db);
-        mergePrepared(plan,ids,prepareInsertion(store,atTicks,copy.ticks,referenceRate,copy.nanos));
+        edit::RowEdits plan(db);CopyIds ids(db);std::vector<OpRequest> fades;
+        mergePrepared(plan,ids,prepareInsertion(store,atTicks,copy.ticks,referenceRate,copy.nanos,false,edgeFades),fades);
         for(const auto& image:copy.material.images)ids.reserve("clips",detail::signedInteger(image.at("id")));
         for(const auto& original:copy.material.images) {
             verifyMediaKeys(store,original);
@@ -2043,6 +2052,7 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
             const char* position=base==0?"pos_ticks":"pos_ns";
             core[position]=edit::addTime(base==0?atTicks:atNs,detail::signedInteger(core.at(position)));
             core["track_id"]=copy.material.selection.tracks[track];core["lane_id"]=nullptr;createImage(plan,image);
+            if(edgeFades)edit_plan::detail::appendEdgeFades(fades,core,original.value("cutIn",false),original.value("cutOut",false),time,"");
         }
         for(const char* table:{"tempo_map","time_signature_map","key_map"}) {
             const auto target=mapContext(store,table,atTicks);bool restored=false;
@@ -2080,13 +2090,15 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
             (*project)["length_ticks"]=endTicks;plan.set("project",1,project);
         }
         packet(store,result,"arranger.splice","Paste Time",0,plan);
+        for(auto& fade:fades)fade.label="Paste Time";
+        appendPlannedFades(db,plan,fades,result.requests);
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
-PreparedEdit prepareDuplicateTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate) {
+PreparedEdit prepareDuplicateTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate,bool edgeFades) {
     try {
         Read read(store.db());const auto copy=copyTime(store,beginTicks,endTicks,referenceRate);
-        auto result=preparePasteTime(store,copy,endTicks,referenceRate);
+        auto result=preparePasteTime(store,copy,endTicks,referenceRate,edgeFades);
         for(auto& request:result.requests)request.label="Duplicate Time";
         return result;
     } catch(const std::exception& exception){PreparedEdit result;result.error=exception.what();return result;}

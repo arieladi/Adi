@@ -138,7 +138,7 @@ struct MidiConsolidation {
 [[nodiscard]] RangeCut prepareCutClips(Store&,const RangeSelection&,std::span<const std::int64_t>,const edit_plan::Options&);
 [[nodiscard]] PreparedEdit prepareDeleteRange(Store&,const RangeSelection&,double referenceRate,std::int64_t reserveClipId=0);
 [[nodiscard]] PreparedEdit preparePasteRange(Store&,const RangeCopy&,const std::vector<std::int64_t>& tracks,
-                                            TimePoint at,double referenceRate,bool insertTime=false);
+                                            TimePoint at,double referenceRate,bool insertTime=false,bool edgeFades=false);
 [[nodiscard]] PreparedEdit prepareDuplicateRange(Store&,const RangeSelection&,double referenceRate,bool insertTime=false);
 [[nodiscard]] PreparedEdit prepareDeleteRange(Store&,const RangeSelection&,const edit_plan::Options&,std::int64_t reserveClipId=0);
 /// Capture the existing Arrangement material covered by a new audio clip.
@@ -167,9 +167,10 @@ struct TimeCopy {
 };
 struct TimeCut {TimeCopy copy;PreparedEdit edit;};
 [[nodiscard]] TimeCopy copyTime(Store&,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate);
-[[nodiscard]] TimeCut prepareCutTime(Store&,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate);
-[[nodiscard]] PreparedEdit preparePasteTime(Store&,const TimeCopy&,std::int64_t atTicks,double referenceRate);
-[[nodiscard]] PreparedEdit prepareDuplicateTime(Store&,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate);
+/// With edgeFades (Create Fades on Clip Edges), each new audio edge gets the 4 ms default fade.
+[[nodiscard]] TimeCut prepareCutTime(Store&,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate,bool edgeFades=false);
+[[nodiscard]] PreparedEdit preparePasteTime(Store&,const TimeCopy&,std::int64_t atTicks,double referenceRate,bool edgeFades=false);
+[[nodiscard]] PreparedEdit prepareDuplicateTime(Store&,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate,bool edgeFades=false);
 /// Preserves ADR-0153's expected head, including a captured null head.
 [[nodiscard]] CommitResult commitPrepared(Store&,const PreparedEdit&,Actor=Actor::User);
 } // namespace adi::clip_edit

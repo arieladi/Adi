@@ -22930,6 +22930,44 @@ void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const 
     check(clips().size() == 3 && clips()[0]->fadeOutTicks == 46127 && document->ops().nextUndo()->label == "Split Clip" &&
               root.error().find("clips split") == std::string::npos,
           "SC-537: the left piece fades out over 4 ms, and one split is not reported as several");
+    // Cut Time, Paste Time and Duplicate Time take the switch too.
+    const auto span = [&](std::int64_t start, std::int64_t end) {
+        sel = {};
+        sel.track = 4;
+        sel.start = sel.insert = start;
+        sel.end = end;
+        sel.marked = true;
+        root.frame();
+    };
+    const auto at = [&](std::int64_t pos) -> const engine::ClipNode * {
+        for (const auto *clip : clips())
+            if (clip->posTicks == pos)
+                return clip;
+        return nullptr;
+    };
+    span(bar / 4, 3 * bar / 4);
+    check(root.command(AppCommands::CutTime), "SC-537: Cut Time across the cut with the switch on");
+    root.frame();
+    check(at(0) && at(0)->fadeOutTicks == 46127 && at(bar / 4) && at(bar / 4)->fadeInTicks == 46126 &&
+              document->ops().nextUndo()->label == "Cut Time",
+          "SC-537: Cut Time gives both sides of the join the 4 ms fade");
+    span(bar / 8, bar / 8);
+    check(root.command(AppCommands::PasteTime), "SC-537: Paste Time inside the first clip");
+    root.frame();
+    check(at(0) && at(0)->lengthTicks == bar / 8 && at(0)->fadeOutTicks == 46127 && at(bar / 8) &&
+              at(bar / 8)->fadeInTicks == 46126 && document->ops().nextUndo()->label == "Paste Time",
+          "SC-537: Paste Time fades the clip it cuts and the pasted piece's cut edge");
+    check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "undo the paste and the cut");
+    root.frame();
+    span(bar / 4, 3 * bar / 4);
+    check(root.command(AppCommands::DuplicateTime), "SC-537: Duplicate Time across the cut");
+    root.frame();
+    check(at(bar / 2) && at(bar / 2)->fadeOutTicks == 46127 && at(3 * bar / 4) &&
+              at(3 * bar / 4)->fadeInTicks == 46126 && at(bar) && at(bar)->fadeOutTicks == 46127 && at(5 * bar / 4) &&
+              at(5 * bar / 4)->fadeInTicks == 46126 && document->ops().nextUndo()->label == "Duplicate Time",
+          "SC-537: Duplicate Time fades the clip it cuts and the copy's cut edges");
+    check(root.command(AppCommands::Undo), "undo Duplicate Time");
+    root.frame();
     check(appSettings.set("record.importEdgeFades", false, {}, why), "Create Fades on Clip Edges off again");
     check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
           "undo the split, the default fade and the drag");
