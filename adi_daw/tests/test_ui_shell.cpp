@@ -29490,6 +29490,27 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
               std::abs(reverb->dragValue("4", data, {}, points[1].x) - .65) < 1.e-5,
               "v1 Reverb keeps its two independent frequency lanes");
     }
+    const auto *sat = builtin_card::profileFor("org.adidaw.builtin.saturator");
+    check(sat && sat->curveSamples && sat->resolve && sat->enabled, "Saturator has a live transfer display");
+    if (sat && sat->curveSamples && sat->resolve && sat->enabled) {
+        DevicePanelData data;
+        data.records = {{.id="1", .name="CurveType", .playing=0., .text={}},
+                        {.id="2", .name="Drive", .playing=.5, .text={}}};
+        std::array<float, 161> curve{};
+        sat->curveSamples(data, {}, 48000., curve);
+        const auto unity = curve[100];
+        data.records[1].playing = .75;
+        sat->curveSamples(data, {}, 48000., curve);
+        check(curve[100] > unity && !sat->enabled("8", data, {}), "Drive redraws the curve and Colour gates its EQ");
+        for (int type = 0; type < 8; ++type) {
+            data.records[0].playing = type / 7.;
+            check(cardLayout(*sat, data, {}, 19) == (type == 7 ? 18u : type == 2 ? 13u : 12u),
+                  "only Bass Shaper gets Threshold and only Waveshaper gets the six shaper controls");
+            sat->curveSamples(data, {}, 48000., curve);
+            check(std::all_of(curve.begin(), curve.end(), [](float v) { return v >= 0.f && v <= 1.f; }),
+                  "each transfer stays inside the plot");
+        }
+    }
     const auto *resonators = builtin_card::profileFor("org.adidaw.builtin.resonators");
     DevicePanelData notes;
     notes.records = {{.id = "8", .name = "Note", .playing = 1., .text = {}},
