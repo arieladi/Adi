@@ -838,7 +838,6 @@ juce::PopupMenu ScrubArea::menu(std::int64_t at, bool loopBrace) {
             const auto locators = locatorsOf(*current);
             if (const auto *locator = locatorById(locators, view.selectedLocator)) {
                 addSongStart(locator->pos);
-                const juce::Component::SafePointer<ScrubArea> safe(this);
                 out.addCustomItem(1, std::make_unique<ColourChooser>([safe, id = locator->id](int colour) {
                     if (safe != nullptr)
                         safe->recolourLocator(id, colour);
