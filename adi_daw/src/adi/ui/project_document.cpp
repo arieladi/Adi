@@ -592,7 +592,7 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
 }
 void ProjectDocument::AutomationPass::append(std::int64_t sample,double value) {
     AutomationPoint point{};point.time=sample;point.value=value;
-    point.curve=static_cast<std::uint8_t>(engine::CurveShape::Hold);
+    point.curve=static_cast<std::uint8_t>(stepped ? engine::CurveShape::Hold : engine::CurveShape::Linear);
     auto &span=spans.back();
     if(!span.empty() && span.back().time==sample)span.back()=point;
     else span.push_back(point);
@@ -3975,6 +3975,7 @@ std::optional<ProjectDocument::AutomationPass> ProjectDocument::prepareParameter
     pass.target.paramName=descriptor.name;pass.target.defaultValue=before;
     pass.target.minValue=0;pass.target.maxValue=1;
     pass.device=session_.deviceRuntimeToken(id);
+    pass.stepped=descriptor.shape!=device::ParamShape::Continuous || descriptor.stepCount>1;
     return pass;
 }
 

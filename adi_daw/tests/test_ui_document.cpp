@@ -4014,6 +4014,155 @@ void arrangementAutomation(const std::filesystem::path &dir) {
     check(!doc->recording() && !doc->session().automationRecording() && !doc->landingTake(),
           "device release stops an automation-only recording without trying to land a take");
 }
+void recordedAutomationLinear(const std::filesystem::path &dir) {
+    class ContinuousAndSwitch final : public device::DeviceInstance {
+      public:
+        ContinuousAndSwitch() {
+            identity_.name = "Knob and switch";
+            identity_.format = "test";
+            params_[0].id = "7";
+            params_[0].name = "Cutoff";
+            params_[0].defaultValue = device::ParamValue::fromNormalized(0.5);
+            params_[1].id = "8";
+            params_[1].name = "Mode";
+            params_[1].shape = device::ParamShape::Switch;
+            params_[1].stepCount = 2;
+            params_[1].defaultValue = device::ParamValue::fromNormalized(0.0);
+        }
+        const device::DeviceIdentity &identity() const noexcept override { return identity_; }
+        bool loaded() const noexcept override { return true; }
+        void process(const engine::NodeIo &io) noexcept override { device::passThrough(io); }
+        std::int32_t paramCount() const noexcept override { return 2; }
+        const device::ParamDescriptor *paramAt(std::int32_t index) const noexcept override {
+            return index >= 0 && index < 2 ? &params_[static_cast<std::size_t>(index)] : nullptr;
+        }
+        device::ParamValue getParam(const std::string &id) const noexcept override {
+            for (std::size_t i = 0; i < 2; ++i)
+                if (params_[i].id == id)
+                    return device::ParamValue::fromNormalized(values_[i].load(std::memory_order_relaxed));
+            return {};
+        }
+        bool setParam(const std::string &id, const device::ParamValue &value) override {
+            for (std::size_t i = 0; i < 2; ++i)
+                if (params_[i].id == id) {
+                    values_[i].store(value.normalized, std::memory_order_relaxed);
+                    return true;
+                }
+            return false;
+        }
+
+      private:
+        device::DeviceIdentity identity_;
+        std::array<device::ParamDescriptor, 2> params_;
+        std::array<std::atomic<double>, 2> values_{{0.5, 0.0}};
+    };
+    const auto loader = [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.sc546" ? std::make_unique<ContinuousAndSwitch>() : nullptr;
+    };
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "sc546-linear.adi", true, loader, error);
+    check(doc != nullptr, "SC-546: open project");
+    if (!doc)
+        return;
+    doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(3,'vst3','test.sc546','Knob and switch')");
+    std::vector<OpRequest> setup(2);
+    setup[0].opType = "chain.create";
+    setup[0].payload = {{"id", 3}, {"track", 2}, {"ord", 0}, {"name", "Devices"}};
+    setup[1].opType = "device.insert";
+    setup[1].payload = {{"id", 3}, {"chain", 3}, {"ord", 0}, {"ref", 3}, {"name", "Knob and switch"}, {"latency", 0}};
+    check(doc->ops().submit(setup).ok && doc->synchronise(), "SC-546: insert test device");
+
+    doc->prepare(48000, 64);
+    check(doc->startRecording(0, 0, false), "SC-546: start automation recording");
+    std::array<float, 64> l{}, r{};
+    float *outputs[]{l.data(), r.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    auto block = [&] { doc->process(io); };
+    block(); // sample 64
+
+    const gesture::RelativeScalarSelection volume{gesture::ScalarKind::TrackVolume, 4, {}, {-70, 6, -150}};
+    check(doc->beginMixerDrag(volume, std::nullopt, "Change Track Volume") &&
+              doc->mixerDrag(-3) && doc->mixerDrag(-6),
+          "SC-546: same-buffer fader moves coalesce");
+    block(); // sample 128
+    check(doc->mixerDrag(-12), "SC-546: second-buffer fader move");
+    block(); // sample 192
+    check(doc->endMixerDrag(), "SC-546: release fader");
+
+    const auto volumeLane = doc->store().db().execAndGet(
+        "SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='track' AND owner_id=4 AND param_ref='volume'").getInt64();
+    constexpr auto kLinear = static_cast<std::uint8_t>(engine::CurveShape::Linear);
+    constexpr auto kHold = static_cast<std::uint8_t>(engine::CurveShape::Hold);
+    bool coalesced = true, faderStartLinear = false, faderSecondLinear = false;
+    if (const auto data = doc->store().getAutomationData(volumeLane, {})) {
+        const StreamReader<AutomationPoint> points(*data, FourCC::Automation);
+        for (std::uint32_t i = 0; i < points.count(); ++i)
+            if (const auto pt = points.at(i)) {
+                if (std::abs(pt->value + 3.0) < 1e-9)
+                    coalesced = false;
+                if (std::abs(pt->value + 6.0) < 1e-9 && pt->curve == kLinear)
+                    faderStartLinear = true;
+                if (std::abs(pt->value + 12.0) < 1e-9 && pt->curve == kLinear)
+                    faderSecondLinear = true;
+            }
+    }
+    const auto program = engine::compileAutomation(doc->session().model(), 48000.0);
+    const auto *volumeProgram = program ? program->lane(volumeLane) : nullptr;
+    const double midFader = volumeProgram ? engine::valueAt(*volumeProgram, 96) : 0.0;
+    check(coalesced && faderStartLinear && faderSecondLinear && std::abs(midFader + 9.0) < 0.05,
+          "SC-546: recorded fader move writes one Linear point per buffer and interpolates smoothly");
+
+    using Event = engine::ParamEventKind;
+    block(); // sample 256
+    check(doc->parameterGesture(3, "7", Event::Begin, 0.5) &&
+              doc->parameterGesture(3, "7", Event::Value, 0.2),
+          "SC-546: continuous knob move 1");
+    block(); // sample 320
+    check(doc->parameterGesture(3, "7", Event::Value, 0.8), "SC-546: continuous knob move 2");
+    block(); // sample 384
+    check(doc->parameterGesture(3, "7", Event::End, 0.8), "SC-546: release continuous knob");
+
+    const auto knobLane = doc->store().db().execAndGet(
+        "SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='device' AND owner_id=3 AND param_ref='7'").getInt64();
+    bool knobFirstLinear = false, knobSecondLinear = false;
+    if (const auto data = doc->store().getAutomationData(knobLane, {})) {
+        const StreamReader<AutomationPoint> points(*data, FourCC::Automation);
+        for (std::uint32_t i = 0; i < points.count(); ++i)
+            if (const auto pt = points.at(i)) {
+                if (std::abs(pt->value - 0.2) < 1e-9 && pt->curve == kLinear)
+                    knobFirstLinear = true;
+                if (std::abs(pt->value - 0.8) < 1e-9 && pt->curve == kLinear)
+                    knobSecondLinear = true;
+            }
+    }
+    const auto knobProgramAll = engine::compileAutomation(doc->session().model(), 48000.0);
+    const auto *knobProgram = knobProgramAll ? knobProgramAll->lane(knobLane) : nullptr;
+    const double midKnob = knobProgram ? engine::valueAt(*knobProgram, 288) : 0.0;
+    check(knobFirstLinear && knobSecondLinear && std::abs(midKnob - 0.5) < 1e-3,
+          "SC-546: recorded knob move writes Linear points and plays back as a straight line");
+
+    block(); // sample 448
+    check(doc->parameterGesture(3, "8", Event::Begin, 0.0) &&
+              doc->parameterGesture(3, "8", Event::Value, 1.0),
+          "SC-546: stepped switch toggle");
+    block(); // sample 512
+    check(doc->parameterGesture(3, "8", Event::End, 1.0), "SC-546: release stepped switch");
+    const auto switchLane = doc->store().db().execAndGet(
+        "SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='device' AND owner_id=3 AND param_ref='8'").getInt64();
+    bool switchHeld = false;
+    if (const auto data = doc->store().getAutomationData(switchLane, {})) {
+        const StreamReader<AutomationPoint> points(*data, FourCC::Automation);
+        for (std::uint32_t i = 0; i < points.count(); ++i)
+            if (const auto pt = points.at(i); pt && std::abs(pt->value - 1.0) < 1e-9 && pt->curve == kHold)
+                switchHeld = true;
+    }
+    check(switchHeld, "SC-546: stepped switch keeps Hold curve");
+    doc->stopRecording();
+    doc->release();
+}
 void arrangementRecord(const std::filesystem::path &dir) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "record.adi", true, {}, error);
@@ -9030,6 +9179,7 @@ int main(int argc, char **argv) {
     {
         test::TempDirectory automationDir("ui_document", "automation-record");
         arrangementAutomation(automationDir.path());
+        recordedAutomationLinear(automationDir.path());
         test::TempDirectory captureAutomationDir("ui_document", "capture-automation");
         captureDuringAutomation(captureAutomationDir.path());
         test::TempDirectory recordDir("ui_document", "record");
