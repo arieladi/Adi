@@ -431,3 +431,29 @@ Drafted read-only against main `ff98a3dc0`. A skeptic checked each draft against
   - Not wired: Duplicate Range with time inserted, which no UI path calls.
   - The UI workflow is dispatched. **For win: `claude/sc-big-537` is ready.**
 - Windows: the UI workflow (MSVC `/W4 /WX`, macOS, Ubuntu) is green on `claude/sc-big-537` at `a87b75581`.
+
+## Automation lanes in the Arrangement (claude/sc-auto-lanes)
+
+Branch `claude/sc-auto-lanes` from `origin/land/second-13-December-2026` @ `a9b78bdc6` (main plus PR 900). Six row commits and one review-fix commit; head `19bd5324d`. The red automation dot on knobs is untouched.
+
+- SC-551 — Passed: test_ui_shell `automationBreakpointModifiers` (the Shift move must lie between 1/30 and 1/20 of the normal one; it was 1/10). Shift now scales breakpoint, selection and segment value drags by 1/25. Draw Mode's Shift and the transform handles keep 1/10, because Live was not measured there.
+- SC-552 — Passed: test_ui_shell `automationShiftStretch`, and test_automation_splice_store `rangeTransforms` (the push and pull blocks). With Shift on a side handle, the automation after the selection moves by the change of the selection's end, curves kept, and nothing is cut. A shortening stretch pulls it in and leaves nothing at the old end. Without Shift the stretch still cuts at the new edge. Open: Shift on the left handle moves no end, so it pushes nothing; Live was not measured for that handle.
+- SC-550 — Passed: test_ui_shell `automationFreehandCurve`. With the grid off, a freehand stroke is stored as two breakpoints and one Bezier bend. The bend is fitted from the stroke's area (ADI's Bezier has area 1/2 − t/3), on the fader scale for Volume and send lanes. A stroke that does not run one way (an arch) becomes one segment, as Live's one-segment rule makes it. A fitted bend under 0.001 is stored straight; that threshold is mine, not from a design sheet.
+- SC-544 + the lane half of SC-554 — Passed: test_ui_shell `overriddenEnvelopeDashed`. An overridden lane's envelope is drawn dashed in the grey the mixer already uses, and solid red (or the inactive colour) again once re-enabled.
+- SC-553 — Passed: test_ui_shell `automationChooserControls`. The Device chooser reads None, the track's devices in chain order, Mixer, then a ticked "Show Automated Parameters Only". With it on, both choosers list only what has automation, and a device opens its first automated parameter. Mixer opens Track Volume. The toggle lasts for the session and is not saved.
+- SC-547 — Partly. Passed for names and order: test_ui_shell `mixerShowsAutomation`, `automationParameterDemand` (run with `--automation-demand-only`) and the "1 MIDI's chooser" check. The Mixer reads Speaker On (not on Main), Track Panning, Track Volume, and each send by its return, e.g. "A-Reverb". A send's own lane follows a return's rename. Not built:
+  - **Song Tempo:** would need a tempo-map envelope and a tempo branch in every automation edit gesture, about 30 sites and an estimated 400–600 lines.
+  - **Global Groove Amount:** needs a schema column, a migration and an engine groove amount. None exist, so it needs an ADR first.
+- Review (three angles, then a refuter): 11 findings, 7 confirmed, 4 refuted. The confirmed ones are fixed in `19bd5324d`, each with a test that failed first except one gap that only tightened a test:
+  - the SC-552 shortening stretch;
+  - the SC-550 fader-lane fit;
+  - the SC-553 narrowed device opening;
+  - Mixer opening Speaker On;
+  - stale extra send-lane names;
+  - one SC-553 test gap.
+- **Lines: planned 124 product lines (4 + 40 + 30 + 14 + 24 + 12); final +164 / −33 product lines.** Per row: 3, 33, 31, 15, 12, 18, then 54 for the review fixes. Tests: +497.
+- Checks:
+  - GCC `-Wshadow=local` on all six changed .cpp files: nothing on added lines. The five warnings are older and already present at `a9b78bdc6`.
+  - Full headless suite with Pd, JUCE 9.0.7 and the pinned SQLite: every test passes except the root-only read-only save probe.
+  - `adi_ui_save_copy_tests` failed in the batch run because its helper binary had been deleted by an earlier batch. Under Xvfb it failed once on the first cold launch, then passed 5 of 5 at the head and 2 of 2 at the base.
+- Pushed. The UI workflow is dispatched; "For win" follows once it is green.
