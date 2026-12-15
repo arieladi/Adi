@@ -61,6 +61,18 @@ void switches() {
               "Utility route changes move continuously over 5 ms");
     }
 }
+void channelSweep() {
+    U u;
+    u.prepare(48000);
+    constexpr float expected[][2] = {{.6f,.6f}, {.6f,.2f}, {.2f,.2f}, {.2f,.6f}};
+    for (int step = 0; step <= 6; ++step) {
+        u.set(U::Channel, step / 2.);
+        for (int i = 0; i < 240; ++i) point(u);
+        const auto out = point(u);
+        const auto &pair = expected[(step + 1) / 2];
+        check(near(out[0], pair[0]) && near(out[1], pair[1]), "Left, Stereo, Right, Swap at 1/6, 1/2 and 5/6");
+    }
+}
 void routing() {
     U u;
     u.prepare(48000);
@@ -70,6 +82,8 @@ void routing() {
     };
     auto o = settled();
     check(near(o[0], .6) && near(o[1], .2), "default exact stereo unity");
+    u.set(U::Channel, 1);
+    check(settled() == o, "default Channel is code 1, Stereo");
     u.set(U::PhaseL, 1);
     o = settled();
     check(near(o[0], -.6) && near(o[1], .2), "independent left polarity");
@@ -86,15 +100,15 @@ void routing() {
     u.set(U::MidSide, 100);
     o = settled();
     check(near(o[0], .6) && o[0] == o[1], "Left bypasses Width and MidSide");
-    u.set(U::Channel, 1);
+    u.set(U::Channel, 2);
     o = settled();
     check(near(o[0], .2) && o[0] == o[1], "Right bypasses Width and MidSide");
     u.set(U::MidSideMode, 0);
     u.set(U::Width, 100);
-    u.set(U::Channel, 2);
+    u.set(U::Channel, 3);
     o = settled();
     check(near(o[0], .2) && near(o[1], .6), "Swap exchanges channels");
-    u.set(U::Channel, 3);
+    u.set(U::Channel, 1);
     u.set(U::Width, 0);
     o = settled();
     check(near(o[0], .4) && o[0] == o[1], "zero width sums mono");
@@ -240,6 +254,7 @@ void partitions() {
 } // namespace
 int main() {
     switches();
+    channelSweep();
     routing();
     filters();
     partitions();

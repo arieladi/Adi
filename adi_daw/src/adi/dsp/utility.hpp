@@ -28,7 +28,7 @@ class Utility {
     void process(const float *, const float *, float *, float *, std::size_t) noexcept;
 
   private:
-    std::array<double, Count> p_{0, 0, 3, 100, 0, 0, 0, 0, 120, 0, 0, 0, 0, 0};
+    std::array<double, Count> p_{0, 0, 1, 100, 0, 0, 0, 0, 120, 0, 0, 0, 0, 0};
     struct FilterState {
         double z1 = 0, z2 = 0;
         double step(const Biquad &, double) noexcept;
