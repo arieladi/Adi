@@ -6291,8 +6291,11 @@ void arrangementMidiLoopRecord(const std::filesystem::path &path, bool mixed) {
     using engine::EventType;
     play(4800, {0, EventType::NoteOn, 1, 60, 1, 0, .8});
     play(4800, {0, EventType::Controller, 1, 0, 0, 64, 1.});
-    // MIDI-only holds the first note across the wrap. Its recorded duration ends at the brace.
-    play(mixed ? 9600 : beatFrames + 64, {0, EventType::NoteOff, 1, 60, 1, 0, 0});
+    // SC-565: MIDI-only holds the first note across the wrap. It keeps its whole played length,
+    // its release velocity and the expression played after the wrap.
+    if (!mixed)
+        play(beatFrames + 500, {0, EventType::NoteExpression, 1, 0, 1, 0, .75});
+    play(mixed ? 9600 : beatFrames + 1000, {0, EventType::NoteOff, 1, 60, 1, 0, mixed ? 0. : .5});
     play(beatFrames + 12000, {0, EventType::NoteOn, 1, 60, 2, 0, .7});
     play(beatFrames + 13000, {0, EventType::Controller, 1, 0, 0, 64, 0.});
     play(beatFrames + 14000, {0, EventType::NoteExpression, 1, 0, 2, 0, 1.5});
@@ -6326,12 +6329,22 @@ void arrangementMidiLoopRecord(const std::filesystem::path &path, bool mixed) {
               recorded->notes[0].id != recorded->notes[1].id &&
               recorded->notes[0].startTicks == (mixed ? beat / 4 : beat / 5) &&
               recorded->notes[1].startTicks == beat / 2 &&
-              recorded->noteExpressions.curves.size() == 1 &&
-              recorded->noteExpressions.curves.front().points.front().value == 1.5f,
+              recorded->noteExpressions.curves.size() == (mixed ? 1u : 2u),
           "the main clip covers the brace and retains additive notes, their times and their expression");
-    check(mixed || (recorded && recorded->notes.size() == 2 &&
-                     recorded->notes[0].startTicks + recorded->notes[0].durationTicks == beat),
-          "a held note closes at its original pass end while a later same-key note keeps its own identity");
+    const auto curve = [&](std::size_t note) -> const engine::NoteExpressionCurve * {
+        for (const auto &found : recorded->noteExpressions.curves)
+            if (found.noteId == recorded->notes[note].id && !found.points.empty())
+                return &found;
+        return nullptr;
+    };
+    check(recorded && recorded->notes.size() == 2 && curve(1) && curve(1)->points.front().value == 1.5f,
+          "the second note keeps its own expression");
+    const auto heldLength = beat + 240240 - beat / 5; // the release is 1000 frames after the wrap
+    check(mixed || (recorded && recorded->notes.size() == 2 && recorded->notes[0].durationTicks == heldLength &&
+                     recorded->notes[0].releaseVelocity == 64 && curve(0) &&
+                     curve(0)->points.front().time_ticks == beat + 120120 - beat / 5 &&
+                     curve(0)->points.front().value == .75f),
+          "SC-565: a note held across the wrap keeps its whole length, release velocity and expression");
     const auto pedalPoints = [&] {
         const auto controls = controllers::readLanes(doc->store(), clipId);
         return controls.ok && !controls.lanes.empty() ? controls.lanes.front().points.size() : std::size_t{};
@@ -6339,8 +6352,9 @@ void arrangementMidiLoopRecord(const std::filesystem::path &path, bool mixed) {
     check(pedalPoints() == 2 && audioPasses() == (mixed ? 2 : 0), "both pedal changes and any audio passes are saved");
     check(doc->ops().undo().ok && audioPasses() == (mixed ? 1 : 0), "one Undo removes the second pass on all armed tracks");
     const auto first = read();
-    check(first && first->notes.size() == 1 && first->notes.front().key == 60 && pedalPoints() == 1,
-          "the first pass stays in the same clip after Undo");
+    check(first && first->notes.size() == 1 && first->notes.front().key == 60 && pedalPoints() == 1 &&
+              (mixed || first->notes.front().durationTicks == heldLength),
+          "the first pass stays in the same clip after Undo, with its held note's whole length");
     check(doc->ops().undo().ok && clipCount() == before, "one more Undo removes the first pass");
     check(doc->ops().redo().ok && doc->ops().redo().ok && audioPasses() == (mixed ? 2 : 0),
           "two Redos restore both passes");

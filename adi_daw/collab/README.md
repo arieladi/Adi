@@ -372,6 +372,10 @@ subject, say so in your log instead of writing it twice.
 | 0283 | win | `win/records-1206` | the sixteen choices of the research check of 6 December: twelve go Live's way, four differ on purpose (Shifter's delay, OneShot's load, the window's smallest size, a feedback loop between returns) | used |
 | 0284 | win | `win/records-1206b` | the names ADI, ADI Web, ADI Server and ADI Plugin Server; one clean public repository for each project, audited before it is published; what a public repository may hold | used |
 | 0285 | claude | `basics/records-1209` | after the director's Mac test of 4 December: Auto-zoom for the selected track, no arrow for more tracks below, the Info box opens the analysers on a double-click, a clip picked by the top of its body | used |
+| 0286 | win | `win/rulings-14-December-2026` | Record Quantization with triplets (SC-562): Live's nine choices in Live's words, the nearest line, one helper for both kinds of take, a table of its own staged under 1.32 | used |
+| 0287 | win | `win/rulings-14-December-2026` | Utility's Channel Mode order (SC-607): Left, Stereo, Right, Swap; the greyed controls; a parameter version and an essential marker | used |
+| 0288 | win | `win/rulings-14-December-2026` | a track sent to Ext. Out (SC-628): kept and silent when its channels are missing, sends live, left out of Main's export, Configure... opens Settings > Audio, folded into 1.31 | used |
+| 0289 | win | `win/rulings-14-December-2026` | the red automation mark goes where Live draws it (SC-557 against SC-554, 558, 656, 663), the lead's reading | used |
 
 `tools/validate_schema.py` check 8 enforces it: a number that exists in
 `DECISIONS.md` while its row still says `reserved` is a row someone forgot, a
