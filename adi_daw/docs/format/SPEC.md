@@ -1331,9 +1331,12 @@ The brace's `start` and `end` are the shared, undoable loop and punch positions
 (ADR-0269 d9). `transport.loopEnabled` is a JSON boolean that saves the independent
 Loop switch. When that key is absent, the reader uses `transport.loop.on` from
 older files.
-`transport.metronomeOptions` is JSON with Boolean `recordingOnly` and
-`eighthNotes` fields, both off by default. Its integer `sound` selects
-Classic (0, default), Wood (1), or Bell (2). The click-only `levelDb` accepts
+`transport.metronomeOptions` stores the Boolean `recordingOnly`, off by default.
+Integer `rhythm` selects Auto (0, default), 1 Bar (1), 1/2 (2), 1/2T (3), 1/4 (4),
+1/4T (5), 1/8 (6), 1/8T (7), 1/16 (8), or 1/16T (9). Without `rhythm`, the legacy
+Boolean `eighthNotes` selects 1/8 when true and Auto otherwise. Writers keep `eighthNotes`
+true for 1/8 so older readers retain that choice. Integer `sound` selects Classic
+(0, default), Wood (1), or Click (2). Older projects that used Bell (2) now play Click. The click-only `levelDb` accepts
 numbers from -70 to +12 dB, with a default of 0 dB for older projects.
 `transport.countIn` is a JSON integer in `0,1,2,4` bars (`0` is None).
 `transport.punch` is JSON `{"in": bool, "out": bool}`. Punch-In excludes audio

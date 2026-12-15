@@ -1651,6 +1651,9 @@ void dropDeviceOnNewTrack(const std::filesystem::path &dir) {
         const auto selected = document->sessionState().selection();
         const auto current = document->view().current();
         const auto *track = current->findTrack(selected.track);
+        if (plugin.subtype == "instrument")
+            check(loaded && track && track->name == "# " + plugin.name,
+                  "loading an instrument gives its new MIDI track the numbered instrument name");
         const auto *firstReturn = current->findTrack(6);
         const std::string_view expectedKind = std::string_view(subtype) == "effect" ? "audio" : "midi";
         check(loaded && tracks() == before + 1 && track != nullptr && track->kind == expectedKind &&
@@ -2962,12 +2965,24 @@ void deviceDefaultPresets(const std::filesystem::path &dir) {
                resolved.entries[1].id == second && !resolved.entries[1].missing;
     };
 
+    const auto *plugIn = source->session().instanceFor(original->id);
+    const double factoryCutoff = plugIn->getParam("cutoff").normalized;
+    check(source->parameterGesture(original->id, "cutoff", ParamEventKind::Begin, factoryCutoff) &&
+              source->parameterGesture(original->id, "cutoff", ParamEventKind::Value, .875) &&
+              source->parameterGesture(original->id, "cutoff", ParamEventKind::End, .875),
+          "SC-649: change the source plug-in before saving its panel default");
     const auto beforePlugIn = head(*target);
     const bool loaded = savePanel(Payload::array({"gain", "cutoff"})) && target->loadPlugin(plugin, audioTrack);
     const auto configured = shownPanel(audioTrack);
     check(loaded && configured && configured->configured && hasControls(*configured, "gain", "cutoff"),
           "SC-299: a new plug-in shows the saved controls in the authored order");
+    const auto fileDefault = preset::readDefault(library, {plugin.format, plugin.uid, {}});
+    check(fileDefault && fileDefault->parameters.empty() && fileDefault->state.empty() && fileDefault->panel,
+          "SC-649: the plug-in default file contains only its panel configuration");
     if (loaded) {
+        const auto fresh = panelOn(*target, audioTrack, plugin.uid);
+        check(fresh && target->session().instanceFor(fresh->id)->getParam("cutoff").normalized == factoryCutoff,
+              "SC-649: loading a new plug-in keeps its factory cutoff");
         const bool undone = target->ops().undo().ok && target->synchronise();
         target->tick(0);
         check(undone && head(*target) == beforePlugIn && !panelOn(*target, audioTrack, plugin.uid),
@@ -2980,6 +2995,19 @@ void deviceDefaultPresets(const std::filesystem::path &dir) {
           "SC-299: saving an explicitly empty default keeps the next plug-in panel empty");
 
     const bool reset = savePanel(nullptr) && target->loadPlugin(plugin, otherAudioTrack);
+    // Older defaults included sound settings. Preserve only their control layout on insertion.
+    if (!fileDefault)
+        return;
+    auto legacy = *fileDefault;
+    legacy.parameters["cutoff"] = .125;
+    legacy.state["chunk"] = {std::byte{42}};
+    (void)preset::writeDefault(library, legacy);
+    check(target->loadPlugin(plugin, 0), "SC-649: read a pre-existing plug-in default");
+    const auto fromLegacy = panelOn(*target, target->sessionState().selection().track, plugin.uid);
+    check(fromLegacy && target->session().instanceFor(fromLegacy->id)->getParam("cutoff").normalized == factoryCutoff &&
+              target->store().db().execAndGet("SELECT count(*) FROM plugin_state WHERE device_id=" +
+                                              std::to_string(fromLegacy->id)).getInt() == 0,
+          "SC-649: earlier plug-in defaults cannot restore an edited parameter or state stream");
     const auto automatic = shownPanel(otherAudioTrack);
     check(reset && automatic && !automatic->configured && hasControls(*automatic, "cutoff", "gain"),
           "SC-299: saving an unconfigured panel restores the automatic controls in plug-in order");
@@ -3049,7 +3077,9 @@ void mixSurfacePublication(const std::filesystem::path &file) {
         check(panelOf(3)->instance == firstStamp && panelOf(4)->instance == missing->instance,
               "Mix View: a fresh value publication does not remint loaded or missing instance stamps");
         check(document->deviceAction("device.rename", {{"id", 3}, {"name", "Renamed controls"}}) &&
-                  document->deviceAction("device.setEnabled", {{"id", 3}, {"enabled", false}}) &&
+                  document->ops().nextUndo() && document->ops().nextUndo()->label == "Change \"Device Name\"",
+              "SC-529: renaming a device records Live's Undo label");
+        check(document->deviceAction("device.setEnabled", {{"id", 3}, {"enabled", false}}) &&
                   document->deviceAction("device.move", {{"id", 3}, {"chain", 3}, {"ord", -1}}),
               "Mix View: rename, bypass and reorder use existing document operations");
         check(panelOf(3)->instance == firstStamp && panelOf(3)->available && !panelOf(3)->enabled &&
@@ -4320,15 +4350,14 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
             }
             warped = warped && takes.getColumn(3).getInt() == 1 && takes.getColumn(4).getString() == "beats" &&
                      !takes.getColumn(5).isNull();
-            const auto name = "Take " + std::to_string(pass + 1);
-            named = named && takes.getColumn(6).getString() == name && takes.getColumn(7).getString() == name;
+            named = named && takes.getColumn(6).getString() == "3 Audio" && takes.getColumn(7).getString() == "Lane";
             allPasses = allPasses && takes.getColumn(0).getInt() == pass * loopFrames &&
                         takes.getColumn(1).getInt() == (pass < 2 ? loopFrames : partialFrames) &&
                         (pass == 2 || takes.getColumn(2).getInt64() == loopEnd);
         }
         check(allPasses && !takes.executeStep(), "SC-27: each lane references exactly its source interval");
         check(allPasses && warped, "SC-248: every pass admits Beats Warp on the frozen 90 BPM render clock");
-        check(allPasses && named, "CT-02: fresh lanes and their pass clips have distinct names in capture order");
+        check(allPasses && named, "SC-564: fresh lanes are named Lane and each pass takes the displayed track name");
     }
     if (landed && landed->ok && landed->clips.size() == 1) {
         SQLite::Statement selected(db, "SELECT a.src_start_frames, a.src_len_frames, m.rel_path, c.fade_in_ticks, c.fade_out_ticks, c.name "
@@ -4337,11 +4366,11 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
         selected.bind(1, landed->clips.front());
         const bool hasMain = selected.executeStep();
         check(hasMain && selected.getColumn(0).getInt() == 2 * loopFrames &&
-                  selected.getColumn(1).getInt() == partialFrames && selected.getColumn(5).getString() == "Take 3",
+                  selected.getColumn(1).getInt() == partialFrames && selected.getColumn(5).getString() == "3 Audio",
               "SC-27: the visible main clip selected is the final pass");
         if (hasMain) {
             check(selected.getColumn(3).getInt64() == 0 && selected.getColumn(4).getInt64() == 0 &&
-                      db.execAndGet("SELECT count(*) FROM clips WHERE track_id=4 AND lane_id IS NULL AND name='Take 2'").getInt() == 1,
+                      db.execAndGet("SELECT count(*) FROM clips WHERE track_id=4 AND lane_id IS NULL AND name='3 Audio'").getInt() == 2,
                   "ADR-0272: loop Stop leaves the named final pass and preceding tail unfaded");
             const auto relative = selected.getColumn(2).getString();
             check(relative == "Samples/Recorded/3 Audio 0001.wav" && std::filesystem::is_empty(workFolder),
@@ -4379,7 +4408,7 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
             SQLite::Statement whole(store.db(), "SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
                 "WHERE c.track_id=4 AND c.lane_id IS NULL AND c.pos_ticks=0 AND c.length_ticks=? "
                 "AND a.src_start_frames=0 AND a.src_len_frames=? AND a.warp_enabled=1 "
-                "AND c.name='Take 1' AND c.fade_in_ticks=0 AND c.fade_out_ticks=0");
+                "AND c.name='3 Audio' AND c.fade_in_ticks=0 AND c.fade_out_ticks=0");
             whole.bind(1, loopEnd);
             whole.bind(2, loopFrames);
             return whole.executeStep() && whole.getColumn(0).getInt() == 1;
@@ -4388,7 +4417,7 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
             SQLite::Statement copied(store.db(), "SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
                 "WHERE c.track_id=4 AND c.lane_id IS NULL AND c.pos_ticks=? AND c.length_ticks=? "
                 "AND a.src_start_frames=? AND a.warp_enabled=1 AND c.content_offset_ticks=? "
-                "AND c.name='Take 2' AND c.fade_in_ticks=0 AND c.fade_out_ticks=0");
+                "AND c.name='3 Audio' AND c.fade_in_ticks=0 AND c.fade_out_ticks=0");
             copied.bind(1, loopEnd / 4);
             copied.bind(2, loopEnd / 2);
             copied.bind(3, loopFrames);
@@ -6263,8 +6292,11 @@ void arrangementMidiLoopRecord(const std::filesystem::path &path, bool mixed) {
     using engine::EventType;
     play(4800, {0, EventType::NoteOn, 1, 60, 1, 0, .8});
     play(4800, {0, EventType::Controller, 1, 0, 0, 64, 1.});
-    // MIDI-only holds the first note across the wrap. Its recorded duration ends at the brace.
-    play(mixed ? 9600 : beatFrames + 64, {0, EventType::NoteOff, 1, 60, 1, 0, 0});
+    // SC-565: MIDI-only holds the first note across the wrap. It keeps its whole played length,
+    // its release velocity and the expression played after the wrap.
+    if (!mixed)
+        play(beatFrames + 500, {0, EventType::NoteExpression, 1, 0, 1, 0, .75});
+    play(mixed ? 9600 : beatFrames + 1000, {0, EventType::NoteOff, 1, 60, 1, 0, mixed ? 0. : .5});
     play(beatFrames + 12000, {0, EventType::NoteOn, 1, 60, 2, 0, .7});
     play(beatFrames + 13000, {0, EventType::Controller, 1, 0, 0, 64, 0.});
     play(beatFrames + 14000, {0, EventType::NoteExpression, 1, 0, 2, 0, 1.5});
@@ -6298,12 +6330,22 @@ void arrangementMidiLoopRecord(const std::filesystem::path &path, bool mixed) {
               recorded->notes[0].id != recorded->notes[1].id &&
               recorded->notes[0].startTicks == (mixed ? beat / 4 : beat / 5) &&
               recorded->notes[1].startTicks == beat / 2 &&
-              recorded->noteExpressions.curves.size() == 1 &&
-              recorded->noteExpressions.curves.front().points.front().value == 1.5f,
+              recorded->noteExpressions.curves.size() == (mixed ? 1u : 2u),
           "the main clip covers the brace and retains additive notes, their times and their expression");
-    check(mixed || (recorded && recorded->notes.size() == 2 &&
-                     recorded->notes[0].startTicks + recorded->notes[0].durationTicks == beat),
-          "a held note closes at its original pass end while a later same-key note keeps its own identity");
+    const auto curve = [&](std::size_t note) -> const engine::NoteExpressionCurve * {
+        for (const auto &found : recorded->noteExpressions.curves)
+            if (found.noteId == recorded->notes[note].id && !found.points.empty())
+                return &found;
+        return nullptr;
+    };
+    check(recorded && recorded->notes.size() == 2 && curve(1) && curve(1)->points.front().value == 1.5f,
+          "the second note keeps its own expression");
+    const auto heldLength = beat + 240240 - beat / 5; // the release is 1000 frames after the wrap
+    check(mixed || (recorded && recorded->notes.size() == 2 && recorded->notes[0].durationTicks == heldLength &&
+                     recorded->notes[0].releaseVelocity == 64 && curve(0) &&
+                     curve(0)->points.front().time_ticks == beat + 120120 - beat / 5 &&
+                     curve(0)->points.front().value == .75f),
+          "SC-565: a note held across the wrap keeps its whole length, release velocity and expression");
     const auto pedalPoints = [&] {
         const auto controls = controllers::readLanes(doc->store(), clipId);
         return controls.ok && !controls.lanes.empty() ? controls.lanes.front().points.size() : std::size_t{};
@@ -6311,8 +6353,9 @@ void arrangementMidiLoopRecord(const std::filesystem::path &path, bool mixed) {
     check(pedalPoints() == 2 && audioPasses() == (mixed ? 2 : 0), "both pedal changes and any audio passes are saved");
     check(doc->ops().undo().ok && audioPasses() == (mixed ? 1 : 0), "one Undo removes the second pass on all armed tracks");
     const auto first = read();
-    check(first && first->notes.size() == 1 && first->notes.front().key == 60 && pedalPoints() == 1,
-          "the first pass stays in the same clip after Undo");
+    check(first && first->notes.size() == 1 && first->notes.front().key == 60 && pedalPoints() == 1 &&
+              (mixed || first->notes.front().durationTicks == heldLength),
+          "the first pass stays in the same clip after Undo, with its held note's whole length");
     check(doc->ops().undo().ok && clipCount() == before, "one more Undo removes the first pass");
     check(doc->ops().redo().ok && doc->ops().redo().ok && audioPasses() == (mixed ? 2 : 0),
           "two Redos restore both passes");
@@ -7507,6 +7550,18 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
               doc->ops().nextUndo() && doc->ops().nextUndo()->label == "Freeze Tracks",
           "a new Freeze publishes its cache and configured tail in one step");
     if (track && track->frozen) {
+        const bool bounced = doc->bounceTrackInPlace(2);
+        check(bounced && doc->ops().nextUndo() && doc->ops().nextUndo()->label == "Bounce Track in Place" &&
+              db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                  "WHERE c.track_id=2 AND a.src_start_frames=0 AND a.src_len_frames=6000 "
+                  "AND c.name='Source (Bounce)'").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                  "WHERE c.track_id=2 AND a.src_start_frames=6000 AND a.src_len_frames=750 "
+                  "AND c.name='Source (Bounce tail)'").getInt() == 1,
+              "SC-534: Bounce Track in Place on a frozen track lands a named clip and a separate 750-frame tail");
+        if (bounced)
+            check(doc->ops().undo().ok && doc->synchronise() && doc->view().current()->findTrack(2)->frozen,
+                  "SC-534: one Undo restores the frozen track before playback");
         check(command(ui::TransportMailbox::Command::Play, "transport.play"), "play the frozen track");
         for (int block = 0; block != 16 && !doc->mailbox().playing(); ++block) {
             drive();

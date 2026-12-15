@@ -65,6 +65,16 @@ std::pair<double,double> reverbBand(double low, double high, bool lowOn, bool hi
 bool echoNoteTime(const BuiltinInfo& info, const PdParamDecl& declaration) noexcept {
     return info.uid == "org.adidaw.builtin.echo" && declaration.unit == "qn";
 }
+bool echoInput(const BuiltinInfo& info, const PdParamDecl& declaration) noexcept {
+    return info.uid == "org.adidaw.builtin.echo" && declaration.id == 13;
+}
+bool negativeInfinity(std::string_view text) {
+    std::string compact;
+    for (const char c : text)
+        if (c != ' ' && c != '\t')
+            compact.push_back(c);
+    return compact == "-inf" || compact == "-infdB" || compact == "-infdb";
+}
 std::optional<double> echoNoteNumber(std::string_view text) {
     const auto slash = text.find('/');
     if (slash == std::string_view::npos) return parameterNumber(text, "qn");
@@ -282,6 +292,62 @@ bool migrateLegacyReduxState(Payload& value) {
     value["mappingVersion"] = 2;
     return true;
 }
+bool migrateLegacyEchoState(Payload& value) {
+    if (value.contains("mappingVersion") && value.at("mappingVersion").is_number_integer() &&
+        value.at("mappingVersion").get<int>() >= 2) {
+        return true;
+    }
+    auto& params = value.at("params");
+    Payload* real = value.contains("real") && value.at("real").is_object() ? &value.at("real") : nullptr;
+    Payload* units = value.contains("units") && value.at("units").is_object() ? &value.at("units") : nullptr;
+    for (auto it = params.begin(); it != params.end(); ++it) {
+        if (!it->is_number()) return false;
+        const double pos = it->get<double>();
+        if (!std::isfinite(pos) || pos < 0.0 || pos > 1.0) return false;
+    }
+    auto legacyReal = [&](const char* id, const char* expectedUnit, auto fromNorm) -> std::optional<double> {
+        if (real != nullptr && real->contains(id)) {
+            const auto& v = real->at(id);
+            if (!v.is_number()) return std::nullopt;
+            const double r = v.get<double>();
+            if (!std::isfinite(r)) return std::nullopt;
+            const bool sameUnit = units == nullptr || !units->contains(id) ||
+                                  (units->at(id).is_string() &&
+                                   units->at(id).get_ref<const std::string&>() == expectedUnit);
+            if (sameUnit) return r;
+        }
+        if (params.contains(id)) return fromNorm(params.at(id).get<double>());
+        return std::nullopt;
+    };
+    auto setMigrated = [&](const char* id, double newReal, double newNorm, const char* unit) {
+        params[id] = std::clamp(newNorm, 0.0, 1.0);
+        if (real != nullptr) (*real)[id] = newReal;
+        if (units != nullptr) (*units)[id] = unit;
+    };
+    // id 13: Input (old -24..+24 dB lin -> -100..+39 dB lin)
+    if ((real != nullptr && real->contains("13")) || params.contains("13")) {
+        const auto old = legacyReal("13", "dB", [](double u) { return -24.0 + 48.0 * u; });
+        if (!old) return false;
+        const double clamped = std::clamp(*old, -100.0, 39.0);
+        setMigrated("13", clamped, (clamped + 100.0) / 139.0, "dB");
+    }
+    // id 15: Feedback (old 0..95 % lin -> 0..150 % lin)
+    if ((real != nullptr && real->contains("15")) || params.contains("15")) {
+        const auto old = legacyReal("15", "%", [](double u) { return 95.0 * u; });
+        if (!old) return false;
+        const double clamped = std::clamp(*old, 0.0, 150.0);
+        setMigrated("15", clamped, clamped / 150.0, "%");
+    }
+    // id 24: LfoRate (old 0.01..20 Hz log -> 0.01..40 Hz log)
+    if ((real != nullptr && real->contains("24")) || params.contains("24")) {
+        const auto old = legacyReal("24", "Hz", [](double u) { return 0.01 * std::pow(2000.0, u); });
+        if (!old || !(*old > 0.0)) return false;
+        const double clamped = std::clamp(*old, 0.01, 40.0);
+        setMigrated("24", clamped, std::log(clamped / 0.01) / std::log(4000.0), "Hz");
+    }
+    value["mappingVersion"] = 2;
+    return true;
+}
 class BuiltinDevice final:public DeviceInstance {
 public:
     BuiltinDevice(const BuiltinInfo& info,const rows::PluginRef& reference)
@@ -381,6 +447,11 @@ public:
     std::string paramText(const std::string& id,double value)const override {
         const auto index=findIndex(id);if(index==descriptors_.size() || !std::isfinite(value))return {};
         const auto& declaration=declarations_.params[index];const double real=natural(declaration,value);
+        if (info_.uid == "org.adidaw.builtin.multiband-dynamics" && declaration.id >= 23 && declaration.id <= 28) {
+            // Above and Below store opposite signed departures from unity slope.
+            const double slope = declaration.id < 26 ? 1 + real : 1 - real;
+            return slope <= 0 ? "1 : inf" : "1 : " + formatFixed(1 / slope, 2, "");
+        }
         if (info_.uid == "org.adidaw.builtin.utility") {
             if (id == "11" && real <= -120) return "-inf dB";
             if (id == "12" || id == "6") {
@@ -425,6 +496,7 @@ public:
             if (auto division = echoNoteFraction(real); !division.empty())
                 return division;
         }
+        if (echoInput(info_, declaration) && real <= declaration.min) return "-inf dB";
         if(declaration.curve==PdCurve::Menu) {
             const auto item=static_cast<std::size_t>(real);
             if(item<declaration.items.size())return declaration.items[item];
@@ -436,6 +508,22 @@ public:
         if (index == descriptors_.size())
             return {};
         const auto& declaration = declarations_.params[index];
+        if (info_.uid == "org.adidaw.builtin.multiband-dynamics" && declaration.id >= 23 && declaration.id <= 28) {
+            const bool above = declaration.id < 26;
+            // Live uses 1 : ratio for both directions. Bare numbers edit the right side.
+            auto number = trimSpaces(text);
+            if (const auto colon = number.find(':'); colon != std::string_view::npos) {
+                if (parameterNumber(number.substr(0, colon), {}) != 1.) return {true, std::nullopt};
+                number = trimSpaces(number.substr(colon + 1));
+            }
+            if (equalsIgnoreCase(number, "inf")) return {true, above ? 0. : 1.};
+            const auto ratio = parameterNumber(number, {});
+            if (!ratio || *ratio <= 0) return {true, std::nullopt};
+            const double slope = 1 / *ratio;
+            const double real = above ? slope - 1 : 1 - slope;
+            if (real < declaration.min || real > declaration.max) return {true, std::nullopt};
+            return {true, normalized(declaration, real)};
+        }
         if (info_.uid == "org.adidaw.builtin.utility") {
             if (id == "11" && (text == "-inf dB" || text == "-inf")) return {true, 0.};
             if (id == "12" && text == "C") return {true, .5};
@@ -513,10 +601,16 @@ public:
         }
         if (info_.uid == "org.adidaw.builtin.reverb" && declaration.min == -120 &&
             (id == "29" || id == "30") && (text == "-inf" || text == "-inf dB")) return {true, 0.};
-        const auto value = echoNoteTime(info_, declaration) ? echoNoteNumber(text)
-                                                           : parameterNumber(text, declaration.unit);
+        std::optional<double> value;
+        if (echoInput(info_, declaration) && negativeInfinity(text))
+            value = declaration.min;
+        else if (echoNoteTime(info_, declaration))
+            value = echoNoteNumber(text);
+        else
+            value = parameterNumber(text, declaration.unit);
         return {true, value ? std::optional{normalized(declaration, *value)} : std::nullopt};
     }
+    auto multibandMonitor() const noexcept { return native_->multibandMonitor(); }
     auto vocoderMeters() const noexcept { return native_->vocoderMeters(); }
     ReactivationGate& gateForTesting()noexcept{return gate_;}
     void prepare(double rate,std::int32_t frames)override {
@@ -633,7 +727,8 @@ public:
             return {};
         }
         auto value=extra_;value["version"]=1;value["uid"]=info_.uid;
-        if(info_.uid=="org.adidaw.builtin.shifter" || info_.uid=="org.adidaw.builtin.redux")value["mappingVersion"]=2;
+        if(info_.uid=="org.adidaw.builtin.shifter" || info_.uid=="org.adidaw.builtin.redux" ||
+           info_.uid=="org.adidaw.builtin.echo")value["mappingVersion"]=2;
         if (info_.parameterVersion != "1") value["parameterVersion"] = identity_.version == "1" ? 1 : 2;
         // DF-E37 (c): each value in its unit beside its position, so a range
         // change keeps what the project plays (ADR-0188 d3).
@@ -664,6 +759,7 @@ public:
             if(value.at("version")!=1 || !uid.is_string() || uid.get_ref<const std::string&>()!=info_.uid || !value.at("params").is_object())return false;
             if(info_.uid=="org.adidaw.builtin.shifter" && !migrateLegacyShifterState(value))return false;
             if(info_.uid=="org.adidaw.builtin.redux" && !migrateLegacyReduxState(value))return false;
+            if(info_.uid=="org.adidaw.builtin.echo" && !migrateLegacyEchoState(value))return false;
             std::vector<std::pair<std::size_t,float>> pending;
             // A v1 preset imported into a new instance stores menu ordinals
             // as both positions and real values. Rebase both representations.
@@ -834,6 +930,12 @@ ReactivationGate* detail::builtinGateForTesting([[maybe_unused]] DeviceInstance&
     if(auto* builtin=dynamic_cast<BuiltinDevice*>(&instance))return &builtin->gateForTesting();
 #endif
     return nullptr;
+}
+std::shared_ptr<dsp::MultibandMonitor> builtinMultibandMonitor([[maybe_unused]] const DeviceInstance& instance) noexcept {
+#if ADI_WITH_PD
+    if (const auto* builtin = dynamic_cast<const BuiltinDevice*>(&instance)) return builtin->multibandMonitor();
+#endif
+    return {};
 }
 std::shared_ptr<const VocoderMeters> builtinVocoderMeters([[maybe_unused]] const DeviceInstance& instance) noexcept {
 #if ADI_WITH_PD

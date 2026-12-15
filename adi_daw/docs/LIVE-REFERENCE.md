@@ -4,6 +4,8 @@ This file is a short, facts-only reference of how Ableton Live 12 behaves, for s
 private research.
 Each line was either measured in Live 12 or read in its manual, and says which at its end.
 Where ADI decided to differ from Live, the decision is in docs/DECIDED.md and it wins over this file.
+Dated readings with their steps and full tables are in their own pages: docs/LIVE-READINGS-14-December-2026.md
+(Live 12.4: seventeen SANITY-CHECK rows, the red automation mark and Multiband Dynamics' ratios).
 
 ## Undo and history
 
@@ -406,6 +408,9 @@ Where ADI decided to differ from Live, the decision is in docs/DECIDED.md and it
 - A recorded MIDI clip starts exactly where recording started and ends exactly at the stop point; a note
   held when recording starts is kept from the start, a note released before the start is dropped
   (measured in Live 12)
+- Loop-recording MIDI, a key held across the loop end keeps its whole played length and its release
+  velocity in the recorded clip, and a key still down at Stop closes at Stop; only the first pass's take
+  is cut at the loop end (measured in Live 12)
 - Capture MIDI with the transport stopped detects a tempo from the notes (possibly doubled or halved; a
   single note gives 120), places the clip at the insert marker with Loop off, and puts it on the track
   that was played (measured in Live 12)

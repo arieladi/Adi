@@ -63,8 +63,8 @@ class RenameEditor final : public juce::TextEditor {
 };
 // The scrub area (Live 12 manual 6.1, p. 161): a click anywhere in it launches
 // playback from that point. Holding to loop waits for the transport's loop.
-// Its time signature markers (manual 6.5): a click on one selects it; its menu holds Insert Time
-// Signature Change, and on a marker Edit Time Signature and Delete.
+// Clicking a time signature marker selects it. Its menu edits the changes, repairs a fragmentary
+// bar and selects or loops to the next signature (manual 6.5).
 class ScrubArea final : public juce::Component, public juce::SettableTooltipClient {
   public:
     explicit ScrubArea(ArrangementView &);
@@ -347,7 +347,7 @@ class ArrangementCanvas final : public juce::Component,
     void itemDropped(const SourceDetails &) override;
     void filesDropped(const juce::StringArray &, int, int) override;
     // The names drop goes to the same lane, at the insert marker for a sample.
-    void previewSampleDrop(int y, std::int64_t tick, int files, bool existingTrackOnly);
+    void previewSampleDrop(int y, std::int64_t tick, int files, bool existingTrackOnly, int midiFiles = 0);
     void previewDeviceDrop(int y, bool existingTrackOnly);
     void clearDropPreview();
     std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
@@ -466,7 +466,7 @@ class ArrangementCanvas final : public juce::Component,
     void focusLost(FocusChangeType) override;
     void mouseExit(const juce::MouseEvent &) override;
     // Rename on a selected clip (Ctrl/Cmd+R, the clip's menu; Live 12 manual 6.9, walk-B B14): a field
-    // over its title bar holding its name; Enter (or Tab, or leaving it) commits one "Rename Clip"
+    // over its title bar holding its name; Enter (or Tab, or leaving it) commits one "Change Value"
     // step, Esc cancels. An empty name is a clip with no name, which shows its track's.
     bool beginClipRename(std::int64_t clip);
     std::int64_t renamingClip() const noexcept { return renamingClip_; }
@@ -476,6 +476,8 @@ class ArrangementCanvas final : public juce::Component,
     void resetAutomationValueInput();
     void cancelAutomationAddDrag();
     bool dropPreviewShown() const noexcept { return !dropPreview_.bounds.isEmpty(); }
+    juce::String dropStatusText() const;
+    bool multiFilePreview() const noexcept { return dropPreviewShown() && dropPreview_.files > 1; }
 
   private:
     friend class TimelineRuler;
@@ -484,6 +486,8 @@ class ArrangementCanvas final : public juce::Component,
     struct DropPreview {
         juce::Rectangle<int> bounds;
         bool device = false;
+        int files = 0;
+        std::int64_t tick = 0;
         friend bool operator==(const DropPreview &, const DropPreview &) = default;
     };
     void setDropPreview(DropPreview);
@@ -878,6 +882,7 @@ class ArrangementCanvas final : public juce::Component,
     bool emptyTrackPress_ = false, emptyTrackClick_ = false;
     bool emptyTrackDoubleClicked_ = false;
     bool inEmptyTrackArea(juce::Point<int>) const;
+    bool moveOntoReturn(const engine::TrackNode *target) const;
     void addTrackInEmptyArea(juce::Point<int>);
     bool movingToNewTrack_ = false;
     // The offset the drag gives every selected clip: the dragged clip's, stopped where the earliest
@@ -1349,6 +1354,7 @@ class ArrangementView final : public juce::Component {
     // Live's Select Loop (manual 6.6, §42.8; a click on the brace): a time selection over the loop
     // across every track shown.
     bool selectLoop();
+    bool selectTimeRange(LoopRange);
     const SnapshotReader &reader() const;
     std::map<std::int64_t, std::int64_t> auditionedTakes;
 
@@ -1363,8 +1369,7 @@ class ArrangementView final : public juce::Component {
     // name column with the dark rule before it.
     static constexpr int kOverviewHeight = 20, kRulerHeight = 29, kScrubHeight = 24;
     static constexpr int kHeaderWidth = 95, kTimeRulerHeight = 18, kLaneGap = 7, kLeftMargin = 4;
-    // One press of Alt/Option + or - on a track's height, in units (PROVISIONAL: Live's step
-    // is to be measured).
+    // One press of Alt/Option + or - on a zoomed lane's height, in units.
     static constexpr int kHeightStep = 16;
     // The Overview's row and where the lanes begin in this window: kOverviewHeight and
     // kTopHeight with the Overview shown, without its row when it is hidden (§42.1).

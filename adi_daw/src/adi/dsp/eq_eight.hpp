@@ -30,6 +30,7 @@ class EqEight {
     struct Band {
         std::array<Section, 4> section;
         double wet = 0, targetWet = 0;
+        bool steep = false;
     };
     using Frame = std::array<double, 2>;
     struct Path {

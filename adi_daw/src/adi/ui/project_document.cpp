@@ -94,6 +94,7 @@ struct ProjectDocument::MidiRecording {
         struct Held {
             std::size_t index = 0;
             bool monitored = false;
+            std::size_t pass = 0; // the pass that recorded the onset; completed.size() is the current one
         };
         std::optional<engine::Session::MidiRecordMonitor> monitor;
         engine::MidiInputFilter filter;
@@ -141,13 +142,28 @@ struct ProjectDocument::MidiRecording {
         return range == ranges.end() || sample < range->start;
     }
 
+    // A key held across the loop end stays with the pass that recorded its onset and keeps its whole length.
+    static Track::Pass &owner(Track &track, const Track::Held &held) {
+        return held.pass == track.completed.size() ? track.capture : track.completed[held.pass];
+    }
+    static std::size_t shownIndex(const Track &track, const Track::Held &held) {
+        auto index = held.index;
+        for (std::size_t earlier = 0; earlier < held.pass; ++earlier)
+            index += track.completed[earlier].notes.size();
+        return index;
+    }
+    std::int64_t unwrap(const Track &track, std::int64_t at, const Track::Held &held) const noexcept {
+        return at + static_cast<std::int64_t>(track.completed.size() - held.pass) * (loopEndTick - loopBeginTick);
+    }
+
     void closeHeldNotes() {
         for (std::size_t i = 0; i < tracks.size(); ++i) {
             auto &track = tracks[i];
             for (const auto &[id, held] : track.held) {
-                auto &shown = preview[i].notes[track.previewOffset + held.index];
-                shown.end = capturedEnd;
-                track.capture.notes[held.index].duration = shown.end - shown.start;
+                auto &shown = preview[i].notes[shownIndex(track, held)];
+                if (held.pass == track.completed.size())
+                    shown.end = capturedEnd;
+                owner(track, held).notes[held.index].duration = unwrap(track, capturedEnd, held) - shown.start;
             }
         }
     }
@@ -176,7 +192,6 @@ struct ProjectDocument::MidiRecording {
             quantizePass(track, preview[i].start);
             track.completed.push_back(std::exchange(track.capture, {}));
             track.previewOffset = preview[i].notes.size();
-            track.held.clear();
         }
     }
 
@@ -266,27 +281,30 @@ struct ProjectDocument::MidiRecording {
                     continue;
                 const auto index = track.capture.notes.size();
                 const auto velocity = static_cast<int>(std::lround(std::clamp(event.value, 0.0, 1.0) * 127.0));
-                track.held.emplace(event.noteId, Track::Held{index, monitored});
+                track.held.emplace(event.noteId, Track::Held{index, monitored, track.completed.size()});
                 track.capture.notes.push_back({at - take.start, 1, index + 1, event.dim, std::max(1, velocity), 0, event.channel});
                 take.notes.push_back({at, capturedEnd, event.dim});
             } else if (event.type == engine::EventType::NoteOff && held != track.held.end() && !monitored &&
                        packet.inputSample < firstStreamSample) {
                 dropNote(track, take, held);
             } else if (held != track.held.end()) {
-                auto &note = track.capture.notes[held->second.index];
-                auto &shown = take.notes[track.previewOffset + held->second.index];
+                auto &material = owner(track, held->second);
+                auto &note = material.notes[held->second.index];
+                auto &shown = take.notes[shownIndex(track, held->second)];
+                const auto unwrapped = unwrap(track, at, held->second);
                 if (event.type == engine::EventType::NoteOff) {
-                    shown.end = std::max(shown.start + 1, at);
-                    note.duration = shown.end - shown.start;
+                    note.duration = std::max<std::int64_t>(1, unwrapped - shown.start);
+                    if (held->second.pass == track.completed.size())
+                        shown.end = shown.start + note.duration;
                     note.releaseVelocity = static_cast<int>(std::lround(std::clamp(event.value, 0.0, 1.0) * 127.0));
                     track.held.erase(held);
                 } else if (event.type == engine::EventType::NoteExpression && event.dim <= static_cast<std::uint16_t>(ExpressionDim::Timbre)) {
                     const auto dimension = static_cast<ExpressionDim>(event.dim);
                     const auto value = dimension == ExpressionDim::Pitch ? std::clamp(event.value, -48.0, 48.0)
                                                                          : std::clamp(event.value, 0.0, 1.0);
-                    auto &lane = track.capture.expression[{note.id, dimension}];
+                    auto &lane = material.expression[{note.id, dimension}];
                     ExpressionPoint point{};
-                    point.time_ticks = std::max(shown.start, at) - shown.start;
+                    point.time_ticks = std::max(shown.start, unwrapped) - shown.start;
                     point.value = static_cast<float>(value);
                     point.curve = static_cast<std::uint8_t>(Curve::Hold);
                     if (!lane.empty() && point.time_ticks <= lane.back().time_ticks) {
@@ -2294,6 +2312,7 @@ bool ProjectDocument::deviceAction(const std::string &op, Payload payload) {
     OpRequest r;
     r.opType = op;
     r.payload = std::move(payload);
+    if (op == "device.rename") r.label = "Change \"Device Name\"";
     const bool activator = op == "device.setEnabled";
     const auto id = activator || op == "device.remove" ? r.payload.value("id", std::int64_t{}) : 0;
     if (id != 0) {
@@ -2628,7 +2647,7 @@ bool ProjectDocument::loadPlugin(const rows::PluginRef &ref, std::int64_t track,
     return insertPlugin(ref, track, before, options);
 }
 
-std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DevicePanelData &target) {
+std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DevicePanelData &target, bool asDefault) {
     if (refuseDuringExport()) return std::nullopt;
     error_.clear();
     if (!deviceTargetCurrent(target.id, target.runtime, target.instance)) {
@@ -2650,11 +2669,13 @@ std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DeviceP
                 values.device.shellId = device.getColumn(2).getInt64();
             values.deviceName = device.getColumn(3).getString();
         }
-        auto current = parameterOps_.readDevicePresetState(target.id, error_);
-        if (!current)
-            return std::nullopt;
-        values.parameters = std::move(current->parameters);
-        values.state = std::move(current->state);
+        if (!asDefault || values.device.format == "internal") {
+            auto current = parameterOps_.readDevicePresetState(target.id, error_);
+            if (!current)
+                return std::nullopt;
+            values.parameters = std::move(current->parameters);
+            values.state = std::move(current->state);
+        }
         const auto &panels = session_.model().devicePanels;
         const auto panel = std::find_if(panels.begin(), panels.end(), [&](const auto &row) { return row.deviceId == target.id; });
         if (panel != panels.end())
@@ -2683,7 +2704,7 @@ bool ProjectDocument::saveDevicePreset(const DevicePanelData &target, const std:
 }
 
 bool ProjectDocument::saveDefaultDevicePreset(const DevicePanelData &target, const std::filesystem::path &library) {
-    auto values = captureDevicePreset(target);
+    auto values = captureDevicePreset(target, true);
     if (!values)
         return false;
     try {
@@ -2972,8 +2993,14 @@ bool ProjectDocument::finishInsert(PreparedBuiltinInsert prepared, const preset:
         std::filesystem::path roots[] = {songFolder, devicePresetLibrary ? devicePresetLibrary() : std::filesystem::path{}};
         for (const auto &root : roots)
             if (!root.empty())
-                if (auto saved = preset::readDefault(root, identity))
+                if (auto saved = preset::readDefault(root, identity)) {
+                    // Earlier plug-in defaults also contain a patch. Only restore the configured controls.
+                    if (identity.format != "internal") {
+                        saved->parameters.clear();
+                        saved->state.clear();
+                    }
                     return finishDevicePreset(std::move(prepared), std::move(*saved), PresetLoad::Default) != 0;
+                }
     } catch (const std::exception &e) {
         error_ = std::string("The default device preset could not be read. ") + e.what();
         return false;

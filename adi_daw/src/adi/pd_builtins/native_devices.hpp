@@ -13,6 +13,7 @@ namespace adi::engine {
 struct MpeOut;
 }
 
+namespace adi::dsp { struct MultibandMonitor; }
 namespace adi::device {
 // ADR-0188 d3. Bar and beat are one-based. The tick field is the absolute
 // musical tick modulo the ticks per quarter, independent of the meter.
@@ -40,6 +41,7 @@ class NativePdDevice {
   public:
     virtual ~NativePdDevice() = default;
     virtual std::shared_ptr<const VocoderMeters> vocoderMeters() const noexcept { return {}; }
+    virtual std::shared_ptr<dsp::MultibandMonitor> multibandMonitor() const noexcept { return {}; }
     virtual void prepare(double sampleRate, int maxFrames) = 0;
     virtual void process(const engine::NodeIo&, const PdTransport* fallback = nullptr) noexcept = 0;
     virtual bool sendParameter(int id, float value) noexcept = 0;

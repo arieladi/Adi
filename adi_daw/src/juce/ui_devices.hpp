@@ -261,6 +261,7 @@ class DevicePanelView final : public juce::Component,
     void configure();
     // The title bar's menu, in Live's order: the editing commands, then the device's own.
     juce::PopupMenu commands();
+    juce::PopupMenu sidechainMenu();
     void contextMenu(juce::Point<int>);
     // Rename (Ctrl/Cmd+R, the menu): edit the name in the title bar, as Live does.
     bool beginRename();
@@ -492,6 +493,8 @@ class DeviceChainStrip final : public juce::Component,
     // last in the strip, though the browser now has the focus; at the chain's end when no device
     // is chosen.
     std::optional<std::int64_t> insertPoint() const;
+    juce::String selectionStatusText() const;
+    void dismissSelectionStatus();
     void chose(std::int64_t device) { chosen_ = device; }
     // A browser device loads here. An existing device moves to this position in the chain.
     bool isInterestedInDragSource(const SourceDetails &) override;
@@ -608,6 +611,7 @@ class DeviceChainStrip final : public juce::Component,
     std::int64_t selectedTrack = -1;
     std::optional<std::int64_t> chosen_;
     std::vector<PickedDevice> selected_;
+    bool showSelectionStatus_ = false;
     std::optional<PickedDevice> selectionAnchor_;
     std::uint64_t selectionEpoch_ = 0;
     int end_ = 0; // where the chain ends, in the content's pixels

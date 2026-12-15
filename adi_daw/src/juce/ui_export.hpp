@@ -174,7 +174,20 @@ class ExportPage final : public juce::Component {
     // Set up's controls, in the sheet's order.
     juce::ComboBox renderedTrack, sampleRate, dither, loudness;
     OneOfChoice range{{"Loop", "Selection", "Whole song"}};
-    juce::TextEditor start, length, truePeak; // bars.beats.sixteenths as the Arrangement shows them; dBTP
+    class TimeField final : public juce::TextEditor {
+      public:
+        void mouseDown(const juce::MouseEvent &) override;
+        void mouseDrag(const juce::MouseEvent &) override;
+        void mouseUp(const juce::MouseEvent &) override;
+        std::function<std::int64_t()> ticks;
+        std::function<void(std::int64_t, int, int)> adjust;
+      private:
+        juce::Range<int> selected_;
+        std::int64_t original_ = 0;
+        int part_ = 0, steps_ = 0;
+        bool primary_ = false;
+    } start, length;
+    juce::TextEditor truePeak;
     juce::ToggleButton includeTail, renderAsLoop, monoFileToo;
     OneOfChoice fileType{{"WAV", "AIFF", "FLAC", "MP3"}};
     OneOfChoice bitDepth{{"16", "24", "32 float"}};
@@ -195,6 +208,7 @@ class ExportPage final : public juce::Component {
     void read();  // the controls into `choices_`
     void judge(); // `refusals_`, and Export enabled when there are none
     void fillRange(int which);
+    void setRangeFields(ExportRange);
     void showRangeChoice();
     void setState(State);
     std::optional<ExportRange> rangeOf(int which) const;

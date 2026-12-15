@@ -98,6 +98,14 @@ void run() {
     text << f.rdbuf();
     const auto declarations = device::parsePdDeclarations(text.str());
     check(declarations.problems.empty(), "parameters parse cleanly");
+    const auto *notches = declarations.param(2);
+    const auto *rate = declarations.param(8);
+    const auto *feedback = declarations.param(20);
+    const auto *offset = declarations.param(31);
+    check(notches && notches->max == 42 && rate && rate->max == 40 &&
+          feedback && feedback->max == 99 && offset &&
+          offset->name == "LFO 1 Offset" && offset->max == 360,
+          "Live's 42-notch, 40 Hz, 99% feedback and LFO Offset ranges are declared");
     // DEV-22: each default where the control means the same as Live 12.4's,
     // the value read from Live's own default preset (0..1 scales as %).
     {
@@ -161,7 +169,7 @@ void run() {
           "real patch -6 dB gain makes sound, neither silence nor bypass");
     std::printf("METRIC Phaser-Flanger Pd peak %.9f far %.12f\n", peak, floor);
     wav(audio);
-    for (int id = 1; id <= 30; ++id)
+    for (int id = 1; id <= 31; ++id)
         check(engine.sendParameter(id, 0), "all controls route");
     block();
     const auto console = engine.consoleLines();

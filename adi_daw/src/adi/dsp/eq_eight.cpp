@@ -92,13 +92,29 @@ void EqEight::update(bool instant) noexcept {
     // path running through the fade, including its resonant filter tails.
     const bool reroute = current_.hq != hq || current_.mode != mode ||
                          current_.solo != solo || current_.listening != listening;
-    if (!instant && reroute) {
+    // Moving three live biquads to identity collapses their poles. Fade
+    // between the two cascades instead, retaining unrelated bands' history.
+    const auto steep = [&](std::size_t n) {
+        const auto type = static_cast<int>(p_[n + 1]);
+        return !listening && (type == LowCut48 || type == HighCut48);
+    };
+    bool topology = false;
+    if (!instant && !reroute && !listening)
+        for (std::size_t c = 0; c < 2; ++c)
+            for (std::size_t b = 0; b < 8; ++b) {
+                const auto &band = current_.bands[c][b];
+                if (band.wet > 0 && band.steep != steep((mode == 0 ? 0 : c * 40) + b * 5))
+                    topology = true;
+            }
+    if (!instant && (reroute || topology)) {
         // A second edit can arrive before either bank is free. Leave
         // dirty_ set and apply the latest settings when this fade ends.
         if (fade_ < 1) return;
         previous_ = current_;
-        current_ = {};
-        fade_ = 0;
+        if (reroute) current_ = {};
+        // In HQ the decimator still holds half a latency of the old bank.
+        // Start the blend when the new sections reach its centre tap.
+        fade_ = topology && hq ? -double(delay / 2) / (.005 * rate_) : 0.;
     }
     current_.mode = mode;
     current_.solo = solo;
@@ -110,6 +126,9 @@ void EqEight::update(bool instant) noexcept {
         for (std::size_t b = 0; b < 8; ++b) {
             const auto n = listening ? audition : (p_[Mode] == 0 ? 0 : c * 40) + b * 5;
             auto &band = current_.bands[c][b];
+            const bool changed = band.steep != steep(n);
+            if (changed) band = {};
+            band.steep = steep(n);
             band.targetWet = listening ? static_cast<double>(b == (audition % 40) / 5) : p_[n];
             const auto type = static_cast<int>(p_[n + 1]);
             const double gain = p_[n + 3] * p_[Scale] / 100;
@@ -157,15 +176,15 @@ void EqEight::update(bool instant) noexcept {
                 // Approach unity with the same poles. Interpolating a resonant
                 // peak directly to the identity coefficients collapses its poles
                 // at the zero crossing and abruptly drops the stored energy.
-                if (!listening && k == 0 && type == Peak && gain == 0 && !instant && !reroute) {
+                if (!listening && k == 0 && type == Peak && gain == 0 && !instant && !reroute && !changed) {
                     const auto &old = band.section[k].target;
                     coeff = {1, old.a1, old.a2, old.a1, old.a2};
                 }
                 band.section[k].target = coeff;
-                if (instant || reroute)
+                if (instant || reroute || changed)
                     band.section[k].now = coeff;
             }
-            if (instant || reroute)
+            if (instant || reroute || (changed && topology))
                 band.wet = band.targetWet;
         }
     if (instant)
@@ -253,7 +272,7 @@ void EqEight::process(const float *l, const float *r, float *ol, float *orr,
             const auto old = run(previous_);
             fade_ = std::min(1., fade_ + 1 / (.005 * rate_));
             for (std::size_t c=0; c<2; ++c)
-                out[c] = old[c] + fade_ * (out[c]-old[c]);
+                out[c] = old[c] + std::max(0., fade_) * (out[c]-old[c]);
             if (fade_ == 1 && dirty_) update(false);
         }
         cursor_ = (cursor_ + 1) % delay;

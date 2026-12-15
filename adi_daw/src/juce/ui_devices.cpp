@@ -2632,6 +2632,30 @@ void DevicePanelView::endParameterReorder(const std::string &parameter, juce::Po
         std::rotate(to, from, std::next(from));
     strip.action("device.setPanel", {{"dev", id}, {"params", order}});
 }
+juce::PopupMenu DevicePanelView::sidechainMenu() {
+    juce::PopupMenu keys;
+    const auto safe = SafePointer<DevicePanelView>(this);
+    const auto epoch = menuEpoch_;
+    if (data && strip.keyChoices && strip.setKey) {
+        const auto expected=*data;
+        const auto choices=strip.keyChoices(expected);
+        std::map<std::int64_t,std::pair<juce::String,juce::PopupMenu>> sources;
+        for(const auto& choice:choices){
+            juce::PopupMenu::Item item(choice.source?(choice.tap=="pre_fx"?"Pre FX":choice.tap=="post_fx"?"Post FX":"Post Mixer"):"None");
+            item.isTicked=choice.current;
+            item.action=[safe,epoch,expected,choice]{
+                if(!safe || safe->menuEpoch_!=epoch)return;
+                safe->endInteraction(Interaction::Menu);
+                if(safe && safe->validTarget() && safe->strip.validExpected(expected) && safe->strip.setKey)
+                    safe->strip.setKey(expected,choice);
+            };
+            if(choice.source){auto& entry=sources[*choice.source];entry.first=juce::String::fromUTF8(choice.name.c_str());entry.second.addItem(std::move(item));}
+            else keys.addItem(std::move(item));
+        }
+        for(auto& [sourceId,entry]:sources){(void)sourceId;keys.addSubMenu(entry.first,entry.second);}
+    }
+    return keys;
+}
 juce::PopupMenu DevicePanelView::commands() {
     // Live 12's order (manual 23.2.1, its figure of a device's menu): Cut, Copy and Duplicate; Rename;
     // Delete and Fold; then the device's own. Paste is not in it: the Edit menu's and Ctrl/Cmd+V.
@@ -2813,24 +2837,10 @@ juce::PopupMenu DevicePanelView::commands() {
             m.addItem(std::move(item));
         }
     }
-    if (data && strip.keyChoices && strip.setKey) {
-        const auto expected=*data;juce::PopupMenu keys;
-        const auto choices=strip.keyChoices(expected);
-        std::map<std::int64_t,std::pair<juce::String,juce::PopupMenu>> sources;
-        for(const auto& choice:choices){
-            juce::PopupMenu::Item item(choice.source?(choice.tap=="pre_fx"?"Pre FX":choice.tap=="post_fx"?"Post FX":"Post Mixer"):"None");
-            item.isTicked=choice.current;
-            item.action=[safe,epoch,expected,choice]{
-                if(!safe || safe->menuEpoch_!=epoch)return;
-                safe->endInteraction(Interaction::Menu);
-                if(safe && safe->validTarget() && safe->strip.validExpected(expected) && safe->strip.setKey)
-                    safe->strip.setKey(expected,choice);
-            };
-            if(choice.source){auto& entry=sources[*choice.source];entry.first=juce::String::fromUTF8(choice.name.c_str());entry.second.addItem(std::move(item));}
-            else keys.addItem(std::move(item));
-        }
-        for(auto& [sourceId,entry]:sources){(void)sourceId;keys.addSubMenu(entry.first,entry.second);}
-        if(!choices.empty()){m.addSeparator();m.addSubMenu("Sidechain Input",keys);}
+    auto keys = sidechainMenu();
+    if (keys.getNumItems() > 0) {
+        m.addSeparator();
+        m.addSubMenu("Sidechain Input", keys);
     }
     if (data && data->plugin) {
         // SC-325 (ADR-0134 d7): how the plug-in receives per-note expression, from its device menu as
@@ -3551,17 +3561,32 @@ bool DeviceChainStrip::isSelected(std::int64_t id) const {
 bool DeviceChainStrip::selectionActsOn(std::int64_t id) const {
     return selected_.size() > 1 && isSelected(id);
 }
+juce::String DeviceChainStrip::selectionStatusText() const {
+    if (!showSelectionStatus_ || selected_.size() != 1) return {};
+    const auto *data = dataOf(selected_.front().id);
+    const int rate = root.reader().sampleRate();
+    if (!data || !selected_.front().matches(*data) || rate <= 0) return {};
+    const auto ms = std::lround(1000. * data->latency / rate);
+    return juce::String(data->name) + " --- Latency: " + juce::String(data->latency) + " samples (" + juce::String(ms) + " ms)";
+}
+void DeviceChainStrip::dismissSelectionStatus() {
+    if (!showSelectionStatus_) return;
+    showSelectionStatus_ = false;
+    root.mark(DirtySet::Status);
+}
 void DeviceChainStrip::clearSelection() {
     if (selected_.empty()) return;
     selected_.clear();
     selectionAnchor_.reset();
     ++selectionEpoch_;
+    root.mark(DirtySet::Status);
     for (const auto &p : panels) p->repaint();
 }
 void DeviceChainStrip::selectTitle(const DevicePanelView &panel, bool extend) {
     const auto *clicked = panel.data;
     if (!clicked) return;
     chose(clicked->id);
+    showSelectionStatus_ = true;
     auto first = std::find_if(panels.begin(), panels.end(), [&](const auto &p) { return p.get() == &panel; });
     if (first == panels.end()) return;
     auto last = first;
@@ -3582,6 +3607,7 @@ void DeviceChainStrip::selectTitle(const DevicePanelView &panel, bool extend) {
         if (const auto *data = (*i)->data; data && data->chain == clicked->chain)
             selected_.push_back({data->id, data->track, data->chain, data->instance});
     ++selectionEpoch_;
+    root.mark(DirtySet::Status);
     for (const auto &p : panels) p->repaint();
 }
 std::vector<DevicePanelData> DeviceChainStrip::selectedTargets() const {
