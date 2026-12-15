@@ -364,6 +364,14 @@ public:
             declarations_.params.at(37).items.at(4) = "BP";
         }
         identity_={reference.format,reference.uid,reference.name,reference.vendor,reference.version};
+        legacyUtility_ = info.uid == "org.adidaw.builtin.utility" &&
+                         (reference.version.empty() || reference.version == "1");
+        if (legacyUtility_) {
+            identity_.version = "1";
+            auto& channel = declarations_.params.at(2);
+            channel.def = 3;
+            channel.items = {"Left", "Right", "Swap", "Stereo"};
+        }
         legacyReverb_ = info.uid == "org.adidaw.builtin.reverb" && reference.version == "1";
         if (legacyReverb_) reverbV1(declarations_.params);
         targets_=std::make_unique<std::atomic<float>[]>(declarations_.params.size());
@@ -792,6 +800,11 @@ public:
                 pending.emplace_back(1,static_cast<float>(normalized(declarations_.params[1],centre)));
                 pending.emplace_back(3,static_cast<float>(normalized(declarations_.params[3],width)));
             } else if(!builtin_values::read(value,declarations_.params,pending))return false;
+            // Read the real value or position first, then convert just the supplied Channel.
+            if (info_.uid == "org.adidaw.builtin.utility" && (value.value("parameterVersion", 1) == 1) != legacyUtility_)
+                for (auto& [index, position] : pending)
+                    if (declarations_.params[index].id == 3)
+                        position = static_cast<float>(builtin_values::convertUtilityChannel(position, legacyUtility_));
             // DF-E57: a parameter the state set (by its position or by its
             // real value) keeps that value; every one it did not set returns
             // to its default, for every built-in: a newer version's added
@@ -873,7 +886,10 @@ private:
             native_->sendParameter(4,static_cast<float>(width));
             if (i == 1 || i == 3) return;
         }
-        const double value=std::clamp(current_[i]+offset_[i],0.0,1.0);
+        double value=std::clamp(current_[i]+offset_[i],0.0,1.0);
+        // Lanes and macro ranges stay in the ref's order until they reach the DSP.
+        if (legacyUtility_ && declarations_.params[i].id == 3)
+            value = builtin_values::convertUtilityChannel(value, false);
         if (legacyAutoFilter_) {
             const auto& declaration = declarations_.params[i];
             if (declaration.id == 2) {
@@ -899,6 +915,7 @@ private:
         if(latency_.exchange(latency,std::memory_order_relaxed)!=latency)epoch_.fetch_add(1,std::memory_order_relaxed);
     }
     engine::ExpressionRoute desiredRoute()const noexcept{return route_.load(std::memory_order_acquire);}
+    bool legacyUtility_ = false;
     bool legacyAutoFilter_ = false;
     const BuiltinInfo& info_;DeviceIdentity identity_;PdDeclarations declarations_;
     std::unique_ptr<NativePdDevice> native_;std::vector<ParamDescriptor> descriptors_;

@@ -46,8 +46,8 @@ rows::PluginRef reference(std::string uid) {
     rows::PluginRef result;result.id=1;result.format="internal";result.uid=std::move(uid);result.name="Built-in";result.vendor="ADI";result.version="1";return result;
 }
 #if ADI_WITH_PD
-std::unique_ptr<DeviceInstance> load(const char* uid) {
-    auto ref=reference(uid);std::string error;DeviceRequest request;request.ref=&ref;
+std::unique_ptr<DeviceInstance> load(const char* uid, const char* version = "1") {
+    auto ref=reference(uid);ref.version=version;std::string error;DeviceRequest request;request.ref=&ref;
     auto instance=makeBuiltinDevice(request,error);
     if(!instance)throw std::runtime_error(error);
     return instance;
@@ -513,6 +513,41 @@ void paramsAndState() {
     }
 #endif
 }
+void utilityVersions() {
+#if ADI_WITH_PD
+    constexpr auto uid = "org.adidaw.builtin.utility";
+    auto current = load(uid, "2");
+    check(current->paramText("3", 0) == "Left" && current->paramText("3", 1./3) == "Stereo" &&
+          current->paramText("3", 2./3) == "Right" && current->paramText("3", 1) == "Swap" &&
+          std::abs(current->findParam("3")->defaultValue.normalized - 1./3) < 1.e-6,
+          "v2 menu order and Stereo default");
+    check(current->paramText("3", 1./6 - .0001) == "Left" && current->paramText("3", 1./6) == "Stereo" &&
+          current->paramText("3", .4999) == "Stereo" && current->paramText("3", .5) == "Right" &&
+          current->paramText("3", 5./6 - .0001) == "Right" && current->paramText("3", 5./6) == "Swap",
+          "Channel retains the three half-step switches");
+    for (const auto *version : {"1", ""}) {
+        auto old = load(uid, version);
+        check(old->paramText("3", 1./3) == "Right" && old->paramText("3", 1) == "Stereo" &&
+              old->getParam("3").normalized == 1., "v1 and blank keep the old menu and default");
+        constexpr int live[] = {0, 2, 3, 1};
+        for (int mode = 0; mode < 4; ++mode) {
+            old->setParam("3", ParamValue::fromNormalized(mode / 3.));
+            auto state = Payload::from_cbor(old->saveState("state"));
+            check(state.value("parameterVersion", 0) == 1, "even a blank Utility ref saves an explicit v1 preset");
+            if (!*version) state.erase("parameterVersion"); // also cover files saved before versioning
+            check(current->loadState("state", Payload::to_cbor(state)) &&
+                  std::abs(current->getParam("3").normalized - live[mode] / 3.) < 1.e-6,
+                  "old preset loads the same channel into v2");
+            const auto saved = current->saveState("state");
+            const auto rebased = Payload::from_cbor(saved);
+            old->setParam("3", ParamValue::fromNormalized(.5));
+            check(rebased.value("parameterVersion", 0) == 2 && rebased.at("real").at("3") == live[mode] &&
+                  old->loadState("state", saved) && std::abs(old->getParam("3").normalized - mode / 3.) < 1.e-6,
+                  "v2 saves the converted real value and loads back into the old order");
+        }
+    }
+#endif
+}
 void insertionAndHistory() {
     {
         Project project;auto& store=*project.store;auto& db=store.db();
@@ -544,14 +579,31 @@ void insertionAndHistory() {
     const auto result=commitBuiltinInsert(store,prepared);
     if(!result.ok)std::printf("insert: %s\n",result.error.c_str());
     check(result.ok && result.seqs.size()==3 && db.execAndGet("SELECT count(*) FROM devices").getInt()==1,"missing plug-in ref, chain and device are one native undo step");
+    const auto markers = [&] {
+        return db.execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.builtin.utility' "
+                             "AND key='parameter_version' AND scope_kind='project' AND scope_id IS NULL "
+                             "AND criticality='essential' AND min_reader=0 AND data IS NULL").getInt();
+    };
+    check(markers() == 1 && db.execAndGet("SELECT version FROM plugin_refs").getString() == "2",
+          "first Utility registers v2 and its essential project marker");
     check(History(store).undo().ok && db.execAndGet("SELECT count(*) FROM devices").getInt()==0 &&
           db.execAndGet("SELECT count(*) FROM plugin_refs").getInt()==0 && db.execAndGet("SELECT count(*) FROM device_chains").getInt()==0,"undo removes exactly the rows the insertion created");
+    check(markers() == 0, "Undo of registration removes the marker");
     check(History(store).redo().ok && db.execAndGet("SELECT plugin_ref_id FROM devices").getInt64()==prepared.referenceId,"redo restores captured identities and links");
+    check(markers() == 1, "Redo restores the marker with the ref");
+    OpRequest erase;
+    erase.opType = "device.remove";
+    erase.payload = {{"id", prepared.deviceId}};
+    check(OpJournal(store).commit(erase).ok && db.execAndGet("SELECT count(*) FROM devices").getInt() == 0 &&
+          markers() == 1 && db.execAndGet("SELECT count(*) FROM plugin_refs").getInt() == 1,
+          "removing the last Utility retains both ref and marker");
+    check(History(store).undo().ok, "restore Utility after removing it");
     const auto second=prepareBuiltinInsert(store,"org.adidaw.builtin.utility",1,prepared.deviceId);
     check(second.ok && second.referenceId==prepared.referenceId && second.chainId==prepared.chainId &&
           commitBuiltinInsert(store,second).ok,"reuse existing ref/chain and insert before selected device");
     check(db.execAndGet("SELECT id FROM devices ORDER BY ord,id LIMIT 1").getInt64()==second.deviceId &&
           db.execAndGet("SELECT count(*) FROM plugin_refs").getInt()==1,"browser ordering and reference deduplication are deterministic");
+    check(markers() == 1, "reusing the ref keeps a single marker");
     db.exec("UPDATE devices SET ord=9223372036854775807");
     const auto tied=prepareBuiltinInsert(store,"org.adidaw.builtin.delay",1,prepared.deviceId);
     check(tied.ok && commitBuiltinInsert(store,tied).ok && History(store).undo().ok &&
@@ -906,17 +958,19 @@ std::vector<std::byte> constantLane(double normalized) {
 #endif
 #if ADI_WITH_PD
 // Reopen a pre-change session with its original normalized lanes still on disk.
-std::vector<float> reopenLanes(const char *uid, const std::map<int,double>& lanes, const std::vector<float>& mono) {
+std::vector<float> reopenLanes(const char *uid, const std::map<int,double>& lanes, const std::vector<float>& mono,
+                               bool legacy = true, std::vector<float>* rightChannel = nullptr) {
     Project project;
     {
         auto& store = *project.store;
         auto& db = store.db();
-        const auto prepared = prepareBuiltinInsert(store,uid,1);
-        check(commitBuiltinInsert(store,prepared).ok && db.execAndGet("SELECT version FROM plugin_refs").getInt()==2,
-              "new insert records the new declaration version");
-        db.exec("UPDATE plugin_refs SET version='1'");
+        auto prepared = prepareBuiltinInsert(store,uid,1);
+        auto &version = prepared.requests.at(0).payload.at("row").at("version");
+        check(version.get<std::string>() == "2", "new insert records the new declaration version");
+        if (legacy) version = "1";
+        check(commitBuiltinInsert(store,prepared).ok, "insert the requested version for the lane test");
         std::vector<float> samples;
-        for (const auto x : mono) { samples.push_back(x); samples.push_back(x); }
+        for (const auto x : mono) { samples.push_back(x); samples.push_back(rightChannel ? x * .5f : x); }
         audio::WavWriter writer(project.temporary.path()/"audio.wav",48000,2,audio::WavFormat::Float32);
         writer.write(samples.data(),4096);
         writer.close();
@@ -945,13 +999,29 @@ std::vector<float> reopenLanes(const char *uid, const std::map<int,double>& lane
         float* out[]{left.data()+at,right.data()+at};
         AudioIo io; io.out=out; io.numOut=2; io.frames=512; session.process(io);
     }
+    if (rightChannel) *rightChannel = std::move(right);
     return left;
+}
+void utilityReopen() {
+    const std::vector<float> input(4096, .5f);
+    for (const bool legacy : {true, false}) {
+        for (const auto position : {1./3, 1.}) {
+            std::vector<float> right;
+            const auto left = reopenLanes("org.adidaw.builtin.utility", {{3, position}}, input, legacy, &right);
+            const bool stereo = legacy == (position == 1.);
+            const bool swap = !legacy && position == 1.;
+            check(std::abs(left.back() - (stereo ? .5f : .25f)) < 1.e-5f &&
+                  std::abs(right.back() - (swap ? .5f : .25f)) < 1.e-5f,
+                  "reopened Channel lane plays the original pair for its ref version");
+        }
+    }
 }
 #endif
 // DF-E50 through the product: a lane on Utility's Gain at 0 dB, over a stored
 // +6 dB, in an ordinary Session (live) and in an offline export (a render).
 void automatedSession() {
 #if ADI_WITH_PD
+    utilityReopen();
     {
         std::vector<float> impulse(4096);
         impulse[256]=1;
@@ -1446,4 +1516,4 @@ void builtinInstrumentPlacement() {
           "SC-282: one Undo restores the original effect order");
 #endif
 }
-int main(){try{catalogueAndHost();paramsAndState();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();structuralExclusiveArm();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{catalogueAndHost();paramsAndState();utilityVersions();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();structuralExclusiveArm();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

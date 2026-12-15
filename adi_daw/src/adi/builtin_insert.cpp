@@ -128,10 +128,21 @@ Payload referenceRow(SQLite::Database& db,const Payload& values) {
     detail::restoreRow(scratch,"plugin_refs",values);
     return *detail::captureRow(scratch,"plugin_refs","id",integer(values.at("id")));
 }
+// ADR-0287: the marker follows the ref, including replay and the inverse, not the device count.
+bool utilityV2(SQLite::Database& db, std::int64_t id) {
+    SQLite::Statement ref(db, "SELECT 1 FROM plugin_refs WHERE id=? AND format='internal' "
+                              "AND uid='org.adidaw.builtin.utility' AND version='2'");
+    ref.bind(1, id);
+    return ref.executeStep();
+}
 bool registerApply(OpContext& context,const Payload& payload,std::string& error) {
     try {
         if(integer(payload.at("row").at("id"))!=integer(payload.at("id")))throw std::runtime_error("plug-in reference identity differs");
-        detail::restoreRow(context.db,"plugin_refs",payload.at("row"));return true;
+        detail::restoreRow(context.db,"plugin_refs",payload.at("row"));
+        if (utilityV2(context.db, integer(payload.at("id"))))
+            context.db.exec("INSERT OR IGNORE INTO extensions(ns,key,criticality) "
+                            "VALUES('org.adidaw.builtin.utility','parameter_version','essential')");
+        return true;
     } catch(const std::exception& exception){error=exception.what();return false;}
 }
 bool registerInverse(OpContext&,const Payload& payload,Payload& inverse,std::string&) {
@@ -139,8 +150,13 @@ bool registerInverse(OpContext&,const Payload& payload,Payload& inverse,std::str
 }
 bool unregisterApply(OpContext& context,const Payload& payload,std::string& error) {
     try {
-        SQLite::Statement erase(context.db,"DELETE FROM plugin_refs WHERE id=?");erase.bind(1,integer(payload.at("id")));
+        const auto id = integer(payload.at("id"));
+        const bool removeMarker = utilityV2(context.db, id);
+        SQLite::Statement erase(context.db,"DELETE FROM plugin_refs WHERE id=?");erase.bind(1,id);
         if(erase.exec()!=1)throw std::runtime_error("plug-in reference is missing");
+        if (removeMarker)
+            context.db.exec("DELETE FROM extensions WHERE ns='org.adidaw.builtin.utility' "
+                            "AND key='parameter_version' AND scope_kind='project' AND scope_id IS NULL");
         return true;
     } catch(const std::exception& exception){error=exception.what();return false;}
 }

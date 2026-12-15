@@ -460,6 +460,9 @@ std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) 
             const auto ns = rows.getColumn(0).getString();
             const auto key = rows.getColumn(1).getString();
             const auto minimum = rows.getColumn(2).getInt64();
+            if (ns == "org.adidaw.builtin.utility" && key == "parameter_version" &&
+                readerVersion >= minimum && rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
+                continue;
             if (ns == "org.adidaw.session" && key == "clip_slots" &&
                 readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
