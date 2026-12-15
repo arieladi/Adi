@@ -291,3 +291,10 @@ Strict Linux proof at published head `fd96a349d` passed all four focused suites 
 - SC-652 · `8e714c09e` · `pluginConfigureTouches` · +122/−36 (product +80/−25, tests +42/−11). OK removes the control, arrangement and clip envelopes, macro mappings and controller bindings. A second read-only connection verifies deletion. Undo and Redo restore and remove the same data.
 
 For win: `codex/sc-auto-menus` is ready at `8e714c09e`, based on `codex/device-cards` merge `7c85e4db9`. Each row failed first. GCC 14 with warnings as errors passed 9,682 UI shell checks and 2,313 checks in seven related suites. The merge alone passed 15 device and UI suites with 11,574 checks. Both [cards](https://github.com/arieladi/Adi/actions/runs/49493766992) and [menus](https://github.com/arieladi/Adi/actions/runs/49496178149) passed the UI workflow on Windows (MSVC /W4 /WX), macOS and Linux.
+
+### For win
+
+- SC-596 · `aadf45a37` · `clipControllerEnvelope`, `clipInterchange`, `wire` · +112/−47 (product +59/−41, tests +53/−6). Channel Pressure uses the existing aftertouch stream. The tests draw and move a breakpoint, check host mapping and round-trip a one-byte pressure event through a MIDI file.
+- SC-598 · `ce4442fe7` · `cropMidiEnvelopes` · +130/−5 (product +72/−5, tests +58/−0). Crop Clip keeps the pitch ramp and held CC values at the cuts, sets the source start and undoes the note, markers and streams together.
+
+For win: `codex/sc-midi-envelopes` is ready at `ce4442fe7`, based on main `eb316151f`. Both rows failed first. Local Linux with warnings as errors passed 21/21 suites, including 7,844 UI shell checks, with synthetic MIDI and no ALSA device. [UI](https://github.com/arieladi/Adi/actions/runs/49547280294) passed 4/4 jobs and [CI](https://github.com/arieladi/Adi/actions/runs/49547287979) passed 25/25, including Windows MSVC /W4 /WX.
