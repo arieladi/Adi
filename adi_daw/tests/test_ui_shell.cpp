@@ -23657,6 +23657,29 @@ void returnInGroup(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         check(knobsOf(4).size() == 3 && knobsOf(4)[2].second == "Send DA", "and DA again");
     }
+    if (made && inside.size() == 3) {
+        std::function<void()> promote;
+        for (const auto &strip : root.mixer.strips()) {
+            if (strip->track() != 4) continue;
+            auto menu = strip->sendMenuItems(2);
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                if (it.getItem().text == "Show Automation In New Lane" && it.getItem().isEnabled)
+                    promote = it.getItem().action;
+        }
+        if (promote) promote();
+        const auto *route = findSend(root.current()->sends, 4, made->id);
+        const auto target = sendTarget(route ? route->id : 0, {});
+        const auto *lane = envelopeOf(*root.current(), target).lane;
+        const auto choices = root.automationChoices(4);
+        const auto choice = std::find(choices.begin(), choices.end(), target);
+        check(lane && lane->visible && lane->paramName == "Send DA",
+              "SC-618: the new Group Return lane uses the knob's Send DA title");
+        check(choice != choices.end() && choice->paramName == "Send DA",
+              "SC-555: the automated Group Return parameter name includes its group initial");
+        check(promote && root.command(AppCommands::Undo), "SC-618: undo the Group Return send and lane");
+        root.setAutomationMode(false);
+        root.frame();
+    }
     // A send's own tap (ADR-0245 d10): DA turned up on a Drums track, then Pre FX from its menu.
     if (made != nullptr) {
         check(root.submitEdits(adi::ui::setSend(*root.current(), 4, made->id, -12).ops), "DA turned up on a Drums track");

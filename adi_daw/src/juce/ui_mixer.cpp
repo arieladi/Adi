@@ -2286,8 +2286,7 @@ void showSendAutomation(AdiRootComponent &root, std::int64_t track, std::int64_t
     // The silent route and its visible lane belong to the same Undo step.
     if (newLane && !preparation.ops.empty()) {
         const auto route = preparation.ops.front().payload.at("id").get<std::int64_t>();
-        const auto name = std::string("Send ") + static_cast<char>('A' + (found - returns.begin()) % 26);
-        auto lane = automationLaneSpec(sendTarget(route, name), kSendSilenceDb,
+        auto lane = automationLaneSpec(sendTarget(route, current->tracks, destination), kSendSilenceDb,
                                        RowIds(root.editStore().db()).next("automation_lanes"), true);
         lane.visible = true;
         preparation.ops.push_back(automation::createLane(lane));
@@ -2339,7 +2338,7 @@ juce::PopupMenu MixerStrip::sendMenuItems(std::size_t index) {
         }
         const auto destination = returns_[index];
         if (const auto *send = findSend(current->sends, track_, destination)) {
-            const auto target = sendTarget(send->id, std::string("Send ") + static_cast<char>('A' + index % 26));
+            const auto target = sendTarget(send->id, current->tracks, destination);
             addMixerAutomationItems(m, panel_.root, target, id, [safe, id, index, destination] {
                 if (safe && safe->track_ == id && index < safe->sends_.size() && index < safe->returns_.size() &&
                     safe->returns_[index] == destination)
