@@ -31666,6 +31666,53 @@ void stripParamUndo(AppCommands &commands, const std::filesystem::path &dir) {
           "and one more takes the whole drag back: the parameter is never touched again, as before it (ADR-0124 d4)");
     document->release();
 }
+// ADR-0289 at 100% zoom. The four clipped corners of the red core still have a rim.
+bool automationMarkAt(const juce::Image &image, juce::Point<int> origin, bool hollow = false) {
+    const juce::Colour red{255, 77, 71};
+    for (int y = 0; y < 6; ++y)
+        for (int x = 0; x < 6; ++x) {
+            if ((x == 0 || x == 5) && (y == 0 || y == 5)) continue;
+            const auto pixel = image.getPixelAt(origin.x + x, origin.y + y);
+            const bool core = (x >= 2 && x <= 3 && y >= 1 && y <= 4) || (y >= 2 && y <= 3 && x >= 1 && x <= 4);
+            if (!core && pixel != (hollow ? look::textDim : look::ink)) return false;
+            if (core && (hollow ? pixel == red || pixel == look::textDim : pixel != red)) return false;
+        }
+    return true;
+}
+void deviceAutomationMarks(DeviceChainStrip &strip) {
+    juce::Image dial(juce::Image::ARGB, 40, 40, true);
+    juce::Graphics graphics(dial);
+    controls::KnobLook style;
+    style.automated = true;
+    controls::ringKnob(graphics, {20, 20}, 17, .5f, style);
+    check(automationMarkAt(dial, {2, 2}), "SC-558: the shared knob has twelve coral pixels and a dark rim at 10:30");
+
+    panel::Record param;
+    param.automated = true;
+    param.stepCount = 4;
+    ParameterControl control(strip, 3, param, .5);
+    control.setSize(60, 60);
+    const auto image = [&] { return control.createComponentSnapshot(control.getLocalBounds()); };
+    for (const auto shape : {panel::Shape::Switch, panel::Shape::Menu}) {
+        param.shape = shape;
+        control.present(param, .5);
+        const auto corner = shape == panel::Shape::Switch ? control.toggle.getPosition() : control.menu.getPosition();
+        check(automationMarkAt(image(), corner.translated(1, 1)), "SC-656: mark over the switch or chooser, one pixel in");
+    }
+    builtin_card::Control card{"1", {}, builtin_card::Style::Field};
+    param.shape = panel::Shape::Continuous;
+    control.present(param, .5);
+    control.setCardControl(&card);
+    check(automationMarkAt(image(), {3, 2}), "SC-656: mark inside the card's number field");
+    card.style = builtin_card::Style::Main;
+    control.setCardControl(&card);
+    check(automationMarkAt(image(), {9, 15}), "SC-558: the mark touches the large card dial below its caption");
+    param.shape = panel::Shape::Menu;
+    control.present(param, .5);
+    card.style = builtin_card::Style::Choices;
+    control.setCardControl(&card);
+    check(automationMarkAt(image(), {2, 2}), "SC-656: the first choice button does not cover its mark");
+}
 // Re-Enable Automation lit, and Automation Arm (N26, worklist C1; Live 12 manual 25.1 and 25.4;
 // MR 6.1, audit rows 97 and 133): the control bar's two switches over the document's session,
 // wired as ui_main.cpp wires them. A3's device with a lane on its Cutoff, under the numeric id a
@@ -31735,6 +31782,13 @@ void automationArm(AppCommands &commands, const std::filesystem::path &dir) {
         document->release();
         return;
     }
+    deviceAutomationMarks(root.devices);
+    auto &knobControl = *root.devices.panels[0]->controls[0];
+    const auto cutoffMark = [&](bool hollow) {
+        return automationMarkAt(knobControl.createComponentSnapshot(knobControl.getLocalBounds()),
+                                knobControl.slider.getPosition(), hollow);
+    };
+    check(cutoffMark(false), "SC-554: Cutoff has a red mark at the knob's upper left, below its label");
     auto &cutoff = root.devices.panels[0]->controls[0]->slider;
     const auto titleBefore = root.undoTitle(false);
     cutoff.onDragStart();
@@ -31759,6 +31813,7 @@ void automationArm(AppCommands &commands, const std::filesystem::path &dir) {
         if (auto stream = file.createOutputStream())
             juce::PNGImageFormat{}.writeImageToStream(picture, *stream);
     }
+    check(cutoffMark(true), "SC-557: a manual override leaves a hollow grey rim where the red mark was");
     const auto titleOverridden = root.undoTitle(false);
     reEnable.onClick();
     root.frame();
@@ -35564,6 +35619,8 @@ void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &di
     root.showAutomation(4, panTarget(4));
     check(root.addAutomationPoint(4, 0, -1) && root.addAutomationPoint(4, textproj::kWhole, 0) && document->synchronise(),
           "and a Pan envelope");
+    root.showAutomation(4, activatorTarget(4));
+    check(root.addAutomationPoint(4, 0, 1) && document->synchronise(), "SC-663: Track Activator has a lane");
     // Send A raised by hand, which gives it its routing row; then its envelope, -40 dB at bar 1 to -10 dB at bar 2.
     std::int64_t returnA = 0;
     for (const auto &s : root.mixer.strips())
@@ -35582,7 +35639,7 @@ void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &di
               "and a Send A envelope");
     }
     root.setAutomationMode(false);
-    const auto strip = [&](MixerPanel &panel) -> const MixerStrip * {
+    const auto strip = [&](MixerPanel &panel) -> MixerStrip * {
         for (const auto &s : panel.strips())
             if (s->track() == 4 && s->isVisible())
                 return s.get();
@@ -35599,7 +35656,16 @@ void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &di
         Shown out;
         root.mark(DirtySet::All);
         root.frame();
-        if (const auto *row = strip(root.mixer)) {
+        if (auto *row = strip(root.mixer)) {
+            const auto image = row->createComponentSnapshot(row->getLocalBounds());
+            check(automationMarkAt(image, row->volume.getPosition().translated(1, 1),
+                                   row->automation(row->volume) == Led::Overridden) &&
+                      automationMarkAt(image, row->pan.getPosition().translated(1, 1)) &&
+                      automationMarkAt(image, row->active.getPosition().translated(1, 1)),
+                  "SC-663: volume, pan and Track Activator marks are inside their upper left corners");
+            if (!row->sendKnobs().empty())
+                check(automationMarkAt(image, row->sendKnobs()[0]->getPosition().translated(1, 1)),
+                      "SC-656: Send A's box carries the same mark");
             out.rowVolume = row->volume.getValue();
             out.rowPan = row->pan.getValue();
             out.rowVolumeLed = row->automation(row->volume);
@@ -35612,7 +35678,19 @@ void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &di
         root.command(AppCommands::ToggleMixerView);
         root.mark(DirtySet::All);
         root.frame();
-        if (const auto *column = strip(root.mixerView)) {
+        if (auto *column = strip(root.mixerView)) {
+            const auto image = column->createComponentSnapshot(column->getLocalBounds());
+            const auto &fader = column->volume;
+            const auto level = juce::roundToInt(fader.getPositionOfValue(fader.getValue()));
+            check(automationMarkAt(image, fader.getPosition().translated(15 + 8 - 3, level - 3),
+                                   column->automation(fader) == Led::Overridden),
+                  "SC-663: the mark follows the right edge of the triangle, including during override");
+            check(automationMarkAt(image, column->pan.getPosition()) &&
+                      automationMarkAt(image, column->active.getPosition().translated(1, 1)),
+                  "SC-663: Session pan and Track Activator each carry the mark");
+            if (!column->sendKnobs().empty() && column->sendKnobs()[0]->isVisible())
+                check(automationMarkAt(image, column->sendKnobs()[0]->getPosition().translated(1, 1)),
+                      "SC-656: Session Send A has its mark at 10:30");
             out.columnVolume = column->volume.getValue();
             out.columnPan = column->pan.getValue();
             out.columnVolumeLed = column->automation(column->volume);
@@ -37071,12 +37149,19 @@ void automationDeviceActivator(AppCommands &commands, const std::filesystem::pat
             return;
         panel.present(*data);
         check(!panel.enabled.getToggleState(), "the device panel shows played Off");
+        panel.setSize(180, 96);
+        const auto powerMark = [&](bool hollow) {
+            return automationMarkAt(panel.createComponentSnapshot(panel.getLocalBounds()),
+                                    panel.enabled.getBounds().getCentre().translated(-4, -4), hollow);
+        };
+        check(powerMark(false), "SC-656: Device Activator carries its mark even while playing Off");
         panel.enabled.setToggleState(true, juce::dontSendNotification);
         panel.enabled.onClick();
         const auto overridden = envelopeOf(*root.current(), *choice);
         check(overridden.lane && overridden.lane->overridden,
               "clicking played Off overrides automation even though On was already saved");
 
+        check(powerMark(true), "SC-557: the overridden Device Activator has a hollow mark");
         const auto overrideMenu = panel.commands();
         const auto *reenable = item(overrideMenu, "Re-Enable Automation");
         check(reenable && reenable->isEnabled && reenable->action, "the device menu can re-enable its Activator envelope");
