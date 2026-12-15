@@ -42127,6 +42127,38 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     check(available("record.startPlaybackWithTapTempo"), "SC-586: Start Playback with Tap Tempo is available");
     check(available("audio.keepMonitoringLatency") && available("record.quantize"),
           "new-track monitoring latency and quantization defaults are available to edit");
+    {
+        // SC-562 (ADR-0286 d3): the chooser reads the Rec-Q menu's words, never the raw tokens. While 1.32 is
+        // staged it offers only the five straight choices, as the menu does; the key still takes all nine.
+        auto *quantizeRow = rowFor("record.quantize");
+        auto *quantize = quantizeRow ? dynamic_cast<juce::ComboBox *>(quantizeRow->control.get()) : nullptr;
+        constexpr bool tripletsStaged = kUserVersion < kRecordQuantizeSchemaUserVersion;
+        const std::vector<juce::String> straight{"No Quantization", "Quarter-Note Quantization", "Eighth-Note Quantization",
+                                                 "Sixteenth-Note Quantization", "Thirty-Second Note Quantization"};
+        const std::vector<juce::String> nine{"No Quantization", "Quarter-Note Quantization", "Eighth-Note Quantization",
+                                             "Eighth-Note Triplets Quantization", "Eighth-Note and Triplets Quantization",
+                                             "Sixteenth-Note Quantization", "Sixteenth-Note Triplets Quantization",
+                                             "Sixteenth-Note and Triplets Quantization", "Thirty-Second Note Quantization"};
+        std::vector<juce::String> listed;
+        for (int i = 0; quantize && i < quantize->getNumItems(); ++i)
+            listed.push_back(quantize->getItemText(i));
+        check(quantize && listed == (tripletsStaged ? straight : nine),
+              "SC-562: Settings Record Quantize lists the Rec-Q menu's words in Live's order, only the five straight "
+              "choices while 1.32 is staged");
+        const auto eighth = std::find(listed.begin(), listed.end(), juce::String("Eighth-Note Quantization"));
+        if (quantize && eighth != listed.end())
+            quantize->setSelectedItemIndex(static_cast<int>(eighth - listed.begin()), juce::sendNotificationSync);
+        check(settings.get("record.quantize") == "1/8" && quantize && quantize->getText() == "Eighth-Note Quantization",
+              "SC-562: picking Eighth-Note Quantization stores the token 1/8");
+        std::string why;
+        check(settings.set("record.quantize", "1/16T", {}, why), "SC-562: the key still takes a triplet token");
+        if (quantizeRow)
+            quantizeRow->refresh();
+        check(quantize && quantize->getText() ==
+                              (tripletsStaged ? "Sixteenth-Note Quantization" : "Sixteenth-Note Triplets Quantization"),
+              "SC-562: a stored triplet default reads as its straight base while 1.32 is staged, as a new track takes it");
+        settings.set("record.quantize", "1/16", {}, why);
+    }
     check(available("record.autoArmOnSelect") && available("record.bitDepth") &&
               available("record.startPlaybackWithRecord"),
           "auto-arm, WAV depth and Start Playback with Record are available to edit");
