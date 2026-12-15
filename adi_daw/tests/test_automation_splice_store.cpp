@@ -839,7 +839,24 @@ void rangeTransforms(const std::filesystem::path &directory) {
           close(value(pushedProgram,6*quarter),value(originalProgram,5*quarter)) &&
           close(value(pushedProgram,5*quarter/2),0.55),
           "the stretch keeps its interior knot's phase and every later knot and curve moves a quarter later");
+    const auto knotsAt=[](std::span<const SpliceKnot> knots,std::int64_t tick) {
+        return std::count_if(knots.begin(),knots.end(),[&](const auto &k){return k.point.time==tick;});
+    };
+    check(knotsAt(pushed,7*quarter)==1 && pushed.back().point.time==7*quarter,
+          "SC-552: after a push exactly one knot stands at the moved end, no synthetic copy on it");
     check(History(*store).undo().ok && rows(*store)==before,"one Undo restores complete old rows after a push");
+    // SC-552: pushing again moves that one knot on and adds nothing at the end.
+    for(int i=0;i<3;++i) {
+        const edit::AutomationTransform again{quarter,(3+i)*quarter,quarter,(4+i)*quarter,{},true};
+        const auto repeated=edit::prepareAutomationTransform(*store,2,again,rate,"Stretch Automation");
+        check(repeated.ok && !repeated.requests.empty() && OpJournal(*store).commit(repeated.requests).ok,
+              "a repeated pushing stretch commits");
+    }
+    const auto thrice=decoded(*store,0);
+    check(knotsAt(thrice,9*quarter)==1 && thrice.back().point.time==9*quarter && thrice.back().point.value==0.25,
+          "SC-552: after three pushes still exactly one knot stands at the moved end");
+    for(int i=0;i<3;++i)check(History(*store).undo().ok,"each push undoes");
+    check(rows(*store)==before,"three Undos restore complete old rows after three pushes");
 
     // SC-552: a pushing stretch that shortens the span pulls the later envelope in and leaves nothing
     // where it used to end.
@@ -857,6 +874,22 @@ void rangeTransforms(const std::filesystem::path &directory) {
           close(value(pulledProgram,4*quarter),value(originalProgram,5*quarter)),
           "a pulling stretch moves every later knot a quarter earlier and leaves none where the envelope ended");
     check(History(*store).undo().ok && rows(*store)==before,"one Undo restores complete old rows after a pull");
+
+    // SC-552: a real vertical step authored at the envelope's last time keeps both its knots when pushed.
+    auto stepped=project(directory/"range-transform-step.adi");
+    stepped->db().exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve) "
+                       "VALUES(1,0,120,0),(20,5765760,60,0)");
+    stream(*stepped,std::vector{point(0,0.15,1,1),point(2*quarter,0.55,1,2),
+                               point(6*quarter,0.25,1,3),point(6*quarter,0.7,1,4)},0,4,false,true);
+    const auto stepBefore=rows(*stepped);
+    const auto stepPushing=edit::prepareAutomationTransform(*stepped,2,push,rate,"Stretch Automation");
+    check(stepPushing.ok && !stepPushing.requests.empty() && OpJournal(*stepped).commit(stepPushing.requests).ok,
+          "a pushing stretch over an envelope ending in a step commits");
+    const auto stepPushed=decoded(*stepped,0);
+    check(knotsAt(stepPushed,7*quarter)==2 && stepPushed.back().point.time==7*quarter &&
+              stepPushed[stepPushed.size()-2].point.value==0.25 && stepPushed.back().point.value==0.7,
+          "SC-552: the step at the last time moves with both its knots, low then high");
+    check(History(*stepped).undo().ok && rows(*stepped)==stepBefore,"one Undo restores the stepped envelope");
 }
 // SPEC §6.3.3: a Volume lane plays a segment from a knot at silence (-150 dB)
 // up from its -70 dB floor. Stretch and Skew must fit their curve slices to

@@ -39449,8 +39449,7 @@ void automationShiftStretch(AppCommands &commands, const std::filesystem::path &
     check(select(), "a time selection over bars 1 to 2");
     stretchTo(5 * bar / 2, shifted);
     const auto pushed = readPoints();
-    // The splice's guard may sit on a knot at the same value; what counts is that every knot is at one of the
-    // three places, all three are there, and nothing is split in between.
+    // Every knot is at one of the three places, all three are there, and nothing is split in between.
     const auto onlyAt = [&](const engine::AutomationPointNode &node) {
         return knotAt({node}, bar, -.5) || knotAt({node}, 5 * bar / 2, .5) || knotAt({node}, 7 * bar / 2, .25);
     };
@@ -39458,6 +39457,25 @@ void automationShiftStretch(AppCommands &commands, const std::filesystem::path &
               knotAt(pushed, 5 * bar / 2, .5) && knotAt(pushed, 7 * bar / 2, .25) &&
               root.undoTitle(false) == "Undo Stretch Automation",
           "with Shift the stretch to bar 2.5 pushes the bar 3 breakpoint to bar 3.5, keeping its value");
+    // SC-552: the moved end is one breakpoint, so one plain click deletes it and nothing stays behind there.
+    const auto atEnd = [](const std::vector<engine::AutomationPointNode> &points) {
+        return std::ranges::count_if(points, [](const auto &p) { return p.time == 7 * bar / 2; });
+    };
+    check(atEnd(pushed) == 1, "SC-552: after the Shift stretch exactly one breakpoint stands at bar 3.5");
+    const juce::Point<float> end{x(7 * bar / 2),
+                                 body->scaleBottom - (body->scaleBottom - body->top) *
+                                                         static_cast<float>((.25 - pan.minimum) / (pan.maximum - pan.minimum))};
+    const auto endHit = canvas.automationPointAt(end);
+    check(endHit.has_value(), "the moved end breakpoint is hittable");
+    canvas.mouseDown(pressAt(canvas, end, plain));
+    canvas.mouseUp(pressAt(canvas, end, plain));
+    root.frame();
+    const auto clicked = readPoints();
+    check(atEnd(clicked) == 0 && clicked.size() == pushed.size() - 1 && root.undoTitle(false) != "Undo Stretch Automation",
+          "SC-552: one plain click on the moved end deletes it and leaves no breakpoint at bar 3.5");
+    const bool clickUndone = root.command(AppCommands::Undo) && readPoints() == pushed;
+    root.frame();
+    check(clickUndone, "one Undo restores the moved end breakpoint");
     check(undone(), "one Undo restores the Pan envelope after the Shift stretch");
 
     check(select(), "the same time selection again");

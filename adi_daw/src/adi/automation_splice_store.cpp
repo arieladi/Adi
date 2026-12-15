@@ -250,7 +250,11 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
     if (splice.knots.empty())
         return;
     if (work.endsAt) {
-        while (splice.knots.size() > 1 && splice.knots.back().knot.point.time > *work.endsAt)
+        // A guard at the end itself is synthetic, not a step: only drawn knots stay there.
+        while (splice.knots.size() > 1 &&
+               (splice.knots.back().knot.point.time > *work.endsAt ||
+                (splice.knots.back().knot.point.time == *work.endsAt &&
+                 splice.knots.back().pointOrigin.part == SplicePart::Guard)))
             splice.knots.pop_back();
         splice.knots.back().knot.slice.reset();
         splice.knots.back().rangeOrigin.reset();
