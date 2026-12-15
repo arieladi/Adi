@@ -85,7 +85,10 @@ bool read(const Payload& state, const std::vector<PdParamDecl>& declarations,
     if (!state.contains("params") || !state.at("params").is_object()) return false;
     const auto& params = state.at("params");
     const Payload* real = state.contains("real") && state.at("real").is_object() ? &state.at("real") : nullptr;
-    const auto* legacy = !real && state.contains("uid") && state.at("uid").is_string()
+    const bool migrated = state.contains("mappingVersion") &&
+        state.at("mappingVersion").is_number_integer() &&
+        state.at("mappingVersion").get<int>() >= 2;
+    const auto* legacy = !real && !migrated && state.contains("uid") && state.at("uid").is_string()
         ? findBuiltin(state.at("uid").get_ref<const std::string&>()) : nullptr;
     const Payload* units = state.contains("units") && state.at("units").is_object() ? &state.at("units") : nullptr;
     for (std::size_t i = 0; i < declarations.size(); ++i) {

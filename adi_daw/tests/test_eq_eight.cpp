@@ -127,6 +127,23 @@ void rapidModes() {
 }
 void liveEdits() {
     for (int quality : {0, 1}) {
+        for (const auto type : {C::LowCut12, C::LowShelf, C::Peak, C::Notch, C::HighShelf, C::HighCut12}) {
+            C eq;
+            eq.set(C::HiQuality, quality);
+            band(eq, 0, C::LowCut48, 220);
+            eq.prepare(48000);
+            const auto x = tone(220, .5);
+            std::vector<float> l(x.size()), r(x.size());
+            constexpr std::size_t at = 12000; // old cascade jumped 11 samples later
+            eq.process(x.data(), x.data(), l.data(), r.data(), at);
+            eq.set(static_cast<C::Param>(1), type);
+            eq.process(x.data()+at, x.data()+at, l.data()+at, r.data()+at, 1200);
+            double step = 0;
+            for (std::size_t i = at; i < at + 1200; ++i)
+                step = std::max({step, std::abs(double(l[i])-l[i-1]), std::abs(double(r[i])-r[i-1])});
+            std::printf("HQ %d LowCut48 -> %d max step %.6f\n", quality, int(type), step);
+            check(step < .029, "removing three active cut sections keeps the transition continuous");
+        }
         for (const auto control : {static_cast<C::Param>(3), C::Audition, C::Scale, C::Mode, C::HiQuality}) {
             C eq;
             eq.set(C::HiQuality, quality);

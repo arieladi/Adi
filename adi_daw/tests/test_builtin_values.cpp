@@ -165,6 +165,18 @@ int main() {
     check(vocoder.size() == 2 && bv::read(old, vocoder, restored) &&
           valueAfter(restored, vocoder, 0) == 4 && std::abs(valueAfter(restored, vocoder, 1) + 12.) < 1e-5,
           "old Vocoder positions restore 20 bands and -12 dB");
+    const auto phaser = declare("#N canvas 0 0 100 100 12;\n"
+        "#X obj 0 0 adi.param \\$0 2 1 42 2 - int Notches;\n");
+    {
+        Payload oldHalf = {{"uid", "org.adidaw.builtin.phaser-flanger"}, {"params", {{"2", .5}}}};
+        Payload oldMax = {{"uid", "org.adidaw.builtin.phaser-flanger"}, {"params", {{"2", 1.}}}};
+        std::vector<std::pair<std::size_t, float>> restoredHalf, restoredMax;
+        check(phaser.size() == 1 && bv::read(oldHalf, phaser, restoredHalf) &&
+              bv::read(oldMax, phaser, restoredMax) &&
+              valueAfter(restoredHalf, phaser, 0) == 5 &&
+              valueAfter(restoredMax, phaser, 0) == 8,
+              "old position-only Phaser-Flanger Notches 0.5/1.0 restore 5/8 notches instead of 22/42");
+    }
     testARangeChangeKeepsTheValue();
     testSetParamHonoursRealWhereItIsTrue();
     testResonatorsPositions();

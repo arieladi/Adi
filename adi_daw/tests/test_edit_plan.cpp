@@ -741,6 +741,8 @@ void compTakeAudio() {
     check(firstComp.ok && firstComp.requests.size() == 1 &&
           firstComp.requests.front().opType == "arranger.splice" && commit(store, firstComp),
           "one guarded splice copies the take and splits the destination");
+    const auto firstUndo = History(store).nextUndo();
+    check(firstUndo && firstUndo->label == "Copy Selection to Main Lane", "SC-531: comping a take names its undo step");
     const auto afterFirst = typedRows(store);
     const auto secondComp = prepareCompTake(store, second, 9, {});
     check(secondComp.ok && secondComp.requests.size() == 1 && commit(store, secondComp),

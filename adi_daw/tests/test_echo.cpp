@@ -85,11 +85,20 @@ void measurements() {
     check(a[4800] == 1 && b[4800] == 0, "Stereo preserves input channel with 100 ms delay");
     c.set(C::Mode, 1);
     c.set(C::Feedback, 50);
+    c.prepare(48000);
+    c.process(impulse.data(), impulse.data(), a.data(), b.data(), a.size());
+    check(a[4800] == 1 && b[4800] == 0 && b[9600] == .5f && a[14400] == .25f,
+          "PingPong mono impulse starts on Left and alternates with measured feedback");
+    c.prepare(48000);
+    c.process(zero.data(), impulse.data(), a.data(), b.data(), a.size());
+    check(a[4800] == .5f && b[4800] == 0 && b[9600] == .25f && a[14400] == .125f,
+          "PingPong sums R-only input to mono and starts on Left");
     run();
-    check(a[4800] == 1 && b[9600] == .5f && a[14400] == .25f,
-          "PingPong alternates channels with measured feedback");
+    check(a[4800] == .5f && b[4800] == 0 && b[9600] == .25f && a[14400] == .125f,
+          "PingPong sums L-only input to mono and starts on Left");
     c.set(C::Invert, 1);
-    run();
+    c.prepare(48000);
+    c.process(impulse.data(), impulse.data(), a.data(), b.data(), a.size());
     check(b[9600] == -.5f, "inverted ping-pong feedback");
     c.set(C::Mode, 2);
     c.set(C::Feedback, 0);
@@ -215,6 +224,253 @@ void transitions() {
         std::printf("METRIC Echo repitch %d max edit step %.9f\n", repitch, step);
     }
 }
+void liveRangesAndSelfOscillation() {
+    {
+        C c;
+        c.set(C::TimeL, 20);
+        c.set(C::Feedback, 150);
+        c.set(C::Mix, 100);
+        c.prepare(48000);
+        std::vector<float> in(96000), left(96000), right(96000);
+        in[0] = 1;
+        c.process(in.data(), in.data(), left.data(), right.data(), in.size());
+        double peak = 0, tail = 0;
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            peak = std::max(peak, std::abs(static_cast<double>(left[i])));
+            if (i >= 72000)
+                tail = std::max(tail, std::abs(static_cast<double>(left[i])));
+        }
+        check(tail > .1, "feedback reaches 150% and sustains a soft-limited oscillation");
+        check(std::isfinite(peak) && peak < 8, "150% feedback stays soft-clipped and bounded");
+        std::printf("METRIC Echo feedback 150 peak %.9f tail %.9f\n", peak, tail);
+    }
+    {
+        C c;
+        c.set(C::TimeL, 10);
+        c.set(C::Feedback, 0);
+        c.set(C::Mix, 100);
+        c.set(C::Input, 39);
+        c.prepare(48000);
+        std::vector<float> in(960), left(960), right(960);
+        in[0] = 1;
+        c.process(in.data(), in.data(), left.data(), right.data(), in.size());
+        const double expected = std::pow(10., 39. / 20);
+        check(std::abs(left[480] - expected) < .02,
+              "input gain reaches +39 dB without the old +24 dB ceiling");
+        c.set(C::Input, -100);
+        c.prepare(48000);
+        std::fill(left.begin(), left.end(), 0.f);
+        c.process(in.data(), in.data(), left.data(), right.data(), in.size());
+        check(left[480] == 0, "the input range's -inf dB endpoint is silence");
+    }
+    {
+        const auto input = tone(997);
+        auto renderAt = [&](double rate) {
+            C c;
+            c.set(C::TimeL, 120);
+            c.set(C::Feedback, 0);
+            c.set(C::Mix, 100);
+            c.set(C::Wave, 4);
+            c.set(C::ModDelay, 100);
+            c.set(C::LfoSync, 0);
+            c.set(C::LfoRate, rate);
+            c.prepare(48000);
+            return render(c, input);
+        };
+        check(error(renderAt(40), renderAt(20)) > 1e-5,
+              "the modulation rate reaches 40 Hz instead of stopping at 20 Hz");
+    }
+}
+void liveDynamicsAreClickFree() {
+    {
+        C c;
+        c.set(C::TimeL, 10);
+        c.set(C::Feedback, 0);
+        c.set(C::Mix, 100);
+        c.set(C::GateOn, 1);
+        c.set(C::GateThreshold, -6);
+        c.set(C::GateRelease, 100);
+        c.prepare(48000);
+        std::vector<float> in(4800, 1.f), left(4800), right(4800);
+        c.process(in.data(), in.data(), left.data(), right.data(), in.size());
+        double step = 0;
+        for (std::size_t i = 1; i < left.size(); ++i)
+            step = std::max(step, std::abs(static_cast<double>(left[i]) - left[i - 1]));
+        check(step < .05, "a Gate threshold crossing opens without a sample-step click");
+        std::printf("METRIC Echo gate opening max step %.9f\n", step);
+    }
+    {
+        C c;
+        c.set(C::TimeL, 10);
+        c.set(C::Feedback, 0);
+        c.set(C::Mix, 100);
+        c.set(C::DuckOn, 1);
+        c.set(C::DuckThreshold, -20);
+        c.set(C::DuckRelease, 200);
+        c.prepare(48000);
+        std::vector<float> leftInput(9600, .05f), rightInput(9600), left(9600), right(9600);
+        std::fill(rightInput.begin() + 4800, rightInput.end(), .5f);
+        c.process(leftInput.data(), rightInput.data(), left.data(), right.data(), left.size());
+        double step = 0;
+        for (std::size_t i = 4790; i < 6000; ++i)
+            step = std::max(step, std::abs(static_cast<double>(left[i]) - left[i - 1]));
+        check(step < .02, "a Ducking threshold crossing lowers wet gain without a click");
+        std::printf("METRIC Echo ducking crossing max step %.9f\n", step);
+    }
+}
+void liveFilterModulationStaysBounded() {
+    C c;
+    c.set(C::TimeL, 10);
+    c.set(C::Feedback, 0);
+    c.set(C::Mix, 100);
+    c.set(C::FilterOn, 1);
+    c.set(C::HP, 80);
+    c.set(C::HPRes, 100);
+    c.set(C::LP, 4000);
+    c.set(C::LPRes, 100);
+    c.set(C::Wave, 4);
+    c.set(C::LfoSync, 0);
+    c.set(C::LfoRate, 40);
+    c.set(C::ModFilter, 100);
+    c.prepare(48000);
+    const auto output = render(c, tone(441));
+    double peak = 0, step = 0;
+    for (std::size_t i = 48000; i < output.size(); ++i) {
+        peak = std::max(peak, std::abs(static_cast<double>(output[i])));
+        step = std::max(step, std::abs(static_cast<double>(output[i]) - output[i - 1]));
+    }
+    check(std::isfinite(peak) && peak < 8, "fast resonant HP/LP modulation stays bounded");
+    check(step < .25, "fast resonant HP/LP modulation has no coefficient-step clicks");
+    std::printf("METRIC Echo modulated filter peak %.9f max step %.9f\n", peak, step);
+}
+void resonantLowPassSweepStaysBounded() {
+    const auto input = tone(220, .4);
+    for (double fb : {0., 35.}) {
+        for (double res : {80., 100.}) {
+            C c;
+            c.set(C::TimeL, 20);
+            c.set(C::Feedback, fb);
+            c.set(C::Mix, 100);
+            c.set(C::FilterOn, 1);
+            c.set(C::HP, 20);
+            c.set(C::HPRes, 0);
+            c.set(C::LP, 20000);
+            c.set(C::LPRes, res);
+            c.prepare(48000);
+            constexpr std::size_t warm = 4855;
+            std::vector<float> l(warm + 19200), r(warm + 19200);
+            c.process(input.data(), input.data(), l.data(), r.data(), warm);
+            c.set(C::LP, 200);
+            c.process(input.data() + warm, input.data() + warm, l.data() + warm, r.data() + warm, 9600);
+            c.set(C::LP, 20000);
+            c.process(input.data() + warm + 9600, input.data() + warm + 9600,
+                      l.data() + warm + 9600, r.data() + warm + 9600, 9600);
+            double peak = 0, step = 0;
+            for (std::size_t i = warm; i < l.size(); ++i) {
+                peak = std::max(peak, std::abs(static_cast<double>(l[i])));
+                step = std::max(step, std::abs(static_cast<double>(l[i]) - l[i - 1]));
+            }
+            check(std::isfinite(peak) && peak < 6.0 && step < .35,
+                  "resonant LP sweep 20 kHz <-> 200 Hz stays stable and bounded");
+            std::printf("METRIC Echo resonant LP sweep fb %.0f res %.0f peak %.5f maxStep %.5f\n",
+                        fb, res, peak, step);
+        }
+    }
+}
+void controlMovesAreClickFree() {
+    const auto sineL = tone(220, .4);
+    std::vector<float> sineR(sineL.size());
+    for (std::size_t i = 0; i < sineR.size(); ++i)
+        sineR[i] = static_cast<float>(.4 * std::cos(2 * pi * 220 * static_cast<double>(i) / 48000));
+    // Switch at sample 24055 (peak of the 220 Hz sine, NOT a zero crossing).
+    constexpr std::size_t warm = 24055, measure = 24000;
+    auto measureMove = [&](auto setup, auto change, bool stereoDiff = false, std::size_t *worstAt = nullptr) {
+        C c;
+        c.set(C::TimeL, 20);
+        c.set(C::Feedback, 35);
+        c.set(C::Mix, 50);
+        setup(c);
+        c.prepare(48000);
+        const float *inR = stereoDiff ? sineR.data() : sineL.data();
+        std::vector<float> l(warm + measure), r(warm + measure);
+        c.process(sineL.data(), inR, l.data(), r.data(), warm);
+        change(c);
+        c.process(sineL.data() + warm, inR + warm, l.data() + warm, r.data() + warm, measure);
+        double maxStep = 0;
+        std::size_t at = warm;
+        for (std::size_t i = warm; i < warm + measure; ++i) {
+            const double s = std::max(std::abs(static_cast<double>(l[i]) - l[i - 1]),
+                                      std::abs(static_cast<double>(r[i]) - r[i - 1]));
+            if (s > maxStep) {
+                maxStep = s;
+                at = i;
+            }
+        }
+        if (worstAt) *worstAt = at - warm;
+        return maxStep;
+    };
+    auto verify = [&](const char *label, double maxStep, double limit, std::size_t at = 0) {
+        std::printf("METRIC Echo move %-28s maxStep %.5f @+%zu (limit %.3f)\n", label, maxStep, at, limit);
+        check(std::isfinite(maxStep) && maxStep < limit, label);
+    };
+    std::size_t at = 0;
+    const auto modulated = [](C &c) {
+        c.set(C::Mix, 100);
+        c.set(C::Feedback, 0);
+        c.set(C::ModDelay, 100);
+        c.set(C::Phase, 0);
+    };
+    verify("Wave sine -> saw", measureMove(modulated, [](C &c) { c.set(C::Wave, 2); }), .024);
+    verify("Phase 0 -> 180", measureMove(modulated, [](C &c) { c.set(C::Phase, 180); }), .024);
+    verify("Feedback 35 -> 140%",
+           measureMove([](C &c) { c.set(C::Mix, 100); }, [](C &c) { c.set(C::Feedback, 140); }, false, &at),
+           .30, at);
+    verify("Input 0 -> +18 dB",
+           measureMove([](C &c) { c.set(C::Mix, 0); }, [](C &c) { c.set(C::Input, 18); }, false, &at),
+           .15, at);
+    verify("Input 0 -> -100 dB",
+           measureMove([](C &c) { c.set(C::Mix, 0); }, [](C &c) { c.set(C::Input, -100); }, false, &at),
+           .04, at);
+    verify("Distort 0 -> 1",
+           measureMove([](C &c) { c.set(C::Mix, 0); c.set(C::Input, 18); },
+                       [](C &c) { c.set(C::Distort, 1); }, false, &at),
+           .15, at);
+    verify("Mode Stereo -> MidSide",
+           measureMove([](C &c) { c.set(C::Mix, 100); }, [](C &c) { c.set(C::Mode, 2); }, true, &at),
+           .06, at);
+    verify("Mode Stereo -> PingPong",
+           measureMove([](C &c) { c.set(C::Mix, 100); }, [](C &c) { c.set(C::Mode, 1); }, true, &at),
+           .06, at);
+    verify("Mix 0 -> 100%",
+           measureMove([](C &c) { c.set(C::Mix, 0); }, [](C &c) { c.set(C::Mix, 100); }, false, &at),
+           .04, at);
+    verify("GateOn 0 -> 1",
+           measureMove([](C &c) { c.set(C::Mix, 100); c.set(C::GateThreshold, -6); },
+                       [](C &c) { c.set(C::GateOn, 1); }, false, &at), .04, at);
+    verify("Invert 0 -> 1",
+           measureMove([](C &c) { c.set(C::Mix, 100); c.set(C::Feedback, 50); },
+                       [](C &c) { c.set(C::Invert, 1); }, false, &at), .05, at);
+    verify("TimeL 20 -> 200 ms Repitch",
+           measureMove([](C &c) { c.set(C::Mix, 100); c.set(C::Feedback, 0); c.set(C::Repitch, 1); },
+                       [](C &c) { c.set(C::TimeL, 200); }, false, &at), .05, at);
+    verify("Reverb 0 -> 50%",
+           measureMove([](C &c) { c.set(C::Mix, 100); }, [](C &c) { c.set(C::Reverb, 50); }, false, &at),
+           .05, at);
+    verify("FilterOn 0 -> 1",
+           measureMove([](C &c) { c.set(C::Mix, 100); c.set(C::LP, 400); },
+                       [](C &c) { c.set(C::FilterOn, 1); }, false, &at), .05, at);
+    verify("DuckOn 0 -> 1",
+           measureMove([](C &c) { c.set(C::Mix, 100); c.set(C::DuckThreshold, -30); },
+                       [](C &c) { c.set(C::DuckOn, 1); }, false, &at), .05, at);
+    verify("Output 0 -> -12 dB",
+           measureMove([](C &c) { c.set(C::Mix, 0); }, [](C &c) { c.set(C::Output, -12); }, false, &at),
+           .04, at);
+    verify("EqualLoudness 0 -> 1",
+           measureMove([](C &) {}, [](C &c) { c.set(C::EqualLoudness, 1); }, false, &at), .04, at);
+    verify("ReverbLocation Post -> Pre",
+           measureMove([](C &c) { c.set(C::Mix, 100); c.set(C::Reverb, 50); c.set(C::ReverbLocation, 1); },
+                       [](C &c) { c.set(C::ReverbLocation, 0); }, false, &at), .05, at);
+}
 void partitions() {
     auto x = tone(731);
     x.resize(16384);
@@ -308,6 +564,11 @@ int main() {
     postReverbDecays();
     measurements();
     transitions();
+    liveRangesAndSelfOscillation();
+    liveDynamicsAreClickFree();
+    liveFilterModulationStaysBounded();
+    resonantLowPassSweepStaysBounded();
+    controlMovesAreClickFree();
     partitions();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;

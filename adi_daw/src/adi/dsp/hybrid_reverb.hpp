@@ -10,6 +10,9 @@ struct HybridImpulse {
     // Real input has only N/2+1 independent bins. PFFFT's packed layout never
     // escapes RealFft; DC and Nyquist each have their own complex entry here.
     using Spectrum = std::array<std::complex<float>, fftSize / 2 + 1>;
+    // The first taps run in the time domain. Each remaining partition is ready
+    // from the FFT by the sample at which its contribution starts.
+    std::array<std::array<float, partition>, 2> first{};
     std::array<std::vector<Spectrum>, 2> spectra;
     double sampleRate = 48000;
     std::size_t frames = 0;
@@ -51,7 +54,7 @@ class HybridReverb {
     void tempo(double bpm) noexcept;
     void process(const float *, const float *, float *, float *, std::size_t,
                  const HybridImpulse *) noexcept;
-    static constexpr int latency = static_cast<int>(HybridImpulse::partition);
+    static constexpr int latency = 0;
     HybridReverb();
 
   private:
@@ -67,7 +70,7 @@ class HybridReverb {
     RealFft fft_;
     LiveReverb algorithm_;
     std::array<std::vector<HybridImpulse::Spectrum>, 2> history_;
-    std::array<std::array<double, 256>, 2> input_{}, output_{}, overlap_{}, dry_{}, aligned_{};
+    std::array<std::array<double, 256>, 2> input_{}, output_{}, overlap_{};
     std::array<std::vector<float>, 2> predelay_;
     std::size_t cursor_ = 0, head_ = 0, used_ = 0, delayAt_ = 0;
     // The next block's older partitions: summed so far, how many are done of
