@@ -537,3 +537,4 @@ Branch `claude/sc-auto-lanes` from `origin/land/second-13-December-2026` @ `a9b7
 ## Automation lanes pre-landing fixes (claude/sc-auto-lanes)
 
 - `origin/main` is merged into `claude/sc-auto-lanes` (`5d1477efb`) and pushed; the review's three faults are being fixed on top. **Not ready yet**: wait for the "For win" line below.
+- The UI workflow (MSVC `/W4 /WX`, Ubuntu, macOS) is green on `claude/sc-562` at `2690f7ac8` (run 49546027585). **For win: `claude/sc-562` is ready for review at `2690f7ac8`.**
