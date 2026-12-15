@@ -4,6 +4,79 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-15 — Pre-landing reviews: `gemini/df-e121` (`f939fe74`, second look), `codex/device-cards` (`10d67c3fd`, Auto Filter second look), `claude/sc-auto-lanes` (`19bd5324d`)
+
+Verification build environment (Linux x86_64):
+- GCC 13.3.0, `-DADI_WERROR=ON -DADI_WITH_PD=ON -DADI_WITH_JUCE=ON`, Xvfb headless UI tests, standalone C++ verification probes, and GitHub Actions CI inspection (`main` = `eb316151f`).
+
+### 1. `arieladi/Adi` — `gemini/df-e121` (second look at `f939fe74`; only Finding 1 fix since `f9e63b7c4`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`):** `6/6` `adi_daw/tools/validate_*.py` (`0` problems), `adi_collect_export_tests` (`11.88s`), `adi_project_replace_tests` (`6.46s`), `adi_project_files_tests` (`20.18s`), and `adi_ui_document_tests` (`84.61s`, including the two new non-hollow tests `unwritableUntitledCleanupRetires` and `deferredUntitledCleanupRunsOffUiThread`) all PASS locally.
+- **Verified fix of Finding 1:**
+  - `adi_daw/src/adi/media/publish_file.cpp:437-445`: `removePublishedPosix` checks parent directory writability with `::faccessat(directory.value, ".", W_OK | X_OK, AT_EACCESS)` before calling `detail::blake3Read`, returning `permission_denied` / `operation_not_permitted` / `read_only_file_system` immediately without reading or hashing the file. Direct 64 MiB read-only directory probe: `hash64MiB = 1315.69 ms` vs `removePublishedFile(0555 dir) = 0.044 ms` (`err=13 Permission denied`, `exists=1`).
+  - `adi_daw/src/adi/project_files.cpp:1825-1870, 1910`, `adi_daw/src/adi/store.hpp:394`: `permanentCleanupError` retires `state_not_recoverable`, `permission_denied`, `operation_not_permitted`, and `read_only_file_system` while preserving retry on Windows `ERROR_SHARING_VIOLATION` (`32`) / `ERROR_LOCK_VIOLATION` (`33`); unused `Store::restoreUntitledCleanup` removed.
+  - `adi_daw/src/adi/ui/project_document.hpp:598-604, 690-693`, `adi_daw/src/adi/ui/project_document.cpp:447-460, 1172-1176, 1298-1324, 1837-1904`: `ProjectDocument::tick()` calls `pollUntitledCleanup(synced)` instead of synchronous `store_->finishUntitledSave()`; deferred and retried cleanup runs off the UI thread via `UntitledCleanupJob` (`std::async`, bounded `maxAttempts = 8`, `retryInterval = 250 ms`), capturing no `this`/`store_` references, and `untitledCleanup_` is the last member so it joins before `saveJob_` and `store_` destruct.
+  - Standalone `ProjectDocument` probes:
+    - Case A (256 MiB WAV in `0555` old `Samples/Recorded`): `maxPostTickMs = 0.16 ms` (was `~3.6 s` Debug / `~233 ms` Release on every UI tick in `f9e63b7c4`), `oldProj=0`, `oldMedia=1` (preserved and retired).
+    - Case B (64 MiB WAV + transient second open `Store` handle across retirement): after closing the handle, the background worker removed `Untitled.adi`, `Samples/Recorded/big.wav`, and `Untitled/` completely in `1613.8 ms` with `maxUiTickMs = 0.18 ms`.
+- **Findings:** None.
+
+---
+
+### 2. `arieladi/Adi` — `codex/device-cards` (second look at `10d67c3fd`; only Auto Filter commits `9b7a7fdfd`, `a8cadecb1`, `10d67c3fd` after `b786646a0`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`):** `6/6` `adi_daw/tools/validate_*.py` (`0` problems), `adi_builtin_devices_tests` (`8.82s`), `adi_auto_filter_pd_tests` (`0.98s`), `adi_auto_filter_tests` (`94.80s`), and `adi_ui_shell_tests` (`154.96s` under Xvfb) all PASS locally. GitHub Actions `adi_daw` (`49357831981`) `completed/success`; `Step 7 UI` (`49357823395`) Windows (MSVC `/W4 /WX`) and Ubuntu green (macOS job failed solely due to hosted runner acquisition outage). `git diff b786646a0..10d67c3fd -- adi_daw/src/adi/ adi_daw/pd/` is empty (bit-identical audio).
+- **Verified Auto Filter fixes:**
+  1. **Vowel mode (`9b7a7fdfd`, `adi_daw/src/juce/builtin_cards/auto_filter.hpp:46-50, 88-93, 116-122`):** Vowel mode (`Filter::Vowel`) exposes `Pitch` (`"7"`), `Formant` (`"8"`), and `Morph` (`"5"`) without unused `Resonance` (`"4"`/`"res"`), and the graph handle drags `x = "7"` (`Pitch`) and `y = "8"` (`Formant`). Confirmed in standalone UI probe: `hasPitch=1 hasFormant=1 hasMorph=1 hasRes=0 handleCount=1 x='7'(0.30) y='8'(0.70)`, and the painted Vowel curve responds to both `Morph` (`morphDiff=0.1434`) and `Formant` (`formantDiff=0.4859`).
+  2. **Sidechain tab `Audio From` chooser (`a8cadecb1`, `adi_daw/src/juce/builtin_cards/auto_filter.hpp:15-38`, `adi_daw/src/juce/ui_builtin_cards.cpp:426, 443-474`):** `card.sidechain` (`"Sidechain Input"`, `"Audio From"`) renders on the Sidechain tab (`selection.index[0] == 1`) at `{10, 248, 226, 92}`, hides on the Envelope tab and when folded, stays disabled while `External` (`"33"`) is off, and enables with the selected source name and `sidechainMenu()` when `External` is on. Confirmed zero control/button/graph/meter overlaps across all `240` Auto Filter card states (10 filter types x 2 tabs x 2 LFO modes x 2 stereo modes x 3 quantize modes).
+  3. **Unused controls disabled (`10d67c3fd`, `adi_daw/src/juce/builtin_cards/auto_filter.hpp:101-112`):** `Shape` (`"16"`) is disabled only on `Wander` (`wave == 6`, matching `AutoFilter.pd:33` and `dsp/auto_filter.cpp:76,85,114`), `Spin` (`"19"`) is disabled on both `Wander` (`6`) and `S&H` (`7`), and both `Mix` (`"34"`) and `Gain` (`"35"`) are disabled while `External` (`"33"`) is off while internal-sidechain `Listen` (`"36"`), `Mono` (`"42"`), and `SC EQ` remain enabled (`SCFilterGain` `"41"` disabled on LP/Notch/HP). Confirmed across every LFO waveform and sidechain combination (`lfoErrors=0 scErrors=0`).
+- **Findings:** None.
+
+---
+
+### 3. `arieladi/Adi` — `claude/sc-auto-lanes` (reviewed at `19bd5324d` on `a9b78bdc6`; SC-551, SC-552, SC-550, SC-544 + lane half of SC-554, SC-553, SC-547 in part)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` (`0` problems).
+  - `adi_automation_splice_tests` (`0.16s`), `adi_automation_tests` (`0.29s`), `adi_automation_edits_tests` (`1.62s`), `adi_automation_splice_store_tests` (`7.51s`), `adi_ui_shell_tests --automation-demand-only` (`16` checks, `0` failures under Xvfb), and full `adi_ui_shell_tests` (`156.67s` under Xvfb) all PASS locally.
+  - GitHub Actions `Step 7 UI` (`49398555529`) green on `windows-latest` (MSVC `/W4 /WX`), `ubuntu-latest`, and `macos-latest`.
+  - Standalone C++ engine and Xvfb UI probes (`probe_sc_auto_lanes_engine`, `probe_sc_auto_lanes_ui`, `probe_sc_auto_lanes_ui2`).
+- **Findings (user-facing faults only):**
+  1. **High (SC-550) — Any non-monotonic freehand Draw Mode stroke with the grid off (such as a Volume swell, arch, dip, or wave) is collapsed to a single monotonic Bezier between start and end on mouse release, erasing peaks and troughs and playing completely differently from what was drawn (`adi_daw/src/juce/ui_shell.cpp:6639-6661`).**
+     - *Cause:* Whenever `curve == 1 && points.size() > 2`, `drawAutomationStroke` unconditionally discards every interior point (`ends = {*points.begin(), *points.rbegin()}`) and fits one Bezier from start to end using `fitted = high == low ? 0.f : clamp(1.5 - 3 * area, -1, 1)`. While dragging, `ArrangementCanvas::paintAutomation` (`ui_arrangement.cpp:6795`) previews the full multi-point shape; on mouseUp, any stroke returning near its start value collapses to a flat line, any asymmetric arch collapses to a monotone ramp bounded by its endpoints, and any symmetric S-curve (`area = 0.5`) flattens to a straight diagonal.
+     - *Reproduced (`probe_sc_auto_lanes_ui`, Draw Mode with `grid.snap = false`, 16 drag steps across bar 1 to bar 2):*
+       - Volume arch `-24 dB -> 0 dB -> -24 dB`: midpoint plays `-24.00 dB` instead of `0.00 dB` (`24.00 dB` error; entire swell erased to a flat line).
+       - Pan arch `0 -> +0.9 -> 0` on both a brand-new lane and an existing lane: midpoint plays `0.000` instead of `+0.900` (`maxErr = 0.900`, flat line).
+       - Asymmetric Pan arch `0 -> +0.9 -> +0.05`: stored as `CurveShape::Bezier` (`tension = -1.000`) clamped within `[0, 0.05]`; midpoint plays `+0.046` instead of `+0.900` (`maxErr = 0.854`).
+       - Pan S-wave `0.8 * sin(2*pi*x)`: plays flat `0.000` everywhere (`maxErr = 0.800`).
+       - Monotonic Pan S-curve `-0.5 -> +0.5`: flattened to straight `CurveShape::Linear` (`maxErr = 0.104`).
+       - (Single monotonic curves such as `u = x^2` left-to-right and right-to-left fit accurately at `tension = 0.498`, `maxErr = 0.044`.)
+     - *Fix:* After computing the area-fitted Bezier in played/meter-depth space, check the maximum deviation between the fitted curve and every drawn point in `points` (e.g. tolerance `~4%` of the lane's full visible range, keeping 2 breakpoints + 1 Bezier bend for monotonic sweeps including `u = x^2` and noisy drags). When the error exceeds tolerance, recursively split at the interior point of largest deviation and fit each sub-span, so arches become 3 breakpoints + 2 Bezier bends and waves/S-curves follow what was drawn.
+  2. **Medium (SC-552) — Shift-stretching right stacks a duplicate ghost `Guard` breakpoint at the moved end of the envelope on every push, breaking single-click delete and splitting the endpoint into a vertical cliff when dragged (`adi_daw/src/adi/automation_clipboard.cpp:652-655`, `adi_daw/src/adi/automation_splice.cpp:317-330`, `adi_daw/src/adi/automation_splice_store.cpp:252-257`).**
+     - *Cause:* On a rightward pushing stretch (`pushLater && destinationEnd > sourceEnd && lastTime > sourceEnd`), `end` and `endsAt` are set to `lastTime + delta` (`> original.back().time`). Because `!exactEnd`, `planEnvelopeSplice` (`automation_splice.cpp:317-330`) appends a trailing `SplicePart::Guard` knot (`curve = Hold`) at `end = lastTime + delta` right on top of `incoming.back()` (also at `lastTime + delta`). `stageSplice` (`automation_splice_store.cpp:253`) only pops knots strictly `> *work.endsAt`, leaving the ghost guard behind (the test at `test_ui_shell.cpp:39452` noticed and worked around the extra knot). Each subsequent Shift-stretch push copies the previous stack and adds another guard. Because single-click delete (`ui_arrangement.cpp:8080`) and single-breakpoint drag operate on one `point_id`, clicking the moved final breakpoint once leaves a ghost copy behind, and dragging it moves only one knot and leaves the ghost holding the old value for the rest of the song.
+     - *Reproduced (`probe_sc_auto_lanes_engine` Case 1, `probe_sc_auto_lanes_ui`, `probe_sc_auto_lanes_ui2`):*
+       - Engine: plain stretch baseline keeps `1` knot at `lastTime (3 bar)`; Shift-stretch pushing `[bar 1, bar 2]` right by `0.5 bar` three times stacks `2 -> 3 -> 4` coincident knots at `lastTime + delta`.
+       - UI: dragging time selection `[bar 1, bar 2]` and Shift-dragging the right handle to `bar 2.5` leaves `2` knots at `3.5 bar`: `(id=8 t=80720640 v=0.50 c=1)` and `(id=9 t=80720640 v=0.50 c=0)`. Clicking the `3.5 bar` breakpoint once to delete leaves `remainingAtEnd = 1` (expected `0`). Undoing and dragging the `3.5 bar` breakpoint down `30 px` moves only `id=8`, leaving `(id=8 v=-0.071) (id=9 v=0.500)` — an unintended vertical jump back to `+0.500` after `3.5 bar`.
+     - *Fix:* In `adi_daw/src/adi/automation_splice_store.cpp:253`, pop trailing `SplicePart::Guard` knots at `time == *work.endsAt` in addition to `time > *work.endsAt`: `while (splice.knots.size() > 1 && (splice.knots.back().knot.point.time > *work.endsAt || (splice.knots.back().knot.point.time == *work.endsAt && splice.knots.back().pointOrigin.part == SplicePart::Guard)))`. This drops the synthetic guard on push while preserving both knots of a real vertical step authored at `lastTime` (both carry `SplicePart::Replacement`).
+  3. **Medium (SC-547) — Adding a Return track inside any Group corrupts send automation lane names and order across every track in the project, shifting top-level returns to the wrong letters and double-prefixing them (`adi_daw/src/adi/ui/automation_mode.hpp:204-215`).**
+     - *Cause:* `snapshot.tracks` is loaded ordered by `index_in_parent, id` (`snapshot.cpp:593`), so a Return track inside a Group (created via `Insert Return Track in Group`, `index_in_parent = 1`) sorts ahead of top-level returns (`A Reverb` at `index_in_parent = 4`, `B Delay` at `index_in_parent = 5`). `automationChoices` walks `snapshot.tracks` naively and assigns `'A' + i % 26` across all return tracks instead of using the existing `returnsInOrder` / `returnLetter` helpers (`adi_daw/src/adi/ui/send_edits.hpp:46-52, 78-106`, already `#include`d at `automation_mode.hpp:20` and used by `sendLevelLabel` at `send_edits.hpp:227-236` and `ui_mixer.cpp:544,2006-2137`). Because the shifted letter no longer matches `"A "`/`"B "`, the prefix strip fails and double-prefixes every top-level return on every track — including unrelated tracks outside the group.
+     - *Reproduced (`probe_sc_auto_lanes_ui2`, via real UI `insertReturnTrack(0)` x 2 renamed `"A Reverb"`/`"B Delay"`, `groupTracks` renamed `"Drums"`, `insertReturnTrack(grpId)`):*
+       - Before group return: Track 4 and Track 3 both show `[Speaker On] [Track Panning] [Track Volume] [A-Reverb] [B-Delay]`.
+       - With default group return `"DA Return"` inside `"Drums"`: Track 4 (in Drums) shows `[A-DA Return] [B-A Reverb] [C-B Delay]`; unrelated Track 3 (outside Drums) shows `[B-A Reverb] [C-B Delay]`.
+       - After renaming group return to `"Drum Room"`: Track 4 shows `[A-Drum Room] [B-A Reverb] [C-B Delay]` and Track 3 shows `[B-A Reverb] [C-B Delay]`, while Mixer `sendLevelLabel` says `Change "A-Reverb"`, `Change "B-Delay"`, `Change "DA-Drum Room"`.
+     - *Fix:* In `adi_daw/src/adi/ui/automation_mode.hpp:204-215`, iterate returns via `returnsInOrder(snapshot.tracks, returns)` and format each send with `returnLetter(snapshot.tracks, retId, letters)` and the same prefix strip / empty-name fallback as `sendLevelLabel` (`send_edits.hpp:230-235`).
+- **Verified clean on `claude/sc-auto-lanes`:**
+  - **SC-551 (`13cfe58f`):** `kAutomationFineValueScale = 1. / 25.` applies to breakpoint, multi-breakpoint, and segment drags; verified exact `1/25.00` on both Pan (`normal=0.571429`, `shift=0.022857`) and Volume (`normal=6.234 dB`, `shift=0.249 dB`).
+  - **SC-552 curves & pull (`667970b7`, `19bd5324d`):** Shift-pull, vertical steps at `sourceEnd` and `lastTime`, Bezier curves crossing `sourceBegin`/`sourceEnd`, Hold segments, Volume `-150 dB` fader silence, and stretches past `lastTime` all evaluate with `0.000000` error (`probe_sc_auto_lanes_engine` Cases 2–5, 7–9).
+  - **SC-544 + lane half of SC-554 (`6f6447f6`):** Overridden envelopes (main overlay and additional `+` lanes) draw dashed grey (`grey=172, red=0, gaps=28`) and return to solid (`gaps=0, inactive=200` / `red=200`) on Re-Enable Automation.
+  - **SC-553 (`cf4957bc`, `19bd5324d`):** Device chooser lists `None`, devices in chain order (separating identically named devices by `ownerId`), `Mixer`, then `Show Automated Parameters Only`; narrowed opening picks first automated parameter on devices and `Track Volume` (or first automated parameter) on Mixer.
+  - **SC-547 accepted partial scope (`ba6f6ca3`, `19bd5324d`):** Mixer lists `Speaker On` (omitted on Main), `Track Panning`, `Track Volume`, and sends; extra send lanes follow return renames; Song Tempo and Global Groove Amount omitted as accepted for this branch. Nothing visible outside the reference DAW / design sheets.
+
+---
+
 ## 2026-12-14 — `gemini/df-e121` (`f939fe74` on `f9e63b7c4`, Finding 1 fixed)
 
 - **For win:** `gemini/df-e121` (`f939fe74`) is pushed and ready for a second look (no PR opened, not merged).
