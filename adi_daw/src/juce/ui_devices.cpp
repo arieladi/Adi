@@ -13,6 +13,7 @@
 #include "juce/pd_declarations.hpp"
 #include "mix_eq_host.hpp"
 #include "adi/mix/eq/Preview.hpp"
+#include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -2547,18 +2548,36 @@ bool samePanelLayout(const panel::Resolved &a, const panel::Resolved &b) {
            std::equal(a.entries.begin(), a.entries.end(), b.entries.begin(), b.entries.end(),
                       [](const auto &left, const auto &right) { return left.id == right.id; });
 }
-bool hasAuthoredParameterAutomation(const engine::Snapshot &snapshot, const DevicePanelData &device,
-                                    const std::string &parameter) {
-    const auto ref = engine::automationParamRef(device.format, parameter);
-    if (!ref) return false;
-    for (const auto &lane : snapshot.automationLanes)
-        if (lane && lane->ownerKind == "device" && lane->ownerId == device.id &&
-            automation_override_detail::sameParam(lane->ownerKind, lane->paramRef, *ref) &&
-            std::any_of(lane->envelopes.begin(), lane->envelopes.end(), [](const auto &envelope) {
-                return envelope && !envelope->points.empty();
+// SC-652: read the saved targets, including disabled lanes and clip-only
+// envelopes. A CLAP panel id is hexadecimal, its automation reference decimal.
+Payload panelLinks(Store &store, const DevicePanelData &device, const std::vector<std::string> &after) {
+    std::vector<std::string> removed;
+    for (const auto &entry : device.resolved.entries) {
+        if (std::find(after.begin(), after.end(), entry.id) != after.end()) continue;
+        const auto key = engine::automationParamRef(device.format, entry.id);
+        if (key) removed.push_back(*key);
+        // A mapping may use the native spelling. All-digit references are
+        // always decimal, even with leading zeroes (ADR-0165).
+        std::uint32_t numeric = 0;
+        if (!key || (*key != entry.id && !parseDeviceParamRef(entry.id, numeric)))
+            removed.push_back(entry.id);
+    }
+    SQLite::Statement rows(store.db(), R"sql(
+        SELECT 'lanes',id,param_ref FROM automation_lanes WHERE owner_kind='device' AND owner_id=?1
+        UNION ALL SELECT 'bindings',id,target_param FROM controller_maps WHERE target_kind='device' AND target_id=?1
+        UNION ALL SELECT 'macros',id,target_param_ref FROM macro_mappings WHERE target_device_id=?1
+        ORDER BY 1,2
+    )sql");
+    rows.bind(1, device.id);
+    Payload links = Payload::object();
+    while (rows.executeStep()) {
+        const auto ref = rows.getColumn(2).getString();
+        if (std::any_of(removed.begin(), removed.end(), [&](const auto &key) {
+                return automation_override_detail::sameParam("device", ref, key);
             }))
-            return true;
-    return false;
+            links[rows.getColumn(0).getString()].push_back(rows.getColumn(1).getInt64());
+    }
+    return links;
 }
 bool addPanelParameters(DeviceChainStrip &strip, const DevicePanelData &device,
                         std::span<const std::string> additions) {
@@ -3158,26 +3177,22 @@ void DevicePanelView::changeParameterPanel(const DevicePanelData &current, std::
             return;
         }
     }
-    const auto snapshot = reduces ? strip.root.current() : nullptr;
-    const bool hidesAutomation = snapshot && std::any_of(before.begin(), before.end(), [&](const auto &parameter) {
-        return hides(parameter) && hasAuthoredParameterAutomation(*snapshot, current, parameter);
-    });
-    if (!hidesAutomation) {
+    const auto links = reduces ? panelLinks(strip.root.editStore(), current, after) : Payload::object();
+    if (links.empty()) {
         strip.action("device.setPanel", edit);
         return;
     }
 
-    // AWAITING #11: the provisional Configure choice hides controls and keeps their automation.
     const auto options = juce::MessageBoxOptions{}
                              .withIconType(juce::MessageBoxIconType::WarningIcon)
-                             .withTitle("Hide automated controls?")
-                             .withMessage("This will hide controls with automation. Their automation will stay in the project.")
+                             .withTitle("Remove plug-in controls?")
+                             .withMessage("Removing these controls will also delete their automation, clip envelopes and mappings.")
                              .withButton(juce::MessageBoxButtonOptions("Cancel", 0)
                                              .withRole(juce::MessageBoxButtonRole::cancel)
                                              .withPreferredAction())
-                             .withButton("Hide Controls", 1)
+                             .withButton("OK", 1)
                              .withAssociatedComponent(this);
-    auto answer = [safe, expected = current, epoch, edit, after](bool confirm) {
+    auto answer = [safe, expected = current, epoch, edit, after, links](bool confirm) {
         if (!safe || safe->menuEpoch_ != epoch)
             return;
         const auto answeredEpoch = ++safe->menuEpoch_;
@@ -3191,7 +3206,11 @@ void DevicePanelView::changeParameterPanel(const DevicePanelData &current, std::
         if (edit.at("params").is_null() &&
             panelParameterIds(panel::resolve({}, latest->id, latest->declarations())) != after)
             return;
-        safe->strip.action("device.setPanel", edit);
+        if (panelLinks(safe->strip.root.editStore(), *latest, after) != links)
+            return;
+        auto confirmed = edit;
+        confirmed["removeLinks"] = links;
+        safe->strip.action("device.setPanel", std::move(confirmed));
     };
     if (onPanelRemovalWarning) {
         onPanelRemovalWarning(options, std::move(answer));

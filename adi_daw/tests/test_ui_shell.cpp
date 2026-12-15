@@ -31174,16 +31174,39 @@ void pluginConfigureTouches(AppCommands &commands, const std::filesystem::path &
         auto points = automation::writePoints(92, lane.id, nullptr, Payload::array({
             {{"id", 1}, {"time", textproj::kPPQ}, {"value", .65}, {"curve", 1}, {"tension", 0.}}
         }));
-        const bool saved = document->ops().submit({automation::createLane(lane), std::move(points)}).ok &&
+        auto &db = document->store().db();
+        const auto dev = std::to_string(id);
+        db.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(93,2,'midi',0,23063040);"
+                "INSERT INTO macros(id,device_id,ord) VALUES(94," + dev + ",0);"
+                "INSERT INTO macro_mappings(id,macro_id,target_device_id,target_param_ref,range_min) VALUES"
+                "(95,94," + dev + ",'0000001f',.25),(96,94," + dev + ",'other',0);"
+                "INSERT INTO controller_maps(id,device_name,channel,msg_type,msg_num,target_kind,target_id,target_param) "
+                "VALUES(97,'Keys',1,'cc',14,'device'," + dev + ",'031')");
+        auto clipPoints = automation::writePoints(98, lane.id, 93, Payload::array({
+            {{"id", 2}, {"time", 0}, {"value", .4}, {"curve", 1}, {"tension", 0.}}
+        }));
+        const bool saved = document->ops().submit({automation::createLane(lane), std::move(points), std::move(clipPoints)}).ok &&
                            document->synchronise();
         const auto bytes = document->store().getAutomationData(lane.id, {});
         check(saved && bytes && !bytes->empty(), "SC-326: the panel includes a control with a disabled legacy automation lane");
         if (saved && bytes && !bytes->empty()) {
+            const auto clipBytes = document->store().getAutomationData(lane.id, 93);
+            const auto removedFromSong = [&] {
+                SQLite::Database song(document->store().path().string(), SQLite::OPEN_READONLY);
+                return song.execAndGet("SELECT NOT EXISTS(SELECT 1 FROM automation_lanes WHERE id=91) "
+                    "AND NOT EXISTS(SELECT 1 FROM automation_data WHERE lane_id=91) "
+                    "AND NOT EXISTS(SELECT 1 FROM controller_maps WHERE id=97) "
+                    "AND NOT EXISTS(SELECT 1 FROM macro_mappings WHERE id=95) "
+                    "AND EXISTS(SELECT 1 FROM macro_mappings WHERE id=96)").getInt() == 1;
+            };
             const auto automationIntact = [&] {
                 SQLite::Statement row(document->store().db(), "SELECT param_ref,enabled FROM automation_lanes WHERE id=?");
                 row.bind(1, lane.id);
                 return row.executeStep() && row.getColumn(0).getString() == lane.paramRef && row.getColumn(1).getInt() == 0 &&
-                       document->store().getAutomationData(lane.id, {}) == bytes;
+                       document->store().getAutomationData(lane.id, {}) == bytes &&
+                       clipBytes && document->store().getAutomationData(lane.id, 93) == clipBytes &&
+                       db.execAndGet("SELECT count(*) FROM controller_maps WHERE id=97 AND msg_num=14").getInt() == 1 &&
+                       db.execAndGet("SELECT count(*) FROM macro_mappings WHERE id=95 AND range_min=.25").getInt() == 1;
             };
             panel.configureButton.onClick();
             frame();
@@ -31220,8 +31243,9 @@ void pluginConfigureTouches(AppCommands &commands, const std::filesystem::path &
             const auto before = OpJournal(document->store()).headSeq();
             const auto edits = panelEdits;
             check(chooseParameter("Cutoff") && warnings == 1 && pendingWarning && warningText.containsIgnoreCase("automation") &&
-                      ordered() == full && OpJournal(document->store()).headSeq() == before,
-                  "SC-326: requesting removal warns before touching the automated control or the journal");
+                      warningText.containsIgnoreCase("clip envelopes") && warningText.containsIgnoreCase("mappings") &&
+                      warningText.containsIgnoreCase("delete") && ordered() == full && OpJournal(document->store()).headSeq() == before,
+                  "SC-652: warn about deleting automation, clip envelopes and mappings before touching the song");
             answer(false);
             frame();
             check(ordered() == full && panelEdits == edits && OpJournal(document->store()).headSeq() == before && automationIntact(),
@@ -31231,10 +31255,13 @@ void pluginConfigureTouches(AppCommands &commands, const std::filesystem::path &
             answer(true);
             frame();
             const auto step = document->ops().nextUndo();
-            check(ordered() == withoutCutoff && panelEdits == edits + 1 && step && step->opCount == 1 && automationIntact(),
-                  "SC-326: confirming removes only the control in one undo step and keeps the authored lane and points");
+            check(ordered() == withoutCutoff && panelEdits == edits + 1 && step && removedFromSong(),
+                  "SC-652: OK removes the control and its data from the saved song and keeps unrelated mappings");
             check(root.command(AppCommands::Undo) && ordered() == full && automationIntact(),
-                  "SC-326: one Undo restores the panel's exact order and leaves the lane intact");
+                  "SC-652: one Undo restores panel order, both envelope streams and mappings");
+            check(root.command(AppCommands::Redo) && ordered() == withoutCutoff && removedFromSong() &&
+                      root.command(AppCommands::Undo) && ordered() == full && automationIntact(),
+                  "SC-652: Redo removes the same data and Undo restores the exact streams again");
             frame();
             check(chooseParameter("Gain") && warnings == 2 && !pendingWarning &&
                       ordered() == std::vector<std::string>{original.front(), "0000001f"} && automationIntact(),
@@ -31274,8 +31301,12 @@ void pluginConfigureTouches(AppCommands &commands, const std::filesystem::path &
             answer(true);
             frame();
             check(ordered() == std::vector<std::string>{"gain", original.front()} && panelEdits == reorderedEdits + 1 &&
-                      knobs->getParam("0000001f").normalized == cutoffBefore && automationIntact(),
-                  "SC-326: confirmed Delete removes the configured control and preserves its value and automation");
+                      knobs->getParam("0000001f").normalized == cutoffBefore && removedFromSong(),
+                  "SC-652: confirmed Delete removes the control and its data without resetting its manual value");
+            db.exec("INSERT INTO macro_mappings(id,macro_id,target_device_id,target_param_ref) VALUES(99,94," + dev + ",'gain')");
+            check(chooseParameter("Gain") && warnings == 6 && pendingWarning,
+                  "SC-652: a mapping alone also requires confirmation");
+            answer(false);
 
             panel.configureButton.onClick();
             const auto editorKey = AdiRootComponent::pluginWindowKey(id);
@@ -31290,11 +31321,11 @@ void pluginConfigureTouches(AppCommands &commands, const std::filesystem::path &
             const auto editorlessHead = OpJournal(document->store()).headSeq();
             const auto editorlessEdits = panelEdits;
             check(!host.contains(editorKey) && panel.configuring && chooseParameter("Gain") &&
-                      ordered() == std::vector<std::string>{"gain", original.front()} && warnings == 5 &&
+                      ordered() == std::vector<std::string>{"gain", original.front()} && warnings == 6 &&
                       panelEdits == editorlessEdits && OpJournal(document->store()).headSeq() == editorlessHead,
                   "SC-326: Configure cannot remove a visible control when the plug-in has no editor");
             check(chooseParameter("Cutoff") && ordered() == std::vector<std::string>{"gain", original.front(), "0000001f"} &&
-                      panelEdits == editorlessEdits + 1 && automationIntact(),
+                      panelEdits == editorlessEdits + 1 && removedFromSong(),
                   "SC-326: the Parameter List can still add controls when the plug-in has no editor");
             root.pluginEditor = std::move(editor);
             panel.onPanelRemovalWarning = {};
