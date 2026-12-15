@@ -22828,3 +22828,232 @@ clip is ADR-0280 d6.
 | Use Large Track Height (his word of 28 October; parity 7.3 row 31) | replaced by Auto-zoom (d1) |
 | `collab/README.md` | ADR 0285 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0286 |
+
+## ADR-0286 — Record Quantization with triplets: Live's nine choices in Live's words, the nearest line of the straight and triplet lines, one helper for both kinds of take, and a table of its own — `DECIDED` (2026-12-14) — **THE LEAD'S RULING OF 14 DECEMBER ON SC-562, FROM THE LIVE READINGS OF THE SAME DAY; THE FORMAT CHOICES ARE THE LEAD'S, HIS TO STRIKE; ADDS TO ADR-0132 d8; ADR-0144 d3 STANDS**
+
+**What this records.** SC-562 asks that Rec-Q, and the Settings default that new tracks take, offer
+Live's nine Record Quantization choices. Today they offer off, 1/4, 1/8, 1/16 and 1/32. The research seat
+wrote a proposal for it (`collab/basics/sc-adr-proposals.md` on `basics/sc-research-log`), and Live was
+read on 14 December (`docs/LIVE-READINGS-14-December-2026.md`, section SC-562). The rule applied is
+"Live's behaviour unless Live lacks it" (ADR-0203 d1). The proposal is taken with the changes below;
+where they differ, this entry wins. Nothing is built by this entry.
+
+### Decisions
+
+1. **The nine choices, in Live's order (settled by the reading).** No Quantization, 1/4, 1/8, 1/8
+   triplets, 1/8 with triplets, 1/16, 1/16 triplets, 1/16 with triplets and 1/32, in Rec-Q and in the
+   Settings default. The default stays 1/16 (ADR-0132 d8). Play-Q is not changed.
+2. **A "with triplets" choice moves each note to the nearest line of the straight and triplet lines
+   taken together (settled by the reading).** For 1/8 with triplets the lines in a beat are 0, 1/3, 1/2
+   and 2/3; for 1/16 with triplets 0, 1/6, 1/4, 1/3, 1/2, 2/3, 3/4 and 5/6. Exact ties go either way in
+   Live with no fixed rule, so ADI chooses (d4).
+3. **The menu uses Live's words; the track header keeps its short labels.** The menu reads No
+   Quantization, Quarter-Note Quantization, Eighth-Note Quantization, Eighth-Note Triplets Quantization,
+   Eighth-Note and Triplets Quantization, Sixteenth-Note Quantization, Sixteenth-Note Triplets
+   Quantization, Sixteenth-Note and Triplets Quantization and Thirty-Second Note Quantization. The
+   header under a track's name keeps its existing short labels. This answers the proposal's second open
+   question, as the research index had already answered it.
+4. **One shared helper places the notes, for both Rec-Q paths: linear takes and loop passes.** A note
+   goes to the nearest line that the take's bounds allow. A tie goes to the later line, which Live
+   allows. If no line is allowed, the note is left where it was played. A test covers the case where the
+   nearest line is outside the bounds. This replaces the proposal's "Rec-Q adopts the note_transforms
+   rule": Rec-Q does not use `note_transforms`.
+5. **The stored form is the proposal's (the lead's call, not a Live question).** The straight grid stays
+   in `track_recording_options.record_grid`, whose CHECK is not widened, so ADR-0144 d3 stands. The
+   triplet part is one new table, `track_record_quantize_triplets`, at most one row per track, owned by
+   the track's options row and removed with it; a row whose base does not match `record_grid` is ignored.
+   `track.setRecordQuantize` gains `triplets` with the proposal's three states and its inverse; the
+   Settings key `record.quantize` lists the nine values.
+6. **The minor (the lead's call).** It is staged under 1.32 now. When the code is ready it takes the
+   lowest free minor after 1.25, and the rows it passes move up by one, as `collab/RESERVATIONS.md`
+   says. The director is not asked for 1.25 for a menu addition: Session View keeps 1.25 (ADR-0272 d8,
+   ADR-0278 d9).
+7. **No marker: an older build degrades to the straight grid.** Rec-Q acts only when a take lands, never
+   on playback, so an older build records a triplet track on its straight grid (1/8 for the 1/8 choices,
+   1/16 for the 1/16 ones), and plays, renders and exports the song as the newer build does. An older
+   song loads with every choice it had; no stored value becomes a triplet choice and no recorded note
+   moves.
+8. **The limits of the degrade, written with the format.** (a) In an older build a grid moved away and
+   back brings the triplet choice back. (b) Undo in an older build of a step that changed only the
+   triplet part changes nothing in the file. (c) An older build reads a stored "1/8T" default in Settings
+   as 1/16, and skips it in a Settings preset, reporting it. (d) Added by this entry: an older build can
+   never make a triplet track straight; only deleting the track clears it. The proposal's limit "off,
+   then on, keeps 1/8T" is dropped: it is the documented retain rule of `track.setRecordQuantize`, not a
+   degrade.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d8 | SC-562 in `docs/SANITY-CHECK.md`; the proposal's tests and file list, with d4 and d8 as changed here |
+| d6 | `collab/RESERVATIONS.md`, schema minor 1.32 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0132 d8 | the Settings default offers the nine choices; it stays 1/16 (d1) |
+| ADR-0144 d3 | stands: the CHECK is not widened, the triplet part is a new table (d5) |
+| SC-562 | ruled (d1 to d8) |
+| `collab/README.md` | ADR 0286 used |
+| `collab/RESERVATIONS.md` | schema minor 1.32 reserved for SC-562; the next free ADR is 0290 |
+
+## ADR-0287 — Utility's Channel Mode runs Left, Stereo, Right, Swap; the greyed controls; a parameter version and an essential marker for the new order — `DECIDED` (2026-12-14) — **THE LEAD'S RULING OF 14 DECEMBER ON SC-607, FROM THE LIVE READINGS OF THE SAME DAY; THE FORMAT CHOICES ARE THE LEAD'S, HIS TO STRIKE; AMENDS ADR-0169's UTILITY ROW AND NARROWS ADR-0188 d3; A DELIBERATE REFUSAL UNDER ADR-0012, AFTER ADR-0278 d16**
+
+**What this records.** SC-607 found that ADI's Utility runs its Channel Mode Left, Right, Swap, Stereo,
+where Live's runs Left, Stereo, Right, Swap, and that Width and Mid/Side stayed enabled in every mode. The
+research seat wrote a proposal (`collab/basics/sc-adr-proposals.md` on `basics/sc-research-log`), and
+Live was read on 14 December (`docs/LIVE-READINGS-14-December-2026.md`, section SC-607, both questions).
+The proposal is taken with the changes below; where they differ, this entry wins. Nothing is built by
+this entry.
+
+### Decisions
+
+1. **The order is Left, Stereo, Right, Swap, and the switch points stay (settled by the reading).** Under
+   a macro Live's modes change at 1/6, 1/2 and 5/6 of the sweep, which are ADI's points already, so only
+   the order is at fault. Automation drawn on Channel Mode itself holds whole modes.
+2. **In Left and Right the greyed controls keep their values on show (settled by the reading).** Width
+   and Mid/Side are greyed and keep showing their values; Mono, Bass Mono and the unused side's phase
+   button are greyed with them; the Bass Mono frequency is not. The "disabled" half on main (`ef6d3322f`,
+   `b88d41d7b`) is checked against this, and any of these controls not greyed on main is a fix.
+3. **A parameter version for Utility (the proposal's mechanism).** A Utility ref registered by a build
+   with the change is version 2 and has the new order. A ref of version 1, or with no version, keeps the
+   old order and plays exactly as before; the value is remapped where it goes to the sound. No schema
+   minor, no change of a table, and no stored row is rewritten. A preset is converted on load, in both
+   directions, by the version it carries.
+4. **D1: an essential marker, so an older build refuses a song with a version 2 Utility rather than play
+   it wrongly (the lead's call).** Without it an older build would play every new song's default Utility
+   as Right. The marker is one project row in `extensions`, `org.adidaw.builtin.utility/parameter_version`,
+   essential, written by `pluginRef.register` and removed by its inverse, recognised by name. The refusal
+   is deliberate. ADR-0012 and SPEC §9.1 rule 2 say a reader must not refuse to open because of an
+   unknown extension; this entry does not claim to apply them as written. It follows ADR-0278 d16 as
+   precedent, where an older build that lacks the fade code is refused by the fades' essential marker.
+   Amending rule 2 to say so is a separate note (DF-E131).
+5. **D2: older songs keep the old order for new Utilities, for now (the lead's call).** A song holds one
+   Utility ref, so a song that has ever held a version 1 Utility gives every later Utility the old order,
+   and so does a template that holds one. Live's order arrives in songs whose first Utility is
+   registered by a build with the change. Re-versioning an unused version 1 ref is postponed (DF-E129).
+6. **D3: the marker lasts as long as the ref (the lead's call).** Deleting the last Utility does not
+   remove the ref, so the marker stays and older builds still refuse the song.
+7. **One rule for every built-in parameter version is owed with it.** Each device's version takes the
+   same marker key, `org.adidaw.builtin.<slug>/parameter_version`. Auto Filter and Reverb have a version 2
+   with no marker, so older builds have played them wrongly since 12 December; the marker is added to
+   both in a follow-up (DF-E130).
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d6 | SC-607 in `docs/SANITY-CHECK.md`; the proposal's tests and file list |
+| d4 (rule 2) | DF-E131 |
+| d5 (an unused ref) | DF-E129 |
+| d7 | DF-E130 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0169, the Utility row | Channel Mode is Left, Stereo, Right, Swap; a version 1 ref keeps the old order (d1, d3) |
+| ADR-0188 d3 | "a re-declared parameter keeps its real value" does not apply across a parameter version (d3) |
+| ADR-0012, SPEC §9.1 rule 2 | a built-in parameter version's marker refuses on purpose; the amendment of rule 2 is owed (d4; DF-E131) |
+| ADR-0278 d16 | cited as the precedent (d4) |
+| SC-607 | ruled (d1 to d7) |
+| `collab/README.md` | ADR 0287 used |
+| `collab/RESERVATIONS.md` | DF-E129 to DF-E131 used |
+
+## ADR-0288 — A track sent to Ext. Out: kept and silent when its channels are missing, its sends still live, left out of Main's export, Configure... opens Settings > Audio; the format folds into 1.31 — `DECIDED` (2026-12-14) — **THE LEAD'S RULING OF 14 DECEMBER ON SC-628, FROM THE LIVE READINGS OF THE SAME DAY; THE FORMAT CHOICES ARE THE LEAD'S, HIS TO STRIKE; CARRIES ADR-0283 d11; REFINES ADR-0203 d3 ON AUDIO TO's STATES; THE ENTRY OF SCHEMA 1.31's ROUTING**
+
+**What this records.** SC-628 asks that a track's Audio To offer what Live's does. Its No Output half is
+ruled: removed (ADR-0283 d11). What was open was how a track routed to Ext. Out behaves and is stored.
+The research seat wrote a proposal (`collab/basics/sc-adr-proposals.md` on `basics/sc-research-log`), and
+Live was read on 14 December (`docs/LIVE-READINGS-14-December-2026.md`, section SC-628, seven
+questions). The proposal is taken with the changes below; where they differ, this entry wins. Nothing is
+built by this entry.
+
+### Decisions
+
+1. **A stored route whose channels are missing is kept, greyed, silent and not remapped (settled by the
+   reading).** The track plays nowhere, not to Main and not elsewhere. Its meter keeps moving, in Live's
+   blue. When Output Config splits or joins a pair, the stored choice is kept greyed, not remapped, with
+   Live's warning, and it works again when its channels come back.
+2. **Sends stay live under Ext. Out (settled by the reading).** A track on Ext. Out feeds its returns at
+   full level.
+3. **An offline export is not refused (settled by the reading).** An export of Main leaves the track out
+   and keeps what its sends put into the returns. The proposal's refusal is dropped. The old refusal
+   stays only for the old track to `hw_out` rows of the routing table.
+4. **Configure... opens Settings on the Audio page (settled by the reading).** Reusing the Audio page's
+   handler is fine; it is named for what it opens.
+5. **Grouping keeps the route, and a mono out is (left + right) x 0.5 to the chosen channel only
+   (settled by the reading).** Grouping keeps Ext. Out and Sends Only; only a track on Main moves to the
+   group. The mono sum is built with SC-615 (d8).
+6. **The channel Ext. Out takes when first picked was not read.** Live puts the channel in a second
+   chooser under Audio To; ADI follows that, starting on the first enabled stereo pair, until a reading
+   says otherwise.
+7. **The format folds into 1.31 (the lead's call).** No 1.31 file exists, so it costs no song anything.
+   `track_outputs` takes the proposal's form: mode `sends_only` or `ext_out` (`no_output` leaves), and
+   one text column `output_ref`, set exactly for `ext_out`, in the `ext:stereo:L` and `ext:mono:N`
+   grammar that `tracks.input_ref` already uses, with 1-based channels.
+8. **The marker is renamed (the lead's call),** from `org.adidaw.track-routing/audio_routes` to
+   `org.adidaw.track-routing/audio_io`, so that today's main cannot open a real 1.31 file and play an Ext.
+   Out track to Main. No real file holds the old key.
+9. **Mono refs go in the grammar now (the lead's call),** refused by the op until SC-615 builds the mono
+   sum.
+10. **The engine's scope adds mute, solo and Cue for an Ext. Out track, and its delay compensation,**
+    beside the proposal's output to the physical pair.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d10 | SC-628 in `docs/SANITY-CHECK.md`; the proposal's tests and file list, with d3 as changed here |
+| d5 (the mono sum), d9 | SC-615 |
+| d7, d8 | `collab/RESERVATIONS.md`, schema minor 1.31 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0283 d11 | carried: No Output leaves the format too (d7) |
+| ADR-0203 d3 (on ADR-0065) | Audio To's states are the default or a track, Sends Only, and Ext. Out with its channel (d7) |
+| PLAN MX-25 | Sends Only and Ext. Out (with its channel) as an output state, not No Output (d7) |
+| SC-628 | ruled (d1 to d10) |
+| `collab/README.md` | ADR 0288 used |
+| `collab/RESERVATIONS.md` | schema minor 1.31 also carries Ext. Out and the renamed marker |
+
+## ADR-0289 — The red automation mark goes where Live draws it — `DECIDED` (2026-12-14) — **THE LEAD'S READING UNDER ADR-0281 d4 AND ADR-0203 d1, HIS TO STRIKE; STRIKES SC-557's KEEPING OF THE SHEET'S UPPER RIGHT; ADR-0243 d1 AND ADR-0244 d1 STAND**
+
+**What this records.** SC-557 kept the automation mark at the upper right, where the agreed design sheet
+puts it. SC-554, 558, 656 and 663 ask for Live's place, the upper left. Live's mark was measured on 14
+December (`docs/LIVE-READINGS-14-December-2026.md`, section (a)).
+This is the lead's reading, and the director may strike it later, as he could strike ADR-0281 d2.
+
+### Decisions
+
+1. **The mark is Live's, and goes where Live draws it.** One mark everywhere: a red dot of 4 x 4 px with
+   its corners missing (255, 77, 71), with a dark rim of 1 px, so 6 x 6 px in all. On a knob it sits at
+   the top left of the square around the ring, touching the ring at about half past ten. On buttons,
+   number and slider boxes, choosers and plain numbers it sits at the top left corner, 1 px in. On the
+   Session mixer's volume fader it sits on the right tip of the triangle handle and moves with it. Where
+   Live draws it is settled by the reading; choosing Live over the sheet is the lead's reading under
+   ADR-0281 d4 ("Live's automation look is the target") and ADR-0203 d1.
+2. **Not read on 14 December:** an upright slider inside a device, and the overridden look. The
+   overridden look is carried by the earlier measurements in SC-557, 656 and 663.
+3. **SC-557's "(the dot's place at the upper right is the agreed design sheet's and stays)" is struck.**
+   SC-554 (the dot), 557, 558, 656 and 663 become one batch.
+4. **Nothing here is an ADI addition, so nothing needs the director.** The agreed sheet (ADR-0243 d1,
+   ADR-0244 d1) is the reason this reading is his to strike.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d3 | SC-554, SC-557, SC-558, SC-656 and SC-663, one batch, in `docs/SANITY-CHECK.md` |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0243 d1, ADR-0244 d1 | stand; the mark's place on the sheet gives way to Live's (d1, the lead's reading) |
+| SC-557 | its keeping of the upper right is struck (d3) |
+| `collab/README.md` | ADR 0289 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0290 |
