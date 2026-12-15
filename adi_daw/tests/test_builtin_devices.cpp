@@ -959,7 +959,7 @@ std::vector<std::byte> constantLane(double normalized) {
 #if ADI_WITH_PD
 // Reopen a pre-change session with its original normalized lanes still on disk.
 std::vector<float> reopenLanes(const char *uid, const std::map<int,double>& lanes, const std::vector<float>& mono,
-                               bool legacy = true, std::vector<float>* rightChannel = nullptr) {
+                               bool legacy = true, std::vector<float>* rightChannel = nullptr, bool preMarker = false) {
     Project project;
     {
         auto& store = *project.store;
@@ -969,6 +969,8 @@ std::vector<float> reopenLanes(const char *uid, const std::map<int,double>& lane
         check(version.get<std::string>() == "2", "new insert records the new declaration version");
         if (legacy) version = "1";
         check(commitBuiltinInsert(store,prepared).ok, "insert the requested version for the lane test");
+        if (preMarker) // Auto Filter and Reverb v2 shipped before their essential markers.
+            db.exec("DELETE FROM extensions WHERE key='parameter_version'");
         std::vector<float> samples;
         for (const auto x : mono) { samples.push_back(x); samples.push_back(rightChannel ? x * .5f : x); }
         audio::WavWriter writer(project.temporary.path()/"audio.wav",48000,2,audio::WavFormat::Float32);
@@ -991,7 +993,12 @@ std::vector<float> reopenLanes(const char *uid, const std::map<int,double>& lane
     spec.offline=true;
     Session session;
     session.graph().setFadeFrames(0);
-    if (!project.store || !session.load(*project.store,withBuiltinDevices(),spec)) throw std::runtime_error("reopen v1 song");
+    if (!project.store || !session.load(*project.store,withBuiltinDevices(),spec)) throw std::runtime_error("reopen built-in song");
+    if (preMarker)
+        check(!project.store->readOnly() &&
+              project.store->db().execAndGet("SELECT count(*) FROM plugin_refs WHERE version='2'").getInt() == 1 &&
+              project.store->db().execAndGet("SELECT count(*) FROM extensions WHERE key='parameter_version'").getInt() == 0,
+              "DF-E130: a pre-marker v2 song opens writable without rewriting the ref or adding a marker");
     session.transport().play();
     std::vector<float> left(4096), right(4096);
     for (std::size_t at=0; at<left.size(); at+=512) {
@@ -1001,6 +1008,18 @@ std::vector<float> reopenLanes(const char *uid, const std::map<int,double>& lane
     }
     if (rightChannel) *rightChannel = std::move(right);
     return left;
+}
+void preMarkerPlayback() {
+    std::vector<float> impulse(4096);
+    impulse[256] = 1;
+    constexpr auto filter = "org.adidaw.builtin.auto-filter";
+    const auto slope = reopenLanes(filter, {{1, 4./9}, {2, 0}, {3, .5}}, impulse, false, nullptr, true);
+    check(slope == reopenLanes(filter, {{1, 4./9}, {2, 1./3}, {3, .5}}, impulse) &&
+          slope != reopenLanes(filter, {{1, 4./9}, {2, 0}, {3, .5}}, impulse),
+          "DF-E130: unmarked v2 Auto Filter Slope 0 still plays 12 dB, distinct from v1 at 0");
+    constexpr auto reverb = "org.adidaw.builtin.reverb";
+    const auto wet = reopenLanes(reverb, {{1,0},{5,0},{20,0},{27,1},{29,120./126},{31,1}}, impulse, false, nullptr, true);
+    check(std::abs(wet[256] - .25f) < 1.e-5f, "DF-E130: unmarked v2 Reverb Reflect retains its zero dB impulse");
 }
 void utilityReopen() {
     const std::vector<float> input(4096, .5f);
@@ -1021,6 +1040,7 @@ void utilityReopen() {
 // +6 dB, in an ordinary Session (live) and in an offline export (a render).
 void automatedSession() {
 #if ADI_WITH_PD
+    preMarkerPlayback();
     utilityReopen();
     {
         std::vector<float> impulse(4096);
