@@ -4,6 +4,63 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-15 — Pre-landing reviews: `gemini/sc-auto-record` (`90182dec6`, second look), `claude/sc-big-537` (`1f605d2af`, second look), `codex/sc-auto-menus` (`8e714c09e`)
+
+Verification build environment (Linux x86_64):
+- GCC 13.3.0, `-DADI_WERROR=ON -DADI_WITH_PD=ON -DADI_WITH_JUCE=ON`, Xvfb headless UI tests, standalone C++ verification probes, and GitHub Actions CI inspection (`main` = `eb316151f`).
+
+### 1. `arieladi/Adi` — `gemini/sc-auto-record` (second look at `90182dec6`; only merge `190746e9c` + fix commit `90182dec6` since `7093f18f1`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`):** `6/6` `adi_daw/tools/validate_*.py` (`0` problems), `adi_launcher_tests` (`0.40s`), `adi_session_launch_persisted_tests` (`43.59s`), `adi_automation_recording_tests` (`0.23s`), `adi_automation_write_policy_tests` (`0.29s`), and `adi_ui_document_tests` (`79.86s`) all PASS locally.
+- **Verified fixes & audio-thread check:**
+  1. **SC-546 stationary hold during recording (`adi_daw/src/adi/ui/project_document.hpp:564-575`, `adi_daw/src/adi/ui/project_document.cpp:608-682, 3919-3927`):** `AutomationPass::hold()` slides a single trailing anchor on idle ticks when `!movedSinceTick` (pulling back a same-sample hold anchor by 1 sample on a new move, and calling `hold()` on `close()`). Standalone reproducer (`probe_sc546`) writes 6 points total across a 2.0 s pause and evaluates flat values (`-6.000 dB` at `0.001s`–`1.983s`, `-18.000 dB` at `2.001s` on mixer Volume; `0.2000` at start and mid, `0.8000` at move on continuous device knob), while stepped controls keep `Hold` (`curve=0`) and survive Undo/Redo and reopen.
+  2. **SC-549 mixer drag right after Session clip launch (`adi_daw/src/adi/engine/gesture_preview.cpp:731, 903-912`):** `adopt()` and `promote()` drain launched-clip overrides via `owner->applyLaunchedClipAutomationOverrides(false)` before `manualOverrides(...)`, and `promote()` falls through to `adopt()`/`clear(token)` when `cleared` is true. Standalone reproducer (`probe_sc549`, Case 1) confirms `session.overridden=1`, `snapshot.overridden=1`, and rendered audio stays at manual `-12 dB` (`0.1250`) after `tick(16)`, while a subsequent clip relaunch still clears the override and advances the UI snapshot (`gen=7 -> 8`).
+  3. **SC-549 >256 launches between two ticks (`adi_daw/src/adi/engine/launcher.hpp:336-344`, `launcher.cpp:260-269, 689-699, 1424-1433`, `session.hpp:942-950`, `session.cpp:2813-2818, 4034-4082`):** Fixed `256`-entry ring replaced with an owner-constructor heap-allocated lock-free ring sized `max(256, maximumTracks * 4)` (`4096` for `1024` tracks), drained in `256`-entry batches; `lastSeenLaunchRun_` and `launchOverflowPending_` ensure overflow recovery only re-enables tracks whose `run` serial advanced. Standalone reproducer (`probe_sc549`, Cases 2 & 3: `260`-track Scene launch + immediate Track `261` switch before `tick()`) preserves unlaunched Track `1`'s override (`1`) and re-enables Track `261` (`0`); `adi_session_launch_persisted_tests` additionally covers a `4200`-launch burst overflowing the `4096`-slot ring.
+  4. **Audio-thread check:** Verified by code inspection and `replace_operator_new` + `audio::callbackFileIo` probe: `callbackAllocs=0`, `callbackFileIo=0`; zero allocations, locks, or file I/O on the audio thread.
+- **Findings:** None.
+
+---
+
+### 2. `arieladi/Adi` — `claude/sc-big-537` (second look at `1f605d2af`; only merge `055117d92` + commits `9da680584`, `7b7fd7464`, `b2cd567ba`, `1f605d2af` since `a87b75581`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`):** `6/6` `adi_daw/tools/validate_*.py` (`0` problems), `adi_clip_edit_tests` (`19.70s`), `adi_edit_plan_tests` (`20.50s`), `adi_recording_commands_tests` (`21.53s`), and `adi_ui_shell_tests` (`164.55s` under Xvfb) all PASS locally. GitHub Actions `Step 7 UI` (`49515407459`) `completed/success` on macOS, Windows (MSVC `/W4 /WX`), and Ubuntu. Merge `055117d92` preserves both `main`'s labels/take-naming changes and SC-537's `edgeFades`.
+- **Verified fixes:**
+  1. **Delete on zero-length fade handle (`9da680584`, `adi_daw/src/juce/ui_arrangement.cpp:11915-11922`):** With `Create Fades on Clip Edges` on, pressing `Delete`/`Backspace` on a selected `0`-tick fade handle restores the `4 ms` S-curve default fade in one `Delete Fade` Undo step and consumes the key instead of deleting the clip. Round-1 UI probe (`probe_sc537_ui`): `defaultOff=1`, `fadeBefore=0 -> fadeAfter=46126`, `clipsBefore=2 -> clipsAfter=2`, `keyHandled=1`, `undoLabel='Delete Fade'`.
+  2. **`Complete Fragmentary Bar` (`7b7fd7464`, `1f605d2af`, `adi_daw/src/adi/clip_commands.hpp:102`, `clip_commands.cpp:1203-1210`, `ui_arrangement.cpp:881-889`):** `prepareCompleteFragmentaryBar` accepts `bool edgeFades = false`, forwards to `prepareInsertion`, and `ScrubArea::repairFragmentaryBar` passes `policy.edgeFades`. Round-1 probe (`probe_sc537`): switch off -> `leftOut=0, rightIn=0`; switch on -> `leftOut=46127, rightIn=46126`.
+  3. **`preparePasteRange(..., insertTime=false, edgeFades=true)` (`b2cd567ba`, `adi_daw/src/adi/clip_commands.cpp:1686-1692`):** Sets `options.policy.edgeFades = edgeFades` before forwarding. Round-1 probe (`probe_sc537`): `ok=1, in=46126, out=46127`.
+- **Findings:** None.
+
+---
+
+### 3. `arieladi/Adi` — `codex/sc-auto-menus` (reviewed at `8e714c09e` on `7c85e4db9`; SC-555 `be5484a3b`, SC-618 `1e6a866c3`, SC-652 `8e714c09e`)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`):** `6/6` `adi_daw/tools/validate_*.py` (`0` problems), `adi_device_ops_tests` (`2.86s`), `adi_controller_maps_tests` (`0.71s`), `adi_automation_lanes_tests` (`0.50s`), `adi_send_automation_tests` (`0.60s`), `adi_ui_document_tests` (`79.31s`), and `adi_ui_shell_tests` (`168.75s` under Xvfb) all PASS locally. GitHub Actions `Step 7 UI` (`49496178149`) `completed/success` on macOS, Windows (MSVC `/W4 /WX`), and Ubuntu.
+- **Findings (user-facing faults only, all reproduced):**
+  1. **High — SC-555: `Return to Default (Del)` on an automated native Mix View function deletes the device (`adi_daw/src/juce/ui_devices.cpp:2844-2847, 4095, 4107`).**
+     - When Device Activator automation switches a native Mix View function (`EQ`, `Compressor`, `De-esser`, `Gate`, or `Limiter`) off while its saved `enabled` flag is still `true`, clicking `Return to Default` in its menu calls `setEnabledExpected(*safe->data, true)`. `DeviceChainStrip::setEnabledExpected` computes `removeNative = expected.enabled && !expected.plugin && mix::functionForUid(expected.uid)` without checking `!enabled`, so it submits `device.remove` and removes the entire device instead of enabling it.
+     - *Reproduction:* Standalone Xvfb probe with `org.adidaw.mix.eq` (`id=70`) and Device Activator automated to `0.0`: `actAvail=1 playingBefore=0 resetOk=1 devCount=1->0 undoLabel='Remove EQ'`.
+     - *Fix:* Guard `removeNative` with `!enabled` at `adi_daw/src/juce/ui_devices.cpp:4095`: `const bool removeNative = !enabled && expected.enabled && !expected.plugin && mix::functionForUid(expected.uid);`.
+  2. **High — SC-555: `Return to Default (Del)` fails on automated Mixer Volume, Pan, Send, and Track Activator whenever the saved baseline is already at its default (`adi_daw/src/juce/ui_mixer.cpp:2343-2347, 2402-2406, 2418-2420, 2429-2431`).**
+     - Every new track starts at saved Volume `0 dB`, Pan `0`, Track Activator On (`muted=false`), and every Send prepared for automation starts at `-inf` (`-150 dB`). When automation plays a non-default value and the user chooses `Return to Default (Del)`:
+       - Volume and Pan call `resetValue()` -> submit `mixer.setVolume(0.0)` / `mixer.setPan(0.0)`, committing a redundant Undo step (`headDelta=1`), while `Session::refresh` (`session.cpp:3129-3142`) and `manualOverrides` (`gesture_preview.cpp:304`) see `before == after` and do not override the lane; on the next frame `MixerStrip::followAutomation` snaps the control back to the automated value.
+       - Send calls `resetValue()` -> `commitSend` -> `adi::ui::setSend` (`send_edits.hpp:248`), which returns empty ops (`written(-70) == gainDb (-150)`), doing nothing while the knob snaps back to the automated level.
+       - Track Activator (`ui_mixer.cpp:2404`) checks saved `t->muted` instead of the playing automated mute state, doing nothing while automation keeps the track muted.
+     - *Reproduction:* Standalone Xvfb probe on Track 4 with `Session` audio callbacks running: Volume (saved `0 dB`, automated `-18 dB`) -> `before=-18.00 after=-18.00 overridden=0 headDelta=1` (contrast saved `-6 dB`: `before=-18.00 after=0.00 overridden=1`); Pan (saved `0.0`, automated `+0.75`) -> `before=0.75 after=0.75 overridden=0 headDelta=1`; Send A (saved `-inf`, automated `-6 dB`) -> `before=-6.00 after=-6.00 overridden=0 headDelta=0`; Track Activator (saved unmuted, automated muted) -> `overridden=0 headDelta=0`. (Device Activator and Device parameter both override cleanly in the same probe via `Session::overrideDeviceActivator` / `overrideDeviceAutomation`.)
+     - *Fix:* Add `Session::overrideAutomationLane(std::int64_t laneId)` (parallel to `overrideDeviceActivator`/`overrideDeviceAutomation`, wired via `ProjectDocument` -> `AdiRootComponent`) and have the four mixer `Return to Default` handlers only write a durable edit when the saved baseline differs from default while explicitly overriding the active lane.
+  3. **Medium — SC-555 / SC-618: Group Return Send automation uses the wrong letter (`Send C` instead of `Send DA`) for `Copy Parameter Name` and new Send lanes (`adi_daw/src/juce/ui_mixer.cpp:2289, 2342`).**
+     - Both `showSendAutomation` (`ui_mixer.cpp:2289`) and `MixerStrip::sendMenuItems` (`ui_mixer.cpp:2342`) hardcode `std::string("Send ") + static_cast<char>('A' + idx % 26)` instead of `returnLetter(current->tracks, destination, letter)` (which `MixerStrip::syncSends` already uses at `ui_mixer.cpp:2041-2046` for the knob title and label).
+     - *Reproduction:* Standalone Xvfb probe with Returns A, B and Group `"Drums"` containing Track 4 + Group Return `"Room"` (`id=41`): `knobTitle='Send DA' dest=41 promoted=1 dbParamName='Send C' copyOk=1 copiedName='Send C'`.
+     - *Fix:* Format the send name using `returnLetter(current->tracks, destination, letter)` in both `showSendAutomation` and `MixerStrip::sendMenuItems`.
+- **Verified clean:**
+  - SC-555 menu item order, `Del` shortcut, disabled `Edit MIDI Map`/`Edit Key Map` (accepted), `Show Automation`, `Show Automation In New Lane`, `Re-Enable Automation`, `Delete Automation`, and `Copy Parameter Name` on device parameters and top-level mixer controls (acting on the clicked control/track even when another track or envelope is selected).
+  - SC-618 `Show Automation In New Lane` on Pan (Audio, MIDI, Main tracks) and Send (existing route, untouched Audio send, untouched disabled Return send, Group Return send): opens a separate lane without replacing the active overlay, and for untouched sends one Undo (`"Add Automation Lane"`) removes both the visible lane and the newly created silent route, with Redo restoring both.
+  - SC-652 warning, deletion, and single-step Undo/Redo across Parameter List toggle, `Delete` key, `Clear panel`, and `Reset to default panel`: warns on arrangement automation, clip-only envelopes, `controller_maps` alone, and `macro_mappings` alone; Cancel writes nothing; OK deletes `automation_lanes`, arrangement and clip `automation_data`, `automation_segment_ranges`, `controller_maps` (verified via second read-only SQLite connection and live `readControllerBindings()`), `macro_mappings`, live automation playback, and the Arrangement additional lane in one Undo step while preserving the manual parameter value and unrelated mappings; one Undo restores all of them bit-for-bit, and Redo removes them again.
+
+---
+
 ## 2026-12-15 — `gemini/sc-pitch-rates` (`b9472c91`, base `origin/main` `eb316151`): SC-675 pitch across sample rates (test suite alone)
 
 - **Scope (`SC-675`):** New test suite `adi_pitch_rates_tests` (`adi_daw/tests/test_pitch_rates.cpp`, registered in `adi_daw/CMakeLists.txt`) checking known pitches across all five device sample rates (`44.1`, `48`, `88.2`, `96`, `192` kHz) through OneShot, Sampler, clips recorded at another rate (unwarped and warped, plus Session View slots, `96 -> 44.1` kHz downsampling, and live `Session::prepare()` rate switches), and the metronome.
