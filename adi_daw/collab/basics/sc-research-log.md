@@ -478,3 +478,7 @@ Branch `claude/sc-auto-lanes` from `origin/land/second-13-December-2026` @ `a9b7
   - GCC `-Wshadow=local`: nothing on added lines.
 - Pushed. The UI workflow is dispatched. **For win: `claude/sc-big-537` is ready for a second look.**
 - Windows: the UI workflow (MSVC `/W4 /WX`, Ubuntu and macOS) is green on `claude/sc-big-537` at `1f605d2af` (run 49515407459).
+
+## SC-562 (claude/sc-562, ADR-0286)
+
+- Work in progress on `claude/sc-562` from `origin/main` @ `eb316151f`. The pushed commits are the first pieces only. **Not ready yet**: wait for the "For win" line below.
