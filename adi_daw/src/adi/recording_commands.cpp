@@ -2201,9 +2201,9 @@ notes::PreparedDiff prepareRecordQuantize(Store& store, std::span<const MidiReco
     try {
         Read read(store.db());
         for (const auto& target : targets) {
-            if (target.noteIds.empty() || target.grid == 0)
+            if (target.noteIds.empty() || target.grids.grid == 0)
                 continue;
-            if (target.grid < 0 || target.length <= 0 || target.sourceStart < 0 || target.timelineStart < 0 ||
+            if (target.grids.grid < 0 || target.grids.alternate < 0 || target.length <= 0 || target.sourceStart < 0 || target.timelineStart < 0 ||
                 target.sourceStart > std::numeric_limits<std::int64_t>::max() - target.length ||
                 target.timelineStart > std::numeric_limits<std::int64_t>::max() - target.length)
                 throw std::runtime_error("invalid recorded note window");
@@ -2225,16 +2225,11 @@ notes::PreparedDiff prepareRecordQuantize(Store& store, std::span<const MidiReco
                 const auto offset = note->start - target.sourceStart;
                 if (offset >= target.length || note->duration > target.length - offset)
                     throw std::runtime_error("record quantize note lies outside its take");
-                const auto before = (target.timelineStart + offset) % target.grid;
-                if (before == 0)
+                const auto move = recordQuantizeMove(target.timelineStart + offset, offset,
+                                                     target.length - offset - note->duration, target.grids);
+                if (!move || *move == 0)
                     continue;
-                const auto after = target.grid - before;
-                // Keep the full note and its expression inside the recorded interval.
-                const bool canMoveBack = before <= offset;
-                const bool canMoveForward = after <= target.length - offset - note->duration;
-                if (!canMoveBack && !canMoveForward)
-                    continue;
-                note->start += canMoveBack && (!canMoveForward || before < after) ? -before : after;
+                note->start += *move;
                 auto changed = notes::withValues(record, *note, error);
                 if (!changed)
                     throw std::runtime_error(error);

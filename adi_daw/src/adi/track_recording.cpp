@@ -233,6 +233,28 @@ std::int64_t trackRecordingGridTicks(std::string_view grid) noexcept {
             return textproj::kPPQ >> index;
     return 0;
 }
+RecordQuantizeGrids recordQuantizeGrids(const TrackRecordingOptions& options) noexcept {
+    if(!options.recordEnabled)return {};
+    const auto& token=options.recordTriplets;
+    if(token=="1/8T")return {textproj::kPPQ/3,0};
+    if(token=="1/8+1/8T")return {textproj::kPPQ/2,textproj::kPPQ/3};
+    if(token=="1/16T")return {textproj::kPPQ/6,0};
+    if(token=="1/16+1/16T")return {textproj::kPPQ/4,textproj::kPPQ/6};
+    return {trackRecordingGridTicks(options.recordGrid),0};
+}
+std::optional<std::int64_t> recordQuantizeMove(std::int64_t songTick,std::int64_t backRoom,std::int64_t forwardRoom,
+                                               RecordQuantizeGrids lines) noexcept {
+    std::int64_t back=songTick%lines.grid,forward=lines.grid-back;
+    if(lines.alternate>0) {
+        const auto alternateBack=songTick%lines.alternate;
+        back=std::min(back,alternateBack);forward=std::min(forward,lines.alternate-alternateBack);
+    }
+    if(back==0)return 0;
+    // Keep the full note and its expression inside the recorded interval.
+    const bool canMoveBack=back<=backRoom,canMoveForward=forward<=forwardRoom;
+    if(!canMoveBack&&!canMoveForward)return std::nullopt;
+    return canMoveBack&&(!canMoveForward||back<forward)?-back:forward;
+}
 std::span<const OpDescriptor> trackRecordingOps(){return ops;}
 std::map<std::int64_t,TrackRecordingOptions> readTrackRecordingOptions(const Store& store) {
     auto& db=const_cast<SQLite::Database&>(store.db());std::map<std::int64_t,TrackRecordingOptions> result;

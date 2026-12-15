@@ -2,6 +2,7 @@
 #pragma once
 #include "adi/ops.hpp"
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 namespace adi {
@@ -44,5 +45,14 @@ struct TrackRecordingOptions {
     std::string_view recordChoice,bool keepMonitoringLatency);
 // A stored Rec-Q or Play-Q subdivision, expressed in project ticks. Unknown choices return zero.
 [[nodiscard]] std::int64_t trackRecordingGridTicks(std::string_view grid) noexcept;
+// SC-562: Rec-Q's lines in ticks; a "with triplets" choice also has the triplet lines. Zero when off.
+struct RecordQuantizeGrids {
+    std::int64_t grid = 0, alternate = 0;
+};
+[[nodiscard]] RecordQuantizeGrids recordQuantizeGrids(const TrackRecordingOptions&) noexcept;
+// Rec-Q's one rule for linear takes and loop passes (ADR-0286 d4): the move to the nearest line the
+// take's bounds allow, a tie to the later line; nullopt when no line is allowed and the note stays.
+[[nodiscard]] std::optional<std::int64_t> recordQuantizeMove(std::int64_t songTick, std::int64_t backRoom,
+    std::int64_t forwardRoom, RecordQuantizeGrids lines) noexcept;
 [[nodiscard]] std::span<const OpDescriptor> trackRecordingOps();
 }

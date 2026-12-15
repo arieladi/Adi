@@ -98,7 +98,7 @@ struct ProjectDocument::MidiRecording {
         };
         std::optional<engine::Session::MidiRecordMonitor> monitor;
         engine::MidiInputFilter filter;
-        std::int64_t quantizeGrid = 0;
+        RecordQuantizeGrids quantizeGrid;
         struct Pass {
             std::vector<notes::NoteValues> notes;
             std::map<std::pair<std::uint64_t, ExpressionDim>, std::vector<ExpressionPoint>> expression;
@@ -169,19 +169,13 @@ struct ProjectDocument::MidiRecording {
     }
 
     void quantizePass(Track &track, std::int64_t clipStart) const {
-        const auto grid = track.quantizeGrid;
-        if (grid == 0)
+        if (track.quantizeGrid.grid == 0)
             return;
         for (auto &note : track.capture.notes) {
             const auto songStart = clipStart + note.start;
-            const auto before = songStart % grid;
-            if (before == 0)
-                continue;
-            const auto after = grid - before;
-            const bool canMoveBack = before <= songStart - capturedStart;
-            const bool canMoveForward = after <= capturedEnd - songStart - note.duration;
-            if (canMoveBack || canMoveForward)
-                note.start += canMoveBack && (!canMoveForward || before < after) ? -before : after;
+            if (const auto move = recordQuantizeMove(songStart, songStart - capturedStart,
+                                                     capturedEnd - songStart - note.duration, track.quantizeGrid))
+                note.start += *move;
         }
     }
 
@@ -4326,8 +4320,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             auto &timing = midi->tracks[i];
             if (const auto *node = source.findTrack(track)) {
                 timing.filter = engine::midiInputFilter(node->inputRef);
-                if (node->recording.recordEnabled)
-                    timing.quantizeGrid = trackRecordingGridTicks(node->recording.recordGrid);
+                timing.quantizeGrid = recordQuantizeGrids(node->recording);
             }
             timing.monitor = session_.midiRecordMonitor(track);
         }
@@ -4677,9 +4670,9 @@ void ProjectDocument::finishMidiTake(const MidiRecording &midi, const recording:
         if (midi.loop)
             continue; // Loop Rec-Q is part of the pass edit.
         const auto &span = midi.preview[i];
-        const auto grid = midi.tracks[i].quantizeGrid;
-        if (grid != 0 && !landing.noteIds.empty())
-            targets.push_back({landing.clip, landing.sourceStart, span.start, span.end - span.start, grid, landing.noteIds});
+        const auto grids = midi.tracks[i].quantizeGrid;
+        if (grids.grid != 0 && !landing.noteIds.empty())
+            targets.push_back({landing.clip, landing.sourceStart, span.start, span.end - span.start, grids, landing.noteIds});
     }
     if (keptInTakeLane)
         outcome.message += " Kept overdub in a Take Lane where merging would change other material.";
