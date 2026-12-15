@@ -333,3 +333,11 @@ For win: `codex/sc-607` is ready at `2d23c9447` from main `1080c9d3c` · 390 add
 | SC-547 · `b906dd14a` | `returnInGroup` | 10 | +12/−15 | +10/−0 | A-Reverb and B-Delay keep their mixer names and order everywhere. DA-Return follows them inside Drums. |
 
 For win: `codex/sc-auto-lanes-fixes` is ready for a second look at `b906dd14a` on `claude/sc-auto-lanes` `5d1477efb` with main `1080c9d3c` merged in. Windows MSVC /W4 /WX, JUCE on and Pd off, passed 2,435 checks in all 12 automation suites, 9,561 UI shell checks and 15 automation-demand checks. Explicit MSVC shadowing checks and all six validators passed.
+
+### For win
+
+- Fault 1 · SC-555 · `59e5b4bdf` · `nativeActivatorReset` · +57/−1 (product +1/−1, tests +56/−0). Reset enables the same automated native function. Only switching it off removes it.
+- Fault 3 · SC-555 and SC-618 · `b260007dc` · `returnInGroup` · +32/−8 (product +9/−8, tests +23/−0). The parameter name shared with Copy Parameter Name, the chooser and a new send lane all use the knob’s Group Return letter, including Send DA.
+- Fault 2 · SC-555 · `d079fb835` and `9ac635344` · `mixerAutomationReset` · +136/−24 (product +63/−24, tests +73/−0). Reset overrides Volume, Pan, Send and Track Activator without a history entry at the saved default. A changed saved fader resets in one undoable edit.
+
+For win: `codex/sc-auto-menus` is ready for a second look at `9ac635344`. The main merge `ee9b16289` kept the exact tree of `8e714c09e`. Each fault failed first. Linux with warnings as errors passed 9,697 UI shell checks and 2,005 checks in six related suites. [Step 7 UI](https://github.com/arieladi/Adi/actions/runs/49585801445) passed all four jobs including Windows MSVC /W4 /WX. The last commit allows fused rounding in two JUCE dB display comparisons on macOS. Ubuntu’s separate save check passed on the third run of that head, with no code change.
