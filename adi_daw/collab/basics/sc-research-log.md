@@ -463,3 +463,17 @@ Branch `claude/sc-auto-lanes` from `origin/land/second-13-December-2026` @ `a9b7
 ## SC-537 pre-landing fixes (claude/sc-big-537)
 
 - `origin/main` is merged into `claude/sc-big-537` and pushed. The fixes for the review's three faults are being built on top. **Not ready yet**: wait for the "For win" line below.
+- The review's three faults (gemini/log, 14 December, part 3) are fixed on `claude/sc-big-537`, head `1f605d2af`, on top of the merge `055117d92`:
+  - **Delete on a fade of no length** — Passed: window suite `clipFades` ("a fade of no length becomes the 4 ms default in one Delete Fade step; the clip stays"). With the switch on, Delete gives the fade the 4 ms S-curve in one Delete Fade step instead of deleting the clip. With the switch off, a fade of no length still falls through to Delete as on main. `9da680584`, +4 −2.
+  - **Complete Fragmentary Bar** — Passed:
+    - adi_clip_edit_tests `edgeFadesOnTimeEdits`: both split edges get the fade; MIDI stays bare; one Undo.
+    - window suite `clipFades` ("Complete Fragmentary Bar fades both edges of the clip it splits"), run from the scrub area's menu. This check fails when only the window's call passes `false`.
+    - `prepareCompleteFragmentaryBar` takes `edgeFades` and the scrub area passes the switch. `7b7fd7464`, +6 −6.
+  - **`preparePasteRange` without its time** — its one line; Passed: adi_clip_edit_tests `edgeFadesOnNewClips` (one check). `b2cd567ba`, +1 −1.
+- The merge with main broke one of the branch's own checks: "Choose Take puts the whole pass down with its fades" looked for `Take 1`, and main now names an unnamed pass after its track. The check now finds the take by its own name (test only, `1f605d2af`).
+- **Lines: planned about 10 product lines for the three fixes; final +11 −9.** The branch's whole product diff, measured against main before the merge, stays as the review counted it, plus these 11 added lines.
+- Checks:
+  - The two-angle review and the refuter found no defect. The one gap they named, that no window test reached Complete Fragmentary Bar with the switch on, is closed above.
+  - The review's suites pass: adi_recording_commands_tests, adi_clip_edit_tests, adi_edit_plan_tests, adi_ui_document_tests and adi_ui_shell_tests. All six `tools/validate_*.py` are clean.
+  - GCC `-Wshadow=local`: nothing on added lines.
+- Pushed. The UI workflow is dispatched. **For win: `claude/sc-big-537` is ready for a second look.**
