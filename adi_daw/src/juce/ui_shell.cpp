@@ -6630,36 +6630,72 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
     const std::uint8_t curve = stepped || target.stepped ? 0 : 1;
     const auto valueAt = [&](double value) { return writtenAutomationValue(target, value); };
     constexpr const char *label = "Draw Automation";
-    // SC-550: with the grid off a stroke is one segment and a bend, as Live stores it. ADI's Bezier has
-    // the area 1/2 - t/3 under its unit curve (ADR-0159 d4), so the stroke's own area gives the tension.
+    // SC-550: with the grid off a stroke is stored as segments with bends, as Live stores it. ADI's Bezier
+    // has the area 1/2 - t/3 under its unit curve (ADR-0159 d4), so a span's own area gives its tension.
     // A fader's lane draws and plays its segments in meter depth (SC-513), so the fit runs there.
-    std::uint8_t bend = curve;
-    float fitted = 0.f;
-    std::map<std::int64_t, double> ends;
+    // One bend is kept where it follows the drawn points closely; where it does not, the stroke splits at
+    // the drawn point farthest from the bend and each part is fitted the same way. Closely is within 4% of
+    // the lane's height on that scale: a few pixels of the lane, above the wobble of a hand-drawn line, so a
+    // near-flat drag stays one segment, and below the swing of a drawn arch or wave.
+    struct DrawnKnot {
+        std::int64_t tick;
+        double value;
+        std::uint8_t curve;
+        float tension;
+    };
+    std::vector<DrawnKnot> drawn;
     if (curve == 1 && points.size() > 2) {
-        ends = {*points.begin(), *points.rbegin()};
         const bool fader = automationFloor(target) != engine::kNoFloor;
         const auto played = [&](double value) {
             return fader ? engine::meterDepth(valueAt(value)) : valueAt(value);
         };
-        const auto from = points.begin()->first, to = points.rbegin()->first;
-        const auto low = played(points.begin()->second), high = played(points.rbegin()->second);
-        double area = 0, previousX = 0, previousU = 0;
-        for (const auto &[tick, value] : points) {
-            const auto x = static_cast<double>(tick - from) / static_cast<double>(to - from);
-            const auto u = high == low ? x : (played(value) - low) / (high - low);
-            area += (x - previousX) * (u + previousU) / 2;
-            previousX = x;
-            previousU = u;
+        const auto tolerance =
+            .04 * (fader ? 1 - engine::meterDepth(target.maximum) : target.maximum - target.minimum);
+        const std::vector<std::pair<std::int64_t, double>> line(points.begin(), points.end());
+        std::vector<std::pair<std::size_t, std::size_t>> spans{{0, line.size() - 1}};
+        while (!spans.empty()) {
+            const auto [head, tail] = spans.back();
+            spans.pop_back();
+            const auto from = line[head].first, to = line[tail].first;
+            const auto low = played(line[head].second), high = played(line[tail].second);
+            const auto xOf = [&](std::size_t i) {
+                return static_cast<double>(line[i].first - from) / static_cast<double>(to - from);
+            };
+            double area = 0, previousX = 0, previousU = 0;
+            for (auto i = head; i <= tail; ++i) {
+                const auto x = xOf(i);
+                const auto u = high == low ? x : (played(line[i].second) - low) / (high - low);
+                area += (x - previousX) * (u + previousU) / 2;
+                previousX = x;
+                previousU = u;
+            }
+            auto fitted = high == low ? 0.f : static_cast<float>(std::clamp(1.5 - 3 * area, -1., 1.));
+            // A bend under a thousandth is the rounding of the pointer's positions, not a drawn curve.
+            if (std::abs(fitted) < 1e-3f)
+                fitted = 0.f;
+            const auto bend = fitted != 0.f ? static_cast<std::uint8_t>(engine::CurveShape::Bezier) : curve;
+            auto worst = head;
+            double deviation = tolerance;
+            for (auto i = head + 1; i < tail; ++i) {
+                const auto off =
+                    std::abs(played(line[i].second) - engine::curveValue(low, high, xOf(i), bend, fitted));
+                if (off > deviation) {
+                    deviation = off;
+                    worst = i;
+                }
+            }
+            if (worst != head) {
+                spans.push_back({worst, tail});
+                spans.push_back({head, worst});
+                continue;
+            }
+            drawn.push_back({line[head].first, line[head].second, bend, fitted});
         }
-        fitted = high == low ? 0.f : static_cast<float>(std::clamp(1.5 - 3 * area, -1., 1.));
-        // A bend under a thousandth is the rounding of the pointer's positions, not a drawn curve.
-        if (std::abs(fitted) < 1e-3f)
-            fitted = 0.f;
-        if (fitted != 0.f)
-            bend = static_cast<std::uint8_t>(engine::CurveShape::Bezier);
+        drawn.push_back({line.back().first, line.back().second, curve, 0.f});
+    } else {
+        for (const auto &[tick, value] : points)
+            drawn.push_back({tick, value, curve, 0.f});
     }
-    const auto &drawn = ends.empty() ? points : ends;
     if (env.lane) {
         // A mouse click at a close zoom can span less than one rendered
         // sample. Give the stroke at least one sample before splicing.
@@ -6672,10 +6708,8 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
             end = std::max(end, current->tempo->secondsToTicks(static_cast<double>(std::llround(at) + 1) / rate));
         std::vector<automation::NativeSpliceKnot> knots;
         knots.reserve(drawn.size() + 1);
-        for (const auto &[tick, value] : drawn)
-            knots.push_back({{tick, valueAt(value), 0.f, curve, 0, 0, 0}, {}});
-        knots.front().point.curve = bend;
-        knots.front().point.tension = fitted;
+        for (const auto &knot : drawn)
+            knots.push_back({{knot.tick, valueAt(knot.value), knot.tension, knot.curve, 0, 0, 0}, {}});
         knots.push_back({{end, knots.back().point.value, 0.f, curve, 0, 0, 0}, {}});
         return replaceAutomationRange(env.lane->id, begin, end, knots, label);
     }
@@ -6691,8 +6725,8 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
     };
     if (begin > 0)
         addPoint(0, base, 0);
-    for (const auto &[tick, value] : drawn)
-        addPoint(tick, valueAt(value), tick == begin ? bend : curve, tick == begin ? fitted : 0.f);
+    for (const auto &knot : drawn)
+        addPoint(knot.tick, valueAt(knot.value), knot.curve, knot.tension);
     if (curve != 0 && points.rbegin()->first < end - 1)
         addPoint(end - 1, valueAt(points.rbegin()->second), 0);
     addPoint(end, base, 0);

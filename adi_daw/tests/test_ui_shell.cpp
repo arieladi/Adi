@@ -39626,6 +39626,165 @@ void automationFreehandCurve(AppCommands &commands, const std::filesystem::path 
           "SC-550: a straight stroke on a Volume lane from its foot up to 0 dB is a straight segment");
 }
 
+// SC-550: a freehand stroke keeps one bend where one bend follows the drawn points, and splits at the drawn
+// point farthest from the bend where it does not, so an arch, a swell or a wave plays as drawn. What plays
+// stays within 4% of the lane's height of every drawn point, on the scale the lane draws and plays (a
+// fader's meter scale on Volume), on an existing lane and on a new one.
+void automationFreehandShapes(AppCommands &commands, const std::filesystem::path &dir) {
+    constexpr std::int64_t track = 2;
+    constexpr auto bar = textproj::kWhole;
+    constexpr double pi = juce::MathConstants<double>::pi;
+    for (const bool existing : {true, false}) {
+        const std::string where = existing ? " on an existing lane" : " on a new lane";
+        std::string error;
+        auto document = ProjectDocument::open(
+            dir / (existing ? "automation-freehand-shapes.adi" : "automation-freehand-shapes-new.adi"), true, {},
+            error);
+        check(document != nullptr, ("a project for freehand shapes" + where).c_str());
+        if (!document)
+            return;
+        const auto pan = panTarget(track);
+        const auto volume = volumeTarget(track);
+        if (existing) {
+            const auto flat = [&](std::int64_t data, std::int64_t lane, std::int64_t point) {
+                return automation::writePoints(data, lane, nullptr,
+                    Payload::array({{{"id", point}, {"time", 4 * bar}, {"value", 0.}, {"curve", 1},
+                                     {"tension", 0.}}}));
+            };
+            const bool authored = document->ops()
+                                      .submit({automation::createLane(automationLaneSpec(pan, 0, 37)),
+                                               flat(47, 37, 7),
+                                               automation::createLane(automationLaneSpec(volume, 0, 38)),
+                                               flat(48, 38, 8)})
+                                      .ok &&
+                                  document->synchronise();
+            check(authored, "SC-550: flat Pan and Volume envelopes with one breakpoint at bar 4");
+            if (!authored)
+                return;
+        }
+
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                              document->sessionState(), "automation-freehand-shapes");
+        root.afterEdit = [&] { document->synchronise(); };
+        root.setSize(1440, 900);
+        auto &geometry = root.arrangement.geometry;
+        geometry.resizeTrack(track, 112);
+        geometry.scale = 48;
+        geometry.left = 0;
+        geometry.grid.snap = false;
+        root.arrangement.changed();
+        root.showAutomation(track, pan);
+        root.command(AppCommands::DrawMode);
+        root.frame();
+        check(root.automationMode() && root.drawMode(), ("SC-550: Draw Mode on a Pan lane" + where).c_str());
+
+        auto &canvas = root.arrangement.canvas;
+        const auto xOf = [&](double fraction) {
+            return static_cast<float>(geometry.x(bar)) +
+                   static_cast<float>(fraction) * static_cast<float>(geometry.x(2 * bar) - geometry.x(bar));
+        };
+        const juce::ModifierKeys plain(juce::ModifierKeys::leftButtonModifier);
+        // A stroke across bar 1 to 2 in 16 drags, at `height(fraction)` of the lane's height.
+        const auto draw = [&](const AutomationTarget &target, const auto &height) {
+            const auto bodies = canvas.laneBodies();
+            const auto body = std::find_if(bodies.begin(), bodies.end(), [&](const auto &item) {
+                return item.track->id == track && item.target == target;
+            });
+            if (body == bodies.end())
+                return false;
+            const auto at = [&](double fraction) {
+                return juce::Point<float>{xOf(fraction), body->scaleBottom - static_cast<float>(height(fraction)) *
+                                                                                 (body->scaleBottom - body->top)};
+            };
+            canvas.mouseDown(pressAt(canvas, at(0.), plain));
+            for (int drag = 1; drag <= 16; ++drag)
+                canvas.mouseDrag(dragAt(canvas, at(0.), at(drag / 16.), plain));
+            canvas.mouseUp(dragAt(canvas, at(0.), at(1.), plain));
+            root.frame();
+            return true;
+        };
+        const auto rawBegin = geometry.tick(xOf(0.)), rawEnd = geometry.tick(xOf(1.));
+        // The stroke's own breakpoints: the held points around it are left out.
+        const auto knotsOf = [&](const AutomationTarget &target) {
+            std::vector<engine::AutomationPointNode> inside;
+            const auto current = root.current();
+            const auto envelope = current ? envelopeOf(*current, target) : TrackEnvelope{};
+            if (envelope.data)
+                for (const auto &knot : envelope.data->points)
+                    if (knot.time >= rawBegin && knot.time <= rawEnd && knot.curve != 0)
+                        inside.push_back(knot);
+            return inside;
+        };
+        // The largest distance, in lane heights, between what plays and the drawn `height`: at the 17
+        // drawn points, and halfway between each two of them.
+        struct Distance {
+            double atDrawn = 1, between = 1;
+        };
+        const auto distanceOf = [&](const AutomationTarget &target, const auto &height) {
+            const auto current = root.current();
+            const auto envelope = current ? envelopeOf(*current, target) : TrackEnvelope{};
+            if (!envelope.data)
+                return Distance{};
+            Distance out{0, 0};
+            for (int sample = 0; sample <= 32; ++sample) {
+                const double fraction = sample / 32.;
+                const auto value =
+                    envelopeValue(*envelope.data, geometry.tick(xOf(fraction)), false, automationFloor(target));
+                const auto off =
+                    value ? std::abs(automationLevel(automationRange(target), *value) - height(fraction)) : 1.;
+                auto &worst = sample % 2 == 0 ? out.atDrawn : out.between;
+                worst = std::max(worst, off);
+            }
+            return out;
+        };
+        constexpr double tolerance = .04;
+        const auto follows = [&](const Distance &distance) {
+            return distance.atDrawn <= tolerance + 1e-6 && distance.between <= tolerance + .01;
+        };
+
+        // Pan 0 -> +0.9 -> 0.
+        const auto panArch = [&](double fraction) { return .5 + .45 * std::sin(pi * fraction); };
+        check(draw(pan, panArch), ("SC-550: the Pan lane's body is on screen" + where).c_str());
+        const auto arch = knotsOf(pan);
+        const auto archDistance = distanceOf(pan, panArch);
+        check(arch.size() == 3 && std::abs(arch[1].value - .9) < .01 && follows(archDistance),
+              ("SC-550: a Pan arch 0 -> +0.9 -> 0 plays as drawn, three breakpoints and two bends" + where).c_str());
+        check(root.command(AppCommands::Undo), ("SC-550: Undo the Pan arch" + where).c_str());
+        root.frame();
+
+        // Pan 0.8 sin(2 pi x): up, down through the centre and back.
+        const auto wave = [&](double fraction) { return .5 + .4 * std::sin(2 * pi * fraction); };
+        draw(pan, wave);
+        const auto waveKnots = knotsOf(pan);
+        check(follows(distanceOf(pan, wave)) && waveKnots.size() >= 5 && waveKnots.size() < 17,
+              ("SC-550: a Pan wave plays as drawn, with fewer breakpoints than drawn points" + where).c_str());
+        check(root.command(AppCommands::Undo), ("SC-550: Undo the Pan wave" + where).c_str());
+        root.frame();
+
+        // A near-flat drag at Pan +0.2, the hand wobbling 0.02 either way: one segment, not a breakpoint
+        // for each wobble.
+        const auto wobble = [&](double fraction) { return .6 + .01 * std::sin(97. * fraction); };
+        draw(pan, wobble);
+        check(knotsOf(pan).size() == 2 && follows(distanceOf(pan, wobble)),
+              ("SC-550: a near-flat noisy drag is two breakpoints and one segment" + where).c_str());
+        check(root.command(AppCommands::Undo), ("SC-550: Undo the noisy drag" + where).c_str());
+        root.frame();
+
+        // Volume -24 dB -> 0 dB -> -24 dB, drawn and played on the fader's scale.
+        root.showAutomation(track, volume);
+        root.frame();
+        const auto low = automationLevel(automationRange(volume), -24.);
+        const auto high = automationLevel(automationRange(volume), 0.);
+        const auto swell = [&](double fraction) { return low + (high - low) * std::sin(pi * fraction); };
+        check(draw(volume, swell), ("SC-550: the Volume lane's body is on screen" + where).c_str());
+        const auto swellKnots = knotsOf(volume);
+        check(swellKnots.size() == 3 && std::abs(swellKnots[1].value) < .5 &&
+                  std::abs(swellKnots[0].value + 24.) < .5 && follows(distanceOf(volume, swell)),
+              ("SC-550: a Volume swell -24 dB -> 0 dB -> -24 dB plays as drawn, three breakpoints and two bends" +
+               where).c_str());
+    }
+}
+
 // SC-513: Insert Shape on a Volume lane makes the named shape on the fader's scale, the lane's own: each
 // point sits at the height the shape gives it between the lane's foot and top. A Pan lane is unchanged.
 void automationFaderShapes(AppCommands &commands, const std::filesystem::path &dir) {
@@ -48767,6 +48926,7 @@ int main(int argc, char **argv) {
     trace("automationFaderTransforms", [&] { automationFaderTransforms(commands, temp.path()); });
     trace("automationShiftStretch", [&] { automationShiftStretch(commands, temp.path()); });
     trace("automationFreehandCurve", [&] { automationFreehandCurve(commands, temp.path()); });
+    trace("automationFreehandShapes", [&] { automationFreehandShapes(commands, temp.path()); });
     trace("automationFaderShapes", [&] { automationFaderShapes(commands, temp.path()); });
     trace("automationTempoAxis", [&] { automationTempoAxis(commands, temp.path()); });
     trace("automationShapeMenu", [&] { automationShapeMenu(commands, temp.path()); });
