@@ -11912,8 +11912,10 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
                 clip = b.clip;
         const bool stillChosen = clip != nullptr && sel.clip == h.clip && !view.loopSelected && view.selectedLocator == 0 &&
                                  view.selectedMeter < 0;
-        if (stillChosen && (h.in ? clip->fadeInTicks : clip->fadeOutTicks) > 0) {
-            if (edit_plan::capturePolicy(view.root.commandSettings()).edgeFades) {
+        // With the switch on, a fade of no length is the default fade's too: Delete restores it.
+        const bool edgeFades = stillChosen && edit_plan::capturePolicy(view.root.commandSettings()).edgeFades;
+        if (stillChosen && (edgeFades || (h.in ? clip->fadeInTicks : clip->fadeOutTicks) > 0)) {
+            if (edgeFades) {
                 auto prepared = clip_edit::prepareDefaultFade(view.root.editStore(), h.clip, h.in);
                 // Already the default: nothing changes, and the key is still the fade's, not the clip's.
                 if (prepared.ok && (prepared.requests.empty() || view.root.commitEdit(std::move(prepared)))) {

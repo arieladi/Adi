@@ -23846,6 +23846,30 @@ void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const 
               press == 0 ? "SC-537: the fade goes back to 4 ms with the S-curve; the clip stays"
                          : "SC-537: Delete on the default fade changes nothing; the clip stays");
     }
+    // A fade with no length (the second clip's, made before the switch went on): Delete gives it the
+    // 4 ms default in one step and keeps the clip.
+    sel = {};
+    sel.track = 4;
+    sel.clip = second;
+    sel.start = bar;
+    sel.end = 2 * bar;
+    root.frame();
+    if (const auto bare = canvas.fadeHandlePoint(Handle{second, 4, true, false})) {
+        canvas.mouseDown(pressAt(canvas, *bare));
+        canvas.mouseUp(pressAt(canvas, *bare));
+        check(clips()[1]->fadeInTicks == 0 && canvas.selectedFade().has_value() &&
+                  canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+              "SC-537: Delete on a chosen fade of no length with the switch on");
+        root.frame();
+        check(clips().size() == 2 && clips()[1]->fadeInTicks == 46126 && clips()[1]->fadeInCurve == 4 &&
+                  document->ops().nextUndo() && document->ops().nextUndo()->label == "Delete Fade",
+              "SC-537: a fade of no length becomes the 4 ms default in one Delete Fade step; the clip stays");
+        check(root.command(AppCommands::Undo), "undo the default fade on the second clip");
+        root.frame();
+        check(clips().size() == 2 && clips()[1]->fadeInTicks == 0, "SC-537: one Undo takes the default fade off again");
+    } else {
+        check(false, "SC-537: the fade-in square of a fade with no length is shown");
+    }
     // One split with the switch on reports no count, though the step also holds the cut's fades.
     sel = {};
     sel.track = 4;
