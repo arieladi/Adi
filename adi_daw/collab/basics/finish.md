@@ -298,3 +298,28 @@ For win: `codex/sc-auto-menus` is ready at `8e714c09e`, based on `codex/device-c
 - SC-598 · `ce4442fe7` · `cropMidiEnvelopes` · +130/−5 (product +72/−5, tests +58/−0). Crop Clip keeps the pitch ramp and held CC values at the cuts, sets the source start and undoes the note, markers and streams together.
 
 For win: `codex/sc-midi-envelopes` is ready at `ce4442fe7`, based on main `eb316151f`. Both rows failed first. Local Linux with warnings as errors passed 21/21 suites, including 7,844 UI shell checks, with synthetic MIDI and no ALSA device. [UI](https://github.com/arieladi/Adi/actions/runs/49547280294) passed 4/4 jobs and [CI](https://github.com/arieladi/Adi/actions/runs/49547287979) passed 25/25, including Windows MSVC /W4 /WX.
+
+## Codex Pro builder · 15 December 2026
+
+Counts include tests. Each line is counted once in the batch, with the shared pixel painter and mask under SC-557.
+
+| Row | Test | Planned additions | Final +/− | Result |
+|---|---|---:|---:|---|
+| SC-554 (dot only) | `automationArm` | 20 | +13/−8 | The plug-in knob carries its mark below the label. |
+| SC-557 | `automationMarkAt`, `automationArm`, `automationDeviceActivator` | 40 | +34/−0 | The twelve red pixels disappear on override and the control shows through a grey rim. |
+| SC-558 | `deviceAutomationMarks` | 20 | +31/−8 | Shared and built-in knobs touch the mark at 10:30. |
+| SC-656 | `deviceAutomationMarks`, `automationDeviceActivator`, `mixerShowsAutomation` | 46 | +49/−0 | Switches, choosers, fields, choice buttons, Device Activator and sends share the mark. |
+| SC-663 | `mixerShowsAutomation` | 55 | +43/−15 | Track Activator, pan and volume in both layouts. The Session mark follows the triangle through override and re-enable. |
+
+For win: `codex/sc-auto-mark` is ready at `cd66cba7b` from `codex/device-cards` `7c85e4db9` · 181 additions planned, +170/−31 final. Each row failed first. GCC 14 with warnings as errors passed 9,706 shell checks, 1,573 checks across 15 related suites and six validators. The first Windows run caught SC-558 reading the image while Direct2D was drawing. The test now closes the graphics context before checking the same pixels. [UI rerun](https://github.com/arieladi/Adi/actions/runs/49568246265) passed on Windows (MSVC /W4 /WX), macOS and Linux.
+
+| SC-607 · ADR-0287 | Test | Planned additions | Final +/− | Result |
+|---|---|---:|---:|---|
+| d1 · DSP and Pd | `channelSweep`, `routing`, `test_utility_pd.cpp::run` | 28 | +33/−8 | Left, Stereo, Right, Swap with Stereo at startup. The steps stay at 1/6, 1/2 and 5/6. |
+| d2 · Card | `foldedBuiltinCardLook` | 22 | +24/−4 | Left and Right grey Width, Mid/Side, Mono, Bass Mono and the unused phase button in both orders. Readouts stay visible and the frequency stays available. |
+| d3 · Playback and preset state | `utilityVersions`, `utilityReopen` | 115 | +93/−11 | New refs use v2. Blank and v1 refs keep the old order through playback. All four modes convert both ways. |
+| d3 · Preset loading | `songFolderDevicePresets`, `deviceDefaultPresets` | 80 | +56/−0 | Song and library defaults, explicit parameters, reopen and Hot-Swap recall the same channel. |
+| d4 and d6 · Essential marker | `insertionAndHistory`, `testReplayUnderDifferentAmbience`, `testOpenSafetyHardening` | 90 | +67/−3 | Registration writes one Utility marker. Undo removes it, Redo and replay restore it, deleting the last device keeps it. Unknown sibling keys still block playback. |
+| d5 · Existing songs and templates | `songFolderDevicePresets`, `testOpenSafetyHardening`, `checkReopenedBuiltin` | 55 | +40/−1 | Later Utilities reuse the ref. A v1 song with a Channel lane and macro stays byte-identical on read-only and writable opens in rollback-journal mode. |
+
+For win: `codex/sc-607` is ready at `2d23c9447` from main `1080c9d3c` · 390 additions planned, +313/−27 final. The new behaviour failed first. Legacy playback and unchanged-file tests guard existing behaviour. GCC 14 with warnings as errors, JUCE and Pd passed 16,387 checks across 31 suites, including 9,683 shell checks, plus six validators. [UI](https://github.com/arieladi/Adi/actions/runs/49563083101) passed on Windows (MSVC /W4 /WX), macOS and Linux with Pd off. Decision 7 stays with DF-E130.
