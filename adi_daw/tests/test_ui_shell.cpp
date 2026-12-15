@@ -31681,10 +31681,12 @@ bool automationMarkAt(const juce::Image &image, juce::Point<int> origin, bool ho
 }
 void deviceAutomationMarks(DeviceChainStrip &strip) {
     juce::Image dial(juce::Image::ARGB, 40, 40, true);
-    juce::Graphics graphics(dial);
-    controls::KnobLook style;
-    style.automated = true;
-    controls::ringKnob(graphics, {20, 20}, 17, .5f, style);
+    { // Finish drawing before reading the pixels on Direct2D.
+        juce::Graphics graphics(dial);
+        controls::KnobLook style;
+        style.automated = true;
+        controls::ringKnob(graphics, {20, 20}, 17, .5f, style);
+    }
     check(automationMarkAt(dial, {2, 2}), "SC-558: the shared knob has twelve coral pixels and a dark rim at 10:30");
 
     panel::Record param;
