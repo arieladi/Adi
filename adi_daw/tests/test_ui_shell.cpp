@@ -35666,7 +35666,11 @@ void mixerAutomationReset(AppCommands &commands, const std::filesystem::path &di
         check(false, "SC-555: mixer row with Send A");
         return;
     }
-    check(row->volume.getValue() == -18. && row->pan.getValue() == .75 && row->sendKnobs()[0]->getValue() == -6.,
+    // JUCE snaps dB with floor + .01 * steps. Fused multiply-add on
+    // Apple silicon leaves a rounding residual even at the 0 dB step.
+    const auto atDb = [](double value, double expected) { return std::abs(value - expected) < 1.e-10; };
+    check(atDb(row->volume.getValue(), -18.) && row->pan.getValue() == .75 &&
+              atDb(row->sendKnobs()[0]->getValue(), -6.),
           "SC-555: mixer follows the playing lanes before reset");
     const auto reset = [&](juce::PopupMenu menu, const AutomationTarget &target, int edits = 0) {
         const auto before = OpJournal(doc->store()).headSeq().value_or(0);
@@ -35681,8 +35685,9 @@ void mixerAutomationReset(AppCommands &commands, const std::filesystem::path &di
         }
         return false;
     };
-    check(reset(row->volumeMenuItems(), volume) && row->volume.getValue() == 0.,
+    check(reset(row->volumeMenuItems(), volume),
           "SC-555: reset Volume overrides playback without writing 0 dB again");
+    check(atDb(row->volume.getValue(), 0.), "SC-555: the reset fader displays 0 dB on the next frame");
     check(reset(row->panMenuItems(), pan) && row->pan.getValue() == 0.,
           "SC-555: reset Pan overrides playback without storing centre again");
     check(reset(row->sendMenuItems(0), send) && row->sendKnobs()[0]->getValue() == kSendFloorDb,
