@@ -15190,6 +15190,44 @@ void cropMidiEnvelopes(AppCommands &commands, const std::filesystem::path &dir) 
               panel.details()->notes.size() == 1 && panel.details()->notes.front().durationTicks == 4 * beat &&
               controllers::readLanes(document->store(), id).lanes == before.lanes,
           "SC-598: one Undo restores the note, marker and exact envelope streams");
+    check(root.command(AppCommands::Redo), "SC-598: restore the crop for breakpoint edits");
+    root.resizeClipView(360);
+    panel.envelopesTab().onClick();
+    root.frame();
+    auto &editor = panel.envelopes;
+    check(editor.chooseLane(50), "SC-598: open the cropped pitch ramp");
+    if (pitch.size() != 3 || !editor.lane()) return;
+    const auto edge = editor.pointPosition(pitch.back());
+    const auto head = OpJournal(document->store()).headSeq();
+    editor.mouseDown(pressAt(editor, edge));
+    editor.mouseUp(pressAt(editor, edge));
+    root.frame();
+    const auto image = editor.createComponentSnapshot(editor.getLocalBounds(), true, 1.f, juce::SoftwareImageType{});
+    check(image.getPixelAt(juce::roundToInt(edge.x) - 1, juce::roundToInt(edge.y)) == look::textBright &&
+              OpJournal(document->store()).headSeq() == head,
+          "SC-598: the selected right-edge dot is visible and clicking it adds no breakpoint");
+    const bool deleted = editor.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+    root.frame();
+    check(deleted && editor.lane() && editor.lane()->points.size() == 2 &&
+              editor.lane()->points.back().id == pitch[1].id, "SC-598: Delete removes the endpoint");
+    check(root.command(AppCommands::Undo), "SC-598: restore the cropped endpoint");
+    root.frame();
+    const auto dragEnd = [&](juce::Point<float> to) {
+        editor.mouseDown(pressAt(editor, edge));
+        editor.mouseDrag(dragAt(editor, edge, to));
+        editor.mouseUp(dragAt(editor, edge, to));
+        root.frame();
+    };
+    dragEnd(editor.pointPosition({0, 3 * beat, 0.}));
+    check(editor.lane() && editor.lane()->points.size() == 3 && editor.lane()->points.back().timeTicks == 3 * beat &&
+              editor.lane()->points.back().value == 0., "SC-598: vertical drag stays exactly at End");
+    root.command(AppCommands::Undo);
+    root.frame();
+    dragEnd(editor.pointPosition({0, 5 * beat / 2, 0.}));
+    check(editor.lane() && editor.lane()->points.size() == 3 && editor.lane()->points.back().timeTicks < 3 * beat &&
+              editor.lane()->points.back().id == pitch.back().id, "SC-598: drag the same endpoint into the clip");
+    root.command(AppCommands::Undo);
+    root.frame();
 }
 
 void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &dir) {

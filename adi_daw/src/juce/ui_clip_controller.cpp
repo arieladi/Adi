@@ -217,7 +217,7 @@ const controllers::Point* ClipControllerEditor::pointAt(juce::Point<float> at) c
     const controllers::Point* nearest = nullptr;
     float radius = 7.f;
     for (const auto* point : points_) {
-        if (point->timeTicks < first || point->timeTicks >= last)
+        if (point->timeTicks < first || point->timeTicks > last)
             continue;
         const auto distance = pointPosition(*point).getDistanceFrom(at);
         if (distance <= radius) {
@@ -240,7 +240,7 @@ controllers::Point ClipControllerEditor::at(controllers::Point point, const juce
         const auto step = std::max<std::int64_t>(1, panel_.notes.gridTicks());
         tick = first + static_cast<std::int64_t>(std::llround(static_cast<double>(tick - first) / static_cast<double>(step))) * step;
     }
-    point.timeTicks = std::clamp(tick, first, last - 1);
+    point.timeTicks = std::clamp(tick, first, last);
     if (controller_ == controllers::kPitchBend) {
         const auto center = static_cast<float>(plot.getY()) + 0.5f * static_cast<float>(plot.getHeight() - 1);
         point.value = std::abs(event.position.y - center) <= 1.f ? .5 : 1. - y;
@@ -340,7 +340,7 @@ void ClipControllerEditor::paint(juce::Graphics& g) {
             g.drawLine(juce::Line<float>(begin, pointWithValue(last, previous->value)), 1.5f);
         }
         for (const auto* point : points_) {
-            if (point->timeTicks < first || point->timeTicks >= last || (gesture_ && gesture_->id == point->id))
+            if (point->timeTicks < first || point->timeTicks > last || (gesture_ && gesture_->id == point->id))
                 continue;
             const auto p = pointPosition(*point);
             g.setColour(point->id == selected_ ? look::textBright : look::accent);
