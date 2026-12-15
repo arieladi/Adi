@@ -11,7 +11,9 @@ The window submits track.setRecordQuantize {id,on,grid?},
 track.setPlayQuantize {id,on,grid?,forgivenessMs?}, or
 track.setKeepMonitoringLatency {id,on}. Disabling a quantizer retains its grid;
 re-enabling without grid restores that choice. Grids are 1/4, 1/8, 1/16 and
-1/32; explicit Play-Q forgiveness is 0..1000 ms. These are undoable edits.
+1/32; Rec-Q's `triplets` (none, only or with, on 1/8 or 1/16) adds the
+triplet part in staged minor 1.32's own table, and recordTriplets reads it back
+only while its base matches recordGrid. Explicit Play-Q forgiveness is 0..1000 ms. These are undoable edits.
 Their complete typed row inverse restores absence on the first touch and
 preserves unknown columns, nullable values and BLOBs on subsequent touches.
 
@@ -29,7 +31,8 @@ fixed defaults. Invalid choices create no partial project file.
 
 The row model and text projection also carry the policy. Fixed defaults are
 omitted; changed values render recQuantizeOff, recGrid, playQuantize, playGrid,
-playForgivenessMs and discardMonitoringLatency on the track.
+playForgivenessMs and discardMonitoringLatency on the track; recGrid shows the
+triplet token when one applies.
 
 Schema 1.14 adds track_recording_options and freezes the exact predecessor.
 It rewrites no existing table or policy. Win must reconcile this additive minor

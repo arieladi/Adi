@@ -5,9 +5,14 @@
 #include "adi/history.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj_store.hpp"
+#include "adi/row_capture.hpp"
+#include "adi/textproj.hpp"
+#include "adi/track_image.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 namespace {
@@ -97,5 +102,109 @@ void inheritedDefaultsAndLegacy() {
     project.store.reset();project.store=Store::open(path,error);
     check(project.store && project.store->schemaMinor()==adi::kSchemaMinor && project.store->upgradedFromMinor()==9 && readTrackRecordingOptions(*project.store).empty(),"writing upgrades 1.9 additively without creating fake per-track overrides");
 }
+// SC-562 (ADR-0286 d5, d7, d8): the triplet part lives in the staged 1.32 table.
+std::string tripletRow(Store& store,std::int64_t track) {
+    SQLite::Statement row(store.db(),"SELECT grid FROM track_record_quantize_triplets WHERE track_id=?");row.bind(1,track);
+    return row.executeStep()?row.getColumn(0).getString():std::string{};
 }
-int main(){try{historyAndSharing();rootDefaults();inheritedDefaultsAndLegacy();}catch(const std::exception& exception){check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+std::string storedGrid(Store& store,std::int64_t track) {
+    SQLite::Statement row(store.db(),"SELECT record_grid FROM track_recording_options WHERE track_id=?");row.bind(1,track);
+    return row.executeStep()?row.getColumn(0).getString():std::string{};
+}
+int projected(Store& store,std::string_view token) {
+    const auto text=textproj::projectStore(store).text;const auto needle="recGrid "+textproj::renderLabelToken(token);int found=0;
+    for(auto at=text.find(needle);at!=std::string::npos;at=text.find(needle,at+needle.size()))++found;
+    return found;
+}
+int optionRows(Store& store){return store.db().execAndGet("SELECT count(*) FROM track_recording_options").getInt();}
+Payload rec(const char* grid,const char* triplets) {
+    Payload payload={{"id",1},{"on",true}};if(grid)payload["grid"]=grid;if(triplets)payload["triplets"]=triplets;return payload;
+}
+void nineChoices(Store& store) {
+    struct Case{const char *grid,*triplets,*token,*text;};
+    const std::array<Case,4> cases{{{"1/8","only","1/8T","{grid:'1/8',triplets:'only'} stores record_grid '1/8' and one '1/8T' row, projected as recGrid 1/8T"},
+        {"1/8","with","1/8+1/8T","{grid:'1/8',triplets:'with'} stores record_grid '1/8' and one '1/8+1/8T' row, projected as recGrid 1/8+1/8T"},
+        {"1/16","only","1/16T","{grid:'1/16',triplets:'only'} stores record_grid '1/16' and one '1/16T' row, projected as recGrid 1/16T"},
+        {"1/16","with","1/16+1/16T","{grid:'1/16',triplets:'with'} stores record_grid '1/16' and one '1/16+1/16T' row, projected as recGrid 1/16+1/16T"}}};
+    for(const auto& item:cases) {
+        check(set(store,"track.setRecordQuantize",rec(item.grid,item.triplets)).ok && storedGrid(store,1)==item.grid &&
+            tripletRow(store,1)==item.token && projected(store,item.token)==1,item.text);
+        check(recordQuantizeChoice(readTrackRecordingOptions(store).at(1))==item.token &&
+            recordQuantizeChoice(rows::readModel(store).tracks.front().recording)==item.token,"both readers expose the effective triplet choice");
+        check(History(store).undo().ok && optionRows(store)==0 && tripletRow(store,1).empty(),"Undo of a triplet choice restores absence of both rows");
+        check(History(store).redo().ok && storedGrid(store,1)==item.grid && tripletRow(store,1)==item.token,"Redo restores the options row and the triplet row");
+        check(History(store).undo().ok && optionRows(store)==0,"the triplet fixture returns to absent defaults");
+    }
+    for(const char* grid:{"1/4","1/8","1/32"})
+        check(set(store,"track.setRecordQuantize",rec(grid,nullptr)).ok && storedGrid(store,1)==grid && tripletRow(store,1).empty() &&
+            projected(store,grid)==1 && History(store).undo().ok,"a straight choice stores no triplet row");
+    check(set(store,"track.setRecordQuantize",{{"id",1},{"on",false}}).ok && tripletRow(store,1).empty() &&
+        textproj::projectStore(store).text.find("recQuantizeOff")!=std::string::npos && History(store).undo().ok,"No Quantization stores no triplet row");
+}
+void tripletRefusals(Store& store) {
+    const auto count=OpJournal(store).count();
+    check(!set(store,"track.setRecordQuantize",rec("1/4","only")).ok && !set(store,"track.setRecordQuantize",rec("1/32","with")).ok &&
+        !set(store,"track.setRecordQuantize",rec("1/8","both")).ok && !set(store,"track.setRecordQuantize",rec(nullptr,"only")).ok &&
+        !set(store,"track.setRecordQuantize",rec("1/8T",nullptr)).ok && !set(store,"track.setPlayQuantize",rec("1/8T",nullptr)).ok &&
+        OpJournal(store).count()==count && optionRows(store)==0,"triplets on 1/4 or 1/32, an unknown value, triplets without grid and a triplet grid refuse atomically");
+}
+void tripletToStraight(Store& store) {
+    check(set(store,"track.setRecordQuantize",rec("1/8","only")).ok,"set 1/8T before making it straight");
+    for(const char* none:{static_cast<const char*>(nullptr),"none"}) {
+        const auto count=OpJournal(store).count();
+        check(set(store,"track.setRecordQuantize",rec("1/8",none)).ok && OpJournal(store).count()==count+1 && storedGrid(store,1)=="1/8" &&
+            tripletRow(store,1).empty() && projected(store,"1/8")==1,"on a 1/8T track, a grid of 1/8 is one step to straight 1/8");
+        check(History(store).undo().ok && storedGrid(store,1)=="1/8" && tripletRow(store,1)=="1/8T","Undo of straight 1/8 brings 1/8T back");
+    }
+    check(set(store,"track.setRecordQuantize",rec("1/16","with")).ok && storedGrid(store,1)=="1/16" && tripletRow(store,1)=="1/16+1/16T" &&
+        History(store).undo().ok && storedGrid(store,1)=="1/8" && tripletRow(store,1)=="1/8T","Undo of one triplet choice to another restores the first");
+    check(History(store).undo().ok && optionRows(store)==0 && tripletRow(store,1).empty(),"the straight fixture returns to absent defaults");
+}
+void retainOnToggle(Store& store) {
+    check(set(store,"track.setRecordQuantize",rec("1/8","only")).ok && set(store,"track.setRecordQuantize",{{"id",1},{"on",false}}).ok &&
+        tripletRow(store,1)=="1/8T" && textproj::projectStore(store).text.find("recQuantizeOff")!=std::string::npos &&
+        recordQuantizeChoice(readTrackRecordingOptions(store).at(1))=="off","off keeps the triplet choice");
+    check(set(store,"track.setRecordQuantize",{{"id",1},{"on",true}}).ok && tripletRow(store,1)=="1/8T" && projected(store,"1/8T")==1,"off, then on, gives 1/8T again");
+    check(History(store).undo().ok && History(store).undo().ok && History(store).undo().ok && optionRows(store)==0,"the toggle fixture returns to absent defaults");
+}
+void staleTripletIgnored(Store& store) {
+    check(set(store,"track.setRecordQuantize",rec("1/8","only")).ok,"set 1/8T before an older setter changes the grid");
+    store.db().exec("UPDATE track_recording_options SET record_grid='1/16' WHERE track_id=1");
+    check(tripletRow(store,1)=="1/8T" && readTrackRecordingOptions(store).at(1).recordGrid=="1/16" && projected(store,"1/8T")==0 &&
+        textproj::projectStore(store).text.find("recGrid")==std::string::npos,"a triplet row whose base does not match record_grid is ignored");
+    store.db().exec("UPDATE track_recording_options SET record_grid='1/8' WHERE track_id=1");
+    check(projected(store,"1/8T")==1,"an older build's grid moved away and back brings 1/8T back (limit a)");
+    check(History(store).undo().ok && optionRows(store)==0,"the stale fixture returns to absent defaults");
+}
+void olderUndoSimulated(Store& store) {
+    check(set(store,"track.setRecordQuantize",rec("1/8","only")).ok,"set 1/8T before an older Undo");
+    const auto row=adi::detail::captureRow(store.db(),"track_recording_options","track_id",1);
+    check(row && set(store,"track.restoreRecording",{{"id",1},{"row",*row}}).ok && tripletRow(store,1)=="1/8T" && storedGrid(store,1)=="1/8",
+        "a pre-1.32 restore without triplets leaves the triplet row alone (limit b)");
+    check(History(store).undo().ok && History(store).undo().ok && optionRows(store)==0 && tripletRow(store,1).empty(),"the older Undo fixture returns to absent defaults");
+}
+void tripletFollowsTrack(Store& store) {
+    check(set(store,"track.setRecordQuantize",rec("1/8","only")).ok,"set 1/8T before the track's lifecycle");
+    const auto capture=adi::detail::captureTrackForCopy(store.db(),1);const auto copied=adi::detail::copyTrackContents(store.db(),capture,0,2);
+    const auto copyId=copied.at("root").get<std::int64_t>();
+    check(set(store,"track.create",{{"id",copyId},{"kind","midi"},{"contents",copied}}).ok && copyId!=1 && tripletRow(store,copyId)=="1/8T" &&
+        tripletRow(store,1)=="1/8T" && projected(store,"1/8T")==2,"duplicate copies the triplet row to the new track");
+    check(set(store,"track.delete",{{"id",1}}).ok && tripletRow(store,1).empty() && tripletRow(store,copyId)=="1/8T","deleting the track removes only its triplet row");
+    check(History(store).undo().ok && tripletRow(store,1)=="1/8T" && storedGrid(store,1)=="1/8","Undo of the delete restores the triplet row");
+    check(set(store,"track.restoreRecording",{{"id",1}}).ok && optionRows(store)==1 && tripletRow(store,1).empty(),"restoreRecording without a row removes the triplet row with the options row");
+    check(History(store).undo().ok && tripletRow(store,1)=="1/8T","Undo of the restore brings the triplet row back");
+}
+void tripletChoices() {
+    Project project;auto& store=*project.store;
+    const auto before=OpJournal(store).count();
+    check(!set(store,"track.setRecordQuantize",rec("1/8","only")).ok && OpJournal(store).count()==before && optionRows(store)==0,
+        "a project without the staged table refuses triplets 'only' atomically");
+    check(set(store,"track.setRecordQuantize",rec("1/8","none")).ok && storedGrid(store,1)=="1/8" && History(store).undo().ok && optionRows(store)==0,
+        "a project without the staged table accepts triplets 'none' and its Undo");
+    std::ifstream schema(ADI_RECORD_QUANTIZE_SCHEMA,std::ios::binary);check(static_cast<bool>(schema),"open staged record quantize schema");if(!schema)return;
+    store.db().exec(std::string{std::istreambuf_iterator<char>(schema),std::istreambuf_iterator<char>()});
+    nineChoices(store);tripletRefusals(store);tripletToStraight(store);retainOnToggle(store);staleTripletIgnored(store);olderUndoSimulated(store);
+    tripletFollowsTrack(store);
+}
+}
+int main(){try{historyAndSharing();rootDefaults();inheritedDefaultsAndLegacy();tripletChoices();}catch(const std::exception& exception){check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
