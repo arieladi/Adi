@@ -9,6 +9,8 @@
 #include "juce/builtin_samples.hpp"
 #include <map>
 #if ADI_WITH_PD
+#include "adi/dsp/redux.hpp"
+#include "adi/dsp/shifter.hpp"
 #include "adi/pd_builtins/native_devices.hpp"
 #include "adi/pd_builtins/sample_bridge.hpp"
 #include "adi/sampler_declarations.hpp"
@@ -16,7 +18,9 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
+#include <iomanip>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -36,8 +40,40 @@ std::unique_ptr<NativePdDevice> nativeFor(const BuiltinInfo& info) {
     }
     return makeNativePdDevice(builtinCanvas(info.uid), info.inputs, 2);
 }
+// Keep v1 wire positions (including envelopes and macro endpoints) in
+// their original domains. Only the two coupled band edges need translating
+// on the way to the DSP, after both lanes have been evaluated.
+void reverbV1(std::vector<PdParamDecl>& params) {
+    auto& low = params.at(1);
+    low.name = "LowCut"; low.max = 2000; low.def = 100;
+    auto& high = params.at(3);
+    high.name = "HighCut"; high.min = 1000; high.max = 20000; high.def = 12000;
+    high.curve = PdCurve::Log; high.unit = "Hz";
+    params.at(15).min = .5; params.at(15).max = 2;
+    params.at(21).min = 10; params.at(21).max = 400;
+    params.at(22).max = 20;
+    params.at(28).min = params.at(29).min = -60;
+}
+// A disabled edge may lie on the wrong side of the active one. Keep
+// the audible cutoff fixed even when Width hits either end of its range.
+std::pair<double,double> reverbBand(double low, double high, bool lowOn, bool highOn) {
+    const double width = std::clamp(std::log2(high / low), .1, 10.);
+    const double spread = std::exp2(.5 * width);
+    const double centre = highOn && !lowOn ? high / spread : low * spread;
+    return {centre, width};
+}
 bool echoNoteTime(const BuiltinInfo& info, const PdParamDecl& declaration) noexcept {
     return info.uid == "org.adidaw.builtin.echo" && declaration.unit == "qn";
+}
+bool echoInput(const BuiltinInfo& info, const PdParamDecl& declaration) noexcept {
+    return info.uid == "org.adidaw.builtin.echo" && declaration.id == 13;
+}
+bool negativeInfinity(std::string_view text) {
+    std::string compact;
+    for (const char c : text)
+        if (c != ' ' && c != '\t')
+            compact.push_back(c);
+    return compact == "-inf" || compact == "-infdB" || compact == "-infdb";
 }
 std::optional<double> echoNoteNumber(std::string_view text) {
     const auto slash = text.find('/');
@@ -64,13 +100,272 @@ std::string echoNoteFraction(double quarters) {
     }
     return {};
 }
+std::string_view trimSpaces(std::string_view text) noexcept {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
+    return text;
+}
+bool equalsIgnoreCase(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    return true;
+}
+std::string formatFixed(double value, int decimals, const char* unit) {
+    if (std::abs(value) < 0.5 * std::pow(10.0, -decimals)) value = 0.0;
+    std::ostringstream text;
+    text << std::fixed << std::setprecision(decimals) << value << unit;
+    return text.str();
+}
+std::string formatShifterHz(double hz) {
+    if (std::abs(hz) >= 999.95) return formatFixed(hz / 1000.0, 2, " kHz");
+    return formatFixed(hz, 1, " Hz");
+}
+std::optional<double> parseShifterHz(std::string_view text) {
+    text = trimSpaces(text);
+    if (text.size() >= 3 && equalsIgnoreCase(text.substr(text.size() - 3), "khz")) {
+        if (const auto khz = parameterNumber(text.substr(0, text.size() - 3), {}))
+            return *khz * 1000.0;
+        return std::nullopt;
+    }
+    return parameterNumber(text, "Hz");
+}
+std::string formatReduxRate(double hz) {
+    if (adi::dsp::Redux::isRateOff(hz)) return "Off";
+    const double active = adi::dsp::Redux::activeRateHz(hz);
+    if (active >= 999.95) return formatFixed(active / 1000.0, 2, " kHz");
+    return formatFixed(active, 1, " Hz");
+}
+std::string formatReduxBits(double bits) {
+    if (adi::dsp::Redux::isBitsOff(bits)) return "Off";
+    return formatFixed(adi::dsp::Redux::activeBits(bits), 1, " bits");
+}
+std::optional<double> parseReduxRate(std::string_view text) {
+    text = trimSpaces(text);
+    if (equalsIgnoreCase(text, "off")) return adi::dsp::Redux::kRateOffValue;
+    if (text.size() >= 3 && equalsIgnoreCase(text.substr(text.size() - 3), "khz")) {
+        if (const auto khz = parameterNumber(text.substr(0, text.size() - 3), {}))
+            return adi::dsp::Redux::activeRateHz(*khz * 1000.0);
+        return std::nullopt;
+    }
+    if (const auto hz = parameterNumber(text, "Hz"))
+        return adi::dsp::Redux::activeRateHz(*hz);
+    return std::nullopt;
+}
+std::optional<double> parseReduxBits(std::string_view text) {
+    text = trimSpaces(text);
+    if (equalsIgnoreCase(text, "off")) return adi::dsp::Redux::kBitsOffValue;
+    if (const auto bits = parameterNumber(text, "bits"))
+        return adi::dsp::Redux::activeBits(*bits);
+    if (const auto bit = parameterNumber(text, "bit"))
+        return adi::dsp::Redux::activeBits(*bit);
+    return std::nullopt;
+}
+bool migrateLegacyShifterState(Payload& value) {
+    if (value.contains("mappingVersion") && value.at("mappingVersion").is_number_integer() &&
+        value.at("mappingVersion").get<int>() >= 2) {
+        return true;
+    }
+    auto& params = value.at("params");
+    Payload* real = value.contains("real") && value.at("real").is_object() ? &value.at("real") : nullptr;
+    Payload* units = value.contains("units") && value.at("units").is_object() ? &value.at("units") : nullptr;
+    for (auto it = params.begin(); it != params.end(); ++it) {
+        if (!it->is_number()) return false;
+        const double pos = it->get<double>();
+        if (!std::isfinite(pos) || pos < 0.0 || pos > 1.0) return false;
+    }
+    auto legacyReal = [&](const char* id, auto fromNorm) -> std::optional<double> {
+        if (real != nullptr && real->contains(id)) {
+            const auto& v = real->at(id);
+            if (!v.is_number()) return std::nullopt;
+            const double r = v.get<double>();
+            if (!std::isfinite(r)) return std::nullopt;
+            return r;
+        }
+        if (params.contains(id)) return fromNorm(params.at(id).get<double>());
+        return std::nullopt;
+    };
+    auto setMigrated = [&](const char* id, double newReal, double newNorm, const char* unit) {
+        params[id] = std::clamp(newNorm, 0.0, 1.0);
+        if (real != nullptr) (*real)[id] = newReal;
+        if (units != nullptr) (*units)[id] = unit;
+    };
+    int mode = 0;
+    if ((real != nullptr && real->contains("1")) || params.contains("1")) {
+        const auto m = legacyReal("1", [](double u) { return std::round(2.0 * u); });
+        if (!m) return false;
+        mode = static_cast<int>(std::clamp(std::round(*m), 0.0, 2.0));
+    }
+    if ((real != nullptr && real->contains("2")) || params.contains("2")) {
+        const auto old = legacyReal("2", [](double u) { return -48.0 + 96.0 * u; });
+        if (!old) return false;
+        double mapped = std::clamp(*old, -24.0, 24.0);
+        if (mode == 1) mapped = adi::dsp::Shifter::freqCoarseFromHz(*old * 1000.0);
+        else if (mode == 2) mapped = adi::dsp::Shifter::ringCoarseFromHz(*old * 1000.0);
+        setMigrated("2", mapped, (mapped + 24.0) / 48.0, "");
+    }
+    if ((real != nullptr && real->contains("3")) || params.contains("3")) {
+        const auto old = legacyReal("3", [](double u) { return -100.0 + 200.0 * u; });
+        if (!old) return false;
+        const double mapped = mode == 0 ? std::clamp(*old, -50.0, 50.0)
+                                        : adi::dsp::Shifter::fineFromHz(*old);
+        setMigrated("3", mapped, (mapped + 50.0) / 100.0, "");
+    }
+    if ((real != nullptr && real->contains("9")) || params.contains("9")) {
+        const bool alreadyMs = units != nullptr && units->contains("9") &&
+                               units->at("9").is_string() &&
+                               units->at("9").get_ref<const std::string&>() == "ms";
+        if (!alreadyMs) {
+            const auto oldHz = legacyReal("9", [](double u) { return 0.1 * std::pow(10000.0, u); });
+            if (!oldHz || !(*oldHz > 0.0)) return false;
+            const double ms = std::clamp(1000.0 / *oldHz, 1.0, 1000.0);
+            setMigrated("9", ms, std::log(ms) / std::log(1000.0), "ms");
+        }
+    }
+    if (mode != 0 && ((real != nullptr && real->contains("23")) || params.contains("23"))) {
+        const auto old = legacyReal("23", [](double u) { return 24.0 * u; });
+        if (!old) return false;
+        const double mapped = adi::dsp::Shifter::freqLfoAmountFromHz(*old * 1000.0);
+        setMigrated("23", mapped, mapped / 24.0, "");
+    }
+    if (mode != 0 && ((real != nullptr && real->contains("27")) || params.contains("27"))) {
+        const auto old = legacyReal("27", [](double u) { return -24.0 + 48.0 * u; });
+        if (!old) return false;
+        const double mapped = adi::dsp::Shifter::freqEnvAmountFromHz(*old * 1000.0);
+        setMigrated("27", mapped, (mapped + 24.0) / 48.0, "");
+    }
+    value["mappingVersion"] = 2;
+    return true;
+}
+bool migrateLegacyReduxState(Payload& value) {
+    if (value.contains("mappingVersion") && value.at("mappingVersion").is_number_integer() &&
+        value.at("mappingVersion").get<int>() >= 2) {
+        return true;
+    }
+    auto& params = value.at("params");
+    Payload* real = value.contains("real") && value.at("real").is_object() ? &value.at("real") : nullptr;
+    Payload* units = value.contains("units") && value.at("units").is_object() ? &value.at("units") : nullptr;
+    for (auto it = params.begin(); it != params.end(); ++it) {
+        if (!it->is_number()) return false;
+        const double pos = it->get<double>();
+        if (!std::isfinite(pos) || pos < 0.0 || pos > 1.0) return false;
+    }
+    auto legacyReal = [&](const char* id, auto fromNorm) -> std::optional<double> {
+        if (real != nullptr && real->contains(id)) {
+            const auto& v = real->at(id);
+            if (!v.is_number()) return std::nullopt;
+            const double r = v.get<double>();
+            if (!std::isfinite(r)) return std::nullopt;
+            return r;
+        }
+        if (params.contains(id)) return fromNorm(params.at(id).get<double>());
+        return std::nullopt;
+    };
+    auto setMigrated = [&](const char* id, double newReal, double newNorm, const char* unit) {
+        params[id] = std::clamp(newNorm, 0.0, 1.0);
+        if (real != nullptr) (*real)[id] = newReal;
+        if (units != nullptr) (*units)[id] = unit;
+    };
+    // id 1: Rate (old 20..48000 Hz log -> 20..41000 Hz log where >40500 is Off)
+    if ((real != nullptr && real->contains("1")) || params.contains("1")) {
+        const auto old = legacyReal("1", [](double u) { return 20.0 * std::pow(48000.0 / 20.0, u); });
+        if (!old || !(*old > 0.0)) return false;
+        const double mapped = *old > adi::dsp::Redux::kRateOffThreshold
+            ? adi::dsp::Redux::kRateOffValue
+            : adi::dsp::Redux::activeRateHz(*old);
+        const double norm = std::log(mapped / adi::dsp::Redux::kRateMinHz) /
+                            std::log(adi::dsp::Redux::kRateOffValue / adi::dsp::Redux::kRateMinHz);
+        setMigrated("1", mapped, norm, "Hz");
+    }
+    // id 3: Bits (old 1..24 lin -> 1..17 lin where >16.5 is Off)
+    if ((real != nullptr && real->contains("3")) || params.contains("3")) {
+        const auto old = legacyReal("3", [](double u) { return 1.0 + 23.0 * u; });
+        if (!old) return false;
+        const double mapped = *old > adi::dsp::Redux::kBitsOffThreshold
+            ? adi::dsp::Redux::kBitsOffValue
+            : adi::dsp::Redux::activeBits(*old);
+        const double norm = (mapped - adi::dsp::Redux::kBitsMin) /
+                            (adi::dsp::Redux::kBitsOffValue - adi::dsp::Redux::kBitsMin);
+        setMigrated("3", mapped, norm, "bits");
+    }
+    value["mappingVersion"] = 2;
+    return true;
+}
+bool migrateLegacyEchoState(Payload& value) {
+    if (value.contains("mappingVersion") && value.at("mappingVersion").is_number_integer() &&
+        value.at("mappingVersion").get<int>() >= 2) {
+        return true;
+    }
+    auto& params = value.at("params");
+    Payload* real = value.contains("real") && value.at("real").is_object() ? &value.at("real") : nullptr;
+    Payload* units = value.contains("units") && value.at("units").is_object() ? &value.at("units") : nullptr;
+    for (auto it = params.begin(); it != params.end(); ++it) {
+        if (!it->is_number()) return false;
+        const double pos = it->get<double>();
+        if (!std::isfinite(pos) || pos < 0.0 || pos > 1.0) return false;
+    }
+    auto legacyReal = [&](const char* id, const char* expectedUnit, auto fromNorm) -> std::optional<double> {
+        if (real != nullptr && real->contains(id)) {
+            const auto& v = real->at(id);
+            if (!v.is_number()) return std::nullopt;
+            const double r = v.get<double>();
+            if (!std::isfinite(r)) return std::nullopt;
+            const bool sameUnit = units == nullptr || !units->contains(id) ||
+                                  (units->at(id).is_string() &&
+                                   units->at(id).get_ref<const std::string&>() == expectedUnit);
+            if (sameUnit) return r;
+        }
+        if (params.contains(id)) return fromNorm(params.at(id).get<double>());
+        return std::nullopt;
+    };
+    auto setMigrated = [&](const char* id, double newReal, double newNorm, const char* unit) {
+        params[id] = std::clamp(newNorm, 0.0, 1.0);
+        if (real != nullptr) (*real)[id] = newReal;
+        if (units != nullptr) (*units)[id] = unit;
+    };
+    // id 13: Input (old -24..+24 dB lin -> -100..+39 dB lin)
+    if ((real != nullptr && real->contains("13")) || params.contains("13")) {
+        const auto old = legacyReal("13", "dB", [](double u) { return -24.0 + 48.0 * u; });
+        if (!old) return false;
+        const double clamped = std::clamp(*old, -100.0, 39.0);
+        setMigrated("13", clamped, (clamped + 100.0) / 139.0, "dB");
+    }
+    // id 15: Feedback (old 0..95 % lin -> 0..150 % lin)
+    if ((real != nullptr && real->contains("15")) || params.contains("15")) {
+        const auto old = legacyReal("15", "%", [](double u) { return 95.0 * u; });
+        if (!old) return false;
+        const double clamped = std::clamp(*old, 0.0, 150.0);
+        setMigrated("15", clamped, clamped / 150.0, "%");
+    }
+    // id 24: LfoRate (old 0.01..20 Hz log -> 0.01..40 Hz log)
+    if ((real != nullptr && real->contains("24")) || params.contains("24")) {
+        const auto old = legacyReal("24", "Hz", [](double u) { return 0.01 * std::pow(2000.0, u); });
+        if (!old || !(*old > 0.0)) return false;
+        const double clamped = std::clamp(*old, 0.01, 40.0);
+        setMigrated("24", clamped, std::log(clamped / 0.01) / std::log(4000.0), "Hz");
+    }
+    value["mappingVersion"] = 2;
+    return true;
+}
 class BuiltinDevice final:public DeviceInstance {
 public:
     BuiltinDevice(const BuiltinInfo& info,const rows::PluginRef& reference)
         :info_(info),declarations_(parsePdDeclarations(builtinDeclarations(info.uid))),
          native_(nativeFor(info)) {
         if(!native_)throw std::runtime_error("canonical built-in factory did not create "+std::string(info.name));
+        // V1 envelopes and macro ranges address four slope positions and a
+        // band-pass sidechain. Decode those positions only at the DSP boundary.
+        legacyAutoFilter_ = info.uid == "org.adidaw.builtin.auto-filter" && reference.version == "1";
+        if (legacyAutoFilter_) {
+            auto& slope = declarations_.params.at(1);
+            slope.max = 3; slope.def = 2;
+            slope.items = {"6","12","24","48"};
+            declarations_.params.at(37).items.at(4) = "BP";
+        }
         identity_={reference.format,reference.uid,reference.name,reference.vendor,reference.version};
+        legacyReverb_ = info.uid == "org.adidaw.builtin.reverb" && reference.version == "1";
+        if (legacyReverb_) reverbV1(declarations_.params);
         targets_=std::make_unique<std::atomic<float>[]>(declarations_.params.size());
         edits_=std::make_unique<std::atomic<std::uint64_t>[]>(declarations_.params.size());
         appliedEdits_.assign(declarations_.params.size(),0);
@@ -85,6 +380,8 @@ public:
             else if(declaration.curve==PdCurve::Menu || declaration.curve==PdCurve::Int) {
                 descriptor.stepCount=static_cast<std::int32_t>(declaration.max-declaration.min+1);
                 descriptor.shape=descriptor.stepCount==2?ParamShape::Switch:ParamShape::Menu;descriptor.domain=ParamDomain::Enum;
+                if (info.uid == "org.adidaw.builtin.auto-filter" && declaration.id == 2)
+                    descriptor.shape = ParamShape::Menu;
                 if (descriptor.shape == ParamShape::Menu && declaration.curve == PdCurve::Menu)
                     descriptor.choiceLabels = declaration.items;
             }
@@ -159,10 +456,42 @@ public:
                 return std::to_string(std::abs(amount)) + (pan ? (amount < 0 ? "L" : "R") : (amount < 0 ? "M" : "S"));
             }
         }
+        if (info_.uid == "org.adidaw.builtin.shifter") {
+            const auto modeIndex = findIndex("1");
+            const int mode = modeIndex < descriptors_.size()
+                ? static_cast<int>(std::clamp(std::round(natural(
+                    declarations_.params[modeIndex],
+                    targets_[modeIndex].load(std::memory_order_relaxed))), 0.0, 2.0))
+                : 0;
+            if (declaration.id == 2) {
+                if (mode == 0) return formatFixed(real, 1, " st");
+                if (mode == 1) return formatShifterHz(adi::dsp::Shifter::freqCoarseHz(real));
+                return formatShifterHz(adi::dsp::Shifter::ringCoarseHz(real));
+            }
+            if (declaration.id == 3)
+                return mode == 0 ? formatFixed(real, 0, " ct")
+                                 : formatShifterHz(adi::dsp::Shifter::fineHz(real));
+            if (declaration.id == 4)
+                return mode == 0 ? formatFixed(real, 0, " ct") : formatShifterHz(real);
+            if (declaration.id == 9) return formatFixed(real, 1, " ms");
+            if (declaration.id == 23)
+                return mode == 0 ? formatFixed(real, 1, " st")
+                                 : formatShifterHz(adi::dsp::Shifter::freqLfoAmountHz(real));
+            if (declaration.id == 27)
+                return mode == 0 ? formatFixed(real, 1, " st")
+                                 : formatShifterHz(adi::dsp::Shifter::freqEnvAmountHz(real));
+        }
+        if (info_.uid == "org.adidaw.builtin.redux") {
+            if (declaration.id == 1) return formatReduxRate(real);
+            if (declaration.id == 3) return formatReduxBits(real);
+        }
+        if (info_.uid == "org.adidaw.builtin.reverb" && (id == "29" || id == "30") && real <= -120)
+            return "-inf dB";
         if (echoNoteTime(info_, declaration)) {
             if (auto division = echoNoteFraction(real); !division.empty())
                 return division;
         }
+        if (echoInput(info_, declaration) && real <= declaration.min) return "-inf dB";
         if(declaration.curve==PdCurve::Menu) {
             const auto item=static_cast<std::size_t>(real);
             if(item<declaration.items.size())return declaration.items[item];
@@ -189,10 +518,78 @@ public:
                 }
             }
         }
-        const auto value = echoNoteTime(info_, declaration) ? echoNoteNumber(text)
-                                                           : parameterNumber(text, declaration.unit);
+        if (info_.uid == "org.adidaw.builtin.shifter") {
+            const auto modeIndex = findIndex("1");
+            const int mode = modeIndex < descriptors_.size()
+                ? static_cast<int>(std::clamp(std::round(natural(
+                    declarations_.params[modeIndex],
+                    targets_[modeIndex].load(std::memory_order_relaxed))), 0.0, 2.0))
+                : 0;
+            if (declaration.id == 2) {
+                if (mode == 0) {
+                    const auto st = parameterNumber(text, "st");
+                    return {true, st ? std::optional{normalized(declaration, *st)} : std::nullopt};
+                }
+                const auto hz = parseShifterHz(text);
+                if (!hz) return {true, std::nullopt};
+                const double raw = mode == 1 ? adi::dsp::Shifter::freqCoarseFromHz(*hz)
+                                             : adi::dsp::Shifter::ringCoarseFromHz(*hz);
+                return {true, normalized(declaration, raw)};
+            }
+            if (declaration.id == 3) {
+                if (mode == 0) {
+                    const auto ct = parameterNumber(text, "ct");
+                    return {true, ct ? std::optional{normalized(declaration, *ct)} : std::nullopt};
+                }
+                const auto hz = parseShifterHz(text);
+                return {true, hz ? std::optional{normalized(declaration, adi::dsp::Shifter::fineFromHz(*hz))}
+                                 : std::nullopt};
+            }
+            if (declaration.id == 4) {
+                const auto parsed = mode == 0 ? parameterNumber(text, "ct") : parseShifterHz(text);
+                return {true, parsed ? std::optional{normalized(declaration, *parsed)} : std::nullopt};
+            }
+            if (declaration.id == 23) {
+                if (mode == 0) {
+                    const auto st = parameterNumber(text, "st");
+                    return {true, st ? std::optional{normalized(declaration, *st)} : std::nullopt};
+                }
+                const auto hz = parseShifterHz(text);
+                return {true, hz ? std::optional{normalized(declaration, adi::dsp::Shifter::freqLfoAmountFromHz(*hz))}
+                                 : std::nullopt};
+            }
+            if (declaration.id == 27) {
+                if (mode == 0) {
+                    const auto st = parameterNumber(text, "st");
+                    return {true, st ? std::optional{normalized(declaration, *st)} : std::nullopt};
+                }
+                const auto hz = parseShifterHz(text);
+                return {true, hz ? std::optional{normalized(declaration, adi::dsp::Shifter::freqEnvAmountFromHz(*hz))}
+                                 : std::nullopt};
+            }
+        }
+        if (info_.uid == "org.adidaw.builtin.redux") {
+            if (declaration.id == 1) {
+                const auto parsed = parseReduxRate(text);
+                return {true, parsed ? std::optional{normalized(declaration, *parsed)} : std::nullopt};
+            }
+            if (declaration.id == 3) {
+                const auto parsed = parseReduxBits(text);
+                return {true, parsed ? std::optional{normalized(declaration, *parsed)} : std::nullopt};
+            }
+        }
+        if (info_.uid == "org.adidaw.builtin.reverb" && declaration.min == -120 &&
+            (id == "29" || id == "30") && (text == "-inf" || text == "-inf dB")) return {true, 0.};
+        std::optional<double> value;
+        if (echoInput(info_, declaration) && negativeInfinity(text))
+            value = declaration.min;
+        else if (echoNoteTime(info_, declaration))
+            value = echoNoteNumber(text);
+        else
+            value = parameterNumber(text, declaration.unit);
         return {true, value ? std::optional{normalized(declaration, *value)} : std::nullopt};
     }
+    auto vocoderMeters() const noexcept { return native_->vocoderMeters(); }
     ReactivationGate& gateForTesting()noexcept{return gate_;}
     void prepare(double rate,std::int32_t frames)override {
         if(prepared_ && rate==rate_ && frames==frames_)return;
@@ -308,6 +705,9 @@ public:
             return {};
         }
         auto value=extra_;value["version"]=1;value["uid"]=info_.uid;
+        if(info_.uid=="org.adidaw.builtin.shifter" || info_.uid=="org.adidaw.builtin.redux" ||
+           info_.uid=="org.adidaw.builtin.echo")value["mappingVersion"]=2;
+        if (info_.parameterVersion != "1") value["parameterVersion"] = identity_.version == "1" ? 1 : 2;
         // DF-E37 (c): each value in its unit beside its position, so a range
         // change keeps what the project plays (ADR-0188 d3).
         std::vector<float> positions(descriptors_.size());
@@ -335,10 +735,41 @@ public:
             // MSVC 14.51 once <string_view>'s rewritten operator== is a candidate (C2666).
             const auto& uid=value.at("uid");
             if(value.at("version")!=1 || !uid.is_string() || uid.get_ref<const std::string&>()!=info_.uid || !value.at("params").is_object())return false;
+            if(info_.uid=="org.adidaw.builtin.shifter" && !migrateLegacyShifterState(value))return false;
+            if(info_.uid=="org.adidaw.builtin.redux" && !migrateLegacyReduxState(value))return false;
+            if(info_.uid=="org.adidaw.builtin.echo" && !migrateLegacyEchoState(value))return false;
             std::vector<std::pair<std::size_t,float>> pending;
+            // A v1 preset imported into a new instance stores menu ordinals
+            // as both positions and real values. Rebase both representations.
+            if (info_.uid == "org.adidaw.builtin.auto-filter" && !legacyAutoFilter_ &&
+                value.value("parameterVersion",1) == 1 && value.at("params").contains("2")) {
+                const double old = value.at("params").at("2").get<double>();
+                if (!std::isfinite(old) || old < 0 || old > 1) return false;
+                const double slope = old < .5 ? 0 : 1;
+                value["params"]["2"] = slope;
+                if (value.contains("real") && value.at("real").contains("2")) value["real"]["2"] = slope;
+            }
             // DF-E37 (c): the real value is preferred, clamped and turned back
             // into a position; a bad known value refuses the whole state.
-            if(!builtin_values::read(value,declarations_.params,pending))return false;
+            if (info_.uid == "org.adidaw.builtin.reverb" && !legacyReverb_ && value.value("parameterVersion",1) == 1) {
+                auto old = declarations_.params;
+                reverbV1(old);
+                if (!builtin_values::read(value,old,pending)) return false;
+                double low = 100, high = 12000;
+                bool lowOn = true, highOn = false;
+                for (auto& [i,position] : pending) {
+                    const auto real = natural(old[i], position);
+                    if (i == 0) lowOn = real >= .5;
+                    if (i == 2) highOn = real >= .5;
+                    if (i == 1) low = real;
+                    if (i == 3) high = real;
+                    position = static_cast<float>(normalized(declarations_.params[i], real));
+                }
+                const auto [centre,width] = reverbBand(low,high,lowOn,highOn);
+                std::erase_if(pending, [](const auto& item) { return item.first == 1 || item.first == 3; });
+                pending.emplace_back(1,static_cast<float>(normalized(declarations_.params[1],centre)));
+                pending.emplace_back(3,static_cast<float>(normalized(declarations_.params[3],width)));
+            } else if(!builtin_values::read(value,declarations_.params,pending))return false;
             // DF-E57: a parameter the state set (by its position or by its
             // real value) keeps that value; every one it did not set returns
             // to its default, for every built-in: a newer version's added
@@ -412,7 +843,27 @@ private:
     }
     /// The value in force plus any modulation offset, through the declaration's curve.
     void send(std::size_t i)noexcept {
+        if (legacyReverb_ && i < 4) {
+            const auto position = [this](std::size_t j) { return std::clamp(current_[j]+offset_[j],0.,1.); };
+            const auto [centre,width] = reverbBand(natural(declarations_.params[1],position(1)),
+                natural(declarations_.params[3],position(3)),position(0)>=.5,position(2)>=.5);
+            native_->sendParameter(2,static_cast<float>(centre));
+            native_->sendParameter(4,static_cast<float>(width));
+            if (i == 1 || i == 3) return;
+        }
         const double value=std::clamp(current_[i]+offset_[i],0.0,1.0);
+        if (legacyAutoFilter_) {
+            const auto& declaration = declarations_.params[i];
+            if (declaration.id == 2) {
+                constexpr float slopes[]{2,0,1,3}; // legacy 6, 12, 24, legacy 48
+                native_->sendParameter(2,slopes[static_cast<std::size_t>(natural(declaration,value))]);
+                return;
+            }
+            if (declaration.id == 38 && natural(declaration,value) == 4) {
+                native_->sendParameter(38,6); // legacy Band Pass
+                return;
+            }
+        }
         (void)native_->sendParameter(declarations_.params[i].id,static_cast<float>(natural(declarations_.params[i],value)));
     }
     /// An event's paramId is the declaration's id (the lane's param_ref, parsed).
@@ -426,8 +877,10 @@ private:
         if(latency_.exchange(latency,std::memory_order_relaxed)!=latency)epoch_.fetch_add(1,std::memory_order_relaxed);
     }
     engine::ExpressionRoute desiredRoute()const noexcept{return route_.load(std::memory_order_acquire);}
+    bool legacyAutoFilter_ = false;
     const BuiltinInfo& info_;DeviceIdentity identity_;PdDeclarations declarations_;
     std::unique_ptr<NativePdDevice> native_;std::vector<ParamDescriptor> descriptors_;
+    bool legacyReverb_ = false;
     std::unique_ptr<std::atomic<float>[]> targets_;
     /// DF-E61: per parameter, how many times its stored value has changed
     /// (message side), and the count the audio thread last applied.
@@ -455,6 +908,12 @@ ReactivationGate* detail::builtinGateForTesting([[maybe_unused]] DeviceInstance&
     if(auto* builtin=dynamic_cast<BuiltinDevice*>(&instance))return &builtin->gateForTesting();
 #endif
     return nullptr;
+}
+std::shared_ptr<const VocoderMeters> builtinVocoderMeters([[maybe_unused]] const DeviceInstance& instance) noexcept {
+#if ADI_WITH_PD
+    if (const auto* builtin = dynamic_cast<const BuiltinDevice*>(&instance)) return builtin->vocoderMeters();
+#endif
+    return {};
 }
 std::unique_ptr<DeviceInstance> makeBuiltinDevice(const engine::DeviceRequest& request,std::string& error) {
     try {

@@ -11,8 +11,8 @@ namespace adi::ui::builtin_card {
 namespace overdrive_card {
 
 inline constexpr double plotLowHz = 20., plotRange = 1000.;
-inline constexpr double centreLowHz = 50., centreRange = 240.;
-inline constexpr double bandwidthLowOct = .1, bandwidthRange = 60.;
+inline constexpr double centreLowHz = 50., centreRange = 18500. / centreLowHz;
+inline constexpr double bandwidthLowOct = .1, bandwidthRange = 9. / bandwidthLowOct;
 
 inline constexpr std::array controls{
     Control{"3", {139, 51, 455, 439}, Style::Main, "Drive"},
@@ -24,7 +24,7 @@ inline constexpr std::array controls{
 };
 
 inline double centre(const DevicePanelData &data) noexcept {
-    return centreLowHz * std::pow(centreRange, value(data, "1", .547));
+    return centreLowHz * std::pow(centreRange, value(data, "1", std::log(1000. / centreLowHz) / std::log(centreRange)));
 }
 
 inline void samples(const DevicePanelData &data, const Selection &, double sampleRate,
@@ -32,7 +32,8 @@ inline void samples(const DevicePanelData &data, const Selection &, double sampl
     if (!std::isfinite(sampleRate) || sampleRate < 8000.) sampleRate = 48000.;
     const auto radiansPerHz = 2. * std::numbers::pi / sampleRate;
     const auto wCentre = radiansPerHz * std::min(centre(data), sampleRate * .45);
-    const auto bandwidth = bandwidthLowOct * std::pow(bandwidthRange, value(data, "2", .831));
+    const auto bandwidth = bandwidthLowOct * std::pow(bandwidthRange, value(data, "2",
+        std::log(3. / bandwidthLowOct) / std::log(bandwidthRange)));
     const auto alpha = std::sin(wCentre) * std::sinh(std::log(2.) * bandwidth * .5);
     const auto cosCentre = std::cos(wCentre);
     const auto intervals = static_cast<double>(output.size() > 1 ? output.size() - 1 : 1);

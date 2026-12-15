@@ -20,6 +20,7 @@
  * https://github.com/surge-synthesizer/surge
  */
 #pragma once
+#include "control_fade.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -31,7 +32,7 @@ struct VocoderBand {
     void coefficients(double hz, double quality, double sampleRate) noexcept;
     double step(double input) noexcept;
 };
-class Vocoder {
+class VocoderPath {
   public:
     enum Param {
         Carrier,
@@ -78,9 +79,10 @@ class Vocoder {
         Band18,
         Band19,
         Band20,
+        Band40 = Band1 + 39,
         Count
     };
-    Vocoder() noexcept;
+    VocoderPath() noexcept;
     void prepare(double sampleRate) noexcept;
     void set(Param, double) noexcept;
     void process(const float *left, const float *right, float *outLeft, float *outRight,
@@ -98,16 +100,42 @@ class Vocoder {
         return envelopes_[channel][band];
     }
 
+  protected:
+    void beginTransition(const VocoderPath& old) noexcept {
+        // Large bank changes must not sweep the resonances across the
+        // input. Small automation moves retain the normal coefficient ramp.
+        if (p_[Bands] != old.p_[Bands] || p_[Low] > 2 * old.p_[Low] || old.p_[Low] > 2 * p_[Low] ||
+            p_[High] > 2 * old.p_[High] || old.p_[High] > 2 * p_[High] ||
+            std::abs(p_[Formant] - old.p_[Formant]) > 12) {
+            started_ = false;
+            update();
+            if (p_[Bands] == old.p_[Bands] && p_[Low] == old.p_[Low] && p_[High] == old.p_[High]) {
+                mod_ = old.mod_;
+                envelopes_ = old.envelopes_;
+            }
+            // The fresh carrier bank starts at rest. Ease the excitation
+            // into it, too, rather than injecting a step at a sine crest.
+            excitation_ = 0;
+        }
+    }
+
   private:
     void update() noexcept;
+    void advanceRamp() noexcept;
+    std::array<VocoderBand, 40> modTarget_{}, carrierTarget_{};
+    std::array<double, 40> gainTarget_{};
+    double excitation_ = 1;
+    double levelTarget_ = 1, pitchTarget_ = 220, pitchStep_ = 0;
+    int rampLeft_ = 0;
+    bool started_ = false;
     void track(double input) noexcept;
     void scan(std::size_t lags) noexcept;
     double correlation(std::size_t lag) noexcept;
     double random() noexcept;
     std::array<double, Count> p_{};
-    std::array<std::array<VocoderBand, 20>, 2> mod_{}, carrier_{};
-    std::array<std::array<double, 20>, 2> envelopes_{}, carrierPower_{};
-    std::array<double, 20> gains_{};
+    std::array<std::array<VocoderBand, 40>, 2> mod_{}, carrier_{};
+    std::array<std::array<double, 40>, 2> envelopes_{}, carrierPower_{};
+    std::array<double, 40> gains_{};
     std::array<double, 1024> pitchBuffer_{};
     // The window a scan reads, oldest first, taken when the scan starts.
     std::array<double, 1024> window_{};
@@ -123,4 +151,5 @@ class Vocoder {
     int bands_ = 20;
     bool dirty_ = true;
 };
+class Vocoder : public ControlFade<VocoderPath> {};
 } // namespace adi::dsp

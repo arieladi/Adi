@@ -42,6 +42,11 @@
 #include <string_view>
 namespace adi::ui {
 namespace {
+#if JUCE_MAC
+constexpr auto clipCopyModifier = juce::ModifierKeys::altModifier;
+#else
+constexpr auto clipCopyModifier = juce::ModifierKeys::ctrlModifier;
+#endif
 juce::Rectangle<float> clipVolumeCurveButtonBounds(float left, float right, float top, bool problem) {
     constexpr float width = 13.f;
     const float edge = right - ArrangementCanvas::kClipEdge - 1.f - (problem ? kPlaybackProblemMarkSize : 0.f);
@@ -749,9 +754,8 @@ void ScrubArea::mouseDoubleClick(const juce::MouseEvent &e) {
     }
 }
 juce::PopupMenu ScrubArea::menu(std::int64_t at, bool loopBrace) {
-    // Live's scrub area menu (manual 6.5): Insert Time Signature Change at the insert marker; on a
-    // marker, Edit Time Signature and Delete (the Edit menu's Rename and Delete, which act on the
-    // selected marker).
+    // The scrub area inserts signature changes. A marker edits its signature, repairs a cut bar
+    // and operates on the time up to the next change (Live 12 manual 6.5).
     auto &commands = view.root.commands();
     commands.activate(view.root);
     juce::PopupMenu out;
@@ -766,6 +770,56 @@ juce::PopupMenu ScrubArea::menu(std::int64_t at, bool loopBrace) {
     if (loopBrace) {
         if (current)
             addSongStart(loopOf(current->transport).start);
+        return out;
+    }
+    const juce::Component::SafePointer<ScrubArea> safe(this);
+    const auto addRepairs = [&](std::int64_t tick) {
+        if (tick < 0 || fragmentAt(tick, view.reader().meters()).first < 0)
+            return;
+        out.addSeparator();
+        out.addItem("Delete Fragmentary Bar Time", [safe, tick] {
+            if (safe) safe->repairFragmentaryBar(tick, false);
+        });
+        out.addItem("Complete Fragmentary Bar (Insert Time)", [safe, tick] {
+            if (safe) safe->repairFragmentaryBar(tick, true);
+        });
+    };
+    const auto pos = view.selectedMeter;
+    if (current && ::adi::ui::markerAt(current->meters, pos) != 0) {
+        out.addItem("Edit Time Signature", [safe, pos] { if (safe) safe->beginMeterEdit(pos, false); });
+        out.addItem("Delete", [safe, pos] { if (safe) safe->view.root.deleteMeter(pos); });
+        out.addItem("Delete All Time Signature Changes", [safe] {
+            const auto snapshot = safe ? safe->view.root.current() : nullptr;
+            if (!snapshot) return;
+            std::vector<OpRequest> changes;
+            for (const auto &meter : snapshot->meters)
+                if (meter.start_ticks > 0)
+                    changes.push_back(meter_edits_detail::remove(meter.start_ticks, "Delete All Time Signature Changes"));
+            if (safe->view.root.submitEdits(std::move(changes))) {
+                safe->view.selectedMeter = -1;
+                safe->view.changed();
+            }
+        });
+        addRepairs(pos - 1); // the change ends the preceding bar
+        const auto nextRange = [safe, pos]() -> std::optional<LoopRange> {
+            const auto snapshot = safe ? safe->view.root.current() : nullptr;
+            if (!snapshot) return std::nullopt;
+            const auto i = ::adi::ui::markerAt(snapshot->meters, pos);
+            if (i == 0 || i + 1 >= snapshot->meters.size()) return std::nullopt;
+            return LoopRange{pos, snapshot->meters[i + 1].start_ticks};
+        };
+        const bool hasNext = nextRange().has_value();
+        out.addSeparator();
+        out.addItem("Loop to Next Time Signature Change", hasNext, false, [safe, nextRange] {
+            if (const auto range = nextRange()) safe->view.root.setLoopRange(*range, true);
+        });
+        out.addItem("Select to Next Time Signature Change", hasNext, false, [safe, nextRange] {
+            if (const auto range = nextRange()) {
+                safe->view.selectedMeter = -1;
+                safe->view.geometry.selection.picked.clear();
+                safe->view.selectTimeRange(*range);
+            }
+        });
         return out;
     }
     // Add Locator (manual 6.4: "the Add Locator option in the scrub area's context menu"); on a
@@ -784,7 +838,6 @@ juce::PopupMenu ScrubArea::menu(std::int64_t at, bool loopBrace) {
             const auto locators = locatorsOf(*current);
             if (const auto *locator = locatorById(locators, view.selectedLocator)) {
                 addSongStart(locator->pos);
-                const juce::Component::SafePointer<ScrubArea> safe(this);
                 out.addCustomItem(1, std::make_unique<ColourChooser>([safe, id = locator->id](int colour) {
                     if (safe != nullptr)
                         safe->recolourLocator(id, colour);
@@ -798,23 +851,7 @@ juce::PopupMenu ScrubArea::menu(std::int64_t at, bool loopBrace) {
     }
     out.addSeparator();
     out.addCommandItem(&commands.manager, AppCommands::InsertTimeSignatureChange);
-    if (view.selectedMeter >= 0) {
-        out.addSeparator();
-        out.addCommandItem(&commands.manager, AppCommands::RenameTrack);
-        out.addCommandItem(&commands.manager, AppCommands::DeleteTrack);
-    }
-    if (at >= 0 && fragmentAt(at, view.reader().meters()).first >= 0) {
-        out.addSeparator();
-        const juce::Component::SafePointer<ScrubArea> safe(this);
-        out.addItem("Delete Fragmentary Bar Time", [safe, at] {
-            if (safe != nullptr)
-                safe->repairFragmentaryBar(at, false);
-        });
-        out.addItem("Complete Fragmentary Bar (Insert Time)", [safe, at] {
-            if (safe != nullptr)
-                safe->repairFragmentaryBar(at, true);
-        });
-    }
+    addRepairs(at);
     return out;
 }
 void ScrubArea::recolourLocator(std::int64_t id, std::int64_t colour) {
@@ -1349,7 +1386,7 @@ void autoZoomGlyph(juce::Graphics &g, juce::Rectangle<float> r, juce::Colour ink
 NamesBar::NamesBar()
     : flip("Flip Sides", "Flip sides", false, flipGlyph),
       inOut(juce::String::fromUTF8("I\xc2\xb7O"), "In/Out: show or hide the track controls' In/Out (Ctrl/Cmd+Alt+I).", true),
-      sends("S", "Sends: show or hide the track controls' sends (Ctrl/Cmd+Alt+S).", true),
+      sends("S", "Sends: show or hide the Mixer's sends.", true),
       returns("R", "Return Tracks: show or hide the return tracks (Ctrl/Cmd+Alt+R).", true),
       mixer("M", "Mixer: show or hide volume, pan and meters in the track controls.", true),
       delay("D", "Track Delay: show or hide the track controls' Track Delay (Live's Track Options).", true),
@@ -2020,14 +2057,20 @@ bool ArrangementView::command(int id) {
         break;
     case AppCommands::GrowTracks:
     case AppCommands::ShrinkTracks: {
-        // Alt/Option + and - (§42.16): the selected track, or, with a time selection, every
-        // track with selected content, as Alt+wheel. The step is provisional: Live's is to
-        // be measured. A zoomed automation lane chosen is what is selected: it takes the step.
-        const int step = id == AppCommands::GrowTracks ? kHeightStep : -kHeightStep;
-        if (zoomedLaneSpan() && geometry.zoomedLaneTrack == geometry.selection.track)
-            geometry.resizeZoomedLane(geometry.zoomHeight + step);
-        else
+        const int direction = id == AppCommands::GrowTracks ? 1 : -1;
+        if (zoomedLaneSpan() && geometry.zoomedLaneTrack == geometry.selection.track) {
+            geometry.resizeZoomedLane(geometry.zoomHeight + direction * kHeightStep);
+            break;
+        }
+        const int step = direction * 17;
+        if (geometry.selection.pickedClips.empty()) {
             geometry.wheelHeight(reader(), geometry.selection.track, step);
+        } else {
+            for (const auto &track : reader().tracks())
+                if (geometry.shown(track->id) && std::any_of(track->clips.begin(), track->clips.end(),
+                        [this](const auto &clip) { return clip && geometry.clipSelected(clip->id); }))
+                    geometry.resizeTrack(track->id, geometry.heightFor(track->id) + step);
+        }
         break;
     }
     default:
@@ -2073,7 +2116,12 @@ void ArrangementView::select(int x, int y, bool snapToGrid, SelectionPurpose pur
         const auto at = geometry.tick(x);
         // The clip under the mouse is hit where it is; the insert marker snaps (§6.10).
         const auto *c = purpose == SelectionPurpose::InsertMarker ? nullptr : geometry.hit(*t, at);
-        const auto tick = snapToGrid ? geometry.snap(at, false) : at;
+        auto tick = snapToGrid ? geometry.snap(at, false) : at;
+        if (snapToGrid && purpose == SelectionPurpose::InsertMarker) {
+            const auto next = geometry.snap(at, true);
+            if (next - at < at - tick)
+                tick = next;
+        }
         if (purpose == SelectionPurpose::ContextMenu) {
             auto &sel = geometry.selection;
             if (c != nullptr && geometry.clipSelected(c->id)) {
@@ -2159,15 +2207,20 @@ bool ArrangementView::selectAll() {
     sel.toTrack = last == first ? 0 : last;
     sel.clip = clips == 1 ? only : 0;
     sel.pickedClips.clear();
-    sel.start = from;
-    sel.end = to;
-    sel.insert = from;
+    sel.start = geometry.grid.snap ? geometry.snap(from, false) : from;
+    sel.end = geometry.grid.snap ? geometry.snap(to, true) : to;
+    sel.insert = sel.start;
     sel.marked = true;
     locate();
     changed();
     return true;
 }
 bool ArrangementView::selectLoop() {
+    // A brace just moved is in the current snapshot before the next frame presents it.
+    const auto current = root.current();
+    return selectTimeRange(loopOf(current ? current->transport : reader().transport()));
+}
+bool ArrangementView::selectTimeRange(LoopRange loop) {
     canvas.clearAutomationSelection();
     std::int64_t first = 0, last = 0;
     for (const auto row : geometry.rows(reader())) {
@@ -2177,9 +2230,6 @@ bool ArrangementView::selectLoop() {
             first = row.track->id;
         last = row.track->id;
     }
-    // From the CURRENT cell (ADR-0201): a brace just moved is there before the next frame presents it.
-    const auto current = root.current();
-    const auto loop = loopOf(current ? current->transport : reader().transport());
     auto &sel = geometry.selection;
     sel.track = first;
     sel.toTrack = last == first ? 0 : last;
@@ -2227,7 +2277,7 @@ bool ArrangementView::insertTakeLane(std::int64_t track) {
         return false;
     try {
         auto &store = root.editStore();
-        auto request = createTakeLane(store, RowIds(store.db()).next("lanes"), track, "Take");
+        auto request = createTakeLane(store, RowIds(store.db()).next("lanes"), track);
         request.label = "Insert Take Lane";
         if (!root.submitEdits({std::move(request)}))
             return false;
@@ -5218,7 +5268,7 @@ bool TrackHeaderList::commitRename() {
     const auto text = renamedTrackName(*t, editor.getText().toStdString());
     if (t->name == text)
         return true;
-    return view.root.submitEdit("track.rename", {{"id", id}, {"name", text}}, "Rename Track");
+    return view.root.submitEdit("track.rename", {{"id", id}, {"name", text}}, "Change \"Track Name\"");
 }
 void TrackHeaderList::endRename() {
     renaming_ = 0;
@@ -8721,7 +8771,7 @@ bool ArrangementCanvas::commitClipRename() {
     for (const auto &t : now->tracks)
         for (const auto &c : t->clips)
             if (c->id == id)
-                return c->name == text || view.root.submitEdit("clip.setName", {{"id", id}, {"name", text}}, "Rename Clip");
+                return c->name == text || view.root.submitEdit("clip.setName", {{"id", id}, {"name", text}}, "Change Value");
     return false; // gone while it was being renamed
 }
 void ArrangementCanvas::endClipRename() {
@@ -10648,17 +10698,14 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         toggleOnUp_ = 0;
         // Ctrl held (Option on the Mac) makes the drag a copy, the originals staying, as Live's and
         // the Note Editor's; it can be pressed or let go during the drag.
-#if JUCE_MAC
-        copying_ = e.mods.isAltDown();
-#else
-        copying_ = e.mods.isCtrlDown();
-#endif
+        copying_ = e.mods.testFlags(clipCopyModifier);
         // Several selected clips move together: in time, and across tracks each by the same rows
         // when every one lands on a track that can take it; else they stay on the last rows that
         // could.
         const bool several = !view.geometry.selection.pickedClips.empty();
-        movingToNewTrack_ = !several && inEmptyTrackArea(e.getPosition());
-        if (const auto *over = view.geometry.trackAt(view.reader(), e.y); over != nullptr && !several) {
+        const auto *over = view.geometry.trackAt(view.reader(), e.y);
+        movingToNewTrack_ = !several && (inEmptyTrackArea(e.getPosition()) || moveOntoReturn(over));
+        if (over != nullptr && !several) {
             if (const auto *source = view.reader().findTrack(movingSource_);
                 source != nullptr && over->id != movingTrack_ && view.root.takesContent(over->id, isMidiTrack(*source)))
                 movingTrack_ = over->id;
@@ -10917,6 +10964,19 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         view.changed(); // Clear the destination outline even if the range stayed where it was.
         return;
     }
+    const auto *dropTrack = moving_ != 0 && getLocalBounds().contains(e.getPosition())
+        ? view.geometry.trackAt(view.reader(), e.y) : nullptr;
+    if (dropTrack && dropTrack->kind == "return")
+        copying_ = e.mods.testFlags(clipCopyModifier);
+    const bool returnMove = clipMoveStarted_ && moveOntoReturn(dropTrack);
+    if (dropTrack && ((dropTrack->kind == "return" && !returnMove) ||
+                      (dropTrack->kind == "group" && view.root.state().foldedGroups.contains(dropTrack->id)))) {
+        // A refused drop restores the original position and track before the gesture ends.
+        movingTo_ = movingFrom_;
+        movingTrack_ = movingSource_;
+        movingAcross_.clear();
+        movingToNewTrack_ = copying_ = false;
+    }
     if (moving_ != 0 && !view.geometry.selection.pickedClips.empty()) {
         // Several selected clips: one drag moves them all by the same offset, one undo step; a
         // press without a drag selects the clip pressed alone.
@@ -10976,14 +11036,14 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         moving_ = 0;
         // One drag, one undo step (§6.7), in time and to another track at once; the selection
         // follows the clip, or its copy when Ctrl copied it (the original staying).
-        if (newTrack && inEmptyTrackArea(e.getPosition())) {
+        if (returnMove || (newTrack && inEmptyTrackArea(e.getPosition()))) {
             if (!view.root.dropClipOnNewTrack(movingSource_, clip, to, copy)) {
                 repaint();
                 return;
             }
         } else if (to != from || across) {
             if (!copy) {
-                if (view.root.placeClips({{clip, track, to}}, "Move Clip"))
+                if (view.root.placeClips({{clip, track, to}}, "Drop Clip(s)"))
                     selectPlacedClips(clip);
             } else if (const auto copies = view.root.copyClips({{clip, track, to}}, "Copy Clip"); !copies.empty()) {
                 view.geometry.selection.clip = copies.front();
@@ -11245,6 +11305,12 @@ bool ArrangementCanvas::editMaterialSelection(bool deactivate) {
         view.changed();
     }
     return true;
+}
+bool ArrangementCanvas::moveOntoReturn(const engine::TrackNode *target) const {
+    if (!target || target->kind != "return" || copying_ || !view.geometry.selection.pickedClips.empty())
+        return false;
+    const auto *source = view.reader().findTrack(movingSource_);
+    return source && source->kind == "audio";
 }
 bool ArrangementCanvas::inEmptyTrackArea(juce::Point<int> point) const {
     if (!getLocalBounds().contains(point))
@@ -12157,7 +12223,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         }
         for (auto &clip : clips)
             clip.position += delta;
-        if (view.root.placeClips(clips, "Move Clips")) {
+        if (view.root.placeClips(clips, "Nudge Clip(s)")) {
             selectPlacedClips(sel.clip);
             view.changed();
             announce(view.root.selectionText());
@@ -12172,7 +12238,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
                 if (c->id == sel.clip) {
                     const auto id = c->id, from = c->posTicks;
                     const auto target = geo.nextGridLine(from, forward);
-                    if (target != from && view.root.placeClips({{id, sel.track, target}}, "Move Clip")) {
+                    if (target != from && view.root.placeClips({{id, sel.track, target}}, "Nudge Clip(s)")) {
                         selectPlacedClips(id);
                         view.changed();
                         announce(view.root.selectionText());
@@ -12281,6 +12347,19 @@ void ArrangementCanvas::setDropPreview(DropPreview next) {
     repaint(dropPreview_.bounds);
     dropPreview_ = next;
     repaint(dropPreview_.bounds);
+    view.root.status.repaint();
+}
+juce::String ArrangementCanvas::dropStatusText() const {
+    if (!dropPreviewShown() || dropPreview_.files == 0) return {};
+    if (multiFilePreview()) {
+#if JUCE_MAC
+        return "Hold [Cmd] to drop clips into separate tracks.";
+#else
+        return "Hold [Ctrl] to drop clips into separate tracks.";
+#endif
+    }
+    const auto at = barPosition(dropPreview_.tick, view.reader().meters());
+    return "Insert Position: " + juce::String(at.bar) + "." + juce::String(at.beat) + "." + juce::String(at.sixteenth);
 }
 std::pair<const engine::TrackNode *, juce::Rectangle<int>> ArrangementCanvas::dropLane(int y) const {
     const auto &geo = view.geometry;
@@ -12317,28 +12396,28 @@ void ArrangementCanvas::fileDragMove(const juce::StringArray &files, int x, int 
         const auto [track, lane] = dropLane(y);
         if (!track || view.root.takesContent(track->id, true)) {
             const int left = static_cast<int>(view.geometry.drawableX(tick));
-            setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds())});
+            setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds()), false, files.size(), tick});
             return;
         }
     }
-    previewSampleDrop(y, tick, files.size() - midiFiles, false);
+    previewSampleDrop(y, tick, files.size(), false, midiFiles);
 }
-void ArrangementCanvas::previewSampleDrop(int y, std::int64_t tick, int files, bool existingTrackOnly) {
+void ArrangementCanvas::previewSampleDrop(int y, std::int64_t tick, int files, bool existingTrackOnly, int midiFiles) {
     const auto [track, lane] = dropLane(y);
-    if (files <= 0 || !view.reader().get() || (existingTrackOnly && !track)) {
+    if (files <= midiFiles || !view.reader().get() || (existingTrackOnly && !track)) {
         clearDropPreview();
         return;
     }
     // SC-567: on a lane, an empty MIDI track takes the files by becoming an audio track.
     if (track && track->kind != "audio" && (existingTrackOnly || !view.root.takesContent(track->id, false))) {
-        if (files == 1 && view.root.loadSampleInstrument && view.root.sampleInstrumentTarget(track->id))
+        if (files - midiFiles == 1 && view.root.loadSampleInstrument && view.root.sampleInstrumentTarget(track->id))
             setDropPreview({lane, true});
         else
             clearDropPreview();
         return;
     }
     const int left = static_cast<int>(view.geometry.drawableX(tick));
-    setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds())});
+    setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds()), false, files, tick});
 }
 void ArrangementCanvas::previewDeviceDrop(int y, bool existingTrackOnly) {
     const auto [track, lane] = dropLane(y);

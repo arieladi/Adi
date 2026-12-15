@@ -57,14 +57,28 @@ void run() {
     const bool opened=engine.open(latency,error);check(opened,"Shifter top-level patch opens");if(!opened)return;
     std::ifstream f(std::string(ADI_SHIFTER_PATCH_DIR)+"/Shifter.pd");std::stringstream text;text<<f.rdbuf();
     const auto declarations=device::parsePdDeclarations(text.str());check(declarations.problems.empty(),"Shifter parameter declarations valid");
+    const auto decl=[&](int id)->const device::PdParamDecl*{for(const auto& d:declarations.params)if(d.id==id)return &d;return nullptr;};
+    check(decl(2)&&decl(2)->min==-24&&decl(2)->max==24&&decl(2)->def==0,"Shifter.pd Coarse declared -24..+24");
+    check(decl(3)&&decl(3)->min==-50&&decl(3)->max==50&&decl(3)->def==0,"Shifter.pd Fine declared -50..+50");
+    check(decl(9)&&decl(9)->min==1&&decl(9)->max==1000&&decl(9)->unit=="ms"&&decl(9)->curve==device::PdCurve::Log,"Shifter.pd unsynced Delay declared 1..1000 ms log");
     engine.prepare(48000,64);engine.bindParameters(declarations);engine.requestLatencyReport();
-    check(latency.latencySamples()==0,"Pitch reports no latency, as Live 12.4 (DV-06)");
-    check(engine.sendParameter(1,1),"Mode parameter routes to external");
-    check(engine.sendParameter(2,1),"Coarse parameter routes to external");
+    check(latency.latencySamples()==1920,"Pitch reports half-Window latency at default 80 ms (ADR-0283 d13)");
     std::array<float,64> l{},r{},ol{},orr{};std::array<const float*,2> in{l.data(),r.data()};std::array<float*,2> out{ol.data(),orr.data()};
     engine::NodeIo io;io.in=in.data();io.out=out.data();io.channels=2;io.frames=64;
     std::size_t position=0;
     auto block=[&]{for(std::size_t i=0;i<64;++i){l[i]=static_cast<float>(0.4*std::sin(2*std::numbers::pi*7000*static_cast<double>(position++)/48000));r[i]=l[i];}engine.process(io);};
+    check(engine.sendParameter(6,10),"send Window 10 ms");block();
+    check(latency.latencySamples()==240,"changing Window to 10 ms updates Pitch latency to 240");
+    check(engine.sendParameter(6,350),"send Window 350 ms");block();
+    check(latency.latencySamples()==8400,"changing Window to 350 ms updates Pitch latency to 8400");
+    check(engine.sendParameter(6,80),"restore Window 80 ms");block();
+    check(latency.latencySamples()==1920,"restoring Window to 80 ms restores latency to 1920");
+    check(engine.sendParameter(1,1),"Mode parameter routes to external");
+    // In Freq mode, +1000 Hz on the curved +/-5 kHz Coarse scale: 24 * ln(1 + 1000/10) / ln(501).
+    const float freqCoarse1k=static_cast<float>(24.0*std::log(101.0)/std::log(501.0));
+    check(engine.sendParameter(2,freqCoarse1k),"Coarse parameter routes to external");
+    block();
+    check(latency.latencySamples()==0,"Freq mode reports zero latency");
     for(int i=0;i<750;++i)block();
     std::vector<float> audio(96000);bool stereo=true;float stereoError=0;
     allocations=0;countAllocations=true;
@@ -77,11 +91,13 @@ void run() {
     std::printf("METRIC LibPd Shifter peak %.9f far %.12f\n",peak,floor);
     wav(audio);
     check(engine.sendParameter(1,0) && engine.sendParameter(2,12),"select Pitch +12 semitones through host parameters");
+    block();
+    check(latency.latencySamples()==1920,"returning to Pitch mode restores half-Window latency");
     for(int i=0;i<750;++i)block();
     allocations=0;countAllocations=true;
     for(std::size_t i=0;i<audio.size();i+=64){block();std::copy(ol.begin(),ol.end(),audio.begin()+static_cast<std::ptrdiff_t>(i));}
     countAllocations=false;
-    check(allocations==0,"Pitch FFT through LibPdEngine has zero C/CRT/C++ allocations");
+    check(allocations==0,"Pitch through LibPdEngine has zero C/CRT/C++ allocations");
     check(bin(audio,1234)<1e-6,"Pitch far bin checked first");
     check(bin(audio,14000)>0.01,"Pitch raises 7 kHz by an octave through real patch");
 

@@ -217,6 +217,7 @@ void liveSections(std::vector<Setting>& r) {
         {"record.warpDetectTempoChanges", "Warp/Fades"},
         {"record.warpInsertFrom", "Warp/Fades"},
         {"record.startPlaybackWithRecord", "Launch"},
+        {"record.startPlaybackWithTapTempo", "Launch"},
         // Licenses & Updates (ADR-0203 d11: Privacy is a group of it)
         {"privacy.diagnosticLog", "Privacy"},
         {"privacy.crashReports", "Privacy"},
@@ -441,8 +442,8 @@ void catalogueSettings(std::vector<Setting>& r) {
                        {16, 24, 32}, 24));
     r.push_back(choice("export.dither", ex, "Dither",
                        "The dither the export dialog starts with when the depth is below 32-bit. "
-                       "New exports start with no dither (SC-469).",
-                       {"none", "triangular", "rectangular", "pow-r1", "pow-r2", "pow-r3"}, "none"));
+                       "New exports start with triangular dither.",
+                       {"none", "triangular", "rectangular", "pow-r1", "pow-r2", "pow-r3"}, "triangular"));
     r.push_back(make("export.nameTemplate", Type::Text, ex, "File name template",
                      "How exported files are named; {project} and {track} are filled in.",
                      "{project} - {track}"));
@@ -532,6 +533,8 @@ void catalogueSettings(std::vector<Setting>& r) {
                        {"none", "1/32", "1/16", "1/8", "1/4", "1/2", "1 bar"}, "1/16"));
     r.push_back(make("record.startPlaybackWithRecord", Type::Bool, "Record, Warp & Launch", "Start Playback with Record",
                      "Pressing Record also starts playback.", true));
+    r.push_back(make("record.startPlaybackWithTapTempo", Type::Bool, "Record, Warp & Launch", "Start Playback with Tap Tempo",
+                     "Tapping one bar of beats starts playback on the next beat.", false));
     r.push_back(choice("record.shortSampleMode", "Record, Warp & Launch", "Loop/Warp Short Samples",
                        "Live's four choices for a short sample: Unwarped One Shot, Warped One Shot, "
                        "Warped Loop, or Auto (Live's classifier). Nothing runs on drop: every drop "
@@ -871,10 +874,10 @@ std::vector<Setting> build() {
     r.push_back(ranged("window.zoom", Type::Table, "Display & Input", "Zoom Display",
                        "Live's Zoom Display, kept per window and per display (ADR-0129 d3; ADR-0203 "
                        "d11): each window zooms itself with Ctrl/Cmd + and -, and this table is "
-                       "where the result lives, 1 = 100 %, Live's 50 % to 200 %. A row is "
+                       "where the result lives, 1 = 100 %, from 50 % to 500 % in 1 % steps. A row is "
                        "\"<window>@<display>\", the display named by its geometry and DPI as the "
                        "floating windows name theirs (N4).",
-                       Value::object(), 0.5, 2.0));
+                       Value::object(), 0.5, 5.0));
     r.push_back(choice("lookfeel.knobMode", "Display & Input", "Knob drag mode",
                        "How a knob follows the mouse. Vertical is Live's (R-09).",
                        {"vertical", "horizontal", "rotary"}, "vertical", true));
@@ -903,6 +906,8 @@ std::vector<Setting> build() {
                        "automatic switching; a driver that grants less still runs and is shown "
                        "as granted (ADR-0145 d5). Default 512 (ADR-0203).",
                        {64, 128, 256, 512, 1024, 2048, 4096}, 512));
+    r.push_back(make("audio.warnOnCurrentCpuOverload", Type::Bool, "", "Warn on Current CPU Overload",
+                     "Show the CPU meter's warning while audio processing exceeds the buffer deadline.", false));
     r.push_back(choice(kGraphWorkersKey, "", "Graph workers",
                        "Auto enables workers for device buffers of 1024 samples or more. "
                        "Off keeps graph processing serial (ADR-0248 d6).",

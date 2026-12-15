@@ -99,12 +99,46 @@ void run() {
     text << f.rdbuf();
     const auto declarations = device::parsePdDeclarations(text.str());
     check(declarations.problems.empty(), "Redux parameter declarations valid");
+    const auto decl = [&](int id) -> const device::PdParamDecl * {
+        for (const auto &d : declarations.params)
+            if (d.id == id) return &d;
+        return nullptr;
+    };
+    check(decl(1) && decl(1)->min == 20 && decl(1)->max == 41000 && decl(1)->def == 41000 &&
+              decl(1)->curve == device::PdCurve::Log,
+          "Redux.pd Rate runs 20 Hz..40 kHz + Off (41000) log, default Off");
+    check(decl(3) && decl(3)->min == 1 && decl(3)->max == 17 && decl(3)->def == 17,
+          "Redux.pd Bits runs 1..16 + Off (17), default Off");
     engine.prepare(48000, 64);
     engine.bindParameters(declarations);
     engine.requestLatencyReport();
-    check(latency.latencySamples() == 0, "Redux reports zero intrinsic latency");
+    check(latency.latencySamples() == 5, "Redux reports 5-sample downsampler pipeline latency");
+    // Silence with DC Shift off (default mid-tread) at 1 bit must output exact zero through real Redux.pd;
+    // DC Shift on (mid-rise) holds +0.5 without a zero-gate snap.
+    {
+        std::array<float, 64> zl{}, zr{}, zol{}, zorr{};
+        std::array<const float *, 2> zin{zl.data(), zr.data()};
+        std::array<float *, 2> zout{zol.data(), zorr.data()};
+        engine::NodeIo zio;
+        zio.in = zin.data(); zio.out = zout.data(); zio.channels = 2; zio.frames = 64;
+        engine.sendParameter(1, 41000);
+        engine.sendParameter(3, 1);
+        engine.sendParameter(8, 0);
+        float peakOff = 0;
+        for (int b = 0; b < 8; ++b) {
+            engine.process(zio);
+            for (std::size_t i = 0; i < 64; ++i) peakOff = std::max({peakOff, std::abs(zol[i]), std::abs(zorr[i])});
+        }
+        check(peakOff == 0.f, "Redux.pd DC Shift off on silence at 1 bit produces zero DC");
+        engine.sendParameter(8, 1);
+        for (int b = 0; b < 8; ++b)
+            engine.process(zio);
+        check(std::abs(zol[63] - 0.5f) < 1e-4f && std::abs(zorr[63] - 0.5f) < 1e-4f,
+              "Redux.pd DC Shift on silence at 1 bit holds mid-rise +0.5");
+        engine.sendParameter(8, 0);
+    }
     check(engine.sendParameter(1, 8000), "Rate parameter routes to external");
-    check(engine.sendParameter(3, 24), "Bits parameter routes to external");
+    check(engine.sendParameter(3, 17), "Bits Off routes to external");
     std::array<float, 64> l{}, r{}, ol{}, orr{};
     std::array<const float *, 2> in{l.data(), r.data()};
     std::array<float *, 2> out{ol.data(), orr.data()};

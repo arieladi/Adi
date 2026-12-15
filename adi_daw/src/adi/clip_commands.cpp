@@ -1851,7 +1851,7 @@ PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane
         options.policy.automationFollowsClips = false;
         options.policy.edgeFades = edgeFades;
         return prepareRangePlacement(store,copy,selection.tracks,begin,options,false,
-                                     "Copy Take to Main Lane",&clock);
+                                     "Copy Selection to Main Lane",&clock);
     } catch (const std::exception& error) {
         PreparedEdit refused;
         refused.error = error.what();

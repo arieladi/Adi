@@ -9,10 +9,10 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/blob.hpp"
 #include "adi/builtin_catalog.hpp"
-#include "juce/builtin_values.hpp"
 #include "adi/engine/param_automation.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/store.hpp"
+#include "juce/builtin_values.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -455,8 +455,8 @@ struct OldParameter {
     bool stepped = false;
 };
 
-// A v1 song as written before the range change. The recorder observes the
-// actual event stream, including values interpolated between breakpoints.
+// A v1 song as written before a built-in parameter range change. The recorder
+// observes the actual event stream, including values interpolated between breakpoints.
 void checkReopenedBuiltin(const std::string& name, std::initializer_list<OldParameter> parameters,
                           int expectedVersion = 1) {
     const auto uid = "org.adidaw.builtin." + name;
@@ -479,6 +479,10 @@ void checkReopenedBuiltin(const std::string& name, std::initializer_list<OldPara
         map.bind(3, old.first);
         map.bind(4, old.last);
         map.exec();
+        SQLite::Statement saved(p.store->db(), "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(1,?,?)");
+        saved.bind(1, std::to_string(old.id));
+        saved.bind(2, old.first);
+        saved.exec();
         if (old.stepped) {
             device::ParamDescriptor menu;
             menu.id = std::to_string(old.id);
@@ -501,12 +505,42 @@ void checkReopenedBuiltin(const std::string& name, std::initializer_list<OldPara
         slice.exec();
         break;
     }
+    const auto normalized = [&](const OldParameter& old, double position) {
+        const auto& target = declarations.params.at(static_cast<std::size_t>(old.id - 1));
+        const double real = target.curve == device::PdCurve::Log
+            ? old.low * std::pow(old.high / old.low, position)
+            : old.low + position * (old.high - old.low);
+        return device::builtin_values::normalized(target, real);
+    };
+    // Last minor before fade metadata. Older minor opened read-only must apply
+    // range migration only in TEMP on this connection.
+    p.store->db().exec("PRAGMA user_version=1023");
     p.store.reset();
     StoreError readError{};
     p.store = Store::open(p.temp.path() / "p.adi", readError, true);
     check(p.store && p.store->db().execAndGet("SELECT version FROM plugin_refs").getInt() == expectedVersion &&
           p.store->db().execAndGet("SELECT version FROM main.plugin_refs").getInt() == 1,
-          name + " read-only open leaves the file unchanged");
+          name + " read-only open migrates in TEMP and leaves the file unchanged");
+    if (p.store) {
+        for (const auto& old : parameters) {
+            const auto expected = [&](double position) { return normalized(old, position); };
+            SQLite::Statement roParam(p.store->db(), "SELECT t.normalized_value,m.normalized_value FROM plugin_params t"
+                                      " JOIN main.plugin_params m USING(device_id,param_id) WHERE t.device_id=1 AND t.param_id=?");
+            roParam.bind(1, std::to_string(old.id));
+            check(roParam.executeStep() && std::abs(roParam.getColumn(0).getDouble() - expected(old.first)) < 1.e-8 &&
+                  roParam.getColumn(1).getDouble() == old.first, name + " read-only open migrates plugin_params only in TEMP");
+            SQLite::Statement roMap(p.store->db(), "SELECT range_min, range_max FROM macro_mappings WHERE id=?");
+            roMap.bind(1, old.id);
+            check(roMap.executeStep() && std::abs(roMap.getColumn(0).getDouble() - expected(old.first)) < 1.e-8 &&
+                  std::abs(roMap.getColumn(1).getDouble() - expected(old.last)) < 1.e-8,
+                  name + " read-only older-minor open migrates macro_mappings in TEMP");
+        }
+    }
+    p.store.reset();
+    {
+        SQLite::Database file((p.temp.path() / "p.adi").string(), SQLite::OPEN_READWRITE);
+        file.exec("PRAGMA user_version=" + std::to_string(kUserVersion));
+    }
     for (int pass = 0; pass < 2; ++pass) {
         p.store.reset();
         StoreError error{};
@@ -516,10 +550,7 @@ void checkReopenedBuiltin(const std::string& name, std::initializer_list<OldPara
     p.load();
     p.play(512);
     for (const auto& old : parameters) {
-        const auto& target = declarations.params.at(static_cast<std::size_t>(old.id - 1));
-        const auto expected = [&](double position) {
-            return device::builtin_values::normalized(target, old.low + position * (old.high - old.low));
-        };
+        const auto expected = [&](double position) { return normalized(old, position); };
         int count = 0;
         bool same = true;
         for (const auto& event : p.rec->seen) {
@@ -531,6 +562,10 @@ void checkReopenedBuiltin(const std::string& name, std::initializer_list<OldPara
         }
         const auto label = name + " parameter " + std::to_string(old.id);
         check(same && count >= (old.stepped ? 2 : 3), label + " plays its original curve after two opens");
+        SQLite::Statement saved(p.store->db(), "SELECT normalized_value FROM plugin_params WHERE device_id=1 AND param_id=?");
+        saved.bind(1, std::to_string(old.id));
+        check(saved.executeStep() && std::abs(saved.getColumn(0).getDouble() - expected(old.first)) < 1.e-8,
+              label + " keeps the saved plugin_params value after two opens");
         SQLite::Statement mapping(p.store->db(), "SELECT range_min, range_max, inverted FROM macro_mappings WHERE id=?");
         mapping.bind(1, old.id);
         check(mapping.executeStep() && std::abs(mapping.getColumn(0).getDouble() - expected(old.first)) < 1.e-8 &&
@@ -832,9 +867,16 @@ int main() {
         testBinding();
         checkReopenedBuiltin("utility", {{11, -120, 35, .5, .9}});
         testThroughTheGraph();
+        checkReopenedBuiltin("vocoder", {{12, 0, 4, .25, 1., true}, {25, -60, 0, .15, 1.}}, 2);
+        checkReopenedBuiltin("overdrive", {{1, 50, 12000, .2, 1.}, {2, .1, 6, .15, 1.}}, 2);
+        checkReopenedBuiltin("echo", {{13, -24, 24, .2, 1.}, {15, 0, 95, .15, 1.}, {24, .01, 20, .25, 1.}}, 2);
+        checkReopenedBuiltin("phaser-flanger", {{2, 1., 8., .5, 1.}}, 2);
         testLegacySteppedDeviceLanes();
+        checkReopenedBuiltin("eq-eight", {{4, -15, 15, .15, .85}});
         testDeviceActivator();
         testOverrideAndReenable();
+        checkReopenedBuiltin("resonators", {{8, 0, 72, .25, 1., true}, {9, -100, 100, .25, .75},
+                                              {28, 0, 200, .1, .95}}, 2);
         testNamedAndPlaceholders();
         testRepublishedUnderTheCallback();
         testNonCanonicalLegacyOverrideAndDuplicate();

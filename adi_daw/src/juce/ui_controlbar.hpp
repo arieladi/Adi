@@ -9,6 +9,7 @@
 #include <string>
 namespace adi::ui {
 class AdiRootComponent;
+std::int64_t adjustedPosition(std::int64_t tick, const std::vector<textproj::Meter> &meters, int part, int steps);
 // One item of Live's control bar: a field with text, or a glyph, flat as Live's.
 class BarItem : public juce::Button {
   public:
@@ -52,19 +53,22 @@ class BarItem : public juce::Button {
     Glyph glyph;
     bool boxed, dropdown;
     bool workspaceSegment = false;
+    bool pausedFollow = false;
     // Live's automation LED in a field's upper left corner (manual 6.5: the time signature fields
     // show one "when the Arrangement contains time signature changes").
     bool automationLed = false;
     bool overloadLed = false;
+    void setCountInPulse(bool counting, bool downbeat);
 
   private:
     bool ring_ = false;
+    bool countIn_ = false, pulse_ = false;
     bool dropdownPress_ = false;
 };
 // A numeric field keeps its typed entry and lets the digits be adjusted independently.
 class BarValue final : public ValueSlider {
   public:
-    BarValue(const juce::String &text, char separator, int parts);
+    BarValue(const juce::String &text, char separator, int parts, bool wholeBpmDrag = false);
     bool keyPressed(const juce::KeyPress &) override;
     void mouseDown(const juce::MouseEvent &) override;
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
@@ -100,13 +104,14 @@ class TransportBar final : public juce::Component {
     void resized() override;
     // Refreshes the live fields: the tempo, the position, the transport's state.
     void refresh();
+    void refreshFollow();
     juce::PopupMenu metronomeMenu() const;
     struct CpuLoad {
         float current, average;
         bool missedDeadline = false, deviceReset = false;
     };
     // The application supplies a sample at its message-thread timer rate.
-    void setCpuLoad(std::optional<CpuLoad>);
+    void setCpuLoad(std::optional<CpuLoad>, bool audioEngineOn = true);
     std::function<void(juce::PopupMenu)> onCpuMenu;
     // Navigate's Control Bar (§41.4.1.1): the focus returns to the control that last had it.
     void focus();
@@ -134,7 +139,7 @@ class TransportBar final : public juce::Component {
         BarValue *field_ = nullptr;
         juce::String initial_;
     } fieldEditor;
-    BarValue tempo{"120.00", '.', 2}, signature{"4 / 4", '/', 2}, position{"1.  1.  1", '.', 3},
+    BarValue tempo{"120.00", '.', 2, true}, signature{"4 / 4", '/', 2}, position{"1.  1.  1", '.', 3},
         loopStart{"1.  1.  1", '.', 3}, loopLength{"4.  0.  0", '.', 3};
     BarItem link{"Link"}, tap{"Tap"},
         nudgeDown{{}, BarItem::Glyph::NudgeDown}, nudgeUp{{}, BarItem::Glyph::NudgeUp},
@@ -172,6 +177,7 @@ class TransportBar final : public juce::Component {
     CpuMode cpuMode_ = CpuMode::Average;
     std::optional<CpuLoad> cpuLoad_;
     int shownCpuPercent_ = -1;
+    bool audioEngineOn_ = false;
     void refreshCpuMeter();
     void setCpuOverload(bool);
     juce::PopupMenu cpuMenu();

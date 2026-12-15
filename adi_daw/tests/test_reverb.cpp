@@ -93,6 +93,57 @@ void decay() {
 void plain(R& r) {
     for (auto p : {R::LowCutOn, R::SpinOn, R::ChorusOn, R::HighShelfOn}) r.set(p, 0);
 }
+void liveSound() {
+    R r;
+    plain(r);
+    r.set(R::Mix, 100);
+    r.set(R::Stereo, 120);
+    r.set(R::Predelay, 0);
+    r.set(R::Diffuse, -120);
+    std::vector<float> x(48000), z(x.size()), l(x.size()), right(x.size());
+    x[0] = 1;
+    r.prepare(48000);
+    r.process(x.data(), z.data(), l.data(), right.data(), x.size());
+    check(l[0] > right[0] && energy(right) == 0, "left input keeps its position in early reflections");
+    r.prepare(48000);
+    r.process(z.data(), x.data(), l.data(), right.data(), x.size());
+    check(right[0] > l[0] && energy(l) == 0, "right input keeps its position in early reflections");
+    r.set(R::Reflect, -120);
+    r.prepare(48000);
+    check(energy(render(r,x)) == 0, "both wet level floors are exact silence");
+    check(R::ranges[R::Scale].low == .1 && R::ranges[R::Scale].high == 8 &&
+          R::ranges[R::Size].low == .22 && R::ranges[R::Size].high == 500, "Live Scale and Size limits");
+    r.set(R::Diffuse, 0);
+    r.set(R::Decay, 60);
+    r.prepare(8000);
+    std::vector<float> impulse(480000);
+    impulse[0] = 1;
+    const auto seconds = rt60(render(r, impulse), 8000);
+    std::printf("METRIC long decay %.3f s\n", seconds);
+    check(std::abs(seconds-60) < 3, "60 second decay reaches the tank");
+    r.set(R::Decay, 1.2);
+    const auto tail = [&](double density) {
+        r.set(R::Density, density);
+        r.prepare(48000);
+        return render(r,x);
+    };
+    check(tail(40) != tail(40.5), "fractional Density changes the tank independently of Quality");
+    r.set(R::LowCutOn,1);
+    r.set(R::HighCutOn,1);
+    r.set(R::Freq, 1000);
+    r.set(R::Width, 1);
+    r.set(R::Reflect,0);
+    r.set(R::Diffuse,-120);
+    const auto response = [&](double hz) {
+        for (std::size_t i=0; i<x.size(); ++i)
+            x[i]=static_cast<float>(std::sin(2*std::numbers::pi*hz*static_cast<double>(i)/48000));
+        r.prepare(48000);
+        return energy(render(r,x),24000);
+    };
+    const auto centre = response(1000);
+    check(centre > 100 && response(100) < centre*.01 && response(10000) < centre*.01,
+          "one-octave input band-pass rejects signals on both sides of Freq");
+}
 void controls() {
     std::vector<float> in(96000);
     in[0] = 1;
@@ -118,9 +169,9 @@ void controls() {
     check(l == right, "zero Stereo folds wet image to mono");
     for (int density = 0; density < 3; ++density) {
         r.prepare(48000);
-        r.set(R::Density, density);
+        r.set(R::Quality, density);
         auto tail = render(r, in);
-        check(energy(tail, 4800) > 1e-5, "every Density has a late tail");
+        check(energy(tail, 4800) > 1e-5, "every Quality has a late tail");
     }
     r.prepare(48000);
     r.set(R::Reflect, -60);
@@ -178,7 +229,8 @@ void freezeAndFilters() {
     auto unfiltered = render(r, input);
     r.prepare(48000);
     r.set(R::HighCutOn, 1);
-    r.set(R::HighCut, 1000);
+    r.set(R::Freq, 500);
+    r.set(R::Width, 2);
     auto filtered = render(r, input);
     check(energy(filtered) < energy(unfiltered) * 0.03,
           "input high cut rejects high frequency before wet paths");
@@ -277,7 +329,16 @@ void parameterChangeConsistency() {
         check(l == refL && rr == refR, "LiveReverb stays bit-identical across block sizes and mid-stream parameter changes");
     }
 }
+#include "control_sweep.hpp"
 int main() {
+    adi::test::sweepControls<R>("Reverb.pd", [](R& d, R::Param p, std::size_t& warm, std::size_t& watch) {
+        warm = 36000;
+        watch = 18000;
+        if (p == R::Freq || p == R::Width) d.set(R::HighCutOn, 1);
+        if (p == R::Flat || p == R::Cut) d.set(R::Freeze, 1);
+        if (p == R::LowShelfFreq || p == R::LowShelfDecay) d.set(R::LowShelfOn, 1);
+    }, check);
+    liveSound();
     liveDefault();
     liveDefaultControls();
     decay();

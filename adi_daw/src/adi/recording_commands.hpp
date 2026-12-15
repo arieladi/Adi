@@ -211,8 +211,8 @@ private:
 /// Unknown extents refuse reuse, not the recording. New fallback lanes form a
 /// chronological group above existing lanes, whose relative order is retained. The
 /// last partial pass replaces only its captured interval; earlier audible
-/// material outside that interval survives. Capture names each new lane and
-/// each unnamed pass by its ordinal. Comp edges stay unfaded by default.
+/// material outside that interval survives. New lanes are named Lane and
+/// unnamed passes take the track name. Comp edges stay unfaded by default.
 /// Raw take lanes keep their original playback. One source is imported per unique
 /// captured content, and all passes commit atomically with one Undo per pass.
 /// Does not write project rows during preparation. Existing lane identities,
@@ -225,7 +225,9 @@ private:
     std::span<const std::optional<Payload>> selectionsBefore={},std::span<const MidiLoopOverdubPass> midi={},bool edgeFades=false);
 /// Add each pass to one destination per track. Takes on a track share their
 /// candidate clip, timeline start and length. Notes and controls use that common
-/// start and have already been closed and quantized within their recorded pass.
+/// start and have already been closed and quantized within their recorded pass;
+/// a note held across the loop end keeps its whole held length, except in a longer
+/// existing clip, where it still ends at the loop end.
 /// Each pass with changes across all tracks is one Undo step.
 [[nodiscard]] RecordingEdit prepareMidiLoopOverdub(Store&,std::span<const MidiLoopOverdubPass>,double sampleRate);
 /// Owner preparation for a new MIDI loop recording. Creates a real take lane

@@ -239,6 +239,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - Take lanes come right after the basics, with swipe comping on day one. ADR-0258 d14, ADR-0269 d4. State: in work (takes chain); PLAN still shows CT-01 to CT-05 at M6.
 - Marks of keep, maybe and skip on takes wait for the instruments-from-material goal. ADR-0269 d6. State: deferred (DF-W69).
 - A Rec-Q switch on each MIDI track; quantizing is its own Undo step. ADR-0132 d8. State: planned (SC-227).
+- Record Quantization offers Live's nine choices, with the 1/8 and 1/16 triplets and "with triplets", in Rec-Q and the Settings default (still 1/16); the menu in Live's words, the track header in its short labels; a "with triplets" choice moves a note to the nearest straight or triplet line its take allows, a tie to the later line, through one helper for linear takes and loop passes; the triplet part is a table of its own staged under 1.32, and an older build records on the straight grid. ADR-0286 d1 to d8 (the format is the lead's call, his to strike). State: planned (SC-562).
 - Capture: MIDI is always listening; audio keeps a ring per armed or monitored input, 30 seconds by default and up to 600 by its setting. ADR-0132 d9, ADR-0125 R-19, ADR-0254 d15. State: built (MIDI capture); planned (CT-06).
 - Keep Monitoring Latency in recorded audio, as Live. ADR-0132 d10. State: planned (MX-09).
 - A delay-compensation threshold when recording, off by default as Live, 10 ms when on; with it, Live's Reduced Latency When Monitoring. ADR-0125 R-12, ADR-0203 d4, d21. State: planned (SC-08).
@@ -377,6 +378,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - The vocoder is Live's one Vocoder and the frequency shifter is a mode of Shifter, both native devices. ADR-0062, ADR-0169 d4, ADR-0203 d8. State: built.
 - A native grid-locked volume shaper. ADR-0062. State: planned (DEV-31).
 - Polarity is in Utility, as Live's; the sub-sample fine nudge is an addition at P2, outside Utility, arriving with Audio Alignment. ADR-0062 d5, ADR-0169 d4, ADR-0203 d4, d8. State: built (polarity); planned (TM-WT-08) for the nudge.
+- Utility's Channel Mode runs Left, Stereo, Right, Swap, as Live's, with the switch points unchanged; in Left and Right, Width and Mid/Side are greyed and keep their values, with Mono, Bass Mono and the unused phase button; a song's old Utility ref keeps the old order, and a new ref writes an essential marker so older builds refuse the song rather than play it wrongly; one marker rule for every built-in parameter version is owed. ADR-0287 d1 to d7 (amends ADR-0169's Utility row; the format is the lead's call, his to strike). State: planned (SC-607); deferred (DF-E129, DF-E130, DF-E131).
 - The limiter detects sample peak and never exceeds its ceiling; the EQ's signs and RMSC's clamp are fixed. ADR-0096 d2 to d4. State: built.
 - The limiter's auto-release is not built: ADR-0096 records it only as a gap of the original goal; Live's Limiter comes as a DEV-22 device. ADR-0096, ADR-0249 d7. State: planned (DEV-22).
 - A simple DJ Filter device, a clone of a DJ controller's filter knob, beside Auto Filter; its curves come from Mixxx's filter, and it shares the EQ's filter cores and is a pure bypass at centre. ADR-0187 d3, ADR-0188 d8, ADR-0203 d8, ADR-0204 d1. State: planned (DEV-22).
@@ -494,10 +496,12 @@ backlog; ADR-0064's six rules above apply to every item.
 ## Mixer and routing
 
 - A Volume or send automation lane has a floor: a line from its bottom point is straight and heard as drawn; breakpoints are Live's round dots; Live's automation look is the target. ADR-0281 d2 to d4 (the lead's ruling, his to strike). State: built (d2, d3); planned (SC-513 to SC-519).
+- The red automation mark is Live's and goes where Live draws it: top left of a knob's ring square, top left corner of buttons, boxes, choosers and numbers, on the tip of the Session mixer's volume handle; SC-557's keeping of the sheet's upper right is struck. ADR-0289 d1 to d4 (the lead's reading under ADR-0281 d4, his to strike). State: planned (SC-554, SC-557, SC-558, SC-656, SC-663, one batch).
 
 - Every track has volume, pan, mute and solo, with Live's pan law by default and 5 ms ramps. ADR-0163 d1 to d4. State: built; the readings against Live deferred (AWAITING row 5).
 - A group is a folder and a bus at once, routed automatically, and the user can override it. ADR-0044 d1 to d4, ADR-0065. State: built.
 - Returns and sends as Live's; ADI adds sends into any track and a pan on a send. ADR-0203 d3 (replaces ADR-0067 and ADR-0072). State: built (taps); planned (MX-05 to MX-08).
+- A track on Ext. Out: a stored channel the device lacks is kept, greyed and silent, not remapped, its meter blue; its sends still feed the returns; an export of Main leaves it out and is not refused; Configure... opens Settings > Audio; grouping keeps it; a mono out is (left + right) x 0.5 to one channel; the first pick starts on the first enabled stereo pair; stored in schema 1.31 with the marker renamed `audio_io`, mono refs refused until SC-615. ADR-0288 d1 to d10, carrying ADR-0283 d11 (No Output removed). State: planned (SC-628; SC-615 for mono).
 - A return may live inside a group, summed before the group's devices. ADR-0245 d9, ADR-0265 d4. State: built.
 - A send may tap Pre FX, Post FX or Post Mixer. ADR-0245 d10. State: built.
 - A new song has no return tracks. ADR-0265 d3. State: built.
