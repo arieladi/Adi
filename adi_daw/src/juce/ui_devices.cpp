@@ -4092,7 +4092,7 @@ bool DeviceChainStrip::action(const std::string &op, Payload p) {
 bool DeviceChainStrip::setEnabledExpected(const DevicePanelData &expected, bool enabled) {
     const auto safe = SafePointer<DeviceChainStrip>(this);
     const auto id = expected.id;
-    const bool removeNative = expected.enabled && !expected.plugin && mix::functionForUid(expected.uid);
+    const bool removeNative = !enabled && expected.enabled && !expected.plugin && mix::functionForUid(expected.uid);
     // Retain the click's operation and identity before revalidation can
     // replace the publication or destroy its panel.
     DevicePanelData identity;

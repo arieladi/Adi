@@ -37047,6 +37047,61 @@ void steppedDeviceAutomation(AppCommands &commands, const std::filesystem::path 
     check(add("8", .59, 2. / 3., true), "typed chooser values write the nearest of four normalized states with Hold");
 }
 
+void nativeActivatorReset(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ProjectDocument::open(dir / "native-reset.adi", true, device::withBuiltinDevices(), error);
+    if (!doc || !doc->addMixFunction(mix::Function::Limiter, 2)) {
+        check(false, "SC-555: insert a native Limiter");
+        return;
+    }
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(),
+                          doc->sessionState(), "native-reset");
+    root.afterEdit = [&] { doc->synchronise(); };
+    root.devices.publication = [&] { return doc->parameterFeed().current(); };
+    root.devices.submit = [&](const std::string &op, Payload p) { return doc->deviceAction(op, std::move(p)); };
+    doc->tick(0);
+    const auto feed = root.devices.publication();
+    if (!feed || feed->empty()) {
+        check(false, "SC-555: the Limiter publishes its Device Activator");
+        return;
+    }
+    const auto target = deviceActivatorTarget(feed->front());
+    root.showAutomation(2, target);
+    check(root.addAutomationPoint(2, 0, 0.), "SC-555: automate the native function off");
+    doc->prepare(48000, 64);
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    doc->process(io);
+    doc->tick(1); // The first callback may publish new latency and replace the graph.
+    doc->process(io);
+    doc->tick(2);
+    const auto played = root.devices.publication();
+    if (!played || played->empty() || !played->front().enabled || played->front().enabledNow()) {
+        check(false, "SC-555: saved On, playing Off");
+        return;
+    }
+    DevicePanelView panel(root.devices, played->front());
+    auto menu = panel.commands();
+    for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+        const auto &item = it.getItem();
+        if (item.text == "Return to Default" && item.action && item.isEnabled) {
+            item.action();
+            doc->process(io);
+            doc->tick(3);
+            const auto reset = root.devices.publication();
+            check(reset && reset->size() == 1 && reset->front().id == target.ownerId &&
+                      reset->front().enabledNow() && doc->session().automationOverridden(),
+                  "SC-555: Return to Default enables the automated native Limiter without removing it");
+            return;
+        }
+    }
+    check(false, "SC-555: native Device Activator offers Return to Default");
+}
+
 void automationDeviceActivator(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     constexpr std::int64_t track = 1, device = 3;
@@ -48718,6 +48773,7 @@ int main(int argc, char **argv) {
     trace("automationChooserPersistence", [&] { automationChooserPersistence(commands, temp.path()); });
     trace("automationChooserControls", [&] { automationChooserControls(commands, temp.path()); });
     trace("steppedDeviceAutomation", [&] { steppedDeviceAutomation(commands, temp.path()); });
+    trace("nativeActivatorReset", [&] { nativeActivatorReset(commands, temp.path()); });
     trace("automationDeviceActivator", [&] { automationDeviceActivator(commands, temp.path()); });
     trace("automationAdditionalLanes", [&] { automationAdditionalLanes(commands, temp.path()); });
     trace("groupAutomation", [&] { groupAutomation(commands, temp.path()); });
