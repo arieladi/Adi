@@ -210,10 +210,22 @@ void wire() {
     check(midi && midi->header.time == 3 && midi->data[0] == 0xb3 && midi->data[1] == 7 &&
               midi->data[2] == 16,
           "CLAP MIDI control uses segment-relative time and the declared channel");
-    event.paramId = 128;
+    event.paramId = controllers::kChannelPressure;
+    const auto pressure = controllerAddress(15, controllers::kChannelPressure);
+    check(controllerChannel(pressure) == 15 && controllerNumber(pressure) == controllers::kChannelPressure &&
+              pressure != controllerAddress(15, controllers::kPitchBend) && pressure < kControllerAddressCount,
+          "SC-596: channel pressure occupies its own playback address through channel 16");
+    caps.pressureParam[3] = 1235;
+    router.configure(ExpressionRoute::NoteExpression, caps);
     output.clear();
     router.route(&event, 1, 16, output);
-    check(output.size() == 0, "ordinary CC number cannot turn into a pitch-bend pseudo-controller");
+    check(output.size() == 1 && output.begin()->ctrl == kCtrlAfterTouch && output.begin()->paramId == 1235 &&
+              output.begin()->channel == 3 && output.begin()->word == 16,
+          "SC-596: channel pressure uses the host pressure mapping outside the CC array");
+    event.paramId = 130;
+    output.clear();
+    router.route(&event, 1, 16, output);
+    check(output.size() == 0, "addresses above channel pressure and pitch bend are refused");
 }
 struct Silence : Node {
     int delay = 0;

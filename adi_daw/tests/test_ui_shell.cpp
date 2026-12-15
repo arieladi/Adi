@@ -15117,6 +15117,24 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
               editor.lane()->points.size() == 1 && editor.lane()->points.front().value == .5,
           "drawing at the center of the Pitch Bend envelope stores exact neutral");
 
+    check(editor.chooseController(15, 128) && !editor.lane(), "SC-596: choose Channel Pressure on channel 16");
+    const auto pressurePoint = editor.pointPosition({0, beat, .75});
+    editor.mouseDown(pressAt(editor, pressurePoint));
+    editor.mouseUp(pressAt(editor, pressurePoint));
+    root.frame();
+    check(editor.lane() && editor.lane()->channel == 15 && editor.lane()->controller == 128 &&
+              editor.lane()->points.size() == 1 && std::abs(editor.lane()->points.front().value - .75) < .01,
+          "SC-596: draw channel pressure separately from pitch bend and CC");
+    const auto movedPressure = editor.pointPosition({0, 2 * beat, .25});
+    editor.mouseDown(pressAt(editor, pressurePoint));
+    editor.mouseDrag(dragAt(editor, pressurePoint, movedPressure));
+    editor.mouseUp(pressAt(editor, movedPressure));
+    root.frame();
+    check(editor.lane() && editor.lane()->points.size() == 1 &&
+              std::abs(editor.lane()->points.front().timeTicks - 2 * beat) <= beat / 1000 &&
+              std::abs(editor.lane()->points.front().value - .25) < .01,
+          "SC-596: drag an existing pressure breakpoint in time and value");
+
     allocations = 0;
     audit = true;
     root.frame();

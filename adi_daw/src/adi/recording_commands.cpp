@@ -515,10 +515,10 @@ Payload recordedMidiImage(Store& store, const MidiLinearTake& take, clip_edit::C
         }
         if (!children.contains("event_streams"))
             children["event_streams"] = Payload::array();
-        const bool pitch = lane.controller == controllers::kPitchBend;
         children["event_streams"].push_back(edit::defaultRow(store.db(), "event_streams", {
             {"id", allocated.next("event_streams")}, {"clip_id", take.clip}, {"channel", lane.channel},
-            {"stream_kind", pitch ? "pitchbend" : "cc"}, {"controller", pitch ? Payload(nullptr) : Payload(lane.controller)},
+            {"stream_kind", controllers::streamKind(lane.controller)},
+            {"controller", controllers::validCc(lane.controller) ? Payload(lane.controller) : Payload(nullptr)},
             {"data", binary(writeStream<AutomationPoint>(FourCC::Controller, points, 1, StreamFlags::SortedByTime))},
         }));
     }
