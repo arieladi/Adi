@@ -42,8 +42,7 @@ class MixerMenuButton final : public controls::PrimaryMouseControl<juce::TextBut
     std::function<void()> onMenu;
     void mouseDown(const juce::MouseEvent &) override;
 };
-// Live's peak level (manual 18.1): the highest peak since the last click, in dB, red once
-// it has clipped. A click resets it.
+// Highest peak in dB since playback started or the field was clicked. Overloads read in orange.
 class PeakHold final : public juce::Button {
   public:
     PeakHold();
@@ -121,6 +120,7 @@ class MixerStrip final : public juce::Component,
     };
     DelaySlider delay;
     void setDelayTooltip(const juce::String &tip);
+    juce::String statusTextFor(const juce::Component *) const;
     // Cue Volume on Main in both views. One transport op at release or when typed, outside undo.
     ValueSlider cueVolume;
     enum class RoutingChooser { MidiFrom, MidiChannel, MidiTo, AudioTo, MainOut, CueOut };
@@ -169,6 +169,7 @@ class MixerStrip final : public juce::Component,
     // Where the track plays to, as its output chooser shows it: Main's outputs (1/2), Main, its
     // group ("Group"), or No Output.
     juce::String outputLabel() const;
+    juce::String infoTitleAt(const juce::Component *, juce::Point<int>) const;
     // Main's strip in the Mixer View: each return's Pre/Post switch in its Sends section, as Live's.
     const std::vector<std::unique_ptr<juce::TextButton>> &returnSwitches() const noexcept { return returnSwitches_; }
     // One send per return, the returns in the arrangement's order (ADR-0203 d3): Live's value
@@ -379,7 +380,7 @@ class MixerPanel final : public juce::Component {
     // A vertical strip's width, Live 11's 93 and its rule, and the height from which it
     // shows ticks every 6 dB and a numeric volume field (Live: drag the mixer's top edge
     // up for them).
-    static constexpr int kStripWidth = 95, kTallHeight = 260;
+    static constexpr int kStripWidth = 95, kTallHeight = 260, kVolumeFieldHeight = 342;
     // The track controls' columns, Live 11's at 100 %: In/Out with the dark rules
     // either side, the mixer with its meter, the strip down the right-hand edge.
     static constexpr int kInOutWidth = 78, kControlsWidth = 116, kRightStrip = 27;
@@ -403,6 +404,7 @@ class MixerPanel final : public juce::Component {
     // Find every bound strip's meter again: when the session has gained strips (the audio device
     // attached; a refresh does the same for each strip shown).
     void resolveMeters();
+    void resetPeakLevels();
     // Move Focus to Mixer (§42.16): the Track Activator of the track's strip, else of the
     // first strip shown. False when no strip is shown.
     bool focusTrack(std::int64_t track);

@@ -46,6 +46,7 @@
 #include "adi/transport_settings.hpp"
 #include "adi/auto_fades.hpp"
 #include "adi/marker_ops.hpp"
+#include "adi/midi_output_route.hpp"
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "adi/track_recording.hpp"
@@ -114,6 +115,8 @@ constexpr ScalarSpec kScalars[] = {
      "input", FieldType::Text, EngineImpact::GraphRebuild, false},
     {"track.setTimeBase", "Switch a track between musical and linear time",
      "tracks", "id", "time_base", "base", FieldType::Int, EngineImpact::Snapshot, false},
+    {"track.setKind", "Turn an empty audio track into a MIDI track, or back", "tracks", "id", "kind", "kind",
+     FieldType::Text, EngineImpact::GraphRebuild, false},
     {"track.setColor", "Recolour a track", "tracks", "id", "color", "color",
      FieldType::Int, EngineImpact::None, false},
     {"track.setLocked", "Lock or unlock a track", "tracks", "id", "locked",
@@ -209,10 +212,50 @@ bool otherMainOutput(SQLite::Database& db, std::int64_t track, std::int64_t rout
     return other.executeStep();
 }
 
+// SC-567 (ADR-0283 d2): Live turns an empty audio track into a MIDI track, and an empty MIDI one
+// into an audio track, when content of the other kind lands on it. Undo and Redo restore any of the
+// three kinds exactly; a new submission makes only those two changes, and only on a track holding no
+// clip (in any lane or slot) and no device (a chain left by a deleted device holds nothing).
+void checkKindChange(const OpContext& c, const Payload& p) {
+    const auto& kind = p.at("kind").get_ref<const std::string&>();
+    const auto id = p.at("id").get<std::int64_t>();
+    SQLite::Statement row(c.db, "SELECT kind, EXISTS(SELECT 1 FROM clips WHERE track_id=?1) OR EXISTS(SELECT 1 "
+                                "FROM devices JOIN device_chains ON device_chains.id=devices.chain_id "
+                                "WHERE device_chains.track_id=?1), input_ref FROM tracks WHERE id=?1");
+    row.bind(1, id);
+    if (!row.executeStep()) throw std::runtime_error("no such track");
+    const auto old = row.getColumn(0).getString();
+    const auto plays = [](std::string_view k) { return k == "audio" || k == "midi" || k == "instrument"; };
+    if (!plays(old) || !plays(kind)) throw std::runtime_error("only an audio, MIDI or instrument track changes kind");
+    if (c.replay) return;
+    if ((old == "audio") == (kind == "audio") || kind == "instrument")
+        throw std::runtime_error("an audio track becomes a MIDI track, and a MIDI track an audio track");
+    if (row.getColumn(1).getInt() != 0) throw std::runtime_error("a track that holds clips or devices keeps its kind");
+    // What the old kind routed would be invalid on the new one, so it goes first, in the same batch:
+    // the input, an audio track's Audio From, a MIDI track's MIDI To.
+    bool routed = !row.getColumn(2).isNull();
+    if (old == "audio" && c.db.tableExists("track_inputs")) {
+        SQLite::Statement audioFrom(c.db, "SELECT 1 FROM track_inputs WHERE track_id=?");
+        audioFrom.bind(1, id);
+        routed = routed || audioFrom.executeStep();
+    }
+    SQLite::Statement midiTo(c.db, "SELECT channel_map FROM routing WHERE src_kind='track' AND src_id=? AND "
+                                   "dst_kind='hw_out' AND dst_id=0 AND kind='main' AND channel_map IS NOT NULL");
+    midiTo.bind(1, id);
+    while (old != "audio" && !routed && midiTo.executeStep()) {
+        const auto channels = midiTo.getColumn(0);
+        routed = rows::decodeMidiOutput({static_cast<const std::byte*>(channels.getBlob()),
+                                         static_cast<std::size_t>(channels.getBytes())}).has_value();
+    }
+    if (routed) throw std::runtime_error("clear the track's input and its Audio From or MIDI To before it changes kind");
+}
+
 template <std::size_t I>
 bool scalarApply(OpContext& c, const Payload& p, std::string& err) {
     constexpr auto& S = kScalars[I];
     try {
+        if constexpr (std::string_view(S.op) == "track.setKind")
+            checkKindChange(c, p);
         if constexpr (std::string_view(S.op) == "routing.setEnabled") {
             if (!c.replay && p.at("enabled").get<bool>()) {
                 const auto id = detail::signedInteger(p.at("id"));
@@ -1353,7 +1396,7 @@ bool transportMetronomeOptions(OpContext &c, const Payload &p, std::string &erro
     }
     const auto options = readTransportSettings(c.store).metronomeOptions;
     const auto sound = p.value("sound", static_cast<std::int64_t>(options.sound));
-    if (sound < 0 || sound > static_cast<std::int64_t>(MetronomeSound::Bell)) {
+    if (sound < 0 || sound > static_cast<std::int64_t>(MetronomeSound::Click)) {
         error = "Choose a supported metronome sound";
         return false;
     }
@@ -1362,8 +1405,16 @@ bool transportMetronomeOptions(OpContext &c, const Payload &p, std::string &erro
         error = "Metronome level must be between -70 and +12 dB";
         return false;
     }
+    auto previous = options.rhythm;
+    if (const auto eighth = p.find("eighthNotes"); eighth != p.end())
+        previous = eighth->get<bool>() ? MetronomeRhythm::Eighth : MetronomeRhythm::Auto;
+    const auto rhythm = p.value("rhythm", static_cast<std::int64_t>(previous));
+    if (rhythm < 0 || rhythm > static_cast<std::int64_t>(MetronomeRhythm::SixteenthTriplet)) {
+        error = "Choose a supported metronome rhythm";
+        return false;
+    }
     const Payload value{{"recordingOnly", p.value("recordingOnly", options.recordingOnly)},
-                        {"eighthNotes", p.value("eighthNotes", options.eighthNotes)},
+                        {"rhythm", rhythm}, {"eighthNotes", rhythm == static_cast<int>(MetronomeRhythm::Eighth)},
                         {"sound", sound},
                         {"levelDb", levelDb}};
     SQLite::Statement set(
@@ -1612,6 +1663,7 @@ constexpr Field kFTransportSeek[] = {{"pos", FieldType::Int, true}};
 constexpr Field kFTransportFlag[] = {{"on", FieldType::Bool, true}};
 constexpr Field kFMetronomeOptions[] = {{"recordingOnly", FieldType::Bool, false},
                                         {"eighthNotes", FieldType::Bool, false},
+                                        {"rhythm", FieldType::Int, false},
                                         {"sound", FieldType::Int, false},
                                         {"levelDb", FieldType::Real, false}};
 constexpr Field kFMetronomeLevel[] = {{"levelDb", FieldType::Real, true}};

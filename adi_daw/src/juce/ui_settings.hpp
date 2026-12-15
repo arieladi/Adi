@@ -81,6 +81,28 @@ class SettingsPageList final : public juce::Component {
     SettingsPanel &panel_;
     int scroll_ = 0;
 };
+// SC-651: Live 12's busy wheel beside Cancel on the Plug-Ins page while the plug-ins are scanned; it
+// turns only while it shows, its window's closing and opening included.
+class SettingsSpinner final : public juce::Component, private juce::Timer {
+  public:
+    void paint(juce::Graphics &) override;
+    bool turning() const { return isTimerRunning(); }
+
+  private:
+    void timerCallback() override;
+    void follow();
+    struct Watch final : juce::ComponentMovementWatcher {
+        explicit Watch(SettingsSpinner &s) : ComponentMovementWatcher(&s), spinner(s) {}
+        using ComponentMovementWatcher::componentMovedOrResized;
+        using ComponentMovementWatcher::componentVisibilityChanged;
+        void componentMovedOrResized(bool, bool) override {}
+        void componentPeerChanged() override { spinner.follow(); }
+        void componentVisibilityChanged() override { spinner.follow(); }
+        SettingsSpinner &spinner;
+    };
+    Watch watch_{*this};
+    int step_ = 0;
+};
 // Live's Settings window (ADR-0203 d11, Master Reference V.1): the page chooser on the
 // left and one page at a time, values as switches, choosers and value boxes; REAPER's Find
 // box above; the hovered setting's help in a line at the foot; every change applied and
@@ -123,6 +145,7 @@ class SettingsPanel final : public juce::Component, private juce::ComponentListe
     juce::TextEditor search;
     SettingsPageList pageList{*this};
     juce::TextButton defaults{"Restore Defaults"};
+    juce::TextButton restoreWarnings{"Restore \"Don't Show Again\" Warnings"};
     // SC-162: Restore Defaults asks first, for it cannot be undone. The button calls `onAskRestoreDefaults`
     // with the page and the reset to run on yes, when set (the tests' seam); otherwise it shows the question.
     std::function<void(const std::string &page, std::function<void()> restore)> onAskRestoreDefaults;
@@ -133,6 +156,12 @@ class SettingsPanel final : public juce::Component, private juce::ComponentListe
     juce::TextButton rescanPlugins{"Rescan"};
     // Returns why the scan did not start; empty when it runs.
     std::function<std::string()> onRescanPlugins;
+    // SC-651: while a scan runs, Cancel and a spinner stand in Rescan's place and the Plug-Ins controls are
+    // greyed, as Live 12's; Cancel calls `onCancelPluginScan`. The application says when a scan runs.
+    juce::TextButton cancelPluginScan{"Cancel"};
+    SettingsSpinner pluginScanSpinner;
+    std::function<void()> onCancelPluginScan;
+    void setPluginScanning(bool scanning);
     // The Tempo & MIDI page's MIDI Ports table (SRF-05), where the application has ports to list: made
     // the first time the page shows, at the page's head, in place of the `midi.ports` record's row.
     std::function<std::unique_ptr<juce::Component>()> midiPorts;
@@ -151,6 +180,9 @@ class SettingsPanel final : public juce::Component, private juce::ComponentListe
     friend class SettingRow;
     void choosePath(const settings::Setting &);
     void layoutRows();
+    // Rescan or Cancel with the spinner, Restore Defaults, and the Plug-Ins rows, for the scan and `onPage`.
+    void showPluginScan(bool onPage);
+    bool pluginScanning_ = false;
     std::vector<std::string> pageNames_;
     std::string page_;
     juce::String help_;
@@ -174,22 +206,19 @@ class SettingsPanel final : public juce::Component, private juce::ComponentListe
 // Esc or its close button (R-01).
 class SettingsWindow final : public juce::DocumentWindow {
   public:
-    SettingsWindow(settings::AppSettings &, std::function<std::unique_ptr<juce::Component>()> audioDevices);
+    SettingsWindow(settings::AppSettings &, std::function<std::unique_ptr<juce::Component>()> audioDevices,
+                   juce::Component *owner = nullptr);
     ~SettingsWindow() override;
     void closeButtonPressed() override;
-    void moved() override;
     void resized() override;
     void parentSizeChanged() override;
     // WTS-01: a test launch's Settings window shows without taking the foreground; set before it shows.
     bool quiet = false;
     void visibilityChanged() override;
     SettingsPanel &panel() noexcept { return *panel_; }
-    // Where it stands, kept in window.places after each move (WIN-02); full screen once it first shows,
-    // when it was.
-    PlaceWatch place;
-    bool fullScreenOwed = false;
-
   private:
+    PlaceWatch place;
+    SafePointer<juce::Component> owner_;
     SettingsPanel *panel_ = nullptr;
 };
 } // namespace adi::ui

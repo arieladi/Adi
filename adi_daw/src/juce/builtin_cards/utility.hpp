@@ -30,7 +30,7 @@ inline std::string_view resolve(std::string_view id, const DevicePanelData &data
     return id;
 }
 
-inline bool enabled(std::string_view id, const DevicePanelData &data, const Selection &) noexcept {
+inline bool enabled(std::string_view id, const DevicePanelData &data, const Selection &selection) noexcept {
     const bool mono = value(data, "7") >= .5;
     std::string_view channel;
     if (const auto *item = record(data, "3")) {
@@ -42,7 +42,8 @@ inline bool enabled(std::string_view id, const DevicePanelData &data, const Sele
         }
     }
     const bool singleInput = channel == "Left" || channel == "Right";
-    if (id == "width-or-mid-side") return !mono && !singleInput;
+    const auto parameter = resolve(id, data, selection);
+    if (id == "width-or-mid-side" || parameter == "4" || parameter == "6") return !mono && !singleInput;
     if (id == "5") return !singleInput;
     if (id == "8" || id == "9" || id == "10") return !mono;
     return true;

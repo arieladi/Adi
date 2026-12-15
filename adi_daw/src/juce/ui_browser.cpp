@@ -1572,6 +1572,8 @@ void BrowserPanel::setPluginScan(const PluginScan &scan) {
     if (countOnly) {
         pluginScan_.candidates = scan.candidates;
         pluginScan_.completed = scan.completed;
+        pluginScan_.format = scan.format;
+        pluginScan_.current = scan.current;
     } else {
         pluginScan_ = scan;
     }
@@ -1588,7 +1590,7 @@ void BrowserPanel::setPluginScan(const PluginScan &scan) {
     // The Status Bar says the scan's start and its end while Plug-Ins shows; a count arriving between
     // them only redraws the list's line.
     if (!hotSwap_ && (began || ended))
-        root_.say(pluginScanStatus(pluginScan_));
+        root_.say(pluginScanStatusLine(pluginScan_));
 }
 bool BrowserPanel::loadPluginEntry(const PluginEntry &p, std::int64_t track, std::optional<std::int64_t> before) {
     if (!root_.loadPlugin) {
@@ -1604,7 +1606,9 @@ bool BrowserPanel::loadPluginEntry(const PluginEntry &p, std::int64_t track, std
     // N58: with the kind unknown, a MIDI track takes an instrument and an audio track takes an effect.
     // Copy the reference first: the load can refill the list this row points into.
     const bool midi = target && (target->kind == "midi" || target->kind == "instrument");
-    return root_.loadPlugin(pluginReference(p, midi), track, before, p.kind == PluginEntry::Kind::Unknown);
+    const auto ref = pluginReference(p, midi);
+    const bool guessed = p.kind == PluginEntry::Kind::Unknown;
+    return root_.loadDeviceWithStatus(p.name, [&] { return root_.loadPlugin(ref, track, before, guessed); });
 }
 bool BrowserPanel::loadHotSwap(const Row &row) {
     if (!row.heading.isEmpty())
@@ -2273,8 +2277,8 @@ void BrowserPanel::choose(int i) {
         } else if (plugIns) {
             if (!scanPlugins)
                 root_.say("Plug-ins list in the application, from its plug-in scan.");
-            else
-                root_.say(pluginScanStatus(pluginScan_));
+            else // the Status Bar's own line (SC-651), so the scan's line goes on naming the plug-in
+                root_.say(pluginScanStatusLine(pluginScan_));
         } else if (library && !ready_)
             root_.say("The library is still being indexed; its samples list when it is done.");
         else if (library && rows_.empty()) {

@@ -17,7 +17,8 @@ class Overdrive {
 
   private:
     struct Lane {
-        double z1 = 0, z2 = 0, tone = 0, inputPower = 0, outputPower = 0, dcIn = 0, dcOut = 0;
+        std::array<double, 2> bandpass{}, oldBand{};
+        double tone = 0, inputPower = 0, outputPower = 0, dcIn = 0, dcOut = 0;
         // Each history is written twice (at i and i + size), newest first, so a
         // filter reads it contiguously without wrapping.
         std::array<double, 2 * kPhases> band{};
@@ -27,6 +28,8 @@ class Overdrive {
     };
     std::array<Lane, 2> lane_{};
     std::array<double, Count> target_{1000, 3, 50, 50, 50, 100}, p_ = target_;
+    int bandFade_ = 0, bandLength_ = 1;
+    double previousFrequency_ = 0, previousWidth_ = 0;
     double rate_ = 48000, smooth_ = 0, envelope_ = 0, dc_ = 0;
 };
 } // namespace adi::dsp

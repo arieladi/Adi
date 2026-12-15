@@ -268,19 +268,6 @@ bool hasStemAudio(const engine::TrackNode &track, const rows::Model &model) {
         return device.isRack && device.rackKind != "midi_effect";
     });
 }
-// Live's Undo History window (manual 5.4.2; A5): the main window's list in a window of its own,
-// which closing hides. The list stays the root's; the window only shows it.
-class UndoHistoryWindow final : public juce::DocumentWindow {
-  public:
-    explicit UndoHistoryWindow(UndoHistoryPanel &panel)
-        : juce::DocumentWindow("Undo History", look::frame, juce::DocumentWindow::closeButton) {
-        setUsingNativeTitleBar(true);
-        setContentNonOwned(&panel, false);
-        setResizable(true, false);
-        centreWithSize(320, 420);
-    }
-    void closeButtonPressed() override { setVisible(false); }
-};
 class CopyHistoryChoice final : public juce::FilePreviewComponent {
   public:
     CopyHistoryChoice() {
@@ -1587,6 +1574,8 @@ class AdiApplication final : public juce::JUCEApplication,
     void startPluginCatalogue() {
         catalogue_ = std::make_unique<PluginCatalogueService>(discoveryPort());
         catalogue_->onChange = [this] {
+            if (catalogue_ && settingsWindow_)
+                settingsWindow_->panel().setPluginScanning(catalogue_->running()); // SC-651
             if (!root_ || !catalogue_)
                 return;
             const auto &state = catalogue_->state();
@@ -1638,7 +1627,12 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         p.progress = [this] {
             const auto progress = loader_.discoveryProgress();
-            return DiscoveryProgressRead{progress.job, progress.hasCandidateTotal, progress.completed, progress.total};
+            DiscoveryProgressRead seen{progress.job, progress.hasCandidateTotal, progress.completed, progress.total};
+            if (!progress.current.empty()) { // SC-651: the file probed now, named in the Status Bar
+                seen.format = progress.phase == device::DiscoveryPhase::Clap ? "CLAP" : "VST3";
+                seen.name = progress.current;
+            }
+            return seen;
         };
         p.adopt = [this](std::uint64_t job) -> std::optional<DiscoveryEnd> {
             const auto result = loader_.adoptDiscovery(job);
@@ -3128,6 +3122,10 @@ class AdiApplication final : public juce::JUCEApplication,
                 job = document_->materialBatchJob(files, track, pos, separate, choices, commands_->recordingDefaults(), now);
                 job.defaultsIndex = appdata::libraryIndexFile();
                 job.batch.placementPolicy = edit_plan::capturePolicy(*settings_);
+                if (choices.warp) {
+                    const auto policy = library::sampleWarpPolicyFromSettings(settings_->stored());
+                    for (auto &item : job.batch.imports) item.shortSamplePolicy = policy;
+                }
             } catch (const std::exception &error) {
                 done(0, 0, error.what());
                 return true;
@@ -3956,6 +3954,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (diagnosticLog_)
             diagnosticLog_->write("Saved project as", file.getFileName().toStdString());
         window_->setName("ADI - " + file.getFileNameWithoutExtension());
+        root_->undoHistory.projectSavedAs(file.getFileName().toStdString());
         // As a Save As that succeeded: nothing to say unless a plug-in's state could not be read.
         if (const auto &warning = document_->pluginStateWarning(); !warning.empty())
             root_->say(withWarning("Project saved.", warning));
@@ -4073,6 +4072,7 @@ class AdiApplication final : public juce::JUCEApplication,
             if (diagnosticLog_)
                 diagnosticLog_->write("Saved project as", projectSave_->file.getFileName().toStdString());
             window_->setName("ADI - " + projectSave_->file.getFileNameWithoutExtension());
+            root_->undoHistory.projectSavedAs(projectSave_->file.getFileName().toStdString());
             if (saveProgress_)
                 saveProgress_->disableCancel();
         }
@@ -4936,7 +4936,10 @@ class AdiApplication final : public juce::JUCEApplication,
             chooserHistory_ = std::make_unique<CopyHistoryChoice>();
             chooser_ = std::make_unique<juce::FileChooser>(
                 zip ? "Collect and export ADI project as" : "Save a copy of the ADI project as",
-                zip ? current.withFileExtension("zip") : current, zip ? "*.zip" : "*.adi",
+                // Live suggests "<name> Copy" beside the song (SC-667), so Enter makes the copy.
+                zip ? current.withFileExtension("zip")
+                    : current.getSiblingFile(current.getFileNameWithoutExtension() + " Copy.adi"),
+                zip ? "*.zip" : "*.adi",
                 false, false, window_.get());
             const auto generation = installGeneration_;
             chooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
@@ -4982,10 +4985,8 @@ class AdiApplication final : public juce::JUCEApplication,
         if (id == AppCommands::UndoHistory) {
             if (!root_)
                 return false;
-            if (!historyWindow_)
-                historyWindow_ = std::make_unique<UndoHistoryWindow>(root_->undoHistory);
-            historyWindow_->setVisible(true);
-            historyWindow_->toFront(true);
+            historyWindow_ = &root_->undoHistory;
+            root_->showUndoHistory();
             return true;
         }
         if (id == AppCommands::Settings) {
@@ -5010,11 +5011,16 @@ class AdiApplication final : public juce::JUCEApplication,
                         };
                         return page;
                     };
-                settingsWindow_ = std::make_unique<SettingsWindow>(*settings_, std::move(devices));
+                settingsWindow_ = std::make_unique<SettingsWindow>(*settings_, std::move(devices), window_.get());
                 // A change applies at once: the commands re-read what they keep of the
                 // settings, and every open window follows at its next frame.
                 // Live's Rescan on the Plug-Ins page (DF-W34): a Refresh discovery, in the background.
-                if (catalogue_)
+                if (catalogue_) {
+                    // SC-651: Cancel stops the scan; the page shows it while one runs.
+                    settingsWindow_->panel().onCancelPluginScan = [this] {
+                        if (catalogue_)
+                            catalogue_->cancel();
+                    };
                     settingsWindow_->panel().onRescanPlugins = [this] {
                         if (!catalogue_)
                             return std::string();
@@ -5024,6 +5030,8 @@ class AdiApplication final : public juce::JUCEApplication,
                                    ? std::string()
                                    : pluginScanStatus(catalogue_->state());
                     };
+                    settingsWindow_->panel().setPluginScanning(catalogue_->running());
+                }
                 // Live's MIDI Ports table on the Tempo & MIDI page (SRF-05).
                 if (midiPorts_)
                     settingsWindow_->panel().midiPorts = [this]() -> std::unique_ptr<juce::Component> {
@@ -5060,8 +5068,6 @@ class AdiApplication final : public juce::JUCEApplication,
             // A test launch's Settings window (--smoke-settings) shows without the foreground too (WTS-01).
             settingsWindow_->quiet = testLaunch();
             settingsWindow_->setVisible(true);
-            if (std::exchange(settingsWindow_->fullScreenOwed, false))
-                settingsWindow_->setFullScreen(true);
             if (!settingsWindow_->quiet)
                 settingsWindow_->toFront(true);
             return true;
@@ -5257,10 +5263,11 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto openedUtc = root_->undoHistory.openedUtc;
         const auto openingLabel = root_->undoHistory.rootLabel;
         const bool needsFirstSave = root_->needsFirstSave;
-        const bool historyWasVisible = historyWindow_ && historyWindow_->isVisible();
+        const auto history = historyWindow_.value_or(nullptr);
+        const bool historyWasVisible = history && history->isVisible();
         window_->setEnabled(false);
-        if (historyWindow_)
-            historyWindow_->setEnabled(false);
+        if (history)
+            history->setEnabled(false);
         detachAudio();
         const bool showingSnapshots = root_->undoHistory.snapshotsTab.getToggleState();
         ProjectDocument::HistoryReload result;
@@ -5277,15 +5284,14 @@ class AdiApplication final : public juce::JUCEApplication,
             if (historyWasVisible) {
                 if (showingSnapshots)
                     root_->undoHistory.snapshotsTab.onClick();
-                root_->undoHistory.refresh();
-                historyWindow_ = std::make_unique<UndoHistoryWindow>(root_->undoHistory);
-                historyWindow_->setVisible(true);
+                historyWindow_ = &root_->undoHistory;
+                root_->showUndoHistory();
             }
             root_->say(result.error.empty() ? "Restored project version." : result.error);
         } else if (!result.replayBaseChanged) {
             window_->setEnabled(true);
-            if (historyWindow_)
-                historyWindow_->setEnabled(true);
+            if (history)
+                history->setEnabled(true);
             if (!noAudio_ && !audioEngineOff_)
                 attachAudio();
             root_->undoHistory.refresh();
@@ -5342,7 +5348,7 @@ class AdiApplication final : public juce::JUCEApplication,
                              root_->arrangement.geometry.selection.track != hotSwap_->expected.track ||
                              !root_->devices.validExpected(hotSwap_->expected)))
                 leaveHotSwap();
-            root_->transport.setCpuLoad(live_ ? live_->cpuLoad() : std::nullopt);
+            root_->transport.setCpuLoad(live_ ? live_->cpuLoad() : std::nullopt, !noAudio_ && !audioEngineOff_);
             const auto states = document_->recordStates();
             root_->setRecordStates(states);
             refreshRecordingPreview();
@@ -5584,7 +5590,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::shared_ptr<render::HostDispatch> renderHost_;
     std::future<ExportCompletion> renderDone_;
     std::shared_ptr<std::atomic<bool>> renderAlive_ = std::make_shared<std::atomic<bool>>(true);
-    std::unique_ptr<UndoHistoryWindow> historyWindow_; // shows the main root's list; goes before it
+    std::optional<juce::Component::SafePointer<UndoHistoryPanel>> historyWindow_;
 };
 } // namespace adi::ui
 START_JUCE_APPLICATION(adi::ui::AdiApplication)

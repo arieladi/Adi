@@ -298,7 +298,10 @@ void StackRow::present(const stack::RowGeo &input) {
             ? juce::roundToInt(static_cast<float>(meterHeight) * std::clamp(1.f + std::log10(amplitude) / 3.f, 0.f, 1.f))
             : 0;
     };
-    const std::array<int,2> levels = meter ? std::array{
+    // SC-622: a switched-off group's meter holds what it would give, for the
+    // mixer's grey; its output, which this row shows, is silent.
+    const bool heard = meter != nullptr && !meter->off.load(std::memory_order_relaxed);
+    const std::array<int,2> levels = heard ? std::array{
         pixels(meter->peak.load(std::memory_order_relaxed)), pixels(meter->rms.load(std::memory_order_relaxed))
     } : std::array<int,2>{};
     if (std::exchange(state_->levelPixels, levels) != levels)
@@ -1511,7 +1514,7 @@ void StackTab::endRename(bool commit) {
         const auto *track = current ? current->findTrack(capture->target.row.track) : nullptr;
         // An empty name gives the track its default name back, as Live (walk-A A34).
         if (const auto name = track ? renamedTrackName(*track, text) : std::string(); track && track->name != name)
-            root.submitEdit("track.rename", {{"id", track->id}, {"name", name}}, "Rename Track");
+            root.submitEdit("track.rename", {{"id", track->id}, {"name", name}}, "Change \"Track Name\"");
     }
     endInteraction();
 }

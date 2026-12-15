@@ -53,6 +53,21 @@ double valueAfter(const std::vector<std::pair<std::size_t, float>>& read, const 
     return std::nan("");
 }
 
+void testOverdrive() {
+    const auto after = declare("#N canvas 0 0 100 100 12;\n"
+        "#X obj 0 0 adi.param \\$0 1 50 18500 1000 Hz log Frequency;\n"
+        "#X obj 0 0 adi.param \\$0 2 .1 9 3 oct log Bandwidth;\n");
+    Payload old = {{"uid", "org.adidaw.builtin.overdrive"}, {"params", {{"1", .5}, {"2", 1.}}}};
+    std::vector<std::pair<std::size_t, float>> read;
+    check(bv::read(old, after, read) && std::abs(valueAfter(read, after, 0) - std::sqrt(50. * 12000)) < .001 &&
+              std::abs(valueAfter(read, after, 1) - 6.) < .00001,
+          "legacy positions restore the original Overdrive Hz and octaves");
+    const float positions[] = {1, 1};
+    bv::write(old, after, positions);
+    check(bv::read(old, after, read) && valueAfter(read, after, 0) == 18500 && valueAfter(read, after, 1) == 9,
+          "new Overdrive endpoints survive a save and reload");
+}
+
 void testARangeChangeKeepsTheValue() {
     std::printf("\n[DF-E37 c -- a value saved under one range plays the same under another]\n");
     const auto before = declare(kBefore), after = declare(kAfter);
@@ -106,6 +121,18 @@ void testARangeChangeKeepsTheValue() {
           "a version-1 state with positions only keeps its positions (documented loss)");
 }
 
+void testResonatorsPositions() {
+    const auto resonators = declare("#N canvas 0 0 100 100 12;\n"
+        "#X obj 0 0 adi.param \\$0 8 0 92 48 MIDI int Note;\n"
+        "#X obj 0 0 adi.param \\$0 9 -50 50 0 ct lin Fine1;\n"
+        "#X obj 0 0 adi.param \\$0 28 0 100 100 % lin Width;\n");
+    Payload old = {{"uid", "org.adidaw.builtin.resonators"}, {"params", {{"8", 1.}, {"9", .625}, {"28", .75}}}};
+    std::vector<std::pair<std::size_t, float>> restored;
+    check(resonators.size() == 3 && bv::read(old, resonators, restored) &&
+              valueAfter(restored, resonators, 0) == 72 && valueAfter(restored, resonators, 1) == 25 &&
+              valueAfter(restored, resonators, 2) == 100, "old positions keep C4 and 25 cents, Width clamps to 100");
+}
+
 void testSetParamHonoursRealWhereItIsTrue() {
     std::printf("\n[DF-E37 c -- setParam honours a real value where the engine's real is the true one]\n");
     const auto after = declare(kAfter);
@@ -127,10 +154,32 @@ void testSetParamHonoursRealWhereItIsTrue() {
 }  // namespace
 
 int main() {
+    testOverdrive();
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("adi_builtin_value_tests -- DF-E37 (c)\n");
+    const auto vocoder = declare("#N canvas 0 0 100 100 12;\n"
+        "#X obj 0 0 adi.param \\$0 12 0 9 4 - menu Bands 4 8 12 16 20 24 28 32 36 40;\n"
+        "#X obj 0 0 adi.param \\$0 25 -60 12 0 dB lin Band1;\n");
+    Payload old = {{"uid", "org.adidaw.builtin.vocoder"}, {"params", {{"12", 1.}, {"25", .8}}}};
+    std::vector<std::pair<std::size_t, float>> restored;
+    check(vocoder.size() == 2 && bv::read(old, vocoder, restored) &&
+          valueAfter(restored, vocoder, 0) == 4 && std::abs(valueAfter(restored, vocoder, 1) + 12.) < 1e-5,
+          "old Vocoder positions restore 20 bands and -12 dB");
+    const auto phaser = declare("#N canvas 0 0 100 100 12;\n"
+        "#X obj 0 0 adi.param \\$0 2 1 42 2 - int Notches;\n");
+    {
+        Payload oldHalf = {{"uid", "org.adidaw.builtin.phaser-flanger"}, {"params", {{"2", .5}}}};
+        Payload oldMax = {{"uid", "org.adidaw.builtin.phaser-flanger"}, {"params", {{"2", 1.}}}};
+        std::vector<std::pair<std::size_t, float>> restoredHalf, restoredMax;
+        check(phaser.size() == 1 && bv::read(oldHalf, phaser, restoredHalf) &&
+              bv::read(oldMax, phaser, restoredMax) &&
+              valueAfter(restoredHalf, phaser, 0) == 5 &&
+              valueAfter(restoredMax, phaser, 0) == 8,
+              "old position-only Phaser-Flanger Notches 0.5/1.0 restore 5/8 notches instead of 22/42");
+    }
     testARangeChangeKeepsTheValue();
     testSetParamHonoursRealWhereItIsTrue();
+    testResonatorsPositions();
     std::printf("\n%s -- %d checks, %d failure(s)\n", failures ? "FAILED" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

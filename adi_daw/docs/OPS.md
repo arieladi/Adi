@@ -451,6 +451,7 @@ the five existing relational scale tables. No schema/binary-layout change.
 | `track.restoreRecording` | e | S | cap | P1 |
 | `track.setInput` | e | G | sym | P0 |
 | `track.setTimeBase` | e | S | sym | P0 |
+| `track.setKind` | e | G | sym | P1 |
 | `track.setAutomationMode` | e | N | sym | P2 |
 | `track.setLocked` | e | N | sym | P1 |
 | `lane.create` | e | S | pair `lane.restore` | P1 |
@@ -497,6 +498,18 @@ new-track batch appends trackRecordingDefaults(id, record.quantize choice,
 keepMonitoringLatency) with values already read from settings; replay never
 reads app preferences. The recording writer and live Play-Q scheduling are
 separate work, not claimed implemented by these policy ops.
+
+`track.setKind {id, kind}` turns an empty audio track into a MIDI track, or an
+empty MIDI or instrument track into an audio track, as Live 12 does when a clip
+or file of the other kind lands on it (SC-567, ADR-0283 d2). A new submission
+refuses any other change, and a track that holds a clip (in any lane or Session
+slot) or a device; a chain left after its last device was deleted holds nothing.
+It also refuses a track whose old kind's routing is still set (its input, an audio
+track's Audio From route, a MIDI track's MIDI To route), which the caller clears in
+the same batch first, so no store holds a route its new kind cannot carry. Its
+symmetric inverse restores the old kind exactly (`audio`, `midi` or
+`instrument`), and Undo and Redo apply it without the emptiness check, since the
+batch's own clips are undone first.
 
 `track.setRole {id, role?}` assigns `kick`, `bass`, `vocal` or `reference`;
 omission or explicit null clears it. It targets an audio/MIDI/instrument/group/
@@ -2230,7 +2243,8 @@ independently of those positions and stay outside Undo. The default brace spans
 four 4/4 bars from zero. The legacy `transport.setLoop {on, start?, end?}` still
 accepts a combined change outside Undo. Omitted bounds keep the current brace.
 `transport.setMetronome {on}` and `transport.setMetronomeOptions {recordingOnly?,
-eighthNotes?, sound?, levelDb?}` stay outside Undo. `transport.setMetronomeLevel
+rhythm?, eighthNotes?, sound?, levelDb?}` stay outside Undo. `rhythm` uses the project
+format’s beat-division codes. Older callers can set `eighthNotes` for 1/8 or Auto. `transport.setMetronomeLevel
 {levelDb}` captures the previous click level for Undo. Both level writers accept
 -70 to +12 dB, with 0 dB as the default. Each beat latches the click's sound,
 gain and decay. A failed batch rolls back

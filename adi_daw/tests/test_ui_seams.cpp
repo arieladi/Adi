@@ -49,6 +49,8 @@
 #include "adi/ui/track_tree.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
+#include <array>
 
 #include <cstdio>
 #include <filesystem>
@@ -1122,7 +1124,7 @@ void sendsAsBatches() {
           "a new send: the row, then its level");
     check(edit.ops.size() == 2 && edit.ops[0].payload["id"] == 501, "its id is one past the highest routing id, past the sidechain's");
     check(sub.submit(std::move(edit.ops)).ok && sub.nextUndo() && sub.nextUndo()->opCount == 2 &&
-              sub.nextUndo()->label == "Change Send Level",
+              sub.nextUndo()->label == "Change \"A-Reverb\"",
           "one undo step, named");
     const auto* send = ui::findSend(view.current()->sends, 2, 10);
     check(send != nullptr && send->gainDb == -12.0 && send->enabled && !send->preFader &&
@@ -1150,7 +1152,8 @@ void sendsAsBatches() {
     auto second = ui::setSend(*view.current(), 3, 11, -6);
     check(second.ops.size() == 2 && second.ops[0].payload["id"] == first + 1 && sub.submit(std::move(second.ops)).ok &&
               ui::findSend(view.current()->sends, 3, 11) != nullptr &&
-              ui::findSend(view.current()->sends, 3, 11)->gainDb == -6.0,
+              ui::findSend(view.current()->sends, 3, 11)->gainDb == -6.0 &&
+              sub.nextUndo() && sub.nextUndo()->label == "Change \"B-Delay\"",
           "the group's send B: a row with the next id");
 
     // A return's send: off until Enable Send, which makes the row fully down; Enable Send again
@@ -1411,9 +1414,10 @@ void audioDropAsOneStep() {
     check(made, "an audio track, a MIDI track, a return and Main");
     const auto& snap = *view.current();
     check(ui::audioDropRefusal(snap, 1).empty() && ui::audioDropRefusal(snap, 0).empty() &&
-              !ui::audioDropRefusal(snap, 2).empty() && !ui::audioDropRefusal(snap, 3).empty() &&
+              ui::audioDropRefusal(snap, 2).empty() && !ui::audioDropRefusal(snap, 3).empty() &&
               !ui::audioDropRefusal(snap, 4).empty() && !ui::audioDropRefusal(snap, 99).empty(),
-          "an audio track or the drop area takes the file; MIDI, a return, Main or no track refuses it");
+          "an audio track, an empty MIDI track (SC-567) or the drop area takes the file; a return, Main or no "
+          "track refuses it");
     // Half a second at 44.1 kHz: a beat at the default 120 BPM.
     const auto wav = temp.path() / "snare.wav";
     {
@@ -1463,8 +1467,8 @@ void audioDropAsOneStep() {
     check(sub.undo().ok && view.current()->findTrack(5) == nullptr, "undo takes the new track away with its clip");
     check(sub.undo().ok && view.current()->findTrack(1)->clips.empty(), "and the first drop");
     check(ui::dropAudio(*view.current(), 1, 0, "x", ui::AudioImport{}).refusal == "That file holds no audio ADI can play." &&
-              !ui::dropAudio(*view.current(), 2, 0, "x", capture(3)).refusal.empty(),
-          "no audio, or a MIDI track, is refused with the reason");
+              !ui::dropAudio(*view.current(), 3, 0, "x", capture(3)).refusal.empty(),
+          "no audio, or a return track, is refused with the reason");
 }
 
 void rangeEditsSplitCrossingClips() {
@@ -1690,7 +1694,7 @@ void rangeEditsAsBatches() {
           "no clip left to act on: refused, with the reason");
     // Dragged together (§6.7): each keeps its track, by the same offset; none before the start.
     auto later = ui::moveClips(view.current()->tracks, {1, 3}, bar);
-    check(later.ops.size() == 2 && later.ops[0].label == "Move Clips" && later.ops[0].payload["to"] == bar &&
+    check(later.ops.size() == 2 && later.ops[0].label == "Drop Clip(s)" && later.ops[0].payload["to"] == bar &&
               later.ops[0].payload["track"] == 1 && later.ops[1].payload["to"] == bar + bar / 2 + bar &&
               later.ops[1].payload["track"] == 3 && sub.submit(std::move(later.ops)).ok &&
               view.current()->findTrack(1)->clips[0]->posTicks == bar,
@@ -1973,6 +1977,23 @@ void insertReturnTrackStandsBeforeMain() {
     const Ix before{{2, 0}, {3, 1}, {4, 2}, {5, 3}, {6, 4}, {7, 5}, {1, 6}};
     check(file() == before && consistent(), "1 MIDI .. 4 Audio, A Reverb, B Delay, Main: indexes 0..6");
 
+    const bool insertedAfterA = submit(ui::insertReturnTrack(view.current()->tracks, 6, 8));
+    check(insertedAfterA && name(6) == "A Reverb" && name(8) == "B Return" && name(7) == "C Delay" &&
+              file() == Ix{{2, 0}, {3, 1}, {4, 2}, {5, 3}, {6, 4}, {8, 5}, {7, 6}, {1, 7}},
+          "SC-620: insert after the selected return and advance the later return's letter");
+    if (insertedAfterA) {
+        check(sub.undo().ok && name(7) == "B Delay" && file() == before,
+              "SC-620: Undo restores the previous order and letters");
+        OpRequest renamed;
+        renamed.opType = "track.rename";
+        renamed.payload = {{"id", 7}, {"name", "Wash"}};
+        check(sub.submit(renamed).ok && submit(ui::insertReturnTrack(view.current()->tracks, 6, 8)) &&
+              name(7) == "C Wash" && name(8) == "B Return",
+              "SC-620: insertion prefixes the new letter to the custom return title");
+        check(sub.undo().ok && sub.undo().ok && file() == before && name(7) == "B Delay",
+              "Undo the insertion and custom name independently");
+    }
+
     // The walk's steps: two returns, then 3 Audio and 4 Audio grouped, then ungrouped.
     check(submit(ui::insertReturnTrack(view.current()->tracks, 0, 8)) && name(8) == "C Return" &&
               file() == Ix{{2, 0}, {3, 1}, {4, 2}, {5, 3}, {6, 4}, {7, 5}, {8, 6}, {1, 7}} && consistent(),
@@ -2198,7 +2219,9 @@ void tapTempo() {
     const auto fourth = taps.tap(2500);
     check(fourth && std::abs(*fourth - 120) < 1e-9 && taps.taps() == 4,
           "uneven taps are averaged over the run: 1.5 s over three beats, 120");
-    check(!taps.tap(5000) && taps.taps() == 1, "after a pause of more than two seconds, a new run");
+    check(taps.tap(3530).has_value() && taps.taps() == 5, "SC-585: taps 1.03 s apart still form one run");
+    check(!taps.tap(4780) && taps.taps() == 1, "SC-585: a 1.25 s pause starts a fresh run");
+    check(taps.tap(5000).has_value(), "the second tap of the fresh run gives a tempo");
     std::optional<double> last;
     for (std::int64_t t = 5600; t <= 5000 + 600 * 30; t += 600)
         last = taps.tap(t);
@@ -2222,8 +2245,8 @@ void tempoField() {
     const auto inserted = ui::setTempoAt(plain, 3 * q, "128", false);
     check(inserted.ops.size() == 1 && inserted.ops[0].opType == "project.insertTempoEvent" &&
               inserted.ops[0].payload.at("pos").get<std::int64_t>() == 0 &&
-              std::abs(inserted.ops[0].payload.at("bpm").get<double>() - 128) < 1e-9 && inserted.ops[0].label == "Change Tempo",
-          "none stored: the start's tempo inserted, \"Change Tempo\"");
+              std::abs(inserted.ops[0].payload.at("bpm").get<double>() - 128) < 1e-9 && inserted.ops[0].label == R"(Change "Song Tempo")",
+          "none stored: the start's tempo inserted with the Song Tempo undo label");
     const auto replaced = ui::setTempoAt(plain, 0, "128", true);
     check(replaced.ops.size() == 2 && replaced.ops[0].opType == "project.removeTempoEvent", "stored: replaced");
     check(ui::setTempoAt(plain, 0, "120.00", false).ops.empty() && ui::setTempoAt(plain, 0, "120", false).refusal.empty(),
@@ -2307,9 +2330,15 @@ void meterMarkers() {
     check(inMarker.ops.size() == 2 && inMarker.ops[0].opType == "project.removeTimeSignature" &&
               inMarker.ops[0].payload.at("pos").get<std::int64_t>() == 2 * bar,
           "past bar 3: the 6/8 marker's edit");
+    const auto markerNumerator = ui::setMeterAt(meters(), 2 * bar + 1, "5/8", false);
+    check(markerNumerator.ops.size() == 2 && markerNumerator.ops.front().label == R"(Change "Time Signature Numerator")",
+          "SC-530: changing the numerator in force uses its parameter name");
+    const auto markerDenominator = ui::setMeterAt(meters(), 2 * bar + 1, "6/4", false);
+    check(markerDenominator.ops.size() == 2 && markerDenominator.ops.front().label == "Edit Time Signature",
+          "changing only the denominator preserves the signature edit label");
     auto first = ui::setMeterAt(meters(), bar, "3/4", false);
     check(first.ops.size() == 1 && first.ops[0].opType == "project.insertTimeSignature" && sub.submit(std::move(first.ops)).ok &&
-              meters()[0].numerator == 3 && ui::startSurelyStored(meters()),
+              sub.nextUndo()->label == R"(Change "Time Signature Numerator")" && meters()[0].numerator == 3 && ui::startSurelyStored(meters()),
           "before it, with none stored: the start's 3/4 inserted, and now surely stored");
     check(ui::setMeterAt(meters(), 0, "3/4", true).ops.empty(), "the same value: no edit");
     check(!ui::setMeterAt(meters(), 0, "3/5", true).refusal.empty(), "a value Live takes not: refused");
@@ -2385,6 +2414,66 @@ void midiTrackMixer() {
           "never from a MIDI track onto an audio one, or back");
     check(!ui::canTakeClip(group, audioTrack) && !ui::canTakeClip(ret, audioTrack) && !ui::canTakeClip(main, midiTrack),
           "never onto a group, a return or Main");
+    // SC-567 (ADR-0283 d2, measured in Live 12): an empty track of the other family turns into one
+    // of the content's to take it; one that holds anything keeps its kind.
+    check(ui::convertsToTake(midiTrack, false) && ui::convertsToTake(instrumentTrack, false) &&
+              ui::convertsToTake(audioTrack, true),
+          "SC-567: an empty MIDI track takes audio, and an empty audio track MIDI, by changing kind");
+    auto held = audioTrack, taken = midiTrack;
+    held.clips.push_back(std::make_shared<engine::ClipNode>());
+    taken.takeClips.push_back(std::make_shared<engine::ClipNode>());
+    check(!ui::convertsToTake(held, true) && !ui::convertsToTake(taken, false) &&
+              !ui::convertsToTake(midiTrack, false, true) && !ui::convertsToTake(audioTrack, false) &&
+              !ui::convertsToTake(midiTrack, true) && !ui::convertsToTake(group, true) &&
+              !ui::convertsToTake(ret, false) && !ui::convertsToTake(main, false),
+          "SC-567: a clip in any lane or a device keeps the kind; content of its own family, a group, a "
+          "return or Main changes nothing");
+    auto routedAudio = audioTrack, routedMidi = midiTrack;
+    routedAudio.audioInput = rows::TrackAudioInput{1, engine::Tap::PostMixer};
+    routedAudio.inputRef = "ext:mono:2";
+    routedMidi.inputRef = "midi:All Ins:1";
+    const auto toMidi = ui::kindChangeOps(routedAudio, {}, "Import MIDI File");
+    check(toMidi.size() == 3 && toMidi[0].opType == "routing.setTrackAudioInput" && toMidi[0].payload == Payload{{"id", 2}} &&
+              toMidi[1].opType == "track.setInput" && toMidi[1].payload == Payload{{"id", 2}, {"input", nullptr}} &&
+              toMidi[2].opType == "track.setKind" && toMidi[2].payload == Payload{{"id", 2}, {"kind", "midi"}} &&
+              std::ranges::all_of(toMidi, [](const OpRequest &r) { return r.label == "Import MIDI File"; }),
+          "SC-567: an audio track lets go of its Audio From route and input, then becomes MIDI, under the drop's name");
+    const std::array<std::int64_t, 1> midiTo{40};
+    const auto toAudio = ui::kindChangeOps(routedMidi, midiTo, "Move Clip");
+    check(toAudio.size() == 3 && toAudio[0].opType == "routing.disconnect" && toAudio[0].payload == Payload{{"id", 40}} &&
+              toAudio[1].opType == "track.setInput" && toAudio[1].payload == Payload{{"id", 1}, {"input", nullptr}} &&
+              toAudio[2].payload == Payload{{"id", 1}, {"kind", "audio"}} && toAudio[2].label == "Move Clip",
+          "SC-567: a MIDI track lets go of its MIDI To route and input, then becomes audio");
+    const auto plain = ui::kindChangeOps(instrumentTrack, {}, "Move Clip");
+    check(plain.size() == 1 && plain[0].payload == Payload{{"id", 3}, {"kind", "audio"}},
+          "SC-567: a track with nothing routed changes only its kind");
+    // Several clips dragged across tracks together take an empty track of the other kind too, but
+    // only when the store agrees (`takes`): the snapshot carries neither devices nor Session clips.
+    ui::SnapshotTracks across;
+    for (const auto &[id, kind, clip] : {std::tuple<std::int64_t, const char *, std::int64_t>{1, "audio", 11},
+                                         {2, "audio", 12}, {3, "midi", 0}, {4, "midi", 0}}) {
+        auto t = std::make_shared<engine::TrackNode>();
+        t->id = id;
+        t->kind = kind;
+        if (clip != 0) {
+            auto c = std::make_shared<engine::ClipNode>();
+            c->id = clip;
+            t->clips.push_back(std::move(c));
+        }
+        across.push_back(std::move(t));
+    }
+    const std::vector<std::int64_t> shown{1, 2, 3, 4};
+    const auto anyTakes = [](std::int64_t, bool) { return true; };
+    const auto threeHolds = [](std::int64_t track, bool) { return track != 3; };
+    const auto oneDown = ui::clipsAcross(across, shown, {11, 12}, 1, anyTakes);
+    const auto twoDown = ui::clipsAcross(across, shown, {11, 12}, 2, anyTakes);
+    check(oneDown && *oneDown == ui::ClipTracks{{11, 2}, {12, 3}} && twoDown &&
+              *twoDown == ui::ClipTracks{{11, 3}, {12, 4}},
+          "SC-567: two audio clips dragged down land on the empty MIDI tracks below them, which change kind");
+    check(!ui::clipsAcross(across, shown, {11, 12}, 1, threeHolds) &&
+              !ui::clipsAcross(across, shown, {11, 12}, 2, threeHolds) &&
+              ui::clipsAcross(across, shown, {12}, 2, threeHolds) == ui::ClipTracks{{12, 4}},
+          "SC-567: a MIDI track the store says holds something (an instrument, a Session clip) takes none");
 }
 
 // Live's Solo rules (manual 18.1, §42.19): Exclusive Solo, Ctrl/Cmd for several, the selected tracks

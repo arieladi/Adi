@@ -7,6 +7,7 @@
 #include "adi/freeze_fingerprint.hpp"
 #include "adi/freeze_state.hpp"
 #include "adi/history.hpp"
+#include "adi/textproj.hpp"
 #include "adi/media/blake3.hpp"
 #include "freeze_fixture.hpp"
 #include "replace_operator_new.hpp"
@@ -291,7 +292,7 @@ void lifecycle() {
               "native track-delete undo restores a frozen cache and all original state");
     }
 }
-void flattenFrozenTrack() {
+void flattenFrozenTrack(int tailFrames) {
     Project p;
     auto &db = p.store->db();
     db.exec("UPDATE clips SET name='Original Clip' WHERE id=1;"
@@ -300,13 +301,23 @@ void flattenFrozenTrack() {
             "INSERT INTO clips(id,track_id,lane_id,kind,time_base,pos_ns,length_ns) "
             "VALUES(20,1,20,'audio',1,0,62500000);"
             "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(20,1,0,3000)");
+    if (tailFrames > 0) {
+        // An eighth of a beat at 120 BPM spans the same 3,000 frames as the absolute fixture.
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120)");
+        SQLite::Statement musical(db, "UPDATE clips SET time_base=0,pos_ticks=0,length_ticks=?,pos_ns=NULL,"
+                                      "length_ns=NULL WHERE id=1");
+        musical.bind(1, textproj::kPPQ / 8);
+        musical.exec();
+    }
     const auto route = OpJournal(*p.store).commit(op("routing.connect", {{"id", 30}, {"srcKind", "track"},
         {"src", 1}, {"dstKind", "track"}, {"dst", 9}, {"kind", "main"}}));
     if (!route.ok)
         throw std::runtime_error(route.error);
     check(!freeze::flatten(*p.store, 1, 40).ok, "SC-86: Flatten refuses an unfrozen track");
     Counts counts;
-    auto prepared = freeze::prepareFreeze(*p.store, capture(p, counts), 0, 100);
+    auto spec = p.spec();
+    spec.endSample = 3000 + tailFrames;
+    auto prepared = freeze::prepareFreeze(*p.store, render::captureFreezeAudio(*p.store, spec, p.loader(counts)), 0, 100);
     const auto frozen = freeze::commitFreeze(*p.store, prepared, 0);
     if (!frozen.ok)
         throw std::runtime_error(frozen.error);
@@ -345,15 +356,29 @@ void flattenFrozenTrack() {
               db.execAndGet("SELECT monitor_mode FROM tracks WHERE id=1").getInt() == 0 &&
               db.execAndGet("SELECT count(*) FROM routing WHERE id=30 AND src_id=1 AND dst_id=9").getInt() == 1,
           "SC-86: Flatten keeps the mixer and routing while clearing baked input gain and input-only monitoring");
-    check(db.execAndGet("SELECT count(*) FROM clips WHERE track_id=1 AND lane_id IS NULL").getInt() == 1 &&
-              db.execAndGet("SELECT name FROM clips WHERE id=40").getString() == "Original Clip" &&
+    check(db.execAndGet("SELECT count(*) FROM clips WHERE track_id=1 AND lane_id IS NULL").getInt() == (tailFrames ? 2 : 1) &&
+              db.execAndGet("SELECT name FROM clips WHERE id=40").getString() == "Original Clip (Bounce)" &&
               db.execAndGet("SELECT (time_base=1 AND pos_ns=0 AND length_ns=62500000) "
                             "FROM clips WHERE id=40").getInt() == 1 &&
               db.execAndGet("SELECT (src_start_frames=0 AND src_len_frames=3000 AND warp_enabled=0) "
                             "FROM audio_clips WHERE clip_id=40").getInt() == 1 &&
               db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=40").getInt64() == cached &&
               db.execAndGet("SELECT lane_id FROM clips WHERE id=20").getInt() == 20,
-          "SC-86: the wet cache becomes an absolute, unwarped clip and earlier takes survive");
+          "SC-534: the named Bounce clip covers the content, shares the wet cache, and keeps the earlier take");
+    const auto tailCount = [&](SQLite::Database &database) {
+        return database.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+            "WHERE c.name='Original Clip (Bounce tail)' AND c.lane_id IS NULL AND c.track_id=1 AND c.time_base=1 "
+            "AND c.pos_ns=62500000 AND c.length_ns=15625000 AND a.src_start_frames=3000 AND a.src_len_frames=750 "
+            "AND a.warp_enabled=0 AND a.media_id=(SELECT media_id FROM audio_clips WHERE clip_id=40)").getInt();
+    };
+    check(tailCount(db) == (tailFrames ? 1 : 0),
+          "SC-534: the editable tail covers its own source frames only when the frozen render has a tail");
+    StoreError reopenError{};
+    auto reopened = Store::open(p.store->path(), reopenError, true);
+    check(reopened && tailCount(reopened->db()) == (tailFrames ? 1 : 0) &&
+              reopened->db().execAndGet("SELECT name FROM clips WHERE id=40").getString() == "Original Clip (Bounce)",
+          "SC-534: reopening retains the name and the separate frozen render source ranges");
+    reopened.reset();
     engine::Session session;
     const auto expected = static_cast<float>(0.25 * std::pow(10.0, 6.0 / 20.0));
     check(session.load(*p.store, {}, p.spec().session) && session.entryCount() == 0 &&
@@ -652,7 +677,8 @@ int main() {
     try {
         mainLaneExtentMatrix();
         lifecycle();
-        flattenFrozenTrack();
+        flattenFrozenTrack(0);
+        flattenFrozenTrack(750);
         recovery();
         refusals();
         mutedMidiDoesNotForward();

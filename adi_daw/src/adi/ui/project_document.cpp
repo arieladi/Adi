@@ -12,6 +12,7 @@
 #include "adi/media/collect_export.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/midi_capture.hpp"
+#include "adi/midi_output_route.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/mix_function_edit.hpp"
 #include "adi/plugin_editor_save.hpp"
@@ -194,6 +195,28 @@ struct ProjectDocument::MidiRecording {
         }
     }
 
+    // Live 12 starts the clip with a key held when recording starts, but not with one released before it.
+    // That release can be heard after the key began the take.
+    void dropNote(Track &track, LiveMidiTake &take, std::map<std::uint64_t, Track::Held>::iterator held) {
+        const auto index = held->second.index;
+        track.held.erase(held);
+        auto &notes = track.capture.notes;
+        notes.erase(notes.begin() + static_cast<std::ptrdiff_t>(index));
+        take.notes.erase(take.notes.begin() + static_cast<std::ptrdiff_t>(track.previewOffset + index));
+        // A note's id is its place in the pass, which also keys its expression.
+        for (auto later = index; later < notes.size(); ++later)
+            notes[later].id = later + 1;
+        for (auto &entry : track.held)
+            if (entry.second.index > index)
+                --entry.second.index;
+        decltype(track.capture.expression) expression;
+        for (auto &[lane, points] : track.capture.expression)
+            if (lane.first != index + 1)
+                expression.emplace(std::pair{lane.first > index + 1 ? lane.first - 1 : lane.first, lane.second},
+                                   std::move(points));
+        track.capture.expression = std::move(expression);
+    }
+
     void ingest(const engine::MidiCapturePacket &packet) {
         if (packet.kind == engine::MidiCapturePacket::Kind::Span) {
             const bool wrapped = started && packet.pass != pass;
@@ -254,13 +277,16 @@ struct ProjectDocument::MidiRecording {
                 auto &lane = track.capture.controllerPoints[{event.channel, static_cast<int>(address)}];
                 lane.push_back({lane.size() + 1, at - take.start, controlValue});
             } else if (event.type == engine::EventType::NoteOn) {
-                if (held != track.held.end() || (!monitored && packet.inputSample < firstStreamSample))
+                if (held != track.held.end())
                     continue;
                 const auto index = track.capture.notes.size();
                 const auto velocity = static_cast<int>(std::lround(std::clamp(event.value, 0.0, 1.0) * 127.0));
                 track.held.emplace(event.noteId, Track::Held{index, monitored, track.completed.size()});
                 track.capture.notes.push_back({at - take.start, 1, index + 1, event.dim, std::max(1, velocity), 0, event.channel});
                 take.notes.push_back({at, capturedEnd, event.dim});
+            } else if (event.type == engine::EventType::NoteOff && held != track.held.end() && !monitored &&
+                       packet.inputSample < firstStreamSample) {
+                dropNote(track, take, held);
             } else if (held != track.held.end()) {
                 auto &material = owner(track, held->second);
                 auto &note = material.notes[held->second.index];
@@ -2197,6 +2223,7 @@ bool ProjectDocument::deviceAction(const std::string &op, Payload payload) {
     OpRequest r;
     r.opType = op;
     r.payload = std::move(payload);
+    if (op == "device.rename") r.label = "Change \"Device Name\"";
     const bool activator = op == "device.setEnabled";
     const auto id = activator || op == "device.remove" ? r.payload.value("id", std::int64_t{}) : 0;
     if (id != 0) {
@@ -2531,7 +2558,7 @@ bool ProjectDocument::loadPlugin(const rows::PluginRef &ref, std::int64_t track,
     return insertPlugin(ref, track, before, options);
 }
 
-std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DevicePanelData &target) {
+std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DevicePanelData &target, bool asDefault) {
     if (refuseDuringExport()) return std::nullopt;
     error_.clear();
     if (!deviceTargetCurrent(target.id, target.runtime, target.instance)) {
@@ -2553,11 +2580,13 @@ std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DeviceP
                 values.device.shellId = device.getColumn(2).getInt64();
             values.deviceName = device.getColumn(3).getString();
         }
-        auto current = parameterOps_.readDevicePresetState(target.id, error_);
-        if (!current)
-            return std::nullopt;
-        values.parameters = std::move(current->parameters);
-        values.state = std::move(current->state);
+        if (!asDefault || values.device.format == "internal") {
+            auto current = parameterOps_.readDevicePresetState(target.id, error_);
+            if (!current)
+                return std::nullopt;
+            values.parameters = std::move(current->parameters);
+            values.state = std::move(current->state);
+        }
         const auto &panels = session_.model().devicePanels;
         const auto panel = std::find_if(panels.begin(), panels.end(), [&](const auto &row) { return row.deviceId == target.id; });
         if (panel != panels.end())
@@ -2586,7 +2615,7 @@ bool ProjectDocument::saveDevicePreset(const DevicePanelData &target, const std:
 }
 
 bool ProjectDocument::saveDefaultDevicePreset(const DevicePanelData &target, const std::filesystem::path &library) {
-    auto values = captureDevicePreset(target);
+    auto values = captureDevicePreset(target, true);
     if (!values)
         return false;
     try {
@@ -2864,16 +2893,28 @@ bool ProjectDocument::finishInsert(PreparedBuiltinInsert prepared, const preset:
         error_ = prepared.error.empty() ? "The device could not be loaded." : prepared.error;
         return false;
     }
-    if (devicePresetLibrary) {
-        try {
-            const auto library = devicePresetLibrary();
-            if (!library.empty())
-                if (auto saved = preset::readDefault(library, identity))
+    // A Defaults folder in the song's own folder comes first, then the User Library's (SC-668, as Live).
+    std::filesystem::path songFolder;
+    try {
+        songFolder = media::projectFolder(*store_);
+    } catch (const std::exception &) {
+        // A song kept only in memory has no folder of its own.
+    }
+    try {
+        std::filesystem::path roots[] = {songFolder, devicePresetLibrary ? devicePresetLibrary() : std::filesystem::path{}};
+        for (const auto &root : roots)
+            if (!root.empty())
+                if (auto saved = preset::readDefault(root, identity)) {
+                    // Earlier plug-in defaults also contain a patch. Only restore the configured controls.
+                    if (identity.format != "internal") {
+                        saved->parameters.clear();
+                        saved->state.clear();
+                    }
                     return finishDevicePreset(std::move(prepared), std::move(*saved), PresetLoad::Default) != 0;
-        } catch (const std::exception &e) {
-            error_ = std::string("The default device preset could not be read. ") + e.what();
-            return false;
-        }
+                }
+    } catch (const std::exception &e) {
+        error_ = std::string("The default device preset could not be read. ") + e.what();
+        return false;
     }
     const auto newTrack = prepared.newTrack;
     if (newTrack)
@@ -3401,6 +3442,30 @@ std::int64_t ProjectDocument::commitMaterial(clip_edit::MaterialEdit &material, 
     error_.clear();
     return job.clipId;
 }
+std::optional<std::vector<OpRequest>> kindChangeFor(Store &store, const engine::Snapshot &snapshot, std::int64_t track,
+                                                    bool midi, const char *label) {
+    const auto *to = snapshot.findTrack(track);
+    if (to == nullptr || (to->kind != "audio" && !isMidiTrack(*to)))
+        return std::nullopt;
+    if (isMidiTrack(*to) == midi)
+        return std::vector<OpRequest>{};
+    auto &db = store.db();
+    SQLite::Statement holds(db, "SELECT EXISTS(SELECT 1 FROM clips WHERE track_id=?1) OR EXISTS(SELECT 1 FROM devices "
+                                "JOIN device_chains ON device_chains.id=devices.chain_id WHERE device_chains.track_id=?1)");
+    holds.bind(1, track);
+    if (!convertsToTake(*to, midi, holds.executeStep() && holds.getColumn(0).getInt() != 0))
+        return std::nullopt;
+    std::vector<std::int64_t> midiTo;
+    SQLite::Statement routes(db, "SELECT id, channel_map FROM routing WHERE src_kind='track' AND src_id=? AND "
+                                 "dst_kind='hw_out' AND channel_map IS NOT NULL");
+    routes.bind(1, track);
+    while (isMidiTrack(*to) && routes.executeStep()) {
+        const auto blob = routes.getColumn(1);
+        if (rows::decodeMidiOutput({static_cast<const std::byte *>(blob.getBlob()), static_cast<std::size_t>(blob.getBytes())}))
+            midiTo.push_back(routes.getColumn(0).getInt64());
+    }
+    return kindChangeOps(*to, midiTo, label);
+}
 ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
         const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track, std::int64_t atTicks,
         bool separate, const ImportChoices &choices, const RecordingDefaults &defaults, std::int64_t nowUtc) const {
@@ -3415,6 +3480,13 @@ ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
     job.rate = engineRate_ > 0 ? engineRate_ : 48000.0;
     job.batch.expectedHead = OpJournal(*store_).headSeq();
     job.batch.consecutive = !separate;
+    // SC-567: an empty MIDI track becomes an audio track in the import's own batch.
+    if (track != 0) {
+        auto change = kindChangeFor(*store_, *current, track, false, "Import Audio");
+        if (!change)
+            throw std::runtime_error("A MIDI track that holds anything takes no audio file.");
+        job.batch.createTracks = std::move(*change);
+    }
     auto index = static_cast<std::int64_t>(current->tracks.size());
     RowIds rows(store_->db());
     const auto addTrack = [&] {

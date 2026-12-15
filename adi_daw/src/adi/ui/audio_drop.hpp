@@ -3,11 +3,13 @@
 #include <string_view>
 #include "adi/engine/snapshot.hpp"
 #include "adi/sample_defaults.hpp"
+#include "adi/ui/midi_tracks.hpp"
 #include "adi/ui/track_edits.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -84,10 +86,16 @@ inline std::string audioDropRefusal(const engine::Snapshot &snapshot, std::int64
     const auto *t = snapshot.findTrack(track);
     if (t == nullptr)
         return "Drop the file on an audio track, or below the tracks for a new one.";
-    if (t->kind != "audio")
+    if (t->kind != "audio" && !convertsToTake(*t, false))
         return "An audio file goes on an audio track. Drop it on one, or below the tracks for a new one.";
     return {};
 }
+// SC-567 (ADR-0283 d2): the ops, from the project as stored, that let `track` take content of the
+// family `midi` names, first in the content's batch under `label`: none when it is of that family;
+// those of `kindChangeOps` when it is an empty track of the other; nullopt when it can't take it (not
+// an audio or MIDI track, or one of the other family holding a clip in any lane or slot, or a device).
+[[nodiscard]] std::optional<std::vector<OpRequest>> kindChangeFor(Store &, const engine::Snapshot &,
+                                                                  std::int64_t track, bool midi, const char *label);
 // The batch for files dropped at `track` (0: a new audio track at the end) and `pos`. One file makes
 // one clip there, named after it; its length is the file's at the tempo in force where it starts, as
 // Warp off plays it. Several, as Live places them: one after another on that track; with

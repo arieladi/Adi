@@ -905,7 +905,7 @@ void driverMidiCapture() {
     check(capture.state() == MidiCaptureState::Waiting && capture.drain(packets) == 0,
           "stopped rendering does not start a recording span");
     transport.play();
-    check(send(15, EventType::NoteOn, 500) && send(18, EventType::NoteOn, 501) &&
+    check(send(15, EventType::NoteOn, 500) && send(15, EventType::NoteOff, 500) && send(18, EventType::NoteOn, 501) &&
           send(22, EventType::NoteExpression, 501, static_cast<std::uint16_t>(ExpressionDim::Pitch)) &&
           send(59, EventType::NoteOff, 501), "queued input crosses two loop boundaries and includes a pre-epoch key");
     f.render();
@@ -970,10 +970,13 @@ void driverMidiCapture() {
     check(send(beforeLead+4,EventType::NoteOn,503) && send(beforeLead+5,EventType::NoteOn,504),
           "count-in and first downbeat receive separate input stamps");
     f.render(8);
-    check(capture.drain(packets) == 2 && packets[0].streamSample == beforeLead+5 &&
+    // SC-563: the key pressed in the count-in and held at the downbeat starts the take with the downbeat's key.
+    check(capture.drain(packets) == 3 && packets[0].streamSample == beforeLead+5 &&
           packets[0].timelineSample == 10 && packets[0].frames == 3 &&
-          packets[1].event.noteId == 504 && packets[1].event.frame == 0,
+          packets[1].event.noteId == 503 && packets[1].event.frame == 0 && packets[1].streamSample == beforeLead+5 &&
+          packets[2].event.noteId == 504 && packets[2].event.frame == 0,
           "count-in emits no packets and the first downbeat records the event at its exact sample");
+    check(send(f.clock,EventType::NoteOff,503) && send(f.clock,EventType::NoteOff,504), "release the count-in keys");
     capture.stop();
     f.render(2);
     check(capture.state() == MidiCaptureState::Complete, "stop the count-in epoch");
@@ -1047,6 +1050,51 @@ void midiCaptureOutlastsAStalledOwner() {
           "the notes played while the owner stalled are in the take at their samples");
     check(relativeFrames && events.size() == 2,
           "both events use the held span's start as their frame origin");
+}
+// SC-563. Live 12 keeps a note already held when recording starts: it begins the new clip and lasts
+// until its release. A note released before the start is not recorded.
+void midiCaptureKeepsANoteHeldAtTheStart() {
+    Fixture f(48000, 64);
+    f.store->db().exec("UPDATE tracks SET record_armed=1 WHERE id=1");
+    f.load();
+    auto& capture = f.session.midiInputCapture();
+    const auto heldOn = f.clock + 5;
+    bool sent = f.session.enqueueMidiInput(heldOn, {0, EventType::NoteOn, 3, 60, 700, 0, 0.75}, -1, 4);
+    f.render();
+    sent = sent && f.session.enqueueMidiInput(f.clock + 10, {0, EventType::NoteOn, 3, 62, 701, 0, 0.5}) &&
+           f.session.enqueueMidiInput(f.clock + 20, {0, EventType::NoteOff, 3, 62, 701, 0, 0.5});
+    f.render();
+    std::string error;
+    check(sent && f.session.startMidiInputCapture(std::array<std::int64_t,1>{1}, error),
+          "start a MIDI take with one note held and one released before it");
+    const auto startClock = f.clock;
+    f.render();
+    const auto heldOff = f.clock + 9;
+    sent = f.session.enqueueMidiInput(heldOff, {0, EventType::NoteOff, 3, 60, 700, 0, 0.25}, -1, 4);
+    f.render();
+    f.render();
+    capture.stop();
+    f.render();
+    std::vector<MidiCapturePacket> packets;
+    std::array<MidiCapturePacket, 256> batch{};
+    while (const auto count = capture.drain(batch))
+        packets.insert(packets.end(), batch.begin(), batch.begin() + static_cast<std::ptrdiff_t>(count));
+    const MidiCapturePacket* span = nullptr;
+    std::vector<MidiCapturePacket> events;
+    for (const auto& packet : packets) {
+        if (packet.kind == MidiCapturePacket::Kind::Span && !span) span = &packet;
+        if (packet.kind == MidiCapturePacket::Kind::Event) events.push_back(packet);
+    }
+    check(sent && span && span->streamSample == startClock && capture.state() == MidiCaptureState::Complete,
+          "the held take starts at the first recorded block");
+    const bool onset = events.size() == 2 && span && events[0].event.type == EventType::NoteOn &&
+        events[0].event.noteId == 700 && events[0].event.dim == 60 && events[0].event.value == 0.75 &&
+        events[0].event.frame == 0 && events[0].port == 4 && events[0].streamSample == startClock &&
+        events[0].inputSample == startClock && events[0].timelineSample == span->timelineSample;
+    check(onset, "the note held when recording starts begins at the take's first sample");
+    check(events.size() == 2 && events[1].event.type == EventType::NoteOff && events[1].event.noteId == 700 &&
+              events[1].streamSample == heldOff,
+          "the held note's release is recorded where it was played, and the note released before is not");
 }
 // The second reading of the reviews (N7): with a controller moving in every block, each held
 // block took a span and an event, so a stalled owner still ended the take after about 2.7 s at
@@ -1284,16 +1332,31 @@ void chaseNotesSwitch(){
         f.session.transport().locate(1500);f.render();
         check(f.instrument->balance()==1,"SC-232: switched back on, the next Locate plays it");
     }
-    for(const bool chase:{true,false}) {
-        // The loop wraps from 1500 back to 1000, inside the note: on, it sounds again at each wrap.
-        Fixture f;f.clip();f.load();
-        f.session.setChaseMidiNotes(chase);
-        f.session.transport().loop(1000,1500);f.session.transport().locate(0);
-        while(f.clock<2000)f.render();
-        const int expected=chase?1+2:1; // the start at 100, then the wraps at clock 1500 and 2000
-        check(ons(f,0)==expected && f.instrument->balance()==(chase?1:0),
-              chase?"SC-232: on, each loop wrap plays the note held across the loop start"
-                   :"SC-232: off, the loop wrap releases it and does not play it again");
+    for (const bool chase : {true, false}) {
+        // Exercise both an interior wrap and one exactly between callbacks.
+        for (const int blockSize : {512, 500}) {
+            Fixture f(48000, blockSize);
+            f.clip();
+            f.load();
+            f.session.setChaseMidiNotes(chase);
+            f.session.transport().loop(1000, 1500);
+            f.session.transport().locate(0);
+            while (f.clock <= 2000) f.render();
+            check(ons(f, 0) == 1 && f.instrument->balance() == 1,
+                  "SC-595: the note sounding across both loop boundaries stays on one voice");
+            const auto stopAt = f.clock;
+            const auto before = f.instrument->count;
+            f.session.transport().play(false);
+            f.render();
+            f.render();
+            const auto &heard = f.instrument->heard;
+            check(f.instrument->count == before + 2 && heard[before].clock == stopAt &&
+                      heard[before].e.type == EventType::NoteOff && heard[before].e.noteId == heard[0].e.noteId &&
+                      heard[before + 1].clock == stopAt && heard[before + 1].e.type == EventType::Controller &&
+                      heard[before + 1].e.paramId == 123 && heard[before + 1].e.channel == heard[0].e.channel &&
+                      heard[before + 1].e.value == 0,
+                  "SC-595: Stop releases the sustained voice and sends all-notes-off once on its channel");
+        }
     }
 }
 void loopEntry(){
@@ -2700,6 +2763,8 @@ int main(int argc,char** argv){
     try { if (only == "all" || only == "driver-capture") driverMidiCapture(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "driver-capture") midiCaptureOutlastsAStalledOwner(); }
+    catch (const std::exception& e) { check(false, e.what()); }
+    try { if (only == "all" || only == "driver-capture") midiCaptureKeepsANoteHeldAtTheStart(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "driver-capture") midiControllerStreamOutlastsAStalledOwner(); }
     catch (const std::exception& e) { check(false, e.what()); }

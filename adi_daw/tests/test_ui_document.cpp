@@ -1650,6 +1650,9 @@ void dropDeviceOnNewTrack(const std::filesystem::path &dir) {
         const auto selected = document->sessionState().selection();
         const auto current = document->view().current();
         const auto *track = current->findTrack(selected.track);
+        if (plugin.subtype == "instrument")
+            check(loaded && track && track->name == "# " + plugin.name,
+                  "loading an instrument gives its new MIDI track the numbered instrument name");
         const auto *firstReturn = current->findTrack(6);
         const std::string_view expectedKind = std::string_view(subtype) == "effect" ? "audio" : "midi";
         check(loaded && tracks() == before + 1 && track != nullptr && track->kind == expectedKind &&
@@ -2777,6 +2780,72 @@ void builtinEqNameOnReopen(const std::filesystem::path &dir) {
 #endif
 }
 
+// SC-668: a Defaults folder kept in a song's own folder gives that song its own device defaults, ahead of the
+// User Library's, as in Live; with it removed the library's default applies again.
+void songFolderDevicePresets(const std::filesystem::path &dir) {
+    constexpr auto utilityUid = "org.adidaw.builtin.utility";
+    constexpr auto utilityGain = "11";
+    constexpr double libraryGain = .8125, songGain = .375;
+    constexpr std::int64_t audioTrack = 4;
+    using engine::ParamEventKind;
+    const auto *utility = findBuiltin(utilityUid);
+    if (!utility || !utility->available)
+        return;
+    const auto library = dir / "SC-668 Library";
+    const auto folder = dir / "sc668-song";
+    std::filesystem::create_directories(folder);
+    const auto loader = device::withBuiltinDevices(test::knobsLoader("cutoff", "clap"));
+    std::string error;
+    auto source = ui::ProjectDocument::open(dir / "sc668-source.adi", true, loader, error);
+    auto song = ui::ProjectDocument::open(folder / "song.adi", true, loader, error);
+    check(source && song, "SC-668: a source project and a song in its own folder");
+    if (!source || !song)
+        return;
+    const auto panelOn = [](ui::ProjectDocument &document, std::int64_t track) {
+        const auto feed = document.parameterFeed().current();
+        if (feed)
+            for (const auto &data : *feed)
+                if (data.track == track && data.uid == utilityUid)
+                    return std::optional{data};
+        return std::optional<ui::DevicePanelData>{};
+    };
+    const auto gainOf = [&](ui::ProjectDocument &document) {
+        const auto panel = panelOn(document, audioTrack);
+        const auto *instance = panel ? document.session().instanceFor(panel->id) : nullptr;
+        return instance && instance->loaded() ? instance->getParam(utilityGain).normalized : -1.;
+    };
+    // Save the Utility's default twice from the source: once into the song's folder, once into the library.
+    const bool inserted = source->insertBuiltin(utilityUid, audioTrack, {});
+    const auto saveAt = [&](double gain, const std::filesystem::path &root) {
+        const auto panel = panelOn(*source, audioTrack);
+        const auto *runtime = panel ? source->session().instanceFor(panel->id) : nullptr;
+        if (!panel || !runtime ||
+            !source->parameterGesture(panel->id, utilityGain, ParamEventKind::Begin, runtime->getParam(utilityGain).normalized) ||
+            !source->parameterGesture(panel->id, utilityGain, ParamEventKind::Value, gain) ||
+            !source->parameterGesture(panel->id, utilityGain, ParamEventKind::End, gain))
+            return false;
+        source->setParameterDemand(source.get(), {panel->id});
+        source->tick(0);
+        const auto edited = panelOn(*source, audioTrack);
+        return edited && source->saveDefaultDevicePreset(*edited, root);
+    };
+    check(inserted && saveAt(songGain, folder) && saveAt(libraryGain, library),
+          "SC-668: the Utility's default saved in the song's folder and in the User Library");
+    const auto insertedGain = [&] {
+        const bool ok = song->insertBuiltin(utilityUid, audioTrack, {});
+        const double gain = gainOf(*song);
+        const bool undone = ok && song->ops().undo().ok && song->synchronise();
+        return undone ? gain : -1.;
+    };
+    song->devicePresetLibrary = [library] { return library; };
+    check(std::abs(insertedGain() - songGain) < 1e-7, "SC-668: the song's own default comes ahead of the User Library's");
+    song->devicePresetLibrary = {};
+    check(std::abs(insertedGain() - songGain) < 1e-7, "SC-668: the song's own default applies with no User Library set");
+    std::filesystem::remove_all(folder / "Defaults");
+    song->devicePresetLibrary = [library] { return library; };
+    check(std::abs(insertedGain() - libraryGain) < 1e-7, "SC-668: without it the User Library's default applies again");
+}
+
 void deviceDefaultPresets(const std::filesystem::path &dir) {
     constexpr auto utilityUid = "org.adidaw.builtin.utility";
     constexpr auto utilityGain = "11";
@@ -2895,12 +2964,24 @@ void deviceDefaultPresets(const std::filesystem::path &dir) {
                resolved.entries[1].id == second && !resolved.entries[1].missing;
     };
 
+    const auto *plugIn = source->session().instanceFor(original->id);
+    const double factoryCutoff = plugIn->getParam("cutoff").normalized;
+    check(source->parameterGesture(original->id, "cutoff", ParamEventKind::Begin, factoryCutoff) &&
+              source->parameterGesture(original->id, "cutoff", ParamEventKind::Value, .875) &&
+              source->parameterGesture(original->id, "cutoff", ParamEventKind::End, .875),
+          "SC-649: change the source plug-in before saving its panel default");
     const auto beforePlugIn = head(*target);
     const bool loaded = savePanel(Payload::array({"gain", "cutoff"})) && target->loadPlugin(plugin, audioTrack);
     const auto configured = shownPanel(audioTrack);
     check(loaded && configured && configured->configured && hasControls(*configured, "gain", "cutoff"),
           "SC-299: a new plug-in shows the saved controls in the authored order");
+    const auto fileDefault = preset::readDefault(library, {plugin.format, plugin.uid, {}});
+    check(fileDefault && fileDefault->parameters.empty() && fileDefault->state.empty() && fileDefault->panel,
+          "SC-649: the plug-in default file contains only its panel configuration");
     if (loaded) {
+        const auto fresh = panelOn(*target, audioTrack, plugin.uid);
+        check(fresh && target->session().instanceFor(fresh->id)->getParam("cutoff").normalized == factoryCutoff,
+              "SC-649: loading a new plug-in keeps its factory cutoff");
         const bool undone = target->ops().undo().ok && target->synchronise();
         target->tick(0);
         check(undone && head(*target) == beforePlugIn && !panelOn(*target, audioTrack, plugin.uid),
@@ -2913,6 +2994,19 @@ void deviceDefaultPresets(const std::filesystem::path &dir) {
           "SC-299: saving an explicitly empty default keeps the next plug-in panel empty");
 
     const bool reset = savePanel(nullptr) && target->loadPlugin(plugin, otherAudioTrack);
+    // Older defaults included sound settings. Preserve only their control layout on insertion.
+    if (!fileDefault)
+        return;
+    auto legacy = *fileDefault;
+    legacy.parameters["cutoff"] = .125;
+    legacy.state["chunk"] = {std::byte{42}};
+    (void)preset::writeDefault(library, legacy);
+    check(target->loadPlugin(plugin, 0), "SC-649: read a pre-existing plug-in default");
+    const auto fromLegacy = panelOn(*target, target->sessionState().selection().track, plugin.uid);
+    check(fromLegacy && target->session().instanceFor(fromLegacy->id)->getParam("cutoff").normalized == factoryCutoff &&
+              target->store().db().execAndGet("SELECT count(*) FROM plugin_state WHERE device_id=" +
+                                              std::to_string(fromLegacy->id)).getInt() == 0,
+          "SC-649: earlier plug-in defaults cannot restore an edited parameter or state stream");
     const auto automatic = shownPanel(otherAudioTrack);
     check(reset && automatic && !automatic->configured && hasControls(*automatic, "cutoff", "gain"),
           "SC-299: saving an unconfigured panel restores the automatic controls in plug-in order");
@@ -2982,7 +3076,9 @@ void mixSurfacePublication(const std::filesystem::path &file) {
         check(panelOf(3)->instance == firstStamp && panelOf(4)->instance == missing->instance,
               "Mix View: a fresh value publication does not remint loaded or missing instance stamps");
         check(document->deviceAction("device.rename", {{"id", 3}, {"name", "Renamed controls"}}) &&
-                  document->deviceAction("device.setEnabled", {{"id", 3}, {"enabled", false}}) &&
+                  document->ops().nextUndo() && document->ops().nextUndo()->label == "Change \"Device Name\"",
+              "SC-529: renaming a device records Live's Undo label");
+        check(document->deviceAction("device.setEnabled", {{"id", 3}, {"enabled", false}}) &&
                   document->deviceAction("device.move", {{"id", 3}, {"chain", 3}, {"ord", -1}}),
               "Mix View: rename, bypass and reorder use existing document operations");
         check(panelOf(3)->instance == firstStamp && panelOf(3)->available && !panelOf(3)->enabled &&
@@ -4253,15 +4349,14 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
             }
             warped = warped && takes.getColumn(3).getInt() == 1 && takes.getColumn(4).getString() == "beats" &&
                      !takes.getColumn(5).isNull();
-            const auto name = "Take " + std::to_string(pass + 1);
-            named = named && takes.getColumn(6).getString() == name && takes.getColumn(7).getString() == name;
+            named = named && takes.getColumn(6).getString() == "3 Audio" && takes.getColumn(7).getString() == "Lane";
             allPasses = allPasses && takes.getColumn(0).getInt() == pass * loopFrames &&
                         takes.getColumn(1).getInt() == (pass < 2 ? loopFrames : partialFrames) &&
                         (pass == 2 || takes.getColumn(2).getInt64() == loopEnd);
         }
         check(allPasses && !takes.executeStep(), "SC-27: each lane references exactly its source interval");
         check(allPasses && warped, "SC-248: every pass admits Beats Warp on the frozen 90 BPM render clock");
-        check(allPasses && named, "CT-02: fresh lanes and their pass clips have distinct names in capture order");
+        check(allPasses && named, "SC-564: fresh lanes are named Lane and each pass takes the displayed track name");
     }
     if (landed && landed->ok && landed->clips.size() == 1) {
         SQLite::Statement selected(db, "SELECT a.src_start_frames, a.src_len_frames, m.rel_path, c.fade_in_ticks, c.fade_out_ticks, c.name "
@@ -4270,11 +4365,11 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
         selected.bind(1, landed->clips.front());
         const bool hasMain = selected.executeStep();
         check(hasMain && selected.getColumn(0).getInt() == 2 * loopFrames &&
-                  selected.getColumn(1).getInt() == partialFrames && selected.getColumn(5).getString() == "Take 3",
+                  selected.getColumn(1).getInt() == partialFrames && selected.getColumn(5).getString() == "3 Audio",
               "SC-27: the visible main clip selected is the final pass");
         if (hasMain) {
             check(selected.getColumn(3).getInt64() == 0 && selected.getColumn(4).getInt64() == 0 &&
-                      db.execAndGet("SELECT count(*) FROM clips WHERE track_id=4 AND lane_id IS NULL AND name='Take 2'").getInt() == 1,
+                      db.execAndGet("SELECT count(*) FROM clips WHERE track_id=4 AND lane_id IS NULL AND name='3 Audio'").getInt() == 2,
                   "ADR-0272: loop Stop leaves the named final pass and preceding tail unfaded");
             const auto relative = selected.getColumn(2).getString();
             check(relative == "Samples/Recorded/3 Audio 0001.wav" && std::filesystem::is_empty(workFolder),
@@ -4312,7 +4407,7 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
             SQLite::Statement whole(store.db(), "SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
                 "WHERE c.track_id=4 AND c.lane_id IS NULL AND c.pos_ticks=0 AND c.length_ticks=? "
                 "AND a.src_start_frames=0 AND a.src_len_frames=? AND a.warp_enabled=1 "
-                "AND c.name='Take 1' AND c.fade_in_ticks=0 AND c.fade_out_ticks=0");
+                "AND c.name='3 Audio' AND c.fade_in_ticks=0 AND c.fade_out_ticks=0");
             whole.bind(1, loopEnd);
             whole.bind(2, loopFrames);
             return whole.executeStep() && whole.getColumn(0).getInt() == 1;
@@ -4321,7 +4416,7 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
             SQLite::Statement copied(store.db(), "SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
                 "WHERE c.track_id=4 AND c.lane_id IS NULL AND c.pos_ticks=? AND c.length_ticks=? "
                 "AND a.src_start_frames=? AND a.warp_enabled=1 AND c.content_offset_ticks=? "
-                "AND c.name='Take 2' AND c.fade_in_ticks=0 AND c.fade_out_ticks=0");
+                "AND c.name='3 Audio' AND c.fade_in_ticks=0 AND c.fade_out_ticks=0");
             copied.bind(1, loopEnd / 4);
             copied.bind(2, loopEnd / 2);
             copied.bind(3, loopFrames);
@@ -5946,6 +6041,98 @@ void arrangementMidiRecord(const std::filesystem::path &path, bool mixed, bool q
         check(doc->ops().redo().ok && doc->ops().nextUndo()->label == "Record Quantize" && clipCount() == before + expected,
               "redo reapplies Record Quantize as a separate step");
 }
+// SC-563. Live 12 keeps a note already held when recording starts: the new clip begins with it and
+// it lasts until its release. Notes released before the start, even ones heard a block later, are not
+// recorded. The track does not monitor, so its notes land where they were played.
+void arrangementMidiRecordHeldNote(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "a project for a note held when MIDI recording starts");
+    if (!doc)
+        return;
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    check(set("track.setArm", {{"id", 2}, {"armed", true}}) && set("track.setMonitorMode", {{"id", 2}, {"mode", 0}}) &&
+              doc->synchronise(), "an armed MIDI track that does not monitor");
+    doc->prepare(48000, 64);
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    auto &session = doc->session();
+    check(session.enqueueMidiInput(200, {0, engine::EventType::NoteOn, 0, 60, 31, 0, 100 / 127.0}, 200) &&
+              session.enqueueMidiInput(300, {0, engine::EventType::NoteOn, 0, 62, 32, 0, 1.0}, 300) &&
+              session.enqueueMidiInput(400, {0, engine::EventType::NoteOff, 0, 62, 32, 0, 0.5}, 400) &&
+              session.enqueueMidiInput(600, {0, engine::EventType::NoteOn, 0, 67, 35, 0, 1.0}, 600),
+          "one key held and one released before Record");
+    while (io.streamTimeSamples < 640)
+        block();
+    if (!doc->startRecording(0, 0, false)) {
+        check(false, "MIDI recording starts with a key held");
+        return;
+    }
+    // Played in the block before the start, heard in the first recorded block.
+    const std::int64_t start = 640;
+    const auto pitch = static_cast<std::uint16_t>(ExpressionDim::Pitch);
+    check(session.enqueueMidiInput(start + 8, {0, engine::EventType::NoteOn, 0, 64, 33, 0, 90 / 127.0}, start - 10) &&
+              session.enqueueMidiInput(start + 10, {0, engine::EventType::NoteOn, 0, 65, 34, 0, 1.0}, start - 8) &&
+              session.enqueueMidiInput(start + 11, {0, engine::EventType::NoteExpression, 0, pitch, 35, 0, 5.0}, start - 12) &&
+              session.enqueueMidiInput(start + 12, {0, engine::EventType::NoteOff, 0, 65, 34, 0, 0.5}, start - 4) &&
+              session.enqueueMidiInput(start + 13, {0, engine::EventType::NoteExpression, 0, pitch, 33, 0, 2.0}, start + 13) &&
+              // Pressed before Record's block and released in the last block before the start: the key is held
+              // when the take begins on the driver, but its release was played before the start.
+              session.enqueueMidiInput(start + 14, {0, engine::EventType::NoteOff, 0, 67, 35, 0, 0.5}, start - 10) &&
+              session.enqueueMidiInput(start + 16, {0, engine::EventType::NoteOn, 0, 69, 36, 0, 1.0}, start - 6),
+          "a key held and a key released in the block before the start, heard after it");
+    block();
+    // Played before the start, heard after the window has read the take's first block.
+    check(session.enqueueMidiInput(start + 70, {0, engine::EventType::NoteOff, 0, 69, 36, 0, 0.5}, start - 2) &&
+              session.enqueueMidiInput(start + 200, {0, engine::EventType::NoteOff, 0, 60, 31, 0, 0.5}, start + 200) &&
+              session.enqueueMidiInput(start + 300, {0, engine::EventType::NoteOff, 0, 64, 33, 0, 0.5}, start + 300),
+          "a key released before the start is heard a block later, and both held keys release after it");
+    while (io.streamTimeSamples < start + 640)
+        block();
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "the take with held notes settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && landed->clips.size() == 1, "one clip lands");
+    if (!landed || !landed->ok || landed->clips.size() != 1)
+        return;
+    const auto read = engine::readClipDetails(doc->store(), landed->clips.front(), true, true);
+    check(read.clip && read.clip->kind == "midi", "the landed clip is MIDI");
+    if (!read.clip)
+        return;
+    std::vector<engine::ClipNote> notes(read.clip->notes.begin(), read.clip->notes.end());
+    std::sort(notes.begin(), notes.end(), [](const auto &a, const auto &b) { return a.key < b.key; });
+    const auto ticks = [](std::int64_t samples) { return samples * textproj::kPPQ / 24000; };
+    check(notes.size() == 2 && notes[0].key == 60 && notes[0].startTicks == 0 && notes[0].durationTicks == ticks(200) &&
+              notes[0].velocity == 100,
+          "the key held before Record starts the clip and lasts until its release");
+    check(notes.size() == 2 && notes[1].key == 64 && notes[1].startTicks == 0 && notes[1].durationTicks == ticks(300) &&
+              notes[1].velocity == 90,
+          "the key played just before the start and heard after it starts the clip too");
+    check(std::none_of(notes.begin(), notes.end(), [](const auto &note) { return note.key == 62 || note.key == 65; }),
+          "keys released before the start are not recorded");
+    check(std::none_of(notes.begin(), notes.end(), [](const auto &note) { return note.key == 67 || note.key == 69; }),
+          "keys released before the start and heard after it are not recorded");
+    const auto &curves = read.clip->noteExpressions.curves;
+    check(notes.size() == 2 && curves.size() == 1 && curves.front().noteId == notes[1].id &&
+              curves.front().points.size() == 1 && curves.front().points.front().value == 2.0f,
+          "the bend of a key that stays keeps its note, and the dropped key's bend is gone");
+}
 void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) {
     std::string error;
     constexpr int upstream = 16;
@@ -7362,6 +7549,18 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
               doc->ops().nextUndo() && doc->ops().nextUndo()->label == "Freeze Tracks",
           "a new Freeze publishes its cache and configured tail in one step");
     if (track && track->frozen) {
+        const bool bounced = doc->bounceTrackInPlace(2);
+        check(bounced && doc->ops().nextUndo() && doc->ops().nextUndo()->label == "Bounce Track in Place" &&
+              db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                  "WHERE c.track_id=2 AND a.src_start_frames=0 AND a.src_len_frames=6000 "
+                  "AND c.name='Source (Bounce)'").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                  "WHERE c.track_id=2 AND a.src_start_frames=6000 AND a.src_len_frames=750 "
+                  "AND c.name='Source (Bounce tail)'").getInt() == 1,
+              "SC-534: Bounce Track in Place on a frozen track lands a named clip and a separate 750-frame tail");
+        if (bounced)
+            check(doc->ops().undo().ok && doc->synchronise() && doc->view().current()->findTrack(2)->frozen,
+                  "SC-534: one Undo restores the frozen track before playback");
         check(command(ui::TransportMailbox::Command::Play, "transport.play"), "play the frozen track");
         for (int block = 0; block != 16 && !doc->mailbox().playing(); ++block) {
             drive();
@@ -8726,6 +8925,12 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--midi-held-note-only") {
+        test::TempDirectory directory("ui_document", "record-midi-held");
+        arrangementMidiRecordHeldNote(directory.path() / "held.adi");
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--midi-loop-only") {
         test::TempDirectory directory("ui_document", "midi-loop");
         arrangementMidiLoopRecord(directory.path() / "midi-only.adi", false);
@@ -8851,6 +9056,7 @@ int main(int argc, char **argv) {
         arrangementRecord(recordDir.path());
         test::TempDirectory midiRecordingDir("ui_document", "record-midi");
         arrangementMidiRecord(midiRecordingDir.path() / "midi.adi", false);
+        arrangementMidiRecordHeldNote(midiRecordingDir.path() / "held.adi");
         adi::test::TempDirectory midiFilterDir("ui_document", "midi-input-filter");
         arrangementMidiRecord(midiFilterDir.path() / "midi.adi", false, false, true);
         test::TempDirectory mixedRecordingDir("ui_document", "record-mixed");
@@ -9981,6 +10187,7 @@ int main(int argc, char **argv) {
     builtinEqPairedGesture(temp.path());
     builtinEqNameOnReopen(temp.path());
     deviceDefaultPresets(temp.path());
+    songFolderDevicePresets(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");
     capturedPluginState(temp.path());
     keptRedoReload(temp.path() / "kept-redo-reload.adi");

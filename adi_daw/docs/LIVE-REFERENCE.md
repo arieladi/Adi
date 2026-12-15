@@ -4,6 +4,8 @@ This file is a short, facts-only reference of how Ableton Live 12 behaves, for s
 private research.
 Each line was either measured in Live 12 or read in its manual, and says which at its end.
 Where ADI decided to differ from Live, the decision is in docs/DECIDED.md and it wins over this file.
+Dated readings with their steps and full tables are in their own pages: docs/LIVE-READINGS-14-December-2026.md
+(Live 12.4: seventeen SANITY-CHECK rows, the red automation mark and Multiband Dynamics' ratios).
 
 ## Undo and history
 

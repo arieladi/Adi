@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_devices.hpp"
+#include "ui_builtin_cards.hpp"
 #include "ui_shell.hpp"
 #include "ui_browser.hpp"
 #include "ui_value_entry.hpp"
@@ -208,11 +209,18 @@ void ParameterControl::present(const panel::Record &r, double defaultNormalized,
     slider.setVisible(r.shape == panel::Shape::Continuous);
     toggle.setVisible(r.shape == panel::Shape::Switch);
     menu.setVisible(r.shape == panel::Shape::Menu);
-    if (r.shape == panel::Shape::Menu && (menuSteps_ != std::max(1, r.stepCount) || menuLabels_ != r.choiceLabels)) {
+    // Keep the original sixteenth count as the item ID and the 16-step
+    // wire scale. Older songs can still play all sixteen divisions.
+    const auto *owner = r.stepCount == 16 ? findParentComponentOfClass<DevicePanelView>() : nullptr;
+    const bool divisions = owner && owner->data && owner->data->format == "internal" &&
+                           owner->data->uid == "org.adidaw.builtin.delay" && (r.id == "5" || r.id == "6");
+    if (r.shape == panel::Shape::Menu && (menuSteps_ != std::max(1, r.stepCount) || menuLabels_ != r.choiceLabels ||
+                                          menu.getNumItems() != (divisions ? 8 : menuSteps_))) {
         menuSteps_ = std::max(1, r.stepCount); menuLabels_ = r.choiceLabels;
         menu.clear(juce::dontSendNotification);
         presentedMenuId_ = 0;
         for (std::int32_t i = 0; i < menuSteps_; ++i) {
+            if (divisions && i >= 6 && i != 7 && i != 15) continue;
             const auto at = static_cast<std::size_t>(i);
             menu.addItem(at < menuLabels_.size() && !menuLabels_[at].empty() ? juce::String(menuLabels_[at])
                                                                            : juce::String(i + 1), i + 1);
@@ -225,7 +233,12 @@ void ParameterControl::present(const panel::Record &r, double defaultNormalized,
     // not delivered yet; a frame must not replace it with the old playing value.
     if (r.shape == panel::Shape::Menu && menu.getSelectedId() == presentedMenuId_) {
         presentedMenuId_ = 1 + static_cast<int>(std::round(r.playing * std::max(1, r.stepCount - 1)));
-        menu.setSelectedId(presentedMenuId_, juce::dontSendNotification);
+        if (divisions && menu.indexOfItemId(presentedMenuId_) < 0) {
+            menu.setText(juce::String(presentedMenuId_), juce::dontSendNotification);
+            presentedMenuId_ = 0;
+        } else {
+            menu.setSelectedId(presentedMenuId_, juce::dontSendNotification);
+        }
     }
 }
 void ParameterControl::mouseDown(const juce::MouseEvent &e) {
@@ -2053,7 +2066,9 @@ void DevicePanelView::present(const DevicePanelData &d) {
                 const auto declared = std::find_if(d.declarations().begin(), d.declarations().end(), [&](const auto &p) {
                     return p.id == r.id;
                 });
-                c->setEnabled(!r.missing && declared != d.declarations().end() && declared->modifiable);
+                const bool randomWave = d.format == "internal" && d.uid == "org.adidaw.builtin.delay" &&
+                                        r.id == "22" && std::round(builtin_card::value(d, "21") * 6) >= 5;
+                c->setEnabled(!r.missing && declared != d.declarations().end() && declared->modifiable && !randomWave);
                 if (nativeFunction() && !r.missing && declared != d.declarations().end() && !declared->modifiable)
                     c->setTooltip("Read-only in this device tier. The current setting is retained; editing is not connected.");
                 break;
@@ -3536,17 +3551,32 @@ bool DeviceChainStrip::isSelected(std::int64_t id) const {
 bool DeviceChainStrip::selectionActsOn(std::int64_t id) const {
     return selected_.size() > 1 && isSelected(id);
 }
+juce::String DeviceChainStrip::selectionStatusText() const {
+    if (!showSelectionStatus_ || selected_.size() != 1) return {};
+    const auto *data = dataOf(selected_.front().id);
+    const int rate = root.reader().sampleRate();
+    if (!data || !selected_.front().matches(*data) || rate <= 0) return {};
+    const auto ms = std::lround(1000. * data->latency / rate);
+    return juce::String(data->name) + " --- Latency: " + juce::String(data->latency) + " samples (" + juce::String(ms) + " ms)";
+}
+void DeviceChainStrip::dismissSelectionStatus() {
+    if (!showSelectionStatus_) return;
+    showSelectionStatus_ = false;
+    root.mark(DirtySet::Status);
+}
 void DeviceChainStrip::clearSelection() {
     if (selected_.empty()) return;
     selected_.clear();
     selectionAnchor_.reset();
     ++selectionEpoch_;
+    root.mark(DirtySet::Status);
     for (const auto &p : panels) p->repaint();
 }
 void DeviceChainStrip::selectTitle(const DevicePanelView &panel, bool extend) {
     const auto *clicked = panel.data;
     if (!clicked) return;
     chose(clicked->id);
+    showSelectionStatus_ = true;
     auto first = std::find_if(panels.begin(), panels.end(), [&](const auto &p) { return p.get() == &panel; });
     if (first == panels.end()) return;
     auto last = first;
@@ -3567,6 +3597,7 @@ void DeviceChainStrip::selectTitle(const DevicePanelView &panel, bool extend) {
         if (const auto *data = (*i)->data; data && data->chain == clicked->chain)
             selected_.push_back({data->id, data->track, data->chain, data->instance});
     ++selectionEpoch_;
+    root.mark(DirtySet::Status);
     for (const auto &p : panels) p->repaint();
 }
 std::vector<DevicePanelData> DeviceChainStrip::selectedTargets() const {

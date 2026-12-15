@@ -33,6 +33,9 @@ juce::String retentionSummaryFor(const History::Timeline &timeline) {
 } // namespace
 UndoHistoryPanel::UndoHistoryPanel() {
     setTitle("Undo History");
+    close_.setTitle("Close Undo History");
+    close_.onClick = [this] { setVisible(false); };
+    addAndMakeVisible(close_);
     list.setModel(this);
     list.setRowHeight(kRowHeight);
     list.setColour(juce::ListBox::backgroundColourId, look::panel);
@@ -85,6 +88,12 @@ UndoHistoryPanel::UndoHistoryPanel() {
     showSnapshots(false);
 }
 UndoHistoryPanel::~UndoHistoryPanel() { list.setModel(nullptr); }
+void UndoHistoryPanel::projectSavedAs(const std::string &fileName) {
+    const auto open = rootLabel.find("\u201c");
+    rootLabel = (open == std::string::npos ? rootLabel + ": " : rootLabel.substr(0, open)) + "\u201c" + fileName +
+                "\u201d";
+    refresh();
+}
 void UndoHistoryPanel::refresh() {
     std::optional<std::int64_t> selected;
     if (const auto *snapshot = selectedSnapshot())
@@ -218,6 +227,7 @@ void UndoHistoryPanel::paint(juce::Graphics &g) {
 void UndoHistoryPanel::resized() {
     auto area = getLocalBounds().reduced(4);
     auto tabs = area.removeFromTop(25);
+    close_.setBounds(tabs.removeFromRight(25).reduced(2, 0));
     stepsTab.setBounds(tabs.removeFromLeft(76).reduced(2, 0));
     snapshotsTab.setBounds(tabs.removeFromLeft(96).reduced(2, 0));
     area.removeFromTop(4);

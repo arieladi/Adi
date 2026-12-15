@@ -133,7 +133,7 @@ void run() {
     engine.prepare(48000, 64);
     engine.bindParameters(declarations);
     engine.requestLatencyReport();
-    check(latency.latencySamples() == 0, "zero intrinsic latency");
+    check(latency.latencySamples() == 64, "fixed 64-sample latency");
     // Band 1 is a low shelf in Live's default: make it the peak this measures.
     check(engine.sendParameter(2, 3), "band type routes");
     check(engine.sendParameter(3, 1000), "band frequency routes");
@@ -180,7 +180,11 @@ void run() {
     engine.sendParameter(87, 1);
     block(); // DEV-09: a parameter reaches Pd in the next locked tick, before its block
     engine.requestLatencyReport();
-    check(latency.latencySamples() == 16, "2x latency reaches host");
+    check(latency.latencySamples() == 64, "2x stays on time at the host");
+    engine.sendParameter(4, 0);
+    block();
+    engine.requestLatencyReport();
+    check(latency.latencySamples() == 64, "flat HQ keeps host latency unchanged");
     for (int id = 1; id <= 87; ++id)
         check(engine.sendParameter(id, 0), "all band and global controls route");
     block();

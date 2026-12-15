@@ -66,6 +66,83 @@ double error(const std::vector<float> &a, const std::vector<float> &b) {
     return sum / 48000;
 }
 
+void curveBehaviour() {
+    C c;
+    c.set(C::HiQuality, 0);
+    c.set(C::ColorOn, 0);
+    c.set(C::CurveType, 2);
+    auto third = [&](double hz, double threshold) {
+        c.set(C::BassThreshold, threshold);
+        c.prepare(48000);
+        return bin(render(c, tone(hz, .8)), 3 * hz);
+    };
+    const double bass = third(71, -50), treble = third(3001, -50);
+    std::printf("METRIC Bass Shaper third at 71 Hz %.7f, 3001 Hz %.7f\n", bass, treble);
+    check(bass > .005 && treble < bass * .05, "Bass Shaper adds harmonics principally in the bass");
+    check(third(71, 0) < 1e-7 && third(71, -70) == bass, "Bass threshold covers -50 to 0 dB");
+    auto sample = [&](int curve, float input) {
+        c.set(C::CurveType, curve);
+        c.prepare(48000);
+        float l, r;
+        c.process(&input, &input, &l, &r, 1);
+        return l;
+    };
+    check(sample(1, 2) < sample(1, 4) && sample(1, 4) < 1 && sample(1, -4) == -sample(1, 4),
+          "Soft Sine rounds off without a flat top");
+    check(sample(5, 1.5f) < -.9f && std::abs(sample(5, 40) - sample(5, 40.5f)) < .001f &&
+              sample(5, 40) > .9f && sample(5, -40) == -sample(5, 40),
+          "Sinoid keeps its fold and soft limits extreme drive symmetrically");
+}
+void transitions() {
+    const std::vector<float> input(4096, .72f);
+    constexpr double targets[C::Count] = {5, 18, -50, 2, 0, 20, -18, 6000, 4, -36,
+                                          0, 0, 100, 100, 100, 70, 2, 1, 1};
+    for (int i = 0; i < C::Count; ++i) {
+        C c;
+        c.set(C::HiQuality, 0);
+        c.set(C::CurveType, i == C::BassThreshold ? 2 : i >= C::ShaperDrive ? 7 : 0);
+        c.set(C::BassThreshold, 0);
+        c.set(C::Depth, 30);
+        if (i == C::Mix)
+            c.set(C::Drive, -18);
+        if (i == C::PostClip) {
+            c.set(C::Drive, 6);
+            c.set(C::CurveType, 7);
+        }
+        if (i == C::ColorOn)
+            c.set(C::AmtLo, 12);
+        c.prepare(48000);
+        const auto before = render(c, input).back();
+        c.set(static_cast<C::Param>(i), targets[i]);
+        const auto after = render(c, input, 17);
+        double jump = std::abs(after.front() - before);
+        for (std::size_t j = 1; j < after.size(); ++j)
+            jump = std::max(jump, std::abs(double(after[j]) - after[j - 1]));
+        if (jump >= .025)
+            std::printf("parameter %d jump %.6f\n", i, jump);
+        check(jump < .025, "a live parameter change does not step the output");
+    }
+}
+void rapidChanges() {
+    C c;
+    c.prepare(48000);
+    std::vector<float> x(1024, .5f);
+    render(c, x);
+    c.set(C::Output, -36);
+    x.resize(80);
+    auto y = render(c, x);
+    c.set(C::Output, -6);
+    std::array<float, 512> l{}, r{};
+    l.fill(.5f);
+    r.fill(.5f);
+    allocations = 0;
+    counting = true;
+    c.process(l.data(), r.data(), l.data(), r.data(), l.size());
+    counting = false;
+    check(!allocations && l == r && std::abs(y.back() - l.front()) < .005 &&
+              std::abs(l.back() - .5 * std::pow(10., -.3)) < 1e-4,
+          "retargeting in-place during a fade reaches the last value without a jump or allocation");
+}
 void measurements() {
     auto x = tone(1000);
     C c;
@@ -310,7 +387,21 @@ void parameterChangeConsistency() {
     }
 }
 } // namespace
+#include "control_sweep.hpp"
 int main() {
+    adi::test::sweepControls<C>("Saturator.pd", [](C& d, C::Param p, std::size_t&, std::size_t&) {
+        if (p >= C::ShaperDrive && p <= C::Period) {
+            d.set(C::CurveType, 7);
+            d.set(C::Depth, 30);
+        }
+        if (p == C::BassThreshold) d.set(C::CurveType, 2);
+        if (p == C::ColorOn) d.set(C::AmtLo, 12);
+        if (p == C::Frequency || p == C::Width) d.set(C::AmtHi, 12);
+        if (p == C::PostClip || p == C::Mix) d.set(C::Drive, 12);
+    }, check);
+    curveBehaviour();
+    transitions();
+    rapidChanges();
     liveDefaults();
     partialMix();
     measurements();

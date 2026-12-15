@@ -67,8 +67,11 @@ const std::array<double, 65> &Saturator::resamplingFilter() noexcept {
 }
 void Saturator::prepare(double sr) noexcept {
     rate_ = std::isfinite(sr) && sr > 0 ? sr : 48000;
-    lane_ = {};
-    fir_ = resamplingFilter();
+    current_ = {};
+    remaining_ = 0;
+    fade_ = static_cast<std::size_t>(std::clamp(.005 * rate_, 1., 1920.));
+    started_ = false;
+    (void)resamplingFilter();
     dirty_ = true;
 }
 void Saturator::set(Param id, double v) noexcept {
@@ -86,7 +89,7 @@ void Saturator::set(Param id, double v) noexcept {
         dirty_ = true;
     }
 }
-void Saturator::updateParameters() noexcept {
+void Saturator::Path::updateParameters(double rate) noexcept {
     constexpr double pi = std::numbers::pi;
     hq_ = p_[HiQuality] >= .5;
     colorOn_ = p_[ColorOn] >= .5;
@@ -94,7 +97,7 @@ void Saturator::updateParameters() noexcept {
     factor_ = hq_ ? 4 : 1;
     curve_ = static_cast<int>(std::round(p_[CurveType]));
     postClip_ = p_[PostClip] >= 1.5 ? 2 : (p_[PostClip] >= .5 ? 1 : 0);
-    const double sr = rate_ * factor_;
+    const double sr = rate * factor_;
     drive_ = std::pow(10., p_[Drive] / 20);
     gain_ = std::pow(10., p_[Output] / 20);
     mix_ = p_[Mix] / 100;
@@ -113,17 +116,26 @@ void Saturator::updateParameters() noexcept {
     };
     f_[2] = inverse(f_[1]);
     f_[3] = inverse(f_[0]);
-    dc_ = std::exp(-2 * pi * 5 / rate_);
-    dirty_ = false;
+    dc_ = std::exp(-2 * pi * 5 / rate);
+    bassPole_ = std::exp(-2 * pi * 500 / sr);
 }
-double Saturator::shape(double x) const noexcept {
+double Saturator::Path::shape(double x, Lane &lane) const noexcept {
     switch (curve_) {
     case 0:
         return analog(x);
     case 1:
-        return std::sin(std::clamp(x, -std::numbers::pi / 2, std::numbers::pi / 2));
-    case 2:
-        return analog(x, bassThreshold_);
+        // sin(atan(x)) approaches the crest with no hard knee.
+        return x / std::sqrt(1 + x * x);
+    case 2: {
+        // Shape only the excess in the low band, leaving its complement
+        // and everything below threshold untouched.
+        lane.low += (1 - bassPole_) * (x - lane.low);
+        lane.bass += (1 - bassPole_) * (lane.low - lane.bass);
+        const double excess = std::max(0., std::abs(lane.bass) - bassThreshold_);
+        // Parallel soft knee: retain half the excess even at high drive.
+        const double correction = excess * (excess / (.125 + 2 * excess));
+        return analog(x - std::copysign(correction, lane.bass), std::max(.9, bassThreshold_));
+    }
     case 3: {
         const double xx = x * x;
         return std::clamp(x * (27 + xx) / (27 + 9 * xx), -1., 1.);
@@ -132,8 +144,13 @@ double Saturator::shape(double x) const noexcept {
         const double z = std::clamp(x, -1., 1.);
         return 1.5 * z - .5 * z * z * z;
     }
-    case 5:
-        return std::sin(std::numbers::pi * x);
+    case 5: {
+        // Keep the first fold intact, then ease the phase into the last
+        // crest. Large peaks cannot sweep through ever more cycles.
+        const double a = std::abs(x);
+        const double phase = a <= 1.5 ? a : 1.5 + std::tanh(a - 1.5);
+        return std::sin(std::numbers::pi * std::copysign(phase, x));
+    }
     case 6:
         return std::clamp(x, -1., 1.);
     default: {
@@ -160,8 +177,57 @@ double Saturator::filter(double x, const Filter &c, std::array<double, 2> &z) no
 }
 void Saturator::process(const float *il, const float *ir, float *ol, float *orr,
                         std::size_t n) noexcept {
-    if (dirty_)
-        updateParameters();
+    // Crossfade complete paths so discrete changes (including the sample
+    // rate of the filters) never splice two unrelated outputs. During a
+    // fade keep the latest target for the next transition.
+    std::array<float, 64> left{}, right{};
+    while (n) {
+        if (dirty_ && !remaining_) {
+            if (started_ && current_.p_ != p_) {
+                previous_ = current_;
+                remaining_ = fade_;
+                const bool rateChange = current_.hq_ != (p_[HiQuality] >= .5);
+                for (auto &lane : current_.lane_) {
+                    if (rateChange) {
+                        lane.up = lane.upDry = lane.down = {};
+                        lane.pos = 0;
+                    }
+                    // The old transposed filter histories belong to the
+                    // old coefficients. Fade in fresh states after a retune.
+                    if (rateChange || !current_.colorOn_ || current_.p_[Frequency] != p_[Frequency] ||
+                        current_.p_[Width] != p_[Width] || current_.p_[AmtHi] != p_[AmtHi] ||
+                        current_.p_[AmtLo] != p_[AmtLo])
+                        lane.z = {};
+                    if (current_.curve_ != 2)
+                        lane.low = lane.bass = 0;
+                }
+            }
+            current_.p_ = p_;
+            current_.updateParameters(rate_);
+            dirty_ = false;
+        }
+        started_ = true;
+        const auto count = remaining_ ? std::min({n, remaining_, left.size()}) : n;
+        if (remaining_)
+            previous_.render(il, ir, left.data(), right.data(), count);
+        current_.render(il, ir, ol, orr, count);
+        if (remaining_) {
+            for (std::size_t i = 0; i < count; ++i) {
+                const double t = static_cast<double>(--remaining_) / static_cast<double>(fade_);
+                ol[i] = static_cast<float>(ol[i] + (left[i] - ol[i]) * t);
+                orr[i] = static_cast<float>(orr[i] + (right[i] - orr[i]) * t);
+            }
+        }
+        il += count;
+        ir += count;
+        ol += count;
+        orr += count;
+        n -= count;
+    }
+}
+void Saturator::Path::render(const float *il, const float *ir, float *ol, float *orr,
+                             std::size_t n) noexcept {
+    const auto &fir_ = resamplingFilter();
     const bool hq = hq_, colorOn = colorOn_, preDc = preDc_;
     const int factor = factor_, postClip = postClip_;
     const double drive = drive_, gain = gain_, mix = mix_, dc = dc_;
@@ -212,7 +278,7 @@ void Saturator::process(const float *il, const float *ir, float *ol, float *orr,
                     x = filter(x, f_[0], l.z[0]);
                     x = filter(x, f_[1], l.z[1]);
                 }
-                x = shape(x * drive);
+                x = shape(x * drive, l);
                 if (colorOn) {
                     x = filter(x, f_[2], l.z[2]);
                     x = filter(x, f_[3], l.z[3]);

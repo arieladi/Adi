@@ -31,6 +31,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <map>
 #include <utility>
 #include <vector>
 namespace {
@@ -103,10 +104,16 @@ void paramsAndState() {
             check(note.normalized && echo->setParam(id, ParamValue::fromNormalized(*note.normalized)) &&
                   echo->paramText(id, echo->getParam(id).normalized) == "1/60",
                   "Echo's Pd note time accepts and displays a 1/60 division");
-            const auto dotted = echo->paramValueFromText(id, "3/16");
-            check(dotted.normalized && echo->setParam(id, ParamValue::fromNormalized(*dotted.normalized)) &&
-                  echo->paramText(id, echo->getParam(id).normalized) == "3/16",
-                  "Echo displays a non-unit division after storing the float position");
+            for (const char* odd : {"3/16", "5/16", "7/16"}) {
+                const auto div = echo->paramValueFromText(id, odd);
+                check(div.normalized && echo->setParam(id, ParamValue::fromNormalized(*div.normalized)) &&
+                      echo->paramText(id, echo->getParam(id).normalized) == odd,
+                      "Echo preserves odd-sixteenth note divisions without snapping to powers of two");
+            }
+            const auto eighth = echo->paramValueFromText(id, "1/8");
+            check(eighth.normalized && echo->setParam(id, ParamValue::fromNormalized(*eighth.normalized)) &&
+                  echo->paramText(id, echo->getParam(id).normalized) == "1/8",
+                  "Echo keeps a standard 1/8 synced value at 1/8");
         }
         const auto freeNote = echo->paramValueFromText("6", "0.731 qn");
         check(freeNote.normalized && echo->paramText("6", *freeNote.normalized) == "0.731 qn" &&
@@ -116,6 +123,300 @@ void paramsAndState() {
               !echo->paramValueFromText("2", "1/60").normalized &&
               !echo->paramValueFromText("6", "1/0").normalized,
               "Echo distinguishes free delay time from note divisions and refuses a zero denominator");
+
+        const auto *input = echo->findParam("13");
+        const auto *feedback = echo->findParam("15");
+        const auto *rate = echo->findParam("24");
+        check(input && input->minReal == -100 && input->maxReal == 39 &&
+              feedback && feedback->maxReal == 150 && rate && rate->maxReal == 40,
+              "Echo exposes Live's input, feedback and modulation ranges");
+        const auto silent = echo->paramValueFromText("13", "-inf dB");
+        check(silent.normalized && *silent.normalized == 0 &&
+              echo->setParam("13", ParamValue::fromNormalized(*silent.normalized)) &&
+              echo->paramText("13", 0) == "-inf dB" && echo->paramText("13", 1) == "39 dB" &&
+              echo->paramText("15", 1) == "150 %" && echo->paramText("24", 1) == "40 Hz",
+              "Echo's expanded endpoints display as Live's do, including -inf dB");
+
+        // A song saved before the Live 12 ranges stores old positions and the
+        // real values beside them. The real values must win, not be rescaled by
+        // the new normalized ranges (ADR-0188 d3), and non-power-of-2 synced
+        // divisions (such as 3/16 = 0.75 qn) must stay exact.
+        Payload old = Payload::object();
+        old["version"] = 1;
+        old["uid"] = "org.adidaw.builtin.echo";
+        old["params"] = {{"6", std::log(0.75 / 0.0625) / std::log(4.0 / 0.0625)},
+                         {"13", 1.}, {"15", 1.}, {"24", 1.}};
+        old["real"] = {{"6", .75}, {"13", 24.}, {"15", 95.}, {"24", 20.}};
+        old["units"] = {{"6", "qn"}, {"13", "dB"}, {"15", "%"}, {"24", "Hz"}};
+        const auto restored = load("org.adidaw.builtin.echo");
+        check(restored->loadState("state", Payload::to_cbor(old)) &&
+              std::abs(restored->getParam("13").real - 24.) < .001 &&
+              std::abs(restored->getParam("15").real - 95.) < .001 &&
+              std::abs(restored->getParam("24").real - 20.) < .001 &&
+              std::abs(restored->getParam("6").real - .75) < .001 &&
+              restored->paramText("6", restored->getParam("6").normalized) == "3/16",
+              "old Echo state keeps its input, feedback, LFO rate and odd-sixteenth note values under the new ranges");
+
+        // Pre-real legacy v1 state (positions only, no mappingVersion): must
+        // migrate old -24..+24 dB, 0..95%, 0.01..20 Hz positions to the same
+        // real values, and re-saving must not double-migrate.
+        Payload preReal = Payload::object();
+        preReal["version"] = 1;
+        preReal["uid"] = "org.adidaw.builtin.echo";
+        preReal["params"] = {{"6", std::log(0.75 / 0.0625) / std::log(4.0 / 0.0625)},
+                             {"13", 0.5}, {"15", 1.0}, {"24", 1.0}};
+        const auto migrated = load("org.adidaw.builtin.echo");
+        check(migrated->loadState("state", Payload::to_cbor(preReal)) &&
+              std::abs(migrated->getParam("13").real - 0.0) < 1e-3 &&
+              std::abs(migrated->getParam("15").real - 95.0) < 1e-3 &&
+              std::abs(migrated->getParam("24").real - 20.0) < 1e-2 &&
+              std::abs(migrated->getParam("6").real - 0.75) < 1e-4,
+              "pre-real legacy Echo state migrates Input 0 dB, Feedback 95%, LfoRate 20 Hz and BeatsL 3/16");
+        const auto resaved = migrated->saveState("state");
+        const auto reloaded = load("org.adidaw.builtin.echo");
+        check(reloaded->loadState("state", resaved) &&
+              std::abs(reloaded->getParam("13").real - 0.0) < 1e-3 &&
+              std::abs(reloaded->getParam("15").real - 95.0) < 1e-3 &&
+              std::abs(reloaded->getParam("24").real - 20.0) < 1e-2 &&
+              std::abs(reloaded->getParam("6").real - 0.75) < 1e-4,
+              "re-saved Echo state reloads without double migration");
+
+        // Automation on BeatsL (param 6) must hit odd sixteenths (3/16 = 0.75 qn
+        // = 18000 samples at 120 BPM, 48 kHz), never snapping to 1/4 (24000).
+        const auto automated = load("org.adidaw.builtin.echo");
+        check(automated->setParam("4", ParamValue::fromNormalized(1.0)) &&
+              automated->setParam("5", ParamValue::fromNormalized(1.0)) &&
+              automated->setParam("15", ParamValue::fromNormalized(0.0)) &&
+              automated->setParam("49", ParamValue::fromNormalized(1.0)),
+              "Echo configured for synced impulse automation check");
+        automated->prepare(48000, 64);
+        const auto threeSixteenths = automated->paramValueFromText("6", "3/16");
+        std::vector<float> inL(25600), inR(25600), outL(25600), outR(25600);
+        inL[0] = 1.0f;
+        inR[0] = 1.0f;
+        TransportInfo transport;
+        transport.bpm = 120.0;
+        transport.playing = true;
+        Event ev{};
+        ev.frame = 0;
+        ev.type = EventType::ParamValue;
+        ev.paramId = 6;
+        ev.value = threeSixteenths.normalized.value_or(0.0);
+        for (std::size_t pos = 0; pos < inL.size(); pos += 64) {
+            const float* inPtrs[2]{inL.data() + pos, inR.data() + pos};
+            float* outPtrs[2]{outL.data() + pos, outR.data() + pos};
+            NodeIo io;
+            io.in = inPtrs;
+            io.out = outPtrs;
+            io.channels = 2;
+            io.frames = 64;
+            io.transport = &transport;
+            if (pos == 0) io.events = EventSpan{&ev, 1};
+            automated->process(io);
+        }
+        check(std::abs(outL[18000] - 1.0f) < 1e-4f && std::abs(outL[24000]) < 1e-5f,
+              "Echo BeatsL automation plays exact 3/16 delay (18000 samples) without snapping to 1/4");
+    }
+    {
+        const auto shifter = load("org.adidaw.builtin.shifter");
+        shifter->prepare(48000, 64);
+        check(shifter->latencySamples() == 1920, "Shifter host reports 1920 samples latency in default Pitch 80 ms");
+        // Pitch mode display & ranges
+        check(shifter->paramText("2", 0.0) == "-24.0 st" && shifter->paramText("2", 1.0) == "24.0 st",
+              "Shifter Pitch Coarse displays +/-24 st");
+        check(shifter->paramText("3", 0.0) == "-50 ct" && shifter->paramText("3", 1.0) == "50 ct",
+              "Shifter Pitch Fine displays +/-50 ct");
+        check(shifter->paramText("23", 1.0) == "24.0 st" && shifter->paramText("27", 0.0) == "-24.0 st",
+              "Shifter Pitch LFO/Env amounts display +/-24 st");
+        // Freq mode display & text parsing
+        check(shifter->setParam("1", ParamValue::fromNormalized(0.5)), "Shifter switches to Freq mode");
+        check(shifter->paramText("2", 0.0) == "-5.00 kHz" && shifter->paramText("2", 0.5) == "0.0 Hz" &&
+                  shifter->paramText("2", 1.0) == "5.00 kHz",
+              "Shifter Freq Coarse displays +/-5.00 kHz");
+        check(shifter->paramText("3", 0.0) == "-500.0 Hz" && shifter->paramText("3", 1.0) == "500.0 Hz",
+              "Shifter Freq Fine displays +/-500 Hz");
+        check(shifter->paramText("23", 1.0) == "5.00 kHz" && shifter->paramText("27", 0.0) == "-5.00 kHz" &&
+                  shifter->paramText("27", 1.0) == "5.00 kHz",
+              "Shifter Freq LFO/Env amounts display 0..5 kHz / +/-5 kHz (not 24 kHz)");
+        const auto parsedFreq = shifter->paramValueFromText("2", "1 kHz");
+        check(parsedFreq.normalized && shifter->paramText("2", *parsedFreq.normalized) == "1.00 kHz",
+              "Shifter Freq Coarse parses kHz text onto the curved scale");
+        // Ring mode display & text parsing
+        check(shifter->setParam("1", ParamValue::fromNormalized(1.0)), "Shifter switches to Ring mode");
+        check(shifter->paramText("2", 0.0) == "10.0 Hz" && shifter->paramText("2", 1.0) == "5.00 kHz",
+              "Shifter Ring Coarse displays 10.0 Hz .. 5.00 kHz");
+        const auto parsedRing = shifter->paramValueFromText("2", "440 Hz");
+        check(parsedRing.normalized && shifter->paramText("2", *parsedRing.normalized) == "440.0 Hz",
+              "Shifter Ring Coarse parses Hz text onto the log scale");
+        // Legacy saved-song migration (v1 state without mappingVersion):
+        // 1) Old Pitch state: Coarse +12 (on -48..48 -> norm 0.625), Fine +25 (on -100..100 -> norm 0.625), DelayRate 4 Hz (250 ms)
+        Payload legacyPitch = {
+            {"version", 1}, {"uid", "org.adidaw.builtin.shifter"},
+            {"params", {{"1", 0.0}, {"2", 0.625}, {"3", 0.625}, {"9", std::log(40.0) / std::log(10000.0)}}},
+            {"real", {{"1", 0.0}, {"2", 12.0}, {"3", 25.0}, {"9", 4.0}}},
+            {"units", {{"1", ""}, {"2", ""}, {"3", ""}, {"9", "Hz"}}}
+        };
+        check(shifter->loadState("state", Payload::to_cbor(legacyPitch)), "legacy v1 Pitch state loads");
+        check(std::abs(shifter->getParam("2").real - 12.0) < 1e-4 &&
+                  std::abs(shifter->getParam("3").real - 25.0) < 1e-4 &&
+                  std::abs(shifter->getParam("9").real - 250.0) < 0.5,
+              "legacy Pitch Coarse +12 st, Fine +25 ct, DelayRate 4 Hz map to +12 st, +25 ct, 250 ms");
+        // Re-save and reload must NOT double-migrate.
+        const auto resaved = shifter->saveState("state");
+        auto reloaded = load("org.adidaw.builtin.shifter");
+        check(reloaded->loadState("state", resaved) &&
+                  std::abs(reloaded->getParam("2").real - 12.0) < 1e-4 &&
+                  std::abs(reloaded->getParam("9").real - 250.0) < 0.5,
+              "re-saved Shifter state reloads without double migration");
+        // 2) Old Freq state: Coarse 0.25 (old 250 Hz), Fine 50 (old +50 Hz), LfoAmount 0.5 (old 500 Hz), EnvAmount -0.5 (old -500 Hz)
+        Payload legacyFreq = {
+            {"version", 1}, {"uid", "org.adidaw.builtin.shifter"},
+            {"params", {{"1", 0.5}, {"2", (0.25 + 48.0) / 96.0}, {"3", 0.75}, {"23", 0.5 / 24.0}, {"27", (-0.5 + 24.0) / 48.0}}},
+            {"real", {{"1", 1.0}, {"2", 0.25}, {"3", 50.0}, {"23", 0.5}, {"27", -0.5}}},
+            {"units", {{"1", ""}, {"2", ""}, {"3", ""}, {"23", ""}, {"27", ""}}}
+        };
+        check(shifter->loadState("state", Payload::to_cbor(legacyFreq)), "legacy v1 Freq state loads");
+        check(shifter->paramText("2", shifter->getParam("2").normalized) == "250.0 Hz" &&
+                  shifter->paramText("3", shifter->getParam("3").normalized) == "50.0 Hz" &&
+                  shifter->paramText("23", shifter->getParam("23").normalized) == "500.0 Hz" &&
+                  shifter->paramText("27", shifter->getParam("27").normalized) == "-500.0 Hz",
+              "legacy Freq Coarse/Fine/LFO/Env values map to exact equivalent Hz");
+        // 3) Old Ring state: Coarse 0.5 (old 500 Hz)
+        Payload legacyRing = {
+            {"version", 1}, {"uid", "org.adidaw.builtin.shifter"},
+            {"params", {{"1", 1.0}, {"2", (0.5 + 48.0) / 96.0}}},
+            {"real", {{"1", 2.0}, {"2", 0.5}}},
+            {"units", {{"1", ""}, {"2", ""}}}
+        };
+        check(shifter->loadState("state", Payload::to_cbor(legacyRing)), "legacy v1 Ring state loads");
+        check(shifter->paramText("2", shifter->getParam("2").normalized) == "500.0 Hz",
+              "legacy Ring Coarse 0.5 maps to 500.0 Hz");
+    }
+    {
+        const auto redux = load("org.adidaw.builtin.redux");
+        check(redux->paramText("1", 1.0) == "Off" && redux->paramText("1", 0.0) == "20.0 Hz",
+              "Redux Rate displays Off at top and 20.0 Hz at bottom");
+        check(redux->paramText("3", 1.0) == "Off" && redux->paramText("3", 0.0) == "1.0 bits",
+              "Redux Bits displays Off at top and 1.0 bits at bottom");
+        const auto rate40k = redux->paramValueFromText("1", "40 kHz");
+        check(rate40k.normalized && redux->paramText("1", *rate40k.normalized) == "40.00 kHz",
+              "Redux Rate parses 40 kHz as active 40.00 kHz (distinct from Off)");
+        const auto rateOff = redux->paramValueFromText("1", "Off");
+        check(rateOff.normalized && *rateOff.normalized == 1.0 && redux->paramText("1", *rateOff.normalized) == "Off",
+              "Redux Rate parses Off");
+        const auto bits16 = redux->paramValueFromText("3", "16 bits");
+        check(bits16.normalized && redux->paramText("3", *bits16.normalized) == "16.0 bits",
+              "Redux Bits parses 16 bits as active (distinct from Off)");
+        const auto bitsOff = redux->paramValueFromText("3", "Off");
+        check(bitsOff.normalized && *bitsOff.normalized == 1.0 && redux->paramText("3", *bitsOff.normalized) == "Off",
+              "Redux Bits parses Off");
+        // Legacy v1 Redux state: old Rate 48000 -> Off, old Bits 24 -> Off; old Rate 7800, Bits 7 preserved.
+        Payload legacyOff = {
+            {"version", 1}, {"uid", "org.adidaw.builtin.redux"},
+            {"params", {{"1", 1.0}, {"3", 1.0}}},
+            {"real", {{"1", 48000.0}, {"3", 24.0}}},
+            {"units", {{"1", "Hz"}, {"3", "bits"}}}
+        };
+        check(redux->loadState("state", Payload::to_cbor(legacyOff)), "legacy v1 Redux max state loads");
+        check(redux->paramText("1", redux->getParam("1").normalized) == "Off" &&
+                  redux->paramText("3", redux->getParam("3").normalized) == "Off",
+              "legacy Redux Rate 48000 Hz and Bits 24 migrate to Off");
+        Payload legacyActive = {
+            {"version", 1}, {"uid", "org.adidaw.builtin.redux"},
+            {"params", {{"1", std::log(7800.0 / 20.0) / std::log(48000.0 / 20.0)}, {"3", 6.0 / 23.0}}},
+            {"real", {{"1", 7800.0}, {"3", 7.0}}},
+            {"units", {{"1", "Hz"}, {"3", "bits"}}}
+        };
+        check(redux->loadState("state", Payload::to_cbor(legacyActive)), "legacy v1 Redux active state loads");
+        check(std::abs(redux->getParam("1").real - 7800.0) < 1.0 &&
+                  std::abs(redux->getParam("3").real - 7.0) < 1e-4,
+              "legacy Redux Rate 7800 Hz and Bits 7 keep exact active values");
+        const auto resaved = redux->saveState("state");
+        auto reloaded = load("org.adidaw.builtin.redux");
+        check(reloaded->loadState("state", resaved) &&
+                  std::abs(reloaded->getParam("1").real - 7800.0) < 1.0 &&
+                  std::abs(reloaded->getParam("3").real - 7.0) < 1e-4,
+              "re-saved Redux state reloads cleanly");
+    }
+    {
+        auto old = load("org.adidaw.builtin.reverb");
+        check(old->findParam("23")->maxReal == 20 && old->findParam("2")->name == "LowCut" &&
+              old->findParam("4")->name == "HighCut" && old->findParam("29")->minReal == -60,
+              "v1 Reverb automation retains its original normalized domains");
+        auto ref = reference("org.adidaw.builtin.reverb");
+        ref.version = "2";
+        DeviceRequest req;
+        req.ref = &ref;
+        std::string why;
+        auto live = makeBuiltinDevice(req,why);
+        check(old->setParam("23",ParamValue::fromNormalized(.5)) &&
+              live && live->loadState("state",old->saveState("state")) &&
+              std::abs(live->getParam("23").real-std::sqrt(2.)) < 1e-5 &&
+              std::abs(live->getParam("2").real-std::sqrt(1200000.)) < .01 &&
+              std::abs(live->getParam("4").real-std::log2(120.)) < 1e-4,
+              "v1 Reverb preset keeps decay and the original input band edges");
+        for (bool lowOnly : {false, true}) {
+            old->setParam("1", ParamValue::fromNormalized(lowOnly ? 1 : 0));
+            old->setParam("2", ParamValue::fromNormalized(1));
+            old->setParam("3", ParamValue::fromNormalized(lowOnly ? 0 : 1));
+            old->setParam("4", ParamValue::fromNormalized(0));
+            check(live && live->loadState("state",old->saveState("state")) &&
+                  std::abs(live->getParam("2").real * std::exp2(live->getParam("4").real *
+                      (lowOnly ? -.5 : .5)) - (lowOnly ? 2000. : 1000.)) < .01,
+                  "a crossed v1 cutoff preserves the active edge");
+            auto impulse = [lowOnly](DeviceInstance& device, bool automate) {
+                std::array<float,512> input{}, left{}, right{};
+                input.front() = 1;
+                float* in[]{input.data(),input.data()};
+                float* out[]{left.data(),right.data()};
+                NodeIo io;
+                io.in=in; io.out=out; io.channels=2; io.frames=512;
+                Event mod{};
+                mod.type=EventType::ParamMod; mod.paramId=lowOnly ? 2u : 4u;
+                mod.value=lowOnly ? 1. : -1.;
+                if (automate) io.events={&mod,1};
+                device.prepare(48000,512);
+                device.process(io);
+                device.release();
+                return left;
+            };
+            const auto before = impulse(*old,true);
+            const auto after = impulse(*live,false);
+            check(std::any_of(before.begin()+120,before.end(),[](float x) { return std::abs(x) > .001f; }) &&
+                  std::equal(before.begin(),before.end(),after.begin(),
+                             [](float a,float b) { return std::abs(a-b) < 1.e-5f; }),
+                  "v1 edge modulation clamps and sounds like the imported preset");
+        }
+        check(live && live->findParam("23")->maxReal == 60 && live->findParam("2")->name == "Freq" &&
+              live->findParam("4")->name == "Width" && live->paramText("29",0) == "-inf dB" &&
+              live->paramValueFromText("30","-inf dB").normalized == 0., "new Reverb uses Live ranges and silence");
+    }
+    {
+        const auto phaser = load("org.adidaw.builtin.phaser-flanger");
+        const auto *notches = phaser->findParam("2");
+        const auto *rate = phaser->findParam("8");
+        const auto *feedback = phaser->findParam("20");
+        const auto *offset = phaser->findParam("31");
+        const auto *warmth = phaser->findParam("29");
+        check(notches && notches->maxReal == 42 && rate && rate->maxReal == 40 &&
+              feedback && feedback->maxReal == 99 && warmth && warmth->maxReal == 100 &&
+              offset && offset->name == "LFO 1 Offset" && offset->maxReal == 360,
+              "Phaser-Flanger exposes Live's notches, rate, feedback, LFO offset and Warmth ranges");
+
+        Payload old = Payload::object();
+        old["version"] = 1;
+        old["uid"] = "org.adidaw.builtin.phaser-flanger";
+        old["params"] = {{"2", 1.}, {"8", 1.}, {"20", 1.}, {"29", .5}};
+        old["real"] = {{"2", 8.}, {"8", 20.}, {"20", 95.}, {"29", 50.}};
+        old["units"] = {{"2", ""}, {"8", "Hz"}, {"20", "%"}, {"29", "%"}};
+        const auto restored = load("org.adidaw.builtin.phaser-flanger");
+        check(restored->loadState("state", Payload::to_cbor(old)) &&
+              std::abs(restored->getParam("2").real - 8.) < .001 &&
+              std::abs(restored->getParam("8").real - 20.) < .001 &&
+              std::abs(restored->getParam("20").real - 95.) < .001 &&
+              std::abs(restored->getParam("29").real - 50.) < .001 &&
+              restored->getParam("31").real == 0,
+              "old Phaser-Flanger state keeps its ranges and defaults the newly exposed LFO Offset");
     }
     auto instance=load("org.adidaw.builtin.utility");
     const auto roundTrip = [&](const char* id, double position, const char* text) {
@@ -145,6 +446,23 @@ void paramsAndState() {
     check(!instance->loadState("state",Payload::to_cbor(payload)) && instance->getParam("1").normalized==before,"bad later state value refuses before any parameter changes");
     check(!instance->setParam("missing",ParamValue{}) && !instance->setParam("11",ParamValue::fromNormalized(2)) &&
           !instance->loadState("state",{1,2,3}) && !instance->loadState("component",saved),"missing parameters, bad values and unsupported/malformed state refuse");
+    {
+        auto old = load("org.adidaw.builtin.auto-filter");
+        check(old->paramText("2",0) == "6" && old->paramText("2",1) == "48" &&
+              old->paramText("38",.8) == "BP", "v1 Auto Filter lanes retain their old choices");
+        auto ref = reference("org.adidaw.builtin.auto-filter");
+        ref.version = "2";
+        DeviceRequest req;
+        req.ref = &ref;
+        std::string why;
+        auto live = makeBuiltinDevice(req,why);
+        check(live && live->findParam("2")->shape == ParamShape::Menu && live->paramText("2",0) == "12" &&
+              live->paramText("2",1) == "24" && live->paramText("38",.8) == "Notch",
+              "new Auto Filter presents a two-item Slope menu and Notch");
+        check(old->setParam("2",ParamValue::fromNormalized(1./3)) && live &&
+              live->loadState("state",old->saveState("state")) && live->getParam("2").normalized == 0.,
+              "a v1 12 dB preset stays at 12 dB");
+    }
     auto restored=load("org.adidaw.builtin.utility");
     check(restored->loadState("state",saved) && restored->getParam("11").normalized==instance->getParam("11").normalized,"stored state restores parameter intent exactly");
     check(!restored->setExpressionRoute(RouteChoice::NoteExpression) && restored->setExpressionRoute(RouteChoice::MpeMidi),"format route supports its declared MIDI boundary");
@@ -560,10 +878,60 @@ std::vector<std::byte> constantLane(double normalized) {
                                         StreamFlags::SortedByTime|StreamFlags::TimeIsNanos);
 }
 #endif
+#if ADI_WITH_PD
+// Reopen a pre-change session with its original normalized lanes still on disk.
+std::vector<float> reopenLanes(const char *uid, const std::map<int,double>& lanes, const std::vector<float>& mono) {
+    Project project;
+    {
+        auto& store = *project.store;
+        auto& db = store.db();
+        const auto prepared = prepareBuiltinInsert(store,uid,1);
+        check(commitBuiltinInsert(store,prepared).ok && db.execAndGet("SELECT version FROM plugin_refs").getInt()==2,
+              "new insert records the new declaration version");
+        db.exec("UPDATE plugin_refs SET version='1'");
+        std::vector<float> samples;
+        for (const auto x : mono) { samples.push_back(x); samples.push_back(x); }
+        audio::WavWriter writer(project.temporary.path()/"audio.wav",48000,2,audio::WavFormat::Float32);
+        writer.write(samples.data(),4096);
+        writer.close();
+        db.exec("INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(1,'test','audio.wav','wav')");
+        db.exec("INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(1,1,'audio',1,0,1000000000)");
+        db.exec("INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(1,1,0,4096)");
+        for (const auto& [id,position] : lanes) {
+            SQLite::Statement lane(db,"INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain)"
+                                      " VALUES(?,'device',?,?,1,'normalized')");
+            lane.bind(1,id); lane.bind(2,prepared.deviceId); lane.bind(3,std::to_string(id)); lane.exec();
+            check(store.putAutomationData(id,std::nullopt,constantLane(position)),"write old normalized lane");
+        }
+    }
+    project.store.reset();
+    StoreError error{};
+    project.store = Store::open(project.temporary.path()/"song.adi",error);
+    SessionSpec spec{2,48000,512};
+    spec.offline=true;
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!project.store || !session.load(*project.store,withBuiltinDevices(),spec)) throw std::runtime_error("reopen v1 song");
+    session.transport().play();
+    std::vector<float> left(4096), right(4096);
+    for (std::size_t at=0; at<left.size(); at+=512) {
+        if (!session.clips()->prime()) throw std::runtime_error("prime v1 song");
+        float* out[]{left.data()+at,right.data()+at};
+        AudioIo io; io.out=out; io.numOut=2; io.frames=512; session.process(io);
+    }
+    return left;
+}
+#endif
 // DF-E50 through the product: a lane on Utility's Gain at 0 dB, over a stored
 // +6 dB, in an ordinary Session (live) and in an offline export (a render).
 void automatedSession() {
 #if ADI_WITH_PD
+    {
+        std::vector<float> impulse(4096);
+        impulse[256]=1;
+        const auto wet = reopenLanes("org.adidaw.builtin.reverb",{{1,0},{5,0},{20,0},{27,1},{29,60./66},{31,1}},impulse);
+        check(std::abs(wet[256]-.25f)<1e-5f, "reopened Reflect automation still plays v1 zero dB");
+    }
     for(const bool render:{false,true}) {
         Project project;auto& store=*project.store;auto& db=store.db();
         const auto prepared=prepareBuiltinInsert(store,"org.adidaw.builtin.utility",1);check(commitBuiltinInsert(store,prepared).ok,"automation fixture inserts Utility");
@@ -610,6 +978,14 @@ void playingSession() {
     check(primed && std::abs(output[0][63]-0.25f*std::pow(10.0f,6.0f/20))<2e-5f,"stored built-in gain processes real clip audio through the complete graph");
 #endif
     automationEvents();automatedSession();  // DF-E50
+    {
+        std::vector<float> tone(4096);
+        for (std::size_t i=0; i<tone.size(); ++i)
+            tone[i]=static_cast<float>(.25*std::sin(6.283185307179586*static_cast<double>(i)/240));
+        const auto key = reopenLanes("org.adidaw.builtin.auto-filter",{{36,1},{37,1},{38,.8}},tone);
+        check(*std::max_element(key.begin()+2048,key.end())>.24f,
+              "reopened Auto Filter sidechain automation still selects the v1 band-pass");
+    }
 }
 // DF-M36: session rebuilds prepare every node. A prepare that changes nothing
 // never takes the gate (a block in flight would pass unprocessed) and keeps

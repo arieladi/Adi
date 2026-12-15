@@ -154,6 +154,14 @@ void run() {
         transport.bpm = bpm;
         transport.playing = true;
         io.transport = &transport;
+        // The open Pd instance just switched off its loop filter.
+        // Let the 5 ms bypass fade finish before timing a dry impulse.
+        l.fill(0);
+        r.fill(0);
+        for (int frame = -256; frame < 0; frame += 64) {
+            transport.timelineSample = frame;
+            engine.process(io);
+        }
         std::vector<float> impulse(40064);
         for (std::size_t start = 0; start < impulse.size(); start += 64) {
             l.fill(0);

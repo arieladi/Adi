@@ -3,6 +3,7 @@
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/ui/track_edits.hpp"
 #include <algorithm>
+#include <functional>
 #include <optional>
 #include <cstddef>
 #include <cstdint>
@@ -158,10 +159,14 @@ inline TrackEdit deactivateClips(const SnapshotTracks &tracks, const std::vector
 // drags several selected clips across tracks: each clip's track's place among `lanes` (the shown
 // tracks, in the lanes' order) plus `rows`, as (clip, track) for each clip that changes track.
 // Empty, and none moves across, when any would leave the lanes or land on a track that can't take
-// it (`canTakeClip`: MIDI to MIDI, audio to audio).
+// it (`canTakeClip`: MIDI to MIDI, audio to audio; or an empty track of the other kind, which
+// changes kind, SC-567, when the store says it takes the clip, `takes`, as the snapshot carries
+// neither devices nor Session clips; none without it). As each shown track lands on its own row,
+// clips of both kinds never land on one track.
 using ClipTracks = std::vector<std::pair<std::int64_t, std::int64_t>>;
 inline std::optional<ClipTracks> clipsAcross(const SnapshotTracks &tracks, const std::vector<std::int64_t> &lanes,
-                                             const std::vector<std::int64_t> &ids, std::int64_t rows) {
+                                             const std::vector<std::int64_t> &ids, std::int64_t rows,
+                                             const std::function<bool(std::int64_t, bool)> &takes = {}) {
     ClipTracks out;
     for (const auto id : ids)
         for (const auto &t : tracks)
@@ -176,7 +181,9 @@ inline std::optional<ClipTracks> clipsAcross(const SnapshotTracks &tracks, const
                             return std::nullopt;
                         const auto target = lanes[static_cast<std::size_t>(place)];
                         const auto *to = track_edits_detail::find(tracks, target);
-                        if (to == nullptr || !canTakeClip(*to, *t))
+                        const bool midiClip = isMidiTrack(*t);
+                        if (to == nullptr || !(canTakeClip(*to, *t) || (takes && convertsToTake(*to, midiClip) &&
+                                                                        takes(target, midiClip))))
                             return std::nullopt;
                         if (target != t->id)
                             out.emplace_back(id, target);
@@ -185,8 +192,8 @@ inline std::optional<ClipTracks> clipsAcross(const SnapshotTracks &tracks, const
 }
 // The selected clips moved together by `delta` ticks, as Live drags several selected clips (§6.7):
 // each keeps its track, or goes to the one `across` names (clipsAcross); none goes before the
-// arrangement's start, so the offset stops where the earliest one reaches it. One batch, "Move
-// Clip" or "Move Clips"; no ops when nothing moves.
+// arrangement's start, so the offset stops where the earliest one reaches it. One "Drop Clip(s)"
+// batch; no ops when nothing moves.
 inline TrackEdit moveClips(const SnapshotTracks &tracks, const std::vector<std::int64_t> &ids, std::int64_t delta,
                            const ClipTracks &across = {}) {
     TrackEdit edit;
@@ -205,14 +212,13 @@ inline TrackEdit moveClips(const SnapshotTracks &tracks, const std::vector<std::
         delta = std::max(delta, -c->posTicks);
     if (delta == 0 && across.empty())
         return edit;
-    const char *label = clips.size() == 1 ? "Move Clip" : "Move Clips";
     for (const auto &[c, track] : clips) {
         auto to = track;
         for (const auto &[id, target] : across)
             if (id == c->id)
                 to = target;
         edit.ops.push_back(
-            track_edits_detail::op("clip.move", {{"id", c->id}, {"to", c->posTicks + delta}, {"track", to}}, label));
+            track_edits_detail::op("clip.move", {{"id", c->id}, {"to", c->posTicks + delta}, {"track", to}}, "Drop Clip(s)"));
     }
     return edit;
 }
