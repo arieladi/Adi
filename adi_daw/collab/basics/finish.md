@@ -324,6 +324,29 @@ For win: `codex/sc-auto-mark` is ready at `cd66cba7b` from `codex/device-cards` 
 
 For win: `codex/sc-607` is ready at `2d23c9447` from main `1080c9d3c` · 390 additions planned, +313/−27 final. The new behaviour failed first. Legacy playback and unchanged-file tests guard existing behaviour. GCC 14 with warnings as errors, JUCE and Pd passed 16,387 checks across 31 suites, including 9,683 shell checks, plus six validators. [UI](https://github.com/arieladi/Adi/actions/runs/49563083101) passed on Windows (MSVC /W4 /WX), macOS and Linux with Pd off. Decision 7 stays with DF-E130.
 
+### MIDI envelope review fixes · 15 December 2026
+
+Counts include tests and exclude the merge of main. Each fault failed first.
+
+| Fault and commit | Test | Planned additions | Final +/− | Result |
+|---|---|---:|---:|---|
+| SC-598 · `eed7b8219` | `timelines` | 24 | +21/−1 | Pedal and pressure release at the unlooped End marker, with the same marker validation as notes. |
+| SC-598 · `30eb94715` | `cropMidiEnvelopes` | 45 | +41/−3 | The last dot draws and selects without creating another point. Delete and both drag directions work. |
+| SC-598 · `53a3f0672` | `cropMidiEnvelopes` | 22 | +27/−1 | A selection starting before bar two crops the unlooped clip from its own left edge. |
+| SC-596 · `13ca36426` | `channelPressureCapture` | 55 | +53/−10 | Pressure alone goes through the held-controller check. Pressure and CC on one channel replay in order. A late pressure edit blocks commit. |
+
+For win: `codex/sc-midi-envelopes` is ready for another review at `13ca36426`. Merged main `4b2b82a37` into `ce4442fe7` at `cafe7c2ff`, then pushed each fix separately. GCC 14 with warnings as errors passed 11/11 suites including 9,707 shell checks, plus six validators. Windows passed with MSVC /W4 /WX. [UI results for all three platforms](https://github.com/arieladi/Adi/actions/runs/49636813847).
+
+### DF-E130 · ADR-0287 decision 7
+
+| Piece and commit | Test | Planned additions | Final +/− | Result |
+|---|---|---:|---:|---|
+| Existing v2 songs · `5b5fbbfd8` | `preMarkerPlayback` | 35 | +22/−2 | Passed before product edits. Unmarked songs reopen writable without gaining a marker. Auto Filter Morph still plays the 12 dB slope and Reverb Reflect still plays the 0 dB impulse. |
+| Blank versions · `337905442` | `paramsAndState` | 45 | +14/−6 | Failed first. Blank Auto Filter and Reverb refs now play and save presets as v1, matching Utility. The song’s ref stays untouched. |
+| Markers · `d41d0561f` | `parameterMarkers`, `reopenLanes`, `testOpenSafetyHardening` | 75 | +71/−13 | Failed first. Registration and its inverse maintain one essential marker per versioned built-in. Deleting the last device retains it. The reader recognises only declared names. |
+
+For win: `codex/df-e130` is ready at `d41d0561f` from `codex/sc-607` `2d23c9447`. GCC 14 with warnings as errors and Pd enabled passed 14,328 checks in 20 suites including 9,683 shell checks, plus six validators. The Windows build passed with MSVC /W4 /WX. [UI results with Pd off](https://github.com/arieladi/Adi/actions/runs/49638519193).
+
 ## Arrangement automation lanes · Codex Pro builder 2 · 15 December 2026
 
 | Fault | Test that failed first | Product additions planned | Product final | Tests final | Result |
