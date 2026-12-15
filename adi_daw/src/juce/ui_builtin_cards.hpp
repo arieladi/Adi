@@ -27,6 +27,11 @@ struct Control {
     int select = -1; // an edit also selects this index in selection[0]
     int choiceColumns = 0;
     double dialCentre = .5; // stored normalised value at half of the dial travel
+    // Sparse choices retain their original wire values for older projects.
+    std::span<const double> positions{};
+    double choiceValue(std::size_t index, std::size_t count) const noexcept {
+        return positions.size() == count ? positions[index] : static_cast<double>(index) / static_cast<double>(count - 1);
+    }
 };
 
 struct Selection {
