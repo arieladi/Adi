@@ -408,6 +408,9 @@ Dated readings with their steps and full tables are in their own pages: docs/LIV
 - A recorded MIDI clip starts exactly where recording started and ends exactly at the stop point; a note
   held when recording starts is kept from the start, a note released before the start is dropped
   (measured in Live 12)
+- Loop-recording MIDI, a key held across the loop end keeps its whole played length and its release
+  velocity in the recorded clip, and a key still down at Stop closes at Stop; only the first pass's take
+  is cut at the loop end (measured in Live 12)
 - Capture MIDI with the transport stopped detects a tempo from the notes (possibly doubled or halved; a
   single note gives 120), places the clip at the insert marker with Loop off, and puts it on the track
   that was played (measured in Live 12)

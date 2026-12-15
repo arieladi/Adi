@@ -94,6 +94,7 @@ struct ProjectDocument::MidiRecording {
         struct Held {
             std::size_t index = 0;
             bool monitored = false;
+            std::size_t pass = 0; // the pass that recorded the onset; completed.size() is the current one
         };
         std::optional<engine::Session::MidiRecordMonitor> monitor;
         engine::MidiInputFilter filter;
@@ -141,13 +142,28 @@ struct ProjectDocument::MidiRecording {
         return range == ranges.end() || sample < range->start;
     }
 
+    // A key held across the loop end stays with the pass that recorded its onset and keeps its whole length.
+    static Track::Pass &owner(Track &track, const Track::Held &held) {
+        return held.pass == track.completed.size() ? track.capture : track.completed[held.pass];
+    }
+    static std::size_t shownIndex(const Track &track, const Track::Held &held) {
+        auto index = held.index;
+        for (std::size_t earlier = 0; earlier < held.pass; ++earlier)
+            index += track.completed[earlier].notes.size();
+        return index;
+    }
+    std::int64_t unwrap(const Track &track, std::int64_t at, const Track::Held &held) const noexcept {
+        return at + static_cast<std::int64_t>(track.completed.size() - held.pass) * (loopEndTick - loopBeginTick);
+    }
+
     void closeHeldNotes() {
         for (std::size_t i = 0; i < tracks.size(); ++i) {
             auto &track = tracks[i];
             for (const auto &[id, held] : track.held) {
-                auto &shown = preview[i].notes[track.previewOffset + held.index];
-                shown.end = capturedEnd;
-                track.capture.notes[held.index].duration = shown.end - shown.start;
+                auto &shown = preview[i].notes[shownIndex(track, held)];
+                if (held.pass == track.completed.size())
+                    shown.end = capturedEnd;
+                owner(track, held).notes[held.index].duration = unwrap(track, capturedEnd, held) - shown.start;
             }
         }
     }
@@ -176,7 +192,6 @@ struct ProjectDocument::MidiRecording {
             quantizePass(track, preview[i].start);
             track.completed.push_back(std::exchange(track.capture, {}));
             track.previewOffset = preview[i].notes.size();
-            track.held.clear();
         }
     }
 
@@ -266,27 +281,30 @@ struct ProjectDocument::MidiRecording {
                     continue;
                 const auto index = track.capture.notes.size();
                 const auto velocity = static_cast<int>(std::lround(std::clamp(event.value, 0.0, 1.0) * 127.0));
-                track.held.emplace(event.noteId, Track::Held{index, monitored});
+                track.held.emplace(event.noteId, Track::Held{index, monitored, track.completed.size()});
                 track.capture.notes.push_back({at - take.start, 1, index + 1, event.dim, std::max(1, velocity), 0, event.channel});
                 take.notes.push_back({at, capturedEnd, event.dim});
             } else if (event.type == engine::EventType::NoteOff && held != track.held.end() && !monitored &&
                        packet.inputSample < firstStreamSample) {
                 dropNote(track, take, held);
             } else if (held != track.held.end()) {
-                auto &note = track.capture.notes[held->second.index];
-                auto &shown = take.notes[track.previewOffset + held->second.index];
+                auto &material = owner(track, held->second);
+                auto &note = material.notes[held->second.index];
+                auto &shown = take.notes[shownIndex(track, held->second)];
+                const auto unwrapped = unwrap(track, at, held->second);
                 if (event.type == engine::EventType::NoteOff) {
-                    shown.end = std::max(shown.start + 1, at);
-                    note.duration = shown.end - shown.start;
+                    note.duration = std::max<std::int64_t>(1, unwrapped - shown.start);
+                    if (held->second.pass == track.completed.size())
+                        shown.end = shown.start + note.duration;
                     note.releaseVelocity = static_cast<int>(std::lround(std::clamp(event.value, 0.0, 1.0) * 127.0));
                     track.held.erase(held);
                 } else if (event.type == engine::EventType::NoteExpression && event.dim <= static_cast<std::uint16_t>(ExpressionDim::Timbre)) {
                     const auto dimension = static_cast<ExpressionDim>(event.dim);
                     const auto value = dimension == ExpressionDim::Pitch ? std::clamp(event.value, -48.0, 48.0)
                                                                          : std::clamp(event.value, 0.0, 1.0);
-                    auto &lane = track.capture.expression[{note.id, dimension}];
+                    auto &lane = material.expression[{note.id, dimension}];
                     ExpressionPoint point{};
-                    point.time_ticks = std::max(shown.start, at) - shown.start;
+                    point.time_ticks = std::max(shown.start, unwrapped) - shown.start;
                     point.value = static_cast<float>(value);
                     point.curve = static_cast<std::uint8_t>(Curve::Hold);
                     if (!lane.empty() && point.time_ticks <= lane.back().time_ticks) {
