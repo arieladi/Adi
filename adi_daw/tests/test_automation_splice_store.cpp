@@ -890,6 +890,40 @@ void rangeTransforms(const std::filesystem::path &directory) {
               stepPushed[stepPushed.size()-2].point.value==0.25 && stepPushed.back().point.value==0.7,
           "SC-552: the step at the last time moves with both its knots, low then high");
     check(History(*stepped).undo().ok && rows(*stepped)==stepBefore,"one Undo restores the stepped envelope");
+
+    // SC-552: with the envelope's last knot on the selection's right edge, or before it, a push moves the end
+    // and leaves one knot there, push after push; a step on the edge keeps both its knots.
+    const auto pushTo=[&](Store &target,std::int64_t from,std::int64_t to) {
+        const edit::AutomationTransform edge{quarter,from,quarter,to,{},true};
+        const auto prepared=edit::prepareAutomationTransform(target,2,edge,rate,"Stretch Automation");
+        return prepared.ok && !prepared.requests.empty() && OpJournal(target).commit(prepared.requests).ok;
+    };
+    for(int i=0;i<3;++i) {
+        check(pushTo(*store,(6+i)*quarter,(7+i)*quarter),"a push from the envelope's last knot commits");
+        const auto edged=decoded(*store,0);
+        check(knotsAt(edged,(7+i)*quarter)==1 && edged.back().point.time==(7+i)*quarter &&
+                  edged.back().point.value==0.25,
+              "SC-552: a push from the last knot on the right edge leaves exactly one knot at the moved end");
+    }
+    for(int i=0;i<3;++i)check(History(*store).undo().ok,"each push from the edge undoes");
+    check(rows(*store)==before,"three Undos restore complete old rows after the pushes from the edge");
+    check(pushTo(*store,8*quarter,9*quarter),"a push over a selection past the envelope's end commits");
+    const auto beyond=decoded(*store,0);
+    check(knotsAt(beyond,9*quarter)==1 && beyond.back().point.time==9*quarter && beyond.back().point.value==0.25,
+          "SC-552: a push over a selection past the envelope's end leaves exactly one knot at the moved end");
+    check(History(*store).undo().ok && rows(*store)==before,"one Undo restores the push past the end");
+    check(pushTo(*store,6*quarter,5*quarter),"a pull from the envelope's last knot commits");
+    const auto edgePulled=decoded(*store,0);
+    check(knotsAt(edgePulled,5*quarter)==1 && edgePulled.back().point.time==5*quarter &&
+              edgePulled.back().point.value==0.25,
+          "SC-552: a pull from the last knot on the right edge leaves one knot at the moved end and none after it");
+    check(History(*store).undo().ok && rows(*store)==before,"one Undo restores the pull from the edge");
+    check(pushTo(*stepped,6*quarter,7*quarter),"a push from a step on the right edge commits");
+    const auto edgeStep=decoded(*stepped,0);
+    check(knotsAt(edgeStep,7*quarter)==2 && edgeStep[edgeStep.size()-2].point.value==0.25 &&
+              edgeStep.back().point.value==0.7,
+          "SC-552: a step on the right edge moves with both its knots, low then high");
+    check(History(*stepped).undo().ok && rows(*stepped)==stepBefore,"one Undo restores the step pushed from the edge");
 }
 // SPEC §6.3.3: a Volume lane plays a segment from a knot at silence (-150 dB)
 // up from its -70 dB floor. Stretch and Skew must fit their curve slices to

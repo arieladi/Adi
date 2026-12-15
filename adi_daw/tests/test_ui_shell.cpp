@@ -39861,6 +39861,34 @@ void automationFreehandShapes(AppCommands &commands, const std::filesystem::path
         check(root.command(AppCommands::Undo), ("SC-550: Undo the Pan arch" + where).c_str());
         root.frame();
 
+        // Pan 0 -> +0.9 -> +0.05 with the peak at the fifth of the 16 drags, not the middle one: the stroke
+        // splits at the drawn point farthest from one bend, the peak, not halfway along.
+        constexpr double peak = 5 / 16.;
+        const auto leaning = [&](double fraction) {
+            return fraction <= peak ? .5 + .45 * std::sin(pi / 2 * fraction / peak)
+                                    : .525 + .425 * std::cos(pi / 2 * (fraction - peak) / (1 - peak));
+        };
+        draw(pan, leaning);
+        const auto leant = knotsOf(pan);
+        const auto peakTick = geometry.tick(xOf(peak));
+        check(leant.size() == 3 && std::abs(leant[1].value - .9) < .01 &&
+                  std::abs(static_cast<double>(leant[1].time - peakTick)) < static_cast<double>(bar) / 64 &&
+                  std::abs(leant[2].value - .05) < .01 && follows(distanceOf(pan, leaning)),
+              ("SC-550: an arch 0 -> +0.9 -> +0.05 peaking off the middle keeps its breakpoint on the peak" + where)
+                  .c_str());
+        check(root.command(AppCommands::Undo), ("SC-550: Undo the leaning arch" + where).c_str());
+        root.frame();
+
+        // Pan -0.9 -> +0.9 as an S: rising all the way, it bends twice, so it plays as drawn with a few
+        // breakpoints, not one bend between its ends.
+        const auto rise = [&](double fraction) { return .5 - .45 * std::cos(pi * fraction); };
+        draw(pan, rise);
+        const auto riseKnots = knotsOf(pan);
+        check(follows(distanceOf(pan, rise)) && riseKnots.size() >= 3 && riseKnots.size() <= 5,
+              ("SC-550: a Pan S-curve -0.9 -> +0.9 plays as drawn with three to five breakpoints" + where).c_str());
+        check(root.command(AppCommands::Undo), ("SC-550: Undo the S-curve" + where).c_str());
+        root.frame();
+
         // Pan 0.8 sin(2 pi x): up, down through the centre and back.
         const auto wave = [&](double fraction) { return .5 + .4 * std::sin(2 * pi * fraction); };
         draw(pan, wave);

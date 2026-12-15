@@ -250,11 +250,15 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
     if (splice.knots.empty())
         return;
     if (work.endsAt) {
-        // A guard at the end itself is synthetic, not a step: only drawn knots stay there.
-        while (splice.knots.size() > 1 &&
-               (splice.knots.back().knot.point.time > *work.endsAt ||
-                (splice.knots.back().knot.point.time == *work.endsAt &&
-                 splice.knots.back().pointOrigin.part == SplicePart::Guard)))
+        // A guard at the end itself that repeats the knot before it is synthetic: it goes. One at another
+        // value is the upper point of a step the span cut there, so it stays.
+        const auto repeats = [&] {
+            const auto &last = splice.knots.back().knot.point;
+            const auto before = splice.knots[splice.knots.size() - 2].knot.point.value;
+            return last.time == *work.endsAt && splice.knots.back().pointOrigin.part == SplicePart::Guard &&
+                   std::abs(last.value - before) <= 1e-9 * std::max(1., std::abs(before));
+        };
+        while (splice.knots.size() > 1 && (splice.knots.back().knot.point.time > *work.endsAt || repeats()))
             splice.knots.pop_back();
         splice.knots.back().knot.slice.reset();
         splice.knots.back().rangeOrigin.reset();

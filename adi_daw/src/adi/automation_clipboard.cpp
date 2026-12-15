@@ -652,6 +652,9 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
             end=lastTime+std::max<std::int64_t>(0,destinationEnd-sourceEnd);
             // Pulled in, the envelope ends at its moved last knot: nothing stays where it used to end.
             endsAt=lastTime+(destinationEnd-sourceEnd);
+        } else if(pushLater && destinationEnd!=sourceEnd) {
+            // Nothing of the envelope lies after the span: it ends at the span's moved end.
+            endsAt=destinationEnd;
         }
         if(begin<destinationBegin) {
             AutomationPoint hold{};
