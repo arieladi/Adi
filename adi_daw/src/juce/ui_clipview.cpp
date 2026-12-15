@@ -1610,12 +1610,31 @@ bool NoteEditor::crop() {
     const auto *clip = panel.details();
     if (clip == nullptr)
         return false;
+    const auto span = timeSelection();
     const auto window = ClipWindow::of(*clip);
-    if (const auto span = timeSelection())
-        return commit(cropNotes(*clip, window.toSource(span->first), window.toSource(span->second), true));
-    if (clip->loopEnabled)
-        return commit(cropNotes(*clip, clip->loopStartTicks, clip->loopStartTicks + loopLengthOf(*clip), true));
-    return commit(cropNotes(*clip, clip->startMarkerTicks, endMarkerOf(*clip), false));
+    const auto from = span ? window.toSource(span->first) :
+                      clip->loopEnabled ? clip->loopStartTicks : clip->startMarkerTicks;
+    const auto to = span ? window.toSource(span->second) :
+                    clip->loopEnabled ? clip->loopStartTicks + loopLengthOf(*clip) : endMarkerOf(*clip);
+    if (to <= from) return false;
+    auto edit = cropNotes(*clip, from, to, span || clip->loopEnabled);
+    if (!edit.refusal.empty()) return commit(std::move(edit));
+    cropEnvelopes(edit, controllers::readLanes(panel.root.editStore(), clip->id), from, to);
+    // Keep source ticks. Move the leading marker first if the new interval
+    // lies beyond the old one, so Start is always before End.
+    const auto marker = [&](const char *type, std::int64_t ticks) {
+        edit.ops.push_back(note_edits_detail::op(type, {{"id", clip->id}, {"ticks", ticks}}, "Crop Clip"));
+    };
+    if (from >= endMarkerOf(*clip)) marker("clip.setEndMarker", to);
+    if (from != clip->startMarkerTicks) marker("clip.setStartMarker", from);
+    if (from < endMarkerOf(*clip) && to != endMarkerOf(*clip)) marker("clip.setEndMarker", to);
+    if (span && clip->loopEnabled) {
+        auto loop = setClipLoop(*clip, from, to - from);
+        if (!loop.refusal.empty()) return panel.commit(std::move(loop));
+        for (auto &request : loop.ops) edit.ops.push_back(std::move(request));
+    }
+    for (auto &request : edit.ops) request.label = "Crop Clip";
+    return commit(std::move(edit));
 }
 bool NoteEditor::timeCommand(TimeCommand command) {
     const auto *clip = panel.details();
