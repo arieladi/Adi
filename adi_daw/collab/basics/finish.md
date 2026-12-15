@@ -341,3 +341,16 @@ For win: `codex/sc-auto-lanes-fixes` is ready for a second look at `b906dd14a` o
 - Fault 2 · SC-555 · `d079fb835` and `9ac635344` · `mixerAutomationReset` · +136/−24 (product +63/−24, tests +73/−0). Reset overrides Volume, Pan, Send and Track Activator without a history entry at the saved default. A changed saved fader resets in one undoable edit.
 
 For win: `codex/sc-auto-menus` is ready for a second look at `9ac635344`. The main merge `ee9b16289` kept the exact tree of `8e714c09e`. Each fault failed first. Linux with warnings as errors passed 9,697 UI shell checks and 2,005 checks in six related suites. [Step 7 UI](https://github.com/arieladi/Adi/actions/runs/49585801445) passed all four jobs including Windows MSVC /W4 /WX. The last commit allows fused rounding in two JUCE dB display comparisons on macOS. Ubuntu’s separate save check passed on the third run of that head, with no code change.
+
+## SC-674 · Startup recovery · Codex Pro builder 2 · 15 December 2026
+
+| Step | Test that failed first | Product additions planned | Product final | Tests final | Result |
+|---|---|---:|---:|---:|---|
+| Settings and shared marker | `interruptedStartup` (settings) | 55 | +98/−8 | +37/−0 | SC-320’s marker starts before the settings read. The log records that start once the opt-in is known. Started and clean cancellation clear the warning. |
+| Audio driver and device | `interruptedStartup` (audio) | 15 | +27/−4 | +6/−1 | The marker follows the requested driver and devices through fallback attempts. `firstRunAudioInput` checks the fallback output. |
+| MIDI ports | `interruptedStartup` (midi) | 25 | +21/−7 | +6/−1 | The port is named before connection. `routingChooserMenus` checks the timing. |
+| Plug-in scan | `interruptedStartup` (scan) | 25 | +24/−0 | +4/−0 | The initial scan keeps one begin and end across MIDI setup and records the latest reported candidate. |
+| Song | `interruptedStartup` (song) | 20 | +10/−0 | +4/−0 | An interrupted song open names the file and suggests a backup without holding off plug-ins. |
+| Plug-in in the song | `interruptedStartup` (plugin) | 25 | +25/−15 | +16/−0 | A plug-in interruption keeps SC-320’s held-off open, including after a different song opens first. |
+
+For win: `codex/sc-674` is ready at `58b445a6c` from main `4b2b82a37`. All six cases failed first. Windows MSVC /W4 /WX with explicit shadowing checks, JUCE on and Pd off. Passed 9,534 UI shell checks, 1,429 document checks, four export probes and six validators. `commitKeepsClipSounding` reported a gap during a fader drag on two document runs. The final rerun passed unchanged. The same failure reproduced once in 25 isolated runs of that test from `4b2b82a37`. Isolated ADI launches verified a failed open, a forced stop during song loading, one warning on restart, a clean restart and diagnostic opt-out.
