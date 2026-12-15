@@ -477,3 +477,4 @@ Branch `claude/sc-auto-lanes` from `origin/land/second-13-December-2026` @ `a9b7
   - The review's suites pass: adi_recording_commands_tests, adi_clip_edit_tests, adi_edit_plan_tests, adi_ui_document_tests and adi_ui_shell_tests. All six `tools/validate_*.py` are clean.
   - GCC `-Wshadow=local`: nothing on added lines.
 - Pushed. The UI workflow is dispatched. **For win: `claude/sc-big-537` is ready for a second look.**
+- Windows: the UI workflow (MSVC `/W4 /WX`, Ubuntu and macOS) is green on `claude/sc-big-537` at `1f605d2af` (run 49515407459).
