@@ -1050,6 +1050,56 @@ def main() -> int:
         if fail.count == before_routing:  # type: ignore[attr-defined]
             ok("1.31 is staged with owned route rows, non-owning input sources and an essential marker")
 
+    print("[9f] reserved record quantize 1.32")
+    if spec_minor < 32:
+        before_triplets = fail.count  # type: ignore[attr-defined]
+        staged_triplets = sqlite3.connect(":memory:")
+        try:
+            staged_triplets.executescript(SCHEMA.read_text(encoding="utf-8"))
+            before = objects(staged_triplets)
+            markers_before = staged_triplets.execute("SELECT * FROM extensions").fetchall()
+            ddl = SCHEMA.parent / "pending" / "track-record-quantize-1.32.sql"
+            staged_triplets.executescript(ddl.read_text(encoding="utf-8"))
+            after = objects(staged_triplets)
+            if not before <= after or {row[1] for row in after - before} != {"track_record_quantize_triplets"}:
+                fail("the reserved record quantize step must only add track_record_quantize_triplets")
+            table_info = staged_triplets.execute("PRAGMA table_list(track_record_quantize_triplets)").fetchone()
+            if table_info is None or table_info[5] != 1:
+                fail("pending track_record_quantize_triplets is not STRICT")
+            if staged_triplets.execute("PRAGMA user_version").fetchone()[0] != SPEC_USER_VERSION:
+                fail("staged record quantize rewrote the production version")
+            if staged_triplets.execute("SELECT * FROM extensions").fetchall() != markers_before:
+                fail("1.32 has no marker: an older build degrades to the straight grid (ADR-0286 d7)")
+            staged_triplets.executescript("""
+                INSERT INTO tracks(id, kind) VALUES (1, 'midi'), (2, 'midi'), (3, 'midi');
+                INSERT INTO track_recording_options(track_id, record_grid) VALUES (1, '1/8'), (2, '1/16');
+                INSERT INTO track_record_quantize_triplets VALUES (1, '1/8+1/8T'), (2, '1/16T');
+            """)
+            for sql in (
+                "INSERT INTO track_record_quantize_triplets VALUES (1, '1/16T')",
+                "INSERT INTO track_record_quantize_triplets VALUES (3, '1/8T')",
+                "UPDATE track_record_quantize_triplets SET grid='1/4' WHERE track_id=1",
+                "UPDATE track_recording_options SET record_grid='1/8T' WHERE track_id=1",
+            ):
+                try:
+                    with staged_triplets:
+                        staged_triplets.execute(sql)
+                except sqlite3.IntegrityError:
+                    continue
+                fail(f"reserved record quantize accepted an invalid write: {sql}")
+            with staged_triplets:
+                staged_triplets.execute("DELETE FROM track_recording_options WHERE track_id=1")
+                staged_triplets.execute("DELETE FROM tracks WHERE id=2")
+            if (staged_triplets.execute("SELECT * FROM track_record_quantize_triplets").fetchall() or
+                    staged_triplets.execute("PRAGMA foreign_key_check").fetchall()):
+                fail("deleting the options row or the track must remove its triplet row")
+        except (OSError, sqlite3.Error) as exc:
+            fail(f"reserved record quantize 1.32 could not be validated: {exc}")
+        finally:
+            staged_triplets.close()
+        if fail.count == before_triplets:  # type: ignore[attr-defined]
+            ok("1.32 is staged with one triplet row per options row, cascaded with it, and no marker")
+
     n = fail.count  # type: ignore[attr-defined]
     print()
     print(f"{'FAILED' if n else 'PASS'} -- {n} problem(s)")
