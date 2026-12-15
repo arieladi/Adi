@@ -132,6 +132,10 @@ public:
     [[nodiscard]] bool readStatus(std::span<LaunchTrackStatus> tracks, LaunchStatusHeader& header) const noexcept {
         return launcher_.readStatus(tracks, header);
     }
+    [[nodiscard]] std::size_t drainLaunchedClips(std::span<LaunchedClip> out,
+                                                 bool* overflowed = nullptr) noexcept {
+        return launcher_.drainLaunchedClips(out, overflowed);
+    }
     [[nodiscard]] bool dropsRunningProtectedAudio(const LaunchAudioRuntime& before, const LaunchAudioRuntime* after,
                                               std::int64_t sample, bool externalTempo, bool pinnedPages) const noexcept;
     void suspend() noexcept;

@@ -13,6 +13,7 @@
 #include "../src/juce/ui_controls.hpp"
 #include "../src/juce/ui_builtin_cards.hpp"
 #include "../src/juce/builtin_cards/vocoder.hpp"
+#include "adi/dsp/multiband_dynamics.hpp"
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
@@ -115,7 +116,8 @@ void check(bool ok, const char *what) {
     ++checks;
     if (!ok) {
         ++failures;
-        std::printf("FAIL %s\n", what);
+        const bool actions = juce::SystemStats::getEnvironmentVariable("GITHUB_ACTIONS", {}) == "true";
+        std::printf("%sFAIL %s\n", actions ? "::error::" : "", what);
     }
 }
 // One value from the store, or empty when the query finds no row.
@@ -5470,6 +5472,155 @@ void shifterCardControls(AppCommands &commands, const std::filesystem::path &dir
     check(edit("31", 1.), "SC-512: enable MIDI pitch mode");
     refresh();
     check(!enabled("2") && !enabled("3"), "SC-512: MIDI mode greys out Coarse and Fine");
+#else
+    (void)commands;
+    (void)dir;
+#endif
+}
+
+void multibandCardControls(AppCommands &commands, const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    std::string error;
+    auto document = ProjectDocument::open(dir / "multiband-card.adi", true, device::withBuiltinDevices(), error);
+    check(document && document->insertBuiltin("org.adidaw.builtin.multiband-dynamics", 4, {}), "a real Pd Multiband Dynamics");
+    if (!document) return;
+    const auto published = document->parameterFeed().current();
+    if (!published || published->empty()) return;
+    const auto deviceId = published->front().id;
+    const auto *profile = builtin_card::profileFor("org.adidaw.builtin.multiband-dynamics");
+    UiPeerRoot peer;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "multiband-card");
+    peer.setSize(1600, 900);
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    root.setBounds(peer.getLocalBounds());
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+        document->setParameterDemand(owner, ids);
+    };
+    check(root.setDetailViews(false, true), "open Device View");
+    root.resizeDevices(247 + 2 * look::border);
+    root.arrangement.geometry.selection.track = 4;
+    root.publishSelection();
+    const auto refresh = [&] {
+        document->tick(1000);
+        root.frame();
+    };
+    refresh();
+    refresh();
+    if (!profile || root.devices.panels.size() != 1) {
+        check(false, "the authored Multiband Dynamics card is visible");
+        return;
+    }
+    const auto edit = [&](const std::string &id, double value) {
+        const auto snapshot = document->parameterFeed().current();
+        const auto *record = builtin_card::record(snapshot->front(), id);
+        return record && document->parameterGesture(deviceId, id, engine::ParamEventKind::Begin, record->playing) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::Value, value) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::End, value);
+    };
+    auto &panel = *root.devices.panels.front();
+    const auto control = [&](std::string_view id) -> ParameterControl * {
+        const auto at = std::find_if(panel.controls.begin(), panel.controls.end(),
+                                     [id](const auto &item) { return item->parameter == id; });
+        return at == panel.controls.end() ? nullptr : at->get();
+    };
+    const auto enabled = [&](std::string_view id) {
+        const auto *item = control(id);
+        return item && item->isEnabled();
+    };
+    auto data = document->parameterFeed().current();
+    const auto monitor = data->front().multibandMonitor;
+    check(monitor && profile->face.complete && profile->handles && profile->dragValue && profile->decorate,
+          "Multiband Dynamics publishes the live three-band card");
+    if (!monitor || !profile->handles || !profile->dragValue || !profile->decorate) return;
+    const auto button = [&](const juce::String &title) -> juce::TextButton * {
+        for (auto *child : panel.getChildren())
+            if (auto *b = dynamic_cast<juce::TextButton *>(child); b && b->getTitle() == title) return b;
+        return nullptr;
+    };
+    const auto visible = [&](std::string_view id) {
+        auto *item = control(id);
+        return item && item->isVisible() && !item->getBounds().isEmpty();
+    };
+    const auto *ratio = builtin_card::record(data->front(), "25");
+    check(visible("17") && visible("25") && !visible("26") && !visible("33") &&
+          ratio && ratio->text == "1 : 1.00", "Above opens with threshold and ratio");
+    std::array<bool, 43> reached{};
+    for (const auto *page : {"Below", "Time", "Above"}) {
+        auto *choice = button(page);
+        check(choice && choice->isVisible(), "Multiband page selector is available");
+        if (!choice) continue;
+        choice->onClick();
+        for (std::size_t i = 0; i < reached.size(); ++i)
+            reached[i] |= visible(std::to_string(i + 1));
+        check(visible("20") == (std::string_view(page) == "Below") &&
+              visible("29") == (std::string_view(page) == "Time") &&
+              visible("17") == (std::string_view(page) == "Above"), "only the chosen columns are visible");
+    }
+    check(std::all_of(reached.begin(), reached.end(), [](bool shown) { return shown; }),
+          "the three views reach all 43 controls without a raw dial tail");
+    std::array<builtin_card::Handle, 2> edges{};
+    check(profile->handles(data->front(), {}, edges) == 2 && edges[0].x < edges[1].x,
+          "the two crossover edges start in frequency order");
+    for (const auto &edge : edges)
+        check(std::abs(profile->dragValue(edge.xParameter, data->front(), {}, edge.x) -
+                       builtin_card::value(data->front(), edge.xParameter)) < 1.e-6,
+              "crossover dragging inverts the strip's logarithmic scale");
+    check(!button("Mute Low") && !button("Mute Mid") && !button("Mute High") &&
+          visible("40") && visible("41") && visible("42"),
+          "Multiband rows have Solo and no extra Mute switches");
+    for (const auto *split : {"38", "39"}) {
+        const bool low = std::string_view(split) == "38";
+        check(edit(split, 0.), "bypass a Multiband split");
+        refresh();
+        for (const auto *page : {"Below", "Time", "Above"}) {
+            if (auto *choice = button(page)) choice->onClick();
+            const auto rowEnabled = [&](int band, bool expected) {
+                const int first = std::string_view(page) == "Time" ? 29 : std::string_view(page) == "Above" ? 17 : 20;
+                const int second = first == 29 ? 32 : first + 6;
+                for (int base : {14, 40, 11, first, second, 8}) {
+                    const auto id = std::to_string(base + band);
+                    if (!visible(id) || enabled(id) != expected) return false;
+                }
+                return true;
+            };
+            check(enabled(split) && !enabled(low ? "1" : "2") && rowEnabled(0, !low) &&
+                  rowEnabled(1, true) && rowEnabled(2, low),
+                  "bypassing a split disables just its entire band on each page");
+        }
+        check(edit(split, 1.), "restore the crossover");
+        refresh();
+        check(enabled(low ? "40" : "42"), "restoring a split restores its Solo switch");
+    }
+    const auto pixels = [&](bool live) {
+        juce::Image image(juce::Image::ARGB, 1000, 1000, true);
+        { // Direct2D must finish drawing before pixel readback.
+            juce::Graphics graphics(image);
+            profile->decorate(graphics, image.getBounds().toFloat(), data->front(), {{{1, 0, int(live)}}}, nullptr);
+        }
+        return std::array{image.getPixelAt(371, 500), image.getPixelAt(340, 550),
+                          image.getPixelAt(412, 550), image.getPixelAt(371, 320)};
+    };
+    const auto dark = pixels(true);
+    monitor->level[1].store(.5f);
+    monitor->gainChangeDb[1].store(-12.f);
+    const auto cut = pixels(true);
+    monitor->gainChangeDb[1].store(12.f);
+    const auto boost = pixels(true);
+    check(cut[0] != dark[0] && cut[1] != dark[1] && cut[2] == dark[2] &&
+          boost[0] == cut[0] && boost[1] == dark[1] && boost[2] != dark[2] &&
+          cut[3] == dark[3] && boost[3] == dark[3] && pixels(false) == dark,
+          "the same mid meter draws cuts left and boosts right and clears on stop");
+    check(!enabled("36") && !enabled("37") && enabled("43"), "Listen is available for the internal detector");
+    check(edit("35", 1.), "enable the sidechain");
+    refresh();
+    check(enabled("36") && enabled("37") && enabled("43"), "sidechain exposes Gain, Dry/Wet and Listen");
+    check(edit("43", 1.) && edit("35", 0.), "turn off the external sidechain while listening");
+    refresh();
+    check(enabled("43") && edit("43", 0.), "Listen can be stopped after switching off Sidechain");
 #else
     (void)commands;
     (void)dir;
@@ -30571,6 +30722,156 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
 }
 void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
+    const auto cardLayout = [](const builtin_card::Profile &profile, const DevicePanelData &data,
+                               builtin_card::Selection selection, int parameterCount) {
+        std::vector<builtin_card::Area> placed;
+        std::vector<std::string_view> parameters;
+        for (const auto &slot : profile.face.controls) {
+            const auto id = profile.resolve ? profile.resolve(slot.id, data, selection) : slot.id;
+            if (id.empty()) continue;
+            const auto area = slot.area;
+            check(std::find(parameters.begin(), parameters.end(), id) == parameters.end() &&
+                      std::stoi(std::string(id)) >= 1 && std::stoi(std::string(id)) <= parameterCount,
+                  "device card binds each visible slot to a distinct parameter in the patch");
+            check(area.x >= 0 && area.y >= 0 && area.w > 0 && area.h > 0 &&
+                      area.x + area.w <= 1000 && area.y + area.h <= 1000 &&
+                      std::none_of(placed.begin(), placed.end(), [&](auto p) {
+                          return p.x < area.x + area.w && p.x + p.w > area.x &&
+                                 p.y < area.y + area.h && p.y + p.h > area.y;
+                      }), "device card controls fit without overlap");
+            placed.push_back(area);
+            parameters.push_back(id);
+        }
+        return parameters.size();
+    };
+    const auto *reverb = builtin_card::profileFor("org.adidaw.builtin.reverb");
+    check(reverb && reverb->handles && reverb->dragValue && cardLayout(*reverb, {}, {}, 32) == 32,
+          "Reverb places every patch parameter on its card");
+    if (reverb && reverb->handles && reverb->dragValue) {
+        DevicePanelData data;
+        std::array<builtin_card::Handle, 4> points{};
+        for (int i = 1; i <= 32; ++i)
+            data.records.push_back({.id=std::to_string(i), .name={}, .playing=.65, .text={}});
+        data.records[23].playing = 0.;
+        check(reverb->handles(data, {}, points) == 4 && points[0].xParameter == "2" &&
+              points[0].yParameter == "4" && points[1].xParameter == "7" && points[1].yParameter == "6" &&
+              points[2].xParameter == "13" && points[3].xParameter == "10",
+              "Reverb exposes input, Spin, low and high shelf gestures");
+        for (const auto &point : points)
+            check(std::abs(reverb->dragValue(point.xParameter, data, {}, point.x) - .65) < 1.e-5 &&
+                  std::abs(reverb->dragValue(point.yParameter, data, {}, point.y) - .65) < 1.e-5,
+                  "Reverb dragging in each subgraph inverts the displayed axes");
+        data.records[23].playing = 1.;
+        check(reverb->handles(data, {}, points) == 2, "Freeze with Flat bypasses both shelves");
+        data.records[3].name = "HighCut";
+        check(reverb->handles(data, {}, points) == 3 && points[0].xParameter == "2" &&
+              points[1].xParameter == "4" && points[0].yParameter.empty() && points[1].yParameter.empty() &&
+              std::abs(reverb->dragValue("4", data, {}, points[1].x) - .65) < 1.e-5,
+              "v1 Reverb keeps its two independent frequency lanes");
+    }
+    const auto *sat = builtin_card::profileFor("org.adidaw.builtin.saturator");
+    check(sat && sat->curveSamples && sat->resolve && sat->enabled, "Saturator has a live transfer display");
+    if (sat && sat->curveSamples && sat->resolve && sat->enabled) {
+        DevicePanelData data;
+        data.records = {{.id="1", .name="CurveType", .playing=0., .text={}},
+                        {.id="2", .name="Drive", .playing=.5, .text={}}};
+        std::array<float, 161> curve{};
+        sat->curveSamples(data, {}, 48000., curve);
+        const auto unity = curve[100];
+        data.records[1].playing = .75;
+        sat->curveSamples(data, {}, 48000., curve);
+        check(curve[100] > unity && !sat->enabled("8", data, {}), "Drive redraws the curve and Colour gates its EQ");
+        for (int type = 0; type < 8; ++type) {
+            data.records[0].playing = type / 7.;
+            check(cardLayout(*sat, data, {}, 19) == (type == 7 ? 18u : type == 2 ? 13u : 12u),
+                  "only Bass Shaper gets Threshold and only Waveshaper gets the six shaper controls");
+            sat->curveSamples(data, {}, 48000., curve);
+            check(std::all_of(curve.begin(), curve.end(), [](float v) { return v >= 0.f && v <= 1.f; }),
+                  "each transfer stays inside the plot");
+        }
+    }
+    const auto *filterCard = builtin_card::profileFor("org.adidaw.builtin.auto-filter");
+    check(filterCard && filterCard->curveSamples && filterCard->handles && filterCard->resolve,
+          "Auto Filter has a response and a paired handle");
+    if (filterCard && filterCard->curveSamples && filterCard->handles && filterCard->resolve) {
+        DevicePanelData data;
+        data.records = {{.id="1", .name="Type", .text={}}, {.id="3", .name="Frequency", .playing=.55, .text={}},
+                        {.id="4", .name="Resonance", .playing=.35, .text={}}};
+        std::array<float,161> response{};
+        std::array<builtin_card::Handle,1> point{};
+        check(filterCard->handles(data, {}, point) == 1 && point[0].xParameter == "3" &&
+              point[0].yParameter == "4" && point[0].x == .55f && point[0].y == .35f,
+              "Auto Filter drags frequency and resonance together");
+        for (int i = 0; i < 10; ++i) {
+            data.records.front().playing = i / 9.;
+            filterCard->curveSamples(data, {}, 48000., response);
+            if (i <= 1) check(i ? response[10] < response[145] : response[10] > response[145],
+                              "Auto Filter passband follows low/high pass");
+            for (int page : {0,1}) {
+                const builtin_card::Selection s{{page,0,0}};
+                check(cardLayout(*filterCard, data, s, 42) > 20 &&
+                      filterCard->resolve("33", data, s).empty() == (page == 0) &&
+                      filterCard->resolve("24", data, s).empty() == (page == 1),
+                      "Auto Filter switches between envelope and side-chain without moving the LFO");
+            }
+        }
+        data.records.front().playing = 1.; // Vowel
+        data.records.push_back({.id="7", .name="Pitch", .playing=.25, .text={}});
+        data.records.push_back({.id="8", .name="Formant", .playing=.75, .text={}});
+        check(filterCard->resolve("7", data, {}) == "7" && filterCard->resolve("8", data, {}) == "8" &&
+              filterCard->resolve("5", data, {}) == "5" && filterCard->resolve("4", data, {}).empty() &&
+              filterCard->resolve("res", data, {}).empty(), "Vowel shows Pitch, Formant and Morph without Resonance");
+        check(filterCard->handles(data, {}, point) == 1 && point[0].xParameter == "7" &&
+              point[0].yParameter == "8" && point[0].x == .25f && point[0].y == .75f,
+              "the Vowel point drags Pitch and Formant");
+        data.records.push_back({.id="2", .name="Slope", .text={}, .stepCount=4});
+        check(filterCard->resolve("legacy", data, {}) == "2" && filterCard->resolve("2", data, {}).empty(),
+              "a v1 Auto Filter keeps the four-position slope menu");
+    }
+    check(filterCard && filterCard->enabled, "Auto Filter has mode-sensitive controls");
+    if (filterCard && filterCard->enabled) {
+        DevicePanelData data;
+        data.records = {{.id="15", .name="LfoWave", .text={}}, {.id="17", .name="StereoMode", .playing=1., .text={}},
+                        {.id="33", .name="External", .text={}}, {.id="37", .name="SCFilter", .playing=1., .text={}}};
+        const auto enabled = [&](const char *id) { return filterCard->enabled(id, data, {{1,0,0}}); };
+        for (int wave = 0; wave <= 7; ++wave) {
+            data.records.front().playing = wave / 7.;
+            check(enabled("19") == (wave < 6), "Auto Filter disables Spin on Wander and S&H");
+            check(enabled("16") == (wave != 6), "Wander disables Shape and S&H still uses it for smoothing");
+        }
+        check(!enabled("34") && !enabled("35") && enabled("36") && enabled("41"),
+              "internal sidechain disables source Mix and Gain but retains Listen and EQ gain");
+        data.records[2].playing = 1.;
+        check(enabled("34") && enabled("35"), "External enables sidechain Mix and Gain");
+    }
+    const auto *delayCard = builtin_card::profileFor("org.adidaw.builtin.delay");
+    check(delayCard && delayCard->resolve && delayCard->handles && delayCard->curveSamples,
+          "Delay has a filter graph and independent channel controls");
+    if (delayCard && delayCard->resolve && delayCard->handles && delayCard->curveSamples) {
+        DevicePanelData data;
+        for (int i=1; i<=27; ++i)
+            data.records.push_back({.id=std::to_string(i), .name={}, .playing=.5, .text={}});
+        for (int state=0; state<8; ++state) {
+            data.records[2].playing = state & 1;
+            data.records[3].playing = (state >> 1) & 1;
+            data.records[8].playing = (state >> 2) & 1;
+            check(cardLayout(*delayCard, data, {}, 27) == (state < 4 ? 23u : 21u),
+                  "Delay Link shares time and Sync, both offset controls remain");
+        }
+        for (const auto &slot : delayCard->face.controls) {
+            if (slot.id != "5" && slot.id != "6") continue;
+            check(slot.choices.size() == 8 && slot.choiceValue(6,8) == 7./15 && slot.choiceValue(7,8) == 1.,
+                  "Delay beat buttons retain sparse wire positions for eight and sixteen");
+        }
+        std::array<builtin_card::Handle,1> point{};
+        std::array<float,161> response{};
+        delayCard->curveSamples(data, {}, 48000., response);
+        check(delayCard->handles(data, {}, point) == 1 && point[0].xParameter == "13" &&
+              point[0].yParameter == "14" && response[80] > response.front() && response[80] > response.back(),
+              "Delay filter point edits the centre and width of the passband");
+        data.records[11].playing = 0.;
+        check(delayCard->handles(data, {}, point) == 0, "a bypassed Delay filter has no drag point");
+    }
     const auto *resonators = builtin_card::profileFor("org.adidaw.builtin.resonators");
     DevicePanelData notes;
     notes.records = {{.id = "8", .name = "Note", .playing = 1., .text = {}},
@@ -30609,6 +30910,47 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
         modes.records[0].playing = 0;
         modes.records[1].playing = 1;
         check(!enabled("6"), "Auto still disables manual Chorus time");
+    }
+    {
+        DevicePanelData filter;
+        filter.id = 25;
+        filter.uid = "org.adidaw.builtin.auto-filter";
+        filter.format = "internal";
+        filter.available = true;
+        filter.records = {{.id="33", .name="External", .text={}, .shape=panel::Shape::Switch},
+                          {.id="24", .name="Envelope", .text={}}, {.id="34", .name="Mix", .text={}},
+                          {.id="35", .name="Gain", .text={}}, {.id="36", .name="Listen", .text={}}};
+        for (const auto &r : filter.records) {
+            filter.declared.push_back({r.id, r.name});
+            filter.resolved.entries.push_back({r.id});
+        }
+        DeviceChainStrip strip(root);
+        strip.keyChoices = [](const DevicePanelData &) {
+            return std::vector<DeviceKeyChoice>{{.source=2, .name="Drums", .current=true}};
+        };
+        strip.setKey = [](const DevicePanelData &, const DeviceKeyChoice &) { return true; };
+        DevicePanelView view(strip, filter);
+        view.setSize(892, 247);
+        const auto button = [&](const juce::String &title) -> juce::TextButton * {
+            for (auto *child : view.getChildren())
+                if (auto *b = dynamic_cast<juce::TextButton *>(child); b && b->getTitle() == title && b->isVisible())
+                    return b;
+            return nullptr;
+        };
+        check(!button("Sidechain Input"), "the Auto Filter envelope starts without a source chooser");
+        if (auto *tab = button("Sidechain")) tab->onClick();
+        auto *source = button("Sidechain Input");
+        check(source && !source->isEnabled() && source->getButtonText() == "Audio From",
+              "Auto Filter Sidechain shows Audio From disabled until External is on");
+        filter.records.front().playing = 1.;
+        view.present(filter);
+        source = button("Sidechain Input");
+        check(source && source->isEnabled() && source->getButtonText() == "Drums" &&
+              !source->getBounds().isEmpty() && std::none_of(view.controls.begin(), view.controls.end(),
+                  [&](const auto &c) { return c->isVisible() && c->getBounds().intersects(source->getBounds()); }),
+              "Auto Filter shows the current external source clear of the other controls");
+        if (auto *tab = button("Envelope")) tab->onClick();
+        check(!button("Sidechain Input"), "returning to Envelope hides Audio From");
     }
     DevicePanelData hosted;
     hosted.id = 17;
@@ -30709,8 +31051,10 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
           "Vocoder: the last bar controls band 40 and starts at unity below +12 dB");
     const auto barPixel = [&](bool live) {
         juce::Image graph(juce::Image::ARGB, 400, 100, true, juce::SoftwareImageType{});
-        juce::Graphics graphics(graph);
-        builtin_card::paintVocoderBands(graphics, graph.getBounds().toFloat(), vocoderData, live);
+        { // Direct2D must finish drawing before pixel readback.
+            juce::Graphics graphics(graph);
+            builtin_card::paintVocoderBands(graphics, graph.getBounds().toFloat(), vocoderData, live);
+        }
         return graph.getPixelAt(395, 60);
     };
     const auto silent = barPixel(true);
@@ -31606,6 +31950,86 @@ void automationArm(AppCommands &commands, const std::filesystem::path &dir) {
     check(!arm.isEnabled() && !arm.getToggleState(),
           "Automation Arm remains unavailable without a session");
     document->release();
+}
+void automationArmAppSetting(const std::filesystem::path &dir) {
+    const auto settingsFile = dir / "sc548-settings.json";
+    const auto songA = dir / "sc548-a.adi";
+    const auto songB = dir / "sc548-b.adi";
+    const auto songSessionStateCount = [](ProjectDocument &doc) {
+        return doc.store().db().execAndGet("SELECT count(*) FROM session_state").getInt();
+    };
+    {
+        settings::AppSettings settings(appdata::App::Daw, settingsFile);
+        AppCommands commands(settings);
+        std::string error;
+        auto docA = ProjectDocument::open(songA, true, {}, error, nullptr, {}, commands.automationArmed());
+        check(docA != nullptr, "SC-548: open first song");
+        if (!docA)
+            return;
+        AdiRootComponent root(docA->view(), docA->ops(), docA->mailbox(), commands, docA->views(),
+                              docA->sessionState(), "sc548-a");
+        root.automationArmed = [&] { return docA->automationArmed(); };
+        root.armAutomation = [&](bool armed) { docA->setAutomationArmed(armed); };
+        root.setSize(1440, 900);
+        root.frame();
+        check(docA->automationArmed() && root.transport.automationArm.getToggleState(),
+              "SC-548: Automation Arm starts on by default");
+        const auto headBefore = OpJournal(docA->store()).headSeq();
+        const auto stateBefore = songSessionStateCount(*docA);
+        root.transport.automationArm.onClick();
+        root.frame();
+        check(!docA->automationArmed() && !root.transport.automationArm.getToggleState(),
+              "SC-548: clicking Automation Arm turns it off");
+        check(OpJournal(docA->store()).headSeq() == headBefore && songSessionStateCount(*docA) == stateBefore,
+              "SC-548: toggling Automation Arm writes nothing into the song");
+        const auto *entry = settings::find(settings::kAutomationArmedKey);
+        check(entry != nullptr && entry->scope == settings::Scope::App && entry->page.empty() &&
+                  settings::search("Automation Arm").empty(),
+              "SC-548: Automation Arm is an internal app setting with no extra Settings row");
+        check(!commands.automationArmed() && settings.get(settings::kAutomationArmedKey) == false,
+              "SC-548: turning Automation Arm off persists to application settings");
+
+        // Opening another song in the same running app keeps Automation Arm off.
+        auto docB = ProjectDocument::open(songB, true, {}, error, nullptr, {}, commands.automationArmed());
+        check(docB != nullptr, "SC-548: open second song");
+        if (docB) {
+            check(!docB->automationArmed() && !docB->session().automationArmed(),
+                  "SC-548: opening another song keeps Automation Arm off");
+            docB->release();
+        }
+        docA->release();
+    }
+    {
+        // Simulated restart: fresh AppSettings and AppCommands read the same settings.json.
+        settings::AppSettings restarted(appdata::App::Daw, settingsFile);
+        AppCommands commands(restarted);
+        check(!commands.automationArmed() && restarted.get(settings::kAutomationArmedKey) == false,
+              "SC-548: Automation Arm stays off after restart");
+        std::string error;
+        auto docA = ProjectDocument::open(songA, false, {}, error, nullptr, {}, commands.automationArmed());
+        check(docA != nullptr, "SC-548: reopen first song after restart");
+        if (!docA)
+            return;
+        AdiRootComponent root(docA->view(), docA->ops(), docA->mailbox(), commands, docA->views(),
+                              docA->sessionState(), "sc548-restart");
+        root.automationArmed = [&] { return docA->automationArmed(); };
+        root.armAutomation = [&](bool armed) { docA->setAutomationArmed(armed); };
+        root.setSize(1440, 900);
+        root.frame();
+        check(!docA->automationArmed() && !root.transport.automationArm.getToggleState(),
+              "SC-548: reopened song shows Automation Arm off after restart");
+        root.transport.automationArm.onClick();
+        root.frame();
+        check(docA->automationArmed() && root.transport.automationArm.getToggleState(),
+              "SC-548: turning Automation Arm back on updates the button and session");
+        docA->release();
+    }
+    {
+        settings::AppSettings restartedAgain(appdata::App::Daw, settingsFile);
+        AppCommands commands(restartedAgain);
+        check(commands.automationArmed() && restartedAgain.get(settings::kAutomationArmedKey) == true,
+              "SC-548: Automation Arm stays on after a second restart");
+    }
 }
 void deviceAutomationPlayback(AppCommands &commands, const std::filesystem::path &dir) {
     constexpr auto utilityUid = "org.adidaw.builtin.utility";
@@ -48353,6 +48777,7 @@ int main(int argc, char **argv) {
     trace("chordCombInfo", [&] { chordCombInfo(commands, temp.path()); });
     trace("pluginConfigureTouches", [&] { pluginConfigureTouches(commands, temp.path()); });
     trace("automationArm", [&] { automationArm(commands, temp.path()); });
+    trace("automationArmAppSetting", [&] { automationArmAppSetting(temp.path()); });
     trace("deviceAutomationPlayback", [&] { deviceAutomationPlayback(commands, temp.path()); });
     trace("armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
     trace("routingChooserMenus", [&] { routingChooserMenus(commands, temp.path()); });
@@ -48443,6 +48868,7 @@ int main(int argc, char **argv) {
     trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });
     trace("echoReadouts", [&] { echoReadouts(commands, temp.path()); });
     trace("shifterCardControls", [&] { shifterCardControls(commands, temp.path()); });
+    trace("multibandCardControls", [&] { multibandCardControls(commands, temp.path()); });
     trace("reduxCardControls", [&] { reduxCardControls(commands, temp.path()); });
     trace("phaserFlangerCard", [&] { phaserFlangerCard(commands, temp.path()); });
     trace("oneShotTile", [&] { oneShotTile(commands, temp.path()); });

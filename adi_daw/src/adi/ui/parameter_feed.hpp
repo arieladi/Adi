@@ -7,6 +7,7 @@
 #include <optional>
 #include <set>
 #include <string>
+namespace adi::dsp { struct MultibandMonitor; }
 namespace adi::device { struct VocoderMeters; }
 namespace adi::engine {
 class ParamOps;
@@ -43,6 +44,7 @@ struct DevicePanelData {
     // Reusing a numeric device row for a new runtime invalidates retained surface targets.
     std::uint64_t instance = 0;
     engine::DeviceRuntimeToken runtime;
+    std::shared_ptr<dsp::MultibandMonitor> multibandMonitor{};
     std::shared_ptr<const device::VocoderMeters> vocoderMeters{};
     bool available = false;
     std::int32_t latency = 0;

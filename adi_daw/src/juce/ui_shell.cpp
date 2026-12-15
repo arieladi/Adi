@@ -182,6 +182,7 @@ void AppCommands::reload() {
     delayCompensation_ = flag(settings_, "audio.delayCompensation", true);
     envelopesLocked_ = !flag(settings_, "editing.automationFollowsClips", true);
     chaseMidiNotes_ = flag(settings_, "midi.chaseNotes", true);
+    automationArmed_ = flag(settings_, settings::kAutomationArmedKey, true);
     wrapTab_ = flag(settings_, "lookfeel.wrapTabNavigation", true);
     arrowKeysMoveClips_ = flag(settings_, "editing.arrowKeysMoveClips", true);
     followByPage_ = settings_.get("lookfeel.followMode") != "scroll";
@@ -616,6 +617,12 @@ bool AppCommands::setChaseMidiNotes(bool on, std::string &why) {
     const bool saved = settings_.save(why);
     manager.commandStatusChanged();
     return saved;
+}
+bool AppCommands::setAutomationArmed(bool on, std::string &why) {
+    if (!settings_.set(settings::kAutomationArmedKey, on, {}, why))
+        return false;
+    automationArmed_ = on;
+    return settings_.save(why);
 }
 bool AppCommands::setWrapTabNavigation(bool on, std::string &why) {
     if (!settings_.set("lookfeel.wrapTabNavigation", on, {}, why) || !settings_.save(why))

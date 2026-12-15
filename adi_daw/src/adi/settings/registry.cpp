@@ -495,6 +495,10 @@ void catalogueSettings(std::vector<Setting>& r) {
     r.push_back(ranged(kStandalonePreviewLevelKey, Type::Real, "", "Preview level without a song",
                        "The level of sample previews on outputs 1 and 2 when no song is open.",
                        kStandalonePreviewLevelDb, -70.0, 0.0));
+    r.push_back(make(kAutomationArmedKey, Type::Bool, "", "Automation Arm",
+                     "Whether moving a control during Arrangement Record writes automation. "
+                     "Kept with the application, not the song (SC-548).",
+                     true));
 
     // --- Plug-Ins (catalogue II §8) --------------------------------------------------------------
     r.push_back(make("plugins.useVst3SystemFolders", Type::Bool, "Plug-Ins", "Use VST3 Plug-In System Folders",

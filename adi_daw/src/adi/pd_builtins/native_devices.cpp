@@ -246,6 +246,10 @@ template <class Core> class NativeDevice final : public NativePdDevice {
     NativeDevice(int inputs, PositionHandler<Core> position) : inputs_(inputs), position_(position) {
         if constexpr (std::is_same_v<Core, dsp::Vocoder>)
             meters_ = std::make_shared<VocoderMeters>();
+        if constexpr (std::is_same_v<Core, dsp::MultibandDynamics>) {
+            monitor_ = std::make_shared<dsp::MultibandMonitor>();
+            core_.attachMonitor(monitor_.get());
+        }
     }
     std::shared_ptr<const VocoderMeters> vocoderMeters() const noexcept override { return meters_; }
     void prepare(double sampleRate, int maxFrames) override {
@@ -331,6 +335,8 @@ template <class Core> class NativeDevice final : public NativePdDevice {
         }
     }
   private:
+    std::shared_ptr<dsp::MultibandMonitor> multibandMonitor() const noexcept override { return monitor_; }
+    std::shared_ptr<dsp::MultibandMonitor> monitor_;
     std::shared_ptr<VocoderMeters> meters_;
     Core core_;
     int inputs_;

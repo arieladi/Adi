@@ -121,6 +121,8 @@ struct SessionSpec {
     bool performanceState = true;
     /// The app's Delay Compensation choice; its registry row is win-owned.
     bool delayCompensation = true;
+    /// The app's Automation Arm choice (SC-548); kept with the application, not the song.
+    bool automationArmed = true;
     /// Optional app-owned decode service/cache. Must outlive this session and
     /// retired generations. Null uses the process service; never a callback API.
     audio::ProgressiveDecoder* progressiveDecoder = nullptr;
@@ -940,6 +942,10 @@ private:
     void bindOwnerNodes();
     std::set<std::int64_t> overridden_;   ///< ADR-0162: lane ids
     std::set<std::int64_t> writingAutomation_;
+    std::uint64_t launchTrackIncarnation_ = 0;
+    std::map<std::int64_t, std::uint64_t> lastSeenLaunchRun_;
+    bool launchOverflowPending_ = false;
+    bool applyLaunchedClipAutomationOverrides(bool rebuildOnChange);
     bool automationArmed_ = true, automationRecording_ = false;
     std::shared_ptr<GestureAudio> gestureAudio_;
     std::shared_ptr<GestureRuntime> gestureRuntime_;

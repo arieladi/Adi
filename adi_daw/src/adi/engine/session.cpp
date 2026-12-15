@@ -16,6 +16,7 @@
 #include "adi/engine/project_view.hpp"
 
 #include "adi/applied_batches_detail.hpp"
+#include "adi/blob.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -2812,6 +2813,9 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
         launchAudioDriver_ = std::make_unique<LaunchAudioDriver>(kMaximumStoredLaunchTracks);
         storedLaunchIncarnation_ = nextLaunchIncarnation.fetch_add(1, std::memory_order_relaxed);
     }
+    launchTrackIncarnation_ = 0;
+    lastSeenLaunchRun_.clear();
+    launchOverflowPending_ = false;
     loader_ = std::move(loader);
     appliedSource_ = adi::appliedSource(store);
     const auto sequence = appliedSource_.sequence();
@@ -2831,6 +2835,7 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
         if(!registered.ok()) {error_=registered.message;return false;}
     }
     spec_ = spec;
+    automationArmed_ = spec_.automationArmed;
     transport_.setPlaybackBlocker(!borrowedSnapshot && spec.performanceState && !spec.exporting && !spec.offline
                                       ? render::heavyJobBlocksPlayback : nullptr);
     graph_.setPrecision(spec_.precision);   // ADR-0207 d2
@@ -3123,6 +3128,7 @@ bool Session::refresh(const Store& store) {
     for (const auto& route : model_.routing) if (route.kind == "send") sendsBefore[route.id] = route.gainDb;
     if (!readPlayback(store))
         return false;
+    (void)applyLaunchedClipAutomationOverrides(false);
     // ADR-0162: an automated strip value that changed is overridden. Compared
     // BEFORE the rebuild, so the new graph already plays the manual value.
     if (stripAutomation_) {
@@ -4025,8 +4031,104 @@ bool Session::beginAutomationWrite(std::int64_t laneId) {
     return rebuild();
 }
 
+bool Session::applyLaunchedClipAutomationOverrides(bool rebuildOnChange) {
+    if (!launchAudioDriver_) return false;
+    const auto incarnation = launchIncarnation();
+    if (incarnation != launchTrackIncarnation_) {
+        launchTrackIncarnation_ = incarnation;
+        lastSeenLaunchRun_.clear();
+        launchOverflowPending_ = false;
+    }
+    std::array<LaunchedClip, 256> batch{};
+    std::vector<std::pair<std::int64_t, std::int64_t>> launched;
+    bool overflowed = false;
+    for (int round = 0; round < 32; ++round) {
+        bool batchOverflow = false;
+        const auto count = launchAudioDriver_->drainLaunchedClips(batch, &batchOverflow);
+        overflowed = overflowed || batchOverflow;
+        if (incarnation != 0) {
+            for (std::size_t i = 0; i < count; ++i) {
+                if (batch[i].incarnation != incarnation || batch[i].clip == 0) continue;
+                auto& seen = lastSeenLaunchRun_[batch[i].track];
+                if (batch[i].run > seen) seen = batch[i].run;
+                if (!overridden_.empty())
+                    launched.emplace_back(batch[i].track, batch[i].clip);
+            }
+        }
+        if (count < batch.size()) break;
+        if (round == 31) overflowed = true;
+    }
+    if (overflowed && incarnation != 0) launchOverflowPending_ = true;
+    if (launchOverflowPending_ && incarnation != 0) {
+        std::vector<LaunchTrackStatus> tracks(kMaximumStoredLaunchTracks);
+        LaunchStatusHeader status;
+        if (readLaunchStatus(tracks, status) && status.incarnation == incarnation) {
+            launchOverflowPending_ = false;
+            for (std::size_t i = 0; i < status.trackCount; ++i) {
+                if (tracks[i].clip == 0 || tracks[i].run == 0) continue;
+                auto& seen = lastSeenLaunchRun_[tracks[i].track];
+                if (tracks[i].run > seen) {
+                    seen = tracks[i].run;
+                    if (!overridden_.empty())
+                        launched.emplace_back(tracks[i].track, tracks[i].clip);
+                }
+            }
+        }
+    }
+    if (overridden_.empty() || launched.empty()) return false;
+    std::sort(launched.begin(), launched.end());
+    launched.erase(std::unique(launched.begin(), launched.end()), launched.end());
+    const auto laneTrack = [this](const rows::AutomationLane& row) -> std::optional<std::int64_t> {
+        if (row.ownerKind == "track") return row.ownerId;
+        if (row.ownerKind == "routing") {
+            const auto route = std::find_if(model_.routing.begin(), model_.routing.end(),
+                [&](const rows::Routing& candidate) { return candidate.id == row.ownerId; });
+            if (route != model_.routing.end() && route->kind == "send" && route->srcKind == "track")
+                return route->srcId;
+            return std::nullopt;
+        }
+        if (row.ownerKind != "device") return std::nullopt;
+        std::set<std::int64_t> visited;
+        std::int64_t deviceId = row.ownerId;
+        while (visited.insert(deviceId).second) {
+            const auto dev = std::find_if(model_.devices.begin(), model_.devices.end(),
+                [&](const rows::Device& candidate) { return candidate.id == deviceId; });
+            if (dev == model_.devices.end()) return std::nullopt;
+            const auto chain = std::find_if(model_.deviceChains.begin(), model_.deviceChains.end(),
+                [&](const rows::DeviceChain& candidate) { return candidate.id == dev->chainId; });
+            if (chain == model_.deviceChains.end()) return std::nullopt;
+            if (chain->trackId) return chain->trackId;
+            if (!chain->parentDeviceId) return std::nullopt;
+            deviceId = *chain->parentDeviceId;
+        }
+        return std::nullopt;
+    };
+    bool cleared = false;
+    for (const auto& [trackId, clipId] : launched) {
+        const auto slotClip = std::find_if(model_.slotClips.begin(), model_.slotClips.end(),
+            [&](const rows::Clip& candidate) {
+                return candidate.id == clipId && candidate.trackId == trackId && !candidate.muted;
+            });
+        if (slotClip == model_.slotClips.end()) continue;
+        for (const auto& data : model_.automationData) {
+            if (!data.clipId || *data.clipId != clipId || !overridden_.contains(data.laneId)) continue;
+            const auto lane = std::find_if(model_.automationLanes.begin(), model_.automationLanes.end(),
+                [&](const rows::AutomationLane& candidate) { return candidate.id == data.laneId && candidate.enabled; });
+            if (lane == model_.automationLanes.end()) continue;
+            const auto ownerTrack = laneTrack(*lane);
+            if (!ownerTrack || *ownerTrack != trackId) continue;
+            const StreamReader<AutomationPoint> reader(data.blob, FourCC::Automation);
+            if (!reader.ok() || reader.count() == 0) continue;
+            if (overridden_.erase(data.laneId) != 0) cleared = true;
+        }
+    }
+    if (cleared && rebuildOnChange) (void)rebuild();
+    return cleared;
+}
+
 bool Session::finishAutomationWrite(std::int64_t laneId, bool follow) {
     if (writingAutomation_.erase(laneId) == 0) return false;
+    (void)applyLaunchedClipAutomationOverrides(false);
     if (!follow) overridden_.insert(laneId);
     return rebuild();
 }
@@ -4048,9 +4150,10 @@ std::optional<bool> Session::deviceActivatorPlaying(std::int64_t deviceId) const
 
 bool Session::overrideDeviceActivator(std::int64_t deviceId) {
     if (!deviceAutomation_ || !deviceActivatorAvailable(deviceId)) return true;
+    const bool cleared = applyLaunchedClipAutomationOverrides(false);
     const auto lane = deviceAutomation_->laneFor.find({deviceId, std::string(kDeviceActivatorParamRef)});
     if (lane == deviceAutomation_->laneFor.end() || overridden_.contains(lane->second) ||
-        writingAutomation_.contains(lane->second)) return true;
+        writingAutomation_.contains(lane->second)) return cleared ? rebuild() : true;
     overridden_.insert(lane->second);
     return rebuild();
 }
@@ -4061,9 +4164,10 @@ bool Session::overrideDeviceAutomation(std::int64_t deviceId, const std::string&
     if (knownNonAutomatable(instance,paramId,false)) return true;
     const auto ref = automationParamRef(instance ? instance->identity().format : "",paramId);
     if (!ref || *ref == kDeviceActivatorParamRef) return true;
+    const bool cleared = applyLaunchedClipAutomationOverrides(false);
     const auto lane = deviceAutomation_->laneFor.find({deviceId,*ref});
     if (lane == deviceAutomation_->laneFor.end() || overridden_.contains(lane->second) ||
-        writingAutomation_.contains(lane->second)) return true;
+        writingAutomation_.contains(lane->second)) return cleared ? rebuild() : true;
     overridden_.insert(lane->second);
     return rebuild();
 }
@@ -4074,6 +4178,7 @@ bool Session::tick(std::int64_t nowMs) {
     }
     collectScopeTaps();
     if (launchAudioDriver_) launchAudioDriver_->collectSourceEdit();
+    (void)applyLaunchedClipAutomationOverrides(true);
     if(gestureAudio_)gestureAudio_->collect();
     if(auto* playback=clips())playback->collectPitchComparisons();
     mainLoudness_.collect();
