@@ -518,3 +518,18 @@ Branch `claude/sc-auto-lanes` from `origin/land/second-13-December-2026` @ `a9b7
   5. **d8(d) is slightly too strong.** Consider a track that had no `track_recording_options` row before a newer build set a triplet choice. An older build's Undo of that first step deletes the options row, and the cascade removes the triplet row with it, while the track stays. The note carries d8(d) word for word. If you amend the ADR, the note follows.
   6. **What waits for the switch-on:** `schema.sql`, SPEC §11.1, the text-projection coverage entry, the migration test, and seeding the triplet rows on New. These are listed in the note's switch-on steps.
 - **For win: `claude/sc-562` is ready** for review, with the six points above.
+- SC-562, win's answers of 15 December, on `claude/sc-562` (new head `2690f7ac8`). Points 1, 2 and 4 are accepted as built, and nothing of point 6 is built.
+  - **Point 3, the Settings chooser:**
+    - Passed: window suite `settingsAvailabilityAndTestTone`, with the checks "Settings Record Quantize lists the Rec-Q menu's words in Live's order, only the five straight choices while 1.32 is staged", "picking Eighth-Note Quantization stores the token 1/8", "the key still takes a triplet token", and "a stored triplet default reads as its straight base".
+    - It shows the Rec-Q menu's words, taken from the same table. While 1.32 is staged (the store's own compile-time guard) it lists the five straight choices; the key still accepts all nine.
+    - A stored triplet value reads as its straight base, which is what a new track takes while staged, and is left stored until the user picks.
+    - `f2f4716a9`, +19 −2.
+  - **Review fix:** a stored triplet shown as its base could not be replaced by picking that same base, because JUCE sends no change for the item already selected.
+    - Passed: "picking the straight base a stored triplet reads as stores that straight token".
+    - The chooser now selects no item and writes the base's words into its own label. This uses how JUCE 9.0.7 (pinned) builds a ComboBox, and the check would catch a change there.
+    - `29e2cfedd`, +8 −2.
+  - **Point 5:** limit (d) in `docs/format/pending/track-record-quantize-1.32.md` now has your words (`d44b4395a`, docs only).
+  - **The UI workflow at `de2fc0c2f` was red on all three systems.** One check, "a device dropped with a 1/8+1/8T default", dropped OneShot. Every built-in instrument needs Pd, and the workflow builds without it. The check is now guarded as the file's other OneShot test is; New with a triplet default is still checked everywhere. `2690f7ac8`, test only.
+  - **Lines: planned about 20; final +27 −4 product lines** (all in `ui_settings.cpp`).
+  - Checks: adi_ui_shell_tests, adi_settings_tests, adi_track_recording_tests and adi_ui_document_tests pass. The six validators are clean. GCC `-Wshadow=local`: nothing on added lines.
+  - The UI workflow is re-dispatched. **Not ready yet**: the "For win" line follows when it is green.
