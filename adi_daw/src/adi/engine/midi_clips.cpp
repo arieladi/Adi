@@ -102,6 +102,7 @@ struct TrackState {
     std::uint16_t controlCursor = 0;
     std::atomic<std::uint32_t> droppedControls{0};
     std::array<Active,maxActive> active{};
+    std::array<bool,16> stopChannels{};
     std::uint64_t generation=0, revision=0,controllerGeneration=0;
     std::atomic<std::uint64_t> renderedControllerGeneration{0};
     std::int64_t expected=-1;
@@ -289,6 +290,8 @@ public:
             return;
         c.pending = false;
         c.retry = true;
+        if (e.paramId == 123 && !transport.playing())
+            state->stopChannels[e.channel] = true;
         if (managesRelease(address) && e.value == neutralValue(address)) {
             c.held = true;
             c.releaseDesired = true;
@@ -427,6 +430,26 @@ public:
         bool ok=true;
         for(auto& a:state->active)if(a.used)ok=stop(a,out,frame,force)&&ok;
         return ok;
+    }
+    bool wrapNotes(EventList& out, std::int32_t frame) noexcept {
+        for (auto& active : state->active) {
+            if (!active.used) continue;
+            if (!active.releasing && active.generation == generation &&
+                active.note.on < transport.loopBegin() && active.note.off > transport.loopEnd()) {
+                chaseExpression(active, transport.loopBegin());
+            } else if (!stop(active, out, frame)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    bool sendStopChannels(EventList& out, std::int32_t frame) noexcept {
+        for (std::uint16_t channel = 0; channel < 16; ++channel) {
+            if (!state->stopChannels[channel]) continue;
+            if (!control(out, frame, controllerAddress(channel, 123), 0., true)) return false;
+            state->stopChannels[channel] = false;
+        }
+        return true;
     }
     void chaseExpression(Active& active,std::int64_t time) noexcept {
         for(std::size_t dimension=0;dimension<expressionDimensions;++dimension) {
@@ -661,12 +684,18 @@ public:
         bool expressionBlocked=false;
         if(!transport.playing()) {
             pitchChase = 0;
-            const bool released = releaseControls(out, begin, newGeneration) && flush(out, begin, newGeneration);
+            if (state->expected >= 0)
+                for (const auto& active : state->active)
+                    if (active.used)
+                        state->stopChannels[active.note.start.channel] = true;
+            const bool released = releaseControls(out, begin, newGeneration) &&
+                                  flush(out, begin, newGeneration) && sendStopChannels(out, begin);
             if (released)
                 state->generation = generation;
             state->expected = -1;
             return released;
         }
+        if (!sendStopChannels(out, begin)) return false;
         if(discontinuity) {
             const bool changedControls=state->controllerGeneration!=controllerGeneration;
             if(moved || changedControls) {
@@ -676,7 +705,9 @@ public:
                 controlChase=true;
             }
             if(moved) {
-                if(!flush(out,begin,newGeneration))return false;
+                const bool wrapped = !newGeneration && state->arrangement && state->revision == transport.revision() &&
+                                     transport.looping() && state->expected == transport.loopEnd() && first == transport.loopBegin();
+                if (!(wrapped ? wrapNotes(out, begin) : flush(out, begin, newGeneration))) return false;
             } else if(!adoptNotes(out,first))return false;
             state->generation = generation;
             state->revision = transport.revision();
@@ -707,7 +738,7 @@ public:
             const auto time=transport.sampleAt(frame);
             const auto count=transport.contiguousFrames(frame,frames-frame);
             if (frame > begin) {
-                if (!releaseControls(out, frame) || !flush(out, frame))
+                if (!releaseControls(out, frame) || !wrapNotes(out, frame))
                     return false;
                 invalidateControls();
                 discontinuity = true;

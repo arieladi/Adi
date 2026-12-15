@@ -473,13 +473,16 @@ void processes(){
 #endif
 #if defined(__linux__)
 // DF-E12 (c)'s probe: replaceFile's syncDirectory hook is a plain function, so its state is here.
-fs::path createDuringSyncPath;
+fs::path createDuringSyncPath, createDuringSyncLease;
+bool createDuringSyncLeaseFree=false;
 bool createDuringSyncOpened=false;
-std::chrono::steady_clock::duration createDuringSyncTook{};
 std::error_code createDuringSync(const fs::path&){
-    const auto start=std::chrono::steady_clock::now();
+    // Probe the freed inode's lease directly without O_CREAT (so the probe cannot take the freed inode)
+    // or waiting; timing Store::create() instead measures SQLite schema DDL and fsyncs under disk load.
+    const int fd=::open(createDuringSyncLease.c_str(),O_RDWR|O_CLOEXEC);
+    if(fd>=0){createDuringSyncLeaseFree=::flock(fd,LOCK_EX|LOCK_NB)==0;::close(fd);}
     StoreError error{};auto created=Store::create(createDuringSyncPath,error);
-    createDuringSyncTook=std::chrono::steady_clock::now()-start;createDuringSyncOpened=created!=nullptr;
+    createDuringSyncOpened=created!=nullptr;
     return {};
 }
 // DF-E12: a lease is keyed on (st_dev, st_ino). ext4 hands a freed inode number to the next new file at once,
@@ -538,14 +541,18 @@ void recycledInodes(){
         const auto stage=temp.path()/("Stage-"+std::to_string(attempt));
         const auto during=temp.path()/("During-"+std::to_string(attempt)+".adi");
         write(target,"old bytes");write(stage,"new bytes");
-        const auto old=inode(target);
-        createDuringSyncPath=during;createDuringSyncOpened=false;createDuringSyncTook={};
+        struct stat info{};if(::stat(target.c_str(),&info)!=0)break;
+        const auto old=info.st_ino;
+        createDuringSyncPath=during;
+        createDuringSyncLease=leases/(std::to_string(static_cast<std::uint64_t>(info.st_dev))+"-"+
+                                      std::to_string(static_cast<std::uint64_t>(old))+".lock");
+        createDuringSyncLeaseFree=false;createDuringSyncOpened=false;
         media::ReplaceHooks hooks;
         hooks.syncDirectory=createDuringSync;
         const auto result=media::replaceFile(stage,target,hooks);
         if(result.status!=media::PublishStatus::published || inode(during)!=old)continue; // the number went elsewhere
         reused=true;
-        check(createDuringSyncOpened && createDuringSyncTook<std::chrono::milliseconds(500),
+        check(createDuringSyncLeaseFree && createDuringSyncOpened,
               "a project created on the inode number a replace's rename freed opens at once, during its folder sync");
     }
     if(!reused)std::printf("NOTE: no create landed on the inode a replace freed; DF-E12 (c) not exercised\n");

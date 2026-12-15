@@ -268,19 +268,6 @@ bool hasStemAudio(const engine::TrackNode &track, const rows::Model &model) {
         return device.isRack && device.rackKind != "midi_effect";
     });
 }
-// Live's Undo History window (manual 5.4.2; A5): the main window's list in a window of its own,
-// which closing hides. The list stays the root's; the window only shows it.
-class UndoHistoryWindow final : public juce::DocumentWindow {
-  public:
-    explicit UndoHistoryWindow(UndoHistoryPanel &panel)
-        : juce::DocumentWindow("Undo History", look::frame, juce::DocumentWindow::closeButton) {
-        setUsingNativeTitleBar(true);
-        setContentNonOwned(&panel, false);
-        setResizable(true, false);
-        centreWithSize(320, 420);
-    }
-    void closeButtonPressed() override { setVisible(false); }
-};
 class CopyHistoryChoice final : public juce::FilePreviewComponent {
   public:
     CopyHistoryChoice() {
@@ -3135,6 +3122,10 @@ class AdiApplication final : public juce::JUCEApplication,
                 job = document_->materialBatchJob(files, track, pos, separate, choices, commands_->recordingDefaults(), now);
                 job.defaultsIndex = appdata::libraryIndexFile();
                 job.batch.placementPolicy = edit_plan::capturePolicy(*settings_);
+                if (choices.warp) {
+                    const auto policy = library::sampleWarpPolicyFromSettings(settings_->stored());
+                    for (auto &item : job.batch.imports) item.shortSamplePolicy = policy;
+                }
             } catch (const std::exception &error) {
                 done(0, 0, error.what());
                 return true;
@@ -4945,7 +4936,10 @@ class AdiApplication final : public juce::JUCEApplication,
             chooserHistory_ = std::make_unique<CopyHistoryChoice>();
             chooser_ = std::make_unique<juce::FileChooser>(
                 zip ? "Collect and export ADI project as" : "Save a copy of the ADI project as",
-                zip ? current.withFileExtension("zip") : current, zip ? "*.zip" : "*.adi",
+                // Live suggests "<name> Copy" beside the song (SC-667), so Enter makes the copy.
+                zip ? current.withFileExtension("zip")
+                    : current.getSiblingFile(current.getFileNameWithoutExtension() + " Copy.adi"),
+                zip ? "*.zip" : "*.adi",
                 false, false, window_.get());
             const auto generation = installGeneration_;
             chooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
@@ -4991,10 +4985,8 @@ class AdiApplication final : public juce::JUCEApplication,
         if (id == AppCommands::UndoHistory) {
             if (!root_)
                 return false;
-            if (!historyWindow_)
-                historyWindow_ = std::make_unique<UndoHistoryWindow>(root_->undoHistory);
-            historyWindow_->setVisible(true);
-            historyWindow_->toFront(true);
+            historyWindow_ = &root_->undoHistory;
+            root_->showUndoHistory();
             return true;
         }
         if (id == AppCommands::Settings) {
@@ -5019,7 +5011,7 @@ class AdiApplication final : public juce::JUCEApplication,
                         };
                         return page;
                     };
-                settingsWindow_ = std::make_unique<SettingsWindow>(*settings_, std::move(devices));
+                settingsWindow_ = std::make_unique<SettingsWindow>(*settings_, std::move(devices), window_.get());
                 // A change applies at once: the commands re-read what they keep of the
                 // settings, and every open window follows at its next frame.
                 // Live's Rescan on the Plug-Ins page (DF-W34): a Refresh discovery, in the background.
@@ -5076,8 +5068,6 @@ class AdiApplication final : public juce::JUCEApplication,
             // A test launch's Settings window (--smoke-settings) shows without the foreground too (WTS-01).
             settingsWindow_->quiet = testLaunch();
             settingsWindow_->setVisible(true);
-            if (std::exchange(settingsWindow_->fullScreenOwed, false))
-                settingsWindow_->setFullScreen(true);
             if (!settingsWindow_->quiet)
                 settingsWindow_->toFront(true);
             return true;
@@ -5273,10 +5263,11 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto openedUtc = root_->undoHistory.openedUtc;
         const auto openingLabel = root_->undoHistory.rootLabel;
         const bool needsFirstSave = root_->needsFirstSave;
-        const bool historyWasVisible = historyWindow_ && historyWindow_->isVisible();
+        const auto history = historyWindow_.value_or(nullptr);
+        const bool historyWasVisible = history && history->isVisible();
         window_->setEnabled(false);
-        if (historyWindow_)
-            historyWindow_->setEnabled(false);
+        if (history)
+            history->setEnabled(false);
         detachAudio();
         const bool showingSnapshots = root_->undoHistory.snapshotsTab.getToggleState();
         ProjectDocument::HistoryReload result;
@@ -5293,15 +5284,14 @@ class AdiApplication final : public juce::JUCEApplication,
             if (historyWasVisible) {
                 if (showingSnapshots)
                     root_->undoHistory.snapshotsTab.onClick();
-                root_->undoHistory.refresh();
-                historyWindow_ = std::make_unique<UndoHistoryWindow>(root_->undoHistory);
-                historyWindow_->setVisible(true);
+                historyWindow_ = &root_->undoHistory;
+                root_->showUndoHistory();
             }
             root_->say(result.error.empty() ? "Restored project version." : result.error);
         } else if (!result.replayBaseChanged) {
             window_->setEnabled(true);
-            if (historyWindow_)
-                historyWindow_->setEnabled(true);
+            if (history)
+                history->setEnabled(true);
             if (!noAudio_ && !audioEngineOff_)
                 attachAudio();
             root_->undoHistory.refresh();
@@ -5358,7 +5348,7 @@ class AdiApplication final : public juce::JUCEApplication,
                              root_->arrangement.geometry.selection.track != hotSwap_->expected.track ||
                              !root_->devices.validExpected(hotSwap_->expected)))
                 leaveHotSwap();
-            root_->transport.setCpuLoad(live_ ? live_->cpuLoad() : std::nullopt);
+            root_->transport.setCpuLoad(live_ ? live_->cpuLoad() : std::nullopt, !noAudio_ && !audioEngineOff_);
             const auto states = document_->recordStates();
             root_->setRecordStates(states);
             refreshRecordingPreview();
@@ -5600,7 +5590,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::shared_ptr<render::HostDispatch> renderHost_;
     std::future<ExportCompletion> renderDone_;
     std::shared_ptr<std::atomic<bool>> renderAlive_ = std::make_shared<std::atomic<bool>>(true);
-    std::unique_ptr<UndoHistoryWindow> historyWindow_; // shows the main root's list; goes before it
+    std::optional<juce::Component::SafePointer<UndoHistoryPanel>> historyWindow_;
 };
 } // namespace adi::ui
 START_JUCE_APPLICATION(adi::ui::AdiApplication)
