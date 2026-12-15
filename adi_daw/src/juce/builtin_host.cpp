@@ -354,25 +354,25 @@ public:
         :info_(info),declarations_(parsePdDeclarations(builtinDeclarations(info.uid))),
          native_(nativeFor(info)) {
         if(!native_)throw std::runtime_error("canonical built-in factory did not create "+std::string(info.name));
+        identity_={reference.format,reference.uid,reference.name,reference.vendor,reference.version};
+        // A missing version predates v2, as in upgradeBuiltinRanges. Leave the stored ref alone.
+        if (info.parameterVersion != "1" && identity_.version.empty()) identity_.version = "1";
         // V1 envelopes and macro ranges address four slope positions and a
         // band-pass sidechain. Decode those positions only at the DSP boundary.
-        legacyAutoFilter_ = info.uid == "org.adidaw.builtin.auto-filter" && reference.version == "1";
+        legacyAutoFilter_ = info.uid == "org.adidaw.builtin.auto-filter" && identity_.version == "1";
         if (legacyAutoFilter_) {
             auto& slope = declarations_.params.at(1);
             slope.max = 3; slope.def = 2;
             slope.items = {"6","12","24","48"};
             declarations_.params.at(37).items.at(4) = "BP";
         }
-        identity_={reference.format,reference.uid,reference.name,reference.vendor,reference.version};
-        legacyUtility_ = info.uid == "org.adidaw.builtin.utility" &&
-                         (reference.version.empty() || reference.version == "1");
+        legacyUtility_ = info.uid == "org.adidaw.builtin.utility" && identity_.version == "1";
         if (legacyUtility_) {
-            identity_.version = "1";
             auto& channel = declarations_.params.at(2);
             channel.def = 3;
             channel.items = {"Left", "Right", "Swap", "Stereo"};
         }
-        legacyReverb_ = info.uid == "org.adidaw.builtin.reverb" && reference.version == "1";
+        legacyReverb_ = info.uid == "org.adidaw.builtin.reverb" && identity_.version == "1";
         if (legacyReverb_) reverbV1(declarations_.params);
         targets_=std::make_unique<std::atomic<float>[]>(declarations_.params.size());
         edits_=std::make_unique<std::atomic<std::uint64_t>[]>(declarations_.params.size());

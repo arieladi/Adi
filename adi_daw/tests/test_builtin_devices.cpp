@@ -365,6 +365,10 @@ void paramsAndState() {
               "re-saved Redux state reloads cleanly");
     }
     {
+        auto blank = load("org.adidaw.builtin.reverb", "");
+        check(blank->findParam("2")->name == "LowCut" && blank->findParam("29")->minReal == -60 &&
+              Payload::from_cbor(blank->saveState("state")).value("parameterVersion", 0) == 1,
+              "DF-E130: blank Reverb refs play and save as v1");
         auto old = load("org.adidaw.builtin.reverb");
         check(old->findParam("23")->maxReal == 20 && old->findParam("2")->name == "LowCut" &&
               old->findParam("4")->name == "HighCut" && old->findParam("29")->minReal == -60,
@@ -473,6 +477,10 @@ void paramsAndState() {
     check(!instance->setParam("missing",ParamValue{}) && !instance->setParam("11",ParamValue::fromNormalized(2)) &&
           !instance->loadState("state",{1,2,3}) && !instance->loadState("component",saved),"missing parameters, bad values and unsupported/malformed state refuse");
     {
+        auto blank = load("org.adidaw.builtin.auto-filter", "");
+        check(blank->paramText("2", 0) == "6" && blank->paramText("38", .8) == "BP" &&
+              Payload::from_cbor(blank->saveState("state")).value("parameterVersion", 0) == 1,
+              "DF-E130: blank Auto Filter refs play and save as v1");
         auto old = load("org.adidaw.builtin.auto-filter");
         check(old->paramText("2",0) == "6" && old->paramText("2",1) == "48" &&
               old->paramText("38",.8) == "BP", "v1 Auto Filter lanes retain their old choices");
