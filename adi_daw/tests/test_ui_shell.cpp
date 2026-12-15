@@ -39813,9 +39813,8 @@ void automationShiftStretch(AppCommands &commands, const std::filesystem::path &
     check(undone(), "one Undo restores the Pan envelope after the plain stretch");
 }
 
-// SC-550: a freehand stroke in Draw Mode with the grid off is one curved segment, as Live stores it: two
-// breakpoints and a bend. The bend is ADI's Bezier (ADR-0159 d4), whose area under the unit curve is
-// 1/2 - t/3, so the stroke's own area gives its tension. A stroke along u = x^2 sampled by 8 drags has a
+// SC-550: with the grid off, keep one bend wherever it follows the stroke. ADI's Bezier (ADR-0159 d4)
+// has unit area 1/2 - t/3, so the stroke's area gives its tension. Sampling u = x^2 in 8 drags gives a
 // trapezoid area of 1/3 + 1/384, so t = 1.5 - 3A is about 0.492.
 void automationFreehandCurve(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -39871,7 +39870,7 @@ void automationFreehandCurve(AppCommands &commands, const std::filesystem::path 
         return body->scaleBottom - static_cast<float>((value + 1.) / 2.) * (body->scaleBottom - body->top);
     };
     const juce::ModifierKeys plain(juce::ModifierKeys::leftButtonModifier);
-    // A stroke from Pan -.5 to +.5 across bar 1 to 2, the value at fraction x given by `shape`.
+    // A Pan stroke across bar 1 to 2, the value at fraction x given by -.5 + shape(x).
     const auto stroke = [&](auto shape) {
         const juce::Point<float> from{xOf(0.), yOf(-.5 + shape(0.))};
         canvas.mouseDown(pressAt(canvas, from, plain));
@@ -39905,6 +39904,15 @@ void automationFreehandCurve(AppCommands &commands, const std::filesystem::path 
           "SC-550: one Undo restores the envelope after the curved stroke");
     root.frame();
 
+    stroke([](double fraction) { return 4 * fraction * (1 - fraction); });
+    const auto arch = inStroke();
+    check(arch.size() == 3 && arch[1].time == geometry.tick(xOf(.5)) && std::abs(arch[1].value - .5) < .02 &&
+              arch[0].curve == 5 && arch[0].tension < 0 && arch[1].curve == 5 && arch[1].tension > 0,
+          "SC-550: a Pan arch keeps its peak and one bend on each side");
+    check(root.command(AppCommands::Undo) && readPoints() == original,
+          "SC-550: one Undo restores the envelope after a multi-bend stroke");
+    root.frame();
+
     stroke([](double fraction) { return fraction; });
     const auto straight = inStroke();
     check(straight.size() == 2 && straight[0].time == rawBegin && straight[0].curve == 1 &&
@@ -39914,6 +39922,21 @@ void automationFreehandCurve(AppCommands &commands, const std::filesystem::path 
     // A Volume lane draws and plays its segments on the fader's scale (SC-513), the scale the stroke is
     // drawn on, so a line drawn straight on screen, to or from the foot's silence, stays straight.
     const auto volume = volumeTarget(track);
+    root.showAutomation(track, volume);
+    root.frame();
+    const auto range = automationRange(volume);
+    std::map<std::int64_t, double> wave;
+    for (int i = 0; i <= 16; ++i)
+        wave[bar + i * bar / 16] = automationLevelValue(range, .5 + .4 * std::sin(i * std::numbers::pi / 8));
+    const bool drawn = root.drawAutomationStroke(track, volume, bar, 2 * bar + 1, wave, false, root.committedGeneration());
+    const auto played = envelopeOf(*root.current(), volume);
+    check(drawn && played.data && std::ranges::all_of(wave, [&](const auto &sample) {
+              const auto value = envelopeValue(*played.data, sample.first, false, automationFloor(volume));
+              return value && std::abs(automationLevel(range, *value) - automationLevel(range, sample.second)) <= .04;
+          }), "SC-550: a new Volume envelope plays the whole wave within 4% of the drawn fader height");
+    check(root.command(AppCommands::Undo) && !envelopeOf(*root.current(), volume).lane,
+          "SC-550: one Undo removes the newly drawn Volume lane");
+
     auto volumeWrite = automation::writePoints(48, 38, nullptr,
         Payload::array({{{"id", 8}, {"time", 4 * bar}, {"value", 0.}, {"curve", 1}, {"tension", 0.}}}));
     const bool madeVolume = document->ops()

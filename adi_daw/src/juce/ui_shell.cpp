@@ -6630,36 +6630,58 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
     const std::uint8_t curve = stepped || target.stepped ? 0 : 1;
     const auto valueAt = [&](double value) { return writtenAutomationValue(target, value); };
     constexpr const char *label = "Draw Automation";
-    // SC-550: with the grid off a stroke is one segment and a bend, as Live stores it. ADI's Bezier has
-    // the area 1/2 - t/3 under its unit curve (ADR-0159 d4), so the stroke's own area gives the tension.
-    // A fader's lane draws and plays its segments in meter depth (SC-513), so the fit runs there.
-    std::uint8_t bend = curve;
-    float fitted = 0.f;
-    std::map<std::int64_t, double> ends;
+    std::vector<automation::NativeSpliceKnot> drawn;
+    // SC-550: keep one bend wherever it stays within 4% of the drawn lane height. On a fader
+    // that height follows the same meter scale as playback (SC-513).
     if (curve == 1 && points.size() > 2) {
-        ends = {*points.begin(), *points.rbegin()};
-        const bool fader = automationFloor(target) != engine::kNoFloor;
-        const auto played = [&](double value) {
-            return fader ? engine::meterDepth(valueAt(value)) : valueAt(value);
-        };
-        const auto from = points.begin()->first, to = points.rbegin()->first;
-        const auto low = played(points.begin()->second), high = played(points.rbegin()->second);
-        double area = 0, previousX = 0, previousU = 0;
+        const auto range = automationRange(target);
+        struct Sample { std::int64_t tick; double value, height; };
+        std::vector<Sample> samples;
+        samples.reserve(points.size());
         for (const auto &[tick, value] : points) {
-            const auto x = static_cast<double>(tick - from) / static_cast<double>(to - from);
-            const auto u = high == low ? x : (played(value) - low) / (high - low);
-            area += (x - previousX) * (u + previousU) / 2;
-            previousX = x;
-            previousU = u;
+            const auto written = valueAt(value);
+            samples.push_back({tick, written, automationLevel(range, written)});
         }
-        fitted = high == low ? 0.f : static_cast<float>(std::clamp(1.5 - 3 * area, -1., 1.));
-        // A bend under a thousandth is the rounding of the pointer's positions, not a drawn curve.
-        if (std::abs(fitted) < 1e-3f)
-            fitted = 0.f;
-        if (fitted != 0.f)
-            bend = static_cast<std::uint8_t>(engine::CurveShape::Bezier);
+        // Fit left to right. Stack only the pending ends so a long jagged stroke can't exhaust the call stack.
+        std::vector<std::size_t> ends{samples.size() - 1};
+        std::size_t first = 0;
+        while (!ends.empty()) {
+            const auto last = ends.back();
+            const auto &a = samples[first], &b = samples[last];
+            const auto width = static_cast<double>(b.tick - a.tick);
+            // ADI's unit Bezier has area 1/2 - t/3 (ADR-0159 d4).
+            double area = 0.;
+            for (auto i = first + 1; i <= last; ++i)
+                area += static_cast<double>(samples[i].tick - samples[i - 1].tick) *
+                        (samples[i].height + samples[i - 1].height - 2 * a.height) / 2;
+            float fitted = a.height == b.height ? 0.f : static_cast<float>(
+                std::clamp(1.5 - 3 * area / width / (b.height - a.height), -1., 1.));
+            if (std::abs(fitted) < 1e-3f)
+                fitted = 0.f;
+            const auto bend = fitted == 0.f ? curve : static_cast<std::uint8_t>(engine::CurveShape::Bezier);
+            double worst = .04;
+            auto split = last;
+            for (auto i = first + 1; i < last; ++i) {
+                const auto x = static_cast<double>(samples[i].tick - a.tick) / width;
+                const auto error = std::abs(engine::curveValue(a.height, b.height, x, bend, fitted) - samples[i].height);
+                if (error > worst) {
+                    worst = error;
+                    split = i;
+                }
+            }
+            if (split != last) {
+                ends.push_back(split);
+                continue;
+            }
+            drawn.push_back({{a.tick, a.value, fitted, bend, 0, 0, 0}, {}});
+            first = last;
+            ends.pop_back();
+        }
+        drawn.push_back({{samples.back().tick, samples.back().value, 0.f, curve, 0, 0, 0}, {}});
+    } else {
+        for (const auto &[tick, value] : points)
+            drawn.push_back({{tick, valueAt(value), 0.f, curve, 0, 0, 0}, {}});
     }
-    const auto &drawn = ends.empty() ? points : ends;
     if (env.lane) {
         // A mouse click at a close zoom can span less than one rendered
         // sample. Give the stroke at least one sample before splicing.
@@ -6670,14 +6692,8 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
             return fail("The automation stroke is beyond the timeline range.");
         if (std::llround(until) <= std::llround(at))
             end = std::max(end, current->tempo->secondsToTicks(static_cast<double>(std::llround(at) + 1) / rate));
-        std::vector<automation::NativeSpliceKnot> knots;
-        knots.reserve(drawn.size() + 1);
-        for (const auto &[tick, value] : drawn)
-            knots.push_back({{tick, valueAt(value), 0.f, curve, 0, 0, 0}, {}});
-        knots.front().point.curve = bend;
-        knots.front().point.tension = fitted;
-        knots.push_back({{end, knots.back().point.value, 0.f, curve, 0, 0, 0}, {}});
-        return replaceAutomationRange(env.lane->id, begin, end, knots, label);
+        drawn.push_back({{end, drawn.back().point.value, 0.f, curve, 0, 0, 0}, {}});
+        return replaceAutomationRange(env.lane->id, begin, end, drawn, label);
     }
 
     RowIds rows(submitter_.store().db());
@@ -6691,8 +6707,8 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
     };
     if (begin > 0)
         addPoint(0, base, 0);
-    for (const auto &[tick, value] : drawn)
-        addPoint(tick, valueAt(value), tick == begin ? bend : curve, tick == begin ? fitted : 0.f);
+    for (const auto &knot : drawn)
+        addPoint(knot.point.time, knot.point.value, knot.point.curve, knot.point.tension);
     if (curve != 0 && points.rbegin()->first < end - 1)
         addPoint(end - 1, valueAt(points.rbegin()->second), 0);
     addPoint(end, base, 0);
