@@ -2,6 +2,7 @@
 #include "ui_devices.hpp"
 #include "ui_builtin_cards.hpp"
 #include "ui_shell.hpp"
+#include "ui_automation_menu.hpp"
 #include "ui_browser.hpp"
 #include "ui_value_entry.hpp"
 #include "adi/ui/automation_override.hpp"
@@ -297,9 +298,12 @@ juce::PopupMenu ParameterControl::menuItems() {
                 if (safe)
                     safe->strip.root.showDeviceAutomation(safe->device, safe->parameter);
             });
-        strip.root.addAutomationDeleteItem(m, target->second);
-    }
-    strip.root.addReenableAutomation(m, deviceLaneOf(*current, device, format, parameter));
+        addControlAutomationItems(m, strip.root, target->first, target->second,
+                                  [safe = SafePointer<ParameterControl>(this)] {
+                                      if (safe) safe->returnToDefault();
+                                  });
+    } else
+        strip.root.addReenableAutomation(m, deviceLaneOf(*current, device, format, parameter));
     return m;
 }
 void ParameterControl::showMenu() {
@@ -2818,8 +2822,10 @@ juce::PopupMenu DevicePanelView::commands() {
             if (safe && safe->strip.validExpected(expected) && safe)
                 safe->strip.root.showDeviceAutomation(expected.id, std::string(kDeviceActivatorParamRef));
         });
-        if (const auto current = strip.root.current())
-            strip.root.addReenableAutomation(automation, envelopeOf(*current, deviceActivatorTarget(*data)).lane);
+        addControlAutomationItems(automation, strip.root, data->track, deviceActivatorTarget(*data), [safe, expected] {
+            if (safe && safe->strip.validExpected(expected) && safe && safe->data && !safe->data->enabledNow())
+                safe->strip.setEnabledExpected(*safe->data, true);
+        });
     }
     strip.root.addDeviceAutomationDeleteItem(automation, id);
     if (automation.getNumItems() > 0) {

@@ -31786,8 +31786,8 @@ void automationArm(AppCommands &commands, const std::filesystem::path &dir) {
             root.say(document->error());
         return ok;
     };
-    const auto reenableItem = [&](const ParameterControl &control, juce::PopupMenu &menu) -> const juce::PopupMenu::Item * {
-        root.addReenableAutomation(menu, deviceLaneOf(*root.current(), control.device, control.format, control.parameter));
+    const auto reenableItem = [](ParameterControl &control, juce::PopupMenu &menu) -> const juce::PopupMenu::Item * {
+        menu = control.menuItems();
         for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
             if (it.getItem().text == "Re-Enable Automation")
                 return &it.getItem();
@@ -31795,6 +31795,19 @@ void automationArm(AppCommands &commands, const std::filesystem::path &dir) {
     };
     {
         auto &control = *root.devices.panels[0]->controls[0];
+        auto commandsMenu = control.menuItems();
+        juce::StringArray labels;
+        bool del = false;
+        for (juce::PopupMenu::MenuItemIterator it(commandsMenu); it.next();) {
+            const auto &entry = it.getItem();
+            if (!entry.isSeparator) labels.add(entry.text);
+            if (entry.text == "Return to Default")
+                del = entry.shortcutKeyDescription == "Del" && entry.isEnabled && entry.action;
+        }
+        check(del && labels == juce::StringArray{"Show Automation", "Show Automation In New Lane",
+                  "Re-Enable Automation", "Return to Default", "Delete Automation", "Edit MIDI Map",
+                  "Edit Key Map", "Copy Parameter Name"},
+              "SC-555: the automated Cutoff menu lists Live's commands in order and shows Del for reset");
         juce::PopupMenu following;
         const auto *off = reenableItem(control, following);
         check(off != nullptr && !off->isEnabled, "Cutoff follows its lane: the menu's Re-Enable Automation is unavailable");
@@ -35500,6 +35513,12 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
               History(document->store()).head() == beforeVolume && !authored(volume),
           "SC-460: right-click the unautomated Volume to show its envelope without creating a history step");
     check(root.addAutomationPoint(4, 0, -18) && authored(volume), "SC-460: a point belongs to Volume");
+    check(openMenu(*row, row->volume) && item("Show Automation In New Lane") && item("Return to Default") &&
+              item("Return to Default")->shortcutKeyDescription == "Del" && item("Edit MIDI Map") &&
+              item("Edit Key Map") && item("Copy Parameter Name") && invoke("Show Automation In New Lane") &&
+              envelopeOf(*root.current(), volume).lane && envelopeOf(*root.current(), volume).lane->visible &&
+              authored(volume) && root.command(AppCommands::Undo) && authored(volume),
+          "SC-555: Volume offers the same commands and promotes its existing envelope in one undo step");
     check(openMenu(*row, row->pan) && item("Stereo Pan") && item("Split Stereo Pan") &&
               invoke("Show Automation") && root.automationTarget(4) == pan && root.addAutomationPoint(4, 0, .25),
           "SC-460: Pan keeps its mode choices and shows its own envelope");
