@@ -1203,8 +1203,8 @@ PreparedEdit prepareInsertSilence(Store& store,std::int64_t atTicks,std::int64_t
 PreparedEdit prepareInsertSilence(Store& store,std::int64_t atTicks,std::int64_t ticks,const edit_plan::Options& options) {
     return prepareInsertion(store,atTicks,ticks,options.referenceRate,std::nullopt,false,options.policy.edgeFades);
 }
-PreparedEdit prepareCompleteFragmentaryBar(Store& store,std::int64_t atTicks,std::int64_t missingTicks,double referenceRate) {
-    return prepareInsertion(store,atTicks,missingTicks,referenceRate,std::nullopt,true);
+PreparedEdit prepareCompleteFragmentaryBar(Store& store,std::int64_t atTicks,std::int64_t missingTicks,double referenceRate,bool edgeFades) {
+    return prepareInsertion(store,atTicks,missingTicks,referenceRate,std::nullopt,true,edgeFades);
 }
 
 PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate) {

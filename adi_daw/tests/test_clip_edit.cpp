@@ -1023,6 +1023,15 @@ void edgeFadesOnTimeEdits() {
               count(db,"kind='audio' AND pos_ticks=5765760 AND fade_in_ticks=46126")==2 && midiBare(db),
               "SC-537: a range pasted with its time fades the clips it cuts and the pieces' cut edges");
         check(History(*p.store).undo().ok && count(db,"1")==3,"one Undo takes the range paste back");
+        const auto bare=clip_edit::prepareCompleteFragmentaryBar(*p.store,q/2,q,48000);
+        check(bare.ok && clip_edit::commitPrepared(*p.store,bare).ok && count(db,"fade_in_ticks+fade_out_ticks>0")==0 &&
+              History(*p.store).undo().ok,"with the switch off Complete Fragmentary Bar writes no fade");
+        const auto completed=clip_edit::prepareCompleteFragmentaryBar(*p.store,q/2,q,48000,true);
+        check(completed.ok && clip_edit::commitPrepared(*p.store,completed).ok &&
+              count(db,"kind='audio' AND pos_ticks=0 AND length_ticks=2882880 AND fade_out_ticks=46127 AND fade_out_curve=4")==2 &&
+              count(db,"kind='audio' AND pos_ticks=8648640 AND fade_in_ticks=46126 AND fade_in_curve=4")==2 && midiBare(db),
+              "SC-537: Complete Fragmentary Bar fades both edges of the clips it splits");
+        check(History(*p.store).undo().ok && count(db,"1")==3,"one Undo takes Complete Fragmentary Bar back");
     }
     {
         // 120 BPM, then 60 BPM from beat 5: a piece copied at 60 BPM and pasted at 120 BPM takes its tempo along.

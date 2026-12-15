@@ -881,9 +881,9 @@ void ScrubArea::repairFragmentaryBar(std::int64_t at, bool complete) {
     const auto missing = meterAt(start, current->meters).barTicks() - (end - start);
     auto &store = view.root.editStore();
     const auto rate = view.root.editRate();
-    auto edit = complete ? clip_edit::prepareCompleteFragmentaryBar(store, start, missing, rate)
-                         : clip_edit::prepareDeleteTime(store, start, end,
-                                                        {rate, edit_plan::capturePolicy(view.root.commandSettings())});
+    const auto policy = edit_plan::capturePolicy(view.root.commandSettings());
+    auto edit = complete ? clip_edit::prepareCompleteFragmentaryBar(store, start, missing, rate, policy.edgeFades)
+                         : clip_edit::prepareDeleteTime(store, start, end, {rate, policy});
     if (!edit.requests.empty())
         edit.requests.front().label = complete ? "Complete Fragmentary Bar" : "Delete Fragmentary Bar Time";
     if (view.root.commitEdit(std::move(edit))) {
