@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "adi/row_ids.hpp"
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_mpe_menu.hpp"
@@ -2267,25 +2268,40 @@ void addMixerAutomationItems(juce::PopupMenu &menu, AdiRootComponent &root, cons
     });
     addControlAutomationItems(menu, root, track, target, std::move(reset));
 }
-void showSendAutomation(AdiRootComponent &root, std::int64_t track, std::int64_t destination) {
+void showSendAutomation(AdiRootComponent &root, std::int64_t track, std::int64_t destination, bool newLane) {
     const auto current = root.current();
     if (!current || !current->findTrack(track))
         return;
     // The popup can stay open as strips are recycled or a return is moved.
     std::vector<std::int64_t> returns;
     returnsFor(current->tracks, track, returns);
-    if (std::find(returns.begin(), returns.end(), destination) == returns.end())
+    const auto found = std::find(returns.begin(), returns.end(), destination);
+    if (found == returns.end())
         return;
     auto preparation = prepareSendAutomation(*current, track, destination);
     if (!preparation.refusal.empty()) {
         root.say(std::move(preparation.refusal));
         return;
     }
+    // The silent route and its visible lane belong to the same Undo step.
+    if (newLane && !preparation.ops.empty()) {
+        const auto route = preparation.ops.front().payload.at("id").get<std::int64_t>();
+        const auto name = std::string("Send ") + static_cast<char>('A' + (found - returns.begin()) % 26);
+        auto lane = automationLaneSpec(sendTarget(route, name), kSendSilenceDb,
+                                       RowIds(root.editStore().db()).next("automation_lanes"), true);
+        lane.visible = true;
+        preparation.ops.push_back(automation::createLane(lane));
+        preparation.ops.front().label = "Add Automation Lane";
+    }
     if (!root.submitEdits(std::move(preparation.ops)))
         return;
     if (const auto snapshot = root.current())
-        if (const auto *send = findSend(snapshot->sends, track, destination))
-            root.showAutomation(track, sendTarget(send->id, {}));
+        if (const auto *send = findSend(snapshot->sends, track, destination)) {
+            if (newLane)
+                root.addAutomationLane(track, sendTarget(send->id, {}));
+            else
+                root.showAutomation(track, sendTarget(send->id, {}));
+        }
 }
 } // namespace
 juce::PopupMenu MixerStrip::sendMenuItems(std::size_t index) {
@@ -2331,11 +2347,13 @@ juce::PopupMenu MixerStrip::sendMenuItems(std::size_t index) {
             });
         } else {
             m.addSeparator();
-            m.addItem("Show Automation", !panel_.root.editStore().readOnly(), false,
-                      [safe = SafePointer<AdiRootComponent>(&panel_.root), track = track_, destination] {
-                          if (safe)
-                              showSendAutomation(*safe, track, destination);
-                      });
+            for (const bool newLane : {false, true})
+                m.addItem(newLane ? "Show Automation In New Lane" : "Show Automation",
+                          !panel_.root.editStore().readOnly(), false,
+                          [owner = SafePointer<AdiRootComponent>(&panel_.root), id, destination, newLane] {
+                              if (owner)
+                                  showSendAutomation(*owner, id, destination, newLane);
+                          });
         }
     }
     return m;

@@ -35519,6 +35519,13 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
               envelopeOf(*root.current(), volume).lane && envelopeOf(*root.current(), volume).lane->visible &&
               authored(volume) && root.command(AppCommands::Undo) && authored(volume),
           "SC-555: Volume offers the same commands and promotes its existing envelope in one undo step");
+    const auto visibleLane = [&](const AutomationTarget &target) {
+        const auto *lane = envelopeOf(*root.current(), target).lane;
+        return lane && lane->visible;
+    };
+    check(openMenu(*row, row->pan) && invoke("Show Automation In New Lane") && visibleLane(pan) &&
+              root.automationTarget(4) == volume && root.command(AppCommands::Undo) && !visibleLane(pan),
+          "SC-618: Pan opens in a separate lane without replacing Volume");
     check(openMenu(*row, row->pan) && item("Stereo Pan") && item("Split Stereo Pan") &&
               invoke("Show Automation") && root.automationTarget(4) == pan && root.addAutomationPoint(4, 0, .25),
           "SC-460: Pan keeps its mode choices and shows its own envelope");
@@ -35528,6 +35535,13 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
     check(openMenu(*row, sendKnob) && item("Enable Send") && item("Post Mixer") && !item("Delete Automation") &&
               History(document->store()).head() == beforeSend && !findSend(root.current()->sends, 4, destination),
           "SC-460: opening the Send menu writes nothing and preserves its routing commands");
+    const bool promoted = invoke("Show Automation In New Lane");
+    const auto *prepared = findSend(root.current()->sends, 4, destination);
+    check(promoted && prepared && prepared->gainDb == kSendSilenceDb && visibleLane(sendTarget(prepared->id, {})) &&
+              root.automationTarget(4) == pan && root.command(AppCommands::Undo) &&
+              !findSend(root.current()->sends, 4, destination),
+          "SC-618: an untouched Send opens its own silent lane and one Undo removes the lane and route");
+    openMenu(*row, sendKnob);
     const bool showed = invoke("Show Automation");
     const auto *route = findSend(root.current()->sends, 4, destination);
     check(showed && route && route->enabled && route->gainDb == kSendSilenceDb &&
@@ -35537,6 +35551,9 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
     if (!route)
         return;
     const auto send = sendTarget(route->id, {});
+    check(openMenu(*row, sendKnob) && invoke("Show Automation In New Lane") && visibleLane(send) &&
+              root.command(AppCommands::Undo) && !visibleLane(send) && findSend(root.current()->sends, 4, destination),
+          "SC-618: an existing Send gets its own lane without changing its route");
     check(root.addAutomationPoint(4, 0, -15) && authored(send) && authored(volume) && authored(pan),
           "SC-460: Pan, Volume and Send have independent authored envelopes");
 

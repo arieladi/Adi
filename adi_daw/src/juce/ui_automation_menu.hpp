@@ -10,12 +10,13 @@ inline void addControlAutomationItems(juce::PopupMenu &menu, AdiRootComponent &r
                                       const AutomationTarget &target, std::function<void()> reset) {
     const auto current = root.current();
     const auto *lane = current ? envelopeOf(*current, target).lane : nullptr;
-    if (lane) {
+    if (lane || target.ownerKind == "routing" || (target.ownerKind == "track" && target.paramRef == "pan"))
         menu.addItem("Show Automation In New Lane", !root.editStore().readOnly(), false,
                      [safe = juce::Component::SafePointer<AdiRootComponent>(&root), track, target] {
                          if (safe)
                              safe->addAutomationLane(track, target);
                      });
+    if (lane) {
         root.addReenableAutomation(menu, lane);
         juce::PopupMenu::Item item("Return to Default");
         item.shortcutKeyDescription = "Del";
