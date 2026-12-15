@@ -103,8 +103,8 @@ class MixerStrip final : public juce::Component,
     // Finds the engine's meter for the track again (MixerPanel::meter): on binding, on every
     // refresh, and when the panel is asked to (MixerPanel::resolveMeters).
     void resolveMeter();
-    // Live's automation LED on Volume, Pan and each send (manual 25.4), as a device knob's: lit while the
-    // control follows its lane, dim once a manual change overrides it, none without a lane.
+    // Live's automation LED on Volume, Pan, Track Activator and each send (manual 25.4): lit while the
+    // control follows its lane, hollow once a manual change overrides it, none without a lane.
     enum class Automation : char { None, Followed, Overridden };
     Automation automation(const juce::Component &control) const noexcept;
     void paintOverChildren(juce::Graphics &) override;
@@ -317,7 +317,7 @@ class MixerStrip final : public juce::Component,
     std::vector<juce::String> letters_;
     std::vector<std::array<char, 2>> letterCodes_; // the letters, compared each sync without allocating
     std::vector<char> sendOn_;
-    // Each automated control's LED, and whether it shows its lane's value: Volume, Pan, then the sends.
+    // Each automated control's LED, and whether it shows its lane's value: Volume, Pan, Track Activator, then the sends.
     struct AutomationShown {
         Automation state = Automation::None;
         bool showing = false;
