@@ -283,3 +283,11 @@ The landing requests are at `416eff8a3` on `basics/finish2-chain`, `a6dffbe02` o
 - `fd96a349d` removes the Clip View container from Tab traversal. Explicit Navigate shortcuts can still focus the empty Clip View and the panels, and Tab reaches the Note Editor. The window suite covers these paths. [Commit](https://github.com/arieladi/Adi/commit/fd96a349d)
 
 Strict Linux proof at published head `fd96a349d` passed all four focused suites in 80.40 seconds. UI seams passed 632/632 checks, device model 77/77, agent log 33/33 and the window shell 7,267/7,267. The window fixture puts focus on the Arrangement canvas before dispatching Alt+3, as the keyboard path requires. The next verification is the native Windows agent-log regression with MSVC warnings as errors. [Branch](https://github.com/arieladi/Adi/tree/basics/audit-small)
+
+### For win
+
+- SC-555 · `be5484a3b` · `automationArm` and `mixerAutomationMenus` · +95/−19 (product +74/−17, tests +21/−2). The automated device and mixer menus share Live’s command order. Edit MIDI Map and Edit Key Map remain disabled like the control bar.
+- SC-618 · `1e6a866c3` · `mixerAutomationMenus` · +46/−10 (product +29/−10, tests +17/−0). Pan and Send open in separate lanes. One Undo also removes a newly prepared silent send.
+- SC-652 · `8e714c09e` · `pluginConfigureTouches` · +122/−36 (product +80/−25, tests +42/−11). OK removes the control, arrangement and clip envelopes, macro mappings and controller bindings. A second read-only connection verifies deletion. Undo and Redo restore and remove the same data.
+
+For win: `codex/sc-auto-menus` is ready at `8e714c09e`, based on `codex/device-cards` merge `7c85e4db9`. Each row failed first. GCC 14 with warnings as errors passed 9,682 UI shell checks and 2,313 checks in seven related suites. The merge alone passed 15 device and UI suites with 11,574 checks. Both [cards](https://github.com/arieladi/Adi/actions/runs/49493766992) and [menus](https://github.com/arieladi/Adi/actions/runs/49496178149) passed the UI workflow on Windows (MSVC /W4 /WX), macOS and Linux.
