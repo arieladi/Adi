@@ -1263,8 +1263,8 @@ RecordingEdit prepareCommit(Store& store,const engine::AudioRecordingResult& rec
 }
 
 RecordingEdit prepareCommit(Store& store, const engine::AudioRecordingResult& recorded, std::span<const ClipIds> ids,
-                            std::span<const MidiLinearTake> midi, std::int64_t placementOffsetSamples) {
-    return RecordingEdit::prepareLinear(store, &recorded, ids, midi, recorded.sampleRate, placementOffsetSamples);
+                            std::span<const MidiLinearTake> midi, std::int64_t placementOffsetSamples, bool edgeFades) {
+    return RecordingEdit::prepareLinear(store, &recorded, ids, midi, recorded.sampleRate, placementOffsetSamples, nullptr, edgeFades);
 }
 
 RecordingEdit prepareMidiLinearCommit(Store& store, std::span<const MidiLinearTake> midi, double sampleRate) {
@@ -1468,7 +1468,8 @@ void addPunchOverlaps(Store& store, clip_edit::PreparedEdit& placement, const ed
 
 RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioRecordingResult* audioTake,
                                            std::span<const ClipIds> ids, std::span<const MidiLinearTake> midi,
-                                           double sampleRate, std::int64_t placementOffsetSamples, const StagedTake* staged) {
+                                           double sampleRate, std::int64_t placementOffsetSamples, const StagedTake* staged,
+                                           bool edgeFades) {
     RecordingEdit result;
     try {
         if (store.readOnly())
@@ -1558,8 +1559,9 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
                 const RecordedPiece take{wanted.clip, range.timelineStartSample, range.timelineEndSample,
                     range.sourceStartFrame, wanted.name.empty() ? std::string("Recording") : wanted.name,
                     std::pair{beginTick, endTick}};
-                place(recordedImage(store, tempo, take, target.trackId, source.mediaId, recorded.sampleRate),
-                      target.trackId, beginTick, endTick);
+                auto image = recordedImage(store, tempo, take, target.trackId, source.mediaId, recorded.sampleRate);
+                if (edgeFades) edit_plan::detail::writeEdgeFades(image, true, true, edit::TimeMap(tempo));
+                place(std::move(image), target.trackId, beginTick, endTick);
                 const auto width = std::min<std::int64_t>((recorded.sampleRate + 50) / 100,
                     (range.timelineEndSample - range.timelineStartSample) / 2);
                 if (width > 0 && punch.in && range.timelineStartSample == punch.in->sample)
@@ -1599,6 +1601,7 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
         scope.domains = edit_plan::Domains::Clips;
         edit_plan::Options placement{sampleRate, {}};
         placement.policy.automationFollowsClips = false;
+        placement.policy.edgeFades = edgeFades; // the clips the take cuts, in the same Undo
         auto prepared = edit_plan::detail::prepareCaptured(store, scope, std::move(batch), placement, allocated, label);
         if (!prepared.ok)
             throw std::runtime_error(prepared.error);
@@ -1653,14 +1656,14 @@ RecordingEdit prepareStagedCommit(Store& store,const StagedTake& staged,std::spa
 }
 
 RecordingEdit prepareStagedCommit(Store& store,const StagedTake& staged,std::span<const ClipIds> ids,
-                                  std::span<const MidiLinearTake> midi,std::int64_t placementOffsetSamples) {
+                                  std::span<const MidiLinearTake> midi,std::int64_t placementOffsetSamples,bool edgeFades) {
     if (!staged.ok || !staged.data_) {
         RecordingEdit refused;
         refused.error = staged.error.empty() ? "recording staging has not completed" : staged.error;
         return refused;
     }
     const auto& recorded = staged.data_->recorded;
-    return RecordingEdit::prepareLinear(store, &recorded, ids, midi, recorded.sampleRate, placementOffsetSamples, &staged);
+    return RecordingEdit::prepareLinear(store, &recorded, ids, midi, recorded.sampleRate, placementOffsetSamples, &staged, edgeFades);
 }
 namespace {
 // Existing lanes are considered in visible order, once per capture. A lane
@@ -1742,7 +1745,7 @@ void replaceRecordedSpan(std::vector<RecordedPiece>& pieces,RecordedPiece incomi
 }
 RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult& recorded,
     std::span<const LoopTrackIds> ids,std::span<const std::optional<Payload>> selections,
-    std::span<const MidiLoopOverdubPass> midi) {
+    std::span<const MidiLoopOverdubPass> midi,bool edgeFades) {
     RecordingEdit result;
     try {
         if(audio::onAudioThread)throw std::runtime_error("prepare recording off callback");
@@ -1837,6 +1840,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         std::vector<std::vector<RecordedPiece>> main(ids.size());Payload previous=Payload::array();
         edit_plan::Options placement{static_cast<double>(recorded.sampleRate),{}};
         placement.policy.automationFollowsClips=false; // Audio recording does not rewrite authored automation.
+        placement.policy.edgeFades=edgeFades; // the clips a pass cuts, in its own Undo
         for(std::size_t pass=0;pass<passes.size();++pass) {
             // Each track's pass as it was heard: the round-trip correction reads the file later.
             std::vector<std::optional<engine::RecordedPass>> heard(ids.size());
@@ -1881,7 +1885,9 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                     }
                     RecordedPiece take{wanted.clip,captured->timelineStartSample,captured->timelineEndSample,captured->sourceStartFrame,name};
                     edit::RowEdits takeRows(store.db());
-                    clip_edit::createImage(takeRows,recordedImage(store,tempo,take,trackId,mediaByTrack[track],recorded.sampleRate,laneId));
+                    auto takeImage=recordedImage(store,tempo,take,trackId,mediaByTrack[track],recorded.sampleRate,laneId);
+                    if(edgeFades)edit_plan::detail::writeEdgeFades(takeImage,true,true,placementClock);
+                    clip_edit::createImage(takeRows,takeImage);
                     OpRequest clip;clip.opType="clip.duplicate";clip.payload={{"id",wanted.clip},{"changes",takeRows.changes()}};
                     clip.targetKind="clip";clip.targetId=wanted.clip;result.requests.push_back(std::move(clip));
                     take.id=allocated.next("clips");replaceRecordedSpan(main[track],std::move(take),allocated);
@@ -1889,6 +1895,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                 // Incoming images replace only the corrected ranges on this track.
                 for(const auto& piece:main[track]) {
                     auto image=recordedImage(store,tempo,piece,trackId,mediaByTrack[track],recorded.sampleRate);
+                    if(edgeFades)edit_plan::detail::writeEdgeFades(image,true,true,placementClock);
                     const auto& row=image.at("row");
                     const bool musical=row.at("time_base")==0;
                     const auto begin=detail::signedInteger(row.at(musical?"pos_ticks":"pos_ns"));
@@ -2131,7 +2138,7 @@ StagedRefresh refreshStagedCommit(Store& store,const StagedTake& staged,Recordin
 }
 
 StagedRefresh refreshStagedCommit(Store& store,const StagedTake& staged,RecordingEdit& edit,std::span<const ClipIds> ids,
-                                  std::span<const MidiLinearTake> midi,std::int64_t placementOffsetSamples) {
+                                  std::span<const MidiLinearTake> midi,std::int64_t placementOffsetSamples,bool edgeFades) {
     const auto published = edit.files_;
     if (!edit.ok || !published || !published->stagedTake || !published->publications || published->committed)
         return StagedRefresh::refused;
@@ -2148,7 +2155,7 @@ StagedRefresh refreshStagedCommit(Store& store,const StagedTake& staged,Recordin
         if (edit.options.expectHead && *edit.options.expectHead == OpJournal(store).headSeq()) return StagedRefresh::ready;
         if (published->slotPlacement)
             return refuse(StagedRefresh::refused, "Session slot recording needs fresh preparation after a project edit during publication");
-        auto current = prepareStagedCommit(store, staged, ids, midi, placementOffsetSamples);
+        auto current = prepareStagedCommit(store, staged, ids, midi, placementOffsetSamples, edgeFades);
         if (!current.ok) {
             edit.audioOutsidePunch = current.audioOutsidePunch;
             throw std::runtime_error(current.error);

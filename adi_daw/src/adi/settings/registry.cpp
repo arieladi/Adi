@@ -962,7 +962,7 @@ std::vector<Setting> build() {
                      "Warp audio on import. Off by default: warp when you ask (ADR-0132 d6).",
                      false));
     r.push_back(make("record.importEdgeFades", Type::Bool, "Record, Warp & Launch", "Create Fades on Clip Edges",
-                     "Add short fades to imported clips. Off by default (ADR-0132 d6).", false));
+                     "Add short fades to new clip edges. Off by default (ADR-0132 d6, ADR-0283 d9).", false));
 
     // --- Tempo & MIDI, and controllers ------------------------------------------------------------
     r.push_back(make("midi.chaseNotes", Type::Bool, "Tempo & MIDI", "Chase MIDI Notes",

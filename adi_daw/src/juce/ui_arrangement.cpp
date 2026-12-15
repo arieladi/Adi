@@ -881,8 +881,9 @@ void ScrubArea::repairFragmentaryBar(std::int64_t at, bool complete) {
     const auto missing = meterAt(start, current->meters).barTicks() - (end - start);
     auto &store = view.root.editStore();
     const auto rate = view.root.editRate();
-    auto edit = complete ? clip_edit::prepareCompleteFragmentaryBar(store, start, missing, rate)
-                         : clip_edit::prepareDeleteTime(store, start, end, rate);
+    const auto policy = edit_plan::capturePolicy(view.root.commandSettings());
+    auto edit = complete ? clip_edit::prepareCompleteFragmentaryBar(store, start, missing, rate, policy.edgeFades)
+                         : clip_edit::prepareDeleteTime(store, start, end, {rate, policy});
     if (!edit.requests.empty())
         edit.requests.front().label = complete ? "Complete Fragmentary Bar" : "Delete Fragmentary Bar Time";
     if (view.root.commitEdit(std::move(edit))) {
@@ -2312,10 +2313,11 @@ bool ArrangementView::copyTakeSelectionToMain(std::optional<std::int64_t> wholeA
     const auto selected = *takeSelection;
     if (selected.start == selected.end)
         return false;
+    const bool edgeFades = edit_plan::capturePolicy(root.commandSettings()).edgeFades;
     auto prepared = wholeAudioClip
-        ? clip_edit::prepareChooseTake(root.editStore(), *wholeAudioClip, root.editRate())
+        ? clip_edit::prepareChooseTake(root.editStore(), *wholeAudioClip, root.editRate(), edgeFades)
         : clip_edit::prepareTakeToMain(root.editStore(), selected.track, selected.lane,
-              {0, selected.start}, {0, selected.end}, root.editRate());
+              {0, selected.start}, {0, selected.end}, root.editRate(), edgeFades);
     if (!root.commitEdit(std::move(prepared)))
         return false;
     if (const auto active = auditionedTakes.find(selected.track); active != auditionedTakes.end())
@@ -11228,13 +11230,14 @@ bool ArrangementCanvas::rangeEdit(bool deactivate) {
     if (deactivate)
         if (const auto split = edgeSplit(content, sel.start, sel.end)) {
             const auto right = audio_drop_detail::newClipId(*current);
+            const edit_plan::Options options{view.root.editRate(), edit_plan::capturePolicy(view.root.commandSettings())};
             // Two cuts: the middle piece is `right`, the last one the next identity.
             auto prepared = split->second != 0
                                 ? clip_edit::prepareSplit(view.root.editStore(), split->clip, right, right + 1,
                                                           clip_edit::TimePoint{0, split->at},
-                                                          clip_edit::TimePoint{0, split->second}, view.root.editRate())
+                                                          clip_edit::TimePoint{0, split->second}, options)
                                 : clip_edit::prepareSplit(view.root.editStore(), split->clip, right,
-                                                          clip_edit::TimePoint{0, split->at}, view.root.editRate());
+                                                          clip_edit::TimePoint{0, split->at}, options);
             const auto inside = split->second != 0 || split->insideIsRight ? right : split->clip;
             // 0 toggles, as on whole clips: a clip already deactivated has its inside part activated.
             bool wasOff = false;
@@ -11895,8 +11898,8 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         }
         return true;
     }
-    // Delete with a fade's handle chosen deletes that fade (manual 6.8; Create Fades on Clip
-    // Edges is off, ADR-0132 d6, so it goes to nothing, not to 4 ms).
+    // Delete with a fade's handle chosen deletes that fade (manual 6.8): to nothing, or back to the
+    // 4 ms default fade while Create Fades on Clip Edges is on (ADR-0283 d9; off by default, ADR-0132 d6).
     if ((code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) && !mods.isAnyModifierKeyDown() &&
         selectedFade_) {
         // Only while that fade's clip is still what is chosen, nothing else is (a locator, a marker,
@@ -11909,8 +11912,17 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
                 clip = b.clip;
         const bool stillChosen = clip != nullptr && sel.clip == h.clip && !view.loopSelected && view.selectedLocator == 0 &&
                                  view.selectedMeter < 0;
-        if (stillChosen && (h.in ? clip->fadeInTicks : clip->fadeOutTicks) > 0)
-            if (const auto current = view.root.current()) {
+        // With the switch on, a fade of no length is the default fade's too: Delete restores it.
+        const bool edgeFades = stillChosen && edit_plan::capturePolicy(view.root.commandSettings()).edgeFades;
+        if (stillChosen && (edgeFades || (h.in ? clip->fadeInTicks : clip->fadeOutTicks) > 0)) {
+            if (edgeFades) {
+                auto prepared = clip_edit::prepareDefaultFade(view.root.editStore(), h.clip, h.in);
+                // Already the default: nothing changes, and the key is still the fade's, not the clip's.
+                if (prepared.ok && (prepared.requests.empty() || view.root.commitEdit(std::move(prepared)))) {
+                    view.changed();
+                    return true;
+                }
+            } else if (const auto current = view.root.current()) {
                 auto edit = dragFades(current->tracks, {h.clip}, h.in, std::int64_t{0}, std::nullopt);
                 for (auto &op : edit.ops)
                     op.label = "Delete Fade";
@@ -11919,6 +11931,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
                     return true;
                 }
             }
+        }
     }
     // The arrows move the active edge by the grid. Enter keeps it as one undo step; Escape cancels.
     if (keyResizing()) {

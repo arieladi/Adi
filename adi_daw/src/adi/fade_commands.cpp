@@ -2,6 +2,7 @@
 #include "adi/fade_commands.hpp"
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/edit_plan.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/row_capture.hpp"
@@ -595,5 +596,18 @@ PreparedEdit prepareRemoveFades(Store &store, std::span<const std::int64_t> clip
     if (edge != FadeEdge::In) change.out = remove;
     const char *label = edge == FadeEdge::In ? "Remove Fade In" : edge == FadeEdge::Out ? "Remove Fade Out" : "Remove Fades";
     return applyFades(store, clips, change, 0, label);
+}
+PreparedEdit prepareDefaultFade(Store &store, std::int64_t id, bool in) {
+    return prepare(store, [&](PreparedEdit &result, const edit::TimeMap &time) {
+        const auto clip = readClip(store, time, id);
+        if (!clip) throw std::runtime_error("Select one or more audio clips to edit fades.");
+        std::vector<OpRequest> fades;
+        edit_plan::detail::appendEdgeFades(fades, *detail::captureRow(store.db(), "clips", "id", id), in, !in, time,
+                                           "Delete Fade");
+        const auto &old = clip->fades[in ? fadeIn : fadeOut];
+        const bool already = !fades.empty() && fades.front().payload.at(in ? "in" : "out").at("ticks") == old.ticks &&
+                             old.fade.curve == smoothCurve && !old.fade.tension && old.fade.shape.empty() && !old.source;
+        if (!already) result.requests = std::move(fades);
+    });
 }
 } // namespace adi::clip_edit

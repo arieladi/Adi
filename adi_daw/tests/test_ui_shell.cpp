@@ -23773,7 +23773,7 @@ void returnInGroup(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     document->release();
 }
-void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
+void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "fades.adi", true, {}, error);
     check(document != nullptr, "a new project for the fades");
@@ -23974,7 +23974,134 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
     check(canvas.selectedFade().has_value() && canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)), "Delete on the chosen fade");
     root.frame();
     check(clips()[0]->fadeInTicks == 0 && clips().size() == 2, "the fade is deleted; the clip stays");
-    check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "undo the delete and the drag");
+    check(root.command(AppCommands::Undo), "undo the delete");
+    root.frame();
+    // SC-537: with Create Fades on Clip Edges on, Delete puts the 4 ms S-curve back, and Delete
+    // on that default fade changes nothing (it does not fall through to deleting the clip).
+    std::string why;
+    check(appSettings.set("record.importEdgeFades", true, {}, why), "Create Fades on Clip Edges on");
+    for (int press = 0; press < 2; ++press) {
+        const auto square = canvas.fadeHandlePoint(Handle{first, 4, true, false});
+        check(square.has_value(), "SC-537: the fade-in square is shown");
+        if (!square)
+            break;
+        canvas.mouseDown(pressAt(canvas, *square));
+        canvas.mouseUp(pressAt(canvas, *square));
+        const auto head = OpJournal(document->store()).headSeq();
+        check(canvas.selectedFade().has_value() && canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+              "SC-537: Delete on the chosen fade with the switch on");
+        root.frame();
+        check(clips().size() == 2 && clips()[0]->fadeInTicks == 46126 && clips()[0]->fadeInCurve == 4 &&
+                  (press == 0 ? document->ops().nextUndo()->label == "Delete Fade"
+                              : OpJournal(document->store()).headSeq() == head),
+              press == 0 ? "SC-537: the fade goes back to 4 ms with the S-curve; the clip stays"
+                         : "SC-537: Delete on the default fade changes nothing; the clip stays");
+    }
+    // A fade with no length (the second clip's, made before the switch went on): Delete gives it the
+    // 4 ms default in one step and keeps the clip.
+    sel = {};
+    sel.track = 4;
+    sel.clip = second;
+    sel.start = bar;
+    sel.end = 2 * bar;
+    root.frame();
+    if (const auto bare = canvas.fadeHandlePoint(Handle{second, 4, true, false})) {
+        canvas.mouseDown(pressAt(canvas, *bare));
+        canvas.mouseUp(pressAt(canvas, *bare));
+        check(clips()[1]->fadeInTicks == 0 && canvas.selectedFade().has_value() &&
+                  canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+              "SC-537: Delete on a chosen fade of no length with the switch on");
+        root.frame();
+        check(clips().size() == 2 && clips()[1]->fadeInTicks == 46126 && clips()[1]->fadeInCurve == 4 &&
+                  document->ops().nextUndo() && document->ops().nextUndo()->label == "Delete Fade",
+              "SC-537: a fade of no length becomes the 4 ms default in one Delete Fade step; the clip stays");
+        check(root.command(AppCommands::Undo), "undo the default fade on the second clip");
+        root.frame();
+        check(clips().size() == 2 && clips()[1]->fadeInTicks == 0, "SC-537: one Undo takes the default fade off again");
+    } else {
+        check(false, "SC-537: the fade-in square of a fade with no length is shown");
+    }
+    // One split with the switch on reports no count, though the step also holds the cut's fades.
+    sel = {};
+    sel.track = 4;
+    sel.insert = bar / 2;
+    sel.marked = true;
+    root.frame();
+    check(root.command(AppCommands::Split), "SC-537: Split at half a bar with the switch on");
+    root.frame();
+    check(clips().size() == 3 && clips()[0]->fadeOutTicks == 46127 && document->ops().nextUndo()->label == "Split Clip" &&
+              root.error().find("clips split") == std::string::npos,
+          "SC-537: the left piece fades out over 4 ms, and one split is not reported as several");
+    // Cut Time, Paste Time and Duplicate Time take the switch too.
+    const auto span = [&](std::int64_t start, std::int64_t end) {
+        sel = {};
+        sel.track = 4;
+        sel.start = sel.insert = start;
+        sel.end = end;
+        sel.marked = true;
+        root.frame();
+    };
+    const auto at = [&](std::int64_t pos) -> const engine::ClipNode * {
+        for (const auto *clip : clips())
+            if (clip->posTicks == pos)
+                return clip;
+        return nullptr;
+    };
+    span(bar / 4, 3 * bar / 4);
+    check(root.command(AppCommands::CutTime), "SC-537: Cut Time across the cut with the switch on");
+    root.frame();
+    check(at(0) && at(0)->fadeOutTicks == 46127 && at(bar / 4) && at(bar / 4)->fadeInTicks == 46126 &&
+              document->ops().nextUndo()->label == "Cut Time",
+          "SC-537: Cut Time gives both sides of the join the 4 ms fade");
+    span(bar / 8, bar / 8);
+    check(root.command(AppCommands::PasteTime), "SC-537: Paste Time inside the first clip");
+    root.frame();
+    check(at(0) && at(0)->lengthTicks == bar / 8 && at(0)->fadeOutTicks == 46127 && at(bar / 8) &&
+              at(bar / 8)->fadeInTicks == 46126 && document->ops().nextUndo()->label == "Paste Time",
+          "SC-537: Paste Time fades the clip it cuts and the pasted piece's cut edge");
+    check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "undo the paste and the cut");
+    root.frame();
+    span(bar / 4, 3 * bar / 4);
+    check(root.command(AppCommands::DuplicateTime), "SC-537: Duplicate Time across the cut");
+    root.frame();
+    check(at(bar / 2) && at(bar / 2)->fadeOutTicks == 46127 && at(3 * bar / 4) &&
+              at(3 * bar / 4)->fadeInTicks == 46126 && at(bar) && at(bar)->fadeOutTicks == 46127 && at(5 * bar / 4) &&
+              at(5 * bar / 4)->fadeInTicks == 46126 && document->ops().nextUndo()->label == "Duplicate Time",
+          "SC-537: Duplicate Time fades the clip it cuts and the copy's cut edges");
+    check(root.command(AppCommands::Undo), "undo Duplicate Time");
+    root.frame();
+    // Complete Fragmentary Bar from the scrub area takes the switch too: 3/4 from bar 2 and 4/4 from
+    // quarter 8 leave the one-beat fragment [7q, 8q); completing it inserts two beats at 7q, inside clip 2.
+    {
+        const auto q = bar / 4;
+        for (const auto &[pos, num] : {std::pair{4 * q, 3}, std::pair{8 * q, 4}}) {
+            OpRequest meter;
+            meter.opType = "project.insertTimeSignature";
+            meter.payload = {{"pos", pos}, {"num", num}, {"den", 4}};
+            meter.label = "Add test signature";
+            check(document->ops().submit(std::move(meter)).ok && document->synchronise(),
+                  "SC-537 fixture: a fragmentary bar inside the second clip");
+        }
+        root.frame();
+        bool chosen = false;
+        const auto menu = root.arrangement.scrub.menu(7 * q + q / 2);
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (const auto &item = it.getItem();
+                item.text == "Complete Fragmentary Bar (Insert Time)" && item.isEnabled && item.action) {
+                item.action();
+                chosen = true;
+            }
+        root.frame();
+        check(chosen && at(4 * q) && at(4 * q)->fadeOutTicks == 46127 && at(9 * q) &&
+                  at(9 * q)->fadeInTicks == 46126 && at(9 * q)->fadeInCurve == 4,
+              "SC-537: Complete Fragmentary Bar fades both edges of the clip it splits");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
+              "undo the repair and both test signatures");
+        root.frame();
+    }
+    check(appSettings.set("record.importEdgeFades", false, {}, why), "Create Fades on Clip Edges off again");
+    check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
+          "undo the split, the default fade and the drag");
     root.frame();
     // Both clips chosen: dragging the first clip's fade-out square gives both the same fade out, one step.
     sel = {};
@@ -48856,7 +48983,7 @@ int main(int argc, char **argv) {
     trace("clipWarpSwitchWithOnsets", [&] { clipWarpSwitchWithOnsets(commands, temp.path()); });
     trace("sampleEditorMouse", [&] { sampleEditorMouse(commands, settings, temp.path()); });
     trace("reverseAudioSelection", [&] { reverseAudioSelection(commands, temp.path()); });
-    trace("clipFades", [&] { clipFades(commands, temp.path()); });
+    trace("clipFades", [&] { clipFades(commands, settings, temp.path()); });
     trace("relinkMissingSample", [&] { relinkMissingSample(commands, temp.path()); });
     trace("showcase", [&] { showcase(commands, temp.path()); });
     trace("returnInGroup", [&] { returnInGroup(commands, temp.path()); });

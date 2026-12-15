@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_clipview.hpp"
+#include "adi/edit_plan.hpp"
 #include "adi/warp_commands.hpp"
 #include "ui_controls.hpp"
 #include "ui_decimal.hpp"
@@ -2726,12 +2727,12 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
             const auto id = clip->id, track = clip->trackId;
             const auto next = audio_drop_detail::newClipId(*snapshot);
             const bool cutStart = from > window.pos, cutEnd = to < window.end();
-            const auto rate = panel.root.editRate();
+            const edit_plan::Options options{panel.root.editRate(), edit_plan::capturePolicy(panel.root.commandSettings())};
             auto &store = panel.root.editStore();
             const auto first = clip_edit::TimePoint{0, cutStart ? from : to};
             auto prepared = cutStart && cutEnd
-                ? clip_edit::prepareSplit(store, id, next, next + 1, first, {0, to}, rate)
-                : clip_edit::prepareSplit(store, id, next, first, rate);
+                ? clip_edit::prepareSplit(store, id, next, next + 1, first, {0, to}, options)
+                : clip_edit::prepareSplit(store, id, next, first, options);
             if (panel.root.commitEdit(std::move(prepared))) {
                 auto &arrangement = panel.root.arrangement;
                 auto &selection = arrangement.geometry.selection;

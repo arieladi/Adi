@@ -278,6 +278,8 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
                     auto survivor=index==0?image:clip_edit::cloneImage(image,ids.next("clips"),ids,
                         clip_edit::ClonePurpose::SplitPiece);
                     detail::trimFrozenImage(survivor,begin,end,time,options.referenceRate);
+                    if(options.policy.edgeFades)detail::writeEdgeFades(survivor,span.begin!=original.original.begin,
+                                                                       span.end!=original.original.end,time);
                     const auto actual=interval(survivor,1,time);
                     // Checked native-clock conversion may leave a harmless gap.
                     // It must never put material back inside a cleared mask.
@@ -285,6 +287,9 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
                         throw std::runtime_error("placement cut intrudes into a cleared mask after native-clock conversion");
                     effect.after.push_back(state(survivor,base,time));
                     if(index==0)retain(rows,survivor);else clip_edit::createImage(rows,survivor);
+                    // A kept row's new fade drops its authored shape there, as clip.setFades would (SC-537).
+                    if(const auto& children=survivor.at("children");index==0 && options.policy.edgeFades && children.contains("clip_fade_shapes"))
+                        rows.set("clip_fade_shapes",original.id,children.at("clip_fade_shapes").empty()?std::nullopt:std::optional<Payload>(children.at("clip_fade_shapes")[0]));
                 }
             }
             description.effects.push_back(std::move(effect));
@@ -529,6 +534,7 @@ clip_edit::PreparedEdit prepareCompTake(Store& store, const EditScope& scope,
         clip_edit::CopyIds ids(store.db());
         auto copy = clip_edit::cloneImage(image, ids.next("clips"), ids);
         copy["row"]["lane_id"] = nullptr;
+        if (options.policy.edgeFades) detail::writeEdgeFades(copy, begin > native.begin, end < native.end, time);
         detail::PlacementBatch batch;
         batch.incoming.push_back(std::move(copy));
         return detail::prepareCaptured(store, scope, std::move(batch), compOptions, ids, "Copy Selection to Main Lane",&time);

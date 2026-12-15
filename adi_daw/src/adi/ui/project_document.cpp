@@ -4273,12 +4273,13 @@ RecordStates ProjectDocument::recordStates() const {
 }
 bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                                      std::int64_t deviceLatencySamples, const std::string &recordFolder,
-                                     audio::WavFormat format, bool overdub) {
+                                     audio::WavFormat format, bool overdub, bool edgeFades) {
     if (refuseDuringExport()) return false;
     if (recording_ || landing_) {
         error_ = recording_ ? "Recording is already running." : "The last take is still being saved.";
         return false;
     }
+    recordEdgeFades_ = edgeFades;
     if (!recordingActivity_.tryAcquire()) {
         error_ = "Wait for the running render before recording.";
         return false;
@@ -4931,7 +4932,7 @@ void ProjectDocument::landTake() {
                 loopIds.push_back(std::move(target));
             }
             const auto placement = hasMidi ? midi->placements(rows, current) : MidiRecording::Placement{};
-            auto edit = recording::prepareLoopCommit(*store_, *audio, loopIds, {}, placement.loopPasses);
+            auto edit = recording::prepareLoopCommit(*store_, *audio, loopIds, {}, placement.loopPasses, recordEdgeFades_);
             if (!edit.ok) {
                 refuse(edit.error);
                 return;
@@ -5078,7 +5079,7 @@ void ProjectDocument::pollTakePublication() {
             }
             const auto midi = preparePlacement();
             auto edit = recording::prepareStagedCommit(*store_, take.staged, take.ids, midi.linear(),
-                                                       take.recorded.placementOffsetSamples);
+                                                       take.recorded.placementOffsetSamples, recordEdgeFades_);
             if (!edit.ok) {
                 if (edit.audioOutsidePunch && take.midi)
                     keepPlaceableMidi(edit.error);
@@ -5098,7 +5099,7 @@ void ProjectDocument::pollTakePublication() {
         if (edit.ok && edit.options.expectHead && *edit.options.expectHead != OpJournal(*store_).headSeq()) {
             const auto midi = preparePlacement();
             const auto refreshed = recording::refreshStagedCommit(*store_, take.staged, edit, take.ids, midi.linear(),
-                                                                  take.recorded.placementOffsetSamples);
+                                                                  take.recorded.placementOffsetSamples, recordEdgeFades_);
             if (refreshed == recording::StagedRefresh::restage && !take.retried) {
                 take.retried = true;
                 take.startStaging(media::projectFolder(*store_));
