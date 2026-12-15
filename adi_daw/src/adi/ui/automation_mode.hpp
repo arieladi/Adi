@@ -201,18 +201,11 @@ inline std::vector<AutomationTarget> automationChoices(const engine::Snapshot &s
     out.push_back(panTarget(track));
     out.push_back(volumeTarget(track));
     // Each send by its return's letter and name, "A-Reverb", in the returns' order.
-    std::vector<const engine::TrackNode *> returns;
-    for (const auto &r : snapshot.tracks)
-        if (r && r->kind == "return")
-            returns.push_back(r.get());
-    for (std::size_t i = 0; i < returns.size(); ++i)
-        if (const auto *send = findSend(snapshot.sends, track, returns[i]->id)) {
-            const std::string letter(1, static_cast<char>('A' + i % 26));
-            auto name = returns[i]->name;
-            if (name.rfind(letter + " ", 0) == 0)
-                name.erase(0, 2);
-            out.push_back(sendTarget(send->id, letter + "-" + name));
-        }
+    std::vector<std::int64_t> returns;
+    returnsFor(snapshot.tracks, track, returns);
+    for (const auto destination : returns)
+        if (const auto *send = findSend(snapshot.sends, track, destination))
+            out.push_back(sendTarget(send->id, sendLevelName(snapshot.tracks, destination)));
     if (devices != nullptr) {
         for (const auto &d : *devices) {
             if (d.track != track) continue;

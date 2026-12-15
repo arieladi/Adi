@@ -23595,6 +23595,16 @@ void returnInGroup(AppCommands &commands, const std::filesystem::path &dir) {
           "a track in Drums has a knob for A, B and DA, each lettered as its return");
     check(outside.size() == 2 && outside[0].second == "Send A" && outside[1].second == "Send B",
           "a track outside Drums has no knob for DA; A and B keep their letters");
+    const auto sendLanes = [&root](std::int64_t track) {
+        std::vector<std::string> names;
+        for (const auto &choice : root.automationChoices(track))
+            if (choice.ownerKind == "routing")
+                names.push_back(choice.paramName);
+        return names;
+    };
+    check(sendLanes(4) == std::vector<std::string>{"A-Reverb", "B-Delay", "DA-Return"} &&
+              sendLanes(5) == std::vector<std::string>{"A-Reverb", "B-Delay"},
+          "SC-547: send lanes follow the mixer letters and order inside and outside Drums");
     // DA's own strip: knobs for A and B, none for itself (the agreed sheet).
     const auto own = made != nullptr ? knobsOf(made->id) : decltype(knobsOf(0)){};
     check(own.size() == 2 && own[0].second == "Send A" && own[1].second == "Send B",
