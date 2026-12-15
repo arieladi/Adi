@@ -23919,6 +23919,35 @@ void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const 
           "SC-537: Duplicate Time fades the clip it cuts and the copy's cut edges");
     check(root.command(AppCommands::Undo), "undo Duplicate Time");
     root.frame();
+    // Complete Fragmentary Bar from the scrub area takes the switch too: 3/4 from bar 2 and 4/4 from
+    // quarter 8 leave the one-beat fragment [7q, 8q); completing it inserts two beats at 7q, inside clip 2.
+    {
+        const auto q = bar / 4;
+        for (const auto &[pos, num] : {std::pair{4 * q, 3}, std::pair{8 * q, 4}}) {
+            OpRequest meter;
+            meter.opType = "project.insertTimeSignature";
+            meter.payload = {{"pos", pos}, {"num", num}, {"den", 4}};
+            meter.label = "Add test signature";
+            check(document->ops().submit(std::move(meter)).ok && document->synchronise(),
+                  "SC-537 fixture: a fragmentary bar inside the second clip");
+        }
+        root.frame();
+        bool chosen = false;
+        const auto menu = root.arrangement.scrub.menu(7 * q + q / 2);
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (const auto &item = it.getItem();
+                item.text == "Complete Fragmentary Bar (Insert Time)" && item.isEnabled && item.action) {
+                item.action();
+                chosen = true;
+            }
+        root.frame();
+        check(chosen && at(4 * q) && at(4 * q)->fadeOutTicks == 46127 && at(9 * q) &&
+                  at(9 * q)->fadeInTicks == 46126 && at(9 * q)->fadeInCurve == 4,
+              "SC-537: Complete Fragmentary Bar fades both edges of the clip it splits");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
+              "undo the repair and both test signatures");
+        root.frame();
+    }
     check(appSettings.set("record.importEdgeFades", false, {}, why), "Create Fades on Clip Edges off again");
     check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
           "undo the split, the default fade and the drag");

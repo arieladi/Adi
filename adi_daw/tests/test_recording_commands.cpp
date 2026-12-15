@@ -1800,10 +1800,12 @@ void edgeFadesOnRecordedPasses() {
               count("id=7 AND fade_in_ticks=0 AND "+outFade)==1 && count("name='Around' AND id<>7 AND fade_out_ticks=0 AND "+inFade)==1,
               "SC-537: a loop pass gives the clip it cuts the fade on both new edges");
         check(count("lane_id IS NOT NULL AND "+inFade+" AND "+outFade)==2,"SC-537: each take-lane pass gets the fade");
-        const auto chosen=clip_edit::prepareChooseTake(*f.store,db.execAndGet("SELECT min(id) FROM clips WHERE lane_id IS NOT NULL").getInt64(),
-                                                       48000,true);
+        const auto take=db.execAndGet("SELECT min(id) FROM clips WHERE lane_id IS NOT NULL").getInt64();
+        // An unnamed pass takes the track's name, so the chosen copy is found by the take's own name.
+        const auto takeName=db.execAndGet("SELECT name FROM clips WHERE id="+std::to_string(take)).getString();
+        const auto chosen=clip_edit::prepareChooseTake(*f.store,take,48000,true);
         check(chosen.ok && clip_edit::commitPrepared(*f.store,chosen).ok &&
-              count("lane_id IS NULL AND name='Take 1' AND "+inFade+" AND "+outFade)==1,
+              count("lane_id IS NULL AND name='"+takeName+"' AND "+inFade+" AND "+outFade)==1,
               "SC-537: Choose Take puts the whole pass down with its fades");
     }
 }
