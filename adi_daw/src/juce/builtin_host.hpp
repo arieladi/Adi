@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/engine/session.hpp"
+namespace adi::dsp { struct MultibandMonitor; }
 namespace adi::device {
 /// All-ABI loader for supported canonical built-ins. Null + named refusal for
 /// an unknown/disabled UID. Never scans a directory or loads code from disk.
@@ -10,6 +11,7 @@ namespace adi::device {
 /// fallback; headless sessions/renders can use this without JUCE.
 [[nodiscard]] engine::DeviceLoader withBuiltinDevices(engine::DeviceLoader fallback={});
 struct VocoderMeters;
+std::shared_ptr<dsp::MultibandMonitor> builtinMultibandMonitor(const DeviceInstance&) noexcept;
 std::shared_ptr<const VocoderMeters> builtinVocoderMeters(const DeviceInstance&) noexcept;
 class ReactivationGate;
 namespace detail {
