@@ -4,6 +4,25 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-15 — `gemini/df-e121` (`0322c1d9`, merged `origin/main` `1080c9d3`, Windows landing fix)
+
+- **For win:** `gemini/df-e121` (`0322c1d9`) is pushed and ready for a second look; Step 7 UI workflow run **`49585409509`** is green on all three systems (`windows-latest`, `ubuntu-latest`, `macos-latest`). No PR opened, not merged.
+- **Root cause of PR #911 / run `49539875084` Windows failure (`adi_ui_document_tests`, `"the closed named project retains the take and leaves no unnamed copy"`):**
+  - Real product bug introduced in `f939fe74`, not a test timing issue (`firstSaveMovesTheTake` is unchanged).
+  - In `firstSaveMovesTheTake(dir, false)`, `doc->release()` stops audio before `doc->settleRecording()` builds Graph #1 (whose `ClipPlayback` opens a handle on `Untitled/Samples/Recorded/...wav`). Async First Save publishes Graph #2 and retires Graph #1 inside `GraphHost`'s `SnapshotPublisher`; while audio is stopped, no callback adopts Graph #2, so Graph #1 keeps the old WAV open until `Session` destroys on `doc.reset()`.
+  - `saveJob_->retirement` called `store_->takeUntitledCleanup()` (clearing `Store::untitledCleanup_`), hit Win32 `ERROR_SHARING_VIOLATION`, and placed `remainingCleanup` into `ProjectDocument::untitledCleanup_`. On `doc.reset()`, `ProjectDocument::~ProjectDocument()` discarded `untitledCleanup_` before `waveforms_` and `session_` closed their handles, so `Store::~Store()` found `untitledCleanup_` empty and left the unnamed copy behind for good.
+  - Exhausting `UntitledCleanupJob::maxAttempts` (`8 × 250 ms`) in `pollUntitledCleanup()` while audio remained stopped also discarded `untitledCleanup_` before close.
+- **Fix (`git diff --numstat 963e2baf..0322c1d9`: product `+39/-8`, test `+91/-0`):**
+  - `adi_daw/src/adi/store.hpp` (`+1/-0`), `adi_daw/src/adi/project_files.cpp` (`+4/-0`): added private `Store::restoreUntitledCleanup(std::function<bool()>) noexcept`.
+  - `adi_daw/src/adi/ui/project_document.cpp` (`+34/-8`): `ProjectDocument::~ProjectDocument()` collects any remaining cleanup from an in-flight `saveJob_->retirement` or `untitledCleanup_` (joining its worker if running) and hands it back to `store_->restoreUntitledCleanup(...)`, so `Store::~Store()` (destroyed last, after `waveforms_` and `session_` close all handles) completes removal. `pollUntitledCleanup()` stops launching `tick()` workers once `attempts >= maxAttempts` with zero I/O while keeping `pending` parked for close-time handoff (permanent errors such as unwritable folders still retire on the first pass with empty `remaining`).
+- **Failing-first test (`adi_daw/tests/test_ui_document.cpp`, `+91/-0`):**
+  - `closingAfterDeferredUntitledCleanupRemovesUnnamedCopy`: defers async First Save cleanup via a second open `Store` handle and verifies `doc.reset()` removes the unnamed copy both immediately without ticking and after ticking past the `8 × 250 ms` retry window. Failed `2/2` new checks on `963e2baf` (`1546 checks, 2 failures`) and passes `0` failures after the fix. Unmodified `firstSaveMovesTheTake` passes on all three systems.
+- **Verification:**
+  - Local: `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); `-Wshadow` (GCC) and `-Wshadow-all` (Clang 18) `0` shadow warnings in the diff; GCC 13 `-DADI_WERROR=ON` (`adi_project_replace_tests`, `adi_collect_export_tests`, `adi_project_files_tests`, `adi_ui_document_tests`: `4/4` PASS); Clang 18 ASan+UBSan+LSan `-DADI_WERROR=ON` (`4/4` PASS); public-repo hygiene clean.
+  - GitHub Actions `Step 7 UI` run **`49585409509`** (`gemini/df-e121` @ `0322c1d9`): **all three systems green** — `ui: which jobs run` (`8s`), `GUI shell / macos-latest` (`14m8s`), `GUI shell / ubuntu-latest` (`24m46s`), `GUI shell / windows-latest` (`40m10s`; `adi_ui_document_tests` `Passed`, `27/27` UI tier + `4/4` export + Windows native window smoke).
+
+---
+
 ## 2026-12-15 — Pre-landing reviews: `claude/sc-562` (`2690f7ac8`), `codex/sc-midi-envelopes` (`ce4442fe7`), `gemini/sc-pitch-rates` (`b9472c910`)
 
 Verification build environment (Linux x86_64):
