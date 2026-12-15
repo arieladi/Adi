@@ -5397,6 +5397,20 @@ juce::PopupMenu TrackHeaderList::quantizeMenu(std::int64_t track, bool record) {
     const auto &grid = record ? o.recordGrid : o.playGrid;
     const juce::Component::SafePointer<TrackHeaderList> safe(this);
     menu.addSectionHeader(record ? "Record Quantization" : "Live Quantization");
+    if (record) {
+        // SC-562 (ADR-0286 d1, d3): Live's nine choices in Live's words; the four triplet ones only
+        // where the song can store them (staged 1.32), as the staged output modes are (ui_mixer).
+        const auto shown = recordQuantizeChoice(o);
+        const bool tripletStorage = hasRecordQuantizeTripletStorage(view.root.editStore());
+        for (const auto &entry : kRecordQuantizeEntries)
+            if (tripletStorage || entry.triplets.empty())
+                menu.addItem(juce::String(entry.words.data(), entry.words.size()), true, shown == entry.token,
+                             [safe, track, token = std::string(entry.token)] {
+                                 if (safe != nullptr)
+                                     safe->view.root.setQuantize(track, true, token);
+                             });
+        return menu;
+    }
     menu.addItem(record ? "Free" : "Off", true, !on, [safe, track, record] {
         if (safe != nullptr)
             safe->view.root.setQuantize(track, record, "off");

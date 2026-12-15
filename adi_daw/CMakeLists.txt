@@ -870,6 +870,8 @@ add_test(NAME adi_replay_tests COMMAND adi_replay_tests)
 
 add_executable(adi_track_recording_tests tests/test_track_recording.cpp)
 target_link_libraries(adi_track_recording_tests PRIVATE adi_core adi_warnings)
+target_compile_definitions(adi_track_recording_tests PRIVATE
+    ADI_RECORD_QUANTIZE_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-record-quantize-1.32.sql")
 add_test(NAME adi_track_recording_tests COMMAND adi_track_recording_tests)
 
 add_executable(adi_catalog_tests tests/test_catalog.cpp)

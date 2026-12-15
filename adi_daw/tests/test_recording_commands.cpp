@@ -365,7 +365,7 @@ void midiOverdub() {
               controllers::readLanes(store, 8).lanes == repeatControls.lanes,
           "a fallback take keeps the new trajectories and preserves the repeating source envelopes");
 
-    const std::array<recording::MidiRecordQuantize, 1> targets{{{7, merge.sourceStart, 1200, 240, 240, merge.noteIds}}};
+    const std::array<recording::MidiRecordQuantize, 1> targets{{{7, merge.sourceStart, 1200, 240, {240, 0}, merge.noteIds}}};
     const auto quantize = recording::prepareRecordQuantize(store, targets);
     check(quantize.ok && notes::commitDiff(store, quantize).ok, "quantize the newly overdubbed identity");
     const auto snapped = readClipDetails(store, 7, true, true);

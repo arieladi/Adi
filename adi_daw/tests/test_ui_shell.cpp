@@ -29409,16 +29409,63 @@ void recordingOptions(AppCommands &commands, settings::AppSettings &settings, co
         if (auto stream = file.createOutputStream())
             juce::PNGImageFormat{}.writeImageToStream(picture, *stream);
     }
-    check(pick(headers.quantizeMenu(2, true), "1/8"), "Rec-Q's menu, 1/8");
+    // SC-562 (ADR-0286 d1, d3): Rec-Q's menu uses Live's words; the header keeps its short labels.
+    const auto itemTexts = [](const juce::PopupMenu &menu) {
+        std::vector<std::string> texts;
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (!it.getItem().isSectionHeader)
+                texts.push_back(it.getItem().text.toStdString());
+        return texts;
+    };
+    check(itemTexts(headers.quantizeMenu(2, true)) ==
+              std::vector<std::string>{"No Quantization", "Quarter-Note Quantization", "Eighth-Note Quantization",
+                                       "Sixteenth-Note Quantization", "Thirty-Second Note Quantization"},
+          "a song without the staged 1.32 table lists Live's five straight Rec-Q choices in Live's words");
+    check(pick(headers.quantizeMenu(2, true), "Eighth-Note Quantization"), "Rec-Q's menu, Eighth-Note Quantization");
     root.frame();
     midi = root.reader().findTrack(2);
     check(midi->recording.recordEnabled && midi->recording.recordGrid == "1/8" && step() != before &&
               document->ops().nextUndo()->label == "Change Record Quantization" && document->ops().nextUndo()->opCount == 1,
           "Rec-Q writes track.setRecordQuantize, one undo step, read back from the snapshot");
-    check(pick(headers.quantizeMenu(2, true), "Free"), "Rec-Q Free");
+    check(recordQuantizeText(midi->recording) == "1/8", "the header keeps its short label 1/8");
+    check(pick(headers.quantizeMenu(2, true), "No Quantization"), "Rec-Q No Quantization");
     root.frame();
     check(!root.reader().findTrack(2)->recording.recordEnabled && recordQuantizeText(root.reader().findTrack(2)->recording) == "Free",
-          "and Free turns it off");
+          "and No Quantization turns it off, shown as Free");
+    {
+        std::ifstream staged(ADI_RECORD_QUANTIZE_SCHEMA);
+        check(static_cast<bool>(staged), "the staged 1.32 Record Quantization schema is readable");
+        document->store().db().exec(std::string{std::istreambuf_iterator<char>(staged), std::istreambuf_iterator<char>()});
+    }
+    check(itemTexts(headers.quantizeMenu(2, true)) ==
+              std::vector<std::string>{"No Quantization", "Quarter-Note Quantization", "Eighth-Note Quantization",
+                                       "Eighth-Note Triplets Quantization", "Eighth-Note and Triplets Quantization",
+                                       "Sixteenth-Note Quantization", "Sixteenth-Note Triplets Quantization",
+                                       "Sixteenth-Note and Triplets Quantization", "Thirty-Second Note Quantization"},
+          "with the staged table, Rec-Q's menu lists Live's nine choices in Live's order and words");
+    const auto beforeTriplets = step();
+    check(pick(headers.quantizeMenu(2, true), "Eighth-Note and Triplets Quantization"),
+          "Rec-Q's menu, Eighth-Note and Triplets Quantization");
+    root.frame();
+    midi = root.reader().findTrack(2);
+    check(step() != beforeTriplets && document->ops().nextUndo()->label == "Change Record Quantization" &&
+              document->ops().nextUndo()->opCount == 1 && midi->recording.recordEnabled &&
+              midi->recording.recordGrid == "1/8" && midi->recording.recordTriplets == "1/8+1/8T" &&
+              recordQuantizeText(midi->recording) == "1/8 + 1/8T",
+          "Eighth-Note and Triplets is one Change Record Quantization step, its header reads 1/8 + 1/8T");
+    const auto tripletStep = step();
+    check(pick(headers.quantizeMenu(2, true), "Eighth-Note and Triplets Quantization") && step() == tripletStep,
+          "picking the shown choice again is no edit");
+    check(pick(headers.quantizeMenu(2, true), "Eighth-Note Quantization"), "Rec-Q's menu, Eighth-Note Quantization again");
+    root.frame();
+    midi = root.reader().findTrack(2);
+    check(step() != tripletStep && document->ops().nextUndo()->label == "Change Record Quantization" &&
+              document->ops().nextUndo()->opCount == 1 && midi->recording.recordEnabled &&
+              midi->recording.recordGrid == "1/8" && midi->recording.recordTriplets.empty() &&
+              recordQuantizeText(midi->recording) == "1/8",
+          "Eighth-Note Quantization on that track is one step to straight 1/8");
+    check(itemTexts(headers.quantizeMenu(2, false)) == std::vector<std::string>{"Off", "1/4", "1/8", "1/16", "1/32"},
+          "Play-Q's menu is still Off and the four straight grids");
     const auto playQLight = [&] {
         const auto &geometry = root.arrangement.geometry;
         const auto box = headers.quantizeBox(0, geometry.rowTop(root.reader(), 2), geometry.heightFor(2), false);
@@ -42631,6 +42678,47 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     check(available("record.startPlaybackWithTapTempo"), "SC-586: Start Playback with Tap Tempo is available");
     check(available("audio.keepMonitoringLatency") && available("record.quantize"),
           "new-track monitoring latency and quantization defaults are available to edit");
+    {
+        // SC-562 (ADR-0286 d3): the chooser reads the Rec-Q menu's words, never the raw tokens. While 1.32 is
+        // staged it offers only the five straight choices, as the menu does; the key still takes all nine.
+        auto *quantizeRow = rowFor("record.quantize");
+        auto *quantize = quantizeRow ? dynamic_cast<juce::ComboBox *>(quantizeRow->control.get()) : nullptr;
+        constexpr bool tripletsStaged = kUserVersion < kRecordQuantizeSchemaUserVersion;
+        const std::vector<juce::String> straight{"No Quantization", "Quarter-Note Quantization", "Eighth-Note Quantization",
+                                                 "Sixteenth-Note Quantization", "Thirty-Second Note Quantization"};
+        const std::vector<juce::String> nine{"No Quantization", "Quarter-Note Quantization", "Eighth-Note Quantization",
+                                             "Eighth-Note Triplets Quantization", "Eighth-Note and Triplets Quantization",
+                                             "Sixteenth-Note Quantization", "Sixteenth-Note Triplets Quantization",
+                                             "Sixteenth-Note and Triplets Quantization", "Thirty-Second Note Quantization"};
+        std::vector<juce::String> listed;
+        for (int i = 0; quantize && i < quantize->getNumItems(); ++i)
+            listed.push_back(quantize->getItemText(i));
+        check(quantize && listed == (tripletsStaged ? straight : nine),
+              "SC-562: Settings Record Quantize lists the Rec-Q menu's words in Live's order, only the five straight "
+              "choices while 1.32 is staged");
+        const auto eighth = std::find(listed.begin(), listed.end(), juce::String("Eighth-Note Quantization"));
+        if (quantize && eighth != listed.end())
+            quantize->setSelectedItemIndex(static_cast<int>(eighth - listed.begin()), juce::sendNotificationSync);
+        check(settings.get("record.quantize") == "1/8" && quantize && quantize->getText() == "Eighth-Note Quantization",
+              "SC-562: picking Eighth-Note Quantization stores the token 1/8");
+        std::string why;
+        check(settings.set("record.quantize", "1/16T", {}, why), "SC-562: the key still takes a triplet token");
+        if (quantizeRow)
+            quantizeRow->refresh();
+        check(quantize && quantize->getText() ==
+                              (tripletsStaged ? "Sixteenth-Note Quantization" : "Sixteenth-Note Triplets Quantization"),
+              "SC-562: a stored triplet default reads as its straight base while 1.32 is staged, as a new track takes it");
+        listed.clear();
+        for (int i = 0; quantize && i < quantize->getNumItems(); ++i)
+            listed.push_back(quantize->getItemText(i));
+        const auto sixteenth = std::find(listed.begin(), listed.end(), juce::String("Sixteenth-Note Quantization"));
+        if (quantize && sixteenth != listed.end())
+            quantize->setSelectedItemIndex(static_cast<int>(sixteenth - listed.begin()), juce::sendNotificationSync);
+        check(settings.get("record.quantize") == "1/16" && quantize &&
+                  quantize->getText() == "Sixteenth-Note Quantization",
+              "SC-562: picking the straight base a stored triplet reads as stores that straight token");
+        settings.set("record.quantize", "1/16", {}, why);
+    }
     check(available("record.autoArmOnSelect") && available("record.bitDepth") &&
               available("record.startPlaybackWithRecord"),
           "auto-arm, WAV depth and Start Playback with Record are available to edit");
@@ -43971,7 +44059,7 @@ void popupLifetimeOnClose(AppCommands &commands, const std::filesystem::path &di
         check(pick(sendMenu, "Enable Send"), "Enable Send menu action exists");
         check(pick(sendMenu, "Enable All Sends"), "Enable All Sends menu action exists");
         check(pick(scrubMenu, "Loop to Next Locator"), "Loop to Next Locator menu action exists");
-        check(pick(recQMenu, "Free") && pick(recQMenu, "1/8"), "Rec-Q menu actions exist");
+        check(pick(recQMenu, "No Quantization") && pick(recQMenu, "Eighth-Note Quantization"), "Rec-Q menu actions exist");
         check(pick(playQMenu, "Off") && pick(playQMenu, "1/4"), "Play-Q menu actions exist");
 
         // Invoking Quantize Settings OK after close must neither crash nor mutate.

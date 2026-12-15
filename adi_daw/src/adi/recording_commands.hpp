@@ -7,6 +7,7 @@
 #include "adi/media/publish_file.hpp"
 #include "adi/note_diff.hpp"
 #include "adi/ops.hpp"
+#include "adi/track_recording.hpp"
 #include <stop_token>
 #include <string_view>
 namespace adi::clip_edit { class CopyIds; }
@@ -241,7 +242,7 @@ private:
 struct MidiRecordQuantize {
     std::int64_t clip = 0;
     std::int64_t sourceStart = 0, timelineStart = 0, length = 0;
-    std::int64_t grid = 0;
+    RecordQuantizeGrids grids;
     std::span<const std::uint64_t> noteIds;
 };
 // Quantize only the newly recorded identities, sharing one Undo across all armed tracks.

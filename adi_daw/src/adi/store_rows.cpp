@@ -298,14 +298,14 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                   track->second->audioOutputMode = mode == kTrackAudioOutputModeKeys[1]
                       ? TrackAudioOutputMode::SendsOnly : TrackAudioOutputMode::NoOutput;
               });
-    query(m,db,"track_recording_options",
-        "SELECT track_id,record_enabled,record_grid,play_enabled,play_grid,play_forgiveness_ms,keep_monitoring_latency FROM track_recording_options",
+    query(m,db,"track_recording_options",trackRecordingOptionsQuery(store),
         [&](const SQLite::Statement& statement) {
             const auto found=trackById.find(statement.getColumn(0).getInt64());if(found==trackById.end())return;
             auto& options=found->second->recording;
             options.recordEnabled=flag(statement,1);options.recordGrid=statement.getColumn(2).getString();
             options.playEnabled=flag(statement,3);options.playGrid=statement.getColumn(4).getString();
             options.playForgivenessMs=statement.getColumn(5).getDouble();options.keepMonitoringLatency=flag(statement,6);
+            if(!statement.getColumn(7).isNull())options.recordTriplets=statement.getColumn(7).getString();
         });
 
     query(m, db, "mixer_strip",

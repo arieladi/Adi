@@ -450,7 +450,7 @@ static Tree buildTree(const rows::Model& m, const clip_edit::ProjectPitchEditsRe
         a.num("automation", tr.automationMode, 0);
         if (tr.inputRef) a.text("input", *tr.inputRef);
         a.flag("recQuantizeOff",!tr.recording.recordEnabled);
-        a.text("recGrid",tr.recording.recordGrid,"1/16");
+        a.text("recGrid",tr.recording.recordTriplets.empty()?tr.recording.recordGrid:tr.recording.recordTriplets,"1/16");
         a.flag("playQuantize",tr.recording.playEnabled);
         a.text("playGrid",tr.recording.playGrid,"1/16");
         a.real("playForgivenessMs",tr.recording.playForgivenessMs,0.0);

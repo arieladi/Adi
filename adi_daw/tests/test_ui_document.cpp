@@ -6774,6 +6774,120 @@ void arrangementMidiLoopRecord(const std::filesystem::path &path, bool mixed) {
     const auto saved = reopened ? engine::readClipDetails(reopened->store(), clipId, true, true).clip : decltype(recorded){};
     check(saved && saved->notes.size() == 2, "the additive clip survives reopening the project");
 }
+// SC-562 (ADR-0286 d2, d4). One take on the two MIDI tracks, each with its own Rec-Q choice. At 48 kHz
+// and 120 BPM a beat is 24000 samples, so a sample that is a multiple of 25 is an exact tick.
+struct TripletTake {
+    std::int64_t startSample = 0, stopSample = 0;
+    std::array<Payload, 2> choices; // tracks 2 and 3
+    std::vector<std::int64_t> played; // song samples, one key each, in order
+};
+std::array<std::vector<std::int64_t>, 2> recordTripletTake(const std::filesystem::path &path, bool loop,
+                                                          const TripletTake &take) {
+    const auto tickOf = [](std::int64_t sample) { return sample * textproj::kPPQ / 24000; };
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "SC-562: a project for a triplet take");
+    if (!doc)
+        return {};
+    std::ifstream schema(ADI_RECORD_QUANTIZE_SCHEMA);
+    if (!schema)
+        throw std::runtime_error("Cannot read staged Record Quantization schema");
+    doc->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    bool ready = !loop || set("transport.setLoop", {{"on", true}, {"start", tickOf(take.startSample)},
+                                                    {"end", tickOf(take.stopSample + 1200)}});
+    for (std::int64_t track = 2; track <= 3; ++track) {
+        auto choice = take.choices[static_cast<std::size_t>(track - 2)];
+        choice["id"] = track;
+        choice["on"] = true;
+        ready = set("track.setRecordQuantize", std::move(choice)) && set("track.setArm", {{"id", track}, {"armed", true}}) &&
+                set("track.setMonitorMode", {{"id", track}, {"mode", 0}}) && ready;
+    }
+    check(ready && doc->synchronise(), "SC-562: two armed MIDI tracks with their Rec-Q choices");
+    doc->prepare(48000, 64);
+    if (!doc->startRecording(tickOf(take.startSample), 0, false, 0, {}, audio::WavFormat::Float32, false)) {
+        check(false, "SC-562: the triplet take starts");
+        return {};
+    }
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, nullptr, 2, 0, 64, 0};
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    bool sent = true;
+    const auto play = [&](std::int64_t sample, engine::Event event) {
+        const auto stream = sample - take.startSample;
+        while (io.streamTimeSamples + io.frames <= stream)
+            block();
+        sent = doc->session().enqueueMidiInput(stream, event, stream) && sent;
+    };
+    for (std::size_t i = 0; i < take.played.size(); ++i) {
+        const auto key = static_cast<std::uint16_t>(60 + i);
+        play(take.played[i], {0, engine::EventType::NoteOn, 1, key, i + 1, 0, .8});
+        play(take.played[i] + 100, {0, engine::EventType::NoteOff, 1, key, i + 1, 0, 0});
+    }
+    while (io.streamTimeSamples < take.stopSample - take.startSample)
+        block();
+    doc->stopRecording();
+    block();
+    doc->release();
+    const auto landed = doc->settleRecording() ? doc->takeLanded() : std::nullopt;
+    check(sent && landed && landed->ok, "SC-562: the triplet take lands");
+    std::array<std::vector<std::int64_t>, 2> starts;
+    for (std::int64_t track = 2; track <= 3; ++track) {
+        SQLite::Statement clips(doc->store().db(),
+                                "SELECT id FROM clips WHERE track_id=? AND kind='midi' AND lane_id IS NULL");
+        clips.bind(1, track);
+        if (!clips.executeStep())
+            continue;
+        const auto clip = engine::readClipDetails(doc->store(), clips.getColumn(0).getInt64(), true).clip;
+        if (!clip || !clip->posTicks)
+            continue;
+        auto notes = clip->notes;
+        std::sort(notes.begin(), notes.end(), [](const auto &a, const auto &b) { return a.key < b.key; });
+        for (const auto &note : notes)
+            starts[static_cast<std::size_t>(track - 2)].push_back(*clip->posTicks + note.startTicks -
+                                                                  clip->contentOffsetTicks);
+    }
+    return starts;
+}
+// ADR-0286 d2 and d4 for a linear take and for a loop pass: the nearest straight or triplet line the
+// take's bounds allow, a tie to the later line, and a note with no allowed line left where it was played.
+void arrangementMidiRecordTriplets(const std::filesystem::path &dir, bool loop) {
+    constexpr auto beat = textproj::kPPQ;
+    const std::string kind = loop ? "loop pass" : "linear take";
+    const auto expect = [&](bool ok, const std::string &what) { check(ok, (what + " (" + kind + ")").c_str()); };
+    const Payload with8{{"grid", "1/8"}, {"triplets", "with"}}, only8{{"grid", "1/8"}, {"triplets", "only"}};
+    // 0.30, 5/12 and 0.45 of a beat.
+    const auto first = recordTripletTake(dir / (kind + "-eighths.adi"), loop, {0, 30000, {with8, only8}, {7200, 10000, 10800}});
+    const auto &with = first[0], &only = first[1];
+    expect(with.size() == 3 && with[0] == beat / 3, "1/8 + 1/8T: a played 0.30 of a beat lands on 1/3");
+    expect(with.size() == 3 && with[2] == beat / 2, "1/8 + 1/8T: a played 0.45 of a beat lands on 1/2");
+    expect(with.size() == 3 && with[1] == beat / 2,
+           "1/8 + 1/8T: a tie at 5/12 of a beat goes to the later line, 1/2");
+    expect(only.size() == 3 && only[0] == beat / 3 && only[1] == beat / 3 && only[2] == beat / 3,
+           "1/8T: 0.30, 5/12 and 0.45 of a beat land on 1/3");
+    // 0.1833 of a beat: 1/6 is nearest of the 1/16 + 1/16T lines; straight 1/16 gives 1/4.
+    const auto sixteenths = recordTripletTake(dir / (kind + "-sixteenths.adi"), loop,
+        {0, 30000, {Payload{{"grid", "1/16"}, {"triplets", "with"}}, Payload{{"grid", "1/16"}}}, {4400}});
+    expect(sixteenths[0] == std::vector<std::int64_t>{beat / 6} && sixteenths[1] == std::vector<std::int64_t>{beat / 4},
+           "1/16 + 1/16T: a played 0.18 of a beat lands on 1/6, where straight 1/16 gives 1/4");
+    // The take begins at 0.53 of a beat and stops at 0.75; the note is played at 0.55.
+    const auto late = recordTripletTake(dir / (kind + "-late.adi"), loop,
+        {12725, 18000, {with8, Payload{{"grid", "1/8"}}}, {13200}});
+    expect(late[0] == std::vector<std::int64_t>{beat * 2 / 3},
+           "1/8 + 1/8T: the nearest line 1/2 lies before the take, so 0.55 lands on 2/3");
+    expect(late[1] == std::vector<std::int64_t>{13200 * beat / 24000},
+           "straight 1/8: no line lies inside the take, so 0.55 stays where it was played");
+}
 void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "mixed-punch.adi", true, {}, error);
@@ -9483,6 +9597,9 @@ int main(int argc, char **argv) {
         test::TempDirectory midiLoopDir("ui_document", "midi-loop");
         arrangementMidiLoopRecord(midiLoopDir.path() / "midi-only.adi", false);
         arrangementMidiLoopRecord(midiLoopDir.path() / "mixed.adi", true);
+        test::TempDirectory tripletDir("ui_document", "record-quantize-triplets");
+        arrangementMidiRecordTriplets(tripletDir.path(), false);
+        arrangementMidiRecordTriplets(tripletDir.path(), true);
         test::TempDirectory punchRecoveryDir("ui_document", "mixed-punch-recovery");
         mixedPunchKeepsMidi(punchRecoveryDir.path());
         test::TempDirectory partialPunchDir("ui_document", "mixed-punch-partial");
@@ -9926,6 +10043,31 @@ int main(int argc, char **argv) {
             check(all && !fresh->ops().canUndo(), "New stores Rec-Q Free and Keep Monitoring Latency off on its tracks, in the root");
             fresh->release();
         }
+    }
+    {
+        // SC-562 (ADR-0286 d7): while 1.32 is staged a song has no triplet table, so a triplet default
+        // gives New and a new track its straight base instead of a refused step.
+        const ui::RecordingDefaults triplets{"1/16T", true};
+        auto fresh = ui::ProjectDocument::open(temp.path() / "triplets.adi", true, {}, error, &triplets);
+        check(fresh != nullptr && readTrackRecordingOptions(fresh->store()).at(2).recordGrid == "1/16",
+              "New with a 1/16T default records on straight 1/16 while 1.32 is staged");
+        if (fresh)
+            fresh->release();
+        auto plain = ui::ProjectDocument::open(temp.path() / "drop-triplets.adi", true, {}, error);
+        check(plain != nullptr, "a new project to drop a device into");
+        // Every built-in instrument needs Pd; a build without it has no device to drop.
+        const auto *oneShot = findBuiltin("org.adidaw.builtin.oneshot");
+        if (plain && oneShot != nullptr && oneShot->available) {
+            const ui::RecordingDefaults eighth{"1/8+1/8T", true};
+            const bool added = plain->insertBuiltin("org.adidaw.builtin.oneshot", 0, {}, &eighth);
+            const auto selected = plain->sessionState().selection().track;
+            const auto options = readTrackRecordingOptions(plain->store());
+            check(added && options.contains(selected) && options.at(selected).recordGrid == "1/8" &&
+                      options.at(selected).recordEnabled,
+                  "a device dropped with a 1/8+1/8T default makes its track on straight 1/8 while 1.32 is staged");
+        }
+        if (plain)
+            plain->release();
     }
     {
         // Save As (Live 12 manual 5.4.1, 41.3; ADR-0203 d6; N3): the project carries on in the new
