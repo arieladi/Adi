@@ -482,3 +482,39 @@ Branch `claude/sc-auto-lanes` from `origin/land/second-13-December-2026` @ `a9b7
 ## SC-562 (claude/sc-562, ADR-0286)
 
 - Work in progress on `claude/sc-562` from `origin/main` @ `eb316151f`. The pushed commits are the first pieces only. **Not ready yet**: wait for the "For win" line below.
+- SC-562 is built from ADR-0286 on `claude/sc-562`, head `de2fc0c2f`, in five pieces. Each piece's test failed first.
+  - **Staged minor 1.32 and the degrade limits (d5 to d8):**
+    - Passed: `tools/validate_schema.py` section [9f] "reserved record quantize 1.32".
+    - New `docs/format/pending/track-record-quantize-1.32.sql`: one STRICT table `track_record_quantize_triplets`, one row per track. It is owned by the options row with ON DELETE CASCADE, and its CHECK allows the four triplet grids. There is no marker.
+    - New `track-record-quantize-1.32.md` holds the effective-choice rule, d7, limits (a) to (d) and the switch-on steps.
+    - The guarded migration step stays inactive; `schema.sql` stays at 1.24. `8a88fd353`, +3 −0.
+  - **`track.setRecordQuantize` gains `triplets` (d5):**
+    - Passed: adi_track_recording_tests `tripletChoices`, covering the nine choices, the refusals, back to straight, the retain rule, a stale row ignored, an older Undo simulated, and the row following the track on delete, Undo and duplicate.
+    - The three states are none, only and with. The inverse restores the row. Readers keep a row only when its base matches `record_grid`.
+    - In a song without the staged table, only/with are refused atomically, as the routing precedent refuses. OPS.md and ENGINE-TRACK-RECORDING.md are updated. `7af938bc3`, +68 −13.
+  - **One helper for both Rec-Q paths (d2, d4):**
+    - Passed: adi_ui_document_tests `arrangementMidiRecordTriplets`, run for a linear take and for a loop pass.
+    - The cases: 0.30 → 1/3 and 0.45 → 1/2; the tie at 5/12 goes to the later line; 1/8T; 1/16+1/16T; a nearest line before the take moves the note to the next line; no line inside the take leaves the note where it was played.
+    - Rec-Q does not use `note_transforms`. `985864afb`, +51 −29.
+  - **Settings `record.quantize` lists the nine values (d1, d5):**
+    - Passed: adi_settings_tests `testRulings`; adi_track_recording_tests `rootDefaults` and `tripletDefaults`; adi_ui_document_tests (New, and a device dropped, with a triplet default).
+    - The default stays 1/16. `5408b0665`, +36 −8.
+  - **The Rec-Q menu in Live's words, in Live's order; the header keeps short labels (d1, d3):**
+    - Passed: window suite `recordingOptions`.
+    - The four new header labels are 1/8T, 1/8 + 1/8T, 1/16T and 1/16 + 1/16T, the proposal's labels, which Clip View's Quantize menu already shows.
+    - One "Change Record Quantization" step. Play-Q is unchanged. `de2fc0c2f`, +50 −6.
+- **Lines: planned about 220 product lines (6 + 85 + 55 + 25 + 50; the proposal said 300–400, because the switch-on work waits); final +208 / −56.** Tests: +353.
+- Checks:
+  - Review from three angles, then a refuter: one finding, refuted (the d8(d) wording; see point 5 below). Nothing to fix.
+  - GCC `-Wshadow=local` on all changed .cpp files: nothing on added lines.
+  - Full headless suite with Pd, JUCE 9.0.7 and the pinned SQLite: every test passes except the root-only read-only save probe.
+  - The four export probes failed in the batch because I had deleted the app binary to free disk. Rebuilt, they pass under Xvfb. The save-copy probe failed on its first cold launch, as on `claude/sc-big-537`, then passed 3 of 3.
+  - The UI workflow is dispatched.
+- **For win, choices made where ADR-0286 is silent (each is yours to strike):**
+  1. **While 1.32 is staged, no song has the table.** So the Rec-Q menu shows the five straight choices in a real song, and the four triplet choices appear only where the table exists. That hides them, as the staged routing choices are hidden (`ui_mixer.cpp:1519`). The other option is to show them greyed.
+  2. **A triplet Settings default in a song without the table gives the straight base** (1/8T and 1/8+1/8T give 1/8; the 1/16 pair gives 1/16), the same as d7's older build. Passing the triplet through would have broken Insert Track and New in every real song. New seeds no triplet row until the switch-on.
+  3. **The Settings chooser shows the raw tokens** (`1/8+1/8T`). d3 rules on the Rec-Q menu and the header only. Should it use Live's words or the header's short labels?
+  4. **A loop pass's Rec-Q stays inside the pass's own Undo step, as today; only a linear take has its own "Record Quantize" step.** The proposal's test wanted both separate, and ADR-0286 does not rule on it.
+  5. **d8(d) is slightly too strong.** Consider a track that had no `track_recording_options` row before a newer build set a triplet choice. An older build's Undo of that first step deletes the options row, and the cascade removes the triplet row with it, while the track stays. The note carries d8(d) word for word. If you amend the ADR, the note follows.
+  6. **What waits for the switch-on:** `schema.sql`, SPEC §11.1, the text-projection coverage entry, the migration test, and seeding the triplet rows on New. These are listed in the note's switch-on steps.
+- **For win: `claude/sc-562` is ready** for review, with the six points above.
