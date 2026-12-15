@@ -29131,16 +29131,63 @@ void recordingOptions(AppCommands &commands, settings::AppSettings &settings, co
         if (auto stream = file.createOutputStream())
             juce::PNGImageFormat{}.writeImageToStream(picture, *stream);
     }
-    check(pick(headers.quantizeMenu(2, true), "1/8"), "Rec-Q's menu, 1/8");
+    // SC-562 (ADR-0286 d1, d3): Rec-Q's menu uses Live's words; the header keeps its short labels.
+    const auto itemTexts = [](const juce::PopupMenu &menu) {
+        std::vector<std::string> texts;
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (!it.getItem().isSectionHeader)
+                texts.push_back(it.getItem().text.toStdString());
+        return texts;
+    };
+    check(itemTexts(headers.quantizeMenu(2, true)) ==
+              std::vector<std::string>{"No Quantization", "Quarter-Note Quantization", "Eighth-Note Quantization",
+                                       "Sixteenth-Note Quantization", "Thirty-Second Note Quantization"},
+          "a song without the staged 1.32 table lists Live's five straight Rec-Q choices in Live's words");
+    check(pick(headers.quantizeMenu(2, true), "Eighth-Note Quantization"), "Rec-Q's menu, Eighth-Note Quantization");
     root.frame();
     midi = root.reader().findTrack(2);
     check(midi->recording.recordEnabled && midi->recording.recordGrid == "1/8" && step() != before &&
               document->ops().nextUndo()->label == "Change Record Quantization" && document->ops().nextUndo()->opCount == 1,
           "Rec-Q writes track.setRecordQuantize, one undo step, read back from the snapshot");
-    check(pick(headers.quantizeMenu(2, true), "Free"), "Rec-Q Free");
+    check(recordQuantizeText(midi->recording) == "1/8", "the header keeps its short label 1/8");
+    check(pick(headers.quantizeMenu(2, true), "No Quantization"), "Rec-Q No Quantization");
     root.frame();
     check(!root.reader().findTrack(2)->recording.recordEnabled && recordQuantizeText(root.reader().findTrack(2)->recording) == "Free",
-          "and Free turns it off");
+          "and No Quantization turns it off, shown as Free");
+    {
+        std::ifstream staged(ADI_RECORD_QUANTIZE_SCHEMA);
+        check(static_cast<bool>(staged), "the staged 1.32 Record Quantization schema is readable");
+        document->store().db().exec(std::string{std::istreambuf_iterator<char>(staged), std::istreambuf_iterator<char>()});
+    }
+    check(itemTexts(headers.quantizeMenu(2, true)) ==
+              std::vector<std::string>{"No Quantization", "Quarter-Note Quantization", "Eighth-Note Quantization",
+                                       "Eighth-Note Triplets Quantization", "Eighth-Note and Triplets Quantization",
+                                       "Sixteenth-Note Quantization", "Sixteenth-Note Triplets Quantization",
+                                       "Sixteenth-Note and Triplets Quantization", "Thirty-Second Note Quantization"},
+          "with the staged table, Rec-Q's menu lists Live's nine choices in Live's order and words");
+    const auto beforeTriplets = step();
+    check(pick(headers.quantizeMenu(2, true), "Eighth-Note and Triplets Quantization"),
+          "Rec-Q's menu, Eighth-Note and Triplets Quantization");
+    root.frame();
+    midi = root.reader().findTrack(2);
+    check(step() != beforeTriplets && document->ops().nextUndo()->label == "Change Record Quantization" &&
+              document->ops().nextUndo()->opCount == 1 && midi->recording.recordEnabled &&
+              midi->recording.recordGrid == "1/8" && midi->recording.recordTriplets == "1/8+1/8T" &&
+              recordQuantizeText(midi->recording) == "1/8 + 1/8T",
+          "Eighth-Note and Triplets is one Change Record Quantization step, its header reads 1/8 + 1/8T");
+    const auto tripletStep = step();
+    check(pick(headers.quantizeMenu(2, true), "Eighth-Note and Triplets Quantization") && step() == tripletStep,
+          "picking the shown choice again is no edit");
+    check(pick(headers.quantizeMenu(2, true), "Eighth-Note Quantization"), "Rec-Q's menu, Eighth-Note Quantization again");
+    root.frame();
+    midi = root.reader().findTrack(2);
+    check(step() != tripletStep && document->ops().nextUndo()->label == "Change Record Quantization" &&
+              document->ops().nextUndo()->opCount == 1 && midi->recording.recordEnabled &&
+              midi->recording.recordGrid == "1/8" && midi->recording.recordTriplets.empty() &&
+              recordQuantizeText(midi->recording) == "1/8",
+          "Eighth-Note Quantization on that track is one step to straight 1/8");
+    check(itemTexts(headers.quantizeMenu(2, false)) == std::vector<std::string>{"Off", "1/4", "1/8", "1/16", "1/32"},
+          "Play-Q's menu is still Off and the four straight grids");
     const auto playQLight = [&] {
         const auto &geometry = root.arrangement.geometry;
         const auto box = headers.quantizeBox(0, geometry.rowTop(root.reader(), 2), geometry.heightFor(2), false);
@@ -43420,7 +43467,7 @@ void popupLifetimeOnClose(AppCommands &commands, const std::filesystem::path &di
         check(pick(sendMenu, "Enable Send"), "Enable Send menu action exists");
         check(pick(sendMenu, "Enable All Sends"), "Enable All Sends menu action exists");
         check(pick(scrubMenu, "Loop to Next Locator"), "Loop to Next Locator menu action exists");
-        check(pick(recQMenu, "Free") && pick(recQMenu, "1/8"), "Rec-Q menu actions exist");
+        check(pick(recQMenu, "No Quantization") && pick(recQMenu, "Eighth-Note Quantization"), "Rec-Q menu actions exist");
         check(pick(playQMenu, "Off") && pick(playQMenu, "1/4"), "Play-Q menu actions exist");
 
         // Invoking Quantize Settings OK after close must neither crash nor mutate.
