@@ -928,6 +928,10 @@ void edgeFadesOnNewClips() {
         check(off.ok && clip_edit::commitPrepared(*p.store,off).ok &&
               value(db,"SELECT fade_in_ticks FROM clips WHERE pos_ticks=11531520")==0 && History(*p.store).undo().ok,
               "SC-537: a paste with the switch off writes no fade, wherever the copy was made");
+        const auto over=clip_edit::preparePasteRange(*p.store,bare,{21},{0,2*q},48000,false,true);
+        check(over.ok && clip_edit::commitPrepared(*p.store,over).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE pos_ticks=11531520 AND fade_in_ticks=46126 AND fade_in_curve=4")==1 &&
+              History(*p.store).undo().ok,"SC-537: a range pasted without its time takes the switch too");
         const auto pasted=clip_edit::preparePasteRange(*p.store,bare,{21},{0,2*q},on);
         check(pasted.ok && clip_edit::commitPrepared(*p.store,pasted).ok &&
               value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=11531520 AND fade_in_ticks=46126 "

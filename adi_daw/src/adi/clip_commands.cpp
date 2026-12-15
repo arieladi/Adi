@@ -1686,7 +1686,7 @@ PreparedEdit prepareAudioDropReplacement(Store& store,std::int64_t track,TimePoi
 }
 PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vector<std::int64_t>& tracks,
                                 TimePoint at,double referenceRate,bool insertTime,bool edgeFades) {
-    if(!insertTime)return preparePasteRange(store,copy,tracks,at,edit_plan::Options{referenceRate,{}});
+    if(!insertTime){edit_plan::Options options{referenceRate,{}};options.policy.edgeFades=edgeFades;return preparePasteRange(store,copy,tracks,at,options);}
     PreparedEdit result;
     try {
         if(!copy.ok)throw std::runtime_error(copy.error);
