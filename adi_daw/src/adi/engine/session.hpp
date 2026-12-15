@@ -942,6 +942,9 @@ private:
     void bindOwnerNodes();
     std::set<std::int64_t> overridden_;   ///< ADR-0162: lane ids
     std::set<std::int64_t> writingAutomation_;
+    std::uint64_t launchTrackIncarnation_ = 0;
+    std::map<std::int64_t, std::uint64_t> lastSeenLaunchRun_;
+    bool launchOverflowPending_ = false;
     bool applyLaunchedClipAutomationOverrides(bool rebuildOnChange);
     bool automationArmed_ = true, automationRecording_ = false;
     std::shared_ptr<GestureAudio> gestureAudio_;

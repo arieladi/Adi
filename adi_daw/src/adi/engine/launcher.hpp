@@ -336,7 +336,8 @@ private:
     alignas(64) std::atomic<std::uint64_t> regionRead_{0};
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
     static_assert(std::atomic<bool>::is_always_lock_free);
-    std::array<LaunchedClip, 256> launchedClips_{};
+    std::unique_ptr<LaunchedClip[]> launchedClips_;
+    std::size_t launchedCapacity_ = 0;
     alignas(64) std::atomic<std::uint64_t> launchedWritten_{0};
     alignas(64) std::atomic<std::uint64_t> launchedRead_{0};
     std::atomic<bool> launchedOverflow_{false};

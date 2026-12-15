@@ -608,14 +608,22 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
         return observeNativeAutomation(id,descriptor,kind,before,after,owner);
     });
 }
-void ProjectDocument::AutomationPass::append(std::int64_t sample,double value) {
-    AutomationPoint point{};point.time=sample;point.value=value;
+void ProjectDocument::AutomationPass::append(std::int64_t sample,double nextValue) {
+    AutomationPoint point{};point.time=sample;point.value=nextValue;
     point.curve=static_cast<std::uint8_t>(stepped ? engine::CurveShape::Hold : engine::CurveShape::Linear);
     auto &span=spans.back();
     if(!span.empty() && span.back().time==sample)span.back()=point;
     else span.push_back(point);
 }
-void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock &clock) {
+void ProjectDocument::AutomationPass::hold(std::int64_t sample,double held) {
+    auto &span=spans.back();
+    if(span.empty() || sample<=span.back().time)return;
+    if(span.size()>=2 && span[span.size()-2].value==held && span.back().value==held)
+        span.back().time=sample;
+    else
+        append(sample,held);
+}
+void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock &clock,bool fromTick) {
     if(spans.empty() || !last.playing)return;
     const double held=spans.back().back().value;
     if(clock.revision!=last.revision || !clock.playing) {
@@ -624,6 +632,7 @@ void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock
             spans.emplace_back();
             append(clock.sample,held);
         }
+        movedSinceTick=false;
     } else if(clock.loopEnd>clock.loopBegin &&
               clock.streamedFrames-last.streamedFrames>clock.sample-last.sample) {
         append(clock.loopEnd,held);
@@ -635,21 +644,38 @@ void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock
         }
         spans.emplace_back();
         append(clock.loopBegin,held);
+        movedSinceTick=false;
+    } else if(fromTick && clock.sample>last.sample) {
+        if(!stepped && !movedSinceTick)
+            hold(clock.sample,held);
+        movedSinceTick=false;
     }
     last=clock;
 }
-void ProjectDocument::AutomationPass::value(const engine::Session::DriverClock &clock,double value) {
-    advance(clock);
+void ProjectDocument::AutomationPass::value(const engine::Session::DriverClock &clock,double nextValue) {
+    advance(clock,false);
     if(!clock.playing)return;
     if(spans.empty() || !last.playing)spans.emplace_back();
-    if(!spans.back().empty() && spans.back().back().value!=value)touched=true;
-    if(spans.back().empty() && target.defaultValue!=value)touched=true;
-    append(clock.sample,value);
+    auto &span=spans.back();
+    const bool changed=span.empty() || span.back().value!=nextValue;
+    if(!stepped && span.size()>=2 && span[span.size()-2].value==span.back().value &&
+       span.back().time==clock.sample && span.back().value!=nextValue) {
+        if(span.back().time-1>span[span.size()-2].time)span.back().time=clock.sample-1;
+        else span.pop_back();
+    }
+    if(!span.empty() && span.back().value!=nextValue)touched=true;
+    if(span.empty() && target.defaultValue!=nextValue)touched=true;
+    if(!stepped && !span.empty() && span.back().value==nextValue)hold(clock.sample,nextValue);
+    else append(clock.sample,nextValue);
+    if(changed)movedSinceTick=true;
     last=clock;
 }
 void ProjectDocument::AutomationPass::close(const engine::Session::DriverClock &clock) {
-    advance(clock);
-    if(!spans.empty() && last.playing)append(last.sample,spans.back().back().value);
+    advance(clock,false);
+    if(!spans.empty() && last.playing) {
+        if(!stepped)hold(last.sample,spans.back().back().value);
+        else append(last.sample,spans.back().back().value);
+    }
 }
 
 namespace {
@@ -3893,9 +3919,9 @@ void ProjectDocument::advanceAutomationWrites() {
     if(mixerWrites_.empty() && parameterWrites_.empty() && nativeWrites_.empty())return;
     engine::Session::DriverClock clock;
     if(!session_.readDriverClock(clock))return;
-    for(auto &pass:mixerWrites_)pass.advance(clock);
-    for(auto &[key,pass]:parameterWrites_){(void)key;pass.advance(clock);}
-    for(auto &pass:nativeWrites_)if(!pass.nativeReleased)pass.advance(clock);
+    for(auto &pass:mixerWrites_)pass.advance(clock,true);
+    for(auto &[key,pass]:parameterWrites_){(void)key;pass.advance(clock,true);}
+    for(auto &pass:nativeWrites_)if(!pass.nativeReleased)pass.advance(clock,true);
 }
 
 bool ProjectDocument::closeAutomationWrites(std::optional<std::int64_t> deviceId) {

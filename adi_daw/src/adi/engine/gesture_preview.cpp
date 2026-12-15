@@ -728,6 +728,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 return {PresentationState::Current,"committed topology adopted; gesture targets require revalidation",{}};
             }
             if(!owner->presentationReady(base.source,base.sequence))return {PresentationState::Pending,"earlier device delivery or capture is pending",{}};
+            (void)owner->applyLaunchedClipAutomationOverrides(false);
             auto nextOverrides=manualOverrides(owner->model_,next->model,owner->overridden_,owner->writingAutomation_,owner->spec_.sampleRate);
             next->snapshot=annotateSnapshot(*next->snapshot,nextOverrides);next->overrides=nextOverrides;
             const auto old=committed;committed=next;
@@ -899,11 +900,12 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         if(at==active.end())return adopt(store,base,&receipt);
         auto* owner=engine();if(!owner || !project())return {PresentationState::Detached,"preview endpoint ended after durable commit",{}};
         try {
+            const bool cleared=owner->applyLaunchedClipAutomationOverrides(false);
             auto actual=readImage(store,base,owner->overridden_,tempoRule(owner),committed->snapshot.get(),owner->auditionedTakeLanes_);
             const auto entry=*at;
             const bool matching=entry->image->faderOnly ? sameFaderImage(*entry->image,*committed,*actual)
                                                          : entry->image->bytes==actual->bytes;
-            if(!matching || entry->image->cue!=actual->cue || entry->image->transport!=actual->transport) {
+            if(cleared || !matching || entry->image->cue!=actual->cue || entry->image->transport!=actual->transport) {
                 const auto status=adopt(store,base,&receipt);
                 if(status.state!=PresentationState::Current)return status;
                 return clear(token);

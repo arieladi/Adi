@@ -691,6 +691,282 @@ void relaunchReenablesClipAutomation() {
             "SC-549: launch callback allocates nothing and touches no files");
     std::printf("PASS -- SC-549 Session clip relaunch re-enables only that clip's automated lanes, 0 callback allocs\n");
 }
+
+void largeSceneLaunchAndOverflowKeepUnlaunchedOverrides() {
+    constexpr double kMinus6Db = -6.020599913279624;
+    constexpr double kMinus12Db = -12.041199826559248;
+    const auto makeConstantBlob = [](double value) {
+        AutomationPoint pt{};
+        pt.point_id = 1;
+        pt.time = 0;
+        pt.value = value;
+        pt.curve = 1;
+        return writeStream<AutomationPoint>(
+            FourCC::Automation, std::span<const AutomationPoint>(&pt, 1), 1,
+            StreamFlags::SortedByTime | StreamFlags::TimeIsNanos);
+    };
+    const auto blobMinus6 = makeConstantBlob(kMinus6Db);
+
+    // Part A: 261-track persisted project (exceeds the old 256-entry ring in a single Scene launch).
+    {
+        constexpr int kTracks = 261;
+        test::TempDirectory dir{"session_launch_persisted", "sc549-261tracks"};
+        StoreError error{};
+        auto store = Store::createEmpty(dir.path() / "large.adi", error);
+        require(static_cast<bool>(store), "SC-549 large: create store");
+        test::applySessionSchema(store->db());
+        {
+            std::vector<float> samples(4800 * 2, 0.25f);
+            audio::WavWriter wav(dir.path() / "tone.wav", 48000, 2, audio::WavFormat::Float32);
+            wav.write(samples.data(), 4800);
+            wav.close();
+        }
+        {
+            SQLite::Transaction txn(store->db());
+            store->db().exec(
+                "INSERT INTO project(id,name,sample_rate) VALUES(1,'Large scene',48000);"
+                "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(999,'master','Main',999);"
+                "INSERT INTO scenes(id,ord,name) VALUES(10,0,'Track1'),(20,1,'Bulk260'),(30,2,'Switch261');"
+                "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(1,'tone','tone.wav','wav');");
+            SQLite::Statement insTrack(store->db(),
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(?,'audio',?,?)");
+            SQLite::Statement insStrip(store->db(),
+                "INSERT INTO mixer_strip(track_id) VALUES(?)");
+            SQLite::Statement insClip(store->db(),
+                "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks,gain_db,loop_enabled,loop_start_ticks,loop_len_ticks) "
+                "VALUES(?,?,'audio',0,23063040,0.0,1,0,23063040)");
+            SQLite::Statement insAudio(store->db(),
+                "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(?,1,4800)");
+            SQLite::Statement insSlot(store->db(),
+                "INSERT INTO clip_slots(track_id,scene_id,clip_id,has_stop) VALUES(?,?,?,?)");
+            SQLite::Statement insLaunch(store->db(),
+                "INSERT INTO clip_launch(clip_id,launch_quant,ram_mode) VALUES(?,1,1)");
+            SQLite::Statement insLane(store->db(),
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain,default_value) "
+                "VALUES(?,'track',?,'volume',1,'real',0.0)");
+            for (int t = 1; t <= kTracks; ++t) {
+                const std::int64_t clipId = 1000 + t;
+                insTrack.reset(); insTrack.bind(1, t); insTrack.bind(2, "T" + std::to_string(t)); insTrack.bind(3, t); insTrack.exec();
+                insStrip.reset(); insStrip.bind(1, t); insStrip.exec();
+                insClip.reset(); insClip.bind(1, clipId); insClip.bind(2, t); insClip.exec();
+                insAudio.reset(); insAudio.bind(1, clipId); insAudio.exec();
+                insLaunch.reset(); insLaunch.bind(1, clipId); insLaunch.exec();
+                insLane.reset(); insLane.bind(1, t); insLane.bind(2, t); insLane.exec();
+                if (t == 1) {
+                    insSlot.reset(); insSlot.bind(1, 1); insSlot.bind(2, 10); insSlot.bind(3, clipId); insSlot.bind(4, 1); insSlot.exec();
+                    insSlot.reset(); insSlot.bind(1, 1); insSlot.bind(2, 20); insSlot.bind(3); insSlot.bind(4, 0); insSlot.exec();
+                } else {
+                    insSlot.reset(); insSlot.bind(1, t); insSlot.bind(2, 20); insSlot.bind(3, clipId); insSlot.bind(4, 1); insSlot.exec();
+                }
+            }
+            // Unquantized non-automated clip 2261 on track 261 in scene 30.
+            insClip.reset(); insClip.bind(1, 2261); insClip.bind(2, 261); insClip.exec();
+            insAudio.reset(); insAudio.bind(1, 2261); insAudio.exec();
+            insLaunch.reset(); insLaunch.bind(1, 2261); insLaunch.exec();
+            insSlot.reset(); insSlot.bind(1, 261); insSlot.bind(2, 30); insSlot.bind(3, 2261); insSlot.bind(4, 1); insSlot.exec();
+            txn.commit();
+        }
+        require(store->putAutomationData(1, std::nullopt, blobMinus6) &&
+                store->putAutomationData(1, 1001, blobMinus6) &&
+                store->putAutomationData(261, std::nullopt, blobMinus6) &&
+                store->putAutomationData(261, 1261, blobMinus6),
+                "SC-549 large: store automation for tracks 1 and 261");
+
+        Session session;
+        session.graph().setFadeFrames(0);
+        if (!session.load(*store, {}, SessionSpec{2, 48000, blockSize}))
+            throw std::runtime_error(session.error());
+        const auto incarnation = session.launchIncarnation();
+        require(incarnation != 0 && session.problems().empty(), "SC-549 large: load 261-track session");
+
+        std::array<float, blockSize> left{}, right{};
+        float* output[]{left.data(), right.data()};
+        std::int64_t stream = 0;
+        const auto renderOne = [&] {
+            AudioIo io{output, nullptr, 2, 0, blockSize, stream};
+            bool rendered = false;
+            {
+                auto driver = session.beginRender();
+                rendered = driver.process(io);
+            }
+            require(rendered, "SC-549 large: render block");
+            stream += blockSize;
+        };
+
+        // Launch track 1 clip 1001 and drain via tick(1).
+        require(OpJournal(*store).commit(std::array{scene(10, incarnation)}).ok, "SC-549 large: launch scene 10");
+        renderOne();
+        std::vector<LaunchTrackStatus> statusRows(1024);
+        LaunchStatusHeader statusHeader{};
+        const auto track1Status = [&]() -> std::pair<std::int64_t, std::uint64_t> {
+            if (!session.readLaunchStatus(statusRows, statusHeader)) return {0, 0};
+            for (std::size_t i = 0; i < statusHeader.trackCount; ++i)
+                if (statusRows[i].track == 1) return {statusRows[i].clip, statusRows[i].run};
+            return {0, 0};
+        };
+        const auto t1Before = track1Status();
+        require(t1Before.first == 1001 && t1Before.second != 0,
+                "SC-549 large: track 1 is running clip 1001 after scene 10");
+        session.tick(1);
+
+        // Manually override track 1 Volume (lane 1) and track 261 Volume (lane 261).
+        OpRequest ov1, ov261;
+        ov1.opType = "mixer.setVolume"; ov1.payload = {{"id", 1}, {"db", kMinus12Db}};
+        ov261.opType = "mixer.setVolume"; ov261.payload = {{"id", 261}, {"db", kMinus12Db}};
+        const auto ovRes = OpJournal(*store).commit(std::array{ov1, ov261});
+        require(ovRes.ok, "SC-549 large: commit override tracks 1 and 261: " + ovRes.error);
+        require(session.refresh(*store), "SC-549 large: refresh after override: " + session.error());
+        require(session.overriddenLanes().contains(1) && session.overriddenLanes().contains(261),
+                "SC-549 large: both overrides active");
+
+        // Scene 20 launches 260 clips on tracks 2..261 at the bar boundary (leaving track 1 running untouched);
+        // then track 261 switches to non-automated clip 2261 before tick(2).
+        const auto allocBefore = allocations.load();
+        const auto ioBefore = audio::callbackFileIo.load();
+        require(OpJournal(*store).commit(std::array{scene(20, incarnation)}).ok, "SC-549 large: launch scene 20");
+        while (session.transport().position() < barFrames + blockSize) renderOne();
+        int activeScene20 = 0;
+        if (session.readLaunchStatus(statusRows, statusHeader)) {
+            for (std::size_t i = 0; i < statusHeader.trackCount; ++i)
+                if (statusRows[i].track >= 2 && statusRows[i].track <= kTracks &&
+                    statusRows[i].clip == 1000 + statusRows[i].track)
+                    ++activeScene20;
+        }
+        require(activeScene20 == kTracks - 1,
+                "SC-549 large: scene 20 launched all 260 clips on tracks 2..261");
+        LaunchRequest sw;
+        sw.kind = LaunchRequestKind::SlotPress;
+        sw.track = 261;
+        sw.scene = 30;
+        sw.clip = 2261;
+        sw.incarnation = incarnation;
+        require(session.postLaunchGesture(std::array{sw}), "SC-549 large: switch track 261 to clip 2261");
+        renderOne();
+        require(allocations.load() == allocBefore && audio::callbackFileIo.load() == ioBefore,
+                "SC-549 large: 260-track scene launch allocates nothing and does no file I/O on audio thread");
+        const auto t1After = track1Status();
+        require(t1After == t1Before, "SC-549 large: scene 20 leaves track 1 running clip 1001 on the same run");
+
+        session.tick(2);
+        require(session.overriddenLanes().contains(1),
+                "SC-549 large: unlaunched track 1 keeps its manual override across 260-track scene launch");
+        require(!session.overriddenLanes().contains(261),
+                "SC-549 large: track 261 clip 1261 launch is not dropped even after switching to clip 2261");
+    }
+
+    // Part B: true ring overflow (>4096 launches between two ticks) must still preserve unlaunched track 1
+    // and re-enable track 3 whose run serial actually advanced.
+    {
+        test::TempDirectory dir{"session_launch_persisted", "sc549-overflow"};
+        StoreError error{};
+        auto store = Store::createEmpty(dir.path() / "overflow.adi", error);
+        require(static_cast<bool>(store), "SC-549 overflow: create store");
+        test::applySessionSchema(store->db());
+        {
+            std::vector<float> samples(4800 * 2, 0.25f);
+            audio::WavWriter wav(dir.path() / "tone.wav", 48000, 2, audio::WavFormat::Float32);
+            wav.write(samples.data(), 4800);
+            wav.close();
+        }
+        store->db().exec(
+            "INSERT INTO project(id,name,sample_rate) VALUES(1,'Overflow',48000);"
+            "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES"
+            "(1,'audio','T1',0),(2,'audio','T2',1),(3,'audio','T3',2),(9,'master','Main',3);"
+            "INSERT INTO mixer_strip(track_id) VALUES(1),(2),(3);"
+            "INSERT INTO scenes(id,ord,name) VALUES(10,0,'S1'),(20,1,'S2');"
+            "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(1,'tone','tone.wav','wav');"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks,gain_db,loop_enabled,loop_start_ticks,loop_len_ticks) VALUES"
+            "(101,1,'audio',0,23063040,0.0,1,0,23063040),(201,2,'audio',0,23063040,0.0,1,0,23063040),"
+            "(202,2,'audio',0,23063040,0.0,1,0,23063040),(301,3,'audio',0,23063040,0.0,1,0,23063040);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES"
+            "(101,1,4800),(201,1,4800),(202,1,4800),(301,1,4800);"
+            "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,10,101),(2,10,201),(2,20,202),(3,20,301);"
+            "INSERT INTO clip_launch(clip_id,launch_quant,ram_mode) VALUES(101,1,1),(201,1,1),(202,1,1),(301,1,1);"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain,default_value) VALUES"
+            "(1,'track',1,'volume',1,'real',0.0),(3,'track',3,'volume',1,'real',0.0);");
+        require(store->putAutomationData(1, std::nullopt, blobMinus6) &&
+                store->putAutomationData(1, 101, blobMinus6) &&
+                store->putAutomationData(3, std::nullopt, blobMinus6) &&
+                store->putAutomationData(3, 301, blobMinus6),
+                "SC-549 overflow: store automation");
+
+        Session session;
+        session.graph().setFadeFrames(0);
+        if (!session.load(*store, {}, SessionSpec{2, 48000, blockSize}))
+            throw std::runtime_error(session.error());
+        const auto incarnation = session.launchIncarnation();
+        require(incarnation != 0 && session.problems().empty(), "SC-549 overflow: load session");
+
+        std::array<float, blockSize> left{}, right{};
+        float* output[]{left.data(), right.data()};
+        std::int64_t stream = 0;
+        const auto renderOne = [&] {
+            AudioIo io{output, nullptr, 2, 0, blockSize, stream};
+            bool rendered = false;
+            {
+                auto driver = session.beginRender();
+                rendered = driver.process(io);
+            }
+            require(rendered, "SC-549 overflow: render block");
+            stream += blockSize;
+        };
+        const auto press = [&](std::int64_t trackId, std::int64_t sceneId, std::int64_t clipId) {
+            LaunchRequest req;
+            req.kind = LaunchRequestKind::SlotPress;
+            req.track = trackId;
+            req.scene = sceneId;
+            req.clip = clipId;
+            req.incarnation = incarnation;
+            require(session.postLaunchGesture(std::array{req}), "SC-549 overflow: post SlotPress");
+        };
+
+        // Start track 1 clip 101, drain via tick(1), then override tracks 1 and 3.
+        press(1, 10, 101);
+        renderOne();
+        std::vector<LaunchTrackStatus> statusRows(1024);
+        LaunchStatusHeader statusHeader{};
+        const auto track1Status = [&]() -> std::pair<std::int64_t, std::uint64_t> {
+            if (!session.readLaunchStatus(statusRows, statusHeader)) return {0, 0};
+            for (std::size_t i = 0; i < statusHeader.trackCount; ++i)
+                if (statusRows[i].track == 1) return {statusRows[i].clip, statusRows[i].run};
+            return {0, 0};
+        };
+        const auto t1Before = track1Status();
+        require(t1Before.first == 101 && t1Before.second != 0,
+                "SC-549 overflow: track 1 is running clip 101");
+        session.tick(1);
+        OpRequest ov1, ov3;
+        ov1.opType = "mixer.setVolume"; ov1.payload = {{"id", 1}, {"db", kMinus12Db}};
+        ov3.opType = "mixer.setVolume"; ov3.payload = {{"id", 3}, {"db", kMinus12Db}};
+        require(OpJournal(*store).commit(std::array{ov1, ov3}).ok && session.refresh(*store),
+                "SC-549 overflow: override tracks 1 and 3");
+        require(session.overriddenLanes().contains(1) && session.overriddenLanes().contains(3),
+                "SC-549 overflow: both overrides active");
+
+        // Overflow even a 4096-entry ring on track 2 without calling tick(), then launch track 3 clip 301.
+        const auto allocBefore = allocations.load();
+        const auto ioBefore = audio::callbackFileIo.load();
+        for (int burst = 0; burst < 4200; ++burst) {
+            press(2, (burst & 1) ? 20 : 10, (burst & 1) ? 202 : 201);
+            renderOne();
+        }
+        press(3, 20, 301);
+        renderOne();
+        require(allocations.load() == allocBefore && audio::callbackFileIo.load() == ioBefore,
+                "SC-549 overflow: burst allocates nothing and does no file I/O on audio thread");
+        require(track1Status() == t1Before,
+                "SC-549 overflow: track 1 stayed on clip 101 with the same run throughout the burst");
+
+        session.tick(2);
+        require(session.overriddenLanes().contains(1),
+                "SC-549 overflow: overflow fallback preserves override on unlaunched track 1");
+        require(!session.overriddenLanes().contains(3),
+                "SC-549 overflow: overflow fallback re-enables track 3 whose run advanced");
+    }
+    std::printf("PASS -- SC-549 261-track scene launch and overflow fallback keep unlaunched overrides, 0 callback allocs\n");
+}
 } // namespace
 
 int main() {
@@ -706,6 +982,7 @@ int main() {
         Fixture immediateLegato;
         pagedLegatoWithoutLead(immediateLegato);
         relaunchReenablesClipAutomation();
+        largeSceneLaunchAndOverflowKeepUnlaunchedOverrides();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL -- %s\n", error.what());
         return 1;

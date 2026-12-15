@@ -564,10 +564,11 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::shared_ptr<const gesture::OwnerToken> owner;
         std::vector<std::vector<AutomationPoint>> spans;
         engine::Session::DriverClock last;
-        bool touched = false, nativeReleased = false, stepped = false;
-        void append(std::int64_t sample,double value);
-        void advance(const engine::Session::DriverClock &);
-        void value(const engine::Session::DriverClock &,double value);
+        bool touched = false, nativeReleased = false, stepped = false, movedSinceTick = false;
+        void append(std::int64_t sample,double nextValue);
+        void hold(std::int64_t sample,double held);
+        void advance(const engine::Session::DriverClock &,bool fromTick = false);
+        void value(const engine::Session::DriverClock &,double nextValue);
         void close(const engine::Session::DriverClock &);
     };
     void recordMixerValues(std::span<const OpRequest>);

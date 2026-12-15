@@ -2813,6 +2813,9 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
         launchAudioDriver_ = std::make_unique<LaunchAudioDriver>(kMaximumStoredLaunchTracks);
         storedLaunchIncarnation_ = nextLaunchIncarnation.fetch_add(1, std::memory_order_relaxed);
     }
+    launchTrackIncarnation_ = 0;
+    lastSeenLaunchRun_.clear();
+    launchOverflowPending_ = false;
     loader_ = std::move(loader);
     appliedSource_ = adi::appliedSource(store);
     const auto sequence = appliedSource_.sequence();
@@ -4031,32 +4034,48 @@ bool Session::beginAutomationWrite(std::int64_t laneId) {
 bool Session::applyLaunchedClipAutomationOverrides(bool rebuildOnChange) {
     if (!launchAudioDriver_) return false;
     const auto incarnation = launchIncarnation();
-    std::array<LaunchedClip, 64> batch{};
+    if (incarnation != launchTrackIncarnation_) {
+        launchTrackIncarnation_ = incarnation;
+        lastSeenLaunchRun_.clear();
+        launchOverflowPending_ = false;
+    }
+    std::array<LaunchedClip, 256> batch{};
     std::vector<std::pair<std::int64_t, std::int64_t>> launched;
     bool overflowed = false;
-    for (int round = 0; round < 8; ++round) {
+    for (int round = 0; round < 32; ++round) {
         bool batchOverflow = false;
         const auto count = launchAudioDriver_->drainLaunchedClips(batch, &batchOverflow);
         overflowed = overflowed || batchOverflow;
-        if (!overridden_.empty() && incarnation != 0) {
-            for (std::size_t i = 0; i < count; ++i)
-                if (batch[i].incarnation == incarnation && batch[i].clip != 0)
+        if (incarnation != 0) {
+            for (std::size_t i = 0; i < count; ++i) {
+                if (batch[i].incarnation != incarnation || batch[i].clip == 0) continue;
+                auto& seen = lastSeenLaunchRun_[batch[i].track];
+                if (batch[i].run > seen) seen = batch[i].run;
+                if (!overridden_.empty())
                     launched.emplace_back(batch[i].track, batch[i].clip);
+            }
         }
         if (count < batch.size()) break;
-        if (round == 7) overflowed = true;
+        if (round == 31) overflowed = true;
     }
-    if (overridden_.empty()) return false;
-    if (overflowed && incarnation != 0) {
+    if (overflowed && incarnation != 0) launchOverflowPending_ = true;
+    if (launchOverflowPending_ && incarnation != 0) {
         std::vector<LaunchTrackStatus> tracks(kMaximumStoredLaunchTracks);
         LaunchStatusHeader status;
         if (readLaunchStatus(tracks, status) && status.incarnation == incarnation) {
-            for (std::size_t i = 0; i < status.trackCount; ++i)
-                if (tracks[i].clip != 0)
-                    launched.emplace_back(tracks[i].track, tracks[i].clip);
+            launchOverflowPending_ = false;
+            for (std::size_t i = 0; i < status.trackCount; ++i) {
+                if (tracks[i].clip == 0 || tracks[i].run == 0) continue;
+                auto& seen = lastSeenLaunchRun_[tracks[i].track];
+                if (tracks[i].run > seen) {
+                    seen = tracks[i].run;
+                    if (!overridden_.empty())
+                        launched.emplace_back(tracks[i].track, tracks[i].clip);
+                }
+            }
         }
     }
-    if (launched.empty()) return false;
+    if (overridden_.empty() || launched.empty()) return false;
     std::sort(launched.begin(), launched.end());
     launched.erase(std::unique(launched.begin(), launched.end()), launched.end());
     const auto laneTrack = [this](const rows::AutomationLane& row) -> std::optional<std::int64_t> {
