@@ -31,8 +31,10 @@ The degrade has these limits (ADR-0286 d8):
   changes nothing in the file.
 - (c) An older build reads a stored `1/8T` Settings default as 1/16. It skips
   the value in a Settings preset and reports it.
-- (d) An older build can never make a triplet track straight. Only deleting
-  the track clears the row.
+- (d) An older build cannot make a triplet track straight with Rec-Q or with
+  the op. The triplet part goes only with the track's options row: when the
+  track is deleted, or when an older build undoes the step that first created
+  that row.
 
 While 1.32 is staged, no song has the table, so a triplet Settings default
 gives New and every new track its straight base (`recordQuantizeDefaultFor`),
