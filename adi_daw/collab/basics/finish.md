@@ -323,3 +323,13 @@ For win: `codex/sc-auto-mark` is ready at `cd66cba7b` from `codex/device-cards` 
 | d5 · Existing songs and templates | `songFolderDevicePresets`, `testOpenSafetyHardening`, `checkReopenedBuiltin` | 55 | +40/−1 | Later Utilities reuse the ref. A v1 song with a Channel lane and macro stays byte-identical on read-only and writable opens in rollback-journal mode. |
 
 For win: `codex/sc-607` is ready at `2d23c9447` from main `1080c9d3c` · 390 additions planned, +313/−27 final. The new behaviour failed first. Legacy playback and unchanged-file tests guard existing behaviour. GCC 14 with warnings as errors, JUCE and Pd passed 16,387 checks across 31 suites, including 9,683 shell checks, plus six validators. [UI](https://github.com/arieladi/Adi/actions/runs/49563083101) passed on Windows (MSVC /W4 /WX), macOS and Linux with Pd off. Decision 7 stays with DF-E130.
+
+## Arrangement automation lanes · Codex Pro builder 2 · 15 December 2026
+
+| Fault | Test that failed first | Product additions planned | Product final | Tests final | Result |
+|---|---|---:|---:|---:|---|
+| SC-550 · `11cbb8db2` | `automationFreehandCurve` | 45 | +53/−37 | +27/−4 | A sweep keeps one bend. An arch keeps its peak. A wave plays within 4% of lane height at every drawn point. |
+| SC-552 · `bea51f1cd` | `automationShiftStretch`, `rangeTransforms` | 4 | +5/−1 | +17/−2 | Shift-stretch leaves one editable endpoint. Two pushes keep both sides of a real step. |
+| SC-547 · `b906dd14a` | `returnInGroup` | 10 | +12/−15 | +10/−0 | A-Reverb and B-Delay keep their mixer names and order everywhere. DA-Return follows them inside Drums. |
+
+For win: `codex/sc-auto-lanes-fixes` is ready for a second look at `b906dd14a` on `claude/sc-auto-lanes` `5d1477efb` with main `1080c9d3c` merged in. Windows MSVC /W4 /WX, JUCE on and Pd off, passed 2,435 checks in all 12 automation suites, 9,561 UI shell checks and 15 automation-demand checks. Explicit MSVC shadowing checks and all six validators passed.
