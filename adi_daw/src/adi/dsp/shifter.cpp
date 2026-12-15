@@ -37,7 +37,6 @@ constexpr double pi=std::numbers::pi;
 double wrap(double x) noexcept {return x-std::floor(x);}
 /// Recursive states settle on exact zero instead of decaying into subnormals.
 double clean(double x) noexcept {return std::abs(x)<1e-30?0:x;}
-
 struct Ramp {
     double current=0,target=0,step=0;
     std::size_t remaining=0;
@@ -412,10 +411,10 @@ void Shifter::process(const float* inL,const float* inR,float* outL,float* outR,
     const double lfoHz=p[LfoSync]>=0.5?s.bpm/(60.0*p[LfoBeats]):p[LfoRate];
     const double delaySeconds=p[DelaySync]>=0.5?60.0*p[DelayBeats]/s.bpm:p[DelayRate]/1000.0;
     const double targetDelaySamples=std::min(s.rate*29.0,delaySeconds*s.rate);
-    const double targetDryDelay=static_cast<double>(latency());
+    const double windowSamples=s.window();
+    const double targetDryDelay=mode==0?windowSamples*0.5:0.0;
     const double restStep=1.0/(Pitch::kRestSeconds*s.rate);
     const double modeFadeStep=1.0/static_cast<double>(s.rampSamples);
-    const double windowSamples=s.window();
 
     for(std::size_t frame=0;frame<frames;++frame){
         const double coarseVal=s.smCoarse.next();

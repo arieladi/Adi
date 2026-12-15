@@ -173,7 +173,7 @@ void metronomeLevel() {
     f.store->db().exec("INSERT INTO session_state(key,value) VALUES('transport.metronomeOptions',"
                       "'{\"recordingOnly\":false,\"eighthNotes\":true,\"sound\":0}')");
     const auto legacy = readTransportSettings(*f.store).metronomeOptions;
-    check(legacy.eighthNotes && legacy.levelDb == 0., "a legacy metronome row retains its options and defaults to 0 dB");
+    check(legacy.rhythm == MetronomeRhythm::Eighth && legacy.levelDb == 0., "a legacy metronome row retains its options and defaults to 0 dB");
     check(f.op("cue.setOutput", {{"first", 2}}) && f.op("transport.setMetronome", {{"on", true}}) &&
               f.load(Precision::Float64), "load a rolling click on a separate Cue pair");
     Block block;
@@ -221,7 +221,7 @@ void metronomeLevel() {
           }), "the next beat uses the new click-only level");
 
     const auto saved = readTransportSettings(*f.store).metronomeOptions;
-    check(saved.levelDb == -12.25 && saved.eighthNotes && !saved.recordingOnly &&
+    check(saved.levelDb == -12.25 && saved.rhythm == MetronomeRhythm::Eighth && !saved.recordingOnly &&
               saved.sound == MetronomeSound::Classic && readCueSettings(*f.store).volumeDb == 0.,
           "saving the click level preserves the other metronome options and Cue Volume");
     const auto head = OpJournal(*f.store).headSeq();
@@ -377,20 +377,20 @@ void metronomeOptions() {
                std::abs(b.wide[2][lead + 1]) > 0.01;
     };
     check(attackAt(96000 + 6000), "an eighth note does not divide a 3/16 bar, so Auto clicks on the second sixteenth");
-    check(attackAt(114000 + 12000) && readTransportSettings(*f.store).metronomeOptions.eighthNotes,
+    check(attackAt(114000 + 12000) && readTransportSettings(*f.store).metronomeOptions.rhythm == MetronomeRhythm::Eighth,
           "the saved eighth-note rhythm resumes on the first offbeat of the next 4/4 bar");
     at(0);
     const auto classic = b.wide[2];
     check(f.op("transport.setMetronomeOptions", {{"sound", 1}}), "select Wood");
     at(0);
     const auto wood = b.wide[2];
-    check(f.op("transport.setMetronomeOptions", {{"sound", 2}}), "select Bell");
+    check(f.op("transport.setMetronomeOptions", {{"sound", 2}}), "select Click");
     at(0);
     check(hasClick() && classic != wood && classic != b.wide[2] && wood != b.wide[2],
           "the three synthesized sounds render distinct PCM");
     check(f.op("transport.setMetronomeOptions", {{"recordingOnly", true}}), "select recording-only playback");
     const auto saved = readTransportSettings(*f.store).metronomeOptions;
-    check(saved.recordingOnly && saved.eighthNotes && saved.sound == MetronomeSound::Bell && !History(*f.store).canUndo(),
+    check(saved.recordingOnly && saved.rhythm == MetronomeRhythm::Eighth && saved.sound == MetronomeSound::Click && !History(*f.store).canUndo(),
           "each option persists independently and stays outside undo");
     OpRequest invalid;
     invalid.opType = "transport.setMetronomeOptions";

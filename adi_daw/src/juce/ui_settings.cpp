@@ -463,6 +463,11 @@ SettingsPanel::SettingsPanel(settings::AppSettings &settingsStore,
     };
     rescanPlugins.setTooltip("Scans the plug-in folders again, in the background.");
     rescanPlugins.setColour(juce::TextButton::buttonColourId, look::button);
+    restoreWarnings.setColour(juce::TextButton::buttonColourId, look::button);
+    restoreWarnings.onClick = [this] {
+        if (const auto *prompt = settings::find("editing.importOptions"))
+            change(*prompt, "ask");
+    };
     rescanPlugins.onClick = [this] {
         // A scan that starts shows as Cancel and the spinner (SC-651); one refused says why.
         const auto why = onRescanPlugins ? onRescanPlugins() : std::string();
@@ -480,6 +485,7 @@ SettingsPanel::SettingsPanel(settings::AppSettings &settingsStore,
     for (auto *c : std::initializer_list<juce::Component *>{&search, &pageList, &scroll_, &defaults})
         addAndMakeVisible(c);
     addChildComponent(rescanPlugins);
+    addChildComponent(restoreWarnings);
     addChildComponent(cancelPluginScan);
     addChildComponent(pluginScanSpinner);
     if (!pageNames_.empty())
@@ -588,6 +594,7 @@ void SettingsPanel::showPage(const std::string &name) {
             }
         }
     showPluginScan(true);
+    restoreWarnings.setVisible(name == "Display & Input");
     scroll_.setViewPosition(0, 0);
     layoutRows();
     pageList.reveal();
@@ -628,6 +635,7 @@ void SettingsPanel::find(const juce::String &query) {
         shortcuts_->setVisible(false);
     // Restoring defaults is a page's; the results are no page.
     showPluginScan(false);
+    restoreWarnings.setVisible(false);
     setHelp(rows_.empty() ? juce::String("Nothing matches.")
                           : juce::String(static_cast<int>(rows_.size())) +
                                 (rows_.size() == 1 ? " setting matches." : " settings match."));
@@ -805,6 +813,7 @@ void SettingsPanel::resized() {
                       std::max(0, page.getHeight() - 36 - kHelpHeight));
     defaults.setBounds(page.getRight() - 133, page.getBottom() - 27, 120, 18);
     rescanPlugins.setBounds(page.getRight() - 133 - 8 - 80, page.getBottom() - 27, 80, 18);
+    restoreWarnings.setBounds(page.getRight() - 133 - 8 - 204, page.getBottom() - 27, 204, 18);
     cancelPluginScan.setBounds(rescanPlugins.getBounds());
     pluginScanSpinner.setBounds(rescanPlugins.getX() - 22, page.getBottom() - 27, 18, 18);
     layoutRows();
@@ -830,9 +839,24 @@ bool SettingsPanel::keyPressed(const juce::KeyPress &k) {
             onClose();
         return true;
     }
+    const auto mods = k.getModifiers();
+    const bool plainTab = k.isKeyCode(juce::KeyPress::tabKey) && !mods.isCommandDown() &&
+                          !mods.isCtrlDown() && !mods.isAltDown();
+    if (plainTab && defaults.isEnabled() && store.get("lookfeel.tabMovesFocus") == true) {
+        auto *focused = juce::Component::getCurrentlyFocusedComponent();
+        const bool backwards = mods.isShiftDown();
+        if ((backwards && focused == &pageList) || (!backwards && focused == &defaults)) {
+            if (store.get("lookfeel.wrapTabNavigation") == true) {
+                if (backwards)
+                    defaults.grabKeyboardFocus();
+                else
+                    pageList.grabKeyboardFocus();
+            }
+            return true;
+        }
+    }
     // Ctrl+Tab (Option+Tab on the Mac) moves between the pages; Shift goes back
     // (Live 12 §40.1.2).
-    const auto mods = k.getModifiers();
     if (k.getKeyCode() == juce::KeyPress::tabKey && (mods.isCtrlDown() || mods.isAltDown()) &&
         !pageNames_.empty()) {
         auto at = std::find(pageNames_.begin(), pageNames_.end(), page_);
@@ -845,8 +869,8 @@ bool SettingsPanel::keyPressed(const juce::KeyPress &k) {
     return false;
 }
 SettingsWindow::SettingsWindow(settings::AppSettings &store,
-                               std::function<std::unique_ptr<juce::Component>()> audioDevices)
-    : juce::DocumentWindow("Settings", look::panel, juce::DocumentWindow::closeButton, true) {
+                               std::function<std::unique_ptr<juce::Component>()> audioDevices, juce::Component *owner)
+    : juce::DocumentWindow("Settings", look::panel, juce::DocumentWindow::closeButton, true), owner_(owner) {
     setUsingNativeTitleBar(true);
     auto panel = std::make_unique<SettingsPanel>(store, std::move(audioDevices));
     panel->onClose = [this] { setVisible(false); };
@@ -854,9 +878,8 @@ SettingsWindow::SettingsWindow(settings::AppSettings &store,
     setContentOwned(panel.release(), false);
     setResizable(true, false);
     setResizeLimits(500, 560, 2000, 1600);
-    // Live 11's Preferences open 500 by 607; ADI's has more pages and its Find box. Then where it was
-    // left, as the main window (window.places, WIN-02).
-    fullScreenOwed = restorePlace(*this, store, "settings", 560, 680);
+    // Keep the resized dimensions. Every opening centres them on the main window.
+    restorePlace(*this, store, "settings", 560, 680);
     place.save = [this, &store] {
         std::string why;
         if (!keepPlace(*this, store, "settings", why))
@@ -868,20 +891,24 @@ void SettingsWindow::closeButtonPressed() {
     place.flush();
     setVisible(false);
 }
-void SettingsWindow::moved() {
-    DocumentWindow::moved();
-    place.moved();
-}
 void SettingsWindow::resized() {
     DocumentWindow::resized();
-    place.moved();
+    if (isVisible())
+        place.moved();
 }
 void SettingsWindow::parentSizeChanged() {
     DocumentWindow::parentSizeChanged();
-    if (keepReachable(*this))
-        place.moved();
+    keepReachable(*this);
 }
 void SettingsWindow::visibilityChanged() {
+    if (isVisible()) {
+        if (isFullScreen())
+            setFullScreen(false);
+        if (owner_)
+            centreAroundComponent(owner_, getWidth(), getHeight());
+        else
+            centreWithSize(getWidth(), getHeight());
+    }
     if (!quiet)
         DocumentWindow::visibilityChanged();
     if (panel_ && !isVisible())

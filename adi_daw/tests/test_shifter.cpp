@@ -53,7 +53,7 @@ void invariants(){auto input=tone(733,32768);std::vector<float> expected;
 // and Pitch reports that half-Window delay (ADR-0283 d13, SC-603).
 void liveUnison(){
  for(const auto& [ms,gap]:{std::pair{10.,240},std::pair{80.,1920},std::pair{350.,8400}}){
-  S s;s.prepare(48000);s.set(S::Window,ms);
+  S s;s.prepare(48000);s.set(S::Window,ms);s.set(S::Mix,50);
   std::vector<float> in(1000+static_cast<std::size_t>(gap)+1000,0.f);in[1000]=0.5f;
   const auto out=render(s,in);
   bool clean=true;for(std::size_t i=0;i<out.size();++i)clean&=out[i]==(i==1000+static_cast<std::size_t>(gap)?0.5f:0.f);
@@ -66,6 +66,13 @@ void liveUnison(){
   bool cleanMix=true;for(std::size_t i=0;i<mixed.size();++i)cleanMix&=std::abs(mixed[i]-(i==1000+static_cast<std::size_t>(gap)?0.5f:0.f))<1e-6f;
   check(cleanMix,"Mix 50% at unison aligns dry and wet cleanly with no comb or buffer overflow");
  }
+ S fractional; fractional.prepare(44100); fractional.set(S::Window,10); fractional.set(S::Mix,50);
+ std::vector<float> click(512);click[0]=1;
+ const auto out=render(fractional,click);
+ check(fractional.latency()==221 && std::abs(out[220]-out[221])<1e-6f && out[220]>0.5f,
+       "SC-603: at 44.1 kHz a fractional half-window stays aligned and reports the nearest sample");
+ fractional.set(S::Mode,2);
+ check(fractional.latency()==0,"SC-603: Ring has no window delay");
  check(S::ranges[S::Window].low==10 && S::ranges[S::Window].high==350 && S::ranges[S::Window].initial==80,"Window runs 10..350 ms, default 80 ms");
  // Away from unison the shape depends on the sweep's phase when the sound
  // arrives; print metrics without claiming exact Live phase.
