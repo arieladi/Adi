@@ -8,6 +8,7 @@
 #include "adi/clip_commands.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/engine/launcher.hpp"
 #include "adi/engine/recording_recovery_plan.hpp"
 #include "adi/library/index.hpp"
 #include "adi/media/blake3.hpp"
@@ -26,6 +27,7 @@
 #include "adi/ui/automation_mode.hpp"
 #include "knobs_device.hpp"
 #include "plugin_window_undo_fixture.hpp"
+#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 #include "return_project_fixture.hpp"
 #include "scoped_environment.hpp"
@@ -4013,6 +4015,411 @@ void arrangementAutomation(const std::filesystem::path &dir) {
     doc->tick(9);
     check(!doc->recording() && !doc->session().automationRecording() && !doc->landingTake(),
           "device release stops an automation-only recording without trying to land a take");
+}
+void recordedAutomationLinear(const std::filesystem::path &dir) {
+    class ContinuousAndSwitch final : public device::DeviceInstance {
+      public:
+        ContinuousAndSwitch() {
+            identity_.name = "Knob and switch";
+            identity_.format = "test";
+            params_[0].id = "7";
+            params_[0].name = "Cutoff";
+            params_[0].defaultValue = device::ParamValue::fromNormalized(0.5);
+            params_[1].id = "8";
+            params_[1].name = "Mode";
+            params_[1].shape = device::ParamShape::Switch;
+            params_[1].stepCount = 2;
+            params_[1].defaultValue = device::ParamValue::fromNormalized(0.0);
+        }
+        const device::DeviceIdentity &identity() const noexcept override { return identity_; }
+        bool loaded() const noexcept override { return true; }
+        void process(const engine::NodeIo &io) noexcept override { device::passThrough(io); }
+        std::int32_t paramCount() const noexcept override { return 2; }
+        const device::ParamDescriptor *paramAt(std::int32_t index) const noexcept override {
+            return index >= 0 && index < 2 ? &params_[static_cast<std::size_t>(index)] : nullptr;
+        }
+        device::ParamValue getParam(const std::string &id) const noexcept override {
+            for (std::size_t i = 0; i < 2; ++i)
+                if (params_[i].id == id)
+                    return device::ParamValue::fromNormalized(values_[i].load(std::memory_order_relaxed));
+            return {};
+        }
+        bool setParam(const std::string &id, const device::ParamValue &value) override {
+            for (std::size_t i = 0; i < 2; ++i)
+                if (params_[i].id == id) {
+                    values_[i].store(value.normalized, std::memory_order_relaxed);
+                    return true;
+                }
+            return false;
+        }
+
+      private:
+        device::DeviceIdentity identity_;
+        std::array<device::ParamDescriptor, 2> params_;
+        std::array<std::atomic<double>, 2> values_{{0.5, 0.0}};
+    };
+    const auto loader = [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.sc546" ? std::make_unique<ContinuousAndSwitch>() : nullptr;
+    };
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "sc546-linear.adi", true, loader, error);
+    check(doc != nullptr, "SC-546: open project");
+    if (!doc)
+        return;
+    doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(3,'vst3','test.sc546','Knob and switch')");
+    std::vector<OpRequest> setup(2);
+    setup[0].opType = "chain.create";
+    setup[0].payload = {{"id", 3}, {"track", 2}, {"ord", 0}, {"name", "Devices"}};
+    setup[1].opType = "device.insert";
+    setup[1].payload = {{"id", 3}, {"chain", 3}, {"ord", 0}, {"ref", 3}, {"name", "Knob and switch"}, {"latency", 0}};
+    check(doc->ops().submit(setup).ok && doc->synchronise(), "SC-546: insert test device");
+
+    doc->prepare(48000, 64);
+    check(doc->startRecording(0, 0, false), "SC-546: start automation recording");
+    std::array<float, 64> l{}, r{};
+    float *outputs[]{l.data(), r.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    auto block = [&] { doc->process(io); };
+    block(); // sample 64
+
+    const gesture::RelativeScalarSelection volume{gesture::ScalarKind::TrackVolume, 4, {}, {-70, 6, -150}};
+    check(doc->beginMixerDrag(volume, std::nullopt, "Change Track Volume") &&
+              doc->mixerDrag(-3) && doc->mixerDrag(-6),
+          "SC-546: same-buffer fader moves coalesce");
+    block(); // sample 128
+    check(doc->mixerDrag(-12), "SC-546: second-buffer fader move");
+    block(); // sample 192
+    check(doc->endMixerDrag(), "SC-546: release fader");
+
+    const auto volumeLane = doc->store().db().execAndGet(
+        "SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='track' AND owner_id=4 AND param_ref='volume'").getInt64();
+    constexpr auto kLinear = static_cast<std::uint8_t>(engine::CurveShape::Linear);
+    constexpr auto kHold = static_cast<std::uint8_t>(engine::CurveShape::Hold);
+    bool coalesced = true, faderStartLinear = false, faderSecondLinear = false;
+    if (const auto data = doc->store().getAutomationData(volumeLane, {})) {
+        const StreamReader<AutomationPoint> points(*data, FourCC::Automation);
+        for (std::uint32_t i = 0; i < points.count(); ++i)
+            if (const auto pt = points.at(i)) {
+                if (std::abs(pt->value + 3.0) < 1e-9)
+                    coalesced = false;
+                if (std::abs(pt->value + 6.0) < 1e-9 && pt->curve == kLinear)
+                    faderStartLinear = true;
+                if (std::abs(pt->value + 12.0) < 1e-9 && pt->curve == kLinear)
+                    faderSecondLinear = true;
+            }
+    }
+    const auto program = engine::compileAutomation(doc->session().model(), 48000.0);
+    const auto *volumeProgram = program ? program->lane(volumeLane) : nullptr;
+    const double midFader = volumeProgram ? engine::valueAt(*volumeProgram, 96) : 0.0;
+    check(coalesced && faderStartLinear && faderSecondLinear && std::abs(midFader + 9.0) < 0.05,
+          "SC-546: recorded fader move writes one Linear point per buffer and interpolates smoothly");
+
+    using Event = engine::ParamEventKind;
+    block(); // sample 256
+    check(doc->parameterGesture(3, "7", Event::Begin, 0.5) &&
+              doc->parameterGesture(3, "7", Event::Value, 0.2),
+          "SC-546: continuous knob move 1");
+    block(); // sample 320
+    check(doc->parameterGesture(3, "7", Event::Value, 0.8), "SC-546: continuous knob move 2");
+    block(); // sample 384
+    check(doc->parameterGesture(3, "7", Event::End, 0.8), "SC-546: release continuous knob");
+
+    const auto knobLane = doc->store().db().execAndGet(
+        "SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='device' AND owner_id=3 AND param_ref='7'").getInt64();
+    bool knobFirstLinear = false, knobSecondLinear = false;
+    if (const auto data = doc->store().getAutomationData(knobLane, {})) {
+        const StreamReader<AutomationPoint> points(*data, FourCC::Automation);
+        for (std::uint32_t i = 0; i < points.count(); ++i)
+            if (const auto pt = points.at(i)) {
+                if (std::abs(pt->value - 0.2) < 1e-9 && pt->curve == kLinear)
+                    knobFirstLinear = true;
+                if (std::abs(pt->value - 0.8) < 1e-9 && pt->curve == kLinear)
+                    knobSecondLinear = true;
+            }
+    }
+    const auto knobProgramAll = engine::compileAutomation(doc->session().model(), 48000.0);
+    const auto *knobProgram = knobProgramAll ? knobProgramAll->lane(knobLane) : nullptr;
+    const double midKnob = knobProgram ? engine::valueAt(*knobProgram, 288) : 0.0;
+    check(knobFirstLinear && knobSecondLinear && std::abs(midKnob - 0.5) < 1e-3,
+          "SC-546: recorded knob move writes Linear points and plays back as a straight line");
+
+    block(); // sample 448
+    check(doc->parameterGesture(3, "8", Event::Begin, 0.0) &&
+              doc->parameterGesture(3, "8", Event::Value, 1.0),
+          "SC-546: stepped switch toggle");
+    block(); // sample 512
+    check(doc->parameterGesture(3, "8", Event::End, 1.0), "SC-546: release stepped switch");
+    const auto switchLane = doc->store().db().execAndGet(
+        "SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='device' AND owner_id=3 AND param_ref='8'").getInt64();
+    bool switchHeld = false;
+    if (const auto data = doc->store().getAutomationData(switchLane, {})) {
+        const StreamReader<AutomationPoint> points(*data, FourCC::Automation);
+        for (std::uint32_t i = 0; i < points.count(); ++i)
+            if (const auto pt = points.at(i); pt && std::abs(pt->value - 1.0) < 1e-9 && pt->curve == kHold)
+                switchHeld = true;
+    }
+    check(switchHeld, "SC-546: stepped switch keeps Hold curve");
+    doc->stopRecording();
+    doc->release();
+}
+void recordedAutomationHoldsWhileStationary(const std::filesystem::path &dir) {
+    struct HoldKnobs final : SilentStateKnobs {
+        using SilentStateKnobs::SilentStateKnobs;
+        void nativeMove(double v) {
+            controls.setParam(paramAt(0)->id, device::ParamValue::fromNormalized(v));
+            broadcastParam(0, engine::ParamEventKind::Value, v);
+        }
+        void nativeEnd(double v) { broadcastParam(0, engine::ParamEventKind::End, v); }
+    };
+    HoldKnobs *nativeDevice = nullptr;
+    const auto loader = [&](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+        if (!request.ref || request.ref->uid != "test.sc546.hold")
+            return nullptr;
+        auto created = std::make_unique<HoldKnobs>("7");
+        nativeDevice = created.get();
+        return created;
+    };
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "sc546-hold.adi", true, loader, error);
+    check(doc != nullptr, "SC-546 hold: open project");
+    if (!doc)
+        return;
+    doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(3,'vst3','test.sc546.hold','Hold knobs')");
+    std::vector<OpRequest> setup(2);
+    setup[0].opType = "chain.create";
+    setup[0].payload = {{"id", 3}, {"track", 2}, {"ord", 0}, {"name", "Devices"}};
+    setup[1].opType = "device.insert";
+    setup[1].payload = {{"id", 3}, {"chain", 3}, {"ord", 0}, {"ref", 3}, {"name", "Hold knobs"}, {"latency", 0}};
+    check(doc->ops().submit(setup).ok && doc->synchronise() && nativeDevice != nullptr,
+          "SC-546 hold: insert test device");
+    if (!nativeDevice)
+        return;
+
+    doc->prepare(48000, 64);
+    check(doc->startRecording(0, 0, false), "SC-546 hold: start automation recording");
+    std::array<float, 64> l{}, r{};
+    float *outputs[]{l.data(), r.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    std::int64_t tickMs = 0;
+    auto block = [&] { doc->process(io); };
+    auto holdWithTicks = [&](int blocks) {
+        for (int b = 1; b <= blocks; ++b) {
+            block();
+            if (b % 12 == 0) {
+                tickMs += 16;
+                doc->tick(tickMs);
+            }
+        }
+    };
+
+    // 1. Mixer fader: move to -6 dB, hold still for 1.0 s with 60 Hz tick(), then move to -18 dB.
+    block(); // sample 64
+    const gesture::RelativeScalarSelection volume{gesture::ScalarKind::TrackVolume, 4, {}, {-70, 6, -150}};
+    check(doc->beginMixerDrag(volume, std::nullopt, "Change Track Volume") && doc->mixerDrag(-6),
+          "SC-546 hold: initial mixer fader move");
+    holdWithTicks(750); // 1.0 s at 48 kHz -> sample 48064
+    check(doc->mixerDrag(-18), "SC-546 hold: mixer fader move after 1 s pause");
+    block();
+    check(doc->endMixerDrag(), "SC-546 hold: release mixer fader");
+
+    const auto volumeLane = doc->store().db().execAndGet(
+        "SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='track' AND owner_id=4 AND param_ref='volume'").getInt64();
+    std::uint32_t faderPointCount = 0;
+    if (const auto data = doc->store().getAutomationData(volumeLane, {})) {
+        const StreamReader<AutomationPoint> points(*data, FourCC::Automation);
+        faderPointCount = points.count();
+    }
+    const auto faderProgramAll = engine::compileAutomation(doc->session().model(), 48000.0);
+    const auto *faderProgram = faderProgramAll ? faderProgramAll->lane(volumeLane) : nullptr;
+    const double faderQ1 = faderProgram ? engine::valueAt(*faderProgram, 12064) : 0.0;
+    const double faderMid = faderProgram ? engine::valueAt(*faderProgram, 24064) : 0.0;
+    const double faderLate = faderProgram ? engine::valueAt(*faderProgram, 45664) : 0.0;
+    const double faderEnd = faderProgram ? engine::valueAt(*faderProgram, 48064) : 0.0;
+    check(std::abs(faderQ1 + 6.0) < 0.05 && std::abs(faderMid + 6.0) < 0.05 &&
+              std::abs(faderLate + 6.0) < 0.05 && std::abs(faderEnd + 18.0) < 0.05 &&
+              faderPointCount > 0 && faderPointCount <= 8,
+          "SC-546 hold: stationary mixer fader holds flat across pause without point bloat");
+
+    // Smooth continuous drag with 60 Hz tick() still interpolates linearly with no staircase.
+    const gesture::RelativeScalarSelection pan{gesture::ScalarKind::TrackPan, 4, {}, {-1, 1, std::nullopt}};
+    block();
+    const auto smoothStart = doc->session().transport().position();
+    check(doc->beginMixerDrag(pan, std::nullopt, "Change Track Pan") && doc->mixerDrag(0.2),
+          "SC-546 hold: smooth drag start");
+    for (int b = 0; b < 12; ++b)
+        block();
+    tickMs += 16;
+    doc->tick(tickMs);
+    check(doc->mixerDrag(0.6), "SC-546 hold: smooth drag middle");
+    for (int b = 0; b < 12; ++b)
+        block();
+    tickMs += 16;
+    doc->tick(tickMs);
+    check(doc->mixerDrag(1.0), "SC-546 hold: smooth drag end");
+    block();
+    check(doc->endMixerDrag(), "SC-546 hold: smooth drag release");
+    const auto panLane = doc->store().db().execAndGet(
+        "SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='track' AND owner_id=4 AND param_ref='pan'").getInt64();
+    const auto panProgramAll = engine::compileAutomation(doc->session().model(), 48000.0);
+    const auto *panProgram = panProgramAll ? panProgramAll->lane(panLane) : nullptr;
+    const double panMid1 = panProgram ? engine::valueAt(*panProgram, smoothStart + 384) : -1.0;
+    const double panMid2 = panProgram ? engine::valueAt(*panProgram, smoothStart + 1152) : -1.0;
+    check(std::abs(panMid1 - 0.4) < 0.05 && std::abs(panMid2 - 0.8) < 0.05,
+          "SC-546 hold: continuous drag with 60 Hz ticks keeps linear interpolation");
+
+    // 2. Device strip continuous knob: move to 0.2, hold 1.0 s with 60 Hz tick(), move to 0.8.
+    using Event = engine::ParamEventKind;
+    block();
+    const auto knobStart = doc->session().transport().position();
+    check(doc->parameterGesture(3, "7", Event::Begin, 0.5) &&
+              doc->parameterGesture(3, "7", Event::Value, 0.2),
+          "SC-546 hold: device strip knob initial move");
+    holdWithTicks(750);
+    const auto knobMove2 = doc->session().transport().position();
+    check(doc->parameterGesture(3, "7", Event::Value, 0.8), "SC-546 hold: device strip knob move after pause");
+    block();
+    check(doc->parameterGesture(3, "7", Event::End, 0.8), "SC-546 hold: release device strip knob");
+
+    const auto knobLane = doc->store().db().execAndGet(
+        "SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='device' AND owner_id=3 AND param_ref='7'").getInt64();
+    const auto knobProgramAll = engine::compileAutomation(doc->session().model(), 48000.0);
+    const auto *knobProgram = knobProgramAll ? knobProgramAll->lane(knobLane) : nullptr;
+    const double knobMid = knobProgram ? engine::valueAt(*knobProgram, (knobStart + knobMove2) / 2) : 0.0;
+    const double knobLate = knobProgram ? engine::valueAt(*knobProgram, knobMove2 - 2400) : 0.0;
+    const double knobEnd = knobProgram ? engine::valueAt(*knobProgram, knobMove2) : 0.0;
+    check(std::abs(knobMid - 0.2) < 1e-3 && std::abs(knobLate - 0.2) < 1e-3 && std::abs(knobEnd - 0.8) < 1e-3,
+          "SC-546 hold: stationary device strip knob holds flat across pause");
+
+    // 3. Hosted plug-in window (nativeWrites_): Begin+Value(0.2), hold 1.0 s with 60 Hz tick(), Value(0.8) delivered on tick().
+    block();
+    const auto nativeStart = doc->session().transport().position();
+    nativeDevice->nativeDragWithoutEnd(0.2, 0);
+    tickMs += 16;
+    doc->tick(tickMs);
+    holdWithTicks(750);
+    const auto nativeMove2 = doc->session().transport().position();
+    nativeDevice->nativeMove(0.8);
+    tickMs += 16;
+    doc->tick(tickMs);
+    block();
+    nativeDevice->nativeEnd(0.8);
+    tickMs += 16;
+    doc->tick(tickMs);
+
+    const auto nativeProgramAll = engine::compileAutomation(doc->session().model(), 48000.0);
+    const auto *nativeProgram = nativeProgramAll ? nativeProgramAll->lane(knobLane) : nullptr;
+    const double nativeMid = nativeProgram ? engine::valueAt(*nativeProgram, (nativeStart + nativeMove2) / 2) : 0.0;
+    const double nativeLate = nativeProgram ? engine::valueAt(*nativeProgram, nativeMove2 - 2400) : 0.0;
+    const double nativeEnd = nativeProgram ? engine::valueAt(*nativeProgram, nativeMove2) : 0.0;
+    check(std::abs(nativeMid - 0.2) < 1e-3 && std::abs(nativeLate - 0.2) < 1e-3 && std::abs(nativeEnd - 0.8) < 1e-3,
+          "SC-546 hold: stationary hosted plug-in control holds flat across pause");
+
+    doc->stopRecording();
+    doc->release();
+}
+void mixerDragAfterSessionLaunchKeepsOverride(const std::filesystem::path &dir) {
+    const auto projectPath = dir / "sc549-drag.adi";
+    const auto wavPath = dir / "tone.wav";
+    {
+        std::vector<float> samples(48000 * 2, 0.5f);
+        audio::WavWriter wav(wavPath, 48000, 2, audio::WavFormat::Float32);
+        wav.write(samples.data(), 48000);
+        wav.close();
+    }
+    {
+        StoreError storeErr{};
+        auto store = Store::createNewProject(projectPath, storeErr);
+        check(store != nullptr, "SC-549 drag: create fixture project");
+        if (!store)
+            return;
+        test::applySessionSchema(store->db());
+        store->db().exec(
+            "INSERT INTO scenes(id,ord,name) VALUES(10,0,'Launch');"
+            "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(1,'tone','tone.wav','wav');"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks,gain_db) VALUES"
+            "(101,4,'audio',0,23063040,0.0),(102,5,'audio',0,23063040,0.0);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(101,1,48000),(102,1,48000);"
+            "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(4,10,101),(5,10,102);"
+            "INSERT INTO clip_launch(clip_id,launch_quant,ram_mode) VALUES(101,1,1),(102,1,1);"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain,default_value) VALUES"
+            "(1,'track',4,'volume',1,'real',0.0),(2,'track',5,'volume',1,'real',0.0);");
+        AutomationPoint pt{};
+        pt.point_id = 1;
+        pt.time = 0;
+        pt.value = -6.0;
+        pt.curve = 1;
+        const auto blob = writeStream<AutomationPoint>(
+            FourCC::Automation, std::span<const AutomationPoint>(&pt, 1), 1,
+            StreamFlags::SortedByTime | StreamFlags::TimeIsNanos);
+        check(store->putAutomationData(1, std::nullopt, blob) && store->putAutomationData(1, 101, blob) &&
+                  store->putAutomationData(2, std::nullopt, blob) && store->putAutomationData(2, 102, blob),
+              "SC-549 drag: store arrangement and clip automation");
+    }
+
+    std::string error;
+    auto doc = ui::ProjectDocument::open(projectPath, false, {}, error);
+    check(doc != nullptr && doc->session().launchIncarnation() != 0,
+          "SC-549 drag: open persisted Session project");
+    if (!doc)
+        return;
+    const auto incarnation = doc->session().launchIncarnation();
+    doc->prepare(48000, 64);
+    std::array<float, 64> l{}, r{};
+    float *outputs[]{l.data(), r.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+
+    const auto slotPress = [&](std::int64_t trackId, std::int64_t clipId) {
+        engine::LaunchRequest req;
+        req.kind = engine::LaunchRequestKind::SlotPress;
+        req.track = trackId;
+        req.scene = 10;
+        req.clip = clipId;
+        req.incarnation = incarnation;
+        return doc->session().postLaunchGesture(std::array{req});
+    };
+
+    // Sub-case A: launch clip 101 on track 4, then drag track 4 Volume via UI drag before tick().
+    check(slotPress(4, 101), "SC-549 drag: launch clip 101");
+    doc->process(io);
+    const gesture::RelativeScalarSelection track4Vol{gesture::ScalarKind::TrackVolume, 4, {}, {-70, 6, -150}};
+    check(doc->beginMixerDrag(track4Vol, std::nullopt, "Change Track Volume") &&
+              doc->mixerDrag(-12) && doc->endMixerDrag(),
+          "SC-549 drag: drag track 4 Volume before tick");
+    check(doc->session().overriddenLanes().contains(1) && doc->view().current()->automationOverridden,
+          "SC-549 drag: override set immediately after endMixerDrag");
+    doc->tick(16);
+    check(doc->session().overriddenLanes().contains(1) && doc->view().current()->automationOverridden,
+          "SC-549 drag: next tick preserves manual override from UI mixer drag");
+
+    // Sub-case B: override track 5 Volume, then relaunch track 5 clip 102 while track 4 is being dragged.
+    // Committing track 4's drag must re-enable track 5 immediately while keeping track 4 overridden.
+    const gesture::RelativeScalarSelection track5Vol{gesture::ScalarKind::TrackVolume, 5, {}, {-70, 6, -150}};
+    check(doc->beginMixerDrag(track5Vol, std::nullopt, "Change Track Volume") &&
+              doc->mixerDrag(-15) && doc->endMixerDrag(),
+          "SC-549 drag: override track 5 Volume");
+    doc->tick(32);
+    check(doc->session().overriddenLanes().contains(2), "SC-549 drag: track 5 Volume is overridden");
+
+    check(doc->beginMixerDrag(track4Vol, std::nullopt, "Change Track Volume") && doc->mixerDrag(-10),
+          "SC-549 drag: begin second drag on track 4");
+    check(slotPress(5, 102), "SC-549 drag: launch track 5 clip 102 during track 4 drag");
+    doc->process(io);
+    check(doc->endMixerDrag(), "SC-549 drag: commit second drag on track 4");
+    check(!doc->session().overriddenLanes().contains(2) && doc->session().overriddenLanes().contains(1),
+          "SC-549 drag: promote re-enables relaunched track 5 lane immediately and keeps track 4 overridden");
+    doc->tick(48);
+    check(!doc->session().overriddenLanes().contains(2) && doc->session().overriddenLanes().contains(1),
+          "SC-549 drag: state remains consistent after next tick");
+    doc->release();
 }
 void arrangementRecord(const std::filesystem::path &dir) {
     std::string error;
@@ -9044,6 +9451,10 @@ int main(int argc, char **argv) {
     {
         test::TempDirectory automationDir("ui_document", "automation-record");
         arrangementAutomation(automationDir.path());
+        recordedAutomationLinear(automationDir.path());
+        recordedAutomationHoldsWhileStationary(automationDir.path());
+        test::TempDirectory dragLaunchDir("ui_document", "sc549-drag-launch");
+        mixerDragAfterSessionLaunchKeepsOverride(dragLaunchDir.path());
         test::TempDirectory captureAutomationDir("ui_document", "capture-automation");
         captureDuringAutomation(captureAutomationDir.path());
         test::TempDirectory recordDir("ui_document", "record");

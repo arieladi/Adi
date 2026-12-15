@@ -608,14 +608,22 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
         return observeNativeAutomation(id,descriptor,kind,before,after,owner);
     });
 }
-void ProjectDocument::AutomationPass::append(std::int64_t sample,double value) {
-    AutomationPoint point{};point.time=sample;point.value=value;
-    point.curve=static_cast<std::uint8_t>(engine::CurveShape::Hold);
+void ProjectDocument::AutomationPass::append(std::int64_t sample,double nextValue) {
+    AutomationPoint point{};point.time=sample;point.value=nextValue;
+    point.curve=static_cast<std::uint8_t>(stepped ? engine::CurveShape::Hold : engine::CurveShape::Linear);
     auto &span=spans.back();
     if(!span.empty() && span.back().time==sample)span.back()=point;
     else span.push_back(point);
 }
-void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock &clock) {
+void ProjectDocument::AutomationPass::hold(std::int64_t sample,double held) {
+    auto &span=spans.back();
+    if(span.empty() || sample<=span.back().time)return;
+    if(span.size()>=2 && span[span.size()-2].value==held && span.back().value==held)
+        span.back().time=sample;
+    else
+        append(sample,held);
+}
+void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock &clock,bool fromTick) {
     if(spans.empty() || !last.playing)return;
     const double held=spans.back().back().value;
     if(clock.revision!=last.revision || !clock.playing) {
@@ -624,6 +632,7 @@ void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock
             spans.emplace_back();
             append(clock.sample,held);
         }
+        movedSinceTick=false;
     } else if(clock.loopEnd>clock.loopBegin &&
               clock.streamedFrames-last.streamedFrames>clock.sample-last.sample) {
         append(clock.loopEnd,held);
@@ -635,21 +644,38 @@ void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock
         }
         spans.emplace_back();
         append(clock.loopBegin,held);
+        movedSinceTick=false;
+    } else if(fromTick && clock.sample>last.sample) {
+        if(!stepped && !movedSinceTick)
+            hold(clock.sample,held);
+        movedSinceTick=false;
     }
     last=clock;
 }
-void ProjectDocument::AutomationPass::value(const engine::Session::DriverClock &clock,double value) {
-    advance(clock);
+void ProjectDocument::AutomationPass::value(const engine::Session::DriverClock &clock,double nextValue) {
+    advance(clock,false);
     if(!clock.playing)return;
     if(spans.empty() || !last.playing)spans.emplace_back();
-    if(!spans.back().empty() && spans.back().back().value!=value)touched=true;
-    if(spans.back().empty() && target.defaultValue!=value)touched=true;
-    append(clock.sample,value);
+    auto &span=spans.back();
+    const bool changed=span.empty() || span.back().value!=nextValue;
+    if(!stepped && span.size()>=2 && span[span.size()-2].value==span.back().value &&
+       span.back().time==clock.sample && span.back().value!=nextValue) {
+        if(span.back().time-1>span[span.size()-2].time)span.back().time=clock.sample-1;
+        else span.pop_back();
+    }
+    if(!span.empty() && span.back().value!=nextValue)touched=true;
+    if(span.empty() && target.defaultValue!=nextValue)touched=true;
+    if(!stepped && !span.empty() && span.back().value==nextValue)hold(clock.sample,nextValue);
+    else append(clock.sample,nextValue);
+    if(changed)movedSinceTick=true;
     last=clock;
 }
 void ProjectDocument::AutomationPass::close(const engine::Session::DriverClock &clock) {
-    advance(clock);
-    if(!spans.empty() && last.playing)append(last.sample,spans.back().back().value);
+    advance(clock,false);
+    if(!spans.empty() && last.playing) {
+        if(!stepped)hold(last.sample,spans.back().back().value);
+        else append(last.sample,spans.back().back().value);
+    }
 }
 
 namespace {
@@ -704,9 +730,10 @@ ProjectDocument::~ProjectDocument() {
 std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::path &path,
                                                        bool create, engine::DeviceLoader loader,
                                                        std::string &error, const RecordingDefaults *defaults,
-                                                       const std::filesystem::path &templatePath) {
+                                                       const std::filesystem::path &templatePath,
+                                                       bool initialAutomationArmed) {
     try {
-        auto job = startOpen(path, create, std::move(loader), defaults, templatePath);
+        auto job = startOpen(path, create, std::move(loader), defaults, templatePath, initialAutomationArmed);
         while (job->phase() != OpenJob::Phase::ready && job->phase() != OpenJob::Phase::failed)
             job->advance();
         error = job->error();
@@ -718,8 +745,10 @@ std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::pa
 }
 
 ProjectDocument::OpenJob::OpenJob(std::filesystem::path path, bool create, engine::DeviceLoader loader,
-                                 const RecordingDefaults *defaults, std::filesystem::path templatePath)
-    : path_(std::move(path)), templatePath_(std::move(templatePath)), create_(create), loader_(std::move(loader)) {
+                                 const RecordingDefaults *defaults, std::filesystem::path templatePath,
+                                 bool initialAutomationArmed)
+    : path_(std::move(path)), templatePath_(std::move(templatePath)), create_(create),
+      automationArmed_(initialAutomationArmed), loader_(std::move(loader)) {
     if (defaults) defaults_ = *defaults;
 }
 
@@ -728,8 +757,10 @@ ProjectDocument::OpenJob::~OpenJob() = default;
 std::unique_ptr<ProjectDocument::OpenJob> ProjectDocument::startOpen(const std::filesystem::path &path,
                                                                     bool create, engine::DeviceLoader loader,
                                                                     const RecordingDefaults *defaults,
-                                                                    const std::filesystem::path &templatePath) {
-    return std::unique_ptr<OpenJob>(new OpenJob(path, create, std::move(loader), defaults, templatePath));
+                                                                    const std::filesystem::path &templatePath,
+                                                                    bool initialAutomationArmed) {
+    return std::unique_ptr<OpenJob>(
+        new OpenJob(path, create, std::move(loader), defaults, templatePath, initialAutomationArmed));
 }
 
 ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRestoreTarget target,
@@ -787,7 +818,7 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
     updateDailyHistory();
     const auto opening = store_->openingHistory();
     const auto reopen = [&](std::string& error) {
-        auto document = open(store_->path(), false, renderLoader_, error);
+        auto document = open(store_->path(), false, renderLoader_, error, nullptr, {}, automationArmed());
         if (document && opening)
             document->store_->retainOpeningHistory(opening->seq);
         return document;
@@ -876,6 +907,7 @@ void ProjectDocument::OpenJob::prepare() {
     }
     engine::SessionSpec spec;
     spec.sampleRate = doc.view_.current()->sampleRate;
+    spec.automationArmed = automationArmed_;
     doc.renderLoader_ = loader_;
     // A template attempt gets its own loader copy so a fallback can use the original.
     if (!doc.session_.beginLoad(*doc.store_, templateIdentity_ ? loader_ : std::move(loader_), spec)) {
@@ -1826,6 +1858,7 @@ void ProjectDocument::tick(std::int64_t milliseconds) {
     if (exporting()) return;
     const bool synced = synchronise();
     session_.tick(milliseconds);
+    followOverrides();
     advanceAutomationWrites();
     if (synced && (!saveJob_ || saveJob_->terminal()))
         store_->finishUntitledSave();
@@ -3886,9 +3919,9 @@ void ProjectDocument::advanceAutomationWrites() {
     if(mixerWrites_.empty() && parameterWrites_.empty() && nativeWrites_.empty())return;
     engine::Session::DriverClock clock;
     if(!session_.readDriverClock(clock))return;
-    for(auto &pass:mixerWrites_)pass.advance(clock);
-    for(auto &[key,pass]:parameterWrites_){(void)key;pass.advance(clock);}
-    for(auto &pass:nativeWrites_)if(!pass.nativeReleased)pass.advance(clock);
+    for(auto &pass:mixerWrites_)pass.advance(clock,true);
+    for(auto &[key,pass]:parameterWrites_){(void)key;pass.advance(clock,true);}
+    for(auto &pass:nativeWrites_)if(!pass.nativeReleased)pass.advance(clock,true);
 }
 
 bool ProjectDocument::closeAutomationWrites(std::optional<std::int64_t> deviceId) {
@@ -3993,6 +4026,7 @@ std::optional<ProjectDocument::AutomationPass> ProjectDocument::prepareParameter
     pass.target.paramName=descriptor.name;pass.target.defaultValue=before;
     pass.target.minValue=0;pass.target.maxValue=1;
     pass.device=session_.deviceRuntimeToken(id);
+    pass.stepped=descriptor.shape!=device::ParamShape::Continuous || descriptor.stepCount>1;
     return pass;
 }
 

@@ -84,6 +84,8 @@ inline constexpr char kBrowserColumnsKey[] = "browser.columns";
 inline constexpr char kBrowserShowExtensionsKey[] = "browser.showExtensions";
 inline constexpr char kStandalonePreviewLevelKey[] = "audio.standalonePreviewLevelDb";
 inline constexpr double kStandalonePreviewLevelDb = -12.;
+/// SC-548: Automation Arm belongs to the application, not the song (Live 12).
+inline constexpr char kAutomationArmedKey[] = "record.automationArmed";
 
 /// Every setting, including internal preferences. Displayed rows keep their
 /// page order and display order.
