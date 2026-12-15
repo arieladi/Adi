@@ -9640,7 +9640,9 @@ int main(int argc, char **argv) {
             fresh->release();
         auto plain = ui::ProjectDocument::open(temp.path() / "drop-triplets.adi", true, {}, error);
         check(plain != nullptr, "a new project to drop a device into");
-        if (plain) {
+        // Every built-in instrument needs Pd; a build without it has no device to drop.
+        const auto *oneShot = findBuiltin("org.adidaw.builtin.oneshot");
+        if (plain && oneShot != nullptr && oneShot->available) {
             const ui::RecordingDefaults eighth{"1/8+1/8T", true};
             const bool added = plain->insertBuiltin("org.adidaw.builtin.oneshot", 0, {}, &eighth);
             const auto selected = plain->sessionState().selection().track;
@@ -9648,8 +9650,9 @@ int main(int argc, char **argv) {
             check(added && options.contains(selected) && options.at(selected).recordGrid == "1/8" &&
                       options.at(selected).recordEnabled,
                   "a device dropped with a 1/8+1/8T default makes its track on straight 1/8 while 1.32 is staged");
-            plain->release();
         }
+        if (plain)
+            plain->release();
     }
     {
         // Save As (Live 12 manual 5.4.1, 41.3; ADR-0203 d6; N3): the project carries on in the new
