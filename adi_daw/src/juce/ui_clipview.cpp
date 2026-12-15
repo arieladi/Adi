@@ -1612,7 +1612,7 @@ bool NoteEditor::crop() {
         return false;
     const auto span = timeSelection();
     const auto window = ClipWindow::of(*clip);
-    const auto from = span ? window.toSource(span->first) :
+    const auto from = span ? window.toSource(clip->loopEnabled ? span->first : std::max(span->first, window.pos)) :
                       clip->loopEnabled ? clip->loopStartTicks : clip->startMarkerTicks;
     const auto to = span ? window.toSource(span->second) :
                     clip->loopEnabled ? clip->loopStartTicks + loopLengthOf(*clip) : endMarkerOf(*clip);

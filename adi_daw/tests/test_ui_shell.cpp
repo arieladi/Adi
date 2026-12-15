@@ -15228,6 +15228,32 @@ void cropMidiEnvelopes(AppCommands &commands, const std::filesystem::path &dir) 
               editor.lane()->points.back().id == pitch.back().id, "SC-598: drag the same endpoint into the clip");
     root.command(AppCommands::Undo);
     root.frame();
+
+    check(root.insertMidiClips({2}, 4 * beat, 8 * beat), "SC-598: insert a second clip at bar two");
+    const auto later = root.arrangement.geometry.selection.clip;
+    check(root.submitEdit("clip.setLoop", {{"id", later}, {"on", false}}, "Deactivate Loop"),
+          "SC-598: turn looping off");
+    root.frame();
+    const auto *unlooped = panel.details();
+    if (!unlooped || unlooped->id != later || unlooped->loopEnabled) {
+        check(false, "SC-598: edit the second unlooped clip");
+        return;
+    }
+    auto second = addNote(*unlooped, 0, 4 * beat, 62);
+    second.ops.push_back(controllers::writeRequest({150, later, 2, controllers::kPitchBend}, wheel));
+    if (!root.submitEdits(std::move(second.ops))) {
+        check(false, ("SC-598: seed the second note and ramp " + root.error()).c_str());
+        return;
+    }
+    root.frame();
+    panel.notes.selectTime(3 * beat, 6 * beat);
+    const bool ok = panel.notes.crop();
+    const auto *trimmed = panel.details();
+    const auto lanes = controllers::readLanes(document->store(), later);
+    check(ok && trimmed && trimmed->startMarkerTicks == 0 && trimmed->endMarkerTicks == 2 * beat &&
+          trimmed->notes.size() == 1 && trimmed->notes.front().durationTicks == 2 * beat &&
+          lanes.ok && lanes.lanes.size() == 1 && lanes.lanes.front().points.size() == 2 &&
+          lanes.lanes.front().points.front().timeTicks == 0, ("SC-598: clamp a crop crossing the left edge to the clip " + root.error()).c_str());
 }
 
 void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &dir) {
