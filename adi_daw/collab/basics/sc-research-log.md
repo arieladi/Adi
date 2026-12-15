@@ -533,3 +533,7 @@ Branch `claude/sc-auto-lanes` from `origin/land/second-13-December-2026` @ `a9b7
   - **Lines: planned about 20; final +27 −4 product lines** (all in `ui_settings.cpp`).
   - Checks: adi_ui_shell_tests, adi_settings_tests, adi_track_recording_tests and adi_ui_document_tests pass. The six validators are clean. GCC `-Wshadow=local`: nothing on added lines.
   - The UI workflow is re-dispatched. **Not ready yet**: the "For win" line follows when it is green.
+
+## Automation lanes pre-landing fixes (claude/sc-auto-lanes)
+
+- `origin/main` is merged into `claude/sc-auto-lanes` (`5d1477efb`) and pushed; the review's three faults are being fixed on top. **Not ready yet**: wait for the "For win" line below.
