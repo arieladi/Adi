@@ -4,6 +4,60 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-15 — Pre-landing reviews: `claude/sc-562` (`2690f7ac8`), `codex/sc-midi-envelopes` (`ce4442fe7`), `gemini/sc-pitch-rates` (`b9472c910`)
+
+Verification build environment (Linux x86_64):
+- GCC 13.3.0, `-DADI_WERROR=ON -DADI_WITH_PD=ON -DADI_WITH_JUCE=ON`, Xvfb headless UI tests, standalone C++ verification probes, local off-pitch mutation testing, and GitHub Actions CI inspection (`main` = `1080c9d3c`; all three branches based on `eb316151f`).
+
+### 1. `arieladi/Adi` — `claude/sc-562` (reviewed at `2690f7ac8`, 9 commits on `eb316151f`; SC-562 / ADR-0286)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`):** `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems, including new `[9f] reserved record quantize 1.32`); `adi_settings_tests` (`370 checks, 0 failures`), `adi_track_recording_tests` (`92 checks, 0 failures`), `adi_recording_commands_tests` (`424 checks, 0 failures`), `adi_ui_document_tests` (`1545 checks, 0 failures`, including linear and loop triplet recording), and `adi_ui_shell_tests` (`recordingOptions`, `settingsAvailabilityAndTestTone`, `popupLifetimeOnClose` PASS under Xvfb). GitHub Actions `Step 7 UI` (`49546027585`) `completed/success` on macOS, Windows (MSVC `/W4 /WX`), and Ubuntu.
+- **Standalone verification (`probe_sc562`, Xvfb):**
+  - Straight grids (`1/4`, `1/8`, `1/16`, `1/32`) match pre-SC-562 `main` bit-for-bit across `9,700` `(tick, backRoom, forwardRoom)` cases.
+  - All four triplet grids (`1/8T`, `1/8+1/8T`, `1/16T`, `1/16+1/16T`) match brute-force nearest-line placement, tie-to-later-line, and take-bound clamping (leaving a note at its played tick when no allowed grid line falls inside the take) across every `1/48`th of a beat.
+  - Existing `1.24` project: read-only open changes `0` bytes (`BLAKE3` identical); read-write `ProjectDocument::open` preserves identical `textproj::projectStore`, `ops` count, and `TrackRecordingOptions`.
+  - Stored `track_recording_options` + staged `track_record_quantize_triplets`, snapshot `reader()`, header short label (`recordQuantizeText`), and menu checkmark remain in sync across triplet/straight transitions, Undo, Redo, `No Quantization` retain + Undo, track delete + Undo, absent-row track Undo, and track duplication (`copyTrackContents`).
+  - Settings `record.quantize` chooser displays the exact required menu wording, reads all four stored triplet tokens as their straight base without mutating storage, writes the straight base when re-picked, resets via `Restore Defaults`, and creates new `1.24` projects and MIDI tracks cleanly under a stored triplet default.
+- **Findings:** None. (While schema minor `1.32` stays staged, hiding triplet choices in the menu and Settings chooser, falling back a triplet default to its straight base, and keeping a loop pass's quantization inside the pass's Undo step are accepted.)
+
+---
+
+### 2. `arieladi/Adi` — `codex/sc-midi-envelopes` (reviewed at `ce4442fe7`, 2 commits on `eb316151f`: `aadf45a37` SC-596, `ce4442fe7` SC-598)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`):** `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); `adi_controller_lanes_tests` (`59 checks, 0 failures`), `adi_midi_capture_tests` (`77 checks, 0 failures`), `adi_midi_controllers_tests` (`96 checks, 0 failures`), `adi_midi_memory_tests` (`36 checks, 0 failures`), `adi_smf_tests` (`52 checks, 0 failures`), `adi_session_performance_capture_tests` (PASS), and `adi_ui_shell_tests` (`cropMidiEnvelopes` and `clipControllerEnvelope` PASS under Xvfb). GitHub Actions `adi_daw` (`49547287979`, 25/25) and `Step 7 UI` (`49547280294`, 4/4) `completed/success`.
+- **Findings (all reproduced):**
+  1. **High — SC-598: An unlooped MIDI clip cropped to a shorter span keeps playing and holding its envelopes past the clip's End marker (`adi_daw/src/adi/engine/midi_controllers.cpp:300-329`, `adi_daw/src/juce/ui_clipview.cpp:1628-1630`).**
+     - `NoteEditor::crop()` sets `startMarkerTicks = from` and `endMarkerTicks = to` while leaving `clips.length_ticks` unchanged. `MidiClips` (`adi_daw/src/adi/engine/midi_clips.cpp:1175-1179`) stops unlooped notes at `*clip.endMarkerTicks`, and `ClipControllerEditor::window()` (`adi_daw/src/juce/ui_clip_controller.cpp:193-198`) frames `[startMarkerTicks, endMarkerTicks]`, but `MidiControllerPrograms` (`adi_daw/src/adi/engine/midi_controllers.cpp:315`) ignores `clip.endMarkerTicks` (`available = clip.loopEnabled ? loopEnd - source : length - elapsed`).
+     - *Reproduction (`probe_sc596_598_core`):* 4-beat unlooped clip (`120 BPM`, `48 kHz`) with a 4-beat note, Sustain Pedal (`CC 64` `1.0 -> 0.0`), and Channel Pressure ramp (`0.2 -> 1.0`) cropped to `[beat, 3*beat]`: notes stop at beat 2 (`noteOff=48000`), while Sustain Pedal and Channel Pressure stay held for two extra beats past `endMarkerTicks` (`pedalRel=96000`, `atRel=96000`, `atBefore2=0.799`, `atAfter2=0.800`).
+     - *Fix:* Validate `clip.endMarkerTicks` in `adi_daw/src/adi/engine/midi_controllers.cpp:302-305` (matching `midi_clips.cpp:1117-1119`) and, when `!clip.loopEnabled && clip.endMarkerTicks`, cap `available` at `std::max<std::int64_t>(0, *clip.endMarkerTicks - source)` so unlooped controller playback stops and releases at `endMarkerTicks` in sync with notes.
+  2. **Medium — SC-598: The right-edge ramp breakpoint created by Crop Clip (`timeTicks == to`) is invisible and uneditable in `ClipControllerEditor` (`adi_daw/src/adi/ui/note_edits.hpp:1158-1163`, `adi_daw/src/juce/ui_clip_controller.cpp:220, 343`).**
+     - When cropping across a ramp, `cropEnvelopes()` places the endpoint at `timeTicks == to` (`== endMarkerTicks == window().second`). `ClipControllerEditor::paint()` (`ui_clip_controller.cpp:306-334`) draws the ramp line to `last`, but both `pointAt()` (`ui_clip_controller.cpp:220`) and breakpoint dot painting (`ui_clip_controller.cpp:343`) skip `point->timeTicks >= last`. Clicking that right-edge point creates a duplicate breakpoint at `last - 1` instead of selecting it, `Delete` does not remove it, and dragging leaves the hidden endpoint stuck at `to` (only `Clear` removes it).
+     - *Reproduction (`probe_sc596_598_ui`, Xvfb):* Cropping Pitch Bend `(0, 0.0, Linear) -> (4*beat, 1.0)` to `[beat, 3*beat]` and clicking `rightPt=(853.0, 106.0)` gives `afterClickSize=3`; pressing `Delete` gives `afterDelSize=3`; dragging `rightPt` to `(2*beat, 0.0)` gives `afterDragSize=3, rightStillAt3Beat=1`.
+     - *Fix:* Allow `point->timeTicks <= last` in `ClipControllerEditor::pointAt()` (`ui_clip_controller.cpp:220`) and breakpoint dot painting (`ui_clip_controller.cpp:343`), and allow editing an endpoint at `last` (`midi_controllers.cpp:352` already treats a point at `source + count == last` strictly as a ramp endpoint).
+  3. **Medium — SC-598: Cropping an unlooped clip with a time selection starting before the clip's left edge fails with raw internal error `"clip.setStartMarker: clip tick outside supported range"` (`adi_daw/src/juce/ui_clipview.cpp:1615-1635`, `adi_daw/src/adi/clip_property_ops.cpp:54`).**
+     - On a clip placed after bar 1 (e.g. bar 2, `pos = 4*beat, startMarker = 0`), a real mouse drag in `NoteEditor` starting left of the clip yields `from = window.toSource(span->first) < 0`. On a looped clip `setClipLoop` refuses cleanly (`"A loop cannot start before the clip's beginning."`), whereas on an unlooped clip `NoteEditor::crop()` passes negative `from` straight to `clip.setStartMarker`, failing at commit time with `"clip.setStartMarker: clip tick outside supported range"` (whereas on `main`, `cropNotes` succeeded).
+     - *Reproduction (`probe_sc596_598_ui`, Xvfb):* Unlooped clip at bar 2 (`4*beat..8*beat`), zoomed out to `0..8*beat`, mouse drag across `3*beat..6*beat` (`mouseSpan=1(15855840..34594560)`) -> `panel.notes.crop()` returns `ok=0, err='clip.setStartMarker: clip tick outside supported range'`.
+     - *Fix:* In `NoteEditor::crop()` (`ui_clipview.cpp:1615-1620`), clamp `from = std::max<std::int64_t>(0, from)` before cropping notes, envelopes, and markers (or refuse negative `from` via `setClipStart` before committing).
+  4. **Low (engine-side; `prepareSessionPerformance` not yet UI-wired) — SC-596: `session_performance_capture.cpp` still filters only `('cc','pitchbend')` while `controllers::readLanes()` now returns `'aftertouch'` (`adi_daw/src/adi/session_performance_capture.cpp:84, 98-105, 284, 297-300, 345-347`).**
+     - A Session clip with both CC/Pitch Bend and Channel Pressure fails `prepareSessionPerformance()` with a false `"Session controller streams changed during the performance"` (`readControllerOwners` counts `1`, `controllers::readLanes` returns `2`); a Session clip with only Channel Pressure bypasses `firstController()` (`:284`), `checkHeldControllers()`, and `beforeCommit` verification completely.
+     - *Reproduction (`probe_sc596_598_core`):* Session clip 51 with CC 7 + Channel Pressure -> `ok=0, err='Session controller streams changed during the performance'`; Channel Pressure only -> `ok=1` bypassing `checkHeldControllers`.
+     - *Fix:* Update `readControllerOwners`, `matchesControllerStream`, `isController`, `controllerAt`, and `checkHeldControllers` in `adi_daw/src/adi/session_performance_capture.cpp` to handle `'aftertouch'` via `controllers::streamKind` consistently.
+- **Verified clean:** SC-596 storage (`stream_kind='aftertouch'`, `controller IS NULL`, `kPitchBend` unchanged at `129` so existing songs read identically), `checkProject`, 1-byte `0xd0|ch` SMF export and full `0..127` SMF import round-trip, hardware UMP (`0x20d45300`), CLAP MIDI (`0xd4 83 0`), VST3 (`kCtrlAfterTouch` -> `caps.pressureParam[ch]`), Pd (`inmidi_aftertouch`), and `MidiClips` playback + release to `0.0` (not `0.5`); SC-598 looped crops (with and without time selection), note-free clips with Channel Pressure, ramps with no interior points, post-cut-only lanes, and single-step Undo/Redo restoring notes, markers, loop brace, and all envelopes bit-for-bit.
+
+---
+
+### 3. `arieladi/Adi` — `gemini/sc-pitch-rates` (reviewed at `b9472c910`, 1 commit on `eb316151f`; SC-675 test suite alone)
+
+- **Verdict:** **LAND**
+- **Diff check (`git diff eb316151f..b9472c910`):** Strictly two files (`adi_daw/CMakeLists.txt` `+4/-0`, `adi_daw/tests/test_pitch_rates.cpp` `+750/-0`); zero product code changes.
+- **Build, validators, & runtime (`-DADI_WERROR=ON`):** `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems; `validate_ci.py` confirms `adi_pitch_rates_tests` is selected by the standing `ctest` steps). Builds with zero warnings under GCC 13.3.0 `-DADI_WERROR=ON` and passes `1638 checks, 0 failures` in `27.41 s` wall time (`23.98 s` user, `0.42 s` sys) in an unoptimized Debug build on a 2-core VM — well within the `600 s` per-test and `45 min` CI step limits, using event-based `clips->prime(kPrimeTimeout)` with no fixed sleeps.
+- **Off-pitch failure verification:** Locally planting a `+1.0%` (`~17 cents`) pitch skew in `OneShot::processSample` (`adi_daw/src/adi/dsp/oneshot.cpp:682`: `v.increment = s->rate / rate_ * 1.01 * std::exp2(pitch / 12.);`) immediately failed `adi_pitch_rates_tests` across every OneShot mode and device sample rate (`444.40 Hz` vs `440.00 Hz`, `888.80 Hz` vs `880.00 Hz`, `err=+1.00% [FAIL]`). Reverted cleanly afterwards.
+- **Findings:** None.
+
+---
+
 ## 2026-12-15 — Pre-landing reviews: `gemini/sc-auto-record` (`90182dec6`, second look), `claude/sc-big-537` (`1f605d2af`, second look), `codex/sc-auto-menus` (`8e714c09e`)
 
 Verification build environment (Linux x86_64):
