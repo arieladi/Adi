@@ -42157,6 +42157,15 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
         check(quantize && quantize->getText() ==
                               (tripletsStaged ? "Sixteenth-Note Quantization" : "Sixteenth-Note Triplets Quantization"),
               "SC-562: a stored triplet default reads as its straight base while 1.32 is staged, as a new track takes it");
+        listed.clear();
+        for (int i = 0; quantize && i < quantize->getNumItems(); ++i)
+            listed.push_back(quantize->getItemText(i));
+        const auto sixteenth = std::find(listed.begin(), listed.end(), juce::String("Sixteenth-Note Quantization"));
+        if (quantize && sixteenth != listed.end())
+            quantize->setSelectedItemIndex(static_cast<int>(sixteenth - listed.begin()), juce::sendNotificationSync);
+        check(settings.get("record.quantize") == "1/16" && quantize &&
+                  quantize->getText() == "Sixteenth-Note Quantization",
+              "SC-562: picking the straight base a stored triplet reads as stores that straight token");
         settings.set("record.quantize", "1/16", {}, why);
     }
     check(available("record.autoArmOnSelect") && available("record.bitDepth") &&

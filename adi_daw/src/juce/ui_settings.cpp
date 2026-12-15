@@ -211,13 +211,19 @@ void SettingRow::refresh() {
         button->setButtonText(on ? "On" : "Off");
     } else if (auto *chooser = dynamic_cast<juce::ComboBox *>(control.get())) {
         auto choice = legacyThemeChoice(setting, value) ? setting.defaultValue : value;
-        if (stagedTripletChoice(setting, choice))
+        const bool mapped = stagedTripletChoice(setting, choice);
+        if (mapped)
             choice = std::string(recordQuantizeEntry(setting, choice)->grid);
         int id = 0;
         for (std::size_t i = 0; i < setting.choices.size(); ++i)
             if (setting.choices[i] == choice)
                 id = static_cast<int>(i) + 1;
-        chooser->setSelectedId(id, juce::dontSendNotification);
+        // A mapped triplet shows its base's words with no item selected, so picking that base still stores it.
+        chooser->setSelectedId(mapped ? 0 : id, juce::dontSendNotification);
+        if (mapped)
+            for (auto *child : chooser->getChildren())
+                if (auto *shown = dynamic_cast<juce::Label *>(child))
+                    shown->setText(chooser->getItemText(chooser->indexOfItemId(id)), juce::dontSendNotification);
     } else if (auto *box = dynamic_cast<juce::Slider *>(control.get())) {
         if (value.is_number())
             box->setValue(value.get<double>(), juce::dontSendNotification);
