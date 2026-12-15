@@ -392,6 +392,7 @@ private:
     StoreFileResult saveAsImpl(const std::filesystem::path&,StoreFileCollision,StoreSaveKind,
                                const media::FileIdentity* expectedTarget);
     [[nodiscard]] std::function<bool()> takeUntitledCleanup() noexcept;
+    void restoreUntitledCleanup(std::function<bool()> cleanup) noexcept;
     std::function<bool()> untitledCleanup_;
     bool untitledCleanupReady_=false;
     bool applySessionPragmas();

@@ -8786,6 +8786,95 @@ void deferredUntitledCleanupRunsOffUiThread(const std::filesystem::path &dir) {
 #endif
     doc->release();
 }
+
+// Windows landing regression (PR #911 / run 49539875084): when First Save defers Untitled cleanup
+// (on Windows because a retired Session graph still holds an open handle to the old take until
+// ProjectDocument closes; reproduced cross-platform by holding a second handle during retirement),
+// closing ProjectDocument must still complete the cleanup after internal readers close, both when
+// closed immediately without ticking and when closed after tick() exhausts its bounded retries.
+void closingAfterDeferredUntitledCleanupRemovesUnnamedCopy(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    using SaveKind = ui::ProjectDocument::SaveKind;
+    using Phase = ui::ProjectDocument::SaveProgress::Phase;
+    using namespace std::chrono_literals;
+
+    const auto exercise = [&](const char *tag, bool exhaustRetries) {
+        const auto root = dir / tag;
+        const auto staging = root / "Untitled";
+        const auto song = root / "Song";
+        const auto rel = fs::path("Samples") / "Recorded" / "take.wav";
+        const auto oldProject = staging / "Untitled.adi";
+        const auto oldMedia = staging / rel;
+        fs::create_directories(oldMedia.parent_path());
+        fs::create_directories(song);
+        {
+            std::ofstream out(oldMedia, std::ios::binary | std::ios::trunc);
+            out << "recorded untitled take bytes";
+            check(out.good(), "DF-E121 close-cleanup: write untitled media");
+        }
+        std::string openError;
+        auto doc = ui::ProjectDocument::open(oldProject, true, {}, openError);
+        check(doc != nullptr, "DF-E121 close-cleanup: open untitled project");
+        if (!doc)
+            return;
+        check(media::importMedia(doc->store(), rel, 10, 1).ok && doc->synchronise(),
+              "DF-E121 close-cleanup: register untitled media");
+
+        StoreError holdError{};
+        auto other = Store::open(oldProject, holdError);
+        check(other != nullptr, "DF-E121 close-cleanup: open handle holding Untitled.adi");
+        if (!other)
+            return;
+
+        const auto named = song / "Song.adi";
+        bool saved = false;
+        if (doc->startSave(named, SaveKind::firstSave)) {
+            const auto deadline = std::chrono::steady_clock::now() + 30s;
+            while (const auto progress = doc->saveProgress()) {
+                if (progress->phase == Phase::succeeded && progress->switched) {
+                    saved = true;
+                    break;
+                }
+                if (progress->phase == Phase::failed || progress->phase == Phase::cancelled ||
+                    std::chrono::steady_clock::now() >= deadline)
+                    break;
+                std::this_thread::sleep_for(1ms);
+                doc->advanceSave();
+            }
+            doc->clearSave();
+        }
+        check(saved && fs::exists(oldProject) && fs::exists(oldMedia) && fs::exists(song / rel),
+              "DF-E121 close-cleanup: first save defers cleanup while handle stays open");
+        if (!saved)
+            return;
+
+        if (exhaustRetries) {
+            // Tick past the 8 x 250 ms bounded retry window while the handle stays open.
+            const auto retryEnd = std::chrono::steady_clock::now() + 2500ms;
+            while (std::chrono::steady_clock::now() < retryEnd) {
+                doc->tick(0);
+                std::this_thread::sleep_for(25ms);
+            }
+            doc->tick(0);
+            check(fs::exists(oldProject) && fs::exists(oldMedia),
+                  "DF-E121 close-cleanup: held Untitled stays intact across exhausted retries");
+        }
+
+        check(other->close(), "DF-E121 close-cleanup: release held handle");
+        other.reset();
+        doc->release();
+        doc.reset();
+
+        check(!fs::exists(oldProject) && !fs::exists(oldMedia) && !fs::exists(staging) &&
+                  fs::is_regular_file(song / rel),
+              exhaustRetries
+                  ? "DF-E121 close-cleanup: closing after exhausted retries removes the unnamed copy"
+                  : "DF-E121 close-cleanup: closing without ticking removes the unnamed copy");
+    };
+
+    exercise("immediate", false);
+    exercise("after-exhausted-retries", true);
+}
 // A save copies on a worker while the window stays in use. What is written to the project meanwhile (a
 // click that moves the selection, Play, an edit) must not fail the save: the copy is made again.
 // N9: the first save is made again because a click moved the selection while it copied, and the repeat is
@@ -9344,6 +9433,8 @@ int main(int argc, char **argv) {
         unwritableUntitledCleanupRetires(firstSaveUnwritable.path());
         test::TempDirectory firstSaveDeferred("ui_document", "first-save-deferred");
         deferredUntitledCleanupRunsOffUiThread(firstSaveDeferred.path());
+        test::TempDirectory firstSaveCloseCleanup("ui_document", "first-save-close-cleanup");
+        closingAfterDeferredUntitledCleanupRemovesUnnamedCopy(firstSaveCloseCleanup.path());
         test::TempDirectory saveInUseDir("ui_document", "save-in-use");
         saveWhileTheWindowIsUsed(saveInUseDir.path());
         test::TempDirectory cancelledRepeatDir("ui_document", "cancelled-repeat");

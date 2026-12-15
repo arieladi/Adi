@@ -715,6 +715,32 @@ ProjectDocument::~ProjectDocument() {
     for (const auto& item : limiterReductionSources_)
         if (const auto mailbox = item.second.mailbox.lock()) mailbox->revokeObservers();
     analysis_->shutdown();
+    // Hand any deferred Untitled cleanup back to Store so Store::~Store() runs it
+    // after waveforms_ and session_ have destroyed and closed every old file handle
+    // (required on Windows when a retired graph still holds the old take open).
+    std::function<bool()> pendingCleanup;
+    if (saveJob_ && saveJob_->phase == SaveProgress::Phase::finishing && saveJob_->retirement.valid()) {
+        try {
+            auto retired = saveJob_->retirement.get();
+            if (saveJob_->kind == SaveKind::firstSave && saveJob_->readersSwitched && retired.remainingCleanup)
+                pendingCleanup = std::move(retired.remainingCleanup);
+        } catch (...) {}
+    }
+    if (untitledCleanup_) {
+        std::function<bool()> deferred;
+        if (untitledCleanup_->worker.valid()) {
+            try {
+                deferred = untitledCleanup_->worker.get();
+            } catch (...) {}
+        } else {
+            deferred = std::move(untitledCleanup_->pending);
+        }
+        untitledCleanup_.reset();
+        if (deferred)
+            pendingCleanup = std::move(deferred);
+    }
+    if (pendingCleanup && store_)
+        store_->restoreUntitledCleanup(std::move(pendingCleanup));
 }
 std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::path &path,
                                                        bool create, engine::DeviceLoader loader,
@@ -1879,18 +1905,21 @@ void ProjectDocument::pollUntitledCleanup(bool synced) {
         try {
             remaining = cleanupJob.worker.get();
         } catch (...) {}
-        if (!remaining || cleanupJob.attempts >= UntitledCleanupJob::maxAttempts) {
+        if (!remaining) {
             untitledCleanup_.reset();
             return;
         }
         cleanupJob.pending = std::move(remaining);
-        cleanupJob.nextAttempt = std::chrono::steady_clock::now() + UntitledCleanupJob::retryInterval;
+        if (cleanupJob.attempts < UntitledCleanupJob::maxAttempts)
+            cleanupJob.nextAttempt = std::chrono::steady_clock::now() + UntitledCleanupJob::retryInterval;
         return;
     }
-    if (!cleanupJob.pending || cleanupJob.attempts >= UntitledCleanupJob::maxAttempts) {
+    if (!cleanupJob.pending) {
         untitledCleanup_.reset();
         return;
     }
+    if (cleanupJob.attempts >= UntitledCleanupJob::maxAttempts)
+        return;
     const auto now = std::chrono::steady_clock::now();
     if (now < cleanupJob.nextAttempt) return;
     auto task = std::make_shared<std::function<bool()>>(std::move(cleanupJob.pending));
@@ -1904,12 +1933,9 @@ void ProjectDocument::pollUntitledCleanup(bool synced) {
             return std::move(*task);
         });
     } catch (const std::system_error &) {
-        if (cleanupJob.attempts >= UntitledCleanupJob::maxAttempts) {
-            untitledCleanup_.reset();
-            return;
-        }
         cleanupJob.pending = std::move(*task);
-        cleanupJob.nextAttempt = now + UntitledCleanupJob::retryInterval;
+        if (cleanupJob.attempts < UntitledCleanupJob::maxAttempts)
+            cleanupJob.nextAttempt = now + UntitledCleanupJob::retryInterval;
     }
 }
 void ProjectDocument::tick(std::int64_t milliseconds) {

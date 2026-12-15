@@ -1908,6 +1908,10 @@ StoreFileResult Store::switchToCopy(const fs::path& output, const CopyState& cop
 std::function<bool()> Store::takeUntitledCleanup() noexcept {
     return std::exchange(untitledCleanup_, {});
 }
+void Store::restoreUntitledCleanup(std::function<bool()> cleanup) noexcept {
+    untitledCleanup_ = std::move(cleanup);
+    untitledCleanupReady_ = static_cast<bool>(untitledCleanup_);
+}
 void Store::finishUntitledSave() noexcept {
     untitledCleanupReady_=true;
     try {
