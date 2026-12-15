@@ -556,6 +556,33 @@ void utilityVersions() {
     }
 #endif
 }
+void parameterMarkers() {
+#if ADI_WITH_PD
+    Project project;
+    auto& store = *project.store;
+    const auto marked = [&](const char* uid) {
+        SQLite::Statement query(store.db(), "SELECT count(*) FROM extensions WHERE ns=? AND key='parameter_version' "
+            "AND scope_kind='project' AND scope_id IS NULL AND criticality='essential' AND min_reader=0 AND data IS NULL");
+        query.bind(1, uid);
+        return query.executeStep() && query.getColumn(0).getInt() == 1;
+    };
+    constexpr auto utility = "org.adidaw.builtin.utility";
+    check(commitBuiltinInsert(store, prepareBuiltinInsert(store, utility, 1)).ok, "register Utility first");
+    for (const auto* uid : {"org.adidaw.builtin.auto-filter", "org.adidaw.builtin.reverb"}) {
+        const auto prepared = prepareBuiltinInsert(store, uid, 1);
+        check(commitBuiltinInsert(store, prepared).ok && marked(uid), "DF-E130: registration marks each v2 ref");
+        check(History(store).undo().ok && !marked(uid) && marked(utility), "DF-E130: undo removes only its own marker");
+        check(History(store).redo().ok && marked(uid), "DF-E130: redo restores the device's marker");
+        OpRequest remove;
+        remove.opType = "device.remove";
+        remove.payload = {{"id", prepared.deviceId}};
+        check(OpJournal(store).commit(remove).ok && marked(uid), "DF-E130: marker outlives the last device");
+    }
+    constexpr auto echo = "org.adidaw.builtin.echo";
+    check(commitBuiltinInsert(store, prepareBuiltinInsert(store, echo, 1)).ok && !marked(echo),
+          "DF-E130: a range upgrade alone has no parameter version marker");
+#endif
+}
 void insertionAndHistory() {
     {
         Project project;auto& store=*project.store;auto& db=store.db();
@@ -977,6 +1004,9 @@ std::vector<float> reopenLanes(const char *uid, const std::map<int,double>& lane
         check(version.get<std::string>() == "2", "new insert records the new declaration version");
         if (legacy) version = "1";
         check(commitBuiltinInsert(store,prepared).ok, "insert the requested version for the lane test");
+        if (legacy)
+            check(db.execAndGet("SELECT count(*) FROM extensions WHERE key='parameter_version'").getInt() == 0,
+                  "DF-E130: no marker for a v1 ref");
         if (preMarker) // Auto Filter and Reverb v2 shipped before their essential markers.
             db.exec("DELETE FROM extensions WHERE key='parameter_version'");
         std::vector<float> samples;
@@ -1544,4 +1574,4 @@ void builtinInstrumentPlacement() {
           "SC-282: one Undo restores the original effect order");
 #endif
 }
-int main(){try{catalogueAndHost();paramsAndState();utilityVersions();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();structuralExclusiveArm();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{catalogueAndHost();paramsAndState();utilityVersions();parameterMarkers();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();structuralExclusiveArm();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

@@ -129,19 +129,23 @@ Payload referenceRow(SQLite::Database& db,const Payload& values) {
     return *detail::captureRow(scratch,"plugin_refs","id",integer(values.at("id")));
 }
 // ADR-0287: the marker follows the ref, including replay and the inverse, not the device count.
-bool utilityV2(SQLite::Database& db, std::int64_t id) {
-    SQLite::Statement ref(db, "SELECT 1 FROM plugin_refs WHERE id=? AND format='internal' "
-                              "AND uid='org.adidaw.builtin.utility' AND version='2'");
+const BuiltinInfo* versionedRef(SQLite::Database& db, std::int64_t id) {
+    SQLite::Statement ref(db, "SELECT uid FROM plugin_refs WHERE id=? AND format='internal' AND version='2'");
     ref.bind(1, id);
-    return ref.executeStep();
+    if (!ref.executeStep()) return nullptr;
+    const auto* info = findBuiltin(ref.getColumn(0).getString());
+    return info && info->parameterVersion == "2" ? info : nullptr;
 }
 bool registerApply(OpContext& context,const Payload& payload,std::string& error) {
     try {
         if(integer(payload.at("row").at("id"))!=integer(payload.at("id")))throw std::runtime_error("plug-in reference identity differs");
         detail::restoreRow(context.db,"plugin_refs",payload.at("row"));
-        if (utilityV2(context.db, integer(payload.at("id"))))
-            context.db.exec("INSERT OR IGNORE INTO extensions(ns,key,criticality) "
-                            "VALUES('org.adidaw.builtin.utility','parameter_version','essential')");
+        if (const auto* info = versionedRef(context.db, integer(payload.at("id")))) {
+            SQLite::Statement mark(context.db, "INSERT OR IGNORE INTO extensions(ns,key,criticality) "
+                                               "VALUES(?,'parameter_version','essential')");
+            mark.bind(1, std::string(info->uid));
+            mark.exec();
+        }
         return true;
     } catch(const std::exception& exception){error=exception.what();return false;}
 }
@@ -151,12 +155,15 @@ bool registerInverse(OpContext&,const Payload& payload,Payload& inverse,std::str
 bool unregisterApply(OpContext& context,const Payload& payload,std::string& error) {
     try {
         const auto id = integer(payload.at("id"));
-        const bool removeMarker = utilityV2(context.db, id);
+        const auto* info = versionedRef(context.db, id);
         SQLite::Statement erase(context.db,"DELETE FROM plugin_refs WHERE id=?");erase.bind(1,id);
         if(erase.exec()!=1)throw std::runtime_error("plug-in reference is missing");
-        if (removeMarker)
-            context.db.exec("DELETE FROM extensions WHERE ns='org.adidaw.builtin.utility' "
-                            "AND key='parameter_version' AND scope_kind='project' AND scope_id IS NULL");
+        if (info) {
+            SQLite::Statement unmark(context.db, "DELETE FROM extensions WHERE ns=? AND key='parameter_version' "
+                                                  "AND scope_kind='project' AND scope_id IS NULL");
+            unmark.bind(1, std::string(info->uid));
+            unmark.exec();
+        }
         return true;
     } catch(const std::exception& exception){error=exception.what();return false;}
 }

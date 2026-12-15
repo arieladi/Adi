@@ -1081,6 +1081,26 @@ void testOpenSafetyHardening() {
     check(!Store::openForHeadlessApply(utility, err) && err == StoreError::SchemaTooNew,
           "headless apply refuses the unknown sibling marker");
 
+    const auto versioned = s / "parameter-markers.adi";
+    fs::copy_file(base, versioned);
+    {
+        SQLite::Database raw(versioned.string(), SQLite::OPEN_READWRITE);
+        raw.exec("INSERT INTO extensions(ns,key,criticality) VALUES"
+                 "('org.adidaw.builtin.auto-filter','parameter_version','essential'),"
+                 "('org.adidaw.builtin.reverb','parameter_version','essential')");
+    }
+    {
+        auto song = Store::open(versioned, err);
+        check(song && !song->readOnly() && song->essentialExtensionProblem().empty(),
+              "DF-E130: Auto Filter and Reverb parameter markers are understood");
+    }
+    {
+        SQLite::Database raw(versioned.string(), SQLite::OPEN_READWRITE);
+        raw.exec("INSERT INTO extensions(ns,key,criticality) VALUES('org.adidaw.builtin.echo','parameter_version','essential')");
+    }
+    check(!Store::openForHeadlessApply(versioned, err) && err == StoreError::SchemaTooNew,
+          "DF-E130: an unversioned built-in's unknown marker still blocks apply");
+
     // Unsupported essential extension must be checked BEFORE any write (WAL or project_uuid).
     const auto extCurrent = s / "ext_current.adi";
     fs::copy_file(base, extCurrent);
