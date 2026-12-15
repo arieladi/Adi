@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-15 — `gemini/sc-auto-record` (`90182dec`, merged `origin/main` `eb316151`, Findings 1–3 fixed)
+
+- **For win:** `gemini/sc-auto-record` (`90182dec`) is pushed and ready for a second look (no PR opened, not merged).
+- **Merged `origin/main` (`eb316151`, includes PR #900) cleanly with zero conflicts, then fixed all three review findings (product `+89/-35`, test `+538/-0`):**
+  - **Finding 1 (SC-546 hold while stationary; product `+44/-17`):** `adi_daw/src/adi/ui/project_document.{hpp,cpp}` — added `movedSinceTick` and `AutomationPass::hold` so idle `advanceAutomationWrites()` ticks slide a single trailing hold anchor at `(clock.sample, held)` while smooth drags stay linear without staircase, and `AutomationPass::value` pulls back a same-sample hold anchor by 1 sample so hosted plug-in window (`nativeWrites_`), device strip (`parameterWrites_`), and mixer (`mixerWrites_`) moves after a pause never erase the hold. Test: `recordedAutomationHoldsWhileStationary` (`adi_daw/tests/test_ui_document.cpp`, failed on `7093f18f`, passes after fix).
+  - **Finding 2 (SC-549 UI mixer drag after Session clip launch; product `+3/-1`):** `adi_daw/src/adi/engine/gesture_preview.cpp` — call `owner->applyLaunchedClipAutomationOverrides(false)` before `manualOverrides(...)` in both `adopt()` and `promote()`; when `cleared` is true in `promote()`, fall through to `adopt()`/`clear(token)` so re-enabled lanes take effect immediately. Test: `mixerDragAfterSessionLaunchKeepsOverride` (`adi_daw/tests/test_ui_document.cpp`, failed on `7093f18f`, passes after fix).
+  - **Finding 3 (SC-549 >256-track launch & overflow fallback; product `+42/-17`):** `adi_daw/src/adi/engine/launcher.{hpp,cpp}`, `session.{hpp,cpp}` — replaced fixed 256-entry stack array with owner-constructor heap-allocated lock-free ring sized `max(256, maximumTracks * 4)` (`4096` for `kMaximumStoredLaunchTracks = 1024`, zero audio-thread allocation/locks/I/O, no Windows stack bloat); drained in 256-entry batches up to 32 rounds; tracked per-track `lastSeenLaunchRun_` (reset on `prepareLoad` and incarnation change) and latched `launchOverflowPending_` across `readLaunchStatus` contention so overflow recovery only emits tracks whose `run` serial advanced. Test: `largeSceneLaunchAndOverflowKeepUnlaunchedOverrides` (`adi_daw/tests/test_session_launch_persisted.cpp`, failed on `7093f18f`, passes with `0` callback allocs / `0` callback file I/O).
+- **Verification (`-DADI_WERROR=ON`, GCC 13 + Clang 18 ASan/UBSan):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); public-repo hygiene clean; GCC `-Wshadow` (`0` hits in diff across all 11 modified files), Clang `-Wshadow-all` (`0` hits in diff across all 6 newly modified `.cpp` files), and MSVC C4458 member-name check clean.
+  - GCC 13 (`adi_daw/build-ui`, Xvfb): `37/37` engine and UI suites + `adi_app` PASS (`229.04 s`; `adi_ui_document_tests` `1555` checks / `0` failures, `adi_launcher_tests` `515` checks / `0` allocs, `adi_session_launch_persisted_tests` `0` callback allocs).
+  - Clang 18 ASan/UBSan (`adi_daw/build-sanitize`): `6/6` touched headless suites PASS (`89.13 s`: `adi_launcher_tests`, `adi_session_launch_persisted_tests`, `adi_automation_recording_tests`, `adi_automation_write_policy_tests`, `adi_settings_tests`, `adi_ui_document_tests`).
+
+---
+
 ## 2026-12-15 — Pre-landing reviews: `gemini/df-e121` (`f939fe74`, second look), `codex/device-cards` (`10d67c3fd`, Auto Filter second look), `claude/sc-auto-lanes` (`19bd5324d`)
 
 Verification build environment (Linux x86_64):
