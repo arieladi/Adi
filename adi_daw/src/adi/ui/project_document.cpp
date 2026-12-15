@@ -2497,7 +2497,10 @@ PreparedBuiltinInsert prepareDeviceDrop(Store &store, bool midi, const Recording
             read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
         const auto snapshot = engine::SnapshotBuilder::fromStore(store, {}, false);
         const auto track = RowIds(db).next("tracks");
-        auto edit = insertTrack(snapshot->tracks, 0, midi, defaults, track);
+        std::optional<RecordingDefaults> forSong;
+        if (defaults != nullptr)
+            forSong = recordingDefaultsFor(store, *defaults);
+        auto edit = insertTrack(snapshot->tracks, 0, midi, forSong ? &*forSong : nullptr, track);
         return prepare(track, edit.ops);
     } catch (const std::exception &error) {
         PreparedBuiltinInsert refused;
@@ -3483,9 +3486,10 @@ ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
     }
     auto index = static_cast<std::int64_t>(current->tracks.size());
     RowIds rows(store_->db());
+    const auto forSong = recordingDefaultsFor(*store_, defaults);
     const auto addTrack = [&] {
         const auto id = rows.next("tracks");
-        audio_drop_detail::appendAudioTrack(job.batch.createTracks, id, index++, &defaults, "Import Audio");
+        audio_drop_detail::appendAudioTrack(job.batch.createTracks, id, index++, &forSong, "Import Audio");
         return id;
     };
     const auto first = track == 0 ? addTrack() : track;

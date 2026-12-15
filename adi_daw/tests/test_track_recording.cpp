@@ -82,6 +82,11 @@ void rootDefaults() {
     const auto invalid=directory.path()/"invalid.adi";
     check(!Store::createNewProject(invalid,error,"bad choice",true) && !std::filesystem::exists(invalid),
         "invalid New recording defaults create no partial file");
+    // SC-562: while 1.32 is staged New has no triplet table, so a triplet default records on its straight base (ADR-0286 d7).
+    const auto triplets=Store::createNewProject(directory.path()/"triplets.adi",error,"1/16T",true);
+    check(triplets && readTrackRecordingOptions(*triplets).size()==4 && readTrackRecordingOptions(*triplets).at(5).recordEnabled &&
+        readTrackRecordingOptions(*triplets).at(5).recordGrid=="1/16" && !hasRecordQuantizeTripletStorage(*triplets),
+        "New with a 1/16T default records its four tracks on straight 1/16 while 1.32 is staged");
 }
 void inheritedDefaultsAndLegacy() {
     Project project;auto& store=*project.store;
@@ -194,6 +199,35 @@ void tripletFollowsTrack(Store& store) {
     check(set(store,"track.restoreRecording",{{"id",1}}).ok && optionRows(store)==1 && tripletRow(store,1).empty(),"restoreRecording without a row removes the triplet row with the options row");
     check(History(store).undo().ok && tripletRow(store,1)=="1/8T","Undo of the restore brings the triplet row back");
 }
+// SC-562 (ADR-0286 d5): the Settings default carries triplets; a song without the staged table takes its straight base (d7).
+void tripletDefaults() {
+    const auto emits=[](std::string_view choice,const char* grid,const char* triplets) {
+        std::vector<OpRequest> requests;try{requests=trackRecordingDefaults(3,choice,true);}catch(const std::exception&){return false;}
+        const auto& payload=requests.front().payload;
+        return payload.at("on").get<bool>() && payload.value("grid","")==grid && payload.value("triplets","")==triplets;
+    };
+    check(emits("1/8+1/8T","1/8","with"),"trackRecordingDefaults(\"1/8+1/8T\") emits grid 1/8 plus triplets 'with'");
+    check(emits("1/8T","1/8","only") && emits("1/16T","1/16","only") && emits("1/16+1/16T","1/16","with") && emits("1/32","1/32",""),
+        "each triplet default emits its straight base plus triplets; a straight default emits the grid alone");
+    Project project;auto& store=*project.store;
+    check(recordQuantizeDefaultFor(store,"1/8+1/8T")=="1/8" && recordQuantizeDefaultFor(store,"1/16T")=="1/16" &&
+        recordQuantizeDefaultFor(store,"1/32")=="1/32" && recordQuantizeDefaultFor(store,"off")=="off",
+        "a song without the staged table takes a triplet default's straight base");
+    const auto insert=[&](std::int64_t id,std::string_view choice) {
+        auto requests=trackRecordingDefaults(id,recordQuantizeDefaultFor(store,choice),true);
+        OpRequest create;create.opType="track.create";create.payload={{"id",id},{"kind","midi"},{"name","New"}};requests.insert(requests.begin(),create);
+        return OpJournal(store).commit(requests).ok;
+    };
+    check(insert(3,"1/16T") && recordQuantizeChoice(readTrackRecordingOptions(store).at(3))=="1/16",
+        "a new track with a 1/16T default commits on straight 1/16 in a song without the staged table");
+    std::ifstream schema(ADI_RECORD_QUANTIZE_SCHEMA,std::ios::binary);check(static_cast<bool>(schema),"open staged record quantize schema");if(!schema)return;
+    store.db().exec(std::string{std::istreambuf_iterator<char>(schema),std::istreambuf_iterator<char>()});
+    check(recordQuantizeDefaultFor(store,"1/16T")=="1/16T" && insert(4,"1/16T") &&
+        recordQuantizeChoice(readTrackRecordingOptions(store).at(4))=="1/16T" && tripletRow(store,4)=="1/16T",
+        "with the staged table a new track takes a 1/16T default whole");
+    check(History(store).undo().ok && store.db().execAndGet("SELECT count(*) FROM track_record_quantize_triplets").getInt()==0,
+        "one Undo removes the new track with its triplet row");
+}
 void tripletChoices() {
     Project project;auto& store=*project.store;
     const auto before=OpJournal(store).count();
@@ -207,4 +241,4 @@ void tripletChoices() {
     tripletFollowsTrack(store);
 }
 }
-int main(){try{historyAndSharing();rootDefaults();inheritedDefaultsAndLegacy();tripletChoices();}catch(const std::exception& exception){check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{historyAndSharing();rootDefaults();inheritedDefaultsAndLegacy();tripletChoices();tripletDefaults();}catch(const std::exception& exception){check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

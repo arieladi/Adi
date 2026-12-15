@@ -298,6 +298,23 @@ void testRulings() {
               dflt("midi.insertResetAfterRecord") == true && dflt("transport.stopAtProjectEnd") == false &&
               dflt("editing.bounceReplaces") == "ask" && dflt("editing.importOptions") == "ask",
           "the defaults the rulings confirmed are as ruled");
+
+    // SC-562 (ADR-0286 d1, d5): Live's nine Record Quantization choices, in Live's order; still 1/16.
+    const auto* recordQuantize = find("record.quantize");
+    check(recordQuantize &&
+              recordQuantize->choices == std::vector<Value>{"off", "1/4", "1/8", "1/8T", "1/8+1/8T", "1/16",
+                                                            "1/16T", "1/16+1/16T", "1/32"} &&
+              recordQuantize->defaultValue == "1/16",
+          "record.quantize offers Live's nine choices in Live's order, default 1/16");
+    adi::test::TempDirectory temp("settings", "record_quantize");
+    AppSettings s(appdata::App::Daw, temp.path() / "settings.json");
+    Preset triplets;
+    triplets.name = "Triplets";
+    triplets.pages = {"Record, Warp & Launch"};
+    triplets.values["record.quantize"] = "1/8T";
+    const auto applied = applyPreset(s, triplets, kUser);
+    check(applied.applied == 1 && applied.skipped.empty() && s.get("record.quantize") == "1/8T",
+          "a preset carrying record.quantize 1/8T applies");
 }
 
 // --- the M0 records: R-e's registry rows (docs/PLAN.md M0 and 6.2) -------------------------

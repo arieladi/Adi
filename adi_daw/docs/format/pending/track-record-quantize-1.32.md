@@ -34,9 +34,14 @@ The degrade has these limits (ADR-0286 d8):
 - (d) An older build can never make a triplet track straight. Only deleting
   the track clears the row.
 
+While 1.32 is staged, no song has the table, so a triplet Settings default
+gives New and every new track its straight base (`recordQuantizeDefaultFor`),
+as an older build records it. New seeds no triplet row.
+
 To activate, fold the DDL into `schema.sql` after the reserved predecessors.
 Freeze the actual predecessor, enable the guarded step in
 `Store::migrationSteps`, and update the schema minor, `SPEC.md` §11.1 and the
 schema validator version together. Move these rules and limits into SPEC
 §11.1. Add the table to the text projection coverage manifest when the
-native schema includes it. [Reservations](../../../collab/RESERVATIONS.md)
+native schema includes it. Make `Store::createNewProject` seed the triplet
+rows for its four tracks from a triplet default. [Reservations](../../../collab/RESERVATIONS.md)

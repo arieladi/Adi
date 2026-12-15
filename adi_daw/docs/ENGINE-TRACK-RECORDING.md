@@ -21,7 +21,11 @@ When adding a track, append trackRecordingDefaults(newId, recordChoice,
 keepMonitoringLatency) to the same batch as track.create. Read recordChoice
 from the app's record.quantize and keepMonitoringLatency from its
 audio.keepMonitoringLatency before building the batch; the helper captures
-those explicit values. The handler never reads app preferences on replay.
+those explicit values. record.quantize offers Live's nine choices (ADR-0286
+d1); a triplet choice gives its straight grid plus `triplets` "only" or "with".
+While minor 1.32 is staged, pass the choice through
+recordQuantizeDefaultFor(store, choice) first: a song without the triplet
+table takes the straight grid, as an older build records it (d7). The handler never reads app preferences on replay.
 Kinds remain hints: an audio-kind track can still carry MIDI clips, so the
 policy ops accept every existing track rather than infer capability from its
 icon. For New, Store::createNewProject(path,error,recordChoice,keepMonitoringLatency)

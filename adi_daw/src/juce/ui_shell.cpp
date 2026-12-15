@@ -4686,8 +4686,9 @@ bool AdiRootComponent::insertTrack(bool midi, std::optional<std::int64_t> after)
         return fail("Inserting a track needs an open project.");
     // The new id from one `RowIds` (DF-E16): past every track and every id a remark still holds.
     RowIds ids(submitter_.store().db());
+    const auto forSong = recordingDefaultsFor(submitter_.store(), commands_.recordingDefaults());
     auto edit = ::adi::ui::insertTrack(current->tracks, after.value_or(arrangement.geometry.selection.track), midi,
-                                       &commands_.recordingDefaults(), ids.next("tracks"));
+                                       &forSong, ids.next("tracks"));
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     // Its own colour in the same step (ADR-0211 d2): the others keep theirs.
@@ -4883,8 +4884,9 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         auto tracks = current->tracks;
         auto insertAfter = track;
         std::size_t fileIndex = 0;
+        const auto forSong = recordingDefaultsFor(store, commands_.recordingDefaults());
         auto newTrack = [&]() {
-            auto made = ::adi::ui::insertTrack(tracks, insertAfter, true, &commands_.recordingDefaults(), trackIds.next("tracks"));
+            auto made = ::adi::ui::insertTrack(tracks, insertAfter, true, &forSong, trackIds.next("tracks"));
             for (auto &request : made.ops) {
                 if (request.opType == "track.create") {
                     const auto &fileName = files[fileIndex].second;
@@ -5320,8 +5322,9 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
     for (auto &file : dropped)
         if (const auto original = duplicateMedia.find(file.import.mediaId); original != duplicateMedia.end())
             file.import.mediaId = original->second;
+    const auto forSong = recordingDefaultsFor(submitter_.store(), commands_.recordingDefaults());
     auto edit = adi::ui::dropAudio(*view_.current(), track, pos, std::move(dropped), separate,
-                                   &commands_.recordingDefaults(), &submitter_.store(), editRate());
+                                   &forSong, &submitter_.store(), editRate());
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     if (track != 0) {

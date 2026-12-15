@@ -39,6 +39,9 @@ struct TrackRecordingOptions {
 [[nodiscard]] bool hasRecordQuantizeTripletStorage(const Store&);
 // The effective Rec-Q choice: "off", a triplet token or the straight grid.
 [[nodiscard]] std::string recordQuantizeChoice(const TrackRecordingOptions&);
+// SC-562: the Settings default a new track in this song takes. While 1.32 is staged a song has no
+// triplet table, so a triplet default gives its straight base, as an older build records it (ADR-0286 d7).
+[[nodiscard]] std::string recordQuantizeDefaultFor(const Store&,std::string_view recordChoice);
 // Explicit registry values captured by the caller into the new-track batch.
 // No ambient settings read takes place when an op is replayed.
 [[nodiscard]] std::vector<OpRequest> trackRecordingDefaults(std::int64_t track,

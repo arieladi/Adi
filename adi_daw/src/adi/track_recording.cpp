@@ -16,6 +16,13 @@ constexpr const char* table="track_recording_options";
 constexpr const char* tripletTable="track_record_quantize_triplets";
 constexpr std::string_view manualArmPrefix = "record.trackArm.";
 bool gridValid(std::string_view grid){return trackRecordingGridTicks(grid) != 0;}
+// SC-562: a triplet Settings default is its straight base plus `triplets` (ADR-0286 d5).
+struct TripletDefault{std::string_view token,grid,triplets;};
+constexpr std::array<TripletDefault,4> tripletDefaults{{{"1/8T","1/8","only"},{"1/8+1/8T","1/8","with"},{"1/16T","1/16","only"},{"1/16+1/16T","1/16","with"}}};
+const TripletDefault* tripletDefault(std::string_view choice) {
+    const auto found=std::ranges::find(tripletDefaults,choice,&TripletDefault::token);
+    return found==tripletDefaults.end()?nullptr:&*found;
+}
 std::int64_t trackId(const Payload& payload){return detail::signedInteger(payload.at("id"));}
 void ensureTrack(SQLite::Database& db,std::int64_t id) {
     SQLite::Statement found(db,"SELECT 1 FROM tracks WHERE id=?");found.bind(1,id);
@@ -281,11 +288,17 @@ std::string recordQuantizeChoice(const TrackRecordingOptions& options) {
     if(!options.recordEnabled)return "off";
     return options.recordTriplets.empty()?options.recordGrid:options.recordTriplets;
 }
+std::string recordQuantizeDefaultFor(const Store& store,std::string_view choice) {
+    const auto* triplet=tripletDefault(choice);
+    return std::string(triplet&&!hasRecordQuantizeTripletStorage(store)?triplet->grid:choice);
+}
 std::vector<OpRequest> trackRecordingDefaults(std::int64_t id,std::string_view choice,bool keep) {
-    if(choice!="off"&&!gridValid(choice))throw std::runtime_error("unknown record quantize default");
+    const auto* triplet=tripletDefault(choice);
+    if(choice!="off"&&!triplet&&!gridValid(choice))throw std::runtime_error("unknown record quantize default");
     std::vector<OpRequest> requests;
     OpRequest record;record.opType="track.setRecordQuantize";record.payload={{"id",id},{"on",choice!="off"}};
-    if(choice!="off")record.payload["grid"]=choice;
+    if(choice!="off")record.payload["grid"]=triplet?triplet->grid:choice;
+    if(triplet)record.payload["triplets"]=triplet->triplets;
     record.label="Add track";record.targetKind="track";record.targetId=id;requests.push_back(std::move(record));
     OpRequest monitor;monitor.opType="track.setKeepMonitoringLatency";monitor.payload={{"id",id},{"on",keep}};
     monitor.label="Add track";monitor.targetKind="track";monitor.targetId=id;requests.push_back(std::move(monitor));return requests;

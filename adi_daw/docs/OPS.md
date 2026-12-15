@@ -503,7 +503,9 @@ whose base differs from record_grid is ignored. `triplets` "only" or "with"
 requires staged minor 1.32. Snapshot TrackNode.recording exposes every field. A caller's
 new-track batch appends trackRecordingDefaults(id, record.quantize choice,
 keepMonitoringLatency) with values already read from settings; replay never
-reads app preferences. The recording writer and live Play-Q scheduling are
+reads app preferences. A triplet choice ("1/8T", "1/8+1/8T", "1/16T",
+"1/16+1/16T") appends its straight grid plus `triplets`; while 1.32 is staged
+recordQuantizeDefaultFor gives a song without the table the straight grid. The recording writer and live Play-Q scheduling are
 separate work, not claimed implemented by these policy ops.
 
 `track.setKind {id, kind}` turns an empty audio track into a MIDI track, or an

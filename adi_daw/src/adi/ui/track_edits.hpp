@@ -332,6 +332,11 @@ struct RecordingDefaults {
     std::string quantize = "1/16";
     bool keepMonitoringLatency = true;
 };
+// SC-562: the defaults as this song can take them (recordQuantizeDefaultFor).
+inline RecordingDefaults recordingDefaultsFor(const Store &store, RecordingDefaults defaults) {
+    defaults.quantize = recordQuantizeDefaultFor(store, defaults.quantize);
+    return defaults;
+}
 inline std::vector<OpRequest> recordingDefaultOps(std::int64_t track, const RecordingDefaults &defaults, const char *label) {
     auto ops = trackRecordingDefaults(track, defaults.quantize, defaults.keepMonitoringLatency);
     for (auto &o : ops)

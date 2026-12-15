@@ -9630,6 +9630,28 @@ int main(int argc, char **argv) {
         }
     }
     {
+        // SC-562 (ADR-0286 d7): while 1.32 is staged a song has no triplet table, so a triplet default
+        // gives New and a new track its straight base instead of a refused step.
+        const ui::RecordingDefaults triplets{"1/16T", true};
+        auto fresh = ui::ProjectDocument::open(temp.path() / "triplets.adi", true, {}, error, &triplets);
+        check(fresh != nullptr && readTrackRecordingOptions(fresh->store()).at(2).recordGrid == "1/16",
+              "New with a 1/16T default records on straight 1/16 while 1.32 is staged");
+        if (fresh)
+            fresh->release();
+        auto plain = ui::ProjectDocument::open(temp.path() / "drop-triplets.adi", true, {}, error);
+        check(plain != nullptr, "a new project to drop a device into");
+        if (plain) {
+            const ui::RecordingDefaults eighth{"1/8+1/8T", true};
+            const bool added = plain->insertBuiltin("org.adidaw.builtin.oneshot", 0, {}, &eighth);
+            const auto selected = plain->sessionState().selection().track;
+            const auto options = readTrackRecordingOptions(plain->store());
+            check(added && options.contains(selected) && options.at(selected).recordGrid == "1/8" &&
+                      options.at(selected).recordEnabled,
+                  "a device dropped with a 1/8+1/8T default makes its track on straight 1/8 while 1.32 is staged");
+            plain->release();
+        }
+    }
+    {
         // Save As (Live 12 manual 5.4.1, 41.3; ADR-0203 d6; N3): the project carries on in the new
         // file, its history with it, and the old file keeps what it had. No audio media here:
         // relocating media is what fails on macOS, and this suite runs there.

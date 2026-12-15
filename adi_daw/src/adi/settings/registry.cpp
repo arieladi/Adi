@@ -949,7 +949,7 @@ std::vector<Setting> build() {
     r.push_back(choice("record.quantize", "Record, Warp & Launch", "Record quantize",
                        "The quantize new recordings get, inherited by new tracks "
                        "(ADR-0132 d8).",
-                       {"off", "1/4", "1/8", "1/16", "1/32"}, "1/16"));
+                       {"off", "1/4", "1/8", "1/8T", "1/8+1/8T", "1/16", "1/16T", "1/16+1/16T", "1/32"}, "1/16"));
     r.push_back(ranged("record.retrospectiveSeconds", Type::Int, "Record, Warp & Launch",
                        "Retrospective capture length",
                        "Seconds of armed or monitored input kept for Capture (ADR-0132 d9).",
