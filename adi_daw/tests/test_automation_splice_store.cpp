@@ -857,6 +857,21 @@ void rangeTransforms(const std::filesystem::path &directory) {
           close(value(pulledProgram,4*quarter),value(originalProgram,5*quarter)),
           "a pulling stretch moves every later knot a quarter earlier and leaves none where the envelope ended");
     check(History(*store).undo().ok && rows(*store)==before,"one Undo restores complete old rows after a pull");
+
+    // A real step at the end must keep both sides, even after repeated pushes.
+    auto stepped=project(directory/"push-step.adi");
+    stepped->db().exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1,0,120,0)");
+    auto step=old;
+    step.push_back(point(6*quarter,0.75,1,5));
+    stream(*stepped,step);
+    for(const auto end:{7*quarter,8*quarter}) {
+        const auto prepared=edit::prepareAutomationTransform(*stepped,2,push,rate);
+        check(prepared.ok && OpJournal(*stepped).commit(prepared.requests).ok,"push the final step a quarter later");
+        std::vector<double> values;
+        for(const auto &k:decoded(*stepped,0))
+            if(k.point.time==end)values.push_back(k.point.value);
+        check(values==std::vector<double>{0.25,0.75},"each push keeps exactly the two sides of the final step");
+    }
 }
 // SPEC §6.3.3: a Volume lane plays a segment from a knot at silence (-150 dB)
 // up from its -70 dB floor. Stretch and Skew must fit their curve slices to

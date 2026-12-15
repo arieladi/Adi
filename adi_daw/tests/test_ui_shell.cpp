@@ -39793,8 +39793,8 @@ void automationShiftStretch(AppCommands &commands, const std::filesystem::path &
     check(select(), "a time selection over bars 1 to 2");
     stretchTo(5 * bar / 2, shifted);
     const auto pushed = readPoints();
-    // The splice's guard may sit on a knot at the same value; what counts is that every knot is at one of the
-    // three places, all three are there, and nothing is split in between.
+    check(std::ranges::count(pushed, 7 * bar / 2, &engine::AutomationPointNode::time) == 1,
+          "SC-552: the pushed end is a single editable breakpoint");
     const auto onlyAt = [&](const engine::AutomationPointNode &node) {
         return knotAt({node}, bar, -.5) || knotAt({node}, 5 * bar / 2, .5) || knotAt({node}, 7 * bar / 2, .25);
     };
