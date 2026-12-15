@@ -1516,6 +1516,13 @@ bool ProjectDocument::setDelayCompensation(bool on) {
     error_ = session_.error().empty() ? std::string("The session could not change Delay Compensation.") : session_.error();
     return false;
 }
+bool ProjectDocument::overrideAutomationLane(std::int64_t laneId) {
+    if (refuseDuringExport()) return false;
+    const bool ok = session_.overrideAutomationLane(laneId);
+    followOverrides();
+    error_ = ok ? std::string{} : (session_.error().empty() ? "That automation lane is unavailable." : session_.error());
+    return ok;
+}
 bool ProjectDocument::reenableAutomation(std::int64_t laneId) {
     if (refuseDuringExport()) return false;
     const bool ok = session_.reenableAutomation(laneId);

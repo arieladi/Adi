@@ -289,6 +289,8 @@ public:
     /// One lane only: the parameter's context menu in Live. False if that lane
     /// was not overridden.
     bool reenableAutomation(std::int64_t laneId);
+    /// Follow the saved manual value even when a reset needs no stored edit.
+    bool overrideAutomationLane(std::int64_t laneId);
     /// Message thread: a live UI value overrides its device lane before the
     /// gesture commits, so playback cannot fight the drag. No op/history row;
     /// reenableAutomation resumes it. True for an absent/already-overridden
@@ -938,6 +940,7 @@ private:
     /// Binds the strips, the summing groups, the devices and the cue monitor
     /// to the automation the owner currently holds.
     void bindOwnerNodes();
+    bool hasAutomationLane(std::int64_t laneId) const;
     std::set<std::int64_t> overridden_;   ///< ADR-0162: lane ids
     std::set<std::int64_t> writingAutomation_;
     bool automationArmed_ = true, automationRecording_ = false;

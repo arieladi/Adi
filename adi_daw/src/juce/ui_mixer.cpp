@@ -2259,14 +2259,37 @@ void MixerStrip::enableAllSends() {
 }
 namespace {
 void addMixerAutomationItems(juce::PopupMenu &menu, AdiRootComponent &root, const AutomationTarget &target,
-                             std::int64_t track, std::function<void()> reset) {
+                             std::int64_t track) {
     if (menu.getNumItems() > 0)
         menu.addSeparator();
-    menu.addItem("Show Automation", [safe = juce::Component::SafePointer<AdiRootComponent>(&root), track, target] {
+    const auto safe = juce::Component::SafePointer<AdiRootComponent>(&root);
+    menu.addItem("Show Automation", [safe, track, target] {
         if (safe)
             safe->showAutomation(track, target);
     });
-    addControlAutomationItems(menu, root, track, target, std::move(reset));
+    addControlAutomationItems(menu, root, track, target, [safe, track, target] {
+        const auto current = safe ? safe->current() : nullptr;
+        if (!current || !current->findTrack(track)) return;
+        const auto *lane = laneOf(*current, target.ownerKind, target.ownerId, target.paramRef);
+        if (!lane) return;
+        // Session refresh overrides changed baselines. An unchanged default
+        // needs the same override without putting a redundant edit in Undo.
+        const bool send = target.ownerKind == "routing";
+        if (safe->automationCurrent(target) == (send ? kSendSilenceDb : 0.)) {
+            if (safe->overrideLane) safe->overrideLane(lane->id);
+        } else if (send) {
+            for (const auto &route : current->sends)
+                if (route && route->id == target.ownerId && route->sourceId == track) {
+                    safe->submitEdits(setSend(*current, track, route->destinationId, kSendFloorDb).ops);
+                    return;
+                }
+        } else if (target.paramRef == "mute")
+            safe->activateTrack(track, false);
+        else if (target.paramRef == "pan")
+            safe->submitEdit("mixer.setPan", {{"id", track}, {"pan", 0.}}, "Change \"Track Panning\"");
+        else
+            safe->submitEdit("mixer.setVolume", {{"id", track}, {"db", 0.}}, "Change Track Volume");
+    });
 }
 void showSendAutomation(AdiRootComponent &root, std::int64_t track, std::int64_t destination, bool newLane) {
     const auto current = root.current();
@@ -2339,11 +2362,7 @@ juce::PopupMenu MixerStrip::sendMenuItems(std::size_t index) {
         const auto destination = returns_[index];
         if (const auto *send = findSend(current->sends, track_, destination)) {
             const auto target = sendTarget(send->id, current->tracks, destination);
-            addMixerAutomationItems(m, panel_.root, target, id, [safe, id, index, destination] {
-                if (safe && safe->track_ == id && index < safe->sends_.size() && index < safe->returns_.size() &&
-                    safe->returns_[index] == destination)
-                    static_cast<ValueSlider &>(*safe->sends_[index]).resetValue();
-            });
+            addMixerAutomationItems(m, panel_.root, target, id);
         } else {
             m.addSeparator();
             for (const bool newLane : {false, true})
@@ -2397,12 +2416,7 @@ juce::PopupMenu MixerStrip::activatorMenuItems() {
     juce::PopupMenu m;
     const auto target = activatorTarget(track_);
     if (const auto current = panel_.root.current(); current && envelopeOf(*current, target).lane) {
-        const auto safe = SafePointer<AdiRootComponent>(&panel_.root);
-        addMixerAutomationItems(m, panel_.root, target, track_, [safe, id = track_] {
-            if (const auto snapshot = safe ? safe->current() : nullptr)
-                if (const auto *t = snapshot->findTrack(id); t && t->muted)
-                    safe->activateTrack(id, false);
-        });
+        addMixerAutomationItems(m, panel_.root, target, track_);
     } else
         panel_.root.addAutomationDeleteItem(m, target);
     return m;
@@ -2414,9 +2428,7 @@ juce::PopupMenu MixerStrip::panMenuItems() {
     // strip in the format and the mixer: the engine's (collab/window.md, N12).
     m.addItem(2, "Split Stereo Pan", false, false);
     if (const auto current = panel_.root.current(); current && current->findTrack(track_))
-        addMixerAutomationItems(m, panel_.root, panTarget(track_), track_, [safe = SafePointer<MixerStrip>(this), id = track_] {
-            if (safe && safe->track_ == id) safe->pan.resetValue();
-        });
+        addMixerAutomationItems(m, panel_.root, panTarget(track_), track_);
     return m;
 }
 void MixerStrip::panMenu() {
@@ -2425,9 +2437,7 @@ void MixerStrip::panMenu() {
 juce::PopupMenu MixerStrip::volumeMenuItems() {
     juce::PopupMenu m;
     if (const auto current = panel_.root.current(); current && current->findTrack(track_))
-        addMixerAutomationItems(m, panel_.root, volumeTarget(track_), track_, [safe = SafePointer<MixerStrip>(this), id = track_] {
-            if (safe && safe->track_ == id) safe->volume.resetValue();
-        });
+        addMixerAutomationItems(m, panel_.root, volumeTarget(track_), track_);
     return m;
 }
 void MixerStrip::volumeMenu() {

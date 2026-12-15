@@ -35630,6 +35630,73 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
               findSend(root.current()->sends, 4, destination),
           "SC-460: deleting Send automation leaves its routing row intact");
 }
+void mixerAutomationReset(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = openProjectWithReturns(dir / "automation-reset.adi", error);
+    check(doc != nullptr, "SC-555: open a mixer reset project");
+    if (!doc) return;
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(),
+                          doc->sessionState(), "automation-reset");
+    root.overrideLane = [&](std::int64_t laneId) { return doc->overrideAutomationLane(laneId); };
+    root.afterEdit = [&] { doc->synchronise(); };
+    root.setSize(1440, 900);
+    root.setAutomationMode(false);
+    const auto volume = volumeTarget(4), pan = panTarget(4), active = activatorTarget(4);
+    const auto send = sendTarget(5, "Send A");
+    check(root.addAutomationPoint(4, volume, 0, -18., true) && root.addAutomationPoint(4, pan, 0, .75, true) &&
+              root.addAutomationPoint(4, active, 0, 1., true) && root.addAutomationPoint(4, send, 0, -6., true),
+          "SC-555: automate four controls away from their saved defaults");
+    doc->prepare(48000, 64);
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    const auto play = [&] {
+        doc->process(io);
+        root.mark(DirtySet::All);
+        root.frame();
+    };
+    play();
+    MixerStrip *row = nullptr;
+    for (const auto &strip : root.mixer.strips())
+        if (strip->track() == 4 && strip->isVisible()) row = strip.get();
+    if (!row || row->sendKnobs().empty()) {
+        check(false, "SC-555: mixer row with Send A");
+        return;
+    }
+    check(row->volume.getValue() == -18. && row->pan.getValue() == .75 && row->sendKnobs()[0]->getValue() == -6.,
+          "SC-555: mixer follows the playing lanes before reset");
+    const auto reset = [&](juce::PopupMenu menu, const AutomationTarget &target, int edits = 0) {
+        const auto before = OpJournal(doc->store()).headSeq().value_or(0);
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+            const auto &item = it.getItem();
+            if (item.text != "Return to Default" || !item.action || !item.isEnabled) continue;
+            item.action();
+            play();
+            const auto *lane = envelopeOf(*root.current(), target).lane;
+            return lane && lane->overridden && doc->session().overriddenLanes().contains(lane->id) &&
+                   OpJournal(doc->store()).headSeq() == before + edits;
+        }
+        return false;
+    };
+    check(reset(row->volumeMenuItems(), volume) && row->volume.getValue() == 0.,
+          "SC-555: reset Volume overrides playback without writing 0 dB again");
+    check(reset(row->panMenuItems(), pan) && row->pan.getValue() == 0.,
+          "SC-555: reset Pan overrides playback without storing centre again");
+    check(reset(row->sendMenuItems(0), send) && row->sendKnobs()[0]->getValue() == kSendFloorDb,
+          "SC-555: reset Send overrides playback without storing silence again");
+    check(reset(row->activatorMenuItems(), active) && row->active.getToggleState(),
+          "SC-555: reset Track Activator overrides automated mute without storing On again");
+    check(root.submitEdit("mixer.setVolume", {{"id", 4}, {"db", -6.}}, "Set Volume") && doc->reenableAutomation(),
+          "SC-555: follow automation with a non-default saved fader");
+    play();
+    check(reset(row->volumeMenuItems(), volume, 1) && root.automationCurrent(volume) == 0. &&
+              root.command(AppCommands::Undo) && root.automationCurrent(volume) == -6.,
+          "SC-555: a changed saved value resets in exactly one undoable edit");
+}
+
 void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = openProjectWithReturns(dir / "mixer-automation.adi", error);
@@ -48787,6 +48854,7 @@ int main(int argc, char **argv) {
     trace("exportPreferences", [&] { exportPreferences(temp.path()); });
     trace("midiNoteMeter", [&] { midiNoteMeter(commands, temp.path()); });
     trace("mixerDragLive", [&] { mixerDragLive(commands, temp.path()); });
+    trace("mixerAutomationReset", [&] { mixerAutomationReset(commands, temp.path()); });
     trace("mixerShowsAutomation", [&] { mixerShowsAutomation(commands, temp.path()); });
     trace("mixerAutomationMenus", [&] { mixerAutomationMenus(commands, temp.path()); });
     trace("mixerViewFaderHandle", [&] { mixerViewFaderHandle(commands, temp.path()); });
