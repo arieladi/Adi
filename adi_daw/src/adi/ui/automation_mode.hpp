@@ -19,6 +19,7 @@
 #include "adi/ui/parameter_feed.hpp"
 #include "adi/ui/send_edits.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -200,18 +201,20 @@ inline std::vector<AutomationTarget> automationChoices(const engine::Snapshot &s
         out.push_back(activatorTarget(track));
     out.push_back(panTarget(track));
     out.push_back(volumeTarget(track));
-    // Each send by its return's letter and name, "A-Reverb", in the returns' order.
-    std::vector<const engine::TrackNode *> returns;
-    for (const auto &r : snapshot.tracks)
-        if (r && r->kind == "return")
-            returns.push_back(r.get());
-    for (std::size_t i = 0; i < returns.size(); ++i)
-        if (const auto *send = findSend(snapshot.sends, track, returns[i]->id)) {
-            const std::string letter(1, static_cast<char>('A' + i % 26));
-            auto name = returns[i]->name;
-            if (name.rfind(letter + " ", 0) == 0)
-                name.erase(0, 2);
-            out.push_back(sendTarget(send->id, letter + "-" + name));
+    // Each send by its return's letter and name, "A-Reverb", in the returns' order: the order, letters and
+    // names of the mixer's send labels (sendLevelLabel), so a group's return ("DA") moves no other (SC-547).
+    std::vector<std::int64_t> returns;
+    returnsInOrder(snapshot.tracks, returns);
+    for (const auto ret : returns)
+        if (const auto *send = findSend(snapshot.sends, track, ret)) {
+            std::array<char, 2> letters{};
+            const auto count = returnLetter(snapshot.tracks, ret, letters);
+            const std::string letter(letters.data(), count);
+            const auto *r = snapshot.findTrack(ret);
+            std::string_view name(r != nullptr ? std::string_view(r->name) : std::string_view());
+            if (name.starts_with(letter + " "))
+                name.remove_prefix(count + 1);
+            out.push_back(sendTarget(send->id, letter + "-" + (name.empty() ? "Return" : std::string(name))));
         }
     if (devices != nullptr) {
         for (const auto &d : *devices) {

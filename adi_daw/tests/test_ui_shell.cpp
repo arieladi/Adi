@@ -35363,6 +35363,97 @@ void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &di
           "re-enabled, they read the envelope again, the LED lit");
     document->release();
 }
+// SC-547: a send's lane is lettered and named as the mixer's send labels are (ADR-0247 d2): a return inside a
+// group keeps its group's letters ("DA") and A and B keep theirs, on a track in the group and on one outside
+// it, in the chooser and in a send's own lane.
+void automationSendLetters(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = openProjectWithReturns(dir / "automation-send-letters.adi", error);
+    check(document != nullptr, "a project with the returns A Reverb and B Delay");
+    if (!document)
+        return;
+    // 2 Audio's and 3 Audio's tracks into a group named Drums at the top; 4 stays outside.
+    std::vector<OpRequest> grouping;
+    const auto op = [&grouping](const char *type, Payload payload) {
+        OpRequest r;
+        r.opType = type;
+        r.payload = std::move(payload);
+        r.label = "Group Tracks";
+        grouping.push_back(std::move(r));
+    };
+    op("track.create", {{"id", 40}, {"kind", "group"}, {"name", "Drums"}, {"index", 0}});
+    op("track.setParent", {{"id", 3}, {"parent", 40}});
+    op("track.setParent", {{"id", 4}, {"parent", 40}});
+    check(document->ops().submit(std::move(grouping)).ok && document->synchronise(), "Drums holds two tracks");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "send-letters");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 1600); // every row in sight, so every strip is realised
+    root.frame();
+    root.frame();
+    check(root.insertReturnTrack(40) && document->synchronise(), "Insert Return Track in Group on Drums");
+    root.frame();
+    root.frame();
+    std::int64_t grouped = 0;
+    for (const auto &t : root.reader().tracks())
+        if (t->kind == "return" && t->parent == 40)
+            grouped = t->id;
+    // Track 4, in Drums, raises its send to the group's return, which gives that send its row.
+    for (const auto &s : root.mixer.strips())
+        if (s->track() == 4)
+            for (std::size_t i = 0; i < s->sendKnobs().size(); ++i)
+                if (s->sendsTo(i) == grouped)
+                    s->sendKnobs()[i]->setValue(-20, juce::sendNotificationSync);
+    document->synchronise();
+    root.frame();
+    check(grouped != 0 && findSend(root.current()->sends, 4, grouped) != nullptr,
+          "a return inside Drums, and a send row to it from a track in Drums");
+    // Each send in a track's chooser: its return and the name it shows.
+    const auto sendChoices = [&root](std::int64_t track) {
+        std::vector<std::pair<std::int64_t, std::string>> out;
+        const auto snapshot = root.current();
+        for (const auto &choice : root.automationChoices(track))
+            if (choice.ownerKind == "routing")
+                for (const auto &s : snapshot->sends)
+                    if (s && s->id == choice.ownerId)
+                        out.emplace_back(s->destinationId, choice.paramName);
+        return out;
+    };
+    // The mixer's own label for that return's send knob, Change "A-Reverb".
+    const auto asMixer = [&root](const std::vector<std::pair<std::int64_t, std::string>> &sends) {
+        const auto snapshot = root.current();
+        return std::all_of(sends.begin(), sends.end(), [&](const auto &send) {
+            return sendLevelLabel(snapshot->tracks, send.first) == "Change \"" + send.second + "\"";
+        });
+    };
+    const auto inside = sendChoices(4), outside = sendChoices(5);
+    check(inside.size() == 3 && inside[0].second == "A-Reverb" && inside[1].second == "B-Delay" &&
+              inside[2].first == grouped && inside[2].second == "DA-Return" && asMixer(inside),
+          "SC-547: a track in Drums offers A-Reverb, B-Delay, then DA-Return, as the mixer letters its sends");
+    check(outside.size() == 2 && outside[0].second == "A-Reverb" && outside[1].second == "B-Delay" && asMixer(outside),
+          "SC-547: a track outside Drums still offers A-Reverb and B-Delay, as the mixer letters its sends");
+    // A send's own lane, on each track: named as the chooser and the mixer name it.
+    const auto extraName = [&root](std::int64_t track, std::int64_t send) {
+        for (const auto &lane : root.additionalAutomationLanes(track))
+            if (lane.target.ownerKind == "routing" && lane.target.ownerId == send)
+                return lane.target.paramName;
+        return std::string();
+    };
+    const auto sendId = [&root](std::int64_t track, std::int64_t ret) {
+        const auto *s = findSend(root.current()->sends, track, ret);
+        return s != nullptr ? s->id : std::int64_t{0};
+    };
+    const auto addLane = [&](std::int64_t track, std::int64_t ret) {
+        const auto id = sendId(track, ret);
+        return id != 0 && root.addAutomationLane(track, sendTarget(id, "Send")) && document->synchronise();
+    };
+    check(addLane(4, 6) && addLane(4, grouped) && addLane(5, 7), "own lanes for A and DA on track 4, for B on track 5");
+    root.frame();
+    check(extraName(4, sendId(4, 6)) == "A-Reverb" && extraName(4, sendId(4, grouped)) == "DA-Return" &&
+              extraName(5, sendId(5, 7)) == "B-Delay",
+          "SC-547: a send's own lane is lettered and named as the mixer's send labels, in Drums and outside it");
+    document->release();
+}
 // Walk-A A22: a Mixer View fader is grabbed by its ◁ wherever it is drawn, at 0 dB (every new track's) and at
 // +6 dB (the top of its travel), as Live's: the press goes through the window's own dispatch to the fader.
 void mixerViewFaderHandle(AppCommands &commands, const std::filesystem::path &dir) {
@@ -48925,6 +49016,7 @@ int main(int argc, char **argv) {
     trace("midiNoteMeter", [&] { midiNoteMeter(commands, temp.path()); });
     trace("mixerDragLive", [&] { mixerDragLive(commands, temp.path()); });
     trace("mixerShowsAutomation", [&] { mixerShowsAutomation(commands, temp.path()); });
+    trace("automationSendLetters", [&] { automationSendLetters(commands, temp.path()); });
     trace("mixerAutomationMenus", [&] { mixerAutomationMenus(commands, temp.path()); });
     trace("mixerViewFaderHandle", [&] { mixerViewFaderHandle(commands, temp.path()); });
     trace("firstSendDragHeard", [&] { firstSendDragHeard(commands, temp.path()); });
