@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Second look: `codex/chance-failures` (`9b0404d0c`, DF-E132 fix since `7f0ebbbb1`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`ae9ea0821`).
+  - `adi_metronome_clicks_tests`: PASS (`41.47 s`); `adi_ui_document_tests`: PASS (`94.45 s`); `adi_freeze_commands_tests`: PASS (`24.61 s`, including new `finalizingProgress`); `adi_freeze_group_tests`: PASS (`4.25 s`); `adi_media_ops_tests`: PASS (`4.26 s`).
+  - GitHub Actions CI at `9b0404d0c`: `Step 7 UI` run `49877621897` (`ubuntu-latest`, `windows-latest`, `macos-latest`) all PASS; `macos arm64 · apple clang · probe` run `49881782735` PASS.
+- **Verification of prior finding & adjacent behaviour:**
+  - **Finding closed (`blake3.{hpp,cpp}`, `freeze_capture.{hpp,cpp}`, `media_ops.{hpp,cpp}`, `freeze_commands.cpp`):** `blake3File` reports progress after every 64 KiB read chunk inside `while (!stop.stop_requested())` (`blake3.cpp:35-43`). `FreezeAudioCapture` carries a `std::weak_ptr<HeavyJobLease>` (`freeze_capture.hpp:31`), and `prepareFreeze` updates `job->setProgress((completed + bytes / size) / taps)` across both taps, checks `stop.stop_requested()` right after each hash, and passes `&hash` as `privateHash` into `media::prepareImport` for the privately owned temp WAV (skipping the two redundant whole-file re-hashes while `commitFreeze` still independently re-hashes source and publication copy before `PublishPolicy::AtomicOnly`). Full-freeze probe on a 24 s stereo Float32 clip (~9.2 MiB/tap) observed `269–275` distinct monotonic `finalizing` updates from `0.0036` to `1.0000` with max gap `129.88–147.48 ms`.
+  - **Stall guard still catches real stalls (`track_render_wait.hpp:64-85`, `test_metronome_clicks.cpp:360`):** `waitWhileAdvancing` keeps its `30 s` stall timeout and `300 s` cap watching `(phase, completedDevices, fraction, cancelling)`, and `blake3Read` advances progress only when `count > 0` real bytes are read. Probe confirmed a `finalizing` job stuck at `fraction = 0.25` still reports `stalled=1` at the stall limit (`0.061 s` on a `60 ms` budget).
+  - **Mid-finalizing stop leaves no half-frozen track and no orphan files:** Standalone probe cancelling mid-hash during tap 1 (`fraction = 0.0036`, stopped in `10.86 ms`) and during tap 2 (`fraction = 0.5533`, after tap 1's `media.import` was staged, stopped in `7.82 ms`) both ended cleanly with status `'Freeze Track cancelled.'`, `frozen=0`, `frozen_renders=0`, unchanged `media_files`, zero `freeze-*.wav` files, and zero leftover `.adi-freeze-*` staging directories (`FreezeAudioCapture::Data::~Data()` removes the staging folder when `FreezeEdit` discards it; `pollTrackRender` rejects commit if stop fires before commit, and `commitFreeze` rolls back and removes newly published files if stop fires during publication).
+- **Visible additions outside Live 12 / design sheets:** None.
+- **Findings:** None.
+- **For win:** `codex/chance-failures` (`9b0404d0c`) — **LAND**.
+
+---
+
 ## 2026-12-16 — Pre-landing review: `codex/sc-607` (`2d23c9447`, 4 commits on `1080c9d3c`; ADR-0287 d1–d6, Utility Channel Mode order, greying, v1/v2 presets, essential marker)
 
 - **Verdict:** **LAND**
