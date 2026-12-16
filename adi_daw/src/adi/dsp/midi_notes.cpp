@@ -7,6 +7,7 @@
 #include "adi/textproj.hpp"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <random>
 #include <nlohmann/json.hpp>
@@ -183,6 +184,20 @@ public:
     std::int32_t paramCount() const noexcept override { return static_cast<int>(specs_.size()); }
     const ParamDescriptor* paramAt(std::int32_t) const noexcept override;
     ParamValue getParam(const std::string&) const noexcept override;
+    std::string paramText(const std::string& id, double normalized) const override {
+        if (!std::isfinite(normalized)) return {};
+        for (std::size_t i = 0; i < specs_.size(); ++i) {
+            const auto& p = specs_[i].descriptor;
+            if (p.id != id) continue;
+            const double number = real(i, normalized);
+            const auto index = static_cast<std::size_t>(number - p.minReal);
+            if (index < p.choiceLabels.size()) return p.choiceLabels[index];
+            char text[32];
+            const auto result = std::to_chars(text, text + sizeof(text), number, std::chars_format::general, 6);
+            return std::string(text, result.ptr);
+        }
+        return {};
+    }
     bool setParam(const std::string&, const ParamValue&) override;
     std::vector<std::string> stateRoles() const override { return {"component"}; }
     std::vector<std::uint8_t> saveState(const std::string&) const override;
@@ -232,6 +247,8 @@ private:
         p.domain = integer ? ParamDomain::Enum : ParamDomain::Real;
         p.stepCount = integer ? static_cast<int>(hi - lo + 1) : 0;
         if (integer) p.shape = p.stepCount == 2 ? ParamShape::Switch : ParamShape::Menu;
+        if (p.shape == ParamShape::Menu && choices.empty())
+            for (int i = 0; i < p.stepCount; ++i) choices.push_back(std::to_string(static_cast<int>(lo) + i));
         p.choiceLabels = std::move(choices);
         p.defaultValue = ParamValue::withReal((def - lo) / (hi - lo), def);
         current_[specs_.size()] = p.defaultValue.normalized;

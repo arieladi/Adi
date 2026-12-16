@@ -202,6 +202,9 @@ void fullInstrument() {
 void pitch() {
     auto d = load("pitch");
     if (!d) return;
+    const auto& labels = d->paramAt(0)->choiceLabels;
+    check(labels.size() == 257 && labels[128] == "0" && labels.front() == "-128" &&
+          d->paramText("1", .5) == "0", "plain panel shows real semitones instead of menu indices");
     Fixture f(*d);
     set(*d, "Pitch", 12);
     f.play({note(EventType::NoteOn, 17)});
