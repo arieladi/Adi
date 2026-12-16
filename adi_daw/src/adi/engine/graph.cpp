@@ -1758,11 +1758,12 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
                     rejected(e);
                 }
             };
-            // Hosted output ports capture notes only. Keep the input controller
-            // and expression stream on the same compensated edge.
+            // Native processors emit the entire stream. Only hosted note ports
+            // need their input controllers and expression forwarded beside it.
             for (const Event& input : u.events) {
                 if (!isNoteStream(input.type)) continue;
-                if (generated && (input.type == EventType::NoteOn || input.type == EventType::NoteOff)) continue;
+                if (generated && (u.node->transformsNotes_ || input.type == EventType::NoteOn ||
+                                  input.type == EventType::NoteOff)) continue;
                 forward(input, u.eventOrigins[static_cast<std::size_t>(&input - u.events.begin())]);
             }
             if (generated)

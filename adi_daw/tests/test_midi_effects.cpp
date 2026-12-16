@@ -108,10 +108,31 @@ void reopen(const DeviceInstance& device) {
     const auto* live = session.instanceFor(insert.deviceId);
     check(live && live->getParam("1").normalized == .75, "reopened session plays the edited parameter");
 }
+void nativeRouting(DeviceInstance& device) {
+    Fixture f(device);
+    // No mapping exists for this release. Empty output must stay empty.
+    f.play({note(EventType::NoteOff, 7, 66, 99)});
+    check(f.instrument.count == 0, "a native effect does not leak an unmatched raw release");
+    if (device.identity().name == "Arpeggiator") f.clock.timelineSample = 5987;
+    f.play({note(EventType::NoteOn, 13),
+            {20, EventType::Controller, 0, 0, 0, 64, 0.},
+            {21, EventType::Controller, 0, 0, 0, 1, .5},
+            {22, EventType::Controller, 0, 0, 0, 129, .75},
+            {23, EventType::NoteExpression, 0, 1, 0, 0, .25}});
+    const auto& r = f.instrument.received;
+    check(f.instrument.count == 5 && r[0].type == EventType::NoteOn && r[0].frame == 13 &&
+          r[1].frame == 20 && r[1].paramId == 64 && r[1].value == 0 &&
+          r[2].frame == 21 && r[2].paramId == 1 && r[2].value == .5 &&
+          r[3].frame == 22 && r[3].paramId == 129 && r[3].value == .75 &&
+          r[4].frame == 23 && r[4].type == EventType::NoteExpression && r[4].dim == 1 && r[4].value == .25,
+          device.identity().name.c_str());
+}
 void lifetime(const char* slug) {
     auto d = load(slug);
     if (!d) return;
     reopen(*d);
+    auto routing = load(slug);
+    if (routing) nativeRouting(*routing);
     const auto* p = d->paramAt(0);
     check(p && p->automatable && d->setParam(p->id, ParamValue::fromNormalized(.75)), "editable automatable parameter");
     const auto saved = d->saveState("component");
