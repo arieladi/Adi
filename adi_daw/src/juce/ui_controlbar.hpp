@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/engine/transport.hpp"
+#include "adi/engine/late_blocks.hpp"
 #include "adi/ui/meters.hpp"
 #include "ui_controls.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -109,6 +110,7 @@ class TransportBar final : public juce::Component {
     struct CpuLoad {
         float current, average;
         bool missedDeadline = false, deviceReset = false;
+        std::optional<engine::LateBlock> late{};
     };
     // The application supplies a sample at its message-thread timer rate.
     void setCpuLoad(std::optional<CpuLoad>, bool audioEngineOn = true);

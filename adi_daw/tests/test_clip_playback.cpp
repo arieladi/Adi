@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/engine/late_blocks.hpp"
 #include "adi/engine/audio_recording.hpp"
 #include "adi/engine/clip_fade.hpp"
 #include "adi/engine/clip_playback.hpp"
@@ -1614,9 +1615,11 @@ void seeksAndStalls() {
     check(std::all_of(o.begin(),o.end(),[](float x){return x==0;}) && f.session.transport().position()==pos,"stopped transport is silent and stationary");
     f.session.clips()->stallForTest(true);std::this_thread::sleep_for(std::chrono::milliseconds(20));
     f.session.transport().loop(0,0,false);f.session.transport().locate(55000);f.session.transport().play();
+    BlockWork work;
     const auto before=f.session.clips()->underrunSamples();const auto start=std::chrono::steady_clock::now();o=f.render(64,false);
     const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
     check(std::all_of(o.begin(),o.end(),[](float x){return x==0;}) && f.session.clips()->underrunSamples()==before+64,"stalled stream emits silence and counts missing samples");
+    check(work.disk, "SC-676: the stalled stream marks this physical block as short of disk data");
     check(ms<50,"underrun callback never waits for worker");
     f.session.clips()->stallForTest(false);o=f.render(64);
     check(o[0]==f.media[110128],"stream resumes after stall at current playhead");

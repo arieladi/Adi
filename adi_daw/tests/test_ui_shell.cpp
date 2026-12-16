@@ -3342,6 +3342,31 @@ void controlBarFeedback(const std::filesystem::path &dir) {
     check(reopened.get("audio.warnOnCurrentCpuOverload") == true, "SC-669: the overload preference survives reopening");
     bar.setCpuLoad(TransportBar::CpuLoad{1.3f, .2f, true});
     check(bar.cpu.overloadLed, "SC-669: enabling the warning shows a current overload");
+    auto lateDevices = std::make_shared<ParameterPublication>();
+    auto &lateDevice = lateDevices->emplace_back();
+    lateDevice.id = 31;
+    lateDevice.track = 4;
+    lateDevice.name = "Compressor";
+    root.devices.publication = [lateDevices] { return lateDevices; };
+    engine::LateBlock late;
+    late.peaks = {9, {4, 900}, {4, 31, 700}};
+    bar.setCpuLoad(TransportBar::CpuLoad{.3f, .2f, true, false, late});
+    check(bar.cpu.getTooltip().contains("3 Audio") && bar.cpu.getTooltip().contains("Compressor"),
+          "SC-676: the existing warning names the busiest track and device from the missed callback");
+    late.peaks.track.track = 3;
+    bar.setCpuLoad(TransportBar::CpuLoad{1.2f, .2f, true, false, late});
+    check(bar.cpu.getTooltip().contains("2 MIDI") && bar.cpu.getTooltip().contains("Compressor on 3 Audio"),
+          "SC-676: the longest device need not belong to the busiest track");
+    late.cause = engine::LateCause::Disk;
+    bar.setCpuLoad(TransportBar::CpuLoad{.3f, .2f, true, false, late});
+    check(bar.cpu.getTooltip().contains("disk") && !bar.cpu.getTooltip().contains("Compressor"),
+          "SC-676: a disk gap updates the same warning while it stays lit");
+    late.cause = engine::LateCause::Graph;
+    bar.setCpuLoad(TransportBar::CpuLoad{1.1f, .2f, true, false, late});
+    check(bar.cpu.getTooltip().contains("rebuilt audio graph"), "SC-676: the graph handover is named");
+    late.cause = engine::LateCause::Device;
+    bar.setCpuLoad(TransportBar::CpuLoad{.1f, .2f, true, false, late});
+    check(bar.cpu.getTooltip().contains("audio device"), "SC-676: a dropped device buffer is named");
     bar.setCpuLoad(TransportBar::CpuLoad{.2f, .1f, false});
     check(!bar.cpu.overloadLed, "SC-669: the warning clears when the current load is normal");
     bar.cpu.onClick();

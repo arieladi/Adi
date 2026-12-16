@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/host.hpp"
+#include "adi/engine/late_blocks.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/store.hpp"
@@ -135,6 +136,74 @@ int timingCost() {
     return graph.trackProcessingTime()->devices.size() == 32 ? 0 : 1;
 }
 
+void lateBlockCauses() {
+    LateBlocks history;
+    AudioIo io;
+    io.frames = 64;
+    BlockWork work;
+    work.peaks = {5, {7, 900}, {3, 31, 800}};
+    const auto before = allocations.load(), freed = frees.load(), files = audio::callbackFileIo.load();
+    {
+        audio::CallbackScope callback;
+        check(!history.record(io, 1000, 1000, work), "meeting the deadline leaves no late block");
+        check(history.record(io, 1600, 1000, work), "an overrun keeps this block's peaks");
+    }
+    const auto &first = history.read();
+    check(first.size == 1 && first.blocks[0].cause == LateCause::Processing &&
+              first.blocks[0].peaks.track.track == 7 && first.blocks[0].peaks.device.track == 3 &&
+              first.blocks[0].peaks.device.device == 31 && first.blocks[0].elapsedNs == 1600,
+          "SC-676: distinguish the heaviest track from the track hosting the slowest device");
+    work.rebuildNs = 10;
+    history.record(io, 1600, 1000, work);
+    check(history.read().blocks[0].cause == LateCause::Processing, "a cheap graph swap cannot explain the miss");
+    work.rebuildNs = 1100;
+    history.record(io, 1600, 1000, work);
+    check(history.read().blocks[0].cause == LateCause::Graph, "a costly graph handover explains the miss");
+    work.disk = true;
+    history.record(io, 500, 1000, work);
+    check(history.read().blocks[0].cause == LateCause::Disk, "missing disk pages can cause a gap below deadline");
+    work.disk = false;
+    io.unmeasuredInputGap = true;
+    history.record(io, 500, 1000, work);
+    check(history.read().blocks[0].cause == LateCause::Device, "an unmeasured driver gap is device evidence");
+    io.unmeasuredInputGap = false;
+    const std::array loss{InputLoss::None, InputLoss::Missing};
+    io.inputLoss = {loss, 0};
+    check(history.record(io, 10, 1000, work) && history.read().blocks[0].cause == LateCause::Device,
+          "sample-positioned driver loss also reaches the history");
+    {
+        audio::CallbackScope callback;
+        for (int i = 1; i <= 20; ++i) history.dropout(i * 64, 64);
+    }
+    const auto &last = history.read();
+    check(last.size == 8 && last.blocks[0].sample == 1280 && last.blocks[7].sample == 832 &&
+              last.blocks[0].cause == LateCause::Device && !last.blocks[0].peaks.block,
+          "a slow reader gets the newest eight gaps in order without stale device or track timings");
+    check(before == allocations.load() && freed == frees.load() && files == audio::callbackFileIo.load(),
+          "the callback records and wraps without allocation, reclamation or file I/O");
+    history.reset();
+    check(!history.read().size, "a device restart discards the old stream's late blocks");
+    std::atomic<bool> done{false};
+    std::thread driver([&] {
+        audio::CallbackScope callback;
+        for (int i = 1; i <= 4096; ++i) history.dropout(i * 64, 64);
+        done.store(true, std::memory_order_release);
+    });
+    bool intact = true;
+    std::int64_t newest = 0;
+    do {
+        const auto &view = history.read();
+        if (!view.size) continue;
+        intact = intact && view.blocks[0].sample >= newest;
+        newest = view.blocks[0].sample;
+        for (std::size_t i = 1; i < view.size; ++i)
+            intact = intact && view.blocks[i].sample + 64 == view.blocks[i - 1].sample;
+    } while (!done.load(std::memory_order_acquire));
+    driver.join();
+    check(intact && history.read().blocks[0].sample == 4096 * 64,
+          "concurrent owner reads see whole, ordered late histories, including the last publication");
+}
+
 void trackProcessingTiming() {
     Signal a, b, c;
     SumNode output;
@@ -228,10 +297,18 @@ void trackProcessingTiming() {
     const auto afterIdle = host.trackProcessingTime();
     check(published && afterIdle && afterIdle->block == published->block,
           "acquiring an empty physical block keeps the last completed reading");
+    check(host.rebuild(model(), options(tag), 48000, 64), "replace the timed graph");
+    {
+        BlockWork work;
+        host.process(buffer.io);
+        check(published && work.peaks.block == host.lastProcessingPeaks().block && work.peaks.block > published->block &&
+                  work.peaks.track.nanoseconds && work.rebuildNs,
+              "SC-676: the driver's scope collects the actual graph swap and the same block's peaks");
+    }
     host.setTrackTimingEnabled(false);
     check(!host.trackProcessingTime(), "disabling track timing hides the last reading immediately");
 }
 }
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--timing-cost") return timingCost();
-    try{lifetime();deviceHost();nativeSession();foreignContext();trackProcessingTiming();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+    try{lifetime();deviceHost();nativeSession();foreignContext();trackProcessingTiming();lateBlockCauses();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
