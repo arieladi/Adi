@@ -653,9 +653,9 @@ void existingFadeJoin() {
     f.load(1200);
     const auto pcm = f.render(1200);
     bool exact = true;
-    for (int i = 0; i < 1200; ++i) {
-        const int distance = i < 600 ? 599 - i : i - 600;
-        const float expected = .5f * static_cast<float>(std::min(distance, 100)) / 100.f;
+    for (std::size_t i = 0; i < 1200; ++i) {
+        const auto distance = i < 600 ? 599 - i : i - 600;
+        const float expected = .5f * static_cast<float>(std::min<std::size_t>(distance, 100)) / 100.f;
         exact = exact && pcm[i] == expected && pcm[1200 + i] == expected;
     }
     check(exact, "SC-196: reopening existing touching fades preserves every sample, including the two zeros");
@@ -676,7 +676,7 @@ void steadyToneJoin() {
     f.load(2400);
     const auto pcm = f.render(2400);
     bool steady = true;
-    for (int i = 0; i < 2400; ++i)
+    for (std::size_t i = 0; i < 2400; ++i)
         steady = steady && std::abs(pcm[i] - f.media[2 * i]) < .0011f;
     check(steady, "SC-196: the crossfaded tone stays within 0.22 percent of peak through the join");
     check(f.store->db().execAndGet("SELECT length_ns FROM clips WHERE id=1").getInt64() == ns(1440) &&
