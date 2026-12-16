@@ -4,6 +4,24 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Second look: `codex/sc-midi-envelopes` (`13ca36426`, commits `eed7b8219`, `30eb94715`, `53a3f0672`, `13ca36426` after `cafe7c2ff`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`a778a8a9b`).
+  - `adi_midi_controllers_tests`: PASS (`0.03 s`); `adi_session_performance_capture_tests`: PASS (`3.98 s`); `adi_ui_shell_tests`: PASS (`174.04 s` under Xvfb with isolated `ADI_HOME`, `0` failures).
+  - GitHub Actions `Step 7 UI` run `49636813847` (`13ca36426`) passed all four jobs (`windows-latest` MSVC `/W4 /WX`, `macos-latest`, `ubuntu-latest`).
+- **All four earlier findings verified closed (standalone probes `probe_sc596_598_core` `35/35` & `probe_sc596_598_ui` `32/32`):**
+  1. **Finding 1 (`eed7b8219`, `adi_daw/src/adi/engine/midi_controllers.cpp:303-318, 366`):** Validates `endMarkerTicks` and caps unlooped `available = *clip.endMarkerTicks - source`. Cropped unlooped clip now releases Sustain Pedal (`CC 64`) and Channel Pressure in sync with notes (`noteOff=48000 pedalRel=48000 atRel=48000 atBefore2=0.800 atAfter2=0.000`; was `pedalRel=96000 atRel=96000 atAfter2=0.800`).
+  2. **Finding 2 (`30eb94715`, `adi_daw/src/juce/ui_clip_controller.cpp:220, 243, 343`):** Right-edge breakpoint at `timeTicks == last` now draws, selects, deletes, and drags cleanly without creating duplicates or leaving a ghost endpoint (`afterClickSize=2 afterDelSize=1 afterDragSize=2 rightStillAt3Beat=0`; was `3 / 3 / 3 / 1`).
+  3. **Finding 3 (`53a3f0672`, `adi_daw/src/juce/ui_clipview.cpp:1615`):** Unlooped crop clamps `span->first` with `std::max(span->first, window.pos)` before `toSource`: pre-start selection on bar-2 unlooped clip now succeeds cleanly (`ok=1 err='' startMarker=0`; was `clip.setStartMarker: clip tick outside supported range`), while looped pre-start crop still refuses cleanly (`A loop cannot start before the clip's beginning.`).
+  4. **Finding 4 (`13ca36426`, `adi_daw/src/adi/session_performance_capture.cpp:84, 98-105, 283, 296-297, 341-350`):** Recognizes `'aftertouch'`, orders CCs before channel pressure, and guards pedal/channel-mode exclusions with `controllers::validCc(...)`. Both `CC 7 + Channel Pressure` (`ok=1 err=''`, was false failure) and `Channel Pressure`-only Session clips (`ok=1 err=''`) pass through `checkHeldControllers`, with `channelPressureCapture` confirming late pressure edits block commit.
+  - Adjacent SC-596/SC-598 checks (SMF export/import, looped crops, note-free clips, single-step Undo/Redo) all still pass.
+- **Findings:** None.
+- **For win:** `codex/sc-midi-envelopes` (`13ca36426`) — **LAND**.
+
+---
+
 ## 2026-12-16 — Second look: `gemini/df-e121` (`0322c1d9d`, Windows close-cleanup fix since `963e2baf4`)
 
 - **Verdict:** **LAND**
