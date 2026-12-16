@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Second look: `codex/sc-auto-menus` (`9ac635344`, commits `ee9b16289..9ac635344`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0, Xvfb):**
+  - `git diff 8e714c09e..ee9b16289` is empty (clean `main` merge).
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - `adi_ui_shell_tests`: all automation menu checks (`nativeActivatorReset`, `mixerAutomationReset`, `returnInGroup`, `mixerAutomationMenus`, `automationDeviceActivator`, `mixerShowsAutomation`) PASS (`9714` checks clean; the 2 `untitledProjects` checks failed only because the binary was invoked directly without `ctest`'s isolated `ADI_HOME`). GitHub Actions `Step 7 UI` run `49585801445` passed all four jobs including Windows MSVC `/W4 /WX`, macOS, and Ubuntu.
+- **Earlier findings verified closed (standalone Xvfb probes `probe_sc_auto_menus` & `probe_sc618_group`):**
+  1. **Finding 1 (`59e5b4bdf`, `adi_daw/src/juce/ui_devices.cpp:4095`):** `removeNative` now requires `!enabled`; `Return to Default` on an automated-off native Mix View EQ enables it without deleting (`devCount=1->1`, `undoLabel='Enable EQ'`), while switching it off still removes it.
+  2. **Finding 2 (`d079fb835`, `9ac635344`, `adi_daw/src/adi/engine/session.{hpp,cpp}`, `project_document.{hpp,cpp}`, `ui_mixer.cpp:2270-2292`, `ui_main.cpp:2964`):** `Session::overrideAutomationLane` wired to `AdiRootComponent::overrideLane`. `Return to Default` on automated Volume, Pan, Send A, and Track Activator overrides immediately with `0` Undo steps when the saved baseline is already at default (`Volume: -18.00->0.00 overridden=1 headDelta=0`; `Pan: 0.75->0.00 overridden=1 headDelta=0`; `Send A: -6.00->-70.00 overridden=1 headDelta=0`; `Track Activator: overridden=1 headDelta=0`), and commits `1` undoable reset when the saved baseline differs from default (`Volume saved=-6 dB: -18.00->0.00 overridden=1`). `9ac635344` also avoids exact float `==` on dB display values in `test_ui_shell.cpp`.
+  3. **Finding 3 (`b260007dc`, `adi_daw/src/adi/ui/automation_mode.hpp:109`, `ui_mixer.cpp`):** Group Return Send uses `returnLetter(...)` across the knob, new send lane, and `Copy Parameter Name` (`knobTitle='Send DA' dbParamName='Send DA' copiedName='Send DA'`, Undo/Redo clean).
+  - Adjacent SC-618 and SC-652 checks (`probe_sc_auto_menus` Parts 2–3 and `probe_sc618_group`) all still pass.
+- **Findings:** None.
+- **For win:** `codex/sc-auto-menus` (`9ac635344`) — **LAND**.
+
+---
+
 ## 2026-12-16 — Pre-landing review: `codex/export-formats` (`20193709f`, base `a778a8a9b`)
 
 - **Verdict:** **LAND AFTER FIXES**
