@@ -384,6 +384,29 @@ For win: `codex/consolidate-audio` is ready for review at `e1d8f02a6` from `code
 
 For win: `codex/export-formats` is ready for review at `20193709f` from `a778a8a9b`. GCC 14 with warnings as errors and Pd enabled passed all 12 local suites including 9,750 UI shell checks. The [export commit](https://github.com/arieladi/Adi/actions/runs/49807761256) and [branch head](https://github.com/arieladi/Adi/actions/runs/49821159734) passed Windows MSVC /W4 /WX, macOS and Linux UI builds and tests, including the four Windows Export probes.
 
+### SC-628 · 16 December 2026 · ADR-0288
+
+I ran `testLegacyTrackOutputs` on unmodified `a778a8a9b` before changing the product. A 1.24 song with default, explicit bus and legacy hardware routes reopened both read-only and writable. Its two routing rows stayed intact and Main played the exact original 0.375 sample in both runs. The same test passes on this branch.
+
+| Decision | Tests | Planned additions | Final +/− | Result |
+|---|---|---:|---:|---|
+| 1 · Missing and split pairs | `trackExternalOutput`, `routingChooserMenus`, `deviceOutputGrantPublication` | 175 | +130/−8 | A split or missing pair stays silent, grey and ticked with a blue meter. Restoring it needs no song edit. Output Config warns only for a previously active route it disables. |
+| 2 · Sends | `testTrackOutputModes`, `testTrackAudioOutputModes` | 25 | +13/−15 | Suppress the direct destination and keep sends at full level, sidechains and MIDI intact. |
+| 3 · Export | `externalOutputExport` | 50 | +25/−1 | The old plan lost the return. Main now renders only the return, the stem renders the dry source in the fixture, and legacy enabled audio to hw_out still blocks offline rendering. |
+| 4 · Configure... | `routingChooserMenus`, `externalAudioInputMenus`, `sendKnobs` | 35 | +16/−13 | Audio To and Audio From share `openAudioSettings`. No routing edit. |
+| 5 · Grouping | `routingChooserMenus` | 45 | +14/−0 | Group and Undo preserve Ext. Out and Sends Only. Default Main follows the new group. The existing parent edit already does this. The mono sum belongs to SC-615. |
+| 6 · First pair and channel chooser | `routingChooserMenus` (`audioToAsLive`) | 95 | +129/−24 | First enabled stereo pair per d6, including 4/5. Both mixer layouts let the user change it. A stale menu cannot select a pair that disappeared. |
+| 7 · Pending 1.31 | `testLegacyTrackOutputs`, `outputModeFollowsTrackLifecycle`, `validate_schema.py` | 155 | +121/−33 | Optional track_outputs owns output_ref exactly for ext_out. Duplicate, delete, reopen and Undo preserve it. Audio No Output leaves. MIDI No Output stays. |
+| 8 · Essential marker | `testOpenSafetyHardening`, `audioInputFollowsReceiverLifecycle` | 55 | +29/−6 | The staged reader accepts audio_io and opens the retired audio_routes key read-only. The older playback check names the required 1.31 reader. |
+| 9 · Mono grammar | `outputModeFollowsTrackLifecycle`, `validate_schema.py` | 55 | +35/−11 | The file admits positive mono and stereo channel numbers. New mono edits are refused until SC-615. |
+| 10 · Physical playback | `trackExternalOutput` | 185 | +126/−9 | Float and double checks cover both directions of delay compensation, a shared Main pair, sparse packing, mute, solo, independent Cue and zero callback allocations. |
+
+Counts include tests and documentation. Shared lines count once under the decision that uses them, totalling +638/−120. Commits in order are `b34ee2a3f`, `2cb064305`, `7baebb36f`, `3f10c9f28`, `bcc31bc4f` and `8f3cd2617`.
+
+**Switch.** Live schema stays 1.24. Without `track_outputs`, Audio To hides Ext. Out, its channel chooser and Sends Only, and the op cannot write those routes. Their warning, unavailable meter colour and hardware feed have no route to act on. Configure... works now. The one switch is the normal 1.31 schema promotion after the preceding minors land. Promote `docs/format/pending/track-routing-1.31.sql` into the live schema and advance `kSchemaMinor` to 31 in that step. The migration and marker insertion are already gated by `kTrackRoutingSchemaUserVersion`. No separate UI or engine flag is needed. Mono output remains deferred to SC-615.
+
+For win: `codex/sc-628` is ready for review at `8f3cd2617` from `a778a8a9b`. Schema validation and all 26 local suites passed with GCC 14, Pd enabled and warnings as errors, including 9,820 UI shell checks. The [Linux and macOS jobs](https://github.com/arieladi/Adi/actions/runs/49851554500) passed. The [Windows retry](https://github.com/arieladi/Adi/actions/runs/49851554500/job/153636944044) on `salon-tv` stopped before compilation at Fetch pinned sources with `bash: command not found`. MSVC remains unverified. The extra GCC shadow check found no new warnings. Playback tests use synthetic device buffers.
+
 ## Arrangement automation lanes · Codex Pro builder 2 · 15 December 2026
 
 | Fault | Test that failed first | Product additions planned | Product final | Tests final | Result |
