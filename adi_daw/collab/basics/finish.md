@@ -407,6 +407,21 @@ Counts include tests and documentation. Shared lines count once under the decisi
 
 For win: `codex/sc-628` is ready for review at `8f3cd2617` from `a778a8a9b`. Schema validation and all 26 local suites passed with GCC 14, Pd enabled and warnings as errors, including 9,820 UI shell checks. The [Linux and macOS jobs](https://github.com/arieladi/Adi/actions/runs/49851554500) passed. The [Windows retry](https://github.com/arieladi/Adi/actions/runs/49851554500/job/153636944044) on `salon-tv` stopped before compilation at Fetch pinned sources with `bash: command not found`. MSVC remains unverified. The extra GCC shadow check found no new warnings. Playback tests use synthetic device buffers.
 
+### Second look · 16 December 2026
+
+All four findings failed first. Local runs used GCC 14 with Pd, JUCE, warnings as errors and sign conversion checks.
+
+- DF-E132 · `finalizingProgress`, `frozenDuringGesture` · Freeze now reports progress and checks Stop every 64 KiB while hashing. It reuses the private WAV digest during import. The 30 s stall guard and 300 s cap stayed in place. All 74 metronome checks passed in 114.4 s sharing one CPU with three busy workers.
+- SC-566 / SC-570 · `selectAllVisibleTracks` · Hidden Reference and out-of-view tracks no longer extend the selection through their clips or automation. Their material survives Delete in both the project and Group views.
+- SC-178 · `dryTempoRegions` · `4d0836b33` keys dry renders by start tick when the tempo map changes. At 240 BPM the last half of the 2 s render is silent after a 120 BPM render of the same warped clip.
+- SC-532 · `frozenWetCopy`, `groupSelectionBounce`, `trackRenderMenu` · A frozen selection mutes the whole source track even for a partial cut, leaving frozen clips intact. A Group lane time selection produces one post-mixer clip and mutes the covered child material. The Group title alone stays greyed per the SC-532 reading and [Live 12 §21.2](https://www.ableton.com/en/live-manual/12/bounce-to-audio/#bouncing-group-tracks).
+
+For win: `codex/chance-failures` is ready for a second look at `9b0404d0c`. Eight local suites passed, including 9,730 UI shell checks. [UI workflow](https://github.com/arieladi/Adi/actions/runs/49877621897) · [macOS Freeze and metronome](https://github.com/arieladi/Adi/actions/runs/49881782735)
+
+For win: `codex/edit-leftovers` is ready for a second look at `f7ec4bc12`. Six local suites passed, including 9,752 UI shell checks. [UI workflow](https://github.com/arieladi/Adi/actions/runs/49879925029)
+
+For win: `codex/consolidate-audio` is ready for a second look at `a3fd405a3` after bringing in `f7ec4bc12` at `79980bf63`. Four local suites passed, including 9,762 UI shell checks. [UI workflow](https://github.com/arieladi/Adi/actions/runs/49881941211)
+
 ## Arrangement automation lanes · Codex Pro builder 2 · 15 December 2026
 
 | Fault | Test that failed first | Product additions planned | Product final | Tests final | Result |
