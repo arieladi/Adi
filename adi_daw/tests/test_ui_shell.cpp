@@ -32578,6 +32578,13 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
             if (it.getItem().text == "Headphones" && it.getItem().action) it.getItem().action();
         root.frame();
         configuredPairs = std::span(available).first(1);
+        settings::ChannelConfig split;
+        split.monoOutputs = {{7,true,{}},{8,true,{}}};
+        split.stereoOutputs = {{4,true,{}},{7,false,{}}};
+        check(disablesTrackOutput("ext:stereo:7", available, split) &&
+              !disablesTrackOutput("ext:stereo:4", available, split) &&
+              !disablesTrackOutput("ext:stereo:7", configuredPairs, split),
+              "SC-628: warn only for an active route Output Config disables, even with both monos on");
         const auto missing = popup(76);
         bool grey = false;
         for (juce::PopupMenu::MenuItemIterator it(missing); it.next();)
@@ -32618,6 +32625,9 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
                   root.current()->findTrack(audioId)->audioOutputMode == rows::TrackAudioOutputMode::SendsOnly &&
                   root.command(AppCommands::Undo) && root.setTrackAudioOutput(audioId, mainId),
               "SC-628: grouping preserves Sends Only");
+        check(root.groupTracks(false) && root.current()->findTrack(audioId)->parent != 0 &&
+                  !root.current()->findTrack(audioId)->audioOutput && root.command(AppCommands::Undo),
+              "SC-628: a track on the default Main route follows its new group");
         root.openAudioSettings = {};
         root.frame();
     };
@@ -32639,6 +32649,17 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     root.frame();
     choose(row(root.mixerView, audioId), {12.f, 110.f}, Chooser::AudioTo, returnName, "Main");
     check(!root.current()->findTrack(audioId)->audioOutput, "SC-261: Mixer Audio To returns to the default");
+    choose(row(root.mixerView, audioId), {12.f, 110.f}, Chooser::AudioTo, "Main", "Ext. Out");
+    root.frame();
+    choose(row(root.mixerView, audioId), {12.f, 125.f}, Chooser::AudioChannel, "Speakers", "Headphones", {},
+           [&] { configuredPairs = std::span(pairs).first(1); });
+    check(root.current()->findTrack(audioId)->outputRef == "ext:stereo:1",
+          "SC-628: a stale channel action cannot select a pair disabled while its menu was open");
+    configuredPairs = pairs;
+    choose(row(root.mixerView, audioId), {12.f, 125.f}, Chooser::AudioChannel, "Speakers", "Headphones");
+    check(root.current()->findTrack(audioId)->outputRef == "ext:stereo:7" && root.setTrackAudioOutput(audioId, mainId),
+          "SC-628: the Mixer View's second chooser sets the physical pair");
+    root.frame();
     choose(row(root.mixer, midiId), {12.f, 8.f}, Chooser::MidiFrom, "All Ins", "Configure...");
     choose(row(root.mixerView, midiId), {12.f, 54.f}, Chooser::MidiChannel, "All Channels", "Configure...");
     choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "No Output", "Configure...");
@@ -43929,7 +43950,12 @@ void deviceOutputGrantPublication() {
     check(!duringPrepare && bridge.physicalOutputChannels() == sparseGrant,
           "the first physical grant becomes visible only after its processor is ready");
     bridge.audioDeviceIOCallbackWithContext(nullptr, 0, nullptr, 4, 1, {});
-    check(processor.rendered == sparseGrant, "the driver callback receives the published sparse grant");
+    check(processor.rendered.enabled == sparseGrant.enabled && processor.rendered.trackStereoPairs == 0,
+          "SC-628: a restarted driver keeps track pairs silent until Output Config is published");
+    bridge.setTrackStereoPairs(1u << 6);
+    bridge.audioDeviceIOCallbackWithContext(nullptr, 0, nullptr, 4, 1, {});
+    check(processor.rendered == engine::OutputChannelMap{0b11001100, 1u << 6},
+          "SC-628: Output Config can split 3/4 without disabling either physical channel");
     configure({});
     check(duringPrepare == sparseGrant && bridge.physicalOutputChannels() == engine::OutputChannelMap{0},
           "restarting keeps the previous complete grant until the new grant is ready, including an empty grant");
@@ -44666,6 +44692,7 @@ int main(int argc, char **argv) {
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--routing-choosers-only") {
+        deviceOutputGrantPublication();
         routingChooserMenus(commands, temp.path());
         selectedAudioOutputs(commands, temp.path());
         std::printf("%d checks, %d failures (routing choosers)\n", checks, failures);
