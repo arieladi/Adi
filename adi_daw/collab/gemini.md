@@ -4,6 +4,25 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Pre-landing review: `codex/sc-auto-mark` (`cd66cba7b`, 4 commits on `7c85e4db9`; ADR-0289, SC-554 dot / SC-557 / SC-558 / SC-656 / SC-663)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`a778a8a9b`).
+  - `adi_ui_shell_tests`: PASS (`166.54 s` under Xvfb with isolated `ADI_HOME`, `0` failures, including `deviceAutomationMarks`, `automationArm`, `mixerShowsAutomation`, and `automationDeviceActivator`).
+  - GitHub Actions `Step 7 UI` run `49568246265` (`cd66cba7b`) passed all four jobs (`windows-latest` MSVC `/W4 /WX`, `macos-latest`, `ubuntu-latest`).
+- **Standalone pixel verification (`probe_sc_auto_mark`, `33 checks, 0 failures`, Xvfb):**
+  - Verified exact ADR-0289 6x6 mark geometry (`12` core pixels `(255, 77, 71)` + `20` `look::ink` rim pixels when active; `0` red / transparent core + `20` `look::textDim` hollow rim pixels when overridden) across:
+    - Ordinary `ParameterControl` rotary knobs at both normal (`60x60`) and short (`60x32`, `<48 px`) layouts (`rotaryMarkOrigin` stays in bounds).
+    - All 6 built-in card control styles (`Menu`, `Switch`, `Field`, `Knob`, `Main`, `Choices`), with `paintOverChildren` painting `{2, 2}` over `CardButton` choices and `knobMarkOrigin` touching the dial ring at 10:30.
+    - Folded and unfolded `DevicePanelView` Device Activator (painted after the `0.55f` bypassed dim wash so the mark stays legible when automated off).
+    - Session mixer Volume fader at `+6 dB`, `0 dB`, `-12 dB`, and `-inf dB` across both tall and short strip heights, tracking the right edge of the triangle handle (`faderX + 8 - 3, level - 3`), plus Session Pan/Send rotary knobs (`rotaryMarkOrigin`), Track Activator, and Arrangement horizontal boxes (`+1, +1`).
+  - Verified `record->overridden` always implies `record->automated` (`parameter_feed.cpp:222-228`), and `controls::ringKnob` (`ui_controls.cpp:637`) uses the same mark. No visible additions outside ADR-0289.
+- **Findings:** None.
+- **For win:** `codex/sc-auto-mark` (`cd66cba7b`) — **LAND**.
+
+---
+
 ## 2026-12-16 — Second look: `codex/sc-midi-envelopes` (`13ca36426`, commits `eed7b8219`, `30eb94715`, `53a3f0672`, `13ca36426` after `cafe7c2ff`)
 
 - **Verdict:** **LAND**
