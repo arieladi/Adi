@@ -197,6 +197,35 @@ void scaleMap() {
     f.play({note(EventType::NoteOn, 7, 60, 3)});
     check(f.instrument.received[0].dim == 59, "scale nearest octave");
 }
+void randomReplay() {
+    auto d = load("random");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Chance", 1);
+    set(*d, "Keep", 1);
+    const auto pass = [&] {
+        f.clock.timelineSample = 0;
+        std::array<int, 32> keys{};
+        for (auto& key : keys) {
+            f.play({note(EventType::NoteOn, 5), note(EventType::NoteOff, 61)});
+            key = f.instrument.received[0].dim;
+            check(f.instrument.count == 2 && f.instrument.received[1].dim == key &&
+                      f.instrument.received[1].frame == 61, "random matched release");
+        }
+        return keys;
+    };
+    const auto first = pass();
+    check(pass() == first, "kept random pass repeats after a loop jump");
+    auto other = load("random");
+    check(other->loadState("component", d->saveState("component")), "saved seeded state");
+    Fixture restored(*other);
+    restored.clock.timelineSample = 17 * 128;
+    restored.play({note(EventType::NoteOn, 5)});
+    check(restored.instrument.received[0].dim == first[17], "kept note matches from a range start");
+    set(*d, "Keep", 0);
+    const auto unkept = pass();
+    check(pass() != unkept, "random varies across passes by default");
+}
 } // namespace
 void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
 int main() {
@@ -204,6 +233,8 @@ int main() {
     lifetime("pitch");
     scaleMap();
     lifetime("scale");
+    randomReplay();
+    lifetime("random");
     check(!allocations, "MIDI effects allocate nothing on the audio thread");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

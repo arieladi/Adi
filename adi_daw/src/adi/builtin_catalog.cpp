@@ -55,6 +55,7 @@ constexpr BuiltinInfo entries[]={
  {"org.adidaw.builtin.sampler","Sampler","Instruments","Instruments",0,ready,true,true},
  {"org.adidaw.builtin.pitch","Pitch","MIDI Effects","MIDI Effects",2,true,true,false,true,true},
  {"org.adidaw.builtin.scale","Scale","MIDI Effects","MIDI Effects",2,true,true,false,true,true},
+ {"org.adidaw.builtin.random","Random","MIDI Effects","MIDI Effects",2,true,true,false,true,true},
 };
 }
 std::span<const BuiltinInfo> builtinCatalog() noexcept{return entries;}

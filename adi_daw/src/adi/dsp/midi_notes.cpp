@@ -8,14 +8,16 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <random>
 #include <nlohmann/json.hpp>
 
 namespace adi::device {
 namespace {
 using namespace engine;
-enum class Kind { Scale, Pitch };
+enum class Kind { Random, Scale, Pitch };
 struct Definition { Kind kind; const char* slug; const char* name; };
 constexpr Definition definitions[]{
+    {Kind::Random, "random", "Random"},
     {Kind::Scale, "scale", "Scale"},
     {Kind::Pitch, "pitch", "Pitch"},
 };
@@ -33,6 +35,13 @@ public:
             add("Range", 0, 127, 127, true);
             for (int i = 0; i < 12; ++i) add("Map " + std::to_string(i), -1, 11, i, true);
             break;
+        case Kind::Random:
+            add("Chance", 0, 1, 0);
+            add("Choices", 1, 24, 12, true);
+            add("Interval", 1, 12, 1, true);
+            add("Sign", 0, 2, 0, true, {"Add", "Sub", "Bi"});
+            add("Mode", 0, 1, 0, true, {"Rnd", "Alt"});
+            break;
         case Kind::Pitch:
             add("Pitch", -128, 128, 0, true);
             add("Lowest", 0, 127, 0, true);
@@ -40,7 +49,12 @@ public:
             add("Mode", 0, 2, 0, true, {"Block", "Fold", "Limit"});
             break;
         }
-        if (kind_ == Kind::Pitch) {
+        if (kind_ == Kind::Random) {
+            keep_ = specs_.size();
+            add("Keep", 0, 1, 0, true);
+            rng_ = std::random_device{}();
+        }
+        if (kind_ == Kind::Pitch || kind_ == Kind::Random) {
             scaleIndex_ = specs_.size();
             add("Use Current Scale", 0, 1, 0, true);
             if (request.project) scale_ = readScaleTimeline(*request.project).timeline;
@@ -98,7 +112,27 @@ private:
     int transpose(int key, int steps) const noexcept;
     void attack(const Event&, Voice&) noexcept;
     void handle(const Event&) noexcept;
+    // A kept note must be reproducible from a loop or a mid-song render
+    // without playing the preceding notes. Keep's normalized value is the seed.
+    void seed(const Event& e) noexcept {
+        if (keep_ == current_.size() || value(keep_) == 0) return;
+        auto x = static_cast<std::uint64_t>(position_ + e.frame) ^
+                 (static_cast<std::uint64_t>(e.dim) << 48) ^
+                 static_cast<std::uint64_t>(current_[keep_] * 4294967295.);
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        rng_ = static_cast<std::uint32_t>(x ^ (x >> 31));
+    }
+    double random() noexcept {
+        rng_ = rng_ * 1664525u + 1013904223u;
+        return static_cast<double>(rng_) / 4294967296.;
+    }
+    std::uint32_t rng_ = 1;
+    unsigned alternate_ = 0;
+    std::size_t keep_ = 64;
+    std::int64_t position_ = 0;
     void reset() noexcept {
+        alternate_ = 0;
         for (auto& voice : voices_) voice.active = false;
         playing_ = false;
     }
@@ -181,6 +215,7 @@ int MidiNotes::transpose(int key, int steps) const noexcept {
 
 void MidiNotes::attack(const Event& e, Voice& v) noexcept {
     v = {};
+    seed(e);
     v.active = true;
     v.input = e;
     auto append = [&](int key, double velocityValue) {
@@ -210,6 +245,20 @@ void MidiNotes::attack(const Event& e, Voice& v) noexcept {
             key += delta + static_cast<int>(value(1));
         }
         append(key, e.value);
+        break;
+    }
+    case Kind::Random: {
+        int offset = 0;
+        const auto choices = static_cast<unsigned>(value(1));
+        if (random() < value(0)) {
+            if (value(4) > 0)
+                offset = static_cast<int>(alternate_++ % (choices + 1));
+            else
+                offset = 1 + static_cast<int>(random() * choices);
+            offset *= static_cast<int>(value(2));
+            if (value(3) == 1 || (value(3) == 2 && random() < .5)) offset = -offset;
+        }
+        append(transpose(key, offset), e.value);
         break;
     }
     case Kind::Pitch: {
@@ -281,6 +330,7 @@ void MidiNotes::process(const NodeIo& io) noexcept {
         revision_ = t.transportRevision;
         expected_ = t.timelineSample;
     }
+    position_ = io.transport && io.transport->playing ? io.transport->timelineSample : clock_ - io.blockOffset;
     expected_ += io.frames;
     if (scale_ && io.deviceTransport) {
         const auto ticks = std::llround(io.deviceTransport->quarterNotes * textproj::kPPQ);
