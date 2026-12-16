@@ -32611,22 +32611,24 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         check(meterColour() == look::meterLevel && retained(), "SC-628: restoring the pair restores green metering");
         root.mixer.meter = {};
         configuredPairs = std::span(available).first(1);
-        auto &selection = root.arrangement.geometry.selection;
-        selection.track = audioId;
-        root.publishSelection();
-        check(root.groupTracks(false) && retained() && root.current()->findTrack(audioId)->parent != 0 &&
+        const auto groupAudio = [&] {
+            root.frame();
+            root.arrangement.geometry.selection.track = audioId;
+            root.publishSelection();
+            return root.groupTracks(false) && root.current()->findTrack(audioId)->parent != 0;
+        };
+        check(groupAudio() && retained() &&
               root.command(AppCommands::Undo) && retained(), "SC-628: grouping and Undo preserve an unavailable output");
         configuredPairs = pairs;
         grantedOutputs = engine::OutputChannelMap{0b11000011};
         root.frame();
         check(root.setTrackAudioOutput(audioId, returnId) && root.current()->findTrack(audioId)->outputRef.empty() &&
                   root.command(AppCommands::Undo) && retained(), "SC-628: one Undo restores Ext. Out after choosing a track");
-        check(root.setTrackAudioOutputMode(audioId, rows::TrackAudioOutputMode::SendsOnly) && root.groupTracks(false) &&
+        check(root.setTrackAudioOutputMode(audioId, rows::TrackAudioOutputMode::SendsOnly) && groupAudio() &&
                   root.current()->findTrack(audioId)->audioOutputMode == rows::TrackAudioOutputMode::SendsOnly &&
                   root.command(AppCommands::Undo) && root.setTrackAudioOutput(audioId, mainId),
               "SC-628: grouping preserves Sends Only");
-        check(root.groupTracks(false) && root.current()->findTrack(audioId)->parent != 0 &&
-                  !root.current()->findTrack(audioId)->audioOutput && root.command(AppCommands::Undo),
+        check(groupAudio() && !root.current()->findTrack(audioId)->audioOutput && root.command(AppCommands::Undo),
               "SC-628: a track on the default Main route follows its new group");
         root.openAudioSettings = {};
         root.frame();
@@ -32649,6 +32651,7 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     root.frame();
     choose(row(root.mixerView, audioId), {12.f, 110.f}, Chooser::AudioTo, returnName, "Main");
     check(!root.current()->findTrack(audioId)->audioOutput, "SC-261: Mixer Audio To returns to the default");
+    root.frame();
     choose(row(root.mixerView, audioId), {12.f, 110.f}, Chooser::AudioTo, "Main", "Ext. Out");
     root.frame();
     choose(row(root.mixerView, audioId), {12.f, 125.f}, Chooser::AudioChannel, "Speakers", "Headphones", {},
