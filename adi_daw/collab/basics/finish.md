@@ -550,3 +550,13 @@ For win: `codex/sc-294` is ready at `9c3b98acc`. Merged `codex/plugin-midi-out` 
 For win: `codex/crossfade-join` is ready at `60c13c4db`. Land after `codex/sc-midi-envelopes`, which is unchanged. Six suites passed, including 9,603 UI shell checks.
 
 Windows builds and suites used MSVC /W4 /WX with explicit /we4456–4459 checks on the edits. Ubuntu GCC 15 compiled the changed translation units with -Wsign-conversion -Werror. No side-by-side Live session. No PR or main merge.
+
+## SC-676 placement question · Codex Pro builder 2 · 16 December 2026
+
+SC-676 at both `575a2bc44` and `ae9ea0821` names the causes and the short history. It describes the existing CPU meter and warning without assigning a display location to the explanation or history. The review suggests the CPU meter’s Info View text. SC-669 keeps the warning light off by default.
+
+Where should ADI show the latest cause and the recent late blocks? Should the CPU meter’s Info View show the latest cause even with the warning off, and should it also show the other seven entries?
+
+Proposed test `lateBlockInfo` in `adi_ui_shell_tests`. Stopped before writing a test or changing code pending placement.
+
+For win: `codex/track-load` remains at `575a2bc44`. SC-676 is open pending the display location.
