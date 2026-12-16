@@ -560,3 +560,12 @@ Where should ADI show the latest cause and the recent late blocks? Should the CP
 Proposed test `lateBlockInfo` in `adi_ui_shell_tests`. Stopped before writing a test or changing code pending placement.
 
 For win: `codex/track-load` remains at `575a2bc44`. SC-676 is open pending the display location.
+## SC-676 CPU meter Info View · Codex Pro builder 2 · 16 December 2026
+
+- `lateBlockInfo` in `adi_ui_shell_tests` reproduced four failures at `575a2bc44`. The CPU meter now refreshes Info View under a stationary pointer with warnings off or on. The latest cause survives normal ticks until the history resets, then the original description returns. SC-669 controls only the light.
+
+Windows MSVC /W4 /WX and explicit shadowing checks passed. The focused run passed 807 checks. The full UI shell (9,591), clip playback (733), transport generation (66) and UI window state (223) suites passed. GCC 15 compiled the affected translation units with `-Werror -Wsign-conversion`.
+
+Deferred for win: ADR-0125 R-24’s future performance panel should show the seven older late blocks. All eight remain readable newest first through `LiveMidiProcessor::lateBlocks()`.
+
+For win: `codex/track-load` is ready for a second look at `75f69569a`.
