@@ -8156,6 +8156,8 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::SelectAll:
         if (!arrangement.selectAll())
             return false;
+        if (arrangement.geometry.selection.start == arrangement.geometry.selection.end)
+            return true; // A marker alone leaves the current Status Bar message intact.
         break;
     case AppCommands::SoloSelected:
         // With Cue Switches, S cues the track as its Cue button does (MX-08); complete on its own.

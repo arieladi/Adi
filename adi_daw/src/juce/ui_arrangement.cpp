@@ -2183,36 +2183,49 @@ void ArrangementView::selectClip(std::int64_t track, std::int64_t clip) {
 }
 bool ArrangementView::selectAll() {
     canvas.clearAutomationSelection();
-    std::int64_t first = 0, last = 0, from = 0, to = 0, only = 0, clips = 0;
-    for (const auto row : geometry.rows(reader())) {
-        const auto *t = row.track;
-        if (!geometry.shown(t->id) || t->clips.empty())
-            continue;
-        for (const auto &c : t->clips) {
-            from = clips == 0 ? c->posTicks : std::min(from, c->posTicks);
-            to = clips == 0 ? c->posTicks + c->lengthTicks : std::max(to, c->posTicks + c->lengthTicks);
-            only = c->id;
-            ++clips;
-        }
-        if (first == 0)
-            first = t->id;
-        last = t->id;
-    }
-    if (clips == 0) {
-        root.say("There is nothing to select.");
-        return false;
-    }
+    const auto tracks = geometry.rows(reader());
     auto &sel = geometry.selection;
-    sel.track = first;
-    sel.toTrack = last == first ? 0 : last;
-    sel.clip = clips == 1 ? only : 0;
+    std::int64_t from = sel.insert, to = sel.insert;
+    bool content = false;
+    const auto include = [&](std::int64_t begin, std::int64_t end) {
+        from = content ? std::min(from, begin) : begin;
+        to = content ? std::max(to, end) : end;
+        content = true;
+    };
+    for (const auto row : tracks)
+        for (const auto &clip : row.track->clips)
+            include(clip->posTicks, clip->posTicks + clip->lengthTicks);
+    // Count hidden Arrangement envelopes too. Clip envelopes run on their own clock.
+    if (const auto *snapshot = reader().get()) {
+        for (const auto &lane : snapshot->automationLanes) {
+            const auto tick = [&](std::int64_t time) {
+                return lane->timeBase == 0 ? time : snapshot->tempo->secondsToTicks(static_cast<double>(time) / 1.e9);
+            };
+            for (const auto &env : lane->envelopes)
+                if (!env->clipId && !env->points.empty())
+                    include(tick(env->points.front().time), tick(env->points.back().time));
+        }
+    }
+    sel.track = tracks.size() ? tracks[0].track->id : 0;
+    sel.toTrack = tracks.size() > 1 ? tracks[tracks.size() - 1].track->id : 0;
+    sel.picked.clear();
+    sel.clip = 0;
     sel.pickedClips.clear();
-    sel.start = geometry.grid.snap ? geometry.snap(from, false) : from;
-    sel.end = geometry.grid.snap ? geometry.snap(to, true) : to;
+    const bool roundEdges = from < to && geometry.grid.snap;
+    sel.start = roundEdges ? geometry.snap(from, false) : from;
+    sel.end = roundEdges ? geometry.snap(to, true) : to;
+    if (tracks.size() == 1 && tracks[0].track->clips.size() == 1) {
+        const auto &clip = tracks[0].track->clips.front();
+        if (sel.start == clip->posTicks && sel.end == sel.start + clip->lengthTicks)
+            sel.clip = clip->id;
+    }
     sel.insert = sel.start;
     sel.marked = true;
     locate();
-    changed();
+    // Only the selection changed. Saving the window state would clear the status message.
+    root.publishSelection(AdiRootComponent::SelectionOrigin::Arrangement);
+    root.mark(DirtySet::Layout);
+    frame(true);
     return true;
 }
 bool ArrangementView::selectLoop() {

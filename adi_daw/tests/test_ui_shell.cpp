@@ -10748,9 +10748,9 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
               submitter.nextUndo()->opCount == 3,
           "the clip is selected; one undo step");
     geometry.selection.clip = 0;
-    check(root.command(AppCommands::SelectAll) && geometry.selection.clip == drums->clips[0]->id &&
-              geometry.selection.toTrack == 0 && geometry.selection.start == bar2,
-          "Select All with one clip selects that clip");
+    check(root.command(AppCommands::SelectAll) && geometry.selection.clip == 0 &&
+              geometry.selectedTracks(root.reader()).size() == 2 && geometry.selection.start == bar2,
+          "SC-566: Select All spans the one clip and the empty MIDI track");
     const auto previousGrid = geometry.grid;
     geometry.grid.fixed = geometry.grid.snap = true;
     geometry.grid.fixedQuarters = 4;
@@ -20892,8 +20892,54 @@ void footRows(AppCommands &commands, const std::filesystem::path &dir) {
     AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "foot");
     root.setSize(1200, 720);
     root.frame();
-    check(!root.command(AppCommands::SelectAll) && root.error() == "There is nothing to select.",
-          "Select All with no clips says there is nothing to select");
+    {
+        auto &geo = root.arrangement.geometry;
+        auto &sel = geo.selection;
+        const auto savedGrid = geo.grid;
+        geo.grid.snap = geo.grid.fixed = true;
+        geo.grid.fixedQuarters = 4;
+        const auto bar = textproj::kWhole;
+        sel.track = 12;
+        sel.marked = true;
+        sel.insert = bar + 7;
+        sel.picked = {15};
+        const auto selectAllTracks = [&] {
+            return root.keyPressed(juce::KeyPress('a', juce::ModifierKeys::commandModifier, 0)) &&
+                   sel.track == 10 && sel.toTrack == 1 && sel.picked.empty() && sel.marked &&
+                   geo.selectedTracks(root.reader()).size() == 15;
+        };
+        root.say("Previous message");
+        const auto previous = root.status.messageText();
+        check(selectAllTracks() && sel.start == sel.end && sel.start == sel.insert && sel.insert == bar + 7 &&
+                  root.status.messageText() == previous,
+              "SC-580: empty Ctrl+A extends the existing marker through returns and Main and keeps the status");
+        const auto point = [&](std::int64_t id, std::int64_t owner, std::int64_t tick) {
+            automation::LaneSpec lane;
+            lane.id = id;
+            lane.ownerId = owner;
+            lane.paramRef = "pan";
+            lane.paramName = "Pan";
+            lane.valueDomain = "real";
+            lane.minValue = -1.;
+            lane.maxValue = 1.;
+            return submitter.submit(std::vector<OpRequest>{automation::createLane(lane),
+                automation::writePoints(id, id, nullptr, Payload::array({
+                    {{"id", 1}, {"time", tick}, {"value", .5}, {"curve", 1}, {"tension", 0.}}}))}).ok;
+        };
+        check(point(51, 2, 3 * bar + 17), "SC-580: a lone point on the first return");
+        root.frame();
+        root.say("Previous message");
+        check(selectAllTracks() && sel.start == sel.end && sel.start == sel.insert && sel.insert == 3 * bar + 17 &&
+                  root.status.messageText() == previous,
+              "SC-580: one breakpoint moves the marker exactly and leaves the status alone");
+        check(point(52, 10, bar + 29), "SC-570: an earlier point on the first track");
+        root.frame();
+        check(selectAllTracks() && sel.start == bar && sel.end == 4 * bar && sel.insert == bar,
+              "SC-570: automation alone sets both edges, rounded out to the visible grid");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "undo both test envelopes");
+        geo.grid = savedGrid;
+        root.frame();
+    }
     root.arrangement.geometry.resizeTrack(0, 48, true);
     root.mark(DirtySet::All);
     root.frame();
