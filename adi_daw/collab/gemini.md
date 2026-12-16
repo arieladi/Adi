@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Pre-landing review: `codex/names-and-colours` (`4d7a58f8a`, base `ec8d76e83`; SC-523, SC-528, SC-612, SC-662)
+
+- **Verdict:** **LAND**
+- **Visible additions outside Live 12 / design sheets:** None.
+- **Build & tests (Linux x86_64, GCC 13.3.0, `-DADI_WERROR=ON -DADI_WITH_PD=ON -DADI_WITH_JUCE=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`a778a8a9b`).
+  - `adi_ui_seams_tests` (`665 checks, 0 failures`), `adi_automation_splice_store_tests` (`402 checks, 0 failures`), `adi_store_tests` (`163 checks, 0 failures`), `adi_ops_tests` (`153 checks, 0 failures`).
+  - `adi_ui_shell_tests` under Xvfb: all undo-label (`mixerDragLive`, `mixerViewFaderHandle`, `automationMode`, `automationBreakpointDrags`, `cutKnots`, `groupTracks`), return-name (`returnInGroup`), and colour (`trackColoursStay`, reference images) checks passed (`9751/9753`; the only 2 failures were the unrelated `untitledProjects` checks from running the binary directly outside `ctest` without `ADI_HOME`).
+- **Standalone verification (`probe_nc`):**
+  - **SC-523 / SC-528:** Confirmed Live's undo labels across `ui_mixer.cpp`, `automation_mode.hpp`, `automation_splice_store.hpp`, `ui_arrangement.cpp`, `meter_edits.hpp`, and `ui_shell.cpp` (`Change "Track Volume"`, `Add Breakpoint`, `Moving Breakpoints`, `Draw Envelope`, `Change "Song Tempo"`, `Change "Time Signature Numerator"`), with remaining measured labels already matching Live on base.
+  - **SC-612:** Confirmed `returnLetterAt` / `returnTitle` (`return_name.hpp`) keep snapshot titles, mixer letters, and send labels (`Change "A-Delay"`, `Change "KA-Verb"`) in sync across reopen, delete, reorder, undo, direct rename, and group rename, with `ProjectView::applyLocalEdit` refreshing snapshots on return/group renames.
+  - **SC-662:** Verified all `8 × 17` colour cycles in `track_colours.hpp` match `docs/LIVE-READINGS-14-December-2026.md` verbatim; `checkProject` is clean (`0` findings) on newly created projects with `track_colour_*` metadata; `track.delete` + Undo (restoration via `contents`) + Redo leaves `track_colour_sources` unchanged; `groupTracks` copies the first member's colour without advancing the counter; 20 consecutive returns wrap backwards through all 17 slots cleanly; older songs keep existing colours untouched.
+- **Findings:** None.
+
+---
+
 ## 2026-12-16 — Pre-landing review: `codex/chance-failures` (`7f0ebbbb1`, base `a4ad5c28e`; DF-E132 to DF-E135)
 
 Verification build environment (Linux x86_64):
