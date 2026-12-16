@@ -2192,12 +2192,22 @@ bool ArrangementView::selectAll() {
         to = content ? std::max(to, end) : end;
         content = true;
     };
-    for (const auto row : tracks)
+    sel.track = sel.toTrack = 0;
+    std::set<std::int64_t> hiddenLanes;
+    for (const auto row : tracks) {
+        if (!geometry.shown(row.track->id)) {
+            for (const auto id : root.trackAutomationLanes(row.track->id))
+                hiddenLanes.insert(id);
+            continue;
+        }
+        (sel.track == 0 ? sel.track : sel.toTrack) = row.track->id;
         for (const auto &clip : row.track->clips)
             include(clip->posTicks, clip->posTicks + clip->lengthTicks);
-    // Count hidden Arrangement envelopes too. Clip envelopes run on their own clock.
+    }
+    // Count envelopes even with Automation Mode off, but only on tracks in view.
     if (const auto *snapshot = reader().get()) {
         for (const auto &lane : snapshot->automationLanes) {
+            if (hiddenLanes.contains(lane->id)) continue;
             const auto tick = [&](std::int64_t time) {
                 return lane->timeBase == 0 ? time : snapshot->tempo->secondsToTicks(static_cast<double>(time) / 1.e9);
             };
@@ -2206,8 +2216,6 @@ bool ArrangementView::selectAll() {
                     include(tick(env->points.front().time), tick(env->points.back().time));
         }
     }
-    sel.track = tracks.size() ? tracks[0].track->id : 0;
-    sel.toTrack = tracks.size() > 1 ? tracks[tracks.size() - 1].track->id : 0;
     sel.picked.clear();
     sel.clip = 0;
     sel.pickedClips.clear();
