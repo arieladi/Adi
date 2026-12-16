@@ -14,9 +14,10 @@
 namespace adi::device {
 namespace {
 using namespace engine;
-enum class Kind { Arpeggiator, NoteEcho, NoteLength, Chord, Velocity, Random, Scale, Pitch };
+enum class Kind { CCControl, Arpeggiator, NoteEcho, NoteLength, Chord, Velocity, Random, Scale, Pitch };
 struct Definition { Kind kind; const char* slug; const char* name; };
 constexpr Definition definitions[]{
+    {Kind::CCControl, "cc-control", "CC Control"},
     {Kind::Arpeggiator, "arpeggiator", "Arpeggiator"},
     {Kind::NoteEcho, "note-echo", "Note Echo"},
     {Kind::NoteLength, "note-length", "Note Length"},
@@ -111,6 +112,20 @@ public:
             add("Target", 0, 1, 1);
             add("Decay", 0, 60000, 0);
             break;
+        case Kind::CCControl:
+            add("Mod Wheel", 0, 1, 0);
+            add("Pitch Bend", -1, 1, 0);
+            add("Pressure", 0, 1, 0);
+            for (int i = 0; i < 13; ++i) {
+                const std::string letter(1, static_cast<char>('A' + i));
+                add("CC " + letter, 0, 127, i ? i : 64, true);
+                add("Custom " + letter, 0, 1, 0, i == 0);
+            }
+            add("Channel", 1, 16, 1, true);
+            add("Send", 0, 1, 0, true);
+            add("Learn", 0, 13, 0, true);
+            sent_ = current_;
+            break;
         case Kind::Pitch:
             add("Pitch", -128, 128, 0, true);
             add("Lowest", 0, 127, 0, true);
@@ -191,6 +206,28 @@ private:
     double value(std::size_t i) const noexcept { return real(i, current_[i]); }
     int transpose(int key, int steps) const noexcept;
     void attack(const Event&, Voice&) noexcept;
+    std::array<double, 64> sent_{};
+    void controls(int frame) noexcept {
+        const bool all = value(30) && sent_[30] < .5;
+        sent_[30] = current_[30];
+        for (std::size_t i = 0; i < 29; ++i) {
+            if ((i >= 3 && i % 2) || (!all && sent_[i] == current_[i])) continue;
+            sent_[i] = current_[i];
+            Event event;
+            event.frame = frame;
+            event.channel = static_cast<std::uint8_t>(value(29) - 1);
+            event.value = i == 4 ? value(i) : current_[i];
+            // SC-312: pressure with no note identity is channel pressure.
+            if (i == 2) {
+                event.type = EventType::NoteExpression;
+                event.dim = 1;
+            } else {
+                event.type = EventType::Controller;
+                event.paramId = i == 0 ? 1u : i == 1 ? 129u : static_cast<std::uint32_t>(value(i - 1));
+            }
+            emit(event);
+        }
+    }
     void handle(const Event&) noexcept;
     double period() const noexcept { return value(1) ? rate_ * 60 / bpm_ * value(3) : rate_ * .001 * value(2); }
     void arpUntil(int end) noexcept;
@@ -484,6 +521,10 @@ void MidiNotes::attack(const Event& e, Voice& v) noexcept {
         }
         break;
     }
+    case Kind::CCControl: {
+        append(key, e.value);
+        break;
+    }
     case Kind::Pitch: {
         key = transpose(key, static_cast<int>(value(0)));
         const int lo = static_cast<int>(value(1)),
@@ -620,9 +661,20 @@ void MidiNotes::lengthNote(Voice& voice, const Event& trigger) noexcept {
 void MidiNotes::handle(const Event& e) noexcept {
     if (e.type == EventType::ParamValue && e.paramId && e.paramId <= specs_.size() && std::isfinite(e.value)) {
         current_[e.paramId - 1] = std::clamp(e.value, 0., 1.);
+        if (kind_ == Kind::CCControl) controls(e.frame);
         return;
     }
     if (!isNoteStream(e.type)) return;
+    if (kind_ == Kind::CCControl && e.type == EventType::Controller && e.paramId < 128 && value(31)) {
+        const int index = 1 + 2 * static_cast<int>(value(31));
+        const auto learn = [&](int i, double n) {
+            current_[static_cast<std::size_t>(i)] = n;
+            values_[static_cast<std::size_t>(i)].store(n, std::memory_order_relaxed);
+            broadcastParam(i, ParamEventKind::Value, n);
+        };
+        learn(index, e.paramId / 127.);
+        learn(31, 0);
+    }
     if (e.type == EventType::Controller || (e.type == EventType::NoteExpression && !e.noteId)) {
         emit(e);
         return;
@@ -739,6 +791,7 @@ void MidiNotes::process(const NodeIo& io) noexcept {
         }
     }
     origin_ = clock_ - io.blockOffset;
+    if (kind_ == Kind::CCControl) controls(io.blockOffset);
     if (kind_ == Kind::Arpeggiator) {
         grid_ = io.deviceTransport ? io.deviceTransport->quarterNotes * rate_ * 60 / bpm_ - io.blockOffset
                                    : static_cast<double>(position_);

@@ -439,6 +439,28 @@ void arpClock() {
     check(f.instrument.count == 4 && f.instrument.received[2].dim == 60,
           "Beat retrigger restarts the order at the quarter boundary");
 }
+void ccControl() {
+    auto d = load("cc-control");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Mod Wheel", .7);
+    f.play({});
+    const auto& out = f.instrument.received;
+    check(f.instrument.count == 1 && out[0].type == EventType::Controller &&
+          out[0].paramId == 1 && out[0].value == .7, "message-thread CC reaches the event output");
+    f.play({});
+    check(f.instrument.count == 0, "unchanged CC is not retransmitted");
+    f.play({{27, EventType::ParamValue, 0, 0, 0, 2, .75}, {39, EventType::ParamValue, 0, 0, 0, 3, .125}});
+    check(f.instrument.count == 2 && out[0].frame == 27 && out[0].paramId == 129 && out[0].value == .75 &&
+          out[1].type == EventType::NoteExpression && out[1].dim == 1 && !out[1].noteId && out[1].frame == 39,
+          "sample-stamped pitch wheel and global pressure use the host's wire units");
+    set(*d, "Send", 1);
+    f.play({note(EventType::NoteOn, 9)});
+    check(f.instrument.count == 17, "Send emits three fixed and thirteen custom controls beside the note");
+    set(*d, "Learn", 1);
+    f.play({{7, EventType::Controller, 0, 0, 0, 74, .2}});
+    check(d->getParam("4").real == 74 && d->getParam("32").real == 0, "learn CC assignment once");
+}
 } // namespace
 void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
 int main() {
@@ -458,6 +480,8 @@ int main() {
     lifetime("note-echo");
     arpClock();
     lifetime("arpeggiator");
+    ccControl();
+    lifetime("cc-control");
     check(!allocations, "MIDI effects allocate nothing on the audio thread");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
