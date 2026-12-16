@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Second look: `codex/edit-leftovers` (`f7ec4bc12`, fix since `e703035af`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`ae9ea0821`).
+  - `adi_ui_seams_tests`: PASS (`11.49 s`); `adi_ui_shell_tests --arrangement-components-only` (including new `selectAllVisibleTracks`, offscreen `env -u DISPLAY`): PASS (`801 checks, 0 failures`).
+  - GitHub Actions `Step 7 UI` run `49879925029` (`f7ec4bc12`) passed all four jobs (`windows-latest` MSVC `/W4 /WX`, `macos-latest`, `ubuntu-latest`).
+- **Verification of prior finding:**
+  1. **Finding 1 closed (`adi_daw/src/adi/ui/arrangement_geometry.hpp:284-285`, `adi_daw/src/juce/ui_arrangement.cpp:2195-2218`, `adi_daw/src/juce/ui_shell.hpp:766`, `adi_daw/tests/test_ui_shell.cpp:selectAllVisibleTracks`):** `ArrangementView::selectAll()` now skips `!geometry.shown(row.track->id)`, records hidden tracks' automation lanes (via `root.trackAutomationLanes()`) to exclude them from extent calculation, and sets `sel.track` / `sel.toTrack` strictly from shown tracks; `ArrangementGeometry::inSelection()` rejects `!shown(id)` on range selections so `selectedTracks()` and subsequent range edits (`Delete`, `Cut`, `Duplicate`, `Deactivate`) never alter a hidden `★ Reference` track or tracks outside Group View. Verified in both Project View and Group View via `selectAllVisibleTracks`.
+- **Visible additions outside Live 12 / design sheets:** None.
+- **Findings:** None.
+- **For win:** `codex/edit-leftovers` (`f7ec4bc12`) — **LAND**.
+
+---
+
 ## 2026-12-16 — Second look: `codex/plugin-midi-out` (`3d97e4ffd`, fixes `f3f44c79` and `3d97e4ff` since `58c4f4e05`)
 
 - **Verdict:** **LAND**
