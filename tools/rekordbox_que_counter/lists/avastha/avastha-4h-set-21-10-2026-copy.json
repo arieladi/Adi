@@ -2,7 +2,7 @@
   "version": 2,
   "name": "Avastha 4h set 16.12.2026",
   "created": "2026-12-16",
-  "updated": "2026-12-16T19:16:32.178Z",
+  "updated": "2026-12-16T19:17:45.813Z",
   "tracks": [
     {
       "title": "F# 110 BPM fast version 140",
@@ -82,7 +82,8 @@
       "key": "G",
       "cueIn": "0",
       "cueOut": "5.28",
-      "link": ""
+      "link": "",
+      "markStart": true
     },
     {
       "title": "DMT And Signals-v6 2025-1",
@@ -218,7 +219,8 @@
       "key": "G#",
       "cueIn": "0.26",
       "cueOut": "7.33",
-      "link": ""
+      "link": "",
+      "markEnd": true
     },
     {
       "title": "A MinoR 145 BPM Avastha 199 APC-1",
