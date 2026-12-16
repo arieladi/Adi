@@ -569,3 +569,13 @@ Windows MSVC /W4 /WX and explicit shadowing checks passed. The focused run passe
 Deferred for win: ADR-0125 R-24’s future performance panel should show the seven older late blocks. All eight remain readable newest first through `LiveMidiProcessor::lateBlocks()`.
 
 For win: `codex/track-load` is ready for a second look at `75f69569a`.
+
+## SC-662 · Replay the new song’s track colours · 16 December 2026
+
+New drew a random cycle and start for Main and the four source tracks before the first op, so replay drew different colours and changed the project digest.
+
+`testNewProjectColourReplay` in `adi_store_tests` failed before the fix, as did the unchanged separated-stems check. New still draws once and creates no undo step. The first logged op carries `_rootTrackColourSeed`. Replay restores the draw and all five colours before building the first inverse. Older logs without a draw cannot recover it.
+
+All five requested suites passed. Both changed files passed MSVC /W4 /WX with explicit /we4456 through /we4459 and GCC 15 -Wsign-conversion -Werror. The full Windows run passed 404 tests and skipped the FFmpeg comparison, which then passed with ADI_REQUIRE_ORACLES=1. For /WX, three unrelated test files needed build-only local variable renames for existing C4456 warnings (EQ Eight, Hybrid Reverb and Shifter). Those files are unchanged on the branch.
+
+For win: `codex/names-and-colours` is at `8998bbc9426cb1a1bd99d98d66396004491af8a3` (test `b0b01479`, then fix `8998bbc94`). PR #920 uses `land/names-and-colours-16-December-2026` and still needs the two commits.
