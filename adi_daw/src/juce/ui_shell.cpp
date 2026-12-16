@@ -3754,6 +3754,18 @@ std::optional<clip_edit::RangeSelection> AdiRootComponent::renderSelection(bool 
     auto begin = picked ? std::numeric_limits<std::int64_t>::max() : std::min(sel.start, sel.end);
     auto end = picked ? std::int64_t{} : std::max(sel.start, sel.end);
     const auto selected = geo.selectedTracks(reader());
+    if (bounce && !picked && begin < end && selected.size() == 1 && arrangement.tree().isGroup(sel.track)) {
+        const auto *group = current->findTrack(sel.track);
+        if (!group || !geo.shown(sel.track) || !canRenderTrack(TrackRenderAction::BounceToNewTrack, *group))
+            return {};
+        const auto members = arrangement.tree().shows(sel.track);
+        for (const auto &member : current->tracks)
+            if (member->kind != "master" && members.contains(member->id))
+                for (const auto &clip : member->clips)
+                    if (!clip->laneId && !clip->muted && clip->posTicks < end && clip->posTicks + clip->lengthTicks > begin)
+                        return clip_edit::RangeSelection{{sel.track}, {0, begin}, {0, end}};
+        return {};
+    }
     std::vector<std::int64_t> tracks;
     std::size_t count = 0;
     for (const auto &track : current->tracks) {

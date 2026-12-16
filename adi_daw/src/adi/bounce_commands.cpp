@@ -11,6 +11,7 @@
 #include "adi/edit_time.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/freeze_commands.hpp"
+#include "adi/freeze_groups.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/store.hpp"
@@ -266,18 +267,27 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
             std::int64_t source, start, finish;
             std::string name;
             bool startsInside;
+            std::int64_t frozenSource;
         };
         std::map<std::int64_t,std::vector<Piece>> pieces;
         std::vector<ClipSplit> splits;
         const auto head = OpJournal(store).headSeq();
         auto model = rows::readModel(store);
         const std::set<std::int64_t> selected(picked.begin(),picked.end());
-        const std::set<std::int64_t> tracks(range.tracks.begin(),range.tracks.end());
+        std::set<std::int64_t> tracks(range.tracks.begin(),range.tracks.end()), frozen;
+        std::int64_t group = 0;
+        for (const auto &track : model.tracks) {
+            if (track.frozen) frozen.insert(track.id);
+            if (selected.empty() && tracks.size()==1 && tracks.contains(track.id) && track.kind=="group") {
+                group = track.id;
+                tracks = freeze::groupMembers(model,group);
+            }
+        }
         std::vector<std::int64_t> omit;
         for (const auto &clip : model.clips) {
             if (clip.laneId || clip.muted || !tracks.contains(clip.trackId)) continue;
             if (!selected.empty() && !selected.contains(clip.id)) {
-                omit.push_back(clip.id);
+                if (!frozen.contains(clip.trackId)) omit.push_back(clip.id);
                 continue;
             }
             const auto start = clip.timeBase ? *clip.posNs : clock.nanos(*clip.posTicks);
@@ -285,10 +295,12 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
                                             : clock.nanos(edit::addTime(*clip.posTicks,*clip.lengthTicks));
             if (sample(start)>=sample(end) || sample(last)<=sample(begin)) continue;
             const bool left = sample(start)<sample(begin), right = sample(last)>sample(end);
-            if (left || right)
+            const auto source = group ? group : clip.trackId;
+            const auto frozenSource = frozen.contains(source) ? source : frozen.contains(clip.trackId) ? clip.trackId : 0;
+            if (!frozenSource && (left || right))
                 splits.push_back({clip.id,left ? range.begin : range.end,
                                   left && right ? std::optional(range.end) : std::nullopt});
-            pieces[clip.trackId].push_back({clip.id,left ? begin : start,right ? end : last,clip.name,left});
+            pieces[source].push_back({clip.id,left ? begin : start,right ? end : last,clip.name,left,frozenSource});
         }
         if (pieces.empty()) throw std::runtime_error("no active clips to bounce");
         std::erase_if(model.tracks,[&](const auto &track) { return !pieces.contains(track.id); });
@@ -350,7 +362,8 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
             options.routingId = ids.next("routing");
             options.mediaId = ids.next("media_files");
             options.priorSiblings = inserted[track.parentId]++;
-            options.copyMixerSettings = true;
+            // A Group lane produces one post-mixer clip spanning the selection.
+            options.copyMixerSettings = !group || track.frozen;
             options.muteOriginal = false;
             options.job.beginSample = sample(begin);
             options.job.endSample = sample(end);
@@ -373,8 +386,8 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
                         continue;
                     }
                 }
-                if (request.opType=="clip.setName") continue;
-                if (request.opType!="clip.duplicate") {
+                if (!group && request.opType=="clip.setName") continue;
+                if (group || request.opType!="clip.duplicate") {
                     requests.push_back(std::move(request));
                     continue;
                 }
@@ -402,9 +415,17 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
                         } else if (table=="audio_clips" && shared) row["media_id"] = *shared;
                     }
                     requests.push_back(std::move(window));
-                    const auto muted = piece.startsInside ? rightIds.at(piece.source) : piece.source;
-                    add(requests,"clip.setMute",{{"id",muted},{"muted",true}});
                 }
+            }
+            for (const auto &piece : pieces.at(track.id)) {
+                // A frozen source is one verified file. Leave its clips intact.
+                if (piece.frozenSource) {
+                    if (frozen.erase(piece.frozenSource))
+                        add(requests,"track.setMute",{{"id",piece.frozenSource},{"muted",true}});
+                    continue;
+                }
+                const auto muted = piece.startsInside ? rightIds.at(piece.source) : piece.source;
+                add(requests,"clip.setMute",{{"id",muted},{"muted",true}});
             }
             if (!shared) batch.files.insert(batch.files.end(),rendered.files.begin(),rendered.files.end());
             if (track.muted) add(requests,"track.setMute",{{"id",options.newTrack},{"muted",true}});

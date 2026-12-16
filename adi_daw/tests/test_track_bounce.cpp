@@ -9,6 +9,7 @@
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -311,6 +312,32 @@ void wetCopy() {
     check(History(store).undo().ok && digestProject(store).text == state,
           "one Undo restores the original clips, strip and routes");
 }
+void groupSelectionBounce() {
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    db.exec("DELETE FROM routing WHERE id=80");
+    const auto state = digestProject(store).text;
+    auto job = p.options().job;
+    job.beginSample = 192;
+    job.endSample = 672;
+    const auto before = hear(p, "group-before", engine::Precision::Float32, &job);
+    auto bounced = clip_edit::prepareBounceSelection(store, p.options(), {{10}, {1, 4000000}, {1, 14000000}}, {}, loader());
+    check(bounced.ready(), bounced.error().empty() ? "SC-532: render child material through its group" : bounced.error().c_str());
+    if (!bounced.ready()) return;
+    const auto result = clip_edit::commitTrackBounce(store, bounced, 7);
+    check(result.ok, result.error.empty() ? "SC-532: commit group bounce" : result.error.c_str());
+    if (!result.ok) return;
+    check(db.execAndGet("SELECT count(*) FROM clips c JOIN tracks t ON c.track_id=t.id "
+                        "WHERE t.parent_id IS NULL AND c.pos_ns=4000000 AND c.length_ns=10000000").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND muted=0").getInt() == 2 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND muted=1 AND pos_ns=4000000").getInt() == 1,
+          "SC-532: one group clip and only the covered source interval switched off");
+    const auto after = hear(p, "group-after", engine::Precision::Float32, &job);
+    check(before == after && std::any_of(before.begin(), before.end(), [](float value) { return value != 0; }),
+          "SC-532: the group bounce preserves the audible post-mixer signal");
+    check(History(store).undo().ok && digestProject(store).text == state, "one Undo restores the group selection");
+}
 void frozenWetCopy() {
     Project p;
     auto &store = *p.store;
@@ -347,6 +374,21 @@ void frozenWetCopy() {
     const auto after = hear(p, "frozen-after", engine::Precision::Float32, &options.job);
     check(before == after && !before.empty() && processed == 0, "new audio matches frozen playback without rerunning the frozen effect");
     check(History(store).undo().ok && digestProject(store).text == state, "one Undo restores the frozen source's hearing state");
+
+    auto selected = clip_edit::prepareBounceSelection(store, options, {{21}, {1, 0}, {1, 25000000}}, {}, loader());
+    check(selected.ready(), "SC-532: prepare a selection on a frozen track");
+    if (!selected.ready()) return;
+    const auto applied = clip_edit::commitTrackBounce(store, selected, 7);
+    check(applied.ok, applied.error.empty() ? "SC-532: commit the frozen selection" : applied.error.c_str());
+    if (!applied.ok) return;
+    check(store.db().execAndGet("SELECT muted FROM tracks WHERE id=21").getInt() == 1 &&
+              store.db().execAndGet("SELECT muted FROM clips WHERE id=7").getInt() == 0 && processed == 0,
+          "SC-532: silence the frozen track without editing its clips or rerunning its effect");
+    check(History(store).undo().ok && digestProject(store).text == state, "one Undo restores the frozen selection");
+    auto cut = clip_edit::prepareBounceSelection(store, options, {{21}, {1, 4000000}, {1, 14000000}}, {}, loader());
+    check(clip_edit::commitTrackBounce(store, cut, 7).ok &&
+              store.db().execAndGet("SELECT count(*) FROM clips WHERE track_id=21").getInt() == 1,
+          "SC-532: a partial selection does not split frozen material");
 }
 void inPlace() {
     for (const auto precision :
@@ -522,6 +564,7 @@ int main() {
         selectionBounce();
         command();
         wetCopy();
+        groupSelectionBounce();
         frozenWetCopy();
         inPlace();
         inPlaceManualArm();

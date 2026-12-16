@@ -20960,6 +20960,15 @@ void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
     check(document->ops().submit(midi).ok && document->synchronise(), "SC-532: MIDI without an instrument");
     root.frame();
     auto &selection = root.arrangement.geometry.selection;
+    check(root.submitEdit("track.setParent", {{"id", 2}, {"parent", 20}}, "Group Tracks") &&
+              document->synchronise(), "SC-532: group the track containing the selection");
+    root.frame();
+    selection = {};
+    selection.track = 20;
+    selection.end = textproj::kWhole;
+    check(enabled(menuFor(20), "Bounce to New Track") == true,
+          "SC-532: a time selection on the group includes its child clips");
+    selection = {};
     selection.track = 2;
     selection.clip = 91;
     const juce::KeyPress bounceKey('b', juce::ModifierKeys::commandModifier, 0);
