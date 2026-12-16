@@ -15,6 +15,7 @@
 //             before apply, in the same transaction.
 
 #include "adi/split_pan_ops.hpp"
+#include "adi/track_colours.hpp"
 #include "adi/device_key_routes.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/engine/launch_ops.hpp"
@@ -529,6 +530,7 @@ bool trackCreateApply(OpContext& c, const Payload& p, std::string& err) {
         SQLite::Statement ms(c.db, "INSERT OR IGNORE INTO mixer_strip(track_id) VALUES (?)");
         ms.bind(1, p.at("id").get<std::int64_t>());
         ms.exec();
+        stepTrackColour(c.db, p.at("kind").get_ref<const std::string&>(), 1);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -545,6 +547,11 @@ bool trackCreateInverse(OpContext&, const Payload& p, Payload& inv, std::string&
 
 bool trackDeleteApply(OpContext& c, const Payload& p, std::string& err) {
     try {
+        if (c.replay && c.replay->asInverse && c.replay->opType == "track.create") {
+            SQLite::Statement track(c.db, "SELECT kind FROM tracks WHERE id=?");
+            track.bind(1, p.at("id").get<std::int64_t>());
+            if (track.executeStep()) stepTrackColour(c.db, track.getColumn(0).getString(), -1);
+        }
         detail::deleteTrack(c.db,p.at("id").get<std::int64_t>());
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }

@@ -4703,7 +4703,7 @@ bool AdiRootComponent::insertTrack(bool midi, std::optional<std::int64_t> after)
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     // Its own colour in the same step (ADR-0211 d2): the others keep theirs.
-    colourNewTrack(current->tracks, edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
+    colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     edit.ops.front().selBefore = session_.advisory();
     const auto result = submitter_.submit(std::move(edit.ops));
     if (!result)
@@ -4763,7 +4763,7 @@ bool AdiRootComponent::insertReturnTrack(std::int64_t group) {
         return fail(std::move(edit.refusal));
     const auto id = edit.select;
     edit.ops.front().selBefore = session_.advisory();
-    colourNewTrack(current->tracks, edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); }); // ADR-0211 d2
+    colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); }); // ADR-0211 d2
     // The tracks' sends to it, fully down, in the same step, so a first drag is heard (walk-A A10).
     const std::string stepLabel = edit.ops.front().label;
     for (auto &send : newReturnSends(*current, id, group, stepLabel.c_str()))
@@ -5392,7 +5392,7 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     // A new group's own colour in the same step (ADR-0211 d2); ungrouping creates none.
-    colourNewTrack(current->tracks, edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
+    colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     edit.ops.front().selBefore = session_.advisory();
     const auto result = submitter_.submit(std::move(edit.ops));
     if (!result)

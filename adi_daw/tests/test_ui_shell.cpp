@@ -21553,7 +21553,16 @@ std::unique_ptr<ProjectDocument> openProjectWithReturns(const std::filesystem::p
 }
 void trackColoursStay(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
-    auto document = openProjectWithReturns(dir / "colours.adi", error);
+    // A saved song with hand-picked colours from before SC-662, with no seed or counters.
+    const auto path = dir / "colours.adi";
+    StoreError err{};
+    auto saved = test::createProjectWithReturns(path, err);
+    if (saved) {
+        saved->db().exec("UPDATE tracks SET color=CASE id WHEN 1 THEN 6 WHEN 3 THEN 14 ELSE id-2 END;"
+                         "DELETE FROM adi_meta WHERE key GLOB 'track_colour_*';");
+        saved.reset();
+    }
+    auto document = ProjectDocument::open(path, false, {}, error);
     check(document != nullptr, "open a project with two authored returns to check its colours");
     if (!document)
         return;
@@ -21590,7 +21599,7 @@ void trackColoursStay(AppCommands &commands, const std::filesystem::path &dir) {
         asToday = asToday && colours.second == colours.first;
     check(asToday && before.at(2).first == look::trackColour(0) && before.at(7).first == look::trackColour(5) &&
               before.at(1).first == look::trackColour(6),
-          "the project stores the first seven colours, titles and strips alike");
+          "a saved project keeps its colours on titles and strips alike");
     auto unchanged = [&before](const Shown &now) {
         for (const auto &[id, colours] : before)
             if (now.count(id) == 0 || now.at(id) != colours)
@@ -21613,24 +21622,27 @@ void trackColoursStay(AppCommands &commands, const std::filesystem::path &dir) {
     const auto audio = root.arrangement.geometry.selection.track;
     auto now = shown();
     check(unchanged(now), "every track keeps its colour, 4 Audio, A Reverb, B Delay and Main included");
-    check(own(audio) == 3 && now.count(audio) == 1 && now.at(audio).first == look::paletteColour(3) &&
-              now.at(audio).second == look::paletteColour(3),
-          "the new track stores its own: 3 Audio's plus one, on its title and its strip");
-    check(root.command(AppCommands::InsertMidiTrack) && own(root.arrangement.geometry.selection.track) == 4 &&
-              unchanged(shown()),
-          "Insert MIDI Track after it: the next colour; no other track recoloured");
-    check(root.command(AppCommands::InsertReturnTrack) && own(root.arrangement.geometry.selection.track) == 6 &&
-              unchanged(shown()),
-          "Insert Return Track: B Delay's colour plus one; no other track recoloured");
+    check(own(audio) == 18 && now.count(audio) == 1 && now.at(audio).first == look::paletteColour(18) &&
+              now.at(audio).second == look::paletteColour(18),
+          "SC-662: the fifth source takes colour 18 wherever inserted, on title and strip");
+    select(2, 0);
+    check(root.command(AppCommands::InsertMidiTrack) && own(root.arrangement.geometry.selection.track) == 6 &&
+              unchanged(shown()), "MIDI advances the same counter after a different track");
+    check(root.command(AppCommands::InsertReturnTrack) && own(root.arrangement.geometry.selection.track) == 21 &&
+              unchanged(shown()), "the third return is four places before the start");
     select(3, 4);
-    check(root.command(AppCommands::GroupTracks) && own(root.arrangement.geometry.selection.track) == 1 &&
-              unchanged(shown()),
-          "Group Tracks on 2 MIDI and 3 Audio: the group 1 MIDI's colour plus one; every track keeps its own");
+    check(root.command(AppCommands::GroupTracks) && own(root.arrangement.geometry.selection.track) == 14 &&
+              unchanged(shown()), "the group copies its first track's custom colour");
+    check(root.command(AppCommands::InsertAudioTrack) && own(root.arrangement.geometry.selection.track) == 20 &&
+              root.command(AppCommands::Undo), "neither grouping nor a return consumes a source colour");
     check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
               root.command(AppCommands::Undo) && unchanged(shown()) && shown().size() == 7,
           "four undos restore the project and its colours");
-    check(root.command(AppCommands::Redo) && own(audio) == 3 && unchanged(shown()),
+    check(root.command(AppCommands::Redo) && own(audio) == 18 && unchanged(shown()),
           "a redo brings the new track back in its own colour");
+    select(2, 0);
+    check(root.command(AppCommands::InsertAudioTrack) && own(root.arrangement.geometry.selection.track) == 6,
+          "a fresh insertion after undo and redo reuses the undone MIDI colour");
     document->release();
 }
 // Live's Undo History (A5; Live 12 manual 5.4.2): Ctrl/Cmd+Alt+Z lists the history newest first, the
@@ -47046,6 +47058,13 @@ int main(int argc, char **argv) {
             peerRoot.removeFromDesktop();
         }
         integrated.frame();
+        // Keep the reference pictures' original palette. Automatic colours have their own fixture.
+        const auto referenceColour = [&](std::int64_t id, int index) {
+            return track_edits_detail::op("track.setColor", {{"id", id}, {"color", index}}, "Reference colour");
+        };
+        check(document->ops().submit(std::vector<OpRequest>{referenceColour(3, 1), referenceColour(4, 2)}).ok,
+              "set the reference tracks' colours");
+        integrated.frame();
         // Keep these layout references at a quarter grid. The adaptive grid has its own fixture.
         arrangement.geometry.grid.fixed = true;
         arrangement.geometry.grid.fixedQuarters = 1.;
@@ -47803,8 +47822,12 @@ int main(int argc, char **argv) {
             if (!mixOpen)
                 integrated.command(AppCommands::ToggleMixView);
         }
-        for (int i = 0; i < 30; ++i)
+        std::vector<OpRequest> stripColours;
+        for (int i = 0; i < 30; ++i) {
             check(integrated.command(AppCommands::InsertAudioTrack), "many tracks");
+            stripColours.push_back(referenceColour(integrated.arrangement.geometry.selection.track, i + 1));
+        }
+        check(document->ops().submit(std::move(stripColours)).ok, "set the mixer reference colours");
         integrated.frame();
         {
             // Live brings the new track into sight (manual 18.2): the last one inserted stands whole
