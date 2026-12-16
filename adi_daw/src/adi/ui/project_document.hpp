@@ -343,6 +343,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool freezeTrack(std::int64_t track);
     bool unfreezeTrack(std::int64_t track);
     bool flattenTrack(std::int64_t track);
+    bool consolidateAudio(const clip_edit::RangeSelection &);
     bool bounceTrackToNewTrack(std::int64_t track);
     bool bounceTrackInPlace(std::int64_t track);
     bool trackRenderRunning() const noexcept { return trackRender_ != nullptr; }
@@ -514,9 +515,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     SampleAssignmentResult assignSampleWithIdentity(std::int64_t device, std::int32_t slot,
                                                     const std::filesystem::path &, std::int64_t nowUtc,
                                                     std::string_view expectedHash);
-    enum class TrackRenderKind { Freeze, BounceToNew, BounceInPlace };
+    enum class TrackRenderKind { Consolidate, Freeze, BounceToNew, BounceInPlace };
     struct TrackRenderWork;
-    bool startTrackRender(TrackRenderKind, std::int64_t track);
+    bool startTrackRender(TrackRenderKind, std::int64_t track, clip_edit::RangeSelection = {});
     void pollTrackRender();
     void stopTrackRender();
     bool refuseDuringExport();

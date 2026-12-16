@@ -1027,6 +1027,7 @@ class AdiRootComponent final : public juce::Component,
     bool deleteAutomationRange();
     bool canClipClipboard(ClipCommand) const;
     bool canConsolidateMidi() const;
+    std::optional<clip_edit::RangeSelection> audioConsolidationRange() const;
     // Whether Cut, Copy, Paste or Duplicate (an AppCommands id) has something to act on, on a device
     // or in the Arrangement; and whether the device chain takes it first.
     bool canClipboard(int commandId) const;

@@ -10766,6 +10766,35 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
               geometry.selection.end == bar2 + drums->clips[0]->lengthTicks,
           "SC-574: with snapping off the selection uses the clip's exact edges");
     geometry.grid = previousGrid;
+    canvas.filesDropped(files, static_cast<int>(geometry.x(2 * bar2) + 3), audioY);
+    root.frame();
+    const auto pair = root.reader().findTrack(1)->clips;
+    check(pair.size() == 2 && pair.front()->posTicks == bar2 && pair.back()->posTicks == 2 * bar2,
+          "SC-178: two one-second WAV clips on one track with a one-second gap");
+    if (pair.size() == 2) {
+        auto &pick = geometry.selection;
+        pick.track = 1;
+        pick.toTrack = 0;
+        pick.start = bar2;
+        pick.end = 2 * bar2 + bar2 / 2;
+        pick.clip = pair[0]->id;
+        pick.pickedClips = {pair[1]->id};
+        const auto joined = [&] {
+            root.frame();
+            const auto &onTrack = root.reader().findTrack(1)->clips;
+            return onTrack.size() == 1 && onTrack.front()->posTicks == bar2 &&
+                   onTrack.front()->lengthTicks == bar2 + bar2 / 2;
+        };
+        check(root.keyPressed(juce::KeyPress('j', juce::ModifierKeys::commandModifier, 0)) &&
+                  joined() && root.command(AppCommands::Undo),
+              "SC-178: Ctrl+J joins selected audio including the gap in one undo step");
+        pick.clip = 0;
+        pick.pickedClips.clear();
+        check(root.command(AppCommands::ConsolidateMidi) && joined() && root.command(AppCommands::Undo),
+              "SC-178: Consolidate joins the same audio time selection");
+    }
+    check(root.command(AppCommands::Undo), "SC-178: remove the second drop");
+    root.frame();
     // SC-567 (ADR-0283 d2, measured in Live 12): dropped on the empty MIDI track, the sample turns it
     // into an audio track holding the clip, with no instrument; one Undo takes both back.
     canvas.filesDropped(juce::StringArray{path}, x, midiY);

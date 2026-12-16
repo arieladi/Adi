@@ -2,6 +2,7 @@
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
+#include "adi/consolidate.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include "adi/engine/plan.hpp"
 #include "adi/ui/playback_problems.hpp"
@@ -815,7 +816,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     case ConsolidateMidi:
         info.addDefaultKeypress('j', cmd);
-        info.setActive(active_ != nullptr && active_->canConsolidateMidi());
+        info.setActive(active_ != nullptr && (active_->audioConsolidationRange() || active_->canConsolidateMidi()));
         break;
     case BrowserBack:
         info.addDefaultKeypress('[', cmd);
@@ -3723,6 +3724,44 @@ clip_edit::MidiConsolidation AdiRootComponent::prepareMidiConsolidation() const 
         return unavailable;
     const edit_plan::Options options{editRate(), edit_plan::capturePolicy(commands_.settings())};
     return clip_edit::prepareMidiConsolidation(submitter_.store(), {std::move(tracks), {0, begin}, {0, end}}, picked, options);
+}
+std::optional<clip_edit::RangeSelection> AdiRootComponent::audioConsolidationRange() const {
+    const auto current = view_.current();
+    const auto &geo = arrangement.geometry;
+    const auto &sel = geo.selection;
+    if (!current || !arrangement.isVisible() || arrangement.canvas.hasAutomationSelection() ||
+        noteEditorHasContext() || sel.track == 0 || submitter_.store().readOnly() ||
+        (trackRenderDocument_ && trackRenderDocument_->trackRenderRunning()))
+        return {};
+    const bool picked = sel.clip != 0;
+    auto begin = picked ? std::numeric_limits<std::int64_t>::max() : std::min(sel.start, sel.end);
+    auto end = picked ? std::int64_t{} : std::max(sel.start, sel.end);
+    const auto selected = geo.selectedTracks(reader());
+    std::vector<std::int64_t> tracks;
+    std::size_t count = 0;
+    for (const auto &track : current->tracks) {
+        if (!picked && std::find(selected.begin(), selected.end(), track->id) == selected.end())
+            continue;
+        bool included = false;
+        for (const auto &clip : track->clips) {
+            const auto last = clip->posTicks + clip->lengthTicks;
+            if (clip->laneId || (picked ? !geo.clipSelected(clip->id) : clip->posTicks >= end || last <= begin))
+                continue;
+            if (!geo.shown(track->id) || track->frozen || track->frozenByGroup || track->kind != "audio")
+                return {};
+            if (picked) {
+                begin = std::min(begin, clip->posTicks);
+                end = std::max(end, last);
+                ++count;
+            }
+            included |= !clip->muted;
+        }
+        if (included)
+            tracks.push_back(track->id);
+    }
+    if (tracks.empty() || begin >= end || (picked && count != geo.selectedClips().size()))
+        return {};
+    return clip_edit::RangeSelection{std::move(tracks), {0, begin}, {0, end}};
 }
 bool AdiRootComponent::canConsolidateMidi() const {
     return prepareMidiConsolidation().edit.ok;
@@ -8142,6 +8181,16 @@ bool AdiRootComponent::command(int id) {
         return arrangement.scrub.beginMeterEdit(pos, true);
     }
     case AppCommands::ConsolidateMidi: {
+        if (const auto range = audioConsolidationRange()) {
+            if (trackRenderDocument_)
+                return trackRenderDocument_->consolidateAudio(*range) || fail(trackRenderDocument_->error());
+            // A standalone shell owns its store directly, without a document worker.
+            auto material = clip_edit::prepareAudioConsolidation(submitter_.store(), *range,
+                                                                static_cast<std::uint32_t>(editRate()));
+            return edited(submitter_.commitPrepared(material.edit.requests, [&](Store &target, Actor actor) {
+                return clip_edit::commitMaterial(target, material, actor);
+            }));
+        }
         auto prepared = prepareMidiConsolidation();
         if (!commitEdit(std::move(prepared.edit)))
             return false;
