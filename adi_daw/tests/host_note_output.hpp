@@ -35,8 +35,9 @@ void hostedNoteOutput(device::DeviceInstance& effect, Check check) {
     };
     auto& note = instrument.received[0];
     play(EventType::NoteOn, 50);
-    check(instrument.count == 1 && note.dim == 50 && note.frame == 32, "no output passes the input through");
+    check(instrument.count == 0 && !instrument.heldNotes().any(), "SC-316: a filtered attack stays silent");
     play(EventType::NoteOff, 50);
+    check(instrument.count == 0, "SC-316: a filtered release stays silent");
     play(EventType::NoteOn, 60);
     const auto voice = note.noteId;
     check(instrument.count == 1 && note.type == EventType::NoteOn && note.dim == 72 && note.frame == 39 &&
@@ -44,6 +45,18 @@ void hostedNoteOutput(device::DeviceInstance& effect, Check check) {
     play(EventType::NoteOff, 60);
     check(instrument.count == 1 && note.type == EventType::NoteOff && note.dim == 72 && note.frame == 39 &&
           note.noteId == voice && !instrument.heldNotes().any(), "the next block releases the generated voice");
+    graph.pushInputEvent(id, {40, EventType::Controller, 2, 0, 0, 64, 0.});
+    graph.pushInputEvent(id, {41, EventType::Controller, 2, 0, 0, 1, .5});
+    graph.pushInputEvent(id, {42, EventType::Controller, 2, 0, 0, 129, .75});
+    graph.pushInputEvent(id, {43, EventType::NoteExpression, 2, 1, 0, 0, .25});
+    play(EventType::NoteOn, 60);
+    const auto& r = instrument.received;
+    check(instrument.count == 5 && note.dim == 72 && r[1].frame == 40 && r[1].paramId == 64 && r[1].value == 0 &&
+          r[2].frame == 41 && r[2].paramId == 1 && r[2].value == .5 &&
+          r[3].frame == 42 && r[3].paramId == 129 && r[3].value == .75 &&
+          r[4].frame == 43 && r[4].type == EventType::NoteExpression && r[4].dim == 1 && r[4].value == .25,
+          "SC-316: sustain up, modulation, pitch and pressure reach the instrument once beside the new note");
+    play(EventType::NoteOff, 60);
     const auto release = [&](Graph& active, const char* label) {
         const auto held = note.noteId;
         instrument.count = 0;
