@@ -14,9 +14,10 @@
 namespace adi::device {
 namespace {
 using namespace engine;
-enum class Kind { NoteEcho, NoteLength, Chord, Velocity, Random, Scale, Pitch };
+enum class Kind { Arpeggiator, NoteEcho, NoteLength, Chord, Velocity, Random, Scale, Pitch };
 struct Definition { Kind kind; const char* slug; const char* name; };
 constexpr Definition definitions[]{
+    {Kind::Arpeggiator, "arpeggiator", "Arpeggiator"},
     {Kind::NoteEcho, "note-echo", "Note Echo"},
     {Kind::NoteLength, "note-length", "Note Length"},
     {Kind::Chord, "chord", "Chord"},
@@ -93,6 +94,23 @@ public:
             add("Slide", 0, 1, 1);
             add("Pitch Feedback", 0, 1, 1);
             break;
+        case Kind::Arpeggiator:
+            add("Style", 0, 17, 0, true, {"Up", "Down", "UpDown", "DownUp", "Up & Down", "Down & Up",
+                "Converge", "Diverge", "Con & Diverge", "Pinky Up", "Pinky UpDown", "Thumb Up", "Thumb UpDown",
+                "Play Order", "Chord Trigger", "Random", "Random Other", "Random Once"});
+            add("Sync", 0, 1, 1, true);
+            add("Time", 1, 60000, 125);
+            add("Beats", .015625, 32, .25);
+            add("Gate", .01, 2, .5);
+            add("Hold", 0, 1, 0, true);
+            add("Distance", -36, 36, 12, true);
+            add("Steps", 0, 8, 0, true);
+            add("Offset", 0, 127, 0, true);
+            add("Retrigger", 0, 2, 0, true, {"Off", "Note", "Beat"});
+            add("Repeats", 0, 128, 0, true);
+            add("Target", 0, 1, 1);
+            add("Decay", 0, 60000, 0);
+            break;
         case Kind::Pitch:
             add("Pitch", -128, 128, 0, true);
             add("Lowest", 0, 127, 0, true);
@@ -100,12 +118,12 @@ public:
             add("Mode", 0, 2, 0, true, {"Block", "Fold", "Limit"});
             break;
         }
-        if (kind_ == Kind::Chord || kind_ == Kind::Velocity || kind_ == Kind::Random) {
+        if (kind_ == Kind::Arpeggiator || kind_ == Kind::Chord || kind_ == Kind::Velocity || kind_ == Kind::Random) {
             keep_ = specs_.size();
             add("Keep", 0, 1, 0, true);
             rng_ = std::random_device{}();
         }
-        if (kind_ == Kind::Chord || kind_ == Kind::Pitch || kind_ == Kind::Random) {
+        if (kind_ == Kind::Arpeggiator || kind_ == Kind::Chord || kind_ == Kind::Pitch || kind_ == Kind::Random) {
             scaleIndex_ = specs_.size();
             add("Use Current Scale", 0, 1, 0, true);
             if (request.project) scale_ = readScaleTimeline(*request.project).timeline;
@@ -142,6 +160,8 @@ private:
     };
     struct Voice {
         Repeat echo{};
+        std::array<Event, 3> expression{};
+        std::array<bool, 3> hasExpression{};
         Event input{};
         std::array<Event, 7> output{};
         std::array<std::int64_t, 7> delay{};
@@ -172,6 +192,13 @@ private:
     int transpose(int key, int steps) const noexcept;
     void attack(const Event&, Voice&) noexcept;
     void handle(const Event&) noexcept;
+    double period() const noexcept { return value(1) ? rate_ * 60 / bpm_ * value(3) : rate_ * .001 * value(2); }
+    void arpUntil(int end) noexcept;
+    std::size_t arpIndex(int style, std::size_t total, std::size_t step) noexcept;
+    std::array<std::size_t, HeldNotes::kCapacity * 9> permutation_{};
+    std::size_t permutationSize_ = 0, step_ = 0;
+    double next_ = 0, grid_ = 0, lastBeat_ = -1;
+    bool running_ = false;
     void lengthNote(Voice& voice, const Event& trigger) noexcept;
     double bpm_ = 120;
     // A kept note must be reproducible from a loop or a mid-song render
@@ -207,6 +234,7 @@ private:
     void reset() noexcept {
         alternate_ = 0;
         queued_ = 0;
+        running_ = false;
         soundingCount_ = 0;
         for (auto& voice : voices_) voice.active = false;
         playing_ = false;
@@ -441,6 +469,21 @@ void MidiNotes::attack(const Event& e, Voice& v) noexcept {
         v.echo = {delay, std::clamp(repeats, 0, 1022), pitch, feedback};
         break;
     }
+    case Kind::Arpeggiator: {
+        v.started = origin_ + e.frame;
+        if (!running_ || value(9) == 1) {
+            running_ = true;
+            step_ = 0;
+            permutationSize_ = 0;
+            next_ = static_cast<double>(v.started);
+            if (value(1) && playing_) {
+                const auto interval = period();
+                const auto phase = std::fmod(grid_ + e.frame, interval);
+                if (phase > .5) next_ += interval - phase;
+            }
+        }
+        break;
+    }
     case Kind::Pitch: {
         key = transpose(key, static_cast<int>(value(0)));
         const int lo = static_cast<int>(value(1)),
@@ -458,6 +501,96 @@ void MidiNotes::attack(const Event& e, Voice& v) noexcept {
             append(key, e.value);
         break;
     }
+    }
+}
+
+std::size_t MidiNotes::arpIndex(int style, std::size_t total, std::size_t step) noexcept {
+    if (total == 1) return 0;
+    const auto index = step % total;
+    const auto bounce = [](std::size_t n, std::size_t at) {
+        if (n == 1) return std::size_t{0};
+        const auto cycle = 2 * n - 2;
+        at %= cycle;
+        return at < n ? at : cycle - at;
+    };
+    const auto converge = [total](std::size_t at) { return at % 2 ? total - 1 - at / 2 : at / 2; };
+    switch (style) {
+    case 1: return total - 1 - index;
+    case 2: return bounce(total, step);
+    case 3: return total - 1 - bounce(total, step);
+    case 4: return (step / total) % 2 ? total - 1 - index : index;
+    case 5: return (step / total) % 2 ? index : total - 1 - index;
+    case 6: return converge(index);
+    case 7: return converge(total - 1 - index);
+    case 8: return converge(bounce(total, step));
+    case 9: case 10:
+        return step % 2 ? total - 1 : style == 9 ? step / 2 % (total - 1) : bounce(total - 1, step / 2);
+    case 11: case 12:
+        return step % 2 ? 1 + (style == 11 ? step / 2 % (total - 1) : bounce(total - 1, step / 2)) : 0;
+    case 15: return static_cast<std::size_t>(random() * static_cast<double>(total));
+    case 16: case 17:
+        if (permutationSize_ != total || (style == 16 && !index)) {
+            permutationSize_ = total;
+            for (std::size_t i = 0; i < total; ++i) permutation_[i] = i;
+            for (std::size_t i = total; i > 1; --i)
+                std::swap(permutation_[i-1], permutation_[static_cast<std::size_t>(random() * static_cast<double>(i))]);
+        }
+        return permutation_[index];
+    default: return index;
+    }
+}
+
+void MidiNotes::arpUntil(int end) noexcept {
+    while (running_ && std::llround(next_) < origin_ + end) {
+        const auto tick = std::llround(next_);
+        const auto interval = std::max(1., period());
+        next_ += interval;
+        std::array<Voice*, HeldNotes::kCapacity> order{};
+        std::size_t held = 0;
+        for (auto& v : voices_) {
+            if (v.released && !value(5)) v.active = false;
+            if (v.active) order[held++] = &v;
+        }
+        if (!held) { running_ = false; return; }
+        const int style = static_cast<int>(value(0));
+        std::sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(held), [style](auto* a, auto* b) {
+            if (style != 13 && a->input.dim != b->input.dim) return a->input.dim < b->input.dim;
+            return a->started == b->started ? a < b : a->started < b->started;
+        });
+        const auto total = held * (1 + static_cast<std::size_t>(value(7)));
+        const auto beat = std::floor((grid_ + static_cast<double>(tick - origin_)) * bpm_ / (60 * rate_));
+        if (value(9) == 2 && beat != lastBeat_) step_ = 0;
+        lastBeat_ = beat;
+        if (value(10) && step_ / total >= static_cast<std::size_t>(value(10))) continue;
+        const auto play = [&](std::size_t index) {
+            auto& voice = *order[index % held];
+            auto on = voice.input;
+            const int key = transpose(on.dim, static_cast<int>(index / held) * static_cast<int>(value(6)));
+            if (key < 0 || key > 127) return;
+            on.frame = static_cast<int>(tick - origin_);
+            on.dim = static_cast<std::uint16_t>(key);
+            on.noteId = (std::uint64_t{out_->owner} << 32) | nextId_++;
+            on.paramId = out_->owner;
+            if (value(12) > 0)
+                on.value = value(11) + (on.value - value(11)) *
+                           std::exp(-static_cast<double>(tick - voice.started) / (rate_ * value(12) * .001));
+            voice.count = 1;
+            voice.output[0] = on;
+            emit(on);
+            for (std::size_t i = 0; i < voice.expression.size(); ++i)
+                if (voice.hasExpression[i]) {
+                    auto expression = voice.expression[i];
+                    expression.frame = on.frame;
+                    expression.noteId = on.noteId;
+                    emit(expression);
+                }
+            on.type = EventType::NoteOff;
+            emit(on, std::max<std::int64_t>(1, std::llround(interval * value(4))));
+        };
+        if (style == 14) {
+            for (std::size_t i = 0; i < total; ++i) play(i);
+        } else play(arpIndex(style, total, step_ + static_cast<std::size_t>(value(8))));
+        ++step_;
     }
 }
 
@@ -495,6 +628,11 @@ void MidiNotes::handle(const Event& e) noexcept {
         return;
     }
     if (e.type == EventType::NoteOn) {
+        if (kind_ == Kind::Arpeggiator && std::none_of(voices_.begin(), voices_.end(),
+                [](const Voice& v) { return v.active && !v.released; })) {
+            for (auto& v : voices_) v.active = false;
+            running_ = false;
+        }
         if (kind_ == Kind::NoteLength) {
             for (auto& old : voices_) {
                 if (!old.active || !old.latched) continue;
@@ -523,6 +661,17 @@ void MidiNotes::handle(const Event& e) noexcept {
     for (auto& voice : voices_) {
         if (!voice.active || voice.input.channel != e.channel || voice.input.noteId != e.noteId ||
             (!e.noteId && voice.input.dim != e.dim)) continue;
+        if (kind_ == Kind::Arpeggiator) {
+            if (e.type == EventType::NoteOff) {
+                voice.released = true;
+                if (!value(5)) voice.active = false;
+                return;
+            }
+            if (e.dim < voice.expression.size()) {
+                voice.expression[e.dim] = e;
+                voice.hasExpression[e.dim] = true;
+            }
+        }
         if (kind_ == Kind::NoteLength && e.type == EventType::NoteOff) {
             if (voice.released) continue;
             voice.released = true;
@@ -590,7 +739,17 @@ void MidiNotes::process(const NodeIo& io) noexcept {
         }
     }
     origin_ = clock_ - io.blockOffset;
-    for (const auto& e : io.events) handle(e);
+    if (kind_ == Kind::Arpeggiator) {
+        grid_ = io.deviceTransport ? io.deviceTransport->quarterNotes * rate_ * 60 / bpm_ - io.blockOffset
+                                   : static_cast<double>(position_);
+        for (const auto& e : io.events) {
+            arpUntil(e.frame);
+            handle(e);
+        }
+        arpUntil(io.blockOffset + io.frames);
+    } else {
+        for (const auto& e : io.events) handle(e);
+    }
     flush(io);
     clock_ += io.frames;
     out_ = nullptr;

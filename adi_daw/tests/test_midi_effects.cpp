@@ -122,6 +122,7 @@ void lifetime(const char* slug) {
     auto& out = f.instrument.received[0];
     const auto on = note(EventType::NoteOn, 13);
     const auto attack = [&] {
+        if (d->identity().name == "Arpeggiator") f.clock.timelineSample = 5987;
         f.play({on});
         check(f.instrument.heldNotes().any() && out.frame == 13, "attack before transition");
         return out.noteId;
@@ -369,6 +370,75 @@ void echoRepeats() {
               f.instrument.received[0].frame == 25 && f.instrument.received[1].frame == 35,
           "echo preserves duration across callback boundaries");
 }
+void arpClock() {
+    auto d = load("arpeggiator");
+    if (!d) return;
+    Fixture f(*d);
+    for (int size = 32; size <= 4096; ++size) {
+        f.clock.timelineSample = 0;
+        f.clock.timelineSample = 5983;
+        int events = 0;
+        bool exact = true;
+        for (int start = 0; start < 10000; start += size) {
+            const int n = std::min(size, 10000 - start);
+            if (!start) f.play({note(EventType::NoteOn, 17)}, n);
+            else f.play({}, n);
+            for (int i = 0; i < f.instrument.count; ++i) {
+                const auto& e = f.instrument.received[static_cast<std::size_t>(i)];
+                exact &= start + e.frame == 17 + events * 3000 &&
+                         e.type == (events % 2 ? EventType::NoteOff : EventType::NoteOn);
+                ++events;
+            }
+        }
+        if (!exact || events != 4) { check(false, "arpeggiator timing 32..4096"); return; }
+    }
+    check(true, "arpeggiator timing 32..4096");
+    f.clock.timelineSample = 0;
+    f.play({note(EventType::NoteOn, 17)}, 4096);
+    check(!f.instrument.count, "sync waits for the global grid");
+    f.play({}, 2048);
+    check(f.instrument.count == 1 && f.instrument.received[0].frame == 1904, "next grid step at sample 6000");
+    set(*d, "Sync", 0);
+    set(*d, "Time", 2);
+    for (int style = 0; style < 18; ++style) {
+        f.clock.timelineSample = 0;
+        set(*d, "Style", style);
+        f.play({note(EventType::NoteOn, 0, 64), note(EventType::NoteOn, 0, 67, 2),
+                note(EventType::NoteOn, 0, 60, 3)}, 288);
+        std::array<int, 16> keys{};
+        std::size_t n = 0;
+        for (int i = 0; i < f.instrument.count; ++i) {
+            const auto& e = f.instrument.received[static_cast<std::size_t>(i)];
+            if (e.type == EventType::NoteOn && n < keys.size()) keys[n++] = e.dim;
+        }
+        check(n == (style == 14 ? 9u : 3u), "style plays the expected count");
+        if (style == 0) check(keys[0] == 60 && keys[1] == 64 && keys[2] == 67, "up order");
+        if (style == 1) check(keys[0] == 67 && keys[1] == 64 && keys[2] == 60, "down order");
+        if (style == 7 || style == 16 || style == 17)
+            check(keys[0] != keys[1] && keys[0] != keys[2] && keys[1] != keys[2], "no skipped keys");
+    }
+    set(*d, "Style", 0);
+    f.clock.timelineSample = 0;
+    f.play({note(EventType::NoteOn, 11)}, 64);
+    d->prepare(48000, 4096);
+    f.play({}, 64);
+    check(f.instrument.count == 1 && f.instrument.received[0].frame == 43, "idempotent prepare keeps arp phase");
+    set(*d, "Hold", 1);
+    f.play({note(EventType::NoteOff, 0)}, 96);
+    check(f.instrument.count == 2, "hold keeps the note on the grid");
+    f.play({note(EventType::NoteOn, 7, 69, 8)}, 288);
+    bool replaced = false;
+    for (int i = 0; i < f.instrument.count; ++i) {
+        const auto& e = f.instrument.received[static_cast<std::size_t>(i)];
+        if (e.type == EventType::NoteOn) { replaced = true; check(e.dim == 69, "hold replaces the old set"); }
+    }
+    check(replaced, "hold sounds the new set");
+    set(*d, "Retrigger", 2);
+    f.clock.timelineSample = 23950;
+    f.play({note(EventType::NoteOn, 0, 60, 1), note(EventType::NoteOn, 0, 67, 2)}, 192);
+    check(f.instrument.count == 4 && f.instrument.received[2].dim == 60,
+          "Beat retrigger restarts the order at the quarter boundary");
+}
 } // namespace
 void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
 int main() {
@@ -386,6 +456,8 @@ int main() {
     lifetime("note-length");
     echoRepeats();
     lifetime("note-echo");
+    arpClock();
+    lifetime("arpeggiator");
     check(!allocations, "MIDI effects allocate nothing on the audio thread");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
