@@ -1,4 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#if defined(ADI_HAVE_FLAC)
+#include <FLAC/stream_decoder.h>
+#include <memory>
+#endif
+#include "adi/render/mp3_writer.hpp"
+#include "adi/render/flac_writer.hpp"
+#include "adi/audio/pcm_stream.hpp"
+#include <iterator>
 #include "temp_directory.hpp"
 #include "adi/render/queue.hpp"
 #include "adi/render/background_budget.hpp"
@@ -1175,6 +1183,178 @@ void pcmExports() {
     check(renderWav(j,{}).state==JobState::Failed && f.noStage(),"unknown encoding fails before rendering or publication");
     j.encoding.format=audio::WavFormat::Pcm24;j.encoding.dither=static_cast<audio::WavDither>(99);
     check(renderWav(j,{}).state==JobState::Failed && f.noStage(),"unsupported dither has no silent fallback");
+}
+
+#if defined(ADI_HAVE_FLAC)
+struct FlacReadback {
+    unsigned channels = 0, bits = 0;
+    std::size_t valuesRead = 0;
+    std::span<const float> expected;
+    bool valid = true;
+};
+
+FLAC__StreamDecoderWriteStatus compareFlacBlock(const FLAC__StreamDecoder*, const FLAC__Frame* frame,
+        const FLAC__int32* const samples[], void* context) {
+    auto& readback = *static_cast<FlacReadback*>(context);
+    const auto& header = frame->header;
+    const auto values = static_cast<std::size_t>(header.blocksize) * header.channels;
+    if (header.channels != readback.channels || header.bits_per_sample != readback.bits ||
+        header.sample_rate != 48000 || values > readback.expected.size() - readback.valuesRead)
+        return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+    for (unsigned i = 0; i < header.blocksize; ++i)
+        for (unsigned c = 0; c < header.channels; ++c) {
+            const auto expected = std::ldexp(readback.expected[readback.valuesRead++],
+                                            static_cast<int>(readback.bits) - 1);
+            readback.valid = readback.valid && expected == static_cast<float>(samples[c][i]);
+        }
+    return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
+}
+
+void flacDecodeError(const FLAC__StreamDecoder*, FLAC__StreamDecoderErrorStatus, void* context) {
+    static_cast<FlacReadback*>(context)->valid = false;
+}
+
+bool equivalentFlac(const fs::path& path, FlacReadback& readback) {
+    std::unique_ptr<FLAC__StreamDecoder, decltype(&FLAC__stream_decoder_delete)>
+        decoder(FLAC__stream_decoder_new(), FLAC__stream_decoder_delete);
+    const auto utf8 = media::pathUtf8(path);
+    if (!decoder || !FLAC__stream_decoder_set_md5_checking(decoder.get(), true) ||
+        FLAC__stream_decoder_init_file(decoder.get(), utf8.c_str(), compareFlacBlock, nullptr,
+                                       flacDecodeError, &readback) != FLAC__STREAM_DECODER_INIT_STATUS_OK)
+        return false;
+    const bool decoded = FLAC__stream_decoder_process_until_end_of_stream(decoder.get());
+    return FLAC__stream_decoder_finish(decoder.get()) && decoded && readback.valid &&
+           readback.valuesRead == readback.expected.size();
+}
+#endif
+
+void flacExports() {
+    Fixture f;
+    auto j = f.job("flac");
+    j.container = PcmContainer::Flac;
+    j.encoding.format = audio::WavFormat::Float32;
+    check(renderWav(j, {}).state == JobState::Failed && f.noStage(),
+          "FLAC rejects Float32 before creating a stage");
+#if defined(ADI_HAVE_FLAC)
+    j.endSample = j.beginSample + 4201;
+    j.encoding.dither = audio::WavDither::Triangular;
+    j.encoding.ditherSeed = 6789;
+    for (const auto format : {audio::WavFormat::Pcm16, audio::WavFormat::Pcm24}) {
+        j.encoding.format = format;
+        j.nameTemplate = format == audio::WavFormat::Pcm16 ? "pcm16" : "pcm24";
+        auto wave = j;
+        wave.container = PcmContainer::Wav;
+        const auto expected = read(renderWav(wave, {}), 4201, 48000, format);
+        const auto result = renderWav(j, {});
+        check(result.state == JobState::Completed && result.output.extension() == ".flac",
+              result.error.empty() ? "FLAC publishes the resolved file" : result.error.c_str());
+        FlacReadback readback{2, format == audio::WavFormat::Pcm16 ? 16U : 24U, 0, expected};
+        check(expected.size() == 8402 && equivalentFlac(result.output, readback),
+              "FLAC decodes to the same dithered PCM codes as WAV across the last partial block");
+        j.collision = Collision::Increment;
+        const auto increment = renderWav(j, {});
+        check(increment.state == JobState::Completed && increment.output != result.output &&
+              increment.output.extension() == ".flac" && f.noStage(),
+              "incremented FLAC retains the extension and leaves no staging directory");
+        j.collision = Collision::Fail;
+    }
+#else
+    j.encoding.format = audio::WavFormat::Pcm24;
+    const auto missing = renderWav(j, {});
+    check(missing.state == JobState::Failed && missing.error.find("libFLAC") != std::string::npos && f.noStage(),
+          "source-free builds explain FLAC unavailability before staging");
+#endif
+}
+
+
+void cbrMp3Delivery() {
+    Fixture f;
+    auto job = f.job("cbr-mp3");
+    job.container = PcmContainer::Mp3;
+    job.session.precision = Precision::Float64;
+    job.endSample = job.beginSample + 4201;
+    if (!mp3ExportAvailable()) {
+        const auto missing = renderWav(job, {});
+        check(missing.state == JobState::Failed && missing.error.find("pinned LAME") != std::string::npos && f.noStage(),
+              "builds without LAME explain MP3 refusal before staging");
+        return;
+    }
+    const auto first = renderWav(job, {});
+    check(first.state == JobState::Completed && first.output.extension() == ".mp3" && first.framesWritten == 4201,
+          first.error.empty() ? "verified CBR MP3 publishes with its native suffix" : first.error.c_str());
+    if (first.state != JobState::Completed) return;
+    auto pcm = audio::openPcmStream(first.output);
+    check(pcm.ready() && pcm.stream->info().format == audio::SourceFormat::Mp3 &&
+          pcm.stream->info().sampleRate == 48000 && pcm.stream->info().channels == 2 &&
+          pcm.stream->info().frames == 4201,
+          "dr_mp3 removes the LAME delay and padding to recover the exact authored length");
+    const auto fileBytes = [](const fs::path& path) {
+        std::ifstream file(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    job.nameTemplate = "cbr-mp3-repartitioned";
+    job.session.maxFrames = 103;
+    job.encoding.dither = audio::WavDither::None;
+    job.encoding.ditherSeed = 7282;
+    const auto again = renderWav(job, {});
+    check(again.state == JobState::Completed && fileBytes(first.output) == fileBytes(again.output),
+          "MP3 bits ignore PCM dither/seed and stay stable across graph block partition");
+
+    job.nameTemplate = "cbr-mp3-mono";
+    job.session.channels = 1;
+    job.session.sampleRate = 44100;
+    job.endSample = job.beginSample + 719;
+    const auto mono = renderWav(job, {});
+    check(mono.state == JobState::Completed && mono.framesWritten == 719 && f.noStage(),
+          mono.error.empty() ? "44.1 kHz mono uses the same exact MPEG-1 and trim gate" : mono.error.c_str());
+
+    job.nameTemplate = "invalid-cbr-mp3";
+    job.session.sampleRate = 96000;
+    check(renderWav(job, {}).state == JobState::Failed && f.noStage(),
+          "unsupported MPEG-1 rate is refused before staging");
+    job.session.sampleRate = 44100;
+    job.normalization.mode = NormalizeMode::Peak;
+    check(renderWav(job, {}).state == JobState::Failed && f.noStage(),
+          "MP3 normalization waits for a verified lossy normalization path");
+}
+
+void encodedExportCancellation() {
+    Fixture f;
+    for (const auto format : {PcmContainer::Flac, PcmContainer::Mp3}) {
+        if ((format == PcmContainer::Flac && !flacExportAvailable()) ||
+            (format == PcmContainer::Mp3 && !mp3ExportAvailable())) continue;
+        auto job = f.job("cancel");
+        job.container = format;
+        job.session.sampleRate = 44100;
+        job.encoding.format = audio::WavFormat::Pcm24;
+        job.endSample = job.beginSample + 18001;
+        job.exactPcmFilename = std::string("Song {mix}") + pcmSuffix(format);
+        const auto path = job.directory / *job.exactPcmFilename;
+        std::ofstream(path) << "previous";
+        job.collision = Collision::Replace;
+        std::stop_source stop;
+        Control control;
+        control.stop = stop.get_token();
+        double last = 0;
+        control.wavProgress = [&](JobId, double fraction) {
+            if (fraction > 0.6 && fraction < 1.0) stop.request_stop();
+            last = fraction;
+        };
+        const auto cancelled = renderWav(job,{},control);
+        std::string former;
+        std::ifstream(path) >> former;
+        check(cancelled.state == JobState::Cancelled && last > 0.6 && last < 1.0 &&
+              former == "previous" && f.noStage(), "SC-398: Cancel during encoding or verification preserves the old file");
+        control.stop = {};
+        control.wavProgress = [&](JobId, double fraction) { last = fraction; };
+        const auto completed = renderWav(job,{},control);
+        const auto decoded = audio::openPcmStream(path);
+        check(completed.state == JobState::Completed && completed.output == path && last == 1.0 &&
+              decoded.ready() && decoded.stream->info().sampleRate == 44100 &&
+              decoded.stream->info().channels == 2 && decoded.stream->info().frames == 18001 && f.noStage(),
+              completed.error.empty() ? "SC-398: literal replacement at 44.1 kHz publishes only after verification"
+                                      : completed.error.c_str());
+    }
 }
 
 void aiffExports() {
@@ -2412,7 +2592,7 @@ int main(int argc, char** argv) {
             backgroundBatchSnapshot();
         } else if (argc == 2 && std::string_view(argv[1]) == "--background-disk-only") {
             backgroundDiskAdmission();
-        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); queueStopsBeforeBatchCommit(true); registryCancelsStandaloneWavWithCallerToken(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); deferredStageKeepsOnlyFinalPcm(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); queueStopsBeforeBatchCommit(true); registryCancelsStandaloneWavWithCallerToken(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); deferredStageKeepsOnlyFinalPcm(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); flacExports(); cbrMp3Delivery(); encodedExportCancellation(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);

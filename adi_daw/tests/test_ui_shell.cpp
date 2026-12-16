@@ -34233,17 +34233,28 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
     check(page.summaryText() == juce::String::fromUTF8("Length 2 bars  \xc2\xb7  0:04  \xc2\xb7  about 1.2 MB") &&
               page.whereText() == "Norway / Exports / Norway.wav",
           "SC-471: the length, its time and its size, and the file from the song's folder");
-    // File: the type changes the file's extension; MP3 is one of the types and says why it cannot be made.
+    // File: the type changes the file's extension; the rate and depth follow the writer.
     page.fileType.setChoice(1, juce::sendNotificationSync);
     check(page.choices().fileType == "AIFF" && page.choices().encodePcm && page.destination().extension() == ".aiff" &&
               page.whereText() == "Norway / Exports / Norway.aiff" && page.exportButton.isEnabled(),
           "SC-471: AIFF writes Norway.aiff");
+    page.fileType.setChoice(2, juce::sendNotificationSync);
+    check(page.exportButton.isEnabled() && page.destination().extension() == ".flac" &&
+              exportContainer(page.choices()) == render::PcmContainer::Flac &&
+              page.bitDepth.isItemEnabled(0) && page.bitDepth.isItemEnabled(1) && !page.bitDepth.isItemEnabled(2),
+          "SC-398: FLAC offers only the two lossless integer depths");
     page.fileType.setChoice(3, juce::sendNotificationSync);
     check(page.choices().encodeMp3 && !page.choices().encodePcm && page.destination().extension() == ".mp3" &&
-              page.refusals() == std::vector<std::string>{"MP3 export is unavailable. Choose WAV or AIFF."} &&
-              !page.exportButton.isEnabled() &&
+              exportContainer(page.choices()) == render::PcmContainer::Mp3 &&
+              page.refusals().empty() && page.exportButton.isEnabled() && !page.bitDepth.isEnabled() &&
+              !page.dither.isEnabled() && !page.loudness.isItemEnabled(2) &&
               page.summaryText().endsWith(juce::String::fromUTF8("about 0.2 MB")),
-          "SC-471: MP3 says why under Before it starts, and its size is 320 kbps's");
+          "SC-398: MP3 exports at 320 kbps without PCM depth, dither or normalization");
+    for (int i = 0; i < page.sampleRate.getNumItems(); ++i) {
+        const int hz = page.sampleRate.getItemText(i).getIntValue();
+        check(page.sampleRate.isItemEnabled(page.sampleRate.getItemId(i)) ==
+                  (hz == 44100 || hz == 48000), "SC-398: MP3 rates match the engine and MPEG-1");
+    }
     page.fileType.setChoice(0, juce::sendNotificationSync);
     page.dither.setSelectedId(4, juce::sendNotificationSync); // Shaped 1, which the renderer cannot make
     page.bitDepth.setChoice(2, juce::sendNotificationSync);
@@ -34472,6 +34483,19 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
             empty->db().exec("INSERT INTO project(id,name) VALUES(1,'Export'); INSERT INTO tracks(id,kind,name) VALUES(1,'master','Main')");
     }
     job = exportJob(one, dir / "export-empty.adi", dir / "Song {mix}.wav", *tempo);
+    for (bool asMp3 : {false, true}) {
+        auto encoded = one;
+        encoded.fileType = asMp3 ? "WAV" : "FLAC";
+        encoded.encodePcm = !asMp3;
+        encoded.encodeMp3 = asMp3;
+        encoded.normalize = !asMp3;
+        const auto outputFile = dir / (asMp3 ? "Song {mix}.mp3" : "Song {mix}.flac");
+        const auto encodedJobs = exportJobs(encoded, dir / "export-empty.adi", outputFile, *tempo);
+        const auto delivered = render::renderWav(encodedJobs.at(0), {});
+        check(exportRefusals(encoded).empty() && delivered.state == render::JobState::Completed &&
+                  delivered.output == outputFile && delivered.framesWritten == static_cast<std::uint64_t>(expected),
+              "SC-398: Export writes the chosen MP3 or normalized FLAC to the literal name for the full bar");
+    }
     render::Control progress;
     bool sawWork = false, disabledWhileRendering = true;
     progress.wavProgress = [&](render::JobId, double fraction) {
@@ -35016,11 +35040,16 @@ void exportAdvanced(const std::filesystem::path &dir) {
           "Format in the name tells them apart");
     side.edit(1);
     side.cardType.setChoice(3, juce::sendNotificationSync);
+    check(!page.exportButton.isEnabled() && !side.cardDepth.isEnabled() && !side.cardDither.isEnabled() &&
+              !side.cardRate.isItemEnabled(96000) && !side.cardLoudness.isItemEnabled(3) &&
+              std::find(page.refusals().begin(), page.refusals().end(),
+                        "\"AIFF to send\": Turn normalization off for MP3.") != page.refusals().end(),
+          "SC-398: MP3 explains an inherited loudness target on its card");
+    side.cardLoudness.setSelectedId(1, juce::sendNotificationSync);
     side.cardDone.onClick();
-    check(!page.exportButton.isEnabled() &&
-              std::find(page.refusals().begin(), page.refusals().end(), "\"AIFF to send\": MP3 export is unavailable. Choose WAV or AIFF.") !=
-                  page.refusals().end(),
-          "an MP3 card says it cannot be written yet, by its name");
+    const auto mp3Files = side.preview(10);
+    check(page.exportButton.isEnabled() && mp3Files.size() == 8 && mp3Files[1].first.endsWith(".mp3"),
+          "SC-398: the MP3 card exports alongside WAV");
     side.cards.onToggle(1);
     check(page.exportButton.isEnabled() && exportFormatsOn(b).size() == 1, "an unticked card is not written");
     side.edit(0);

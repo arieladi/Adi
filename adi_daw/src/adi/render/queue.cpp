@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/render/queue.hpp"
+#include "adi/render/flac_writer.hpp"
+#include "adi/render/mp3_writer.hpp"
 #include "adi/render/admitted_render.hpp"
 #include "adi/render/background_budget.hpp"
 #include "adi/render/disk_admission.hpp"
@@ -255,6 +257,18 @@ void validate(const Job& j) {
         throw std::invalid_argument("unsupported export WAV encoding");
     if (j.encoding.dither != audio::WavDither::None && j.encoding.dither != audio::WavDither::Triangular && j.encoding.dither != audio::WavDither::Rectangular)
         throw std::invalid_argument("unsupported export dither");
+    if (j.container == PcmContainer::Flac) {
+        if (j.session.channels > 8 || j.encoding.format == audio::WavFormat::Float32)
+            throw std::invalid_argument("FLAC requires 16 or 24 bit audio and at most eight channels.");
+        if (!flacExportAvailable()) throw std::runtime_error("FLAC export requires the pinned libFLAC build");
+    }
+    if (j.container == PcmContainer::Mp3) {
+        const auto rate = j.session.sampleRate;
+        if ((rate != 44100 && rate != 48000) || j.session.channels > 2 ||
+            j.normalization.mode != NormalizeMode::Off)
+            throw std::invalid_argument("MP3 needs one or two channels, 44.1/48 kHz and Normalize Off.");
+        if (!mp3ExportAvailable()) throw std::runtime_error("MP3 export requires the pinned LAME build");
+    }
     validateNiStems(j);
     validateNormalization(j.normalization,static_cast<std::uint32_t>(j.session.sampleRate),j.session.channels);
     const char* suffix = pcmSuffix(j.container);
@@ -496,14 +510,15 @@ void detail::checkBackgroundOutput(const Job& job, const rows::Model* model, std
         return;
     }
     const auto wav = backgroundPcmBytes(frames, job.session.channels, job.encoding.format);
-    const auto aiff = job.container == PcmContainer::Aiff ? wav : 0;
+    const auto converted = job.container == PcmContainer::Aiff ? wav :
+                           job.container == PcmContainer::Flac ? wav + wav/8 + 65536 : 0;
     const auto spool = job.normalization.mode == NormalizeMode::Off ? 0 :
         frames * static_cast<std::uint64_t>(job.session.channels) * sizeof(double);
     const auto passes = job.normalization.mode == NormalizeMode::Loudness ? maxLoudnessEncodingPasses : 1u;
     // Every normalization pass rereads the spool, encodes the same WAV, then measures it.
     const auto work = spool ? spool + passes * (spool + 2u * wav) : wav;
-    checkBackgroundDisk(job.directory, privateBytes + spool + wav + aiff,
-                        privateBytes + work + (aiff ? wav + aiff : 0));
+    checkBackgroundDisk(job.directory, privateBytes + spool + wav + converted,
+                        privateBytes + work + (converted ? wav + converted : 0));
 }
 
 std::string offlineAdmissionError(const rows::Model& model, std::span<const Source> sources, OfflineAdmission) {
@@ -598,6 +613,8 @@ const char* pcmSuffix(PcmContainer container) {
     switch (container) {
     case PcmContainer::Wav: return ".wav";
     case PcmContainer::Aiff: return ".aiff";
+    case PcmContainer::Flac: return ".flac";
+    case PcmContainer::Mp3: return ".mp3";
     }
     throw std::invalid_argument("Unsupported PCM export format.");
 }
@@ -1124,16 +1141,24 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
             if (!wide.empty()) dp[c] = wide.data() + c * block;
         }
         Stage stage(job.directory, result);
-        const auto staged = stage.path / "render.wav";
+        const bool mp3 = job.container == PcmContainer::Mp3;
+        const bool flac = job.container == PcmContainer::Flac;
+        const auto staged = stage.path / (mp3 ? "render.mp3" : "render.wav");
+        std::unique_ptr<Mp3Writer> mp3Writer;
         std::unique_ptr<audio::WavWriter> writer;
         std::unique_ptr<NormalizationCapture> normalized;
-        if(job.normalization.mode==NormalizeMode::Off)
+        if (mp3)
+            mp3Writer = std::make_unique<Mp3Writer>(staged, static_cast<unsigned>(job.session.sampleRate),
+                                                    static_cast<unsigned>(channels), total);
+        else if(job.normalization.mode==NormalizeMode::Off)
             writer=std::make_unique<audio::WavWriter>(staged,static_cast<std::uint32_t>(job.session.sampleRate),
                 static_cast<std::uint16_t>(channels),job.encoding.format,nullptr,std::uint64_t{1}<<32,
                 job.encoding.dither,job.encoding.ditherSeed^counter);
         else normalized=std::make_unique<NormalizationCapture>(stage.path/"capture.f64",static_cast<std::uint32_t>(job.session.sampleRate),job.session.channels,job.normalization);
         auto write=[&](std::uint32_t frames) {
-            if(normalized)normalized->append(std::span<const double>(interleaved.data(),static_cast<std::size_t>(frames)*channels),frames);
+            const std::span<const double> samples(interleaved.data(),static_cast<std::size_t>(frames)*channels);
+            if (mp3Writer) mp3Writer->write(samples,frames);
+            else if (normalized) normalized->append(samples,frames);
             else writer->write(interleaved.data(),frames);
             result.framesWritten+=frames;
         };
@@ -1141,7 +1166,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                             (normalized ? 1u : 0u);
         const double totalWork = static_cast<double>(leadingSilence) +
                                  static_cast<double>((std::max)(std::int64_t{0}, rawEnd)) +
-                                 2.0 * static_cast<double>(total) * passes; // encode and measure each pass
+                                 static_cast<double>(total) * (2.0 * passes + (mp3 || flac ? 1.0 : 0.0)); // encode and measure each pass
         BackgroundBudget budget;
         double workDone = 0;
         auto advanceWork = [&](std::uint32_t frames) {
@@ -1235,16 +1260,24 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
         }
         if (result.framesWritten != total) throw std::runtime_error("export produced an incomplete range");
         service(); // include reports raised by the final process call
-        if(normalized)result.normalization=normalized->finish(staged,job.encoding.format,job.encoding.dither,job.encoding.ditherSeed^counter,[&] {
+        const auto serviceEncoding = [&] {
             cancellation(control);
             if (control.serviceHost) onHost(control.serviceHost);
             cancellation(control);
-        },advanceWork);
+        };
+        if (mp3Writer) mp3Writer->finish(serviceEncoding,advanceWork);
+        else if (normalized)
+            result.normalization = normalized->finish(staged,job.encoding.format,job.encoding.dither,
+                                                       job.encoding.ditherSeed^counter,serviceEncoding,advanceWork);
         else writer->close();
         cancellation(control);
         if (control.heavyJob) control.heavyJob->setStage(HeavyJobPhase::finalizing);
         auto delivery = staged;
-        if (job.container == PcmContainer::Aiff) {
+        if (flac) {
+            delivery = stage.path / "render.flac";
+            encodeStagedFlac(staged,delivery,serviceEncoding,advanceWork);
+            cancellation(control);
+        } else if (job.container == PcmContainer::Aiff) {
             delivery = stage.path / "render.aiff";
             audio::writeAiffFromWav(staged, delivery, [&] {
                 cancellation(control);
@@ -1427,7 +1460,8 @@ std::string serializeRunManifest(const RunReport& run) {
                 {"processing_precision", job.session.precision == engine::Precision::Float64 ? "float64" : "float32"},
                 {"delay_compensation", job.session.delayCompensation},
                 {"external_tempo_bpm", optionalNumber(job.session.externalTempoBpm)},
-                {"container", job.niStems ? "ni_stems_mp4" : "wav"},
+                {"container", job.niStems ? "ni_stems_mp4" : job.container == PcmContainer::Mp3 ? "mp3" :
+                              job.container == PcmContainer::Flac ? "flac" : "wav"},
                 {"wav_encoding", job.encoding.format == audio::WavFormat::Float32 ? "float32" :
                     (job.encoding.format == audio::WavFormat::Pcm16 ? "pcm16" : "pcm24")},
                 {"dither", job.encoding.dither == audio::WavDither::None ? "none" :
@@ -1438,6 +1472,11 @@ std::string serializeRunManifest(const RunReport& run) {
                     {"target_lufs", job.normalization.targetLufs},
                     {"true_peak_ceiling_db", job.normalization.truePeakCeilingDb},
                     {"channel_weights", job.normalization.channelWeights}}}};
+            if (job.container == PcmContainer::Mp3) {
+                profile["wav_encoding"] = nullptr;
+                profile["dither"] = "none";
+                profile["mp3_bit_rate_kbps"] = 320;
+            }
             if (job.niStems) {
                 profile["ni_stems"] = {{"bit_rate_per_stream", job.niStems->bitRate}, {"stems", Json::array()}};
                 for (const auto& stem : job.niStems->stems)
