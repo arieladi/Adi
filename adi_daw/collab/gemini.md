@@ -4,6 +4,24 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Pre-landing review: `codex/edit-leftovers` (`e703035af`, base `ec8d76e83`; SC-185, SC-176, SC-566, SC-570, SC-580)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Visible additions outside Live 12 / design sheets:** None.
+- **Build & tests (Linux x86_64, GCC 13.3.0, `-DADI_WERROR=ON -DADI_WITH_PD=ON -DADI_WITH_JUCE=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`a778a8a9b`).
+  - `adi_ui_shell_tests` via `ctest` under Xvfb: `9760 checks, 0 failures` (`182.32 s`).
+- **Findings (reproduced):**
+  1. **High — SC-566 / SC-570: `Select All` (`Ctrl+A`) selects and lets `Delete` silently wipe hidden tracks — including the hidden `★ Reference` track and tracks outside the active Group View (`adi_daw/src/juce/ui_arrangement.cpp:2184-2225`, `adi_daw/src/adi/ui/arrangement_geometry.hpp:291-297`).**
+     - *Reproduction (`probe_edit_leftovers`, Xvfb):*
+       - Hidden Reference track (`showReference=0`, `shown(5)=0`, ADI's default per ADR-0209 §4, d11) holding a 10-bar clip (`0..10`), while visible song tracks hold 1-bar clips spanning `0..3` bars: `AppCommands::SelectAll` sets `start=0.0, end=10.0` bars with `refSelected=1`, and pressing Delete (`editMaterialSelection(false)`) silently deletes the hidden Reference track's clip (`refClipExists=0`).
+       - Group View (`viewGroup=3` `Drums`, hiding Track 2 `Outside` (`shown(2)=0`) and Track 5 `Ref` (`shown(5)=0`)): `AppCommands::SelectAll` sets `sel.track=2` (hidden) and `sel.toTrack=1` (`start=0.0, end=10.0`, `outsideSelected=1`), and pressing Delete silently wipes Track 2 outside the viewed group (`outsideClipExists=0`).
+     - *Cause:* `dbcd1376` removed the `geometry.shown(...)` filter from `ArrangementView::selectAll()` (`ui_arrangement.cpp:2195-2214`), scanning clips and automation on hidden tracks and unconditionally setting `sel.track = tracks[0]` and `sel.toTrack = tracks.back()`. `ArrangementGeometry::selectedTracks()` (`arrangement_geometry.hpp:291-296`) then yields every track in `[sel.track..sel.toTrack]` without excluding hidden tracks, so any range edit (`Delete`, `Cut`, `Duplicate`, `0` Deactivate) modifies tracks that are not on screen.
+     - *Fix (~10–15 lines):* In `ArrangementView::selectAll()`, skip hidden tracks (`!geometry.shown(...)` — at minimum `viewGroup`-excluded tracks and the hidden `★ Reference` track) when gathering clip/automation bounds and picking `sel.track` / `sel.toTrack`; and in `ArrangementGeometry::selectedTracks()` (`arrangement_geometry.hpp:291-296`), exclude `!shown(row.track->id)` so range edits after `Ctrl+A` never alter hidden tracks.
+- **Verified clean:** `SC-185` / `SC-176` (`arrangementCrop`, `AppCommands::CropClip` via `Ctrl+Shift+J`, Edit menu, and clip/selection popup menu on unlooped/looped MIDI clips, refusing repeated loop passes, keeping Note Editor focus priority) and `SC-580` (empty song / lone automation point extends insert marker across visible tracks and leaves the Status Bar intact).
+
+---
+
 ## 2026-12-16 — Pre-landing review: `codex/names-and-colours` (`4d7a58f8a`, base `ec8d76e83`; SC-523, SC-528, SC-612, SC-662)
 
 - **Verdict:** **LAND**
