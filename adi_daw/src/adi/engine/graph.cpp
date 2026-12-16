@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -17,6 +18,27 @@
 namespace adi::engine {
 
 namespace {
+std::uint64_t processingNow() noexcept {
+    using namespace std::chrono;
+    return static_cast<std::uint64_t>(
+        duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+}
+class SlotProcessingTimer {
+public:
+    SlotProcessingTimer(Graph::ProcessingClock clock, std::uint64_t &total) noexcept
+        : clock_(clock), total_(total), begin_(clock ? clock() : 0) {}
+    ~SlotProcessingTimer() {
+        if (clock_) {
+            const auto end = clock_();
+            if (end >= begin_)
+                total_ += end - begin_;
+        }
+    }
+private:
+    Graph::ProcessingClock clock_;
+    std::uint64_t &total_;
+    std::uint64_t begin_;
+};
 // The longest measured gap before a loud repeat was 23.94 seconds at the
 // slow dotted Echo setting. Thirty seconds gives that gap room to complete.
 constexpr double kHostedQuietHoldSeconds = 30.0;
@@ -36,12 +58,83 @@ std::uint32_t Graph::renderWorkerCount() const noexcept{return static_cast<std::
 // Construction
 // ---------------------------------------------------------------------------
 
-NodeId Graph::addNode(Node& node, std::optional<std::int32_t> fixedLatency) {
+NodeId Graph::addNode(Node& node, std::optional<std::int32_t> fixedLatency, std::optional<std::int64_t> track) {
     slots_.push_back(Slot{});
     slots_.back().node = &node;
+    slots_.back().track = track;
     slots_.back().fixedLatency = fixedLatency;
     prepared_ = false;
     return static_cast<NodeId>(slots_.size() - 1);
+}
+
+void Graph::beginTrackTiming(std::uint64_t block, ProcessingClock clock) noexcept {
+    if (!prepared_ || block == 0 || timingTracks_.empty()) return;
+    timingBlock_ = block;
+    timingFrames_ = 0;
+    timingClock_ = clock ? clock : processingNow;
+    for (auto& slot : slots_) slot.processingNs = 0;
+}
+
+ProcessingPeaks Graph::finishTrackTiming(std::uint64_t block) noexcept {
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+    if (!timingClock_ || block != timingBlock_) return {};
+    timingClock_ = nullptr;
+    if (timingFrames_ == 0) return {};
+    ProcessingPeaks peaks;
+    peaks.block = block;
+    for (auto& track : timingTracks_) track.nanoseconds = 0;
+    for (const auto& slot : slots_) {
+        if (!slot.track) continue;
+        timingTracks_[slot.timingTrack].nanoseconds += slot.processingNs;
+        if (slot.timingDevice < timingDevices_.size()) {
+            auto& device = timingDevices_[slot.timingDevice];
+            device.nanoseconds = slot.processingNs;
+            if (device.nanoseconds > peaks.device.nanoseconds) peaks.device = device;
+        }
+    }
+    // Single writer, bounded owner read. The sequence brackets all atomic payload
+    // words, including cumulative totals for the slower window clock.
+    timingSequence_.fetch_add(1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    std::size_t i = 0;
+    for (auto& track : timingTracks_) {
+        track.totalNanoseconds += track.nanoseconds;
+        if (track.nanoseconds > peaks.track.nanoseconds) peaks.track = track;
+        publishedTiming_[i++].store(track.nanoseconds, std::memory_order_relaxed);
+        publishedTiming_[i++].store(track.totalNanoseconds, std::memory_order_relaxed);
+    }
+    for (const auto& device : timingDevices_)
+        publishedTiming_[i++].store(device.nanoseconds, std::memory_order_relaxed);
+    publishedFrames_.store(timingFrames_, std::memory_order_relaxed);
+    totalFrames_.store(totalFrames_.load(std::memory_order_relaxed) + timingFrames_, std::memory_order_relaxed);
+    publishedBlock_.store(block, std::memory_order_relaxed);
+    timingSequence_.fetch_add(1, std::memory_order_release);
+    return peaks;
+}
+
+std::optional<TrackProcessingBlock> Graph::trackProcessingTime() const {
+    if (timingTracks_.empty() || !publishedBlock_.load(std::memory_order_relaxed)) return {};
+    TrackProcessingBlock result;
+    result.sampleRate = sampleRate_;
+    result.tracks.resize(timingTracks_.size());
+    result.devices.resize(timingDevices_.size());
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const auto first = timingSequence_.load(std::memory_order_acquire);
+        if (first & 1u) continue;
+        result.block = publishedBlock_.load(std::memory_order_relaxed);
+        result.frames = publishedFrames_.load(std::memory_order_relaxed);
+        result.totalFrames = totalFrames_.load(std::memory_order_relaxed);
+        std::size_t i = 0;
+        for (std::size_t j = 0; j < result.tracks.size(); ++j)
+            result.tracks[j] = {timingTracks_[j].track, publishedTiming_[i++].load(std::memory_order_relaxed),
+                                publishedTiming_[i++].load(std::memory_order_relaxed)};
+        for (std::size_t j = 0; j < result.devices.size(); ++j)
+            result.devices[j] = {timingDevices_[j].track, timingDevices_[j].device,
+                                 publishedTiming_[i++].load(std::memory_order_relaxed)};
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (first == timingSequence_.load(std::memory_order_relaxed)) return result;
+    }
+    return {};
 }
 
 bool Graph::setEventSource(NodeId id, EventSourceBinding binding) {
@@ -1230,6 +1323,28 @@ void Graph::prepare(double sampleRate, std::int32_t maxFrames) {
 
 
     ok_ = true;
+    timingTracks_.clear();
+    timingDevices_.clear();
+    for (auto& slot : slots_) {
+        if (!slot.track) continue;
+        timingTracks_.push_back({*slot.track});
+        slot.timingDevice = std::numeric_limits<std::size_t>::max();
+        if (slot.node->processingDeviceId_) {
+            slot.timingDevice = timingDevices_.size();
+            timingDevices_.push_back({*slot.track, slot.node->processingDeviceId_});
+        }
+    }
+    std::ranges::sort(timingTracks_, {}, &TrackProcessingTime::track);
+    const auto duplicates = std::ranges::unique(timingTracks_, {}, &TrackProcessingTime::track);
+    timingTracks_.erase(duplicates.begin(), duplicates.end());
+    for (auto& slot : slots_)
+        if (slot.track)
+            slot.timingTrack = static_cast<std::size_t>(std::ranges::lower_bound(timingTracks_, *slot.track,
+                {}, &TrackProcessingTime::track) - timingTracks_.begin());
+    publishedTiming_ = std::make_unique<std::atomic<std::uint64_t>[]>(2 * timingTracks_.size() + timingDevices_.size());
+    publishedBlock_.store(0);
+    totalFrames_.store(0);
+    timingClock_ = nullptr;
     prepared_ = true;
 }
 
@@ -1802,6 +1917,8 @@ OutputSilence measureOutputSilence(const std::vector<Sample*>& planes, std::int3
 
 void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t nsplit,
                     const TransportInfo* transport) noexcept {
+    const SlotProcessingTimer timer(timingBlock_ == renderBlock_ && s.track ? timingClock_ : nullptr,
+                                   s.processingNs);
     const auto ch = static_cast<std::size_t>(channels_);
     const bool wide = precision_ == Precision::Float64;
     const bool bypass = s.bypassForBlock;
@@ -2274,6 +2391,7 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
     renderBlock_ = io.renderBlock != 0 ? io.renderBlock :
         ((std::uint64_t{1} << 63) | (directSerial.fetch_add(1, std::memory_order_relaxed) + 1));
     pinPhysicalPdc(renderBlock_);
+    if (timingClock_ && timingBlock_ == renderBlock_) timingFrames_ += static_cast<std::uint64_t>(io.frames);
     exporting_ = io.exporting;
 
     ++stats_.blocks;

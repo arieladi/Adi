@@ -866,6 +866,7 @@ void Session::resolveOne(const Store& store, const rows::Device& row,
 
     // UNPLACED (track 0): the session places from the rows -- decision 1.
     device::DeviceNode& node = devices_.add(std::move(inst), e.name, /*trackId=*/0);
+    node.setProcessingDeviceId(row.id);
     node.setBypassed(e.placeholder || !row.enabled);
     node.setAlwaysProcess(row.alwaysProcess);
     e.hostIndex = devices_.deviceCount() - 1;

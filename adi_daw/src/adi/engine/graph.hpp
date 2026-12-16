@@ -219,6 +219,8 @@ public:
 class Node {
 public:
     virtual ~Node() = default;
+    // Set once by the owner before placement. Helpers and track sums have no device row.
+    void setProcessingDeviceId(std::int64_t id) noexcept { processingDeviceId_ = id; }
     Node(const Node&) = delete;
     Node& operator=(const Node&) = delete;
 
@@ -472,6 +474,7 @@ protected:
 
 private:
     friend class Graph;
+    std::int64_t processingDeviceId_ = 0;
     struct Preparation {
         double sampleRate = 0.0;
         std::int32_t maxFrames = 0, channels = 0;
@@ -487,6 +490,26 @@ private:
 
 using NodeId = std::int32_t;
 inline constexpr NodeId kInvalidNode = -1;
+
+struct TrackProcessingTime {
+    std::int64_t track = 0;
+    std::uint64_t nanoseconds = 0, totalNanoseconds = 0;
+};
+struct DeviceProcessingTime {
+    std::int64_t track = 0, device = 0;
+    std::uint64_t nanoseconds = 0;
+};
+struct ProcessingPeaks {
+    std::uint64_t block = 0;
+    TrackProcessingTime track;
+    DeviceProcessingTime device;
+};
+struct TrackProcessingBlock {
+    std::uint64_t block = 0, frames = 0, totalFrames = 0;
+    double sampleRate = 0;
+    std::vector<TrackProcessingTime> tracks;
+    std::vector<DeviceProcessingTime> devices;
+};
 
 struct GraphStats {
     std::int64_t blocks = 0;
@@ -936,7 +959,14 @@ public:
     /// Adds a node and returns its id. The graph does not own it; nodes outlive
     /// the graph, because ADR-0042's decision 5 says a device change must not
     /// disturb the project and the project is where nodes come from.
-    NodeId addNode(Node& node, std::optional<std::int32_t> fixedLatency = std::nullopt);
+    NodeId addNode(Node& node, std::optional<std::int32_t> fixedLatency = std::nullopt,
+                   std::optional<std::int64_t> track = {});
+    using ProcessingClock = std::uint64_t (*)() noexcept;
+    // One physical callback may render several slices. Only the driver publishes, after workers finish.
+    void beginTrackTiming(std::uint64_t block, ProcessingClock = nullptr) noexcept;
+    ProcessingPeaks finishTrackTiming(std::uint64_t block) noexcept;
+    // Owner only. Running totals include callbacks between two window frames.
+    [[nodiscard]] std::optional<TrackProcessingBlock> trackProcessingTime() const;
     // Owner preflight on a newly constructed graph. No node prepare, SDK calls,
     // buffers or publication; reuse the same topology authority as prepare.
     [[nodiscard]] bool validateTopology() { error_.clear(); return topoSort(); }
@@ -1261,6 +1291,9 @@ private:
     void* workerInitializationContext_=nullptr;
     struct Slot {
         Node* node = nullptr;
+        std::optional<std::int64_t> track;
+        std::size_t timingTrack = 0, timingDevice = 0;
+        std::uint64_t processingNs = 0;
         std::optional<std::int32_t> fixedLatency;
         [[nodiscard]] std::int32_t latency() const noexcept {
             if (fixedLatency) return *fixedLatency;
@@ -1470,6 +1503,12 @@ private:
     bool prepared_ = false;
     NodePreparePolicy nodePreparePolicy_ = NodePreparePolicy::PrepareAll;
     std::int32_t renderedFrames_ = 0;
+    std::vector<TrackProcessingTime> timingTracks_;
+    std::vector<DeviceProcessingTime> timingDevices_;
+    std::unique_ptr<std::atomic<std::uint64_t>[]> publishedTiming_;
+    std::atomic<std::uint64_t> timingSequence_{0}, publishedBlock_{0}, publishedFrames_{0}, totalFrames_{0};
+    std::uint64_t timingBlock_ = 0, timingFrames_ = 0;
+    ProcessingClock timingClock_ = nullptr;
     std::uint64_t renderBlock_ = 0;
     bool exporting_ = false;
     bool reverseWithinLevel_ = false;
