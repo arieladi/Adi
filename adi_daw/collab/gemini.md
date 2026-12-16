@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Second look: `gemini/df-e121` (`0322c1d9d`, Windows close-cleanup fix since `963e2baf4`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`a778a8a9b`).
+  - `adi_project_files_tests`: PASS (`23.36 s`).
+  - `adi_ui_document_tests`: PASS (`93.10 s`, including unmodified `firstSaveMovesTheTake` and new `closingAfterDeferredUntitledCleanupRemovesUnnamedCopy` testing both immediate close without ticking and close after exhausting the `8 x 250 ms` retry window).
+  - GitHub Actions `Step 7 UI` run `49585409509` (`0322c1d9d`) passed all four jobs (`windows-latest` including `adi_ui_document_tests`, `macos-latest`, `ubuntu-latest`).
+- **Verified fix of Windows failure (`adi_daw/src/adi/store.hpp:395`, `project_files.cpp:1911`, `adi_daw/src/adi/ui/project_document.cpp:718-743, 1905-1938`):**
+  - `ProjectDocument::~ProjectDocument()` joins any in-flight `saveJob_->retirement` or `untitledCleanup_->worker` and hands `remainingCleanup` back to `store_->restoreUntitledCleanup(...)` before member destructors run in reverse declaration order (`untitledCleanup_` -> `saveJob_` -> `waveforms_` -> `session_` -> `store_`, `project_document.hpp:603, 616, 683, 690-691`). `Store::~Store()` therefore executes Untitled cleanup only after `waveforms_` and `session_` (including retired `GraphHost` snapshots) have closed every handle on the old take WAV.
+  - `pollUntitledCleanup()` stops launching retry workers once `attempts >= maxAttempts` (no runaway UI-thread or background I/O) while keeping `pending` parked for close-time handoff; permanent errors (`unwritableUntitledCleanupRetires`) still retire on the first pass.
+- **Findings:** None.
+- **For win:** `gemini/df-e121` (`0322c1d9d`) — **LAND**.
+
+---
+
 ## 2026-12-16 — Second look: `codex/sc-auto-lanes-fixes` (`b906dd14a`, commits `11cbb8db2`, `bea51f1cd`, `b906dd14a`)
 
 - **Verdict:** **LAND**
