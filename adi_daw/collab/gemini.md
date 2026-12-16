@@ -4,6 +4,29 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Pre-landing review: `codex/export-formats` (`20193709f`, base `a778a8a9b`)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Visible additions outside Live 12 / design sheets:** None. Export's FLAC and MP3 controls follow Live 12 and ADR-0266 (disabling unsupported bit-depth, sample-rate and normalization options with explanatory tooltips); File adds Live 12's `"Save Live Set As Default Set..."` and `"Save Live Set As Template..."` commands (manual §5.4.5); Browser adds `"Templates"` under Categories; Settings enables the existing `"Open on start"` and `"Start-up template"` rows.
+- **Build & tests (Linux x86_64, GCC 13.3.0, `-DADI_WERROR=ON -DADI_WITH_PD=ON -DADI_WITH_JUCE=ON`, pinned `xiph/flac` 1.5.0 & SHA-256-pinned LAME 3.100 fetched via `fetch_external.sh`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`a778a8a9b`).
+  - `adi_project_files_tests` (`32.08 s`), `adi_render_queue_tests` (`23.68 s`), `adi_ui_document_tests` (`162.58 s`) all PASS (`3/3`), and `libadi_ui_shell.a` (including `ui_export.cpp`, `ui_export_advanced.cpp`, `ui_browser.cpp`, `ui_shell.cpp`) compiled cleanly under GCC `-DADI_WERROR=ON`. (`Step 7 UI` CI run `49821159734` passed Ubuntu, Windows and macOS.)
+  - Standalone probes verified:
+    - **SC-398 MP3:** 44 combinations of `48` / `44.1 kHz`, mono and stereo, lengths `1, 10, 100, 575, 576, 577, 1151, 1152, 1153, 2304, 48000` frames all pass `verifyCbr` and `verifyTrim`; 48 kHz stereo 440 Hz @ `0.5` decodes to `48000` frames (`peak = 0.5001`, `rms = 0.3536`); silence (`48000` frames) and hot over-0 dBFS (`+6 dBFS = 2.0`) encode and decode cleanly (`peak = 1.0000`, `nans = 0`). (LAME's encoder-only subset in `LameExport.cmake` omits `frontend` and `mpglib`, and `queue.cpp:1248` already rejects nonfinite samples before `Mp3Writer::write`.)
+    - **SC-398 FLAC:** full-scale 16-bit and 24-bit at `192 kHz` round-trip bit-exact; 8-channel `96 kHz` encodes and decodes cleanly.
+    - **SC-161 Templates:** `saveCopy(..., StoreCopyPolicy::projectTemplate)` stamps `project_template='1'` and clears Undo/session locks; `createFromTemplate` strips `project_template` and resets the name to `Untitled`; missing/deleted `Default Set.adi` falls back cleanly to a blank Untitled project with a status warning.
+- **Finding (reproduced):**
+  1. **High — SC-161 (security / Browser hang regression of PR #884): `BrowserLibrarySnapshot` opens untrusted `.adi` files under `User Library/Templates/` with a bare `SQLite::Database`, executing attacker-supplied `VIEW` SQL without the user ever opening the file (`adi_daw/src/adi/ui/library_query.cpp:136-144`).**
+     - *Reproduction:* Place a 4 KB `.adi` file in `User Library/Templates/EvilTemplate.adi` with `PRAGMA application_id = 1094994225; PRAGMA user_version = 1032;` and `CREATE VIEW adi_meta AS WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x WHERE n < 5000000) SELECT 'project_template' AS key, '1' AS value FROM x WHERE n = -1;`.
+       - `Store::open(crafted, err, true)` rejects it immediately in **`0 ms`** (`schema present but unreadable`, caught by `detail::hardenProjectDatabase` and `hasUntrustedViewsOrTriggers`).
+       - Constructing `ui::BrowserLibrarySnapshot` on a listing containing that file executes the recursive view SQL for **`5,178 ms`** (with `20,000,000` rows, still hung past `60 s` until killed; an unbounded recursive CTE hangs `libraryThread_` permanently).
+       - Because `AdiApplication` constructs `BrowserLibrarySnapshot` automatically on `libraryThread_` (`ui_main.cpp:795`) at startup and on every library refresh, merely placing a shared template pack containing a crafted `.adi` into `User Library/Templates/` — without opening it — runs untrusted view SQL, pegs a CPU core, prevents the Browser from finishing indexing for the whole session, and leaves a detached spinning thread on quit (`ui_main.cpp:2216-2217`).
+     - *Cause:* `library_query.cpp:138-140` constructs `SQLite::Database(media::pathUtf8(file.path), SQLite::OPEN_READONLY)` and queries `adi_meta` directly without `detail::hardenProjectDatabase(db)` (`SQLITE_DBCONFIG_DEFENSIVE`, `PRAGMA trusted_schema = OFF`, `PRAGMA query_only = ON`), without checking `PRAGMA application_id == kApplicationId`, and without verifying that `adi_meta` is a real table and no untrusted views exist in `main.sqlite_master`.
+     - *Fix (~15 lines):* In `adi_daw/src/adi/ui/library_query.cpp:136-144`, call `detail::hardenProjectDatabase(db)` (or set `SQLITE_DBCONFIG_DEFENSIVE`, `PRAGMA trusted_schema = OFF`, `PRAGMA query_only = ON`), require `PRAGMA application_id == kApplicationId`, require `SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='adi_meta')` and `NOT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='view')`, and only then query `adi_meta`. Add a regression test with a crafted `VIEW adi_meta`.
+- **For win:** `codex/export-formats` (`20193709f`) review logged — **LAND AFTER FIXES** (1 High security/hang finding in `library_query.cpp`; FLAC/MP3 export and template lifecycle checked out cleanly).
+
+---
+
 ## 2026-12-16 — Pre-landing review: `codex/crossfade-join` (`3169b8041`, own commits `28713ada` SC-196 and `3169b804` SC-543 only)
 
 - **Verdict:** **LAND AFTER FIXES**
