@@ -12855,12 +12855,19 @@ void browserProjectAndMidiFiles(AppCommands &commands, const std::filesystem::pa
     model.listBoxItemDoubleClicked(0, pressAt(list, {45.f, 9.f}));
     check(chosenTemplate.existsAsFile() && chosenTemplate.getFileName() == "Writing.adi" && opened.getFileName() == "Song Set.ADI",
           "SC-161: double-click requests a fresh song and leaves the ordinary Open action alone");
-    check(prefs.set("files.startTemplate", media::pathUtf8(presetFile), {}, error) &&
-              startupSong(prefs, opened).source == presetFile && startupSong(prefs, opened).create &&
-              prefs.set("files.openOnStart", "nothing", {}, error) && startupSong(prefs, opened).source.empty() &&
-              prefs.set("files.openOnStart", "lastProject", {}, error) && !startupSong(prefs, opened).create &&
-              startupSong(prefs, opened).source == project, "SC-161: startup uses the template, a blank song or the last project");
-
+    // Save as Default supplies the native file name. A Place can return another
+    // spelling of the same path on Windows (as in the ordinary Open check above).
+    check(prefs.set("files.startTemplate", systemPathText(presetFile), {}, error),
+          "SC-161: save the default template path");
+    const auto fromTemplate = startupSong(prefs, opened);
+    std::error_code pathError;
+    check(fromTemplate.create && fs::equivalent(fromTemplate.source, presetFile, pathError),
+          "SC-161: default startup creates a song from the saved template");
+    check(prefs.set("files.openOnStart", "nothing", {}, error) && startupSong(prefs, opened).create &&
+              startupSong(prefs, opened).source.empty(), "SC-161: Nothing starts blank");
+    check(prefs.set("files.openOnStart", "lastProject", {}, error) && !startupSong(prefs, opened).create &&
+              fs::equivalent(startupSong(prefs, opened).source, project, pathError),
+          "SC-161: Last Project opens the recent song in place");
 }
 void browserSearchSpeed(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
