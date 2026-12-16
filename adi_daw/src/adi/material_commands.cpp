@@ -534,7 +534,7 @@ std::string recipeHash(const Payload& value) {
 
 std::string dryRecipe(Store& store, std::int64_t id, std::int64_t ns, std::int64_t tick,
                       std::int64_t frames, std::uint32_t rate) {
-    auto source = freeze::fingerprint(store, {id,false,false,{}}).source;
+    auto source = freeze::fingerprint(store, {id,false,false,{},true}).source;
     // Device rows and identities are in the fingerprint. No plug-in is
     // instantiated at this tap. Make clip placement relative to the cut.
     for (auto& entry : source.at("rows")) {

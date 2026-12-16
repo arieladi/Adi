@@ -518,7 +518,7 @@ void dryTracks() {
     Project p;
     auto& store = *p.store;
     auto& db = store.db();
-    db.exec("INSERT INTO tracks(id,kind,name) VALUES(22,'audio','Other')");
+    db.exec("DELETE FROM tracks WHERE kind='master'; INSERT INTO tracks(id,kind,name) VALUES(22,'audio','Other')");
     auto options = p.options();
     for (const auto id : {21,22}) {
         options.track = id;
