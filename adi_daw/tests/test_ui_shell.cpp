@@ -4304,7 +4304,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             root.externalAudioOutputs = [&] { return std::span<const std::pair<int, std::string>>(outputPairs); };
             root.physicalOutputChannels = [] { return engine::OutputChannelMap{0x1f}; };
             int configured = 0;
-            root.configureExternalInputs = [&] { ++configured; };
+            root.openAudioSettings = [&] { ++configured; };
             juce::PopupMenu cueMenu;
             const auto capture = [&cueMenu](juce::PopupMenu menu) { cueMenu = std::move(menu); };
             root.mixer.contextMenuPresenter = capture;
@@ -4366,7 +4366,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                   "SC-273: Mixer Cue Volume updates the Arrangement control");
             root.mixer.contextMenuPresenter = {};
             root.mixerView.contextMenuPresenter = {};
-            root.configureExternalInputs = {};
+            root.openAudioSettings = {};
             root.externalAudioOutputs = {};
             root.physicalOutputChannels = {};
         }
@@ -32354,7 +32354,7 @@ void externalAudioInputMenus(AppCommands &commands, const std::filesystem::path 
     root.externalAudioInputs = [&] { return document->externalAudioInputs(); };
     root.externalInputMeter = document->externalInputMeter();
     int configured = 0;
-    root.configureExternalInputs = [&] { ++configured; };
+    root.openAudioSettings = [&] { ++configured; };
     if (!root.state().inOut)
         root.command(AppCommands::ToggleInOut);
     if (!root.state().mixerInOut)
@@ -32534,6 +32534,94 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     };
     const auto *returnTrack = current->findTrack(returnId);
     const auto returnName = juce::String::fromUTF8(returnTrack->name.c_str());
+    const auto audioToAsLive = [&] {
+        int audioSettings = 0;
+        root.openAudioSettings = [&] { ++audioSettings; };
+        const auto popup = [&](float y) {
+            juce::PopupMenu result;
+            if (auto *strip = row(root.mixer, audioId)) {
+                strip->onRoutingMenu = [&](Chooser, juce::PopupMenu menu) { result = std::move(menu); };
+                strip->mouseDown(pressAt(*strip, {12.f, y}, juce::ModifierKeys::leftButtonModifier));
+                strip->onRoutingMenu = {};
+            }
+            return result;
+        };
+        const auto items = [](const juce::PopupMenu &menu) {
+            juce::StringArray labels;
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                if (!it.getItem().isSeparator) labels.add(it.getItem().text);
+            return labels;
+        };
+        const auto before = items(popup(59));
+        check(!before.contains("Ext. Out") && !before.contains("Sends Only") && !before.contains("No Output"),
+              "SC-628: 1.24 hides both staged output modes");
+        choose(row(root.mixer, audioId), {12.f, 59.f}, Chooser::AudioTo, "Main", "Configure...");
+        check(audioSettings == 1 && !root.current()->findTrack(audioId)->audioOutput,
+              "SC-628: Configure opens Audio Settings without editing a route");
+        std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
+        document->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
+        const auto choices = items(popup(59));
+        check(choices[0] == "Ext. Out" && choices[1] == "Configure..." && choices[2] == "Main" &&
+                  choices.contains(returnName) && choices[choices.size() - 1] == "Sends Only" && !choices.contains("No Output"),
+              "SC-628: staged Audio To follows Live's order");
+        const std::array<std::pair<int, std::string>, 2> available{{{3,"4/5"},{6,"Headphones"}}};
+        configuredPairs = available;
+        grantedOutputs = engine::OutputChannelMap{0b11011000};
+        choose(row(root.mixer, audioId), {12.f, 59.f}, Chooser::AudioTo, "Main", "Ext. Out");
+        root.frame();
+        auto *strip = row(root.mixer, audioId);
+        check(strip && strip->outputLabel() == "Ext. Out" && root.current()->findTrack(audioId)->outputRef == "ext:stereo:4",
+              "SC-628: Ext. Out starts on the first configured stereo pair, including 4/5");
+        const auto channels = popup(76);
+        check(items(channels) == juce::StringArray{"4/5","Headphones"}, "SC-628: channel chooser lists enabled stereo pairs");
+        for (juce::PopupMenu::MenuItemIterator it(channels); it.next();)
+            if (it.getItem().text == "Headphones" && it.getItem().action) it.getItem().action();
+        root.frame();
+        configuredPairs = std::span(available).first(1);
+        const auto missing = popup(76);
+        bool grey = false;
+        for (juce::PopupMenu::MenuItemIterator it(missing); it.next();)
+            if (it.getItem().text == "7/8") grey = it.getItem().isTicked && !it.getItem().isEnabled;
+        const auto retained = [&] { return root.current()->findTrack(audioId)->outputRef == "ext:stereo:7"; };
+        check(grey && retained(), "SC-628: a split pair stays greyed and ticked without a remap");
+        engine::StripMeter externalMeter;
+        for (auto &channel : externalMeter.stereo) {
+            channel.peak.store(.5f);
+            channel.rms.store(.35f);
+        }
+        root.mixer.meter = [&](std::int64_t id) { return id == audioId ? &externalMeter : nullptr; };
+        const auto meterColour = [&] {
+            MixerStrip probe(root.mixer);
+            probe.setSize(400, 80);
+            probe.bind(audioId);
+            juce::Image image(juce::Image::ARGB, 400, 80, true, juce::SoftwareImageType{});
+            juce::Graphics graphics(image);
+            probe.paint(graphics);
+            return image.getPixelAt((probe.showsInOut() ? MixerPanel::kInOutWidth : 0) + 106, 50);
+        };
+        check(meterColour() == look::value, "SC-628: an unavailable output keeps metering in blue");
+        configuredPairs = available;
+        check(meterColour() == look::meterLevel && retained(), "SC-628: restoring the pair restores green metering");
+        root.mixer.meter = {};
+        configuredPairs = std::span(available).first(1);
+        auto &selection = root.arrangement.geometry.selection;
+        selection.track = audioId;
+        root.publishSelection();
+        check(root.groupTracks(false) && retained() && root.current()->findTrack(audioId)->parent != 0 &&
+              root.command(AppCommands::Undo) && retained(), "SC-628: grouping and Undo preserve an unavailable output");
+        configuredPairs = pairs;
+        grantedOutputs = engine::OutputChannelMap{0b11000011};
+        root.frame();
+        check(root.setTrackAudioOutput(audioId, returnId) && root.current()->findTrack(audioId)->outputRef.empty() &&
+                  root.command(AppCommands::Undo) && retained(), "SC-628: one Undo restores Ext. Out after choosing a track");
+        check(root.setTrackAudioOutputMode(audioId, rows::TrackAudioOutputMode::SendsOnly) && root.groupTracks(false) &&
+                  root.current()->findTrack(audioId)->audioOutputMode == rows::TrackAudioOutputMode::SendsOnly &&
+                  root.command(AppCommands::Undo) && root.setTrackAudioOutput(audioId, mainId),
+              "SC-628: grouping preserves Sends Only");
+        root.openAudioSettings = {};
+        root.frame();
+    };
+    audioToAsLive();
     choose(row(root.mixer, audioId), {12.f, 59.f}, Chooser::AudioTo, "Main", returnName);
     check(root.current()->findTrack(audioId)->audioOutput == returnId, "SC-261: Arrangement Audio To writes the engine edge");
     check(!root.setTrackAudioOutput(returnId, audioId) && !root.current()->findTrack(returnId)->audioOutput,

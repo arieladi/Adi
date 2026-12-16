@@ -2991,10 +2991,6 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->externalAudioInputs = [this] { return document_->externalAudioInputs(); };
         root->externalInputMeter = document_->externalInputMeter();
-        root->configureExternalInputs = [this] {
-            if (applicationCommand(AppCommands::Settings))
-                settingsWindow_->panel().showPage("Audio");
-        };
         document_->setAutomationArmed(commands_->automationArmed());
         root->automationArmed = [this] { return document_->automationArmed(); };
         root->armAutomation = [this](bool armed) {

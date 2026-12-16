@@ -5708,7 +5708,7 @@ bool AdiRootComponent::setTrackAudioOutput(std::int64_t id, std::int64_t destina
     }
 }
 
-bool AdiRootComponent::setTrackAudioOutputMode(std::int64_t id, rows::TrackAudioOutputMode mode) {
+bool AdiRootComponent::setTrackAudioOutputMode(std::int64_t id, rows::TrackAudioOutputMode mode, std::string_view ref) {
     auto &store = editStore();
     try {
         const auto head = OpJournal(store).headSeq();
@@ -5716,7 +5716,7 @@ bool AdiRootComponent::setTrackAudioOutputMode(std::int64_t id, rows::TrackAudio
         const auto sources = audioOutputSources(model, id);
         std::vector<std::int64_t> ids;
         for (const auto *source : sources) ids.push_back(source->id);
-        auto edit = prepareTrackAudioOutputMode(store, ids, mode);
+        auto edit = prepareTrackAudioOutputMode(store, ids, mode, ref);
         if (!edit.ok) return fail(edit.error);
         if (edit.requests.empty()) return true;
         std::string error;

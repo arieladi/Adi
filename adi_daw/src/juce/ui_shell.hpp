@@ -752,7 +752,6 @@ class AdiRootComponent final : public juce::Component,
     std::function<bool(const rows::Model &, std::string &)> validateAudioRouting;
     std::function<std::span<const ExternalAudioInput>()> externalAudioInputs;
     std::shared_ptr<ExternalInputMeter> externalInputMeter;
-    std::function<void()> configureExternalInputs;
     std::span<const ExternalAudioInput> audioInputs() const {
         return externalAudioInputs ? externalAudioInputs() : std::span<const ExternalAudioInput>{};
     }
@@ -1065,7 +1064,7 @@ class AdiRootComponent final : public juce::Component,
     std::vector<std::int64_t> audioOutputChoices(std::int64_t track) const;
     std::vector<std::int64_t> trackAudioInputChoices(std::int64_t track) const;
     bool setTrackAudioOutput(std::int64_t track, std::int64_t destination);
-    bool setTrackAudioOutputMode(std::int64_t track, rows::TrackAudioOutputMode);
+    bool setTrackAudioOutputMode(std::int64_t track, rows::TrackAudioOutputMode, std::string_view ref = {});
     bool setTrackAudioInput(std::int64_t track, rows::TrackAudioInput);
     bool setTrackMidiOutput(std::int64_t track, std::optional<rows::MidiOutput>);
     bool setAudioInput(std::int64_t id, std::string_view ref);
