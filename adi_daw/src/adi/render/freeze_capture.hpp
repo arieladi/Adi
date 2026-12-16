@@ -28,6 +28,7 @@ class FreezeAudioCapture {
     }
     [[nodiscard]] bool cancelled() const noexcept;
     [[nodiscard]] std::uint64_t sourceGeneration() const noexcept;
+    [[nodiscard]] std::shared_ptr<HeavyJobLease> heavyJob() const noexcept;
     [[nodiscard]] std::stop_token stopToken() const noexcept;
     [[nodiscard]] const std::vector<FrozenStreamCapture> &streams() const noexcept;
     [[nodiscard]] const std::filesystem::path &directory() const noexcept;

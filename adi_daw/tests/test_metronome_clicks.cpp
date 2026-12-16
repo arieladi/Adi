@@ -348,8 +348,7 @@ void frozenDuringGesture(const fs::path &folder) {
     Song song;
     song.path = folder / "frozen.adi";
     song.open(true);
-    // DF-E132: finalization hashes both WAVs without reporting progress. Freeze only
-    // through the last beat we play. This track has no effects tail.
+    // DF-E132: freeze through the last beat we play. The stall guard also watches hash progress.
     const std::int64_t from = kBar, length = 3 * kBar;
     song.doc().configureFreezeTail(0);
     ui::AudioImport import;
