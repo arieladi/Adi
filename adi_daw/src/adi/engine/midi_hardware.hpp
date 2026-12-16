@@ -47,6 +47,11 @@ inline std::uint32_t midiHardwareWord(const Event& event, int channel) noexcept 
             b = event.type == EventType::NoteOn ? std::max(1u, value) : value;
             break;
         case EventType::Controller:
+            if (event.paramId == kCtrlAfterTouch) {
+                status = 0xd0u;
+                a = value;
+                break;
+            }
             if (event.paramId > 127) return 0;
             status = 0xb0u;
             a = event.paramId;

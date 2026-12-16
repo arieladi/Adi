@@ -300,6 +300,8 @@ MidiControllerPrograms::MidiControllerPrograms(const rows::Model &model, double 
             const auto sourceOffset = clip.contentOffsetTicks, loop = clip.loopLenTicks.value_or(0),
                        loopStart = clip.loopStartTicks;
             if (sourceOffset < -tickLimit || sourceOffset > tickLimit ||
+                (!clip.loopEnabled && clip.endMarkerTicks &&
+                 (*clip.endMarkerTicks <= sourceOffset || *clip.endMarkerTicks > tickLimit)) ||
                 (clip.loopEnabled &&
                  (loop <= 0 || loop > tickLimit || loopStart < 0 || loopStart > tickLimit)))
                 throw std::runtime_error("invalid controller clip source window/loop");
@@ -312,7 +314,8 @@ MidiControllerPrograms::MidiControllerPrograms(const rows::Model &model, double 
             if (clip.loopEnabled && source >= loopEnd)
                 source = loopStart + (source - loopStart) % loop;
             while (elapsed < length) {
-                const auto available = clip.loopEnabled ? loopEnd - source : length - elapsed;
+                const auto available = clip.loopEnabled ? loopEnd - source :
+                                       clip.endMarkerTicks ? *clip.endMarkerTicks - source : length - elapsed;
                 const auto count = std::min(length - elapsed, available);
                 if (count <= 0)
                     throw std::runtime_error("controller loop made no progress");

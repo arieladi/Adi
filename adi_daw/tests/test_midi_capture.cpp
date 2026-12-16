@@ -407,7 +407,7 @@ void refusalCases() {
         if(which==11)request.endSample=inputStart+32;
         if(which==12)request.closeHeldNotes=false;
         if(which==13)source.events[4].event.value=std::numeric_limits<double>::quiet_NaN();
-        if(which==14)source.events[0].event.paramId=128;
+        if(which==14)source.events[0].event.paramId=130;
         if(which==15)source.noteChannels=static_cast<NoteChannelBase>(5);
         if(which==16)source.trackId=999;
         if(!capture::prepareMidi(*f.store,source,request,error) && !error.empty())++refused;
