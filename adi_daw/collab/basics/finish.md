@@ -347,6 +347,12 @@ For win: `codex/sc-midi-envelopes` is ready for another review at `13ca36426`. M
 
 For win: `codex/df-e130` is ready at `d41d0561f` from `codex/sc-607` `2d23c9447`. GCC 14 with warnings as errors and Pd enabled passed 14,328 checks in 20 suites including 9,683 shell checks, plus six validators. The Windows build passed with MSVC /W4 /WX. [UI results with Pd off](https://github.com/arieladi/Adi/actions/runs/49638519193).
 
+### Basics register · 16 December 2026
+
+[Register check](https://github.com/arieladi/Adi/blob/522c685bdf3b6607541296891843049b312683f6/adi_daw/docs/review/sc-register-check-2026-12-16.md) against main `a4ad5c28e` covered 454 rows. **285 on main**, **55 partly on main**, **95 not on main** (20 with work on an unmerged branch, 75 with no branch found), **19 cannot tell without running the program**. The separate register commit changes 340 State cells. Reversing those cells reproduces the original file byte for byte.
+
+For win: `codex/sc-register-check` is ready at `522c685bd`.
+
 ## Arrangement automation lanes · Codex Pro builder 2 · 15 December 2026
 
 | Fault | Test that failed first | Product additions planned | Product final | Tests final | Result |
