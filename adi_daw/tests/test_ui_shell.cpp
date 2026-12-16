@@ -17474,8 +17474,8 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
     check((cropInfo.flags & juce::ApplicationCommandInfo::isDisabled) == 0 && cropInfo.shortName == "Crop Clip",
           "SC-185: Edit offers Crop Clip for the selected Arrangement clip");
     const bool cropped = root.command(AppCommands::CropClip);
-    const auto kept = engine::readClipDetails(*store, 11);
-    check(cropped && kept.clip && kept.clip->notes.size() == 4 && kept.clip->notes.back().durationTicks == beat &&
+    const auto croppedNotes = engine::readClipDetails(*store, 11);
+    check(cropped && croppedNotes.clip && croppedNotes.clip->notes.size() == 4 && croppedNotes.clip->notes.back().durationTicks == beat &&
               submitter.nextUndo()->label == "Crop Clip" && root.command(AppCommands::Undo),
           "SC-185: Crop uses the unlooped markers, keeps the crossing note whole and undoes once");
     check(root.command(AppCommands::Undo), "SC-185: restore the original End");
