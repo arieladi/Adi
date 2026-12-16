@@ -414,3 +414,12 @@ For win: `codex/chance-failures` is ready at `7f0ebbbb1` from `a4ad5c28e`. All f
 | SC-662 · `4d7a58f8a` | `newSongColours`, `trackColoursStay` | 80 | +94/−26 | +107/−16 | The fixed opening colours failed first. All 136 draws match the reading. Sources advance together, returns go backwards, groups copy the first member and Undo rewinds creation. Older songs keep their colours and start new insertions at their existing counts in sequence 0. The reference images are unchanged. |
 
 For win: `codex/names-and-colours` is ready at `4d7a58f8a` from `ec8d76e83`. Windows MSVC /W4 /WX with explicit shadow checks passed. All 11 CTest suites passed, including 9,577 UI shell checks and 665 seam checks. The seam suite passed four more times. WTS01 passed with Pure Data enabled and all six validators passed.
+
+## Plug-in MIDI output and MIDI meters · Codex Pro builder 2 · 16 December 2026
+
+| Item and commit | Tests | Planned product lines | Final product +/− | Tests +/− | Result |
+|---|---|---:|---:|---:|---|
+| SC-316 · `f7135d849` | `hostedNoteOutput` (VST3 and CLAP), `monitoredNoteEffect` | 200 | +179/−28 | +181/−2 | Both fixtures first failed to deliver the generated note at sample 39 and its releases. Main-port note output now replaces input in blocks with generated notes. Silent blocks pass input through. Checked delayed onsets, bypass in both directions, removal and stop. |
+| SC-645 · `58c4f4e05` | `armedMidiMeter`, `midiNoteMeter` | 100 | +83/−28 | +90/−16 | The armed track first missed the note. Live input and playback now share the velocity meter. Checked both layouts, all nine heights, 125 ms fall and 450 ms yellow dot. Stop cleanup no longer flashes yellow. The reading did not distinguish a fixed second from note duration. Kept ADI’s held-note rule with a short flash for brief notes. |
+
+For win: `codex/plugin-midi-out` is ready at `58c4f4e05` from `ec8d76e83`. Windows MSVC /W4 /WX with explicit shadow checks passed. All 13 CTest suites passed, including 9,605 UI shell checks. All six validators passed.
