@@ -1424,6 +1424,7 @@ add_test(NAME adi_realize_tests COMMAND adi_realize_tests)
 # ABIs; the JUCE half (adi_play) only has to prove a device callback
 # reaches it.
 add_executable(adi_cue_monitor_tests tests/test_cue_monitor.cpp)
+target_compile_definitions(adi_cue_monitor_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 target_link_libraries(adi_cue_monitor_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_cue_monitor_tests COMMAND adi_cue_monitor_tests)
 

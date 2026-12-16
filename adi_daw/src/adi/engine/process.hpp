@@ -37,6 +37,8 @@ struct OutputChannelMap {
     static constexpr int maximumChannels = 64;
     std::uint64_t enabled = ~std::uint64_t{0}; // identity for offline and synthetic buffers
 
+    // Two individually enabled mono channels need not be an enabled stereo pair.
+    std::uint64_t trackStereoPairs = ~std::uint64_t{0}; // bit at each physical left channel
     [[nodiscard]] constexpr int packedPair(int first) const noexcept {
         if (first < 0 || first >= maximumChannels - 1)
             return -1;

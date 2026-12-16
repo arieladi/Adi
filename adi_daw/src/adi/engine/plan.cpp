@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "adi/engine/plan.hpp"
+#include "adi/engine/process.hpp"
 
 #include <algorithm>
 #include <map>
@@ -63,6 +64,11 @@ GraphPlan planGraph(const rows::Model& m) {
         n.trackId = t->id;
         n.kind = kindOf(t->kind);
         n.name = t->name;
+        if (t->audioOutputMode == rows::TrackAudioOutputMode::ExtOut && t->outputRef.starts_with("ext:stereo:") &&
+            rows::validOutputRef(t->outputRef) && t->outputRef.size() <= 13) {
+            const auto left = std::stoi(t->outputRef.substr(11));
+            if (left < OutputChannelMap::maximumChannels) n.externalPair = left - 1;
+        }
         byId[t->id] = plan.nodes.size();
         plan.nodes.push_back(std::move(n));
         if (t->audioInput)
