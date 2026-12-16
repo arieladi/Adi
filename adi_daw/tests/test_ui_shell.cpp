@@ -34832,7 +34832,7 @@ void midiNoteMeter(AppCommands &commands, const std::filesystem::path &dir) {
             const int height = std::max(1, (velocity * static_cast<int>(column.size()) + 63) / 127);
             for (int i = 0; i < static_cast<int>(column.size()); ++i) {
                 const bool lit = velocity > 0 && (peakOnly ? i == height - 1 : i < height);
-                if (column[i] != (lit ? orange : velocity < 0 && i == 0 ? yellow : look::display)) return false;
+                if (column[static_cast<std::size_t>(i)] != (lit ? orange : velocity < 0 && i == 0 ? yellow : look::display)) return false;
             }
         }
         return true;
