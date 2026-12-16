@@ -827,6 +827,7 @@ add_test(NAME adi_tests COMMAND adi_tests)
 # A separate binary from adi_tests so a store failure is distinguishable from a
 # blob failure at a glance in CI, without reading the log.
 add_executable(adi_store_tests tests/test_store.cpp)
+target_compile_definitions(adi_store_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 target_link_libraries(adi_store_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_store_tests COMMAND adi_store_tests)
 add_executable(adi_project_files_tests tests/test_project_files.cpp)

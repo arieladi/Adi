@@ -269,8 +269,6 @@ GraphPlan planGraph(const rows::Model& m) {
             continue;
         }
         const PlannedKind src = plan.nodes[from->second].kind, dst = plan.nodes[to->second].kind;
-        if (tracks[from->second]->audioOutputMode == rows::TrackAudioOutputMode::NoOutput)
-            continue;
         const auto groupId = tracks[to->second]->parentId;
         if (dst == PlannedKind::Return && groupId && byId.contains(*groupId) &&
             plan.nodes[byId.at(*groupId)].kind == PlannedKind::Group) {

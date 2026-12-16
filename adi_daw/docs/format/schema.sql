@@ -324,9 +324,9 @@ CREATE TABLE group_summing (
     drive_db    REAL    NOT NULL DEFAULT 0.0 CHECK (drive_db BETWEEN -12.0 AND 24.0)
 ) STRICT;
 
--- One table for every signal connection: outputs, sends, sidechains, cue
--- feeds, VCA links. Cubase Direct Routing (several simultaneous outputs on one
--- channel) falls out for free; an output column on `tracks` would forbid it.
+-- Routes between tracks, sends, sidechains, cue feeds, VCA links and MIDI
+-- hardware. Track audio hardware uses tracks.input_ref and, in staged 1.31,
+-- track_outputs.output_ref. Audio To is exclusive (SPEC §6.7, ADR-0288).
 --
 -- The endpoint kinds are of TWO different sorts, and conflating them is how the
 -- 'bus' bug got in (ADR-0029):

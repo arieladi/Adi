@@ -35,6 +35,10 @@ bool applyMode(OpContext& context, const Payload& payload, std::string& error) {
         const auto& keys = rows::kTrackAudioOutputModeKeys;
         if (std::ranges::find(keys, std::string_view(mode)) == keys.end())
             throw std::runtime_error("Unknown audio output mode.");
+        const auto ref = payload.value("ref", std::string{});
+        if ((mode == "ext_out") != payload.contains("ref") ||
+            (mode == "ext_out" && (!rows::validOutputRef(ref) || (!context.replay && !ref.starts_with("ext:stereo:")))))
+            throw std::runtime_error("Only Ext. Out takes a channel. Choose a stereo pair.");
         SQLite::Statement track(context.db, "SELECT kind FROM tracks WHERE id=?");
         track.bind(1, id);
         if (id <= 0 || !track.executeStep() || !isAudioOutputTrack(track.getColumn(0).getString()))
@@ -44,10 +48,12 @@ bool applyMode(OpContext& context, const Payload& payload, std::string& error) {
             erase.bind(1, id);
             erase.exec();
         } else {
-            SQLite::Statement write(context.db, "INSERT INTO track_outputs(track_id,mode) VALUES(?,?) "
-                                                 "ON CONFLICT(track_id) DO UPDATE SET mode=excluded.mode");
+            SQLite::Statement write(context.db, "INSERT INTO track_outputs(track_id,mode,output_ref) VALUES(?,?,?) "
+                                                 "ON CONFLICT(track_id) DO UPDATE SET mode=excluded.mode,output_ref=excluded.output_ref");
             write.bind(1, id);
             write.bind(2, mode);
+            if (!ref.empty()) write.bind(3, ref);
+            else write.bind(3);
             write.exec();
         }
         return true;
@@ -62,10 +68,11 @@ bool inverseMode(OpContext& context, const Payload& payload, Payload& inverse, s
         if (!hasTrackAudioOutputStorage(context.store))
             throw std::runtime_error("Track output mode storage is unavailable.");
         const auto id = detail::signedInteger(payload.at("id"));
-        SQLite::Statement row(context.db, "SELECT mode FROM track_outputs WHERE track_id=?");
+        SQLite::Statement row(context.db, "SELECT mode,output_ref FROM track_outputs WHERE track_id=?");
         row.bind(1, id);
         const auto previous = row.executeStep() ? row.getColumn(0).getString() : std::string(modeKey(TrackAudioOutputMode::Normal));
         inverse = {{"id", id}, {"mode", previous}};
+        if (previous == "ext_out") inverse["ref"] = row.getColumn(1).getString();
         return true;
     } catch (const std::exception& exception) {
         error = exception.what();
@@ -76,6 +83,7 @@ bool inverseMode(OpContext& context, const Payload& payload, Payload& inverse, s
 constexpr Field modeFields[]{
     {"id", FieldType::Int, true, "Source track"},
     {"mode", FieldType::Text, true, "Audio output mode", rows::kTrackAudioOutputModeKeys},
+    {"ref", FieldType::Text, false, "Ext. Out physical stereo pair"},
 };
 const OpDescriptor modeOps[]{
     {modeOp, "Choose a track's audio output mode", Scope::Edit, EngineImpact::GraphRebuild,
@@ -88,10 +96,12 @@ bool hasTrackAudioOutputStorage(const Store& store) { return store.db().tableExi
 std::span<const OpDescriptor> trackAudioOutputOps() { return modeOps; }
 
 TrackAudioOutputEdit prepareTrackAudioOutputMode(const Store& store, std::span<const std::int64_t> sources,
-                                               TrackAudioOutputMode mode) {
+                                               TrackAudioOutputMode mode, std::string_view ref) {
     TrackAudioOutputEdit edit;
     try {
         const auto key = modeKey(mode);
+        if (mode == TrackAudioOutputMode::ExtOut ? (!rows::validOutputRef(ref) || !ref.starts_with("ext:stereo:")) : !ref.empty())
+            throw std::runtime_error("Only Ext. Out takes a channel. Choose a stereo pair.");
         const std::set<std::int64_t> selected(sources.begin(), sources.end());
         if (selected.empty() || selected.size() != sources.size())
             throw std::runtime_error("Select distinct tracks to route.");
@@ -103,12 +113,14 @@ TrackAudioOutputEdit prepareTrackAudioOutputMode(const Store& store, std::span<c
             const auto track = std::ranges::find(edit.candidate.tracks, id, &rows::Track::id);
             if (id <= 0 || track == edit.candidate.tracks.end() || !isAudioOutputTrack(track->kind))
                 throw std::runtime_error("Choose a track with an audio output.");
-            if (track->audioOutputMode == mode)
+            if (track->audioOutputMode == mode && track->outputRef == ref)
                 continue;
             track->audioOutputMode = mode;
+            track->outputRef = ref;
             OpRequest request;
             request.opType = modeOp;
             request.payload = {{"id", id}, {"mode", key}};
+            if (!ref.empty()) request.payload["ref"] = ref;
             request.label = "Change Audio To";
             request.targetKind = "track";
             request.targetId = id;

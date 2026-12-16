@@ -1030,6 +1030,27 @@ void testOpenSafetyHardening() {
               readAll(tamperedTrigger) == tampBefore,
           "Store::open refuses a tampered trigger borrowing a schema trigger name");
 
+    // SC-628: a reader that knows the retired preview must not silently play 1.31.
+    const auto stagedRouting = s / "track-routing.adi";
+    fs::copy_file(base, stagedRouting);
+    {
+        SQLite::Database raw(stagedRouting.string(), SQLite::OPEN_READWRITE);
+        std::ifstream ddl(ADI_TRACK_ROUTING_SCHEMA);
+        raw.exec(std::string{std::istreambuf_iterator<char>(ddl), {}});
+        raw.exec("INSERT INTO tracks(id,kind) VALUES(999,'audio');"
+                 "INSERT INTO track_outputs VALUES(999,'ext_out','ext:stereo:4')");
+    }
+    {
+        auto st = Store::open(stagedRouting, err);
+        check(st && !st->readOnly() && st->essentialExtensionProblem(kPlaybackSchemaUserVersion).empty(),
+              "SC-628: the new routing marker allows opening the staged song for editing");
+        if (st) st->db().exec("UPDATE extensions SET key='audio_routes' WHERE ns='org.adidaw.track-routing'");
+    }
+    {
+        auto st = Store::open(stagedRouting, err);
+        check(st && st->readOnly() && st->lastError().find("track-routing/audio_routes") != std::string::npos,
+              "SC-628: the retired routing marker opens read-only");
+    }
     // Unsupported essential extension must be checked BEFORE any write (WAL or project_uuid).
     const auto extCurrent = s / "ext_current.adi";
     fs::copy_file(base, extCurrent);

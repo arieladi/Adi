@@ -16,6 +16,6 @@ struct TrackAudioOutputEdit {
 [[nodiscard]] bool hasTrackAudioOutputStorage(const Store&);
 [[nodiscard]] std::span<const OpDescriptor> trackAudioOutputOps();
 [[nodiscard]] TrackAudioOutputEdit prepareTrackAudioOutputMode(const Store&,
-    std::span<const std::int64_t> sources, rows::TrackAudioOutputMode mode);
+    std::span<const std::int64_t> sources, rows::TrackAudioOutputMode mode, std::string_view ref = {});
 
 } // namespace adi

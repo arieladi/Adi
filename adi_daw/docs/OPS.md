@@ -1930,11 +1930,12 @@ The input comes from another track at `pre_fx`, `post_fx`, or `post_mixer`.
 Clearing the source restores the track's usual input. The tap is used for
 recording and is captured before playback is suppressed on the receiver.
 
-`routing.setTrackAudioOutputMode {id, mode}` requires the staged `track_outputs`
-table. `sends_only` suppresses the track's direct audio output. `no_output`
-also suppresses its sends. Sidechain keys and hardware MIDI keep their routes.
-Both modes preserve the saved routing rows. `normal` removes the track's
-optional mode row and restores those routes. Undo restores the prior mode.
+`routing.setTrackAudioOutputMode {id, mode, ref?}` requires the staged
+`track_outputs` table. Only `ext_out` requires and accepts `ref`, a physical
+`ext:stereo:L` pair (SPEC §6.7). Mono edits wait for SC-615. Both `ext_out`
+and `sends_only` bypass the saved direct route. Sends, sidechain keys and
+hardware MIDI keep their routes. `normal` removes the optional row and
+restores the direct route. Undo restores the prior mode and reference.
 
 Ordinary new routing.connect sends inherit an explicit choice on their return.
 A conflicting new per-edge routing.setPreFader edit refuses; the same value is

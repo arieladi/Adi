@@ -1525,7 +1525,6 @@ void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
                 });
             };
             add("Sends Only", rows::TrackAudioOutputMode::SendsOnly);
-            add("No Output", rows::TrackAudioOutputMode::NoOutput);
         }
         break;
     }
@@ -1610,7 +1609,7 @@ juce::String MixerStrip::outputLabel() const {
         return midiOutputLabel();
     if (const auto *track = panel_.root.reader().findTrack(track_)) {
         if (track->audioOutputMode == rows::TrackAudioOutputMode::SendsOnly) return "Sends Only";
-        if (track->audioOutputMode == rows::TrackAudioOutputMode::NoOutput) return "No Output";
+        if (track->audioOutputMode == rows::TrackAudioOutputMode::ExtOut) return "Ext. Out";
         if (const auto *target = panel_.root.reader().findTrack(track->audioOutput.value_or(track->parent)))
             return audioDestinationLabel(*target);
     }
