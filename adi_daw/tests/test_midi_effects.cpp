@@ -242,6 +242,65 @@ void velocityRange() {
     f.play({note(EventType::NoteOn, 22, 64, 3, .1)});
     check(f.instrument.received[0].value == .8 && f.instrument.received[0].frame == 22, "fixed velocity");
 }
+void chordVoices() {
+    auto d = load("chord");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Shift 1", 7);
+    set(*d, "Shift 2", 12);
+    set(*d, "Shift 3", 7);
+    set(*d, "Velocity 1", 2);
+    f.play({note(EventType::NoteOn, 17)});
+    auto& out = f.instrument.received;
+    const auto second = out[1].noteId;
+    check(f.instrument.count == 3 && out[1].dim == 67 && out[1].value == 1 &&
+          out[2].dim == 72 && second != out[0].noteId, "chord voices, unique pitches and identities");
+    f.play({note(EventType::NoteExpression, 9, 1, 1, .125)});
+    check(f.instrument.count == 3 && out[1].noteId == second && out[1].value == .125,
+          "chord copies expression to each voice");
+    set(*d, "Shift 1", 0);
+    f.play({note(EventType::NoteOff, 79)});
+    check(f.instrument.count == 3 && out[1].dim == 67 && out[1].noteId == second &&
+          !f.instrument.heldNotes().any(), "chord keeps original release mapping");
+    set(*d, "Shift 2", 0);
+    set(*d, "Strum", 10);
+    f.play({note(EventType::NoteOn, 3), note(EventType::NoteOff, 39)}, 128);
+    check(f.instrument.count == 2 && out[0].frame == 3 && out[1].frame == 39, "strum original immediate");
+    f.play({}, 384);
+    const auto strummed = out[0].noteId;
+    check(f.instrument.count == 1 && out[0].frame == 355 && out[0].dim == 67, "strum attack at 483");
+    f.play({}, 32);
+    check(f.instrument.count == 1 && out[0].frame == 7 && out[0].noteId == strummed &&
+              !f.instrument.heldNotes().any(), "strum release at 519");
+    f.play({note(EventType::NoteOn, 5)});
+    f.effect.setBypassed(true);
+    f.play({});
+    f.effect.setBypassed(false);
+    f.play({}, 1024);
+    check(!f.instrument.count && !f.instrument.heldNotes().any(), "bypass cancels the delayed voice");
+    set(*d, "Strum", 0);
+    std::array<Event, 1> tiny{};
+    NoteOutput port{EventList(tiny.data(), 1), 99};
+    NodeIo io;
+    io.frames = 32;
+    io.noteOutput = &port;
+    auto send = [&](EventType type) {
+        port.events.clear();
+        const auto e = note(type, 0);
+        io.events = {&e, 1};
+        d->process(io);
+    };
+    send(EventType::NoteOn);
+    send(EventType::NoteOff);
+    int offs = 0;
+    for (int i = 0; i < 4; ++i) {
+        for (auto e : port.events) if (e.type == EventType::NoteOff) ++offs;
+        io.events = {};
+        port.events.clear();
+        d->process(io);
+    }
+    check(offs == 2, "one-event output retries both releases");
+}
 } // namespace
 void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
 int main() {
@@ -253,6 +312,8 @@ int main() {
     lifetime("random");
     velocityRange();
     lifetime("velocity");
+    chordVoices();
+    lifetime("chord");
     check(!allocations, "MIDI effects allocate nothing on the audio thread");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

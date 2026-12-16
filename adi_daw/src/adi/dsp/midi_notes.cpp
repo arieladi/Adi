@@ -14,9 +14,10 @@
 namespace adi::device {
 namespace {
 using namespace engine;
-enum class Kind { Velocity, Random, Scale, Pitch };
+enum class Kind { Chord, Velocity, Random, Scale, Pitch };
 struct Definition { Kind kind; const char* slug; const char* name; };
 constexpr Definition definitions[]{
+    {Kind::Chord, "chord", "Chord"},
     {Kind::Velocity, "velocity", "Velocity"},
     {Kind::Random, "random", "Random"},
     {Kind::Scale, "scale", "Scale"},
@@ -54,6 +55,17 @@ public:
             add("Compand", -1, 1, 0);
             add("Random", 0, 1, 0);
             break;
+        case Kind::Chord:
+            for (int i = 1; i <= 6; ++i) {
+                add("Shift " + std::to_string(i), -36, 36, 0, true);
+                add("Velocity " + std::to_string(i), .01, 2, 1);
+                add("Chance " + std::to_string(i), 0, 1, 1);
+            }
+            add("Expression", 0, 1, 1, true);
+            add("Strum", -400, 400, 0);
+            add("Tension", -1, 1, 0);
+            add("Crescendo", -1, 1, 0);
+            break;
         case Kind::Pitch:
             add("Pitch", -128, 128, 0, true);
             add("Lowest", 0, 127, 0, true);
@@ -61,12 +73,12 @@ public:
             add("Mode", 0, 2, 0, true, {"Block", "Fold", "Limit"});
             break;
         }
-        if (kind_ == Kind::Velocity || kind_ == Kind::Random) {
+        if (kind_ == Kind::Chord || kind_ == Kind::Velocity || kind_ == Kind::Random) {
             keep_ = specs_.size();
             add("Keep", 0, 1, 0, true);
             rng_ = std::random_device{}();
         }
-        if (kind_ == Kind::Pitch || kind_ == Kind::Random) {
+        if (kind_ == Kind::Chord || kind_ == Kind::Pitch || kind_ == Kind::Random) {
             scaleIndex_ = specs_.size();
             add("Use Current Scale", 0, 1, 0, true);
             if (request.project) scale_ = readScaleTimeline(*request.project).timeline;
@@ -99,6 +111,7 @@ private:
     struct Voice {
         Event input{};
         std::array<Event, 7> output{};
+        std::array<std::int64_t, 7> delay{};
         std::size_t count = 0;
         bool active = false;
     };
@@ -156,11 +169,54 @@ private:
     std::int64_t position_ = 0;
     void reset() noexcept {
         alternate_ = 0;
+        queued_ = 0;
+        soundingCount_ = 0;
         for (auto& voice : voices_) voice.active = false;
         playing_ = false;
     }
-    void emit(Event e) noexcept {
-        if (!out_->events.push(e)) ++rejected_;
+    struct Pending {
+        Event event{};
+        std::int64_t due = 0;
+        std::uint64_t order = 0;
+        bool operator<(const Pending& other) const noexcept {
+            return due == other.due ? order > other.order : due > other.due;
+        }
+    };
+    std::array<Pending, 2048> queue_{};
+    std::size_t queued_ = 0, soundingCount_ = 0;
+    std::array<std::uint64_t, HeldNotes::kCapacity> sounding_{};
+    std::uint64_t order_ = 0;
+    std::int64_t origin_ = 0;
+
+    // A full event bus defers a release to the next segment. Reserve space
+    // for the matching offs and never start a voice the consumer cannot own.
+    void emit(Event e, std::int64_t delay = 0) noexcept {
+        if (queued_ == queue_.size() ||
+            (e.type != EventType::NoteOff && queued_ >= queue_.size() / 2 - sounding_.size())) {
+            ++rejected_;
+            return;
+        }
+        queue_[queued_++] = {e, origin_ + e.frame + delay, order_++};
+        std::push_heap(queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(queued_));
+    }
+    void flush(const NodeIo& io) noexcept {
+        while (queued_ && queue_[0].due < clock_ + io.frames) {
+            if (out_->events.size() == out_->events.capacity()) break;
+            std::pop_heap(queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(queued_));
+            const auto& item = queue_[--queued_];
+            auto e = item.event;
+            e.frame = io.blockOffset + static_cast<int>(std::max<std::int64_t>(0, item.due - clock_));
+            if (e.type == EventType::NoteOn) {
+                if (soundingCount_ == sounding_.size()) { ++rejected_; continue; }
+                sounding_[soundingCount_++] = e.noteId;
+            } else if (e.type == EventType::NoteOff) {
+                const auto end = sounding_.begin() + static_cast<std::ptrdiff_t>(soundingCount_);
+                auto it = std::find(sounding_.begin(), end, e.noteId);
+                if (it == end) continue;
+                *it = sounding_[--soundingCount_];
+            }
+            out_->events.push(e);
+        }
     }
     Kind kind_;
     DeviceIdentity identity_;
@@ -288,6 +344,22 @@ void MidiNotes::attack(const Event& e, Voice& v) noexcept {
         append(key, value(0) == 1 ? e.value : velocity(e.value));
         break;
     }
+    case Kind::Chord: {
+        append(key, e.value);
+        for (std::size_t i = 0; i < 6; ++i)
+            if (random() < value(3 * i + 2))
+                append(transpose(key, static_cast<int>(value(3 * i))), e.value * value(3 * i + 1));
+        const double strum = value(19);
+        if (strum < 0) std::reverse(v.output.begin(), v.output.begin() + static_cast<std::ptrdiff_t>(v.count));
+        for (std::size_t i = 0; i < v.count; ++i) {
+            const double position = v.count > 1 ? std::pow(static_cast<double>(i) / static_cast<double>(v.count - 1),
+                                                            std::exp2(value(20) * 2)) : 0.;
+            auto& o = v.output[i];
+            o.value = std::clamp(o.value * (1 + value(21) * (2 * position - 1)), 0., 1.);
+            v.delay[i] = std::llround(std::abs(strum) * .001 * rate_ * position);
+        }
+        break;
+    }
     case Kind::Pitch: {
         key = transpose(key, static_cast<int>(value(0)));
         const int lo = static_cast<int>(value(1)),
@@ -322,7 +394,7 @@ void MidiNotes::handle(const Event& e) noexcept {
         for (auto& voice : voices_) {
             if (voice.active) continue;
             attack(e, voice);
-            for (std::size_t i = 0; i < voice.count; ++i) emit(voice.output[i]);
+            for (std::size_t i = 0; i < voice.count; ++i) emit(voice.output[i], voice.delay[i]);
             return;
         }
         ++rejected_;
@@ -332,6 +404,7 @@ void MidiNotes::handle(const Event& e) noexcept {
         if (!voice.active || voice.input.channel != e.channel || voice.input.noteId != e.noteId ||
             (!e.noteId && voice.input.dim != e.dim)) continue;
         for (std::size_t i = 0; i < voice.count; ++i) {
+            if (e.type == EventType::NoteExpression && kind_ == Kind::Chord && value(18) == 0) break;
             auto mapped = e;
             mapped.noteId = voice.output[i].noteId;
             if (e.type == EventType::NoteOff) {
@@ -339,7 +412,7 @@ void MidiNotes::handle(const Event& e) noexcept {
                 mapped.dim = voice.output[i].dim;
                 mapped.paramId = out_->owner;
             }
-            emit(mapped);
+            emit(mapped, voice.delay[i]);
         }
         if (e.type == EventType::NoteOff) voice.active = false;
         return;
@@ -375,7 +448,9 @@ void MidiNotes::process(const NodeIo& io) noexcept {
             current_[i] = values_[i].load(std::memory_order_relaxed);
         }
     }
+    origin_ = clock_ - io.blockOffset;
     for (const auto& e : io.events) handle(e);
+    flush(io);
     clock_ += io.frames;
     out_ = nullptr;
 }
