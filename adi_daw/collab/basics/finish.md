@@ -463,3 +463,29 @@ For win: `codex/crossfade-join` is ready at `3169b8041` from `ef7333c86`. I merg
 | SC-676 · `575a2bc44` | `lateBlockCauses`, `trackProcessingTiming`, `seeksAndStalls`, `controlBarFeedback` | 200 | +170/−12 | +106/−1 | Kept eight late callbacks, newest first. Checked a real disk stall, driver loss, a graph swap, independent track and device peaks, concurrent reads, wrap and reset. A graph change is named only when its measured handover outweighs the busiest track and covers the overrun. Only the existing CPU overload tooltip changes. |
 
 For win: `codex/track-load` is ready at `575a2bc44` from `a778a8a9b`. Windows MSVC /W4 /WX with explicit shadow checks, 13 CTest suites including 9,582 UI shell checks and six validators passed. One earlier graph worker stress run logged `requests=0` under contention. The render finished before the owner issued a single retap. It passed unchanged before that run, on three repeats and in the final suite.
+## SC-294 · Native MIDI effects · Codex Pro builder 2 · 16 December 2026
+
+Ported c130f0e70 onto the SC-316 event path. Line counts are planned product additions and final Git additions/deletions, with tests separate. Pitch includes the shared factory, note ownership and build wiring. Each device failed to load in its test before registration. Each also runs `lifetime` and `reopen` for in-block timing, bypass, removal, stop, wrap, state and parameter Undo/Redo through a saved project.
+
+| Device or path | Test | Planned | Product | Tests |
+| --- | --- | ---: | ---: | ---: |
+| Pitch | `pitch` | 360 | +364/−11 | +203/−4 |
+| Scale | `scaleMap` | 30 | +27/−1 | +15 |
+| Random | `randomReplay` | 55 | +53/−2 | +31 |
+| Velocity | `velocityRange` | 35 | +31/−2 | +18 |
+| Chord and shared scheduler | `chordVoices` | 100 | +83/−7 | +61 |
+| Note Length | `noteLength` | 80 | +78/−1 | +36 |
+| Note Echo | `echoRepeats` | 80 | +72/−6 | +36 |
+| Arpeggiator | `arpClock` | 175 | +164/−4 | +72 |
+| CC Control | `ccControl` | 60 | +55/−1 | +24 |
+| MIDI Monitor | `monitorFreeze` | 45 | +45/−3 | +17 |
+| MPE Control | `mpeControl` | 100 | +96/−1 | +26 |
+| Full downstream input | `fullInstrument` | 15 | +11/−2 | +18/−3 |
+| Bypassed second effect | `chainBypass` | 10 | +4/−6 | +34 |
+| Browser, drop and plain controls | `browserRoster`, `browserDevices`, `dropDeviceOnNewTrack`, `adi_browser_catalogue_tests`, `pitch` | 50 | +29/−8 | +49/−4 |
+
+For ruling — SC-294 points to DEV-19. DEV-18 covers event ownership. DEV-19 parks the old branch’s Microtuner. The old branch lacks Envelope MIDI and includes Expression Control and Shaper. All three modulators wait for DEV-07 in PLAN. I left them out along with the old private mapping route. Groove stays with the groove pool.
+
+Uses the standard parameter panel. The Pd-only Auto Filter lane check now runs only when Pd is built. MIDI Monitor publishes the latest values with Freeze. Arpeggiator follows LIVE-REFERENCE’s 18 styles, grid and Hold reading. No side-by-side Live or hardware run. MSVC /W4 /WX, explicit /we4456–4459, ADI application and 19 suites passed with Pd off, including 9,609 UI shell checks. Pd on passed the Browser catalogue, MIDI effects (473), built-ins (448) and document (1,608) suites. All six validators passed.
+
+For win: `codex/sc-294` at `0181cf851` is ready for review from `a778a8a9b`. I merged `origin/codex/plugin-midi-out` at `58c4f4e05` in `af8cb867` before the first device. Land this after it.
