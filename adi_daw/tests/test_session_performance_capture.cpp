@@ -6,6 +6,7 @@
 #include "adi/controller_lanes.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/clip_playback.hpp"
+#include "adi/engine/curves.hpp"
 #include "adi/engine/launcher.hpp"
 #include "adi/engine/midi_clips.hpp"
 #include "adi/engine/process.hpp"
@@ -198,6 +199,81 @@ void captureAndReopen() {
             History(*project.store).redo().ok && digestProject(*project.store).text == committed,
             "reopen can replay the same literal capture op");
     verifyRenderedMidi(*project.store);
+}
+
+void performanceEnvelopes(bool loop) {
+    Project project;
+    project.db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(91,'track',21,'pan')");
+    const auto position = [loop](int frame) { return loop ? (frame * 1000000000LL + 24000) / 48000 : tick(frame); };
+    const auto flags = StreamFlags::SortedByTime | (loop ? StreamFlags::TimeIsNanos : 0u);
+    if (loop) {
+        project.db().exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=36036 WHERE id=51;"
+                          "UPDATE automation_lanes SET time_base=1 WHERE id=91");
+        const std::array outside{AutomationPoint{0, .75, 0, 0, 0, 0, 7},
+                                 AutomationPoint{position(900), .75, 0, 0, 0, 0, 8}};
+        const auto old = writeStream<AutomationPoint>(FourCC::Automation, outside, 1, flags);
+        SQLite::Statement existing(project.db(), "INSERT INTO automation_data(id,lane_id,data) VALUES(93,91,?)");
+        existing.bind(1, old.data(), static_cast<int>(old.size()));
+        existing.exec();
+    }
+    const std::array points{AutomationPoint{0, 0, 0, 1, 0, 0, 1},
+                            AutomationPoint{position(100), 1, loop ? .5f : 0.f, static_cast<std::uint8_t>(loop ? 4 : 1), 0, 0, 2},
+                            AutomationPoint{position(300), 0, 0, 1, 0, 0, 3}};
+    const auto bytes = writeStream<AutomationPoint>(FourCC::Automation, points, 1, flags);
+    {
+        SQLite::Statement insert(project.db(), "INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(92,91,51,?)");
+        insert.bind(1, bytes.data(), static_cast<int>(bytes.size()));
+        insert.exec();
+    }
+    auto performed = performance();
+    if (!loop) {
+        const std::array<float, 1000> pcm{};
+        (void)project.writeSource(pcm);
+        project.db().exec("UPDATE clips SET loop_enabled=0 WHERE id=52;"
+                          "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(94,'track',23,'pan');"
+                          "INSERT INTO automation_data(id,lane_id,clip_id,data) SELECT 95,94,52,data FROM automation_data WHERE id=92");
+        performed.spans.push_back({23, 52, 0, {700, tick(700)}, {800, tick(800)}});
+        performed.spans.push_back({23, 52, 0, {850, tick(850)}, {950, tick(950)}});
+    }
+    const auto original = digestProject(*project.store).text;
+    const auto edit = prepareSessionPerformance(*project.store, project.freeze(), performed, 48000);
+    if (!edit.ok) throw std::runtime_error("SC-543: " + edit.error);
+    const auto result = clip_edit::commitPrepared(*project.store, edit);
+    if (!result.ok) throw std::runtime_error(result.error);
+    require(project.count("SELECT count(*) FROM automation_data WHERE clip_id IS NOT NULL") == (loop ? 1 : 2) &&
+            project.count("SELECT count(*) FROM automation_data WHERE clip_id=51 AND id=92") == 1,
+            "only the original Session clips keep their envelopes");
+    if (!loop)
+        require(project.count("SELECT count(*) FROM automation_data WHERE lane_id=94 AND clip_id IS NULL") == 1 &&
+                project.count("SELECT count(*) FROM automation_data WHERE lane_id=94 AND clip_id=52") == 1,
+                "two audio launches splice one track lane and leave the slot envelope intact");
+    {
+        SQLite::Statement row(project.db(), "SELECT data FROM automation_data WHERE lane_id=91 AND clip_id IS NULL");
+        require(row.executeStep(), "SC-543: the performed envelope is track automation");
+        const auto blob = row.getColumn(0);
+        StreamReader<AutomationPoint> reader({static_cast<const std::byte*>(blob.getBlob()),
+                                               static_cast<std::size_t>(blob.getBytes())}, FourCC::Automation);
+        const auto has = [&](int frame, double value) {
+            for (std::uint32_t i = 0; i < reader.count(); ++i)
+                if (std::abs(reader.at(i)->time - position(frame)) <= (loop ? 1 : 0) && reader.at(i)->value == value) return true;
+            return false;
+        };
+        require(reader.ok() && has(300, .5) && has(350, 1) && has(500, loop ? 1. : .25),
+                "source phase, interior point and cut value land at the performed times");
+        if (loop)
+            require(has(0, .75) && has(400, curveValue(1, 0, .25, 4, .5)) && has(400, 0) && has(500, .75) && has(900, .75) &&
+                    project.count("SELECT count(*) FROM automation_segment_ranges WHERE data_id=93 AND clip_id IS NULL "
+                                  "AND progress_begin=0 AND progress_end=.25") == 1,
+                    "nanosecond loop wraps with its curved tail and preserves the existing lane outside the run");
+    }
+    const auto committed = digestProject(*project.store).text;
+    project.store.reset();
+    StoreError error{};
+    project.store = Store::open(project.path, error, false);
+    require(project.store && digestProject(*project.store).text == committed &&
+            History(*project.store).undo().ok && digestProject(*project.store).text == original &&
+            History(*project.store).redo().ok && digestProject(*project.store).text == committed,
+            "reopened performance and track automation undo and redo together");
 }
 
 void refusals() {
@@ -734,6 +810,8 @@ void multipleHeldControllersCapture() {
 int main() {
     try {
         captureAndReopen();
+        performanceEnvelopes(false);
+        performanceEnvelopes(true);
         refusals();
         sourceMediaChanged();
         appliedSceneClock();
