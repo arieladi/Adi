@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Pre-landing review: `codex/sc-607` (`2d23c9447`, 4 commits on `1080c9d3c`; ADR-0287 d1–d6, Utility Channel Mode order, greying, v1/v2 presets, essential marker)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`a778a8a9b`).
+  - `adi_store_tests`: PASS (`4.60 s`); `adi_replay_tests`: PASS (`2.99 s`); `adi_builtin_devices_tests`: PASS (`5.71 s`); `adi_param_automation_tests`: PASS (`5.27 s`); `adi_utility_tests`: PASS (`0.39 s`); `adi_utility_pd_tests`: PASS (`0.09 s`); `adi_ui_document_tests`: PASS (`77.13 s`); `adi_ui_shell_tests`: PASS (`169.64 s` under Xvfb with isolated `ADI_HOME`, `0` failures).
+  - GitHub Actions `Step 7 UI` run `49563083101` (`2d23c9447`) passed all four jobs (`windows-latest` MSVC `/W4 /WX`, `macos-latest`, `ubuntu-latest`).
+- **Verification & standalone probe (`probe_sc607`, `107 checks, 0 failures`):**
+  - **DSP & order (`dsp/utility.{hpp,cpp}`, `Utility.pd`, `builtin_catalog.cpp`):** Default Channel Mode is `Stereo` (`1`), order `Left (0), Stereo (1), Right (2), Swap (3)`, switching at `1/6`, `1/2`, `5/6` (`0.16 -> Left`, `0.17/0.49 -> Stereo`, `0.51/0.83 -> Right`, `0.84 -> Swap`); `Left` obeys only `PhaseL` and `Right` obeys only `PhaseR`.
+  - **Card greying (`builtin_cards/utility.hpp`):** In both v1 (`Left, Right, Swap, Stereo`) and v2 (`Left, Stereo, Right, Swap`) choice orders, `Left` and `Right` grey `Width/Mid-Side`, the `Mid/Side` switch, `Mono`, `Bass Mono`, and the unused `Ø L`/`Ø R` button while keeping `Bass Freq` (`9`) active even with `Mono` stored on.
+  - **Old songs, presets & essential marker (`builtin_host.cpp`, `builtin_values.cpp`, `builtin_insert.cpp`, `store.cpp`, `project_document.cpp`):** Existing v1/blank-version songs keep their v1 ordinal order on automation/macros/UI and translate at the DSP boundary (`builtin_host.cpp:891`); preset save and Hot-Swap round-trip all four modes cleanly across `v1 -> v2` and `v2 -> v1`, converting both CBOR `state` and explicit `"3"` parameter; corrupt CBOR state in a preset is refused cleanly inside `finishDevicePreset`'s `try/catch`; `pluginRef.register`/`unregister` maintain the project-wide essential `org.adidaw.builtin.utility/parameter_version` marker so older builds refuse to misread v2 Utility songs.
+- **Findings:** None.
+- **For win:** `codex/sc-607` (`2d23c9447`) — **LAND**.
+
+---
+
 ## 2026-12-16 — Pre-landing review: `codex/sc-auto-mark` (`cd66cba7b`, 4 commits on `7c85e4db9`; ADR-0289, SC-554 dot / SC-557 / SC-558 / SC-656 / SC-663)
 
 - **Verdict:** **LAND**
