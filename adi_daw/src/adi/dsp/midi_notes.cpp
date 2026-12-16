@@ -14,9 +14,10 @@
 namespace adi::device {
 namespace {
 using namespace engine;
-enum class Kind { CCControl, Arpeggiator, NoteEcho, NoteLength, Chord, Velocity, Random, Scale, Pitch };
+enum class Kind { Monitor, CCControl, Arpeggiator, NoteEcho, NoteLength, Chord, Velocity, Random, Scale, Pitch };
 struct Definition { Kind kind; const char* slug; const char* name; };
 constexpr Definition definitions[]{
+    {Kind::Monitor, "midi-monitor", "MIDI Monitor"},
     {Kind::CCControl, "cc-control", "CC Control"},
     {Kind::Arpeggiator, "arpeggiator", "Arpeggiator"},
     {Kind::NoteEcho, "note-echo", "Note Echo"},
@@ -126,6 +127,20 @@ public:
             add("Learn", 0, 13, 0, true);
             sent_ = current_;
             break;
+        case Kind::Monitor:
+            add("Freeze", 0, 1, 0, true);
+            add("Note", 0, 127, 0, true);
+            add("Velocity", 0, 127, 0, true);
+            add("Pressure", 0, 1, 0);
+            add("Slide", 0, 1, 0);
+            add("Pitch", -48, 48, 0);
+            add("CC", 0, 127, 0, true);
+            add("Value", 0, 1, 0);
+            for (std::size_t i = 1; i < specs_.size(); ++i) {
+                specs_[i].descriptor.automatable = false;
+                display_[i].store(current_[i]);
+            }
+            break;
         case Kind::Pitch:
             add("Pitch", -128, 128, 0, true);
             add("Lowest", 0, 127, 0, true);
@@ -206,6 +221,25 @@ private:
     double value(std::size_t i) const noexcept { return real(i, current_[i]); }
     int transpose(int key, int steps) const noexcept;
     void attack(const Event&, Voice&) noexcept;
+    // Meter values are observations, never editable state or captured automation.
+    std::array<std::atomic<double>, 8> display_{};
+    void observe(const Event& e) noexcept {
+        if (value(0)) return;
+        const auto show = [&](std::size_t i, double n) {
+            display_[i].store(std::clamp(n, 0., 1.), std::memory_order_relaxed);
+        };
+        if (e.type == EventType::NoteOn) {
+            show(1, e.dim / 127.);
+            show(2, e.value);
+        } else if (e.type == EventType::NoteExpression) {
+            if (e.dim == 0) show(5, .5 + e.value / 96.);
+            if (e.dim == 1) show(3, e.value);
+            if (e.dim == 2) show(4, e.value);
+        } else if (e.type == EventType::Controller) {
+            if (e.paramId == 129) show(5, e.value);
+            else { show(6, e.paramId / 127.); show(7, e.value); }
+        }
+    }
     std::array<double, 64> sent_{};
     void controls(int frame) noexcept {
         const bool all = value(30) && sent_[30] < .5;
@@ -369,7 +403,7 @@ const ParamDescriptor *MidiNotes::paramAt(std::int32_t i) const noexcept {
 ParamValue MidiNotes::getParam(const std::string &id) const noexcept {
     for (std::size_t i = 0; i < specs_.size(); ++i)
         if (specs_[i].descriptor.id == id) {
-            const double n = values_[i].load(std::memory_order_relaxed);
+            const double n = (kind_ == Kind::Monitor && i ? display_[i] : values_[i]).load(std::memory_order_relaxed);
             return ParamValue::withReal(n, real(i, n));
         }
     return {};
@@ -379,6 +413,7 @@ bool MidiNotes::setParam(const std::string &id, const ParamValue &v) {
         return false;
     for (std::size_t i = 0; i < specs_.size(); ++i)
         if (specs_[i].descriptor.id == id) {
+            if (!specs_[i].descriptor.automatable) return false;
             values_[i].store(std::clamp(v.normalized, 0., 1.), std::memory_order_relaxed);
             edits_[i].fetch_add(1, std::memory_order_release);
             return true;
@@ -525,6 +560,10 @@ void MidiNotes::attack(const Event& e, Voice& v) noexcept {
         append(key, e.value);
         break;
     }
+    case Kind::Monitor: {
+        append(key, e.value);
+        break;
+    }
     case Kind::Pitch: {
         key = transpose(key, static_cast<int>(value(0)));
         const int lo = static_cast<int>(value(1)),
@@ -665,6 +704,7 @@ void MidiNotes::handle(const Event& e) noexcept {
         return;
     }
     if (!isNoteStream(e.type)) return;
+    if (kind_ == Kind::Monitor) observe(e);
     if (kind_ == Kind::CCControl && e.type == EventType::Controller && e.paramId < 128 && value(31)) {
         const int index = 1 + 2 * static_cast<int>(value(31));
         const auto learn = [&](int i, double n) {
@@ -831,7 +871,8 @@ bool MidiNotes::loadState(const std::string &role, const std::vector<std::uint8_
             pending[i] = n;
         }
         for (std::size_t i = 0; i < specs_.size(); ++i)
-            setParam(specs_[i].descriptor.id, ParamValue::fromNormalized(pending[i]));
+            if (specs_[i].descriptor.automatable)
+                setParam(specs_[i].descriptor.id, ParamValue::fromNormalized(pending[i]));
         return true;
     } catch (const nlohmann::json::exception &) {
         return false;

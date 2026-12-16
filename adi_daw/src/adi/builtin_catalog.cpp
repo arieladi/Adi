@@ -62,6 +62,7 @@ constexpr BuiltinInfo entries[]={
  {"org.adidaw.builtin.note-echo","Note Echo","MIDI Effects","MIDI Effects",2,true,true,false,true,true},
  {"org.adidaw.builtin.arpeggiator","Arpeggiator","MIDI Effects","MIDI Effects",2,true,true,false,true,true},
  {"org.adidaw.builtin.cc-control","CC Control","MIDI Effects","MIDI Effects",2,true,true,false,true,true},
+ {"org.adidaw.builtin.midi-monitor","MIDI Monitor","MIDI Effects","MIDI Effects",2,true,true,false,true,true},
 };
 }
 std::span<const BuiltinInfo> builtinCatalog() noexcept{return entries;}

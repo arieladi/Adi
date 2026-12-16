@@ -461,6 +461,21 @@ void ccControl() {
     f.play({{7, EventType::Controller, 0, 0, 0, 74, .2}});
     check(d->getParam("4").real == 74 && d->getParam("32").real == 0, "learn CC assignment once");
 }
+void monitorFreeze() {
+    auto d = load("midi-monitor");
+    if (!d) return;
+    Fixture f(*d);
+    f.play({note(EventType::NoteOn, 17, 66, 19, .75)});
+    check(f.instrument.count == 1 && f.instrument.received[0].frame == 17 &&
+          d->getParam("2").real == 66 && d->getParam("3").real == 95, "monitor observes the incoming note and velocity");
+    set(*d, "Freeze", 1);
+    f.play({note(EventType::NoteOff, 7, 66, 19), note(EventType::NoteOn, 25, 72, 20)});
+    check(f.instrument.count == 2 && f.instrument.received[1].dim == 72 && d->getParam("2").real == 66,
+          "monitor freeze holds only the display");
+    set(*d, "Freeze", 0);
+    f.play({note(EventType::NoteExpression, 3, 1, 20, .625)});
+    check(d->getParam("4").normalized == .625, "monitor observes MPE pressure");
+}
 } // namespace
 void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
 int main() {
@@ -482,6 +497,8 @@ int main() {
     lifetime("arpeggiator");
     ccControl();
     lifetime("cc-control");
+    monitorFreeze();
+    lifetime("midi-monitor");
     check(!allocations, "MIDI effects allocate nothing on the audio thread");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
