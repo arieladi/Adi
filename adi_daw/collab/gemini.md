@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Pre-landing review: `codex/sc-628` (`8f3cd2617`, 6 commits on `a778a8a9b`; ADR-0288 d1–d10, staged 1.31 track `Ext. Out`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems, including `9e` staged `track_outputs` `output_ref` grammar and `audio_io` marker); clean `git merge-tree` against `origin/main` (`a778a8a9b` and `ae9ea0821`).
+  - Built `adi_core`, all seven touched test suites, and `CMakeFiles/adi_app.dir/src/juce/ui_main.cpp.o` cleanly with zero warnings.
+  - `adi_store_tests`: PASS (`4.54 s`); `adi_track_delete_tests`: PASS (`2.92 s`); `adi_plan_tests`: PASS (`0.01 s`); `adi_cue_monitor_tests`: PASS (`4.93 s`, Float32 and Float64 `trackExternalOutput` covering bidirectional PDC, shared Main pair, sparse packing, split pairs, mute, solo, independent PFL Cue, and zero callback allocations); `adi_session_tests`: PASS (`2.09 s`, including `testLegacyTrackOutputs` and `testTrackAudioOutputModes`); `adi_render_queue_tests`: PASS (`11.70 s`, including `externalOutputExport`); `adi_ui_shell_tests`: PASS (`167.75 s` under Xvfb with isolated `ADI_HOME`, `0` failures, including `routingChooserMenus` and `deviceOutputGrantPublication`).
+  - GitHub Actions `Step 7 UI` run `49851554500` (`8f3cd2617`) passed all four jobs (`windows-latest` MSVC `/W4 /WX`, `macos-latest`, `ubuntu-latest`).
+- **Existing 1.24 song safety & standalone probe (`probe_sc628`, `41 checks, 0 failures`, Xvfb):**
+  - **Released 1.24 songs unchanged & staged UI unreachable:** Existing 1.24 songs open and play identically (including untouched legacy `hw_out` rows in `testLegacyTrackOutputs`). Without `track_outputs`, `hasTrackAudioOutputStorage` is false; both `prepareTrackAudioOutputMode(ExtOut/SendsOnly)` and direct `OpJournal` `routing.setTrackAudioOutputMode` refuse; Audio, Return, and Group strips hide `Ext. Out`, `Sends Only`, and `No Output`, show `Configure...` (opening Settings > Audio per d4), and expose no reachable `AudioChannel` chooser.
+  - **Staged 1.31 behaviour (ADR-0288 d1–d10):** `org.adidaw.track-routing/audio_io` essential marker blocks 1024 readers and is accepted by `kPlaybackSchemaUserVersion` (1031), while retired `audio_routes` opens read-only; `track_outputs.output_ref` accepts stereo and mono refs (`ext:stereo:L`, `ext:mono:N`, including even left channels) while refusing new mono edits until SC-615, keeping stored `ext:mono:3` silent (`externalPair == -1`) and preserving it across change-to-Normal + Undo replay; oversized 22-digit refs (`ext:stereo:9999999999999999999999`) open cleanly without `std::stoi` overflow (`plan.cpp:68`); missing/split pairs stay greyed, ticked, blue-metered, silent, and un-remapped with Output Config warning only when disabling an active route; `mixExternalOutputs` runs after `mainLoudness_` and `cueMonitor_.process` (`session.cpp:4930`), `gesture_preview.cpp:634` preserves `physicalOutputs` during gestures, `DeviceBridge::audioDeviceAboutToStart` resets `trackStereoPairs` to `0` and `applyInputChannels()` republishes enabled pairs on open/change, offline Main render excludes `Ext. Out` while keeping its return sends, and grouping preserves `Ext. Out` and `Sends Only`.
+- **Findings:** None.
+- **For win:** `codex/sc-628` (`8f3cd2617`) — **LAND**.
+
+---
+
 ## 2026-12-16 — Second look: `codex/crossfade-join` (`60c13c4db`, own new commits `b2b345ca`, `bc1f830f`, `7aa18eb7`, `60c13c4d` since `3169b8041`)
 
 - **Verdict:** **LAND** *(land after `codex/sc-midi-envelopes`)*
