@@ -1859,6 +1859,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
         MidiInputFilter filter;
         std::int64_t playGrid;
         std::int64_t playForgiveness;
+        Node* effect = nullptr;
     };
     std::map<const Node*, Target> monitored;
     const auto setTarget = [&clips](LiveMidiInput::Route& route, const Target& target) {
@@ -1907,7 +1908,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
             ? trackRecordingGridTicks(recording.playGrid) * playQuantizePpq / textproj::kPPQ : 0;
         const auto playForgiveness = playGrid != 0 && std::isfinite(recording.playForgivenessMs)
             ? std::llround(std::clamp(recording.playForgivenessMs, 0., 1000.) * timing.sampleRate / 1000.) : 0;
-        const Target target{track.id, blocked, filter, playGrid, playForgiveness};
+        Target target{track.id, blocked, filter, playGrid, playForgiveness};
         if (const auto output = timing.midiHardware.find(track.id); output != timing.midiHardware.end()) {
             auto& voices = output->second->liveVoices;
             if (!voices) voices = std::make_shared<LiveMidiInput::Voices>();
@@ -1919,11 +1920,15 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
             timing.midiInputRoutes.push_back(std::move(route));
             continue;
         }
-        for (const auto* node : chainFor(track.id)) {
+        for (auto* node : chainFor(track.id)) {
             if (node->eventFlow() == EventFlow::Consume) {
                 monitored.emplace(node, target);
                 break;
             }
+            // Monitor directly unless there is an actual note processor to visit first.
+            const auto* deviceNode = dynamic_cast<const device::DeviceNode*>(node);
+            if (!target.effect && deviceNode && deviceNode->instance().producesNotes())
+                target.effect = node;
         }
     }
     for (const auto& entry : entries_) {
@@ -1942,7 +1947,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
         if (voices == midiInputVoices_.end())
             voices = midiInputVoices_.emplace(entry.hostIndex, std::make_shared<LiveMidiInput::Voices>()).first;
         LiveMidiInput::Route route;
-        route.node = &node;
+        route.node = target != monitored.end() && target->second.effect ? target->second.effect : &node;
         route.voices = voices->second;
         route.processes = node.eventFlow() == EventFlow::Consume;
         if (target != monitored.end()) setTarget(route, target->second);
