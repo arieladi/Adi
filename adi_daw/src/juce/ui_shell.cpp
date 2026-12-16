@@ -149,6 +149,14 @@ void AppCommands::saveRecentProjects() {
         paths.add(recentProjects_.getFile(i).getFullPathName());
     (void)recentProjectsFile_.replaceWithText(juce::JSON::toString(juce::var(std::move(paths))));
 }
+StartupSong startupSong(const settings::AppSettings &settings, const juce::File &lastProject) {
+    const auto mode = settings.get("files.openOnStart");
+    if (mode == "lastProject" && lastProject.existsAsFile())
+        return {media::pathFromUtf8(lastProject.getFullPathName().toStdString()), false};
+    if (mode == "template")
+        return {media::pathFromUtf8(settings.get("files.startTemplate").get<std::string>()), true};
+    return {};
+}
 void AppCommands::rememberProject(const juce::File &file) {
     if (recentProjects_.getFile(0) == file)
         return;
@@ -477,6 +485,8 @@ const StableEntry *stableEntry(int id) noexcept {
         {"transport.play-selection", "Transport"}, // PlaySelection
         {"arrangement.show-take-lanes", "Arrangement"}, // ShowTakeLanes
         {"create.insert-take-lane", "Create"}, // InsertTakeLane
+        {"file.save-default-set", "File"},
+        {"file.save-template", "File"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -742,7 +752,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Toggle Blue Collection", "Toggle Purple Collection", "Toggle Gray Collection",
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
-                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane"};
+                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
+                                  "Save Live Set As Default Set...", "Save Live Set As Template..."};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -7644,6 +7655,7 @@ bool AdiRootComponent::command(int id) {
         return applicationCommand && applicationCommand(id);
     if ((id >= AppCommands::NewProject && id <= AppCommands::Settings) || id == AppCommands::Quit ||
         (id >= AppCommands::SaveCopy && id <= AppCommands::CollectAndExport) || id == AppCommands::About ||
+        id == AppCommands::SaveDefaultSet || id == AppCommands::SaveTemplate ||
         id == AppCommands::AudioEngine || id == AppCommands::ManageProjectFiles || id == AppCommands::OpenBackup)
         return applicationCommand && applicationCommand(id);
     if ((id >= AppCommands::TimeZoomIn && id <= AppCommands::GoStart) ||
@@ -8289,10 +8301,10 @@ const std::vector<MenuEntries> &menuBar() {
     static const std::vector<MenuEntries> bar{
 #if JUCE_MAC
         {"File", {C::NewProject, C::OpenProject, C::OpenBackup, kOpenRecentMenu, 0, C::TakeSnapshot, C::SaveAs, C::SaveCopy, C::CollectAllAndSave,
-                  C::CollectAndExport, C::ManageProjectFiles, 0, C::ExportAudio, C::ExportMidiClip}},
+                  C::CollectAndExport, C::ManageProjectFiles, C::SaveDefaultSet, C::SaveTemplate, 0, C::ExportAudio, C::ExportMidiClip}},
 #else
         {"File", {C::NewProject, C::OpenProject, C::OpenBackup, kOpenRecentMenu, 0, C::TakeSnapshot, C::SaveAs, C::SaveCopy, C::CollectAllAndSave,
-                  C::CollectAndExport, C::ManageProjectFiles, 0, C::ExportAudio, C::ExportMidiClip, 0, C::Quit}},
+                  C::CollectAndExport, C::ManageProjectFiles, C::SaveDefaultSet, C::SaveTemplate, 0, C::ExportAudio, C::ExportMidiClip, 0, C::Quit}},
 #endif
         // Live's Cut, Copy, Paste and Duplicate, then Delete (§18.2, 41.5); the four act on devices.
         // Loop Selection and Select Loop (manual 6.6, §42.8) after Select All; their place in Live 12's

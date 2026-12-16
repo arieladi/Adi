@@ -229,7 +229,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         PlaySelection,
         ShowTakeLanes,
         InsertTakeLane,
-        LastId = InsertTakeLane
+        SaveDefaultSet, SaveTemplate,
+        LastId = SaveTemplate
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -1455,6 +1456,11 @@ juce::File defaultProjectsFolder(const settings::AppSettings &settings, const ju
 juce::File projectsFolder(const settings::AppSettings &settings);
 // Live's New Live Set (manual 5.4.1): a new project is untitled and asks nothing; Save As names and
 // places it. Reserve an exclusive Untitled, Untitled(2), ... directory for launch or New.
+struct StartupSong {
+    std::filesystem::path source;
+    bool create = true;
+};
+StartupSong startupSong(const settings::AppSettings &, const juce::File &lastProject);
 juce::File nextUntitledProject(const settings::AppSettings &settings);
 // After the Store closes, discard an untouched Untitled or keep its file in Open Recent.
 void finishClosingUntitledProject(const std::filesystem::path &, const media::FileIdentity &,

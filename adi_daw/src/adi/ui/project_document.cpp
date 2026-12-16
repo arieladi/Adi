@@ -1160,7 +1160,7 @@ bool ProjectDocument::startSave(const std::filesystem::path &path, SaveKind kind
     if (refuseDuringExport()) return false;
     if (saveJob_) return false;
     warning_.clear();
-    const bool switching = kind != SaveKind::copy;
+    const bool switching = !savesCopy(kind);
     if (collision == StoreFileCollision::Fail && refuseExisting(path, switching ? "Save As" : "Save a Copy", error_))
         return false;
     error_.clear();
@@ -1187,7 +1187,7 @@ void ProjectDocument::advanceSave() {
     using Phase = SaveProgress::Phase;
     using namespace std::chrono_literals;
     auto &job = *saveJob_;
-    const bool switching = job.kind != SaveKind::copy;
+    const bool switching = !savesCopy(job.kind);
     const auto fail = [&](std::string why, std::string warning = {}) {
         error_ = std::string(switching ? "Save As failed: " : "Save a Copy failed: ") + why;
         warning_ = std::move(warning);
@@ -1227,6 +1227,7 @@ void ProjectDocument::advanceSave() {
                         : switching ? StoreSaveKind::saveAs : StoreSaveKind::copy;
         const auto prepared = prepareFileSaveWithOpenEditors(job.path, kind, job.file, job.collision,
             job.expectedTarget ? &*job.expectedTarget : nullptr,
+            job.kind == SaveKind::projectTemplate ? StoreCopyPolicy::projectTemplate :
             job.keepUndoHistory ? StoreCopyPolicy::shareWithUndo : StoreCopyPolicy::share, previousAttempt);
         if (!prepared.ok) {
             failCopy(prepared.error, prepared.warning);

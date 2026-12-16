@@ -8753,6 +8753,25 @@ void defaultProjectTemplate(const std::filesystem::path &dir) {
         return;
     const auto sourceUuid = uuid(source->store());
     const auto sourceOps = OpJournal(source->store()).count();
+    const auto userTemplate = templateFolder / "Writing.adi";
+    using Phase = ui::ProjectDocument::SaveProgress::Phase;
+    const bool started = source->startSave(userTemplate, ui::ProjectDocument::SaveKind::projectTemplate);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    auto saving = source->saveProgress();
+    while (saving && saving->phase != Phase::succeeded && saving->phase != Phase::failed &&
+           saving->phase != Phase::cancelled && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        source->advanceSave();
+        saving = source->saveProgress();
+    }
+    check(started && saving && saving->phase == Phase::succeeded && source->store().path() == templatePath &&
+              uuid(source->store()) == sourceUuid && OpJournal(source->store()).count() == sourceOps,
+          "SC-161: the save worker leaves the current song and Undo intact");
+    source->clearSave();
+    StoreError templateStatus{};
+    auto stored = Store::open(userTemplate, templateStatus, true);
+    check(stored && stored->db().execAndGet("SELECT value FROM adi_meta WHERE key='project_template'").getString() == "1" &&
+              resolvedSample(*stored), "SC-161: the published template is marked and its media resolves");
 
     auto doc = ui::ProjectDocument::open(untitled, true, {}, problem, nullptr, templatePath);
     check(doc != nullptr, "New opens an independent song from the configured template");

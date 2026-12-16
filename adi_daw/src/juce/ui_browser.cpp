@@ -197,7 +197,7 @@ BrowserPanel::BrowserPanel(AdiRootComponent &root) : root_(root) {
                 {"Categories", None, true}, {"All", All}, {"Sounds", Sounds},
                 {"Drums", Drums},
                 {"Instruments", Instruments}, {"Audio Effects", AudioFx},
-                {"Pd Devices", Pd}, {"Plug-Ins", PlugIns}, {"Samples", Samples, false, true},
+                {"Pd Devices", Pd}, {"Plug-Ins", PlugIns}, {"Samples", Samples, false, true}, {"Templates", Templates},
                 {{}, None, true}, {"Places", None, true}, {"User Library", User},
                 {"Add Folder...", AddFolder}};
     setTitle("Browser");
@@ -970,6 +970,8 @@ void BrowserPanel::refillRows() {
         std::ranges::sort(hits.presets, presetNameLess, [](const preset::Entry *entry) -> const preset::Entry & {
             return *entry;
         });
+    } else if (library_ && chosen.glyph == Templates) {
+        library_->appendFiles(query, nullptr, shown_, BrowserLibrarySnapshot::FileFilter::Templates);
     } else if (library_ && samples) {
         library_->appendSamples(query, nullptr, shown_);
     } else if (library_ && !browsePlace && !chosen.place.empty()) {
@@ -1133,7 +1135,7 @@ void BrowserPanel::noteEmptySearch() {
     if (hotSwap_ || !rows_.empty() || selected_ < 0 || LibraryQuery{search.getText().toStdString()}.empty())
         return;
     const auto &chosen = sidebar_[static_cast<std::size_t>(selected_)];
-    const bool library = chosen.samples || chosen.glyph == All || chosen.glyph == User || chosen.glyph == Drums ||
+    const bool library = chosen.samples || chosen.glyph == Templates || chosen.glyph == All || chosen.glyph == User || chosen.glyph == Drums ||
                          !chosen.place.empty();
     rows_.push_back({nullptr, nullptr, !ready_ && library ? juce::String(kNoMatchesWhileIndexing)
                                                           : kNoMatchesIn + chosen.name});
@@ -1649,7 +1651,7 @@ bool BrowserPanel::load(int row) {
     if (entry.file) {
         if (entry.file->kind == LibraryFile::Kind::Project) {
             // The application can replace the root while opening the file.
-            auto open = root_.openProjectFile;
+            auto open = entry.file->projectTemplate ? openTemplate : root_.openProjectFile;
             if (!open)
                 return false;
             const juce::File file(nativeFilePath(entry.file->path));
@@ -2257,7 +2259,7 @@ void BrowserPanel::choose(int i) {
         }
         if (entry.glyph == Project && projectLibrary_ && !projectLibrary_->listing().error.empty())
             root_.say(projectLibrary_->listing().error);
-        if (entry.glyph == All || entry.glyph == Sounds || entry.glyph == Project || entry.glyph == Favorite)
+        if (entry.glyph == All || entry.glyph == Sounds || entry.glyph == Templates || entry.glyph == Project || entry.glyph == Favorite)
             return;
         const bool library = entry.samples || entry.glyph == User || entry.glyph == Drums;
         if (!entry.place.empty()) {

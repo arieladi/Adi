@@ -214,6 +214,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
 
     // Activates the row (double-click or Enter).
     bool load(int row);
+    std::function<void(const juce::File &)> openTemplate;
     void setDevicePresets(std::vector<preset::Entry>);
     std::function<bool(const std::filesystem::path &)> loadDevicePreset;
     struct HotSwapFilter {

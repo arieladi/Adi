@@ -69,6 +69,28 @@ std::string historyBytes(Store& s) {
 bool resolves(Store& s) {
     std::string error;return media::resolveMedia(media::projectFolder(s),media::mediaRow(s.db(),10),error).is_absolute();
 }
+void projectTemplates() {
+    Fixture f;
+    const auto path = f.target("Templates", "Recording.adi");
+    const auto history = historyBytes(*f.store);
+    const auto flagged = [](Store& song) {
+        return song.db().execAndGet("SELECT count(*) FROM adi_meta WHERE key='project_template' AND value='1'").getInt() == 1;
+    };
+    const auto uuid = [](Store& song) {
+        return song.db().execAndGet("SELECT value FROM adi_meta WHERE key='project_uuid'").getString();
+    };
+    const auto saved = f.store->saveCopy(path, StoreFileCollision::Fail, StoreCopyPolicy::projectTemplate);
+    StoreError status{};
+    auto source = Store::open(path, status, true);
+    check(saved.ok && source && flagged(*source), "SC-161: Save as Template marks the published copy");
+    if (!source) return;
+    check(!flagged(*f.store) && historyBytes(*f.store) == history && f.store->path() == f.source &&
+          uuid(*source) != uuid(*f.store) && resolves(*source), "SC-161: original history stays put and template media resolves");
+    std::unique_ptr<Store> song;
+    check(source->createFromTemplate(f.target("New"), song).ok && song && !flagged(*song) &&
+          uuid(*song) != uuid(*source) && song->db().execAndGet("SELECT name FROM project").getString() == "Untitled" &&
+          !History(*song).canUndo() && resolves(*song), "SC-161: the new song owns its identity and Undo origin");
+}
 void exportFileOperations() {
     Fixture fixture;
     const auto project = fixture.source;
@@ -1366,6 +1388,7 @@ int main(int argc, char** argv) {
     try {
         exportFileOperations();
         if (argc != 2 || std::string_view(argv[1]) != "--export-file-gate-only") {
+            projectTemplates();
             projectBackups();
             backupFolderSpelling();
             automaticProjectBackups();

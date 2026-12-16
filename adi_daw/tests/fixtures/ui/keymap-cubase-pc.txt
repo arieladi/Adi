@@ -163,3 +163,5 @@
 29090 Play Selection: Cmd+Space
 29091 Show Take Lanes: Cmd+Alt+U
 29092 Insert Take Lane: Alt+Shift+T
+29093 Save Live Set As Default Set...: 
+29094 Save Live Set As Template...: 

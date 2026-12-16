@@ -463,7 +463,13 @@ Payload prepareSharedCopy(SQLite::Database& db, StoreCopyPolicy policy, std::sto
             "DELETE FROM adi_meta WHERE key IN ('history.undo.collaboration','history.undo.uploaded_through');"
             "UPDATE remote_hosts SET enabled=0 WHERE enabled<>0;");
     Payload reportedLatency;
-    if (policy == StoreCopyPolicy::share) {
+    if (policy == StoreCopyPolicy::projectTemplate) {
+        if (!db.execAndGet("SELECT EXISTS(SELECT 1 FROM project WHERE id=1)").getInt())
+            throw std::runtime_error("template requires project state");
+        db.exec("INSERT INTO adi_meta(key,value) VALUES('project_template','1') "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+    }
+    if (policy == StoreCopyPolicy::share || policy == StoreCopyPolicy::projectTemplate) {
         plugin_editor_save::materializeShared(db);
         // A measurement tied to the exact captured state still describes the
         // shared project. The fresh Undo baseline gives that state a new head.
@@ -1615,7 +1621,7 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                 else if (pending || sharing || kind == StoreSaveKind::sessionCopy)
                     clearBackupMarkers(destination);
             }
-            if (copyPolicy == StoreCopyPolicy::share) {
+            if (copyPolicy == StoreCopyPolicy::share || copyPolicy == StoreCopyPolicy::projectTemplate) {
                 Store stagedStore(std::move(database), staged, false, {});
                 {
                     SQLite::Transaction transaction(destination);

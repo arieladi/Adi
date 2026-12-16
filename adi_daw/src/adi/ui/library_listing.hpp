@@ -41,6 +41,7 @@ struct LibraryFile {
     // SC-138: what the list's Size and Date Modified columns show. Unknown is 0 and shows nothing.
     std::uintmax_t size = 0;
     std::int64_t modifiedNs = 0; // since the Unix epoch, as the library index keeps it
+    bool projectTemplate = false;
     bool isSample() const noexcept { return kind == Kind::Audio; }
 };
 // The standard lets file_clock convert through either the system clock or UTC: MSVC has to_utc,
