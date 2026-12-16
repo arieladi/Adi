@@ -2,7 +2,7 @@
   "version": 2,
   "name": "Avastha 4h set 21.10.2026",
   "created": "2026-12-16",
-  "updated": "2026-12-16T19:10:26.884Z",
+  "updated": "2026-12-16T19:14:28.041Z",
   "tracks": [
     {
       "title": "F# 110 BPM fast version 140",
@@ -105,7 +105,7 @@
       "bpm": "143",
       "key": "E",
       "cueIn": "0.26",
-      "cueOut": "8.57",
+      "cueOut": "7.09",
       "link": ""
     },
     {
@@ -185,7 +185,7 @@
       "bpm": "145",
       "key": "A",
       "cueIn": "0",
-      "cueOut": "7.56",
+      "cueOut": "8.23",
       "link": ""
     },
     {
