@@ -4,6 +4,27 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Pre-landing review: `codex/consolidate-audio` (`e1d8f02a6`, own commits `e703035af..e1d8f02a6`; ADR-0223, SC-178, SC-532, SC-579)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Visible additions outside Live 12 / design sheets:** None (`Edit > Freeze Track` / `Unfreeze Track` (`Ctrl+Alt+Shift+F`), `Edit > Bounce to New Track` (`Ctrl+B`), and `Edit > Consolidate` (`Ctrl+J`) match Live 12 and SC-178 / SC-532 / SC-579 / ADR-0223).
+- **Build & tests (Linux x86_64, GCC 13.3.0, `-DADI_WERROR=ON -DADI_WITH_PD=ON -DADI_WITH_JUCE=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`a778a8a9b`).
+  - `adi_material_commands_tests` (`104 checks, 0 failures`), `adi_track_bounce_tests` (`110 checks, 0 failures`), `adi_ui_document_tests` (`1593 checks, 0 failures`), `adi_ui_shell_tests` via `ctest` under Xvfb (`9768 checks, 0 failures`, `182.04 s`).
+- **Findings:**
+  1. **High — ADR-0223 / SC-178: Dry Consolidate cache (`dryRecipe`) collides across tempo changes and silently substitutes stale wrong-tempo audio (`adi_daw/src/adi/material_commands.cpp:536-550`).**
+     - *Reproduction (`probe_consolidate`):* Song with `120 BPM` at Bar 1 (`0`) and `240 BPM` at Bar 3 (`2*bar`). Place a warped 2.0 s (`1 bar` at `120 BPM`) 440 Hz tone at Bar 1, run `prepareAudioConsolidation` + `commitMaterial` over `[0, bar]` (`96000` frames = 2.0 s of tone), Undo, move the clip to Bar 3 (`240 BPM`, where 1 bar = 1.0 s), and consolidate `[2*bar, 4*bar]` (`96000` frames = 1.0 s of 2x-speed audio + 1.0 s of silence). `reuseDry` hits the Bar 1 `.ref` and substitutes the 120 BPM WAV (`audio/import-101-e4417fded4c63895.wav`): `first-half RMS=0.7071, second-half RMS=0.7071` where the second half must be `0.0000` silence.
+     - *Cause:* `dryRecipe()` shifts `clips.pos_ticks` by `-tick` and `clips.pos_ns` by `-ns` inside `freeze::fingerprint`'s `source`, while leaving `tempo_map` at absolute `pos_ticks` and omitting `tick`. Any two consolidations with the same frame count and relative clip offset at different tempo regions hash to the identical recipe key.
+     - *Fix (~10 lines):* In `dryRecipe()` (`material_commands.cpp:536-550`), include the effective tempo curve shifted relative to `[tick, end]` (or include `tick` whenever `tempo_map` has more than one row) in the hashed payload.
+  2. **High — SC-532: `Bounce to New Track` (`Ctrl+B` / menu) fails at commit time on a frozen track after rendering, and is permanently disabled on Group tracks (`adi_daw/src/adi/bounce_commands.cpp:277-392`, `adi_daw/src/juce/ui_shell.cpp:3745-3781, 4639-4642, 4684-4689`).**
+     - *Reproduction (frozen track — `probe_consolidate`):* Freeze audio Track 4, then call `prepareBounceSelection` + `commitTrackBounce` over `[2*bar, 3*bar]` (the exact path enabled by `canRenderTrack(BounceToNewTrack, frozenTrack)` at `ui_shell.cpp:4640`). `prepareBounceSelection` renders and returns `ready=1`, emitting `clip.setMute` on the frozen source clip (`bounce_commands.cpp:388`); `commitTrackBounce` then fails with `ok=0 err='frozen source changed; unfreeze before editing its material or devices'`.
+     - *Group track (not reproduced — code inspection):* `addTrackRenderItems` (`ui_shell.cpp:4684-4689`) replaced whole-track `Bounce to New Track` with `renderSelection(true)` (`ui_shell.cpp:3755-3781`), which only admits tracks whose own `track->clips` contains a selected/intersecting unmuted clip. Group tracks own no clips of their own (children hold them), so `Bounce to New Track` can never be enabled for a Group track (regression from `main`).
+     - *Cause:* `prepareBounceSelection` unconditionally splits and mutes individual source clips (`clip.setMute`), whereas `prepareBounceToNewTrack` (`bounce_commands.cpp:191`) handles frozen and group tracks separately with `track.setMute`; and `renderSelection(true)` inspects only direct `track->clips`.
+     - *Fix (~15–20 lines):* In `renderSelection(true)` / `prepareBounceSelection`, either disallow frozen tracks in selection bounce (if Live greys it) or follow `prepareBounceToNewTrack`'s rule (mute the frozen track rather than splitting/muting its clips, and do not try to `omit` individual clips against a frozen WAV); and preserve whole-track or child-span `Bounce to New Track` for Group tracks in `addTrackRenderItems` / `renderSelection(true)`.
+- **Verified clean:** `prepareAudioConsolidation` PreFx dry render, peak normalization + compensating `clip.setGain`, Warp inheritance, single Undo/Redo, source-change rejection; `prepareBounceSelection` multi-track `priorSiblings` ordering, shared wet file with empty gaps, partial-clip splitting/muting, muted-track bounce with muted sibling, and MIDI-track-without-instrument refusal; Edit menu & shortcut bindings (`keymap-*-pc.txt`).
+
+---
+
 ## 2026-12-16 — Pre-landing review: `codex/edit-leftovers` (`e703035af`, base `ec8d76e83`; SC-185, SC-176, SC-566, SC-570, SC-580)
 
 - **Verdict:** **LAND AFTER FIXES**
