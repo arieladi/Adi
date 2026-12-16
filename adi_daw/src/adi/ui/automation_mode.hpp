@@ -321,7 +321,7 @@ inline std::vector<OpRequest> addAutomationPoint(const TrackEnvelope &env, const
                                 {"curve", target.stepped ? 0 : 1},
                                 {"tension", 0.0}}})));
     for (auto &op : ops)
-        op.label = "Add Automation Point";
+        op.label = "Add Breakpoint";
     return ops;
 }
 inline std::vector<OpRequest> addAutomationPoint(const TrackEnvelope &env, std::int64_t track, const std::string &param,
@@ -339,7 +339,7 @@ inline std::vector<OpRequest> moveAutomationPoint(const TrackEnvelope &env, cons
                                          Payload::array({Payload{{"id", point},
                                                                  {"time", std::max<std::int64_t>(0, tick)},
                                                                  {"value", writtenAutomationValue(target, value)}}})));
-    ops.back().label = "Move Automation Point";
+    ops.back().label = "Moving Breakpoints";
     return ops;
 }
 inline std::vector<OpRequest> moveAutomationPoint(const TrackEnvelope &env, const std::string &param, std::uint64_t point,

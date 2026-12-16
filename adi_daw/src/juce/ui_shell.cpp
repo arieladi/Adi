@@ -6601,7 +6601,7 @@ bool AdiRootComponent::insertAutomationKnot(std::int64_t track, const Automation
         return heldValue ? addAutomationPoint(track, target, tick, *heldValue) : fail("That segment is gone.");
     }
     auto edit = automation::prepareEnvelopeKnot(submitter_.store(), envelope.lane->id, tick, editRate(),
-                                                "Add Automation Point", session_.advisory());
+                                                "Add Breakpoint", session_.advisory());
     if (!edit.ok)
         return fail(std::move(edit.error));
     return edited(submitter_.submit(std::move(edit.requests)));
@@ -6637,7 +6637,7 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
         return fail("This envelope uses absolute time.");
     const std::uint8_t curve = stepped || target.stepped ? 0 : 1;
     const auto valueAt = [&](double value) { return writtenAutomationValue(target, value); };
-    constexpr const char *label = "Draw Automation";
+    constexpr const char *label = "Draw Envelope";
     if (env.lane) {
         // A mouse click at a close zoom can span less than one rendered
         // sample. Give the stroke at least one sample before splicing.
@@ -7334,7 +7334,7 @@ bool AdiRootComponent::setTempoChange(std::int64_t pos, const std::string &text)
     const auto bpm = parseTempo(text);
     if (!bpm) return fail("Type a tempo from 20 to 999 BPM, such as 128 or 97.50.");
     if (pos < 0) return fail("A tempo change cannot precede the start of the song.");
-    constexpr auto *label = "Change Tempo";
+    constexpr auto *label = R"(Change "Song Tempo")";
     CommitOptions options;
     std::vector<OpRequest> ops;
     auto &store = submitter_.store();

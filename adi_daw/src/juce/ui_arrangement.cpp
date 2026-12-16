@@ -7977,8 +7977,7 @@ bool ArrangementCanvas::commitAutomationDrag(const AutomationDrag &drag) {
         }
         if (!points.empty()) {
             envelopes.push_back(envelope);
-            const char *label = drag.verticalOnly ? "Move Automation Segment"
-                               : drag.movesSelection ? "Move Automation Breakpoints" : "Move Automation Point";
+            const char *label = drag.verticalOnly ? "Move Automation Segment" : "Moving Breakpoints";
             if (!lane.overwritten.empty()) {
                 auto remove = automation::deletePoints(lane.data, lane.lane, nullptr, Payload(lane.overwritten));
                 remove.label = label;
