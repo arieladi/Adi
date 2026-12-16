@@ -1697,7 +1697,8 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
         // is not designed yet.
         for (std::size_t k = 0; k < s.inputs.size(); ++k) {
             const Slot& u = slots_[static_cast<std::size_t>(s.inputs[k])];
-            const bool generated = !u.output.events.empty();
+            const bool generated = !u.output.events.empty() ||
+                                   (u.node && u.node->transformsNotes_ && !u.bypassForBlock);
             const auto& outgoing = generated ? u.output.events : u.events;
             if (u.node == nullptr || outgoing.empty()) continue;
             if (u.eventFlowForBlock != EventFlow::Through) continue;   // Consume or Stop
@@ -1871,7 +1872,12 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
     // once, and came back for a moment when the off woke it. Held notes keep
     // it running and keep re-arming its tail, so the tail is counted from the
     // last release -- where a release tail actually starts.
-    if (hasEvents) s.node->heldNotes().take(s.events, s.eventFlowForBlock == EventFlow::Consume);
+    // A downstream transform owns its input, too. If the preceding effect leaves
+    // the chain, its synthetic off must travel through this mapping.
+    if (bypass && s.node->transformsNotes_ && s.node->heldNotes().any())
+        s.node->heldNotes().clear();
+    if (hasEvents) s.node->heldNotes().take(s.events, s.eventFlowForBlock == EventFlow::Consume ||
+                                                      (s.node->transformsNotes_ && !bypass));
     const bool holding = s.node->heldNotes().any();
 
     const bool measuredTail = s.measuredTail && !bypass;
@@ -2339,10 +2345,18 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
     for (auto& s : slots_) {
         if (!s.node) continue;
         const bool stopped = io.transport && !io.transport->playing && s.node->notesPlaying_;
+        const bool jumped = io.transport && s.node->notesPlaying_ &&
+            (io.transport->timelineSample != s.node->expectedNoteSample_ ||
+             io.transport->transportRevision != s.node->noteRevision_);
         s.node->notesPlaying_ = io.transport && io.transport->playing;
+        if (io.transport) {
+            s.node->expectedNoteSample_ = io.transport->timelineSample + frames;
+            s.node->noteRevision_ = io.transport->transportRevision;
+        }
         const auto connected = [&](std::uint32_t owner) {
             return !stopped && std::any_of(s.producers.begin(), s.producers.end(), [&](NodeId id) {
                 const auto& source = slots_[static_cast<std::size_t>(id)];
+                if (jumped && source.node->transformsNotes_) return false;
                 return (source.output.owner | (source.bypassForBlock ? 0x80000000u : 0u)) == owner;
             });
         };
@@ -2399,7 +2413,8 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
     for (std::size_t i = 0; i < slots_.size(); ++i) {
         const auto& delivered = slots_[i];
         if (!delivered.node || (static_cast<NodeId>(i) != output_ &&
-            delivered.eventFlowForBlock != EventFlow::Consume && delivered.output.events.empty())) continue;
+            delivered.eventFlowForBlock != EventFlow::Consume && !delivered.node->transformsNotes_ &&
+            delivered.output.events.empty())) continue;
         for (const auto &e : delivered.events) {
             if (e.type == EventType::Controller)
                 acknowledgeController(e, true);

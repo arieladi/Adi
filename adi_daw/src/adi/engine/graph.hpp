@@ -489,7 +489,10 @@ public:
 
 protected:
     Node() = default;
-    void enableNoteOutput() noexcept {
+    // A native transform can deliberately emit nothing (a gate or a delayed note).
+    // Hosted instruments with an unused event bus retain SC-316 through behaviour.
+    void enableNoteOutput(bool transform = false) noexcept {
+        transformsNotes_ = transform;
         static std::atomic<std::uint32_t> next{0x40000000u};
         noteOwner_ = next.fetch_add(1, std::memory_order_relaxed);
     }
@@ -505,7 +508,9 @@ private:
     } preparation_;
     HeldNotes held_;
     std::uint32_t noteOwner_ = 0;
-    bool notesPlaying_ = false;
+    bool notesPlaying_ = false, transformsNotes_ = false;
+    std::int64_t expectedNoteSample_ = 0;
+    std::uint64_t noteRevision_ = 0;
     const std::shared_ptr<ScopePorts> scopePorts_ = std::make_shared<ScopePorts>();
     std::atomic<EventSource*> eventSource_{nullptr};
     std::shared_ptr<void> eventSourceOwner_;

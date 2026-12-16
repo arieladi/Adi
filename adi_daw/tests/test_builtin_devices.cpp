@@ -62,14 +62,16 @@ struct Project {
     }
 };
 void catalogueAndHost() {
-    check(builtinCatalog().size()==21 && !findBuiltin("unregistered"),"catalogue has stable known entries and rejects unknown UID");
+    const auto midiEffects = std::count_if(builtinCatalog().begin(), builtinCatalog().end(),
+        [](const auto& info) { return info.category == "MIDI Effects"; });
+    check(builtinCatalog().size()==21 + static_cast<std::size_t>(midiEffects) && !findBuiltin("unregistered"),"catalogue has stable known entries and rejects unknown UID");
     std::set<std::string_view> identities;int available=0;
     for(const auto& info:builtinCatalog()) {
         check(identities.insert(info.uid).second && !info.name.empty() && !info.category.empty() && !info.group.empty(),"catalogue identities are unique and labels/category/folder are present");
         std::string error;auto ref=reference(std::string(info.uid));DeviceRequest request;request.ref=&ref;
         auto instance=makeBuiltinDevice(request,error);
         if(!info.available){check(!instance && !error.empty(),"unavailable backend refuses by name");continue;}
-        ++available;check(instance && instance->loaded() && instance->identity().uid==info.uid && !builtinDeclarations(info.uid).empty(),"canonical factory creates supported device without a binary scan or file path");
+        ++available;check(instance && instance->loaded() && instance->identity().uid==info.uid && (info.category=="MIDI Effects" ? instance->producesNotes() : !builtinDeclarations(info.uid).empty()),"canonical factory creates supported device without a binary scan or file path");
         if(!instance)continue;
         check(instance->wantsDeviceTransport()==info.usesTransportPosition,
               "host transport demand follows the catalog capability");
@@ -84,9 +86,9 @@ void catalogueAndHost() {
         check(allocations.load(std::memory_order_relaxed)==0,"canonical built-in processing allocates nothing");
     }
 #if ADI_WITH_PD
-    check(available==21,"all registered native canonical factories are available");
+    check(available==21 + midiEffects,"all registered native canonical factories are available");
 #else
-    check(available==0,"PD-disabled build advertises no unavailable backend as loadable");
+    check(available==midiEffects,"PD-disabled build loads native MIDI effects");
 #endif
     auto fake=reference("not.a.builtin");DeviceRequest request;request.ref=&fake;std::string error;
     check(!makeBuiltinDevice(request,error) && !error.empty(),"unknown internal reference stays a named placeholder failure");
@@ -1004,6 +1006,7 @@ void playingSession() {
     check(primed && std::abs(output[0][63]-0.25f*std::pow(10.0f,6.0f/20))<2e-5f,"stored built-in gain processes real clip audio through the complete graph");
 #endif
     automationEvents();automatedSession();  // DF-E50
+#if ADI_WITH_PD
     {
         std::vector<float> tone(4096);
         for (std::size_t i=0; i<tone.size(); ++i)
@@ -1012,6 +1015,7 @@ void playingSession() {
         check(*std::max_element(key.begin()+2048,key.end())>.24f,
               "reopened Auto Filter sidechain automation still selects the v1 band-pass");
     }
+#endif
 }
 // DF-M36: session rebuilds prepare every node. A prepare that changes nothing
 // never takes the gate (a block in flight would pass unprocessed) and keeps

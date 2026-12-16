@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "adi/builtin_catalog.hpp"
+#include "adi/history.hpp"
+#include "adi/store.hpp"
+#include "temp_directory.hpp"
+#include <SQLiteCpp/SQLiteCpp.h>
+#include "juce/builtin_host.hpp"
+#include "juce/device_model.hpp"
+#include "adi/audio/io_audit.hpp"
+#include "replace_operator_new.hpp"
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <string>
+
+namespace {
+using namespace adi;
+using namespace adi::engine;
+using namespace adi::device;
+int checks = 0, failures = 0;
+std::atomic<unsigned> allocations{0};
+void check(bool ok, const char* what) {
+    ++checks;
+    if (!ok) {
+        ++failures;
+        std::printf("FAIL %s\n", what);
+    }
+}
+std::unique_ptr<DeviceInstance> load(const char* slug) {
+    rows::PluginRef ref;
+    ref.format = "internal";
+    ref.uid = std::string("org.adidaw.builtin.") + slug;
+    ref.subtype = "midi_effect";
+    DeviceRequest request;
+    request.ref = &ref;
+    std::string error;
+    auto instance = makeBuiltinDevice(request, error);
+    check(instance && instance->loaded() && instance->producesNotes(), ref.uid.c_str());
+    return instance;
+}
+void set(DeviceInstance& d, const std::string& id, double v) {
+    const ParamDescriptor* p = nullptr;
+    for (int i = 0; i < d.paramCount(); ++i)
+        if (d.paramAt(i)->name == id) p = d.paramAt(i);
+    check(p && d.setParam(p->id, ParamValue::fromNormalized((v - p->minReal) / (p->maxReal - p->minReal))), id.c_str());
+}
+Event note(EventType type, int frame, int key = 60, std::uint64_t id = 1, double velocity = .5) {
+    return {frame, type, 0, static_cast<std::uint16_t>(key), id, 0, velocity};
+}
+struct Instrument final : Node {
+    std::array<Event, 512> received{};
+    int count = 0;
+    EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
+    void process(const NodeIo& io) noexcept override {
+        for (auto e : io.events)
+            if (count < 512) received[static_cast<std::size_t>(count++)] = e;
+    }
+};
+struct Fixture {
+    Instrument instrument;
+    DeviceNode effect;
+    Graph graph;
+    TransportInfo clock;
+    AudioIo io;
+    NodeId id;
+    explicit Fixture(DeviceInstance& instance) : effect(instance), id(graph.addNode(effect)) {
+        auto target = graph.addNode(instrument);
+        graph.connect(id, target);
+        graph.setOutput(target);
+        graph.prepare(48000, 4096);
+        clock.playing = true;
+        io.transport = &clock;
+    }
+    void play(std::initializer_list<Event> events, int frames = 128) {
+        instrument.count = 0;
+        for (const auto& event : events) graph.pushInputEvent(id, event);
+        io.frames = frames;
+        audio::CallbackScope callback;
+        graph.process(io);
+        clock.timelineSample += frames;
+    }
+};
+void reopen(const DeviceInstance& device) {
+    test::TempDirectory dir{"midi_effects", "project"};
+    const auto path = dir.path() / "song.adi";
+    StoreError error{};
+    auto store = Store::createNewProject(path, error);
+    if (!store) { check(false, "create MIDI effect song"); return; }
+    const auto insert = prepareBuiltinInsert(*store, device.identity().uid, 2);
+    const auto result = commitBuiltinInsert(*store, insert);
+    if (!insert.ok || !result.ok) {
+        std::printf("%s %s\n", insert.error.c_str(), result.error.c_str());
+        check(false, "insert MIDI effect in a project");
+        return;
+    }
+    OpRequest edit;
+    edit.opType = "device.setParam";
+    edit.payload = {{"dev", insert.deviceId}, {"param", "1"}, {"norm", .75}};
+    check(OpJournal(*store).commit(edit).ok && History(*store).undo().ok &&
+          store->db().execAndGet("SELECT count(*) FROM plugin_params").getInt() == 0 &&
+          History(*store).redo().ok, "one undo and redo restore the parameter");
+    store.reset();
+    store = Store::open(path, error);
+    Session session;
+    check(store && session.load(*store, withBuiltinDevices(), {2,48000,128}) && session.stats().loaded == 1,
+          "open the saved MIDI effect without a plug-in scan");
+    const auto* live = session.instanceFor(insert.deviceId);
+    check(live && live->getParam("1").normalized == .75, "reopened session plays the edited parameter");
+}
+void lifetime(const char* slug) {
+    auto d = load(slug);
+    if (!d) return;
+    reopen(*d);
+    const auto* p = d->paramAt(0);
+    check(p && p->automatable && d->setParam(p->id, ParamValue::fromNormalized(.75)), "editable automatable parameter");
+    const auto saved = d->saveState("component");
+    auto other = load(slug);
+    check(other && other->loadState("component", saved) && other->getParam(p->id).normalized == .75,
+          "component state reopens with the edit");
+    check(d->setParam(p->id, p->defaultValue), "reset for playback");
+    Fixture f(*d);
+    auto& out = f.instrument.received[0];
+    const auto on = note(EventType::NoteOn, 13);
+    const auto attack = [&] {
+        f.play({on});
+        check(f.instrument.heldNotes().any() && out.frame == 13, "attack before transition");
+        return out.noteId;
+    };
+    const auto release = [&](std::uint64_t id) {
+        f.play({});
+        check(!f.instrument.heldNotes().any() && f.instrument.count && out.type == EventType::NoteOff &&
+              out.noteId == id && out.frame == 0, "release original note on transition");
+    };
+    auto held = attack();
+    f.effect.setBypassed(true);
+    release(held);
+    f.effect.setBypassed(false);
+    held = attack();
+    f.clock.timelineSample = 0;
+    release(held);
+    held = attack();
+    f.clock.playing = false;
+    release(held);
+    f.clock.playing = true;
+    held = attack();
+    Graph replacement;
+    replacement.setOutput(replacement.addNode(f.instrument));
+    replacement.prepare(48000, 4096);
+    f.instrument.count = 0;
+    replacement.process(f.io);
+    check(!f.instrument.heldNotes().any() && f.instrument.count && out.type == EventType::NoteOff &&
+          out.noteId == held, "release after removing the processor");
+}
+void pitch() {
+    auto d = load("pitch");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Pitch", 12);
+    f.play({note(EventType::NoteOn, 17)});
+    auto& out = f.instrument.received[0];
+    const auto voice = out.noteId;
+    check(f.instrument.count == 1 && out.dim == 72 && out.frame == 17, "pitch exact attack");
+    set(*d, "Pitch", -12);
+    f.play({note(EventType::NoteOff, 29)});
+    check(f.instrument.count == 1 && out.dim == 72 && out.frame == 29 && out.noteId == voice, "release retains attack mapping");
+    set(*d, "Lowest", 60);
+    set(*d, "Range", 12);
+    set(*d, "Mode", 1);
+    f.play({note(EventType::NoteOn, 3, 59)});
+    check(out.dim == 71, "pitch octave fold");
+    set(*d, "Mode", 2);
+    f.play({note(EventType::NoteOn, 3, 20, 2)});
+    check(out.dim == 60, "pitch limit");
+    set(*d, "Mode", 0);
+    f.play({note(EventType::NoteOn, 3, 20, 3), note(EventType::NoteOff, 4, 20, 3)});
+    check(!f.instrument.count, "blocked attack and release");
+    set(*d, "Lowest", 0);
+    set(*d, "Range", 127);
+    f.play({{11, EventType::ParamValue, 0, 0, 0, 1, 140./256.}, note(EventType::NoteOn, 27, 62, 9)});
+    check(out.dim == 74 && out.frame == 27 && d->getParam("1").real == -12,
+          "sample-positioned automation changes playback without overwriting the saved knob");
+    set(*d, "Use Current Scale", 1);
+    set(*d, "Pitch", 2);
+    f.play({note(EventType::NoteOn, 5, 60, 10)});
+    check(out.dim == 64, "pitch traverses scale degrees");
+}
+} // namespace
+void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
+int main() {
+    pitch();
+    lifetime("pitch");
+    check(!allocations, "MIDI effects allocate nothing on the audio thread");
+    std::printf("%d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}

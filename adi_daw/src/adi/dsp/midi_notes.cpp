@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Native kernels from c130f0e70. Only the graph's NoteOutput owns the route;
+// an attack keeps its output identities until its own release.
+#include "adi/dsp/midi_notes.hpp"
+#include "adi/engine/scale_timeline.hpp"
+#include "adi/engine/session.hpp"
+#include "adi/textproj.hpp"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <nlohmann/json.hpp>
+
+namespace adi::device {
+namespace {
+using namespace engine;
+enum class Kind { Pitch };
+struct Definition { Kind kind; const char* slug; const char* name; };
+constexpr Definition definitions[]{
+    {Kind::Pitch, "pitch", "Pitch"},
+};
+
+class MidiNotes final : public DeviceInstance {
+public:
+    MidiNotes(const Definition& def, const DeviceRequest& request)
+        : kind_(def.kind), identity_{"internal", request.ref->uid, def.name, "ADI", "1"} {
+        switch (kind_) {
+        case Kind::Pitch:
+            add("Pitch", -128, 128, 0, true);
+            add("Lowest", 0, 127, 0, true);
+            add("Range", 0, 127, 127, true);
+            add("Mode", 0, 2, 0, true, {"Block", "Fold", "Limit"});
+            break;
+        }
+        if (kind_ == Kind::Pitch) {
+            scaleIndex_ = specs_.size();
+            add("Use Current Scale", 0, 1, 0, true);
+            if (request.project) scale_ = readScaleTimeline(*request.project).timeline;
+        }
+    }
+    const DeviceIdentity& identity() const noexcept override { return identity_; }
+    bool loaded() const noexcept override { return true; }
+    bool producesNotes() const noexcept override { return true; }
+    bool wantsDeviceTransport() const noexcept override { return true; }
+    std::int32_t paramCount() const noexcept override { return static_cast<int>(specs_.size()); }
+    const ParamDescriptor* paramAt(std::int32_t) const noexcept override;
+    ParamValue getParam(const std::string&) const noexcept override;
+    bool setParam(const std::string&, const ParamValue&) override;
+    std::vector<std::string> stateRoles() const override { return {"component"}; }
+    std::vector<std::uint8_t> saveState(const std::string&) const override;
+    bool loadState(const std::string&, const std::vector<std::uint8_t>&) override;
+    void prepare(double rate, std::int32_t) override {
+        if (rate_ != rate) { reset(); rate_ = rate; }
+    }
+    void release() override { reset(); }
+    bool needsBypassTransition(std::int32_t) noexcept override { return true; }
+    void processBypassTransition(const NodeIo& io) noexcept override {
+        if (io.blockOffset == 0) reset();
+        clock_ += io.frames;
+    }
+    void process(const NodeIo&) noexcept override;
+
+private:
+    struct Spec { ParamDescriptor descriptor; bool integer; };
+    struct Voice {
+        Event input{};
+        std::array<Event, 7> output{};
+        std::size_t count = 0;
+        bool active = false;
+    };
+    void add(const std::string& name, double lo, double hi, double def, bool integer = false,
+             std::vector<std::string> choices = {}) {
+        ParamDescriptor p;
+        p.name = name;
+        p.id = std::to_string(specs_.size() + 1);
+        p.hasRealRange = true;
+        p.minReal = lo;
+        p.maxReal = hi;
+        p.domain = integer ? ParamDomain::Enum : ParamDomain::Real;
+        p.stepCount = integer ? static_cast<int>(hi - lo + 1) : 0;
+        if (integer) p.shape = p.stepCount == 2 ? ParamShape::Switch : ParamShape::Menu;
+        p.choiceLabels = std::move(choices);
+        p.defaultValue = ParamValue::withReal((def - lo) / (hi - lo), def);
+        current_[specs_.size()] = p.defaultValue.normalized;
+        values_[specs_.size()].store(p.defaultValue.normalized);
+        specs_.push_back({std::move(p), integer});
+    }
+    double real(std::size_t, double) const noexcept;
+    double value(std::size_t i) const noexcept { return real(i, current_[i]); }
+    int transpose(int key, int steps) const noexcept;
+    void attack(const Event&, Voice&) noexcept;
+    void handle(const Event&) noexcept;
+    void reset() noexcept {
+        for (auto& voice : voices_) voice.active = false;
+        playing_ = false;
+    }
+    void emit(Event e) noexcept {
+        if (!out_->events.push(e)) ++rejected_;
+    }
+    Kind kind_;
+    DeviceIdentity identity_;
+    std::vector<Spec> specs_;
+    static_assert(std::atomic<double>::is_always_lock_free && std::atomic<unsigned>::is_always_lock_free);
+    std::array<std::atomic<double>, 64> values_{};
+    std::array<std::atomic<unsigned>, 64> edits_{};
+    std::array<unsigned, 64> applied_{};
+    std::array<double, 64> current_{};
+    std::size_t scaleIndex_ = 64;
+    std::optional<ScaleTimeline> scale_;
+    int root_ = 0, mask_ = 2741;
+    std::array<Voice, HeldNotes::kCapacity> voices_{};
+    NoteOutput* out_ = nullptr;
+    std::uint32_t nextId_ = 1;
+    std::uint64_t revision_ = 0, rejected_ = 0;
+    bool playing_ = false;
+    std::int64_t expected_ = 0, clock_ = 0;
+    double rate_ = 0;
+};
+
+double MidiNotes::real(std::size_t i, double n) const noexcept {
+    const auto &s = specs_[i];
+    const auto &p = s.descriptor;
+    const double v = p.minReal + std::clamp(n, 0., 1.) * (p.maxReal - p.minReal);
+    return s.integer ? std::round(v) : v;
+}
+const ParamDescriptor *MidiNotes::paramAt(std::int32_t i) const noexcept {
+    return i >= 0 && static_cast<std::size_t>(i) < specs_.size()
+               ? &specs_[static_cast<std::size_t>(i)].descriptor
+               : nullptr;
+}
+ParamValue MidiNotes::getParam(const std::string &id) const noexcept {
+    for (std::size_t i = 0; i < specs_.size(); ++i)
+        if (specs_[i].descriptor.id == id) {
+            const double n = values_[i].load(std::memory_order_relaxed);
+            return ParamValue::withReal(n, real(i, n));
+        }
+    return {};
+}
+bool MidiNotes::setParam(const std::string &id, const ParamValue &v) {
+    if (!std::isfinite(v.normalized))
+        return false;
+    for (std::size_t i = 0; i < specs_.size(); ++i)
+        if (specs_[i].descriptor.id == id) {
+            values_[i].store(std::clamp(v.normalized, 0., 1.), std::memory_order_relaxed);
+            edits_[i].fetch_add(1, std::memory_order_release);
+            return true;
+        }
+    return false;
+}
+int MidiNotes::transpose(int key, int steps) const noexcept {
+    if (scaleIndex_ >= specs_.size() || value(scaleIndex_) == 0)
+        return key + steps;
+    const int root = root_, mask = mask_;
+    std::array<int, 12> degrees{};
+    int count = 0;
+    for (int i = 0; i < 12; ++i)
+        if (mask & (1 << i))
+            degrees[static_cast<std::size_t>(count++)] = i;
+    if (count == 0)
+        return key;
+    const int octave = static_cast<int>(std::floor(static_cast<double>(key - root) / 12));
+    const int degree = key - root - octave * 12;
+    int nearest = 0;
+    for (int i = 1; i < count; ++i)
+        if (std::abs(degrees[static_cast<std::size_t>(i)] - degree) <
+            std::abs(degrees[static_cast<std::size_t>(nearest)] - degree))
+            nearest = i;
+    const int index = octave * count + nearest + steps,
+              resultOctave = static_cast<int>(std::floor(static_cast<double>(index) / count));
+    return root + resultOctave * 12 +
+           degrees[static_cast<std::size_t>(index - resultOctave * count)];
+}
+
+void MidiNotes::attack(const Event& e, Voice& v) noexcept {
+    v = {};
+    v.active = true;
+    v.input = e;
+    auto append = [&](int key, double velocityValue) {
+        if (key < 0 || key > 127 || velocityValue <= 0) return;
+        for (std::size_t i = 0; i < v.count; ++i)
+            if (v.output[i].dim == key) return;
+        auto& o = v.output[v.count++];
+        o = e;
+        o.dim = static_cast<std::uint16_t>(key);
+        o.value = std::clamp(velocityValue, 0., 1.);
+        o.noteId = (std::uint64_t{out_->owner} << 32) | nextId_++;
+        o.paramId = out_->owner;
+    };
+    int key = e.dim;
+    switch (kind_) {
+    case Kind::Pitch: {
+        key = transpose(key, static_cast<int>(value(0)));
+        const int lo = static_cast<int>(value(1)),
+                  hi = std::min(127, lo + static_cast<int>(value(2)));
+        const int mode = static_cast<int>(value(3));
+        if (mode == 1) {
+            while (key < lo)
+                key += 12;
+            while (key > hi)
+                key -= 12;
+        }
+        if (mode == 2)
+            key = std::clamp(key, lo, hi);
+        if (key >= lo && key <= hi)
+            append(key, e.value);
+        break;
+    }
+    }
+}
+
+void MidiNotes::handle(const Event& e) noexcept {
+    if (e.type == EventType::ParamValue && e.paramId && e.paramId <= specs_.size() && std::isfinite(e.value)) {
+        current_[e.paramId - 1] = std::clamp(e.value, 0., 1.);
+        return;
+    }
+    if (!isNoteStream(e.type)) return;
+    if (e.type == EventType::Controller || (e.type == EventType::NoteExpression && !e.noteId)) {
+        emit(e);
+        return;
+    }
+    if (e.type == EventType::NoteOn) {
+        for (auto& voice : voices_) {
+            if (voice.active) continue;
+            attack(e, voice);
+            for (std::size_t i = 0; i < voice.count; ++i) emit(voice.output[i]);
+            return;
+        }
+        ++rejected_;
+        return;
+    }
+    for (auto& voice : voices_) {
+        if (!voice.active || voice.input.channel != e.channel || voice.input.noteId != e.noteId ||
+            (!e.noteId && voice.input.dim != e.dim)) continue;
+        for (std::size_t i = 0; i < voice.count; ++i) {
+            auto mapped = e;
+            mapped.noteId = voice.output[i].noteId;
+            if (e.type == EventType::NoteOff) {
+                mapped.dim = voice.output[i].dim;
+                mapped.paramId = out_->owner;
+            }
+            emit(mapped);
+        }
+        if (e.type == EventType::NoteOff) voice.active = false;
+        return;
+    }
+}
+
+void MidiNotes::process(const NodeIo& io) noexcept {
+    passThrough(io);
+    if (!io.noteOutput) return;
+    out_ = io.noteOutput;
+    if (io.transport && io.blockOffset == 0) {
+        const auto& t = *io.transport;
+        // The graph sends the offs to the surviving consumer, even on removal.
+        if (playing_ && (!t.playing || t.timelineSample != expected_ || t.transportRevision != revision_)) reset();
+        playing_ = t.playing;
+        revision_ = t.transportRevision;
+        expected_ = t.timelineSample;
+    }
+    expected_ += io.frames;
+    if (scale_ && io.deviceTransport) {
+        const auto ticks = std::llround(io.deviceTransport->quarterNotes * textproj::kPPQ);
+        if (const auto* context = scale_->atTicks(ticks))
+            if (const auto* key = context->scale()) {
+                root_ = static_cast<int>(key->root);
+                mask_ = static_cast<int>(key->mask);
+            }
+    }
+    for (std::size_t i = 0; i < specs_.size(); ++i) {
+        const auto edit = edits_[i].load(std::memory_order_acquire);
+        if (edit != applied_[i]) {
+            applied_[i] = edit;
+            current_[i] = values_[i].load(std::memory_order_relaxed);
+        }
+    }
+    for (const auto& e : io.events) handle(e);
+    clock_ += io.frames;
+    out_ = nullptr;
+}
+
+std::vector<std::uint8_t> MidiNotes::saveState(const std::string &role) const {
+    if (role != "component")
+        return {};
+    nlohmann::json j = {{"version", 1}, {"uid", identity_.uid}};
+    for (std::size_t i = 0; i < specs_.size(); ++i)
+        j["parameters"][specs_[i].descriptor.id] = values_[i].load(std::memory_order_relaxed);
+    return nlohmann::json::to_cbor(j);
+}
+bool MidiNotes::loadState(const std::string &role, const std::vector<std::uint8_t> &bytes) {
+    if (role != "component" || bytes.size() > 65536)
+        return false;
+    try {
+        const auto j = nlohmann::json::from_cbor(bytes);
+        if (j.at("version") != 1 || j.at("uid") != identity_.uid)
+            return false;
+        std::array<double, 64> pending{};
+        for (std::size_t i = 0; i < specs_.size(); ++i) {
+            const double n = j.at("parameters").at(specs_[i].descriptor.id).get<double>();
+            if (!std::isfinite(n) || n < 0 || n > 1)
+                return false;
+            pending[i] = n;
+        }
+        for (std::size_t i = 0; i < specs_.size(); ++i)
+            setParam(specs_[i].descriptor.id, ParamValue::fromNormalized(pending[i]));
+        return true;
+    } catch (const nlohmann::json::exception &) {
+        return false;
+    }
+}
+} // namespace
+
+std::unique_ptr<DeviceInstance> makeMidiEffect(const engine::DeviceRequest& request) {
+    for (const auto& def : definitions)
+        if (request.ref->uid == std::string("org.adidaw.builtin.") + def.slug)
+            return std::make_unique<MidiNotes>(def, request);
+    return {};
+}
+} // namespace adi::device

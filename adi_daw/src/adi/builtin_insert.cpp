@@ -311,7 +311,7 @@ static PreparedBuiltinInsert prepareBuiltin(Store& store,std::string_view uid,st
     }
     rows::PluginRef ref;
     ref.format="internal";ref.uid=uid;ref.name=info->name;ref.vendor="ADI";ref.version=info->oldRanges.empty()?info->parameterVersion:"2";
-    ref.subtype=info->instrument?"instrument":"effect";
+    ref.subtype=info->instrument?"instrument":info->category=="MIDI Effects"?"midi_effect":"effect";
     return prepareInsert(store,ref,track,before,retainedDeviceId,newTrack,exclusiveArm,nullptr,replace);
 }
 static PreparedBuiltinInsert preparePlugin(Store& store,const rows::PluginRef& ref,std::int64_t track,

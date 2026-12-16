@@ -21,7 +21,7 @@ constexpr bool ready=true;
 constexpr bool ready=false;
 #endif
 constexpr BuiltinRange resonatorsRanges[]{{8,8,72./92.,0}, {9,9,2,-.5}, {14,14,2,-.5}, {18,18,2,-.5}, {22,22,2,-.5}, {26,26,2,-.5}, {28,28,2,0}};
-constexpr std::array<BuiltinInfo,21> entries={{
+constexpr BuiltinInfo entries[]={
  {.uid="org.adidaw.builtin.adi-shaper",.name="ADI-Shaper",.category="ADI",.group="Audio Effects",
   .inputs=2,.available=ready,.usesTransportPosition=true,.resetMissingParameters=true},
  {.uid="org.adidaw.builtin.auto-filter",.name="Auto Filter",.category="Audio Effects",.group="EQ & Filters",
@@ -52,8 +52,9 @@ constexpr std::array<BuiltinInfo,21> entries={{
  // DEV-21: the first of the two authorized instruments; no audio in, notes in.
  {"org.adidaw.builtin.oneshot","OneShot","Instruments","Instruments",0,ready,true,true},
  // DEV-21: the second authorized instrument; its declarations are not a canvas.
- {"org.adidaw.builtin.sampler","Sampler","Instruments","Instruments",0,ready,true,true}
-}};
+ {"org.adidaw.builtin.sampler","Sampler","Instruments","Instruments",0,ready,true,true},
+ {"org.adidaw.builtin.pitch","Pitch","MIDI Effects","MIDI Effects",2,true,true,false,true,true},
+};
 }
 std::span<const BuiltinInfo> builtinCatalog() noexcept{return entries;}
 const BuiltinInfo* findBuiltin(std::string_view uid) noexcept {
@@ -69,7 +70,7 @@ std::string_view builtinCanvas(std::string_view uid) noexcept {
     constexpr std::array<std::string_view,21> canvases={adiShaper,autoFilter,chordComb,chorusEnsemble,colorCab,delay,eqEight,echo,
         hybridReverb,multibandDynamics,overdrive,phaserFlanger,redux,resonators,reverb,saturator,shifter,utility,vocoder,
         oneShot,std::string_view{}};
-    for(std::size_t i=0;i<entries.size();++i)if(entries[i].uid==uid)return canvases[i];
+    for(std::size_t i=0;i<canvases.size();++i)if(entries[i].uid==uid)return canvases[i];
 #else
     (void)uid;
 #endif
