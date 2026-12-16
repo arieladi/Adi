@@ -363,6 +363,18 @@ For win: `codex/sc-register-check` is ready at `522c685bd`.
 
 For win: `codex/edit-leftovers` is ready for review at `e703035af` from `ec8d76e83`. SC-178 is blocked as detailed above. GCC 14 with warnings as errors and Pd enabled passed 8/8 suites including 9,741 shell checks. [Windows MSVC /W4 /WX, macOS and Linux UI checks](https://github.com/arieladi/Adi/actions/runs/49764016646) passed at `03a114340`. The head adds only the SC-178 note.
 
+### Consolidate and Bounce · 16 December 2026
+
+Counts include tests and compare each item with its starting point. The dry render count includes the follow-up for projects without Main.
+
+| Item | Tests | Planned additions | Final +/− | Result |
+|---|---|---:|---:|---|
+| ADR-0223 d1–3 · `20f6725b7`, `d9b075711` | `dryConsolidation`, `dryTracks` | 350 | +410/−9 | Nine checks failed against the wet path. The dry render preserves gaps, fades, gain, pitch and Warp inside the selection. Clip gain compensates for peak normalization. Undo can reuse a verified WAV. A changed source blocks commit. The shell fixture exposed a routing dependency, so the dry fingerprint skips the mixer graph. |
+| SC-178 · `e05989837` | `audioDrop`, `trackRenderLifecycle` | 170 | +122/−17 | Both joins from the earlier reproduction failed first. Ctrl+J and Edit > Consolidate join picked audio or a time selection in one Undo. The document runs the job on its render worker. |
+| SC-532, SC-579 · `ada64d116`, `e1d8f02a6` | `selectionBounce`, `trackRenderMenu`, `trackRenderLifecycle`, shell Edit menu and key checks | 440 | +369/−26 | Four checks failed first. The shortcut follow-up adds the two bindings to each PC reference. Ctrl+B creates a track below each source. Separate clips share one wet file per track and gaps stay empty. Only the covered source pieces switch off. A MIDI track without an instrument stops the batch. Edit has Bounce and Freeze/Unfreeze (Ctrl+Alt+Shift+F). Paste Bounced Audio stays open because ADR-0223 requires retaining source references on the clipboard and rendering at paste time. |
+
+For win: `codex/consolidate-audio` is ready for review at `e1d8f02a6` from `codex/edit-leftovers` `e703035af`. GCC 14 with warnings as errors and Pd enabled passed 11,880 checks in eight suites, including 9,749 UI shell checks. [Windows MSVC /W4 /WX, macOS and Linux UI jobs](https://github.com/arieladi/Adi/actions/runs/49791027730) passed on the final head.
+
 ## Arrangement automation lanes · Codex Pro builder 2 · 15 December 2026
 
 | Fault | Test that failed first | Product additions planned | Product final | Tests final | Result |
