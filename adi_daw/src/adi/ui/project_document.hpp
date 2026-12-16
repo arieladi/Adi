@@ -266,6 +266,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // again; the others stay overridden. Session state as above, no undo step. False with `error()`
     // when the lane was not overridden or the rebuild failed.
     bool reenableAutomation(std::int64_t laneId);
+    bool overrideAutomationLane(std::int64_t laneId);
     // Live's Automation Arm (manual 25.1): whether a control moved while the Arrangement Record
     // button is on becomes automation. The session's switch is on in a new Set.
     void setAutomationArmed(bool armed);

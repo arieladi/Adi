@@ -24,6 +24,7 @@
 #include "adi/render/heavy_job.hpp"
 #include "adi/render/host_dispatch.hpp"
 #include "adi/automation_splice_store.hpp"
+#include "adi/automation_lanes.hpp"
 #include "adi/clip_image.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/device_param_ref.hpp"
@@ -1541,6 +1542,13 @@ bool ProjectDocument::setDelayCompensation(bool on) {
     error_ = session_.error().empty() ? std::string("The session could not change Delay Compensation.") : session_.error();
     return false;
 }
+bool ProjectDocument::overrideAutomationLane(std::int64_t laneId) {
+    if (refuseDuringExport()) return false;
+    const bool ok = session_.overrideAutomationLane(laneId);
+    followOverrides();
+    error_ = ok ? std::string{} : (session_.error().empty() ? "That automation lane is unavailable." : session_.error());
+    return ok;
+}
 bool ProjectDocument::reenableAutomation(std::int64_t laneId) {
     if (refuseDuringExport()) return false;
     const bool ok = session_.reenableAutomation(laneId);
@@ -2259,7 +2267,25 @@ bool ProjectDocument::deviceAction(const std::string &op, Payload payload) {
         const auto name=row==session_.model().devices.end()?std::string("device"):row->name;
         r.label=(op=="device.remove"?"Remove ":r.payload.value("enabled",false)?"Enable ":"Disable ")+name;
     }
-    const auto result = ops_.submit(r);
+    // A confirmed Configure removal is one transaction and one Undo. Reuse
+    // lane deletion so arrangement and clip streams (including curves) travel together.
+    std::vector<OpRequest> edits;
+    if (op == "device.setPanel" && r.payload.contains("removeLinks")) {
+        auto links = std::move(r.payload["removeLinks"]);
+        r.payload.erase("removeLinks");
+        for (const auto &lane : links["lanes"])
+            edits.push_back(automation::deleteLane(lane.get<std::int64_t>()));
+        for (const auto &binding : links["bindings"]) {
+            OpRequest unbind;
+            unbind.opType = "controller.unbind";
+            unbind.payload = {{"id", binding}};
+            edits.push_back(std::move(unbind));
+        }
+        if (links.contains("macros"))
+            r.payload["macroMappings"] = std::move(links["macros"]);
+    }
+    edits.push_back(std::move(r));
+    const auto result = ops_.submit(std::move(edits));
     error_ = result.error;
     if (!result.ok || !synchronise())
         return false;
