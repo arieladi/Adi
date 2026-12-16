@@ -660,6 +660,31 @@ void existingFadeJoin() {
     }
     check(exact, "SC-196: reopening existing touching fades preserves every sample, including the two zeros");
 }
+void threeClipJoin() {
+    using namespace adi::clip_edit;
+    for (const bool head : {false, true}) {
+        Fixture f(48000, 2, 3600, -1);
+        f.add(1, 0, head ? 3600 : 2400, 0, 3600);
+        auto& db = f.store->db();
+        db.exec("UPDATE media_files SET sample_rate=48000,frames=3600");
+        check(commitPrepared(*f.store, prepareSplit(*f.store, 1, 2, {1, ns(1200)}, 48000)).ok, "cut A and B");
+        if (head)
+            check(commitPrepared(*f.store, prepareSplit(*f.store, 2, 3, {1, ns(2400)}, 48000)).ok, "cut B and C");
+        else
+            f.add(3, 2400, 1200, 0, 3600);
+        const std::array<std::int64_t, 3> ids{1, 2, 3};
+        const auto plan = prepareCrossfade(*f.store, ids, TimePoint{1, ns(480)}, 1, {}, 48000);
+        check(plan.opened.size() == 2 && commitPrepared(*f.store, plan).ok &&
+              db.execAndGet("SELECT out_end_ns-out_begin_ns FROM clip_playback_details WHERE clip_id=2").getInt64() == ns(480) &&
+              db.execAndGet("SELECT in_end_ns-in_begin_ns FROM clip_playback_details WHERE clip_id=3").getInt64() == ns(480),
+              "SC-196: the middle clip and its neighbour both fade for the full second overlap");
+        f.load(3600);
+        const auto pcm = f.render(3600);
+        // Same bound as steadyToneJoin: one ramp step on a 480-frame fade.
+        check(std::all_of(pcm.begin(), pcm.end(), [](float sample) { return std::abs(sample - .5f) < .0011f; }),
+              "SC-196: no doubled samples at the second join, even with no head audio");
+    }
+}
 void steadyToneJoin() {
     using namespace adi::clip_edit;
     Fixture f(48000, 2, 2400, 440);
@@ -2603,6 +2628,7 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="monitor-input")liveInputMonitoring();
         if(only=="all" || only=="take-lanes"){takeLanePlayback();takeAuditionWhilePlaying();}
         if(only=="all" || only=="join") existingFadeJoin();
+        if(only=="all" || only=="join") threeClipJoin();
         if(only=="all" || only=="tone") steadyToneJoin();
         if(only=="all" || only=="properties"){properties();legacyUnwarpedLoopPastSource();legacyUnwarpedLoopRetainsEnd();}
         if(only=="all" || only=="volume-envelope"){

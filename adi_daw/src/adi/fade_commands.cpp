@@ -559,14 +559,16 @@ CrossfadePlan prepareCrossfade(Store &store, std::span<const std::int64_t> ids, 
         std::map<std::int64_t, Payload> images;
         std::vector<Changes> changes(clips.size());
         bool touching = false, overlap = false, audibleOverlap = false, fitted = false;
-        std::map<std::int64_t, std::int64_t> audibleEnds;
+        // A middle clip can extend again at the next cut. Only the source limit is stable.
+        std::map<std::int64_t, std::int64_t> limits;
         const auto audibleEnd = [&](const Clip &clip) {
-            auto [at, inserted] = audibleEnds.try_emplace(clip.id, clip.placement[linear].end);
+            auto [at, inserted] = limits.try_emplace(clip.id, std::numeric_limits<std::int64_t>::max());
             if (inserted)
                 if (const auto limit = audioResizeLimit(store, clip.id, time, false))
-                    at->second = std::min(at->second, limit->base == 0 ? time.nanos(limit->value) : limit->value);
-            return at->second;
+                    at->second = limit->base == 0 ? time.nanos(limit->value) : limit->value;
+            return std::min(clip.placement[linear].end, at->second);
         };
+        std::size_t fittedJoins = 0;
         for (std::size_t i = 1; i < clips.size(); ++i) {
             auto &left = clips[i - 1];
             auto &right = clips[i];
@@ -579,7 +581,8 @@ CrossfadePlan prepareCrossfade(Store &store, std::span<const std::int64_t> ids, 
                 range = CrossfadeRange{drag->beginTicks, drag->endTicks};
             }
             const auto inPeak = changes[i - 1][fadeIn].value_or(left.fades[fadeIn].fade).handles.peak;
-            if (left.placement[linear].end == right.placement[linear].begin) {
+            const bool join = left.placement[linear].end == right.placement[linear].begin;
+            if (join) {
                 touching = true;
                 if (!openJoin(store, time, left, right, inPeak, length, range, rate, images)) continue;
                 plan.opened.push_back({left.id, right.id, right.placement[musical].begin, left.placement[musical].end});
@@ -617,9 +620,11 @@ CrossfadePlan prepareCrossfade(Store &store, std::span<const std::int64_t> ids, 
             if (out.handles.peak <= out.handles.zero || in.handles.peak <= in.handles.zero) continue;
             changes[i - 1][fadeOut] = out;
             changes[i][fadeIn] = in;
+            if (join) ++fittedJoins;
             fitted = true;
         }
-        if (!fitted) {
+        // Never commit an opened overlap without both ramps.
+        if (!fitted || fittedJoins != plan.opened.size()) {
             if (audibleOverlap) throw std::runtime_error("Existing fades or loop boundaries leave no room to crossfade the overlap.");
             // ADR-0273 d20, reading, his to strike. The fit check is independent of the wording.
             if (overlap) throw std::runtime_error("The clips overlap, but no audio extends into that overlap to crossfade.");
