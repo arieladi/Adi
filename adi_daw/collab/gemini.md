@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Pre-landing review: `codex/sc-674` (`58b445a6c`, 1 commit on `4b2b82a37`; SC-674 startup recovery through `loading-project.json`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`a778a8a9b` and `ae9ea0821`).
+  - Built `adi_core`, `adi_ui_document_tests`, `adi_ui_shell_tests`, and `CMakeFiles/adi_app.dir/src/juce/ui_main.cpp.o` cleanly with zero warnings (no GitHub CI run was attached to the branch). Explicit GCC `-Wshadow` check across all four changed product translation units (`plugin_hold_off.cpp`, `app_audio_page.cpp`, `app_midi_ports.cpp`, `ui_main.cpp`): `0` warnings.
+  - `adi_ui_document_tests`: PASS (`79.09 s`, including `interruptedStartup` and `heldOffAfterACrash`); `adi_ui_shell_tests`: PASS (`168.93 s` under Xvfb with isolated `ADI_HOME`, `0` failures, including `routingChooserMenus`, `firstRunAudioInput`, and `diagnosticLogFollowsPrivacy`).
+- **Verification & standalone probe (`probe_sc674`, `28 checks, 0 failures`):**
+  - **All six startup steps (`plugin_hold_off.{hpp,cpp}`, `app_audio_page.{hpp,cpp}`, `app_midi_ports.{hpp,cpp}`, `ui_main.cpp`):** `loading-project.json` atomically tracks `settings`, `audio` (requested and fallback driver/output/input), `midi` (named before each port opens, with failed enabled-port startup notice), `scan` (overlapping scan/MIDI bracketing without double Begin/End; cleared when `catalogue_->job()` exits `startupScanJob_`), `song` (open/create + start template progress), and `plugin`. On restart, one actionable single-line notice is shown without being overwritten by scan status updates (`ScanStatusLine` yields once `showStartupNotice` speaks).
+  - **SC-320 hold-off preservation & safety:** Post-startup and startup plug-in crash markers survive launching an unrelated song or cancelling a launch (`started(true)` on normal exit `return == 0`), clear cleanly when the held-off song opens (`disarm()`), and are kept on failed startup (`return == 1`). Corrupt/truncated/non-object JSON markers and unknown steps are ignored safely; control characters in device/file details are sanitized; every `LoadingGuard` and `DiagnosticLog` path is guarded against `audio::onAudioThread`.
+- **Findings:** None.
+- **For win:** `codex/sc-674` (`58b445a6c`) — **LAND**.
+
+---
+
 ## 2026-12-16 — Second look: `codex/edit-leftovers` (`f7ec4bc12`, fix since `e703035af`)
 
 - **Verdict:** **LAND**
