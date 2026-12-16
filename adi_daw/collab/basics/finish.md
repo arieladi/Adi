@@ -394,3 +394,13 @@ For win: `codex/sc-674` is ready at `58b445a6c` from main `4b2b82a37`. All six c
 | DF-E132 · `7f0ebbbb1` | `adi_metronome_clicks_tests` · `frozenDuringGesture` | Test | 6 | +8/−5 | Under CPU contention, hashing both freeze taps and preparing the media import showed no progress for 41.1 s. The worker completed after the 30 s stall check fired. Freezing only the four bars played without the unused tail cut that phase to 19.7–20.6 s. All 74 Linux checks passed under the same load with the same timeouts and click assertions. |
 
 For win: `codex/chance-failures` is ready at `7f0ebbbb1` from `a4ad5c28e`. All four changes are tests only. Windows MSVC /W4 /WX with explicit shadowing checks passed 1,450 document checks, 9,573 UI shell checks, four latency tests and 74 metronome checks. Linux Clang Debug with warnings as errors passed both save probes ten times each under Xvfb and the metronome suite under load. Six validators passed. The macOS failure signature reproduced on Linux. Neither #910 nor #912 changed the freeze finalization path. No Mac was available.
+
+## Names and colours · Codex Pro builder 2 · 16 December 2026
+
+| Item and commit | Tests | Planned product lines | Final product +/− | Tests +/− | Result |
+|---|---|---:|---:|---:|---|
+| SC-523 and SC-528 · `79c5975f1` | `mixerDragLive`, `automationMode`, `automationBreakpointDrags`, `cutKnots`, `groupTracks`, `adi_acceptance_wts01` | 13 | +14/−13 | +30/−26 | The old labels failed first. Volume, drawing, adding and moving breakpoints, tempo and numerator now match Live. The remaining measured labels already matched. |
+| SC-612 · `d2b7ba877` | `returnNamesOnOpen`, `insertReturnTrackStandsBeforeMain` | 45 | +53/−38 | +37/−0 | Reopening A Reverb and B Delay preserved both names before any changes. Delete, move and rename then failed separately. The snapshot, mixer and insertion now share the lettering rule. |
+| SC-662 · `4d7a58f8a` | `newSongColours`, `trackColoursStay` | 80 | +94/−26 | +107/−16 | The fixed opening colours failed first. All 136 draws match the reading. Sources advance together, returns go backwards, groups copy the first member and Undo rewinds creation. Older songs keep their colours and start new insertions at their existing counts in sequence 0. The reference images are unchanged. |
+
+For win: `codex/names-and-colours` is ready at `4d7a58f8a` from `ec8d76e83`. Windows MSVC /W4 /WX with explicit shadow checks passed. All 11 CTest suites passed, including 9,577 UI shell checks and 665 seam checks. The seam suite passed four more times. WTS01 passed with Pure Data enabled and all six validators passed.
