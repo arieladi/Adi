@@ -301,6 +301,40 @@ void chordVoices() {
     }
     check(offs == 2, "one-event output retries both releases");
 }
+void noteLength() {
+    auto d = load("note-length");
+    if (!d) return;
+    Fixture f(*d);
+    for (int size = 32; size <= 4096; ++size) {
+        f.clock.timelineSample = 0;
+        int ons = 0, offs = 0;
+        std::uint64_t voice = 0;
+        bool exact = true;
+        for (int start = 0; start <= 4817; start += size) {
+            if (!start) f.play({note(EventType::NoteOn, 17), note(EventType::NoteOff, 23)}, size);
+            else f.play({}, size);
+            for (int i = 0; i < f.instrument.count; ++i) {
+                const auto& event = f.instrument.received[static_cast<std::size_t>(i)];
+                if (event.type == EventType::NoteOn) {
+                    exact &= start + event.frame == 17;
+                    ++ons;
+                    voice = event.noteId;
+                } else {
+                    exact &= start + event.frame == 4817 && event.noteId == voice;
+                    ++offs;
+                }
+            }
+        }
+        if (!exact || ons != 1 || offs != 1) { check(false, "note length timing 32..4096"); return; }
+    }
+    check(true, "note length timing 32..4096");
+    set(*d, "Trigger", 1);
+    set(*d, "Latch", 1);
+    f.play({note(EventType::NoteOn, 2), note(EventType::NoteOn, 4, 63, 2), note(EventType::NoteOff, 9)});
+    check(!f.instrument.count, "off latch waits for all held keys");
+    f.play({note(EventType::NoteOff, 13, 63, 2)});
+    check(f.instrument.count == 2 && f.instrument.received[0].frame == 13, "off latch starts the held chord together");
+}
 } // namespace
 void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
 int main() {
@@ -314,6 +348,8 @@ int main() {
     lifetime("velocity");
     chordVoices();
     lifetime("chord");
+    noteLength();
+    lifetime("note-length");
     check(!allocations, "MIDI effects allocate nothing on the audio thread");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

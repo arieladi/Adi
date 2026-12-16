@@ -14,9 +14,10 @@
 namespace adi::device {
 namespace {
 using namespace engine;
-enum class Kind { Chord, Velocity, Random, Scale, Pitch };
+enum class Kind { NoteLength, Chord, Velocity, Random, Scale, Pitch };
 struct Definition { Kind kind; const char* slug; const char* name; };
 constexpr Definition definitions[]{
+    {Kind::NoteLength, "note-length", "Note Length"},
     {Kind::Chord, "chord", "Chord"},
     {Kind::Velocity, "velocity", "Velocity"},
     {Kind::Random, "random", "Random"},
@@ -66,6 +67,17 @@ public:
             add("Tension", -1, 1, 0);
             add("Crescendo", -1, 1, 0);
             break;
+        case Kind::NoteLength:
+            add("Trigger", 0, 1, 0, true, {"Note On", "Note Off"});
+            add("Sync", 0, 1, 0, true);
+            add("Time", 1, 60000, 100);
+            add("Beats", .015625, 32, 1);
+            add("Gate", .01, 2, 1);
+            add("Release Velocity", 0, 1, 0);
+            add("Decay", 0, 60000, 0);
+            add("Key Scale", -1, 1, 0);
+            add("Latch", 0, 1, 0, true);
+            break;
         case Kind::Pitch:
             add("Pitch", -128, 128, 0, true);
             add("Lowest", 0, 127, 0, true);
@@ -114,6 +126,8 @@ private:
         std::array<std::int64_t, 7> delay{};
         std::size_t count = 0;
         bool active = false;
+        bool triggerOff = false, latch = false, released = false, latched = false;
+        std::int64_t started = 0;
     };
     void add(const std::string& name, double lo, double hi, double def, bool integer = false,
              std::vector<std::string> choices = {}) {
@@ -137,6 +151,8 @@ private:
     int transpose(int key, int steps) const noexcept;
     void attack(const Event&, Voice&) noexcept;
     void handle(const Event&) noexcept;
+    void lengthNote(Voice& voice, const Event& trigger) noexcept;
+    double bpm_ = 120;
     // A kept note must be reproducible from a loop or a mid-song render
     // without playing the preceding notes. Keep's normalized value is the seed.
     void seed(const Event& e) noexcept {
@@ -360,6 +376,13 @@ void MidiNotes::attack(const Event& e, Voice& v) noexcept {
         }
         break;
     }
+    case Kind::NoteLength: {
+        append(key, e.value);
+        v.triggerOff = value(0) > 0;
+        v.latch = value(8) > 0;
+        v.started = origin_ + e.frame;
+        break;
+    }
     case Kind::Pitch: {
         key = transpose(key, static_cast<int>(value(0)));
         const int lo = static_cast<int>(value(1)),
@@ -380,6 +403,29 @@ void MidiNotes::attack(const Event& e, Voice& v) noexcept {
     }
 }
 
+void MidiNotes::lengthNote(Voice& voice, const Event& trigger) noexcept {
+    if (!voice.count) return;
+    auto on = voice.output[0];
+    on.frame = trigger.frame;
+    if (voice.triggerOff) {
+        on.value += (trigger.value - on.value) * value(5);
+        if (value(6) > 0)
+            on.value *= std::exp(-static_cast<double>(origin_ + trigger.frame - voice.started) /
+                                 (rate_ * value(6) * .001));
+    }
+    if (on.value <= 0) return;
+    emit(on);
+    if (voice.latch) {
+        voice.latched = true;
+    } else {
+        const double ms = (value(1) > 0 ? 60000 / bpm_ * value(3) : value(2)) * value(4) *
+                          std::exp2(value(7) * (60 - on.dim) / 12.);
+        on.type = EventType::NoteOff;
+        on.value = 0;
+        emit(on, std::max<std::int64_t>(1, std::llround(ms * .001 * rate_)));
+    }
+}
+
 void MidiNotes::handle(const Event& e) noexcept {
     if (e.type == EventType::ParamValue && e.paramId && e.paramId <= specs_.size() && std::isfinite(e.value)) {
         current_[e.paramId - 1] = std::clamp(e.value, 0., 1.);
@@ -391,9 +437,24 @@ void MidiNotes::handle(const Event& e) noexcept {
         return;
     }
     if (e.type == EventType::NoteOn) {
+        if (kind_ == Kind::NoteLength) {
+            for (auto& old : voices_) {
+                if (!old.active || !old.latched) continue;
+                auto off = old.output[0];
+                off.type = EventType::NoteOff;
+                off.frame = e.frame;
+                emit(off);
+                old.active = false;
+            }
+        }
         for (auto& voice : voices_) {
             if (voice.active) continue;
             attack(e, voice);
+            if (kind_ == Kind::NoteLength) {
+                if (voice.triggerOff) return;
+                lengthNote(voice, e);
+                return;
+            }
             for (std::size_t i = 0; i < voice.count; ++i) emit(voice.output[i], voice.delay[i]);
             return;
         }
@@ -403,6 +464,20 @@ void MidiNotes::handle(const Event& e) noexcept {
     for (auto& voice : voices_) {
         if (!voice.active || voice.input.channel != e.channel || voice.input.noteId != e.noteId ||
             (!e.noteId && voice.input.dim != e.dim)) continue;
+        if (kind_ == Kind::NoteLength && e.type == EventType::NoteOff) {
+            if (voice.released) continue;
+            voice.released = true;
+            if (voice.triggerOff && voice.latch) {
+                for (const auto& v : voices_)
+                    if (v.active && v.triggerOff && v.latch && !v.released) return;
+                for (auto& v : voices_)
+                    if (v.active && v.triggerOff && v.latch && !v.latched) lengthNote(v, e);
+            } else {
+                if (voice.triggerOff) lengthNote(voice, e);
+                if (!voice.latched) voice.active = false;
+            }
+            return;
+        }
         for (std::size_t i = 0; i < voice.count; ++i) {
             if (e.type == EventType::NoteExpression && kind_ == Kind::Chord && value(18) == 0) break;
             auto mapped = e;
@@ -425,6 +500,7 @@ void MidiNotes::process(const NodeIo& io) noexcept {
     out_ = io.noteOutput;
     if (io.transport && io.blockOffset == 0) {
         const auto& t = *io.transport;
+        if (t.bpm > 0 && std::isfinite(t.bpm)) bpm_ = t.bpm;
         // The graph sends the offs to the surviving consumer, even on removal.
         if (playing_ && (!t.playing || t.timelineSample != expected_ || t.transportRevision != revision_)) reset();
         playing_ = t.playing;
