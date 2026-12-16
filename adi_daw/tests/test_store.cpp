@@ -10,7 +10,9 @@
 #include "adi/media/media_ops.hpp"
 
 #include "adi/blob.hpp"
+#include "adi/digest.hpp"
 #include "adi/store.hpp"
+#include "adi/track_colours.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
@@ -116,6 +118,51 @@ void testCreateAndOpen() {
     auto again = Store::create(p, err);
     check(again == nullptr && err == StoreError::AlreadyExists,
           "create() refuses to overwrite an existing file");
+}
+
+void testNewProjectColourReplay() {
+    section("SC-662 -- replay carries the new song's colour cycle across different draws");
+    Scratch scratch("colour-replay");
+    StoreError error{};
+    auto song = Store::createNewProject(scratch / "song.adi", error);
+    auto replay = Store::createNewProject(scratch / "replay.adi", error);
+    check(song && replay, "create two new songs");
+    if (!song || !replay) return;
+    constexpr auto seedSql = "SELECT value FROM adi_meta WHERE key='track_colour_seed'";
+    const int seed = song->db().execAndGet(seedSql).getInt();
+    // Force a different draw even when the two random starts happen to agree.
+    auto& db = replay->db();
+    const int other = (seed + 1) % 136;
+    SQLite::Statement draw(db, "UPDATE adi_meta SET value=? WHERE key='track_colour_seed'");
+    draw.bind(1, other);
+    draw.exec();
+    for (int id = 1; id <= 5; ++id) {
+        SQLite::Statement colour(db, "UPDATE tracks SET color=? WHERE id=?");
+        colour.bind(1, trackColourAt(other, id - 2));
+        colour.bind(2, id);
+        colour.exec();
+    }
+    db.exec("INSERT INTO session_state(key,value) VALUES('selection','other')");
+    const auto root = digestProject(*song).text;
+    OpRequest edit;
+    edit.opType = "track.setColor";
+    edit.payload = {{"id", 2}, {"color", 30}};
+    check(OpJournal(*song).commit(edit).ok, "recolour a starter track as the first edit");
+    SQLite::Statement log(song->db(), "SELECT op_type,payload FROM ops ORDER BY seq");
+    if (!log.executeStep()) { check(false, "first edit logged"); return; }
+    const auto bytes = log.getColumn(1);
+    std::string reason;
+    auto payload = decodeFromLog({static_cast<const std::byte*>(bytes.getBlob()),
+                                  static_cast<std::size_t>(bytes.getBytes())}, reason);
+    if (!payload) { check(false, reason); return; }
+    OpRequest recorded;
+    recorded.opType = log.getColumn(0).getString();
+    recorded.payload = *payload;
+    check(OpJournal(*replay).commit(recorded).ok && digestProject(*replay).text == digestProject(*song).text,
+          "the first logged edit restores Main and the four starter colours before applying the edit");
+    check(db.execAndGet(seedSql).getInt() == seed, "the next source and return continue the original cycle");
+    check(History(*replay).undo().ok && digestProject(*replay).text == root,
+          "undo restores the original song's first MIDI colour, with no extra colour step");
 }
 
 void testNewProjectDefaults() {
@@ -1077,6 +1124,7 @@ int main() {
     std::printf("adi_store_tests -- SPEC 2, 3, 11 and ADR-0009\n\n");
     testCreateAndOpen();
     testNewProjectDefaults();
+    testNewProjectColourReplay();
     testProjectUuid();
     testHeadlessApplyLease();
     testWalSidecarRule();
