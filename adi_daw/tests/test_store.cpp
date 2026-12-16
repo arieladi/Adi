@@ -158,11 +158,18 @@ void testNewProjectColourReplay() {
     OpRequest recorded;
     recorded.opType = log.getColumn(0).getString();
     recorded.payload = *payload;
+    recorded.payload["_rootTrackColourSeed"] = 136;
+    check(!OpJournal(*replay).commit(recorded).ok && db.execAndGet(seedSql).getInt() == other,
+          "reject a draw outside the eight cycles of seventeen positions");
+    recorded.payload = *payload;
     check(OpJournal(*replay).commit(recorded).ok && digestProject(*replay).text == digestProject(*song).text,
           "the first logged edit restores Main and the four starter colours before applying the edit");
     check(db.execAndGet(seedSql).getInt() == seed, "the next source and return continue the original cycle");
     check(History(*replay).undo().ok && digestProject(*replay).text == root,
           "undo restores the original song's first MIDI colour, with no extra colour step");
+    check(!OpJournal(*replay).commit(recorded).ok && History(*replay).redo().ok &&
+              digestProject(*replay).text == digestProject(*song).text,
+          "undoing to the root cannot authorize a second draw or lose redo");
 }
 
 void testNewProjectDefaults() {

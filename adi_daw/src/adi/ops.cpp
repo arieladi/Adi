@@ -13,6 +13,7 @@
 #include "adi/history_content.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
+#include "adi/track_colours.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -30,6 +31,24 @@
 namespace adi {
 
 namespace {
+
+// SC-662: New has no journal row. Carry its one random draw on the first
+// logged op, outside the handler's closed schema and outside the undo step.
+constexpr auto kRootColourSeed = "_rootTrackColourSeed";
+
+bool restoreRootColours(SQLite::Database& db, int seed) {
+    SQLite::Statement draw(db, "UPDATE adi_meta SET value=? WHERE key='track_colour_seed'");
+    draw.bind(1, seed);
+    if (draw.exec() != 1) return false;
+    SQLite::Statement colour(db, "UPDATE tracks SET color=? WHERE id=?");
+    for (int id = 1; id <= 5; ++id) {
+        colour.bind(1, trackColourAt(seed, id - 2)); // Main -1, sources 0..3
+        colour.bind(2, id);
+        if (colour.exec() != 1) return false;
+        colour.reset();
+    }
+    return true;
+}
 
 std::int64_t nowUtcMicros() {
     using namespace std::chrono;
@@ -562,11 +581,23 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
     // succeed should not have touched the database at all.
     std::vector<const OpDescriptor*> descs;
     descs.reserve(reqs.size());
+    std::optional<int> rootSeed;
+    std::optional<Payload> firstBody;
     for (const auto& q : reqs) {
         const auto* d = reg.find(q.opType);
         if (!d) { r.error = "unknown op: " + q.opType; return r; }
         if (!d->apply) { r.error = q.opType + " has no handler"; return r; }
-        auto issues = validateSubmission(*d, q.payload);
+        if (descs.empty() && q.payload.contains(kRootColourSeed)) {
+            const auto& seed = q.payload.at(kRootColourSeed);
+            if (!seed.is_number_integer() || seed.get<std::uint64_t>() >= 136) {
+                r.error = "invalid new project colour seed";
+                return r;
+            }
+            rootSeed = seed.get<int>();
+            firstBody = q.payload;
+            firstBody->erase(kRootColourSeed);
+        }
+        auto issues = validateSubmission(*d, descs.empty() && firstBody ? *firstBody : q.payload);
         if (!issues.empty()) {
             r.issues = std::move(issues);
             r.error = "payload validation failed for " + q.opType;
@@ -615,6 +646,16 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         if (reqs.empty()) { r.ok = true; return r; }
 
         const auto lastTxn = db.execAndGet("SELECT IFNULL(MAX(txn_id), 0) FROM ops").getInt64();
+        if (rootSeed) {
+            // The first inverse must see the original draw too.
+            if (lastTxn != 0 || !restoreRootColours(db, *rootSeed)) {
+                r.error = "colour seed requires the first op of a new project";
+                return r;
+            }
+        } else if (lastTxn == 0) {
+            SQLite::Statement draw(db, "SELECT value FROM adi_meta WHERE key='track_colour_seed'");
+            if (draw.executeStep()) rootSeed = draw.getColumn(0).getInt();
+        }
         const auto groups = groupEnds.empty() ? std::size_t{1} : groupEnds.size();
         if (lastTxn < 0 || std::cmp_greater(groups, std::numeric_limits<std::int64_t>::max() - lastTxn)) {
             r.error = "journal transaction IDs are exhausted";
@@ -701,7 +742,8 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
                 const auto end = groupEnds.empty() ? reqs.size() : groupEnds[group];
                 ungroup = captureUngroupPeers(db, reqs.subspan(i, end - i));
             }
-            const auto& payload = ungroup ? *ungroup : q.payload;
+            const auto& body = i == 0 && firstBody ? *firstBody : q.payload;
+            const auto& payload = ungroup ? *ungroup : body;
 
             // The inverse is built from the state ABOUT TO BE OVERWRITTEN, so
             // it must run before apply (OPS.md §6.1). If it cannot produce a
@@ -723,7 +765,14 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
                 return r;
             }
 
-            const auto payloadBytes = encodePayload(payload);
+            std::vector<std::byte> payloadBytes;
+            if (i == 0 && rootSeed) {
+                auto logged = payload;
+                logged[kRootColourSeed] = *rootSeed;
+                payloadBytes = encodePayload(logged);
+            } else {
+                payloadBytes = encodePayload(payload);
+            }
             std::vector<std::byte> inverseBytes;
             if (haveInverse) inverseBytes = encodePayload(inverse);
 
