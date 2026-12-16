@@ -336,6 +336,13 @@ void stageClipAutomation(Store& store, RowEdits& rows, clip_edit::CopyIds& ids, 
                 throw std::runtime_error("Session envelope exceeds the automation splice budget");
             for (std::size_t i = 0; i < cut.points.size(); ++i) {
                 auto point = cut.points[i];
+                if (base == 1 && i + 1 < cut.points.size()) {
+                    // Follow the played beat offset across scene tempo changes.
+                    // Keep sub-tick nanoseconds when the clocks agree.
+                    const auto ticks = sourceTime.ticks(addTime(from, point.time)) - phase;
+                    const auto elapsed = time.duration(at, ticks);
+                    if (elapsed != sourceTime.duration(phase, ticks)) point.time = elapsed;
+                }
                 point.time = i + 1 == cut.points.size() ? end : std::min(end, addTime(begin, point.time));
                 const auto slice = cut.ranges.contains(i) ? std::optional{sliceAt(cut, i)} : std::nullopt;
                 incoming.push_back({point, slice});

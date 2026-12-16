@@ -201,6 +201,44 @@ void captureAndReopen() {
     verifyRenderedMidi(*project.store);
 }
 
+void tempoEnvelope(bool faster) {
+    Project project;
+    project.db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base)"
+                      " VALUES(91,'track',21,'pan',1)");
+    const auto nanos = [](int frame) { return (frame * 1000000000LL + 24000) / 48000; };
+    const std::array points{AutomationPoint{0, 0, 0, 1, 0, 0, 1},
+                            AutomationPoint{nanos(50), .2, 0, 1, 0, 0, 2},
+                            AutomationPoint{nanos(150), .5, 0, 1, 0, 0, 3},
+                            AutomationPoint{nanos(220), .8, 0, 1, 0, 0, 4},
+                            AutomationPoint{nanos(260), .9, 0, 1, 0, 0, 5},
+                            AutomationPoint{nanos(300), 1, 0, 1, 0, 0, 6}};
+    const auto bytes = writeStream<AutomationPoint>(FourCC::Automation, points, 1,
+        StreamFlags::SortedByTime | StreamFlags::TimeIsNanos);
+    SQLite::Statement insert(project.db(), "INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(92,91,51,?)");
+    insert.bind(1, bytes.data(), static_cast<int>(bytes.size()));
+    insert.exec();
+    const std::array edges{LaunchSceneTransition{.scene = 1, .sample = 300, .tick = tick(300), .ordinal = 1,
+                                                .preparedToken = 7, .tempoBpm = faster ? 240. : 60.}};
+    const SessionPerformanceClock clock{{200, tick(200)}, {faster ? 400 : 500, tick(faster ? 500 : 400)}, 120, edges};
+    const LaunchCapturePlan plan{LaunchCaptureError::None, {{21, 51, 0, clock.begin, clock.end}}};
+    const auto edit = prepareSessionPerformance(*project.store, project.freeze(), plan, 48000, clock, {});
+    if (!edit.ok) throw std::runtime_error(edit.error);
+    require(clip_edit::commitPrepared(*project.store, edit).ok, "capture the tempo change and the slot envelope");
+    SQLite::Statement row(project.db(), "SELECT data FROM automation_data WHERE lane_id=91 AND clip_id IS NULL");
+    require(row.executeStep(), "the captured lane exists");
+    const auto blob = row.getColumn(0);
+    StreamReader<AutomationPoint> reader({static_cast<const std::byte*>(blob.getBlob()),
+                                          static_cast<std::size_t>(blob.getBytes())}, FourCC::Automation);
+    const auto has = [&](int frame, double value) {
+        for (std::uint32_t i = 0; i < reader.count(); ++i)
+            if (std::abs(reader.at(i)->time - nanos(frame)) < 100 && reader.at(i)->value == value) return true;
+        return false;
+    };
+    require(reader.ok() && has(250, .2) && has(faster ? 325 : 400, .5) &&
+                (!faster || (has(360, .8) && has(380, .9))),
+            "SC-543: nanosecond envelope points follow the performed tempo without stacking at the end");
+}
+
 void performanceEnvelopes(bool loop) {
     Project project;
     project.db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(91,'track',21,'pan')");
@@ -812,6 +850,8 @@ int main() {
         captureAndReopen();
         performanceEnvelopes(false);
         performanceEnvelopes(true);
+        tempoEnvelope(true);
+        tempoEnvelope(false);
         refusals();
         sourceMediaChanged();
         appliedSceneClock();
