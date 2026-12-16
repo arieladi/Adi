@@ -2141,6 +2141,43 @@ void meterGrid() {
     }
 }
 
+void fadeAcrossEdge() {
+    auto clip = std::make_shared<engine::ClipNode>();
+    clip->id = 1;
+    clip->posTicks = 1000;
+    clip->lengthTicks = 1000;
+    clip->audio.emplace();
+    clip->fadeInHandles = clip->fadeOutHandles = {125, 250};
+    auto track = std::make_shared<engine::TrackNode>();
+    track->id = 1;
+    track->clips = {clip};
+    engine::Snapshot snapshot;
+    snapshot.tracks = {track};
+    const std::array<std::int64_t, 1> selected{1};
+    for (const bool in : {false, true}) {
+        track->clips = {clip};
+        const auto drag = [&](bool start, bool touching) {
+            std::vector<clip_edit::CrossfadePlan::Join> joins;
+            const auto targets = ui::planFadeDrag(snapshot, selected, 1, in, start, 0, in ? 990 : 2010,
+                clip_edit::FadeRelation::SameLength, false, {}, 0, joins);
+            check(targets.size() == 1 && targets[0].handles.zeroTicks == 0 &&
+                  targets[0].handles.peakTicks == (start ? 250 : 0),
+                  "SC-196: past the edge, clamp the dragged handle even when the source cannot extend");
+            check(joins.size() == (touching && !start ? 1u : 0u),
+                  "SC-196: only a peak dragged over a neighbour asks for a crossfade");
+        };
+        drag(false, false);
+        auto neighbour = std::make_shared<engine::ClipNode>();
+        neighbour->id = 2;
+        neighbour->posTicks = in ? 0 : 2000;
+        neighbour->lengthTicks = 1000;
+        neighbour->audio.emplace();
+        track->clips.push_back(neighbour);
+        drag(false, true);
+        drag(true, true);
+    }
+}
+
 void closeZoomClipColumns() {
     section("Arrangement clip columns at extreme zoom");
     using ui::ArrangementGeometry;
@@ -2920,6 +2957,7 @@ int main() {
     referenceTapAndHold();
     momentaryLatch();
     meterGrid();
+    fadeAcrossEdge();
     closeZoomClipColumns();
     positionsTyped();
     fragmentaryBars();

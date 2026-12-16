@@ -295,7 +295,7 @@ inline std::vector<FadeDragTarget> planFadeDrag(const engine::Snapshot &snapshot
             if (!in) requested = clip.lengthTicks - requested;
             break;
         }
-        if (across > 0) {
+        if (across > 0 && !start) {
             const auto edge = clip.posTicks + (in ? 0 : clip.lengthTicks);
             for (const auto &other : target.track.clips) {
                 if (!other || !other->audio || other->laneId != clip.laneId || other->id == clip.id ||
@@ -307,9 +307,10 @@ inline std::vector<FadeDragTarget> planFadeDrag(const engine::Snapshot &snapshot
                                        : clip_edit::CrossfadePlan::Join{clip.id, other->id, edge, edge + requested});
                 break;
             }
-            continue;
         }
-        const auto next = movedFadeHandle(clip, in, start, requested);
+        // A valid join takes precedence on release. Otherwise clamp at the
+        // edge, including when the neighbour has no hidden source audio.
+        const auto next = movedFadeHandle(clip, in, start, across > 0 ? 0 : requested);
         if (next != old) result.push_back({clip.id, next});
     }
     return result;
