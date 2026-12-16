@@ -375,6 +375,15 @@ Counts include tests and compare each item with its starting point. The dry rend
 
 For win: `codex/consolidate-audio` is ready for review at `e1d8f02a6` from `codex/edit-leftovers` `e703035af`. GCC 14 with warnings as errors and Pd enabled passed 11,880 checks in eight suites, including 9,749 UI shell checks. [Windows MSVC /W4 /WX, macOS and Linux UI jobs](https://github.com/arieladi/Adi/actions/runs/49791027730) passed on the final head.
 
+### Export formats and starting songs · 16 December 2026
+
+| Item | Tests | Planned additions | Final +/− | Result |
+|---|---|---:|---:|---|
+| SC-398 · `baddb4e0b` | `flacExports`, `cbrMp3Delivery`, `encodedExportCancellation`, `exportPage`, `exportAdvanced` | 1050 | +744/−40 | Both choices initially refused export. Adapted `d54c75a8d` and `46d8c7128` to the current queue. FLAC decodes to the exact 16- and 24-bit PCM codes. MP3 verifies length, channels and rate at 320 kbps CBR. The page offers 44.1 and 48 kHz for MP3 because playback rejected 32 kHz. Both use the existing stop, progress, cancellation and publication path. |
+| SC-161 · `9002cd0f3`, `20193709f` | `projectTemplates`, `defaultProjectTemplate`, `browserProjectAndMidiFiles`, `settingsAvailabilityAndTestTone`, shell File menu and arrow keys | 600 | +227/−43 | The Windows follow-up compares startup files by identity after a path comparison failed. The copy lacked the template flag. Adapted `ca5cd3570` to the current save worker and #856. File saves named templates and Default Set.adi in User Library/Templates. Default sets files.startTemplate after publication. Browser opens a fresh Untitled with its own identity, media paths and Undo origin. Startup respects explicit opens and recovery first, then the configured template, last project or blank Untitled. [Live 12 manual §5.4.5](https://www.ableton.com/en/live-manual/12/managing-files-and-sets/#template-sets). |
+
+For win: `codex/export-formats` is ready for review at `20193709f` from `a778a8a9b`. GCC 14 with warnings as errors and Pd enabled passed all 12 local suites including 9,750 UI shell checks. The [export commit](https://github.com/arieladi/Adi/actions/runs/49807761256) and [branch head](https://github.com/arieladi/Adi/actions/runs/49821159734) passed Windows MSVC /W4 /WX, macOS and Linux UI builds and tests, including the four Windows Export probes.
+
 ## Arrangement automation lanes · Codex Pro builder 2 · 15 December 2026
 
 | Fault | Test that failed first | Product additions planned | Product final | Tests final | Result |
