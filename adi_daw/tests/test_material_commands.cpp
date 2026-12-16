@@ -534,6 +534,52 @@ void dryTracks() {
           db.execAndGet("SELECT count(*) FROM media_files").getInt()==2 && History(store).undo().ok &&
           digestProject(store).text==before, "SC-178: two dry tracks share identical media and one Undo");
 }
+void dryTempoRegions() {
+    Project p;
+    auto& store = *p.store;
+    auto& db = store.db();
+    constexpr auto bar = textproj::kWhole;
+    db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(" +
+            std::to_string(2 * bar) + ",240)");
+    auto options = p.options();
+    constexpr int frames = 96000;
+    std::vector<float> tone(2 * frames);
+    for (int i = 0; i < frames; ++i)
+        tone.data()[2*i] = tone.data()[2*i+1] = static_cast<float>(.5 * std::sin(i * .04));
+    audio::WavWriter writer(options.source,48000,2,audio::WavFormat::Float32);
+    writer.write(tone.data(),frames);
+    writer.close();
+    auto add = clip_edit::prepareImportAudio(store,options,48000);
+    if (!clip_edit::commitMaterial(store,add).ok) throw std::runtime_error("tempo region fixture");
+    db.exec("UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ns=NULL,length_ticks=" +
+            std::to_string(bar) + " WHERE id=7");
+    const auto markers = audio::writeWarpMap(std::vector<WarpMarker>{{0,0},{frames,bar}}, frames);
+    SQLite::Statement warp(db,"UPDATE audio_clips SET warp_enabled=1,warp_mode=?,warp_markers=? WHERE clip_id=7");
+    warp.bind(1,audio::warpModeName(audio::WarpMode::RePitch));
+    warp.bind(2,markers.bytes.data(),static_cast<int>(markers.bytes.size()));
+    warp.exec();
+    const auto renderRange = [&](std::int64_t first, std::int64_t last) {
+        auto dry = clip_edit::prepareAudioConsolidation(store,{{21},{0,first},{0,last}},48000);
+        const auto committed = clip_edit::commitMaterial(store,dry);
+        if (!committed.ok) throw std::runtime_error(committed.error);
+        const auto relative = db.execAndGet("SELECT rel_path FROM media_files m JOIN audio_clips a ON a.media_id=m.id "
+                                           "WHERE m.id<>8").getString();
+        audio::WavReader wave(media::projectFolder(store) / media::pathFromUtf8(relative));
+        std::vector<float> samples(2 * frames);
+        if (wave.frames()!=frames || wave.read(samples.data(),frames)!=frames)
+            throw std::runtime_error("tempo region range length");
+        return samples;
+    };
+    const auto slow = renderRange(0,bar);
+    check(History(store).undo().ok, "SC-178: undo the one-bar render at 120 BPM");
+    db.exec("UPDATE clips SET pos_ticks=" + std::to_string(2 * bar) + " WHERE id=7");
+    const auto fast = renderRange(2 * bar,4 * bar);
+    const auto audible = [](float value) { return std::abs(value) > .01f; };
+    check(std::any_of(slow.begin()+frames,slow.end(),audible) &&
+          std::any_of(fast.begin(),fast.begin()+frames,audible) &&
+          std::none_of(fast.begin()+frames,fast.end(),audible),
+          "SC-178: equal-length cuts at 120 and 240 BPM have different audio and the faster cut ends in silence");
+}
 void dryConsolidation() {
     for (const auto mode : {"gap", "fade", "warp", "cut"}) {
         Project p;
@@ -701,4 +747,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTracks();dryConsolidation();imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{dryTempoRegions();dryTracks();dryConsolidation();imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
