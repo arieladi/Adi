@@ -1215,6 +1215,8 @@ void Graph::prepare(double sampleRate, std::int32_t maxFrames) {
         if (!slot.producers.empty()) {
             std::sort(slot.producers.begin(), slot.producers.end());
             slot.producers.erase(std::unique(slot.producers.begin(), slot.producers.end()), slot.producers.end());
+            // A generated release has no clip source to resend it on overflow.
+            slot.pending.resize(slot.pending.size() + HeldNotes::kCapacity);
             afterEffects_[static_cast<std::size_t>(slot.level)].push_back(id);
         }
         if(slot.node && slot.node->retainsQueuedSourceEvents())slot.pendingSources.push_back(slot.node);
@@ -1680,6 +1682,8 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
                     e.frame = f > 0 ? static_cast<std::int32_t>(f) : 0;
                     const auto at=s.events.size();
                     if(s.events.push(e))s.eventOrigins[static_cast<std::size_t>(at)]=p.retainedSource;
+                    else if (e.type == EventType::NoteOff && e.paramId && !s.producers.empty())
+                        s.pending[static_cast<std::size_t>(w++)] = p;
                     else rejected(e); // overflow counted by list
                 } else {
                     s.pending[static_cast<std::size_t>(w++)] = p;
@@ -1728,6 +1732,7 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
                 if (u.output.owner && u.bypassForBlock && !e.paramId &&
                     (e.type == EventType::NoteOn || e.type == EventType::NoteOff))
                     e.paramId = u.output.owner | 0x80000000u;
+                const bool ownedOff = e.type == EventType::NoteOff && e.paramId && !s.producers.empty();
                 const std::int64_t due = now_ + e.frame + delay;
                 if (due < end) {
                     Event f = e;
@@ -1738,8 +1743,12 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
                         s.eventOrigins[static_cast<std::size_t>(at)]=origin;
                         ++stats_.eventsForwarded;
                     }
-                    else rejected(f);
-                } else if (s.pendingCount < static_cast<std::int32_t>(s.pending.size())) {
+                    else if (ownedOff && static_cast<std::size_t>(s.pendingCount) < s.pending.size()) {
+                        s.pending[static_cast<std::size_t>(s.pendingCount++)] = Slot::Pending{end, e, origin};
+                        ++stats_.eventsDeferred;
+                    } else rejected(f);
+                } else if (s.pendingCount < eventCapacity_ ||
+                           (ownedOff && static_cast<std::size_t>(s.pendingCount) < s.pending.size())) {
                     s.pending[static_cast<std::size_t>(s.pendingCount++)] =
                         Slot::Pending{due, e,origin};
                     ++stats_.eventsForwarded;

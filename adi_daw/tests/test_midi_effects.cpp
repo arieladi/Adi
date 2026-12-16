@@ -62,9 +62,10 @@ struct Fixture {
     Graph graph;
     TransportInfo clock;
     AudioIo io;
-    NodeId id;
-    explicit Fixture(DeviceInstance& instance) : effect(instance), id(graph.addNode(effect)) {
-        auto target = graph.addNode(instrument);
+    NodeId id, target;
+    explicit Fixture(DeviceInstance& instance, int capacity = 0) : effect(instance), id(graph.addNode(effect)) {
+        if (capacity) graph.setEventCapacity(capacity);
+        target = graph.addNode(instrument);
         graph.connect(id, target);
         graph.setOutput(target);
         graph.prepare(48000, 4096);
@@ -151,6 +152,19 @@ void lifetime(const char* slug) {
     replacement.process(f.io);
     check(!f.instrument.heldNotes().any() && f.instrument.count && out.type == EventType::NoteOff &&
           out.noteId == held, "release after removing the processor");
+}
+void fullInstrument() {
+    auto d = load("pitch");
+    if (!d) return;
+    Fixture f(*d, 1);
+    f.play({note(EventType::NoteOn, 10)});
+    check(f.instrument.heldNotes().any(), "instrument accepted the attack");
+    f.graph.pushInputEvent(f.target, note(EventType::Controller, 0));
+    f.play({note(EventType::NoteOff, 20)});
+    f.graph.pushInputEvent(f.target, note(EventType::Controller, 0));
+    f.play({});
+    f.play({});
+    check(!f.instrument.heldNotes().any(), "a full instrument input cannot lose the generated release");
 }
 void pitch() {
     auto d = load("pitch");
@@ -504,6 +518,7 @@ void mpeControl() {
 void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
 int main() {
     pitch();
+    fullInstrument();
     lifetime("pitch");
     scaleMap();
     lifetime("scale");
