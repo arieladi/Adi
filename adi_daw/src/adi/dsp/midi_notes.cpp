@@ -13,9 +13,10 @@
 namespace adi::device {
 namespace {
 using namespace engine;
-enum class Kind { Pitch };
+enum class Kind { Scale, Pitch };
 struct Definition { Kind kind; const char* slug; const char* name; };
 constexpr Definition definitions[]{
+    {Kind::Scale, "scale", "Scale"},
     {Kind::Pitch, "pitch", "Pitch"},
 };
 
@@ -24,6 +25,14 @@ public:
     MidiNotes(const Definition& def, const DeviceRequest& request)
         : kind_(def.kind), identity_{"internal", request.ref->uid, def.name, "ADI", "1"} {
         switch (kind_) {
+        case Kind::Scale:
+            add("Root", 0, 11, 0, true);
+            add("Transpose", -36, 36, 0, true);
+            add("Fold", 0, 1, 0, true);
+            add("Lowest", 0, 127, 0, true);
+            add("Range", 0, 127, 127, true);
+            for (int i = 0; i < 12; ++i) add("Map " + std::to_string(i), -1, 11, i, true);
+            break;
         case Kind::Pitch:
             add("Pitch", -128, 128, 0, true);
             add("Lowest", 0, 127, 0, true);
@@ -187,6 +196,22 @@ void MidiNotes::attack(const Event& e, Voice& v) noexcept {
     };
     int key = e.dim;
     switch (kind_) {
+    case Kind::Scale: {
+        const int lo = static_cast<int>(value(3)), hi = std::min(127, lo + static_cast<int>(value(4)));
+        if (key >= lo && key <= hi) {
+            const int degree = (key + 12 - static_cast<int>(value(0))) % 12;
+            const int mapped = static_cast<int>(value(static_cast<std::size_t>(5 + degree)));
+            if (mapped < 0) break;
+            int delta = mapped - degree;
+            if (value(2) > 0) {
+                if (delta > 6) delta -= 12;
+                if (delta < -6) delta += 12;
+            }
+            key += delta + static_cast<int>(value(1));
+        }
+        append(key, e.value);
+        break;
+    }
     case Kind::Pitch: {
         key = transpose(key, static_cast<int>(value(0)));
         const int lo = static_cast<int>(value(1)),

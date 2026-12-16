@@ -184,11 +184,26 @@ void pitch() {
     f.play({note(EventType::NoteOn, 5, 60, 10)});
     check(out.dim == 64, "pitch traverses scale degrees");
 }
+void scaleMap() {
+    auto d = load("scale");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Map 1", 0);
+    set(*d, "Map 2", -1);
+    f.play({note(EventType::NoteOn, 9, 61), note(EventType::NoteOn, 27, 62, 2)});
+    check(f.instrument.count == 1 && f.instrument.received[0].dim == 60, "scale map and disabled note");
+    set(*d, "Map 0", 11);
+    set(*d, "Fold", 1);
+    f.play({note(EventType::NoteOn, 7, 60, 3)});
+    check(f.instrument.received[0].dim == 59, "scale nearest octave");
+}
 } // namespace
 void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
 int main() {
     pitch();
     lifetime("pitch");
+    scaleMap();
+    lifetime("scale");
     check(!allocations, "MIDI effects allocate nothing on the audio thread");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
