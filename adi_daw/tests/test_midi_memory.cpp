@@ -102,7 +102,7 @@ void invalidInput() {
         if(which==6)e.dim=128;
         if(which==7)e.channel=16;
         if(which==8)e.type=static_cast<EventType>(255);
-        if(which==9){e.type=EventType::Controller;e.paramId=128;}
+        if(which==9){e.type=EventType::Controller;e.paramId=130;}
         if(!push(memory,e,at) && !memory.snapshot(out,error) && out.events.empty())++refused;
     }
     check(refused==10 && memory.stats().invalid==10,"malformed times, values, channels, note keys, types and CC addresses are refused whole");
