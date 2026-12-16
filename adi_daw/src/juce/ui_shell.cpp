@@ -6070,8 +6070,9 @@ bool sameAutomationLaneStructure(const engine::Snapshot *a, const engine::Snapsh
         return true;
     if (!a || !b)
         return false;
+    // A track's name names the lanes of the sends to it (SC-547).
     const auto sameTrack = [](const auto &left, const auto &right) {
-        return left == right || (left && right && left->id == right->id);
+        return left == right || (left && right && left->id == right->id && left->name == right->name);
     };
     const auto sameSend = [](const auto &left, const auto &right) {
         return left == right || (left && right && left->id == right->id && left->sourceKind == right->sourceKind &&
@@ -6119,8 +6120,13 @@ std::optional<std::pair<std::int64_t, AutomationTarget>> additionalLaneTarget(
         if (send == snapshot.sends.end())
             return std::nullopt;
         track = (*send)->sourceId;
-        if (lane.paramRef == "gain_db")
+        // A send's lane is named by its return as it is now, as the chooser names it (SC-547).
+        if (lane.paramRef == "gain_db") {
+            for (auto &choice : ::adi::ui::automationChoices(snapshot, track, nullptr))
+                if (choice.ownerKind == "routing" && choice.ownerId == lane.ownerId)
+                    return std::pair{track, std::move(choice)};
             return std::pair{track, sendTarget(lane.ownerId, lane.paramName.empty() ? "Send" : lane.paramName)};
+        }
     } else if (lane.ownerKind == "device" && devices) {
         const auto dev = std::find_if(devices->begin(), devices->end(), [&](const auto &entry) {
             return entry.id == lane.ownerId;
@@ -6638,6 +6644,58 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
     const std::uint8_t curve = stepped || target.stepped ? 0 : 1;
     const auto valueAt = [&](double value) { return writtenAutomationValue(target, value); };
     constexpr const char *label = "Draw Automation";
+    std::vector<automation::NativeSpliceKnot> drawn;
+    // SC-550: keep one bend wherever it stays within 4% of the drawn lane height. On a fader
+    // that height follows the same meter scale as playback (SC-513).
+    if (curve == 1 && points.size() > 2) {
+        const auto range = automationRange(target);
+        struct Sample { std::int64_t tick; double value, height; };
+        std::vector<Sample> samples;
+        samples.reserve(points.size());
+        for (const auto &[tick, value] : points) {
+            const auto written = valueAt(value);
+            samples.push_back({tick, written, automationLevel(range, written)});
+        }
+        // Fit left to right. Stack only the pending ends so a long jagged stroke can't exhaust the call stack.
+        std::vector<std::size_t> ends{samples.size() - 1};
+        std::size_t first = 0;
+        while (!ends.empty()) {
+            const auto last = ends.back();
+            const auto &a = samples[first], &b = samples[last];
+            const auto width = static_cast<double>(b.tick - a.tick);
+            // ADI's unit Bezier has area 1/2 - t/3 (ADR-0159 d4).
+            double area = 0.;
+            for (auto i = first + 1; i <= last; ++i)
+                area += static_cast<double>(samples[i].tick - samples[i - 1].tick) *
+                        (samples[i].height + samples[i - 1].height - 2 * a.height) / 2;
+            float fitted = a.height == b.height ? 0.f : static_cast<float>(
+                std::clamp(1.5 - 3 * area / width / (b.height - a.height), -1., 1.));
+            if (std::abs(fitted) < 1e-3f)
+                fitted = 0.f;
+            const auto bend = fitted == 0.f ? curve : static_cast<std::uint8_t>(engine::CurveShape::Bezier);
+            double worst = .04;
+            auto split = last;
+            for (auto i = first + 1; i < last; ++i) {
+                const auto x = static_cast<double>(samples[i].tick - a.tick) / width;
+                const auto error = std::abs(engine::curveValue(a.height, b.height, x, bend, fitted) - samples[i].height);
+                if (error > worst) {
+                    worst = error;
+                    split = i;
+                }
+            }
+            if (split != last) {
+                ends.push_back(split);
+                continue;
+            }
+            drawn.push_back({{a.tick, a.value, fitted, bend, 0, 0, 0}, {}});
+            first = last;
+            ends.pop_back();
+        }
+        drawn.push_back({{samples.back().tick, samples.back().value, 0.f, curve, 0, 0, 0}, {}});
+    } else {
+        for (const auto &[tick, value] : points)
+            drawn.push_back({{tick, valueAt(value), 0.f, curve, 0, 0, 0}, {}});
+    }
     if (env.lane) {
         // A mouse click at a close zoom can span less than one rendered
         // sample. Give the stroke at least one sample before splicing.
@@ -6648,12 +6706,8 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
             return fail("The automation stroke is beyond the timeline range.");
         if (std::llround(until) <= std::llround(at))
             end = std::max(end, current->tempo->secondsToTicks(static_cast<double>(std::llround(at) + 1) / rate));
-        std::vector<automation::NativeSpliceKnot> knots;
-        knots.reserve(points.size() + 1);
-        for (const auto &[tick, value] : points)
-            knots.push_back({{tick, valueAt(value), 0.f, curve, 0, 0, 0}, {}});
-        knots.push_back({{end, knots.back().point.value, 0.f, curve, 0, 0, 0}, {}});
-        return replaceAutomationRange(env.lane->id, begin, end, knots, label);
+        drawn.push_back({{end, drawn.back().point.value, 0.f, curve, 0, 0, 0}, {}});
+        return replaceAutomationRange(env.lane->id, begin, end, drawn, label);
     }
 
     RowIds rows(submitter_.store().db());
@@ -6661,13 +6715,14 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
     const auto base = valueAt(automationCurrent(target));
     auto knots = Payload::array();
     std::uint64_t pointId = 1;
-    auto addPoint = [&](std::int64_t tick, double value, std::uint8_t kind) {
-        knots.push_back({{"id", pointId++}, {"time", tick}, {"value", value}, {"curve", kind}, {"tension", 0.0}});
+    auto addPoint = [&](std::int64_t tick, double value, std::uint8_t kind, float tension = 0.f) {
+        knots.push_back({{"id", pointId++}, {"time", tick}, {"value", value}, {"curve", kind},
+                         {"tension", static_cast<double>(tension)}});
     };
     if (begin > 0)
         addPoint(0, base, 0);
-    for (const auto &[tick, value] : points)
-        addPoint(tick, valueAt(value), curve);
+    for (const auto &knot : drawn)
+        addPoint(knot.point.time, knot.point.value, knot.point.curve, knot.point.tension);
     if (curve != 0 && points.rbegin()->first < end - 1)
         addPoint(end - 1, valueAt(points.rbegin()->second), 0);
     addPoint(end, base, 0);

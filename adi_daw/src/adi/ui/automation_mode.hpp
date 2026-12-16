@@ -191,7 +191,7 @@ inline double writtenAutomationValue(const AutomationTarget &t, double v) {
 inline double automationFloor(const AutomationTarget &t) noexcept {
     return engine::automationFloor(t.ownerKind, t.paramRef, t.valueDomain);
 }
-// Live's lane chooser for a track (manual 25.2): the mixer's Volume, Pan where the track has a mixer,
+// Live's lane chooser for a track (manual 25.2): the mixer's Speaker On, Panning and Volume,
 // and each send that has its row (a send without one has no lane to own yet); then each device on the
 // track, in its chain's order, with its automatable parameters. `devices` is the feed's publication.
 inline std::vector<AutomationTarget> automationChoices(const engine::Snapshot &snapshot, std::int64_t track,
@@ -200,15 +200,17 @@ inline std::vector<AutomationTarget> automationChoices(const engine::Snapshot &s
     const auto *t = snapshot.findTrack(track);
     if (t == nullptr)
         return out;
-    out.push_back(volumeTarget(track));
-    out.push_back(panTarget(track));
+    // Live's order: Speaker On (not on Main), Track Panning, Track Volume.
     if (t->kind != "master")
         out.push_back(activatorTarget(track));
-    // Each send by its return's letter, in the returns' order.
-    for (const auto &r : snapshot.tracks)
-        if (r && r->kind == "return")
-            if (const auto *send = findSend(snapshot.sends, track, r->id))
-                out.push_back(sendTarget(send->id, snapshot.tracks, r->id));
+    out.push_back(panTarget(track));
+    out.push_back(volumeTarget(track));
+    // Each send by its return's letter and name, "A-Reverb", in the returns' order.
+    std::vector<std::int64_t> returns;
+    returnsFor(snapshot.tracks, track, returns);
+    for (const auto destination : returns)
+        if (const auto *send = findSend(snapshot.sends, track, destination))
+            out.push_back(sendTarget(send->id, sendLevelName(snapshot.tracks, destination)));
     if (devices != nullptr) {
         for (const auto &d : *devices) {
             if (d.track != track) continue;

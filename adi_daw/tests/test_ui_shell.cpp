@@ -23595,6 +23595,16 @@ void returnInGroup(AppCommands &commands, const std::filesystem::path &dir) {
           "a track in Drums has a knob for A, B and DA, each lettered as its return");
     check(outside.size() == 2 && outside[0].second == "Send A" && outside[1].second == "Send B",
           "a track outside Drums has no knob for DA; A and B keep their letters");
+    const auto sendLanes = [&root](std::int64_t track) {
+        std::vector<std::string> names;
+        for (const auto &choice : root.automationChoices(track))
+            if (choice.ownerKind == "routing")
+                names.push_back(choice.paramName);
+        return names;
+    };
+    check(sendLanes(4) == std::vector<std::string>{"A-Reverb", "B-Delay", "DA-Return"} &&
+              sendLanes(5) == std::vector<std::string>{"A-Reverb", "B-Delay"},
+          "SC-547: send lanes follow the mixer letters and order inside and outside Drums");
     // DA's own strip: knobs for A and B, none for itself (the agreed sheet).
     const auto own = made != nullptr ? knobsOf(made->id) : decltype(knobsOf(0)){};
     check(own.size() == 2 && own[0].second == "Send A" && own[1].second == "Send B",
@@ -32071,10 +32081,11 @@ void automationArm(AppCommands &commands, const std::filesystem::path &dir) {
                 return t.ownerKind == kind && t.ownerId == owner && t.paramRef == ref;
             });
         };
-        check(choices.size() >= 3 && choices[0].paramRef == "volume" && choices[1].paramRef == "pan" &&
-                  has("device", 3, "7") && !has("device", 3, "gain") && root.automationTarget(2).paramRef == "volume",
-              "1 MIDI's chooser: Mixer Volume and Pan, then UI knobs' Cutoff; Gain, whose id the engine cannot bind, "
-              "is not offered; Volume shows until another is chosen");
+        check(choices.size() >= 4 && choices[0].paramRef == "mute" && choices[1].paramRef == "pan" &&
+                  choices[2].paramRef == "volume" && has("device", 3, "7") && !has("device", 3, "gain") &&
+                  root.automationTarget(2).paramRef == "volume",
+              "1 MIDI's chooser: Mixer Speaker On, Track Panning and Track Volume, then UI knobs' Cutoff; Gain, "
+              "whose id the engine cannot bind, is not offered; Volume shows until another is chosen");
         root.setAutomationMode(false);
         check(root.showDeviceAutomation(3, "7") && root.automationMode() && root.automationTarget(2).ownerKind == "device" &&
                   root.automationTarget(2).paramName == "Cutoff" && root.automationTarget(2).device == "UI knobs",
@@ -35996,7 +36007,33 @@ void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &di
         check(root.addAutomationPoint(4, 0, -40) && root.addAutomationPoint(4, textproj::kWhole, -10) &&
                   document->synchronise(),
               "and a Send A envelope");
+        check(root.automationTarget(4).paramName == "A-Reverb",
+              "SC-547: Send A's lane is named by its return, A-Reverb, as Live names it");
+        // Its lane row was written as "Send A"; shown in a lane of its own it is still named by its return,
+        // as it is now.
+        const auto extraSendName = [&] {
+            const auto &extraLanes = root.additionalAutomationLanes(4);
+            const auto extra = std::find_if(extraLanes.begin(), extraLanes.end(), [&](const auto &extraLane) {
+                return extraLane.target.ownerKind == "routing" && extraLane.target.ownerId == sendA->id;
+            });
+            return extra == extraLanes.end() ? std::string() : extra->target.paramName;
+        };
+        check(root.addAutomationLane(4, sendTarget(sendA->id, "Send A")) && document->synchronise() &&
+                  extraSendName() == "A-Reverb",
+              "SC-547: Send A's own lane is named by its return, A-Reverb, as the chooser names it");
+        const bool renamed =
+            root.submitEdit("track.rename", {{"id", returnA}, {"name", "Hall"}}, "Rename Track") && document->synchronise();
+        root.frame();
+        check(renamed && extraSendName() == "A-Hall", "SC-547: renaming the return renames Send A's own lane, A-Hall");
+        check(root.command(AppCommands::Undo) && document->synchronise(), "Undo the return's rename");
+        root.frame();
     }
+    // Live's Mixer on Main (manual 25): Track Panning, then Track Volume; Main has no Speaker On.
+    const auto mainChoices = root.automationChoices(1);
+    check(mainChoices.size() >= 2 && mainChoices[0].paramRef == "pan" && mainChoices[1].paramRef == "volume" &&
+              std::none_of(mainChoices.begin(), mainChoices.end(),
+                           [](const AutomationTarget &t) { return t.paramRef == "mute"; }),
+          "SC-547: Main's Mixer offers Track Panning, then Track Volume, and no Speaker On");
     root.setAutomationMode(false);
     const auto strip = [&](MixerPanel &panel) -> const MixerStrip * {
         for (const auto &s : panel.strips())
@@ -36442,10 +36479,10 @@ void automationParameterDemand(AppCommands &commands, const std::filesystem::pat
         const auto &entry = item.getItem();
         if (entry.text == "Cutoff")
             chooseCutoff = entry.action;
-        if (entry.text == "Track Activator")
+        if (entry.text == "Speaker On")
             chooseActivator = entry.action;
-        offersVolume |= entry.text == "Volume";
-        offersPan |= entry.text == "Pan";
+        offersVolume |= entry.text == "Track Volume";
+        offersPan |= entry.text == "Track Panning";
         offersMeter |= entry.text == "Meter";
     }
     const std::vector<std::int64_t> menuTracks{lastTrack};
@@ -37201,6 +37238,66 @@ void automationChooserControls(AppCommands &commands, const std::filesystem::pat
         devices[1]();
         checkCutoff(4, false);
     }
+    const auto chooserOrder = [&headers](bool deviceList) {
+        std::vector<std::string> texts;
+        const auto chooser = headers.automationChooserMenu(2, deviceList);
+        for (juce::PopupMenu::MenuItemIterator entry(chooser); entry.next();)
+            texts.push_back(entry.getItem().text.toStdString());
+        return texts;
+    };
+    const auto automatedOnly = [&headers] {
+        const auto chooser = headers.automationChooserMenu(2, true);
+        for (juce::PopupMenu::MenuItemIterator entry(chooser); entry.next();)
+            if (entry.getItem().text == "Show Automated Parameters Only")
+                return std::make_pair(entry.getItem().action, entry.getItem().isTicked);
+        return std::make_pair(std::function<void()>(), false);
+    };
+    check(chooserOrder(true) == std::vector<std::string>{"None", "UI knobs", "UI knobs", "Mixer",
+                                                         "Show Automated Parameters Only"} &&
+              !automatedOnly().second,
+          "the Device chooser lists None, the devices in chain order, then Mixer, then Show Automated Parameters Only");
+    // The action of the Device chooser's first item named `pickText`.
+    const auto deviceChoice = [&headers](const juce::String &pickText) {
+        const auto pickMenu = headers.automationChooserMenu(2, true);
+        for (juce::PopupMenu::MenuItemIterator pickEntry(pickMenu); pickEntry.next();)
+            if (pickEntry.getItem().text == pickText)
+                return pickEntry.getItem().action;
+        return std::function<void()>();
+    };
+    if (const auto narrowOn = automatedOnly(); narrowOn.first) {
+        narrowOn.first();
+        check(automatedOnly().second &&
+                  chooserOrder(true) == std::vector<std::string>{"None", "UI knobs", "Show Automated Parameters Only"} &&
+                  chooserOrder(false).empty(),
+              "Show Automated Parameters Only keeps only the automated device and parameters");
+        if (const auto narrowed = deviceChoice("UI knobs"))
+            narrowed();
+        check(root.automationTarget(2).ownerId == 3 && chooserOrder(false) == std::vector<std::string>{"Cutoff"},
+              "SC-553: the narrowed Parameter chooser keeps the automated device's automated Cutoff");
+        if (const auto narrowOff = automatedOnly(); narrowOff.first)
+            narrowOff.first();
+        check(!automatedOnly().second && chooserOrder(true).size() == 5 && chooserOrder(false).size() == 1,
+              "turning Show Automated Parameters Only off lists everything again");
+    }
+    // The Device chooser's Mixer opens Track Volume, though Speaker On leads the Mixer's parameters; with
+    // Show Automated Parameters Only it opens the Mixer's first automated parameter.
+    if (devices.size() == 2 && devices[1])
+        devices[1]();
+    if (const auto mixer = deviceChoice("Mixer"))
+        mixer();
+    check(root.automationTarget(2) == volumeTarget(2), "SC-547: the Device chooser's Mixer opens Track Volume");
+    root.showAutomation(2, panTarget(2));
+    const bool panAuthored = root.addAutomationPoint(2, 0, .25);
+    if (devices.size() == 2 && devices[1])
+        devices[1]();
+    if (const auto mixerNarrowOn = automatedOnly(); mixerNarrowOn.first)
+        mixerNarrowOn.first();
+    if (const auto mixer = deviceChoice("Mixer"))
+        mixer();
+    check(panAuthored && root.automationTarget(2) == panTarget(2),
+          "SC-553: with Show Automated Parameters Only the Device chooser's Mixer opens its automated Track Panning");
+    if (const auto mixerNarrowOff = automatedOnly(); mixerNarrowOff.first)
+        mixerNarrowOff.first();
 
     root.frame();
     const auto &strips = root.mixer.strips();
@@ -37938,8 +38035,8 @@ void automationBreakpointModifiers(AppCommands &commands, const std::filesystem:
     const auto ordinaryChange = static_cast<double>(dy / height) * (pan.maximum - pan.minimum);
     const auto fineChange = neighborsIntact(vertical) ? vertical[0].value - original[0].value : 0.;
     check(neighborsIntact(vertical) && vertical[0].time == original[0].time &&
-              fineChange > 0 && fineChange < ordinaryChange / 2,
-          "vertical Shift-drag stays at the original tick and raises the value at finer resolution");
+              fineChange > ordinaryChange / 30 && fineChange < ordinaryChange / 20,
+          "SC-551: Shift moves a breakpoint's value about a twenty-fifth of the normal move");
     if (!undo("one Undo restores the fine vertical Shift-drag"))
         return;
 
@@ -38970,6 +39067,104 @@ void reenableArrangementEnvelope(AppCommands &commands, const std::filesystem::p
     document->release();
 }
 
+void overriddenEnvelopeDashed(AppCommands &commands, const std::filesystem::path &dir) {
+    // SC-544, SC-554: while a control's automation is overridden its envelope is drawn dashed and grey, and
+    // solid in its own colour again once re-enabled.
+    std::string error;
+    auto document = ProjectDocument::open(dir / "overridden-envelope-dashed.adi", true, {}, error);
+    check(document != nullptr, "SC-544: a project for an overridden envelope");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "overridden-envelope-dashed");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.reenableLane = [&](std::int64_t lane) { return document->reenableAutomation(lane); };
+    root.setSize(1440, 900);
+    constexpr std::int64_t track = 2;
+    constexpr auto tick = textproj::kWhole;
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(track, 112);
+    geometry.left = 0;
+    geometry.scale = 48;
+    root.arrangement.changed();
+    const auto pan = panTarget(track);
+    root.showAutomation(track, pan);
+    const bool madePan = root.addAutomationPoint(track, pan, tick, 0., true);
+    root.frame();
+    auto &canvas = root.arrangement.canvas;
+    std::optional<ArrangementCanvas::LaneBody> panBody;
+    for (const auto &body : canvas.laneBodies())
+        if (body.track->id == track && body.target == pan)
+            panBody = body;
+    check(madePan && panBody.has_value(), "SC-544: a flat Pan envelope at the centre of its lane");
+    if (!madePan || !panBody)
+        return;
+    // A click in the lane marks a position there, so this lane is the one being edited (full colour).
+    const auto x0 = static_cast<int>(geometry.x(tick));
+    const juce::Point<float> markAt{static_cast<float>(x0 - 40), panBody->bottom - 6.f};
+    canvas.mouseDown(pressAt(canvas, markAt, {}));
+    canvas.mouseUp(pressAt(canvas, markAt, {}));
+    root.frame();
+
+    document->prepare(48000, 64);
+    OpRequest panOverride;
+    panOverride.opType = "mixer.setPan";
+    panOverride.payload = {{"id", track}, {"pan", -.5}};
+    const bool submitted = document->ops().submit(panOverride).ok && document->synchronise();
+    root.frame();
+    const auto overriddenNow = root.current();
+    const auto envelope = envelopeOf(*overriddenNow, pan);
+    const bool overridden = submitted && envelope.lane && envelope.lane->overridden;
+    check(overridden, "SC-544: moving Pan by hand overrides its envelope");
+    if (!overridden)
+        return;
+    const auto laneId = envelope.lane->id;
+
+    struct LineColumns {
+        int grey = 0, red = 0, gaps = 0;
+    };
+    const auto closeColour = [](juce::Colour pixel, juce::Colour wanted) {
+        return std::abs(static_cast<int>(pixel.getRed()) - static_cast<int>(wanted.getRed())) <= 24 &&
+               std::abs(static_cast<int>(pixel.getGreen()) - static_cast<int>(wanted.getGreen())) <= 24 &&
+               std::abs(static_cast<int>(pixel.getBlue()) - static_cast<int>(wanted.getBlue())) <= 24;
+    };
+    const auto lineColumns = [&] {
+        juce::Image image(juce::Image::RGB, canvas.getWidth(), canvas.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics g(image);
+            canvas.paintEntireComponent(g, true);
+        }
+        const int lineY = juce::roundToInt((panBody->top + panBody->scaleBottom) / 2.f);
+        LineColumns columns;
+        for (int column = x0 + 10; column < x0 + 210; ++column) {
+            bool grey = false, red = false;
+            for (int row = lineY - 1; row <= lineY + 1; ++row) {
+                const auto colour = image.getPixelAt(column, row);
+                grey = grey || closeColour(colour, look::textDim);
+                red = red || closeColour(colour, look::record);
+            }
+            columns.grey += grey ? 1 : 0;
+            columns.red += red ? 1 : 0;
+            columns.gaps += grey || red ? 0 : 1;
+        }
+        return columns;
+    };
+    const auto dashed = lineColumns();
+    check(dashed.gaps > 20 && dashed.grey > 20 && dashed.red == 0,
+          "SC-544: the overridden Pan envelope is drawn dashed and grey, with no red");
+    if (dashed.gaps <= 20 || dashed.grey <= 20 || dashed.red != 0)
+        std::cerr << "    overridden: grey " << dashed.grey << ", red " << dashed.red << ", gaps " << dashed.gaps << '\n';
+
+    const bool reenabled = root.reenableLane(laneId);
+    root.frame();
+    const auto solid = lineColumns();
+    check(reenabled && solid.gaps == 0 && solid.red == 200,
+          "SC-544: once re-enabled the Pan envelope is solid red again");
+    if (solid.gaps != 0 || solid.red != 200)
+        std::cerr << "    re-enabled: grey " << solid.grey << ", red " << solid.red << ", gaps " << solid.gaps << '\n';
+    document->release();
+}
+
 void lockEnvelopes(const std::filesystem::path &parent) {
     const auto dir = parent / "lock-envelopes";
     std::filesystem::create_directories(dir);
@@ -39990,6 +40185,293 @@ void automationFaderTransforms(AppCommands &commands, const std::filesystem::pat
     check(undoStep() != baseline && landsAt(skewed, bar, edge(.25)) && landsAt(skewed, 2 * bar, .5 * edge(.75)),
           "released, +6 dB lands on the outline's top edge and -24 dB at half the height under it");
     undoGesture("one Undo restores the Volume envelope after the skew");
+}
+
+// SC-552: Shift while stretching a selected stretch of automation by its right side handle pushes the
+// automation after it later, splitting nothing, as Live does; without Shift the stretch is cut at the new edge.
+void automationShiftStretch(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "automation-shift-stretch.adi", true, {}, error);
+    check(document != nullptr, "a project for a Shift stretch");
+    if (!document)
+        return;
+
+    constexpr std::int64_t track = 2;
+    constexpr auto bar = textproj::kWhole;
+    const auto pan = panTarget(track);
+    auto write = automation::writePoints(47, 37, nullptr,
+        Payload::array({{{"id", 7}, {"time", bar}, {"value", -.5}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 8}, {"time", 2 * bar}, {"value", .5}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 9}, {"time", 3 * bar}, {"value", .25}, {"curve", 1}, {"tension", 0.}}}));
+    const bool authored =
+        document->ops().submit({automation::createLane(automationLaneSpec(pan, 0, 37)), std::move(write)}).ok &&
+        document->synchronise();
+    check(authored, "three Pan breakpoints at bars 1, 2 and 3");
+    if (!authored)
+        return;
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "automation-shift-stretch");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(track, 112);
+    geometry.scale = 48;
+    geometry.left = 0;
+    geometry.grid.snap = false;
+    root.arrangement.changed();
+    root.showAutomation(track, pan);
+    root.frame();
+
+    auto &canvas = root.arrangement.canvas;
+    const auto bodies = canvas.laneBodies();
+    const auto body = std::find_if(bodies.begin(), bodies.end(), [&](const auto &item) {
+        return item.track->id == track && item.target == pan;
+    });
+    check(body != bodies.end(), "the Pan envelope's body is on screen");
+    if (body == bodies.end())
+        return;
+    const auto readPoints = [&]() -> std::vector<engine::AutomationPointNode> {
+        const auto current = root.current();
+        const auto envelope = current ? envelopeOf(*current, pan) : TrackEnvelope{};
+        return envelope.data ? envelope.data->points : std::vector<engine::AutomationPointNode>{};
+    };
+    const auto undoStep = [&] {
+        const auto step = document->ops().nextUndo();
+        return step ? step->txnId : 0;
+    };
+    const auto original = readPoints();
+    const auto baseline = undoStep();
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geometry.x(tick)); };
+    const juce::ModifierKeys plain(juce::ModifierKeys::leftButtonModifier);
+    const juce::ModifierKeys shifted(juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier);
+    const auto select = [&] {
+        const juce::Point<float> from{x(bar), body->bottom - 6.f}, to{x(2 * bar), body->bottom - 6.f};
+        canvas.mouseDown(pressAt(canvas, from, plain));
+        canvas.mouseDrag(dragAt(canvas, from, to, plain));
+        canvas.mouseUp(dragAt(canvas, from, to, plain));
+        root.frame();
+        return canvas.hasAutomationSelection() && geometry.selection.start == bar && geometry.selection.end == 2 * bar;
+    };
+    // The right side handle, dragged to `edge` with `mods` held.
+    const auto stretchTo = [&](std::int64_t edge, juce::ModifierKeys mods) {
+        const juce::Point<float> handle{x(2 * bar), (body->top + body->bottom) / 2.f}, target{x(edge), handle.y};
+        canvas.mouseDown(pressAt(canvas, handle, mods));
+        canvas.mouseDrag(dragAt(canvas, handle, target, mods));
+        canvas.mouseUp(dragAt(canvas, handle, target, mods));
+        root.frame();
+    };
+    const auto knotAt = [&](const std::vector<engine::AutomationPointNode> &points, std::int64_t tick, double value) {
+        return std::ranges::any_of(points, [&](const auto &p) { return p.time == tick && std::abs(p.value - value) < 1e-9; });
+    };
+    const auto undone = [&] {
+        const bool restored = root.command(AppCommands::Undo) && undoStep() == baseline && readPoints() == original;
+        root.frame();
+        return restored;
+    };
+    check(original.size() == 3, "three Pan breakpoints before the stretch");
+
+    check(select(), "a time selection over bars 1 to 2");
+    stretchTo(5 * bar / 2, shifted);
+    const auto pushed = readPoints();
+    check(std::ranges::count(pushed, 7 * bar / 2, &engine::AutomationPointNode::time) == 1,
+          "SC-552: the pushed end is a single editable breakpoint");
+    const auto onlyAt = [&](const engine::AutomationPointNode &node) {
+        return knotAt({node}, bar, -.5) || knotAt({node}, 5 * bar / 2, .5) || knotAt({node}, 7 * bar / 2, .25);
+    };
+    check(undoStep() != baseline && std::ranges::all_of(pushed, onlyAt) && knotAt(pushed, bar, -.5) &&
+              knotAt(pushed, 5 * bar / 2, .5) && knotAt(pushed, 7 * bar / 2, .25) &&
+              root.undoTitle(false) == "Undo Stretch Automation",
+          "with Shift the stretch to bar 2.5 pushes the bar 3 breakpoint to bar 3.5, keeping its value");
+    check(undone(), "one Undo restores the Pan envelope after the Shift stretch");
+
+    check(select(), "the same time selection again");
+    stretchTo(7 * bar / 2, plain);
+    const auto cut = readPoints();
+    check(undoStep() != baseline && knotAt(cut, 7 * bar / 2, .5) &&
+              std::ranges::none_of(cut, [&](const auto &p) { return p.time == 3 * bar; }),
+          "without Shift the stretch to bar 3.5 is cut at its new edge and the bar 3 breakpoint goes");
+    check(undone(), "one Undo restores the Pan envelope after the plain stretch");
+}
+
+// SC-550: with the grid off, keep one bend wherever it follows the stroke. ADI's Bezier (ADR-0159 d4)
+// has unit area 1/2 - t/3, so the stroke's area gives its tension. Sampling u = x^2 in 8 drags gives a
+// trapezoid area of 1/3 + 1/384, so t = 1.5 - 3A is about 0.492.
+void automationFreehandCurve(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "automation-freehand-curve.adi", true, {}, error);
+    check(document != nullptr, "a project for a freehand stroke");
+    if (!document)
+        return;
+
+    constexpr std::int64_t track = 2;
+    constexpr auto bar = textproj::kWhole;
+    const auto pan = panTarget(track);
+    auto write = automation::writePoints(47, 37, nullptr,
+        Payload::array({{{"id", 7}, {"time", 4 * bar}, {"value", 0.}, {"curve", 1}, {"tension", 0.}}}));
+    const bool authored =
+        document->ops().submit({automation::createLane(automationLaneSpec(pan, 0, 37)), std::move(write)}).ok &&
+        document->synchronise();
+    check(authored, "a flat Pan envelope with one breakpoint at bar 4");
+    if (!authored)
+        return;
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "automation-freehand-curve");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(track, 112);
+    geometry.scale = 48;
+    geometry.left = 0;
+    geometry.grid.snap = false;
+    root.arrangement.changed();
+    root.showAutomation(track, pan);
+    root.command(AppCommands::DrawMode);
+    root.frame();
+    check(root.automationMode() && root.drawMode(), "Automation Mode and Draw Mode are on");
+
+    auto &canvas = root.arrangement.canvas;
+    const auto bodies = canvas.laneBodies();
+    const auto body = std::find_if(bodies.begin(), bodies.end(), [&](const auto &item) {
+        return item.track->id == track && item.target == pan;
+    });
+    check(body != bodies.end(), "the Pan envelope's body is on screen");
+    if (body == bodies.end())
+        return;
+    const auto readPoints = [&]() -> std::vector<engine::AutomationPointNode> {
+        const auto current = root.current();
+        const auto envelope = current ? envelopeOf(*current, pan) : TrackEnvelope{};
+        return envelope.data ? envelope.data->points : std::vector<engine::AutomationPointNode>{};
+    };
+    const auto xOf = [&](double fraction) {
+        return static_cast<float>(geometry.x(bar)) + static_cast<float>(fraction) * static_cast<float>(geometry.x(2 * bar) - geometry.x(bar));
+    };
+    const auto yOf = [&](double value) {
+        return body->scaleBottom - static_cast<float>((value + 1.) / 2.) * (body->scaleBottom - body->top);
+    };
+    const juce::ModifierKeys plain(juce::ModifierKeys::leftButtonModifier);
+    // A Pan stroke across bar 1 to 2, the value at fraction x given by -.5 + shape(x).
+    const auto stroke = [&](auto shape) {
+        const juce::Point<float> from{xOf(0.), yOf(-.5 + shape(0.))};
+        canvas.mouseDown(pressAt(canvas, from, plain));
+        juce::Point<float> last = from;
+        for (int step = 1; step <= 8; ++step) {
+            const double fraction = step / 8.;
+            last = {xOf(fraction), yOf(-.5 + shape(fraction))};
+            canvas.mouseDrag(dragAt(canvas, from, last, plain));
+        }
+        canvas.mouseUp(dragAt(canvas, from, last, plain));
+        root.frame();
+    };
+    const auto rawBegin = geometry.tick(xOf(0.)), rawEnd = geometry.tick(xOf(1.));
+    // The stroke's own breakpoints: the splice's edge guards, which hold the old value, are left out.
+    const auto inStroke = [&] {
+        std::vector<engine::AutomationPointNode> inside;
+        for (const auto &p : readPoints())
+            if (p.time >= rawBegin && p.time <= rawEnd && p.curve != 0)
+                inside.push_back(p);
+        return inside;
+    };
+    const auto original = readPoints();
+
+    stroke([](double fraction) { return fraction * fraction; });
+    const auto curved = inStroke();
+    check(curved.size() == 2 && curved[0].time == rawBegin && curved[0].curve == 5 &&
+              std::abs(curved[0].tension - .5f) < .02f && curved[1].time == rawEnd &&
+              std::abs(curved[1].value - .5) < .02 && root.undoTitle(false) == "Undo Draw Automation",
+          "SC-550: a freehand stroke along u = x^2 is two breakpoints and a Bezier bend of about 0.5");
+    check(root.command(AppCommands::Undo) && readPoints() == original,
+          "SC-550: one Undo restores the envelope after the curved stroke");
+    root.frame();
+
+    stroke([](double fraction) { return 4 * fraction * (1 - fraction); });
+    const auto arch = inStroke();
+    check(arch.size() == 3 && arch[1].time == geometry.tick(xOf(.5)) && std::abs(arch[1].value - .5) < .02 &&
+              arch[0].curve == 5 && arch[0].tension < 0 && arch[1].curve == 5 && arch[1].tension > 0,
+          "SC-550: a Pan arch keeps its peak and one bend on each side");
+    check(root.command(AppCommands::Undo) && readPoints() == original,
+          "SC-550: one Undo restores the envelope after a multi-bend stroke");
+    root.frame();
+
+    stroke([](double fraction) { return fraction; });
+    const auto straight = inStroke();
+    check(straight.size() == 2 && straight[0].time == rawBegin && straight[0].curve == 1 &&
+              straight[1].time == rawEnd && std::abs(straight[1].value - .5) < .02,
+          "SC-550: a straight freehand stroke is two breakpoints and a straight segment");
+
+    // A Volume lane draws and plays its segments on the fader's scale (SC-513), the scale the stroke is
+    // drawn on, so a line drawn straight on screen, to or from the foot's silence, stays straight.
+    const auto volume = volumeTarget(track);
+    root.showAutomation(track, volume);
+    root.frame();
+    const auto range = automationRange(volume);
+    std::map<std::int64_t, double> wave;
+    for (int i = 0; i <= 16; ++i)
+        wave[bar + i * bar / 16] = automationLevelValue(range, .5 + .4 * std::sin(i * std::numbers::pi / 8));
+    const bool drawn = root.drawAutomationStroke(track, volume, bar, 2 * bar + 1, wave, false, root.committedGeneration());
+    const auto played = envelopeOf(*root.current(), volume);
+    check(drawn && played.data && std::ranges::all_of(wave, [&](const auto &sample) {
+              const auto value = envelopeValue(*played.data, sample.first, false, automationFloor(volume));
+              return value && std::abs(automationLevel(range, *value) - automationLevel(range, sample.second)) <= .04;
+          }), "SC-550: a new Volume envelope plays the whole wave within 4% of the drawn fader height");
+    check(root.command(AppCommands::Undo) && !envelopeOf(*root.current(), volume).lane,
+          "SC-550: one Undo removes the newly drawn Volume lane");
+
+    auto volumeWrite = automation::writePoints(48, 38, nullptr,
+        Payload::array({{{"id", 8}, {"time", 4 * bar}, {"value", 0.}, {"curve", 1}, {"tension", 0.}}}));
+    const bool madeVolume = document->ops()
+                                .submit({automation::createLane(automationLaneSpec(volume, 0, 38)),
+                                         std::move(volumeWrite)})
+                                .ok &&
+                            document->synchronise();
+    root.showAutomation(track, volume);
+    root.frame();
+    const auto volumeBodies = canvas.laneBodies();
+    const auto volumeBody = std::find_if(volumeBodies.begin(), volumeBodies.end(), [&](const auto &lane) {
+        return lane.track->id == track && lane.target == volume;
+    });
+    check(madeVolume && volumeBody != volumeBodies.end(), "SC-550: a flat Volume envelope on screen");
+    if (!madeVolume || volumeBody == volumeBodies.end())
+        return;
+    const auto volumePoints = [&]() -> std::vector<engine::AutomationPointNode> {
+        const auto snapshot = root.current();
+        const auto shown = snapshot ? envelopeOf(*snapshot, volume) : TrackEnvelope{};
+        std::vector<engine::AutomationPointNode> drawnPoints;
+        if (shown.data)
+            for (const auto &knot : shown.data->points)
+                if (knot.time >= rawBegin && knot.time <= rawEnd && knot.curve != 0)
+                    drawnPoints.push_back(knot);
+        return drawnPoints;
+    };
+    const auto zeroHeight = automationLevel(automationRange(volume), 0.);
+    // A line straight on screen from height `fromHeight` to `toHeight` across bar 1 to 2, in 8 drags.
+    const auto straightStroke = [&](double fromHeight, double toHeight) {
+        const auto at = [&](double fraction) {
+            const auto height = fromHeight + (toHeight - fromHeight) * fraction;
+            return juce::Point<float>{xOf(fraction), volumeBody->scaleBottom -
+                static_cast<float>(height) * (volumeBody->scaleBottom - volumeBody->top)};
+        };
+        canvas.mouseDown(pressAt(canvas, at(0.), plain));
+        for (int drag = 1; drag <= 8; ++drag)
+            canvas.mouseDrag(dragAt(canvas, at(0.), at(drag / 8.), plain));
+        canvas.mouseUp(dragAt(canvas, at(0.), at(1.), plain));
+        root.frame();
+    };
+    const auto volumeBefore = volumePoints();
+    straightStroke(zeroHeight, 0.);
+    const auto falling = volumePoints();
+    check(falling.size() == 2 && falling[0].curve == 1 && falling[0].tension == 0.f &&
+              std::abs(falling[0].value) < .5 && falling[1].value < -100.,
+          "SC-550: a straight stroke on a Volume lane from 0 dB down to its foot is a straight segment");
+    check(root.command(AppCommands::Undo) && volumePoints() == volumeBefore,
+          "SC-550: one Undo restores the Volume envelope");
+    root.frame();
+    straightStroke(0., zeroHeight);
+    const auto rising = volumePoints();
+    check(rising.size() == 2 && rising[0].curve == 1 && rising[0].tension == 0.f && rising[0].value < -100. &&
+              std::abs(rising[1].value) < .5,
+          "SC-550: a straight stroke on a Volume lane from its foot up to 0 dB is a straight segment");
 }
 
 // SC-513: Insert Shape on a Volume lane makes the named shape on the fader's scale, the lane's own: each
@@ -49175,6 +49657,8 @@ int main(int argc, char **argv) {
     trace("automationFloorLine", [&] { automationFloorLine(commands, temp.path()); });
     trace("automationInactiveDraft", [&] { automationInactiveDraft(commands, temp.path()); });
     trace("automationFaderTransforms", [&] { automationFaderTransforms(commands, temp.path()); });
+    trace("automationShiftStretch", [&] { automationShiftStretch(commands, temp.path()); });
+    trace("automationFreehandCurve", [&] { automationFreehandCurve(commands, temp.path()); });
     trace("automationFaderShapes", [&] { automationFaderShapes(commands, temp.path()); });
     trace("automationTempoAxis", [&] { automationTempoAxis(commands, temp.path()); });
     trace("automationShapeMenu", [&] { automationShapeMenu(commands, temp.path()); });
@@ -49182,6 +49666,7 @@ int main(int argc, char **argv) {
     trace("automationRangeEdits", [&] { automationRangeEdits(commands, temp.path()); });
     trace("automationKeyboardEdits", [&] { automationKeyboardEdits(commands, temp.path()); });
     trace("reenableArrangementEnvelope", [&] { reenableArrangementEnvelope(commands, temp.path()); });
+    trace("overriddenEnvelopeDashed", [&] { overriddenEnvelopeDashed(commands, temp.path()); });
     trace("lockEnvelopes", [&] { lockEnvelopes(temp.path()); });
     trace("sendKnobs", [&] { sendKnobs(commands, temp.path()); });
     trace("mixerSendOverflow", [&] { mixerSendOverflow(commands, temp.path()); });
