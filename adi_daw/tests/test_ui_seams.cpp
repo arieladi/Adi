@@ -1926,6 +1926,42 @@ void returnsStandBeforeMain() {
           "the rows carry the index; none, or a value outside the palette, is -1");
 }
 
+void returnNamesOnOpen() {
+    section("SC-612: a saved return's name and current letter");
+    test::TempDirectory temp("ui_seams", "return-names");
+    StoreError err{};
+    const auto path = temp.path() / "p.adi";
+    auto store = test::createProjectWithReturns(path, err);
+    store.reset();
+    store = Store::open(path, err);
+    check(store != nullptr, "reopen a song with authored returns");
+    if (!store) return;
+    engine::ProjectView view;
+    ui::OpSubmitter sub(*store, view);
+    view.refresh(*store);
+    const auto named = [&view](int id, const char* title) {
+        const auto* track = view.current()->findTrack(id);
+        return track && track->name == title;
+    };
+    check(named(6, "A Reverb") && named(7, "B Delay") && !sub.nextUndo() &&
+              store->db().execAndGet("SELECT count(*) FROM tracks WHERE name IN ('A Reverb','B Delay')").getInt() == 2,
+          "opening preserves both display names and stored text without an edit");
+    const auto edit = [&sub](const char* type, Payload payload) {
+        return sub.submit(ui::track_edits_detail::op(type, std::move(payload), "Edit Return")).ok;
+    };
+    const bool deleted = edit("track.delete", {{"id", 6}});
+    check(deleted && named(7, "A Delay") && ui::sendLevelLabel(view.current()->tracks, 7) == R"(Change "A-Delay")",
+          "deleting A promotes B in the title and send");
+    check(deleted && sub.undo().ok && named(7, "B Delay"), "undo restores both letters");
+    const bool moved = edit("track.reorder", {{"id", 7}, {"index", 3}});
+    check(moved && named(7, "A Delay") && named(6, "B Reverb"), "moving B ahead of A exchanges letters");
+    check(moved && sub.undo().ok && named(6, "A Reverb"), "undo restores return order");
+    check(edit("track.rename", {{"id", 6}, {"name", "Verb"}}) && named(6, "A Verb"),
+          "an unlettered rename immediately shows the current letter");
+    check(edit("track.rename", {{"id", 6}, {"name", "A Wash"}}) && named(6, "A Wash"),
+          "typing the prefix does not double it");
+}
+
 void insertReturnTrackStandsBeforeMain() {
     section("Insert Return Track: after the returns, before Main; every index its own (manual 18.2)");
     adi::test::TempDirectory temp("ui_seams", "insert-return");
@@ -2930,6 +2966,7 @@ int main() {
     soloRules();
     undoHistoryRestores();
     recordingDefaultsRideTheBatch();
+    returnNamesOnOpen();
     insertReturnTrackStandsBeforeMain();
 
     std::printf("%s -- %d checks, %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);

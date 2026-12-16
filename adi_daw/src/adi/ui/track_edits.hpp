@@ -3,6 +3,7 @@
 #include "adi/engine/snapshot.hpp"
 #include "adi/ops.hpp"
 #include "adi/track_recording.hpp"
+#include "adi/return_name.hpp"
 #include "adi/ui/track_order.hpp"
 #include <algorithm>
 #include <cmath>
@@ -624,21 +625,10 @@ inline TrackEdit insertReturnTrack(const SnapshotTracks &tracks, std::int64_t co
         : std::find_if(order.begin(), order.end(), [](const auto *track) { return rank(*track) == 2; });
     const auto at = static_cast<std::size_t>(next - order.begin());
     auto ordinal = std::count_if(order.begin(), next, [](const auto *track) { return track->kind == "return"; });
-    std::string groupPrefix;
-    if (into != nullptr) {
-        char initial = 'G';
-        for (const char c : into->name)
-            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
-                initial = static_cast<char>(c >= 'a' ? c - 'a' + 'A' : c);
-                break;
-            }
-        groupPrefix.push_back(initial);
-    }
-    const auto letterAt = [&](std::ptrdiff_t position) {
-        return groupPrefix + static_cast<char>('A' + position % 26);
+    const auto title = [&](std::string_view name) {
+        return returnTitle(static_cast<std::size_t>(ordinal), into != nullptr, into ? std::string_view(into->name) : "", name);
     };
-    const auto letter = letterAt(ordinal);
-    Payload create = {{"id", id}, {"kind", "return"}, {"name", letter + " Return"}, {"index", static_cast<std::int64_t>(at)}};
+    Payload create = {{"id", id}, {"kind", "return"}, {"name", title("Return")}, {"index", static_cast<std::int64_t>(at)}};
     if (into != nullptr)
         create["parent"] = group;
     edit.ops.push_back(op("track.create", std::move(create), label));
@@ -647,11 +637,8 @@ inline TrackEdit insertReturnTrack(const SnapshotTracks &tracks, std::int64_t co
         if (order[i]->indexInParent != place)
             edit.ops.push_back(op("track.reorder", {{"id", order[i]->id}, {"index", place}}, label));
         if (i >= at && order[i]->kind == "return") {
-            const auto oldPrefix = letterAt(ordinal++) + " ";
-            auto title = order[i]->name;
-            if (title.starts_with(oldPrefix)) title.erase(0, oldPrefix.size());
-            edit.ops.push_back(op("track.rename", {{"id", order[i]->id},
-                {"name", letterAt(ordinal) + " " + (title.empty() ? "Return" : title)}}, label));
+            ++ordinal;
+            edit.ops.push_back(op("track.rename", {{"id", order[i]->id}, {"name", title(order[i]->name)}}, label));
         }
     }
     edit.select = id;
