@@ -1105,6 +1105,29 @@ void regionStems() {
     f.store->db().exec("UPDATE markers SET pos_ns=0,length_ns=1 WHERE id=2;");
     check(renderWav(j,{}).state==JobState::Failed,"sub-sample region rounded empty is refused");
 }
+void externalOutputExport() {
+    Fixture f;
+    const std::array mainSource{Source{}};
+    f.store->db().exec("INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,enabled)"
+                       " VALUES(40,'track',1,'hw_out',2,'main',0,1)");
+    check(offlineAdmissionError(rows::readModel(*f.store), mainSource).find("sends audio to hardware") != std::string::npos,
+          "SC-628: a legacy hardware audio route still needs real-time rendering");
+    f.store->db().exec("UPDATE routing SET enabled=0 WHERE id=40");
+    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
+    f.store->db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
+    f.store->db().exec("INSERT INTO track_outputs VALUES(1,'ext_out','ext:stereo:1')");
+    check(offlineAdmissionError(rows::readModel(*f.store), mainSource).empty() &&
+              matches(read(renderWav(f.job("external-main"), {}), 866), 137, 0),
+          "SC-628: Main can render offline and excludes Ext. Out even on the same pair");
+    auto stem = f.job("external-stem");
+    stem.source.trackId = 1;
+    check(matches(read(renderWav(stem, {}), 866), 137), "SC-628: the external track still exports directly");
+    f.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(4,'return','Echoes',4);"
+                       "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,enabled)"
+                       " VALUES(41,'track',1,'track',4,'send',0,1)");
+    check(matches(read(renderWav(f.job("external-return"), {}), 866), 137),
+          "SC-628: Main includes exactly the unity send via the return");
+}
 void returnStem() {
     Fixture f;
     std::vector<float> click(8192,0.0f);click[200]=click[201]=1.0f;
@@ -2412,7 +2435,7 @@ int main(int argc, char** argv) {
             backgroundBatchSnapshot();
         } else if (argc == 2 && std::string_view(argv[1]) == "--background-disk-only") {
             backgroundDiskAdmission();
-        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); queueStopsBeforeBatchCommit(true); registryCancelsStandaloneWavWithCallerToken(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); deferredStageKeepsOnlyFinalPcm(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); queueStopsBeforeBatchCommit(true); registryCancelsStandaloneWavWithCallerToken(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); deferredStageKeepsOnlyFinalPcm(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); externalOutputExport(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);

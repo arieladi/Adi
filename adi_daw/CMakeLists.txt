@@ -2756,6 +2756,7 @@ add_test(NAME adi_gain_stage_tests COMMAND adi_gain_stage_tests)
 
 # ADR-0071/0205: queued offline master renders, isolated and published without replacement.
 add_executable(adi_render_queue_tests tests/test_render_queue.cpp)
+target_compile_definitions(adi_render_queue_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 target_link_libraries(adi_render_queue_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_render_queue_tests COMMAND adi_render_queue_tests)
 
