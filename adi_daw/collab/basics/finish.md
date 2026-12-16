@@ -353,6 +353,16 @@ For win: `codex/df-e130` is ready at `d41d0561f` from `codex/sc-607` `2d23c9447`
 
 For win: `codex/sc-register-check` is ready at `522c685bd`.
 
+### Arrangement editing · 16 December 2026
+
+| Item | Test that failed first | Planned additions | Final +/− | Result |
+|---|---|---:|---:|---|
+| SC-185, SC-176 · `9e0b2f6e4`, `03a114340` | `clipViewClipTime`, `timeCommands` | 95 | +90/−7 | Five checks failed first. Ctrl+Shift+J, Edit and the popup crop notes on one MIDI clip by its markers, loop or an intersecting time selection. DF-E38(b) still needs a Live reading for Arrangement geometry. No audio crop, span change, rebasing or selection across loop passes. The MSVC C4456 fix renames a test local. |
+| SC-566, SC-570, SC-580 · `dbcd1376e` | `audioDrop`, `footRows` | 90 | +90/−29 | Four checks failed first. Select All spans every track and rounds the clip and automation bounds out to the grid. With no content or one breakpoint it extends the marker and preserves the status message. |
+| SC-178 · `e703035af` | `audioDrop` (temporary audio join checks) | 50 (note) | +50/−0 (note) | Both joins failed. [Stopped at Bounce](https://github.com/arieladi/Adi/blob/e703035af77bdaa87a35e063c7a15b6e1d59294d/adi_daw/docs/review/sc-178-audio-consolidate.md). Its pre-fader tap includes effects. Missing are a PreFx job source, gain compensation, Warp inheritance and a single Consolidate edit across the selected range and tracks. No renderer or product change for this item. |
+
+For win: `codex/edit-leftovers` is ready for review at `e703035af` from `ec8d76e83`. SC-178 is blocked as detailed above. GCC 14 with warnings as errors and Pd enabled passed 8/8 suites including 9,741 shell checks. [Windows MSVC /W4 /WX, macOS and Linux UI checks](https://github.com/arieladi/Adi/actions/runs/49764016646) passed at `03a114340`. The head adds only the SC-178 note.
+
 ## Arrangement automation lanes · Codex Pro builder 2 · 15 December 2026
 
 | Fault | Test that failed first | Product additions planned | Product final | Tests final | Result |
