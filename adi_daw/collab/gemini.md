@@ -4,6 +4,32 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Pre-landing review: `codex/plugin-midi-out` (`58c4f4e05`, base `ec8d76e83`; SC-316, SC-645)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Visible additions outside Live 12 / design sheets:** None (velocity-scaled orange dot column with 125 ms fall and 450 ms yellow bottom dot for CC/pitch bend/pressure match `docs/LIVE-READINGS-14-December-2026.md` §SC-645).
+- **Build & tests (Linux x86_64, GCC 13.3.0, `-DADI_WERROR=ON -DADI_WITH_PD=ON -DADI_WITH_JUCE=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`a778a8a9b`).
+  - `adi_clap_tests` (`1.09 s`), `adi_graph_tests` (`9.67 s`), `adi_vst3_key_tests` (`7.08 s`), `adi_midi_clips_tests` (`37.08 s`) all PASS (`4/4`).
+  - `adi_ui_shell_tests` **failed to compile** under GCC `-DADI_WERROR=ON` (Finding 3 below), so `midiNoteMeter` UI checks could not run.
+- **Findings (all reproduced):**
+  1. **High — SC-316: Silent-block passthrough leaks raw input notes through MIDI effects and leaves stuck notes in the downstream instrument (`adi_daw/src/adi/engine/graph.cpp:1700-1703`).**
+     - *Reproduction (`probe_midi_out`):*
+       - *Arpeggiator / delayed note effect (1-block latency):* Block 0 receives C3 NoteOn (`key 60`) and holds it (emits nothing on Block 0); Block 1 emits arpeggiated E3 NoteOn (`key 64`); Block 2 receives C3 NoteOff while emitting E3 NoteOff. The downstream instrument receives `C3_on=1, C3_off=0 (STUCK=1), E3_on=1, E3_off=1, heldNotes.any()=1` — the raw input C3 leaks on Block 0 and its NoteOff is swallowed on Block 2, leaving C3 stuck sounding indefinitely.
+       - *Velocity gate / note filter:* Block 0 receives C3 NoteOn and intentionally outputs zero notes; the downstream instrument receives `leaked=1` (expected `0`).
+     - *Cause:* `Graph::forwardEvents()` (`graph.cpp:1700-1701`) chooses `const bool generated = !u.output.events.empty(); const auto& outgoing = generated ? u.output.events : u.events;`, dynamically switching between generated output and raw input per block. Any unbypassed MIDI effect (`u.output.owner != 0 && !u.bypassForBlock`) that delays, filters, or holds notes across a block boundary leaks raw notes during silent blocks and drops their matching releases during active blocks.
+     - *Fix (~10 lines):* For active MIDI-effect/note-processor nodes (`u.output.owner != 0 && !u.bypassForBlock`), route `u.output.events` unconditionally for notes rather than falling back to raw `u.events` on empty blocks (keep raw passthrough only when bypassed or on non-note-producing nodes; only call `enableNoteOutput()` on actual MIDI-effect plug-ins if an audio effect exposes an unused note output port).
+  2. **High — SC-316: Sustain pedal (CC 64), Mod Wheel, Pitch Bend, and Channel Pressure are silently dropped in any block where a MIDI effect emits a note (`adi_daw/src/adi/engine/graph.cpp:1700-1725, 2402`, `adi_daw/src/juce/clap_host.cpp:1369-1384`, `adi_daw/src/juce/vst3_host.cpp:1066-1076`).**
+     - *Reproduction (`probe_midi_out`):* A transposing MIDI effect (C3 -> E3 in the same block) receives Sustain Pedal Up (`CC 64 = 0.0`), Pitch Bend (`0.75`), and C3 NoteOn in Block 0. Downstream instrument receives `gotE3=1, gotCC64=0, gotPitch=0` (expected `1, 1, 1`). Because `graph.cpp:2402` also acknowledges controllers on nodes with `!output.events.empty()`, the dropped CC is marked delivered even though the synth never saw it (leaving sustain pedals stuck down whenever pedal changes align with chords/notes).
+     - *Cause:* `NoteOutput` captures only `NoteOn`/`NoteOff`, yet when `generated` is true `forwardEvents` replaces the entire `u.events` stream with `u.output.events`, discarding every `Controller` and `NoteExpression` event in `u.events`.
+     - *Fix (~15–20 lines):* Forward non-note stream events (`Controller`, `NoteExpression`) from `u.events` alongside `u.output.events` in `forwardEvents` (or capture output CC/expression from CLAP/VST3 into `NoteOutput`), and do not treat `u.output.events` as having delivered controllers in `graph.cpp:2402`.
+  3. **Build break (Linux/macOS `-DADI_WERROR=ON`) — SC-645: `adi_daw/tests/test_ui_shell.cpp:34835` fails `-Werror=sign-conversion`.**
+     - *Reproduction:* `cmake --build adi_daw/build-ui --target adi_ui_shell_tests` fails with `error: conversion to 'std::vector<juce::Colour>::size_type' from 'int' may change the sign of the result [-Werror=sign-conversion]` on `column[i]`.
+     - *Fix (1 line):* Index `column[static_cast<std::size_t>(i)]` (or loop `std::size_t i`).
+- **Verified clean:** Zero audio-thread allocation in `Vst3EventList::addEvent` (`cap_` bounded) and `NoteOutput` (`outputStore` pre-allocated in `Graph::prepare`); note-only CLAP effects with `outBuses_.empty()` handled safely in both 32-bit and 64-bit `ClapDevice::process`; `SC-645` velocity dot table (`(v * dots + 63) / 127`) matches all 9 Live 12 readings (`1, 2, 3, 5, 7, 8, 10, 11, 13` at 13 dots), persistent `TrackState` across `MidiClips` rebuilds, and `armedMidiMeter` core tests pass. (Also note: `vst3_host.cpp:1070` forwards `kNoteOnEvent` with `velocity == 0.0f` as `NoteOn` rather than `NoteOff` — not reproduced.)
+
+---
+
 ## 2026-12-16 — Pre-landing review: `codex/consolidate-audio` (`e1d8f02a6`, own commits `e703035af..e1d8f02a6`; ADR-0223, SC-178, SC-532, SC-579)
 
 - **Verdict:** **LAND AFTER FIXES**
