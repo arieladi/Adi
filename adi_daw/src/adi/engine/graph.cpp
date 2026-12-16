@@ -1697,9 +1697,10 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
         // is not designed yet.
         for (std::size_t k = 0; k < s.inputs.size(); ++k) {
             const Slot& u = slots_[static_cast<std::size_t>(s.inputs[k])];
-            const bool generated = !u.output.events.empty();
-            const auto& outgoing = generated ? u.output.events : u.events;
-            if (u.node == nullptr || outgoing.empty()) continue;
+            // An empty output can mean a gate or a delayed attack. Only bypass
+            // and nodes without a note output forward the original notes.
+            const bool generated = u.output.owner && !u.bypassForBlock;
+            if (!u.node || (u.events.empty() && u.output.events.empty())) continue;
             if (u.eventFlowForBlock != EventFlow::Through) continue;   // Consume or Stop
 
             // THE SAME DELAY AS THE AUDIO BESIDE IT. The node's own latency,
@@ -1718,10 +1719,7 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
                 std::max<std::int64_t>(0, nodeLatency) +
                 (k < s.inDelays.size() ? s.inDelays[k].appliedTarget() : 0);
 
-            for (const Event& input : outgoing) {
-                if (!isNoteStream(input.type)) continue;   // addressed: stays put
-                const auto origin = generated ? nullptr : u.eventOrigins[static_cast<std::size_t>(&input-u.events.begin())];
-                Event e = input;
+            const auto forward = [&](Event e, Node* origin) {
                 // A voice started on the dry side also needs its original address when
                 // the effect comes back and begins transposing releases again.
                 if (u.output.owner && u.bypassForBlock && !e.paramId &&
@@ -1750,7 +1748,16 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
                     ++stats_.eventsDropped;
                     rejected(e);
                 }
+            };
+            // Hosted output ports capture notes only. Keep the input controller
+            // and expression stream on the same compensated edge.
+            for (const Event& input : u.events) {
+                if (!isNoteStream(input.type)) continue;
+                if (generated && (input.type == EventType::NoteOn || input.type == EventType::NoteOff)) continue;
+                forward(input, u.eventOrigins[static_cast<std::size_t>(&input - u.events.begin())]);
             }
+            if (generated)
+                for (const Event& output : u.output.events) forward(output, nullptr);
         }
     }
 }
@@ -2398,10 +2405,10 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
     // Acknowledge only after it actually reaches a note consumer or output.
     for (std::size_t i = 0; i < slots_.size(); ++i) {
         const auto& delivered = slots_[i];
-        if (!delivered.node || (static_cast<NodeId>(i) != output_ &&
-            delivered.eventFlowForBlock != EventFlow::Consume && delivered.output.events.empty())) continue;
+        const bool destination = static_cast<NodeId>(i) == output_ || delivered.eventFlowForBlock == EventFlow::Consume;
+        if (!delivered.node || (!destination && (!delivered.output.owner || delivered.bypassForBlock))) continue;
         for (const auto &e : delivered.events) {
-            if (e.type == EventType::Controller)
+            if (destination && e.type == EventType::Controller)
                 acknowledgeController(e, true);
             if (e.type == EventType::NoteOff) {
                 // Forwarding through every hop and worker processing have
