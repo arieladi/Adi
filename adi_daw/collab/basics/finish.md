@@ -527,3 +527,26 @@ For ruling — SC-294 points to DEV-19. DEV-18 covers event ownership. DEV-19 pa
 Uses the standard parameter panel. The Pd-only Auto Filter lane check now runs only when Pd is built. MIDI Monitor publishes the latest values with Freeze. Arpeggiator follows LIVE-REFERENCE’s 18 styles, grid and Hold reading. No side-by-side Live or hardware run. MSVC /W4 /WX, explicit /we4456–4459, ADI application and 19 suites passed with Pd off, including 9,609 UI shell checks. Pd on passed the Browser catalogue, MIDI effects (473), built-ins (448) and document (1,608) suites. All six validators passed.
 
 For win: `codex/sc-294` at `0181cf851` is ready for review from `a778a8a9b`. I merged `origin/codex/plugin-midi-out` at `58c4f4e05` in `af8cb867` before the first device. Land this after it.
+
+
+## Pre-landing fixes · Codex Pro builder 2 · 16 December 2026
+
+- SC-316 (a) — `testDelayedNoteEffect` and `hostedNoteOutput` caught a raw C left sounding and a filtered key reaching the instrument. An active note port now owns the notes even during a silent block.
+- SC-316 (b) — `hostedNoteOutput` and `testDelayedNoteEffect` reproduced dropped pedal, wheel, pitch and pressure data and an early acknowledgement. Only the instrument or output acknowledges delivery, after latency compensation.
+- SC-645 (c) — `midiNoteMeter` in `test_ui_shell.cpp` failed GCC sign conversion. The column index now uses the vector’s size type.
+
+For win: `codex/plugin-midi-out` is ready at `3d97e4ffd`. Six suites passed, including 9,605 UI shell checks.
+
+- SC-294 (a) — `nativeRouting` found no raw release leak on any of the eleven native effects. No extra silent-block fix.
+- SC-294 (b) — `nativeRouting` caught duplicate messages on all eleven after the merge. Native processors already emit controllers and expression, so only hosted processors need the input messages forwarded.
+
+For win: `codex/sc-294` is ready at `9c3b98acc`. Merged `codex/plugin-midi-out` at `3d97e4ffd` in `443885704`. Land after it. Seven suites passed, including 506 native checks and 9,609 UI shell checks.
+
+- SC-196 (1) — `fadeAcrossEdge` checks clamping with and without a neighbour and prevents zero handles opening joins.
+- SC-196 (2) — `threeClipJoin` checks the full 480-frame second overlap and rendered level with and without head audio on clip C. The existing 0.22% bound allows a single ramp step.
+- SC-543 (3) — `tempoEnvelope` checks nanosecond lane points through both a doubling and a halving of the performed tempo.
+- SC-196 (4) — `existingFadeJoin` and `steadyToneJoin` failed GCC sign conversion. Both use unsigned sample indexes.
+
+For win: `codex/crossfade-join` is ready at `60c13c4db`. Land after `codex/sc-midi-envelopes`, which is unchanged. Six suites passed, including 9,603 UI shell checks.
+
+Windows builds and suites used MSVC /W4 /WX with explicit /we4456–4459 checks on the edits. Ubuntu GCC 15 compiled the changed translation units with -Wsign-conversion -Werror. No side-by-side Live session. No PR or main merge.
