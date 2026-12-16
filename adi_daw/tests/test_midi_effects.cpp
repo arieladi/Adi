@@ -153,6 +153,39 @@ void lifetime(const char* slug) {
     check(!f.instrument.heldNotes().any() && f.instrument.count && out.type == EventType::NoteOff &&
           out.noteId == held, "release after removing the processor");
 }
+void chainBypass() {
+    auto pitchDevice = load("pitch"), chordDevice = load("chord");
+    if (!pitchDevice || !chordDevice) return;
+    DeviceNode first(*pitchDevice), second(*chordDevice);
+    Instrument instrument;
+    Graph graph;
+    const auto a = graph.addNode(first), b = graph.addNode(second), c = graph.addNode(instrument);
+    graph.connect(a, b);
+    graph.connect(b, c);
+    graph.setOutput(c);
+    graph.prepare(48000, 128);
+    AudioIo io;
+    io.frames = 128;
+    const auto play = [&] {
+        instrument.count = 0;
+        audio::CallbackScope callback;
+        graph.process(io);
+    };
+    second.setBypassed(true);
+    graph.pushInputEvent(a, note(EventType::NoteOn, 5));
+    play();
+    check(instrument.heldNotes().any(), "first effect sounds through a bypassed second effect");
+    second.setBypassed(false);
+    graph.pushInputEvent(a, note(EventType::NoteOff, 7));
+    play();
+    check(!instrument.heldNotes().any(), "enabling a second effect cannot swallow an upstream release");
+    second.setBypassed(true);
+    graph.pushInputEvent(a, note(EventType::NoteOn, 5, 64, 2));
+    play();
+    first.setBypassed(true);
+    play();
+    check(!instrument.heldNotes().any(), "a bypassed effect still carries upstream retirement");
+}
 void fullInstrument() {
     auto d = load("pitch");
     if (!d) return;
@@ -519,6 +552,7 @@ void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++alloca
 int main() {
     pitch();
     fullInstrument();
+    chainBypass();
     lifetime("pitch");
     scaleMap();
     lifetime("scale");

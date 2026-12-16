@@ -1729,7 +1729,7 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
                 Event e = input;
                 // A voice started on the dry side also needs its original address when
                 // the effect comes back and begins transposing releases again.
-                if (u.output.owner && u.bypassForBlock && !e.paramId &&
+                if (u.output.owner && u.bypassForBlock && (!e.paramId || u.node->transformsNotes_) &&
                     (e.type == EventType::NoteOn || e.type == EventType::NoteOff))
                     e.paramId = u.output.owner | 0x80000000u;
                 const bool ownedOff = e.type == EventType::NoteOff && e.paramId && !s.producers.empty();
@@ -1881,12 +1881,10 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
     // once, and came back for a moment when the off woke it. Held notes keep
     // it running and keep re-arming its tail, so the tail is counted from the
     // last release -- where a release tail actually starts.
-    // A downstream transform owns its input, too. If the preceding effect leaves
-    // the chain, its synthetic off must travel through this mapping.
-    if (bypass && s.node->transformsNotes_ && s.node->heldNotes().any())
-        s.node->heldNotes().clear();
+    // Even on bypass a native transform owns the dry route. Retain the
+    // upstream identities here so retirement can still send their offs.
     if (hasEvents) s.node->heldNotes().take(s.events, s.eventFlowForBlock == EventFlow::Consume ||
-                                                      (s.node->transformsNotes_ && !bypass));
+                                                      s.node->transformsNotes_);
     const bool holding = s.node->heldNotes().any();
 
     const bool measuredTail = s.measuredTail && !bypass;
