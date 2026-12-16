@@ -765,6 +765,7 @@ class AdiRootComponent final : public juce::Component,
     // available while that lane is overridden, as Live's.
     void addReenableAutomation(juce::PopupMenu &menu, const engine::AutomationLaneNode *lane);
     void addAutomationDeleteItem(juce::PopupMenu &, const AutomationTarget &);
+    std::vector<std::int64_t> trackAutomationLanes(std::int64_t track);
     void addTrackAutomationDeleteItem(juce::PopupMenu &, std::int64_t track);
     void addDeviceAutomationDeleteItem(juce::PopupMenu &, std::int64_t device);
     std::function<bool()> automationArmed;
@@ -1299,7 +1300,6 @@ class AdiRootComponent final : public juce::Component,
     bool restoreHistory(const std::function<History::Result()> &, const std::function<bool()> &reload);
     clip_edit::MidiConsolidation prepareMidiConsolidation() const;
     std::int64_t referenceTrack(const SnapshotReader &) const noexcept;
-    std::vector<std::int64_t> trackAutomationLanes(std::int64_t track);
     bool deleteAutomationLanes(const std::vector<std::int64_t> &, const char *label);
     friend class AppCommands;
     enum class TrackRenderAction { Freeze, Unfreeze, BounceToNewTrack, BounceInPlace };
