@@ -4548,6 +4548,7 @@ juce::PopupMenu ArrangementView::contextMenuItems(bool header, const engine::Aut
                         addActive(Command::CreateFade);
                 }
             }
+            addActive(Command::CropClip);
             addActive(Command::ConsolidateMidi);
             addActive(Command::LoopSelection);
             addActive(Command::ReverseAudio);

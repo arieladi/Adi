@@ -10381,10 +10381,11 @@ void timeCommands(AppCommands &commands, const std::filesystem::path &dir) {
     }
     juce::StringArray inapplicable;
     for (juce::PopupMenu::MenuItemIterator it(clipMenu); it.next();)
-        for (const auto *word : {"Crop", "Consolidate", "Fade"})
+        for (const auto *word : {"Consolidate", "Fade"})
             if (it.getItem().text.containsIgnoreCase(word))
                 inapplicable.add(it.getItem().text);
-    check(inapplicable.isEmpty(), "SC-176: a MIDI clip's menu omits Crop, Consolidate and audio fades");
+    check(enabled(clipMenu, "Crop Clip"), "SC-176: the selected MIDI clip offers Crop Clip");
+    check(inapplicable.isEmpty(), "SC-176: one MIDI clip omits Consolidate and audio fades");
     check(invoke(clipMenu, "Deactivate"), "SC-176: choose Deactivate from the clip's menu");
     root.frame();
     const auto &midi = root.reader().findTrack(2)->clips;
@@ -17463,6 +17464,34 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
     auto &canvas = root.arrangement.canvas;
     auto &panel = root.clipView;
     auto &ed = panel.notes;
+    // SC-185. No Clip View or note focus. The clip starts a bar into the song.
+    root.selectClip(11);
+    check(submitter.submit(op("clip.setEndMarker", {{"id", 11}, {"ticks", 5 * beat + beat / 2}}, "Set Clip End")).ok,
+          "SC-185: place End inside F3");
+    root.frame();
+    juce::ApplicationCommandInfo cropInfo(AppCommands::CropClip);
+    commands.getCommandInfo(AppCommands::CropClip, cropInfo);
+    check((cropInfo.flags & juce::ApplicationCommandInfo::isDisabled) == 0 && cropInfo.shortName == "Crop Clip",
+          "SC-185: Edit offers Crop Clip for the selected Arrangement clip");
+    const bool cropped = root.command(AppCommands::CropClip);
+    const auto kept = engine::readClipDetails(*store, 11);
+    check(cropped && kept.clip && kept.clip->notes.size() == 4 && kept.clip->notes.back().durationTicks == beat &&
+              submitter.nextUndo()->label == "Crop Clip" && root.command(AppCommands::Undo),
+          "SC-185: Crop uses the unlooped markers, keeps the crossing note whole and undoes once");
+    check(root.command(AppCommands::Undo), "SC-185: restore the original End");
+    root.frame();
+    auto &range = geo.selection;
+    range.track = 1;
+    range.clip = 0;
+    range.start = bar + 6 * beat;
+    range.end = bar + beat;
+    range.marked = true;
+    const bool timed = root.keyPressed(juce::KeyPress('j', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0));
+    const auto inside = engine::readClipDetails(*store, 11);
+    check(timed && inside.clip && inside.clip->notes.size() == 3 && inside.clip->notes.front().startTicks == beat &&
+              inside.clip->notes.back().startTicks == 5 * beat && root.command(AppCommands::Undo),
+          "SC-185: Ctrl+Shift+J uses the reversed Arrangement time selection in the clip's own beats");
+    root.frame();
     canvas.mouseDoubleClick(pressAt(canvas, {static_cast<float>(geo.x(bar)) + 20.f, static_cast<float>(laneTop(root, 1) + 30)}));
     root.frame();
     check(panel.details() != nullptr && panel.details()->notes.size() == 5, "the clip is open in the Note Editor");
@@ -18043,9 +18072,9 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         ed.select({2});
         // With the keyboard elsewhere.
         check(!root.noteEditorHasContext() && root.noteEditorShown() && !active(C::InvertSelection) && active(C::Quantize) && active(C::QuantizeSettings) &&
-                  !active(C::CropClip) && !root.command(C::InvertSelection) && !root.command(C::CropClip) && ed.selected() == std::vector<std::uint64_t>{2} &&
+                  active(C::CropClip) && !root.command(C::InvertSelection) && ed.selected() == std::vector<std::uint64_t>{2} &&
                   info(C::Split).shortName == "Split",
-              "Arrangement offers quantizing a selected MIDI clip while note-only commands still need the editor");
+              "Arrangement offers Quantize and Crop Clip while Invert Selection still needs the editor");
         const bool wasFolded = ed.folded(), wasHighlit = ed.highlightScale, wasDrawing = ed.drawMode();
         check(active(C::FoldToNotes) && ticked(C::FoldToNotes) == wasFolded && root.command(C::FoldToNotes) && ed.folded() != wasFolded &&
                   ticked(C::FoldToNotes) != wasFolded && root.command(C::FoldToNotes) && ed.folded() == wasFolded,

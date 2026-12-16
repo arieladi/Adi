@@ -672,6 +672,41 @@ int noteEditorItem(int id, const NoteEditor &notes) {
         return 0;
     }
 }
+// ED-04 is per clip. Only the Note Editor's MIDI crop is defined so far (DF-E38).
+struct ArrangementCrop {
+    std::int64_t clip = 0;
+    std::optional<std::pair<std::int64_t, std::int64_t>> range;
+};
+ArrangementCrop arrangementCrop(AdiRootComponent &root) {
+    const auto &lanes = root.arrangement;
+    const auto &sel = lanes.geometry.selection;
+    if (!lanes.isVisible() || lanes.canvas.hasAutomationSelection() || root.editStore().readOnly() ||
+        !sel.pickedClips.empty() || !sel.picked.empty() || (sel.toTrack && sel.toTrack != sel.track))
+        return {};
+    const auto snapshot = root.current();
+    const auto *track = snapshot ? snapshot->findTrack(sel.track) : nullptr;
+    if (!track || !isMidiTrack(*track) || !lanes.geometry.shown(sel.track))
+        return {};
+    ArrangementCrop result;
+    const auto [start, end] = std::minmax(sel.start, sel.end);
+    for (const auto &clip : track->clips) {
+        if (sel.clip) {
+            if (clip->id == sel.clip && !clip->audio)
+                return {clip->id, std::nullopt};
+            continue;
+        }
+        const auto from = std::max(start, clip->posTicks);
+        const auto to = std::min(end, clip->posTicks + clip->lengthTicks);
+        if (to <= from)
+            continue;
+        // A repeated pass cannot be mapped to a single linear source interval.
+        if (result.clip || clip->audio || (clip->loopEnabled && clip->loopLengthTicks &&
+            clip->contentOffsetTicks + (to - clip->posTicks) > clip->loopStartTicks + *clip->loopLengthTicks))
+            return {};
+        result = {clip->id, std::pair{from, to}};
+    }
+    return result;
+}
 } // namespace
 void AppCommands::getAllCommands(juce::Array<juce::CommandID> &ids) {
     for (int id = PlayStop; id <= LastId; ++id)
@@ -1308,7 +1343,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     // The Note Editor's own (manual 10.5.2, 10.5.8, 10.7.1): Invert Selection on Ctrl/Cmd+Shift+A,
     // Quantize on Ctrl/Cmd+U and its settings on Ctrl/Cmd+Shift+U, Crop Clip on Ctrl/Cmd+Shift+J.
-    // The editor supplies the note context below. Quantize can also use a selected Arrangement clip.
+    // The editor supplies the note context below. Quantize and Crop also work in the Arrangement.
     case InvertSelection:
         info.addDefaultKeypress('a', cmd | shift);
         info.setActive(false);
@@ -1328,7 +1363,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     }
     case CropClip:
         info.addDefaultKeypress('j', cmd | shift);
-        info.setActive(false);
+        info.setActive(active_ && arrangementCrop(*active_).clip != 0);
         break;
     case FitToTimeRange: // manual 10.5.5: the editor's, in the Edit menu too
         info.addDefaultKeypress('j', cmd | alt);
@@ -7634,8 +7669,26 @@ bool AdiRootComponent::command(int id) {
         toggleClipViewFull();
         return true;
     }
+    if (id == AppCommands::CropClip) {
+        const auto target = arrangementCrop(*this);
+        if (!target.clip)
+            return false;
+        const auto read = engine::readClipDetails(editStore(), target.clip);
+        if (!read.clip)
+            return fail(read.error);
+        const auto &clip = *read.clip;
+        const auto window = ClipWindow::of(clip);
+        const auto from = target.range ? window.toSource(target.range->first)
+                                       : clip.loopEnabled ? clip.loopStartTicks : clip.startMarkerTicks;
+        const auto to = target.range ? window.toSource(target.range->second)
+                                     : clip.loopEnabled ? clip.loopStartTicks + loopLengthOf(clip) : endMarkerOf(clip);
+        auto edit = cropNotes(clip, from, to, target.range || clip.loopEnabled);
+        if (!edit.refusal.empty())
+            return fail(std::move(edit.refusal));
+        return submitEdits(withOverlaps(clip, std::move(edit)).ops);
+    }
     // The editor's own Edit commands outside it: nothing to act on.
-    if ((id >= AppCommands::InvertSelection && id <= AppCommands::CropClip) || id == AppCommands::FitToTimeRange)
+    if ((id >= AppCommands::InvertSelection && id < AppCommands::CropClip) || id == AppCommands::FitToTimeRange)
         return false;
     // The application's own: files and Settings.
     // In a window of its own, the Mix View is the application's to open and close (its floating
