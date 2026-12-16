@@ -22877,7 +22877,7 @@ where they differ, this entry wins. Nothing is built by this entry.
    back brings the triplet choice back. (b) Undo in an older build of a step that changed only the
    triplet part changes nothing in the file. (c) An older build reads a stored "1/8T" default in Settings
    as 1/16, and skips it in a Settings preset, reporting it. (d) Added by this entry: an older build can
-   never make a triplet track straight; only deleting the track clears it. The proposal's limit "off,
+   never make a triplet track straight; only deleting the track clears it. *[16 December: reworded by ADR-0290 d5.]* The proposal's limit "off,
    then on, keeps 1/8T" is dropped: it is the documented retain rule of `track.setRecordQuantize`, not a
    degrade.
 
@@ -23057,3 +23057,45 @@ This is the lead's reading, and the director may strike it later, as he could st
 | SC-557 | its keeping of the upper right is struck (d3) |
 | `collab/README.md` | ADR 0289 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0290 |
+
+## ADR-0290 — Record Quantization with triplets, as built: the staged menu hides what does nothing, Settings speaks the menu's words, and the fourth limit of the degrade is reworded — `DECIDED` (2026-12-16) — **THE LEAD'S ANSWERS OF 15 DECEMBER TO THE BUILDER'S SIX POINTS ON SC-562, HIS TO STRIKE; REWORDS ADR-0286 d8(d); ADR-0286 d1 TO d7 STAND**
+
+**What this records.** The seat that built SC-562 raised six points while it built ADR-0286. The lead
+answered them on 15 December in that seat's prompt. The branch was built to the answers, reviewed, and
+is on main with #915, switched off. This entry puts the answers in the record. Nothing is built by it.
+
+### Decisions
+
+1. **While the format step is staged, the four triplet choices are hidden in the Rec-Q menu,** as the
+   staged routing choices are. Nothing is offered that does nothing.
+2. **A triplet default in a song without the table gives the straight base:** 1/8 for the 1/8 choices,
+   1/16 for the 1/16 ones, as ADR-0286 d7 degrades.
+3. **The Settings chooser shows the Rec-Q menu's words** (the nine names of ADR-0286 d3), never the
+   stored tokens. While the step is staged it lists only the five straight choices, for the reason of
+   d1. The key `record.quantize` still accepts the nine values.
+4. **A loop pass's Rec-Q stays inside the pass's own Undo step,** as it was before SC-562.
+5. **ADR-0286 d8(d) is reworded.** It said that an older build can never make a triplet track straight
+   and that only deleting the track clears it. The builder showed a second way. The limit now reads:
+   "An older build cannot make a triplet track straight with Rec-Q or with the op. The triplet part
+   goes only with the track's options row: when the track is deleted, or when an older build undoes the
+   step that first created that row." The format note carries these words.
+6. **The switch-on is not built and waits (DF-E136).** The code is on main, switched off. Its format
+   step is staged under 1.32 (ADR-0286 d6), and the next free step, 1.25, is Session View's (ADR-0272
+   d8, ADR-0278 d9).
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d5 | SC-562 on main (#915), switched off |
+| d6 | DF-E136 in `docs/DEFERRED.md` |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0286 d8(d) | reworded (d5) |
+| ADR-0286 d6 | stands; the switch-on waits (d6) |
+| SC-562 | built and switched off on main (#915); the switch-on is DF-E136 |
+| `collab/README.md` | ADR 0290 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0291; DF-E132 to DF-E136 used |

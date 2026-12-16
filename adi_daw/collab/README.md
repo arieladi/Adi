@@ -376,6 +376,7 @@ subject, say so in your log instead of writing it twice.
 | 0287 | win | `win/rulings-14-December-2026` | Utility's Channel Mode order (SC-607): Left, Stereo, Right, Swap; the greyed controls; a parameter version and an essential marker | used |
 | 0288 | win | `win/rulings-14-December-2026` | a track sent to Ext. Out (SC-628): kept and silent when its channels are missing, sends live, left out of Main's export, Configure... opens Settings > Audio, folded into 1.31 | used |
 | 0289 | win | `win/rulings-14-December-2026` | the red automation mark goes where Live draws it (SC-557 against SC-554, 558, 656, 663), the lead's reading | used |
+| 0290 | win | `win/records-16-December-2026` | Record Quantization with triplets as built (SC-562): the staged menu, the Settings chooser's words, the fourth limit of the degrade reworded | used |
 
 `tools/validate_schema.py` check 8 enforces it: a number that exists in
 `DECISIONS.md` while its row still says `reserved` is a row someone forgot, a
