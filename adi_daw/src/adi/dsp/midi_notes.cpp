@@ -14,9 +14,10 @@
 namespace adi::device {
 namespace {
 using namespace engine;
-enum class Kind { Random, Scale, Pitch };
+enum class Kind { Velocity, Random, Scale, Pitch };
 struct Definition { Kind kind; const char* slug; const char* name; };
 constexpr Definition definitions[]{
+    {Kind::Velocity, "velocity", "Velocity"},
     {Kind::Random, "random", "Random"},
     {Kind::Scale, "scale", "Scale"},
     {Kind::Pitch, "pitch", "Pitch"},
@@ -42,6 +43,17 @@ public:
             add("Sign", 0, 2, 0, true, {"Add", "Sub", "Bi"});
             add("Mode", 0, 1, 0, true, {"Rnd", "Alt"});
             break;
+        case Kind::Velocity:
+            add("Operation", 0, 2, 0, true, {"Note On", "Note Off", "Both"});
+            add("Mode", 0, 2, 0, true, {"Clip", "Gate", "Fixed"});
+            add("Lowest", 0, 1, 0);
+            add("Range", 0, 1, 1);
+            add("Out Low", 0, 1, 0);
+            add("Out Hi", 0, 1, 1);
+            add("Drive", -1, 1, 0);
+            add("Compand", -1, 1, 0);
+            add("Random", 0, 1, 0);
+            break;
         case Kind::Pitch:
             add("Pitch", -128, 128, 0, true);
             add("Lowest", 0, 127, 0, true);
@@ -49,7 +61,7 @@ public:
             add("Mode", 0, 2, 0, true, {"Block", "Fold", "Limit"});
             break;
         }
-        if (kind_ == Kind::Random) {
+        if (kind_ == Kind::Velocity || kind_ == Kind::Random) {
             keep_ = specs_.size();
             add("Keep", 0, 1, 0, true);
             rng_ = std::random_device{}();
@@ -122,6 +134,17 @@ private:
         x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
         x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
         rng_ = static_cast<std::uint32_t>(x ^ (x >> 31));
+    }
+    double velocity(double v) noexcept {
+        const double lo = value(2), hi = std::min(1., lo + value(3));
+        const int mode = static_cast<int>(value(1));
+        if (mode == 1 && (v < lo || v > hi)) return -1;
+        double x = mode == 2 ? 1. : (hi > lo ? std::clamp((v - lo) / (hi - lo), 0., 1.) : 1.);
+        x = std::pow(x, std::exp2(-2 * value(6)));
+        const double centered = 2 * x - 1;
+        x = .5 + .5 * std::copysign(std::pow(std::abs(centered), std::exp2(-2 * value(7))), centered);
+        x = std::clamp(x + (random() * 2 - 1) * value(8), 0., 1.);
+        return std::clamp(value(4) + x * (value(5) - value(4)), 0., 1.);
     }
     double random() noexcept {
         rng_ = rng_ * 1664525u + 1013904223u;
@@ -261,6 +284,10 @@ void MidiNotes::attack(const Event& e, Voice& v) noexcept {
         append(transpose(key, offset), e.value);
         break;
     }
+    case Kind::Velocity: {
+        append(key, value(0) == 1 ? e.value : velocity(e.value));
+        break;
+    }
     case Kind::Pitch: {
         key = transpose(key, static_cast<int>(value(0)));
         const int lo = static_cast<int>(value(1)),
@@ -308,6 +335,7 @@ void MidiNotes::handle(const Event& e) noexcept {
             auto mapped = e;
             mapped.noteId = voice.output[i].noteId;
             if (e.type == EventType::NoteOff) {
+                if (kind_ == Kind::Velocity && value(0) != 0) mapped.value = std::max(0., velocity(e.value));
                 mapped.dim = voice.output[i].dim;
                 mapped.paramId = out_->owner;
             }

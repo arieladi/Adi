@@ -226,6 +226,22 @@ void randomReplay() {
     const auto unkept = pass();
     check(pass() != unkept, "random varies across passes by default");
 }
+void velocityRange() {
+    auto d = load("velocity");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Out Low", .2);
+    set(*d, "Out Hi", .8);
+    f.play({note(EventType::NoteOn, 0)});
+    check(f.instrument.count == 1 && f.instrument.received[0].value == .5, "velocity normalized range");
+    set(*d, "Mode", 1);
+    set(*d, "Lowest", .7);
+    f.play({note(EventType::NoteOn, 0, 62, 2), note(EventType::NoteOff, 1, 62, 2)});
+    check(!f.instrument.count, "velocity gate suppresses both ends");
+    set(*d, "Mode", 2);
+    f.play({note(EventType::NoteOn, 22, 64, 3, .1)});
+    check(f.instrument.received[0].value == .8 && f.instrument.received[0].frame == 22, "fixed velocity");
+}
 } // namespace
 void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
 int main() {
@@ -235,6 +251,8 @@ int main() {
     lifetime("scale");
     randomReplay();
     lifetime("random");
+    velocityRange();
+    lifetime("velocity");
     check(!allocations, "MIDI effects allocate nothing on the audio thread");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
