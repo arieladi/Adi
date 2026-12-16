@@ -9,6 +9,7 @@
 #include "ui_value_entry.hpp"
 #include "adi/engine/midi_clips.hpp"
 #include "adi/engine/mixer.hpp"
+#include "adi/engine/graph.hpp"
 #include "adi/ui/automation_mode.hpp"
 #include "adi/ui/automation_override.hpp"
 #include "adi/ui/cue_edits.hpp"
@@ -780,6 +781,7 @@ void MixerStrip::resized() {
         const auto sections = panel_.columnSections(getHeight());
         io_ = sections.inOut;
         delay_ = sections.trackDelay;
+        impact_ = sections.impact;
         shown_ = sections.sends;
         layoutMonitor();
         // Live's figure: the box across the strip, the "ms" box at its right edge.
@@ -958,6 +960,17 @@ void MixerStrip::paint(juce::Graphics &g) {
                 g.setColour(look::text.withAlpha(sendOn_[i] != 0 ? 1.f : .45f));
                 g.drawText(i < letters_.size() ? letters_[i] : juce::String(), b.getX(), b.getBottom() - 9,
                            b.getWidth(), 12, juce::Justification::centred);
+            }
+        }
+        if (impact_ > 0) {
+            const int top = getHeight() - impact_;
+            g.setColour(look::separator);
+            g.fillRect(0, top, w, 2);
+            const auto at = panel_.impactByTrack_.find(track_);
+            const int lit = at == panel_.impactByTrack_.end() ? 0 : at->second.lit;
+            for (int i = 0; i < 6; ++i) {
+                g.setColour(i < lit ? look::accent : look::display);
+                g.fillRect((w - 70) / 2 + 12 * i, top + 7, 10, 4);
             }
         }
         if (delay_ > 0) {
@@ -2519,6 +2532,10 @@ MixerPanel::ColumnSections MixerPanel::columnSections(int height) const noexcept
     // The strips share one geometry. Give In/Out and Track Delay their room first, then fit as
     // many send slots as possible while leaving the fader and meter their space.
     int room = height - MixerStrip::kMixerTop - MixerStrip::kMixerRoom;
+    if (state.performanceImpact && room >= MixerStrip::kImpactHeight) {
+        sections.impact = MixerStrip::kImpactHeight;
+        room -= sections.impact;
+    }
     if (state.mixerInOut && room >= MixerStrip::kInOutHeight) {
         sections.inOut = MixerStrip::kInOutHeight;
         room -= sections.inOut;
@@ -2750,6 +2767,45 @@ void MixerPanel::resetPeakLevels() {
         strip->peakHold.repaint();
     }
 }
+void MixerPanel::setProcessingTime(const engine::TrackProcessingBlock *reading) {
+    if (!reading) {
+        if (!impactByTrack_.empty()) {
+            impactByTrack_.clear();
+            lastFrames_ = lastBlock_ = 0;
+            repaint();
+        }
+        return;
+    }
+    if (!reading->frames || reading->block == lastBlock_)
+        return;
+    // Count all callbacks between repaints. A new graph starts its own totals.
+    const bool reset = !lastBlock_ || reading->totalFrames <= lastFrames_ ||
+                       reading->block < lastBlock_ || reading->tracks.size() != impactByTrack_.size();
+    if (reset)
+        impactByTrack_.clear();
+    const auto frames = reset ? reading->frames : reading->totalFrames - lastFrames_;
+    double sum = 0;
+    for (const auto &track : reading->tracks) {
+        auto &impact = impactByTrack_[track.track];
+        const auto ns = reset || track.totalNanoseconds < impact.total ? track.nanoseconds
+                                                                      : track.totalNanoseconds - impact.total;
+        const auto fraction = static_cast<double>(ns) * reading->sampleRate / (1.e9 * static_cast<double>(frames));
+        impact.average = reset ? fraction : impact.average + .2 * (fraction - impact.average);
+        impact.total = track.totalNanoseconds;
+        sum += impact.average;
+    }
+    lastBlock_ = reading->block;
+    lastFrames_ = reading->totalFrames;
+    // Manual 18.9 gives relative impact. Use six equal shares of the Set's measured work.
+    for (const auto &track : reading->tracks) {
+        auto &impact = impactByTrack_[track.track];
+        impact.lit = sum > 0 ? static_cast<int>(std::round(6. * impact.average / sum)) : 0;
+    }
+    for (const auto &strip : strips_)
+        if (strip->isVisible())
+            strip->repaint(0, strip->getHeight() - MixerStrip::kImpactHeight, strip->getWidth(), MixerStrip::kImpactHeight);
+}
+
 void MixerPanel::frame(bool changed) noexcept {
     if (changed) {
         // A deleted track's Peak Level goes with it, so an id used again starts at -Inf.

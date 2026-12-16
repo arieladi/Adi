@@ -124,6 +124,7 @@ class LiveMidiProcessor final : public engine::BlockProcessor {
         if (document_) {
             document_->session().resetMidiInput();
             document_->prepare(sampleRate, maxFrames);
+            document_->session().graph().setTrackTimingEnabled(true);
         }
     }
     void process(const engine::AudioIo &io) noexcept override {
@@ -5358,6 +5359,12 @@ class AdiApplication final : public juce::JUCEApplication,
                              !root_->devices.validExpected(hotSwap_->expected)))
                 leaveHotSwap();
             root_->transport.setCpuLoad(live_ ? live_->cpuLoad() : std::nullopt, !noAudio_ && !audioEngineOff_);
+            if (live_ && !audioEngineOff_ && root_->state().performanceImpact && root_->state().mixerView) {
+                if (const auto timing = document_->session().graph().trackProcessingTime())
+                    root_->mixerView.setProcessingTime(&*timing);
+            } else {
+                root_->mixerView.setProcessingTime(nullptr);
+            }
             const auto states = document_->recordStates();
             root_->setRecordStates(states);
             refreshRecordingPreview();

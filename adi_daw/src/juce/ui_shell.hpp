@@ -229,7 +229,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         PlaySelection,
         ShowTakeLanes,
         InsertTakeLane,
-        LastId = InsertTakeLane
+        TogglePerformanceImpact,
+        LastId = TogglePerformanceImpact
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
