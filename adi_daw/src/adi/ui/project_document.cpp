@@ -2028,7 +2028,13 @@ bool ProjectDocument::consolidateAudio(const clip_edit::RangeSelection &range) {
     return !range.tracks.empty() && startTrackRender(TrackRenderKind::Consolidate, range.tracks.front(), range);
 }
 
-bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track, clip_edit::RangeSelection range) {
+bool ProjectDocument::bounceSelection(const clip_edit::RangeSelection &range, std::vector<std::int64_t> picked) {
+    return !range.tracks.empty() &&
+           startTrackRender(TrackRenderKind::BounceToNew, range.tracks.front(), range, std::move(picked));
+}
+
+bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track, clip_edit::RangeSelection range,
+                                       std::vector<std::int64_t> picked) {
     if (refuseDuringExport()) return false;
     try {
         if (trackRender_)
@@ -2119,14 +2125,15 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
                 inPlace.documentGeneration = work->generation;
                 inPlace.replaceDevices = true;
             }
-            if (kind != TrackRenderKind::Consolidate)
+            if (range.tracks.empty())
                 pinned = render::PinnedProject::capture(*store_);
             read.commit();
         }
         const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
                              std::chrono::system_clock::now().time_since_epoch()).count();
         std::packaged_task<TrackRenderWork::Result(std::stop_token)> prepare(
-            [kind, range = std::move(range), rate = engineRate_, path = std::move(job.project), head = work->head, host = work->host, lease = work->lease,
+            [kind, range = std::move(range), picked = std::move(picked), rate = engineRate_,
+             path = std::move(job.project), head = work->head, host = work->host, lease = work->lease,
              pinned = std::move(pinned), post = postTrackRenderHost_,
              loader = renderLoader_, freezeSpec = std::move(freezeSpec), newTrack = std::move(newTrack),
              inPlace = std::move(inPlace), mediaId, now](std::stop_token stop) mutable -> TrackRenderWork::Result {
@@ -2163,6 +2170,9 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
                         return capture.error();
                     return freeze::prepareFreeze(*reader, std::move(capture), generation, mediaId, now);
                 }
+                if (kind == TrackRenderKind::BounceToNew && !range.tracks.empty())
+                    return clip_edit::prepareBounceSelection(*reader, newTrack, range, picked, std::move(loader),
+                                                             std::move(control));
                 if (kind == TrackRenderKind::BounceToNew)
                     return clip_edit::prepareBounceToNewTrack(*reader, newTrack, std::move(loader), std::move(control));
                 return clip_edit::prepareBounceInPlace(*reader, inPlace, std::move(loader), std::move(control));

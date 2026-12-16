@@ -478,6 +478,8 @@ const StableEntry *stableEntry(int id) noexcept {
         {"transport.play-selection", "Transport"}, // PlaySelection
         {"arrangement.show-take-lanes", "Arrangement"}, // ShowTakeLanes
         {"create.insert-take-lane", "Create"}, // InsertTakeLane
+        {"edit.freeze-track", "Edit"},
+        {"edit.bounce-to-new-track", "Edit"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -778,7 +780,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Toggle Blue Collection", "Toggle Purple Collection", "Toggle Gray Collection",
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
-                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane"};
+                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
+                                  "Freeze Track", "Bounce to New Track"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -814,9 +817,23 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case PlayStop:
         info.addDefaultKeypress(juce::KeyPress::spaceKey, 0);
         break;
+    case FreezeTrack: {
+        using Action = AdiRootComponent::TrackRenderAction;
+        const auto *track = active_ ? active_->reader().findTrack(active_->arrangement.geometry.selection.track) : nullptr;
+        const auto action = track && track->frozen ? Action::Unfreeze : Action::Freeze;
+        if (action == Action::Unfreeze)
+            info.setInfo("Unfreeze Track", "Unfreeze Track", category(id), 0);
+        info.addDefaultKeypress('f', cmd | alt | shift);
+        info.setActive(track && active_->canRenderTrack(action, *track));
+        break;
+    }
+    case BounceToNewTrack:
+        info.addDefaultKeypress('b', cmd);
+        info.setActive(active_ && active_->renderSelection(true).has_value());
+        break;
     case ConsolidateMidi:
         info.addDefaultKeypress('j', cmd);
-        info.setActive(active_ != nullptr && (active_->audioConsolidationRange() || active_->canConsolidateMidi()));
+        info.setActive(active_ != nullptr && (active_->renderSelection(false) || active_->canConsolidateMidi()));
         break;
     case BrowserBack:
         info.addDefaultKeypress('[', cmd);
@@ -3725,13 +3742,13 @@ clip_edit::MidiConsolidation AdiRootComponent::prepareMidiConsolidation() const 
     const edit_plan::Options options{editRate(), edit_plan::capturePolicy(commands_.settings())};
     return clip_edit::prepareMidiConsolidation(submitter_.store(), {std::move(tracks), {0, begin}, {0, end}}, picked, options);
 }
-std::optional<clip_edit::RangeSelection> AdiRootComponent::audioConsolidationRange() const {
+std::optional<clip_edit::RangeSelection> AdiRootComponent::renderSelection(bool bounce) const {
     const auto current = view_.current();
     const auto &geo = arrangement.geometry;
     const auto &sel = geo.selection;
     if (!current || !arrangement.isVisible() || arrangement.canvas.hasAutomationSelection() ||
         noteEditorHasContext() || sel.track == 0 || submitter_.store().readOnly() ||
-        (trackRenderDocument_ && trackRenderDocument_->trackRenderRunning()))
+        (bounce && !trackRenderDocument_) || (trackRenderDocument_ && trackRenderDocument_->trackRenderRunning()))
         return {};
     const bool picked = sel.clip != 0;
     auto begin = picked ? std::numeric_limits<std::int64_t>::max() : std::min(sel.start, sel.end);
@@ -3747,7 +3764,8 @@ std::optional<clip_edit::RangeSelection> AdiRootComponent::audioConsolidationRan
             const auto last = clip->posTicks + clip->lengthTicks;
             if (clip->laneId || (picked ? !geo.clipSelected(clip->id) : clip->posTicks >= end || last <= begin))
                 continue;
-            if (!geo.shown(track->id) || track->frozen || track->frozenByGroup || track->kind != "audio")
+            if (!geo.shown(track->id) || (bounce ? !canRenderTrack(TrackRenderAction::BounceToNewTrack, *track)
+                                                 : track->frozen || track->frozenByGroup || track->kind != "audio"))
                 return {};
             if (picked) {
                 begin = std::min(begin, clip->posTicks);
@@ -4663,7 +4681,12 @@ void AdiRootComponent::addTrackRenderItems(juce::PopupMenu &menu, std::int64_t i
         else
             add("Freeze Track", TrackRenderAction::Freeze);
     }
-    add("Bounce to New Track", TrackRenderAction::BounceToNewTrack);
+    const auto range = renderSelection(true);
+    const bool selected = range && std::find(range->tracks.begin(), range->tracks.end(), id) != range->tracks.end();
+    menu.addItem("Bounce to New Track", selected, false, [safe, id] {
+        if (safe)
+            safe->renderTrack(TrackRenderAction::BounceToNewTrack, id);
+    });
     if (regular)
         add("Bounce Track in Place", TrackRenderAction::BounceInPlace);
 }
@@ -4682,10 +4705,14 @@ bool AdiRootComponent::renderTrack(TrackRenderAction action, std::int64_t id) {
     case TrackRenderAction::Unfreeze:
         ok = trackRenderDocument_->unfreezeTrack(id);
         break;
-    case TrackRenderAction::BounceToNewTrack:
-        ok = trackRenderDocument_->bounceTrackToNewTrack(id);
+    case TrackRenderAction::BounceToNewTrack: {
+        const auto range = renderSelection(true);
+        if (!range || std::find(range->tracks.begin(), range->tracks.end(), id) == range->tracks.end())
+            return false;
+        ok = trackRenderDocument_->bounceSelection(*range, arrangement.geometry.selectedClips());
         renderStatus = "Bouncing to a new track...";
         break;
+    }
     case TrackRenderAction::BounceInPlace:
         ok = trackRenderDocument_->bounceTrackInPlace(id);
         if (!track->frozen)
@@ -8180,8 +8207,16 @@ bool AdiRootComponent::command(int id) {
         arrangement.selectedMeter = markerAt(current->meters, pos) != 0 ? pos : -1;
         return arrangement.scrub.beginMeterEdit(pos, true);
     }
+    case AppCommands::FreezeTrack: {
+        const auto *track = reader().findTrack(arrangement.geometry.selection.track);
+        return track && renderTrack(track->frozen ? TrackRenderAction::Unfreeze : TrackRenderAction::Freeze, track->id);
+    }
+    case AppCommands::BounceToNewTrack: {
+        const auto range = renderSelection(true);
+        return range && renderTrack(TrackRenderAction::BounceToNewTrack, range->tracks.front());
+    }
     case AppCommands::ConsolidateMidi: {
-        if (const auto range = audioConsolidationRange()) {
+        if (const auto range = renderSelection(false)) {
             if (trackRenderDocument_)
                 return trackRenderDocument_->consolidateAudio(*range) || fail(trackRenderDocument_->error());
             // A standalone shell owns its store directly, without a document worker.
@@ -8407,7 +8442,7 @@ const std::vector<MenuEntries> &menuBar() {
         // Live's menu is to be read on Live.
         {"Edit", {C::Undo, C::Redo, 0, C::Cut, C::Copy, C::Paste, C::Duplicate, C::DeleteTrack, C::DeleteAutomation, 0, C::CutTime, C::CopyTime,
                   C::PasteTime, C::DuplicateTime, C::DeleteTime, C::InsertSilence, 0, C::RenameTrack, C::EditInfoText, C::SelectAll,
-                  C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, C::ConsolidateMidi, 0,
+                  C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, C::ConsolidateMidi, 0, C::FreezeTrack, C::BounceToNewTrack, 0,
                   C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0,
                   C::GroupTracks, C::UngroupTracks}},
         // Add Locator and Delete Locator (manual 6.4) after Insert Time Signature Change, then

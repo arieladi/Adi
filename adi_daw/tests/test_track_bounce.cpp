@@ -137,6 +137,74 @@ std::vector<float> hear(Project &p, const std::string &name, engine::Precision p
           "audition reads exact bounced range");
     return data;
 }
+void selectionBounce() {
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    auto insert = [&](std::int64_t track, std::int64_t clipId, std::int64_t start) {
+        clip_edit::ImportOptions options;
+        options.source = p.projectDirectory / "input.wav";
+        options.track = track;
+        options.clipId = clipId;
+        options.mediaId = clipId + 100;
+        options.at = {1,start};
+        auto imported = clip_edit::prepareImportAudio(store, options, 48000);
+        if (!clip_edit::commitMaterial(store, imported).ok) throw std::runtime_error("selection bounce fixture");
+    };
+    insert(21,9,32000000);
+    insert(21,10,64000000);
+    insert(22,11,0);
+    db.exec("UPDATE clips SET muted=1 WHERE id=9; UPDATE clips SET name='Last' WHERE id=10;"
+            "UPDATE tracks SET muted=1 WHERE id=21");
+    const auto prepare = [&](const clip_edit::RangeSelection &range, std::vector<std::int64_t> picked = {}) {
+        auto options = p.options();
+        return clip_edit::prepareBounceSelection(store,options,range,picked,loader());
+    };
+    const auto before = digestProject(store).text;
+    auto bounced = prepare({{21,22},{1,4000000},{1,74000000}});
+    const auto committed = clip_edit::commitTrackBounce(store,bounced,7);
+    check(committed.ok, bounced.ready() || bounced.error().empty() ? "SC-532: commit a partial two-track bounce"
+                                                                   : bounced.error().c_str());
+    if (!committed.ok) std::printf("selection bounce: %s\n",committed.error.c_str());
+    if (committed.ok) {
+        check(db.execAndGet("SELECT group_concat(name,'|') FROM (SELECT name FROM tracks WHERE parent_id=10 "
+                            "ORDER BY index_in_parent)").getString()=="Source|Source (Bounce)|Sibling|Sibling (Bounce)",
+              "SC-532: each new track is directly under its source");
+        check(db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND muted=1").getInt()==3 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND muted=0").getInt()==2 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22 AND muted=0").getInt()==1,
+              "SC-532: mute only the covered pieces and keep both outside tails");
+        check(db.execAndGet("SELECT count(*) FROM clips JOIN tracks ON tracks.id=track_id WHERE tracks.name='Source (Bounce)' "
+                            "AND tracks.muted=1 AND clips.muted=0").getInt()==2 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE name='Last' AND pos_ns=64000000 AND length_ns=10000000 "
+                            "AND muted=0").getInt()==1,
+              "SC-532: keep source names and gaps, skip disabled clips, copy the disabled mixer switch");
+        SQLite::Statement file(db, "SELECT rel_path,count(*) FROM media_files JOIN audio_clips ON media_id=media_files.id "
+                                   "JOIN clips ON clip_id=clips.id JOIN tracks ON track_id=tracks.id "
+                                   "WHERE tracks.name='Source (Bounce)' GROUP BY media_id");
+        if (!file.executeStep()) throw std::runtime_error("missing bounced file");
+        audio::WavReader wav(p.projectDirectory / media::pathFromUtf8(file.getColumn(0).getString()));
+        std::vector<float> pcm(3360*2);
+        check(file.getColumn(1).getInt()==2 && wav.frames()==3360 && wav.read(pcm.data(),3360)==3360 &&
+              std::abs(pcm[0] - static_cast<float>(384%37-18)/256.f)<.00001f && pcm[3200]==0.f,
+              "SC-532: both clips share one wet, pre-mixer file with sound and the disabled middle silent");
+        file.reset();
+        check(History(store).undo().ok && digestProject(store).text==before,"SC-532: one Undo restores all sources");
+    }
+    auto disabled = prepare({{21},{1,32000000},{1,53000000}},{9});
+    check(!disabled.ready(), "SC-532: disabled clips alone do not bounce");
+    auto picked = prepare({{21},{1,0},{1,85333333}},{7,9,10});
+    check(clip_edit::commitTrackBounce(store,picked,7).ok &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE track_id NOT IN (21,22)").getInt()==2,
+          "SC-532: picked clips leave the switched-off clip out");
+    if (digestProject(store).text!=before && !History(store).undo().ok) throw std::runtime_error("undo picked");
+    db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(51,'midi','1-MIDI',5);"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(52,51,'midi',0,100000)");
+    const auto initial = digestProject(store).text;
+    auto rejected = prepare({{21,51},{1,0},{1,85333333}});
+    check(!rejected.ready() && rejected.error()=="Track \"1-MIDI\" cannot be bounced because it has no audio output." &&
+          digestProject(store).text==initial, "SC-532: a MIDI track with no instrument blocks the whole bounce");
+}
 void command() {
     for (const auto precision :
          std::array<engine::Precision, 2>{engine::Precision::Float32, engine::Precision::Float64}) {
@@ -451,6 +519,7 @@ void failureRecovery() {
 } // namespace
 int main() {
     try {
+        selectionBounce();
         command();
         wetCopy();
         frozenWetCopy();
