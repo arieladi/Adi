@@ -465,6 +465,65 @@ PreparedEdit applyFades(Store &store, std::span<const std::int64_t> ids, const F
 std::int64_t boundary(const Clip &clip, const edit::TimeMap &time, std::size_t side, std::int64_t local) {
     return onClip(clip, time, clip.sourceBase, linear, position(clip.placement[clip.sourceBase], side, local));
 }
+// A requested join can uncover real source material. Freeze and trim the same
+// images as a normal edge drag, without clearing the neighbour in the overlap.
+bool openJoin(Store &store, const edit::TimeMap &time, Clip &left, Clip &right,
+              std::int64_t leftIn, std::optional<TimePoint> length, std::optional<CrossfadeRange> range,
+              double rate, std::map<std::int64_t, Payload> &images) {
+    const auto cut = left.placement[linear].end;
+    const auto endOf = [&](const Clip &clip) {
+        const auto limit = audioResizeLimit(store, clip.id, time, false);
+        return !limit ? std::int64_t{-1} : limit->base == 0 ? time.nanos(limit->value) : limit->value;
+    };
+    const auto tail = endOf(left), end = endOf(right);
+    if (left.loop || right.loop || tail < cut || end <= cut) return false;
+    const auto head = right.sourceBase == linear ? cut - right.sourceOffset :
+        time.nanos(std::max<std::int64_t>(0, right.placement[musical].begin - right.sourceOffset));
+    const auto first = std::max(head, boundary(left, time, fadeIn, leftIn));
+    const auto last = std::min({tail, end, boundary(right, time, fadeOut, right.fades[fadeOut].fade.handles.peak)});
+    if (first >= last) return false;
+    Span window{first, last};
+    if (range) {
+        window.begin = std::clamp(time.nanos(range->beginTicks), first, cut);
+        window.end = std::clamp(time.nanos(range->endTicks), cut, last);
+    } else {
+        // With no time selection use the usual 4 ms edge length. Centre the
+        // request, borrowing room from the other side when one source runs out.
+        const auto base = length ? clock(*length) : linear;
+        const auto a = base == linear ? first : time.ticks(first);
+        const auto b = base == linear ? last : time.ticks(last);
+        const auto width = std::min(b - a, length ? length->value : std::int64_t{4000000});
+        const auto start = std::clamp(left.placement[base].end - width / 2, a, b - width);
+        window = base == linear ? Span{start, start + width} :
+            Span{std::max(first, time.nanos(start)), std::min(last, time.nanos(start + width))};
+    }
+    if (window.end <= window.begin) return false;
+    const auto extend = [&](Clip &clip, bool earlier, std::int64_t edge) {
+        const auto native = clip.base == linear ? edge : time.ticks(edge);
+        if (earlier ? native >= clip.placement[clip.base].begin : native <= clip.placement[clip.base].end) return;
+        auto [it, added] = images.try_emplace(clip.id);
+        auto &image = it->second;
+        if (added) {
+            OpContext context{store, store.db()};
+            image = captureImage(context, clip.id);
+            edit_plan::detail::freezeImage(store, image, time, rate);
+        }
+        if (earlier) edit_plan::detail::trimFrozenStart(image, native, time, rate);
+        else edit_plan::detail::resizeFrozenEnd(image, native, time, rate);
+        const auto &row = image.at("row");
+        const auto begin = detail::signedInteger(row.at(clip.base == linear ? "pos_ns" : "pos_ticks"));
+        const auto span = detail::signedInteger(row.at(clip.base == linear ? "length_ns" : "length_ticks"));
+        clip.placement[clip.base] = {begin, edit::addTime(begin, span)};
+        const auto other = 1 - clip.base;
+        clip.placement[other] = {toClock(time, other, begin), toClock(time, other, clip.placement[clip.base].end)};
+        clip.sourceOffset = clip.sourceBase == musical ? detail::signedInteger(row.at("content_offset_ticks")) :
+            detail::signedInteger(image.at("children").at("clip_playback_details").at(0).at("content_offset_ns"));
+        clip.fades[earlier ? fadeIn : fadeOut].fade.handles = {};
+    };
+    extend(left, false, window.end);
+    extend(right, true, window.begin);
+    return left.placement[linear].end > right.placement[linear].begin;
+}
 Fade crossfadeSide(const Clip &clip, const edit::TimeMap &time, std::size_t side, Span interval, std::int64_t curve) {
     const auto toDistance = [&](std::int64_t nanos) {
         return distance(clip.placement[clip.sourceBase], side, onClip(clip, time, linear, clip.sourceBase, nanos));
@@ -482,9 +541,11 @@ PreparedEdit prepareRepeatFade(Store &store, std::span<const std::int64_t> clips
                                std::int64_t anchor) {
     return applyFades(store, clips, change, anchor, "Repeat Fade");
 }
-PreparedEdit prepareCrossfade(Store &store, std::span<const std::int64_t> ids, std::optional<TimePoint> length,
-                              std::int64_t curve) {
-    return prepare(store, [&](PreparedEdit &result, const edit::TimeMap &time) {
+CrossfadePlan prepareCrossfade(Store &store, std::span<const std::int64_t> ids, std::optional<TimePoint> length,
+                              std::int64_t curve, std::optional<CrossfadeRange> range, double rate,
+                              std::span<const CrossfadePlan::Join> drags) {
+    CrossfadePlan plan;
+    static_cast<PreparedEdit &>(plan) = prepare(store, [&](PreparedEdit &result, const edit::TimeMap &time) {
         if (curve != 1 && curve != 3) throw std::runtime_error("Choose Equal Gain or Equal Power for a crossfade.");
         if (length) {
             (void)clock(*length);
@@ -495,6 +556,7 @@ PreparedEdit prepareCrossfade(Store &store, std::span<const std::int64_t> ids, s
             return std::tie(left.lane, left.placement[linear].begin, left.placement[linear].end, left.id) <
                    std::tie(right.lane, right.placement[linear].begin, right.placement[linear].end, right.id);
         });
+        std::map<std::int64_t, Payload> images;
         std::vector<Changes> changes(clips.size());
         bool touching = false, overlap = false, audibleOverlap = false, fitted = false;
         std::map<std::int64_t, std::int64_t> audibleEnds;
@@ -506,20 +568,31 @@ PreparedEdit prepareCrossfade(Store &store, std::span<const std::int64_t> ids, s
             return at->second;
         };
         for (std::size_t i = 1; i < clips.size(); ++i) {
-            const auto &left = clips[i - 1];
-            const auto &right = clips[i];
+            auto &left = clips[i - 1];
+            auto &right = clips[i];
             if (left.lane != right.lane) continue;
+            if (!drags.empty()) {
+                const auto drag = std::ranges::find_if(drags, [&](const auto &j) {
+                    return j.left == left.id && j.right == right.id;
+                });
+                if (drag == drags.end()) continue;
+                range = CrossfadeRange{drag->beginTicks, drag->endTicks};
+            }
+            const auto inPeak = changes[i - 1][fadeIn].value_or(left.fades[fadeIn].fade).handles.peak;
+            if (left.placement[linear].end == right.placement[linear].begin) {
+                touching = true;
+                if (!openJoin(store, time, left, right, inPeak, length, range, rate, images)) continue;
+                plan.opened.push_back({left.id, right.id, right.placement[musical].begin, left.placement[musical].end});
+            }
             const auto sharedBegin = right.placement[linear].begin;
             const auto placementEnd = std::min(left.placement[linear].end, right.placement[linear].end);
-            touching = touching || placementEnd == sharedBegin;
             if (placementEnd <= sharedBegin) continue;
             overlap = true;
             const auto sharedEnd = std::min(audibleEnd(left), audibleEnd(right));
             if (sharedEnd <= sharedBegin) continue;
             audibleOverlap = true;
-            const auto leftIn = changes[i - 1][fadeIn].value_or(left.fades[fadeIn].fade).handles.peak;
             const auto rightOut = right.fades[fadeOut].fade.handles.peak;
-            const auto availableBegin = std::max({sharedBegin, boundary(left, time, fadeIn, leftIn),
+            const auto availableBegin = std::max({sharedBegin, boundary(left, time, fadeIn, inPeak),
                                                   boundary(left, time, fadeOut, loopLimit(left, fadeOut))});
             const auto availableEnd = std::min({sharedEnd, boundary(right, time, fadeOut, rightOut),
                                                 boundary(right, time, fadeIn, loopLimit(right, fadeIn))});
@@ -553,9 +626,23 @@ PreparedEdit prepareCrossfade(Store &store, std::span<const std::int64_t> ids, s
             if (touching) throw std::runtime_error("The selected clips only touch. A crossfade needs overlapping audio.");
             throw std::runtime_error("Select overlapping audio clips on the same track and lane to crossfade.");
         }
+        if (!images.empty()) {
+            edit::RowEdits rows(store.db());
+            for (const auto &[id, image] : images) {
+                rows.set("clips", id, image.at("row"));
+                edit_plan::detail::retainImageDetails(rows, image);
+            }
+            OpRequest request;
+            request.opType = "arranger.splice";
+            request.payload = {{"id", 0}, {"changes", rows.changes()}};
+            request.label = "Create Crossfade";
+            request.targetKind = "clip";
+            result.requests.push_back(std::move(request));
+        }
         for (std::size_t i = 0; i < clips.size(); ++i)
             appendFade(result, time, clips[i], changes[i], "Create Crossfade");
     });
+    return plan;
 }
 
 FadeClipboard copyFades(Store &store, std::int64_t id) {

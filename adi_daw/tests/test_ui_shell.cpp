@@ -24195,7 +24195,48 @@ void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const 
     sel.start = bar - bar / 4;
     sel.end = 3 * bar;
     check(!root.selectionCrossfades(), "a selection past the right clip's end is no crossfade");
-    // A shared boundary is a crossfade request, but these clips only touch.
+    // Split one bar so there is real source audio on both sides of the cut.
+    const auto half = bar / 2;
+    const auto piece = document->store().db().execAndGet("SELECT max(id)+1 FROM clips").getInt64();
+    check(root.commitEdit(clip_edit::prepareSplit(document->store(), first, piece, {0, half}, 48000)),
+          "SC-196: split one bar for a touching join");
+    root.frame();
+    sel = {};
+    sel.track = 4;
+    sel.start = half - bar / 8;
+    sel.end = half + bar / 8;
+    check(root.selectionCrossfades() && root.command(AppCommands::CreateFade), "crossfade the time selection at the cut");
+    root.frame();
+    check(clips().size() == 3 && clips()[0]->lengthTicks == half + bar / 8 && clips()[1]->posTicks == half - bar / 8 &&
+          clips()[0]->fadeOutTicks == bar / 4 && clips()[1]->fadeInTicks == bar / 4,
+          "selection exposes both sides and shares one fade interval");
+    check(root.command(AppCommands::Undo), "undo the crossfade");
+    root.frame();
+    for (const bool incoming : {false, true}) {
+        sel = {};
+        sel.track = 4;
+        sel.clip = incoming ? piece : first;
+        sel.start = incoming ? half : 0;
+        sel.end = sel.start + half;
+        root.frame();
+        const auto square = canvas.fadeHandlePoint(Handle{sel.clip, 4, incoming, false});
+        check(square.has_value(), "a peak handle beside the cut");
+        if (!square) continue;
+        const auto acrossCut = juce::Point<float>(static_cast<float>(lanes.x(incoming ? half - bar / 8 : half + bar / 8)), square->y);
+        canvas.mouseDown(pressAt(canvas, *square));
+        canvas.mouseDrag(dragAt(canvas, *square, acrossCut));
+        canvas.mouseUp(dragAt(canvas, *square, acrossCut));
+        root.frame();
+        check(clips().size() == 3 && clips()[0]->lengthTicks == (incoming ? half : half + bar / 8) &&
+              clips()[1]->posTicks == (incoming ? half - bar / 8 : half) &&
+              clips()[0]->fadeOutTicks == bar / 8 && clips()[1]->fadeInTicks == bar / 8,
+              "SC-196: dragging across a neighbour exposes only the dragged side with matching ramps");
+        check(root.command(AppCommands::Undo), "undo one crossfade drag");
+        root.frame();
+    }
+    check(root.command(AppCommands::Undo), "undo the split");
+    root.frame();
+    // These two full sources have no hidden audio at their shared boundary.
     sel = {};
     sel.track = 4;
     sel.start = bar - bar / 4;

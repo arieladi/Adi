@@ -4200,13 +4200,11 @@ bool AdiRootComponent::createFades() {
     if (!edit.crossfade)
         arrangement.startNewFadesFromChosen(edit.ops); // the fade new fades start from (sheet fades-1, 3)
     const bool committed = edit.crossfade
-        ? commitEdit(clip_edit::prepareCrossfade(submitter_.store(), edit.crossfadeClips))
+        ? commitEdit(clip_edit::prepareCrossfade(submitter_.store(), edit.crossfadeClips, {}, 1, edit.crossfadeRange, editRate()))
         : submitEdits(std::move(edit.ops));
     if (!committed)
         return false;
     arrangement.changed();
-    if (edit.crossfade && edit.touchingJoin)
-        say("Crossfaded overlaps. Skipped clips that only touch.");
     return true;
 }
 bool AdiRootComponent::deleteFades() {
