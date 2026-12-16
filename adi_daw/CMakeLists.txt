@@ -2492,6 +2492,10 @@ add_executable(adi_warp_playback_tests tests/test_warp_playback.cpp)
 target_link_libraries(adi_warp_playback_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_warp_playback_tests COMMAND adi_warp_playback_tests)
 
+add_executable(adi_pitch_rates_tests tests/test_pitch_rates.cpp)
+target_link_libraries(adi_pitch_rates_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_pitch_rates_tests COMMAND adi_pitch_rates_tests)
+
 foreach(suite streaming_warp_playback streaming_warp_rates realtime_warp_r3 realtime_warp_alignment warp_launch)
     add_executable(adi_${suite}_tests tests/test_${suite}.cpp)
     target_link_libraries(adi_${suite}_tests PRIVATE adi_core adi_warnings)
