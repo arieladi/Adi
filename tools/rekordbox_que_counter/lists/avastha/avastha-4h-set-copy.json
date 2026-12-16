@@ -2,7 +2,7 @@
   "version": 2,
   "name": "Avastha 4h set 21.10.2026",
   "created": "2026-12-16",
-  "updated": "2026-12-16T19:08:48.153Z",
+  "updated": "2026-12-16T19:10:26.884Z",
   "tracks": [
     {
       "title": "F# 110 BPM fast version 140",
@@ -109,11 +109,11 @@
       "link": ""
     },
     {
-      "title": "Spiritual Dimension",
+      "title": "Mindala - Spiritual Dimension ",
       "bpm": "143",
       "key": "F",
       "cueIn": "1.20",
-      "cueOut": "7.36",
+      "cueOut": "8.03",
       "link": ""
     },
     {
@@ -125,7 +125,7 @@
       "link": ""
     },
     {
-      "title": "Visibility (Avastha Remix)",
+      "title": "Invisible Reality - Visibility (Avastha Remix&Master)",
       "bpm": "144",
       "key": "D",
       "cueIn": "0.13",
@@ -330,30 +330,6 @@
       "key": "D#",
       "cueIn": "0.26",
       "cueOut": "6.31",
-      "link": ""
-    },
-    {
-      "title": "Mindala - Spiritual Dimension ",
-      "bpm": "143",
-      "key": "F",
-      "cueIn": "1.20",
-      "cueOut": "8.03",
-      "link": ""
-    },
-    {
-      "title": "Invisible Reality - Visibility (Avastha Remix&Master)",
-      "bpm": "144",
-      "key": "D",
-      "cueIn": "0.13",
-      "cueOut": "6.33",
-      "link": ""
-    },
-    {
-      "title": "",
-      "bpm": "",
-      "key": "",
-      "cueIn": "",
-      "cueOut": "",
       "link": ""
     }
   ]
