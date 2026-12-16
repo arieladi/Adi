@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Second look: `codex/crossfade-join` (`60c13c4db`, own new commits `b2b345ca`, `bc1f830f`, `7aa18eb7`, `60c13c4d` since `3169b8041`)
+
+- **Verdict:** **LAND** *(land after `codex/sc-midi-envelopes`)*
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`ae9ea0821`).
+  - `16/16` CTest suites PASS (`105.25 s`): `adi_clip_playback_tests` (`103.93 s`, including `existingFadeJoin`, `threeClipJoin`, `steadyToneJoin`), `adi_clip_edit_tests` (`29.40 s`), `adi_ui_seams_tests` (`11.98 s`, including `fadeAcrossEdge`), `adi_session_performance_capture_tests` (`5.98 s`, including `tempoEnvelope` faster/slower), plus all 12 `replay|digest|stems|journal|store` suites (`adi_store_tests`, `adi_replay_tests`, `adi_param_live_replay_tests`, `adi_textproj_store_tests`, `adi_launch_store_tests`, `adi_pitch_edit_store_tests`, `adi_automation_splice_store_tests`, `adi_ni_stems_tests`, `adi_separated_stems_tests`, `adi_undo_declared_reads_insert_legacy_loop_replay`, `adi_undo_declared_reads_delete_legacy_loop_replay`, `adi_history_stored_tests`).
+- **Verification of all four prior findings:**
+  1. **Finding 1 closed (`bc1f830f`, `adi_daw/src/adi/ui/fade_edits.hpp:298-315`, `test_ui_seams.cpp:fadeAcrossEdge`):** `planFadeDrag` now requests crossfade `joins` only when `across > 0 && !start` and always computes the clamped `movedFadeHandle(clip, in, start, across > 0 ? 0 : requested)` fallback target, so dragging a fade past its edge closes to `0` when there is no neighbour or no hidden source audio while dragging a start (zero) handle past a touching clip no longer opens a crossfade (`mouseUp` in `ui_arrangement.cpp:10978-10985` still commits `fadeJoin_` first when `ok`, else `fadeDragTargets_`).
+  2. **Finding 2 closed (`7aa18eb7`, `adi_daw/src/adi/fade_commands.cpp:562-633`, `test_clip_playback.cpp:threeClipJoin`):** `audibleEnd` now caches only the immutable source `audioResizeLimit` and evaluates `std::min(clip.placement[linear].end, at->second)` live after middle-clip extensions; `fittedJoins != plan.opened.size()` prevents committing any opened overlap without both fade ramps. `threeClipJoin` passes with and without head audio on clip C (`abs(sample - 0.5) < 0.0011`).
+  3. **Finding 3 closed (`60c13c4d`, `adi_daw/src/adi/automation_clipboard.cpp:339-346`, `test_session_performance_capture.cpp:tempoEnvelope`):** `stageClipAutomation` remaps nanosecond (`time_base = 1`) clip-envelope points across mid-span scene tempo changes via beat ticks (`time.duration(at, ticks)`), preserving sub-tick nanoseconds when `sourceTime` and `time` agree. Verified on both `120 -> 240 BPM` and `120 -> 60 BPM` mid-span changes.
+  4. **Finding 4 closed (`b2b345ca`, `adi_daw/tests/test_clip_playback.cpp`):** Sample loop indices changed to `std::size_t`; `adi_clip_playback_tests` compiles cleanly under GCC 13.3.0 `-DADI_WERROR=ON` (`-Werror=sign-conversion`) and passes.
+- **Visible additions outside Live 12 / design sheets:** None.
+- **Findings:** None.
+- **For win:** `codex/crossfade-join` (`60c13c4db`) — **LAND** (after `codex/sc-midi-envelopes`).
+
+---
+
 ## 2026-12-16 — Second look: `codex/consolidate-audio` (`a3fd405a3`, own new commits `4d0836b3` and `a3fd405a` since `e1d8f02a6`)
 
 - **Verdict:** **LAND AFTER FIXES**
