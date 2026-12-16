@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 namespace adi { class Store; }
 namespace adi::media {
@@ -50,6 +51,11 @@ struct FileRevisionDigest {
 /// Read the digest and its cacheable revision through the same open file.
 /// Symlinks and storage without a reliable revision still produce an uncached digest.
 [[nodiscard]] FileRevisionDigest blake3FileWithRevision(const std::filesystem::path&, std::stop_token) noexcept;
+/// Hash one ordinary file without following a final link and without blocking on
+/// a FIFO or device node (O_NOFOLLOW | O_NONBLOCK on POSIX; reparse points
+/// rejected on Windows). Off-callback only.
+[[nodiscard]] HashResult blake3FileNoBlock(const std::filesystem::path&,
+                                           std::stop_token = {}) noexcept;
 // Roll back a publication by object identity on the owner thread. Missing
 // paths are already clean. Windows uses an exclusive DELETE handle. POSIX
 // atomically captures into a private sibling directory and checks the leaf
@@ -59,6 +65,13 @@ struct FileRevisionDigest {
 // Errors require the owner to report retention. This checks identity, not contents.
 [[nodiscard]] std::error_code removePublishedFile(const std::filesystem::path&,
                                                   const FileIdentity&) noexcept;
+// Like the two-argument overload, and on POSIX also requires the file's BLAKE3
+// content digest to match expectedDigest before unlinking (DF-E121). An empty
+// digest is refused on POSIX. Opens nothing without O_NONBLOCK and holds no
+// descriptor after return. Windows delegates to its exclusive DELETE handle check.
+[[nodiscard]] std::error_code removePublishedFile(const std::filesystem::path&,
+                                                  const FileIdentity&,
+                                                  std::string_view expectedDigest) noexcept;
 [[nodiscard]] std::error_code syncPublishedDirectory(const std::filesystem::path&) noexcept;
 // Flush one closed regular file's data to storage (fsync / F_FULLFSYNC / FlushFileBuffers).
 // macOS refuses F_FULLFSYNC on SMB, NFS, FUSE and many FAT32/exFAT volumes;
@@ -113,6 +126,7 @@ struct PublishResult {
     std::string warning{}; // Published, but post-publication durability failed.
     std::optional<FileIdentity> identity{};
     bool durabilityConfirmed = false;
+    std::string digest{}; // BLAKE3 hex when supplied or captured at publication.
 };
 // CheckedRenameFallback is for a private file returning to a name it left
 // moments ago (an export rollback on exFAT, FAT32 or SMB). When the volume
@@ -129,6 +143,8 @@ struct PublishHooks {
     std::error_code (*syncFile)(const std::filesystem::path&) = nullptr;
     void (*retryWait)(unsigned milliseconds) = nullptr;
     std::stop_token stop{}; // last chance to cancel before the native publication
+    std::string digest{}; // Caller's already-verified BLAKE3 hex of the closed stage.
+    bool captureDigest = false; // Compute BLAKE3 on the private stage when digest is empty.
 };
 // Source is a private, closed staging file on the destination filesystem.
 // Never replaces a destination. Fallback flushes, closes and verifies a private
@@ -156,6 +172,9 @@ struct ReplaceHooks {
     // Optional settings revision check immediately before a portable rename.
     std::function<std::error_code(const std::filesystem::path&)> validateFallback;
     std::stop_token stop{};
+    std::string digest{}; // Caller's already-verified BLAKE3 hex of the closed stage.
+    bool captureDigest = false; // Compute BLAKE3 on the private stage when digest is empty.
+    std::string expectedDigest{}; // Prior copy's BLAKE3 hex for POSIX RetryOwnCopy cleanup.
 };
 enum class ReplacePolicy { LeaseOnly, PortableSettings, PortableBundle, RetryOwnCopy };
 // The replacing rename replaceFile uses (test hooks reuse it). On Windows it

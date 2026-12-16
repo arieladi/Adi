@@ -319,6 +319,32 @@ struct NativeOwner {
     NativeFile value=invalidFile;
     ~NativeOwner(){closeNative(value);}
 };
+std::optional<FileIdentity> identityAtNoFollow(const fs::path& path,std::error_code& error) noexcept {
+#if defined(_WIN32)
+    NativeOwner file;
+    file.value=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    if(file.value==invalidFile){error=nativeError();return {};}
+    return windowsIdentityOf(file.value,error,true);
+#else
+    struct stat info{};
+    if(::lstat(path.c_str(),&info)!=0){error=nativeError();return {};}
+    if(!S_ISREG(info.st_mode)){error=std::make_error_code(std::errc::invalid_argument);return {};}
+    error.clear();return FileIdentity{static_cast<std::uint64_t>(info.st_dev),static_cast<std::uint64_t>(info.st_ino)};
+#endif
+}
+std::ptrdiff_t readDigestChunk(void* context, std::span<char> buffer) noexcept {
+    const auto file = *static_cast<const NativeFile*>(context);
+#if defined(_WIN32)
+    DWORD bytes = 0;
+    if (!ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &bytes, nullptr)) return -1;
+    return static_cast<std::ptrdiff_t>(bytes);
+#else
+    ssize_t bytes;
+    do { bytes = ::read(file, buffer.data(), buffer.size()); } while (bytes < 0 && errno == EINTR);
+    return bytes;
+#endif
+}
 #if !defined(_WIN32)
 class RollbackDirectory {
 public:
@@ -367,7 +393,19 @@ std::error_code checkPublicationIdentity(int directory, const char* name, const 
     return current == expected ? std::error_code{} : std::make_error_code(std::errc::state_not_recoverable);
 }
 
-std::error_code removePublishedPosix(const fs::path& path, const FileIdentity& expected) {
+bool sameFileContentStamp(const struct stat& left, const struct stat& right) noexcept {
+    if (left.st_dev != right.st_dev || left.st_ino != right.st_ino || left.st_size != right.st_size) return false;
+#if defined(__APPLE__)
+    return left.st_mtimespec.tv_sec == right.st_mtimespec.tv_sec &&
+           left.st_mtimespec.tv_nsec == right.st_mtimespec.tv_nsec;
+#else
+    return left.st_mtim.tv_sec == right.st_mtim.tv_sec &&
+           left.st_mtim.tv_nsec == right.st_mtim.tv_nsec;
+#endif
+}
+
+std::error_code removePublishedPosix(const fs::path& path, const FileIdentity& expected,
+                                     std::string_view expectedDigest = {}) {
     const auto leaf = path.filename();
     if (leaf.empty() || leaf == "." || leaf == "..") return std::make_error_code(std::errc::invalid_argument);
     const auto parent = path.has_parent_path() ? path.parent_path() : fs::path(".");
@@ -377,16 +415,78 @@ std::error_code removePublishedPosix(const fs::path& path, const FileIdentity& e
         const auto error = nativeError();
         return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
     }
-    auto error = checkPublicationIdentity(directory.value, leaf.c_str(), expected);
-    if (error) return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
+
+    NativeOwner precheck;
+    struct stat before{};
+    if (!expectedDigest.empty()) {
+        // Pre-check identity and digest before moving the entry so an inode-reusing
+        // or replaced file is never displaced into a rollback folder. Open directly
+        // with O_NONBLOCK | O_NOFOLLOW so FIFOs and links cannot block or redirect.
+        precheck.value = ::openat(directory.value, leaf.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (precheck.value == invalidFile) {
+            const auto error = nativeError();
+            if (error == std::errc::no_such_file_or_directory) return {};
+            struct stat info{};
+            if (::fstatat(directory.value, leaf.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(info.st_mode))
+                return std::make_error_code(std::errc::state_not_recoverable);
+            return error;
+        }
+        if (::fstat(precheck.value, &before) != 0) return nativeError();
+        if (!S_ISREG(before.st_mode)) return std::make_error_code(std::errc::state_not_recoverable);
+        const FileIdentity current{static_cast<std::uint64_t>(before.st_dev), static_cast<std::uint64_t>(before.st_ino)};
+        if (current != expected) return std::make_error_code(std::errc::state_not_recoverable);
+        // Check that the parent directory can accept a rollback rename before reading the whole file.
+        if (::faccessat(directory.value, ".", W_OK | X_OK, AT_EACCESS) != 0) {
+            const auto accessError = nativeError();
+            if (accessError != std::errc::function_not_supported && accessError != std::errc::invalid_argument)
+                return accessError;
+        }
+        const auto initialDigest = detail::blake3Read(&precheck.value, readDigestChunk, {});
+        if (!initialDigest) return std::make_error_code(std::errc::io_error);
+        if (initialDigest.hex != expectedDigest) return std::make_error_code(std::errc::state_not_recoverable);
+    } else {
+        const auto error = checkPublicationIdentity(directory.value, leaf.c_str(), expected);
+        if (error) return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
+    }
 
     RollbackDirectory stage(directory.value);
     if (const auto stageError = stage.create()) return stageError;
     // Capture the actual directory entry, then compare inside the private directory.
     // A name swap between the first check and the rename must never delete another file.
-    error = renameExclusiveAt(directory.value, leaf.c_str(), stage.descriptor(), leaf.c_str());
+    // While precheck remains open locally in this call, inode `expected` cannot be freed
+    // and reused under us before capture completes.
+    auto error = renameExclusiveAt(directory.value, leaf.c_str(), stage.descriptor(), leaf.c_str());
     if (error) return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
     error = checkPublicationIdentity(stage.descriptor(), leaf.c_str(), expected);
+    if (!error && !expectedDigest.empty()) {
+        struct stat after{};
+        const bool unchanged = ::fstat(precheck.value, &after) == 0 && sameFileContentStamp(before, after);
+        closeNative(precheck.value);
+        precheck.value = invalidFile;
+        if (!unchanged) {
+            NativeOwner captured;
+            captured.value = ::openat(stage.descriptor(), leaf.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+            if (captured.value == invalidFile) {
+                error = nativeError();
+            } else {
+                struct stat stagedInfo{};
+                if (::fstat(captured.value, &stagedInfo) != 0) {
+                    error = nativeError();
+                } else if (!S_ISREG(stagedInfo.st_mode) ||
+                           FileIdentity{static_cast<std::uint64_t>(stagedInfo.st_dev),
+                                        static_cast<std::uint64_t>(stagedInfo.st_ino)} != expected) {
+                    error = std::make_error_code(std::errc::state_not_recoverable);
+                } else {
+                    const auto stagedDigest = detail::blake3Read(&captured.value, readDigestChunk, {});
+                    if (!stagedDigest) error = std::make_error_code(std::errc::io_error);
+                    else if (stagedDigest.hex != expectedDigest) error = std::make_error_code(std::errc::state_not_recoverable);
+                }
+            }
+        }
+    } else {
+        closeNative(precheck.value);
+        precheck.value = invalidFile;
+    }
     if (!error) {
         if (::unlinkat(stage.descriptor(), leaf.c_str(), 0) == 0) return {};
         error = nativeError();
@@ -435,18 +535,6 @@ bool cacheableRevision(NativeFile file, const FileRevision& revision) noexcept {
     (void)file;
     (void)revision;
     return false;
-#endif
-}
-std::ptrdiff_t readDigestChunk(void* context, std::span<char> buffer) noexcept {
-    const auto file = *static_cast<const NativeFile*>(context);
-#if defined(_WIN32)
-    DWORD bytes = 0;
-    if (!ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &bytes, nullptr)) return -1;
-    return static_cast<std::ptrdiff_t>(bytes);
-#else
-    ssize_t bytes;
-    do { bytes = ::read(file, buffer.data(), buffer.size()); } while (bytes < 0 && errno == EINTR);
-    return bytes;
 #endif
 }
 thread_local SyncFaults injectedSyncFaults{};
@@ -548,20 +636,52 @@ std::error_code renameChecked(const fs::path& source, const fs::path& target) no
 #endif
 }
 PublishResult publishedResult(const fs::path& target,const FileIdentity& identity,
-                              std::error_code (*sync)(const fs::path&)=nullptr) {
-    PublishResult result{PublishStatus::published,false,{}};result.identity=identity;
+                              std::error_code (*sync)(const fs::path&)=nullptr,
+                              std::string digest={},
+                              void (*retryWait)(unsigned)=nullptr) {
+    std::error_code verifyError;
+    std::optional<FileIdentity> current;
+    for(unsigned attempt=0;;++attempt) {
+        verifyError.clear();
+        current=identityAtNoFollow(target,verifyError);
+        if(current || !transientRename(verifyError) || attempt==7)break;
+        const unsigned delay=std::min(200u,10u<<attempt);
+        if(retryWait)retryWait(delay);
+        else std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<std::int64_t>(delay)));
+    }
+    if(current && *current!=identity)
+        return {PublishStatus::failed,false,"published destination identity changed after rename"};
+    if(!current && !transientRename(verifyError))
+        return {PublishStatus::failed,false,
+                "published destination is missing or not a regular file after rename"+
+                    (verifyError ? ": "+verifyError.message() : std::string{})};
+    PublishResult result{PublishStatus::published,false,{}};
+    result.identity=identity;
+    result.digest=std::move(digest);
+    const bool identityUnconfirmed=!current;
+    if(identityUnconfirmed) {
+        try {
+            result.warning="file published; destination identity could not be rechecked: "+verifyError.message();
+        }catch(...){}
+    }
     try {
         const auto folder=target.has_parent_path()?target.parent_path():fs::current_path();
         const auto error=sync?sync(folder):syncFolder(folder);
-        result.durabilityConfirmed=!error;
-        if(error)result.warning="file published; directory sync could not be confirmed: "+error.message();
+        result.durabilityConfirmed=!error && !identityUnconfirmed;
+        if(error) {
+            auto syncWarning="file published; directory sync could not be confirmed: "+error.message();
+            if(!result.warning.empty())result.warning+="\n"+syncWarning;
+            else result.warning=std::move(syncWarning);
+        }
     }catch(...){/* Publication already happened: never report an unchanged failure. */}
     return result;
 }
 PublishResult portableResult(const fs::path& target, const FileIdentity& identity,
-                             const ReplaceHooks& hooks, std::string warning = {}) {
-    auto result = publishedResult(target, identity, hooks.syncDirectory);
+                             const ReplaceHooks& hooks, std::string warning = {},
+                             std::string digest = {}) {
+    auto result = publishedResult(target, identity, hooks.syncDirectory, std::move(digest), hooks.retryWait);
     result.usedFallback = true;
+    if (result.status != PublishStatus::published) return result;
     if (!warning.empty()) {
         try {
             if (!result.warning.empty()) warning += "\n" + result.warning;
@@ -654,6 +774,26 @@ FileRevisionDigest blake3FileWithRevision(const fs::path& path, std::stop_token 
     if (revisionOf(file.value, error) != before || readFileRevision(path, error) != before)
         return {{{}, HashError::read}, std::nullopt};
     return {std::move(digest), cacheable ? before : std::nullopt};
+}
+HashResult blake3FileNoBlock(const fs::path& path, std::stop_token stop) noexcept {
+    if (audio::onAudioThread) return {{}, HashError::open};
+    if (stop.stop_requested()) return {{}, HashError::cancelled};
+    NativeOwner file;
+#if defined(_WIN32)
+    file.value = CreateFileW(path.c_str(), GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING,
+                             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file.value == invalidFile) return {{}, HashError::open};
+    std::error_code identityError;
+    if (!windowsIdentityOf(file.value, identityError, true)) return {{}, HashError::open};
+#else
+    file.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (file.value == invalidFile) return {{}, HashError::open};
+    struct stat info{};
+    if (::fstat(file.value, &info) != 0 || !S_ISREG(info.st_mode)) return {{}, HashError::open};
+#endif
+    return detail::blake3Read(&file.value, readDigestChunk, stop);
 }
 struct ProjectFileLease::Impl {
     NativeFile file=invalidFile;
@@ -833,9 +973,23 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
         const auto sourceId=std::optional<FileIdentity>(sourceLease->identity());
         if(policy==ReplacePolicy::RetryOwnCopy && !hooks.expectedTarget)
             return {PublishStatus::failed,false,"a retried save needs the previous copy's exact identity"};
+#if !defined(_WIN32)
+        if(policy==ReplacePolicy::RetryOwnCopy && hooks.expectedDigest.empty())
+            return {PublishStatus::failed,false,"a retried save needs the previous copy's exact digest"};
+#endif
         const auto syncError=hooks.syncFile?hooks.syncFile(source):syncStaged(source);
         if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
         if(syncError)return {PublishStatus::failed,false,"sync staging file: "+syncError.message()};
+        std::string digest=hooks.digest;
+        if(digest.empty() && hooks.captureDigest) {
+            const auto hashed=blake3FileNoBlock(source,hooks.stop);
+            if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
+            if(!hashed)return {PublishStatus::failed,false,"cannot hash staging file"};
+            const auto currentStage=identityAtNoFollow(source,error);
+            if(!currentStage || *currentStage!=*sourceId)
+                return {PublishStatus::failed,false,"staging file changed while hashing"};
+            digest=hashed.hex;
+        }
         for(unsigned selection=0;selection<8;++selection){
             error.clear();const auto status=fs::symlink_status(target,error);
             const bool absent=error==std::errc::no_such_file_or_directory || (!error && status.type()==fs::file_type::not_found);
@@ -856,7 +1010,8 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
             }
             HashResult previous;
             if (!absent && policy == ReplacePolicy::PortableSettings) {
-                previous = blake3File(target);
+                previous = blake3FileNoBlock(target, hooks.stop);
+                if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, false, {}};
                 if (!previous) return {PublishStatus::failed, false, "Cannot read the previous settings for portable replacement"};
             }
             if(absent){
@@ -902,7 +1057,7 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                 if(!lease->removeExclusive(*old,error,revalidate))
                     return {PublishStatus::failed,false,"cannot clear the prior save: "+error.message()};
 #else
-                if((error=removePublishedFile(target,old->identity)))
+                if((error=removePublishedFile(target,old->identity,hooks.expectedDigest)))
                     return {PublishStatus::failed,false,"cannot clear the prior save: "+error.message()};
 #endif
                 lease.reset();
@@ -911,7 +1066,7 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                     return {PublishStatus::exists,false,"another file took the previously saved name"};
                 if(error)
                     return {PublishStatus::failed,false,"cannot publish the retried save: "+error.message()};
-                return publishedResult(target,*sourceId,hooks.syncDirectory);
+                return publishedResult(target,*sourceId,hooks.syncDirectory,std::move(digest),hooks.retryWait);
             }
             if (error && unsupportedRename(error) && policy != ReplacePolicy::LeaseOnly) {
                 const auto currentStage = identityAt(source, error);
@@ -923,7 +1078,7 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                     if (!error) {
                         std::error_code ignored;
                         fs::remove(source, ignored);
-                        return portableResult(target, *sourceId, hooks);
+                        return portableResult(target, *sourceId, hooks, {}, std::move(digest));
                     }
                     if (error == std::errc::file_exists)
                         return {PublishStatus::exists, true, "Destination appeared before portable publication"};
@@ -944,7 +1099,7 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                     error = classicReplace(source, target);
 #endif
                     if (error) return {PublishStatus::failed, true, "Portable publication: " + error.message()};
-                    return portableResult(target, *sourceId, hooks, std::move(warning));
+                    return portableResult(target, *sourceId, hooks, std::move(warning), std::move(digest));
                 }
                 if (policy == ReplacePolicy::PortableSettings) {
                     const auto expected = lease->identity();
@@ -956,14 +1111,15 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                     const auto current = identityAt(target, error);
                     if (!current || *current != expected)
                         return {PublishStatus::failed, true, "Destination changed before portable replacement"};
-                    const auto after = blake3File(target);
+                    const auto after = blake3FileNoBlock(target, hooks.stop);
+                    if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, false, {}};
                     if (!after || after.hex != previous.hex)
                         return {PublishStatus::failed, true, "Destination bytes changed before portable replacement"};
                     std::string warning = "Saved with portable rename. Destination validation and publication were separate.";
                     if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, false, {}};
                     error = classicReplace(source, target);
                     if (error) return {PublishStatus::failed, true, "Portable replacement: " + error.message()};
-                    return portableResult(target, *sourceId, hooks, std::move(warning));
+                    return portableResult(target, *sourceId, hooks, std::move(warning), std::move(digest));
                 }
                 return {PublishStatus::failed, false, "This volume cannot replace the bundle atomically. Choose a new name."};
             }
@@ -973,7 +1129,7 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
             // DF-E12: the rename freed the old target's inode, so its lease guards nothing now. Holding it through
             // the folder sync below (of no fixed length) would refuse a new file given that inode number meanwhile.
             lease.reset();
-            return publishedResult(target,*sourceId,hooks.syncDirectory);
+            return publishedResult(target,*sourceId,hooks.syncDirectory,std::move(digest),hooks.retryWait);
         }
         return {PublishStatus::failed,false,"destination kept changing during replacement"};
     }catch(const std::exception& exception){return {PublishStatus::failed,false,exception.what()};}
@@ -1026,6 +1182,21 @@ std::error_code removePublishedFile(const fs::path& path,const FileIdentity& exp
 #else
     try {
         return removePublishedPosix(path, expected);
+    } catch (...) {
+        return std::make_error_code(std::errc::not_enough_memory);
+    }
+#endif
+}
+std::error_code removePublishedFile(const fs::path& path,const FileIdentity& expected,
+                                    std::string_view expectedDigest) noexcept {
+    if(audio::onAudioThread)return std::make_error_code(std::errc::operation_not_permitted);
+#if defined(_WIN32)
+    (void)expectedDigest;
+    return removePublishedFile(path, expected);
+#else
+    if(expectedDigest.empty())return std::make_error_code(std::errc::state_not_recoverable);
+    try {
+        return removePublishedPosix(path, expected, expectedDigest);
     } catch (...) {
         return std::make_error_code(std::errc::not_enough_memory);
     }
@@ -1250,10 +1421,19 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
         }while(synced && !hooks.stop.stop_requested() && retry(synced));
         if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
         if(synced && !syncUnsupported(synced))return {PublishStatus::failed,false,"sync staging file: "+synced.message()};
+        std::string digest=hooks.digest;
+        if(digest.empty() && hooks.captureDigest) {
+            if(!sameStage())return {PublishStatus::failed,false,"staging file changed before hashing"};
+            const auto hashed=blake3FileNoBlock(source,hooks.stop);
+            if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
+            if(!hashed)return {PublishStatus::failed,false,"cannot hash staging file"};
+            if(!sameStage())return {PublishStatus::failed,false,"staging file changed while hashing"};
+            digest=hashed.hex;
+        }
         // A volume that cannot flush at all (neither F_FULLFSYNC nor fsync)
         // still takes the file; the result says it may not be on disk yet.
         const auto unflushed=[unsupported=synced](PublishResult result) {
-            if(!unsupported)return result;
+            if(!unsupported || result.status!=PublishStatus::published)return result;
             std::string warning="file published; this volume cannot flush it to disk: "+unsupported.message();
             if(!result.warning.empty())warning+="\n"+result.warning;
             result.warning=std::move(warning);
@@ -1273,7 +1453,7 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
             if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
             error=hooks.rename?hooks.rename(source,target):renameExclusive(source,target);
         }while(error && !hooks.stop.stop_requested() && retry(error));
-        if (!error) return unflushed(publishedResult(target,*identity,hooks.syncDirectory));
+        if (!error) return unflushed(publishedResult(target,*identity,hooks.syncDirectory,std::move(digest),hooks.retryWait));
         if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
         if (error == std::errc::file_exists) return {PublishStatus::exists, false, error.message()};
         if(policy==PublishPolicy::CheckedRenameFallback) {
@@ -1292,14 +1472,14 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
             const auto plain=renameChecked(source,target);
             if(plain==std::errc::file_exists)return {PublishStatus::exists,true,plain.message()};
             if(plain)return {PublishStatus::failed,true,"checked rename: "+plain.message()};
-            auto result=unflushed(publishedResult(target,*identity,hooks.syncDirectory));
+            auto result=unflushed(publishedResult(target,*identity,hooks.syncDirectory,std::move(digest),hooks.retryWait));
             result.usedFallback=true;
             return result;
         }
         if(policy==PublishPolicy::AtomicOnly)return {PublishStatus::failed,false,"atomic publication: "+error.message()};
         if(!sameStage())return {PublishStatus::failed,false,"staging file changed before copy fallback"};
         copying = true;
-        const auto expected = blake3File(source, hooks.stop);
+        const auto expected = blake3FileNoBlock(source, hooks.stop);
         if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, true, {}};
         if (!expected) return {PublishStatus::failed, true, "cannot hash staging file"};
         const auto parent = target.has_parent_path() ? target.parent_path() : fs::current_path();
@@ -1320,10 +1500,10 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
         if (!in.eof()) throw std::runtime_error("staging read failed");
         out.finish();
         if (hooks.afterCopy) hooks.afterCopy(copy.path);
-        const auto actual = blake3File(copy.path, hooks.stop);
+        const auto actual = blake3FileNoBlock(copy.path, hooks.stop);
         if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, true, {}};
         if (!actual || actual.hex != expected.hex) throw std::runtime_error("published copy hash mismatch");
-        const auto copyIdentity = identityAt(copy.path, identityError);
+        const auto copyIdentity = identityAtNoFollow(copy.path, identityError);
         if (!copyIdentity) throw std::runtime_error("verified copy identity unavailable: " + identityError.message());
         // The name is claimed exclusively in one filesystem operation. A file
         // created by another writer while we copied stays wholly that writer's.
@@ -1337,7 +1517,7 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
         // verified destination; its owning staging directory cleans it later.
         std::error_code ignored; fs::remove(source, ignored);
         sourceLease.reset(); // DF-E12: the staging inode is gone; its lease must not outlive it through the sync
-        auto result = publishedResult(target, *copyIdentity, hooks.syncDirectory);
+        auto result = publishedResult(target, *copyIdentity, hooks.syncDirectory, actual.hex, hooks.retryWait);
         result.usedFallback = true;
         return result;
     } catch (const std::exception& e) { return {PublishStatus::failed, copying, e.what()}; }
