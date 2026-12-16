@@ -335,6 +335,40 @@ void noteLength() {
     f.play({note(EventType::NoteOff, 13, 63, 2)});
     check(f.instrument.count == 2 && f.instrument.received[0].frame == 13, "off latch starts the held chord together");
 }
+void echoRepeats() {
+    auto d = load("note-echo");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Sync", 0);
+    set(*d, "Time", 1);
+    set(*d, "Feedback", .99);
+    set(*d, "Delay Velocity", 1);
+    int ons = 0, offs = 0;
+    bool exact = true;
+    for (int at = 0; at < 6000; at += 32) {
+        if (at == 0) f.play({note(EventType::NoteOn, 0, 60, 1, 1), note(EventType::NoteOff, 5)}, 32);
+        else f.play({}, std::min(32, 6000 - at));
+        for (int i = 0; i < f.instrument.count; ++i) {
+            const auto& e = f.instrument.received[static_cast<std::size_t>(i)];
+            if (e.type == EventType::NoteOn) exact &= e.frame + at == ons++ * 48;
+            if (e.type == EventType::NoteOff) exact &= e.frame + at == offs++ * 48 + 5;
+        }
+    }
+    check(exact && ons == 125 && offs == 125, "echo repeats beyond 64 with matching releases");
+    f.clock.playing = false;
+    f.play({}, 256);
+    check(!f.instrument.count, "cancelled echo cannot restart while stopped");
+    f.clock.playing = true;
+    set(*d, "Input", 1);
+    set(*d, "Pitch", 7);
+    set(*d, "Feedback", 0);
+    f.play({note(EventType::NoteOn, 9), note(EventType::NoteOff, 19)}, 32);
+    check(!f.instrument.count, "echo mute consumes the original even when the copy is not due");
+    f.play({}, 128);
+    check(f.instrument.count == 2 && f.instrument.received[0].dim == 67 &&
+              f.instrument.received[0].frame == 25 && f.instrument.received[1].frame == 35,
+          "echo preserves duration across callback boundaries");
+}
 } // namespace
 void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
 int main() {
@@ -350,6 +384,8 @@ int main() {
     lifetime("chord");
     noteLength();
     lifetime("note-length");
+    echoRepeats();
+    lifetime("note-echo");
     check(!allocations, "MIDI effects allocate nothing on the audio thread");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

@@ -14,9 +14,10 @@
 namespace adi::device {
 namespace {
 using namespace engine;
-enum class Kind { NoteLength, Chord, Velocity, Random, Scale, Pitch };
+enum class Kind { NoteEcho, NoteLength, Chord, Velocity, Random, Scale, Pitch };
 struct Definition { Kind kind; const char* slug; const char* name; };
 constexpr Definition definitions[]{
+    {Kind::NoteEcho, "note-echo", "Note Echo"},
     {Kind::NoteLength, "note-length", "Note Length"},
     {Kind::Chord, "chord", "Chord"},
     {Kind::Velocity, "velocity", "Velocity"},
@@ -78,6 +79,20 @@ public:
             add("Key Scale", -1, 1, 0);
             add("Latch", 0, 1, 0, true);
             break;
+        case Kind::NoteEcho:
+            add("Sync", 0, 1, 1, true);
+            add("Time", 1, 60000, 250);
+            add("Sixteenths", 1, 32, 4, true);
+            add("Fraction", .01, 2, 1);
+            add("Input", 0, 1, 0, true, {"Thru", "Mute"});
+            add("Pitch", -36, 36, 0, true);
+            add("Delay Velocity", 0, 1, .5);
+            add("Feedback", 0, .99, .5);
+            add("MPE", 0, 1, 1, true);
+            add("Pressure", 0, 1, 1);
+            add("Slide", 0, 1, 1);
+            add("Pitch Feedback", 0, 1, 1);
+            break;
         case Kind::Pitch:
             add("Pitch", -128, 128, 0, true);
             add("Lowest", 0, 127, 0, true);
@@ -120,7 +135,13 @@ public:
 
 private:
     struct Spec { ParamDescriptor descriptor; bool integer; };
+    struct Repeat {
+        std::int64_t period = 0;
+        int remaining = 0, pitch = 0;
+        double decay = 1;
+    };
     struct Voice {
+        Repeat echo{};
         Event input{};
         std::array<Event, 7> output{};
         std::array<std::int64_t, 7> delay{};
@@ -194,6 +215,7 @@ private:
         Event event{};
         std::int64_t due = 0;
         std::uint64_t order = 0;
+        Repeat repeat{};
         bool operator<(const Pending& other) const noexcept {
             return due == other.due ? order > other.order : due > other.due;
         }
@@ -206,20 +228,34 @@ private:
 
     // A full event bus defers a release to the next segment. Reserve space
     // for the matching offs and never start a voice the consumer cannot own.
-    void emit(Event e, std::int64_t delay = 0) noexcept {
+    void emit(Event e, std::int64_t delay = 0, const Repeat* repeat = nullptr) noexcept {
         if (queued_ == queue_.size() ||
             (e.type != EventType::NoteOff && queued_ >= queue_.size() / 2 - sounding_.size())) {
             ++rejected_;
             return;
         }
-        queue_[queued_++] = {e, origin_ + e.frame + delay, order_++};
+        queue_[queued_++] = {e, origin_ + e.frame + delay, order_++, repeat ? *repeat : Repeat{}};
         std::push_heap(queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(queued_));
     }
     void flush(const NodeIo& io) noexcept {
         while (queued_ && queue_[0].due < clock_ + io.frames) {
             if (out_->events.size() == out_->events.capacity()) break;
             std::pop_heap(queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(queued_));
-            const auto& item = queue_[--queued_];
+            const auto item = queue_[--queued_];
+            // Reschedule causally, with the same identity sequence for attacks,
+            // expression and releases, independent of callback boundaries.
+            if (item.repeat.remaining > 0) {
+                auto copy = item;
+                --copy.repeat.remaining;
+                copy.due += copy.repeat.period;
+                copy.order = order_++;
+                ++copy.event.noteId;
+                if (copy.event.type != EventType::NoteExpression)
+                    copy.event.dim = static_cast<std::uint16_t>(copy.event.dim + copy.repeat.pitch);
+                copy.event.value *= copy.repeat.decay;
+                queue_[queued_++] = copy;
+                std::push_heap(queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(queued_));
+            }
             auto e = item.event;
             e.frame = io.blockOffset + static_cast<int>(std::max<std::int64_t>(0, item.due - clock_));
             if (e.type == EventType::NoteOn) {
@@ -383,6 +419,28 @@ void MidiNotes::attack(const Event& e, Voice& v) noexcept {
         v.started = origin_ + e.frame;
         break;
     }
+    case Kind::NoteEcho: {
+        if (value(4) == 0) append(key, e.value);
+        const auto pitch = static_cast<int>(value(5));
+        const double level = e.value * value(6), feedback = value(7);
+        if (level < 1. / 16384 || key + pitch < 0 || key + pitch > 127) break;
+        const double ms = value(0) ? 60000 / bpm_ * value(2) * .25 * value(3) : value(1);
+        const auto delay = std::max<std::int64_t>(1, std::llround(ms * .001 * rate_));
+        auto& copy = v.output[v.count];
+        copy = e;
+        copy.dim = static_cast<std::uint16_t>(key + pitch);
+        copy.paramId = out_->owner;
+        copy.noteId = (std::uint64_t{out_->owner} << 32) | nextId_;
+        copy.value = level;
+        nextId_ += 1024;
+        v.delay[v.count++] = delay;
+        int repeats = feedback > 0 ? static_cast<int>(std::floor(std::log((1. / 16384) / level) /
+                                                                  std::log(feedback))) : 0;
+        if (pitch > 0) repeats = std::min(repeats, (127 - copy.dim) / pitch);
+        if (pitch < 0) repeats = std::min(repeats, copy.dim / -pitch);
+        v.echo = {delay, std::clamp(repeats, 0, 1022), pitch, feedback};
+        break;
+    }
     case Kind::Pitch: {
         key = transpose(key, static_cast<int>(value(0)));
         const int lo = static_cast<int>(value(1)),
@@ -455,7 +513,8 @@ void MidiNotes::handle(const Event& e) noexcept {
                 lengthNote(voice, e);
                 return;
             }
-            for (std::size_t i = 0; i < voice.count; ++i) emit(voice.output[i], voice.delay[i]);
+            for (std::size_t i = 0; i < voice.count; ++i)
+                emit(voice.output[i], voice.delay[i], voice.delay[i] ? &voice.echo : nullptr);
             return;
         }
         ++rejected_;
@@ -487,7 +546,13 @@ void MidiNotes::handle(const Event& e) noexcept {
                 mapped.dim = voice.output[i].dim;
                 mapped.paramId = out_->owner;
             }
-            emit(mapped, voice.delay[i]);
+            auto repeat = voice.echo;
+            if (kind_ == Kind::NoteEcho && voice.delay[i] && e.type == EventType::NoteExpression) {
+                if (!value(8)) continue;
+                repeat.decay = value(e.dim == 0 ? 11 : e.dim == 1 ? 9 : 10);
+                mapped.value *= repeat.decay;
+            }
+            emit(mapped, voice.delay[i], voice.delay[i] ? &repeat : nullptr);
         }
         if (e.type == EventType::NoteOff) voice.active = false;
         return;
