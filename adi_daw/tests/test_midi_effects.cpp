@@ -476,6 +476,30 @@ void monitorFreeze() {
     f.play({note(EventType::NoteExpression, 3, 1, 20, .625)});
     check(d->getParam("4").normalized == .625, "monitor observes MPE pressure");
 }
+void mpeControl() {
+    auto d = load("mpe-control");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Pitch", 2);
+    set(*d, "Slide Mode", 1);
+    f.play({note(EventType::NoteOn, 7), note(EventType::NoteExpression, 9, 0, 1, .123456789),
+            note(EventType::NoteExpression, 15, 2, 1, .875)});
+    auto& out = f.instrument.received;
+    const auto has = [&](int frame, int dim, double v) {
+        return std::any_of(out.begin(), out.begin() + f.instrument.count, [&](const auto& e) {
+            return e.type == EventType::NoteExpression && e.dim == dim && e.frame == frame &&
+                   std::abs(e.value - v) < 1.e-10 && e.noteId == out[0].noteId;
+        });
+    };
+    check(has(9, 0, .246913578), "MPE pitch scaling preserves fractional semitones");
+    check(has(15, 2, .5), "relative slide starts at center");
+    set(*d, "Rise", 10);
+    f.play({note(EventType::NoteExpression, 0, 1, 1, 1)});
+    check(f.instrument.count >= 2 && out[0].value > 0 && out[0].value < out[1].value &&
+          out[1].value < 1, "pressure smoothing continues into later samples");
+    f.play({note(EventType::NoteOff, 7)});
+    check(!f.instrument.heldNotes().any(), "MPE release stays with its transformed identity");
+}
 } // namespace
 void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
 int main() {
@@ -499,6 +523,8 @@ int main() {
     lifetime("cc-control");
     monitorFreeze();
     lifetime("midi-monitor");
+    mpeControl();
+    lifetime("mpe-control");
     check(!allocations, "MIDI effects allocate nothing on the audio thread");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

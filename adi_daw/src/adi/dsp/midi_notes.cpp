@@ -14,9 +14,10 @@
 namespace adi::device {
 namespace {
 using namespace engine;
-enum class Kind { Monitor, CCControl, Arpeggiator, NoteEcho, NoteLength, Chord, Velocity, Random, Scale, Pitch };
+enum class Kind { MPE, Monitor, CCControl, Arpeggiator, NoteEcho, NoteLength, Chord, Velocity, Random, Scale, Pitch };
 struct Definition { Kind kind; const char* slug; const char* name; };
 constexpr Definition definitions[]{
+    {Kind::MPE, "mpe-control", "MPE Control"},
     {Kind::Monitor, "midi-monitor", "MIDI Monitor"},
     {Kind::CCControl, "cc-control", "CC Control"},
     {Kind::Arpeggiator, "arpeggiator", "Arpeggiator"},
@@ -141,6 +142,22 @@ public:
                 display_[i].store(current_[i]);
             }
             break;
+        case Kind::MPE:
+            add("Pitch", 0, 4, 1);
+            add("Pressure Curve", .125, 8, 1);
+            add("Slide Curve", .125, 8, 1);
+            add("Rise", 0, 1000, 0);
+            add("Fall", 0, 1000, 0);
+            add("Slide Mode", 0, 2, 0, true, {"Absolute", "Relative", "Fixed"});
+            add("Swap", 0, 1, 0, true);
+            add("Pressure to Slide", 0, 1, 0, true);
+            add("Slide to Pressure", 0, 1, 0, true);
+            add("Pressure to Channel", 0, 1, 0, true);
+            add("Slide to Mod", 0, 1, 0, true);
+            add("Pitch to Channel", 0, 1, 0, true);
+            add("Pressure Default", 0, 1, 0);
+            add("Slide Default", 0, 1, .5);
+            break;
         case Kind::Pitch:
             add("Pitch", -128, 128, 0, true);
             add("Lowest", 0, 127, 0, true);
@@ -192,6 +209,10 @@ private:
         Repeat echo{};
         std::array<Event, 3> expression{};
         std::array<bool, 3> hasExpression{};
+        std::array<double, 3> smoothed{};
+        std::array<std::int64_t, 3> changed{};
+        double onset = .5;
+        bool captured = false;
         Event input{};
         std::array<Event, 7> output{};
         std::array<std::int64_t, 7> delay{};
@@ -262,6 +283,9 @@ private:
             emit(event);
         }
     }
+    void mpe(Voice& v, Event e, bool update) noexcept;
+    void mpeUntil(int end) noexcept;
+    std::int64_t nextControl_ = 0;
     void handle(const Event&) noexcept;
     double period() const noexcept { return value(1) ? rate_ * 60 / bpm_ * value(3) : rate_ * .001 * value(2); }
     void arpUntil(int end) noexcept;
@@ -564,6 +588,12 @@ void MidiNotes::attack(const Event& e, Voice& v) noexcept {
         append(key, e.value);
         break;
     }
+    case Kind::MPE: {
+        append(key, e.value);
+        v.smoothed = {0, value(12), value(13)};
+        v.onset = value(13);
+        break;
+    }
     case Kind::Pitch: {
         key = transpose(key, static_cast<int>(value(0)));
         const int lo = static_cast<int>(value(1)),
@@ -697,6 +727,59 @@ void MidiNotes::lengthNote(Voice& voice, const Event& trigger) noexcept {
     }
 }
 
+void MidiNotes::mpe(Voice& v, Event e, bool update) noexcept {
+    const auto i = e.dim;
+    const auto at = origin_ + e.frame;
+    if (update) {
+        if (i == 2 && !v.captured) {
+            v.onset = e.value;
+            v.captured = true;
+        }
+        if (i == 0) e.value *= value(0);
+        else e.value = std::pow(std::clamp(e.value, 0., 1.), value(i));
+        if (i == 2 && value(5) == 1) e.value = std::clamp(e.value - v.onset + .5, 0., 1.);
+        if (i == 2 && value(5) == 2) e.value = v.onset;
+        v.expression[i] = e;
+        v.changed[i] = at - 1;
+    }
+    const auto target = e.value;
+    const double ms = i == 2 && value(5) == 2 ? 0 : value(target > v.smoothed[i] ? 3 : 4);
+    if (ms > 0)
+        e.value += (v.smoothed[i] - target) * std::exp(-static_cast<double>(at - v.changed[i]) / (ms * .001 * rate_));
+    v.changed[i] = at;
+    v.smoothed[i] = e.value;
+    v.hasExpression[i] = std::abs(e.value - target) > 1.e-9;
+    if (i && value(6)) e.dim = static_cast<std::uint16_t>(3 - i);
+    if (i == 1 && value(7)) e.dim = 2;
+    if (i == 2 && value(8)) e.dim = 1;
+    emit(e);
+    if (value(i == 0 ? 11 : i == 1 ? 9 : 10)) {
+        e.noteId = 0;
+        e.dim = i;
+        if (i == 2) {
+            e.type = EventType::Controller;
+            e.paramId = 1;
+        }
+        emit(e);
+    }
+}
+
+// Sample-positioned changes immediately, then the branch's 500 Hz MPE cadence.
+void MidiNotes::mpeUntil(int end) noexcept {
+    while (nextControl_ < origin_ + end) {
+        for (auto& v : voices_) {
+            if (!v.active) continue;
+            for (std::size_t i = 0; i < 3; ++i) {
+                if (!v.hasExpression[i] || v.changed[i] == nextControl_) continue;
+                auto e = v.expression[i];
+                e.frame = static_cast<int>(nextControl_ - origin_);
+                mpe(v, e, false);
+            }
+        }
+        nextControl_ += std::max<std::int64_t>(1, static_cast<std::int64_t>(rate_ / 500));
+    }
+}
+
 void MidiNotes::handle(const Event& e) noexcept {
     if (e.type == EventType::ParamValue && e.paramId && e.paramId <= specs_.size() && std::isfinite(e.value)) {
         current_[e.paramId - 1] = std::clamp(e.value, 0., 1.);
@@ -782,6 +865,10 @@ void MidiNotes::handle(const Event& e) noexcept {
             if (e.type == EventType::NoteExpression && kind_ == Kind::Chord && value(18) == 0) break;
             auto mapped = e;
             mapped.noteId = voice.output[i].noteId;
+            if (kind_ == Kind::MPE && e.type == EventType::NoteExpression && e.dim < 3) {
+                mpe(voice, mapped, true);
+                return;
+            }
             if (e.type == EventType::NoteOff) {
                 if (kind_ == Kind::Velocity && value(0) != 0) mapped.value = std::max(0., velocity(e.value));
                 mapped.dim = voice.output[i].dim;
@@ -840,6 +927,13 @@ void MidiNotes::process(const NodeIo& io) noexcept {
             handle(e);
         }
         arpUntil(io.blockOffset + io.frames);
+    } else if (kind_ == Kind::MPE) {
+        if (nextControl_ < clock_) nextControl_ = clock_;
+        for (const auto& e : io.events) {
+            mpeUntil(e.frame);
+            handle(e);
+        }
+        mpeUntil(io.blockOffset + io.frames);
     } else {
         for (const auto& e : io.events) handle(e);
     }
