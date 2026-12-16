@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Pre-landing review: `codex/df-e130` (`d41d0561f`, commits `5b5fbbfd8`, `337905442`, `d41d0561f` on `codex/sc-607` `2d23c9447`; ADR-0287 d7, unified `parameter_version` markers and blank-version handling)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`a778a8a9b`).
+  - `adi_store_tests`: PASS (`4.70 s`); `adi_builtin_devices_tests`: PASS (`7.14 s`, including `parameterMarkers` and `preMarkerPlayback`).
+  - GitHub Actions `Step 7 UI` run `49638519193` (`d41d0561f`) passed all four jobs (`windows-latest` MSVC `/W4 /WX`, `macos-latest`, `ubuntu-latest`).
+- **Verification & standalone probe (`probe_e130 --e130`, `130 checks, 0 failures`):**
+  - **Unified marker lifecycle (`builtin_insert.cpp:132-168`, `store.cpp:463-465`):** `versionedRef` generalizes `parameter_version` registration/unregistration to every built-in whose catalogue `parameterVersion == "2"` (`auto-filter`, `reverb`, `utility`); `idx_plugin_uid` guarantees at most one `plugin_refs` row per internal UID per song so unregister never clears a sibling ref's marker; Undo removes only the undone device's marker and Redo restores it; `device.remove` keeps the marker while the ref remains; unversioned built-ins (`delay`, `echo`) write no marker, and an unknown built-in's essential `parameter_version` marker opens read-only and fails `Store::openForHeadlessApply` with `SchemaTooNew`.
+  - **Pre-marker v2 and blank-version v1 compatibility (`builtin_host.cpp:357-376`):** Existing unmarked v2 Auto Filter and Reverb songs open writable and play v2 parameters without rewriting `plugin_refs` or adding a marker; legacy refs with blank `version == ""` on Auto Filter, Reverb, and Utility host as `"1"` without mutating `plugin_refs.version` or writing a marker.
+- **Findings:** None.
+- **For win:** `codex/df-e130` (`d41d0561f`) — **LAND**.
+
+---
+
 ## 2026-12-16 — Second look: `codex/chance-failures` (`9b0404d0c`, DF-E132 fix since `7f0ebbbb1`)
 
 - **Verdict:** **LAND**
