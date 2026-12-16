@@ -1019,11 +1019,6 @@ void TransportBar::refresh() {
     // Re-Enable Automation lights from the frame's snapshot (manual 25.4).
     reEnable.setToggleState(root_.reader().automationOverridden(), juce::dontSendNotification);
 }
-void TransportBar::setCpuLoad(std::optional<CpuLoad> load, bool audioEngineOn) {
-    audioEngineOn_ = audioEngineOn;
-    cpuLoad_ = load;
-    refreshCpuMeter();
-}
 void TransportBar::refreshCpuMeter() {
     const auto overloaded = cpuLoad_ && (cpuLoad_->missedDeadline || cpuLoad_->current > 1.f);
     setCpuOverload(cpuMode_ != CpuMode::Off && overloaded && root_.commandSettings().get("audio.warnOnCurrentCpuOverload") == true);
@@ -1068,12 +1063,22 @@ juce::String lateBlockText(AdiRootComponent &root, const engine::LateBlock &bloc
     return track + " took the most time in the late buffer.";
 }
 } // namespace
-void TransportBar::setCpuOverload(bool on) {
-    if (!on && !cpu.overloadLed)
+void TransportBar::setCpuLoad(std::optional<CpuLoad> load, bool audioEngineOn) {
+    audioEngineOn_ = audioEngineOn;
+    // Resolve track and device names on a new miss or the first sample with history.
+    const bool newLate = load && load->late && (load->missedDeadline || !cpuLoad_ || !cpuLoad_->late);
+    cpuLoad_ = load;
+    refreshCpuMeter();
+    if (load && !load->deviceReset && !newLate)
         return;
-    cpu.setTooltip(!on ? "CPU Load Meter. How much of the audio thread's time is used."
-                       : cpuLoad_ && cpuLoad_->late ? lateBlockText(root_, *cpuLoad_->late)
-                                                   : juce::String("CPU Load Meter. Audio processing missed a buffer deadline."));
+    const auto description = load && load->late ? lateBlockText(root_, *load->late)
+        : juce::String("CPU Load Meter. How much of the audio thread's time is used.");
+    if (cpu.getTooltip() != description) {
+        cpu.setTooltip(description);
+        root_.refreshInfoFor(cpu);
+    }
+}
+void TransportBar::setCpuOverload(bool on) {
     if (cpu.overloadLed != on) {
         cpu.overloadLed = on;
         cpu.repaint();

@@ -180,18 +180,18 @@ class LiveMidiProcessor final : public engine::BlockProcessor {
         if (document_)
             document_->release();
     }
+    // Message-thread reader, newest first. The reference lasts until the next read.
+    const engine::LateBlocks::History &lateBlocks() noexcept { return lateBlocks_.read(); }
     std::optional<TransportBar::CpuLoad> cpuLoad() noexcept {
         const auto events = cpuEvents_.exchange(0, std::memory_order_acquire);
         const auto current = currentCpuLoad_.load(std::memory_order_acquire);
         const bool missed = (events & kMissedDeadline) != 0;
-        if (current < 0.f && !missed)
+        const auto &history = lateBlocks();
+        if (current < 0.f && !missed && !history.size)
             return {};
         TransportBar::CpuLoad load{current, averageCpuLoad_.load(std::memory_order_relaxed),
                                    missed, (events & kDeviceReset) != 0};
-        if (missed || current > 1.f) {
-            const auto &history = lateBlocks_.read();
-            if (history.size) load.late = history.blocks[0];
-        }
+        if (history.size) load.late = history.blocks[0];
         return load;
     }
     AudioTestTone testTone;

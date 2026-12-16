@@ -3274,6 +3274,49 @@ void groupCommandContext(AppCommands &commands, const std::filesystem::path &dir
         check(false, "the same track has a visible Mixer title and a Device View panel");
     }
 }
+void lateBlockInfo(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "late-block-settings.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "late-block.adi", true, {}, error);
+    check(document != nullptr, "SC-676: a project for CPU meter Info View");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "late-block");
+    root.setSize(1440, 900);
+    root.frame();
+    auto &bar = root.transport;
+    using Load = TransportBar::CpuLoad;
+    const auto hoverMeter = [&] { root.hover(&bar.cpu, bar.cpu.getLocalBounds().getCentre()); };
+    hoverMeter();
+    const auto normal = root.infoText();
+    check(normal.contains("CPU Load Meter. How much of the audio thread's time is used."),
+          "SC-676: an empty history leaves the default CPU description");
+    engine::LateBlock late;
+    late.cause = engine::LateCause::Disk;
+    bar.setCpuLoad(Load{.25f, .2f, true, false, late});
+    check(!bar.cpu.overloadLed && root.infoText().contains("disk") && windowTooltipLabel(bar.cpu).isEmpty(),
+          "SC-676: the first miss updates a stationary hover with warnings off and no popup");
+    root.hover(nullptr);
+    bar.setCpuLoad(Load{.2f, .2f});
+    hoverMeter();
+    check(root.infoText().contains("disk"), "SC-676: a normal tick before hovering preserves the cause");
+    check(root.setCpuOverloadWarning(true), "enable the existing warning light");
+    late.cause = engine::LateCause::Graph;
+    bar.setCpuLoad(Load{.3f, .2f, true, false, late});
+    check(bar.cpu.overloadLed && root.infoText().contains("rebuilt audio graph") && !root.infoText().contains("disk"),
+          "SC-676: the latest cause replaces the previous one without pointer movement");
+    bar.setCpuLoad(Load{.2f, .2f});
+    root.hover(nullptr);
+    hoverMeter();
+    check(!bar.cpu.overloadLed && root.infoText().contains("rebuilt audio graph"),
+          "SC-676: clearing the light leaves the last cause in Info View");
+    bar.setCpuLoad(Load{.2f, .2f, false, true});
+    check(root.infoText() == normal, "SC-676: a device reset clears the history under the pointer");
+    bar.setCpuLoad(Load{1.1f, .2f});
+    check(bar.cpu.overloadLed && root.infoText() == normal,
+          "SC-676: a high reading without a recorded cause keeps the default text");
+}
 // SC-73: exercise the real field handlers on a peerless root.
 void controlBarFeedback(const std::filesystem::path &dir) {
     settings::AppSettings settings(appdata::App::Daw, dir / "control-feedback-settings.json");
@@ -44589,6 +44632,7 @@ int main(int argc, char **argv) {
         trace("arrangementScrollZoomPersistBudget", [&] { arrangementScrollZoomPersistBudget(temp.path()); });
         trace("liveParity", [&] { liveParity(commands, temp.path(), false); });
         trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
+        trace("lateBlockInfo", [&] { lateBlockInfo(temp.path()); });
         trace("controlBarFeedback", [&] { controlBarFeedback(temp.path()); });
         trace("undoRedoControlBar", [&] { undoRedoControlBar(temp.path()); });
         trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
@@ -48944,6 +48988,7 @@ int main(int argc, char **argv) {
     trace("missingCueOutputStatus", [&] { missingCueOutputStatus(commands, temp.path()); });
     trace("liveParity", [&] { liveParity(commands, temp.path(), write); });
     trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
+    trace("lateBlockInfo", [&] { lateBlockInfo(temp.path()); });
     trace("controlBarFeedback", [&] { controlBarFeedback(temp.path()); });
     trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
     trace("anchoredTrackResize", [&] { anchoredTrackResize(commands, temp.path()); });
