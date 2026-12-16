@@ -359,9 +359,10 @@ class MixerStrip final : public juce::Component,
     // session has a strip for the track. The strips live as long as the session (ADR-0122's
     // rule), and the session as long as the root that holds this panel.
     const engine::StripMeter *meter_ = nullptr;
-    std::uint32_t midiOnsets_ = 0;
-    double midiPulseUntil_ = 0;
-    bool midiLit_ = false;
+    std::uint32_t midiOnsets_ = 0, midiData_ = 0;
+    double midiPulseUntil_ = 0, midiDataUntil_ = 0, midiFall_ = 0;
+    int midiVelocity_ = 0;
+    bool midiYellow_ = false;
     // Each channel's level falls after the engine's value drops. Its peak line
     // holds for a moment before falling, independently of the other channel.
     struct MeterLevel {

@@ -34789,6 +34789,7 @@ void midiNoteMeter(AppCommands &commands, const std::filesystem::path &dir) {
     longNote.note_id = 2;
     const auto notes = writeStream<NoteRecord>(FourCC::Notes, std::vector<NoteRecord>{shortNote, longNote});
     check(store->putEventStream(1, "notes", notes), "the first MIDI track has a short and a long note");
+    store->db().exec("UPDATE tracks SET record_armed=1, monitor_mode=0 WHERE id=3");
     store.reset();
     std::string error;
     auto document = ProjectDocument::open(path, false, {}, error);
@@ -34805,26 +34806,38 @@ void midiNoteMeter(AppCommands &commands, const std::filesystem::path &dir) {
     }
     check(root.command(AppCommands::ToggleMixerView), "show the instrumentless track in both meter layouts");
     root.frame();
-    const auto dot = [](const MixerPanel &panel, std::int64_t track) {
+    const juce::Colour orange(255, 156, 57), yellow(240, 220, 0);
+    const auto dots = [&](const MixerPanel &panel, std::int64_t track) {
+        std::vector<juce::Colour> result;
         for (const auto &strip : panel.strips()) {
             if (!strip->isVisible() || strip->track() != track || strip->hasAudio())
                 continue;
             juce::Image image(juce::Image::ARGB, strip->getWidth(), strip->getHeight(), true,
                               juce::SoftwareImageType{});
-            {
-                juce::Graphics g(image);
-                strip->paint(g);
-            }
+            juce::Graphics g(image);
+            strip->paint(g);
             const int x = panel.vertical() ? 58 : (strip->showsInOut() ? MixerPanel::kInOutWidth : 0) + 109;
-            return image.getPixelAt(x, panel.vertical() ? 27 : 3);
+            for (int y = panel.vertical() ? 27 : 3; y < image.getHeight(); y += 8) {
+                auto pixel = image.getPixelAt(x, y);
+                if (pixel != look::display && pixel != orange && pixel != yellow) break;
+                result.insert(result.begin(), pixel);
+            }
         }
-        return juce::Colour{};
+        return result;
     };
-    const auto shows = [&](juce::Colour active) {
-        return dot(root.mixer, 2) == active && dot(root.mixerView, 2) == active &&
-               dot(root.mixer, 3) == look::display && dot(root.mixerView, 3) == look::display;
+    const auto shows = [&](std::int64_t track, int velocity, bool peakOnly = false) {
+        for (auto *panel : {&root.mixer, &root.mixerView}) {
+            const auto column = dots(*panel, track);
+            if (column.empty()) return false;
+            const int height = std::max(1, (velocity * static_cast<int>(column.size()) + 63) / 127);
+            for (int i = 0; i < static_cast<int>(column.size()); ++i) {
+                const bool lit = velocity > 0 && (peakOnly ? i == height - 1 : i < height);
+                if (column[i] != (lit ? orange : velocity < 0 && i == 0 ? yellow : look::display)) return false;
+            }
+        }
+        return true;
     };
-    check(shows(look::display), "both tracks start with dark MIDI dots");
+    check(shows(2, 0) && shows(3, 0), "both tracks start with dark MIDI dots");
     auto &session = document->session();
     session.transport().play();
     engine::AudioIo block;
@@ -34833,25 +34846,62 @@ void midiNoteMeter(AppCommands &commands, const std::filesystem::path &dir) {
         session.process(block);
         block.streamTimeSamples += block.frames;
     };
+    check(session.enqueueMidiInput(1, {0, engine::EventType::NoteOn, 1, 60, 7, 0, 96./127.}) &&
+          session.enqueueMidiInput(8, {0, engine::EventType::NoteOff, 1, 60, 7, 0, 0.}), "play into the armed track");
     render();
     now = .02;
     root.frame();
-    check(shows(look::accent), "an entire short note between frames lights only its track in both layouts");
+    check(shows(2, 96) && shows(3, 96), "SC-645: short notes light matching velocity columns, playing and armed");
+    now = .09;
+    root.frame();
+    const auto falling = dots(root.mixerView, 2);
+    const auto lit = std::count(falling.begin(), falling.end(), orange);
+    check(lit > 1 && lit < (static_cast<int>(falling.size()) * 96 + 63) / 127 && falling.front() == orange,
+          "the column falls from its peak dot toward the bottom");
     now = .20;
     root.frame();
-    check(shows(look::display), "the short note flash expires");
+    check(shows(2, 0) && shows(3, 0), "the short note flash expires");
     render();
     now = .30;
     root.frame();
     render();
     now = .50;
     root.frame();
-    check(shows(look::accent), "a held note stays lit beyond the flash interval");
+    check(shows(2, 96, true) && shows(3, 0), "a held note keeps just its peak dot");
     session.transport().play(false);
     render();
     now = .51;
     root.frame();
-    check(shows(look::display), "stopping playback clears the held note indication");
+    check(shows(2, 0), "stopping playback clears the held note indication");
+    for (const auto &message : {engine::Event{0, engine::EventType::Controller, 0, 0, 0, 1, .5},
+                                engine::Event{0, engine::EventType::Controller, 0, 0, 0, 129, .8},
+                                engine::Event{0, engine::EventType::NoteExpression, 0, 1, 0, 0, .7}}) {
+        check(session.enqueueMidiInput(block.streamTimeSamples, message), "queue CC, pitch bend or pressure");
+        render();
+        root.frame();
+        check(shows(3, -1) && shows(2, 0), "data lights only the bottom dot in yellow");
+        now += .41;
+        root.frame();
+        check(shows(3, -1), "yellow lasts at least four tenths");
+        now += .09;
+        root.frame();
+        check(shows(3, 0), "yellow expires within half a second");
+    }
+    // The nine measurements at the reading's 13-dot height.
+    for (const auto &[velocity, height] : {std::pair{1, 1}, {16, 2}, {32, 3}, {48, 5}, {64, 7},
+                                          {80, 8}, {96, 10}, {112, 11}, {127, 13}}) {
+        const auto at = block.streamTimeSamples;
+        check(session.enqueueMidiInput(at, {0, engine::EventType::NoteOn, 1, 60, 7, 0, velocity / 127.}) &&
+              session.enqueueMidiInput(at + 1, {0, engine::EventType::NoteOff, 1, 60, 7, 0, 0.}), "play velocity step");
+        render();
+        now += .2;
+        root.frame();
+        for (const auto &strip : root.mixer.strips())
+            if (strip->track() == 3) strip->setSize(strip->getWidth(), 108);
+        const auto column = dots(root.mixer, 3);
+        check(column.size() == 13 && std::count(column.begin(), column.end(), orange) == height,
+              "SC-645: velocity lights the measured number of dots at default height");
+    }
 }
 // Sheet 2, the advanced side (collab/window/design/proposals/export-2): many sources, parts and formats in one
 // run, named by a pattern, kept as presets. The command line the sheet draws is not built.
