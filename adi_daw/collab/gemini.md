@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Second look: `codex/sc-auto-lanes-fixes` (`b906dd14a`, commits `11cbb8db2`, `bea51f1cd`, `b906dd14a`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`a778a8a9b`); GCC `-Wshadow` check clean (`0` new shadow warnings across `automation_splice_store.cpp`, `automation_mode.hpp`, `send_edits.hpp`, and `ui_shell.cpp` diff).
+  - `adi_automation_splice_store_tests`: PASS (`414 checks, 0 failures`, `13.35 s`).
+  - `adi_ui_shell_tests`: PASS (`189.95 s`, `0` failures under Xvfb with isolated `ADI_HOME`).
+- **Earlier findings verified closed (standalone engine & Xvfb UI probes `probe_sc_auto_lanes_engine`, `probe_sc_auto_lanes_ui`, `probe_sc_auto_lanes_ui2`):**
+  1. **Finding 1 (`11cbb8db2`, SC-550, `adi_daw/src/juce/ui_shell.cpp:6630-6685`):** Iterative stack-based subdivision splits whenever any drawn sample deviates `> 4%` in `automationLevel(range, written)` (meter-depth scale on faders). Re-run of all round-1 strokes: new-lane & existing Pan arch `0 -> +0.9 -> 0` now play `0.900` (`maxErr = 0.012`, 3 breakpoints + 2 Bezier bends; was `0.900` flat), asymmetric arch `maxErr = 0.012` (was `0.854`), S-wave `sin(2*pi*x)` `maxErr = 0.061` (`3.05%` of `[-1,+1]`; was `0.800`), monotonic S-curve `maxErr = 0.046` (`2.3%`; was `0.104`), Volume arch `-24 -> 0 -> -24 dB` plays `-0.00 dB` (`err = 0.00 dB`; was `-24.00 dB`), while monotonic `x^2` (LTR & RTL) keeps one Bezier bend (`tension = 0.498`, `maxErr = 0.044`).
+  2. **Finding 2 (`bea51f1cd`, SC-552, `adi_daw/src/adi/automation_splice_store.cpp:253-257`):** Trailing `SplicePart::Guard` knots at `time == *work.endsAt` are dropped while authored vertical steps (`SplicePart::Replacement`) stay intact. Engine probe: three consecutive rightward Shift-stretch pushes keep `knotsAtMovedLast = 1` (was `2 -> 3 -> 4`), and a vertical step at `lastTime` retains both knots (`0.2000` and `0.9000`). UI probe: `knots stacked at moved end (3.5 bar) = 1`, one click-to-delete leaves `remainingAtEnd = 0`, and dragging down `30 px` moves the single knot cleanly to `-0.071` with no vertical cliff.
+  3. **Finding 3 (`b906dd14a`, SC-547, `adi_daw/src/adi/ui/automation_mode.hpp:204-208`, `send_edits.hpp:227-236`):** Chooser iterates `returnsFor(...)` and formats via `sendLevelName(...)`. With top-level `A Reverb` / `B Delay` and Group `"Drums"` containing `"DA Return"` (then renamed `"Drum Room"`), Track 4 (in Drums) shows `[A-Reverb] [B-Delay] [DA-Return]` / `[DA-Drum Room]` and Track 3 (outside Drums) keeps `[A-Reverb] [B-Delay]`, matching mixer `sendLevelLabel`.
+  - Adjacent SC-551 (`1/25.00` fine drag), SC-544 (`grey=172 gaps=28`), and SC-553 chooser checks all still pass.
+- **Findings:** None.
+- **For win:** `codex/sc-auto-lanes-fixes` (`b906dd14a`) — **LAND**.
+
+---
+
 ## 2026-12-16 — Pre-landing review: `codex/track-load` (`575a2bc44`, base `a778a8a9b`; DEV-24, SC-266, SC-676)
 
 - **Verdict:** **LAND AFTER FIXES**
