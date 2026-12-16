@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-16 — Second look: `codex/plugin-midi-out` (`3d97e4ffd`, fixes `f3f44c79` and `3d97e4ff` since `58c4f4e05`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`ae9ea0821`).
+  - `adi_clap_tests`: PASS (`0.51 s`, `hostedNoteOutput` on CLAP note and MIDI dialects); `adi_graph_tests`: PASS (`4.60 s`, including new `testDelayedNoteEffect`); `adi_vst3_key_tests`: PASS (`4.07 s`, `hostedNoteOutput` on owned VST3 fixture); `adi_midi_clips_tests`: PASS (`32.46 s`).
+  - `adi_ui_shell_tests`: compiled cleanly under GCC `-DADI_WERROR=ON` and passed (`9762 checks, 0 failures`, offscreen `env -u DISPLAY`, including `midiNoteMeter`).
+- **Verification of prior findings:**
+  1. **Finding 1 closed (`adi_daw/src/adi/engine/graph.cpp:1702-1703`, `test_graph.cpp:testDelayedNoteEffect`, `host_note_output.hpp:38-40`):** `generated` is now `u.output.owner && !u.bypassForBlock` rather than `!u.output.events.empty()`. An active note-outputting plug-in owns note replacement even on silent blocks (filtered attacks/releases stay silent; delayed-onset effects do not leak raw C3 or leave it stuck), while bypass still passes dry notes through and retires them on re-enable.
+  2. **Finding 2 closed (`adi_daw/src/adi/engine/graph.cpp:1754-1760, 2408-2412`, `host_note_output.hpp:48-58`, `test_graph.cpp:1122-1142`):** `forwardEvents` now forwards non-note stream events (`Controller`, `NoteExpression`) from `u.events` on the same latency-compensated edge beside `u.output.events` (suppressing only raw `NoteOn`/`NoteOff` when `generated`), and `acknowledgeController` runs only when `destination` (`output_` or `EventFlow::Consume`), never prematurely on an intermediate note-effect producer before delay compensation.
+  3. **Finding 3 closed (`adi_daw/tests/test_ui_shell.cpp:34835`):** `column[static_cast<std::size_t>(i)]` builds cleanly under GCC `-Werror=sign-conversion` and `midiNoteMeter` passes in `adi_ui_shell_tests`.
+- **Visible additions outside Live 12 / design sheets:** None.
+- **Findings:** None.
+- **For win:** `codex/plugin-midi-out` (`3d97e4ffd`) — **LAND**.
+
+---
+
 ## 2026-12-16 — Pre-landing review: `codex/df-e130` (`d41d0561f`, commits `5b5fbbfd8`, `337905442`, `d41d0561f` on `codex/sc-607` `2d23c9447`; ADR-0287 d7, unified `parameter_version` markers and blank-version handling)
 
 - **Verdict:** **LAND**
