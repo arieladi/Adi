@@ -471,6 +471,10 @@ jobs:
         timeout-minutes: 45
         run: |
           jobs="${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
+          # The project's own Mac has eight cores, and with eight suites at once
+          # three suites with timing limits failed there on 14 December (they
+          # pass alone). GitHub's Macs run three at a time, so it runs three too.
+          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ "$(uname -s)" = "Darwin" ]; then jobs=3; fi
           echo "running the suites $jobs at a time"
           ctest --test-dir adi_daw/build --build-config Debug --output-on-failure \
                 --no-tests=error --timeout 600 --parallel "$jobs"
@@ -703,8 +707,12 @@ jobs:
         timeout-minutes: 45
         run: |
           set -euo pipefail
+          jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+          # Three at a time on the project's own Mac, as on GitHub's Macs: see
+          # the same line in the build job.
+          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ "$(uname -s)" = "Darwin" ]; then jobs=3; fi
           ctest --test-dir build-strict --output-on-failure --no-tests=error \
-                --timeout 600 --parallel "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+                --timeout 600 --parallel "$jobs"
 
           # The gate is only as good as its coverage, so say what it covered.
           # A target count that quietly drops is the failure mode this job has
