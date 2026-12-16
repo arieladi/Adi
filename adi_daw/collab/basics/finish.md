@@ -423,3 +423,12 @@ For win: `codex/names-and-colours` is ready at `4d7a58f8a` from `ec8d76e83`. Win
 | SC-645 · `58c4f4e05` | `armedMidiMeter`, `midiNoteMeter` | 100 | +83/−28 | +90/−16 | The armed track first missed the note. Live input and playback now share the velocity meter. Checked both layouts, all nine heights, 125 ms fall and 450 ms yellow dot. Stop cleanup no longer flashes yellow. The reading did not distinguish a fixed second from note duration. Kept ADI’s held-note rule with a short flash for brief notes. |
 
 For win: `codex/plugin-midi-out` is ready at `58c4f4e05` from `ec8d76e83`. Windows MSVC /W4 /WX with explicit shadow checks passed. All 13 CTest suites passed, including 9,605 UI shell checks. All six validators passed.
+
+## Crossfade joins and Session automation · Codex Pro builder 2 · 16 December 2026
+
+| Item and commit | Tests | Planned product lines | Final product +/− | Tests +/− | Result |
+|---|---|---:|---:|---:|---|
+| SC-196 · `28713adab` | `existingFadeJoin`, `steadyToneJoin`, `clipFades` | 160 | +175/−37 | +98/−1 | Reopening two old edge fades first matched every sample. A split 440 Hz tone then failed at Create Crossfade. Explicit joins now uncover source audio in one Undo step. Equal Gain kept the 480-sample join within 0.22% of peak. Both drag directions and a source-limited Equal Power edit passed. Without a time selection, a new touching join uses 4 ms. |
+| SC-543 · `3169b8041` | `performanceEnvelopes` | 100 | +92/−21 | +78/−0 | The engine first refused the performed clip envelope. Capture now splices the performed passes into track automation, keeping the original slot intact. Checked source phase, a curved loop in nanoseconds, repeated audio launches, outside automation and one Undo and Redo after reopening. No window changes for capture. |
+
+For win: `codex/crossfade-join` is ready at `3169b8041` from `ef7333c86`. I merged `origin/codex/sc-midi-envelopes` at `13ca36426` in `5bf170fcd` before SC-543. Land this branch after that one. Windows MSVC /W4 /WX and explicit shadow checks passed, along with all 27 CTest suites including 9,603 UI shell checks and all six validators.
