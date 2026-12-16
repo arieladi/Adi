@@ -106,6 +106,11 @@ inline AutomationTarget sendTarget(std::int64_t routing, const std::string &name
     t.maximum = 0;
     return t;
 }
+inline AutomationTarget sendTarget(std::int64_t routing, const SnapshotTracks &tracks, std::int64_t destination) {
+    std::array<char, 2> letters{};
+    const auto count = returnLetter(tracks, destination, letters);
+    return sendTarget(routing, "Send " + std::string(letters.data(), count));
+}
 inline AutomationTarget deviceActivatorTarget(const DevicePanelData &d) {
     AutomationTarget t;
     t.ownerKind = "device";
@@ -200,13 +205,10 @@ inline std::vector<AutomationTarget> automationChoices(const engine::Snapshot &s
     if (t->kind != "master")
         out.push_back(activatorTarget(track));
     // Each send by its return's letter, in the returns' order.
-    std::vector<const engine::TrackNode *> returns;
     for (const auto &r : snapshot.tracks)
         if (r && r->kind == "return")
-            returns.push_back(r.get());
-    for (std::size_t i = 0; i < returns.size(); ++i)
-        if (const auto *send = findSend(snapshot.sends, track, returns[i]->id))
-            out.push_back(sendTarget(send->id, std::string("Send ") + static_cast<char>('A' + i % 26)));
+            if (const auto *send = findSend(snapshot.sends, track, r->id))
+                out.push_back(sendTarget(send->id, snapshot.tracks, r->id));
     if (devices != nullptr) {
         for (const auto &d : *devices) {
             if (d.track != track) continue;

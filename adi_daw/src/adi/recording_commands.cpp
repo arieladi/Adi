@@ -515,10 +515,10 @@ Payload recordedMidiImage(Store& store, const MidiLinearTake& take, clip_edit::C
         }
         if (!children.contains("event_streams"))
             children["event_streams"] = Payload::array();
-        const bool pitch = lane.controller == controllers::kPitchBend;
         children["event_streams"].push_back(edit::defaultRow(store.db(), "event_streams", {
             {"id", allocated.next("event_streams")}, {"clip_id", take.clip}, {"channel", lane.channel},
-            {"stream_kind", pitch ? "pitchbend" : "cc"}, {"controller", pitch ? Payload(nullptr) : Payload(lane.controller)},
+            {"stream_kind", controllers::streamKind(lane.controller)},
+            {"controller", controllers::validCc(lane.controller) ? Payload(lane.controller) : Payload(nullptr)},
             {"data", binary(writeStream<AutomationPoint>(FourCC::Controller, points, 1, StreamFlags::SortedByTime))},
         }));
     }
@@ -2094,11 +2094,14 @@ bool publishStagedTake(RecordingEdit& edit,std::stop_token stop) {
             }
             if (fileStamp(asset.staged) != asset.stageProof)
                 throw std::runtime_error("recording publication staging changed");
-            rollback->files.push_back({asset.target, {}});
-            const auto published = media::publishFile(asset.staged, asset.target, edit.publicationHooks,
+            rollback->files.push_back({asset.target, {}, {}});
+            auto publishHooks = edit.publicationHooks;
+            publishHooks.digest = asset.hash;
+            const auto published = media::publishFile(asset.staged, asset.target, publishHooks,
                                                       media::PublishPolicy::AtomicOnly);
             if (published.status == media::PublishStatus::published) {
                 rollback->files.back().identity = published.identity;
+                rollback->files.back().digest = published.digest;
                 const auto proof = fileStamp(asset.target);
                 // Renaming the closed stage can legitimately update ctime.
                 if (published.identity != proof.identity || !asset.stageProof ||
@@ -2320,11 +2323,14 @@ CommitResult commit(Store& store,RecordingEdit& edit,Actor actor) {
             }
             const auto stagedHash=media::blake3File(asset.staged);
             if(!stagedHash || stagedHash.hex!=asset.hash){error="recording publication staging changed after capture";return false;}
-            rollback->files.push_back({asset.target,{}});
-            const auto published = media::publishFile(asset.staged, asset.target, hooks,
+            rollback->files.push_back({asset.target,{},{}});
+            auto publishHooks = hooks;
+            publishHooks.digest = asset.hash;
+            const auto published = media::publishFile(asset.staged, asset.target, publishHooks,
                                                       media::PublishPolicy::AtomicOnly);
             if(published.status==media::PublishStatus::published) {
                 rollback->files.back().identity=published.identity;
+                rollback->files.back().digest=published.digest;
                 continue;
             }
             rollback->files.pop_back();

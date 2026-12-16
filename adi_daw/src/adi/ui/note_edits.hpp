@@ -8,6 +8,8 @@
 // whose notes could not be read, or whose ids are ambiguous, refuses every edit (ENGINE-CLIP-DETAILS).
 #pragma once
 #include "adi/engine/clip_details.hpp"
+#include "adi/controller_lanes.hpp"
+#include "adi/engine/curves.hpp"
 #include "adi/ops.hpp"
 #include "adi/textproj.hpp"
 #include "adi/ui/note_geometry.hpp"
@@ -1123,6 +1125,52 @@ inline NoteEdit cropNotes(const engine::ClipDetails &clip, std::int64_t from, st
         place(edit, clip.id, n, start, n.key, duration, "Crop Clip");
     }
     return edit;
+}
+// SC-598: reuse the adjacent point IDs at the cuts. The controller ops
+// preserve unknown record bytes and capture the original streams for Undo.
+inline void cropEnvelopes(NoteEdit &edit, controllers::ReadResult lanes, std::int64_t from, std::int64_t to) {
+    if (!lanes.ok) {
+        edit.refusal = lanes.error;
+        return;
+    }
+    for (auto &lane : lanes.lanes) {
+        if (!lane.error.empty() || !lane.channel || !lane.controller) {
+            edit.refusal = "Cannot crop this MIDI envelope. " + lane.error;
+            return;
+        }
+        auto &points = lane.points;
+        std::stable_sort(points.begin(), points.end(), [](const auto &a, const auto &b) {
+            return a.timeTicks < b.timeTicks;
+        });
+        std::vector<std::uint64_t> removed;
+        std::vector<controllers::Point> edges;
+        const auto atCut = [](const auto &left, const auto &right, std::int64_t tick) {
+            const auto x = (static_cast<double>(tick) - static_cast<double>(left.timeTicks)) /
+                           (static_cast<double>(right.timeTicks) - static_cast<double>(left.timeTicks));
+            return engine::curveValue(left.value, right.value, x, left.curve, left.tension);
+        };
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            auto point = points[i];
+            if (point.timeTicks >= from && point.timeTicks < to) continue;
+            if (point.timeTicks < from && (i + 1 == points.size() || points[i + 1].timeTicks > from)) {
+                if (i + 1 < points.size()) point.value = atCut(point, points[i + 1], from);
+                point.timeTicks = from;
+            } else if (point.timeTicks >= to && i && points[i - 1].timeTicks < to && points[i - 1].curve != 0) {
+                // A ramp needs its endpoint. A held value needs no later change.
+                if (point.timeTicks == to) continue;
+                point.value = atCut(points[i - 1], point, to);
+                point.timeTicks = to;
+            } else {
+                removed.push_back(point.id);
+                continue;
+            }
+            edges.push_back(point);
+        }
+        const controllers::Address address{lane.id, lane.clipId, static_cast<int>(*lane.channel),
+                                           static_cast<int>(*lane.controller)};
+        if (!edges.empty()) edit.ops.push_back(controllers::writeRequest(address, edges));
+        if (!removed.empty()) edit.ops.push_back(controllers::deleteRequest(address, removed));
+    }
 }
 // Duplicate Time (10.7.2): a copy of the notes that begin in `from` to `to` is placed after it, and
 // the notes that begin at or after `to` move on by its length. Duplicate Loop (10.7.3) is the same

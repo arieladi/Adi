@@ -222,12 +222,12 @@ public:
     std::uint32_t controllerSourcePrefix() const noexcept override {
         return state->controlPrefix;
     }
-    static constexpr std::array<int, 4> releaseControllers{64, 66, 69, controllers::kPitchBend};
+    static constexpr std::array<int, 5> releaseControllers{64, 66, 69, controllers::kChannelPressure, controllers::kPitchBend};
     static bool managesRelease(std::uint16_t address) noexcept {
         return std::ranges::find(releaseControllers, controllerNumber(address)) != releaseControllers.end();
     }
     static double neutralValue(std::uint16_t address) noexcept {
-        return address >= kCcAddressCount ? .5 : 0.;
+        return address >= kWheelAddress ? .5 : 0.;
     }
     bool control(EventList &out, std::int32_t frame, std::uint16_t address, double value,
                  bool force = false) noexcept {
@@ -395,7 +395,7 @@ public:
         // Addresses are sorted. The last sixteen possible lanes are pitch wheels.
         for (auto i = controls->size(); i > 0;) {
             const auto address = controls->address(--i);
-            if (address < kCcAddressCount) break;
+            if (address < kWheelAddress) break;
             if (!(channels & (1u << controllerChannel(address))) || controls->changesOwnerAt(i, sample))
                 continue; // An owner change already performs its own release and chase.
             double value = 0;
