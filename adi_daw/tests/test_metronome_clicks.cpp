@@ -57,11 +57,11 @@ void require(bool condition, const std::string &message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-// A steady program level under the clicks, eight bars long.
-fs::path writeProgram(const fs::path &folder) {
+// A steady program level under the clicks.
+fs::path writeProgram(const fs::path &folder, std::int64_t frames = 8 * kBar) {
     const auto wav = folder / "program.wav";
     audio::WavWriter writer(wav, kRate, 1, audio::WavFormat::Float32);
-    std::vector<float> samples(static_cast<std::size_t>(8 * kBar), .1f);
+    std::vector<float> samples(static_cast<std::size_t>(frames), .1f);
     writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
     writer.close();
     return wav;
@@ -348,8 +348,12 @@ void frozenDuringGesture(const fs::path &folder) {
     Song song;
     song.path = folder / "frozen.adi";
     song.open(true);
+    // DF-E132: finalization hashes both WAVs without reporting progress. Freeze only
+    // through the last beat we play. This track has no effects tail.
+    const std::int64_t from = kBar, length = 3 * kBar;
+    song.doc().configureFreezeTail(0);
     ui::AudioImport import;
-    require(song.doc().prepareImport(media::pathUtf8(writeProgram(folder)), 1, import), song.doc().error());
+    require(song.doc().prepareImport(media::pathUtf8(writeProgram(folder, from + length)), 1, import), song.doc().error());
     auto dropped = ui::dropAudio(*song.doc().view().current(), kTrack, 0, "Program", import);
     require(dropped.refusal.empty() && song.doc().ops().submit(std::move(dropped.ops)).ok && song.doc().synchronise(),
             "drop the program clip");
@@ -360,7 +364,6 @@ void frozenDuringGesture(const fs::path &folder) {
     require(wait.finished && status && status->ends_with("complete."),
             "Freeze the program track: " + (status ? *status : wait.describe()));
     require(song.op("transport.setMetronome", {{"on", true}}), "switch the metronome on");
-    const std::int64_t from = kBar, length = 3 * kBar;
     expectClicks(song.play(from, length), nominal, name + ": before the drag");
 
     const gesture::RelativeScalarSelection fader{gesture::ScalarKind::TrackVolume, kTrack, {}, {-70, 6, -150}};
