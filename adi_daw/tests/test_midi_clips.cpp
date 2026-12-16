@@ -144,6 +144,29 @@ struct Fixture {
     }
     void refresh(){if(!session.refresh(*store))throw std::runtime_error(session.error());}
 };
+void armedMidiMeter() {
+    Fixture f;
+    f.store->db().exec("UPDATE tracks SET record_armed=1, monitor_mode=0 WHERE id=1");
+    f.load();
+    check(f.session.enqueueMidiInput(17, {0, EventType::NoteOn, 1, 60, 7, 0, 96./127.}), "queue an armed note");
+    f.render();
+    const auto reading = f.session.midiClips()->noteActivity(1);
+    check(reading.onsets == 1 && reading.held && reading.velocity == 96,
+          "SC-645: the armed meter sees live notes even with monitoring off");
+    f.render();
+    check(f.session.midiClips()->noteActivity(1).held, "the peak survives silent blocks");
+    check(f.session.enqueueMidiInput(f.clock, {0, EventType::NoteOff, 1, 60, 7, 0, 0.}) &&
+          f.session.enqueueMidiInput(f.clock + 1, {0, EventType::Controller, 1, 0, 0, 1, .5}), "release and send CC");
+    f.render();
+    const auto released = f.session.midiClips()->noteActivity(1);
+    check(!released.held && released.onsets == 1 && released.data == 1, "release clears the peak and CC lights data");
+    f.clip();
+    f.refresh();
+    f.session.transport().locate(0);
+    f.render();
+    const auto played = f.session.midiClips()->noteActivity(1);
+    check(played.onsets == 2 && played.held && played.velocity == 93, "playback shares the live meter");
+}
 void monitoredNoteEffect() {
     Fixture f(48000, 128);
     f.firstDeviceFlow = EventFlow::Through;
@@ -2748,7 +2771,8 @@ void storedSessionMidiPitchBend() {
 
 int main(int argc,char** argv){
     std::setvbuf(stdout,nullptr,_IONBF,0);const std::string only=argc>1?argv[1]:"all";
-    try { if (only == "all" || only == "effect") monitoredNoteEffect(); }
+    try { if (only == "all" || only == "meter") armedMidiMeter();
+          if (only == "all" || only == "effect") monitoredNoteEffect(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "unavailable") unavailableClip(); }
     catch (const std::exception& e) { check(false, e.what()); }

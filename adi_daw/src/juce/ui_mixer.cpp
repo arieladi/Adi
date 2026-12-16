@@ -28,7 +28,7 @@ namespace {
 constexpr double kLevelFallDbPerSecond = 20., kPeakFallDbPerSecond = 75.;
 constexpr double kPeakHoldSeconds = 2., kLevelRiseSeconds = .2;
 // A note shorter than a window frame still needs a visible flash.
-constexpr double kMidiPulseSeconds = .10;
+constexpr double kMidiPulseSeconds = .125, kMidiDataSeconds = .45;
 // `shown` after `seconds` of falling at the rate, never under `now`, the engine's value; silence
 // once under the meter's floor.
 float fallen(float shown, float now, double seconds, double dbPerSecond) noexcept {
@@ -495,9 +495,10 @@ void MixerStrip::bind(std::int64_t id) {
     position_ = number_ = 0;
     levels_ = {};
     lastFrame_ = -1;
-    midiOnsets_ = 0;
-    midiPulseUntil_ = 0;
-    midiLit_ = false;
+    midiOnsets_ = midiData_ = 0;
+    midiPulseUntil_ = midiDataUntil_ = midiFall_ = 0;
+    midiVelocity_ = 0;
+    midiYellow_ = false;
     // The Peak Level is the track's: what it held on the strip that showed it before, else -Inf.
     const auto held = panel_.peakLevels.find(id);
     peakHold.held = held != panel_.peakLevels.end() ? held->second : 0.f;
@@ -663,10 +664,18 @@ void MixerStrip::frame(bool changed) noexcept {
         const auto notes = panel_.midiActivity ? panel_.midiActivity(track_) : engine::MidiNoteActivity{};
         if (!firstFrame && notes.onsets != midiOnsets_)
             midiPulseUntil_ = now + kMidiPulseSeconds;
+        if (!firstFrame && notes.data != midiData_)
+            midiDataUntil_ = now + kMidiDataSeconds;
         midiOnsets_ = notes.onsets;
-        const bool lit = notes.held || now < midiPulseUntil_;
-        if (lit != midiLit_) {
-            midiLit_ = lit;
+        midiData_ = notes.data;
+        // SC-645: the column falls immediately. Keep the peak for the held note or short flash.
+        const double fall = std::clamp((midiPulseUntil_ - now) / kMidiPulseSeconds, 0., 1.);
+        const int velocity = notes.held || fall > 0 ? notes.velocity : 0;
+        const bool yellow = now < midiDataUntil_;
+        if (velocity != midiVelocity_ || fall != midiFall_ || yellow != midiYellow_) {
+            midiVelocity_ = velocity;
+            midiFall_ = fall;
+            midiYellow_ = yellow;
             repaint(meterArea().expanded(1));
         }
         return;
@@ -1073,9 +1082,16 @@ void MixerStrip::paintMidiMeter(juce::Graphics &g, juce::Rectangle<int> area) co
     // Live's MIDI meter: a column of dots down the meter's place that light while notes play.
     const float d = std::min(5.5f, static_cast<float>(area.getWidth())), pitch = d + 2.5f;
     const float x = static_cast<float>(area.getCentreX()) - d / 2;
-    g.setColour(midiLit_ ? look::accent : look::display);
-    for (float y = static_cast<float>(area.getY()); y + d <= static_cast<float>(area.getBottom()); y += pitch)
-        g.fillEllipse(x, y, d, d);
+    const int dots = static_cast<int>((static_cast<float>(area.getHeight()) + 2.5f) / pitch);
+    const int peak = midiVelocity_ ? std::max(1, (midiVelocity_ * dots + 63) / 127) : 0;
+    const int column = static_cast<int>(std::lround(peak * midiFall_));
+    for (int i = 0; i < dots; ++i) {
+        const int level = dots - i;
+        const bool note = level == peak || level <= column;
+        g.setColour(note ? juce::Colour(255, 156, 57) :
+                    level == 1 && midiYellow_ ? juce::Colour(240, 220, 0) : look::display);
+        g.fillEllipse(x, static_cast<float>(area.getY()) + static_cast<float>(i) * pitch, d, d);
+    }
 }
 void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
     // The track's input and monitoring go above its output.

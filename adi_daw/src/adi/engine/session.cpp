@@ -1894,6 +1894,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
                 if (lastMidiHistoryId_ == std::numeric_limits<std::int64_t>::max())
                     throw std::overflow_error("MIDI history identifiers exhausted");
                 history = std::make_shared<LiveMidiInput::History>(++lastMidiHistoryId_, track.id, rate, filter);
+                history->meter = clips.inputMeter(track.id);
             }
             timing.midiHistories.push_back(history);
             histories.emplace(track.id, std::move(history));
