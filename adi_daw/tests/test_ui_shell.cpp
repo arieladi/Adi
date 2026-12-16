@@ -15135,6 +15135,127 @@ void clipViewNoteCursors(AppCommands &commands, const std::filesystem::path &dir
     check(ed.getMouseCursor() == Cursor::NormalCursor, "leaving the Note Editor clears the affordance cursor");
 }
 
+void cropMidiEnvelopes(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "crop-midi-envelopes.adi", true, {}, error);
+    check(document != nullptr, "SC-598: open a MIDI crop project");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "crop-midi-envelopes");
+    root.setSize(1400, 900);
+    constexpr auto beat = textproj::kPPQ;
+    if (!root.insertMidiClips({2}, 0, 4 * beat)) {
+        check(false, "SC-598: create a four-beat clip");
+        return;
+    }
+    root.showClipView();
+    root.frame();
+    auto &panel = root.clipView;
+    const auto *clip = panel.details();
+    if (!clip) {
+        check(false, "SC-598: open the clip in the note editor");
+        return;
+    }
+    const auto id = clip->id;
+    const std::array wheel{controllers::Point{1, 0, 0., 0.f, 1}, controllers::Point{2, 2 * beat, 1., 0.f, 1},
+                           controllers::Point{3, 4 * beat, 0.}};
+    const std::array pedal{controllers::Point{1, 0, 1.}, controllers::Point{2, 3 * beat, 0.}};
+    auto seed = addNote(*clip, 0, 4 * beat, 61, 92);
+    seed.ops.push_back(controllers::writeRequest({50, id, 2, controllers::kPitchBend}, wheel));
+    seed.ops.push_back(controllers::writeRequest({51, id, 3, 64}, pedal));
+    check(root.submitEdits(std::move(seed.ops)), "SC-598: seed a crossing note, pitch ramp and held sustain");
+    root.frame();
+    const auto before = controllers::readLanes(document->store(), id);
+    panel.notes.selectTime(beat, 3 * beat);
+    check(panel.notes.crop(), "SC-598: crop the selected two beats");
+    const auto *kept = panel.details();
+    check(kept && kept->startMarkerTicks == beat && kept->notes.size() == 1 &&
+              kept->notes.front().startTicks == beat && kept->notes.front().durationTicks == 2 * beat,
+          "SC-598: the kept interval starts playback at the cropped note");
+    const auto cropped = controllers::readLanes(document->store(), id);
+    const auto lane = [&](int number) -> std::vector<controllers::Point> {
+        for (const auto &entry : cropped.lanes)
+            if (entry.controller == number) return entry.points;
+        return {};
+    };
+    const auto pitch = lane(controllers::kPitchBend);
+    const auto held = lane(64);
+    check(cropped.ok && pitch.size() == 3 && pitch.front().timeTicks == beat && pitch.front().value == .5 &&
+              pitch[1] == wheel[1] && pitch.back().timeTicks == 3 * beat && pitch.back().value == .5 &&
+              held.size() == 1 && held.front().timeTicks == beat && held.front().value == 1.,
+          "SC-598: remove outside moves, preserve the ramp at both cuts and start with the held CC");
+    const bool undone = root.command(AppCommands::Undo);
+    root.frame();
+    check(undone && panel.details() && panel.details()->startMarkerTicks == 0 &&
+              panel.details()->notes.size() == 1 && panel.details()->notes.front().durationTicks == 4 * beat &&
+              controllers::readLanes(document->store(), id).lanes == before.lanes,
+          "SC-598: one Undo restores the note, marker and exact envelope streams");
+    check(root.command(AppCommands::Redo), "SC-598: restore the crop for breakpoint edits");
+    root.resizeClipView(360);
+    panel.envelopesTab().onClick();
+    root.frame();
+    auto &editor = panel.envelopes;
+    check(editor.chooseLane(50), "SC-598: open the cropped pitch ramp");
+    if (pitch.size() != 3 || !editor.lane()) return;
+    const auto edge = editor.pointPosition(pitch.back());
+    const auto head = OpJournal(document->store()).headSeq();
+    editor.mouseDown(pressAt(editor, edge));
+    editor.mouseUp(pressAt(editor, edge));
+    root.frame();
+    const auto image = editor.createComponentSnapshot(editor.getLocalBounds(), true, 1.f, juce::SoftwareImageType{});
+    check(image.getPixelAt(juce::roundToInt(edge.x) - 1, juce::roundToInt(edge.y)) == look::textBright &&
+              OpJournal(document->store()).headSeq() == head,
+          "SC-598: the selected right-edge dot is visible and clicking it adds no breakpoint");
+    const bool deleted = editor.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+    root.frame();
+    check(deleted && editor.lane() && editor.lane()->points.size() == 2 &&
+              editor.lane()->points.back().id == pitch[1].id, "SC-598: Delete removes the endpoint");
+    check(root.command(AppCommands::Undo), "SC-598: restore the cropped endpoint");
+    root.frame();
+    const auto dragEnd = [&](juce::Point<float> to) {
+        editor.mouseDown(pressAt(editor, edge));
+        editor.mouseDrag(dragAt(editor, edge, to));
+        editor.mouseUp(dragAt(editor, edge, to));
+        root.frame();
+    };
+    dragEnd(editor.pointPosition({0, 3 * beat, 0.}));
+    check(editor.lane() && editor.lane()->points.size() == 3 && editor.lane()->points.back().timeTicks == 3 * beat &&
+              editor.lane()->points.back().value == 0., "SC-598: vertical drag stays exactly at End");
+    root.command(AppCommands::Undo);
+    root.frame();
+    dragEnd(editor.pointPosition({0, 5 * beat / 2, 0.}));
+    check(editor.lane() && editor.lane()->points.size() == 3 && editor.lane()->points.back().timeTicks < 3 * beat &&
+              editor.lane()->points.back().id == pitch.back().id, "SC-598: drag the same endpoint into the clip");
+    root.command(AppCommands::Undo);
+    root.frame();
+
+    check(root.insertMidiClips({2}, 4 * beat, 8 * beat), "SC-598: insert a second clip at bar two");
+    const auto later = root.arrangement.geometry.selection.clip;
+    check(root.submitEdit("clip.setLoop", {{"id", later}, {"on", false}}, "Deactivate Loop"),
+          "SC-598: turn looping off");
+    root.frame();
+    const auto *unlooped = panel.details();
+    if (!unlooped || unlooped->id != later || unlooped->loopEnabled) {
+        check(false, "SC-598: edit the second unlooped clip");
+        return;
+    }
+    auto second = addNote(*unlooped, 0, 4 * beat, 62);
+    second.ops.push_back(controllers::writeRequest({150, later, 2, controllers::kPitchBend}, wheel));
+    if (!root.submitEdits(std::move(second.ops))) {
+        check(false, ("SC-598: seed the second note and ramp " + root.error()).c_str());
+        return;
+    }
+    root.frame();
+    panel.notes.selectTime(3 * beat, 6 * beat);
+    const bool ok = panel.notes.crop();
+    const auto *trimmed = panel.details();
+    const auto lanes = controllers::readLanes(document->store(), later);
+    check(ok && trimmed && trimmed->startMarkerTicks == 0 && trimmed->endMarkerTicks == 2 * beat &&
+          trimmed->notes.size() == 1 && trimmed->notes.front().durationTicks == 2 * beat &&
+          lanes.ok && lanes.lanes.size() == 1 && lanes.lanes.front().points.size() == 2 &&
+          lanes.lanes.front().points.front().timeTicks == 0, ("SC-598: clamp a crop crossing the left edge to the clip " + root.error()).c_str());
+}
+
 void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "clip-controller-envelope.adi", true, {}, error);
@@ -15267,6 +15388,24 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
     check(editor.lane() && editor.lane()->channel == 2 && editor.lane()->controller == controllers::kPitchBend &&
               editor.lane()->points.size() == 1 && editor.lane()->points.front().value == .5,
           "drawing at the center of the Pitch Bend envelope stores exact neutral");
+
+    check(editor.chooseController(15, 128) && !editor.lane(), "SC-596: choose Channel Pressure on channel 16");
+    const auto pressurePoint = editor.pointPosition({0, beat, .75});
+    editor.mouseDown(pressAt(editor, pressurePoint));
+    editor.mouseUp(pressAt(editor, pressurePoint));
+    root.frame();
+    check(editor.lane() && editor.lane()->channel == 15 && editor.lane()->controller == 128 &&
+              editor.lane()->points.size() == 1 && std::abs(editor.lane()->points.front().value - .75) < .01,
+          "SC-596: draw channel pressure separately from pitch bend and CC");
+    const auto movedPressure = editor.pointPosition({0, 2 * beat, .25});
+    editor.mouseDown(pressAt(editor, pressurePoint));
+    editor.mouseDrag(dragAt(editor, pressurePoint, movedPressure));
+    editor.mouseUp(pressAt(editor, movedPressure));
+    root.frame();
+    check(editor.lane() && editor.lane()->points.size() == 1 &&
+              std::abs(editor.lane()->points.front().timeTicks - 2 * beat) <= beat / 1000 &&
+              std::abs(editor.lane()->points.front().value - .25) < .01,
+          "SC-596: drag an existing pressure breakpoint in time and value");
 
     allocations = 0;
     audit = true;
@@ -49741,6 +49880,7 @@ int main(int argc, char **argv) {
     trace("editorPinchZoom", [&] { editorPinchZoom(commands, temp.path()); });
     trace("noteEditorEdgeScroll", [&] { noteEditorEdgeScroll(commands, temp.path()); });
     trace("arrangementScrubEdgeScroll", [&] { arrangementScrubEdgeScroll(commands, temp.path()); });
+    trace("cropMidiEnvelopes", [&] { cropMidiEnvelopes(commands, temp.path()); });
     trace("clipControllerEnvelope", [&] { clipControllerEnvelope(commands, temp.path()); });
     trace("clipViewFields", [&] { clipViewFields(commands, temp.path()); });
     trace("clipViewTools", [&] { clipViewTools(commands, temp.path()); });

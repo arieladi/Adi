@@ -100,7 +100,7 @@ void slotsAndFailures() {
               controllers::readLanes(*p.store).lanes == before.lanes,
           "row-ID and slot collisions never replace another controller stream");
     check(!p.write({200, 1, 16, 1}, {point(2, 0, 0.5)}).ok &&
-              !p.write({200, 1, 0, 128}, {point(2, 0, 0.5)}).ok && !p.write(first, {}).ok,
+              !p.write({200, 1, 0, 130}, {point(2, 0, 0.5)}).ok && !p.write(first, {}).ok,
           "invalid channels, controller numbers and empty writes refuse");
     check(!p.write(first, {point(2, 0, 1.1)}).ok && !p.write(first, {point(2, 0, 0.5), point(2, 1, 0.4)}).ok,
           "invalid values and duplicate written IDs refuse atomically");
