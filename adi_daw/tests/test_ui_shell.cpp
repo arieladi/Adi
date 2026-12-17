@@ -45123,6 +45123,24 @@ void untitledProjects(const std::filesystem::path &dir) {
     check(nested.getParentDirectory().createDirectory().wasOk() && flat.replaceWithText("flat") &&
               nested.replaceWithText("nested") && songProjectFile(flat) == flat && songProjectFile(nested) == nested,
           "Save As keeps the exact existing file selected for replacement in either layout");
+    // SC-173: the run the row asks for. A projects folder that cannot be written (here it cannot even be
+    // made: a file stands where its parent folder should be, which no platform lets a program write
+    // into) gives the launch no new song. The launch then says so plainly and offers what it can do.
+    const auto blocker = dir / "not-a-folder";
+    std::ofstream(blocker).put('x');
+    const auto blocked = blocker / "Projects";
+    check(fresh.set("files.projectsFolder", media::pathUtf8(blocked), {}, why), "SC-173: an unwritable projects folder is chosen");
+    check(nextUntitledProject(fresh) == juce::File{} && !std::filesystem::exists(blocked),
+          "SC-173: no Untitled song can be reserved in a projects folder that cannot be written");
+    const auto words = untitledFolderProblem(projectsFolder(fresh));
+    check(words.find(file(blocked).getFullPathName().toStdString()) != std::string::npos && words.find("could not make") != std::string::npos &&
+              words.find("Open a project you already have") != std::string::npos &&
+              words.find("choose another folder") != std::string::npos,
+          "SC-173: the launch names the folder, says what is wrong and offers to open a project or choose a folder");
+    const auto writable = untitledFolderProblem(file(folder), "The disk is full.");
+    check(writable.find("could not make a new project in") != std::string::npos &&
+              writable.find("The disk is full.") != std::string::npos,
+          "SC-173: a failure in a writable folder passes on the store's own reason");
 }
 void discardUneditedUntitled(const std::filesystem::path &dir) {
     std::string why;

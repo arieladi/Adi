@@ -8566,6 +8566,21 @@ juce::File nextUntitledProject(const settings::AppSettings &settings) {
             return {};
     }
 }
+std::string untitledFolderProblem(const juce::File &folder, const std::string &detail) {
+    const auto where = "“" + folder.getFullPathName().toStdString() + "”";
+    std::string why;
+    if (!folder.isDirectory())
+        why = "ADI could not make its projects folder " + where + ".";
+    else if (!folder.hasWriteAccess())
+        why = "ADI cannot write to its projects folder " + where + ".";
+    else if (folder.getBytesFreeOnVolume() < 1024 * 1024)
+        why = "The disk that holds the projects folder " + where + " is full.";
+    else
+        why = "ADI could not make a new project in " + where + ".";
+    if (!detail.empty())
+        why += " " + detail;
+    return why + "\n\nOpen a project you already have, or choose another folder for new projects.";
+}
 void finishClosingUntitledProject(const std::filesystem::path &path, const media::FileIdentity &identity,
                                   const std::filesystem::path &privateFolder, bool mayDiscard,
                                   AppCommands *recentProjects) {

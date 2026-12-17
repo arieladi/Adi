@@ -1991,6 +1991,11 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void quitAfterFailedOpen() {
         if (!document_) {
+            // SC-173: a launch that has no song yet keeps running and offers its choices again.
+            if (!startupChoices_.empty()) {
+                offerStartupChoices(startupChoices_);
+                return;
+            }
             setApplicationReturnValue(1);
             stopTimer();
             quit();
@@ -2003,12 +2008,84 @@ class AdiApplication final : public juce::JUCEApplication,
             return;
         }
         // Open the default Untitled song directly when there is no requested or recovered project.
-        if (!installNew(nextUntitledProject(*settings_))) {
-            setApplicationReturnValue(1);
-            quit();
+        std::string failure;
+        if (!installNew(nextUntitledProject(*settings_), &failure)) {
+            if (testLaunch()) {
+                report(failure);
+                setApplicationReturnValue(1);
+                quit();
+                return;
+            }
+            // SC-173: a full disk or a projects folder that cannot be written does not end the launch
+            // behind an alert that may never show. ADI stays, says what is wrong, and lets the user
+            // open a project or choose another folder.
+            offerStartupChoices(failure);
             return;
         }
+        startupChoices_.clear();
         startAfterFirstOpen();
+    }
+    // SC-173: the launch has no song: none could be made in the projects folder. The message says why;
+    // the user opens a project they have, chooses another projects folder for the new song, or quits.
+    void offerStartupChoices(const std::string &message) {
+        if (document_ || startupPrompt_ != nullptr || chooser_)
+            return;
+        startupChoices_ = message;
+        auto *prompt = new juce::AlertWindow("ADI", juce::String(message), juce::MessageBoxIconType::WarningIcon);
+        startupPrompt_ = prompt;
+        prompt->addButton("Open Project...", 1, juce::KeyPress(juce::KeyPress::returnKey));
+        prompt->addButton("Choose Folder...", 2);
+        prompt->addButton("Quit", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+        prompt->enterModalState(true, juce::ModalCallbackFunction::create([this](int answer) {
+            juce::MessageManager::callAsync([this, answer] {
+                if (juce::JUCEApplicationBase::getInstance() != this || document_)
+                    return;
+                if (answer == 1)
+                    chooseStartupProject(false);
+                else if (answer == 2)
+                    chooseStartupProject(true);
+                else {
+                    startupChoices_.clear();
+                    setApplicationReturnValue(1);
+                    stopTimer();
+                    quit();
+                }
+            });
+        }), true);
+    }
+    void chooseStartupProject(bool folder) {
+        const auto start = projectsFolder(*settings_);
+        chooser_ = folder ? std::make_unique<juce::FileChooser>("Choose a Folder for New Projects", start)
+                          : std::make_unique<juce::FileChooser>("Open ADI Project", start, "*.adi");
+        const int flags = juce::FileBrowserComponent::openMode |
+                          (folder ? juce::FileBrowserComponent::canSelectDirectories
+                                  : juce::FileBrowserComponent::canSelectFiles);
+        chooser_->launchAsync(flags, [this, folder](const juce::FileChooser &picker) {
+            const auto chosen = picker.getResult();
+            juce::MessageManager::callAsync([this, folder, chosen] {
+                if (juce::JUCEApplicationBase::getInstance() != this)
+                    return;
+                chooser_.reset();
+                if (document_)
+                    return;
+                if (chosen == juce::File{}) {
+                    offerStartupChoices(startupChoices_);
+                    return;
+                }
+                if (!folder) {
+                    openProject(chosen, false);
+                    return;
+                }
+                std::string why;
+                if (!settings_->set("files.projectsFolder", chosen.getFullPathName().toStdString(),
+                                    {settings::Actor::User, {}, juce::Time::currentTimeMillis() * 1000}, why) ||
+                    !settings_->save(why)) {
+                    offerStartupChoices("ADI could not keep the folder you chose. " + why);
+                    return;
+                }
+                openStartupProject({});
+            });
+        });
     }
     void pollInterruptedRecordings() {
         using namespace std::chrono_literals;
@@ -2119,6 +2196,10 @@ class AdiApplication final : public juce::JUCEApplication,
         clearProjectOpen();
         if (root_)
             root_->say("Project open cancelled.");
+        if (!document_ && !startupChoices_.empty()) {
+            offerStartupChoices(startupChoices_);
+            return;
+        }
         if (!document_) {
             stopTimer();
             quit();
@@ -2275,6 +2356,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (restoreJob_.valid()) restoreJob_.wait();
         if (backupPrompt_ != nullptr) delete backupPrompt_.getComponent();
         if (recordingRecoveryPrompt_ != nullptr) delete recordingRecoveryPrompt_.getComponent();
+        if (startupPrompt_ != nullptr) delete startupPrompt_.getComponent();
         // The normal Quit path waits in the message loop. Keep ownership here
         // if the platform shuts the application down directly.
         if (export_.joinable())
@@ -2455,10 +2537,15 @@ class AdiApplication final : public juce::JUCEApplication,
             untitledFolder_.clear();
         }
     }
-    bool installNew(const juce::File &file) {
+    // `failure`, when given, receives the plain words of a failure instead of an alert (SC-173).
+    bool installNew(const juce::File &file, std::string *failure = nullptr) {
         if (!document_) projectPlugins_.guard->step("song", file.getFileName().toStdString());
         if (file == juce::File{}) {
-            report("Cannot create an Untitled project folder in " + projectsFolder(*settings_).getFullPathName().toStdString());
+            const auto words = untitledFolderProblem(projectsFolder(*settings_));
+            if (failure)
+                *failure = words;
+            else
+                report(words);
             return false;
         }
         std::string error;
@@ -2480,6 +2567,13 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!next) {
             if (diagnosticLog_)
                 diagnosticLog_->write("Project creation failed", file.getFileName().toStdString());
+            if (failure) {
+                *failure = untitledFolderProblem(file.getParentDirectory().getParentDirectory(), error);
+                std::error_code ignored;
+                if (std::filesystem::is_empty(projectPath.parent_path(), ignored))
+                    std::filesystem::remove(projectPath.parent_path(), ignored);
+                return false;
+            }
             if (!document_) error = "ADI could not create “" + file.getFileName().toStdString() + "”. " + error;
             report(error);
             return false;
@@ -5603,6 +5697,9 @@ class AdiApplication final : public juce::JUCEApplication,
     std::future<RestoreJobResult> restoreJob_;
     std::stop_source backupStop_;
     juce::Component::SafePointer<juce::AlertWindow> backupPrompt_;
+    // SC-173: the launch's choices while it has no song, and the words they were offered with.
+    juce::Component::SafePointer<juce::AlertWindow> startupPrompt_;
+    std::string startupChoices_;
     std::vector<BackupRequest> pendingProjectBackups_;
     backup::Schedule backupSchedule_;
     AppliedSource backupScheduleSource_;
