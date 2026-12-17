@@ -2272,6 +2272,22 @@ void Graph::writeNodeOutput(NodeId id, const AudioIo& io) const noexcept {
     }
 }
 
+void Graph::addOutputPair(NodeId id, int packed, const AudioIo& io) const noexcept {
+    if (!ok_ || !prepared_ || id < 0 || static_cast<std::size_t>(id) >= slots_.size() ||
+        renderedFrames_ <= 0 || renderedFrames_ != io.frames || packed < 0 || packed > io.numOut - 2) return;
+    const auto& slot = slots_[static_cast<std::size_t>(id)];
+    for (int c = 0; c < 2; ++c) {
+        const auto index = static_cast<std::size_t>(channels_ == 1 ? 0 : c);
+        auto* narrow = io.out ? io.out[packed + c] : nullptr;
+        auto* wide = io.out64 ? io.out64[packed + c] : nullptr;
+        for (int i = 0; i < io.frames; ++i) {
+            const double sample = precision_ == Precision::Float64 ? slot.widePtrs[index][i] : slot.chanPtrs[index][i];
+            if (narrow) narrow[i] += static_cast<float>(sample);
+            if (wide) wide[i] += sample;
+        }
+    }
+}
+
 bool Graph::copyNodeOutput(NodeId id, const AudioIo& io) const noexcept {
     for (std::int32_t c = 0; c < io.numOut; ++c) {
         for (std::int32_t i = 0; i < io.frames; ++i) {

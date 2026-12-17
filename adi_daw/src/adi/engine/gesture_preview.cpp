@@ -631,6 +631,8 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             }
             return std::nullopt;
         };
+        options.physicalOutputs = owner->spec_.performanceState && !owner->spec_.offline && !owner->spec_.exporting;
+        out->rebuild.physicalOutputs = options.physicalOutputs;
         options.monitors=owner->cueMonitor_.points([owner](std::int64_t id,Tap tap){return owner->tapFor(id,tap);});
         auto fixedLatencies = std::make_shared<std::map<const Node*, std::int32_t>>();
         out->controls->mixer->captureLatencies(*fixedLatencies, owner->spec_.sampleRate);

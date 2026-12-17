@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include "adi/audio/io_audit.hpp"
 #include "adi/settings/store.hpp"
 #include <juce_core/juce_core.h>
 #include <filesystem>
@@ -17,6 +18,7 @@ class DiagnosticLog {
 
     // True when writing has just been enabled. After a pause, keep using this run's file.
     bool refresh(const settings::AppSettings &settings) {
+        if (audio::onAudioThread) return false;
         const auto setting = settings.get("privacy.diagnosticLog");
         const bool requested = setting.is_boolean() && setting.get<bool>();
         if (requested == enabled_)
@@ -39,7 +41,7 @@ class DiagnosticLog {
     }
 
     void write(std::string_view source, std::string_view message) {
-        if (!enabled_ || !stream_.is_open() || !stream_ || message.empty())
+        if (audio::onAudioThread || !enabled_ || !stream_.is_open() || !stream_ || message.empty())
             return;
         stream_ << juce::Time::getCurrentTime().toISO8601(true).toStdString()
                 << '\t' << source << '\t';

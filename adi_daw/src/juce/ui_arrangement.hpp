@@ -633,6 +633,7 @@ class ArrangementCanvas final : public juce::Component,
                     float bottom) const;
     std::optional<FadeHandle> fadeDrag_, selectedFade_;
     std::vector<FadeDragTarget> fadeDragTargets_;
+    clip_edit::CrossfadePlan fadeJoin_;
     clip_edit::FadeChange fadeDragRecipe_;
     clip_edit::FadeRelation shiftFadeRelation_ = clip_edit::FadeRelation::Graded;
     bool fadeDragCancelled_ = false;

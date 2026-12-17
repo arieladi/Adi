@@ -44,8 +44,12 @@ inline bool enabled(std::string_view id, const DevicePanelData &data, const Sele
     const bool singleInput = channel == "Left" || channel == "Right";
     const auto parameter = resolve(id, data, selection);
     if (id == "width-or-mid-side" || parameter == "4" || parameter == "6") return !mono && !singleInput;
-    if (id == "5") return !singleInput;
-    if (id == "8" || id == "9" || id == "10") return !mono;
+    if (id == "1") return channel != "Right";
+    if (id == "2") return channel != "Left";
+    if (id == "5" || id == "7") return !singleInput;
+    if (id == "8") return !singleInput && !mono;
+    if (id == "9") return singleInput || !mono;
+    if (id == "10") return !mono;
     return true;
 }
 

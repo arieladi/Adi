@@ -1245,6 +1245,7 @@ void Session::attach(std::shared_ptr<const TimingView> timing) {
     };
     rs.trackInputMonitorFor = [timing](std::int64_t track) { return timing->inputMonitorSource(track, false); };
     rs.sourcesFor = playbackSources(clips(), midi_.get(), std::move(timing));
+    rs.physicalOutputs = spec_.performanceState && !spec_.offline && !spec_.exporting;
     rs.monitors=cueMonitor_.points([this](std::int64_t id,Tap tap){return tapFor(id,tap);});
     devices_.attachHost(graph_, std::move(rs));
 }
@@ -1279,8 +1280,7 @@ bool Session::validateRouting(const rows::Model& candidate,std::string& error) {
         return e && !e->retired && !e->parked && !e->placeholder && i && i->loaded() && i->sidechainInputChannels()>0?nodeFor(device):nullptr;
     };
     options.tapFor=[this](std::int64_t track,Tap tap){return tapFor(track,tap==Tap::PostFader?Tap::PostFx:tap);};
-    // No Output can suppress a send before it ever gets a live node. Use
-    // temporary nodes to validate a candidate restoring the saved routes.
+    // Probe a candidate send before it has a live node.
     std::map<std::int64_t, MixNode> sendProbes, inputProbes;
     options.trackInputMonitorFor = [&](std::int64_t id) -> Node* { return &inputProbes.try_emplace(id).first->second; };
     std::map<std::int64_t, std::array<MixNode, 2>> loopProbes;
@@ -4950,6 +4950,9 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
     } else if (timing)
         session_.renderMetronome(*timing, AudioIo{}, false);
     session_.cueMonitor_.process(session_.graph_, block, renderClick);
+    // Main has moved to its physical pair and Cue has been mixed. Neither the
+    // Main meters nor an internal recording should see a hardware feed.
+    if (!block.exporting && !io.exporting) graph_.mixExternalOutputs(block);
     session_.transport_.advance(io.frames);
     if (remaining > 0 && session_.transport_.countInRemaining() == 0 &&
         session_.transport_.playing()) {

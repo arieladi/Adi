@@ -721,8 +721,8 @@ void MixerStrip::followAutomation(double volumeDb, double panValue) {
     const auto *snapshot = panel_.root.reader().get();
     if (snapshot == nullptr)
         return;
-    if (automation_.size() != 2 + sends_.size())
-        automation_.assign(2 + sends_.size(), {});
+    if (automation_.size() != 3 + sends_.size())
+        automation_.assign(3 + sends_.size(), {});
     // The playhead the engine evaluates its lanes at, playing or parked (ADR-0164).
     const auto tick = panel_.root.timelineTick();
     bool relit = false;
@@ -742,11 +742,15 @@ void MixerStrip::followAutomation(double volumeDb, double panValue) {
     };
     follow(volume, automation_[0], "track", track_, "volume", kFloorDb, kTopDb, std::max(kFloorDb, volumeDb));
     follow(pan, automation_[1], "track", track_, "pan", -1, 1, panValue);
+    const auto *mute = laneOf(*snapshot, "track", track_, "mute");
+    const auto activator = !mute ? Automation::None : mute->overridden ? Automation::Overridden : Automation::Followed;
+    relit = relit || activator != automation_[2].state;
+    automation_[2].state = activator;
     // A send's lane is its routing row's (`sendTarget`).
     const auto &rows = panel_.root.reader().sends();
     for (std::size_t i = 0; i < sends_.size(); ++i) {
         const auto *route = findSend(rows, track_, returns_[i]);
-        follow(*sends_[i], automation_[2 + i], "routing", route != nullptr ? route->id : 0, "gain_db", kSendFloorDb,
+        follow(*sends_[i], automation_[3 + i], "routing", route != nullptr ? route->id : 0, "gain_db", kSendFloorDb,
                kSendTopDb, std::clamp(sendLevel(route), kSendFloorDb, kSendTopDb));
     }
     if (relit)
@@ -757,7 +761,9 @@ const juce::Component *MixerStrip::automatedControl(std::size_t index) const noe
         return &volume;
     if (index == 1)
         return &pan;
-    return index - 2 < sends_.size() ? sends_[index - 2].get() : nullptr;
+    if (index == 2)
+        return &active;
+    return index - 3 < sends_.size() ? sends_[index - 3].get() : nullptr;
 }
 MixerStrip::Automation MixerStrip::automation(const juce::Component &control) const noexcept {
     for (std::size_t i = 0; i < automation_.size(); ++i)
@@ -766,15 +772,20 @@ MixerStrip::Automation MixerStrip::automation(const juce::Component &control) co
     return Automation::None;
 }
 void MixerStrip::paintOverChildren(juce::Graphics &g) {
-    // The LED at the control's top right, as a device knob's (`ParameterControl::paint`): red while it
-    // follows its lane, dim once overridden (ADI's colours until measured, parity-7.4 row 11).
     for (std::size_t i = 0; i < automation_.size(); ++i) {
         const auto *control = automatedControl(i);
         if (automation_[i].state == Automation::None || control == nullptr || !control->isVisible())
             continue;
-        g.setColour(automation_[i].state == Automation::Overridden ? look::textDim : juce::Colours::red);
-        const auto b = control->getBounds();
-        g.fillEllipse(static_cast<float>(b.getRight() - 6), static_cast<float>(b.getY() + 1), 5.f, 5.f);
+        auto origin = control->getPosition().translated(1, 1);
+        if (panel_.vertical() && control == &volume) {
+            // LiveLook draws the triangle from faderX to faderX + 8, centred on the current level.
+            const int left = volume.getProperties()["live.faderX"];
+            const auto level = juce::roundToInt(volume.getPositionOfValue(volume.getValue()));
+            origin = volume.getPosition().translated(left + 8 - 3, level - 3);
+        } else if (panel_.vertical() && control != &active) {
+            origin = controls::rotaryMarkOrigin(control->getBounds());
+        }
+        controls::automationMark(g, origin, automation_[i].state == Automation::Overridden);
     }
     if (dropPreview_) {
         const auto band = panel_.rowsBand() - getY();
@@ -1106,6 +1117,10 @@ void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
     // has an input or the monitoring switch, as Live's (manual 18.3: a group "cannot contain clips").
     if (kind_ == "master" || kind_ == "return" || kind_ == "group") {
         chooser(0, outputLabel(), true);
+        if (!externalOutputRef().empty()) {
+            const auto [name, enabled] = outputChannel();
+            chooser(1, name, enabled);
+        }
         return;
     }
     const bool resampling = audioInputIsResampling();
@@ -1118,7 +1133,8 @@ void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
     chooser(1, midi_ ? midiInputLabel(RoutingChooser::MidiChannel) : juce::String(inputChannelLabel),
             midi_ || audioChannelEnabled);
     chooser(3, outputLabel(), true);
-    chooser(4, "", false);
+    const auto [name, enabled] = outputChannel();
+    chooser(4, name, enabled);
 }
 const char *MixerStrip::audioInputLabel() const {
     if (!panel_.root.externalAudioInputs)
@@ -1204,9 +1220,9 @@ juce::PopupMenu MixerStrip::audioInputMenu(bool tapOnly) {
         }
     }
     menu.addSeparator();
-    menu.addItem("Configure...", static_cast<bool>(panel_.root.configureExternalInputs), false, [safe] {
-        if (safe && safe->panel_.root.configureExternalInputs)
-            safe->panel_.root.configureExternalInputs();
+    menu.addItem("Configure...", static_cast<bool>(panel_.root.openAudioSettings), false, [safe] {
+        if (safe && safe->panel_.root.openAudioSettings)
+            safe->panel_.root.openAudioSettings();
     });
     return menu;
 }
@@ -1285,6 +1301,8 @@ std::optional<MixerStrip::RoutingChooser> MixerStrip::routingChooserAt(juce::Poi
             return RoutingChooser::MainOut;
         return std::nullopt;
     }
+    if (!externalOutputRef().empty() && on(103, kind_ == "group" || kind_ == "return" ? 1 : 4))
+        return RoutingChooser::AudioChannel;
     if (kind_ == "group" || kind_ == "return")
         return on(87, 0) ? std::optional{RoutingChooser::AudioTo} : std::nullopt;
     if (midi_) {
@@ -1315,6 +1333,7 @@ juce::String MixerStrip::infoTitleAt(const juce::Component *target, juce::Point<
         switch (*chooser) {
         case RoutingChooser::MidiFrom: return "Input Type";
         case RoutingChooser::MidiChannel: return "Input Channel";
+        case RoutingChooser::AudioChannel:
         case RoutingChooser::MainOut:
         case RoutingChooser::CueOut: return "Output Channel";
         case RoutingChooser::MidiTo:
@@ -1335,6 +1354,33 @@ std::span<const std::pair<int, std::string>> MixerStrip::stereoOutputs() const {
         return panel_.root.externalAudioOutputs();
     static const std::array<std::pair<int, std::string>, 1> defaultOutputs{{{0, "1/2"}}};
     return defaultOutputs;
+}
+
+std::string_view MixerStrip::externalOutputRef() const noexcept {
+    const auto *track = panel_.root.reader().findTrack(track_);
+    if (audio_ && track && track->audioOutputMode == rows::TrackAudioOutputMode::ExtOut)
+        return track->outputRef;
+    return {};
+}
+
+std::pair<juce::String, bool> MixerStrip::outputChannel() const {
+    const auto ref = externalOutputRef();
+    if (ref.empty()) return {};
+    if (ref.starts_with("ext:mono:")) return {juce::String(std::string(ref.substr(9))), false};
+    const auto left = std::string(ref.substr(11));
+    if (panel_.root.externalAudioOutputs)
+        for (const auto &[first, label] : stereoOutputs())
+            if (left == std::to_string(first + 1))
+                return {juce::String::fromUTF8(label.c_str()), true};
+    // The file grammar allows numbers beyond this device's address space.
+    auto right = left;
+    const auto digit = right.find_last_not_of('9');
+    if (digit == std::string::npos) right = "1" + std::string(left.size(), '0');
+    else {
+        ++right[digit];
+        right.replace(digit + 1, std::string::npos, right.size() - digit - 1, '0');
+    }
+    return {juce::String(left + "/" + right), false};
 }
 
 int MixerStrip::selectedStereoOutput(RoutingChooser chooser) const {
@@ -1444,11 +1490,11 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
 void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
     const auto safe = SafePointer<MixerStrip>(this);
     const auto configure = [&](juce::PopupMenu &menu, bool midi) {
-        const auto &handler = midi ? panel_.root.configureMidiRouting : panel_.root.configureExternalInputs;
+        const auto &handler = midi ? panel_.root.configureMidiRouting : panel_.root.openAudioSettings;
         menu.addSeparator();
         menu.addItem("Configure...", static_cast<bool>(handler), false, [safe, midi] {
             if (safe) {
-                const auto &action = midi ? safe->panel_.root.configureMidiRouting : safe->panel_.root.configureExternalInputs;
+                const auto &action = midi ? safe->panel_.root.configureMidiRouting : safe->panel_.root.openAudioSettings;
                 if (action)
                     action();
             }
@@ -1509,7 +1555,7 @@ void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
             }
         } else {
             for (const auto &output : outputs)
-                if (!physicalChannels || (grant && grant->packedPair(output.first) >= 0))
+                if (output.first % 2 == 0 && (!physicalChannels || (grant && grant->packedPair(output.first) >= 0)))
                     addPair(output.first, juce::String::fromUTF8(output.second.c_str()));
         }
         if (menu.getNumItems() == 0)
@@ -1517,10 +1563,45 @@ void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
         configure(menu, false);
         break;
     }
+    case RoutingChooser::AudioChannel: {
+        const auto [label, available] = outputChannel();
+        if (!available && label.isNotEmpty()) menu.addItem(label, false, true, [] {});
+        if (panel_.root.externalAudioOutputs)
+            for (const auto &[first, name] : stereoOutputs()) {
+                const auto ref = "ext:stereo:" + std::to_string(first + 1);
+                menu.addItem(juce::String::fromUTF8(name.c_str()), true, ref == externalOutputRef(),
+                             [safe, source = track_, first, ref] {
+                    if (!safe || safe->track_ != source || safe->externalOutputRef().empty() ||
+                        !safe->panel_.root.externalAudioOutputs) return;
+                    const auto pairs = safe->stereoOutputs();
+                    if (std::ranges::find(pairs, first, &std::pair<int, std::string>::first) != pairs.end())
+                        safe->panel_.root.setTrackAudioOutputMode(source, rows::TrackAudioOutputMode::ExtOut, ref);
+                });
+            }
+        break;
+    }
     case RoutingChooser::AudioTo: {
         const auto *track = panel_.root.reader().findTrack(track_);
-        bool hasChoice = false;
-        for (const auto id : panel_.root.audioOutputChoices(track_))
+        const bool staged = track && hasTrackAudioOutputStorage(panel_.root.editStore());
+        if (staged) {
+            const bool enabled = panel_.root.externalAudioOutputs && !stereoOutputs().empty();
+            menu.addItem("Ext. Out", enabled, !externalOutputRef().empty(), [safe, source = track_] {
+                if (!safe || safe->track_ != source || !safe->panel_.root.externalAudioOutputs ||
+                    !safe->externalOutputRef().empty()) return;
+                const auto pairs = safe->stereoOutputs();
+                if (!pairs.empty())
+                    safe->panel_.root.setTrackAudioOutputMode(source, rows::TrackAudioOutputMode::ExtOut,
+                                                            "ext:stereo:" + std::to_string(pairs.front().first + 1));
+            });
+        }
+        configure(menu, false);
+        menu.addSeparator();
+        auto choices = panel_.root.audioOutputChoices(track_);
+        std::ranges::stable_partition(choices, [&](auto id) {
+            const auto *target = panel_.root.reader().findTrack(id);
+            return target && target->kind == "master";
+        });
+        for (const auto id : choices)
             if (const auto *destination = panel_.root.reader().findTrack(id)) {
                 const auto label = audioDestinationLabel(*destination);
                 const auto current = track && track->audioOutput ? *track->audioOutput : track ? track->parent : 0;
@@ -1530,20 +1611,14 @@ void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
                     if (safe && safe->track_ == source)
                         safe->panel_.root.setTrackAudioOutput(source, id);
                 });
-                hasChoice = true;
             }
-        if (!hasChoice)
-            menu.addItem("No available destinations", false, false, [] {});
-        if (track && hasTrackAudioOutputStorage(panel_.root.editStore())) {
+        if (staged) {
             menu.addSeparator();
-            const auto add = [&](const char *label, rows::TrackAudioOutputMode mode) {
-                menu.addItem(label, true, track->audioOutputMode == mode, [safe, source = track_, mode] {
-                    if (safe && safe->track_ == source)
-                        safe->panel_.root.setTrackAudioOutputMode(source, mode);
-                });
-            };
-            add("Sends Only", rows::TrackAudioOutputMode::SendsOnly);
-            add("No Output", rows::TrackAudioOutputMode::NoOutput);
+            menu.addItem("Sends Only", true, track->audioOutputMode == rows::TrackAudioOutputMode::SendsOnly,
+                         [safe, source = track_] {
+                if (safe && safe->track_ == source)
+                    safe->panel_.root.setTrackAudioOutputMode(source, rows::TrackAudioOutputMode::SendsOnly);
+            });
         }
         break;
     }
@@ -1628,7 +1703,7 @@ juce::String MixerStrip::outputLabel() const {
         return midiOutputLabel();
     if (const auto *track = panel_.root.reader().findTrack(track_)) {
         if (track->audioOutputMode == rows::TrackAudioOutputMode::SendsOnly) return "Sends Only";
-        if (track->audioOutputMode == rows::TrackAudioOutputMode::NoOutput) return "No Output";
+        if (track->audioOutputMode == rows::TrackAudioOutputMode::ExtOut) return "Ext. Out";
         if (const auto *target = panel_.root.reader().findTrack(track->audioOutput.value_or(track->parent)))
             return audioDestinationLabel(*target);
     }
@@ -1658,7 +1733,8 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     if (kind_ == "return" || kind_ == "group") {
         label(74, "Audio To");
         chooser(87, outputLabel(), true);
-        chooser(103, "", false);
+        const auto [name, enabled] = outputChannel();
+        chooser(103, name, enabled);
         return;
     }
     label(2, midi_ ? "MIDI From" : "Audio From");
@@ -1674,7 +1750,8 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     label(46, "Monitor");
     label(74, audio_ ? "Audio To" : "MIDI To");
     chooser(87, outputLabel(), true);
-    chooser(103, "", false);
+    const auto [name, enabled] = outputChannel();
+    chooser(103, name, enabled);
 }
 void MixerStrip::paintMeter(juce::Graphics &g, juce::Rectangle<int> area) const {
     const int height = area.getHeight();
@@ -1685,6 +1762,7 @@ void MixerStrip::paintMeter(juce::Graphics &g, juce::Rectangle<int> area) const 
     };
     const int width = panel_.vertical() ? 6 : area.getWidth() / 2 - 1;
     const std::array columns{area.withWidth(width), area.withTrimmedLeft(width + (panel_.vertical() ? 1 : 2))};
+    const bool unavailable = !externalOutputRef().empty() && !outputChannel().second;
     const auto warmTop = look::record.interpolatedWith(look::lock, .5f);
     const float start = static_cast<float>(area.getY() + height * stripMeterDepth(-15.));
     const float zero = static_cast<float>(area.getY() + height * stripMeterDepth(0.));
@@ -1698,10 +1776,11 @@ void MixerStrip::paintMeter(juce::Graphics &g, juce::Rectangle<int> area) const 
         g.fillRect(column);
         // SC-622: a group switched off shows, in grey, the level its tracks would give.
         const bool off = meter_ != nullptr && meter_->off.load(std::memory_order_relaxed);
-        g.setColour((off ? look::mutedClip : look::meterLevel).interpolatedWith(look::display, .6f));
+        const auto colour = off ? look::mutedClip : unavailable ? look::value : look::meterLevel;
+        g.setColour(colour.interpolatedWith(look::display, .6f));
         g.fillRect(column.withTrimmedTop(depth(level.peak)));
-        if (off)
-            g.setColour(look::mutedClip);
+        if (off || unavailable)
+            g.setColour(colour);
         else
             g.setGradientFill(gradient);
         // A sine's RMS x sqrt 2 is its peak; a squarer wave's lies above it, where the bar must not go.
@@ -1710,7 +1789,7 @@ void MixerStrip::paintMeter(juce::Graphics &g, juce::Rectangle<int> area) const 
             g.setColour(look::record);
             g.fillRect(column.withHeight(std::max(0, depth(1.f) - 1)));
         } else if (level.peak > 1.e-6f) {
-            g.setColour(off ? look::mutedClip : look::meterPeak);
+            g.setColour(off || unavailable ? colour : look::meterPeak);
             g.fillRect(column.getX(), column.getY() + depth(level.peak), column.getWidth(), 1);
         }
     }

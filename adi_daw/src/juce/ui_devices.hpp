@@ -39,6 +39,7 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
     void present(const panel::Record &, double defaultNormalized, const char *authoredHelp = nullptr);
     void resized() override;
     void paint(juce::Graphics &) override;
+    void paintOverChildren(juce::Graphics &) override;
     // Delete and Backspace remove a hosted Configure control or reset its value outside Configure.
     // Up/Down nudge a knob; Enter or a numeric key edits its normalized value.
     // Left and right still move between devices.

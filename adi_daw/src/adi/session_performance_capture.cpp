@@ -3,6 +3,7 @@
 #include "adi/clip_fade_shapes.hpp"
 
 #include "adi/applied_batches.hpp"
+#include "adi/automation_clipboard.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -570,9 +571,6 @@ Payload arrangeRun(Store& store, const Payload& image, const engine::LaunchCaptu
             return point.posTicks > span.begin.tick && point.posTicks < span.end.tick && point.bpm != fixed.bpmAt(0);
         })) throw std::runtime_error("Session audio spanning a tempo change needs a performed source range trace");
     const auto& sourceChildren = image.at("children");
-    if (!muted && (!sourceChildren.at("automation_data").empty() ||
-                   !sourceChildren.at("automation_segment_ranges").empty()))
-        throw std::runtime_error("Session clip envelopes are not present in this performance trace");
     const bool warped = audio && audio->at("warp_enabled") == 1;
     const auto extent = sourceExtent(image, fixed, !midi && !warped);
     if (span.sourceTick < 0 || span.sourceTick >= (extent.loopEnd > 0 ? extent.loopEnd : extent.end))
@@ -601,6 +599,9 @@ Payload arrangeRun(Store& store, const Payload& image, const engine::LaunchCaptu
         row["loop_start_ticks"] = extent.loopBegin;
         row["loop_len_ticks"] = extent.loopEnd - extent.loopBegin;
     }
+    // The performed envelopes now live on the track. A cloned clip envelope would mask them.
+    children["automation_data"] = Payload::array();
+    children["automation_segment_ranges"] = Payload::array();
     // The Session renderer reads the source without Arrangement fades.
     row["fade_in_ticks"] = 0;
     row["fade_out_ticks"] = 0;
@@ -795,6 +796,8 @@ void validateCaptureRows(OpContext& context, const Payload& changes) {
             if (row.is_null()) continue;
             if (root && !row.at("lane_id").is_null())
                 throw std::runtime_error("Session performance capture may only change the Arrangement main lane");
+            if ((table == "automation_data" || table == "automation_segment_ranges") && row.at("clip_id").is_null())
+                continue;
             if (hasSlots) {
                 SQLite::Statement slot(context.db, "SELECT 1 FROM main.clip_slots WHERE clip_id=?");
                 slot.bind(1, detail::signedInteger(row.at(root ? "id" : table == "extensions" ? "scope_id" : "clip_id")));
@@ -904,6 +907,7 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
         if (capture.spans.empty() && clock.changes.empty())
             throw std::runtime_error("no Session material or scene clock was performed in this capture");
         edit_plan::detail::PlacementBatch placement;
+        edit::RowEdits envelopes(store.db());
         std::map<std::int64_t, engine::LaunchCaptureTime> trackEnds;
         std::map<std::filesystem::path, media::FileRevision> mediaProofs;
         std::optional<ControllerOwners> currentOwners;
@@ -952,6 +956,12 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
             if (!needsPcm)
                 placed = arrangeRun(store, image->second, span, clock.clock, fixed, rate, audio, ids, authoredClock);
             const auto* audioRow = firstChild(image->second, "audio_clips");
+            if (row.at("muted") == 0 && firstChild(image->second, "automation_data")) {
+                const auto extent = sourceExtent(image->second, fixed, audioRow && audioRow->at("warp_enabled") == 0);
+                edit::stageClipAutomation(store, envelopes, ids, prospective, edit::TimeMap(fixed),
+                    image->second.at("children"), {span.track, span.begin.tick, span.end.tick, span.sourceTick,
+                                                  extent.loopBegin, extent.loopEnd}, rate);
+            }
             const SessionPerformanceSource::Data::SourceFile* verified = nullptr;
             if (audioRow && row.at("muted") == 0) {
                 const auto file = frozen.mediaFiles.find(detail::signedInteger(audioRow->at("media_id")));
@@ -1006,6 +1016,7 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
             result.ok = true;
         }
         auto changes = std::move(clock.changes);
+        for (auto& change : envelopes.changes()) changes.push_back(std::move(change));
         if (!result.requests.empty()) {
             if (result.requests.size() != 1 || result.requests.front().opType != "arranger.splice")
                 throw std::runtime_error("unexpected Arrangement capture packet");

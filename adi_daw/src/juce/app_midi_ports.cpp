@@ -187,18 +187,20 @@ struct MidiPortHost::Output {
         retryReleases();
     }
 };
-MidiPortHost::MidiPortHost(std::function<settings::Value()> ports, Writer write, NewInputTrack newInputTrack)
-    : read_(std::move(ports)), write_(std::move(write)), newInputTrack_(std::move(newInputTrack)),
+MidiPortHost::MidiPortHost(std::function<settings::Value()> ports, Writer write, NewInputTrack newInputTrack, Opening opening)
+    : opening_(std::move(opening)), read_(std::move(ports)), write_(std::move(write)), newInputTrack_(std::move(newInputTrack)),
       session_(ump::Endpoints::getInstance()->makeSession("ADI")) {
     // The ports are listed and opened through one session, the application's.
     ump::Endpoints::getInstance()->addListener(*this);
     refresh();
+    opening_ = {};
 }
 MidiPortHost::MidiPortHost(std::function<settings::Value()> ports, std::vector<Port> fixed, Writer write,
-                           NewInputTrack newInputTrack, OpenOutput openOutput)
-    : read_(std::move(ports)), write_(std::move(write)), newInputTrack_(std::move(newInputTrack)),
+                           NewInputTrack newInputTrack, OpenOutput openOutput, Opening opening)
+    : opening_(std::move(opening)), read_(std::move(ports)), write_(std::move(write)), newInputTrack_(std::move(newInputTrack)),
       fixed_(true), fixedPorts_(std::move(fixed)), fixedOutput_(std::move(openOutput)) {
     refresh();
+    opening_ = {};
 }
 MidiPortHost::~MidiPortHost() {
     setOutputFeed(nullptr);
@@ -291,6 +293,7 @@ bool MidiPortHost::refreshOutputs(std::vector<Port>& listed, const OpenOutput& o
             port.open = true;
             continue;
         }
+        if (opening_) opening_(port.name);
         auto connection = open(port);
         if (!connection.send || (connection.alive && !connection.alive())) continue;
         if (existing == outputs_.end()) {
@@ -459,6 +462,7 @@ void MidiPortHost::refresh() {
         const auto source = std::find_if(sources.begin(), sources.end(), [&](const ump::EndpointId &id) {
             return "in:" + id.src.toStdString() == p.id;
         });
+        if (opening_) opening_(p.name);
         auto connection = session_->connectInput(*source, ump::PacketProtocol::MIDI_1_0);
         if (!connection.isAlive())
             continue;

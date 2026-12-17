@@ -101,8 +101,16 @@ struct KeyDegree {std::int64_t keyId=0,degree=0;};
 
 // --- Layer 1: tracks and their mixer strip ----------------------------------
 
-enum class TrackAudioOutputMode : std::uint8_t { Normal, SendsOnly, NoOutput };
-inline constexpr std::array<std::string_view, 3> kTrackAudioOutputModeKeys{"normal", "sends_only", "no_output"};
+enum class TrackAudioOutputMode : std::uint8_t { Normal, SendsOnly, ExtOut };
+inline constexpr std::array<std::string_view, 3> kTrackAudioOutputModeKeys{"normal", "sends_only", "ext_out"};
+
+// Physical channel numbers are decimal and unbounded in the file (ADR-0288).
+inline bool validOutputRef(std::string_view ref) {
+    if (ref.starts_with("ext:stereo:")) ref.remove_prefix(11);
+    else if (ref.starts_with("ext:mono:")) ref.remove_prefix(9);
+    else return false;
+    return !ref.empty() && ref.front() != '0' && ref.find_first_not_of("0123456789") == ref.npos;
+}
 
 struct TrackAudioInput {
     std::int64_t sourceTrack = 0;
@@ -132,6 +140,7 @@ struct Track {
     std::optional<ReturnSendTap> returnSendTap{};
     TrackAudioOutputMode audioOutputMode = TrackAudioOutputMode::Normal;
     std::optional<TrackAudioInput> audioInput{};
+    std::string outputRef{};
 };
 
 /// One row, inlined onto its track by the projection (TEXT-PROJECTION §2): the
