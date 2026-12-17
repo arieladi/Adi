@@ -9073,6 +9073,65 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
 #endif
 }
 // E2: Cut, Copy, Paste and Duplicate in the Arrangement (Live 12 manual 6.9, 41.5; N17).
+void selectAllVisibleTracks(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "visible-selection.adi", true, {}, error);
+    check(document != nullptr, "SC-566: project with an outside track, a group and a reference");
+    if (!document) return;
+    struct Reference final : MixViewProvider {
+        std::int64_t reference(const std::vector<std::shared_ptr<const engine::TrackNode>> &) const noexcept override {
+            return 3;
+        }
+    } reference;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "visible-selection");
+    root.setMixProvider(reference);
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1200, 720);
+    constexpr auto bar = textproj::kWhole;
+    const auto clip = [&](int id, int track, int bars) {
+        return root.submitEdit("clip.create", {{"id", id}, {"track", track}, {"kind", "midi"},
+                                               {"pos", 0}, {"length", bars * bar}}, "Add MIDI Clip");
+    };
+    check(root.submitEdit("track.create", {{"id", 6}, {"kind", "group"}, {"name", "Drums"}, {"index", 5}}, "Group") &&
+          root.submitEdit("track.create", {{"id", 7}, {"kind", "midi"}, {"name", "Kit"}, {"parent", 6}, {"index", 0}}, "Kit") &&
+          clip(50, 2, 3) && clip(51, 3, 10) && clip(52, 7, 1), "SC-566: set up three different clip extents");
+    automation::LaneSpec lane;
+    lane.id = 61;
+    lane.ownerId = 3;
+    lane.paramRef = "pan";
+    lane.paramName = "Pan";
+    lane.valueDomain = "real";
+    lane.minValue = -1.;
+    lane.maxValue = 1.;
+    check(document->ops().submit(std::vector<OpRequest>{automation::createLane(lane),
+        automation::writePoints(61, 61, nullptr, Payload::array({
+            {{"id", 1}, {"time", 12 * bar}, {"value", .5}, {"curve", 1}, {"tension", 0.}}}))}).ok &&
+        document->synchronise(), "SC-570: a hidden track's automation extends beyond its clip");
+    auto &geo = root.arrangement.geometry;
+    for (bool group : {false, true}) {
+        root.state().viewGroup = group ? 6 : 0;
+        root.frame();
+        root.arrangement.applyView();
+        check(!geo.shown(3) && geo.shown(2) != group && root.command(AppCommands::SelectAll),
+              "SC-566: Select All in Project and Group views");
+        const auto selected = geo.selectedTracks(root.reader());
+        check(geo.selection.track == (group ? 6 : 2) && geo.selection.toTrack == 1 &&
+                  geo.selection.start == 0 && geo.selection.end == (group ? bar : 3 * bar) &&
+                  std::ranges::find(selected, 3) == selected.end() &&
+                  (std::ranges::find(selected, 2) == selected.end()) == group,
+              "SC-570: hidden clips and envelopes set neither the time bounds nor the selected tracks");
+        const auto intact = [&](int id, int bars) {
+            const auto &clips = root.current()->findTrack(id)->clips;
+            return clips.size() == 1 && clips.front()->lengthTicks == bars * bar;
+        };
+        check(root.arrangement.canvas.editMaterialSelection(false) && root.current()->findTrack(7)->clips.empty() &&
+                  intact(3, 10) && (group ? intact(2, 3) : root.current()->findTrack(2)->clips.empty()),
+              "SC-566: Delete after Select All preserves the hidden reference and tracks outside the group");
+        check(root.command(AppCommands::Undo), "SC-566: restore the visible clips");
+    }
+}
+
 void deleteArrangementSelection(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "selection-delete.adi", true, {}, error);
@@ -10381,10 +10440,11 @@ void timeCommands(AppCommands &commands, const std::filesystem::path &dir) {
     }
     juce::StringArray inapplicable;
     for (juce::PopupMenu::MenuItemIterator it(clipMenu); it.next();)
-        for (const auto *word : {"Crop", "Consolidate", "Fade"})
+        for (const auto *word : {"Consolidate", "Fade"})
             if (it.getItem().text.containsIgnoreCase(word))
                 inapplicable.add(it.getItem().text);
-    check(inapplicable.isEmpty(), "SC-176: a MIDI clip's menu omits Crop, Consolidate and audio fades");
+    check(enabled(clipMenu, "Crop Clip"), "SC-176: the selected MIDI clip offers Crop Clip");
+    check(inapplicable.isEmpty(), "SC-176: one MIDI clip omits Consolidate and audio fades");
     check(invoke(clipMenu, "Deactivate"), "SC-176: choose Deactivate from the clip's menu");
     root.frame();
     const auto &midi = root.reader().findTrack(2)->clips;
@@ -10747,9 +10807,9 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
               submitter.nextUndo()->opCount == 3,
           "the clip is selected; one undo step");
     geometry.selection.clip = 0;
-    check(root.command(AppCommands::SelectAll) && geometry.selection.clip == drums->clips[0]->id &&
-              geometry.selection.toTrack == 0 && geometry.selection.start == bar2,
-          "Select All with one clip selects that clip");
+    check(root.command(AppCommands::SelectAll) && geometry.selection.clip == 0 &&
+              geometry.selectedTracks(root.reader()).size() == 2 && geometry.selection.start == bar2,
+          "SC-566: Select All spans the one clip and the empty MIDI track");
     const auto previousGrid = geometry.grid;
     geometry.grid.fixed = geometry.grid.snap = true;
     geometry.grid.fixedQuarters = 4;
@@ -17602,6 +17662,34 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
     auto &canvas = root.arrangement.canvas;
     auto &panel = root.clipView;
     auto &ed = panel.notes;
+    // SC-185. No Clip View or note focus. The clip starts a bar into the song.
+    root.selectClip(11);
+    check(submitter.submit(op("clip.setEndMarker", {{"id", 11}, {"ticks", 5 * beat + beat / 2}}, "Set Clip End")).ok,
+          "SC-185: place End inside F3");
+    root.frame();
+    juce::ApplicationCommandInfo cropInfo(AppCommands::CropClip);
+    commands.getCommandInfo(AppCommands::CropClip, cropInfo);
+    check((cropInfo.flags & juce::ApplicationCommandInfo::isDisabled) == 0 && cropInfo.shortName == "Crop Clip",
+          "SC-185: Edit offers Crop Clip for the selected Arrangement clip");
+    const bool cropped = root.command(AppCommands::CropClip);
+    const auto croppedNotes = engine::readClipDetails(*store, 11);
+    check(cropped && croppedNotes.clip && croppedNotes.clip->notes.size() == 4 && croppedNotes.clip->notes.back().durationTicks == beat &&
+              submitter.nextUndo()->label == "Crop Clip" && root.command(AppCommands::Undo),
+          "SC-185: Crop uses the unlooped markers, keeps the crossing note whole and undoes once");
+    check(root.command(AppCommands::Undo), "SC-185: restore the original End");
+    root.frame();
+    auto &range = geo.selection;
+    range.track = 1;
+    range.clip = 0;
+    range.start = bar + 6 * beat;
+    range.end = bar + beat;
+    range.marked = true;
+    const bool timed = root.keyPressed(juce::KeyPress('j', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0));
+    const auto inside = engine::readClipDetails(*store, 11);
+    check(timed && inside.clip && inside.clip->notes.size() == 3 && inside.clip->notes.front().startTicks == beat &&
+              inside.clip->notes.back().startTicks == 5 * beat && root.command(AppCommands::Undo),
+          "SC-185: Ctrl+Shift+J uses the reversed Arrangement time selection in the clip's own beats");
+    root.frame();
     canvas.mouseDoubleClick(pressAt(canvas, {static_cast<float>(geo.x(bar)) + 20.f, static_cast<float>(laneTop(root, 1) + 30)}));
     root.frame();
     check(panel.details() != nullptr && panel.details()->notes.size() == 5, "the clip is open in the Note Editor");
@@ -18182,9 +18270,9 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         ed.select({2});
         // With the keyboard elsewhere.
         check(!root.noteEditorHasContext() && root.noteEditorShown() && !active(C::InvertSelection) && active(C::Quantize) && active(C::QuantizeSettings) &&
-                  !active(C::CropClip) && !root.command(C::InvertSelection) && !root.command(C::CropClip) && ed.selected() == std::vector<std::uint64_t>{2} &&
+                  active(C::CropClip) && !root.command(C::InvertSelection) && ed.selected() == std::vector<std::uint64_t>{2} &&
                   info(C::Split).shortName == "Split",
-              "Arrangement offers quantizing a selected MIDI clip while note-only commands still need the editor");
+              "Arrangement offers Quantize and Crop Clip while Invert Selection still needs the editor");
         const bool wasFolded = ed.folded(), wasHighlit = ed.highlightScale, wasDrawing = ed.drawMode();
         check(active(C::FoldToNotes) && ticked(C::FoldToNotes) == wasFolded && root.command(C::FoldToNotes) && ed.folded() != wasFolded &&
                   ticked(C::FoldToNotes) != wasFolded && root.command(C::FoldToNotes) && ed.folded() == wasFolded,
@@ -21002,8 +21090,54 @@ void footRows(AppCommands &commands, const std::filesystem::path &dir) {
     AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "foot");
     root.setSize(1200, 720);
     root.frame();
-    check(!root.command(AppCommands::SelectAll) && root.error() == "There is nothing to select.",
-          "Select All with no clips says there is nothing to select");
+    {
+        auto &geo = root.arrangement.geometry;
+        auto &sel = geo.selection;
+        const auto savedGrid = geo.grid;
+        geo.grid.snap = geo.grid.fixed = true;
+        geo.grid.fixedQuarters = 4;
+        const auto bar = textproj::kWhole;
+        sel.track = 12;
+        sel.marked = true;
+        sel.insert = bar + 7;
+        sel.picked = {15};
+        const auto selectAllTracks = [&] {
+            return root.keyPressed(juce::KeyPress('a', juce::ModifierKeys::commandModifier, 0)) &&
+                   sel.track == 10 && sel.toTrack == 1 && sel.picked.empty() && sel.marked &&
+                   geo.selectedTracks(root.reader()).size() == 15;
+        };
+        root.say("Previous message");
+        const auto previous = root.status.messageText();
+        check(selectAllTracks() && sel.start == sel.end && sel.start == sel.insert && sel.insert == bar + 7 &&
+                  root.status.messageText() == previous,
+              "SC-580: empty Ctrl+A extends the existing marker through returns and Main and keeps the status");
+        const auto point = [&](std::int64_t id, std::int64_t owner, std::int64_t tick) {
+            automation::LaneSpec lane;
+            lane.id = id;
+            lane.ownerId = owner;
+            lane.paramRef = "pan";
+            lane.paramName = "Pan";
+            lane.valueDomain = "real";
+            lane.minValue = -1.;
+            lane.maxValue = 1.;
+            return submitter.submit(std::vector<OpRequest>{automation::createLane(lane),
+                automation::writePoints(id, id, nullptr, Payload::array({
+                    {{"id", 1}, {"time", tick}, {"value", .5}, {"curve", 1}, {"tension", 0.}}}))}).ok;
+        };
+        check(point(51, 2, 3 * bar + 17), "SC-580: a lone point on the first return");
+        root.frame();
+        root.say("Previous message");
+        check(selectAllTracks() && sel.start == sel.end && sel.start == sel.insert && sel.insert == 3 * bar + 17 &&
+                  root.status.messageText() == previous,
+              "SC-580: one breakpoint moves the marker exactly and leaves the status alone");
+        check(point(52, 10, bar + 29), "SC-570: an earlier point on the first track");
+        root.frame();
+        check(selectAllTracks() && sel.start == bar && sel.end == 4 * bar && sel.insert == bar,
+              "SC-570: automation alone sets both edges, rounded out to the visible grid");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "undo both test envelopes");
+        geo.grid = savedGrid;
+        root.frame();
+    }
     root.arrangement.geometry.resizeTrack(0, 48, true);
     root.mark(DirtySet::All);
     root.frame();
@@ -44931,6 +45065,7 @@ int main(int argc, char **argv) {
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--arrangement-components-only") {
+        selectAllVisibleTracks(commands, temp.path());
         // These fixtures render components in software and do not create a native peer.
         trace("arrangementAudioCompGestures", [&] { arrangementAudioCompGestures(commands, temp.path()); });
         trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
@@ -49406,6 +49541,7 @@ int main(int argc, char **argv) {
     trace("browserSidebarResize", [&] { browserSidebarResize(temp.path()); });
     trace("browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });
     trace("splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });
+    trace("selectAllVisibleTracks", [&] { selectAllVisibleTracks(commands, temp.path()); });
     trace("deleteArrangementSelection", [&] { deleteArrangementSelection(commands, temp.path()); });
     trace("arrangementClipSelectionPaint", [&] { arrangementClipSelectionPaint(commands, temp.path()); });
     trace("trimClipStart", [&] { trimClipStart(commands, temp.path()); });
