@@ -52,22 +52,24 @@ constexpr std::array<BrowserColumnName, BrowserPanel::kColumnCount> kColumnNames
 constexpr auto kKindFolder = "Folder", kKindMidi = "MIDI", kKindProject = "Project";
 constexpr auto kDateFormat = "%Y-%m-%d %H:%M";
 constexpr int kColumnTextInset = 4;
-int favoriteMarkWidth(unsigned marks) { return std::popcount(marks) * kFavoriteMarkPitch; }
+int favoriteMarkWidth(unsigned marks) { return std::min(3, std::popcount(marks)) * kFavoriteMarkPitch; }
 void paintFavoriteMarks(juce::Graphics &g, unsigned marks, int width, int height) {
     if (marks == 0)
         return;
-    int x = width - kFavoriteMarkInset;
+    // Live shows the first three in collection order, left to right at the row's end.
+    const int right = width - kFavoriteMarkInset;
+    int x = right - favoriteMarkWidth(marks);
     const int y = (height - kFavoriteMarkSize) / 2;
     if ((marks & (1u << kFavoriteSlot)) != 0) {
-        x -= kFavoriteMarkPitch;
         g.setColour(look::favourite);
         g.drawRect(x, y, kFavoriteMarkSize, kFavoriteMarkSize);
+        x += kFavoriteMarkPitch;
     }
-    for (std::size_t i = 0; i < kCollectionColours.size(); ++i) {
+    for (std::size_t i = 0; i < kCollectionColours.size() && x < right; ++i) {
         if ((marks & (2u << i)) != 0) {
-            x -= kFavoriteMarkPitch;
             g.setColour(collectionColour(i));
             g.fillRect(x, y, kFavoriteMarkSize, kFavoriteMarkSize);
+            x += kFavoriteMarkPitch;
         }
     }
 }

@@ -602,6 +602,8 @@ void catalogueSettings(std::vector<Setting>& r) {
                        "The port carries MPE. The route per plug-in is ADR-0134 d7's. Stored per port.", false));
     r.push_back(device("midi.port.clockSyncDelayMs", Type::Real, "Tempo & MIDI", "MIDI Clock Sync Delay",
                        "Milliseconds of clock offset, in and out (Bitwig). Stored per port.", 0.0));
+    r.back().min = -300.0;
+    r.back().max = 300.0;
     r.push_back(device("midi.port.syncType", Type::Choice, "Tempo & MIDI", "Sync Type",
                        "MIDI clock or MIDI timecode. Stored per port.", "clock", {"clock", "mtc"}));
     r.push_back(device("midi.port.mtcFrameRate", Type::Choice, "Tempo & MIDI", "MTC Frame Rate",

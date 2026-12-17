@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <exception>
 #include <fstream>
@@ -22,6 +23,18 @@
 
 namespace adi::settings {
 namespace {
+
+// Clamp before record validation so a legacy offset cannot hide every port's switches.
+void limitMidiDelays(Value& ports) {
+    const auto* delay = find("midi.port.clockSyncDelayMs");
+    for (auto& port : ports) {
+        const auto offset = port.find("clockSyncDelayMs");
+        if (offset != port.end() && offset->is_number()) {
+            const double ms = offset->get<double>();
+            if (std::isfinite(ms)) *offset = std::clamp(ms, delay->min, delay->max);
+        }
+    }
+}
 
 const char* actorName(Actor a) { return a == Actor::Agent ? "agent" : "user"; }
 
@@ -188,6 +201,8 @@ AppSettings::AppSettings(appdata::App app, std::filesystem::path file)
         return;
     }
     const bool hasValues = object && doc.contains("values") && doc.at("values").is_object();
+    if (hasValues && doc.at("values").contains("midi.ports"))
+        limitMidiDelays(doc.at("values").at("midi.ports"));
     if (object && newerSchema(doc)) {
         // Read familiar values when available. The rest of a newer document
         // may have a different shape and belongs to the writing version.
@@ -245,6 +260,11 @@ bool AppSettings::write(const std::string& key, const Value& value, const Change
 
 bool AppSettings::set(const std::string& key, const Value& value, const ChangeContext& who,
                       std::string& why) {
+    if (key == "midi.ports") {
+        auto ports = value;
+        limitMidiDelays(ports);
+        return write(key, ports, who, why);
+    }
     return write(key, value, who, why);
 }
 
@@ -283,6 +303,8 @@ bool AppSettings::save(std::string& why, SaveRename rename) {
             if (value == values_.end()) merged.erase(key);
             else merged[key] = *value;
         }
+        if (auto ports = merged.find("midi.ports"); ports != merged.end())
+            limitMidiDelays(*ports);
         SettingsStage stage(destination.parent_path());
         writeSettingsStage(stage, doc.dump(2) + '\n');
         std::string backupWarning;

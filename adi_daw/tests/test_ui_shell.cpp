@@ -11741,15 +11741,31 @@ void browserFavorites(const std::filesystem::path &dir) {
     check(!commands.key(one, root) && browser.list.keyPressed(one) && AppCommands::commandFor("browser.toggle-collection-red") ==
               AppCommands::ToggleCollectionRed,
           "SC-133: the list's numeric key toggles a collection, while the Arrangement's key does not");
-    juce::Image image(juce::Image::ARGB, 113, 19, true, juce::SoftwareImageType{});
-    {
+    const auto paintedRow = [&] {
+        juce::Image image(juce::Image::ARGB, 113, 19, true, juce::SoftwareImageType{});
         juce::Graphics g(image);
         browser.list.getListBoxModel()->paintListBoxItem(0, g, 113, 19, false);
-    }
-    check(image.getPixelAt(101, 7) == look::favourite && image.getPixelAt(94, 7) == look::paletteColour(2),
+        return image;
+    };
+    const auto pair = paintedRow();
+    check(pair.getPixelAt(94, 7) == look::favourite && pair.getPixelAt(101, 7) == look::paletteColour(2),
           "SC-133: outlined Favorite and Red marks draw in separate 5 x 5 slots");
     check(root.command(AppCommands::ToggleFavorite) && browser.rows().size() == 1,
           "SC-133: removing Favorite leaves the independently marked collection row visible");
+    check(browser.toggleSelectionMark(3) && browser.toggleSelectionMark(2), "SC-602: add Yellow before Orange");
+    const auto three = paintedRow();
+    check(three.getPixelAt(87, 7) == look::paletteColour(2) && three.getPixelAt(94, 7) == look::paletteColour(4) &&
+              three.getPixelAt(101, 7) == look::paletteColour(5), "SC-602: Red, Orange, Yellow in list order");
+    for (unsigned slot : {7u, 6u, 5u, 4u})
+        check(browser.toggleSelectionMark(slot), "SC-602: add another collection");
+    const auto seven = paintedRow();
+    bool unchanged = true;
+    for (int y = 0; y < three.getHeight(); ++y)
+        for (int x = 0; x < three.getWidth(); ++x)
+            unchanged = unchanged && three.getPixelAt(x, y) == seven.getPixelAt(x, y);
+    check(unchanged, "SC-602: further colours draw no more squares and leave the name its full width");
+    for (unsigned slot : {2u, 3u, 4u, 5u, 6u, 7u})
+        browser.toggleSelectionMark(slot);
 
     const auto command = AppCommands::ToggleCollectionPurple;
     auto *keys = commands.manager.getKeyMappings();
@@ -13828,6 +13844,41 @@ void mixViewDetailSelectors(AppCommands &commands, const std::filesystem::path &
     bar.clipToggle.clicked({});
     check(!root.state().mixView && root.state().clipView,
           "a drag on the Clip View Selector in the docked Mix View still leads back on release");
+
+    // SC-360: the View menu should reveal the requested pane whatever its saved Arrangement state.
+    commands.activate(root);
+    const auto reveal = [&](int id, juce::Component &pane) {
+        for (const bool previouslyShown : {false, true}) {
+            if (pane.isVisible() != previouslyShown)
+                root.command(id);
+            check(root.setMixView(true, false) && !pane.isVisible(), "SC-360: Mix View covers the pane");
+            check(!bar.mixerToggle.getToggleState() && !bar.clipToggle.getToggleState(),
+                  "SC-360: the selectors are unlit while their panes are covered");
+            juce::ApplicationCommandInfo item(id);
+            commands.getCommandInfo(id, item);
+            check((item.flags & juce::ApplicationCommandInfo::isTicked) == 0,
+                  "SC-360: a covered pane is not ticked as visible");
+            check(root.command(id) && root.arrangement.isVisible() && pane.isVisible() &&
+                      !document->views().load("mix-detail").mixView,
+                  "SC-360: one View command returns to the Arrangement with the pane shown");
+            check(root.command(id) && !pane.isVisible(), "SC-360: a second command hides it");
+        }
+    };
+    reveal(AppCommands::ToggleBrowser, root.browser);
+    reveal(AppCommands::ToggleOverview, root.arrangement.overview);
+    reveal(AppCommands::ToggleMixerView, root.mixerView);
+    reveal(AppCommands::ToggleClipView, root.clipView);
+    reveal(AppCommands::ToggleDeviceView, root.devices);
+    check(root.setMixView(true, false), "SC-360: cover the Mixer");
+    bar.mixerToggle.onClick();
+    check(!root.mixerViewArea().isEmpty(), "SC-360: the Mixer corner button shows the Mixer");
+    const bool hadInfo = commands.infoView();
+    check(root.setMixView(true, false), "SC-360: cover the Info View");
+    bar.infoToggle.onClick();
+    check(!root.infoArea().isEmpty(), "SC-360: the Info corner button shows the Browser with Info");
+    if (commands.infoView() != hadInfo)
+        bar.infoToggle.onClick();
+    commands.detach(root);
 }
 // The director's Mac test of 1 December: the Browser closed by its round button could not be opened
 // again. Hidden, it keeps that button on screen, where it stood, and the button, the View menu and

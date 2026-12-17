@@ -876,13 +876,13 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         // Live 12: the View menu's Mixer and the toggle in the window's bottom-right
         // corner open the Mixer View in the Arrangement (manual 6.1, p. 162; §41.1).
         info.addDefaultKeypress('m', cmd | alt);
-        info.setTicked(active_ != nullptr && active_->state().mixerView);
+        info.setTicked(active_ != nullptr && active_->mixerView.isVisible());
         break;
     case ToggleClipView:
         // Live 12: the View menu's Clip View and the Clip View Selector at the window's foot
         // (manual 8; §41.1).
         info.addDefaultKeypress('3', cmd | alt);
-        info.setTicked(active_ != nullptr && active_->state().clipView);
+        info.setTicked(active_ != nullptr && active_->clipView.isVisible());
         break;
     case ToggleDeviceView:
         info.addDefaultKeypress('4', cmd | alt);
@@ -1338,7 +1338,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     case ToggleOverview:
         info.addDefaultKeypress('o', cmd | alt);
-        info.setTicked(active_ != nullptr && active_->state().overview);
+        info.setTicked(active_ != nullptr && active_->arrangement.overview.isVisible());
         break;
     case ToggleInOut:
         info.addDefaultKeypress('i', cmd | alt);
@@ -1749,19 +1749,14 @@ void StatusBar::DetailButton::clicked(const juce::ModifierKeys &mods) {
     bar_.chooseDetailView(clip_, mods);
 }
 void StatusBar::chooseDetailView(bool clip, const juce::ModifierKeys &mods) {
-    const auto &state = root_.state();
-    if (state.mixView && !state.mixViewDetached) {
-        // The docked Mix View hides the Arrangement and its detail views, so a click here did nothing:
-        // it now leaves for the Arrangement with the view clicked shown, the other as it was.
-        if (!root_.setMixView(false, false))
+    if (mods.isAltDown()) {
+        const auto &state = root_.state();
+        if (state.mixView && !state.mixViewDetached && !root_.setMixView(false, false))
             return;
-        root_.setDetailViews(clip || mods.isAltDown() || state.clipView, !clip || mods.isAltDown() || state.docked);
-        return;
-    }
-    if (mods.isAltDown())
         root_.setDetailViews(true, true);
-    else
+    } else {
         root_.command(clip ? AppCommands::ToggleClipView : AppCommands::ToggleDeviceView);
+    }
 }
 void StatusBar::mouseUp(const juce::MouseEvent &e) {
     if (e.eventComponent == this && std::exchange(devicePressed_, false) && deviceSelector().contains(e.getPosition()) &&
@@ -2671,6 +2666,8 @@ void AdiRootComponent::resized() {
     transport.mix.setToggleState(state_.mixView, juce::dontSendNotification);
     transport.arrangementPage.setToggleState(!state_.mixView, juce::dontSendNotification);
     if (fullMix) {
+        status.mixerToggle.setToggleState(false, juce::dontSendNotification);
+        status.clipToggle.setToggleState(false, juce::dontSendNotification);
         for (auto *child : std::initializer_list<juce::Component*>{
                  &arrangement, &arrangement.overview, &namesBar, &mixer, &browser, &browserResizer,
                  &browserShow, &mixerView, &mixerViewResizer, &clipView, &clipResizer, &devices, &dockResizer, &infoSpectrum})
@@ -7853,6 +7850,25 @@ bool AdiRootComponent::command(int id) {
         const bool done = arrangement.command(id);
         namesBar.autoZoom.setToggleState(state_.autoZoom, juce::dontSendNotification);
         return done;
+    }
+    // The docked Mix View covers the Arrangement. Returning may already reveal the requested
+    // pane, in which case the ordinary toggle below would immediately hide it again.
+    if (state_.mixView && !state_.mixViewDetached) {
+        const juce::Component *pane = nullptr;
+        switch (id) {
+        case AppCommands::ToggleBrowser: pane = &browser; break;
+        case AppCommands::ToggleOverview: pane = &arrangement.overview; break;
+        case AppCommands::ToggleMixerView: pane = &mixerView; break;
+        case AppCommands::ToggleClipView: pane = &clipView; break;
+        case AppCommands::ToggleDeviceView: pane = &devices; break;
+        default: break;
+        }
+        if (pane != nullptr || id == AppCommands::ToggleInfoView) {
+            if (!setMixView(false, false))
+                return false;
+            if (pane != nullptr ? pane->isVisible() : !infoArea_.isEmpty())
+                return true;
+        }
     }
     // No action carries the presented frame into an edit: OpSubmitter resolves
     // current store/history state on arrival, even when this window is a frame behind.
