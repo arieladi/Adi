@@ -8043,6 +8043,26 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return hostRequested.load(std::memory_order_acquire);
     };
+    if (doc->consolidateAudio({{2}, {1, 0}, {1, 125000000}})) {
+        const auto joined = finish();
+        check(joined && *joined == "Consolidate complete." && doc->ops().nextUndo() &&
+                  doc->ops().nextUndo()->label == "Consolidate" && doc->ops().undo().ok &&
+                  doc->synchronise() && doc->view().current()->findTrack(2)->clips.front()->id == clip,
+              joined ? joined->c_str() : "SC-178: worker lands Consolidate in one undo step");
+    } else {
+        check(false, doc->error().c_str());
+    }
+    if (doc->bounceSelection({{2}, {1, 25000000}, {1, 100000000}}, {})) {
+        const auto bounced = finish();
+        check(bounced && *bounced == "Bounce to New Track complete." &&
+                  db.execAndGet("SELECT count(*) FROM clips WHERE track_id=2 AND muted=1").getInt() == 1 &&
+                  doc->ops().undo().ok && doc->synchronise() &&
+                  doc->view().current()->findTrack(2)->clips.size() == 1,
+              bounced ? bounced->c_str() : "SC-532: a background range bounce splits and undoes");
+        hostRequested.store(false, std::memory_order_release);
+    } else {
+        check(false, doc->error().c_str());
+    }
     const auto preDragHead = OpJournal(doc->store()).headSeq();
     const gesture::RelativeScalarSelection fader{gesture::ScalarKind::TrackVolume, 2, {}, {-70, 6, -150}};
     const bool dragging = doc->beginMixerDrag(fader, -12, "Change Track Volume");

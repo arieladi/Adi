@@ -3277,6 +3277,49 @@ void groupCommandContext(AppCommands &commands, const std::filesystem::path &dir
         check(false, "the same track has a visible Mixer title and a Device View panel");
     }
 }
+void lateBlockInfo(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "late-block-settings.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "late-block.adi", true, {}, error);
+    check(document != nullptr, "SC-676: a project for CPU meter Info View");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "late-block");
+    root.setSize(1440, 900);
+    root.frame();
+    auto &bar = root.transport;
+    using Load = TransportBar::CpuLoad;
+    const auto hoverMeter = [&] { root.hover(&bar.cpu, bar.cpu.getLocalBounds().getCentre()); };
+    hoverMeter();
+    const auto normal = root.infoText();
+    check(normal.contains("CPU Load Meter. How much of the audio thread's time is used."),
+          "SC-676: an empty history leaves the default CPU description");
+    engine::LateBlock late;
+    late.cause = engine::LateCause::Disk;
+    bar.setCpuLoad(Load{.25f, .2f, true, false, late});
+    check(!bar.cpu.overloadLed && root.infoText().contains("disk") && windowTooltipLabel(bar.cpu).isEmpty(),
+          "SC-676: the first miss updates a stationary hover with warnings off and no popup");
+    root.hover(nullptr);
+    bar.setCpuLoad(Load{.2f, .2f});
+    hoverMeter();
+    check(root.infoText().contains("disk"), "SC-676: a normal tick before hovering preserves the cause");
+    check(root.setCpuOverloadWarning(true), "enable the existing warning light");
+    late.cause = engine::LateCause::Graph;
+    bar.setCpuLoad(Load{.3f, .2f, true, false, late});
+    check(bar.cpu.overloadLed && root.infoText().contains("rebuilt audio graph") && !root.infoText().contains("disk"),
+          "SC-676: the latest cause replaces the previous one without pointer movement");
+    bar.setCpuLoad(Load{.2f, .2f});
+    root.hover(nullptr);
+    hoverMeter();
+    check(!bar.cpu.overloadLed && root.infoText().contains("rebuilt audio graph"),
+          "SC-676: clearing the light leaves the last cause in Info View");
+    bar.setCpuLoad(Load{.2f, .2f, false, true});
+    check(root.infoText() == normal, "SC-676: a device reset clears the history under the pointer");
+    bar.setCpuLoad(Load{1.1f, .2f});
+    check(bar.cpu.overloadLed && root.infoText() == normal,
+          "SC-676: a high reading without a recorded cause keeps the default text");
+}
 // SC-73: exercise the real field handlers on a peerless root.
 void controlBarFeedback(const std::filesystem::path &dir) {
     settings::AppSettings settings(appdata::App::Daw, dir / "control-feedback-settings.json");
@@ -3345,6 +3388,31 @@ void controlBarFeedback(const std::filesystem::path &dir) {
     check(reopened.get("audio.warnOnCurrentCpuOverload") == true, "SC-669: the overload preference survives reopening");
     bar.setCpuLoad(TransportBar::CpuLoad{1.3f, .2f, true});
     check(bar.cpu.overloadLed, "SC-669: enabling the warning shows a current overload");
+    auto lateDevices = std::make_shared<ParameterPublication>();
+    auto &lateDevice = lateDevices->emplace_back();
+    lateDevice.id = 31;
+    lateDevice.track = 4;
+    lateDevice.name = "Compressor";
+    root.devices.publication = [lateDevices] { return lateDevices; };
+    engine::LateBlock late;
+    late.peaks = {9, {4, 900}, {4, 31, 700}};
+    bar.setCpuLoad(TransportBar::CpuLoad{.3f, .2f, true, false, late});
+    check(bar.cpu.getTooltip().contains("3 Audio") && bar.cpu.getTooltip().contains("Compressor"),
+          "SC-676: the existing warning names the busiest track and device from the missed callback");
+    late.peaks.track.track = 3;
+    bar.setCpuLoad(TransportBar::CpuLoad{1.2f, .2f, true, false, late});
+    check(bar.cpu.getTooltip().contains("2 MIDI") && bar.cpu.getTooltip().contains("Compressor on 3 Audio"),
+          "SC-676: the longest device need not belong to the busiest track");
+    late.cause = engine::LateCause::Disk;
+    bar.setCpuLoad(TransportBar::CpuLoad{.3f, .2f, true, false, late});
+    check(bar.cpu.getTooltip().contains("disk") && !bar.cpu.getTooltip().contains("Compressor"),
+          "SC-676: a disk gap updates the same warning while it stays lit");
+    late.cause = engine::LateCause::Graph;
+    bar.setCpuLoad(TransportBar::CpuLoad{1.1f, .2f, true, false, late});
+    check(bar.cpu.getTooltip().contains("rebuilt audio graph"), "SC-676: the graph handover is named");
+    late.cause = engine::LateCause::Device;
+    bar.setCpuLoad(TransportBar::CpuLoad{.1f, .2f, true, false, late});
+    check(bar.cpu.getTooltip().contains("audio device"), "SC-676: a dropped device buffer is named");
     bar.setCpuLoad(TransportBar::CpuLoad{.2f, .1f, false});
     check(!bar.cpu.overloadLed, "SC-669: the warning clears when the current load is normal");
     bar.cpu.onClick();
@@ -4208,7 +4276,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
     // Crossfader, Performance Impact, then Return Tracks; what ADI has not built is dimmed.
     auto mixerOptions = [&root] { return menuLine(root.mixerOptionsMenu()); };
     check(mixerOptions() == "In/Out, Sends *, Volume (always shown) * -, Track Options, "
-                            "Crossfader (requires Session View) -, Performance Impact (requires per-track CPU timings) -"
+                            "Crossfader (requires Session View) -, Performance Impact"
                             " | Return Tracks *",
           "the Mixer View's options in Live's order and groups (manual 18.1, its figure), In/Out and Track Options off");
     // Read the View submenu and the arrow's popup models without opening either menu.
@@ -4222,10 +4290,39 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                 check(!item.action && item.commandManager == nullptr, "an unavailable mixer section has no action");
             }
         }
-        check(reasons == juce::StringArray{"Volume (always shown)", "Crossfader (requires Session View)",
-                                          "Performance Impact (requires per-track CPU timings)"},
-              "the Mixer arrow and View submenu each explain their three disabled rows");
+        check(reasons == juce::StringArray{"Volume (always shown)", "Crossfader (requires Session View)"},
+              "the Mixer arrow and View submenu each explain their two disabled rows");
     }
+    check(!root.state().performanceImpact && root.command(AppCommands::TogglePerformanceImpact) &&
+              root.state().performanceImpact && mixerOptions().contains("Performance Impact *"),
+          "SC-266: Performance Impact starts off and the shared Mixer Controls item toggles it");
+    if (auto *impactStrip = rowOf(root.mixerView, 3)) {
+        engine::TrackProcessingBlock reading{1, 64, 64, 48000., {{3, 500, 500}, {4, 100, 100}}, {}};
+        root.mixerView.setProcessingTime(&reading);
+        const auto lit = [&] {
+            const auto image = impactStrip->createComponentSnapshot(impactStrip->getLocalBounds());
+            int count = 0;
+            for (int i = 0; i < 6; ++i) {
+                const auto dot = image.getPixelAt((image.getWidth() - 72) / 2 + 12 * i + 5, image.getHeight() - 7);
+                if (dot == look::accent)
+                    ++count;
+                else if (dot != look::display)
+                    return -1;
+            }
+            return count;
+        };
+        check(lit() == 5, "SC-266: five of six rectangles light under the heavier mixer strip");
+        reading = {11, 64, 704, 48000., {{3, 0, 5500}, {4, 600, 1100}}, {}};
+        root.mixerView.setProcessingTime(&reading);
+        check(lit() == 5, "SC-266: the last, quiet callback does not hide the preceding nine");
+        reading = {12, 64, 64, 48000., {{3, 100, 100}, {4, 500, 500}}, {}};
+        root.mixerView.setProcessingTime(&reading);
+        check(lit() == 1, "SC-266: a rebuilt graph has fresh totals");
+        root.mixerView.setProcessingTime(nullptr);
+        check(lit() == 0, "SC-266: stopping the engine clears the strip");
+    }
+    check(root.command(AppCommands::TogglePerformanceImpact) && !root.state().performanceImpact,
+          "SC-266: hide Performance Impact again");
     // Its In/Out: Live 12's section under the name and over the sends; as many sends as still
     // leave the mixer its room, then the rest when the strip is taller.
     check(root.command(AppCommands::ToggleMixerInOut) && root.state().mixerInOut && mixerOptions().startsWith("In/Out *"),
@@ -4411,7 +4508,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
     root.publishSelection();
     check(root.command(AppCommands::ToggleMixerTrackOptions) && root.state().mixerTrackOptions && !root.state().trackOptions &&
               mixerOptions() == "In/Out, Sends *, Volume (always shown) * -, Track Options *, "
-                                "Crossfader (requires Session View) -, Performance Impact (requires per-track CPU timings) -"
+                                "Crossfader (requires Session View) -, Performance Impact"
                                 " | Return Tracks *" &&
               trackControls().contains("Track Options, Return Tracks"),
           "the Mixer Controls' Track Options shows the Mixer View's Track Delay, ticked; the track controls' stays off");
@@ -10828,6 +10925,35 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
               geometry.selection.end == bar2 + drums->clips[0]->lengthTicks,
           "SC-574: with snapping off the selection uses the clip's exact edges");
     geometry.grid = previousGrid;
+    canvas.filesDropped(files, static_cast<int>(geometry.x(2 * bar2) + 3), audioY);
+    root.frame();
+    const auto pair = root.reader().findTrack(1)->clips;
+    check(pair.size() == 2 && pair.front()->posTicks == bar2 && pair.back()->posTicks == 2 * bar2,
+          "SC-178: two one-second WAV clips on one track with a one-second gap");
+    if (pair.size() == 2) {
+        auto &pick = geometry.selection;
+        pick.track = 1;
+        pick.toTrack = 0;
+        pick.start = bar2;
+        pick.end = 2 * bar2 + bar2 / 2;
+        pick.clip = pair[0]->id;
+        pick.pickedClips = {pair[1]->id};
+        const auto joined = [&] {
+            root.frame();
+            const auto &onTrack = root.reader().findTrack(1)->clips;
+            return onTrack.size() == 1 && onTrack.front()->posTicks == bar2 &&
+                   onTrack.front()->lengthTicks == bar2 + bar2 / 2;
+        };
+        check(root.keyPressed(juce::KeyPress('j', juce::ModifierKeys::commandModifier, 0)) &&
+                  joined() && root.command(AppCommands::Undo),
+              "SC-178: Ctrl+J joins selected audio including the gap in one undo step");
+        pick.clip = 0;
+        pick.pickedClips.clear();
+        check(root.command(AppCommands::ConsolidateMidi) && joined() && root.command(AppCommands::Undo),
+              "SC-178: Consolidate joins the same audio time selection");
+    }
+    check(root.command(AppCommands::Undo), "SC-178: remove the second drop");
+    root.frame();
     // SC-567 (ADR-0283 d2, measured in Live 12): dropped on the empty MIDI track, the sample turns it
     // into an audio track holding the clip, with no instrument; one Undo takes both back.
     canvas.filesDropped(juce::StringArray{path}, x, midiY);
@@ -21027,14 +21153,14 @@ void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
     root.attachTrackRendering(*document);
     auto audio = menuFor(4);
     check(enabled(audio, "Freeze Track") == true && !enabled(audio, "Unfreeze Track").has_value() &&
-              !enabled(audio, "Flatten Track").has_value() && enabled(audio, "Bounce to New Track") == true &&
+              !enabled(audio, "Flatten Track").has_value() && enabled(audio, "Bounce to New Track") == false &&
               enabled(audio, "Bounce Track in Place") == true,
-          "SC-534: an ordinary audio track offers Freeze and both Bounce actions");
+          "SC-532: a track alone offers Freeze and Bounce in Place, with Bounce to New Track greyed");
     check(enabled(menuFor(2), "Freeze Track") == true, "a MIDI track can be frozen");
-    check(enabled(menuFor(20), "Bounce to New Track") == true &&
+    check(enabled(menuFor(20), "Bounce to New Track") == false &&
               !enabled(menuFor(20), "Bounce Track in Place").has_value() &&
               !enabled(menuFor(20), "Freeze Track").has_value(),
-          "a group can bounce its direct output to a new track");
+          "a group title alone has no selected material to bounce");
     check(!enabled(menuFor(1), "Bounce to New Track").has_value() &&
               !enabled(menuFor(6), "Freeze Track").has_value() &&
               !enabled(root.arrangement.contextMenuItems(false), "Freeze Track").has_value(),
@@ -21081,16 +21207,44 @@ void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
     check(frozenMarks() == std::array{look::value, look::value, look::value} &&
               thawedMarks[0] != look::value && thawedMarks[1] != look::value && thawedMarks[2] != look::value,
           "SC-266: frozen track status is visible on the Arrangement header, inline mixer and Mixer View title");
+    commands.activate(root);
     auto frozen = menuFor(4);
     check(!enabled(frozen, "Freeze Track").has_value() && enabled(frozen, "Unfreeze Track") == true &&
               !enabled(frozen, "Flatten Track").has_value() && enabled(frozen, "Bounce Track in Place") == false,
           "SC-534: a legacy frozen track offers Unfreeze and disables Bounce in Place without cached audio");
+    juce::ApplicationCommandInfo unfreeze(AppCommands::FreezeTrack);
+    commands.getCommandInfo(AppCommands::FreezeTrack, unfreeze);
+    check(unfreeze.shortName == "Unfreeze Track" && unfreeze.defaultKeypresses.contains(juce::KeyPress('f',
+              juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0)),
+          "SC-579: the Edit action becomes Unfreeze with the same shortcut");
     for (juce::PopupMenu::MenuItemIterator item(frozen); item.next();)
         if (item.getItem().text == "Unfreeze Track" && item.getItem().action)
             item.getItem().action();
     check(enabled(menuFor(4), "Freeze Track") == true, "Unfreeze opens the track back up from its title menu");
     root.frame();
     check(frozenMarks() == thawedMarks, "SC-266: unfreezing removes all three frozen state marks");
+    OpRequest midi;
+    midi.opType = "clip.create";
+    midi.payload = {{"id", 91}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    check(document->ops().submit(midi).ok && document->synchronise(), "SC-532: MIDI without an instrument");
+    root.frame();
+    auto &selection = root.arrangement.geometry.selection;
+    check(root.submitEdit("track.setParent", {{"id", 2}, {"parent", 20}}, "Group Tracks") &&
+              document->synchronise(), "SC-532: group the track containing the selection");
+    root.frame();
+    selection = {};
+    selection.track = 20;
+    selection.end = textproj::kWhole;
+    check(enabled(menuFor(20), "Bounce to New Track") == true,
+          "SC-532: a time selection on the group includes its child clips");
+    selection = {};
+    selection.track = 2;
+    selection.clip = 91;
+    const juce::KeyPress bounceKey('b', juce::ModifierKeys::commandModifier, 0);
+    check(enabled(menuFor(2), "Bounce to New Track") == true &&
+              root.keyPressed(bounceKey) && document->trackRenderRunning(),
+          "SC-532: Ctrl+B sends picked material to the document worker for preflight");
+    document->cancelTrackRender();
 }
 void footRows(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
@@ -45422,6 +45576,7 @@ int main(int argc, char **argv) {
         trace("arrangementScrollZoomPersistBudget", [&] { arrangementScrollZoomPersistBudget(temp.path()); });
         trace("liveParity", [&] { liveParity(commands, temp.path(), false); });
         trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
+        trace("lateBlockInfo", [&] { lateBlockInfo(temp.path()); });
         trace("controlBarFeedback", [&] { controlBarFeedback(temp.path()); });
         trace("undoRedoControlBar", [&] { undoRedoControlBar(temp.path()); });
         trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
@@ -46846,6 +47001,9 @@ int main(int argc, char **argv) {
                       C::FocusClipPanels == C::ChaseMidiNotes + 1 &&
                       C::PlaySelection == C::FocusClipPanels + 1 &&
                       C::ShowTakeLanes == C::PlaySelection + 1 && C::InsertTakeLane == C::ShowTakeLanes + 1 &&
+                      C::TogglePerformanceImpact == C::InsertTakeLane + 1 &&
+                      C::FreezeTrack == C::TogglePerformanceImpact + 1 && C::BounceToNewTrack == C::FreezeTrack + 1 &&
+                      C::SaveDefaultSet == C::BounceToNewTrack + 1 && C::SaveTemplate == C::SaveDefaultSet + 1 &&
                       C::LastId == C::SaveTemplate,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
@@ -46866,6 +47024,9 @@ int main(int argc, char **argv) {
                 };
                 const auto on = [&](int id, int code, int mods) { return named(id).defaultKeypresses.contains(juce::KeyPress(code, juce::ModifierKeys(mods), 0)); };
                 const int ctrl = juce::ModifierKeys::commandModifier, shifted = juce::ModifierKeys::shiftModifier, alted = juce::ModifierKeys::altModifier;
+                check(named(C::FreezeTrack).shortName == "Freeze Track" && on(C::FreezeTrack, 'f', ctrl | alted | shifted) &&
+                          named(C::BounceToNewTrack).shortName == "Bounce to New Track" && on(C::BounceToNewTrack, 'b', ctrl),
+                      "SC-579: Freeze and Bounce have their Live Edit menu shortcuts");
                 check(named(C::InvertSelection).shortName == "Invert Selection" && on(C::InvertSelection, 'a', ctrl | shifted) &&
                           named(C::Quantize).shortName == "Quantize" && on(C::Quantize, 'u', ctrl) &&
                           named(C::QuantizeSettings).shortName == "Quantize Settings..." && on(C::QuantizeSettings, 'u', ctrl | shifted) &&
@@ -46914,7 +47075,7 @@ int main(int argc, char **argv) {
                                                 C::CutTime, C::CopyTime, C::PasteTime, C::DuplicateTime, C::DeleteTime,
                                                 C::InsertSilence, 0, C::RenameTrack, C::EditInfoText,
                                                 C::SelectAll, C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split,
-                                                C::CropClip, C::ConsolidateMidi, 0,
+                                                C::CropClip, C::ConsolidateMidi, 0, C::FreezeTrack, C::BounceToNewTrack, 0,
                                                 C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0, C::GroupTracks, C::UngroupTracks},
               "the Edit menu: Cut, Copy, Paste and Duplicate, then Delete and Delete Automation, then the …Time commands and Insert Silence "
               "(6.11), before Rename (§18.2), Select All and Invert Selection, then Loop Selection and Select Loop (§6.6), then "
@@ -47033,7 +47194,7 @@ int main(int argc, char **argv) {
                       trackControls == "In/Out, Volume, Track Options, Return Tracks" &&
                       mixerControls ==
                           "In/Out, Sends, Volume (always shown) - | Track Options, Crossfader (requires Session View) -, "
-                          "Performance Impact (requires per-track CPU timings) - | Return Tracks" &&
+                          "Performance Impact | Return Tracks" &&
                       !has(C::ToggleInOut) && !has(C::ToggleSends) && !has(C::ToggleReturnTracks) && !has(C::ToggleMixer),
                   "SC-626: the View menu holds Live 12's Arrangement Track Controls and Mixer Controls submenus in Live's "
                   "groups, their toggles no longer loose in it");
@@ -49799,6 +49960,7 @@ int main(int argc, char **argv) {
     trace("missingCueOutputStatus", [&] { missingCueOutputStatus(commands, temp.path()); });
     trace("liveParity", [&] { liveParity(commands, temp.path(), write); });
     trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
+    trace("lateBlockInfo", [&] { lateBlockInfo(temp.path()); });
     trace("controlBarFeedback", [&] { controlBarFeedback(temp.path()); });
     trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
     trace("anchoredTrackResize", [&] { anchoredTrackResize(commands, temp.path()); });

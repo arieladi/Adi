@@ -12,6 +12,7 @@ struct FingerprintSpec {
     // prefix comes from Session::offlineSourceInfo after state restoration.
     bool prefixOnly = false;
     std::vector<std::int64_t> prefixDevices;
+    bool clipsOnly = false; // Pre-FX clip playback has no mixer graph or upstream inputs.
 };
 struct Fingerprint {
     std::string hash;

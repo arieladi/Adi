@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "adi/engine/host.hpp"
+#include "adi/engine/late_blocks.hpp"
 #include "adi/engine/render_workers.hpp"
 
 #include <cmath>
+#include <chrono>
 #include <cstring>
 #include <exception>
 #include <utility>
@@ -238,6 +240,8 @@ const PublishedGraph* GraphHost::acquireRender() noexcept {
     if (!snap) return nullptr;
 
     const bool adopting = snap->seq != lastSeq_;
+    auto* work = adopting && lastSeq_ != 0 ? BlockWork::current : nullptr;
+    const auto start = work ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (adopting) {
         const auto* previous = lastSnap_.load(std::memory_order_relaxed);
         if (previous != nullptr) {
@@ -285,6 +289,9 @@ const PublishedGraph* GraphHost::acquireRender() noexcept {
 
     if (adopting) {
         if (const auto* state = snap->transportState()) state->adopted();
+        if (work)
+            work->rebuildNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count());
     }
     return snap;
 }
@@ -293,10 +300,22 @@ GraphHost::RenderBlock::RenderBlock(GraphHost& host) noexcept
     : host_(host), snapshot_(host.acquireRender()), serial_(host.renderSerial_) {
     // Transport/latency queries and every logical slice must observe the same
     // physically admitted compensation plan, before any samples are rendered.
-    if (snapshot_) snapshot_->graph().graph().pinPhysicalPdc(serial_);
+    if (snapshot_) {
+        auto &graph = snapshot_->graph().graph();
+        graph.pinPhysicalPdc(serial_);
+        trackTiming_ = host_.trackTimingEnabled_.load(std::memory_order_acquire);
+        if (trackTiming_)
+            graph.beginTrackTiming(serial_);
+    }
 }
 GraphHost::RenderBlock::~RenderBlock() {
-    if (serial_ == host_.renderSerial_) host_.renderActive_ = false;
+    if (serial_ == host_.renderSerial_) {
+        if (snapshot_ && trackTiming_) {
+            host_.lastPeaks_ = snapshot_->graph().graph().finishTrackTiming(serial_);
+            if (BlockWork::current) BlockWork::current->peaks = host_.lastPeaks_;
+        }
+        host_.renderActive_ = false;
+    }
 }
 bool GraphHost::RenderBlock::valid() const noexcept {
     return host_.renderActive_ && serial_ == host_.renderSerial_ && snapshot_ != nullptr;
@@ -358,6 +377,13 @@ bool GraphHost::RenderBlock::copyTrackRecordingTap(const rows::TrackAudioInput& 
 void GraphHost::process(const AudioIo& io) noexcept {
     auto block = beginRender();
     (void)block.process(io);
+}
+
+std::optional<TrackProcessingBlock> GraphHost::trackProcessingTime() const {
+    if (!trackTimingEnabled_.load(std::memory_order_acquire))
+        return {};
+    const auto *graph = currentGraph();
+    return graph ? graph->trackProcessingTime() : std::nullopt;
 }
 
 const GraphTransportState* GraphHost::renderedTransportState()const noexcept {

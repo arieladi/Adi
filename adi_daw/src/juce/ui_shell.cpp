@@ -2,6 +2,7 @@
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
+#include "adi/consolidate.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include "adi/engine/plan.hpp"
 #include "adi/ui/playback_problems.hpp"
@@ -485,6 +486,9 @@ const StableEntry *stableEntry(int id) noexcept {
         {"transport.play-selection", "Transport"}, // PlaySelection
         {"arrangement.show-take-lanes", "Arrangement"}, // ShowTakeLanes
         {"create.insert-take-lane", "Create"}, // InsertTakeLane
+        {"view.performance-impact", "View"}, // TogglePerformanceImpact
+        {"edit.freeze-track", "Edit"},
+        {"edit.bounce-to-new-track", "Edit"},
         {"file.save-default-set", "File"},
         {"file.save-template", "File"},
     });
@@ -788,6 +792,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
                                   "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
+                                  "Performance Impact", "Freeze Track", "Bounce to New Track",
                                   "Save Live Set As Default Set...", "Save Live Set As Template..."};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
@@ -824,9 +829,23 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case PlayStop:
         info.addDefaultKeypress(juce::KeyPress::spaceKey, 0);
         break;
+    case FreezeTrack: {
+        using Action = AdiRootComponent::TrackRenderAction;
+        const auto *track = active_ ? active_->reader().findTrack(active_->arrangement.geometry.selection.track) : nullptr;
+        const auto action = track && track->frozen ? Action::Unfreeze : Action::Freeze;
+        if (action == Action::Unfreeze)
+            info.setInfo("Unfreeze Track", "Unfreeze Track", category(id), 0);
+        info.addDefaultKeypress('f', cmd | alt | shift);
+        info.setActive(track && active_->canRenderTrack(action, *track));
+        break;
+    }
+    case BounceToNewTrack:
+        info.addDefaultKeypress('b', cmd);
+        info.setActive(active_ && active_->renderSelection(true).has_value());
+        break;
     case ConsolidateMidi:
         info.addDefaultKeypress('j', cmd);
-        info.setActive(active_ != nullptr && active_->canConsolidateMidi());
+        info.setActive(active_ != nullptr && (active_->renderSelection(false) || active_->canConsolidateMidi()));
         break;
     case BrowserBack:
         info.addDefaultKeypress('[', cmd);
@@ -1095,6 +1114,9 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     case ToggleTrackOptions: // Live's Track Options (manual 18.7): the track controls' Track Delay; no key
         info.setTicked(active_ != nullptr && active_->state().trackOptions);
+        break;
+    case TogglePerformanceImpact:
+        info.setTicked(active_ != nullptr && active_->state().performanceImpact);
         break;
     case ToggleMixerTrackOptions: // Live 12's Mixer Controls Track Options: the Mixer View's own Track Delay
         info.setTicked(active_ != nullptr && active_->state().mixerTrackOptions);
@@ -3168,8 +3190,8 @@ bool AdiRootComponent::flushPersist() {
 }
 juce::PopupMenu AdiRootComponent::mixerOptionsMenu(bool viewMenu) {
     // Live 12's order (manual 18.1, the Mixer View Control's options menu). Volume always shows in
-    // ADI; Track Options is the Mixer View's Track Delay section (manual 18.7); the crossfader and
-    // Performance Impact wait on the engine. The View menu's Mixer Controls submenu (manual 6.1,
+    // ADI; Track Options is the Mixer View's Track Delay section (manual 18.7); Performance Impact (18.9)
+    // follows the crossfader. The View menu's Mixer Controls submenu (manual 6.1,
     // its figure) draws a separator after Volume too; the Mixer View Control's own menu (18.1, its
     // figure) only the one before Return Tracks.
     commands_.activate(*this);
@@ -3181,7 +3203,7 @@ juce::PopupMenu AdiRootComponent::mixerOptionsMenu(bool viewMenu) {
         menu.addSeparator();
     menu.addCommandItem(&commands_.manager, AppCommands::ToggleMixerTrackOptions, "Track Options");
     menu.addItem(juce::PopupMenu::Item("Crossfader (requires Session View)").setEnabled(false));
-    menu.addItem(juce::PopupMenu::Item("Performance Impact (requires per-track CPU timings)").setEnabled(false));
+    menu.addCommandItem(&commands_.manager, AppCommands::TogglePerformanceImpact);
     menu.addSeparator();
     menu.addCommandItem(&commands_.manager, AppCommands::ToggleReturnTracks);
     return menu;
@@ -3734,6 +3756,57 @@ clip_edit::MidiConsolidation AdiRootComponent::prepareMidiConsolidation() const 
         return unavailable;
     const edit_plan::Options options{editRate(), edit_plan::capturePolicy(commands_.settings())};
     return clip_edit::prepareMidiConsolidation(submitter_.store(), {std::move(tracks), {0, begin}, {0, end}}, picked, options);
+}
+std::optional<clip_edit::RangeSelection> AdiRootComponent::renderSelection(bool bounce) const {
+    const auto current = view_.current();
+    const auto &geo = arrangement.geometry;
+    const auto &sel = geo.selection;
+    if (!current || !arrangement.isVisible() || arrangement.canvas.hasAutomationSelection() ||
+        noteEditorHasContext() || sel.track == 0 || submitter_.store().readOnly() ||
+        (bounce && !trackRenderDocument_) || (trackRenderDocument_ && trackRenderDocument_->trackRenderRunning()))
+        return {};
+    const bool picked = sel.clip != 0;
+    auto begin = picked ? std::numeric_limits<std::int64_t>::max() : std::min(sel.start, sel.end);
+    auto end = picked ? std::int64_t{} : std::max(sel.start, sel.end);
+    const auto selected = geo.selectedTracks(reader());
+    if (bounce && !picked && begin < end && selected.size() == 1 && arrangement.tree().isGroup(sel.track)) {
+        const auto *group = current->findTrack(sel.track);
+        if (!group || !geo.shown(sel.track) || !canRenderTrack(TrackRenderAction::BounceToNewTrack, *group))
+            return {};
+        const auto members = arrangement.tree().shows(sel.track);
+        for (const auto &member : current->tracks)
+            if (member->kind != "master" && members.contains(member->id))
+                for (const auto &clip : member->clips)
+                    if (!clip->laneId && !clip->muted && clip->posTicks < end && clip->posTicks + clip->lengthTicks > begin)
+                        return clip_edit::RangeSelection{{sel.track}, {0, begin}, {0, end}};
+        return {};
+    }
+    std::vector<std::int64_t> tracks;
+    std::size_t count = 0;
+    for (const auto &track : current->tracks) {
+        if (!picked && std::find(selected.begin(), selected.end(), track->id) == selected.end())
+            continue;
+        bool included = false;
+        for (const auto &clip : track->clips) {
+            const auto last = clip->posTicks + clip->lengthTicks;
+            if (clip->laneId || (picked ? !geo.clipSelected(clip->id) : clip->posTicks >= end || last <= begin))
+                continue;
+            if (!geo.shown(track->id) || (bounce ? !canRenderTrack(TrackRenderAction::BounceToNewTrack, *track)
+                                                 : track->frozen || track->frozenByGroup || track->kind != "audio"))
+                return {};
+            if (picked) {
+                begin = std::min(begin, clip->posTicks);
+                end = std::max(end, last);
+                ++count;
+            }
+            included |= !clip->muted;
+        }
+        if (included)
+            tracks.push_back(track->id);
+    }
+    if (tracks.empty() || begin >= end || (picked && count != geo.selectedClips().size()))
+        return {};
+    return clip_edit::RangeSelection{std::move(tracks), {0, begin}, {0, end}};
 }
 bool AdiRootComponent::canConsolidateMidi() const {
     return prepareMidiConsolidation().edit.ok;
@@ -4633,7 +4706,12 @@ void AdiRootComponent::addTrackRenderItems(juce::PopupMenu &menu, std::int64_t i
         else
             add("Freeze Track", TrackRenderAction::Freeze);
     }
-    add("Bounce to New Track", TrackRenderAction::BounceToNewTrack);
+    const auto range = renderSelection(true);
+    const bool selected = range && std::find(range->tracks.begin(), range->tracks.end(), id) != range->tracks.end();
+    menu.addItem("Bounce to New Track", selected, false, [safe, id] {
+        if (safe)
+            safe->renderTrack(TrackRenderAction::BounceToNewTrack, id);
+    });
     if (regular)
         add("Bounce Track in Place", TrackRenderAction::BounceInPlace);
 }
@@ -4652,10 +4730,14 @@ bool AdiRootComponent::renderTrack(TrackRenderAction action, std::int64_t id) {
     case TrackRenderAction::Unfreeze:
         ok = trackRenderDocument_->unfreezeTrack(id);
         break;
-    case TrackRenderAction::BounceToNewTrack:
-        ok = trackRenderDocument_->bounceTrackToNewTrack(id);
+    case TrackRenderAction::BounceToNewTrack: {
+        const auto range = renderSelection(true);
+        if (!range || std::find(range->tracks.begin(), range->tracks.end(), id) == range->tracks.end())
+            return false;
+        ok = trackRenderDocument_->bounceSelection(*range, arrangement.geometry.selectedClips());
         renderStatus = "Bouncing to a new track...";
         break;
+    }
     case TrackRenderAction::BounceInPlace:
         ok = trackRenderDocument_->bounceTrackInPlace(id);
         if (!track->frozen)
@@ -7965,10 +8047,11 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::ToggleMixerInOut:
     case AppCommands::ToggleMixerSends:
     case AppCommands::ToggleTrackOptions:
+    case AppCommands::TogglePerformanceImpact:
     case AppCommands::ToggleMixerTrackOptions:
     case AppCommands::ToggleSends: {
         const bool mixerWasOpen = state_.mixerView;
-        if (id == AppCommands::ToggleMixerSends || id == AppCommands::ToggleSends)
+        if (id == AppCommands::ToggleMixerSends || id == AppCommands::ToggleSends || id == AppCommands::TogglePerformanceImpact)
             state_.mixerView = true;
         auto &shown = id == AppCommands::ToggleOverview  ? state_.overview
                       : id == AppCommands::ToggleInOut   ? state_.inOut
@@ -7977,6 +8060,7 @@ bool AdiRootComponent::command(int id) {
                       : id == AppCommands::ToggleMixerSends ? state_.mixerSends
                       : id == AppCommands::ToggleTrackOptions ? state_.trackOptions
                       : id == AppCommands::ToggleMixerTrackOptions ? state_.mixerTrackOptions
+                      : id == AppCommands::TogglePerformanceImpact ? state_.performanceImpact
                                                          : state_.mixerInOut;
         shown = !shown;
         if (!persist()) {
@@ -8151,7 +8235,25 @@ bool AdiRootComponent::command(int id) {
         arrangement.selectedMeter = markerAt(current->meters, pos) != 0 ? pos : -1;
         return arrangement.scrub.beginMeterEdit(pos, true);
     }
+    case AppCommands::FreezeTrack: {
+        const auto *track = reader().findTrack(arrangement.geometry.selection.track);
+        return track && renderTrack(track->frozen ? TrackRenderAction::Unfreeze : TrackRenderAction::Freeze, track->id);
+    }
+    case AppCommands::BounceToNewTrack: {
+        const auto range = renderSelection(true);
+        return range && renderTrack(TrackRenderAction::BounceToNewTrack, range->tracks.front());
+    }
     case AppCommands::ConsolidateMidi: {
+        if (const auto range = renderSelection(false)) {
+            if (trackRenderDocument_)
+                return trackRenderDocument_->consolidateAudio(*range) || fail(trackRenderDocument_->error());
+            // A standalone shell owns its store directly, without a document worker.
+            auto material = clip_edit::prepareAudioConsolidation(submitter_.store(), *range,
+                                                                static_cast<std::uint32_t>(editRate()));
+            return edited(submitter_.commitPrepared(material.edit.requests, [&](Store &target, Actor actor) {
+                return clip_edit::commitMaterial(target, material, actor);
+            }));
+        }
         auto prepared = prepareMidiConsolidation();
         if (!commitEdit(std::move(prepared.edit)))
             return false;
@@ -8368,7 +8470,7 @@ const std::vector<MenuEntries> &menuBar() {
         // Live's menu is to be read on Live.
         {"Edit", {C::Undo, C::Redo, 0, C::Cut, C::Copy, C::Paste, C::Duplicate, C::DeleteTrack, C::DeleteAutomation, 0, C::CutTime, C::CopyTime,
                   C::PasteTime, C::DuplicateTime, C::DeleteTime, C::InsertSilence, 0, C::RenameTrack, C::EditInfoText, C::SelectAll,
-                  C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, C::ConsolidateMidi, 0,
+                  C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, C::ConsolidateMidi, 0, C::FreezeTrack, C::BounceToNewTrack, 0,
                   C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0,
                   C::GroupTracks, C::UngroupTracks}},
         // Add Locator and Delete Locator (manual 6.4) after Insert Time Signature Change, then

@@ -1019,11 +1019,6 @@ void TransportBar::refresh() {
     // Re-Enable Automation lights from the frame's snapshot (manual 25.4).
     reEnable.setToggleState(root_.reader().automationOverridden(), juce::dontSendNotification);
 }
-void TransportBar::setCpuLoad(std::optional<CpuLoad> load, bool audioEngineOn) {
-    audioEngineOn_ = audioEngineOn;
-    cpuLoad_ = load;
-    refreshCpuMeter();
-}
 void TransportBar::refreshCpuMeter() {
     const auto overloaded = cpuLoad_ && (cpuLoad_->missedDeadline || cpuLoad_->current > 1.f);
     setCpuOverload(cpuMode_ != CpuMode::Off && overloaded && root_.commandSettings().get("audio.warnOnCurrentCpuOverload") == true);
@@ -1039,13 +1034,55 @@ void TransportBar::refreshCpuMeter() {
         cpu.setText(percent < 0 ? juce::String{} : juce::String(percent) + " %");
     }
 }
-void TransportBar::setCpuOverload(bool on) {
-    if (cpu.overloadLed == on)
+namespace {
+juce::String lateBlockText(AdiRootComponent &root, const engine::LateBlock &block) {
+    switch (block.cause) {
+    case engine::LateCause::Device: return "The audio device missed a buffer.";
+    case engine::LateCause::Disk: return "The disk did not deliver audio in time for this buffer.";
+    case engine::LateCause::Graph: return "Switching to the rebuilt audio graph made this buffer late.";
+    case engine::LateCause::Processing: break;
+    }
+    const auto &peaks = block.peaks;
+    if (!peaks.track.nanoseconds)
+        return "Audio processing missed a buffer deadline.";
+    const auto name = [&](std::int64_t id) {
+        const auto track = shownName(root.arrangement.geometry, root.reader(), id);
+        return track.empty() ? "Track " + juce::String(id) : juce::String::fromUTF8(track.c_str());
+    };
+    const auto track = name(peaks.track.track);
+    if (peaks.device.nanoseconds && root.devices.publication)
+        if (const auto devices = root.devices.publication())
+            for (const auto &device : *devices)
+                if (device.id == peaks.device.device && device.track == peaks.device.track) {
+                    const auto effect = juce::String::fromUTF8(device.name.c_str());
+                    if (device.track == peaks.track.track)
+                        return "In the late buffer, " + track + " took the most time and " + effect + " was its slowest device.";
+                    return "In the late buffer, " + track + " took the most time and the slowest device was " +
+                           effect + " on " + name(device.track) + ".";
+                }
+    return track + " took the most time in the late buffer.";
+}
+} // namespace
+void TransportBar::setCpuLoad(std::optional<CpuLoad> load, bool audioEngineOn) {
+    audioEngineOn_ = audioEngineOn;
+    // Resolve track and device names on a new miss or the first sample with history.
+    const bool newLate = load && load->late && (load->missedDeadline || !cpuLoad_ || !cpuLoad_->late);
+    cpuLoad_ = load;
+    refreshCpuMeter();
+    if (load && !load->deviceReset && !newLate)
         return;
-    cpu.overloadLed = on;
-    cpu.setTooltip(on ? "CPU Load Meter. Audio processing missed a buffer deadline."
-                      : "CPU Load Meter. How much of the audio thread's time is used.");
-    cpu.repaint();
+    const auto description = load && load->late ? lateBlockText(root_, *load->late)
+        : juce::String("CPU Load Meter. How much of the audio thread's time is used.");
+    if (cpu.getTooltip() != description) {
+        cpu.setTooltip(description);
+        root_.refreshInfoFor(cpu);
+    }
+}
+void TransportBar::setCpuOverload(bool on) {
+    if (cpu.overloadLed != on) {
+        cpu.overloadLed = on;
+        cpu.repaint();
+    }
 }
 juce::PopupMenu TransportBar::cpuMenu() {
     juce::PopupMenu menu;

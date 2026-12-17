@@ -163,5 +163,8 @@
 29090 Play Selection: Cmd+Space
 29091 Show Take Lanes: Cmd+Alt+U
 29092 Insert Take Lane: Alt+Shift+T
-29093 Save Live Set As Default Set...: 
-29094 Save Live Set As Template...: 
+29093 Performance Impact: 
+29094 Freeze Track: Cmd+Alt+Shift+F
+29095 Bounce to New Track: Cmd+B
+29096 Save Live Set As Default Set...: 
+29097 Save Live Set As Template...: 

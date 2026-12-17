@@ -228,7 +228,7 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
                     changed = true;
                 }
         }
-    const auto plan = engine::planGraph(model);
+    const auto plan = spec.clipsOnly ? engine::GraphPlan{} : engine::planGraph(model);
     if (plan.cycle || !plan.problems.empty())
         throw std::runtime_error("cannot fingerprint unresolved routing");
     std::set<std::int64_t> selected = roots;

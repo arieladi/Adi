@@ -152,10 +152,10 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
     r->graph_.setChannels(opts.channels);
     // Every placement, including feedback and monitor nodes, owns the same
     // lifetime/binding contract. No candidate mutates a shared Node binding.
-    const auto add = [&](Node& node, std::optional<std::int32_t> intrinsicLatency = {}) {
+    const auto add = [&](Node& node, std::int64_t track, std::optional<std::int32_t> intrinsicLatency = {}) {
         if (auto owner = node.sourceLifetime()) r->sourceOwners_.push_back(std::move(owner));
         const auto fixed = opts.fixedLatencyFor ? opts.fixedLatencyFor(node) : std::nullopt;
-        const NodeId id = r->graph_.addNode(node, fixed ? fixed : intrinsicLatency);
+        const NodeId id = r->graph_.addNode(node, fixed ? fixed : intrinsicLatency, track);
         if (opts.eventSourceFor) {
             if (auto binding = opts.eventSourceFor(node))
                 (void)r->graph_.setEventSource(id, std::move(*binding));
@@ -181,7 +181,7 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
         if (pn.kind == PlannedKind::Vca) continue;
 
         auto mix = std::make_unique<MixNode>();
-        const NodeId head = add(*mix, 0);
+        const NodeId head = add(*mix, pn.trackId, 0);
         r->owned_.push_back(std::move(mix));
 
         NodeId tail = head;
@@ -197,7 +197,7 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
                     continue;
                 }
                 if (!placeOnce(s, trackRef(pn.trackId), "a source")) continue;
-                const NodeId id = add(*s);
+                const NodeId id = add(*s, pn.trackId);
                 // A source the session builds afresh at every rebuild names
                 // itself; any other is keyed by the object it is.
                 const std::uint64_t name = s->historyName();
@@ -224,7 +224,7 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
                 if (!placeOnce(d, trackRef(pn.trackId), "a chain node")) continue;
                 // ADR-0164: a chain node may hold data the audio thread reads
                 // -- a strip's automation lanes -- and this graph keeps it alive.
-                const NodeId id = add(*d);
+                const NodeId id = add(*d, pn.trackId);
                 if (r->graph_.connect(tail, id))
                     r->chainEdges_.push_back({{pn.trackId, RealizedGraph::ChainKey::Leg::Next, prev, 0},
                                               tail, id, Bus::Main});
@@ -291,7 +291,7 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
                 r->problems_.push_back(ref+": invalid key source/tap/gain");continue;
             }
             auto gain=std::make_unique<KeyGain>(e.keyGainDb,e.keyPan);
-            const auto gainId=add(*gain,0);r->owned_.push_back(std::move(gain));
+            const auto gainId=add(*gain,srcId,0);r->owned_.push_back(std::move(gain));
             if(!r->graph_.connect(source,gainId) || !r->graph_.connectTrackRoute(gainId,targetId,Bus::Sidechain,srcId)) {
                 r->problems_.push_back(ref+": graph refused device key");continue;
             }
@@ -357,9 +357,9 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
                 }
                 if (!placeOnce(loop.writer, ref, "a loop's writer") || !placeOnce(loop.reader, ref, "a loop's reader"))
                     continue;
-                const NodeId sid = add(*send);
-                const NodeId wid = add(*loop.writer);
-                const NodeId rid = add(*loop.reader);
+                const NodeId sid = add(*send, srcId);
+                const NodeId wid = add(*loop.writer, srcId);
+                const NodeId rid = add(*loop.reader, dstId);
                 if (!r->graph_.connect(at, sid) || !r->graph_.connect(sid, wid) || !r->graph_.connect(rid, to)) {
                     r->problems_.push_back(ref + ": the graph refused the loop");
                     continue;
@@ -378,8 +378,8 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
             // is the same with summing on or off. Null for any other place.
             Node* half = opts.sendTailFor ? opts.sendTailFor(e.routingId) : nullptr;
             if (half != nullptr && !placeOnce(half, ref, "a send's channel half")) continue;
-            const NodeId sid = add(*send);
-            const NodeId hid = half != nullptr ? add(*half) : kInvalidNode;
+            const NodeId sid = add(*send, srcId);
+            const NodeId hid = half != nullptr ? add(*half, srcId) : kInvalidNode;
             const bool joined = r->graph_.connect(at, sid) &&
                                 (half == nullptr ? r->graph_.connectTrackRoute(sid, to, Bus::Main, srcId)
                                                  : r->graph_.connect(sid, hid) &&
@@ -437,7 +437,7 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
                 continue;
             }
             if (!placeOnce(monitor, name, "a track input monitor")) continue;
-            const auto gate = add(*monitor, 0);
+            const auto gate = add(*monitor, receiver, 0);
             r->graph_.connect(from, gate, Bus::Sidechain);
             r->graph_.connect(gate, to);
             const auto source = opts.keyTapFor(input.sourceTrack, input.tap);
@@ -485,7 +485,7 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
         const auto source=monitor.source?r->graph_.find(*monitor.source):r->inputFor(monitor.trackId);
         if(source==kInvalidNode || mainOutput==kInvalidNode)continue;
         if(!placeOnce(monitor.gain,"cue", "a monitor gain") || !placeOnce(monitor.aligned,"cue","a monitor sink"))continue;
-        const auto gain=add(*monitor.gain),aligned=add(*monitor.aligned);
+        const auto gain=add(*monitor.gain, monitor.trackId),aligned=add(*monitor.aligned, monitor.trackId);
         r->graph_.connect(source,gain);r->graph_.connect(gain,aligned);r->graph_.connect(mainOutput,aligned,Bus::Sidechain);
         r->chainEdges_.push_back({{monitor.trackId,RealizedGraph::ChainKey::Leg::Monitor,monitor.source,0},source,gain,Bus::Main});
         r->chainEdges_.push_back({{monitor.trackId,RealizedGraph::ChainKey::Leg::Monitor,monitor.gain,1},gain,aligned,Bus::Main});

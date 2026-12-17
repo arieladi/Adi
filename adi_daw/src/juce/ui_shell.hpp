@@ -229,6 +229,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         PlaySelection,
         ShowTakeLanes,
         InsertTakeLane,
+        TogglePerformanceImpact,
+        FreezeTrack,
+        BounceToNewTrack,
         SaveDefaultSet, SaveTemplate,
         LastId = SaveTemplate
     };
@@ -847,6 +850,10 @@ class AdiRootComponent final : public juce::Component,
     // What the Info View shows: the element under the mouse, read in the frame.
     const juce::String &infoText() const noexcept { return infoText_; }
     void hover(juce::Component *, juce::Point<int> position = {});
+    void refreshInfoFor(juce::Component &control) {
+        if (hovered_ == &control)
+            refreshHoveredInfo();
+    }
     // Laid-out rectangles, in the root's logical units, for tests and children.
     juce::Rectangle<int> deviceArea() const noexcept { return deviceArea_; }
     juce::Rectangle<int> clipArea() const noexcept { return clipArea_; }
@@ -1029,6 +1036,7 @@ class AdiRootComponent final : public juce::Component,
     bool deleteAutomationRange();
     bool canClipClipboard(ClipCommand) const;
     bool canConsolidateMidi() const;
+    std::optional<clip_edit::RangeSelection> renderSelection(bool bounce) const;
     // Whether Cut, Copy, Paste or Duplicate (an AppCommands id) has something to act on, on a device
     // or in the Arrangement; and whether the device chain takes it first.
     bool canClipboard(int commandId) const;
@@ -1299,6 +1307,7 @@ class AdiRootComponent final : public juce::Component,
     clip_edit::MidiConsolidation prepareMidiConsolidation() const;
     std::int64_t referenceTrack(const SnapshotReader &) const noexcept;
     bool deleteAutomationLanes(const std::vector<std::int64_t> &, const char *label);
+    friend class AppCommands;
     enum class TrackRenderAction { Freeze, Unfreeze, BounceToNewTrack, BounceInPlace };
     bool canRenderTrack(TrackRenderAction, const engine::TrackNode &) const;
     bool renderTrack(TrackRenderAction, std::int64_t);
