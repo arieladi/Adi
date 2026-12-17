@@ -1063,7 +1063,9 @@ loading a plugin with blank state silently discards a patch, which is the exact
 failure §7.1 exists to prevent.
 
 Orphaned blobs — referenced by no `plugin_state` row and no live op — MAY be
-collected during op-log compaction (§8.3) or an explicit vacuum. They MUST NOT
+collected during op-log compaction (§8.3) or an explicit vacuum. A blob that no `plugin_state` row
+holds counts toward the history's byte budget (§8.3), and compaction collects
+each blob that only its pruned steps named (SC-170). They MUST NOT
 be collected at any other time, because an op that is only reachable through an
 undo branch is still live. The optional `device.loadState` payload hash
 `undoLiveHash` and the inverse hash `liveHash` also keep their blob reachable.

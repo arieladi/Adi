@@ -251,6 +251,60 @@ std::string blob(Project &p, const std::vector<std::uint8_t> &bytes) {
     insert.exec();
     return hash.hex;
 }
+// SC-170: the project file does not grow for ever. A plug-in state the song no longer holds stays only
+// while an Undo step names it: it counts toward the history's size cap, and it leaves the file with the
+// last step that names it. The row's run at a test's size: a device's state changed sixty times under a
+// cap of ten steps, then thirty times under a byte cap that the states alone exceed.
+void pluginStatesLeaveWithTheirSteps() {
+    const auto device = [](Project &p) {
+        p.store->db().exec(
+            "INSERT INTO tracks(id,kind,name) VALUES(9,'master','Main'),(10,'audio','Device'); INSERT "
+            "INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','history.state','State','effect'); "
+            "INSERT INTO device_chains(id,track_id) VALUES(10,10); INSERT INTO "
+            "devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,10,0,1,'State')");
+    };
+    const auto changePreset = [](Project &p, int preset, std::size_t size) {
+        const std::vector<std::uint8_t> bytes(size, static_cast<std::uint8_t>(preset));
+        p.commit("device.loadState", {{"dev", 1}, {"role", "chunk"}, {"hash", blob(p, bytes)}, {"hint", "preset"}});
+    };
+    const auto songState = [](Project &p) {
+        return p.store->db().execAndGet("SELECT count(*) FROM plugin_state s JOIN state_blobs b "
+                                        "ON b.hash_blake3=s.state_hash").getInt64() == 1;
+    };
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        require(h.setUndoRetentionPolicy(budget(10)).ok, "SC-170: a cap of ten steps");
+        for (int preset = 0; preset < 60; ++preset)
+            changePreset(p, preset, 64);
+        check(rows(*p.store, "state_blobs") <= 12,
+              "SC-170: sixty preset changes under a ten-step cap keep only the states the kept steps name (" +
+                  std::to_string(rows(*p.store, "state_blobs")) + " kept)");
+        bool undone = songState(p);
+        for (int step = 0; undone && step < 8; ++step)
+            undone = h.undo().ok && songState(p);
+        check(undone, "SC-170: every kept step still undoes to a state that is in the file");
+    }
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        UndoRetentionPolicy policy;
+        policy.maxBytes = 100000;
+        require(h.setUndoRetentionPolicy(policy).ok, "SC-170: a byte cap of 100 kB");
+        for (int preset = 0; preset < 30; ++preset)
+            changePreset(p, preset, 10000);
+        const auto stateBytes = p.store->db().execAndGet("SELECT SUM(length(data)) FROM state_blobs").getInt64();
+        check(stateBytes <= 110000,
+              "SC-170: the history's byte cap counts the plug-in states only the history holds (" +
+                  std::to_string(stateBytes) + " bytes of states kept)");
+        const auto status = h.readTimeline().retention;
+        check(status.bytes >= 10000,
+              "SC-170: the history's size names the plug-in states it holds");
+        check(h.undo().ok && songState(p), "SC-170: the newest step still undoes after the states were collected");
+    }
+}
 struct ZipReader {
     std::ifstream in;
     mz_zip_archive zip{};
@@ -651,6 +705,7 @@ int main() {
         forestReplay();
         redoGap();
         runtimeRestore();
+        pluginStatesLeaveWithTheirSteps();
         archivedMedia();
         incompleteAnchor();
         legacyCheckpoint();
