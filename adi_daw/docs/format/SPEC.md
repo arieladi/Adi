@@ -785,13 +785,21 @@ while that port's Track switch is enabled. The audio output route remains
 independent.
 
 
-One `routing` table for every signal connection: main outputs, sends, sidechains,
-external inputs, and VCA control links. A row is
+Track hardware audio endpoints use physical channel references. External
+inputs use `tracks.input_ref`. The staged 1.31 Audio To choice (ADR-0288)
+uses `track_outputs.output_ref` for `ext_out`. Both use `ext:mono:N` for
+channel N or `ext:stereo:L` for L and L+1, with a positive decimal integer
+in ASCII, no leading zeros and no suffix. L can be even. Channels start
+at one. An unavailable reference stays stored and silent. Main Out and Cue
+Out keep their own zero-based convention. Legacy audio routes from a track
+to `hw_out` remain outside the playback plan.
+
+The `routing` table connects tracks, sends, sidechains, and VCA control links. A row is
 `(src_kind, src_id) → (dst_kind, dst_id)` with `kind ∈ {main, send, sidechain,
 vca, cue}`, `gain`, `pan`, `pre_fader`, `enabled`.
 
-Cubase Direct Routing (multiple simultaneous outputs per channel) falls out of
-this for free; a one-output-per-track column would have made it impossible.
+Audio To selects one direct destination. The staged `sends_only` and `ext_out`
+modes suppress any saved main route while preserving sends and sidechains.
 
 **The endpoint kinds are of two sorts, and a reader must treat them
 differently:**

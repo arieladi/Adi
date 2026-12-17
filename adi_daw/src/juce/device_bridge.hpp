@@ -57,6 +57,9 @@ public:
     /// which is `AudioDeviceManager`'s job.
     void setRequestedBlockSize(std::int32_t frames) { requested_ = frames; }
 
+    void setTrackStereoPairs(std::uint64_t pairs) noexcept {
+        trackPairs_.store(pairs, std::memory_order_release);
+    }
     [[nodiscard]] const DeviceCore& core() const { return core_; }
     [[nodiscard]] std::optional<engine::OutputChannelMap> physicalOutputChannels() const noexcept {
         if (!hasOutputGrant_.load(std::memory_order_acquire))
@@ -104,6 +107,8 @@ public:
 #endif
             // Publish one complete, prepared mask. A running input-only device
             // has an empty mask, which is distinct from a stopped device.
+            // A new grant may belong to another device with the same channels.
+            setTrackStereoPairs(0);
             outputMask_.store(outputMask, std::memory_order_release);
             hasOutputGrant_.store(true, std::memory_order_release);
             currentDevice_ = {device->getTypeName(), device->getName()};
@@ -116,7 +121,8 @@ public:
                                           float* const* out, int numOut,
                                           int numSamples,
                                           const juce::AudioIODeviceCallbackContext& context) override {
-        const engine::OutputChannelMap outputs{outputMask_.load(std::memory_order_acquire)};
+        const engine::OutputChannelMap outputs{outputMask_.load(std::memory_order_acquire),
+                                                trackPairs_.load(std::memory_order_acquire)};
         CallbackTiming timing;
         if (context.hostTimeNs != nullptr)
             timing.hostTimeNs = *context.hostTimeNs;
@@ -185,7 +191,7 @@ private:
     engine::BlockProcessor* proc_ = nullptr;
     DeviceCore core_;
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
-    std::atomic<std::uint64_t> outputMask_{0};
+    std::atomic<std::uint64_t> outputMask_{0}, trackPairs_{0};
     std::atomic<bool> hasOutputGrant_{false};
     std::int32_t requested_ = 0;
     OpenResult last_;

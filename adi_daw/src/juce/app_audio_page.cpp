@@ -148,13 +148,22 @@ std::vector<std::pair<int, std::string>> readExternalAudioOutputs(juce::AudioDev
         device->getInputChannelNames().size(), device->getOutputChannelNames().size());
     std::vector<std::pair<int, std::string>> choices;
     for (const auto &pair : config.stereoOutputs)
-        if (pair.left >= 1 && pair.left <= 63 && pair.left % 2 == 1 &&
+        if (pair.left >= 1 && pair.left <= 63 &&
             pair.on && granted.packedPair(pair.left - 1) >= 0) {
             const auto label = std::to_string(pair.left) + "/" + std::to_string(pair.left + 1);
             choices.emplace_back(pair.left - 1, pair.name.empty() ? label : pair.name);
         }
     std::ranges::sort(choices, {}, &std::pair<int, std::string>::first);
     return choices;
+}
+bool disablesTrackOutput(std::string_view ref, std::span<const std::pair<int, std::string>> active,
+                         const settings::ChannelConfig &edited) {
+    for (const auto &[first, name] : active)
+        if (ref == "ext:stereo:" + std::to_string(first + 1))
+            return std::ranges::none_of(edited.stereoOutputs, [first](const auto &pair) {
+                return pair.on && pair.left == first + 1;
+            });
+    return false;
 }
 bool keepChannelConfig(settings::AppSettings &store, const std::string &device, bool inputs,
                        const settings::ChannelConfig &edited, std::string &why) {
@@ -623,6 +632,8 @@ void AudioDevicePage::openConfig(bool inputs) {
         std::string why;
         // Kept with the device, then the device opened with the channels now in use.
         const bool saved = keepChannelConfig(page->settings_, name.toStdString(), inputs, edited, why);
+        if (saved && !inputs && page->onOutputConfig)
+            page->onOutputConfig(edited);
         page->error_ = saved ? useChannelConfig(page->manager_, page->settings_) : juce::String::fromUTF8(why.c_str());
         page->closeConfig();
         if (saved)

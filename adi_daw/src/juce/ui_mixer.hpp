@@ -123,7 +123,7 @@ class MixerStrip final : public juce::Component,
     juce::String statusTextFor(const juce::Component *) const;
     // Cue Volume on Main in both views. One transport op at release or when typed, outside undo.
     ValueSlider cueVolume;
-    enum class RoutingChooser { MidiFrom, MidiChannel, MidiTo, AudioTo, MainOut, CueOut };
+    enum class RoutingChooser { MidiFrom, MidiChannel, MidiTo, AudioTo, AudioChannel, MainOut, CueOut };
     std::function<void(RoutingChooser, juce::PopupMenu)> onRoutingMenu;
     // The Arrangement's compact Cue Out chooser shares the Mixer View's routing menu.
     juce::TextButton cueOut;
@@ -167,7 +167,7 @@ class MixerStrip final : public juce::Component,
     bool isMidi() const noexcept { return midi_; }
     bool hasAudio() const noexcept { return audio_; }
     // Where the track plays to, as its output chooser shows it: Main's outputs (1/2), Main, its
-    // group ("Group"), or No Output.
+    // group, another track, Sends Only or Ext. Out. MIDI To can say No Output.
     juce::String outputLabel() const;
     juce::String infoTitleAt(const juce::Component *, juce::Point<int>) const;
     // Main's strip in the Mixer View: each return's Pre/Post switch in its Sends section, as Live's.
@@ -222,6 +222,8 @@ class MixerStrip final : public juce::Component,
     juce::String midiOutputLabel() const;
     juce::String audioDestinationLabel(const engine::TrackNode &) const;
     std::span<const std::pair<int, std::string>> stereoOutputs() const;
+    std::string_view externalOutputRef() const noexcept;
+    std::pair<juce::String, bool> outputChannel() const;
     juce::String stereoOutputLabel(RoutingChooser) const;
     int selectedStereoOutput(RoutingChooser) const;
     void paintInOut(juce::Graphics &, int x) const;

@@ -50,6 +50,7 @@ struct PlannedNode {
     /// materialised default from a decision (ADR-0065).
     enum class Route { None, Default, Auto, User };
     Route route = Route::None;
+    int externalPair = -1; // first physical channel, zero based, -1 if unaddressable
 };
 
 /// Where on its source track an edge leaves (ADR-0203 d3). A main or default

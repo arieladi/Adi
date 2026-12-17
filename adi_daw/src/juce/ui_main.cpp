@@ -3054,10 +3054,6 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->externalAudioInputs = [this] { return document_->externalAudioInputs(); };
         root->externalInputMeter = document_->externalInputMeter();
-        root->configureExternalInputs = [this] {
-            if (applicationCommand(AppCommands::Settings))
-                settingsWindow_->panel().showPage("Audio");
-        };
         document_->setAutomationArmed(commands_->automationArmed());
         root->automationArmed = [this] { return document_->automationArmed(); };
         root->armAutomation = [this](bool armed) {
@@ -5076,6 +5072,14 @@ class AdiApplication final : public juce::JUCEApplication,
                 if (!noAudio_ || smokeSettings_)
                     devices = [this]() -> std::unique_ptr<juce::Component> {
                         auto page = std::make_unique<AudioDevicePage>(manager_, *settings_);
+                        page->onOutputConfig = [this](const settings::ChannelConfig &edited) {
+                            const auto song = root_ ? root_->current() : nullptr;
+                            if (song && std::ranges::any_of(song->tracks, [&](const auto &track) {
+                                    return track && disablesTrackOutput(track->outputRef, audioOutputs_, edited);
+                                }))
+                                report("This change will disable active track routings. To view and modify track "
+                                       "routings, choose In/Out from the View menu.");
+                        };
                         page->onSetupChanged = [this](bool applied) {
                             userChoseDevice_ = true; // SC-378: the user's own choice, saved as made
                             systemRecordingInput_ = false; // An input chosen there is the user's.
@@ -5192,6 +5196,12 @@ class AdiApplication final : public juce::JUCEApplication,
             audioOutputs_ = readExternalAudioOutputs(manager_, *settings_, *outputs);
         else
             audioOutputs_.clear();
+        if (bridge_) {
+            std::uint64_t pairs = 0;
+            for (const auto &pair : audioOutputs_)
+                pairs |= std::uint64_t{1} << pair.first;
+            bridge_->setTrackStereoPairs(pairs);
+        }
         if (root_) {
             root_->mixer.repaint();
             root_->mixerView.repaint();

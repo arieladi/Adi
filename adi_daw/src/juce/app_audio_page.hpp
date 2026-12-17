@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <set>
+#include <span>
 #include <vector>
 namespace adi::ui {
 // The channels one side of a record keeps in use (1-based), as a device's channel bits (0-based),
@@ -26,6 +27,8 @@ std::vector<ExternalAudioInput> readExternalAudioInputs(juce::AudioDeviceManager
 // Enabled physical stereo output pairs, with any names assigned in Output Config.
 std::vector<std::pair<int, std::string>> readExternalAudioOutputs(juce::AudioDeviceManager &,
                                                                  const settings::AppSettings &, const engine::OutputChannelMap &);
+bool disablesTrackOutput(std::string_view ref, std::span<const std::pair<int, std::string>> active,
+                         const settings::ChannelConfig &edited);
 // Keeps one side of a device's record as a dialog edited it, the other side as it was; saved at
 // once. False, and why, when refused.
 bool keepChannelConfig(settings::AppSettings &, const std::string &device, bool inputs,
@@ -101,6 +104,7 @@ class AudioDevicePage final : public juce::Component, public SettingsPageHead, p
     // A setup attempt or a saved Input/Output Config edit, including names alone.
     // The acknowledgement is true only if the device accepted the setup.
     std::function<void(bool applied)> onSetupChanged;
+    std::function<void(const settings::ChannelConfig &)> onOutputConfig;
     // The system's microphone permission as the page reads and asks for it; the system's own by default.
     struct MicrophoneHooks {
         std::function<AudioInputPermission()> permission = [] { return audioInputPermission(); };
