@@ -615,3 +615,13 @@ For win: `codex/sc-294` is ready for a second look at `36c6d5d36` with `5f2137b5
 Merged `origin/main` (`a2654d758`) then `origin/codex/track-load` (`75f69569a`) into `codex/consolidate-audio`. Final order is `TogglePerformanceImpact` (29093), `FreezeTrack` (29094), `BounceToNewTrack` (29095), with `LastId = BounceToNewTrack`.
 
 For win: `codex/consolidate-audio` is at `613897a9d9d21295fd3ff5e7aa02467df1935615`. All five suites passed, including UI shell.
+
+## Intermittent checks · Codex Pro builder 2 · 17 December 2026
+
+- `adi_ui_document_tests` · **Product** · During `saveAsKeepsTheTake` I paused the waveform worker after its empty-queue check. Close notified before it slept and hung in join. The stop-aware wait closed that gap (42/42 joins under the probe). Windows passed 10 consecutive full runs and Linux x86_64 passed once. The ARM64 log has no stack to confirm the exact stop.
+- `adi_clip_candidate_ready_tests` · **Test** · A worker that had already read a null probe could fill the first Locate page before the hold. `stoppedDriverWaitsForDisk` now waits for an empty-request acknowledgement first. All four failures reproduced 5/5 before and passed 20/20 under the forced ordering. Windows passed 30 consecutive full runs, Linux 10 plus 10 with the test built with hardened libstdc++.
+- `adi_app_control_tests` · **Test** · `testAppControl` started reading request 9’s reply while deliberately holding the owner turn that produces it. Reading after that turn passed the delayed Stop Agent case on Windows and Linux with the same 3 s limit. Windows passed 50 consecutive runs, Linux 10 plus 10 with the test built by GCC. The CI log does not identify which request timed out.
+
+MSVC /W4 /WX and explicit shadowing checks passed. Linux Clang used warnings as errors. `adi_ui_shell_tests` passed once on Windows (9,725 checks). No timeouts increased or checks disabled.
+
+For win: `codex/chance-failures-2` is ready at `021026ca6` from `a2654d758`. The waveform worker shutdown fix is the product change.
