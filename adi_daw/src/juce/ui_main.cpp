@@ -165,7 +165,7 @@ class LiveMidiProcessor final : public engine::BlockProcessor {
         currentCpuLoad_.store(load, std::memory_order_release);
         if (lateBlocks_.record(io, static_cast<std::uint64_t>(elapsedMs * 1.e6),
                                static_cast<std::uint64_t>(io.frames * 1.e9 / rate_), work))
-            cpuEvents_.fetch_or(kMissedDeadline, std::memory_order_release);
+            cpuEvents_.fetch_or(kMissedDeadline | (work.disk ? kDiskUnderrun : 0u), std::memory_order_release);
     }
     void processDropout(std::int64_t streamStart, std::int32_t frames) noexcept override {
         if (document_)
@@ -191,6 +191,8 @@ class LiveMidiProcessor final : public engine::BlockProcessor {
             return {};
         TransportBar::CpuLoad load{current, averageCpuLoad_.load(std::memory_order_relaxed),
                                    missed, (events & kDeviceReset) != 0};
+        // A later miss can replace the disk event at the head of the history between ticks.
+        load.diskUnderrun = (events & kDiskUnderrun) != 0;
         if (history.size) load.late = history.blocks[0];
         return load;
     }
@@ -213,7 +215,7 @@ class LiveMidiProcessor final : public engine::BlockProcessor {
     static_assert(std::atomic<float>::is_always_lock_free && std::atomic<unsigned>::is_always_lock_free);
     std::atomic<float> currentCpuLoad_{-1.f}, averageCpuLoad_{-1.f};
     // Latch short overruns for the timer; a device restart discards the previous stream's events.
-    static constexpr unsigned kMissedDeadline = 1, kDeviceReset = 2;
+    static constexpr unsigned kMissedDeadline = 1, kDeviceReset = 2, kDiskUnderrun = 4;
     std::atomic<unsigned> cpuEvents_{0};
 };
 // A name typed into a save chooser, as an `.adi` file. Appended, never swapped in: JUCE's
