@@ -4,6 +4,24 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-17 — Second look: `claude/note-editor-basics` (`4ce608116`, fix commits `722acd6eb`, `794618d9f`, `4ce608116` since `f4a617c88`; SC-238, SC-234)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`dfc55048a`).
+  - Built `adi_ui_window_state_tests`, `adi_ui_note_edits_tests`, and `adi_ui_shell_tests` cleanly with zero warnings. Explicit GCC `-Wshadow` check across `ui_clipview.cpp` and `test_ui_note_edits.cpp`: `0` warnings.
+  - `adi_ui_window_state_tests`: PASS (`0.18 s`); `adi_ui_note_edits_tests`: PASS (`0.94 s`); `adi_ui_shell_tests`: PASS (`171.17 s` under Xvfb with clean `test_home`).
+- **All three earlier findings verified closed in `probe_note_editor` under Xvfb (with zero regressions to SC-238, single-click, Alt toggle, or Undo):**
+  1. **Finding 1 (`722acd6eb`, overlap rule):** Drawing freehand from `D3`/`E3` onto beat `3` of a 4-beat `C3` (`0..4b`) while a 4-beat `G3` stays untouched now shortens `C3` to `[0, 3b)` (`dur=3.000b`, `c3HeadSurvived_0_to_3b=1`), keeps `G3` intact, commits as one Undo step (`"Draw Notes"`), and Undo restores the exact original `[0, 4b)` `C3` and `G3`.
+  2. **Finding 2 (`794618d9f`, retracted stroke):** Dragging beat `0` (`C3/60`) -> beat `4` (`G3/67`), retracting back to beat `0` (`drawnMelody().size() == 1`), and sweeping directly to beat `4` on `C4/72` now previews and commits `(0.0b:60) (1.0b:72) (2.0b:72) (3.0b:72) (4.0b:72)` with zero resurrected `G3` steps.
+  3. **Finding 3 (`4ce608116`, non-4/4 grid lines — both `3/4` and `7/8` tested):**
+     - `3/4` with a `1/2`-note grid (`0, 2b, 3b, 5b`): previews and commits `(0.00b:60) (2.00b:62) (3.00b:64) (5.00b:67)`.
+     - `7/8` with a `1/4`-note grid (`0, 1b, 2b, 3b, 3.5b, 4.5b, 5.5b`), verified both via direct `ed.time.meters` and via `root.setMeterAtPlay("7/8")` + `panel.chooseGrid(15)`: commits all seven notes on the exact `7/8` grid lines and crossed pitches `(0.000b:60) (1.000b:62) (2.000b:64) (3.000b:65) (3.500b:67) (4.500b:69) (5.500b:71)`.
+     - Right-to-left sweep across Bar 2 -> Bar 1 in `7/8` (`5.5b:71` -> `3.5b:67` -> `1.0b:62`): commits `(1.000b:62) (2.000b:62) (3.000b:62) (3.500b:67) (4.500b:67) (5.500b:71)` with every skipped step filled on the actual `7/8` grid lines.
+- **For win:** `claude/note-editor-basics` (`4ce608116`) — **LAND** (all three SC-234 freehand findings are closed, including both `3/4` and `7/8` meters, and SC-238 and all UI/note-edit suites remain green).
+
+---
+
 ## 2026-12-17 — Second look: `claude/project-safety-basics` (`2baba6ae8`, fix commits `50828dcb6` and `2baba6ae8` since `5da016f6e`; SC-173, SC-170, SC-171)
 
 - **Verdict:** **LAND AFTER FIXES**
