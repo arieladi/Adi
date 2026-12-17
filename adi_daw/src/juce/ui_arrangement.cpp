@@ -3974,9 +3974,30 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
     auto &commands = root.commands();
     commands.activate(root);
     juce::PopupMenu menu;
+    const auto track = contextTrack != 0 ? contextTrack : geometry.selection.track;
+    const auto addColours = [&] {
+        menu.addCustomItem(1, std::make_unique<ColourChooser>([safe = SafePointer<ArrangementView>(this)](int colour) {
+            if (safe != nullptr)
+                safe->recolour(colour);
+        }, colourIndex(track)), nullptr, "Colour");
+    };
+    const auto *channel = reader().findTrack(track);
+    const bool mainTrack = channel && channel->kind == "master";
+    if (mainTrack) {
+        juce::PopupMenu::Item info("Edit Info Text");
+        info.isEnabled = false;
+        info.shortcutKeyDescription = "Not available for tracks yet";
+        menu.addItem(std::move(info));
+        menu.addSeparator();
+    }
     menu.addCommandItem(&commands.manager, AppCommands::InsertAudioTrack);
     menu.addCommandItem(&commands.manager, AppCommands::InsertMidiTrack);
-    const auto track = contextTrack != 0 ? contextTrack : geometry.selection.track;
+    if (mainTrack) {
+        menu.addCommandItem(&commands.manager, AppCommands::InsertReturnTrack);
+        menu.addSeparator();
+        addColours();
+        return menu;
+    }
     if (track == 0)
         return menu;
     const auto addTrackAction = [&](int command, const char *name, bool enabled, std::function<void()> action) {
@@ -4123,10 +4144,7 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
                 safe->assignColourToClips(track, false);
         });
     }
-    menu.addCustomItem(1, std::make_unique<ColourChooser>([safe = SafePointer<ArrangementView>(this)](int colour) {
-        if (safe != nullptr)
-            safe->recolour(colour);
-    }, colourIndex(track)), nullptr, "Colour");
+    addColours();
     return menu;
 }
 void ArrangementView::contextMenu(juce::Point<int> where, bool header, const engine::AutomationLaneNode *lane,

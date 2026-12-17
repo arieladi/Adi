@@ -5009,6 +5009,21 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                       menuItem("Auto Gain Stage: gated RMS, -18 dBFS") &&
                       menuItem("Auto Gain Stage: integrated loudness, -18 LUFS"),
                   "a popup below the channel name leaves the selection and Auto Gain Stage menu alone");
+            if (auto *mainChannel = rowOf(root.mixerView, 7)) {
+                mainChannel->mouseDown(pressAt(*mainChannel, {20.f, 8.f}, right));
+                juce::StringArray mainItems;
+                for (juce::PopupMenu::MenuItemIterator it(shown); it.next();)
+                    if (!it.getItem().isSeparator)
+                        mainItems.add(it.getItem().text);
+                const auto infoEntry = menuItem("Edit Info Text");
+                const auto mainColours = menuItem("Colour");
+                check(mainItems == juce::StringArray{"Edit Info Text", "Insert Audio Track", "Insert MIDI Track",
+                                                     "Insert Return Track", "Colour"} &&
+                          infoEntry && !infoEntry->isEnabled && infoEntry->shortcutKeyDescription.isNotEmpty() &&
+                          mainColours && mainColours->customComponent,
+                      "SC-623: Main's name offers only disabled Info Text with its reason, track inserts and colours");
+            } else
+                check(false, "SC-623: Main is in the mixer");
             root.mixerView.contextMenuPresenter = {};
             selection = savedSelection;
             root.publishSelection();
