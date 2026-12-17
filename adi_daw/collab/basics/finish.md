@@ -702,3 +702,14 @@ MSVC /W4 /WX builds and explicit /we4456 through /we4459 checks passed. GCC and 
 For win: `codex/mixer-basics` is ready at `b83631969`. All seven suites passed, including 9,910 shell checks.
 For win: `codex/ext-out-mono` includes the fixed mixer branch at merge `b6c2a4dd2`. All 14 suites passed, including 9,916 shell checks.
 For win: `codex/control-bar-titles` is ready at `3eaa72ffd` from `dfc55048a`. All 9,903 shell checks passed. No SC-358 changes.
+
+## Small basics 3 · Codex Work builder · 17 December 2026
+
+| Row | Test | Planned additions (product / tests) | Final product | Final tests | Result |
+|---|---|---:|---:|---:|---|
+| SC-296 | `deviceDropInstructions` | ~30 / ~25 | +25/−10 | +30/−2 and 2 PNGs | The colour and rename checks failed before `9f0d6a042`. All 12 focused checks passed. The approved Arrangement sheet's 22 pt tab stays at the left while the chain scrolls. |
+| SC-214 | `clipWaveforms` | ~25 / ~16 | +29/−16 | +16/−0 | Two failures before `d028e1416`. All 20 focused checks passed. The selector uses the Arrangement painter and the same worker cache, showing the bursts and leaving the empty tail clear. |
+
+GCC Debug with ADI_WERROR built the app. All 9,863 offscreen UI shell checks, 33 appearance checks and six validators passed. Clang 19 syntax checks passed with CI flags. Extra -Wshadow checks found two existing captures in ui_shell.cpp and ui_devices.cpp, unchanged from main. MSVC was unavailable here.
+
+For win: `codex-work/small-basics-3` is ready at `d028e1416` from `dfc55048a` for the full Windows and Clang check.
