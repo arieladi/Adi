@@ -279,8 +279,8 @@ int main() {
         const auto [refL, refR] = run(1);
         bool same = true;
         for (int block : {16, 64, 256, 512}) {
-            const auto [l, r] = run(block);
-            same &= (l == refL && r == refR);
+            const auto [gotL, gotR] = run(block);
+            same &= (gotL == refL && gotR == refR);
         }
         check(same, "HybridReverb stays bit-identical across block sizes and mid-stream parameter/tempo changes");
     }
