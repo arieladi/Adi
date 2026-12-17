@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-17 — Second look: `codex/track-load` (`75f69569a`, SC-676 Info View fix since `575a2bc44`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`5f2137b54`).
+  - Built `adi_core`, `adi_transport_generation_tests`, `adi_ui_window_state_tests`, `adi_ui_shell_tests`, and `CMakeFiles/adi_app.dir/src/juce/ui_main.cpp.o` cleanly with zero warnings (no GitHub CI run was attached to the branch). Explicit GCC `-Wshadow` check across all three changed product translation units (`ui_controlbar.cpp`, `ui_main.cpp`, `ui_shell.cpp`): `0` warnings.
+  - `adi_transport_generation_tests`: PASS (`1.95 s`); `adi_ui_window_state_tests`: PASS (`0.21 s`); `adi_ui_shell_tests`: PASS (`177.15 s` under Xvfb with isolated `ADI_HOME`, `0` failures, including new `lateBlockInfo` plus `controlBarFeedback` and `controlBarAdjustments`).
+- **Prior finding verified closed (`probe_track_load`, `32 checks, 0 failures`, Xvfb):**
+  - **SC-676 Info View reachability (`ui_main.cpp:183-196`, `ui_controlbar.cpp:1066-1085`, `ui_shell.hpp:849-852`):** `cpuLoad()` now publishes `history.blocks[0]` on every tick whenever the history is non-empty (and exposes all 8 newest-first entries via `lateBlocks()` for ADR-0125 R-24). `TransportBar::setCpuLoad` decouples the Info View description from `overloadLed` / `audio.warnOnCurrentCpuOverload`, refreshes `cpu`'s tooltip only on a new miss, first history sample, detach (`std::nullopt`), or `deviceReset`, and notifies `root_.refreshInfoFor(cpu)` so a stationary hover updates immediately.
+  - Verified on Xvfb: default install (`warnOnCurrentCpuOverload == false`) keeps `overloadLed` off (SC-669 preserved) and shows no popup tooltip while updating stationary Info View hover for same-track and cross-track `Processing` peaks, `Disk`, `Device`, and `Graph` misses; 50 subsequent normal ticks carrying persistent `load.late` and switching the CPU meter display to `Off` preserve the latest cause in Info View; enabling warnings lights `overloadLed` transiently without erasing Info View on clear; audio detach (`std::nullopt`) and `deviceReset` restore the default description under a stationary hover, while a reset followed immediately by a dropout blanks `%`, lights `overloadLed`, and reports the device miss; `LateBlocks` retains all 8 newest-first entries and clears on `reset()`.
+- **Findings:** None.
+- **For win:** `codex/track-load` (`75f69569a`) — **LAND**.
+
+---
+
 ## 2026-12-16 — Pre-landing review: `codex/sc-294` (`9c3b98acc`, own commits `c3422ed5..9c3b98ac` excluding merged `codex/plugin-midi-out`; SC-294, DEV-19)
 
 - **Verdict:** **LAND AFTER FIXES** *(land after `codex/plugin-midi-out`)*
