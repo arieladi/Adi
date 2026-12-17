@@ -2739,7 +2739,8 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     scrub.editor.setText("5 4", false);
     scrub.editor.keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
     root.frame();
-    check(!scrub.editor.isVisible() && meterOf(bar3) == "5/4" && submitter.nextUndo()->label == "Edit Time Signature" &&
+    check(!scrub.editor.isVisible() && meterOf(bar3) == "5/4" &&
+              submitter.nextUndo()->label == R"(Change "Time Signature Numerator")" &&
               root.arrangement.selectedMeter == bar3,
           "5 4 typed, Enter: 5/4, one step, the marker still selected");
     check(root.command(AppCommands::RenameTrack) && scrub.editor.isVisible(), "Ctrl/Cmd+R again");
@@ -2797,7 +2798,8 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     render("adi-meter-dragging.png");
     scrub.mouseUp(dragAt(scrub, grab, twoLater));
     root.frame();
-    check(meterOf(bar3).empty() && meterOf(bar3 + 2 * q) == "5/4" && submitter.nextUndo()->label == "Move Time Signature Change" &&
+    check(meterOf(bar3).empty() && meterOf(bar3 + 2 * q) == "5/4" &&
+              submitter.nextUndo()->label == "Move Time Signature Change" &&
               root.arrangement.selectedMeter == bar3 + 2 * q && scrub.movingTo() == -1,
           "let go: it moves there, one step, still selected");
     const juce::Point<float> at10{static_cast<float>(lanes.x(bar3 + 2 * q)) + 6.f, 10.f};
@@ -3043,6 +3045,7 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
         openTempo("Edit Tempo Change", 22.f);
         enter("88");
         check(root.reader().tempo()->events.size() == 2 && root.reader().tempo()->bpmAt(bar2) == 88. &&
+                  submitter.nextUndo()->label == R"(Change "Song Tempo")" &&
                   submitter.nextUndo()->opCount == 2 &&
                   value(*store, "SELECT count(*) FROM tempo_map WHERE id=987 AND curve=1 AND tension=0.4") == "1",
               "editing replaces only the exact event's BPM in one undo step");
@@ -13161,7 +13164,7 @@ void arrangementMidiRedraw(AppCommands &commands, const std::filesystem::path &d
     const auto generation = root.generation();
     const auto journalSize = OpJournal(doc->store()).count();
     const gesture::RelativeScalarSelection fader{gesture::ScalarKind::TrackVolume, 4, {}, {-70, 6, -150}};
-    const bool dragged = doc->beginMixerDrag(fader, std::nullopt, "Change Track Volume") && doc->mixerDrag(-6);
+    const bool dragged = doc->beginMixerDrag(fader, std::nullopt, "Change \"Track Volume\"") && doc->mixerDrag(-6);
     root.frame();
     check(dragged && root.generation() > generation && OpJournal(doc->store()).count() == journalSize,
           "MIDI redraw: a real uncommitted fader move presents a new generation");
@@ -21823,7 +21826,16 @@ std::unique_ptr<ProjectDocument> openProjectWithReturns(const std::filesystem::p
 }
 void trackColoursStay(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
-    auto document = openProjectWithReturns(dir / "colours.adi", error);
+    // A saved song with hand-picked colours from before SC-662, with no seed or counters.
+    const auto path = dir / "colours.adi";
+    StoreError err{};
+    auto saved = test::createProjectWithReturns(path, err);
+    if (saved) {
+        saved->db().exec("UPDATE tracks SET color=CASE id WHEN 1 THEN 6 WHEN 3 THEN 14 ELSE id-2 END;"
+                         "DELETE FROM adi_meta WHERE key GLOB 'track_colour_*';");
+        saved.reset();
+    }
+    auto document = ProjectDocument::open(path, false, {}, error);
     check(document != nullptr, "open a project with two authored returns to check its colours");
     if (!document)
         return;
@@ -21860,7 +21872,7 @@ void trackColoursStay(AppCommands &commands, const std::filesystem::path &dir) {
         asToday = asToday && colours.second == colours.first;
     check(asToday && before.at(2).first == look::trackColour(0) && before.at(7).first == look::trackColour(5) &&
               before.at(1).first == look::trackColour(6),
-          "the project stores the first seven colours, titles and strips alike");
+          "a saved project keeps its colours on titles and strips alike");
     auto unchanged = [&before](const Shown &now) {
         for (const auto &[id, colours] : before)
             if (now.count(id) == 0 || now.at(id) != colours)
@@ -21883,24 +21895,27 @@ void trackColoursStay(AppCommands &commands, const std::filesystem::path &dir) {
     const auto audio = root.arrangement.geometry.selection.track;
     auto now = shown();
     check(unchanged(now), "every track keeps its colour, 4 Audio, A Reverb, B Delay and Main included");
-    check(own(audio) == 3 && now.count(audio) == 1 && now.at(audio).first == look::paletteColour(3) &&
-              now.at(audio).second == look::paletteColour(3),
-          "the new track stores its own: 3 Audio's plus one, on its title and its strip");
-    check(root.command(AppCommands::InsertMidiTrack) && own(root.arrangement.geometry.selection.track) == 4 &&
-              unchanged(shown()),
-          "Insert MIDI Track after it: the next colour; no other track recoloured");
-    check(root.command(AppCommands::InsertReturnTrack) && own(root.arrangement.geometry.selection.track) == 6 &&
-              unchanged(shown()),
-          "Insert Return Track: B Delay's colour plus one; no other track recoloured");
+    check(own(audio) == 18 && now.count(audio) == 1 && now.at(audio).first == look::paletteColour(18) &&
+              now.at(audio).second == look::paletteColour(18),
+          "SC-662: the fifth source takes colour 18 wherever inserted, on title and strip");
+    select(2, 0);
+    check(root.command(AppCommands::InsertMidiTrack) && own(root.arrangement.geometry.selection.track) == 6 &&
+              unchanged(shown()), "MIDI advances the same counter after a different track");
+    check(root.command(AppCommands::InsertReturnTrack) && own(root.arrangement.geometry.selection.track) == 21 &&
+              unchanged(shown()), "the third return is four places before the start");
     select(3, 4);
-    check(root.command(AppCommands::GroupTracks) && own(root.arrangement.geometry.selection.track) == 1 &&
-              unchanged(shown()),
-          "Group Tracks on 2 MIDI and 3 Audio: the group 1 MIDI's colour plus one; every track keeps its own");
+    check(root.command(AppCommands::GroupTracks) && own(root.arrangement.geometry.selection.track) == 14 &&
+              unchanged(shown()), "the group copies its first track's custom colour");
+    check(root.command(AppCommands::InsertAudioTrack) && own(root.arrangement.geometry.selection.track) == 20 &&
+              root.command(AppCommands::Undo), "neither grouping nor a return consumes a source colour");
     check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
               root.command(AppCommands::Undo) && unchanged(shown()) && shown().size() == 7,
           "four undos restore the project and its colours");
-    check(root.command(AppCommands::Redo) && own(audio) == 3 && unchanged(shown()),
+    check(root.command(AppCommands::Redo) && own(audio) == 18 && unchanged(shown()),
           "a redo brings the new track back in its own colour");
+    select(2, 0);
+    check(root.command(AppCommands::InsertAudioTrack) && own(root.arrangement.geometry.selection.track) == 6,
+          "a fresh insertion after undo and redo reuses the undone MIDI colour");
     document->release();
 }
 // Live's Undo History (A5; Live 12 manual 5.4.2): Ctrl/Cmd+Alt+Z lists the history newest first, the
@@ -32354,7 +32369,7 @@ void automationArm(AppCommands &commands, const std::filesystem::path &dir) {
               "Show Automation from Cutoff's knob: Automation Mode on, the lane shows UI knobs: Cutoff");
         const auto ops = document->ops().nextUndo() ? document->ops().nextUndo()->txnId : 0;
         check(root.addAutomationPoint(2, 0, .25) && root.addAutomationPoint(2, 960, .75) &&
-                  document->ops().nextUndo()->label == "Add Automation Point",
+                  document->ops().nextUndo()->label == "Add Breakpoint",
               "two breakpoints on Cutoff, each one step");
         document->synchronise();
         auto env = envelopeOf(*root.current(), root.automationTarget(2));
@@ -35786,7 +35801,7 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
     three->volume.onDragEnd();
     root.frame();
     check(!document->mixerDragging() && opCount() == before + 1 && std::abs(volumeOf(4) + 9) < 1e-6 &&
-              root.undoTitle(false) == "Undo Change Track Volume",
+              root.undoTitle(false) == "Undo Change \"Track Volume\"",
           "released, one op and one undo step, at the value let go");
     // Two tracks selected, the drag on one of them: both move by the same amount.
     auto &sel = root.arrangement.geometry.selection;
@@ -35801,7 +35816,7 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
     midi->volume.onDragEnd();
     root.frame();
     check(std::abs(volumeOf(3) + 6) < 1e-6 && std::abs(volumeOf(4) + 15) < 1e-6 && document->ops().nextUndo() &&
-              document->ops().nextUndo()->opCount == 2 && document->ops().nextUndo()->label == "Change Track Volume",
+              document->ops().nextUndo()->opCount == 2 && document->ops().nextUndo()->label == "Change \"Track Volume\"",
           "with 2 MIDI and 3 Audio selected, a drag on 2 MIDI moves both by -6 dB, in one step");
     check(root.command(AppCommands::Undo) && std::abs(volumeOf(3)) < 1e-6 && std::abs(volumeOf(4) + 9) < 1e-6,
           "one Undo takes both back");
@@ -35881,7 +35896,7 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
         };
         const auto ops = opCount();
         check(drag(three->volume, {0, -30}) && volumeOf(4) > -8 && opCount() == ops + 1 &&
-                  root.undoTitle(false) == "Undo Change Track Volume",
+                  root.undoTitle(false) == "Undo Change \"Track Volume\"",
               "dragged up, the Track Volume box rises, live while it moves and one step at the release");
         const auto raised = volumeOf(4);
         check(drag(three->volume, {0, 30}) && volumeOf(4) < raised - 1 && opCount() == ops + 2,
@@ -36490,13 +36505,13 @@ void mixerViewFaderHandle(AppCommands &commands, const std::filesystem::path &di
             root.frame();
             const auto step = document->ops().nextUndo();
             const bool moved = pressed && fader.getValue() < db - 1 && opCount() == ops + 1 && step.has_value() &&
-                               step->label == "Change Track Volume";
+                               step->label == "Change \"Track Volume\"";
             if (!moved)
                 std::fprintf(stderr, "  the press at %+g dB, %g px from the level, missed the fader\n", db, dy);
             check(moved, db == 0 ? "at 0 dB, a press on the fader's drawn handle and a drag down lower it: one "
-                                   "Change Track Volume"
+                                   "Change \"Track Volume\""
                                  : "at +6 dB, the top of its travel, a press on the fader's drawn handle and a drag "
-                                   "down lower it: one Change Track Volume");
+                                   "down lower it: one Change \"Track Volume\"");
         }
     juce::ModifierKeys::currentModifiers = juce::ModifierKeys();
     document->release();
@@ -37011,7 +37026,7 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     auto env = laneOf();
     check(env.lane != nullptr && env.data != nullptr && env.data->points.size() == 1 &&
               env.data->points[0].time == textproj::kWhole && std::abs(env.data->points[0].value - level) < 1e-6 &&
-              root.undoTitle(false) == "Undo Add Automation Point",
+              root.undoTitle(false) == "Undo Add Breakpoint",
           "a click on the line adds a breakpoint on the grid, on the line, the Volume lane with it, one step");
     if (env.lane == nullptr || env.data == nullptr || env.data->points.empty()) {
         document->release();
@@ -37042,7 +37057,7 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
               root.arrangement.automationLaneAt(static_cast<int>(audio->top)) == nullptr,
           "SC-259: the folded envelope is absent from rendering and hit-testing");
     check(pressU() && canvas.automationPointAt(pointAt) &&
-              root.undoTitle(false) == "Undo Add Automation Point",
+              root.undoTitle(false) == "Undo Add Breakpoint",
           "unfold restores the same envelope and breakpoint without editing the project");
     canvas.mouseMove(pressAt(canvas,pointAt));
     check(canvas.automationValueReadout().contains("dB"),"hovering a Volume point shows its value in dB");
@@ -37140,7 +37155,7 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     env = laneOf();
     check(env.data->points.size() == 1 && env.data->points[0].time == 2 * textproj::kWhole &&
-              env.data->points[0].value < level - 6 && root.undoTitle(false) == "Undo Move Automation Point",
+              env.data->points[0].value < level - 6 && root.undoTitle(false) == "Undo Moving Breakpoints",
           "let go, it is a bar later and lower: one step");
     check(root.command(AppCommands::Undo) && laneOf().data->points[0].time == textproj::kWhole, "Undo puts it back");
     check(root.command(AppCommands::Redo), "and Redo moves it again");
@@ -37203,7 +37218,7 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     env = laneOf();
     check(env.data != nullptr && env.data->points.size() == 1 && env.data->points[0].time == 2 * textproj::kWhole &&
-              env.data->points[0].value < level - 6 && root.undoTitle(false) == "Undo Add Automation Point" &&
+              env.data->points[0].value < level - 6 && root.undoTitle(false) == "Undo Add Breakpoint" &&
               canvas.chosenAutomationPoint() && canvas.chosenAutomationPoint()->point == env.data->points[0].id,
           "SC-344: releasing adds and selects the point at its final time and value");
     check(root.command(AppCommands::Undo) && laneOf().lane == nullptr,
@@ -37282,7 +37297,7 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
               }) &&
               std::ranges::any_of(drawn.data->points, [](const auto &p) {
                   return p.time == 2 * textproj::kWhole && p.value == 0.0 && p.curve == 0;
-              }) && root.undoTitle(false) == "Undo Draw Automation",
+              }) && root.undoTitle(false) == "Undo Draw Envelope",
           "SC-87: one stepped stroke writes binary Activator values to the crossed grid cells");
     check(root.command(AppCommands::Undo) && activatorEnvelope().lane == nullptr &&
               laneOf().lane != nullptr && root.command(AppCommands::Redo),
@@ -38438,7 +38453,8 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
                    after.curve == before.curve && after.tension == before.tension &&
                    std::abs(after.value - before.value) < 1.e-6;
         });
-    check(bothMoved && undoStep() != baseline, "dragging one selected breakpoint moves both by the same time offset");
+    check(bothMoved && undoStep() != baseline && root.undoTitle(false) == "Undo Moving Breakpoints",
+          "dragging one selected breakpoint moves both by the same time offset");
     if (!undoGesture("one Undo restores both selected breakpoints"))
         return;
 
@@ -47583,6 +47599,13 @@ int main(int argc, char **argv) {
             peerRoot.removeFromDesktop();
         }
         integrated.frame();
+        // Keep the reference pictures' original palette. Automatic colours have their own fixture.
+        const auto referenceColour = [&](std::int64_t id, int index) {
+            return track_edits_detail::op("track.setColor", {{"id", id}, {"color", index}}, "Reference colour");
+        };
+        check(document->ops().submit(std::vector<OpRequest>{referenceColour(3, 1), referenceColour(4, 2)}).ok,
+              "set the reference tracks' colours");
+        integrated.frame();
         // Keep these layout references at a quarter grid. The adaptive grid has its own fixture.
         arrangement.geometry.grid.fixed = true;
         arrangement.geometry.grid.fixedQuarters = 1.;
@@ -48288,7 +48311,7 @@ int main(int argc, char **argv) {
             row->volume.onDragEnd();
             integrated.frame();
             check(std::abs(document->view().current()->findTrack(2)->volumeDb + 6) < .01 &&
-                      integrated.undoTitle(false) == "Undo Change Track Volume",
+                      integrated.undoTitle(false) == "Undo Change \"Track Volume\"",
                   "the fader's gesture commits as one named undo step");
             check(integrated.command(AppCommands::Undo) &&
                       std::abs(document->view().current()->findTrack(2)->volumeDb) < .01,
@@ -48340,8 +48363,12 @@ int main(int argc, char **argv) {
             if (!mixOpen)
                 integrated.command(AppCommands::ToggleMixView);
         }
-        for (int i = 0; i < 30; ++i)
+        std::vector<OpRequest> stripColours;
+        for (int i = 0; i < 30; ++i) {
             check(integrated.command(AppCommands::InsertAudioTrack), "many tracks");
+            stripColours.push_back(referenceColour(integrated.arrangement.geometry.selection.track, i + 1));
+        }
+        check(document->ops().submit(std::move(stripColours)).ok, "set the mixer reference colours");
         integrated.frame();
         {
             // Live brings the new track into sight (manual 18.2): the last one inserted stands whole

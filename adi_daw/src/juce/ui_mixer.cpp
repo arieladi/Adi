@@ -308,7 +308,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     volume.onDragStart = [this] {
         dragging_ = true;
         if (!volume.isDiscreteEdit())
-            beginLive(gesture::ScalarKind::TrackVolume, track_, {kFloorDb, kTopDb, kSilenceDb}, "Change Track Volume");
+            beginLive(gesture::ScalarKind::TrackVolume, track_, {kFloorDb, kTopDb, kSilenceDb}, "Change \"Track Volume\"");
     };
     pan.onDragStart = [this] {
         dragging_ = true;
@@ -319,7 +319,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
         dragging_ = false;
         if (volume.isDiscreteEdit() || !endLive())
             panel_.submit("mixer.setVolume", {{"id", track_}, {"db", writtenVolume(volume.getValue())}},
-                          "Change Track Volume");
+                          "Change \"Track Volume\"");
     };
     pan.onDragEnd = [this] {
         dragging_ = false;
@@ -331,7 +331,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
             panel_.root.mixerDrag(volume.getValue());
         else if (!dragging_)
             panel_.submit("mixer.setVolume", {{"id", track_}, {"db", writtenVolume(volume.getValue())}},
-                          "Change Track Volume");
+                          "Change \"Track Volume\"");
     };
     pan.onValueChange = [this] {
         if (live_ && !pan.isDiscreteEdit())

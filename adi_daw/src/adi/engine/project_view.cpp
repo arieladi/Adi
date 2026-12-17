@@ -169,7 +169,8 @@ bool ProjectView::applyLocalEdit(const Store& store, LocalEdit edit) {
             auto patched = std::make_shared<Snapshot>(*committed_);
             const auto at = std::find_if(patched->tracks.begin(), patched->tracks.end(),
                                          [&](const auto& track) { return track->id == edit.id; });
-            if (at == patched->tracks.end()) return false;
+            // Return titles also depend on order and on their group's initial.
+            if (at == patched->tracks.end() || (*at)->kind == "return" || (*at)->kind == "group") return false;
             auto renamed = std::make_shared<TrackNode>(**at);
             renamed->name = edit.name;
             *at = std::move(renamed);
