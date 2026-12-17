@@ -414,6 +414,41 @@ void frozenSelectionCoverage() {
     const auto one = clip_edit::prepareBounceSelection(*pair.store, pair.options(), {{21}, {1, 0}, {1, 60000000}}, picked, loader());
     check(!first.ready() && !one.ready(), "SC-532: a frozen track cannot lose an outside or unpicked active clip");
 }
+void nestedFrozenGroupBounce() {
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    db.exec("DELETE FROM routing WHERE id=80;"
+            "INSERT INTO tracks(id,kind,name,parent_id,index_in_parent) VALUES(11,'group','Inner',10,2);"
+            "INSERT INTO mixer_strip(track_id) VALUES(11);"
+            "UPDATE tracks SET parent_id=11 WHERE id=21");
+    freezeSource(p, 11, 1200, true);
+    check(db.execAndGet("SELECT frozen FROM tracks WHERE id=21").getInt() == 0 &&
+              engine::SnapshotBuilder::fromStore(store)->findTrack(21)->frozenByGroup == 11,
+          "SC-532: the inner Group owns the source clip's freeze");
+    auto job = p.options().job;
+    job.beginSample = 0;
+    job.endSample = 1200;
+    const auto state = digestProject(store).text;
+    const auto before = hear(p, "nested-before", engine::Precision::Float32, &job);
+    auto bounced = clip_edit::prepareBounceSelection(store, p.options(), {{10}, {1, 0}, {1, 25000000}}, {}, loader());
+    check(bounced.ready(), bounced.error().empty() ? "SC-532: render the outer Group" : bounced.error().c_str());
+    if (!bounced.ready()) return;
+    const auto result = clip_edit::commitTrackBounce(store, bounced, 7);
+    check(result.ok, result.error.empty() ? "SC-532: commit the outer Group bounce" : result.error.c_str());
+    if (!result.ok) return;
+    check(db.execAndGet("SELECT muted FROM tracks WHERE id=11").getInt() == 1 &&
+              db.execAndGet("SELECT sum(muted) FROM tracks WHERE id IN (10,21)").getInt() == 0 &&
+              db.execAndGet("SELECT muted FROM clips WHERE id=7").getInt() == 0,
+          "SC-532: mute only the cached inner Group and leave its child intact");
+    check(hear(p, "nested-after", engine::Precision::Float32, &job) == before &&
+              std::any_of(before.begin(), before.end(), [](float v) { return v != 0; }),
+          "SC-532: the outer Group bounce preserves audible playback");
+    check(History(store).undo().ok && digestProject(store).text == state, "one Undo restores the nested Group");
+    const auto cut = clip_edit::prepareBounceSelection(store, p.options(), {{10}, {1, 4000000}, {1, 14000000}}, {}, loader());
+    check(!cut.ready() && cut.error().find("all active clips") != std::string::npos,
+          "SC-532: partial coverage of the inner Group is refused before rendering");
+}
 void inPlace() {
     for (const auto precision :
          std::array<engine::Precision, 2>{engine::Precision::Float32, engine::Precision::Float64}) {
@@ -591,6 +626,7 @@ int main() {
         groupSelectionBounce();
         frozenWetCopy();
         frozenSelectionCoverage();
+        nestedFrozenGroupBounce();
         inPlace();
         inPlaceManualArm();
         failureRecovery();
