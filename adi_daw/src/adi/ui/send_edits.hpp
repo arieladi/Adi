@@ -88,21 +88,8 @@ inline std::size_t returnLetter(const SnapshotTracks &tracks, std::int64_t ret, 
         if (const auto &t = tracks[i]; t && i != at && t->kind == "return" && t->parent == parent &&
                                        (t->indexInParent < r->indexInParent || (t->indexInParent == r->indexInParent && i < at)))
             ++place;
-    const auto letter = static_cast<char>('A' + place % 26);
-    if (parent == 0) {
-        out[0] = letter;
-        return 1;
-    }
-    char initial = 'G';
-    if (const auto *g = track_edits_detail::find(tracks, parent))
-        for (const char c : g->name)
-            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
-                initial = static_cast<char>(c >= 'a' ? c - 'a' + 'A' : c);
-                break;
-            }
-    out[0] = initial;
-    out[1] = letter;
-    return 2;
+    const auto *group = parent ? track_edits_detail::find(tracks, parent) : nullptr;
+    return returnLetterAt(place, parent != 0, group ? std::string_view(group->name) : "", out);
 }
 // The send from track `source` to track `destination`: of its rows, the first by `order`, then by
 // id (the snapshot keeps them by id). Null when there is none.

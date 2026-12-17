@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <string>
 #include <stop_token>
@@ -19,9 +21,12 @@ struct HashResult {
 [[nodiscard]] HashResult blake3File(const std::filesystem::path& path) noexcept;
 [[nodiscard]] HashResult blake3File(const std::filesystem::path& path, std::stop_token stop) noexcept;
 
+using HashProgress = std::function<void(std::uintmax_t bytes)>;
+[[nodiscard]] HashResult blake3File(const std::filesystem::path&, std::stop_token, const HashProgress&) noexcept;
+
 namespace detail {
 // The reader returns the byte count, zero at EOF, or a negative value on failure.
 using DigestRead = std::ptrdiff_t (*)(void*, std::span<char>);
-[[nodiscard]] HashResult blake3Read(void* context, DigestRead, std::stop_token) noexcept;
+[[nodiscard]] HashResult blake3Read(void* context, DigestRead, std::stop_token, const HashProgress& = {}) noexcept;
 } // namespace detail
 } // namespace adi::media

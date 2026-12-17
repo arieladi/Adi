@@ -117,10 +117,9 @@ template<class Record> StreamReader<Record> stream(std::span<const std::byte> by
 void insertStream(OpContext& context,std::int64_t clip,std::int64_t id,std::span<const std::byte> bytes,
     std::optional<std::pair<int,int>> control) {
     SQLite::Statement q(context.db,"INSERT INTO event_streams(id,clip_id,stream_kind,channel,controller,data) VALUES(?,?,?,?,?,?)");
-    const bool pitch = control && control->second == controllers::kPitchBend;
-    q.bind(1,id);q.bind(2,clip);q.bind(3,pitch ? "pitchbend" : control ? "cc" : "notes");
+    q.bind(1,id);q.bind(2,clip);q.bind(3,control ? controllers::streamKind(control->second) : "notes");
     if (control) q.bind(4, control->first); else q.bind(4);
-    if (control && !pitch) q.bind(5, control->second); else q.bind(5);
+    if (control && controllers::validCc(control->second)) q.bind(5, control->second); else q.bind(5);
     q.bind(6,bytes.data(),static_cast<int>(bytes.size()));q.exec();
 }
 bool applyCapture(OpContext& context,const Payload& payload,std::string& error) {
@@ -136,7 +135,7 @@ bool applyCapture(OpContext& context,const Payload& payload,std::string& error) 
         const auto kind = track.getColumn(0).getString();
         if(kind!="midi" && kind!="audio" && kind!="instrument")throw std::runtime_error("Capture target is not a regular track");
         const auto& controls=payload.at("controllers");
-        constexpr std::size_t maxControllerAddresses = 16 * (128 + 1);
+        constexpr std::size_t maxControllerAddresses = 16 * (128 + 2);
         if(!controls.is_array() || controls.size()>maxControllerAddresses || (controls.empty() && !payload.contains("notes")))throw std::runtime_error("invalid Capture stream collection");
         if(!create->apply(context,clip,error))return false;
         if (payload.value("loop", false)) {

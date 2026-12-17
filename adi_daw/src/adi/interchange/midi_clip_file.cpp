@@ -99,11 +99,11 @@ MidiFileTrack importTrack(const smf::Track& track, std::uint16_t ppq) {
             pending.reset();
             note.dur_ticks = std::max<std::int64_t>(1, tick - note.start_ticks);
             note.vel_off = kind == 0x8 ? event.data[1] : 0;
-        } else if (kind == 0xb || kind == 0xe) {
-            const bool pitch = kind == 0xe;
-            const int controller = pitch ? controllers::kPitchBend : event.data[0];
-            const auto word = static_cast<std::uint16_t>((static_cast<unsigned>(event.data[1]) << 7) | event.data[0]);
-            const auto value = pitch ? controllers::pitchBendFromWord(word) : static_cast<double>(event.data[1]) / 127.0;
+        } else if (kind == 0xb || kind == 0xd || kind == 0xe) {
+            const int controller = kind == 0xe ? controllers::kPitchBend :
+                                   kind == 0xd ? controllers::kChannelPressure : event.data[0];
+            const auto value = kind == 0xe ? controllers::pitchBendFromWord(static_cast<std::uint16_t>(
+                (static_cast<unsigned>(event.data[1]) << 7) | event.data[0])) : event.data.back() / 127.0;
             auto& lane = result.controllers[{0, controller}];
             if (!lane.empty() && lane.back().time == tick) {
                 lane.back().value = value;
@@ -138,7 +138,7 @@ int order(const smf::Event& event) {
     if (event.status == 0xff)
         return -1;
     const auto type = event.status >> 4;
-    if (type == 0xb || type == 0xe)
+    if (type == 0xb || type == 0xd || type == 0xe)
         return 0;
     return event.status < 0x90 ? 1 : 2;
 }
@@ -269,6 +269,11 @@ smf::Bytes encodeMidiClipFile(const Store& store, std::int64_t clip, std::string
                     continue;
                 }
                 const auto value = static_cast<std::uint8_t>(std::lround(std::clamp(point.value, 0.0, 1.0) * 127.0));
+                if (*lane.controller == controllers::kChannelPressure) {
+                    track.events.push_back({fileTicks(point.timeTicks - start), static_cast<std::uint8_t>(0xd0 | *lane.channel),
+                                            0, {value}});
+                    continue;
+                }
                 track.events.push_back({fileTicks(point.timeTicks - start), static_cast<std::uint8_t>(0xb0 | *lane.channel), 0,
                                         {static_cast<std::uint8_t>(*lane.controller), value}});
             }

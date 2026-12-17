@@ -266,6 +266,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // again; the others stay overridden. Session state as above, no undo step. False with `error()`
     // when the lane was not overridden or the rebuild failed.
     bool reenableAutomation(std::int64_t laneId);
+    bool overrideAutomationLane(std::int64_t laneId);
     // Live's Automation Arm (manual 25.1): whether a control moved while the Arrangement Record
     // button is on becomes automation. The session's switch is on in a new Set.
     void setAutomationArmed(bool armed);
@@ -605,7 +606,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     void refreshReportedLatenciesForSave();
     void updateDailyHistory(bool closing = false);
     bool followSaveAs(const StoreFileResult &, bool keptTake);
+    void scheduleUntitledCleanup(std::function<bool()> cleanup, bool delayFirst);
+    void pollUntitledCleanup(bool synced);
     struct SaveJob;
+    struct UntitledCleanupJob;
     std::unique_ptr<Store> store_;
     std::mutex formatMutex_;                 // SC-384
     std::string formatProblem_;              // the last one said
@@ -695,5 +699,6 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::map<std::int64_t, ReductionSource> limiterReductionSources_;
     std::int64_t limiterReductionPublication_ = 0;
     std::unique_ptr<SaveJob> saveJob_;
+    std::unique_ptr<UntitledCleanupJob> untitledCleanup_;
 };
 } // namespace adi::ui

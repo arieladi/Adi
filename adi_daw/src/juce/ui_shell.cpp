@@ -4816,7 +4816,7 @@ bool AdiRootComponent::insertTrack(bool midi, std::optional<std::int64_t> after)
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     // Its own colour in the same step (ADR-0211 d2): the others keep theirs.
-    colourNewTrack(current->tracks, edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
+    colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     edit.ops.front().selBefore = session_.advisory();
     const auto result = submitter_.submit(std::move(edit.ops));
     if (!result)
@@ -4876,7 +4876,7 @@ bool AdiRootComponent::insertReturnTrack(std::int64_t group) {
         return fail(std::move(edit.refusal));
     const auto id = edit.select;
     edit.ops.front().selBefore = session_.advisory();
-    colourNewTrack(current->tracks, edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); }); // ADR-0211 d2
+    colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); }); // ADR-0211 d2
     // The tracks' sends to it, fully down, in the same step, so a first drag is heard (walk-A A10).
     const std::string stepLabel = edit.ops.front().label;
     for (auto &send : newReturnSends(*current, id, group, stepLabel.c_str()))
@@ -5505,7 +5505,7 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     // A new group's own colour in the same step (ADR-0211 d2); ungrouping creates none.
-    colourNewTrack(current->tracks, edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
+    colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     edit.ops.front().selBefore = session_.advisory();
     const auto result = submitter_.submit(std::move(edit.ops));
     if (!result)
@@ -6714,7 +6714,7 @@ bool AdiRootComponent::insertAutomationKnot(std::int64_t track, const Automation
         return heldValue ? addAutomationPoint(track, target, tick, *heldValue) : fail("That segment is gone.");
     }
     auto edit = automation::prepareEnvelopeKnot(submitter_.store(), envelope.lane->id, tick, editRate(),
-                                                "Add Automation Point", session_.advisory());
+                                                "Add Breakpoint", session_.advisory());
     if (!edit.ok)
         return fail(std::move(edit.error));
     return edited(submitter_.submit(std::move(edit.requests)));
@@ -6750,7 +6750,7 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
         return fail("This envelope uses absolute time.");
     const std::uint8_t curve = stepped || target.stepped ? 0 : 1;
     const auto valueAt = [&](double value) { return writtenAutomationValue(target, value); };
-    constexpr const char *label = "Draw Automation";
+    constexpr const char *label = "Draw Envelope";
     if (env.lane) {
         // A mouse click at a close zoom can span less than one rendered
         // sample. Give the stroke at least one sample before splicing.
@@ -7447,7 +7447,7 @@ bool AdiRootComponent::setTempoChange(std::int64_t pos, const std::string &text)
     const auto bpm = parseTempo(text);
     if (!bpm) return fail("Type a tempo from 20 to 999 BPM, such as 128 or 97.50.");
     if (pos < 0) return fail("A tempo change cannot precede the start of the song.");
-    constexpr auto *label = "Change Tempo";
+    constexpr auto *label = R"(Change "Song Tempo")";
     CommitOptions options;
     std::vector<OpRequest> ops;
     auto &store = submitter_.store();

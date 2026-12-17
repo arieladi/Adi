@@ -622,6 +622,45 @@ void centeredPitchWheelCapture() {
     std::puts("PASS -- an isolated pitch wheel returning to center replays exact MIDI samples and bytes");
 }
 
+void channelPressureCapture() {
+    Project project;
+    prepareMidiProbe(project, 0.0f);
+    constexpr auto pressure = controllers::kChannelPressure;
+    std::array knots{controllers::Point{1, 0, .25}, controllers::Point{2, tick(493), .75}};
+    const auto write = [&](int address) {
+        const auto edit = controllers::prepareWrite(*project.store, 51, 3, address, knots);
+        require(edit.ok && controllers::commitPrepared(*project.store, edit).ok, "write Session controller");
+    };
+    knots.front().curve = 1;
+    write(pressure);
+    std::array<LaunchTransition, 8> edges{};
+    LaunchCaptureBuffer tape(edges);
+    (void)renderMidi(*project.store, &tape, 0);
+    const auto plan = planLaunchCapture(tape, {0, 0}, {809, tick(809)}, {});
+    const auto moving = prepareSessionPerformance(*project.store, project.freeze(), plan, 48000);
+
+    knots.front().curve = 0;
+    write(pressure);
+    knots.back().timeTicks = tick(331);
+    write(7);
+    std::array<LaunchTransition, 8> mixedEdges{};
+    LaunchCaptureBuffer mixed(mixedEdges);
+    const auto heard = renderMidi(*project.store, &mixed, 0);
+    const auto capture = planLaunchCapture(mixed, {0, 0}, {809, tick(809)}, {});
+    const auto edit = prepareSessionPerformance(*project.store, project.freeze(), capture, 48000);
+    if (!edit.ok) throw std::runtime_error(edit.error);
+    require(!moving.ok && moving.error.find("held Session controller knots") != std::string::npos,
+            "SC-596: pressure alone must pass the held-controller check");
+    project.db().exec("UPDATE event_streams SET channel=4 WHERE clip_id=51 AND stream_kind='aftertouch'");
+    require(!clip_edit::commitPrepared(*project.store, edit).ok, "SC-596: detect pressure changes before commit");
+    project.db().exec("UPDATE event_streams SET channel=3 WHERE clip_id=51 AND stream_kind='aftertouch'");
+    const auto committed = clip_edit::commitPrepared(*project.store, edit);
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    require(project.count("SELECT count(*) FROM event_streams WHERE clip_id<>51 AND stream_kind='aftertouch' "
+                          "AND controller IS NULL AND channel=3") == 1 && renderMidi(*project.store, nullptr) == heard,
+            "SC-596: the captured CC and pressure on one channel replay in order with the same release");
+}
+
 void multipleHeldControllersCapture() {
     Project project;
     prepareMidiProbe(project, 0.0f);
@@ -705,6 +744,7 @@ int main() {
         slotPitchWheel();
         centeredPitchWheelCapture();
         multipleHeldControllersCapture();
+        channelPressureCapture();
         std::printf("Session performance capture replays literal Arrangement ranges and native MIDI bytes.\n");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

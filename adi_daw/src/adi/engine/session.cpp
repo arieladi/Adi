@@ -1859,6 +1859,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
         MidiInputFilter filter;
         std::int64_t playGrid;
         std::int64_t playForgiveness;
+        Node* effect = nullptr;
     };
     std::map<const Node*, Target> monitored;
     const auto setTarget = [&clips](LiveMidiInput::Route& route, const Target& target) {
@@ -1893,6 +1894,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
                 if (lastMidiHistoryId_ == std::numeric_limits<std::int64_t>::max())
                     throw std::overflow_error("MIDI history identifiers exhausted");
                 history = std::make_shared<LiveMidiInput::History>(++lastMidiHistoryId_, track.id, rate, filter);
+                history->meter = clips.inputMeter(track.id);
             }
             timing.midiHistories.push_back(history);
             histories.emplace(track.id, std::move(history));
@@ -1907,7 +1909,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
             ? trackRecordingGridTicks(recording.playGrid) * playQuantizePpq / textproj::kPPQ : 0;
         const auto playForgiveness = playGrid != 0 && std::isfinite(recording.playForgivenessMs)
             ? std::llround(std::clamp(recording.playForgivenessMs, 0., 1000.) * timing.sampleRate / 1000.) : 0;
-        const Target target{track.id, blocked, filter, playGrid, playForgiveness};
+        Target target{track.id, blocked, filter, playGrid, playForgiveness};
         if (const auto output = timing.midiHardware.find(track.id); output != timing.midiHardware.end()) {
             auto& voices = output->second->liveVoices;
             if (!voices) voices = std::make_shared<LiveMidiInput::Voices>();
@@ -1919,11 +1921,15 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
             timing.midiInputRoutes.push_back(std::move(route));
             continue;
         }
-        for (const auto* node : chainFor(track.id)) {
+        for (auto* node : chainFor(track.id)) {
             if (node->eventFlow() == EventFlow::Consume) {
                 monitored.emplace(node, target);
                 break;
             }
+            // Monitor directly unless there is an actual note processor to visit first.
+            const auto* deviceNode = dynamic_cast<const device::DeviceNode*>(node);
+            if (!target.effect && deviceNode && deviceNode->instance().producesNotes())
+                target.effect = node;
         }
     }
     for (const auto& entry : entries_) {
@@ -1942,7 +1948,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
         if (voices == midiInputVoices_.end())
             voices = midiInputVoices_.emplace(entry.hostIndex, std::make_shared<LiveMidiInput::Voices>()).first;
         LiveMidiInput::Route route;
-        route.node = &node;
+        route.node = target != monitored.end() && target->second.effect ? target->second.effect : &node;
         route.voices = voices->second;
         route.processes = node.eventFlow() == EventFlow::Consume;
         if (target != monitored.end()) setTarget(route, target->second);
@@ -4015,9 +4021,7 @@ void Session::setAutomationWriteState(bool armed, bool recording) noexcept {
     automationRecording_ = recording;
 }
 
-bool Session::beginAutomationWrite(std::int64_t laneId) {
-    if (!loaded_ || !automationArmed_ || !automationRecording_) return false;
-    if (writingAutomation_.contains(laneId)) return true;
+bool Session::hasAutomationLane(std::int64_t laneId) const {
     bool known = false;
     if (stripAutomation_)
         for (const auto& [key, id] : stripAutomation_->laneFor) known = known || id == laneId;
@@ -4025,7 +4029,20 @@ bool Session::beginAutomationWrite(std::int64_t laneId) {
         for (const auto& [key, id] : stripAutomation_->sendLaneFor) known = known || id == laneId;
     if (deviceAutomation_)
         for (const auto& [key, id] : deviceAutomation_->laneFor) known = known || id == laneId;
-    if (!known) return false;
+    return known;
+}
+
+bool Session::overrideAutomationLane(std::int64_t laneId) {
+    if (overridden_.contains(laneId) || writingAutomation_.contains(laneId)) return true;
+    if (!hasAutomationLane(laneId)) return false;
+    overridden_.insert(laneId);
+    return rebuild();
+}
+
+bool Session::beginAutomationWrite(std::int64_t laneId) {
+    if (!loaded_ || !automationArmed_ || !automationRecording_) return false;
+    if (writingAutomation_.contains(laneId)) return true;
+    if (!hasAutomationLane(laneId)) return false;
     overridden_.erase(laneId);
     writingAutomation_.insert(laneId);
     return rebuild();
