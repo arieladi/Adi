@@ -7378,6 +7378,10 @@ void commitKeepsClipSounding(const std::filesystem::path &dir) {
             silent += block() == 0;
         return silent;
     };
+    // DF-E134: the drag shares the playing reader. Two back-to-back bursts outrun its
+    // 16,384-frame read-ahead. Prime only the existing reader, before any edit.
+    auto *playing = doc->session().clips();
+    check(playing && playing->prime(), "the playing reader covers the drag");
     gesture::RelativeScalarSelection fader{gesture::ScalarKind::TrackVolume, 4, {}, {-70, 6, -150}};
     check(doc->beginMixerDrag(fader, -3, "Change Track Volume") && doc->mixerDrag(-6), "a fader drag while playing");
     check(silentAfter() == 0, "the drag itself is heard without a gap");

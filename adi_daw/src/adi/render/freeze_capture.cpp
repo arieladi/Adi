@@ -31,6 +31,7 @@ struct FreezeAudioCapture::Data {
     std::optional<std::int64_t> head;
     std::uint64_t generation = 0;
     std::stop_token stop;
+    std::weak_ptr<HeavyJobLease> heavyJob;
     std::vector<FrozenStreamCapture> streams;
     ~Data() {
         if (!directory.empty()) {
@@ -206,6 +207,9 @@ bool FreezeAudioCapture::cancelled() const noexcept {
 std::uint64_t FreezeAudioCapture::sourceGeneration() const noexcept {
     return data_ ? data_->generation : 0;
 }
+std::shared_ptr<HeavyJobLease> FreezeAudioCapture::heavyJob() const noexcept {
+    return data_ ? data_->heavyJob.lock() : nullptr;
+}
 std::stop_token FreezeAudioCapture::stopToken() const noexcept {
     return data_ ? data_->stop : std::stop_token{};
 }
@@ -253,6 +257,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         data->sourceFile = identity(store);
         data->generation = spec.documentGeneration;
         // The caller can still cancel this staged capture before applying it.
+        data->heavyJob = control.heavyJob;
         data->stop = callerStop.stop_possible() ? callerStop : control.stop;
         const bool background = control.offlineAdmission == OfflineAdmission::Background;
         const auto folder = media::projectFolder(store);

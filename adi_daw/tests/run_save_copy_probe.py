@@ -14,8 +14,11 @@ from run_read_only_save_probe import wait_for_window
 
 
 def window_image(window):
+    # DF-E133: JUCE centres a 400 + 160 (CopyHistoryChoice) by 500 chooser.
+    # Against the entire painted project its redraw can fall below 5%.
     return subprocess.check_output(
-        ["import", "-window", window, "-resize", "80x60!", "-depth", "8", "gray:-"], timeout=5
+        ["import", "-window", window, "-gravity", "Center", "-crop", "560x500+0+0",
+         "+repage", "-resize", "80x60!", "-depth", "8", "gray:-"], timeout=5
     )
 
 
@@ -36,10 +39,17 @@ def main(app, fixture):
         try:
             window = wait_for_window(process, r"^ADI - Song\.v1$")
             subprocess.run(["xdotool", "windowfocus", "--sync", window], check=True, timeout=2)
-            before = window_image(window)
+            # X can map a blank window before ADI paints. Its first paint is not a chooser.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and process.poll() is None:
+                before = window_image(window)
+                if max(before) - min(before) > 15:
+                    break
+                time.sleep(0.05)
+            else:
+                raise RuntimeError("the project window did not paint")
             subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+alt+shift+j"], check=True, timeout=2)
             # JUCE presents this chooser inside the project window. Wait for its redraw before pressing Enter.
-            deadline = time.monotonic() + 10
             while time.monotonic() < deadline and process.poll() is None:
                 current = window_image(window)
                 if sum(abs(a - b) > 15 for a, b in zip(before, current)) > len(before) // 20:
