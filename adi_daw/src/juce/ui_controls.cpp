@@ -567,7 +567,34 @@ void frozenTrackBadge(juce::Graphics &g, juce::Rectangle<float> bounds) {
     for (const float angle : {0.f, 60.f, 120.f})
         g.drawLine({polar(centre, radius, angle), polar(centre, radius, angle + 180.f)}, 1.f);
 }
+void automationMark(juce::Graphics &g, juce::Point<int> origin, bool overridden) {
+    const auto [x, y] = origin;
+    // Draw only the rim on override, leaving the control visible through the centre.
+    g.setColour(overridden ? look::textDim : look::ink);
+    for (const int row : {0, 5})
+        g.fillRect(x + 1, y + row, 4, 1);
+    for (const int row : {1, 4}) {
+        g.fillRect(x, y + row, 2, 1);
+        g.fillRect(x + 4, y + row, 2, 1);
+    }
+    g.fillRect(x, y + 2, 1, 2);
+    g.fillRect(x + 5, y + 2, 1, 2);
+    if (overridden) return;
+    g.setColour(juce::Colour(255, 77, 71));
+    g.fillRect(x + 2, y + 1, 2, 4);
+    g.fillRect(x + 1, y + 2, 4, 2);
+}
+juce::Point<int> knobMarkOrigin(juce::Point<float> centre, float outerRadius) noexcept {
+    // Touch the ring at 10:30, including on the larger built-in dials.
+    const float inset = (outerRadius + 3.f) / std::sqrt(2.f) + 3.f;
+    return centre.translated(-inset, -inset).roundToInt();
+}
 float ringWidth(float radius) noexcept { return std::max(2.2f, radius * 0.17f); }
+juce::Point<int> rotaryMarkOrigin(juce::Rectangle<int> slider) noexcept {
+    const auto area = slider.toFloat();
+    const auto radius = std::min(area.getWidth(), area.getHeight()) * .5f - 3.f; // LiveLook::drawRotarySlider
+    return knobMarkOrigin(area.getCentre(), radius + ringWidth(radius) * .5f);
+}
 void ringKnob(juce::Graphics &g, juce::Point<float> c, float r, float value, const KnobLook &k) {
     value = std::clamp(value, 0.f, 1.f);
     const float rw = ringWidth(r), at = kKnobStart + (kKnobEnd - kKnobStart) * value;
@@ -607,11 +634,8 @@ void ringKnob(juce::Graphics &g, juce::Point<float> c, float r, float value, con
     needle.lineTo(polar(c, reach, at));
     g.strokePath(needle, juce::PathStrokeType(std::max(1.4f, r * 0.09f), juce::PathStrokeType::curved,
                                               juce::PathStrokeType::rounded));
-    // An automated knob: a red dot at its upper right.
-    if (k.automated) {
-        g.setColour(look::recordLed);
-        g.fillEllipse(juce::Rectangle<float>(5.2f, 5.2f).withCentre({c.x + r, c.y - r}));
-    }
+    if (k.automated)
+        automationMark(g, knobMarkOrigin(c, r + rw * .5f));
 }
 void valueBox(juce::Graphics &g, juce::Rectangle<float> r, const juce::String &text, std::optional<float> fill,
               float fontSize) {

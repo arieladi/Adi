@@ -5,6 +5,7 @@
 #include "adi/engine/clip_fade.hpp"
 #include "adi/engine/clip_playback.hpp"
 #include "adi/clip_commands.hpp"
+#include "adi/fade_commands.hpp"
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/digest.hpp"
 #include "adi/clip_volume.hpp"
@@ -637,6 +638,84 @@ void takeAuditionWhilePlaying() {
     check(History(*f.store).undo().ok && f.session.refresh(*f.store) &&
               !f.session.auditionedTakeLane(1) && expect(f.session, 8 * block, 0),
           "undo restores the lane without restoring the old audition");
+}
+void existingFadeJoin() {
+    Fixture f(48000, 2, 1200, -1);
+    f.add(1, 0, 600, 0, 1200);
+    f.add(2, 600, 600, 0, 1200);
+    f.store->db().exec("UPDATE media_files SET sample_rate=48000,frames=1200;"
+                       "UPDATE clips SET fade_out_ticks=24024 WHERE id=1;"
+                       "UPDATE clips SET fade_in_ticks=24024,content_offset_ticks=144144 WHERE id=2");
+    f.store.reset();
+    StoreError error{};
+    f.store = Store::open(f.dir.path() / "session.adi", error);
+    if (!f.store) throw std::runtime_error("reopen touching edge fades");
+    f.load(1200);
+    const auto pcm = f.render(1200);
+    bool exact = true;
+    for (std::size_t i = 0; i < 1200; ++i) {
+        const auto distance = i < 600 ? 599 - i : i - 600;
+        const float expected = .5f * static_cast<float>(std::min<std::size_t>(distance, 100)) / 100.f;
+        exact = exact && pcm[i] == expected && pcm[1200 + i] == expected;
+    }
+    check(exact, "SC-196: reopening existing touching fades preserves every sample, including the two zeros");
+}
+void threeClipJoin() {
+    using namespace adi::clip_edit;
+    for (const bool head : {false, true}) {
+        Fixture f(48000, 2, 3600, -1);
+        f.add(1, 0, head ? 3600 : 2400, 0, 3600);
+        auto& db = f.store->db();
+        db.exec("UPDATE media_files SET sample_rate=48000,frames=3600");
+        check(commitPrepared(*f.store, prepareSplit(*f.store, 1, 2, {1, ns(1200)}, 48000)).ok, "cut A and B");
+        if (head)
+            check(commitPrepared(*f.store, prepareSplit(*f.store, 2, 3, {1, ns(2400)}, 48000)).ok, "cut B and C");
+        else
+            f.add(3, 2400, 1200, 0, 3600);
+        const std::array<std::int64_t, 3> ids{1, 2, 3};
+        const auto plan = prepareCrossfade(*f.store, ids, TimePoint{1, ns(480)}, 1, {}, 48000);
+        check(plan.opened.size() == 2 && commitPrepared(*f.store, plan).ok &&
+              db.execAndGet("SELECT out_end_ns-out_begin_ns FROM clip_playback_details WHERE clip_id=2").getInt64() == ns(480) &&
+              db.execAndGet("SELECT in_end_ns-in_begin_ns FROM clip_playback_details WHERE clip_id=3").getInt64() == ns(480),
+              "SC-196: the middle clip and its neighbour both fade for the full second overlap");
+        f.load(3600);
+        const auto pcm = f.render(3600);
+        // Same bound as steadyToneJoin: one ramp step on a 480-frame fade.
+        check(std::all_of(pcm.begin(), pcm.end(), [](float sample) { return std::abs(sample - .5f) < .0011f; }),
+              "SC-196: no doubled samples at the second join, even with no head audio");
+    }
+}
+void steadyToneJoin() {
+    using namespace adi::clip_edit;
+    Fixture f(48000, 2, 2400, 440);
+    f.add(1, 0, 2400, 0, 2400);
+    f.store->db().exec("UPDATE media_files SET sample_rate=48000,frames=2400");
+    check(commitPrepared(*f.store, prepareSplit(*f.store, 1, 2, {1, ns(1200)}, 48000)).ok,
+          "cut a steady tone in two");
+    const auto before = digestProject(*f.store).text;
+    const std::array<std::int64_t, 2> pair{1, 2};
+    const auto join = prepareCrossfade(*f.store, pair, TimePoint{1, ns(480)});
+    const auto made = commitPrepared(*f.store, join);
+    check(made.ok, "SC-196: a touching cut with audio on both sides accepts Create Crossfade");
+    if (!made.ok) return;
+    f.load(2400);
+    const auto pcm = f.render(2400);
+    bool steady = true;
+    for (std::size_t i = 0; i < 2400; ++i)
+        steady = steady && std::abs(pcm[i] - f.media[2 * i]) < .0011f;
+    check(steady, "SC-196: the crossfaded tone stays within 0.22 percent of peak through the join");
+    check(f.store->db().execAndGet("SELECT length_ns FROM clips WHERE id=1").getInt64() == ns(1440) &&
+          f.store->db().execAndGet("SELECT pos_ns FROM clips WHERE id=2").getInt64() == ns(960),
+          "both clips extend equally with the sound anchored");
+    check(History(*f.store).undo().ok && digestProject(*f.store).text == before,
+          "one Undo restores both edges and both fades exactly");
+    f.store->db().exec("UPDATE audio_clips SET src_len_frames=1296 WHERE clip_id=1");
+    const auto limited = prepareCrossfade(*f.store, pair, {}, 3, CrossfadeRange{288288, 576576});
+    check(commitPrepared(*f.store, limited).ok &&
+          f.store->db().execAndGet("SELECT length_ns FROM clips WHERE id=1").getInt64() == ns(1296) &&
+          f.store->db().execAndGet("SELECT pos_ns FROM clips WHERE id=2").getInt64() == ns(1200) &&
+          f.store->db().execAndGet("SELECT fade_out_curve FROM clips WHERE id=1").getInt() == 3,
+          "a one-sided drag stops at the last source sample and respects Equal Power");
 }
 void properties() {
     Fixture f;f.add(1,0,500,10,1000);f.add(2,0,500,10,1000);f.add(3,0,500,10,1000);
@@ -2548,6 +2627,9 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="reverse"){reversedSource();reverseSelectedRange();reverseSelectedRepeats();}
         if(only=="all" || only=="monitor-input")liveInputMonitoring();
         if(only=="all" || only=="take-lanes"){takeLanePlayback();takeAuditionWhilePlaying();}
+        if(only=="all" || only=="join") existingFadeJoin();
+        if(only=="all" || only=="join") threeClipJoin();
+        if(only=="all" || only=="tone") steadyToneJoin();
         if(only=="all" || only=="properties"){properties();legacyUnwarpedLoopPastSource();legacyUnwarpedLoopRetainsEnd();}
         if(only=="all" || only=="volume-envelope"){
             volumeEnvelopePlayback();croppedVolumeEnvelopePlayback();warpedVolumeEnvelopePlayback();

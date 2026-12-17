@@ -17,6 +17,7 @@
 #include "adi/engine/session.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -28,6 +29,8 @@ namespace adi::ui {
 struct LoadingMarker {
     std::string project;   ///< the project file, UTF-8
     std::string format, uid, name;
+    std::string step, detail;
+    [[nodiscard]] std::string notice() const;
 };
 
 /// The marker file. Each write replaces the file whole; a crash mid-write
@@ -36,6 +39,13 @@ struct LoadingMarker {
 class LoadingGuard {
   public:
     explicit LoadingGuard(std::filesystem::path file) : file_(std::move(file)) {}
+    // SC-674: the same marker spans startup. Only a plug-in load arms project recovery.
+    [[nodiscard]] std::string beginStartup();
+    void step(std::string stage, std::string detail = {}, bool scanRunning = false);
+    void progress(std::string detail);
+    void started(bool cancelled = false);
+    [[nodiscard]] bool starting() const noexcept { return !startup_.step.empty(); }
+    std::function<void(const std::string &)> log;
     /// The project's plug-ins are about to load.
     void arm(const std::filesystem::path &project);
     /// One plug-in's load begins; `ended` once it has returned, loaded or not.
@@ -54,6 +64,7 @@ class LoadingGuard {
     void write() const;
     std::filesystem::path file_;
     LoadingMarker marker_;
+    LoadingMarker startup_; // keeps an earlier project's hold-off while this launch runs
     bool armed_ = false;
 };
 

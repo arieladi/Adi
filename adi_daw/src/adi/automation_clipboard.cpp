@@ -75,24 +75,11 @@ std::int64_t sampleAt(const TimeMap& time,int base,std::int64_t position,double 
     if(!std::isfinite(value) || value<0 || value>0x1p50)throw std::runtime_error("automation clipboard time exceeds sample precision");
     return static_cast<std::int64_t>(std::llround(value));
 }
-Payload copyLane(SQLite::Database& db,const Payload& lane,const TimeMap& time,
-                 std::int64_t begin,std::int64_t end,double rate,bool includeEmpty) {
-    const auto laneId=detail::signedInteger(lane.at("id"));
-    const auto base=static_cast<int>(detail::signedInteger(lane.at("time_base")));
-    if(base!=0 && base!=1)throw std::runtime_error("automation clipboard has an unknown clock");
-    if(!includeEmpty && end<=begin)return {};
-    std::optional<Payload> row;Envelope original;
-    SQLite::Statement data(db,"SELECT id FROM automation_data WHERE lane_id=? AND clip_id IS NULL");data.bind(1,laneId);
-    if(data.executeStep()) {
-        row=*detail::captureRow(db,"automation_data","id",data.getColumn(0).getInt64());original=decode(*row,base);
-        SQLite::Statement ranges(db,"SELECT id FROM automation_segment_ranges WHERE data_id=? ORDER BY record_index");ranges.bind(1,data.getColumn(0).getInt64());
-        while(ranges.executeStep())addRange(original,*detail::captureRow(db,"automation_segment_ranges","id",ranges.getColumn(0).getInt64()));
-    } else {
-        original.header.fourcc=static_cast<std::uint32_t>(FourCC::Automation);original.header.version=1;
-        original.header.rec_size=sizeof(AutomationPoint);original.header.flags=StreamFlags::SortedByTime|(base==1?StreamFlags::TimeIsNanos:0);
-    }
+Envelope cutEnvelope(SQLite::Database& db, const Payload& lane, const TimeMap& time,
+                     std::int64_t begin, std::int64_t end, double rate, const Envelope& original,
+                     const Payload& dataId) {
+    const int base = lane.at("time_base").get<int>();
     const auto& points=original.points;
-    if(!includeEmpty && points.empty())return {};
     Envelope copied;copied.header=original.header;copied.trailer=original.trailer;
     auto fraction=[&](std::size_t index,std::int64_t position) {
         const auto first=sampleAt(time,base,points[index].time,rate),last=sampleAt(time,base,points[index+1].time,rate),at=sampleAt(time,base,position,rate);
@@ -118,7 +105,7 @@ Payload copyLane(SQLite::Database& db,const Payload& lane,const TimeMap& time,
         const auto hi=originalEnd==points[*source+1].time?slice.end:slice.begin+(slice.end-slice.begin)*fraction(*source,originalEnd);
         if(old==original.ranges.end() && points[*source].curve<=1)return;
         if(!std::isfinite(lo) || !std::isfinite(hi) || lo>=hi)throw std::runtime_error("time clipboard boundary is below curve progress precision");
-        auto range=old==original.ranges.end()?defaultRow(db,"automation_segment_ranges",{{"id",1},{"data_id",row->at("id")},{"record_index",0},{"progress_begin",lo},{"progress_end",hi},{"source_first",slice.sourceFirst},{"source_last",slice.sourceLast}}):old->second;
+        auto range=old==original.ranges.end()?defaultRow(db,"automation_segment_ranges",{{"id",1},{"data_id",dataId},{"record_index",0},{"progress_begin",lo},{"progress_end",hi},{"source_first",slice.sourceFirst},{"source_last",slice.sourceLast}}):old->second;
         range["record_index"]=static_cast<std::int64_t>(index);range["progress_begin"]=lo;range["progress_end"]=hi;copied.ranges[index]=std::move(range);
     };
     const auto first=static_cast<std::size_t>(std::lower_bound(points.begin(),points.end(),begin,[](const auto& point,auto at){return point.time<at;})-points.begin());
@@ -134,6 +121,26 @@ Payload copyLane(SQLite::Database& db,const Payload& lane,const TimeMap& time,
         append(point,index,points[index].time,index+1<points.size()?std::min(end,points[index+1].time):end);
     }
     AutomationPoint last{};last.time=end-begin;last.value=value(end,true);last.curve=0;copied.points.push_back(last);
+    return copied;
+}
+Payload copyLane(SQLite::Database& db,const Payload& lane,const TimeMap& time,
+                 std::int64_t begin,std::int64_t end,double rate,bool includeEmpty) {
+    const auto laneId=detail::signedInteger(lane.at("id"));
+    const auto base=static_cast<int>(detail::signedInteger(lane.at("time_base")));
+    if(base!=0 && base!=1)throw std::runtime_error("automation clipboard has an unknown clock");
+    if(!includeEmpty && end<=begin)return {};
+    std::optional<Payload> row;Envelope original;
+    SQLite::Statement data(db,"SELECT id FROM automation_data WHERE lane_id=? AND clip_id IS NULL");data.bind(1,laneId);
+    if(data.executeStep()) {
+        row=*detail::captureRow(db,"automation_data","id",data.getColumn(0).getInt64());original=decode(*row,base);
+        SQLite::Statement ranges(db,"SELECT id FROM automation_segment_ranges WHERE data_id=? ORDER BY record_index");ranges.bind(1,data.getColumn(0).getInt64());
+        while(ranges.executeStep())addRange(original,*detail::captureRow(db,"automation_segment_ranges","id",ranges.getColumn(0).getInt64()));
+    } else {
+        original.header.fourcc=static_cast<std::uint32_t>(FourCC::Automation);original.header.version=1;
+        original.header.rec_size=sizeof(AutomationPoint);original.header.flags=StreamFlags::SortedByTime|(base==1?StreamFlags::TimeIsNanos:0);
+    }
+    if(!includeEmpty && original.points.empty())return {};
+    const auto copied = cutEnvelope(db,lane,time,begin,end,rate,original,row ? row->at("id") : Payload{});
     Payload ranges=Payload::array();for(const auto& [index,range]:copied.ranges){(void)index;ranges.push_back(range);}
     return {{"lane",lane},{"row",row.value_or(Payload{})},{"data",encoded(copied)},{"ranges",std::move(ranges)}};
 }
@@ -291,6 +298,62 @@ bool placeLane(Store& store,RowEdits& rows,clip_edit::CopyIds& ids,const TimeMap
     return true;
 }
 } // namespace
+
+void stageClipAutomation(Store& store, RowEdits& rows, clip_edit::CopyIds& ids, const TimeMap& time,
+                         const TimeMap& sourceTime, const Payload& children, ClipEnvelopeRun run, double rate) {
+    const auto owners = trackOwners(store.db(), run.track);
+    for (const auto& data : children.at("automation_data")) {
+        const auto laneId = detail::signedInteger(data.at("lane_id"));
+        const auto lane = detail::captureRow(store.db(), "automation_lanes", "id", laneId);
+        if (!lane || std::ranges::none_of(owners, [&](const auto& owner) {
+                return lane->at("owner_kind") == owner.kind && lane->at("owner_id") == owner.id;
+            })) throw std::runtime_error("Session envelope does not belong to the performed track");
+        const int base = lane->at("time_base").get<int>();
+        auto original = decode(data, base);
+        for (auto range : children.at("automation_segment_ranges")) {
+            if (range.at("data_id") != data.at("id")) continue;
+            range["clip_id"] = nullptr;
+            addRange(original, std::move(range));
+        }
+        if (original.points.empty()) continue;
+        const auto native = [base](const TimeMap& clock, std::int64_t tick) {
+            return base == 0 ? tick : clock.nanos(tick);
+        };
+        // Cut each played pass in the clip clock. Keep both values at a wrap,
+        // then splice once so the outside guards belong to the whole run.
+        std::vector<automation::NativeSpliceKnot> incoming;
+        auto phase = run.sourceTick;
+        for (auto at = run.begin; at < run.end;) {
+            auto count = run.end - at;
+            if (run.loopEnd > 0) count = std::min(count, run.loopEnd - phase);
+            if (count <= 0) throw std::runtime_error("invalid Session envelope loop phase");
+            const auto from = native(sourceTime, phase), to = native(sourceTime, addTime(phase, count));
+            const auto begin = native(time, at), end = native(time, at + count);
+            if (to <= from || sampleAt(time, base, end, rate) <= sampleAt(time, base, begin, rate))
+                throw std::runtime_error("Session envelope pass is shorter than one sample");
+            const auto cut = cutEnvelope(store.db(), *lane, sourceTime, from, to, rate, original, data.at("id"));
+            if (cut.points.size() > automation::kSplicePointBudget - incoming.size())
+                throw std::runtime_error("Session envelope exceeds the automation splice budget");
+            for (std::size_t i = 0; i < cut.points.size(); ++i) {
+                auto point = cut.points[i];
+                if (base == 1 && i + 1 < cut.points.size()) {
+                    // Follow the played beat offset across scene tempo changes.
+                    // Keep sub-tick nanoseconds when the clocks agree.
+                    const auto ticks = sourceTime.ticks(addTime(from, point.time)) - phase;
+                    const auto elapsed = time.duration(at, ticks);
+                    if (elapsed != sourceTime.duration(phase, ticks)) point.time = elapsed;
+                }
+                point.time = i + 1 == cut.points.size() ? end : std::min(end, addTime(begin, point.time));
+                const auto slice = cut.ranges.contains(i) ? std::optional{sliceAt(cut, i)} : std::nullopt;
+                incoming.push_back({point, slice});
+            }
+            at += count;
+            phase = run.loopBegin;
+        }
+        automation::stageEnvelopeSplice(store, rows, ids, time, laneId, native(time, run.begin),
+                                         native(time, run.end), incoming, rate);
+    }
+}
 
 namespace {
 struct RangeRead {

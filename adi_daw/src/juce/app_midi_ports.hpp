@@ -44,7 +44,9 @@ class MidiPortHost final : private juce::ump::EndpointsListener {
     // Track switch for a new input. Without a writer the record is only read.
     using Writer = std::function<bool(const settings::Value &)>;
     using NewInputTrack = std::function<bool()>;
-    explicit MidiPortHost(std::function<settings::Value()> ports, Writer write = {}, NewInputTrack newInputTrack = {});
+    using Opening = std::function<void(const std::string &)>;
+    explicit MidiPortHost(std::function<settings::Value()> ports, Writer write = {}, NewInputTrack newInputTrack = {},
+                          Opening opening = {});
     struct Port;
     struct OutputConnection {
         std::function<bool(std::uint32_t)> send;
@@ -54,7 +56,7 @@ class MidiPortHost final : private juce::ump::EndpointsListener {
     // For tests: a host over a fixed list of ports, their switches read from the record as the system's
     // are; it opens nothing and follows no hot-plug.
     MidiPortHost(std::function<settings::Value()> ports, std::vector<Port> fixed, Writer write = {},
-                 NewInputTrack newInputTrack = {}, OpenOutput openOutput = {});
+                 NewInputTrack newInputTrack = {}, OpenOutput openOutput = {}, Opening opening = {});
     ~MidiPortHost() override;
     MidiPortHost(const MidiPortHost &) = delete;
     MidiPortHost &operator=(const MidiPortHost &) = delete;
@@ -94,6 +96,7 @@ class MidiPortHost final : private juce::ump::EndpointsListener {
   private:
     struct Input;
     struct Output;
+    Opening opening_;
     bool refreshOutputs(std::vector<Port>&, const OpenOutput&);
     void runOutput(std::stop_token);
     void endpointsChanged() override;
