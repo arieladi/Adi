@@ -410,6 +410,30 @@ void storedStatesHoldOnlyTheirOwnPluginStates() {
               "SC-171: use exact headroom with a protected Redo line");
     }
     {
+        Project p;
+        device(p);
+        History h(*p.store);
+        for (int preset = 0; preset < 15; ++preset)
+            changePreset(p, preset, 10000);
+        require(h.undo().ok, "SC-170: keep the first line of presets");
+        p.name("Second");
+        require(h.undo().ok, "SC-170: keep a second branch");
+        p.name("Third");
+        const auto before = steps(p);
+        const auto cap = h.setUndoRetentionPolicy(bytesCap);
+        require(cap.ok && cap.retention.protectedOverBudget() && !cap.retention.byteLimit() &&
+                    !cap.retention.stepLimit(), "SC-170: only the protected states exceed 100 kB");
+        check(cap.protectedHistory && steps(p) == before,
+              "SC-170: report protected plug-in states without pruning the current line");
+        for (const bool deferred : {false, true}) {
+            p.store->deferHistoryCompaction(deferred);
+            const auto edit = p.commit("project.setName", {{"name", deferred ? "Deferred" : "Immediate"}});
+            check(!edit.retentionWarning.empty() && !p.store->historyCompactionDue(),
+                  "SC-170: the edit warns about protected states without scheduling pruning");
+        }
+        check(steps(p) == before + 2, "SC-170: protected-only byte excess keeps both new steps");
+    }
+    {
         // (c) After a compaction of plug-in states, edits within the headroom are deferred again.
         Project p;
         device(p);

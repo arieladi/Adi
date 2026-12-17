@@ -22285,6 +22285,11 @@ void undoHistoryBudgetChoices() {
     check(removed == std::vector<std::int64_t>{83} && !panel.dropBranchButton.isVisible() &&
               !panel.allowGrowthButton.isVisible(),
           "ADR-0269 d12: removing a snapshot refreshes the budget and hides choices when it is within the cap");
+    timeline.retention.protectedBytes = timeline.retention.maxBytes + 1;
+    panel.refresh();
+    check(panel.allowGrowthButton.isVisible() && panel.retentionSummary().contains("Byte limit exceeded by protected history") &&
+              !panel.retentionSummary().contains("Limits "),
+          "SC-170: the panel explains a protected-only byte overage beside Allow Growth");
     timeline.retention.bytes = timeline.retention.protectedBytes = timeline.retention.maxBytes + 1;
     panel.refresh();
     check(panel.dropBranchButton.isVisible() && panel.allowGrowthButton.getButtonText() == "Allow Growth" &&

@@ -325,6 +325,7 @@ UndoCompactionResult tryCompactUndo(Store& store) {
             const auto usage = undoRetentionStatus(db, base);
             if (usage.transactions <= headroom.maxTransactions && usage.bytes <= headroom.maxBytes) {
                 result.ok = true;
+                result.protectedHistory = usage.protectedOverBudget();
                 if (usage.stepLimit() || usage.byteLimit()) store.setHistoryCompactionDue(true);
             }
         }

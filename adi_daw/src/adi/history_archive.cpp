@@ -364,10 +364,10 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
         result.retention = usage;
         result.transactions = usage.transactions;
         result.bytes = usage.bytes;
-        result.protectedHistory = usage.stepLimit() || usage.byteLimit();
+        result.protectedHistory = usage.stepLimit() || usage.byteLimit() || usage.protectedOverBudget();
     };
     setUsage(budgetUsage(policy, rows, protectedTxns, content));
-    if (!result.protectedHistory) {
+    if (!result.retention.stepLimit() && !result.retention.byteLimit()) {
         result.ok = true;
         return result;
     }
