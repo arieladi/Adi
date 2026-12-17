@@ -870,6 +870,8 @@ add_test(NAME adi_replay_tests COMMAND adi_replay_tests)
 
 add_executable(adi_track_recording_tests tests/test_track_recording.cpp)
 target_link_libraries(adi_track_recording_tests PRIVATE adi_core adi_warnings)
+target_compile_definitions(adi_track_recording_tests PRIVATE
+    ADI_RECORD_QUANTIZE_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-record-quantize-1.32.sql")
 add_test(NAME adi_track_recording_tests COMMAND adi_track_recording_tests)
 
 add_executable(adi_catalog_tests tests/test_catalog.cpp)
@@ -2489,6 +2491,10 @@ add_test(NAME adi_warp_actions_tests COMMAND adi_warp_actions_tests)
 add_executable(adi_warp_playback_tests tests/test_warp_playback.cpp)
 target_link_libraries(adi_warp_playback_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_warp_playback_tests COMMAND adi_warp_playback_tests)
+
+add_executable(adi_pitch_rates_tests tests/test_pitch_rates.cpp)
+target_link_libraries(adi_pitch_rates_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_pitch_rates_tests COMMAND adi_pitch_rates_tests)
 
 foreach(suite streaming_warp_playback streaming_warp_rates realtime_warp_r3 realtime_warp_alignment warp_launch)
     add_executable(adi_${suite}_tests tests/test_${suite}.cpp)

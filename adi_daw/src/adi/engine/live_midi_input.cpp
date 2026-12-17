@@ -3,6 +3,7 @@
 #include "adi/blob.hpp"
 #include "adi/controller_data.hpp"
 #include "adi/engine/midi_input_capture.hpp"
+#include "adi/engine/midi_clips.hpp"
 #include "adi/engine/transport.hpp"
 
 #include <algorithm>
@@ -291,12 +292,19 @@ void LiveMidiInput::render(const GraphHost::RenderBlock& block, const AudioIo& i
             event.frame = eventFrame(item);
             if (capture) capture->record(item.sample, item.inputSample, event, item.port);
             for (const auto& history : histories)
-                if (history->filter.matches(item.port, event.channel))
+                if (history->filter.matches(item.port, event.channel)) {
                     history->memory.push(event, io.streamTimeSamples + event.frame);
+                    if (history->meter) history->meter->observe(event);
+                }
         }
     }
     if (capture) capture->seed(end, std::span(held_).first(heldCount_));
-    for (const auto& history : histories) history->memory.advance(end);
+    for (const auto& history : histories) {
+        history->memory.advance(end);
+        if (history->meter)
+            history->meter->held = std::any_of(held_.begin(), held_.begin() + static_cast<std::ptrdiff_t>(heldCount_),
+                [&](const MidiHeldNote& note) { return history->filter.matches(note.port, note.on.channel); });
+    }
     if (changesHistory) historyRevision_.fetch_add(1);
     // Only monitoring is gated. Recording above sees the original input regardless of the track's Monitor switch.
     for (const auto& route : routes) {

@@ -2,7 +2,9 @@
 #include "ui_settings.hpp"
 #include "ui_controls.hpp"
 #include "ui_look.hpp"
+#include "adi/store.hpp"
 #include "adi/ui/library_folder_settings.hpp"
+#include "adi/ui/recording_edits.hpp"
 #include "adi/ui/settings_availability.hpp"
 #include <cmath>
 namespace adi::ui {
@@ -40,7 +42,20 @@ juce::String text(const Value &v) {
 bool legacyThemeChoice(const settings::Setting &setting, const Value &choice) {
     return setting.key == "lookfeel.theme" && choice == "os";
 }
+// SC-562 (ADR-0286 d3): Record Quantize in the Rec-Q menu's words. While 1.32 is staged no song can store
+// triplets, so the four triplet choices are not offered, as in the menu, and a stored one reads as its
+// straight base, the default a new track takes (d7).
+const RecordQuantizeEntry *recordQuantizeEntry(const settings::Setting &setting, const Value &choice) {
+    return setting.key == "record.quantize" && choice.is_string() ? findRecordQuantizeEntry(choice.get<std::string>())
+                                                                  : nullptr;
+}
+bool stagedTripletChoice(const settings::Setting &setting, const Value &choice) {
+    const auto *entry = recordQuantizeEntry(setting, choice);
+    return kUserVersion < kRecordQuantizeSchemaUserVersion && entry && !entry->triplets.empty();
+}
 juce::String choiceLabel(const settings::Setting &setting, const Value &choice) {
+    if (const auto *entry = recordQuantizeEntry(setting, choice))
+        return juce::String(entry->words.data(), entry->words.size());
     const auto name = text(choice);
     if (setting.key == "record.bitDepth")
         return name + (choice == 32 ? "-bit float" : "-bit PCM");
@@ -93,7 +108,7 @@ SettingRow::SettingRow(SettingsPanel &panel, const settings::Setting &s)
     case Type::Choice: {
         auto chooser = std::make_unique<juce::ComboBox>();
         for (std::size_t i = 0; i < s.choices.size(); ++i)
-            if (const auto &choice = s.choices[i]; !legacyThemeChoice(s, choice))
+            if (const auto &choice = s.choices[i]; !legacyThemeChoice(s, choice) && !stagedTripletChoice(s, choice))
                 chooser->addItem(choiceLabel(s, choice), static_cast<int>(i) + 1);
         auto *raw = chooser.get();
         chooser->onChange = [this, raw] {
@@ -195,12 +210,20 @@ void SettingRow::refresh() {
         button->setToggleState(on, juce::dontSendNotification);
         button->setButtonText(on ? "On" : "Off");
     } else if (auto *chooser = dynamic_cast<juce::ComboBox *>(control.get())) {
-        const auto &choice = legacyThemeChoice(setting, value) ? setting.defaultValue : value;
+        auto choice = legacyThemeChoice(setting, value) ? setting.defaultValue : value;
+        const bool mapped = stagedTripletChoice(setting, choice);
+        if (mapped)
+            choice = std::string(recordQuantizeEntry(setting, choice)->grid);
         int id = 0;
         for (std::size_t i = 0; i < setting.choices.size(); ++i)
             if (setting.choices[i] == choice)
                 id = static_cast<int>(i) + 1;
-        chooser->setSelectedId(id, juce::dontSendNotification);
+        // A mapped triplet shows its base's words with no item selected, so picking that base still stores it.
+        chooser->setSelectedId(mapped ? 0 : id, juce::dontSendNotification);
+        if (mapped)
+            for (auto *child : chooser->getChildren())
+                if (auto *shown = dynamic_cast<juce::Label *>(child))
+                    shown->setText(chooser->getItemText(chooser->indexOfItemId(id)), juce::dontSendNotification);
     } else if (auto *box = dynamic_cast<juce::Slider *>(control.get())) {
         if (value.is_number())
             box->setValue(value.get<double>(), juce::dontSendNotification);

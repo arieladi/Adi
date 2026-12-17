@@ -10,6 +10,7 @@
 #include "adi/gesture_navigation_detail.hpp"
 #include "adi/applied_batches_detail.hpp"
 #include "adi/track_recording.hpp"
+#include "adi/track_colours.hpp"
 
 #include "adi/schema_sql.hpp"  // generated from docs/format/schema.sql
 #include "adi/schema_trigger.hpp"
@@ -574,6 +575,8 @@ const std::vector<MigrationStep>& migrationSteps() {
         if constexpr (kUserVersion >= kTrackRoutingSchemaUserVersion)
             released.push_back({kTrackRoutingSchemaUserVersion % 1000,
                 {"track_inputs", "track_inputs_source", "track_outputs"}});
+        if constexpr (kUserVersion >= kRecordQuantizeSchemaUserVersion)
+            released.push_back({kRecordQuantizeSchemaUserVersion % 1000, {"track_record_quantize_triplets"}});
         return released;
     }();
     return steps;
@@ -834,11 +837,21 @@ std::unique_ptr<Store> Store::createNewProject(const std::filesystem::path& path
         // supplies its own tracks, devices and routing when opened.
         // Store each colour so inserting or grouping a track does not recolour the rest.
         // The numbered names display as 1 MIDI … 4 Audio and follow later track order.
+        const int seed = store->db().execAndGet("SELECT abs(random() % 136)").getInt();
+        SQLite::Statement colours(store->db(),
+            "INSERT INTO adi_meta(key,value) VALUES('track_colour_seed',?),('track_colour_sources',4),('track_colour_returns',0)");
+        colours.bind(1, seed);
+        colours.exec();
         SQLite::Statement seedTracks(store->db(),
             "INSERT INTO tracks(id,kind,name,index_in_parent,monitor_mode,color) VALUES"
-            "(1,'master','Main',4,0,6),(2,'midi','# MIDI',0,2,0),(3,'midi','# MIDI',1,2,1),"
-            "(4,'audio','# Audio',2,:audioMonitor,2),(5,'audio','# Audio',3,:audioMonitor,3)");
-        seedTracks.bind(1, kNewAudioTrackMonitorMode);
+            "(1,'master','Main',4,0,?),(2,'midi','# MIDI',0,2,?),(3,'midi','# MIDI',1,2,?),"
+            "(4,'audio','# Audio',2,:audioMonitor,?),(5,'audio','# Audio',3,:audioMonitor,?)");
+        seedTracks.bind(1, trackColourAt(seed, -1));
+        seedTracks.bind(2, trackColourAt(seed, 0));
+        seedTracks.bind(3, trackColourAt(seed, 1));
+        seedTracks.bind(4, kNewAudioTrackMonitorMode);
+        seedTracks.bind(5, trackColourAt(seed, 2));
+        seedTracks.bind(6, trackColourAt(seed, 3));
         seedTracks.exec();
         store->db().exec("INSERT INTO mixer_strip(track_id) SELECT id FROM tracks;"
             "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"

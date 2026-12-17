@@ -769,7 +769,13 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
     automationArm.onClick = [this] {
         if (!root_.automationArmed || !root_.armAutomation)
             return;
-        root_.armAutomation(!root_.automationArmed());
+        const bool next = !root_.automationArmed();
+        root_.armAutomation(next);
+        if (root_.automationArmed() == next) {
+            std::string why;
+            if (!root_.commands().setAutomationArmed(next, why))
+                root_.say(why.empty() ? "Automation Arm could not be saved." : why);
+        }
         root_.mark(DirtySet::Transport);
     };
     automationArm.setEnabled(false);

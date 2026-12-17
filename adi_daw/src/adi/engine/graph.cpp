@@ -1144,6 +1144,11 @@ void Graph::prepare(double sampleRate, std::int32_t maxFrames) {
             s.chanPtrs[c] = s.doubles ? nullptr : s.audio.data() + c * fr;
         s.eventStore.assign(static_cast<std::size_t>(eventCapacity_), Event{});
         s.events = EventList(s.eventStore.data(), eventCapacity_);
+        s.producers.clear();
+        if (s.node && s.node->noteOwner_) {
+            s.outputStore.resize(s.eventStore.size());
+            s.output = {EventList(s.outputStore.data(), eventCapacity_), s.node->noteOwner_};
+        }
         s.eventOrigins.assign(static_cast<std::size_t>(eventCapacity_),nullptr);
         // Same capacity as the live list. A deferred event is one that WOULD
         // have been in the list if its delay had been shorter, so the two
@@ -1194,14 +1199,23 @@ void Graph::prepare(double sampleRate, std::int32_t maxFrames) {
         return std::less<Node*>{}(a.first, b.first);
     });
     std::sort(eventNodes_.begin(),eventNodes_.end(),[](const auto& a,const auto& b){return std::less<Node*>{}(a.first,b.first);});
+    afterEffects_.assign(levels_.size(), {});
     for(const auto id:order_) {
         auto& slot=slots_[static_cast<std::size_t>(id)];
         slot.deliversNoteStream=slot.node &&
             (id==output_ || slot.node->eventFlow()==EventFlow::Consume);
         for(const auto input:slot.inputs) {
             const auto& source=slots_[static_cast<std::size_t>(input)];
-            if(source.node && source.node->eventFlow()==EventFlow::Through)
+            if(source.node && source.node->eventFlow()==EventFlow::Through) {
                 slot.pendingSources.insert(slot.pendingSources.end(),source.pendingSources.begin(),source.pendingSources.end());
+                if (source.output.owner) slot.producers.push_back(input);
+                slot.producers.insert(slot.producers.end(), source.producers.begin(), source.producers.end());
+            }
+        }
+        if (!slot.producers.empty()) {
+            std::sort(slot.producers.begin(), slot.producers.end());
+            slot.producers.erase(std::unique(slot.producers.begin(), slot.producers.end()), slot.producers.end());
+            afterEffects_[static_cast<std::size_t>(slot.level)].push_back(id);
         }
         if(slot.node && slot.node->retainsQueuedSourceEvents())slot.pendingSources.push_back(slot.node);
         std::sort(slot.pendingSources.begin(),slot.pendingSources.end(),std::less<Node*>{});
@@ -1629,7 +1643,7 @@ bool Graph::hasPendingNoteOff(std::uint64_t noteId) const noexcept {
     }
     return false;
 }
-void Graph::forwardEvents(std::int32_t frames) noexcept {
+void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bool late) noexcept {
     auto rejected = [&](const Event &e) {
         if (e.type == EventType::Controller)
             acknowledgeController(e, false);
@@ -1646,8 +1660,9 @@ void Graph::forwardEvents(std::int32_t frames) noexcept {
     // TOPOLOGICAL ORDER, which is the whole of the correctness argument: when a
     // slot is reached, every slot feeding it has already received everything it
     // will receive this block, so what it forwards is complete.
-    for (NodeId id : order_) {
+    for (NodeId id : nodes) {
         Slot& s = slots_[static_cast<std::size_t>(id)];
+        if (!late && !s.producers.empty()) continue;
 
         // 1. Anything deferred INTO this slot on an earlier block that is due
         //    now. Compacted in place: no allocation, and order does not matter
@@ -1682,7 +1697,10 @@ void Graph::forwardEvents(std::int32_t frames) noexcept {
         // is not designed yet.
         for (std::size_t k = 0; k < s.inputs.size(); ++k) {
             const Slot& u = slots_[static_cast<std::size_t>(s.inputs[k])];
-            if (u.node == nullptr || u.events.empty()) continue;
+            // An empty output can mean a gate or a delayed attack. Only bypass
+            // and nodes without a note output forward the original notes.
+            const bool generated = u.output.owner && !u.bypassForBlock;
+            if (!u.node || (u.events.empty() && u.output.events.empty())) continue;
             if (u.eventFlowForBlock != EventFlow::Through) continue;   // Consume or Stop
 
             // THE SAME DELAY AS THE AUDIO BESIDE IT. The node's own latency,
@@ -1701,9 +1719,12 @@ void Graph::forwardEvents(std::int32_t frames) noexcept {
                 std::max<std::int64_t>(0, nodeLatency) +
                 (k < s.inDelays.size() ? s.inDelays[k].appliedTarget() : 0);
 
-            for (const Event& e : u.events) {
-                if (!isNoteStream(e.type)) continue;   // addressed: stays put
-                const auto origin=u.eventOrigins[static_cast<std::size_t>(&e-u.events.begin())];
+            const auto forward = [&](Event e, Node* origin) {
+                // A voice started on the dry side also needs its original address when
+                // the effect comes back and begins transposing releases again.
+                if (u.output.owner && u.bypassForBlock && !e.paramId &&
+                    (e.type == EventType::NoteOn || e.type == EventType::NoteOff))
+                    e.paramId = u.output.owner | 0x80000000u;
                 const std::int64_t due = now_ + e.frame + delay;
                 if (due < end) {
                     Event f = e;
@@ -1727,7 +1748,16 @@ void Graph::forwardEvents(std::int32_t frames) noexcept {
                     ++stats_.eventsDropped;
                     rejected(e);
                 }
+            };
+            // Hosted output ports capture notes only. Keep the input controller
+            // and expression stream on the same compensated edge.
+            for (const Event& input : u.events) {
+                if (!isNoteStream(input.type)) continue;
+                if (generated && (input.type == EventType::NoteOn || input.type == EventType::NoteOff)) continue;
+                forward(input, u.eventOrigins[static_cast<std::size_t>(&input - u.events.begin())]);
             }
+            if (generated)
+                for (const Event& output : u.output.events) forward(output, nullptr);
         }
     }
 }
@@ -1852,7 +1882,7 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
     const bool holding = s.node->heldNotes().any();
 
     const bool measuredTail = s.measuredTail && !bypass;
-    const bool inhibited = !bypass && s.node->suspensionInhibited();
+    const bool inhibited = !bypass && (s.output.owner || s.node->suspensionInhibited());
     bool wakeRequested = false;
     if (measuredTail) {
         const auto request = s.node->processWakeRevision();
@@ -2074,6 +2104,11 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
             }
         }
         nio.events = EventSpan{first, count};
+        if (s.output.owner && !bypass) {
+            s.output.offset = nio.blockOffset;
+            s.output.frames = nio.frames;
+            nio.noteOutput = &s.output;
+        }
 
         // Keep the dry line warm even while the device runs. Write at graph
         // precision: a bypassed float-only plug-in must not narrow the dry.
@@ -2307,7 +2342,29 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
             source->emitAtInput(s.events, frames, s.node->wantsDeviceTransport() ? arrival : 0);
         if(!s.events.empty())std::fill_n(s.eventOrigins.data(),s.events.size(),nullptr);
     }
-    forwardEvents(frames);
+    // A surviving consumer owns the releases even if the producer is no longer in this graph.
+    for (auto& s : slots_) {
+        if (!s.node) continue;
+        const bool stopped = io.transport && !io.transport->playing && s.node->notesPlaying_;
+        s.node->notesPlaying_ = io.transport && io.transport->playing;
+        const auto connected = [&](std::uint32_t owner) {
+            return !stopped && std::any_of(s.producers.begin(), s.producers.end(), [&](NodeId id) {
+                const auto& source = slots_[static_cast<std::size_t>(id)];
+                return (source.output.owner | (source.bypassForBlock ? 0x80000000u : 0u)) == owner;
+            });
+        };
+        if (s.node->heldNotes().any()) s.node->heldNotes().releaseMissing(s.events, connected);
+        // Cancel both halves of a delayed note before its onset can escape a retired route.
+        if (s.pendingCount && !s.producers.empty()) {
+            const auto last = std::remove_if(s.pending.begin(), s.pending.begin() + s.pendingCount,
+                [&](const Slot::Pending& p) {
+                    return (p.e.type == EventType::NoteOn || p.e.type == EventType::NoteOff) &&
+                           p.e.paramId && !connected(p.e.paramId);
+                });
+            s.pendingCount = static_cast<std::int32_t>(last - s.pending.begin());
+        }
+    }
+    forwardEvents(frames, order_);
 
     // --- segment boundaries (ADR-0042) -------------------------------------
     //
@@ -2315,9 +2372,7 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
     // frame carrying ten notes across three dimensions is one instant, not
     // thirty, so the bound is 500 splits per second rather than 15,000 --
     // which is what makes ADR-0054's requirement affordable at all.
-    const std::int32_t nsplit = computeSplits(frames);
-
-    stats_.segments += nsplit;
+    std::int32_t nsplit = computeSplits(frames);
 
     // --- ADR-0043: decide suspension once per block, not per segment -------
     //
@@ -2326,7 +2381,19 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
     // cost is that a node wakes at a block boundary rather than at the exact
     // sample its input returns, which is inaudible and much easier to reason
     // about.
-    for(std::size_t level=0;level<levels_.size();++level)runLevel(level,frames,nsplit,io.transport);
+    for (std::size_t level = 0; level < levels_.size(); ++level) {
+        // The preceding level (including its workers) has finished. Route each affected
+        // input once, with ordinary latency compensation, before scheduling its consumer.
+        if (!afterEffects_[level].empty()) {
+            forwardEvents(frames, afterEffects_[level], true);
+            if (std::any_of(afterEffects_[level].begin(), afterEffects_[level].end(), [&](NodeId id) {
+                    return !slots_[static_cast<std::size_t>(id)].events.empty();
+                }))
+                nsplit = computeSplits(frames);
+        }
+        runLevel(level, frames, nsplit, io.transport);
+    }
+    stats_.segments += nsplit;
 
     collectRenderStats(render_);
     for(const auto& state:workerRenders_)collectRenderStats(state);
@@ -2338,10 +2405,10 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
     // Acknowledge only after it actually reaches a note consumer or output.
     for (std::size_t i = 0; i < slots_.size(); ++i) {
         const auto& delivered = slots_[i];
-        if (!delivered.node || (static_cast<NodeId>(i) != output_ &&
-            delivered.eventFlowForBlock != EventFlow::Consume)) continue;
+        const bool destination = static_cast<NodeId>(i) == output_ || delivered.eventFlowForBlock == EventFlow::Consume;
+        if (!delivered.node || (!destination && (!delivered.output.owner || delivered.bypassForBlock))) continue;
         for (const auto &e : delivered.events) {
-            if (e.type == EventType::Controller)
+            if (destination && e.type == EventType::Controller)
                 acknowledgeController(e, true);
             if (e.type == EventType::NoteOff) {
                 // Forwarding through every hop and worker processing have
@@ -2359,6 +2426,9 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
         }
     }
     for (auto& s : slots_) {
+        stats_.eventsDropped += s.output.events.dropped();
+        s.output.events.resetDropped();
+        s.output.events.clear();
         stats_.eventsDropped += s.events.dropped();
         s.events.resetDropped();
         s.events.clear();

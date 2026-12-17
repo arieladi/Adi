@@ -24,6 +24,7 @@
 #include "adi/render/heavy_job.hpp"
 #include "adi/render/host_dispatch.hpp"
 #include "adi/automation_splice_store.hpp"
+#include "adi/automation_lanes.hpp"
 #include "adi/clip_image.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/device_param_ref.hpp"
@@ -98,7 +99,7 @@ struct ProjectDocument::MidiRecording {
         };
         std::optional<engine::Session::MidiRecordMonitor> monitor;
         engine::MidiInputFilter filter;
-        std::int64_t quantizeGrid = 0;
+        RecordQuantizeGrids quantizeGrid;
         struct Pass {
             std::vector<notes::NoteValues> notes;
             std::map<std::pair<std::uint64_t, ExpressionDim>, std::vector<ExpressionPoint>> expression;
@@ -169,19 +170,13 @@ struct ProjectDocument::MidiRecording {
     }
 
     void quantizePass(Track &track, std::int64_t clipStart) const {
-        const auto grid = track.quantizeGrid;
-        if (grid == 0)
+        if (track.quantizeGrid.grid == 0)
             return;
         for (auto &note : track.capture.notes) {
             const auto songStart = clipStart + note.start;
-            const auto before = songStart % grid;
-            if (before == 0)
-                continue;
-            const auto after = grid - before;
-            const bool canMoveBack = before <= songStart - capturedStart;
-            const bool canMoveForward = after <= capturedEnd - songStart - note.duration;
-            if (canMoveBack || canMoveForward)
-                note.start += canMoveBack && (!canMoveForward || before < after) ? -before : after;
+            if (const auto move = recordQuantizeMove(songStart, songStart - capturedStart,
+                                                     capturedEnd - songStart - note.duration, track.quantizeGrid))
+                note.start += *move;
         }
     }
 
@@ -439,8 +434,12 @@ struct ProjectDocument::SaveJob {
     StoreFileSave file;
     mutable std::mutex progressMutex;
     StoreSaveProgress progress;
+    struct RetirementResult {
+        std::string warning;
+        std::function<bool()> remainingCleanup;
+    };
     std::future<StoreFileResult> copy;
-    std::future<std::string> retirement;
+    std::future<RetirementResult> retirement;
 
     SaveJob(std::filesystem::path output, SaveKind operation, bool recording, StoreFileCollision collisionMode,
             const media::FileIdentity *confirmedTarget, bool keepUndo)
@@ -458,6 +457,17 @@ struct ProjectDocument::SaveJob {
             display = progress.phase == StoreSavePhase::relocating ? Phase::relocating : Phase::finishing;
         return {display, progress.pagesCopied, progress.totalPages, switched};
     }
+};
+struct ProjectDocument::UntitledCleanupJob {
+    // Bounded retries with a pause between passes so deferred Untitled cleanup
+    // runs only on a background worker and never spins or hashes on the UI thread.
+    static constexpr int maxAttempts = 8;
+    static constexpr auto retryInterval = std::chrono::milliseconds(250);
+    std::function<bool()> pending;
+    std::future<std::function<bool()>> worker;
+    std::chrono::steady_clock::time_point nextAttempt{};
+    int attempts = 0;
+    bool active() const noexcept { return static_cast<bool>(pending) || worker.valid(); }
 };
 struct ProjectDocument::TrackRenderWork {
     using Result = std::variant<std::string, freeze::FreezeEdit, clip_edit::TrackBounce>;
@@ -608,14 +618,22 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
         return observeNativeAutomation(id,descriptor,kind,before,after,owner);
     });
 }
-void ProjectDocument::AutomationPass::append(std::int64_t sample,double value) {
-    AutomationPoint point{};point.time=sample;point.value=value;
-    point.curve=static_cast<std::uint8_t>(engine::CurveShape::Hold);
+void ProjectDocument::AutomationPass::append(std::int64_t sample,double nextValue) {
+    AutomationPoint point{};point.time=sample;point.value=nextValue;
+    point.curve=static_cast<std::uint8_t>(stepped ? engine::CurveShape::Hold : engine::CurveShape::Linear);
     auto &span=spans.back();
     if(!span.empty() && span.back().time==sample)span.back()=point;
     else span.push_back(point);
 }
-void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock &clock) {
+void ProjectDocument::AutomationPass::hold(std::int64_t sample,double held) {
+    auto &span=spans.back();
+    if(span.empty() || sample<=span.back().time)return;
+    if(span.size()>=2 && span[span.size()-2].value==held && span.back().value==held)
+        span.back().time=sample;
+    else
+        append(sample,held);
+}
+void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock &clock,bool fromTick) {
     if(spans.empty() || !last.playing)return;
     const double held=spans.back().back().value;
     if(clock.revision!=last.revision || !clock.playing) {
@@ -624,6 +642,7 @@ void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock
             spans.emplace_back();
             append(clock.sample,held);
         }
+        movedSinceTick=false;
     } else if(clock.loopEnd>clock.loopBegin &&
               clock.streamedFrames-last.streamedFrames>clock.sample-last.sample) {
         append(clock.loopEnd,held);
@@ -635,21 +654,38 @@ void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock
         }
         spans.emplace_back();
         append(clock.loopBegin,held);
+        movedSinceTick=false;
+    } else if(fromTick && clock.sample>last.sample) {
+        if(!stepped && !movedSinceTick)
+            hold(clock.sample,held);
+        movedSinceTick=false;
     }
     last=clock;
 }
-void ProjectDocument::AutomationPass::value(const engine::Session::DriverClock &clock,double value) {
-    advance(clock);
+void ProjectDocument::AutomationPass::value(const engine::Session::DriverClock &clock,double nextValue) {
+    advance(clock,false);
     if(!clock.playing)return;
     if(spans.empty() || !last.playing)spans.emplace_back();
-    if(!spans.back().empty() && spans.back().back().value!=value)touched=true;
-    if(spans.back().empty() && target.defaultValue!=value)touched=true;
-    append(clock.sample,value);
+    auto &span=spans.back();
+    const bool changed=span.empty() || span.back().value!=nextValue;
+    if(!stepped && span.size()>=2 && span[span.size()-2].value==span.back().value &&
+       span.back().time==clock.sample && span.back().value!=nextValue) {
+        if(span.back().time-1>span[span.size()-2].time)span.back().time=clock.sample-1;
+        else span.pop_back();
+    }
+    if(!span.empty() && span.back().value!=nextValue)touched=true;
+    if(span.empty() && target.defaultValue!=nextValue)touched=true;
+    if(!stepped && !span.empty() && span.back().value==nextValue)hold(clock.sample,nextValue);
+    else append(clock.sample,nextValue);
+    if(changed)movedSinceTick=true;
     last=clock;
 }
 void ProjectDocument::AutomationPass::close(const engine::Session::DriverClock &clock) {
-    advance(clock);
-    if(!spans.empty() && last.playing)append(last.sample,spans.back().back().value);
+    advance(clock,false);
+    if(!spans.empty() && last.playing) {
+        if(!stepped)hold(last.sample,spans.back().back().value);
+        else append(last.sample,spans.back().back().value);
+    }
 }
 
 namespace {
@@ -700,13 +736,40 @@ ProjectDocument::~ProjectDocument() {
     for (const auto& item : limiterReductionSources_)
         if (const auto mailbox = item.second.mailbox.lock()) mailbox->revokeObservers();
     analysis_->shutdown();
+    // Hand any deferred Untitled cleanup back to Store so Store::~Store() runs it
+    // after waveforms_ and session_ have destroyed and closed every old file handle
+    // (required on Windows when a retired graph still holds the old take open).
+    std::function<bool()> pendingCleanup;
+    if (saveJob_ && saveJob_->phase == SaveProgress::Phase::finishing && saveJob_->retirement.valid()) {
+        try {
+            auto retired = saveJob_->retirement.get();
+            if (saveJob_->kind == SaveKind::firstSave && saveJob_->readersSwitched && retired.remainingCleanup)
+                pendingCleanup = std::move(retired.remainingCleanup);
+        } catch (...) {}
+    }
+    if (untitledCleanup_) {
+        std::function<bool()> deferred;
+        if (untitledCleanup_->worker.valid()) {
+            try {
+                deferred = untitledCleanup_->worker.get();
+            } catch (...) {}
+        } else {
+            deferred = std::move(untitledCleanup_->pending);
+        }
+        untitledCleanup_.reset();
+        if (deferred)
+            pendingCleanup = std::move(deferred);
+    }
+    if (pendingCleanup && store_)
+        store_->restoreUntitledCleanup(std::move(pendingCleanup));
 }
 std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::path &path,
                                                        bool create, engine::DeviceLoader loader,
                                                        std::string &error, const RecordingDefaults *defaults,
-                                                       const std::filesystem::path &templatePath) {
+                                                       const std::filesystem::path &templatePath,
+                                                       bool initialAutomationArmed) {
     try {
-        auto job = startOpen(path, create, std::move(loader), defaults, templatePath);
+        auto job = startOpen(path, create, std::move(loader), defaults, templatePath, initialAutomationArmed);
         while (job->phase() != OpenJob::Phase::ready && job->phase() != OpenJob::Phase::failed)
             job->advance();
         error = job->error();
@@ -718,8 +781,10 @@ std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::pa
 }
 
 ProjectDocument::OpenJob::OpenJob(std::filesystem::path path, bool create, engine::DeviceLoader loader,
-                                 const RecordingDefaults *defaults, std::filesystem::path templatePath)
-    : path_(std::move(path)), templatePath_(std::move(templatePath)), create_(create), loader_(std::move(loader)) {
+                                 const RecordingDefaults *defaults, std::filesystem::path templatePath,
+                                 bool initialAutomationArmed)
+    : path_(std::move(path)), templatePath_(std::move(templatePath)), create_(create),
+      automationArmed_(initialAutomationArmed), loader_(std::move(loader)) {
     if (defaults) defaults_ = *defaults;
 }
 
@@ -728,8 +793,10 @@ ProjectDocument::OpenJob::~OpenJob() = default;
 std::unique_ptr<ProjectDocument::OpenJob> ProjectDocument::startOpen(const std::filesystem::path &path,
                                                                     bool create, engine::DeviceLoader loader,
                                                                     const RecordingDefaults *defaults,
-                                                                    const std::filesystem::path &templatePath) {
-    return std::unique_ptr<OpenJob>(new OpenJob(path, create, std::move(loader), defaults, templatePath));
+                                                                    const std::filesystem::path &templatePath,
+                                                                    bool initialAutomationArmed) {
+    return std::unique_ptr<OpenJob>(
+        new OpenJob(path, create, std::move(loader), defaults, templatePath, initialAutomationArmed));
 }
 
 ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRestoreTarget target,
@@ -787,7 +854,7 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
     updateDailyHistory();
     const auto opening = store_->openingHistory();
     const auto reopen = [&](std::string& error) {
-        auto document = open(store_->path(), false, renderLoader_, error);
+        auto document = open(store_->path(), false, renderLoader_, error, nullptr, {}, automationArmed());
         if (document && opening)
             document->store_->retainOpeningHistory(opening->seq);
         return document;
@@ -876,6 +943,7 @@ void ProjectDocument::OpenJob::prepare() {
     }
     engine::SessionSpec spec;
     spec.sampleRate = doc.view_.current()->sampleRate;
+    spec.automationArmed = automationArmed_;
     doc.renderLoader_ = loader_;
     // A template attempt gets its own loader copy so a fallback can use the original.
     if (!doc.session_.beginLoad(*doc.store_, templateIdentity_ ? loader_ : std::move(loader_), spec)) {
@@ -1172,13 +1240,13 @@ void ProjectDocument::advanceSave() {
         error_.clear();
         job.phase = Phase::succeeded;
     };
-    const auto finishRetirement = [&](std::string warning) {
-        if (job.kind == SaveKind::firstSave && job.readersSwitched)
-            store_->finishUntitledSave();
+    const auto finishRetirement = [&](SaveJob::RetirementResult retired) {
+        if (job.kind == SaveKind::firstSave && job.readersSwitched && retired.remainingCleanup)
+            scheduleUntitledCleanup(std::move(retired.remainingCleanup), true);
         warning_ = std::move(job.adoptionWarning);
-        if (!warning.empty()) {
+        if (!retired.warning.empty()) {
             if (!warning_.empty()) warning_ += ' ';
-            warning_ += warning;
+            warning_ += retired.warning;
         }
         finish();
     };
@@ -1299,18 +1367,34 @@ void ProjectDocument::advanceSave() {
         job.phase = Phase::finishing;
         job.readersSwitched = followSaveAs(adopted, job.keptTake);
         job.adoptionWarning = std::move(warning_);
-        const auto retire = [file = &job.file, source = waveformSource_, oldPath = std::move(oldPath)] {
-            source->waitForReader(oldPath);
-            return file->closeReplacedProject();
-        };
+        auto pendingCleanup = std::make_shared<std::function<bool()>>(
+            job.kind == SaveKind::firstSave && job.readersSwitched ? store_->takeUntitledCleanup()
+                                                                   : std::function<bool()>{});
         try {
-            job.retirement = std::async(std::launch::async, retire);
+            job.retirement = std::async(std::launch::async,
+                [file = &job.file, source = waveformSource_, oldPath,
+                 pendingCleanup]() mutable -> SaveJob::RetirementResult {
+                    source->waitForReader(oldPath);
+                    auto retireWarning = file->closeReplacedProject();
+                    std::function<bool()> remaining;
+                    if (pendingCleanup && *pendingCleanup) {
+                        try {
+                            if (!(*pendingCleanup)())
+                                remaining = std::move(*pendingCleanup);
+                        } catch (...) {
+                            remaining = std::move(*pendingCleanup);
+                        }
+                    }
+                    return {std::move(retireWarning), std::move(remaining)};
+                });
         } catch (const std::system_error &) {
-            finishRetirement(retire());
+            waveformSource_->waitForReader(oldPath);
+            finishRetirement({job.file.closeReplacedProject(),
+                              pendingCleanup ? std::move(*pendingCleanup) : std::function<bool()>{}});
         }
     } catch (const std::exception &error) {
         if (job.phase == Phase::finishing) {
-            finishRetirement(std::string("Saved, but could not close the old project: ") + error.what());
+            finishRetirement({std::string("Saved, but could not close the old project: ") + error.what(), {}});
         } else {
             failCopy(error.what());
         }
@@ -1514,6 +1598,13 @@ bool ProjectDocument::setDelayCompensation(bool on) {
     }
     error_ = session_.error().empty() ? std::string("The session could not change Delay Compensation.") : session_.error();
     return false;
+}
+bool ProjectDocument::overrideAutomationLane(std::int64_t laneId) {
+    if (refuseDuringExport()) return false;
+    const bool ok = session_.overrideAutomationLane(laneId);
+    followOverrides();
+    error_ = ok ? std::string{} : (session_.error().empty() ? "That automation lane is unavailable." : session_.error());
+    return ok;
 }
 bool ProjectDocument::reenableAutomation(std::int64_t laneId) {
     if (refuseDuringExport()) return false;
@@ -1822,13 +1913,72 @@ bool ProjectDocument::markStalePluginStates(std::span<const std::int64_t> stale,
         return false;
     }
 }
+void ProjectDocument::scheduleUntitledCleanup(std::function<bool()> cleanup, bool delayFirst) {
+    if (!cleanup) return;
+    if (!untitledCleanup_)
+        untitledCleanup_ = std::make_unique<UntitledCleanupJob>();
+    if (untitledCleanup_->worker.valid())
+        return;
+    untitledCleanup_->pending = std::move(cleanup);
+    untitledCleanup_->attempts = 0;
+    untitledCleanup_->nextAttempt = delayFirst
+        ? std::chrono::steady_clock::now() + UntitledCleanupJob::retryInterval
+        : std::chrono::steady_clock::time_point{};
+}
+void ProjectDocument::pollUntitledCleanup(bool synced) {
+    if (synced && (!saveJob_ || saveJob_->terminal()) && (!untitledCleanup_ || !untitledCleanup_->active())) {
+        if (auto taken = store_->takeUntitledCleanup())
+            scheduleUntitledCleanup(std::move(taken), false);
+    }
+    if (!untitledCleanup_) return;
+    auto &cleanupJob = *untitledCleanup_;
+    if (cleanupJob.worker.valid()) {
+        if (cleanupJob.worker.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+            return;
+        std::function<bool()> remaining;
+        try {
+            remaining = cleanupJob.worker.get();
+        } catch (...) {}
+        if (!remaining) {
+            untitledCleanup_.reset();
+            return;
+        }
+        cleanupJob.pending = std::move(remaining);
+        if (cleanupJob.attempts < UntitledCleanupJob::maxAttempts)
+            cleanupJob.nextAttempt = std::chrono::steady_clock::now() + UntitledCleanupJob::retryInterval;
+        return;
+    }
+    if (!cleanupJob.pending) {
+        untitledCleanup_.reset();
+        return;
+    }
+    if (cleanupJob.attempts >= UntitledCleanupJob::maxAttempts)
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < cleanupJob.nextAttempt) return;
+    auto task = std::make_shared<std::function<bool()>>(std::move(cleanupJob.pending));
+    ++cleanupJob.attempts;
+    try {
+        cleanupJob.worker = std::async(std::launch::async, [task]() -> std::function<bool()> {
+            try {
+                if (*task && (*task)())
+                    return {};
+            } catch (...) {}
+            return std::move(*task);
+        });
+    } catch (const std::system_error &) {
+        cleanupJob.pending = std::move(*task);
+        if (cleanupJob.attempts < UntitledCleanupJob::maxAttempts)
+            cleanupJob.nextAttempt = now + UntitledCleanupJob::retryInterval;
+    }
+}
 void ProjectDocument::tick(std::int64_t milliseconds) {
     if (exporting()) return;
     const bool synced = synchronise();
     session_.tick(milliseconds);
+    followOverrides();
     advanceAutomationWrites();
-    if (synced && (!saveJob_ || saveJob_->terminal()))
-        store_->finishUntitledSave();
+    pollUntitledCleanup(synced);
     if (!limiterReductionSources_.empty() &&
         limiterReductionPublication_ != session_.graph().stats().published)
         refreshLimiterReductionSources();
@@ -2232,7 +2382,25 @@ bool ProjectDocument::deviceAction(const std::string &op, Payload payload) {
         const auto name=row==session_.model().devices.end()?std::string("device"):row->name;
         r.label=(op=="device.remove"?"Remove ":r.payload.value("enabled",false)?"Enable ":"Disable ")+name;
     }
-    const auto result = ops_.submit(r);
+    // A confirmed Configure removal is one transaction and one Undo. Reuse
+    // lane deletion so arrangement and clip streams (including curves) travel together.
+    std::vector<OpRequest> edits;
+    if (op == "device.setPanel" && r.payload.contains("removeLinks")) {
+        auto links = std::move(r.payload["removeLinks"]);
+        r.payload.erase("removeLinks");
+        for (const auto &lane : links["lanes"])
+            edits.push_back(automation::deleteLane(lane.get<std::int64_t>()));
+        for (const auto &binding : links["bindings"]) {
+            OpRequest unbind;
+            unbind.opType = "controller.unbind";
+            unbind.payload = {{"id", binding}};
+            edits.push_back(std::move(unbind));
+        }
+        if (links.contains("macros"))
+            r.payload["macroMappings"] = std::move(links["macros"]);
+    }
+    edits.push_back(std::move(r));
+    const auto result = ops_.submit(std::move(edits));
     error_ = result.error;
     if (!result.ok || !synchronise())
         return false;
@@ -2503,7 +2671,10 @@ PreparedBuiltinInsert prepareDeviceDrop(Store &store, bool midi, const Recording
             read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
         const auto snapshot = engine::SnapshotBuilder::fromStore(store, {}, false);
         const auto track = RowIds(db).next("tracks");
-        auto edit = insertTrack(snapshot->tracks, 0, midi, defaults, track);
+        std::optional<RecordingDefaults> forSong;
+        if (defaults != nullptr)
+            forSong = recordingDefaultsFor(store, *defaults);
+        auto edit = insertTrack(snapshot->tracks, 0, midi, forSong ? &*forSong : nullptr, track);
         return prepare(track, edit.ops);
     } catch (const std::exception &error) {
         PreparedBuiltinInsert refused;
@@ -3489,9 +3660,10 @@ ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
     }
     auto index = static_cast<std::int64_t>(current->tracks.size());
     RowIds rows(store_->db());
+    const auto forSong = recordingDefaultsFor(*store_, defaults);
     const auto addTrack = [&] {
         const auto id = rows.next("tracks");
-        audio_drop_detail::appendAudioTrack(job.batch.createTracks, id, index++, &defaults, "Import Audio");
+        audio_drop_detail::appendAudioTrack(job.batch.createTracks, id, index++, &forSong, "Import Audio");
         return id;
     };
     const auto first = track == 0 ? addTrack() : track;
@@ -3886,9 +4058,9 @@ void ProjectDocument::advanceAutomationWrites() {
     if(mixerWrites_.empty() && parameterWrites_.empty() && nativeWrites_.empty())return;
     engine::Session::DriverClock clock;
     if(!session_.readDriverClock(clock))return;
-    for(auto &pass:mixerWrites_)pass.advance(clock);
-    for(auto &[key,pass]:parameterWrites_){(void)key;pass.advance(clock);}
-    for(auto &pass:nativeWrites_)if(!pass.nativeReleased)pass.advance(clock);
+    for(auto &pass:mixerWrites_)pass.advance(clock,true);
+    for(auto &[key,pass]:parameterWrites_){(void)key;pass.advance(clock,true);}
+    for(auto &pass:nativeWrites_)if(!pass.nativeReleased)pass.advance(clock,true);
 }
 
 bool ProjectDocument::closeAutomationWrites(std::optional<std::int64_t> deviceId) {
@@ -3993,6 +4165,7 @@ std::optional<ProjectDocument::AutomationPass> ProjectDocument::prepareParameter
     pass.target.paramName=descriptor.name;pass.target.defaultValue=before;
     pass.target.minValue=0;pass.target.maxValue=1;
     pass.device=session_.deviceRuntimeToken(id);
+    pass.stepped=descriptor.shape!=device::ParamShape::Continuous || descriptor.stepCount>1;
     return pass;
 }
 
@@ -4239,12 +4412,13 @@ RecordStates ProjectDocument::recordStates() const {
 }
 bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                                      std::int64_t deviceLatencySamples, const std::string &recordFolder,
-                                     audio::WavFormat format, bool overdub) {
+                                     audio::WavFormat format, bool overdub, bool edgeFades) {
     if (refuseDuringExport()) return false;
     if (recording_ || landing_) {
         error_ = recording_ ? "Recording is already running." : "The last take is still being saved.";
         return false;
     }
+    recordEdgeFades_ = edgeFades;
     if (!recordingActivity_.tryAcquire()) {
         error_ = "Wait for the running render before recording.";
         return false;
@@ -4326,8 +4500,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             auto &timing = midi->tracks[i];
             if (const auto *node = source.findTrack(track)) {
                 timing.filter = engine::midiInputFilter(node->inputRef);
-                if (node->recording.recordEnabled)
-                    timing.quantizeGrid = trackRecordingGridTicks(node->recording.recordGrid);
+                timing.quantizeGrid = recordQuantizeGrids(node->recording);
             }
             timing.monitor = session_.midiRecordMonitor(track);
         }
@@ -4677,9 +4850,9 @@ void ProjectDocument::finishMidiTake(const MidiRecording &midi, const recording:
         if (midi.loop)
             continue; // Loop Rec-Q is part of the pass edit.
         const auto &span = midi.preview[i];
-        const auto grid = midi.tracks[i].quantizeGrid;
-        if (grid != 0 && !landing.noteIds.empty())
-            targets.push_back({landing.clip, landing.sourceStart, span.start, span.end - span.start, grid, landing.noteIds});
+        const auto grids = midi.tracks[i].quantizeGrid;
+        if (grids.grid != 0 && !landing.noteIds.empty())
+            targets.push_back({landing.clip, landing.sourceStart, span.start, span.end - span.start, grids, landing.noteIds});
     }
     if (keptInTakeLane)
         outcome.message += " Kept overdub in a Take Lane where merging would change other material.";
@@ -4897,7 +5070,7 @@ void ProjectDocument::landTake() {
                 loopIds.push_back(std::move(target));
             }
             const auto placement = hasMidi ? midi->placements(rows, current) : MidiRecording::Placement{};
-            auto edit = recording::prepareLoopCommit(*store_, *audio, loopIds, {}, placement.loopPasses);
+            auto edit = recording::prepareLoopCommit(*store_, *audio, loopIds, {}, placement.loopPasses, recordEdgeFades_);
             if (!edit.ok) {
                 refuse(edit.error);
                 return;
@@ -5044,7 +5217,7 @@ void ProjectDocument::pollTakePublication() {
             }
             const auto midi = preparePlacement();
             auto edit = recording::prepareStagedCommit(*store_, take.staged, take.ids, midi.linear(),
-                                                       take.recorded.placementOffsetSamples);
+                                                       take.recorded.placementOffsetSamples, recordEdgeFades_);
             if (!edit.ok) {
                 if (edit.audioOutsidePunch && take.midi)
                     keepPlaceableMidi(edit.error);
@@ -5064,7 +5237,7 @@ void ProjectDocument::pollTakePublication() {
         if (edit.ok && edit.options.expectHead && *edit.options.expectHead != OpJournal(*store_).headSeq()) {
             const auto midi = preparePlacement();
             const auto refreshed = recording::refreshStagedCommit(*store_, take.staged, edit, take.ids, midi.linear(),
-                                                                  take.recorded.placementOffsetSamples);
+                                                                  take.recorded.placementOffsetSamples, recordEdgeFades_);
             if (refreshed == recording::StagedRefresh::restage && !take.retried) {
                 take.retried = true;
                 take.startStaging(media::projectFolder(*store_));

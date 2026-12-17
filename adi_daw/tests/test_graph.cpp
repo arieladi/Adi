@@ -1095,6 +1095,53 @@ private:
     EventFlow flow_;
 };
 
+void testDelayedNoteEffect() {
+    struct Effect final : Node {
+        Effect() { enableNoteOutput(); }
+        int block = 0, delivered = 0;
+        std::uint32_t controllerSourcePrefix() const noexcept override { return 23; }
+        void controllerDelivered(const Event&) noexcept override { ++delivered; }
+        void process(const NodeIo& io) noexcept override {
+            if (io.blockOffset != 0) return;
+            if (block == 1 || block == 2)
+                io.noteOutput->note(0, block == 1, 0, 64, 9, .75);
+            ++block;
+        }
+    } effect;
+    NoteProbe instrument(EventFlow::Consume);
+    Graph graph;
+    const auto source = graph.addNode(effect), target = graph.addNode(instrument);
+    graph.connect(source, target);
+    graph.setOutput(target);
+    graph.prepare(48000, 128);
+    Out out(128);
+    auto io = makeIo(out, 128);
+    graph.pushInputEvent(source, heldNote(EventType::NoteOn, 1, 60));
+    graph.process(io);
+    check(!instrument.heard && !instrument.heldNotes().any(), "SC-316: delayed effect holds the input silently");
+    graph.pushInputEvent(source, {0, EventType::Controller, 0, 0, std::uint64_t{23} << 32, 64, 0.});
+    graph.process(io);
+    check(instrument.heard == 1 && instrument.heldNotes().any(), "only the delayed E sounds");
+    check(effect.delivered == 1, "only the destination acknowledges sustain");
+    graph.pushInputEvent(source, heldNote(EventType::NoteOff, 1, 60));
+    graph.process(io);
+    check(instrument.heard == 2 && !instrument.heldNotes().any(), "SC-316: matching release leaves no raw C held");
+
+    Effect compensated;
+    NoteProbe sink(EventFlow::Consume);
+    Graph delayed;
+    const auto input = delayed.addNode(compensated, 128), output = delayed.addNode(sink);
+    delayed.connect(input, output);
+    delayed.setOutput(output);
+    delayed.prepare(48000, 128);
+    compensated.block = 1;
+    delayed.pushInputEvent(input, {0, EventType::Controller, 0, 0, std::uint64_t{23} << 32, 64, 0.});
+    delayed.process(io);
+    check(!compensated.delivered, "a note producer cannot acknowledge a pedal change still in the delay queue");
+    delayed.process(io);
+    check(compensated.delivered == 1, "the instrument acknowledges the delayed pedal change");
+}
+
 void testAStopNodePassesNoNote() {
     section("ADR-0203 d3 -- EventFlow::Stop: a send carries audio and no note, and plays none");
 
@@ -2840,6 +2887,7 @@ int main(int argc, char** argv) {
         testAHeldNoteIsNotSilence();
         testMeasuredTailAfterStop();
         testMeasuredSleepAcrossRebuild();
+        testDelayedNoteEffect();
         testAStopNodePassesNoNote();
         testHeldNotesTable();
         testTailKeepsRunning();

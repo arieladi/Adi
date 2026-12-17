@@ -2046,7 +2046,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 open.plugins.holdOff->scope = PluginHoldOff::Scope::All;
             }
             open.job = ProjectDocument::startOpen(
-                open.path, false, holdingOff(loader_.fn(), open.plugins.holdOff, open.plugins.guard));
+                open.path, false, holdingOff(loader_.fn(), open.plugins.holdOff, open.plugins.guard), nullptr, {},
+                commands_->automationArmed());
         } catch (const std::exception &error) {
             openFailed(error.what());
         }
@@ -2418,7 +2419,7 @@ class AdiApplication final : public juce::JUCEApplication,
             const ScopedLoadingMarker marker(plugins.guard.get(), projectPath);
             next = ProjectDocument::open(projectPath, true,
                                          holdingOff(loader_.fn(), plugins.holdOff, plugins.guard), error,
-                                         &commands_->recordingDefaults(), templatePath);
+                                         &commands_->recordingDefaults(), templatePath, commands_->automationArmed());
         }
         if (!next) {
             if (diagnosticLog_)
@@ -2961,6 +2962,12 @@ class AdiApplication final : public juce::JUCEApplication,
                 document_->setChaseMidiNotes(on);
         };
         document_->setChaseMidiNotes(commands_->chaseMidiNotes());
+        root->overrideLane = [this](std::int64_t lane) {
+            const bool ok = document_->overrideAutomationLane(lane);
+            if (!ok && root_)
+                root_->say(document_->error());
+            return ok;
+        };
         root->reenableLane = [this](std::int64_t lane) {
             const bool ok = document_->reenableAutomation(lane);
             if (!ok && root_)
@@ -2994,8 +3001,13 @@ class AdiApplication final : public juce::JUCEApplication,
             if (applicationCommand(AppCommands::Settings))
                 settingsWindow_->panel().showPage("Audio");
         };
+        document_->setAutomationArmed(commands_->automationArmed());
         root->automationArmed = [this] { return document_->automationArmed(); };
-        root->armAutomation = [this](bool armed) { document_->setAutomationArmed(armed); };
+        root->armAutomation = [this](bool armed) {
+            document_->setAutomationArmed(armed);
+            if (document_->automationArmed() != armed && root_ && !document_->error().empty())
+                root_->say(document_->error());
+        };
         // Arm, monitoring and Arrangement Record (MX-09): the session's rows, and the recorder.
         root->readRecordStates = [this] { return document_->recordStates(); };
         root->setSelectionArmedTrack = [this](std::int64_t track) { return document_->session().setSelectionArmedTrack(track); };
@@ -3034,7 +3046,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 settings_->get("audio.driverErrorCompensationMs").get<double>());
             const auto recordFolder = settings_->get("files.recordFolder").get<std::string>();
             const auto format = recordingWavFormat(settings_->get("record.bitDepth").get<int>());
-            if (!document_->startRecording(insertTick, inputs, playing, correction, recordFolder, format, overdub)) {
+            if (!document_->startRecording(insertTick, inputs, playing, correction, recordFolder, format, overdub,
+                                           settings_->get("record.importEdgeFades").get<bool>())) {
                 root_->say(document_->error());
                 return false;
             }
@@ -5051,6 +5064,8 @@ class AdiApplication final : public juce::JUCEApplication,
                     // The Tempo & MIDI page's Chase MIDI Notes row is the Options menu's switch (SC-232).
                     if (document_)
                         document_->setChaseMidiNotes(commands_->chaseMidiNotes());
+                    if (document_)
+                        document_->setAutomationArmed(commands_->automationArmed());
                     if (document_)
                         document_->configureFreezeTail(settings_->get("devices.freezeTailSeconds").get<double>());
                     refreshDevicePresets();

@@ -13,8 +13,16 @@
 namespace adi {
 namespace {
 constexpr const char* table="track_recording_options";
+constexpr const char* tripletTable="track_record_quantize_triplets";
 constexpr std::string_view manualArmPrefix = "record.trackArm.";
 bool gridValid(std::string_view grid){return trackRecordingGridTicks(grid) != 0;}
+// SC-562: a triplet Settings default is its straight base plus `triplets` (ADR-0286 d5).
+struct TripletDefault{std::string_view token,grid,triplets;};
+constexpr std::array<TripletDefault,4> tripletDefaults{{{"1/8T","1/8","only"},{"1/8+1/8T","1/8","with"},{"1/16T","1/16","only"},{"1/16+1/16T","1/16","with"}}};
+const TripletDefault* tripletDefault(std::string_view choice) {
+    const auto found=std::ranges::find(tripletDefaults,choice,&TripletDefault::token);
+    return found==tripletDefaults.end()?nullptr:&*found;
+}
 std::int64_t trackId(const Payload& payload){return detail::signedInteger(payload.at("id"));}
 void ensureTrack(SQLite::Database& db,std::int64_t id) {
     SQLite::Statement found(db,"SELECT 1 FROM tracks WHERE id=?");found.bind(1,id);
@@ -24,6 +32,8 @@ bool inverse(OpContext& context,const Payload& payload,Payload& result,std::stri
     try {
         const auto id=trackId(payload);ensureTrack(context.db,id);result={{"id",id}};
         const auto row=detail::captureRow(context.db,table,"track_id",id);if(row)result["row"]=*row;
+        const auto triplets=context.db.tableExists(tripletTable)?detail::captureRow(context.db,tripletTable,"track_id",id):std::nullopt;
+        result["triplets"]=triplets?*triplets:Payload(nullptr);
         return true;
     }catch(const std::exception& exception){error=exception.what();return false;}
 }
@@ -31,11 +41,24 @@ bool restore(OpContext& context,const Payload& payload,std::string& error) {
     try {
         const auto id=trackId(payload);ensureTrack(context.db,id);
         if(!payload.contains("row")||payload.at("row").is_null()) {
-            SQLite::Statement erase(context.db,"DELETE FROM track_recording_options WHERE track_id=?");erase.bind(1,id);erase.exec();return true;
+            SQLite::Statement erase(context.db,"DELETE FROM track_recording_options WHERE track_id=?");erase.bind(1,id);erase.exec();
+        } else {
+            const auto& row=payload.at("row");if(detail::signedInteger(row.at("track_id"))!=id)throw std::runtime_error("recording options identity differs");
+            const bool exists=detail::captureRow(context.db,table,"track_id",id).has_value();
+            detail::restoreRow(context.db,table,row,exists?"track_id":"");
         }
-        const auto& row=payload.at("row");if(detail::signedInteger(row.at("track_id"))!=id)throw std::runtime_error("recording options identity differs");
-        const bool exists=detail::captureRow(context.db,table,"track_id",id).has_value();
-        detail::restoreRow(context.db,table,row,exists?"track_id":"");return true;
+        // Absent (a pre-1.32 inverse) leaves the triplet row alone; null restores absence.
+        if(!payload.contains("triplets"))return true;
+        const auto& tripletRow=payload.at("triplets");
+        if(tripletRow.is_null()) {
+            if(context.db.tableExists(tripletTable)) {
+                SQLite::Statement erase(context.db,"DELETE FROM track_record_quantize_triplets WHERE track_id=?");erase.bind(1,id);erase.exec();
+            }
+            return true;
+        }
+        if(detail::signedInteger(tripletRow.at("track_id"))!=id)throw std::runtime_error("record quantize triplets identity differs");
+        const bool tripletExists=detail::captureRow(context.db,tripletTable,"track_id",id).has_value();
+        detail::restoreRow(context.db,tripletTable,tripletRow,tripletExists?"track_id":"");return true;
     }catch(const std::exception& exception){error=exception.what();return false;}
 }
 bool update(OpContext& context,const Payload& payload,std::string& error,int field) {
@@ -45,6 +68,19 @@ bool update(OpContext& context,const Payload& payload,std::string& error,int fie
         std::optional<std::string> grid;
         if(field<2 && payload.contains("grid")&&!payload.at("grid").is_null()) {
             grid=payload.at("grid").get<std::string>();if(!gridValid(*grid))throw std::runtime_error("quantize grid must be 1/4, 1/8, 1/16 or 1/32");
+        }
+        // SC-562: Rec-Q's triplet part follows grid; absent or "none" means the straight grid.
+        const bool tripletStorage=field==0&&context.db.tableExists(tripletTable);
+        std::optional<std::string> triplets;
+        if(field==0 && payload.contains("triplets")&&!payload.at("triplets").is_null()) {
+            const auto value=payload.at("triplets").get<std::string>();
+            if(!grid)throw std::runtime_error("Record Quantization triplets need a grid.");
+            if(value!="none"&&value!="only"&&value!="with")throw std::runtime_error("Record Quantization triplets must be none, only or with.");
+            if(value!="none") {
+                if(*grid!="1/8"&&*grid!="1/16")throw std::runtime_error("Record Quantization triplets need a grid of 1/8 or 1/16.");
+                if(!tripletStorage)throw std::runtime_error("Record Quantization triplet storage is unavailable.");
+                triplets=value=="only"?*grid+"T":*grid+"+"+*grid+"T";
+            }
         }
         std::optional<double> forgiveness;
         if(field==1 && payload.contains("forgivenessMs")&&!payload.at("forgivenessMs").is_null()) {
@@ -59,6 +95,11 @@ bool update(OpContext& context,const Payload& payload,std::string& error,int fie
         if(grid) {
             SQLite::Statement value(context.db,std::string("UPDATE track_recording_options SET ")+(field==0?"record_grid":"play_grid")+"=? WHERE track_id=?");
             value.bind(1,*grid);value.bind(2,id);value.exec();
+        }
+        if(grid&&tripletStorage) {
+            SQLite::Statement write(context.db,triplets?"INSERT OR REPLACE INTO track_record_quantize_triplets(track_id,grid) VALUES(?,?)":
+                "DELETE FROM track_record_quantize_triplets WHERE track_id=?");
+            write.bind(1,id);if(triplets)write.bind(2,*triplets);write.exec();
         }
         if(forgiveness) {
             SQLite::Statement value(context.db,"UPDATE track_recording_options SET play_forgiveness_ms=? WHERE track_id=?");value.bind(1,*forgiveness);value.bind(2,id);value.exec();
@@ -147,10 +188,10 @@ bool clearTrackArmOverrides(OpContext &context, const Payload &payload, std::str
         return false;
     }
 }
-constexpr std::array<Field,3> recordFields={{{"id",FieldType::Int},{"on",FieldType::Bool},{"grid",FieldType::Text,false}}};
+constexpr std::array<Field,4> recordFields={{{"id",FieldType::Int},{"on",FieldType::Bool},{"grid",FieldType::Text,false},{"triplets",FieldType::Text,false}}};
 constexpr std::array<Field,4> playFields={{{"id",FieldType::Int},{"on",FieldType::Bool},{"grid",FieldType::Text,false},{"forgivenessMs",FieldType::Real,false}}};
 constexpr std::array<Field,2> monitorFields={{{"id",FieldType::Int},{"on",FieldType::Bool}}};
-constexpr std::array<Field,2> restoreFields={{{"id",FieldType::Int},{"row",FieldType::Object,false}}};
+constexpr std::array<Field,3> restoreFields={{{"id",FieldType::Int},{"row",FieldType::Object,false},{"triplets",FieldType::Object,false}}};
 constexpr std::array<Field, 2> armFields{{{"id", FieldType::Int}, {"armed", FieldType::Bool}}};
 constexpr std::array<Field, 3> clearArmFields{{{"id", FieldType::Int}, {"armed", FieldType::Bool},
                                                 {"exclusive", FieldType::Bool, false}}};
@@ -199,23 +240,65 @@ std::int64_t trackRecordingGridTicks(std::string_view grid) noexcept {
             return textproj::kPPQ >> index;
     return 0;
 }
+RecordQuantizeGrids recordQuantizeGrids(const TrackRecordingOptions& options) noexcept {
+    if(!options.recordEnabled)return {};
+    const auto& token=options.recordTriplets;
+    if(token=="1/8T")return {textproj::kPPQ/3,0};
+    if(token=="1/8+1/8T")return {textproj::kPPQ/2,textproj::kPPQ/3};
+    if(token=="1/16T")return {textproj::kPPQ/6,0};
+    if(token=="1/16+1/16T")return {textproj::kPPQ/4,textproj::kPPQ/6};
+    return {trackRecordingGridTicks(options.recordGrid),0};
+}
+std::optional<std::int64_t> recordQuantizeMove(std::int64_t songTick,std::int64_t backRoom,std::int64_t forwardRoom,
+                                               RecordQuantizeGrids lines) noexcept {
+    std::int64_t back=songTick%lines.grid,forward=lines.grid-back;
+    if(lines.alternate>0) {
+        const auto alternateBack=songTick%lines.alternate;
+        back=std::min(back,alternateBack);forward=std::min(forward,lines.alternate-alternateBack);
+    }
+    if(back==0)return 0;
+    // Keep the full note and its expression inside the recorded interval.
+    const bool canMoveBack=back<=backRoom,canMoveForward=forward<=forwardRoom;
+    if(!canMoveBack&&!canMoveForward)return std::nullopt;
+    return canMoveBack&&(!canMoveForward||back<forward)?-back:forward;
+}
 std::span<const OpDescriptor> trackRecordingOps(){return ops;}
 std::map<std::int64_t,TrackRecordingOptions> readTrackRecordingOptions(const Store& store) {
     auto& db=const_cast<SQLite::Database&>(store.db());std::map<std::int64_t,TrackRecordingOptions> result;
     if(db.execAndGet("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='track_recording_options'").getInt()==0)return result;
-    SQLite::Statement rows(db,"SELECT track_id,record_enabled,record_grid,play_enabled,play_grid,play_forgiveness_ms,keep_monitoring_latency FROM track_recording_options ORDER BY track_id");
+    SQLite::Statement rows(db,trackRecordingOptionsQuery(store));
     while(rows.executeStep()) {
-        TrackRecordingOptions options;options.recordEnabled=rows.getColumn(1).getInt()!=0;options.recordGrid=rows.getColumn(2).getString();
+        TrackRecordingOptions options;if(!rows.getColumn(7).isNull())options.recordTriplets=rows.getColumn(7).getString();options.recordEnabled=rows.getColumn(1).getInt()!=0;options.recordGrid=rows.getColumn(2).getString();
         options.playEnabled=rows.getColumn(3).getInt()!=0;options.playGrid=rows.getColumn(4).getString();options.playForgivenessMs=rows.getColumn(5).getDouble();
         options.keepMonitoringLatency=rows.getColumn(6).getInt()!=0;result.emplace(rows.getColumn(0).getInt64(),std::move(options));
     }
     return result;
 }
+const char* trackRecordingOptionsQuery(const Store& store) {
+    // A triplet row counts only while its base matches record_grid (ADR-0286 d5).
+    return hasRecordQuantizeTripletStorage(store)
+        ? "SELECT o.track_id,o.record_enabled,o.record_grid,o.play_enabled,o.play_grid,o.play_forgiveness_ms,o.keep_monitoring_latency,t.grid "
+          "FROM track_recording_options o LEFT JOIN track_record_quantize_triplets t ON t.track_id=o.track_id "
+          "AND t.grid IN (o.record_grid||'T',o.record_grid||'+'||o.record_grid||'T') ORDER BY o.track_id"
+        : "SELECT track_id,record_enabled,record_grid,play_enabled,play_grid,play_forgiveness_ms,keep_monitoring_latency,NULL "
+          "FROM track_recording_options ORDER BY track_id";
+}
+bool hasRecordQuantizeTripletStorage(const Store& store){return store.db().tableExists(tripletTable);}
+std::string recordQuantizeChoice(const TrackRecordingOptions& options) {
+    if(!options.recordEnabled)return "off";
+    return options.recordTriplets.empty()?options.recordGrid:options.recordTriplets;
+}
+std::string recordQuantizeDefaultFor(const Store& store,std::string_view choice) {
+    const auto* triplet=tripletDefault(choice);
+    return std::string(triplet&&!hasRecordQuantizeTripletStorage(store)?triplet->grid:choice);
+}
 std::vector<OpRequest> trackRecordingDefaults(std::int64_t id,std::string_view choice,bool keep) {
-    if(choice!="off"&&!gridValid(choice))throw std::runtime_error("unknown record quantize default");
+    const auto* triplet=tripletDefault(choice);
+    if(choice!="off"&&!triplet&&!gridValid(choice))throw std::runtime_error("unknown record quantize default");
     std::vector<OpRequest> requests;
     OpRequest record;record.opType="track.setRecordQuantize";record.payload={{"id",id},{"on",choice!="off"}};
-    if(choice!="off")record.payload["grid"]=choice;
+    if(choice!="off")record.payload["grid"]=triplet?triplet->grid:choice;
+    if(triplet)record.payload["triplets"]=triplet->triplets;
     record.label="Add track";record.targetKind="track";record.targetId=id;requests.push_back(std::move(record));
     OpRequest monitor;monitor.opType="track.setKeepMonitoringLatency";monitor.payload={{"id",id},{"on",keep}};
     monitor.label="Add track";monitor.targetKind="track";monitor.targetId=id;requests.push_back(std::move(monitor));return requests;

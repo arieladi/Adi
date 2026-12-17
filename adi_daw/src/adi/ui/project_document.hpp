@@ -59,7 +59,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     static std::unique_ptr<ProjectDocument> open(const std::filesystem::path &, bool create,
                                                  engine::DeviceLoader, std::string &error,
                                                  const RecordingDefaults *defaults = nullptr,
-                                                 const std::filesystem::path &templatePath = {});
+                                                 const std::filesystem::path &templatePath = {},
+                                                 bool initialAutomationArmed = true);
     // A candidate remains private until its graph and view agree. Advance and
     // destroy this job on the document owner, between message loop turns.
     class OpenJob {
@@ -76,13 +77,14 @@ class ProjectDocument final : public engine::BlockProcessor {
       private:
         friend class ProjectDocument;
         OpenJob(std::filesystem::path, bool, engine::DeviceLoader, const RecordingDefaults *,
-                std::filesystem::path templatePath);
+                std::filesystem::path templatePath, bool initialAutomationArmed);
         void prepare();
         void fail(std::string reason);
 
         std::filesystem::path path_;
         std::filesystem::path templatePath_;
         bool create_;
+        bool automationArmed_ = true;
         engine::DeviceLoader loader_;
         std::optional<RecordingDefaults> defaults_;
         std::unique_ptr<ProjectDocument> document_;
@@ -95,7 +97,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     };
     static std::unique_ptr<OpenJob> startOpen(const std::filesystem::path &, bool create, engine::DeviceLoader,
                                               const RecordingDefaults *defaults = nullptr,
-                                              const std::filesystem::path &templatePath = {});
+                                              const std::filesystem::path &templatePath = {},
+                                              bool initialAutomationArmed = true);
     struct HistoryReload {
         std::unique_ptr<ProjectDocument> document;
         std::string error;
@@ -263,6 +266,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // again; the others stay overridden. Session state as above, no undo step. False with `error()`
     // when the lane was not overridden or the rebuild failed.
     bool reenableAutomation(std::int64_t laneId);
+    bool overrideAutomationLane(std::int64_t laneId);
     // Live's Automation Arm (manual 25.1): whether a control moved while the Arrangement Record
     // button is on becomes automation. The session's switch is on in a new Set.
     void setAutomationArmed(bool armed);
@@ -277,9 +281,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     // `inputs` is the device's input channel count, `insertTick` where a stopped transport starts.
     // The driver's round-trip latency and signed driver error are supplied in samples at the recording's rate.
     // A nonempty `recordFolder` keeps the recoverable capture there until publication into the song.
+    // `edgeFades` (Create Fades on Clip Edges) gives the take's new audio edges the 4 ms default fade.
     bool startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                         std::int64_t deviceLatencySamples = 0, const std::string &recordFolder = {},
-                        audio::WavFormat format = audio::WavFormat::Float32, bool overdub = false);
+                        audio::WavFormat format = audio::WavFormat::Float32, bool overdub = false,
+                        bool edgeFades = false);
     // The application owns launch discovery. Headless and transient document
     // hosts do not create entries in the application's recording registry.
     void enableRecordingRecovery() noexcept { recordingRecoveryEnabled_ = true; }
@@ -561,10 +567,11 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::shared_ptr<const gesture::OwnerToken> owner;
         std::vector<std::vector<AutomationPoint>> spans;
         engine::Session::DriverClock last;
-        bool touched = false, nativeReleased = false;
-        void append(std::int64_t sample,double value);
-        void advance(const engine::Session::DriverClock &);
-        void value(const engine::Session::DriverClock &,double value);
+        bool touched = false, nativeReleased = false, stepped = false, movedSinceTick = false;
+        void append(std::int64_t sample,double nextValue);
+        void hold(std::int64_t sample,double held);
+        void advance(const engine::Session::DriverClock &,bool fromTick = false);
+        void value(const engine::Session::DriverClock &,double nextValue);
         void close(const engine::Session::DriverClock &);
     };
     void recordMixerValues(std::span<const OpRequest>);
@@ -596,7 +603,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     void refreshReportedLatenciesForSave();
     void updateDailyHistory(bool closing = false);
     bool followSaveAs(const StoreFileResult &, bool keptTake);
+    void scheduleUntitledCleanup(std::function<bool()> cleanup, bool delayFirst);
+    void pollUntitledCleanup(bool synced);
     struct SaveJob;
+    struct UntitledCleanupJob;
     std::unique_ptr<Store> store_;
     std::mutex formatMutex_;                 // SC-384
     std::string formatProblem_;              // the last one said
@@ -639,6 +649,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Discards a take that is not kept; what the Status Bar adds when its files stay (DF-E44), else empty.
     std::string discardTake(engine::AudioRecordingResult &);
     bool recording_ = false, landing_ = false;
+    bool recordEdgeFades_ = false; // the take's Create Fades on Clip Edges, as Record started
     bool recordingRecoveryEnabled_ = false;
     std::unique_ptr<RecoveryWork> recoveryWork_;
     std::unique_ptr<MidiRecording> midiRecording_;
@@ -685,5 +696,6 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::map<std::int64_t, ReductionSource> limiterReductionSources_;
     std::int64_t limiterReductionPublication_ = 0;
     std::unique_ptr<SaveJob> saveJob_;
+    std::unique_ptr<UntitledCleanupJob> untitledCleanup_;
 };
 } // namespace adi::ui

@@ -9,6 +9,7 @@
 #include "adi/automation_clipboard.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/edit_plan.hpp"
+#include "adi/engine/curves.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/note_stream_detail.hpp"
@@ -511,7 +512,7 @@ std::string clipRangeQuery(const SQLite::Database& db, ClipLaneScope scope) {
     return select + engine::excludeSlotClips(db, "clips.id") + " ORDER BY id";
 }
 void eraseRange(Store& store,edit::RowEdits& plan,CopyIds& ids,const RangeSelection& range,
-                const edit::TimeMap& time,double rate,ClipLaneScope scope) {
+                const edit::TimeMap& time,double rate,ClipLaneScope scope,std::vector<OpRequest>* fades=nullptr) {
     OpContext context{store,store.db()};
     for(const auto track:range.tracks) {
         SQLite::Statement clips(store.db(),clipRangeQuery(store.db(), scope));clips.bind(1,track);
@@ -530,6 +531,7 @@ void eraseRange(Store& store,edit::RowEdits& plan,CopyIds& ids,const RangeSelect
                 keepRight(tail,cut);
                 plan.set("clips",id,image.at("row"));retainDetails(plan,image);
                 createImage(plan,tail);
+                if(fades)edit_plan::detail::appendEdgeFades(*fades,tail.at("row"),true,false,time,"Delete Time");
             } else if(first<begin) {
                 const auto cut=prepareImageCut(store,image,{base,begin},time,rate);
                 keepLeft(image,cut);
@@ -539,6 +541,7 @@ void eraseRange(Store& store,edit::RowEdits& plan,CopyIds& ids,const RangeSelect
                 keepRight(image,cut);
                 plan.set("clips",id,image.at("row"));retainDetails(plan,image);
             }
+            if(fades)edit_plan::detail::appendEdgeFades(*fades,image.at("row"),first>=begin,first<begin,time,"Delete Time");
         }
     }
 }
@@ -812,7 +815,7 @@ PreparedEdit prepareDuplicates(Store& store,std::span<const ClipPlacement> place
 namespace {
 OpRequest captureSplit(Store& store,const ClipSplit& split,std::int64_t firstId,
                        std::optional<std::int64_t> secondId,const edit::TimeMap& time,
-                       double rate,CopyIds& ids) {
+                       double rate,CopyIds& ids,std::vector<OpRequest>* fades=nullptr) {
     auto first=split.first;
     auto second=split.second;
     if(second) {
@@ -837,6 +840,11 @@ OpRequest captureSplit(Store& store,const ClipSplit& split,std::int64_t firstId,
     retainDetails(plan,image);
     createImage(plan,next);
     if(tail)createImage(plan,*tail);
+    if(fades) {
+        edit_plan::detail::appendEdgeFades(*fades,image.at("row"),false,true,time,"Split Clip");
+        edit_plan::detail::appendEdgeFades(*fades,next.at("row"),true,tail.has_value(),time,"Split Clip");
+        if(tail)edit_plan::detail::appendEdgeFades(*fades,tail->at("row"),true,false,time,"Split Clip");
+    }
     OpRequest request;
     request.opType="clip.split";
     request.payload={{"id",split.clipId},{"changes",plan.changes()}};
@@ -846,42 +854,61 @@ OpRequest captureSplit(Store& store,const ClipSplit& split,std::int64_t firstId,
 }
 
 PreparedEdit prepareOneSplit(Store& store,const ClipSplit& split,std::int64_t firstId,
-                             std::optional<std::int64_t> secondId,double referenceRate) {
+                             std::optional<std::int64_t> secondId,const edit_plan::Options& options) {
     PreparedEdit result;
     try {
-        validRate(referenceRate);Read read(store.db());expectedHead(store,result);
+        validRate(options.referenceRate);Read read(store.db());expectedHead(store,result);
         result.sourceFile=filename(store);
         const edit::TimeMap time(store.db());
         CopyIds ids(store.db());
-        result.requests.push_back(captureSplit(store,split,firstId,secondId,time,referenceRate,ids));
+        std::vector<OpRequest> fades;
+        result.requests.push_back(captureSplit(store,split,firstId,secondId,time,options.referenceRate,ids,
+                                               options.policy.edgeFades?&fades:nullptr));
+        for(auto& fade:fades)result.requests.push_back(std::move(fade));
         result.ok=true;
     } catch(const std::exception& exception){result.error=exception.what();}
     return result;
 }
 }
 PreparedEdit prepareSplit(Store& store,std::int64_t sourceId,std::int64_t rightId,TimePoint point,double referenceRate) {
-    return prepareOneSplit(store,{sourceId,point,{}},rightId,{},referenceRate);
+    return prepareSplit(store,sourceId,rightId,point,edit_plan::Options{referenceRate,{}});
+}
+PreparedEdit prepareSplit(Store& store,std::int64_t sourceId,std::int64_t rightId,TimePoint point,const edit_plan::Options& options) {
+    return prepareOneSplit(store,{sourceId,point,{}},rightId,{},options);
 }
 PreparedEdit prepareSplit(Store& store,std::int64_t sourceId,std::int64_t middleId,std::int64_t rightId,
                           TimePoint begin,TimePoint end,double referenceRate) {
-    return prepareOneSplit(store,{sourceId,begin,end},middleId,rightId,referenceRate);
+    return prepareSplit(store,sourceId,middleId,rightId,begin,end,edit_plan::Options{referenceRate,{}});
+}
+PreparedEdit prepareSplit(Store& store,std::int64_t sourceId,std::int64_t middleId,std::int64_t rightId,
+                          TimePoint begin,TimePoint end,const edit_plan::Options& options) {
+    return prepareOneSplit(store,{sourceId,begin,end},middleId,rightId,options);
 }
 PreparedSplits prepareSplits(Store& store,std::span<const ClipSplit> splits,double referenceRate) {
+    return prepareSplits(store,splits,edit_plan::Options{referenceRate,{}});
+}
+PreparedSplits prepareSplits(Store& store,std::span<const ClipSplit> splits,const edit_plan::Options& options) {
     PreparedSplits result;
+    const auto referenceRate=options.referenceRate;
     try {
         validRate(referenceRate);Read read(store.db());expectedHead(store,result.edit);
         result.edit.sourceFile=filename(store);
         const edit::TimeMap time(store.db());
         std::optional<CopyIds> ids(std::in_place,store.db());
         std::set<std::int64_t> seen;
+        // Fades join the edit after the loop: a refusal re-reserves IDs from the split requests alone.
+        std::vector<OpRequest> fades;
         for(const auto& split:splits) {
             try {
                 if(!seen.insert(split.clipId).second)throw std::runtime_error("clip appears twice in the split selection");
                 const auto firstId=ids->next("clips");
                 std::optional<std::int64_t> secondId;
                 if(split.second)secondId=ids->next("clips");
-                auto request=captureSplit(store,split,firstId,secondId,time,referenceRate,*ids);
+                std::vector<OpRequest> pieceFades;
+                auto request=captureSplit(store,split,firstId,secondId,time,referenceRate,*ids,
+                                          options.policy.edgeFades?&pieceFades:nullptr);
                 result.edit.requests.push_back(std::move(request));
+                for(auto& fade:pieceFades)fades.push_back(std::move(fade));
             } catch(const std::exception& exception){
                 result.refused.push_back({split.clipId,exception.what()});
                 // A refused split may have reserved the last available ID.
@@ -900,14 +927,24 @@ PreparedSplits prepareSplits(Store& store,std::span<const ClipSplit> splits,doub
             return result;
         }
         if(result.edit.requests.size()>1)for(auto& request:result.edit.requests)request.label="Split Clips";
+        for(auto& fade:fades) {
+            fade.label=result.edit.requests.front().label;
+            result.edit.requests.push_back(std::move(fade));
+        }
         result.edit.ok=true;
     } catch(const std::exception& exception){result.edit.error=exception.what();}
     return result;
 }
 PreparedEdit prepareReverse(Store& store,std::span<const std::int64_t> clipIds,
     std::optional<std::pair<std::int64_t,std::int64_t>> range,double referenceRate) {
+    return prepareReverse(store,clipIds,range,edit_plan::Options{referenceRate,{}});
+}
+PreparedEdit prepareReverse(Store& store,std::span<const std::int64_t> clipIds,
+    std::optional<std::pair<std::int64_t,std::int64_t>> range,const edit_plan::Options& options) {
     PreparedEdit result;
+    const auto referenceRate=options.referenceRate;
     try {
+        std::vector<OpRequest> fades;
         validRate(referenceRate);
         if(clipIds.empty() || (range && (range->first<0 || range->second<=range->first)))
             throw std::runtime_error("Select audio clips or an audio time range to reverse");
@@ -933,6 +970,11 @@ PreparedEdit prepareReverse(Store& store,std::span<const std::int64_t> clipIds,
                 if(to<end)tail=splitImage(store,*selected,ids.next("clips"),{base,to},time,referenceRate,ids);
             }
             reverseImage(store,*selected,time,referenceRate);
+            if(options.policy.edgeFades) {
+                edit_plan::detail::appendEdgeFades(fades,original.at("row"),false,middle || tail,time,"Reverse Clip(s)");
+                if(middle)edit_plan::detail::appendEdgeFades(fades,middle->at("row"),true,tail.has_value(),time,"Reverse Clip(s)");
+                if(tail)edit_plan::detail::appendEdgeFades(fades,tail->at("row"),true,false,time,"Reverse Clip(s)");
+            }
             plan.set("clips",id,original.at("row"));
             retainDetails(plan,original);
             if(middle)createImage(plan,*middle);
@@ -945,6 +987,7 @@ PreparedEdit prepareReverse(Store& store,std::span<const std::int64_t> clipIds,
         }
         packet(store,result,"arranger.splice","Reverse Clip(s)",clipIds.front(),plan);
         if(result.requests.empty()) {result.ok=false;result.error="No audio covers the selected range";}
+        for(auto& fade:fades)result.requests.push_back(std::move(fade));
     } catch(const std::exception& exception){result.error=exception.what();}
     return result;
 }
@@ -1052,9 +1095,23 @@ void writeTimeEditLoop(SQLite::Database &db, edit::RowEdits &plan, CopyIds &ids,
     const auto id = loop.rowId ? *loop.rowId : ids.next("extensions");
     plan.set("extensions", id, arranger_loop::makeLoopRow(db, id, region));
 }
+// SC-537: each new edge's fade, measured again where its piece finally lies, on the tempo map the edit leaves.
+void appendPlannedFades(SQLite::Database& db,edit::RowEdits& plan,const std::vector<OpRequest>& fades,std::vector<OpRequest>& requests) {
+    if(fades.empty())return;
+    engine::TempoMap tempo;std::set<std::int64_t> tempoIds;SQLite::Statement points(db,"SELECT id FROM tempo_map");
+    while(points.executeStep())tempoIds.insert(points.getColumn(0).getInt64());
+    for(const auto& change:plan.changes())if(change.at("table")=="tempo_map")tempoIds.insert(detail::signedInteger(change.at("id"))); // Paste Time adds points
+    for(const auto id:tempoIds)if(const auto point=plan.current("tempo_map",id))
+        tempo.events.push_back({detail::signedInteger(point->at("pos_ticks")),point->at("bpm").get<double>(),
+            static_cast<int>(detail::signedInteger(point->at("curve"))),point->at("tension").is_null()?0.0:point->at("tension").get<double>()});
+    std::ranges::sort(tempo.events,{},&engine::TempoEvent::posTicks);
+    const edit::TimeMap time(std::move(tempo));
+    for(const auto& fade:fades)if(const auto row=plan.current("clips",fade.targetId.value()))
+        edit_plan::detail::appendEdgeFades(requests,*row,fade.payload.contains("in"),fade.payload.contains("out"),time,fade.label.c_str());
+}
 
 PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t ticks,double referenceRate,
-                              std::optional<std::int64_t> exactNanos,bool keepMeterAtStart=false) {
+                              std::optional<std::int64_t> exactNanos,bool keepMeterAtStart=false,bool edgeFades=false) {
     PreparedEdit result;
     try {
         validRate(referenceRate);
@@ -1065,6 +1122,7 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
         const auto atNs=time.nanos(atTicks);
         const auto gapNs=exactNanos?*exactNanos:edit::nanosFromSeconds(static_cast<double>(ticks)/textproj::kPPQ*60/time.bpmBefore(atTicks));
         if(gapNs<=0)throw std::runtime_error("Insert Silence is shorter than a nanosecond");
+        std::vector<OpRequest> fades;
         SQLite::Statement clips(db,"SELECT id FROM clips WHERE 1" +
             engine::excludeSlotClips(db, "clips.id") + " ORDER BY id");
         while(clips.executeStep()) {
@@ -1083,6 +1141,10 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
                 freezeAudio(store,image,time,referenceRate);image["row"][position]=edit::addTime(first,gap);
             } else {
                 auto right=splitImage(store,image,ids.next("clips"),{base,at},time,referenceRate,ids);
+                if(edgeFades) {
+                    edit_plan::detail::appendEdgeFades(fades,image.at("row"),false,true,time,"Insert Silence");
+                    edit_plan::detail::appendEdgeFades(fades,right.at("row"),true,false,time,"Insert Silence");
+                }
                 right["row"][position]=edit::addTime(at,gap);createImage(plan,right);
             }
             plan.set("clips",id,image.at("row"));
@@ -1130,6 +1192,7 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
             writeTimeEditLoop(db, plan, ids, *loop, region);
         }
         packet(store,result,"arranger.splice","Insert Silence",0,plan);
+        appendPlannedFades(db,plan,fades,result.requests);
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -1137,12 +1200,19 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
 PreparedEdit prepareInsertSilence(Store& store,std::int64_t atTicks,std::int64_t ticks,double referenceRate) {
     return prepareInsertion(store,atTicks,ticks,referenceRate,std::nullopt);
 }
-PreparedEdit prepareCompleteFragmentaryBar(Store& store,std::int64_t atTicks,std::int64_t missingTicks,double referenceRate) {
-    return prepareInsertion(store,atTicks,missingTicks,referenceRate,std::nullopt,true);
+PreparedEdit prepareInsertSilence(Store& store,std::int64_t atTicks,std::int64_t ticks,const edit_plan::Options& options) {
+    return prepareInsertion(store,atTicks,ticks,options.referenceRate,std::nullopt,false,options.policy.edgeFades);
+}
+PreparedEdit prepareCompleteFragmentaryBar(Store& store,std::int64_t atTicks,std::int64_t missingTicks,double referenceRate,bool edgeFades) {
+    return prepareInsertion(store,atTicks,missingTicks,referenceRate,std::nullopt,true,edgeFades);
 }
 
 PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate) {
+    return prepareDeleteTime(store,beginTicks,endTicks,edit_plan::Options{referenceRate,{}});
+}
+PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,const edit_plan::Options& options) {
     PreparedEdit result;
+    const auto referenceRate=options.referenceRate;
     try {
         validRate(referenceRate);
         if(beginTicks<0 || endTicks<=beginTicks)throw std::runtime_error("Delete Time needs ordered nonnegative endpoints");
@@ -1159,7 +1229,9 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
         while(trackRows.executeStep())tracks.push_back(trackRows.getColumn(0).getInt64());
         // The same allocator spans trimming and relocation, including newly
         // created right pieces. No intermediate edit is committed.
-        if(!tracks.empty())eraseRange(store,plan,ids,{tracks,{0,beginTicks},{0,endTicks}},time,referenceRate,ClipLaneScope::AllLanes);
+        std::vector<OpRequest> fades;
+        if(!tracks.empty())eraseRange(store,plan,ids,{tracks,{0,beginTicks},{0,endTicks}},time,referenceRate,ClipLaneScope::AllLanes,
+                                      options.policy.edgeFades?&fades:nullptr);
         std::set<std::int64_t> candidates;
         SQLite::Statement clips(db,"SELECT id FROM clips WHERE 1" +
             engine::excludeSlotClips(db, "clips.id") + " ORDER BY id");
@@ -1262,6 +1334,7 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
             disableLoop = removed;
         }
         packet(store,result,"arranger.splice","Delete Time",0,plan);
+        appendPlannedFades(db,plan,fades,result.requests);
         if (disableLoop) {
             // Keep the existing positive brace and disable the switch only on the original edit.
             OpRequest disable;
@@ -1319,6 +1392,7 @@ RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double refe
                 const bool cutOut=result.clearsRange && last>end;
                 if(cutIn)image=splitImage(store,image,ids.next("clips"),{base,begin},time,referenceRate,ids);
                 if(cutOut)(void)splitImage(store,image,ids.next("clips"),{base,end},time,referenceRate,ids);
+                image["cutIn"]=cutIn;image["cutOut"]=cutOut; // SC-537: a paste may fade these edges where they land
                 image["row"][position]=detail::signedInteger(image.at("row").at(position))-begin;
                 if(copyClipEnvelopes)
                     result.clipEnvelopes.push_back(edit::copyAutomationMaterial(store,time,selection.tracks[track],
@@ -1611,8 +1685,8 @@ PreparedEdit prepareAudioDropReplacement(Store& store,std::int64_t track,TimePoi
     return result;
 }
 PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vector<std::int64_t>& tracks,
-                                TimePoint at,double referenceRate,bool insertTime) {
-    if(!insertTime)return preparePasteRange(store,copy,tracks,at,edit_plan::Options{referenceRate,{}});
+                                TimePoint at,double referenceRate,bool insertTime,bool edgeFades) {
+    if(!insertTime){edit_plan::Options options{referenceRate,{}};options.policy.edgeFades=edgeFades;return preparePasteRange(store,copy,tracks,at,options);}
     PreparedEdit result;
     try {
         if(!copy.ok)throw std::runtime_error(copy.error);
@@ -1624,12 +1698,13 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
         const auto begin=coordinate(at,copy.selection.begin.base,time);
         const auto span=copy.selection.end.value-copy.selection.begin.value;
         RangeSelection destination{tracks,{copy.selection.begin.base,begin},{copy.selection.begin.base,edit::addTime(begin,span)}};
-        validRange(destination);
+        validRange(destination);std::vector<OpRequest> fades; // SC-537: measured when the plan is complete
         if(insertTime) {
             if(copy.selection.begin.base!=0)throw std::runtime_error("Paste Time requires a musical time selection");
-            const auto insertion=prepareInsertSilence(store,begin,span,referenceRate);
+            const auto insertion=prepareInsertion(store,begin,span,referenceRate,std::nullopt,false,edgeFades);
             if(!insertion.ok)throw std::runtime_error(insertion.error);
-            for(const auto& request:insertion.requests)for(const auto& change:request.payload.at("changes")) {
+            for(const auto& request:insertion.requests)if(request.opType=="clip.setFades")fades.push_back(request);
+            else for(const auto& change:request.payload.at("changes")) {
                 const auto table=change.at("table").get<std::string>();const auto id=detail::signedInteger(change.at("id"));
                 plan.set(table,id,change.at("after").is_null()?std::optional<Payload>{}:std::optional<Payload>{change.at("after")});
                 if(!change.at("after").is_null() && std::string(edit::rowSpec(table).key)=="id")ids.reserve(table,id);
@@ -1648,8 +1723,11 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
             core[position]=edit::addTime(coordinate(at,base,time),detail::signedInteger(core.at(position)));
             core["track_id"]=tracks[index];core["lane_id"]=nullptr; // source comp lanes do not belong to a destination track
             createImage(plan,image);
+            if(edgeFades)edit_plan::detail::appendEdgeFades(fades,core,original.value("cutIn",false),original.value("cutOut",false),time,"");
         }
         packet(store,result,"arranger.splice",insertTime?"Paste Time":"Paste Material",0,plan);
+        for(auto& fade:fades)fade.label="Paste Time";
+        appendPlannedFades(store.db(),plan,fades,result.requests);
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -1707,6 +1785,7 @@ PreparedEdit prepareRangePlacement(Store& store,const RangeCopy& copy,const std:
             auto& row=image["row"];const auto native=static_cast<int>(detail::signedInteger(row.at("time_base")));
             const char* position=native==0?"pos_ticks":"pos_ns";
             row[position]=edit::addTime(coordinate(at,native,time),detail::signedInteger(row.at(position)));
+            if(options.policy.edgeFades)edit_plan::detail::writeEdgeFades(image,original.value("cutIn",false),original.value("cutOut",false),time);
             const auto first=detail::signedInteger(row.at(position));
             const auto last=edit::addTime(first,detail::signedInteger(row.at(native==0?"length_ticks":"length_ns")));
             scopeBegin=std::min(scopeBegin,coordinate({native,first},1,time));
@@ -1753,7 +1832,7 @@ PreparedEdit prepareMoveRange(Store& store,const RangeSelection& selection,TimeP
     return result;
 }
 PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane,TimePoint begin,TimePoint end,
-                               double referenceRate) {
+                               double referenceRate,bool edgeFades) {
     try {
         Read read(store.db());
         const auto row = edit::row(store.db(), "lanes", lane);
@@ -1770,6 +1849,7 @@ PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane
             throw std::runtime_error("the selected take range has no clips");
         edit_plan::Options options{referenceRate, {}};
         options.policy.automationFollowsClips = false;
+        options.policy.edgeFades = edgeFades;
         return prepareRangePlacement(store,copy,selection.tracks,begin,options,false,
                                      "Copy Selection to Main Lane",&clock);
     } catch (const std::exception& error) {
@@ -1778,7 +1858,7 @@ PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane
         return refused;
     }
 }
-PreparedEdit prepareChooseTake(Store& store,std::int64_t takeClip,double referenceRate) {
+PreparedEdit prepareChooseTake(Store& store,std::int64_t takeClip,double referenceRate,bool edgeFades) {
     try {
         Read read(store.db());
         const auto row=edit::row(store.db(),"clips",takeClip);
@@ -1791,7 +1871,9 @@ PreparedEdit prepareChooseTake(Store& store,std::int64_t takeClip,double referen
         const auto lane=detail::signedInteger(row->at("lane_id"));
         const edit_plan::EditScope scope{base==0?edit_plan::PlacementClock::Ticks:edit_plan::PlacementClock::Nanoseconds,
             {{track,std::nullopt},{track,lane}},{begin,end},edit_plan::Domains::Clips};
-        return edit_plan::prepareCompTake(store,scope,takeClip,{referenceRate,{}});
+        edit_plan::Options options{referenceRate,{}};
+        options.policy.edgeFades=edgeFades;
+        return edit_plan::prepareCompTake(store,scope,takeClip,options);
     } catch(const std::exception& error) {
         PreparedEdit refused;
         refused.error=error.what();
@@ -1859,9 +1941,10 @@ void placeMap(edit::RowEdits& plan,const Payload& image,std::int64_t id,std::int
         }
     }
 }
-void mergePrepared(edit::RowEdits& plan,CopyIds& ids,const PreparedEdit& prepared) {
+void mergePrepared(edit::RowEdits& plan,CopyIds& ids,const PreparedEdit& prepared,std::vector<OpRequest>& fades) {
     if(!prepared.ok)throw std::runtime_error(prepared.error);
     for(const auto& request:prepared.requests) {
+        if(request.opType=="clip.setFades"){fades.push_back(request);continue;} // SC-537: measured when the plan is complete
         for(const auto& change:request.payload.at("changes")) {
             const auto table=change.at("table").get<std::string>();const auto& key=change.at("id");const auto& value=change.at("after");
             const std::optional<Payload> after=value.is_null()?std::optional<Payload>{}:std::optional<Payload>{value};
@@ -1930,17 +2013,18 @@ TimeCopy copyTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,dou
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
-TimeCut prepareCutTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate) {
+TimeCut prepareCutTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate,bool edgeFades) {
     TimeCut result;
     try {
         Read read(store.db());result.copy=copyTime(store,beginTicks,endTicks,referenceRate);
         if(!result.copy.ok)throw std::runtime_error(result.copy.error);
-        result.edit=prepareDeleteTime(store,beginTicks,endTicks,referenceRate);
+        edit_plan::Options options{referenceRate,{}};options.policy.edgeFades=edgeFades;
+        result.edit=prepareDeleteTime(store,beginTicks,endTicks,options);
         for(auto& request:result.edit.requests)request.label="Cut Time";
     } catch(const std::exception& exception){result.edit.ok=false;result.edit.error=exception.what();}
     return result;
 }
-PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atTicks,double referenceRate) {
+PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atTicks,double referenceRate,bool edgeFades) {
     PreparedEdit result;
     try {
         if(!copy.ok)throw std::runtime_error(copy.error);
@@ -1957,8 +2041,8 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
         for(const auto& key:copy.timeline.at("tuningKeys"))
             if(tuningKey(store,detail::signedInteger(key.at("row").at("id")))!=key)throw std::runtime_error("time clipboard tuning identity changed");
         edit::TimeMap time(db);const auto atNs=time.nanos(atTicks);(void)edit::addTime(atNs,copy.nanos);
-        edit::RowEdits plan(db);CopyIds ids(db);
-        mergePrepared(plan,ids,prepareInsertion(store,atTicks,copy.ticks,referenceRate,copy.nanos));
+        edit::RowEdits plan(db);CopyIds ids(db);std::vector<OpRequest> fades;
+        mergePrepared(plan,ids,prepareInsertion(store,atTicks,copy.ticks,referenceRate,copy.nanos,false,edgeFades),fades);
         for(const auto& image:copy.material.images)ids.reserve("clips",detail::signedInteger(image.at("id")));
         for(const auto& original:copy.material.images) {
             verifyMediaKeys(store,original);
@@ -1968,6 +2052,7 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
             const char* position=base==0?"pos_ticks":"pos_ns";
             core[position]=edit::addTime(base==0?atTicks:atNs,detail::signedInteger(core.at(position)));
             core["track_id"]=copy.material.selection.tracks[track];core["lane_id"]=nullptr;createImage(plan,image);
+            if(edgeFades)edit_plan::detail::appendEdgeFades(fades,core,original.value("cutIn",false),original.value("cutOut",false),time,"");
         }
         for(const char* table:{"tempo_map","time_signature_map","key_map"}) {
             const auto target=mapContext(store,table,atTicks);bool restored=false;
@@ -2005,13 +2090,15 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
             (*project)["length_ticks"]=endTicks;plan.set("project",1,project);
         }
         packet(store,result,"arranger.splice","Paste Time",0,plan);
+        for(auto& fade:fades)fade.label="Paste Time";
+        appendPlannedFades(db,plan,fades,result.requests);
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
-PreparedEdit prepareDuplicateTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate) {
+PreparedEdit prepareDuplicateTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate,bool edgeFades) {
     try {
         Read read(store.db());const auto copy=copyTime(store,beginTicks,endTicks,referenceRate);
-        auto result=preparePasteTime(store,copy,endTicks,referenceRate);
+        auto result=preparePasteTime(store,copy,endTicks,referenceRate,edgeFades);
         for(auto& request:result.requests)request.label="Duplicate Time";
         return result;
     } catch(const std::exception& exception){PreparedEdit result;result.error=exception.what();return result;}
@@ -2035,6 +2122,47 @@ void freezeImage(Store& store,Payload& image,const edit::TimeMap& time,double ra
     clip_edit::freezeAudio(store,image,time,rate);
 }
 void retainImageDetails(edit::RowEdits& plan,const Payload& image) {clip_edit::retainDetails(plan,image);}
+void appendEdgeFades(std::vector<OpRequest>& fades,const Payload& row,bool in,bool out,const edit::TimeMap& time,const char* label) {
+    // #892's import rule (ADR-0283 d9): 4 ms, at most half the piece, within what its kept other fade leaves.
+    if(row.at("kind")!="audio" || (!in && !out))return;
+    const bool musical=row.at("time_base")==0;
+    const auto first=adi::detail::signedInteger(row.at(musical?"pos_ticks":"pos_ns"));
+    const auto last=edit::addTime(first,adi::detail::signedInteger(row.at(musical?"length_ticks":"length_ns")));
+    const auto beginNs=musical?time.nanos(first):first,endNs=musical?time.nanos(last):last;
+    const auto beginTick=musical?first:time.ticks(first),span=(musical?last:time.ticks(last))-beginTick;
+    const auto fadeNs=std::min<std::int64_t>((endNs-beginNs)/2,4'000'000);
+    const auto fit=[](std::int64_t ticks,std::int64_t limit){return std::max<std::int64_t>(0,std::min(ticks,limit));};
+    const auto kept=[&](const char* column){return adi::detail::signedInteger(row.at(column));};
+    const auto fadeIn=in?fit(time.ticks(edit::addTime(beginNs,fadeNs))-beginTick,span-(out?0:kept("fade_out_ticks"))):0;
+    const auto fadeOut=out?fit(beginTick+span-time.ticks(endNs-fadeNs),span-(in?fadeIn:kept("fade_in_ticks"))):0;
+    OpRequest request;request.opType="clip.setFades";request.payload={{"id",row.at("id")}};request.label=label;
+    for(const auto& [side,ticks]:{std::pair{"in",fadeIn},std::pair{"out",fadeOut}})if(ticks>0)
+        request.payload[side]={{"ticks",ticks},{"curve",static_cast<int>(engine::CurveShape::SCurve)},
+                               {"tension",nullptr},{"shape",Payload::array()}};
+    if(request.payload.size()==1)return;
+    request.targetKind="clip";request.targetId=adi::detail::signedInteger(row.at("id"));
+    fades.push_back(std::move(request));
+}
+void writeEdgeFades(Payload& image,bool in,bool out,const edit::TimeMap& time) {
+    // A new clip holds the fade in its own rows, cleared as clip.setFades clears that side.
+    std::vector<OpRequest> fades;
+    appendEdgeFades(fades,image.at("row"),in,out,time,"");
+    if(fades.empty())return;
+    auto& children=image.at("children");
+    const auto clear=[&](const char* table,const std::vector<std::string>& columns) {
+        if(children.contains(table))for(auto& child:children.at(table))for(const auto& column:columns)child[column]=nullptr;
+    };
+    for(const std::string side:{"in","out"})if(fades.front().payload.contains(side)) {
+        const auto& fade=fades.front().payload.at(side);
+        image.at("row")["fade_"+side+"_ticks"]=fade.at("ticks");image.at("row")["fade_"+side+"_curve"]=fade.at("curve");
+        clear("clip_playback_details",{side+"_begin_ns",side+"_end_ns",side+"_tension"});
+        clear("clip_warp_fade_domains",{side+"_begin_ticks",side+"_end_ticks"});
+        clear("clip_fade_shapes",{side+"_shape"});
+    }
+    if(children.contains("clip_fade_shapes") && !children.at("clip_fade_shapes").empty() &&
+       children.at("clip_fade_shapes")[0].at("in_shape").is_null() && children.at("clip_fade_shapes")[0].at("out_shape").is_null())
+        children["clip_fade_shapes"]=Payload::array();
+}
 void trimFrozenImage(Payload& image,std::int64_t begin,std::int64_t end,const edit::TimeMap& time,double rate) {
     const auto base=static_cast<int>(adi::detail::signedInteger(image.at("row").at("time_base")));
     const char* position=base==0?"pos_ticks":"pos_ns";

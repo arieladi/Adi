@@ -6,6 +6,7 @@
 #include "juce/vst3_host.hpp"
 #include <pluginterfaces/vst/ivsteditcontroller.h>
 #include "temp_directory.hpp"
+#include "host_note_output.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
@@ -788,6 +789,17 @@ void contract() {
         [](const auto& desc) { return desc.name == "ADI Test MPE"; });
     if (expression == types.end() || mapped == types.end())
         throw std::runtime_error("owned VST3 expression fixture not discovered");
+    const auto transpose = reinterpret_cast<void (*)(bool)>(module.getFunction("adiFixtureTranspose"));
+    if (!transpose) throw std::runtime_error("missing transpose fixture");
+    transpose(true);
+    {
+        std::string error;
+        auto instance = host.instantiate(*expression, 48000, 128, error);
+        if (!instance) throw std::runtime_error(error);
+        device::Vst3Device effect(std::move(instance), device::identityOf(*expression));
+        test::hostedNoteOutput(effect, check);
+    }
+    transpose(false);
     stateCaptureContract(host, *expression, refuseStreams);
     mpeWire(host, *expression, *mapped, readLegacyMidi, mappedMemberBend);
     mpeSwitchReleases(host, *mapped, readNoteWire);

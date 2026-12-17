@@ -9,6 +9,7 @@
 #include "adi/controller_maps.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/edit_rows.hpp"
+#include "adi/edit_time.hpp"
 #include "adi/fade_commands.hpp"
 #include "adi/blob.hpp"
 #include "adi/digest.hpp"
@@ -792,6 +793,266 @@ void clipboardAndSplits() {
           db.execAndGet("SELECT lane_id IS NULL FROM clips WHERE id=70").getInt()==1,"paste to another track clears the source track's comp lane");
     Project other;const auto foreign=clip_edit::preparePaste(*other.store,clipboard,70,21,{0,0},48000);
     check(!foreign.ok,"clipboard cannot confuse media ids from another project");
+}
+
+// SC-537, ADR-0283 d9: with Create Fades on Clip Edges on, every new audio edge
+// gets #892's 4 ms S-curve, measured in time; two fades meet at a cut, never a crossfade.
+// 4 ms is 46126.08 ticks at 120 BPM: #892's rule gives 46126 after an edge, 46127 before one.
+void edgeFadesOnSplit() {
+    constexpr std::int64_t q=5765760;
+    edit_plan::Options on;on.policy.edgeFades=true;
+    const auto value=[](SQLite::Database& db,const std::string& sql){return db.execAndGet(sql).getInt64();};
+    {
+        Project p;auto& db=p.store->db();
+        db.exec("INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(70,'edge-fades',48000,48000);"
+                "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,70,48000)");
+        const engine::FadeShape authored{{0,0,0},{0.4,0.7,0},{1,1,0}};
+        check(p.fade({{"id",7},{"in",{{"ticks",200}}},{"out",{{"ticks",500}}}}) &&
+              p.fade({{"id",7},{"in",{{"shape",clip_fade_shapes::payload(authored)}}},{"out",{{"shape",clip_fade_shapes::payload(authored)}}}}),
+              "outer fades with authored shapes on the clip to split");
+        check(clip_edit::prepareSplit(*p.store,7,17,{0,q/2},edit_plan::Options{}).requests.size()==1,
+              "with the switch off a split is the split alone");
+        const auto split=clip_edit::prepareSplit(*p.store,7,17,{0,q/2},on);
+        check(split.ok && split.requests.size()==3 && clip_edit::commitPrepared(*p.store,split).ok,"the split and its two edge fades commit");
+        check(value(db,"SELECT count(*) FROM clips WHERE id=7 AND fade_in_ticks=200 AND fade_out_ticks=46127 AND fade_out_curve=4")==1 &&
+              value(db,"SELECT count(*) FROM clips WHERE id=17 AND fade_in_ticks=46126 AND fade_in_curve=4 AND fade_out_ticks=500")==1,
+              "SC-537: each side of the cut gets the 4 ms S-curve; the outer fades stay");
+        check(value(db,"SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND in_begin_ns IS NOT NULL AND out_begin_ns IS NULL")==1 &&
+              value(db,"SELECT count(*) FROM clip_playback_details WHERE clip_id=17 AND in_begin_ns IS NULL AND out_begin_ns IS NOT NULL")==1,
+              "the new fades keep no stale clock from the original's outer edges");
+        check(clip_fade_shapes::read(db,7)[0]==authored && clip_fade_shapes::read(db,7)[1].empty() &&
+              clip_fade_shapes::read(db,17)[0].empty() && clip_fade_shapes::read(db,17)[1]==authored,
+              "the authored shapes stay on the outer edges only");
+        check(History(*p.store).undo().ok && value(db,"SELECT count(*) FROM clips WHERE id=17")==0 &&
+              value(db,"SELECT count(*) FROM clips WHERE id=7 AND length_ticks=5765760 AND fade_in_ticks=200 AND fade_out_ticks=500")==1 &&
+              clip_fade_shapes::read(db,7)[1]==authored,"one Undo takes the split and both fades back");
+        const auto bad=std::array{clip_edit::ClipSplit{7,{0,q/2},{}},clip_edit::ClipSplit{7,{0,q/4},{}}};
+        const auto grouped=clip_edit::prepareSplits(*p.store,bad,on);
+        check(grouped.edit.ok && grouped.refused.size()==1 && grouped.edit.requests.size()==3 &&
+              std::ranges::all_of(grouped.edit.requests,[](const OpRequest& request){return request.label=="Split Clip";}) &&
+              clip_edit::commitPrepared(*p.store,grouped.edit).ok && value(db,"SELECT fade_out_ticks FROM clips WHERE id=7")==46127,
+              "a refused clip in a grouped split leaves the accepted split and its fades");
+        const auto again=clip_edit::prepareDefaultFade(*p.store,7,false);
+        check(again.ok && again.requests.empty(),"Delete on a fade that already is the default changes nothing");
+        check(p.fade({{"id",7},{"out",{{"ticks",500},{"curve",1}}}}),"a drawn fade out");
+        const auto reset=clip_edit::prepareDefaultFade(*p.store,7,false);
+        check(reset.ok && reset.requests.size()==1 && clip_edit::commitPrepared(*p.store,reset).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE id=7 AND fade_out_ticks=46127 AND fade_out_curve=4 AND fade_in_ticks=200")==1,
+              "SC-537: Delete on a fade puts the 4 ms S-curve back");
+    }
+    {
+        Project p;auto& db=p.store->db();
+        db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(2882880,60);"
+                "UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,pos_ns=0,length_ns=500000000 WHERE id=9;"
+                "UPDATE clips SET fade_in_ticks=20000 WHERE id=7");
+        const auto linear=clip_edit::prepareSplit(*p.store,9,19,{1,250000000},on);
+        check(linear.ok && clip_edit::commitPrepared(*p.store,linear).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE id=9 AND fade_out_ticks=46127")==1 &&
+              value(db,"SELECT count(*) FROM clips WHERE id=19 AND fade_in_ticks=23063")==1,
+              "SC-537: a split under a tempo change holds 4 ms in time on each side");
+        const auto shortPiece=clip_edit::prepareSplit(*p.store,7,17,{0,34560},on);
+        check(shortPiece.ok && clip_edit::commitPrepared(*p.store,shortPiece).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE id=7 AND fade_in_ticks=20000 AND fade_out_ticks=14560")==1 &&
+              value(db,"SELECT count(*) FROM clips WHERE id=17 AND fade_in_ticks=46126")==1,
+              "a piece under 8 ms gets at most half of it, within what its outer fade leaves");
+        const auto midi=clip_edit::prepareSplit(*p.store,8,18,{0,q/2},on);
+        check(midi.ok && midi.requests.size()==1 && clip_edit::commitPrepared(*p.store,midi).ok,"a MIDI split writes no fade");
+    }
+    {
+        Project p;auto& db=p.store->db();
+        const engine::FadeShape authored{{0,0,0},{0.4,0.7,0},{1,1,0}};
+        check(p.fade({{"id",9},{"out",{{"ticks",500},{"shape",clip_fade_shapes::payload(authored)}}}}),"an authored fade out to trim away");
+        const auto erased=clip_edit::prepareDeleteRange(*p.store,{{21},{0,q/2},{0,q}},on);
+        check(erased.ok && clip_edit::commitPrepared(*p.store,erased).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND length_ticks=2882880 AND fade_out_ticks=46127 AND fade_out_curve=4")==2,
+              "SC-537: a range Delete leaves the 4 ms fade on each survivor's new edge");
+        check(clip_fade_shapes::read(db,9)[1].empty(),"the trimmed clip's new fade out has no authored shape");
+    }
+    {
+        // A ramp from 60 to 180 BPM over bars 1-8: Delete Time and Insert Silence move its end point.
+        for(const bool insert:{false,true}) {
+            Project p;auto& db=p.store->db();
+            db.exec("DELETE FROM tempo_map;INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,60,1),(184504320,180,0);"
+                    "UPDATE clips SET length_ticks=161441280 WHERE id=7");
+            const auto edited=insert?clip_edit::prepareInsertSilence(*p.store,4*q,4*q,on):clip_edit::prepareDeleteTime(*p.store,4*q,24*q,on);
+            check(edited.ok && clip_edit::commitPrepared(*p.store,edited).ok,"a time edit inside a tempo ramp");
+            const edit::TimeMap after(db);
+            const auto right=insert?8*q:4*q;
+            const auto fadeIn=after.ticks(after.nanos(right)+4'000'000)-right,fadeOut=4*q-after.ticks(after.nanos(4*q)-4'000'000);
+            check(value(db,"SELECT fade_out_ticks FROM clips WHERE id=7")==fadeOut &&
+                  value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks="+std::to_string(right)+
+                           " AND fade_in_ticks="+std::to_string(fadeIn))==1,
+                  "SC-537: each piece's fade is 4 ms on the tempo map the edit leaves");
+        }
+    }
+    {
+        Project p;auto& db=p.store->db();
+        db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(5765760,240)");
+        const auto inserted=clip_edit::prepareInsertSilence(*p.store,q/2,q,on);
+        check(inserted.ok && clip_edit::commitPrepared(*p.store,inserted).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=0 AND fade_out_ticks=46127")==2 &&
+              value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=8648640 AND fade_in_ticks=46126")==2,
+              "SC-537: Insert Silence measures each right piece's fade where it lands");
+    }
+    {
+        Project p;auto& db=p.store->db();
+        const auto removed=clip_edit::prepareDeleteTime(*p.store,q/4,q/2,on);
+        check(removed.ok && clip_edit::commitPrepared(*p.store,removed).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=0 AND fade_out_ticks=46127")==2 &&
+              value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=1441440 AND fade_in_ticks=46126")==2,
+              "SC-537: Delete Time gives both sides of the join their own fade");
+    }
+}
+
+// SC-537: new clips get the same 4 ms fade in their own rows: the cut edges of a
+// copied or moved piece and of a comp copy, with the clips the comp cuts.
+void edgeFadesOnNewClips() {
+    constexpr std::int64_t q=5765760;
+    edit_plan::Options on;on.policy.edgeFades=true;
+    const auto value=[](SQLite::Database& db,const std::string& sql){return db.execAndGet(sql).getInt64();};
+    {
+        Project p;auto& db=p.store->db();
+        db.exec("DELETE FROM clips WHERE id<>7;INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(70,'edge-copies',48000,48000);"
+                "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,70,48000)");
+        const engine::FadeShape authored{{0,0,0},{0.4,0.7,0},{1,1,0}};
+        check(p.fade({{"id",7},{"in",{{"ticks",200},{"tension",0.5}}},{"out",{{"ticks",500},{"tension",0.5}}}}) &&
+              p.fade({{"id",7},{"in",{{"shape",clip_fade_shapes::payload(authored)}}},{"out",{{"shape",clip_fade_shapes::payload(authored)}}}}),
+              "outer fades with tension and authored shapes on the clip to copy");
+        const clip_edit::RangeSelection tail{{21},{0,q/2},{0,q}};
+        const auto bare=clip_edit::copyRange(*p.store,tail,edit_plan::Options{});
+        check(bare.ok && bare.images.size()==1 && bare.images[0].at("row").at("fade_in_ticks")==0,
+              "with the switch off a copied piece keeps its bare cut");
+        const auto copied=clip_edit::copyRange(*p.store,tail,on);
+        check(copied.ok && copied.images.size()==1,"the switch on still copies the piece");
+        const auto off=clip_edit::preparePasteRange(*p.store,copied,{21},{0,2*q},edit_plan::Options{});
+        check(off.ok && clip_edit::commitPrepared(*p.store,off).ok &&
+              value(db,"SELECT fade_in_ticks FROM clips WHERE pos_ticks=11531520")==0 && History(*p.store).undo().ok,
+              "SC-537: a paste with the switch off writes no fade, wherever the copy was made");
+        const auto over=clip_edit::preparePasteRange(*p.store,bare,{21},{0,2*q},48000,false,true);
+        check(over.ok && clip_edit::commitPrepared(*p.store,over).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE pos_ticks=11531520 AND fade_in_ticks=46126 AND fade_in_curve=4")==1 &&
+              History(*p.store).undo().ok,"SC-537: a range pasted without its time takes the switch too");
+        const auto pasted=clip_edit::preparePasteRange(*p.store,bare,{21},{0,2*q},on);
+        check(pasted.ok && clip_edit::commitPrepared(*p.store,pasted).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=11531520 AND fade_in_ticks=46126 "
+                       "AND fade_in_curve=4 AND fade_out_ticks=500")==1,
+              "SC-537: a paste with the switch on gives the piece's cut edge the 4 ms S-curve");
+        const auto pastedId=value(db,"SELECT coalesce(max(id),0) FROM clips WHERE pos_ticks=11531520");
+        check(clip_fade_shapes::read(db,pastedId)[0].empty() && clip_fade_shapes::read(db,pastedId)[1]==authored &&
+              value(db,"SELECT count(*) FROM clip_playback_details WHERE clip_id="+std::to_string(pastedId)+
+                       " AND in_begin_ns IS NULL AND out_begin_ns IS NOT NULL AND in_tension IS NULL AND out_tension=0.5")==1,
+              "the cut edge loses the authored shape, clock and tension; the outer edge keeps them");
+        const auto moved=clip_edit::prepareMoveRange(*p.store,{{21},{0,q/4},{0,q/2}},{0,3*q},on);
+        check(moved.ok && clip_edit::commitPrepared(*p.store,moved).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE kind='audio' AND pos_ticks=17297280 AND fade_in_ticks=46126 "
+                       "AND fade_out_ticks=46127 AND fade_in_curve=4 AND fade_out_curve=4")==1,
+              "SC-537: a moved time selection's pieces get the fade on both cut edges");
+    }
+    {
+        // 120 BPM up to bar 3, 60 BPM after it: the moved piece's fades are 4 ms where it lands.
+        Project p;auto& db=p.store->db();
+        db.exec("DELETE FROM clips WHERE id<>7;UPDATE clips SET length_ticks=23063040 WHERE id=7;"
+                "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(46126080,60);"
+                "INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(70,'edge-tempo',48000,48000);"
+                "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,70,48000)");
+        const auto moved=clip_edit::prepareMoveRange(*p.store,{{21},{0,q},{0,2*q}},{0,10*q},on);
+        check(moved.ok && clip_edit::commitPrepared(*p.store,moved).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE pos_ticks=57657600 AND fade_in_ticks=23063 AND fade_out_ticks BETWEEN 23063 AND 23064")==1,
+              "SC-537: a piece moved onto another tempo gets 4 ms fades measured there");
+    }
+    {
+        Project p;auto& db=p.store->db();
+        db.exec("DELETE FROM clips;INSERT INTO lanes(id,track_id,ord,name,kind) VALUES(301,21,0,'Take 1','take');"
+                "INSERT INTO clips(id,track_id,lane_id,kind,pos_ticks,length_ticks) VALUES"
+                "(40,21,301,'audio',0,23063040),(41,21,NULL,'audio',0,5765760)");
+        const auto comp=clip_edit::prepareTakeToMain(*p.store,21,301,{0,q/2},{0,3*q},48000,true);
+        check(comp.ok && clip_edit::commitPrepared(*p.store,comp).ok &&
+              value(db,"SELECT count(*) FROM clips WHERE id=41 AND length_ticks=2882880 AND fade_out_ticks=46127 AND fade_out_curve=4")==1 &&
+              value(db,"SELECT count(*) FROM clips WHERE lane_id IS NULL AND pos_ticks=2882880 AND fade_in_ticks=46126 "
+                       "AND fade_out_ticks=46127 AND fade_in_curve=4 AND fade_out_curve=4")==1 &&
+              value(db,"SELECT fade_in_ticks+fade_out_ticks FROM clips WHERE id=40")==0,
+              "SC-537: a comp copy and the clip it cuts get the fade; the take stays as it was");
+    }
+}
+
+// SC-537: Cut, Paste and Duplicate Time, and a range pasted with its time, give each new
+// audio edge the 4 ms fade in the same Undo: the clips cut at the insert point or the range
+// edges, and the pasted pieces' cut edges, measured on the tempo map the edit leaves.
+void edgeFadesOnTimeEdits() {
+    constexpr std::int64_t q=5765760;
+    const auto value=[](SQLite::Database& db,const std::string& sql){return db.execAndGet(sql).getInt64();};
+    const auto count=[&](SQLite::Database& db,const std::string& where){return value(db,"SELECT count(*) FROM clips WHERE "+where);};
+    const auto labelled=[](const clip_edit::PreparedEdit& prepared,const std::string& label) {
+        return prepared.ok && prepared.requests.size()>1 &&
+               std::ranges::all_of(prepared.requests,[&](const OpRequest& request){return request.label==label;});
+    };
+    const auto midiBare=[&](SQLite::Database& db){return count(db,"kind='midi' AND fade_in_ticks+fade_out_ticks>0")==0;};
+    {
+        Project p;auto& db=p.store->db();
+        const auto off=clip_edit::prepareCutTime(*p.store,q/4,q/2,48000);
+        check(off.edit.ok && off.edit.requests.size()==1,"with the switch off Cut Time is the splice alone");
+        const auto cut=clip_edit::prepareCutTime(*p.store,q/4,q/2,48000,true);
+        check(cut.copy.ok && labelled(cut.edit,"Cut Time") && clip_edit::commitPrepared(*p.store,cut.edit).ok &&
+              count(db,"kind='audio' AND pos_ticks=0 AND length_ticks=1441440 AND fade_out_ticks=46127 AND fade_out_curve=4")==2 &&
+              count(db,"kind='audio' AND pos_ticks=1441440 AND fade_in_ticks=46126 AND fade_in_curve=4")==2 && midiBare(db),
+              "SC-537: Cut Time gives both sides of the join the 4 ms S-curve; MIDI gets nothing");
+        check(History(*p.store).undo().ok && count(db,"1")==3 && count(db,"fade_in_ticks+fade_out_ticks>0")==0,
+              "one Undo takes Cut Time and its fades back");
+        const auto copy=clip_edit::copyTime(*p.store,q/4,q/2,48000);
+        check(clip_edit::preparePasteTime(*p.store,copy,3*q/4,48000).requests.size()==1,
+              "with the switch off Paste Time is the splice alone");
+        const auto pasted=clip_edit::preparePasteTime(*p.store,copy,3*q/4,48000,true);
+        check(labelled(pasted,"Paste Time") && clip_edit::commitPrepared(*p.store,pasted).ok &&
+              count(db,"kind='audio' AND pos_ticks=0 AND length_ticks=4324320 AND fade_out_ticks=46127")==2 &&
+              count(db,"kind='audio' AND pos_ticks=4324320 AND length_ticks=1441440 AND fade_in_ticks=46126 "
+                       "AND fade_out_ticks=46127 AND fade_in_curve=4 AND fade_out_curve=4")==2 &&
+              count(db,"kind='audio' AND pos_ticks=5765760 AND fade_in_ticks=46126 AND fade_out_ticks=0")==2 && midiBare(db),
+              "SC-537: Paste Time inside a clip fades the clip's cut and both cut edges of the pasted piece");
+        check(History(*p.store).undo().ok && count(db,"1")==3 && count(db,"fade_in_ticks+fade_out_ticks>0")==0,
+              "one Undo takes Paste Time and its fades back");
+        const auto twice=clip_edit::prepareDuplicateTime(*p.store,q/4,q/2,48000,true);
+        check(labelled(twice,"Duplicate Time") && clip_edit::commitPrepared(*p.store,twice).ok &&
+              count(db,"kind='audio' AND pos_ticks=0 AND length_ticks=2882880 AND fade_out_ticks=46127")==2 &&
+              count(db,"kind='audio' AND pos_ticks=2882880 AND fade_in_ticks=46126 AND fade_out_ticks=46127")==2 &&
+              count(db,"kind='audio' AND pos_ticks=4324320 AND fade_in_ticks=46126 AND fade_out_ticks=0")==2 && midiBare(db),
+              "SC-537: Duplicate Time fades the clips it cuts at the selection's end and the copy's cut edges");
+        check(History(*p.store).undo().ok && count(db,"1")==3,"one Undo takes Duplicate Time back");
+        const auto range=clip_edit::copyRange(*p.store,{{21},{0,q/4},{0,q/2}},edit_plan::Options{});
+        check(clip_edit::preparePasteRange(*p.store,range,{21},{0,3*q/4},48000,true).requests.size()==1,
+              "with the switch off a range pasted with its time is the splice alone");
+        const auto inserted=clip_edit::preparePasteRange(*p.store,range,{21},{0,3*q/4},48000,true,true);
+        check(labelled(inserted,"Paste Time") && clip_edit::commitPrepared(*p.store,inserted).ok &&
+              count(db,"kind='audio' AND pos_ticks=0 AND length_ticks=4324320 AND fade_out_ticks=46127")==2 &&
+              count(db,"kind='audio' AND pos_ticks=4324320 AND fade_in_ticks=46126 AND fade_out_ticks=46127")==2 &&
+              count(db,"kind='audio' AND pos_ticks=5765760 AND fade_in_ticks=46126")==2 && midiBare(db),
+              "SC-537: a range pasted with its time fades the clips it cuts and the pieces' cut edges");
+        check(History(*p.store).undo().ok && count(db,"1")==3,"one Undo takes the range paste back");
+        const auto bare=clip_edit::prepareCompleteFragmentaryBar(*p.store,q/2,q,48000);
+        check(bare.ok && clip_edit::commitPrepared(*p.store,bare).ok && count(db,"fade_in_ticks+fade_out_ticks>0")==0 &&
+              History(*p.store).undo().ok,"with the switch off Complete Fragmentary Bar writes no fade");
+        const auto completed=clip_edit::prepareCompleteFragmentaryBar(*p.store,q/2,q,48000,true);
+        check(completed.ok && clip_edit::commitPrepared(*p.store,completed).ok &&
+              count(db,"kind='audio' AND pos_ticks=0 AND length_ticks=2882880 AND fade_out_ticks=46127 AND fade_out_curve=4")==2 &&
+              count(db,"kind='audio' AND pos_ticks=8648640 AND fade_in_ticks=46126 AND fade_in_curve=4")==2 && midiBare(db),
+              "SC-537: Complete Fragmentary Bar fades both edges of the clips it splits");
+        check(History(*p.store).undo().ok && count(db,"1")==3,"one Undo takes Complete Fragmentary Bar back");
+    }
+    {
+        // 120 BPM, then 60 BPM from beat 5: a piece copied at 60 BPM and pasted at 120 BPM takes its tempo along.
+        Project p;auto& db=p.store->db();
+        db.exec("DELETE FROM clips WHERE id=9;UPDATE clips SET length_ticks=46126080 WHERE id=7;"
+                "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(23063040,60)");
+        const auto copy=clip_edit::copyTime(*p.store,5*q,6*q,48000);
+        const auto pasted=clip_edit::preparePasteTime(*p.store,copy,2*q,48000,true);
+        check(pasted.ok && clip_edit::commitPrepared(*p.store,pasted).ok,"Paste Time of a 60 BPM beat into 120 BPM");
+        const edit::TimeMap after(db);
+        const auto fadeIn=after.ticks(after.nanos(2*q)+4'000'000)-2*q,fadeOut=3*q-after.ticks(after.nanos(3*q)-4'000'000);
+        check(fadeIn<40000 && count(db,"kind='audio' AND pos_ticks=11531520 AND fade_in_ticks="+std::to_string(fadeIn)+
+                                       " AND fade_out_ticks="+std::to_string(fadeOut))==1 &&
+              count(db,"kind='audio' AND pos_ticks=0 AND fade_out_ticks=46127")==1 &&
+              count(db,"kind='audio' AND pos_ticks=17297280 AND fade_in_ticks=46126")==1 && midiBare(db),
+              "SC-537: the pasted piece's fades are 4 ms on the tempo it brought; the clip it cuts keeps 4 ms at 120 BPM");
+    }
 }
 
 void silenceAndCurves() {
@@ -2306,4 +2567,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

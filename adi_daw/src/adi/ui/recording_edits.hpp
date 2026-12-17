@@ -48,21 +48,50 @@ inline audio::WavFormat recordingWavFormat(int bitDepth) noexcept {
 // Rec-Q takes effect when a take lands, in its own Undo step. Play-Q delays monitored live MIDI
 // while the transport runs, with the enabled state highlighted to show the added latency.
 inline constexpr std::array<const char *, 4> kQuantizeGrids{"1/4", "1/8", "1/16", "1/32"};
-// What Rec-Q shows: its grid, or Free when off. Play-Q: its grid, or Off.
-inline std::string recordQuantizeText(const TrackRecordingOptions &o) { return o.recordEnabled ? o.recordGrid : "Free"; }
+// SC-562 (ADR-0286 d1, d3): Rec-Q's nine choices in Live's order: the token, Live's menu words, the
+// header's short label, and what the op stores (the straight grid, plus triplets "only" or "with").
+struct RecordQuantizeEntry {
+    std::string_view token, words, label, grid, triplets;
+};
+inline constexpr std::array<RecordQuantizeEntry, 9> kRecordQuantizeEntries{{
+    {"off", "No Quantization", "Free", "", ""},
+    {"1/4", "Quarter-Note Quantization", "1/4", "1/4", ""},
+    {"1/8", "Eighth-Note Quantization", "1/8", "1/8", ""},
+    {"1/8T", "Eighth-Note Triplets Quantization", "1/8T", "1/8", "only"},
+    {"1/8+1/8T", "Eighth-Note and Triplets Quantization", "1/8 + 1/8T", "1/8", "with"},
+    {"1/16", "Sixteenth-Note Quantization", "1/16", "1/16", ""},
+    {"1/16T", "Sixteenth-Note Triplets Quantization", "1/16T", "1/16", "only"},
+    {"1/16+1/16T", "Sixteenth-Note and Triplets Quantization", "1/16 + 1/16T", "1/16", "with"},
+    {"1/32", "Thirty-Second Note Quantization", "1/32", "1/32", ""},
+}};
+inline const RecordQuantizeEntry *findRecordQuantizeEntry(std::string_view token) noexcept {
+    for (const auto &entry : kRecordQuantizeEntries)
+        if (entry.token == token)
+            return &entry;
+    return nullptr;
+}
+// What Rec-Q shows: its short label, Free when off. Play-Q: its grid, or Off.
+inline std::string recordQuantizeText(const TrackRecordingOptions &o) {
+    const auto shown = recordQuantizeChoice(o);
+    const auto *entry = findRecordQuantizeEntry(shown);
+    return entry ? std::string(entry->label) : shown;
+}
 inline std::string playQuantizeText(const TrackRecordingOptions &o) { return o.playEnabled ? o.playGrid : "Off"; }
-// Rec-Q or Play-Q set to `choice`: "off" or a grid. The same value is no edit.
+// Rec-Q or Play-Q set to `choice`: "off" or a grid (Rec-Q: one of its nine tokens). The same value is no edit.
 inline TrackEdit setQuantize(const engine::TrackNode &track, bool record, std::string_view choice) {
     TrackEdit edit;
     const auto &o = track.recording;
     const bool on = choice != "off";
     const auto &grid = record ? o.recordGrid : o.playGrid;
     const bool enabled = record ? o.recordEnabled : o.playEnabled;
-    if (enabled == on && (!on || grid == choice))
+    if (record ? recordQuantizeChoice(o) == choice : enabled == on && (!on || grid == choice))
         return edit;
     Payload payload{{"id", track.id}, {"on", on}};
+    const auto *entry = record ? findRecordQuantizeEntry(choice) : nullptr;
     if (on)
-        payload["grid"] = std::string(choice);
+        payload["grid"] = std::string(entry ? entry->grid : choice);
+    if (on && entry && !entry->triplets.empty())
+        payload["triplets"] = std::string(entry->triplets);
     edit.ops.push_back(track_edits_detail::op(record ? "track.setRecordQuantize" : "track.setPlayQuantize", std::move(payload),
                                               record ? "Change Record Quantization" : "Change Live Quantization"));
     return edit;

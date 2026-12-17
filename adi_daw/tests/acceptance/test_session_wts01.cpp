@@ -403,7 +403,7 @@ void step4(Session &s, Report &report) {
     };
     const double base = level(24);
     const auto ops = opsNow();
-    const bool began = doc.beginMixerDrag(fader(4), std::nullopt, "Change Track Volume");
+    const bool began = doc.beginMixerDrag(fader(4), std::nullopt, "Change \"Track Volume\"");
     std::string moves;
     bool during = began, quiet = true;
     for (const double db : {-6.0, -12.0, -24.0}) {
@@ -419,7 +419,7 @@ void step4(Session &s, Report &report) {
     const double after = level(24);
     const auto rowAfter = volume();
     const auto opsAfter = opsNow() - ops;
-    const bool committed = ended && opsAfter == 1 && step && step->label == "Change Track Volume" &&
+    const bool committed = ended && opsAfter == 1 && step && step->label == "Change \"Track Volume\"" &&
                            std::abs(rowAfter + 24) < 1e-9 && std::abs(after - gainOf(-24)) <= .03 * gainOf(-24);
     const bool undone = doc.ops().undo().ok && doc.synchronise() && volume() == 0;
     const double back = level(24);
@@ -518,7 +518,7 @@ void step5(Session &s, Report &report) {
     const double startBlocks = maxDiff(heard, scaled(2), 0, stepStart(8));
     const auto started = firstSound(heard);
     // The A Return's fader to -12 dB: only the return's half moves.
-    const bool pulled = dragTo(doc, fader(6), -12, "Change Track Volume");
+    const bool pulled = dragTo(doc, fader(6), -12, "Change \"Track Volume\"");
     s.returnGain = gainOf(-12);
     driver.run(200, &heard);
     const double half = maxDiff(heard, scaled(1 + gainOf(-12)), stepStart(216), heard.size());
@@ -555,7 +555,7 @@ void step5(Session &s, Report &report) {
             ++steps;
             doc.synchronise();
         }
-        if (dragTo(doc, fader(group), -12, "Change Track Volume"))
+        if (dragTo(doc, fader(group), -12, "Change \"Track Volume\""))
             ++steps;
         windowPlayFrom(doc, 0);
         Stereo grouped0;
@@ -589,7 +589,7 @@ void step5(Session &s, Report &report) {
             ++steps;
         const auto inside =
             scalar(doc, format("SELECT count(*) FROM tracks WHERE parent_id=%lld AND id IN (4,5,6)", static_cast<long long>(group)));
-        const bool pulledGroup = groupedAll && dragTo(doc, fader(group), -12, "Change Track Volume");
+        const bool pulledGroup = groupedAll && dragTo(doc, fader(group), -12, "Change \"Track Volume\"");
         if (pulledGroup)
             ++steps;
         windowPlayFrom(doc, 0);
@@ -663,7 +663,7 @@ void step6(Session &s, Report &report) {
         added = added && t && submitEdits(doc, ui::addAutomationPoint(ui::trackEnvelope(*snap, 4), 4, "volume", tick, db,
                                                                        t->volumeDb, ids));
         const auto step = doc.ops().nextUndo();
-        added = added && step && step->label == "Add Automation Point";
+        added = added && step && step->label == "Add Breakpoint";
         labels += step ? step->label + "; " : "none; ";
         driver.frame();
     }
@@ -697,7 +697,7 @@ void step6(Session &s, Report &report) {
     report.check("6a", added && env.data && env.data->points.size() == 3 && worst <= .1,
                  format("3 points added (%s); per block the take's gain vs the envelope: max |d| %.4f dB (block %zu)",
                         labels.c_str(), worst, worstBlock),
-                 "each point one step \"Add Automation Point\"; the gain follows (0, 0 dB) (2 bars, -24) (4 bars, -6) "
+                 "each point one step \"Add Breakpoint\"; the gain follows (0, 0 dB) (2 bars, -24) (4 bars, -6) "
                  "within 0.1 dB");
     // 6b. A built-in device's parameter, through the window's lane chooser (DF-W37): Utility on track 5
     // (track 4 deactivated so only x5 is heard), its Gain chosen among the track's choices as the track

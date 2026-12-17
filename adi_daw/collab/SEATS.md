@@ -25,6 +25,24 @@ States: **working** (a job in hand, log written in the last day or two) · **fin
 pushed, "PR requested" or held for the lead's landing) · **idle** (nothing in hand) · **no owner** (a chain
 or job nobody continues).
 
+## 0. State on 16 December 2026
+
+Written by win on 16 December from the branches on origin and the seats' logs. Where this section and
+the sections below differ, this one is the present state; the sections below stand as written on 29 and
+30 November and are history. Since 9 December the order of work is: the director's plug-ins first (they
+live in their own repository), then this repository's clean-up, then the Mix View, then the rest. So the
+seats below work the basics of `docs/SANITY-CHECK.md` and nothing new.
+
+| Session | Tool | Present job | Branch | Log | State |
+|---|---|---|---|---|---|
+| win, the lead | Claude | Keeps the record and lands every reviewed branch: #909, #910 and #912 to #915 went in on 15 and 16 December; #911 waits for a second look | `land/*`, `win/records-*` | `collab/win.md`, `collab/win/RERUNS.md` | working |
+| SC-479 Export Safety Review | Gemini | Reviews every finished branch before it lands (two rounds at most). Eight wait. Second looks: `codex/sc-auto-menus` `9ac635344`, `codex/sc-auto-lanes-fixes` `b906dd14a`, `gemini/df-e121` `0322c1d9d`, `codex/sc-midi-envelopes` `13ca36426`. First looks: `codex/sc-auto-mark` `cd66cba7b`, `codex/sc-607` `2d23c9447`, `codex/df-e130` `d41d0561f`, `codex/sc-674` `58b445a6c` | none | `gemini/log` (`collab/gemini.md`) | waits for its weekly limit, back on the evening of 16 December |
+| Open Source Project Inspection Report | Gemini | Builder. DF-E121 fixed again at `0322c1d9d` after a real Windows failure on #911; SC-675's pitch test is on main (#914); its automation recording is on main (#912) | `gemini/df-e121` | `gemini/log` | waits for its weekly limit, as above |
+| Update automation mark and Channel Mode | Codex | The register check: which rows of `docs/SANITY-CHECK.md` are on main, with the evidence, then the marks (given 16 December). Before it: the automation mark batch, SC-607, the four review faults of the MIDI envelopes, DF-E130 | `codex/sc-register-check` | `basics/finish-log` | given 16 December |
+| Fix automation lane editing faults | Codex | The checks that fail by chance, DF-E132 to DF-E135 (given 16 December). Before it: three review faults of the automation lanes, SC-674 | `codex/chance-failures` | `basics/finish-log` | given 16 December |
+| the Claude cloud session that built SC-562 | Claude | SC-537 (#913) and SC-562 (#915, switched off, DF-E136) are on main; its automation lanes went to the session above for their review faults | none | `basics/sc-research-log` | at its weekly limit until 19 December |
+| the Codex session that built the device cards | Codex | The device cards are on main (#910); the mixer and device automation menus wait for a second look (`codex/sc-auto-menus`); the MIDI envelopes went to a session above for their review faults | none | `basics/finish-log` | at its weekly limit |
+
 ## 1. Sessions and chains
 
 | Session | Tool | Present job | Chain | Log | Last entry | State |

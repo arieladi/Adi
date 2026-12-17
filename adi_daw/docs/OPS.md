@@ -491,12 +491,21 @@ track.setPlayQuantize {id,on,grid?,forgivenessMs?}, and
 track.setKeepMonitoringLatency {id,on}. Grid is 1/4, 1/8, 1/16 or 1/32;
 omitted/null grid retains the selected grid while on=false selects Free.
 Play-Q forgiveness is explicit 0..1000 ms, initially zero. Each inverse is
-track.restoreRecording {id,row?}: a complete typed prior optional row, including
+track.restoreRecording {id,row?,triplets?}: a complete typed prior optional row, including
 unknown fields/BLOBs; omitted/null row restores absence. No coalescing discards
-those captures. Snapshot TrackNode.recording exposes every field. A caller's
+those captures. SC-562: track.setRecordQuantize also takes `triplets?`, which
+follows grid: absent or "none" with a grid stores the straight grid and removes
+the triplet row; "only" or "with" (grid 1/8 or 1/16 only) stores the base grid
+plus a 1/8T, 1/8+1/8T, 1/16T or 1/16+1/16T row; triplets without grid refuses,
+and omitted grid keeps both. The inverse's `triplets` is the captured row, null
+for absence, or omitted (a pre-1.32 inverse) to leave the row alone. A row
+whose base differs from record_grid is ignored. `triplets` "only" or "with"
+requires staged minor 1.32. Snapshot TrackNode.recording exposes every field. A caller's
 new-track batch appends trackRecordingDefaults(id, record.quantize choice,
 keepMonitoringLatency) with values already read from settings; replay never
-reads app preferences. The recording writer and live Play-Q scheduling are
+reads app preferences. A triplet choice ("1/8T", "1/8+1/8T", "1/16T",
+"1/16+1/16T") appends its straight grid plus `triplets`; while 1.32 is staged
+recordQuantizeDefaultFor gives a song without the table the straight grid. The recording writer and live Play-Q scheduling are
 separate work, not claimed implemented by these policy ops.
 
 `track.setKind {id, kind}` turns an empty audio track into a MIDI track, or an

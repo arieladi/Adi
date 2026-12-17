@@ -279,6 +279,10 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     // sounding where playback starts, a Locate lands or the loop wraps to is played from there.
     bool chaseMidiNotes() const noexcept { return chaseMidiNotes_; }
     bool setChaseMidiNotes(bool on, std::string &why);
+    // Live's Automation Arm (SC-548; `record.automationArmed`, on by default): application state,
+    // kept across opening other songs and restarts and never saved in a song.
+    bool automationArmed() const noexcept { return automationArmed_; }
+    bool setAutomationArmed(bool on, std::string &why);
     // Live's Wrap Tab Navigation (§41.1.1), on by default: Tab from an area's last control
     // returns to its first; off, it stops there.
     bool wrapTabNavigation() const noexcept { return wrapTab_; }
@@ -386,6 +390,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool delayCompensation_ = true;
     bool envelopesLocked_ = false;
     bool chaseMidiNotes_ = true;
+    bool automationArmed_ = true;
     bool multiplePluginWindows_ = false, autoHidePluginWindows_ = true, pluginWindowsOnTop_ = true;
     bool autoOpenPluginWindows_ = true;
     bool wrapTab_ = true, arrowKeysMoveClips_ = true;
@@ -754,10 +759,12 @@ class AdiRootComponent final : public juce::Component,
     // Live's per-parameter Re-Enable Automation (manual 25.4; AU-04): one overridden lane follows its
     // envelope again; false with the reason said. Session state, no undo step, as the global switch.
     std::function<bool(std::int64_t)> reenableLane;
+    std::function<bool(std::int64_t)> overrideLane;
     // The item in a control's context menu while the control has a lane (`lane`, null for none):
     // available while that lane is overridden, as Live's.
     void addReenableAutomation(juce::PopupMenu &menu, const engine::AutomationLaneNode *lane);
     void addAutomationDeleteItem(juce::PopupMenu &, const AutomationTarget &);
+    std::vector<std::int64_t> trackAutomationLanes(std::int64_t track);
     void addTrackAutomationDeleteItem(juce::PopupMenu &, std::int64_t track);
     void addDeviceAutomationDeleteItem(juce::PopupMenu &, std::int64_t device);
     std::function<bool()> automationArmed;
@@ -1291,7 +1298,6 @@ class AdiRootComponent final : public juce::Component,
     bool restoreHistory(const std::function<History::Result()> &, const std::function<bool()> &reload);
     clip_edit::MidiConsolidation prepareMidiConsolidation() const;
     std::int64_t referenceTrack(const SnapshotReader &) const noexcept;
-    std::vector<std::int64_t> trackAutomationLanes(std::int64_t track);
     bool deleteAutomationLanes(const std::vector<std::int64_t> &, const char *label);
     enum class TrackRenderAction { Freeze, Unfreeze, BounceToNewTrack, BounceInPlace };
     bool canRenderTrack(TrackRenderAction, const engine::TrackNode &) const;

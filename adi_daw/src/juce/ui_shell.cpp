@@ -182,6 +182,7 @@ void AppCommands::reload() {
     delayCompensation_ = flag(settings_, "audio.delayCompensation", true);
     envelopesLocked_ = !flag(settings_, "editing.automationFollowsClips", true);
     chaseMidiNotes_ = flag(settings_, "midi.chaseNotes", true);
+    automationArmed_ = flag(settings_, settings::kAutomationArmedKey, true);
     wrapTab_ = flag(settings_, "lookfeel.wrapTabNavigation", true);
     arrowKeysMoveClips_ = flag(settings_, "editing.arrowKeysMoveClips", true);
     followByPage_ = settings_.get("lookfeel.followMode") != "scroll";
@@ -617,6 +618,12 @@ bool AppCommands::setChaseMidiNotes(bool on, std::string &why) {
     manager.commandStatusChanged();
     return saved;
 }
+bool AppCommands::setAutomationArmed(bool on, std::string &why) {
+    if (!settings_.set(settings::kAutomationArmedKey, on, {}, why))
+        return false;
+    automationArmed_ = on;
+    return settings_.save(why);
+}
 bool AppCommands::setWrapTabNavigation(bool on, std::string &why) {
     if (!settings_.set("lookfeel.wrapTabNavigation", on, {}, why) || !settings_.save(why))
         return false;
@@ -664,6 +671,41 @@ int noteEditorItem(int id, const NoteEditor &notes) {
     default:
         return 0;
     }
+}
+// ED-04 is per clip. Only the Note Editor's MIDI crop is defined so far (DF-E38).
+struct ArrangementCrop {
+    std::int64_t clip = 0;
+    std::optional<std::pair<std::int64_t, std::int64_t>> range;
+};
+ArrangementCrop arrangementCrop(AdiRootComponent &root) {
+    const auto &lanes = root.arrangement;
+    const auto &sel = lanes.geometry.selection;
+    if (!lanes.isVisible() || lanes.canvas.hasAutomationSelection() || root.editStore().readOnly() ||
+        !sel.pickedClips.empty() || !sel.picked.empty() || (sel.toTrack && sel.toTrack != sel.track))
+        return {};
+    const auto snapshot = root.current();
+    const auto *track = snapshot ? snapshot->findTrack(sel.track) : nullptr;
+    if (!track || !isMidiTrack(*track) || !lanes.geometry.shown(sel.track))
+        return {};
+    ArrangementCrop result;
+    const auto [start, end] = std::minmax(sel.start, sel.end);
+    for (const auto &clip : track->clips) {
+        if (sel.clip) {
+            if (clip->id == sel.clip && !clip->audio)
+                return {clip->id, std::nullopt};
+            continue;
+        }
+        const auto from = std::max(start, clip->posTicks);
+        const auto to = std::min(end, clip->posTicks + clip->lengthTicks);
+        if (to <= from)
+            continue;
+        // A repeated pass cannot be mapped to a single linear source interval.
+        if (result.clip || clip->audio || (clip->loopEnabled && clip->loopLengthTicks &&
+            clip->contentOffsetTicks + (to - clip->posTicks) > clip->loopStartTicks + *clip->loopLengthTicks))
+            return {};
+        result = {clip->id, std::pair{from, to}};
+    }
+    return result;
 }
 } // namespace
 void AppCommands::getAllCommands(juce::Array<juce::CommandID> &ids) {
@@ -1301,7 +1343,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     // The Note Editor's own (manual 10.5.2, 10.5.8, 10.7.1): Invert Selection on Ctrl/Cmd+Shift+A,
     // Quantize on Ctrl/Cmd+U and its settings on Ctrl/Cmd+Shift+U, Crop Clip on Ctrl/Cmd+Shift+J.
-    // The editor supplies the note context below. Quantize can also use a selected Arrangement clip.
+    // The editor supplies the note context below. Quantize and Crop also work in the Arrangement.
     case InvertSelection:
         info.addDefaultKeypress('a', cmd | shift);
         info.setActive(false);
@@ -1321,7 +1363,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     }
     case CropClip:
         info.addDefaultKeypress('j', cmd | shift);
-        info.setActive(false);
+        info.setActive(active_ && arrangementCrop(*active_).clip != 0);
         break;
     case FitToTimeRange: // manual 10.5.5: the editor's, in the Edit menu too
         info.addDefaultKeypress('j', cmd | alt);
@@ -4267,7 +4309,8 @@ std::optional<std::pair<std::int64_t, std::int64_t>> AdiRootComponent::playbackS
 bool AdiRootComponent::insertSilence(std::int64_t at, std::int64_t length) {
     if (at < 0 || length <= 0 || at > std::numeric_limits<std::int64_t>::max() - length)
         return fail("Enter a positive time in bars, beats and sixteenths.");
-    if (!commitEdit(clip_edit::prepareInsertSilence(submitter_.store(), at, length, editRate())))
+    if (!commitEdit(clip_edit::prepareInsertSilence(submitter_.store(), at, length,
+                                                    {editRate(), edit_plan::capturePolicy(commandSettings())})))
         return false;
     auto &sel = arrangement.geometry.selection;
     sel.clip = 0;
@@ -4289,6 +4332,7 @@ bool AdiRootComponent::timeCommand(int id) {
     auto &board = commands_.clipClipboard();
     auto &store = submitter_.store();
     const auto rate = editRate();
+    const bool edgeFades = edit_plan::capturePolicy(commandSettings()).edgeFades; // SC-537: Create Fades on Clip Edges
     const auto from = std::max<std::int64_t>(0, std::min(sel.start, sel.end)), to = std::max(sel.start, sel.end);
     const auto length = to - from;
     if (id == AppCommands::InsertSilence && length == 0 && sel.marked && promptInsertSilence) {
@@ -4334,7 +4378,7 @@ bool AdiRootComponent::timeCommand(int id) {
     }
     case AppCommands::CutTime: {
         // The copy is kept only once the cut is in.
-        auto cut = clip_edit::prepareCutTime(store, from, to, rate);
+        auto cut = clip_edit::prepareCutTime(store, from, to, rate, edgeFades);
         if (!cut.copy.ok)
             return fail(cut.copy.error);
         if (!commitEdit(std::move(cut.edit)))
@@ -4354,7 +4398,7 @@ bool AdiRootComponent::timeCommand(int id) {
             // The engine takes a Time copy only at the rate it was copied at.
             if (time->referenceRate != rate)
                 return fail("The sample rate changed since the time was copied: copy it again (Ctrl/Cmd+Shift+C).");
-            if (!commitEdit(clip_edit::preparePasteTime(store, *time, at, rate)))
+            if (!commitEdit(clip_edit::preparePasteTime(store, *time, at, rate, edgeFades)))
                 return false;
             select(at, at + time->ticks);
             return done();
@@ -4362,7 +4406,8 @@ bool AdiRootComponent::timeCommand(int id) {
         if (const auto *range = std::get_if<clip_edit::RangeCopy>(&board.held); range && range->clearsRange) {
             // A time range's material, with its length of time inserted across the whole Set first
             // (every track, the locators, the loop); the material lands on the tracks it came from.
-            if (!commitEdit(clip_edit::preparePasteRange(store, *range, range->selection.tracks, {0, at}, rate, true)))
+            if (!commitEdit(clip_edit::preparePasteRange(store, *range, range->selection.tracks, {0, at}, rate, true,
+                                                         edgeFades)))
                 return false;
             select(at, at + (range->selection.end.value - range->selection.begin.value));
             return done();
@@ -4370,13 +4415,13 @@ bool AdiRootComponent::timeCommand(int id) {
         return fail("A clip's copy has no time to paste: use Paste (Ctrl/Cmd+V), or Copy Time.");
     }
     case AppCommands::DuplicateTime: {
-        if (!commitEdit(clip_edit::prepareDuplicateTime(store, from, to, rate)))
+        if (!commitEdit(clip_edit::prepareDuplicateTime(store, from, to, rate, edgeFades)))
             return false;
         select(to, to + length);
         return done();
     }
     case AppCommands::DeleteTime: {
-        if (!commitEdit(clip_edit::prepareDeleteTime(store, from, to, rate)))
+        if (!commitEdit(clip_edit::prepareDeleteTime(store, from, to, {rate, edit_plan::capturePolicy(commandSettings())})))
             return false;
         select(from, from);
         return done();
@@ -4397,7 +4442,8 @@ bool AdiRootComponent::reverseAudio() {
     if (!current)
         return fail("Reverse needs an open project.");
     const auto targets = reverseTargets(*current, arrangement.geometry, reader());
-    return commitEdit(clip_edit::prepareReverse(submitter_.store(), targets.clips, targets.range, editRate()));
+    return commitEdit(clip_edit::prepareReverse(submitter_.store(), targets.clips, targets.range,
+                                                {editRate(), edit_plan::capturePolicy(commandSettings())}));
 }
 bool AdiRootComponent::splitAtMarker() {
     const auto current = view_.current();
@@ -4454,8 +4500,8 @@ bool AdiRootComponent::splitAtMarker() {
     if (cuts.empty())
         return fail(timeSelection ? "No clip crosses the time selection's edges: there is nothing to split."
                                   : "Place the insert marker inside a clip to split it.");
-    auto prepared = clip_edit::prepareSplits(submitter_.store(), cuts, editRate());
-    const auto done = prepared.edit.requests.size();
+    auto prepared = clip_edit::prepareSplits(submitter_.store(), cuts, {editRate(), edit_plan::capturePolicy(commandSettings())});
+    const auto done = static_cast<std::size_t>(std::ranges::count(prepared.edit.requests, std::string("clip.split"), &OpRequest::opType));
     const bool anchorSplit = clipsChosen && std::ranges::any_of(prepared.edit.requests, [&](const auto &request) {
         return request.targetId == sel.clip;
     });
@@ -4686,12 +4732,13 @@ bool AdiRootComponent::insertTrack(bool midi, std::optional<std::int64_t> after)
         return fail("Inserting a track needs an open project.");
     // The new id from one `RowIds` (DF-E16): past every track and every id a remark still holds.
     RowIds ids(submitter_.store().db());
+    const auto forSong = recordingDefaultsFor(submitter_.store(), commands_.recordingDefaults());
     auto edit = ::adi::ui::insertTrack(current->tracks, after.value_or(arrangement.geometry.selection.track), midi,
-                                       &commands_.recordingDefaults(), ids.next("tracks"));
+                                       &forSong, ids.next("tracks"));
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     // Its own colour in the same step (ADR-0211 d2): the others keep theirs.
-    colourNewTrack(current->tracks, edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
+    colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     edit.ops.front().selBefore = session_.advisory();
     const auto result = submitter_.submit(std::move(edit.ops));
     if (!result)
@@ -4751,7 +4798,7 @@ bool AdiRootComponent::insertReturnTrack(std::int64_t group) {
         return fail(std::move(edit.refusal));
     const auto id = edit.select;
     edit.ops.front().selBefore = session_.advisory();
-    colourNewTrack(current->tracks, edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); }); // ADR-0211 d2
+    colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); }); // ADR-0211 d2
     // The tracks' sends to it, fully down, in the same step, so a first drag is heard (walk-A A10).
     const std::string stepLabel = edit.ops.front().label;
     for (auto &send : newReturnSends(*current, id, group, stepLabel.c_str()))
@@ -4883,8 +4930,9 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         auto tracks = current->tracks;
         auto insertAfter = track;
         std::size_t fileIndex = 0;
+        const auto forSong = recordingDefaultsFor(store, commands_.recordingDefaults());
         auto newTrack = [&]() {
-            auto made = ::adi::ui::insertTrack(tracks, insertAfter, true, &commands_.recordingDefaults(), trackIds.next("tracks"));
+            auto made = ::adi::ui::insertTrack(tracks, insertAfter, true, &forSong, trackIds.next("tracks"));
             for (auto &request : made.ops) {
                 if (request.opType == "track.create") {
                     const auto &fileName = files[fileIndex].second;
@@ -5320,8 +5368,9 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
     for (auto &file : dropped)
         if (const auto original = duplicateMedia.find(file.import.mediaId); original != duplicateMedia.end())
             file.import.mediaId = original->second;
+    const auto forSong = recordingDefaultsFor(submitter_.store(), commands_.recordingDefaults());
     auto edit = adi::ui::dropAudio(*view_.current(), track, pos, std::move(dropped), separate,
-                                   &commands_.recordingDefaults(), &submitter_.store(), editRate());
+                                   &forSong, &submitter_.store(), editRate());
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     if (track != 0) {
@@ -5378,7 +5427,7 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     // A new group's own colour in the same step (ADR-0211 d2); ungrouping creates none.
-    colourNewTrack(current->tracks, edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
+    colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     edit.ops.front().selBefore = session_.advisory();
     const auto result = submitter_.submit(std::move(edit.ops));
     if (!result)
@@ -6258,8 +6307,10 @@ bool AdiRootComponent::addAutomationLane(std::int64_t track, const AutomationTar
     if (!snapshot || !snapshot->findTrack(track))
         return fail("That track is gone.");
     auto chosen = automationTarget(track);
-    if (chosen != target) {
-        const auto choices = automationChoices(track);
+    if (chosen != target || target.ownerKind == "routing") {
+        const auto choices = target.ownerKind == "routing"
+            ? ::adi::ui::automationChoices(*snapshot, track, nullptr, target.ownerId)
+            : automationChoices(track);
         const auto found = std::find(choices.begin(), choices.end(), target);
         if (found == choices.end())
             return fail("That control is no longer available.");
@@ -6593,7 +6644,7 @@ bool AdiRootComponent::insertAutomationKnot(std::int64_t track, const Automation
         return heldValue ? addAutomationPoint(track, target, tick, *heldValue) : fail("That segment is gone.");
     }
     auto edit = automation::prepareEnvelopeKnot(submitter_.store(), envelope.lane->id, tick, editRate(),
-                                                "Add Automation Point", session_.advisory());
+                                                "Add Breakpoint", session_.advisory());
     if (!edit.ok)
         return fail(std::move(edit.error));
     return edited(submitter_.submit(std::move(edit.requests)));
@@ -6629,7 +6680,7 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
         return fail("This envelope uses absolute time.");
     const std::uint8_t curve = stepped || target.stepped ? 0 : 1;
     const auto valueAt = [&](double value) { return writtenAutomationValue(target, value); };
-    constexpr const char *label = "Draw Automation";
+    constexpr const char *label = "Draw Envelope";
     std::vector<automation::NativeSpliceKnot> drawn;
     // SC-550: keep one bend wherever it stays within 4% of the drawn lane height. On a fader
     // that height follows the same meter scale as playback (SC-513).
@@ -7375,7 +7426,7 @@ bool AdiRootComponent::setTempoChange(std::int64_t pos, const std::string &text)
     const auto bpm = parseTempo(text);
     if (!bpm) return fail("Type a tempo from 20 to 999 BPM, such as 128 or 97.50.");
     if (pos < 0) return fail("A tempo change cannot precede the start of the song.");
-    constexpr auto *label = "Change Tempo";
+    constexpr auto *label = R"(Change "Song Tempo")";
     CommitOptions options;
     std::vector<OpRequest> ops;
     auto &store = submitter_.store();
@@ -7675,8 +7726,26 @@ bool AdiRootComponent::command(int id) {
         toggleClipViewFull();
         return true;
     }
+    if (id == AppCommands::CropClip) {
+        const auto target = arrangementCrop(*this);
+        if (!target.clip)
+            return false;
+        const auto read = engine::readClipDetails(editStore(), target.clip);
+        if (!read.clip)
+            return fail(read.error);
+        const auto &clip = *read.clip;
+        const auto window = ClipWindow::of(clip);
+        const auto from = target.range ? window.toSource(target.range->first)
+                                       : clip.loopEnabled ? clip.loopStartTicks : clip.startMarkerTicks;
+        const auto to = target.range ? window.toSource(target.range->second)
+                                     : clip.loopEnabled ? clip.loopStartTicks + loopLengthOf(clip) : endMarkerOf(clip);
+        auto edit = cropNotes(clip, from, to, target.range || clip.loopEnabled);
+        if (!edit.refusal.empty())
+            return fail(std::move(edit.refusal));
+        return submitEdits(withOverlaps(clip, std::move(edit)).ops);
+    }
     // The editor's own Edit commands outside it: nothing to act on.
-    if ((id >= AppCommands::InvertSelection && id <= AppCommands::CropClip) || id == AppCommands::FitToTimeRange)
+    if ((id >= AppCommands::InvertSelection && id < AppCommands::CropClip) || id == AppCommands::FitToTimeRange)
         return false;
     // The application's own: files and Settings.
     // In a window of its own, the Mix View is the application's to open and close (its floating
@@ -8144,6 +8213,8 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::SelectAll:
         if (!arrangement.selectAll())
             return false;
+        if (arrangement.geometry.selection.start == arrangement.geometry.selection.end)
+            return true; // A marker alone leaves the current Status Bar message intact.
         break;
     case AppCommands::SoloSelected:
         // With Cue Switches, S cues the track as its Cue button does (MX-08); complete on its own.

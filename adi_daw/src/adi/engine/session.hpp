@@ -121,6 +121,8 @@ struct SessionSpec {
     bool performanceState = true;
     /// The app's Delay Compensation choice; its registry row is win-owned.
     bool delayCompensation = true;
+    /// The app's Automation Arm choice (SC-548); kept with the application, not the song.
+    bool automationArmed = true;
     /// Optional app-owned decode service/cache. Must outlive this session and
     /// retired generations. Null uses the process service; never a callback API.
     audio::ProgressiveDecoder* progressiveDecoder = nullptr;
@@ -289,6 +291,8 @@ public:
     /// One lane only: the parameter's context menu in Live. False if that lane
     /// was not overridden.
     bool reenableAutomation(std::int64_t laneId);
+    /// Follow the saved manual value even when a reset needs no stored edit.
+    bool overrideAutomationLane(std::int64_t laneId);
     /// Message thread: a live UI value overrides its device lane before the
     /// gesture commits, so playback cannot fight the drag. No op/history row;
     /// reenableAutomation resumes it. True for an absent/already-overridden
@@ -938,8 +942,13 @@ private:
     /// Binds the strips, the summing groups, the devices and the cue monitor
     /// to the automation the owner currently holds.
     void bindOwnerNodes();
+    bool hasAutomationLane(std::int64_t laneId) const;
     std::set<std::int64_t> overridden_;   ///< ADR-0162: lane ids
     std::set<std::int64_t> writingAutomation_;
+    std::uint64_t launchTrackIncarnation_ = 0;
+    std::map<std::int64_t, std::uint64_t> lastSeenLaunchRun_;
+    bool launchOverflowPending_ = false;
+    bool applyLaunchedClipAutomationOverrides(bool rebuildOnChange);
     bool automationArmed_ = true, automationRecording_ = false;
     std::shared_ptr<GestureAudio> gestureAudio_;
     std::shared_ptr<GestureRuntime> gestureRuntime_;

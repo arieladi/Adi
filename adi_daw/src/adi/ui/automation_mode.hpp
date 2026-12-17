@@ -106,6 +106,11 @@ inline AutomationTarget sendTarget(std::int64_t routing, const std::string &name
     t.maximum = 0;
     return t;
 }
+inline AutomationTarget sendTarget(std::int64_t routing, const SnapshotTracks &tracks, std::int64_t destination) {
+    std::array<char, 2> letters{};
+    const auto count = returnLetter(tracks, destination, letters);
+    return sendTarget(routing, "Send " + std::string(letters.data(), count));
+}
 inline AutomationTarget deviceActivatorTarget(const DevicePanelData &d) {
     AutomationTarget t;
     t.ownerKind = "device";
@@ -190,7 +195,7 @@ inline double automationFloor(const AutomationTarget &t) noexcept {
 // and each send that has its row (a send without one has no lane to own yet); then each device on the
 // track, in its chain's order, with its automatable parameters. `devices` is the feed's publication.
 inline std::vector<AutomationTarget> automationChoices(const engine::Snapshot &snapshot, std::int64_t track,
-                                                       const ParameterPublication *devices) {
+                                                       const ParameterPublication *devices, std::int64_t newSendLane = 0) {
     std::vector<AutomationTarget> out;
     const auto *t = snapshot.findTrack(track);
     if (t == nullptr)
@@ -203,9 +208,16 @@ inline std::vector<AutomationTarget> automationChoices(const engine::Snapshot &s
     // Each send by its return's letter and name, "A-Reverb", in the returns' order.
     std::vector<std::int64_t> returns;
     returnsFor(snapshot.tracks, track, returns);
-    for (const auto destination : returns)
-        if (const auto *send = findSend(snapshot.sends, track, destination))
+    for (const auto destination : returns) {
+        const auto *send = findSend(snapshot.sends, track, destination);
+        if (!send) continue;
+        // An automated Group Return uses its knob's title, including the current group initial.
+        const auto *ret = snapshot.findTrack(destination);
+        if (ret && ret->parent && (send->id == newSendLane || laneOf(snapshot, "routing", send->id, "gain_db")))
+            out.push_back(sendTarget(send->id, snapshot.tracks, destination));
+        else
             out.push_back(sendTarget(send->id, sendLevelName(snapshot.tracks, destination)));
+    }
     if (devices != nullptr) {
         for (const auto &d : *devices) {
             if (d.track != track) continue;
@@ -320,7 +332,7 @@ inline std::vector<OpRequest> addAutomationPoint(const TrackEnvelope &env, const
                                 {"curve", target.stepped ? 0 : 1},
                                 {"tension", 0.0}}})));
     for (auto &op : ops)
-        op.label = "Add Automation Point";
+        op.label = "Add Breakpoint";
     return ops;
 }
 inline std::vector<OpRequest> addAutomationPoint(const TrackEnvelope &env, std::int64_t track, const std::string &param,
@@ -338,7 +350,7 @@ inline std::vector<OpRequest> moveAutomationPoint(const TrackEnvelope &env, cons
                                          Payload::array({Payload{{"id", point},
                                                                  {"time", std::max<std::int64_t>(0, tick)},
                                                                  {"value", writtenAutomationValue(target, value)}}})));
-    ops.back().label = "Move Automation Point";
+    ops.back().label = "Moving Breakpoints";
     return ops;
 }
 inline std::vector<OpRequest> moveAutomationPoint(const TrackEnvelope &env, const std::string &param, std::uint64_t point,

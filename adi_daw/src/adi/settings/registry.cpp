@@ -495,6 +495,10 @@ void catalogueSettings(std::vector<Setting>& r) {
     r.push_back(ranged(kStandalonePreviewLevelKey, Type::Real, "", "Preview level without a song",
                        "The level of sample previews on outputs 1 and 2 when no song is open.",
                        kStandalonePreviewLevelDb, -70.0, 0.0));
+    r.push_back(make(kAutomationArmedKey, Type::Bool, "", "Automation Arm",
+                     "Whether moving a control during Arrangement Record writes automation. "
+                     "Kept with the application, not the song (SC-548).",
+                     true));
 
     // --- Plug-Ins (catalogue II §8) --------------------------------------------------------------
     r.push_back(make("plugins.useVst3SystemFolders", Type::Bool, "Plug-Ins", "Use VST3 Plug-In System Folders",
@@ -949,7 +953,7 @@ std::vector<Setting> build() {
     r.push_back(choice("record.quantize", "Record, Warp & Launch", "Record quantize",
                        "The quantize new recordings get, inherited by new tracks "
                        "(ADR-0132 d8).",
-                       {"off", "1/4", "1/8", "1/16", "1/32"}, "1/16"));
+                       {"off", "1/4", "1/8", "1/8T", "1/8+1/8T", "1/16", "1/16T", "1/16+1/16T", "1/32"}, "1/16"));
     r.push_back(ranged("record.retrospectiveSeconds", Type::Int, "Record, Warp & Launch",
                        "Retrospective capture length",
                        "Seconds of armed or monitored input kept for Capture (ADR-0132 d9).",
@@ -958,7 +962,7 @@ std::vector<Setting> build() {
                      "Warp audio on import. Off by default: warp when you ask (ADR-0132 d6).",
                      false));
     r.push_back(make("record.importEdgeFades", Type::Bool, "Record, Warp & Launch", "Create Fades on Clip Edges",
-                     "Add short fades to imported clips. Off by default (ADR-0132 d6).", false));
+                     "Add short fades to new clip edges. Off by default (ADR-0132 d6, ADR-0283 d9).", false));
 
     // --- Tempo & MIDI, and controllers ------------------------------------------------------------
     r.push_back(make("midi.chaseNotes", Type::Bool, "Tempo & MIDI", "Chase MIDI Notes",

@@ -55,7 +55,7 @@ prepareEnvelopeSplice(Store &, std::int64_t laneId, std::int64_t begin, std::int
 /// other point keeps its ID and every other range its row.
 [[nodiscard]] PreparedEnvelopeSplice
 prepareEnvelopeKnot(Store &, std::int64_t laneId, std::int64_t at, double sampleRate,
-                    std::string_view label = "Add Automation Point", std::optional<Payload> selection = {});
+                    std::string_view label = "Add Breakpoint", std::optional<Payload> selection = {});
 /// The Arrangement command's default tolerance as a fraction of the
 /// displayed parameter range. Live's reduction tolerance is unmeasured.
 inline constexpr double kSimplifyRelativeTolerance = .005;

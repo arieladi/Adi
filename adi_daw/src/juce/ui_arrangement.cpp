@@ -881,8 +881,9 @@ void ScrubArea::repairFragmentaryBar(std::int64_t at, bool complete) {
     const auto missing = meterAt(start, current->meters).barTicks() - (end - start);
     auto &store = view.root.editStore();
     const auto rate = view.root.editRate();
-    auto edit = complete ? clip_edit::prepareCompleteFragmentaryBar(store, start, missing, rate)
-                         : clip_edit::prepareDeleteTime(store, start, end, rate);
+    const auto policy = edit_plan::capturePolicy(view.root.commandSettings());
+    auto edit = complete ? clip_edit::prepareCompleteFragmentaryBar(store, start, missing, rate, policy.edgeFades)
+                         : clip_edit::prepareDeleteTime(store, start, end, {rate, policy});
     if (!edit.requests.empty())
         edit.requests.front().label = complete ? "Complete Fragmentary Bar" : "Delete Fragmentary Bar Time";
     if (view.root.commitEdit(std::move(edit))) {
@@ -2182,36 +2183,57 @@ void ArrangementView::selectClip(std::int64_t track, std::int64_t clip) {
 }
 bool ArrangementView::selectAll() {
     canvas.clearAutomationSelection();
-    std::int64_t first = 0, last = 0, from = 0, to = 0, only = 0, clips = 0;
-    for (const auto row : geometry.rows(reader())) {
-        const auto *t = row.track;
-        if (!geometry.shown(t->id) || t->clips.empty())
-            continue;
-        for (const auto &c : t->clips) {
-            from = clips == 0 ? c->posTicks : std::min(from, c->posTicks);
-            to = clips == 0 ? c->posTicks + c->lengthTicks : std::max(to, c->posTicks + c->lengthTicks);
-            only = c->id;
-            ++clips;
-        }
-        if (first == 0)
-            first = t->id;
-        last = t->id;
-    }
-    if (clips == 0) {
-        root.say("There is nothing to select.");
-        return false;
-    }
+    const auto tracks = geometry.rows(reader());
     auto &sel = geometry.selection;
-    sel.track = first;
-    sel.toTrack = last == first ? 0 : last;
-    sel.clip = clips == 1 ? only : 0;
+    std::int64_t from = sel.insert, to = sel.insert;
+    bool content = false;
+    const auto include = [&](std::int64_t begin, std::int64_t end) {
+        from = content ? std::min(from, begin) : begin;
+        to = content ? std::max(to, end) : end;
+        content = true;
+    };
+    sel.track = sel.toTrack = 0;
+    std::set<std::int64_t> hiddenLanes;
+    for (const auto row : tracks) {
+        if (!geometry.shown(row.track->id)) {
+            for (const auto id : root.trackAutomationLanes(row.track->id))
+                hiddenLanes.insert(id);
+            continue;
+        }
+        (sel.track == 0 ? sel.track : sel.toTrack) = row.track->id;
+        for (const auto &clip : row.track->clips)
+            include(clip->posTicks, clip->posTicks + clip->lengthTicks);
+    }
+    // Count envelopes even with Automation Mode off, but only on tracks in view.
+    if (const auto *snapshot = reader().get()) {
+        for (const auto &lane : snapshot->automationLanes) {
+            if (hiddenLanes.contains(lane->id)) continue;
+            const auto tick = [&](std::int64_t time) {
+                return lane->timeBase == 0 ? time : snapshot->tempo->secondsToTicks(static_cast<double>(time) / 1.e9);
+            };
+            for (const auto &env : lane->envelopes)
+                if (!env->clipId && !env->points.empty())
+                    include(tick(env->points.front().time), tick(env->points.back().time));
+        }
+    }
+    sel.picked.clear();
+    sel.clip = 0;
     sel.pickedClips.clear();
-    sel.start = geometry.grid.snap ? geometry.snap(from, false) : from;
-    sel.end = geometry.grid.snap ? geometry.snap(to, true) : to;
+    const bool roundEdges = from < to && geometry.grid.snap;
+    sel.start = roundEdges ? geometry.snap(from, false) : from;
+    sel.end = roundEdges ? geometry.snap(to, true) : to;
+    if (tracks.size() == 1 && tracks[0].track->clips.size() == 1) {
+        const auto &clip = tracks[0].track->clips.front();
+        if (sel.start == clip->posTicks && sel.end == sel.start + clip->lengthTicks)
+            sel.clip = clip->id;
+    }
     sel.insert = sel.start;
     sel.marked = true;
     locate();
-    changed();
+    // Only the selection changed. Saving the window state would clear the status message.
+    root.publishSelection(AdiRootComponent::SelectionOrigin::Arrangement);
+    root.mark(DirtySet::Layout);
+    frame(true);
     return true;
 }
 bool ArrangementView::selectLoop() {
@@ -2312,10 +2334,11 @@ bool ArrangementView::copyTakeSelectionToMain(std::optional<std::int64_t> wholeA
     const auto selected = *takeSelection;
     if (selected.start == selected.end)
         return false;
+    const bool edgeFades = edit_plan::capturePolicy(root.commandSettings()).edgeFades;
     auto prepared = wholeAudioClip
-        ? clip_edit::prepareChooseTake(root.editStore(), *wholeAudioClip, root.editRate())
+        ? clip_edit::prepareChooseTake(root.editStore(), *wholeAudioClip, root.editRate(), edgeFades)
         : clip_edit::prepareTakeToMain(root.editStore(), selected.track, selected.lane,
-              {0, selected.start}, {0, selected.end}, root.editRate());
+              {0, selected.start}, {0, selected.end}, root.editRate(), edgeFades);
     if (!root.commitEdit(std::move(prepared)))
         return false;
     if (const auto active = auditionedTakes.find(selected.track); active != auditionedTakes.end())
@@ -4549,6 +4572,7 @@ juce::PopupMenu ArrangementView::contextMenuItems(bool header, const engine::Aut
                         addActive(Command::CreateFade);
                 }
             }
+            addActive(Command::CropClip);
             addActive(Command::ConsolidateMidi);
             addActive(Command::LoopSelection);
             addActive(Command::ReverseAudio);
@@ -5423,6 +5447,20 @@ juce::PopupMenu TrackHeaderList::quantizeMenu(std::int64_t track, bool record) {
     const auto &grid = record ? o.recordGrid : o.playGrid;
     const juce::Component::SafePointer<TrackHeaderList> safe(this);
     menu.addSectionHeader(record ? "Record Quantization" : "Live Quantization");
+    if (record) {
+        // SC-562 (ADR-0286 d1, d3): Live's nine choices in Live's words; the four triplet ones only
+        // where the song can store them (staged 1.32), as the staged output modes are (ui_mixer).
+        const auto shown = recordQuantizeChoice(o);
+        const bool tripletStorage = hasRecordQuantizeTripletStorage(view.root.editStore());
+        for (const auto &entry : kRecordQuantizeEntries)
+            if (tripletStorage || entry.triplets.empty())
+                menu.addItem(juce::String(entry.words.data(), entry.words.size()), true, shown == entry.token,
+                             [safe, track, token = std::string(entry.token)] {
+                                 if (safe != nullptr)
+                                     safe->view.root.setQuantize(track, true, token);
+                             });
+        return menu;
+    }
     menu.addItem(record ? "Free" : "Off", true, !on, [safe, track, record] {
         if (safe != nullptr)
             safe->view.root.setQuantize(track, record, "off");
@@ -8005,8 +8043,7 @@ bool ArrangementCanvas::commitAutomationDrag(const AutomationDrag &drag) {
         }
         if (!points.empty()) {
             envelopes.push_back(envelope);
-            const char *label = drag.verticalOnly ? "Move Automation Segment"
-                               : drag.movesSelection ? "Move Automation Breakpoints" : "Move Automation Point";
+            const char *label = drag.verticalOnly ? "Move Automation Segment" : "Moving Breakpoints";
             if (!lane.overwritten.empty()) {
                 auto remove = automation::deletePoints(lane.data, lane.lane, nullptr, Payload(lane.overwritten));
                 remove.label = label;
@@ -11272,13 +11309,14 @@ bool ArrangementCanvas::rangeEdit(bool deactivate) {
     if (deactivate)
         if (const auto split = edgeSplit(content, sel.start, sel.end)) {
             const auto right = audio_drop_detail::newClipId(*current);
+            const edit_plan::Options options{view.root.editRate(), edit_plan::capturePolicy(view.root.commandSettings())};
             // Two cuts: the middle piece is `right`, the last one the next identity.
             auto prepared = split->second != 0
                                 ? clip_edit::prepareSplit(view.root.editStore(), split->clip, right, right + 1,
                                                           clip_edit::TimePoint{0, split->at},
-                                                          clip_edit::TimePoint{0, split->second}, view.root.editRate())
+                                                          clip_edit::TimePoint{0, split->second}, options)
                                 : clip_edit::prepareSplit(view.root.editStore(), split->clip, right,
-                                                          clip_edit::TimePoint{0, split->at}, view.root.editRate());
+                                                          clip_edit::TimePoint{0, split->at}, options);
             const auto inside = split->second != 0 || split->insideIsRight ? right : split->clip;
             // 0 toggles, as on whole clips: a clip already deactivated has its inside part activated.
             bool wasOff = false;
@@ -11939,8 +11977,8 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         }
         return true;
     }
-    // Delete with a fade's handle chosen deletes that fade (manual 6.8; Create Fades on Clip
-    // Edges is off, ADR-0132 d6, so it goes to nothing, not to 4 ms).
+    // Delete with a fade's handle chosen deletes that fade (manual 6.8): to nothing, or back to the
+    // 4 ms default fade while Create Fades on Clip Edges is on (ADR-0283 d9; off by default, ADR-0132 d6).
     if ((code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) && !mods.isAnyModifierKeyDown() &&
         selectedFade_) {
         // Only while that fade's clip is still what is chosen, nothing else is (a locator, a marker,
@@ -11953,8 +11991,17 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
                 clip = b.clip;
         const bool stillChosen = clip != nullptr && sel.clip == h.clip && !view.loopSelected && view.selectedLocator == 0 &&
                                  view.selectedMeter < 0;
-        if (stillChosen && (h.in ? clip->fadeInTicks : clip->fadeOutTicks) > 0)
-            if (const auto current = view.root.current()) {
+        // With the switch on, a fade of no length is the default fade's too: Delete restores it.
+        const bool edgeFades = stillChosen && edit_plan::capturePolicy(view.root.commandSettings()).edgeFades;
+        if (stillChosen && (edgeFades || (h.in ? clip->fadeInTicks : clip->fadeOutTicks) > 0)) {
+            if (edgeFades) {
+                auto prepared = clip_edit::prepareDefaultFade(view.root.editStore(), h.clip, h.in);
+                // Already the default: nothing changes, and the key is still the fade's, not the clip's.
+                if (prepared.ok && (prepared.requests.empty() || view.root.commitEdit(std::move(prepared)))) {
+                    view.changed();
+                    return true;
+                }
+            } else if (const auto current = view.root.current()) {
                 auto edit = dragFades(current->tracks, {h.clip}, h.in, std::int64_t{0}, std::nullopt);
                 for (auto &op : edit.ops)
                     op.label = "Delete Fade";
@@ -11963,6 +12010,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
                     return true;
                 }
             }
+        }
     }
     // The arrows move the active edge by the grid. Enter keeps it as one undo step; Escape cancels.
     if (keyResizing()) {
