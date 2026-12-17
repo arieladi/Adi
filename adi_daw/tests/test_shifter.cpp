@@ -77,9 +77,9 @@ void liveUnison(){
  // Away from unison the shape depends on the sweep's phase when the sound
  // arrives; print metrics without claiming exact Live phase.
  for(const double ms:{10.,80.,350.}){S p;p.prepare(48000);p.set(S::Window,ms);p.set(S::Coarse,7);
-  std::vector<float> in(48000+40000,0.f);in[48000]=0.5f;const auto out=render(p,in);
-  std::size_t onset=0,peak=0;double energy=0,moment=0;for(std::size_t i=48000;i<out.size();++i){const double v=out[i];if(!onset&&std::abs(v)>1e-6)onset=i-48000;if(std::abs(v)>std::abs(out[peak]))peak=i;energy+=v*v;moment+=static_cast<double>(i-48000)*v*v;}
-  std::printf("METRIC Shifter +7 st Window %.0f ms: onset +%zu, peak +%zu (%.3f), centre +%.1f\n",ms,onset,peak-48000,static_cast<double>(out[peak]),moment/energy);}
+  std::vector<float> in(48000+40000,0.f);in[48000]=0.5f;const auto shifted=render(p,in);
+  std::size_t onset=0,peak=0;double energy=0,moment=0;for(std::size_t i=48000;i<shifted.size();++i){const double v=shifted[i];if(!onset&&std::abs(v)>1e-6)onset=i-48000;if(std::abs(v)>std::abs(shifted[peak]))peak=i;energy+=v*v;moment+=static_cast<double>(i-48000)*v*v;}
+  std::printf("METRIC Shifter +7 st Window %.0f ms: onset +%zu, peak +%zu (%.3f), centre +%.1f\n",ms,onset,peak-48000,static_cast<double>(shifted[peak]),moment/energy);}
 }
 // Live 12 ranges, curves, Wide/Spread gating, unsynced Delay direction, and LFO/Env scaling.
 void liveRangesAndControls(){
