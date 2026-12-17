@@ -508,6 +508,20 @@ void drawing() {
           "one step is one note; no step, nothing");
     check(drawNotes(c, {0}, 1, 10).ops[0].payload.at("dur") == kShortestNote && !drawNotes(c, {0}, beat, 128).refusal.empty(),
           "a drawn note is never shorter than the shortest, and there is no key past the top");
+    // SC-234: Pitch Lock off, a stroke draws a melody across the keys; a note it draws on top of is erased.
+    const auto melody = drawMelody(c, {{0, 60}, {beat, 62}, {2 * beat, 64}, {3 * beat, 65}}, beat, 90);
+    check(melody.refusal.empty() && melody.ops.size() == 6 && melody.ops[0].opType == "note.delete" &&
+              melody.ops[0].payload.at("note") == 3 && melody.ops[1].opType == "note.delete" &&
+              melody.ops[1].payload.at("note") == 9 && melody.ops[2].label == "Draw Notes",
+          "the stroke erases the C3 and E3 it draws on top of");
+    check(melody.ops[2].payload == Payload({{"clip", 7}, {"note", std::uint64_t{10}}, {"start", 0}, {"dur", beat}, {"key", 60}, {"vel", 90}}) &&
+              melody.ops[3].payload.at("key") == 62 && melody.ops[4].payload.at("key") == 64 &&
+              melody.ops[5].payload.at("key") == 65 && melody.ops[5].payload.at("start") == 3 * beat &&
+              melody.select == std::vector<std::uint64_t>({10, 11, 12, 13}),
+          "and draws a note at each step on the key the stroke crossed there, all selected");
+    check(drawMelody(c, {{5 * beat, 40}}, beat).ops.size() == 1 && drawMelody(c, {{5 * beat, 40}}, beat).ops[0].label == "Draw Note" &&
+              drawMelody(c, {}, beat).ops.empty() && drawMelody(c, {{0, 128}}, beat).ops.empty(),
+          "one step is one note; no step, or no key there, nothing");
 }
 
 void chordEditing() {

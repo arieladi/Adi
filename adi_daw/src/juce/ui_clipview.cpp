@@ -458,6 +458,44 @@ std::vector<std::int64_t> NoteEditor::drawnSteps() const {
         out.push_back(window.toSource(at));
     return out;
 }
+std::vector<DrawnStep> NoteEditor::drawnMelody() const {
+    std::vector<DrawnStep> out;
+    const auto *clip = panel.details();
+    if (clip == nullptr || drag_ != Drag::Draw)
+        return out;
+    const auto area = notesArea();
+    const auto window = ClipWindow::of(*clip);
+    const auto end = time.tick(static_cast<double>(to_.x - area.getX()));
+    const auto a = time.snap(std::min(dragStartTick_, end), false);
+    const auto b = std::max(dragStartTick_, end);
+    const auto step = gridTicks();
+    for (auto at = a; at <= b && out.size() < 4096; at += step) {
+        const auto crossed = lockedStroke_ ? melody_.end() : melody_.find(at);
+        out.push_back({window.toSource(at), crossed != melody_.end() ? crossed->second : drawKey_});
+    }
+    return out;
+}
+void NoteEditor::drawFreehand() {
+    const auto *clip = panel.details();
+    if (clip == nullptr || drag_ != Drag::Draw || lockedStroke_)
+        return;
+    const auto area = notesArea();
+    const auto key = keys.keyAt(std::clamp(to_.y - area.getY(), 0, std::max(0, area.getHeight() - 1)));
+    if (!key)
+        return;
+    const auto at = time.snap(time.tick(static_cast<double>(to_.x - area.getX())), false);
+    const auto step = gridTicks();
+    if (!melody_.empty() && step > 0) {
+        // The steps the pointer jumped over take the key it reached.
+        const auto by = at > lastStep_ ? step : -step;
+        for (auto s = lastStep_ + by; (by > 0 ? s < at : s > at) && melody_.size() < 4096; s += by)
+            melody_.try_emplace(s, *key);
+    }
+    if (const auto was = melody_.find(at); was == melody_.end() || was->second != *key)
+        audition(clip->trackId, *key);
+    melody_[at] = *key;
+    lastStep_ = at;
+}
 bool NoteEditor::scaleOn() const noexcept {
     const auto *clip = panel.details();
     return clip != nullptr && clip->scale.local;
@@ -2337,9 +2375,16 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
             commit(deleteNotes(*clip, {n->id}));
         } else if (const auto key = keys.keyAt(from_.y - notesArea().getY())) {
             drawKey_ = *key;
+            // Pitch Lock (Display & Input) keeps the stroke on this key; Alt draws the other way.
+            lockedStroke_ = (panel.root.commandSettings().get("editing.drawPitchLock") == true) != e.mods.isAltDown();
+            melody_.clear();
             selected_.clear();
             drag_ = Drag::Draw;
             audition(clip->trackId, drawKey_);
+            if (!lockedStroke_) {
+                melody_[time.snap(dragStartTick_, false)] = drawKey_;
+                lastStep_ = time.snap(dragStartTick_, false);
+            }
         }
         repaint();
         return;
@@ -2482,6 +2527,8 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
         velocityDrag();
     } else if (drag_ == Drag::LaneDraw) {
         laneDrawStroke(e.mods);
+    } else if (drag_ == Drag::Draw) {
+        drawFreehand();
     } else if (drag_ == Drag::LaneSize) {
         setLaneHeight(laneFrom_ + (from_.y - to_.y));
     } else if (drag_ == Drag::Stretch) {
@@ -2639,8 +2686,13 @@ void NoteEditor::mouseUp(const juce::MouseEvent &e) {
     } else if (kind == Drag::Draw) {
         drag_ = Drag::Draw;
         const auto steps = drawnSteps();
+        const auto melody = drawnMelody();
         drag_ = Drag::None;
-        commit(drawNotes(*clip, steps, gridTicks(), drawKey_));
+        melody_.clear();
+        if (lockedStroke_)
+            commit(drawNotes(*clip, steps, gridTicks(), drawKey_));
+        else
+            commit(drawMelody(*clip, melody, gridTicks()));
     }
     mouseMove(e);
 }
@@ -3184,10 +3236,10 @@ void NoteEditor::paint(juce::Graphics &g) {
         if (drag_ == Drag::Draw) {
             // The stroke held: the notes it would draw.
             const auto step = gridTicks();
-            for (const auto start : drawnSteps()) {
+            for (const auto &drawn : drawnMelody()) {
                 engine::ClipNote ghost;
-                ghost.key = static_cast<std::uint8_t>(drawKey_);
-                ghost.startTicks = start;
+                ghost.key = static_cast<std::uint8_t>(drawn.key);
+                ghost.startTicks = drawn.start;
                 ghost.durationTicks = step;
                 if (const auto box = boxOf(ghost)) {
                     const juce::Rectangle<float> r(static_cast<float>(box->x), static_cast<float>(box->y),

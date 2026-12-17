@@ -16249,10 +16249,14 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
           "Z fills the editor with the selected note");
     check(ed.keyPressed(juce::KeyPress('x')) && ed.time.scale == scale && ed.time.left == left, "X goes back to the view before");
 
-    // Draw Mode (B, or the header's switch): a stroke across empty space draws a note at each grid step on
-    // the key it began on, one undo step; steps a note already fills are skipped; a click on a note deletes it.
+    // Draw Mode (B, or the header's switch): with Pitch Lock, a stroke across empty space draws a note at each grid
+    // step on the key it began on, one undo step; steps a note already fills are skipped; a click on a note deletes it.
     check(panel.chooseGrid(15), "use beat-long steps for the Draw, Quantize and Chop gestures below");
     check(!ed.drawMode() && ed.keyPressed(juce::KeyPress('b')) && ed.drawMode() && !panel.drawBox().isEmpty(), "B turns Draw Mode on");
+    std::string pitchLockError;
+    auto &appSettings = commands.writableSettings();
+    check(appSettings.get("editing.drawPitchLock") == false, "SC-234: Draw Mode with Pitch Lock is off by default, as Live 12's");
+    check(appSettings.set("editing.drawPitchLock", true, {}, pitchLockError), "switch Pitch Lock on");
     const auto area = ed.notesArea();
     const auto xAt = [&](std::int64_t tick) { return static_cast<float>(area.getX() + static_cast<int>(ed.time.x(tick))); };
     const auto yOf = [&](int key) { return static_cast<float>(area.getY() + *ed.keys.y(key) + kh / 2); };
@@ -16281,6 +16285,52 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
     const auto beforeDouble = submitter.nextUndo()->txnId;
     ed.mouseDoubleClick(pressAt(ed, {xAt(7 * beat) + 5.f, yOf(62)}));
     check(submitter.nextUndo()->txnId == beforeDouble, "a double-click adds nothing of its own in Draw Mode");
+
+    // SC-234: Pitch Lock off (Live 12's default), a stroke draws a melody freehand across the keys, either way;
+    // drawn back, it takes its steps back; a note it draws on top of is erased. Alt draws the other way.
+    check(appSettings.set("editing.drawPitchLock", false, {}, pitchLockError), "switch Pitch Lock off");
+    {
+        const auto keyCount = [&](int key, std::int64_t start) {
+            int found = 0;
+            for (const auto &n : panel.details()->notes)
+                found += n.key == key && n.startTicks == start ? 1 : 0;
+            return found;
+        };
+        const auto before = panel.details()->notes.size();
+        check(keyCount(67, 5 * beat) == 1 && keyCount(62, 7 * beat) == 0, "a G3 at beat five, nothing on D3 at beat seven");
+        const juce::Point<float> start(xAt(7 * beat) + 5.f, yOf(62));
+        ed.mouseDown(pressAt(ed, start));
+        check(!ed.strokeLocked(), "the stroke is freehand");
+        ed.mouseDrag(dragAt(ed, start, {xAt(6 * beat) + 5.f, yOf(65)}));
+        ed.mouseDrag(dragAt(ed, start, {xAt(5 * beat) + 5.f, yOf(67)}));
+        ed.mouseDrag(dragAt(ed, start, {xAt(4 * beat) + 5.f, yOf(60)}));
+        const auto shown = ed.drawnMelody();
+        check(shown.size() == 4 && shown[0].start == 4 * beat && shown[0].key == 60 && shown[1].key == 67 && shown[2].key == 65 &&
+                  shown[3].start == 7 * beat && shown[3].key == 62 && panel.details()->notes.size() == before,
+              "a stroke drawn leftwards across four steps shows a note on the key it crossed at each, nothing written yet");
+        ed.mouseDrag(dragAt(ed, start, {xAt(5 * beat) + 5.f, yOf(67)}));
+        check(ed.drawnSteps() == std::vector<std::int64_t>({5 * beat, 6 * beat, 7 * beat}),
+              "drawn back towards its first note, the stroke takes its last step back");
+        ed.mouseUp(pressAt(ed, {xAt(5 * beat) + 5.f, yOf(67)}));
+        const bool melodyDrawn = panel.details()->notes.size() == before + 2 && keyCount(67, 5 * beat) == 1 &&
+                                 keyCount(65, 6 * beat) == 1 && keyCount(62, 7 * beat) == 1 && keyCount(60, 4 * beat) == 0;
+        check(melodyDrawn, "let go, three notes on the keys it crossed, the G3 it drew over erased and replaced");
+        check(ed.selected().size() == 3 && undoIs("Draw Notes", 1), "the three selected, one undo step");
+        check(root.command(AppCommands::Undo), "undo the melody");
+        root.frame();
+        const juce::Point<float> held(xAt(7 * beat) + 5.f, yOf(62));
+        ed.mouseDown(pressAt(ed, held, juce::ModifierKeys::altModifier));
+        check(ed.strokeLocked(), "with Alt held, the stroke keeps to its key");
+        ed.mouseDrag(dragAt(ed, held, {xAt(6 * beat) + 5.f, yOf(65)}, juce::ModifierKeys::altModifier));
+        const auto locked = ed.drawnMelody();
+        check(locked.size() == 2 && locked[0].key == 62 && locked[1].key == 62, "Alt: the stroke stays on D3");
+        ed.mouseUp(pressAt(ed, {xAt(6 * beat) + 5.f, yOf(65)}, juce::ModifierKeys::altModifier));
+        check(keyCount(62, 6 * beat) == 1 && keyCount(62, 7 * beat) == 1, "two D3s");
+        check(undoIs("Draw Notes", 1), "one undo step");
+        check(root.command(AppCommands::Undo), "undo the D3s");
+        root.frame();
+        check(panel.details()->notes.size() == before, "back as it was");
+    }
     panel.mouseDown(pressAt(panel, panel.drawBox().getCentre().toFloat()));
     panel.mouseUp(pressAt(panel, panel.drawBox().getCentre().toFloat()));
     check(!ed.drawMode(), "the header's switch turns it off");

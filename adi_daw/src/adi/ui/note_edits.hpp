@@ -133,6 +133,46 @@ inline NoteEdit drawNotes(const engine::ClipDetails &clip, const std::vector<std
     return edit;
 }
 
+// A step of a freehand stroke: where it starts, in the clip's time, and the key the stroke crossed there.
+struct DrawnStep {
+    std::int64_t start = 0;
+    int key = 0;
+};
+
+// A melody drawn freehand in Draw Mode, Pitch Lock off (manual 10.4.1): one note a grid step long at
+// each step, on the key the stroke crossed there. A note the stroke draws on top of (its key, sounding
+// in the step) is erased and the drawn note takes its place. One batch, however long the stroke.
+inline NoteEdit drawMelody(const engine::ClipDetails &clip, const std::vector<DrawnStep> &steps, std::int64_t step,
+                           int velocity = 100) {
+    using namespace note_edits_detail;
+    NoteEdit edit;
+    edit.refusal = closed(clip);
+    if (!edit.refusal.empty())
+        return edit;
+    const auto length = std::max(kShortestNote, step);
+    const char *label = steps.size() == 1 ? "Draw Note" : "Draw Notes";
+    std::vector<std::uint64_t> erased;
+    for (const auto &drawn : steps)
+        for (const auto &n : clip.notes)
+            if (static_cast<int>(n.key) == drawn.key && n.startTicks < drawn.start + length &&
+                n.startTicks + n.durationTicks > drawn.start &&
+                std::find(erased.begin(), erased.end(), n.id) == erased.end()) {
+                erased.push_back(n.id);
+                edit.ops.push_back(op("note.delete", {{"clip", clip.id}, {"note", n.id}}, label));
+            }
+    auto id = freeNoteId(clip);
+    for (const auto &drawn : steps) {
+        if (drawn.key < 0 || drawn.key >= kNoteKeys)
+            continue;
+        edit.ops.push_back(op("note.insert",
+                              {{"clip", clip.id}, {"note", id}, {"start", drawn.start}, {"dur", length}, {"key", drawn.key},
+                               {"vel", std::clamp(velocity, 1, 127)}},
+                              label));
+        edit.select.push_back(id++);
+    }
+    return edit;
+}
+
 // The notes deleted (manual 10.4, 10.5): a double-click on one, or Delete on the selection.
 inline NoteEdit deleteNotes(const engine::ClipDetails &clip, const std::vector<std::uint64_t> &ids) {
     using namespace note_edits_detail;

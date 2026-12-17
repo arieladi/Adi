@@ -186,12 +186,17 @@ class NoteEditor final : public juce::Component {
     std::uint64_t statusStamp() const noexcept;
     juce::Rectangle<int> readoutBox() const noexcept;
     // Draw Mode (manual 10.4.1; B, and the header's switch): a drag across empty space draws a
-    // note at each grid step on the key it began on, one undo step for the stroke; a click on a
-    // note deletes it.
+    // note at each grid step, one undo step for the stroke; a click on a note deletes it. With
+    // Pitch Lock (Display & Input) a stroke stays on the key it began on; off, it draws a melody
+    // freehand across the keys. Alt draws the other way. Drawn back, a stroke takes its steps back.
     bool drawMode() const noexcept { return drawMode_; }
     void setDrawMode(bool);
-    // The grid steps the stroke held now would draw, as source ticks, and its key.
+    // The grid steps the stroke held now would draw, as source ticks.
     std::vector<std::int64_t> drawnSteps() const;
+    // Those steps with the key each would draw on.
+    std::vector<DrawnStep> drawnMelody() const;
+    // Whether the stroke held now keeps to its first key.
+    bool strokeLocked() const noexcept { return lockedStroke_; }
     // Fold to Notes (manual 10.2; F): only the key tracks that hold notes. It follows the notes as
     // they change, and unfolds for a clip with none.
     bool folded() const noexcept { return folded_; }
@@ -417,6 +422,11 @@ class NoteEditor final : public juce::Component {
     // The key tracks shown, after either fold or none.
     void refold();
     int drawKey_ = 0;
+    // A freehand stroke: the key it crossed at each grid step it passed, by the step's song tick.
+    bool lockedStroke_ = true;
+    std::map<std::int64_t, int> melody_;
+    std::int64_t lastStep_ = 0;
+    void drawFreehand();
     LaneShape shape_ = LaneShape::Pointer;
     LaneHandle handle_ = LaneHandle::None;
     bool trimMode_ = false;
