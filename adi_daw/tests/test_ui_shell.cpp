@@ -16427,6 +16427,24 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
         check(root.command(AppCommands::Undo), "undo the D3s");
         root.frame();
         check(panel.details()->notes.size() == before, "back as it was");
+
+        // Taken back to its first step and drawn on at another key, a stroke keeps nothing of the steps it took back.
+        const juce::Point<float> first(xAt(4 * beat) + 5.f, yOf(61));
+        ed.mouseDown(pressAt(ed, first));
+        ed.mouseDrag(dragAt(ed, first, {xAt(5 * beat) + 5.f, yOf(65)}));
+        ed.mouseDrag(dragAt(ed, first, {xAt(6 * beat) + 5.f, yOf(65)}));
+        ed.mouseDrag(dragAt(ed, first, {xAt(4 * beat) + 5.f, yOf(61)}));
+        ed.mouseDrag(dragAt(ed, first, {xAt(6 * beat) + 5.f, yOf(66)}));
+        const auto redrawn = ed.drawnMelody();
+        check(redrawn.size() == 3 && redrawn[0].key == 61 && redrawn[1].key == 66 && redrawn[2].key == 66,
+              "drawn back to its start, then on across a skipped step at another key: the skipped step takes the new key");
+        ed.mouseUp(pressAt(ed, {xAt(6 * beat) + 5.f, yOf(66)}));
+        check(keyCount(61, 4 * beat) == 1 && keyCount(66, 5 * beat) == 1 && keyCount(66, 6 * beat) == 1 && keyCount(65, 5 * beat) == 0,
+              "and so it draws: nothing of the key it took back");
+        check(root.command(AppCommands::Undo), "undo the stroke");
+        root.frame();
+
+        check(panel.details()->notes.size() == before, "back as it was");
     }
     panel.mouseDown(pressAt(panel, panel.drawBox().getCentre().toFloat()));
     panel.mouseUp(pressAt(panel, panel.drawBox().getCentre().toFloat()));

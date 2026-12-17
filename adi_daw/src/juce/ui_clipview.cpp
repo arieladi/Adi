@@ -489,8 +489,14 @@ void NoteEditor::drawFreehand() {
         // The steps the pointer jumped over take the key it reached.
         const auto by = at > lastStep_ ? step : -step;
         for (auto s = lastStep_ + by; (by > 0 ? s < at : s > at) && melody_.size() < 4096; s += by)
-            melody_.try_emplace(s, *key);
+            melody_[s] = *key;
     }
+    // The steps taken back (outside the first step to here) are forgotten.
+    const auto first = time.snap(dragStartTick_, false);
+    const auto low = std::min(first, at), high = std::max(first, at);
+    std::erase_if(melody_, [low, high](const std::pair<const std::int64_t, int> &entry) {
+        return entry.first < low || entry.first > high;
+    });
     if (const auto was = melody_.find(at); was == melody_.end() || was->second != *key)
         audition(clip->trackId, *key);
     melody_[at] = *key;
