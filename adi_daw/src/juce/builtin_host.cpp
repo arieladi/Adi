@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "juce/builtin_host.hpp"
+#include "adi/dsp/midi_notes.hpp"
 #include "juce/builtin_values.hpp"
 #include "juce/mix_function_host.hpp"
 #include "adi/builtin_catalog.hpp"
@@ -966,6 +967,7 @@ std::unique_ptr<DeviceInstance> makeBuiltinDevice(const engine::DeviceRequest& r
         if(mix::functionForReference(request.ref->format,request.ref->uid))return makeMixFunction(request,error);
         const auto* info=findBuiltin(request.ref->uid);
         if(!info){error="unknown built-in device UID: "+request.ref->uid;return {};}
+        if(info->category=="MIDI Effects")return makeMidiEffect(request);
         if(!info->available){error=std::string(info->name)+" is not available through this built-in loader";return {};}
 #if ADI_WITH_PD
         return std::make_unique<BuiltinDevice>(*info,*request.ref);

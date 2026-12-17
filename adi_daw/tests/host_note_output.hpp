@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "adi/engine/transport.hpp"
 #include "juce/device_model.hpp"
+#include "juce/builtin_host.hpp"
 
 namespace adi::test {
 // The owned fixtures transpose by an octave seven samples into a split segment.
@@ -95,5 +97,88 @@ void hostedNoteOutput(device::DeviceInstance& effect, Check check) {
     delayed.process(io);
     check(instrument.count == 0 && !instrument.heldNotes().any(), "bypass cancels a queued generated onset");
     graph.release();
+
+    // The bypassed host must own its dry route even when Pitch already owns the note.
+    rows::PluginRef ref;
+    ref.format = "internal";
+    ref.uid = "org.adidaw.builtin.pitch";
+    ref.subtype = "midi_effect";
+    DeviceRequest request;
+    request.ref = &ref;
+    std::string error;
+    auto pitch = device::makeBuiltinDevice(request, error);
+    check(pitch && pitch->setParam("1", device::ParamValue::fromNormalized(133. / 256.)), "native Pitch +5");
+    if (!pitch) return;
+    device::DeviceNode first(*pitch);
+    Graph chain;
+    const auto input = chain.addNode(first), host = chain.addNode(node), synth = chain.addNode(instrument);
+    chain.connect(input, host);
+    chain.connect(host, synth);
+    chain.setOutput(synth);
+    chain.prepare(48000, 128);
+    node.setBypassed(true);
+    instrument.count = 0;
+    chain.pushInputEvent(input, {5, EventType::NoteOn, 0, 60, 23, 0, .75});
+    chain.process(io);
+    check(instrument.count == 1 && note.dim == 65 && instrument.heldNotes().any(), "Pitch through a bypassed host");
+    const auto dry = note.noteId;
+    node.setBypassed(false);
+    clock.timelineSample += io.frames;
+    instrument.count = 0;
+    chain.pushInputEvent(input, {7, EventType::NoteOff, 0, 60, 23, 0, 0.});
+    chain.process(io);
+    check(instrument.count && note.type == EventType::NoteOff && note.dim == 65 && note.noteId == dry &&
+          !instrument.heldNotes().any(), "enabling the hosted effect releases Pitch's dry key 65");
+    chain.release();
+
+    // The active host survives all four transitions. Only it can turn the
+    // retired Pitch note (65) into the matching release at the instrument (77).
+    enum class Transition { Locate, Wrap, Bypass, Remove };
+    const auto activeHostRelease = [&](Transition change, const char* label) {
+        Transport transport;
+        transport.loop(0, 96000);
+        transport.locate(change == Transition::Wrap ? 95744 : 89600);
+        transport.play();
+        clock.deviceClock = &transport;
+        io.frames = 256;
+        const auto render = [&](Graph& active) {
+            clock.timelineSample = transport.sampleAt(0);
+            clock.transportRevision = transport.revision();
+            instrument.count = 0;
+            active.process(io);
+            transport.advance(io.frames);
+        };
+        first.setBypassed(false);
+        chain.prepare(48000, io.frames);
+        chain.pushInputEvent(input, {16, EventType::NoteOn, 0, 60, 23, 0, .75});
+        render(chain);
+        check(instrument.count == 1 && note.type == EventType::NoteOn && note.dim == 77 &&
+              note.frame == 23 && instrument.heldNotes().any(), "Pitch +5 into active host +12 sounds key 77");
+        const auto held = note.noteId;
+        if (change == Transition::Locate) transport.locate(92000);
+        if (change == Transition::Bypass) first.setBypassed(true);
+        if (change == Transition::Remove) {
+            Graph withoutPitch;
+            const auto next = withoutPitch.addNode(node);
+            const auto output = withoutPitch.addNode(instrument);
+            withoutPitch.connect(next, output);
+            withoutPitch.setOutput(output);
+            withoutPitch.prepare(48000, io.frames);
+            withoutPitch.pushInputEvent(next, {16, EventType::NoteOn, 0, 60, 24, 0, .75});
+            withoutPitch.pushInputEvent(next, {144, EventType::NoteOff, 0, 60, 24, 0, 0.});
+            render(withoutPitch);
+        } else {
+            if (change == Transition::Bypass)
+                chain.pushInputEvent(input, {144, EventType::NoteOff, 0, 60, 23, 0, 0.});
+            render(chain);
+        }
+        check(instrument.count && note.type == EventType::NoteOff && note.dim == 77 && note.noteId == held &&
+              note.frame == 7 && !instrument.heldNotes().any(), label);
+        chain.release();
+    };
+    activeHostRelease(Transition::Locate, "active host releases key 77 on Locate");
+    activeHostRelease(Transition::Wrap, "active host releases key 77 at a block-aligned wrap");
+    activeHostRelease(Transition::Bypass, "active host releases key 77 when Pitch is bypassed");
+    activeHostRelease(Transition::Remove, "active host releases key 77 when Pitch is removed");
 }
 } // namespace adi::test

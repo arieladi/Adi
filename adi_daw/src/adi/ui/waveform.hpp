@@ -332,7 +332,8 @@ class WaveformCache {
             Request next;
             {
                 std::unique_lock lock(mutex_);
-                wake_.wait(lock, [&] { return stop.stop_requested() || !queue_.empty(); });
+                // Register stop with the wait so closing cannot miss the wake between the check and sleep.
+                wake_.wait(lock, stop, [&] { return !queue_.empty(); });
                 if (stop.stop_requested())
                     return;
                 next = std::move(queue_.front());

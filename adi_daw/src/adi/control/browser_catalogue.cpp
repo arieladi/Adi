@@ -65,7 +65,8 @@ BrowserCatalogue::BrowserCatalogue(const ui::PluginListing& listing, std::span<c
     for (const auto& builtin : builtinCatalog()) {
         addDevice({"internal", std::string(builtin.uid), std::nullopt},
                   {{"kind", "device"}, {"name", builtin.name}, {"category", builtin.category},
-                   {"group", builtin.group}, {"role", builtin.instrument ? "instrument" : "effect"},
+                   {"group", builtin.group}, {"role", builtin.instrument ? "instrument" :
+                       builtin.category == "MIDI Effects" ? "midi_effect" : "effect"},
                    {"available", builtin.available}}, builtin.name);
     }
     for (const auto& group : ui::pluginGroups(listing, {})) {

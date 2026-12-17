@@ -319,6 +319,27 @@ void testRulings() {
 
 // --- the M0 records: R-e's registry rows (docs/PLAN.md M0 and 6.2) -------------------------
 
+void testMidiClockSyncDelay() {
+    adi::test::TempDirectory temp("settings", "clock-delay");
+    const auto file = temp.path() / "settings.json";
+    std::string why;
+    const auto* delay = find("midi.port.clockSyncDelayMs");
+    check(delay && validate(*delay, -300, why) && validate(*delay, 300, why) &&
+              !validate(*delay, -300.01, why) && !validate(*delay, 300.01, why),
+          "SC-670: the MIDI Clock Sync Delay range includes both endpoints");
+    const Value entered = {{"in:1", {{"clockSyncDelayMs", -1000}, {"track", true}}},
+                           {"out:1", {{"clockSyncDelayMs", 1000}}}, {"out:2", {{"clockSyncDelayMs", 2.75}}}};
+    auto expected = entered;
+    expected["in:1"]["clockSyncDelayMs"] = -300;
+    expected["out:1"]["clockSyncDelayMs"] = 300;
+    writeText(file, Value({{"values", {{"midi.ports", entered}}}}).dump());
+    AppSettings ports(appdata::App::Daw, file);
+    check(ports.get("midi.ports") == expected, "SC-670: old offsets clamp without losing other ports or switches");
+    check(ports.set("midi.ports", entered, kUser, why) && ports.get("midi.ports") == expected &&
+              ports.save(why) && Value::parse(readText(file))["values"]["midi.ports"] == expected,
+          "SC-670: entering -1000 or 1000 stores -300 or 300 ms and preserves fractional delays");
+}
+
 void testM0Records() {
     section("the M0 records: R-e's registry rows (PLAN 6.2; ADR-0203 d4, d9; ADR-0214; ADR-0232)");
     std::string why;
@@ -1545,6 +1566,7 @@ int runAll() {
     std::printf("adi_settings_tests -- ADR-0125, ADR-0127 d5, ADR-0145, ADR-0152, ADR-0203, ADR-0214, ADR-0232\n\n");
     testRegistry();
     testRulings();
+    testMidiClockSyncDelay();
     testM0Records();
     testCatalogue();
     testStoreBasics();

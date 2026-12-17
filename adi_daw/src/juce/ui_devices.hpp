@@ -133,7 +133,7 @@ class SampleTile final : public juce::Component,
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
-    bool isInterestedInFileDrag(const juce::StringArray &files) override { return !files.isEmpty(); }
+    bool isInterestedInFileDrag(const juce::StringArray &files) override;
     void fileDragEnter(const juce::StringArray &, int, int) override;
     void fileDragExit(const juce::StringArray &) override;
     void filesDropped(const juce::StringArray &files, int x, int y) override;
@@ -197,7 +197,7 @@ class DevicePanelView final : public juce::Component,
     DevicePanelView(DeviceChainStrip &, const DevicePanelData &, bool mixCard = false);
     ~DevicePanelView() override;
     // A sample dropped on the tile, controls or title goes to the tile's selected slot.
-    bool isInterestedInFileDrag(const juce::StringArray &files) override { return sample && !files.isEmpty(); }
+    bool isInterestedInFileDrag(const juce::StringArray &files) override { return sample && sample->isInterestedInFileDrag(files); }
     void fileDragEnter(const juce::StringArray &files, int x, int y) override {
         if (sample) sample->fileDragEnter(files, x, y);
     }
