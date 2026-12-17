@@ -878,8 +878,50 @@ void testADeviceKnowsADIRecords() {
     check(warm->sawPlaying && !warm->sawRecording, "the take ended: playing only");
 }
 
+void testLegacyTrackOutputs() {
+    const test::TempDirectory scratch{"session", "legacy-audio-to"};
+    const auto path = scratch.path() / "original.adi";
+    StoreError status{};
+    auto song = Store::createEmpty(path, status);
+    if (!song) { check(false, "create original song"); return; }
+    song->db().exec(
+        "INSERT INTO tracks(id,kind,name,monitor_mode) VALUES"
+        "(1,'audio','Default',0),(2,'audio','Routed',0),(3,'audio','Bus',0),(9,'master','Main',0);"
+        "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db) VALUES"
+        "(10,'track',2,'track',3,'main',0),(11,'track',1,'hw_out',2,'main',0);");
+    song.reset();
+    for (bool readOnly : {true, false}) {
+        song = Store::open(path, status, readOnly);
+        if (!song) { check(false, "SC-628: reopen original song"); return; }
+        check(!hasTrackAudioOutputStorage(*song) &&
+              song->db().execAndGet("SELECT count(*) FROM routing").getInt() == 2,
+              "SC-628: original routing rows are untouched before 1.31");
+        ToneNode direct(0.125f), routed(0.25f);
+        Loader loader;
+        Session session;
+        session.setSourcesFor([&](std::int64_t id) {
+            if (id == 1) return std::vector<Node*>{&direct};
+            if (id == 2) return std::vector<Node*>{&routed};
+            return std::vector<Node*>{};
+        });
+        if (!session.load(*song, loader.fn(), SessionSpec{2, 48000, 128})) {
+            check(false, session.error()); return;
+        }
+        session.transport().play();
+        Out output(128);
+        auto io = makeIo(output, 128);
+        for (int block = 0; block < 3; ++block) {
+            session.process(io);
+            io.streamTimeSamples += io.frames;
+        }
+        check(output.last() == 0.375f, "SC-628: original Main mix includes the default and bus paths, ignoring legacy hw_out");
+        session.release();
+        song.reset();
+    }
+}
+
 void testTrackAudioOutputModes() {
-    section("SC-277 -- Sends Only and No Output keep the saved routes");
+    section("SC-277 -- Sends Only and Ext. Out keep the saved routes");
     const test::TempDirectory scratch{"session", "track-output-modes"};
     StoreError status{};
     auto store = Store::createEmpty(scratch.path() / "song.adi", status);
@@ -902,22 +944,22 @@ void testTrackAudioOutputModes() {
     }
 
     using rows::TrackAudioOutputMode;
-    const std::array<std::int64_t, 2> noOutputSources{1, 5};
+    const std::array<std::int64_t, 2> externalSources{1, 5};
     const std::array<std::int64_t, 1> audioSource{1};
     check(!hasTrackAudioOutputStorage(*store) &&
-              !prepareTrackAudioOutputMode(*store, audioSource, TrackAudioOutputMode::NoOutput).ok &&
+              !prepareTrackAudioOutputMode(*store, audioSource, TrackAudioOutputMode::ExtOut, "ext:stereo:3").ok &&
               prepareTrackAudioOutputMode(*store, audioSource, TrackAudioOutputMode::Normal).ok,
           "projects without the staged table keep Normal audio routing");
     std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA, std::ios::binary);
     check(static_cast<bool>(schema), "open staged output mode schema");
     if (!schema) return;
     store->db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
-    const auto noOutput = prepareTrackAudioOutputMode(*store, noOutputSources, TrackAudioOutputMode::NoOutput);
-    const bool suppressed = noOutput.ok && journal.commit(noOutput.requests).ok;
-    check(suppressed, "save No Output before loading the Session");
+    const auto external = prepareTrackAudioOutputMode(*store, externalSources, TrackAudioOutputMode::ExtOut, "ext:stereo:3");
+    const bool suppressed = external.ok && journal.commit(external.requests).ok;
+    check(suppressed, "save Ext. Out before loading the Session");
     if (!suppressed) return;
     eqi(store->db().execAndGet("SELECT count(*) FROM routing").getInt(), 3,
-        "No Output preserves all three stored audio and MIDI routes");
+        "Ext. Out preserves all three stored audio and MIDI routes");
 
     ToneNode tone(0.25f);
     Loader loader;
@@ -947,8 +989,8 @@ void testTrackAudioOutputModes() {
         check(output.last() == expected, message);
     };
     check(session.enqueueMidiInput(2, {0, EventType::NoteOn, 0, 60, 1, 0, 1.0}), "queue a routed live MIDI note");
-    render(0, "No Output silences main and return paths");
-    check(note == 0x20963c7fu, "No Output does not change the selected MIDI hardware endpoint or channel");
+    render(0.25f, "Ext. Out leaves only the return on Main");
+    check(note == 0x20963c7fu, "Ext. Out does not change the selected MIDI hardware endpoint or channel");
 
     std::string reason;
     const auto apply = [&](TrackAudioOutputMode mode) {
@@ -966,7 +1008,7 @@ void testTrackAudioOutputModes() {
     check(history.undo().ok && session.refresh(*store), "undo restoring the main path");
     render(0.25f, "Undo restores Sends Only");
     check(history.undo().ok && session.refresh(*store), "undo restoring the send path");
-    render(0, "the next Undo restores No Output");
+    render(0.25f, "the next Undo restores Ext. Out");
     check(history.redo().ok && session.refresh(*store), "redo restoring the send path");
     render(0.25f, "Redo restores Sends Only");
 
@@ -1002,6 +1044,7 @@ int main() {
     testAPlaceholderWakesOnceInstalled();
     testADeviceKnowsADIRecords();
     testTempoRampTransport();
+    testLegacyTrackOutputs();
     testTrackAudioOutputModes();
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);

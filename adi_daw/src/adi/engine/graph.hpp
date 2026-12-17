@@ -1108,6 +1108,7 @@ public:
     /// False (and clears output) for an invalid node, stale/unprepared graph or
     /// a frame count different from the last successful process call.
     [[nodiscard]] bool copyNodeOutput(NodeId, const AudioIo&) const noexcept;
+    void addOutputPair(NodeId, int packed, const AudioIo&) const noexcept;
     /// Cached arrival + node latency, at the same output point. No device call.
     [[nodiscard]] std::optional<std::int64_t> outputLatencyOf(NodeId) const noexcept;
 

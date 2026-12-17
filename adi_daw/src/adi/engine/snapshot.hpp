@@ -189,6 +189,7 @@ struct TrackNode {
     std::int64_t monitorMode = 0;
     // The enabled track-to-track main edge; absent follows the parent or Main.
     std::optional<std::int64_t> audioOutput;
+    std::string outputRef{};
     rows::TrackAudioOutputMode audioOutputMode = rows::TrackAudioOutputMode::Normal;
     std::optional<rows::TrackAudioInput> audioInput;
     std::optional<rows::MidiOutput> midiOutput;

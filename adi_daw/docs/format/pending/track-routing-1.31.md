@@ -7,11 +7,21 @@ source is a reference. The captured track deletion removes its listeners'
 input rows and restores them on Undo. A generic copy of the source therefore
 follows no foreign-key ownership edge into other tracks.
 
-`track_outputs` contains one optional Audio To mode per track. `sends_only`
-and `no_output` suppress its direct output. The track owns its mode row.
+`track_outputs` contains one optional Audio To mode per track (ADR-0288).
+The track owns the row. With no row, the track feeds its saved destination
+or its parent or Main. Both `sends_only` and `ext_out` bypass that destination
+and keep the sends. Only `ext_out` has an `output_ref`. Its grammar is in
+SPEC §6.7. The editor accepts stereo pairs. Until SC-615 a mono reference
+reads as an unavailable output. Missing outputs remain stored and silent.
+An offline Main render includes the returns fed by the sends.
+
+The earlier preview used `audio_routes` and allowed `no_output`. No released
+schema wrote either. The marker name distinguishes the two previews because
+both have minimum reader 1031. An older reader seeing the new marker opens
+read-only and refuses playback and rendering.
 
 The migration installs the project-wide essential marker
-`org.adidaw.track-routing/audio_routes` with minimum reader `1031`.
+`org.adidaw.track-routing/audio_io` with minimum reader `1031`.
 Readers without that support refuse to play the project. The marker stays
 for the life of the schema. A build that understands 1.31 requires both
 routing tables to recognize the marker.

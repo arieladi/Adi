@@ -279,6 +279,9 @@ public:
         [[nodiscard]] std::uint64_t generation() const noexcept;
         [[nodiscard]] std::int32_t latencySamples() const noexcept;
         [[nodiscard]] const GraphTransportState* transportState() const noexcept;
+        void mixExternalOutputs(const AudioIo& io) const noexcept {
+            if (valid()) snapshot_->graph().mixExternalOutputs(io);
+        }
         [[nodiscard]] NodeId find(const Node&) const noexcept;
         bool pushInputEvent(NodeId, const Event&) const noexcept;
         /// False writes silence at both widths and never dereferences an expired

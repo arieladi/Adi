@@ -286,17 +286,20 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                   receiver->second->audioInput = TrackAudioInput{source, *tap};
               });
     if (db.tableExists("track_outputs"))
-        query(m, db, "track_outputs", "SELECT track_id,mode FROM track_outputs ORDER BY track_id",
+        query(m, db, "track_outputs", "SELECT track_id,mode,output_ref FROM track_outputs ORDER BY track_id",
               [&](const SQLite::Statement& st) {
                   const auto id = st.getColumn(0).getInt64();
                   const auto track = trackById.find(id);
                   const auto mode = st.getColumn(1).getString();
-                  if (track == trackById.end() || (mode != kTrackAudioOutputModeKeys[1] && mode != kTrackAudioOutputModeKeys[2])) {
+                  const auto ref = st.getColumn(2).getString();
+                  if (track == trackById.end() || (!(mode == "sends_only" && st.isColumnNull(2)) &&
+                      !(mode == "ext_out" && validOutputRef(ref)))) {
                       m.problems.push_back("track_outputs#" + std::to_string(id) + ": invalid track or output mode");
                       return;
                   }
                   track->second->audioOutputMode = mode == kTrackAudioOutputModeKeys[1]
-                      ? TrackAudioOutputMode::SendsOnly : TrackAudioOutputMode::NoOutput;
+                      ? TrackAudioOutputMode::SendsOnly : TrackAudioOutputMode::ExtOut;
+                  track->second->outputRef = ref;
               });
     query(m,db,"track_recording_options",trackRecordingOptionsQuery(store),
         [&](const SQLite::Statement& statement) {

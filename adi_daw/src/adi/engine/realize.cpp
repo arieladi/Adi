@@ -99,6 +99,16 @@ NodeId RealizedGraph::inputFor(std::int64_t trackId) const noexcept {
     return (it == chains_.end()) ? kInvalidNode : it->second.head;
 }
 
+void RealizedGraph::mixExternalOutputs(const AudioIo& io) const noexcept {
+    const auto* outputs = physicalOutputs_.data();
+    for (std::size_t i = 0; i < physicalOutputs_.size(); ++i) {
+        const auto [node, first] = outputs[i];
+        if ((io.outputChannels.trackStereoPairs & (std::uint64_t{1} << first)) == 0) continue;
+        const int packed = io.packedOutputPair(first);
+        if (packed >= 0) graph_.addOutputPair(node, packed, io);
+    }
+}
+
 NodeId RealizedGraph::outputFor(std::int64_t trackId) const noexcept {
     const auto it = chains_.find(trackId);
     return (it == chains_.end()) ? kInvalidNode : it->second.tail;
@@ -443,7 +453,33 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
     // Monitoring is a downstream sink: a sidechain from Main aligns its
     // clock without copying Main audio or running any source/device again.
     const auto mainTrack=plan.nodes[*plan.output].trackId;
-    const auto mainOutput=r->outputFor(mainTrack);
+    auto mainOutput = r->outputFor(mainTrack);
+    if (opts.physicalOutputs && mainOutput != kInvalidNode) {
+        // One silent junction follows the latest physical path. Its sidechain
+        // aligns every sink through the graph's normal PDC, including a Main
+        // that is earlier than an external track. MixNode passes only its main bus.
+        const auto junction = [&] {
+            r->owned_.push_back(std::make_unique<MixNode>());
+            return add(*r->owned_.back(), 0);
+        };
+        NodeId clock = kInvalidNode;
+        const auto aligned = [&](std::int64_t track, NodeId from) {
+            const auto sink = junction();
+            r->graph_.connect(from, clock, Bus::Sidechain);
+            r->graph_.connect(clock, sink, Bus::Sidechain);
+            r->graph_.connect(from, sink);
+            r->chainEdges_.push_back({{track,RealizedGraph::ChainKey::Leg::Physical},from,sink,Bus::Main});
+            return sink;
+        };
+        for (const auto& track : plan.nodes) {
+            if (track.externalPair < 0 || track.externalPair >= OutputChannelMap::maximumChannels - 1 ||
+                track.trackId == mainTrack || !r->has(track.trackId)) continue;
+            if (clock == kInvalidNode) clock = junction();
+            const auto sink = aligned(track.trackId, r->outputFor(track.trackId));
+            r->physicalOutputs_.emplace_back(sink, track.externalPair);
+        }
+        if (clock != kInvalidNode) mainOutput = aligned(mainTrack, mainOutput);
+    }
     for(const auto& monitor:opts.monitors) {
         if(!monitor.gain || !monitor.aligned || !r->has(monitor.trackId))continue;
         const auto source=monitor.source?r->graph_.find(*monitor.source):r->inputFor(monitor.trackId);
@@ -468,13 +504,11 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
     std::sort(r->loopReaders_.begin(), r->loopReaders_.end(), std::less<Node*>());
 
     // --- the output ---------------------------------------------------------
-    const std::int64_t masterId = plan.nodes[*plan.output].trackId;
-    const NodeId out = r->outputFor(masterId);
-    if (out == kInvalidNode) {
-        r->error_ = trackRef(masterId) + " is the plan's master but carries no audio";
+    if (mainOutput == kInvalidNode) {
+        r->error_ = trackRef(mainTrack) + " is the plan's master but carries no audio";
         return r;
     }
-    r->graph_.setOutput(out);
+    r->graph_.setOutput(mainOutput);
 
     r->ok_ = true;
     return r;

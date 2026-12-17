@@ -216,9 +216,17 @@ void outputModeFollowsTrackLifecycle() {
     store->db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
 
     const std::array<std::int64_t, 1> source{1};
-    const auto edit = prepareTrackAudioOutputMode(*store, source, rows::TrackAudioOutputMode::SendsOnly);
+    const auto route = [&](const char* ref) {
+        return OpJournal(*store).commit(op("routing.setTrackAudioOutputMode", {{"id", 1}, {"mode", "ext_out"}, {"ref", ref}}));
+    };
+    check(!route("ext:mono:3").ok && !route("ext:stereo:03").ok && !route("ext:stereo:").ok &&
+          !OpJournal(*store).commit(op("routing.setTrackAudioOutputMode",
+              {{"id", 1}, {"mode", "sends_only"}, {"ref", "ext:stereo:3"}})).ok,
+          "SC-628: mono, malformed and misplaced output refs are refused");
+    check(route("ext:stereo:4").ok, "SC-628: an even left channel is a valid track output");
+    const auto edit = prepareTrackAudioOutputMode(*store, source, rows::TrackAudioOutputMode::ExtOut, "ext:stereo:3");
     const bool saved = edit.ok && OpJournal(*store).commit(edit.requests).ok;
-    check(saved, "save Sends Only on the original track");
+    check(saved, "save Ext. Out on the original track");
     if (!saved) return;
 
     const auto capture = detail::captureTrackForCopy(store->db(), 1);
@@ -226,19 +234,19 @@ void outputModeFollowsTrackLifecycle() {
     const auto copyId = copied.at("root").get<std::int64_t>();
     const auto created = OpJournal(*store).commit(op("track.create", {{"id", copyId}, {"kind", "audio"}, {"contents", copied}}));
     const auto mode = [&store](std::int64_t track) {
-        SQLite::Statement row(store->db(), "SELECT mode FROM track_outputs WHERE track_id=?");
+        SQLite::Statement row(store->db(), "SELECT output_ref FROM track_outputs WHERE mode='ext_out' AND track_id=?");
         row.bind(1, track);
         return row.executeStep() ? row.getColumn(0).getString() : std::string{};
     };
-    check(created.ok && copyId != 1 && mode(1) == "sends_only" && mode(copyId) == "sends_only",
+    check(created.ok && copyId != 1 && mode(1) == "ext:stereo:3" && mode(copyId) == "ext:stereo:3",
           "duplicate remaps the owned mode to the new track");
-    check(OpJournal(*store).commit(op("track.delete", {{"id", 1}})).ok && mode(1).empty() && mode(copyId) == "sends_only",
+    check(OpJournal(*store).commit(op("track.delete", {{"id", 1}})).ok && mode(1).empty() && mode(copyId) == "ext:stereo:3",
           "deleting the source removes only its output mode");
     store.reset();
     store = Store::open(path, error);
-    check(store && History(*store).undo().ok && mode(1) == "sends_only" && mode(copyId) == "sends_only",
+    check(store && History(*store).undo().ok && mode(1) == "ext:stereo:3" && mode(copyId) == "ext:stereo:3",
           "reopening and Undo restore the original mode row without changing the duplicate");
-    check(store && History(*store).redo().ok && mode(1).empty() && mode(copyId) == "sends_only",
+    check(store && History(*store).redo().ok && mode(1).empty() && mode(copyId) == "ext:stereo:3",
           "Redo cascades only the original mode again");
 }
 void audioInputFollowsReceiverLifecycle() {
@@ -268,7 +276,7 @@ void audioInputFollowsReceiverLifecycle() {
     if (!schema) return;
     store->db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
     const auto olderProblem = store->essentialExtensionProblem(kSessionSchemaUserVersion);
-    check(olderProblem.find("org.adidaw.track-routing/audio_routes") != std::string::npos &&
+    check(olderProblem.find("org.adidaw.track-routing/audio_io") != std::string::npos &&
               olderProblem.find("minimum reader 1.31") != std::string::npos &&
               store->essentialExtensionProblem(kPlaybackSchemaUserVersion).empty(),
           "the essential routing marker blocks older playback and is understood by staged playback");
