@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/builtin_catalog.hpp"
 #include "adi/history.hpp"
+#include "adi/engine/transport.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -173,6 +174,45 @@ void lifetime(const char* slug) {
     replacement.process(f.io);
     check(!f.instrument.heldNotes().any() && f.instrument.count && out.type == EventType::NoteOff &&
           out.noteId == held, "release after removing the processor");
+}
+void midBlockWrap() {
+    auto device = load("midi-monitor");
+    if (!device) return;
+    Fixture f(*device);
+    Transport transport;
+    transport.loop(0, 96000);
+    transport.play();
+    f.clock.deviceClock = &transport;
+    f.clock.devicePosition = [](const void*, std::int64_t sample) noexcept {
+        DeviceTransport position;
+        position.sample = sample;
+        position.playing = true;
+        return position;
+    };
+    // One bar at 120 BPM, 48 kHz. The second 3.75-beat note starts halfway through block 187.
+    auto& out = f.instrument.received;
+    for (int block = 0; block <= 363; ++block) {
+        f.clock.timelineSample = transport.sampleAt(0);
+        if (block == 0 || block == 187)
+            f.play({note(EventType::NoteOn, block == 0 ? 0 : 256)}, 512);
+        else if (block == 175 || block == 363)
+            f.play({note(EventType::NoteOff, block == 175 ? 400 : 144)}, 512);
+        else
+            f.play({}, 512);
+        if (block == 187)
+            check(f.instrument.count == 1 && out[0].frame == 256 && out[0].type == EventType::NoteOn,
+                  "loop head starts exactly at sample 96000");
+        if (block == 188)
+            check(!f.instrument.count && f.instrument.heldNotes().any(), "no false jump at 96256");
+        transport.advance(512);
+    }
+    check(f.instrument.count == 1 && out[0].type == EventType::NoteOff && out[0].frame == 144 &&
+          !f.instrument.heldNotes().any(), "second pass sustains until sample 186000");
+    transport.locate(95744);
+    f.clock.timelineSample = transport.position();
+    f.play({note(EventType::NoteOn, 12)}, 512);
+    check(f.instrument.count == 2 && out[1].type == EventType::NoteOff && out[1].frame == 256 &&
+          !f.instrument.heldNotes().any(), "a voice crossing a wrap retires at the wrap itself");
 }
 void chainBypass() {
     auto pitchDevice = load("pitch"), chordDevice = load("chord");
@@ -576,6 +616,7 @@ void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++alloca
 int main() {
     pitch();
     fullInstrument();
+    midBlockWrap();
     chainBypass();
     lifetime("pitch");
     scaleMap();

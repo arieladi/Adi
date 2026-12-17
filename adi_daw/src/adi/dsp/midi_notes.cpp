@@ -343,11 +343,20 @@ private:
     unsigned alternate_ = 0;
     std::size_t keep_ = 64;
     std::int64_t position_ = 0;
-    void reset() noexcept {
+    void reset(int wrapOffset = 0) noexcept {
         alternate_ = 0;
         queued_ = 0;
         running_ = false;
-        soundingCount_ = 0;
+        // At a block boundary the graph releases the consumer. Inside a block
+        // queue those offs here, ahead of the new pass, even if the bus is full.
+        if (!wrapOffset) soundingCount_ = 0;
+        for (std::size_t i = 0; i < soundingCount_; ++i) {
+            auto off = sounding_[i];
+            off.type = EventType::NoteOff;
+            off.frame = wrapOffset;
+            off.value = 0.;
+            emit(off);
+        }
         for (auto& voice : voices_) voice.active = false;
         playing_ = false;
     }
@@ -362,7 +371,7 @@ private:
     };
     std::array<Pending, 2048> queue_{};
     std::size_t queued_ = 0, soundingCount_ = 0;
-    std::array<std::uint64_t, HeldNotes::kCapacity> sounding_{};
+    std::array<Event, HeldNotes::kCapacity> sounding_{};
     std::uint64_t order_ = 0;
     std::int64_t origin_ = 0;
 
@@ -400,10 +409,10 @@ private:
             e.frame = io.blockOffset + static_cast<int>(std::max<std::int64_t>(0, item.due - clock_));
             if (e.type == EventType::NoteOn) {
                 if (soundingCount_ == sounding_.size()) { ++rejected_; continue; }
-                sounding_[soundingCount_++] = e.noteId;
+                sounding_[soundingCount_++] = e;
             } else if (e.type == EventType::NoteOff) {
                 const auto end = sounding_.begin() + static_cast<std::ptrdiff_t>(soundingCount_);
-                auto it = std::find(sounding_.begin(), end, e.noteId);
+                auto it = std::find_if(sounding_.begin(), end, [&](const Event& on) { return on.noteId == e.noteId; });
                 if (it == end) continue;
                 *it = sounding_[--soundingCount_];
             }
@@ -908,17 +917,18 @@ void MidiNotes::process(const NodeIo& io) noexcept {
     passThrough(io);
     if (!io.noteOutput) return;
     out_ = io.noteOutput;
-    if (io.transport && io.blockOffset == 0) {
+    origin_ = clock_ - io.blockOffset;
+    position_ = origin_;
+    if (io.transport) {
         const auto& t = *io.transport;
+        const auto sample = io.deviceTransport ? io.deviceTransport->sample : t.timelineSample + io.blockOffset;
         if (t.bpm > 0 && std::isfinite(t.bpm)) bpm_ = t.bpm;
-        // The graph sends the offs to the surviving consumer, even on removal.
-        if (playing_ && (!t.playing || t.timelineSample != expected_ || t.transportRevision != revision_)) reset();
+        if (playing_ && (!t.playing || sample != expected_ || t.transportRevision != revision_)) reset(io.blockOffset);
         playing_ = t.playing;
         revision_ = t.transportRevision;
-        expected_ = t.timelineSample;
+        expected_ = sample + io.frames;
+        if (playing_) position_ = sample - io.blockOffset;
     }
-    position_ = io.transport && io.transport->playing ? io.transport->timelineSample : clock_ - io.blockOffset;
-    expected_ += io.frames;
     if (scale_ && io.deviceTransport) {
         const auto ticks = std::llround(io.deviceTransport->quarterNotes * textproj::kPPQ);
         if (const auto* context = scale_->atTicks(ticks))
@@ -934,7 +944,6 @@ void MidiNotes::process(const NodeIo& io) noexcept {
             current_[i] = values_[i].load(std::memory_order_relaxed);
         }
     }
-    origin_ = clock_ - io.blockOffset;
     if (kind_ == Kind::CCControl) controls(io.blockOffset);
     if (kind_ == Kind::Arpeggiator) {
         grid_ = io.deviceTransport ? io.deviceTransport->quarterNotes * rate_ * 60 / bpm_ - io.blockOffset

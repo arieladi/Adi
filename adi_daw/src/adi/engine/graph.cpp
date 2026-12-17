@@ -2364,7 +2364,11 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
              io.transport->transportRevision != s.node->noteRevision_);
         s.node->notesPlaying_ = io.transport && io.transport->playing;
         if (io.transport) {
-            s.node->expectedNoteSample_ = io.transport->timelineSample + frames;
+            // Advance from the last contiguous segment. A wrap exactly at the next
+            // block's first frame must still retire the old route there.
+            s.node->expectedNoteSample_ = io.transport->deviceClock
+                ? io.transport->deviceClock->sampleAt(frames - 1) + 1
+                : io.transport->timelineSample + frames;
             s.node->noteRevision_ = io.transport->transportRevision;
         }
         const auto connected = [&](std::uint32_t owner) {
