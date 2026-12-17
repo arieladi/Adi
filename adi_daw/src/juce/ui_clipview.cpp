@@ -838,18 +838,26 @@ juce::Rectangle<int> NoteEditor::scrubArea() const noexcept {
 }
 juce::Rectangle<int> NoteEditor::velocityArea() const noexcept {
     // As high as its divider left it, while the key tracks keep their floor; with no room for both, no lane.
+    // Hidden (its divider dragged to the foot, manual 10.1), no lane.
     const int room = getHeight() - scrubArea().getBottom() - kStretchHeight - kKeysFloor;
-    const int h = room >= kLaneFloor ? std::clamp(laneHeight_, kLaneFloor, room) : 0;
+    const int h = room >= kLaneFloor && laneHeight_ > 0 ? std::clamp(laneHeight_, kLaneFloor, room) : 0;
     return {kKeysWidth, getHeight() - h, std::max(0, getWidth() - kKeysWidth), h};
 }
 void NoteEditor::setLaneHeight(int height) {
-    // Held to the room there is once the editor has a size; before that, kept as given.
+    // Held to the room there is once the editor has a size; before that, kept as given. Dragged below
+    // half its floor, the lane hides, as Live's divider shows or hides the lanes (manual 10.1).
     const int room = getHeight() - scrubArea().getBottom() - kStretchHeight - kKeysFloor;
-    laneHeight_ = getHeight() > 0 ? std::clamp(height, kLaneFloor, std::max(kLaneFloor, room)) : std::max(kLaneFloor, height);
+    if (height < kLaneFloor / 2)
+        laneHeight_ = 0;
+    else
+        laneHeight_ = getHeight() > 0 ? std::clamp(height, kLaneFloor, std::max(kLaneFloor, room)) : std::max(kLaneFloor, height);
     keys.clampScroll(notesArea().getHeight());
     repaint();
 }
 juce::Rectangle<int> NoteEditor::laneDivider() const noexcept {
+    // A hidden lane keeps its divider at the editor's foot, to be dragged up again.
+    if (laneHeight_ == 0)
+        return {0, getHeight() - 3, getWidth(), 3};
     const auto lane = velocityArea();
     return lane.isEmpty() ? lane : juce::Rectangle<int>(0, lane.getY() - 3, getWidth(), 6);
 }

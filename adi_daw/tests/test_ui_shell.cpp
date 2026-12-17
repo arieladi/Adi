@@ -18110,7 +18110,22 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         check(ed.notesArea().getHeight() == NoteEditor::kKeysFloor, "dragged to the top, the key tracks keep their floor");
         ed.mouseDrag(dragAt(ed, {grip.x, grip.y - 30.f}, {grip.x, grip.y + 2000.f}));
         ed.mouseUp(dragAt(ed, {grip.x, grip.y - 30.f}, {grip.x, grip.y + 2000.f}));
-        check(ed.velocityArea().getHeight() == NoteEditor::kLaneFloor, "dragged to the foot, the lane keeps the height its header needs");
+        // SC-238: as in Live (manual 10.1), the divider dragged to the foot hides the lane and the notes take its room.
+        check(ed.velocityArea().isEmpty() && ed.laneHeight() == 0 && ed.notesArea().getBottom() == ed.getHeight(),
+              "dragged to the foot, the Velocity lane hides and the key tracks reach the editor's foot");
+        panel.keepSettings();
+        check(ViewStateStore(*store).load("clip-view-clip-time").noteLaneHeight == 0, "the hidden lane is kept with the window");
+        const auto foot = ed.laneDivider();
+        check(!foot.isEmpty() && foot.getBottom() == ed.getHeight(), "the hidden lane's divider waits at the foot");
+        const juce::Point<float> low(300.f, static_cast<float>(ed.getHeight() - 1));
+        ed.mouseDown(pressAt(ed, low));
+        ed.mouseDrag(dragAt(ed, low, {low.x, low.y - 60.f}));
+        ed.mouseUp(dragAt(ed, low, {low.x, low.y - 60.f}));
+        check(ed.velocityArea().getHeight() == 60, "dragged up from the foot, the lane shows again");
+        ed.mouseDown(pressAt(ed, {low.x, low.y - 60.f}));
+        ed.mouseDrag(dragAt(ed, {low.x, low.y - 60.f}, {low.x, low.y - 25.f}));
+        ed.mouseUp(dragAt(ed, {low.x, low.y - 60.f}, {low.x, low.y - 25.f}));
+        check(ed.velocityArea().getHeight() == NoteEditor::kLaneFloor, "dragged a little below its floor, the lane keeps the floor");
         ed.setLaneHeight(NoteEditor::kVelocityHeight);
         panel.keepSettings();
         check(ed.velocityArea().getHeight() == 56 && ed.notesArea().getHeight() == keysBefore, "and back at 56");

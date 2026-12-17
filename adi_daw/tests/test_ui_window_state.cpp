@@ -772,6 +772,13 @@ int main() {
     state.gridTriplet = true;
     state.gridNarrow = 2;
     state.gridFixedQuarters = .125;
+    {
+        // SC-238: a hidden Velocity lane is kept as 0, not raised to the floor.
+        auto hidden = state;
+        hidden.noteLaneHeight = 0;
+        check(views.save("lane-hidden", hidden, error) && views.load("lane-hidden").noteLaneHeight == 0,
+              "a hidden Velocity lane stays hidden when the window comes back");
+    }
     check(views.save("main", state, error), "save view");
     const auto restored = views.load("main");
     auto followOff = restored;
