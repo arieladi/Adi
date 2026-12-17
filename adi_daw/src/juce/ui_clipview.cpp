@@ -451,11 +451,20 @@ std::vector<std::int64_t> NoteEditor::drawnSteps() const {
     const auto area = notesArea();
     const auto window = ClipWindow::of(*clip);
     const auto end = time.tick(static_cast<double>(to_.x - area.getX()));
-    const auto a = time.snap(std::min(dragStartTick_, end), false);
-    const auto b = std::max(dragStartTick_, end);
-    const auto step = gridTicks();
-    for (auto at = a; at <= b && out.size() < 4096; at += step)
+    for (const auto at : gridLines(std::min(dragStartTick_, end), std::max(dragStartTick_, end)))
         out.push_back(window.toSource(at));
+    return out;
+}
+std::vector<std::int64_t> NoteEditor::gridLines(std::int64_t from, std::int64_t to) const {
+    // The grid's own lines, which restart at each bar line in meters other than 4/4 (manual 6.10).
+    std::vector<std::int64_t> out;
+    for (auto at = time.snap(from, false); at <= to && out.size() < 4096;) {
+        out.push_back(at);
+        const auto next = time.nextGridLine(at, true);
+        if (next <= at)
+            break;
+        at = next;
+    }
     return out;
 }
 std::vector<DrawnStep> NoteEditor::drawnMelody() const {
@@ -466,10 +475,7 @@ std::vector<DrawnStep> NoteEditor::drawnMelody() const {
     const auto area = notesArea();
     const auto window = ClipWindow::of(*clip);
     const auto end = time.tick(static_cast<double>(to_.x - area.getX()));
-    const auto a = time.snap(std::min(dragStartTick_, end), false);
-    const auto b = std::max(dragStartTick_, end);
-    const auto step = gridTicks();
-    for (auto at = a; at <= b && out.size() < 4096; at += step) {
+    for (const auto at : gridLines(std::min(dragStartTick_, end), std::max(dragStartTick_, end))) {
         const auto crossed = lockedStroke_ ? melody_.end() : melody_.find(at);
         out.push_back({window.toSource(at), crossed != melody_.end() ? crossed->second : drawKey_});
     }
@@ -484,12 +490,11 @@ void NoteEditor::drawFreehand() {
     if (!key)
         return;
     const auto at = time.snap(time.tick(static_cast<double>(to_.x - area.getX())), false);
-    const auto step = gridTicks();
-    if (!melody_.empty() && step > 0) {
+    if (!melody_.empty()) {
         // The steps the pointer jumped over take the key it reached.
-        const auto by = at > lastStep_ ? step : -step;
-        for (auto s = lastStep_ + by; (by > 0 ? s < at : s > at) && melody_.size() < 4096; s += by)
-            melody_[s] = *key;
+        for (const auto skipped : gridLines(std::min(lastStep_, at), std::max(lastStep_, at)))
+            if (skipped != lastStep_ && skipped != at)
+                melody_[skipped] = *key;
     }
     // The steps taken back (outside the first step to here) are forgotten.
     const auto first = time.snap(dragStartTick_, false);

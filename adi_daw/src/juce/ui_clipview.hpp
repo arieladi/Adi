@@ -427,6 +427,8 @@ class NoteEditor final : public juce::Component {
     std::map<std::int64_t, int> melody_;
     std::int64_t lastStep_ = 0;
     void drawFreehand();
+    // The grid lines from the one at or before `from` to `to`, in the song's time.
+    std::vector<std::int64_t> gridLines(std::int64_t from, std::int64_t to) const;
     LaneShape shape_ = LaneShape::Pointer;
     LaneHandle handle_ = LaneHandle::None;
     bool trimMode_ = false;

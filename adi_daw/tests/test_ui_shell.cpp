@@ -16444,6 +16444,23 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
         check(root.command(AppCommands::Undo), "undo the stroke");
         root.frame();
 
+        // In 3/4 on a half-note grid the lines fall at 0, 2, 3 and 5 beats: a stroke draws on those, each on its key.
+        const bool threeFour = root.setMeterAtPlay("3/4");
+        root.frame();
+        check(threeFour && panel.chooseGrid(14) && ed.time.snap(4 * beat, false) == 3 * beat && ed.time.snap(5 * beat, false) == 5 * beat,
+              "a song in 3/4 on a half-note grid");
+        const juce::Point<float> down(xAt(0) + 5.f, yOf(61));
+        ed.mouseDown(pressAt(ed, down));
+        ed.mouseDrag(dragAt(ed, down, {xAt(2 * beat) + 5.f, yOf(63)}));
+        ed.mouseDrag(dragAt(ed, down, {xAt(3 * beat) + 5.f, yOf(65)}));
+        ed.mouseDrag(dragAt(ed, down, {xAt(5 * beat) + 5.f, yOf(66)}));
+        check(ed.drawnSteps() == std::vector<std::int64_t>({0, 2 * beat, 3 * beat, 5 * beat}), "the stroke's steps are the grid's lines");
+        ed.mouseUp(pressAt(ed, {xAt(5 * beat) + 5.f, yOf(66)}));
+        check(keyCount(61, 0) == 1 && keyCount(63, 2 * beat) == 1 && keyCount(65, 3 * beat) == 1 && keyCount(66, 5 * beat) == 1,
+              "and each note sits on its line, on the key crossed there, in the second bar as in the first");
+        check(root.command(AppCommands::Undo), "undo the stroke");
+        check(root.setMeterAtPlay("4/4") && panel.chooseGrid(15), "back to 4/4 and the quarter-note grid");
+        root.frame();
         check(panel.details()->notes.size() == before, "back as it was");
     }
     panel.mouseDown(pressAt(panel, panel.drawBox().getCentre().toFloat()));
