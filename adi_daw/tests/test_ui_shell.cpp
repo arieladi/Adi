@@ -10925,6 +10925,35 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
               geometry.selection.end == bar2 + drums->clips[0]->lengthTicks,
           "SC-574: with snapping off the selection uses the clip's exact edges");
     geometry.grid = previousGrid;
+    canvas.filesDropped(files, static_cast<int>(geometry.x(2 * bar2) + 3), audioY);
+    root.frame();
+    const auto pair = root.reader().findTrack(1)->clips;
+    check(pair.size() == 2 && pair.front()->posTicks == bar2 && pair.back()->posTicks == 2 * bar2,
+          "SC-178: two one-second WAV clips on one track with a one-second gap");
+    if (pair.size() == 2) {
+        auto &pick = geometry.selection;
+        pick.track = 1;
+        pick.toTrack = 0;
+        pick.start = bar2;
+        pick.end = 2 * bar2 + bar2 / 2;
+        pick.clip = pair[0]->id;
+        pick.pickedClips = {pair[1]->id};
+        const auto joined = [&] {
+            root.frame();
+            const auto &onTrack = root.reader().findTrack(1)->clips;
+            return onTrack.size() == 1 && onTrack.front()->posTicks == bar2 &&
+                   onTrack.front()->lengthTicks == bar2 + bar2 / 2;
+        };
+        check(root.keyPressed(juce::KeyPress('j', juce::ModifierKeys::commandModifier, 0)) &&
+                  joined() && root.command(AppCommands::Undo),
+              "SC-178: Ctrl+J joins selected audio including the gap in one undo step");
+        pick.clip = 0;
+        pick.pickedClips.clear();
+        check(root.command(AppCommands::ConsolidateMidi) && joined() && root.command(AppCommands::Undo),
+              "SC-178: Consolidate joins the same audio time selection");
+    }
+    check(root.command(AppCommands::Undo), "SC-178: remove the second drop");
+    root.frame();
     // SC-567 (ADR-0283 d2, measured in Live 12): dropped on the empty MIDI track, the sample turns it
     // into an audio track holding the clip, with no instrument; one Undo takes both back.
     canvas.filesDropped(juce::StringArray{path}, x, midiY);
@@ -21094,14 +21123,14 @@ void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
     root.attachTrackRendering(*document);
     auto audio = menuFor(4);
     check(enabled(audio, "Freeze Track") == true && !enabled(audio, "Unfreeze Track").has_value() &&
-              !enabled(audio, "Flatten Track").has_value() && enabled(audio, "Bounce to New Track") == true &&
+              !enabled(audio, "Flatten Track").has_value() && enabled(audio, "Bounce to New Track") == false &&
               enabled(audio, "Bounce Track in Place") == true,
-          "SC-534: an ordinary audio track offers Freeze and both Bounce actions");
+          "SC-532: a track alone offers Freeze and Bounce in Place, with Bounce to New Track greyed");
     check(enabled(menuFor(2), "Freeze Track") == true, "a MIDI track can be frozen");
-    check(enabled(menuFor(20), "Bounce to New Track") == true &&
+    check(enabled(menuFor(20), "Bounce to New Track") == false &&
               !enabled(menuFor(20), "Bounce Track in Place").has_value() &&
               !enabled(menuFor(20), "Freeze Track").has_value(),
-          "a group can bounce its direct output to a new track");
+          "a group title alone has no selected material to bounce");
     check(!enabled(menuFor(1), "Bounce to New Track").has_value() &&
               !enabled(menuFor(6), "Freeze Track").has_value() &&
               !enabled(root.arrangement.contextMenuItems(false), "Freeze Track").has_value(),
@@ -21148,16 +21177,44 @@ void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
     check(frozenMarks() == std::array{look::value, look::value, look::value} &&
               thawedMarks[0] != look::value && thawedMarks[1] != look::value && thawedMarks[2] != look::value,
           "SC-266: frozen track status is visible on the Arrangement header, inline mixer and Mixer View title");
+    commands.activate(root);
     auto frozen = menuFor(4);
     check(!enabled(frozen, "Freeze Track").has_value() && enabled(frozen, "Unfreeze Track") == true &&
               !enabled(frozen, "Flatten Track").has_value() && enabled(frozen, "Bounce Track in Place") == false,
           "SC-534: a legacy frozen track offers Unfreeze and disables Bounce in Place without cached audio");
+    juce::ApplicationCommandInfo unfreeze(AppCommands::FreezeTrack);
+    commands.getCommandInfo(AppCommands::FreezeTrack, unfreeze);
+    check(unfreeze.shortName == "Unfreeze Track" && unfreeze.defaultKeypresses.contains(juce::KeyPress('f',
+              juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0)),
+          "SC-579: the Edit action becomes Unfreeze with the same shortcut");
     for (juce::PopupMenu::MenuItemIterator item(frozen); item.next();)
         if (item.getItem().text == "Unfreeze Track" && item.getItem().action)
             item.getItem().action();
     check(enabled(menuFor(4), "Freeze Track") == true, "Unfreeze opens the track back up from its title menu");
     root.frame();
     check(frozenMarks() == thawedMarks, "SC-266: unfreezing removes all three frozen state marks");
+    OpRequest midi;
+    midi.opType = "clip.create";
+    midi.payload = {{"id", 91}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    check(document->ops().submit(midi).ok && document->synchronise(), "SC-532: MIDI without an instrument");
+    root.frame();
+    auto &selection = root.arrangement.geometry.selection;
+    check(root.submitEdit("track.setParent", {{"id", 2}, {"parent", 20}}, "Group Tracks") &&
+              document->synchronise(), "SC-532: group the track containing the selection");
+    root.frame();
+    selection = {};
+    selection.track = 20;
+    selection.end = textproj::kWhole;
+    check(enabled(menuFor(20), "Bounce to New Track") == true,
+          "SC-532: a time selection on the group includes its child clips");
+    selection = {};
+    selection.track = 2;
+    selection.clip = 91;
+    const juce::KeyPress bounceKey('b', juce::ModifierKeys::commandModifier, 0);
+    check(enabled(menuFor(2), "Bounce to New Track") == true &&
+              root.keyPressed(bounceKey) && document->trackRenderRunning(),
+          "SC-532: Ctrl+B sends picked material to the document worker for preflight");
+    document->cancelTrackRender();
 }
 void footRows(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
@@ -47365,7 +47422,9 @@ int main(int argc, char **argv) {
                       C::FocusClipPanels == C::ChaseMidiNotes + 1 &&
                       C::PlaySelection == C::FocusClipPanels + 1 &&
                       C::ShowTakeLanes == C::PlaySelection + 1 && C::InsertTakeLane == C::ShowTakeLanes + 1 &&
-                      C::TogglePerformanceImpact == C::InsertTakeLane + 1 && C::LastId == C::TogglePerformanceImpact,
+                      C::TogglePerformanceImpact == C::InsertTakeLane + 1 &&
+                      C::FreezeTrack == C::TogglePerformanceImpact + 1 && C::BounceToNewTrack == C::FreezeTrack + 1 &&
+                      C::LastId == C::BounceToNewTrack,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -47385,6 +47444,9 @@ int main(int argc, char **argv) {
                 };
                 const auto on = [&](int id, int code, int mods) { return named(id).defaultKeypresses.contains(juce::KeyPress(code, juce::ModifierKeys(mods), 0)); };
                 const int ctrl = juce::ModifierKeys::commandModifier, shifted = juce::ModifierKeys::shiftModifier, alted = juce::ModifierKeys::altModifier;
+                check(named(C::FreezeTrack).shortName == "Freeze Track" && on(C::FreezeTrack, 'f', ctrl | alted | shifted) &&
+                          named(C::BounceToNewTrack).shortName == "Bounce to New Track" && on(C::BounceToNewTrack, 'b', ctrl),
+                      "SC-579: Freeze and Bounce have their Live Edit menu shortcuts");
                 check(named(C::InvertSelection).shortName == "Invert Selection" && on(C::InvertSelection, 'a', ctrl | shifted) &&
                           named(C::Quantize).shortName == "Quantize" && on(C::Quantize, 'u', ctrl) &&
                           named(C::QuantizeSettings).shortName == "Quantize Settings..." && on(C::QuantizeSettings, 'u', ctrl | shifted) &&
@@ -47433,7 +47495,7 @@ int main(int argc, char **argv) {
                                                 C::CutTime, C::CopyTime, C::PasteTime, C::DuplicateTime, C::DeleteTime,
                                                 C::InsertSilence, 0, C::RenameTrack, C::EditInfoText,
                                                 C::SelectAll, C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split,
-                                                C::CropClip, C::ConsolidateMidi, 0,
+                                                C::CropClip, C::ConsolidateMidi, 0, C::FreezeTrack, C::BounceToNewTrack, 0,
                                                 C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0, C::GroupTracks, C::UngroupTracks},
               "the Edit menu: Cut, Copy, Paste and Duplicate, then Delete and Delete Automation, then the …Time commands and Insert Silence "
               "(6.11), before Rename (§18.2), Select All and Invert Selection, then Loop Selection and Select Loop (§6.6), then "

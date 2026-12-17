@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
-#include "adi/material_commands.hpp"
+#include "adi/consolidate.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
@@ -514,6 +514,170 @@ void dropsIgnoreSessionSlots() {
     }
 }
 
+void dryTracks() {
+    Project p;
+    auto& store = *p.store;
+    auto& db = store.db();
+    db.exec("DELETE FROM tracks WHERE kind='master'; INSERT INTO tracks(id,kind,name) VALUES(22,'audio','Other')");
+    auto options = p.options();
+    for (const auto id : {21,22}) {
+        options.track = id;
+        ++options.clipId;
+        ++options.mediaId;
+        auto add = clip_edit::prepareImportAudio(store,options,48000);
+        if (!clip_edit::commitMaterial(store,add).ok) throw std::runtime_error("dry tracks fixture");
+    }
+    const auto before = digestProject(store).text;
+    auto prepared = clip_edit::prepareAudioConsolidation(store,{{21,22},{1,0},{1,21333333}},48000);
+    const auto committed = clip_edit::commitMaterial(store,prepared);
+    check(committed.ok && db.execAndGet("SELECT count(DISTINCT track_id) FROM clips").getInt()==2 &&
+          db.execAndGet("SELECT count(*) FROM media_files").getInt()==2 && History(store).undo().ok &&
+          digestProject(store).text==before, "SC-178: two dry tracks share identical media and one Undo");
+}
+void dryTempoRegions() {
+    Project p;
+    auto& store = *p.store;
+    auto& db = store.db();
+    constexpr auto bar = textproj::kWhole;
+    db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(" +
+            std::to_string(2 * bar) + ",240)");
+    auto options = p.options();
+    constexpr int frames = 96000;
+    std::vector<float> tone(2 * frames);
+    for (int i = 0; i < frames; ++i)
+        tone.data()[2*i] = tone.data()[2*i+1] = static_cast<float>(.5 * std::sin(i * .04));
+    audio::WavWriter writer(options.source,48000,2,audio::WavFormat::Float32);
+    writer.write(tone.data(),frames);
+    writer.close();
+    auto add = clip_edit::prepareImportAudio(store,options,48000);
+    if (!clip_edit::commitMaterial(store,add).ok) throw std::runtime_error("tempo region fixture");
+    db.exec("UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ns=NULL,length_ticks=" +
+            std::to_string(bar) + " WHERE id=7");
+    const auto markers = audio::writeWarpMap(std::vector<WarpMarker>{{0,0},{frames,bar}}, frames);
+    SQLite::Statement warp(db,"UPDATE audio_clips SET warp_enabled=1,warp_mode=?,warp_markers=? WHERE clip_id=7");
+    warp.bind(1,audio::warpModeName(audio::WarpMode::RePitch));
+    warp.bind(2,markers.bytes.data(),static_cast<int>(markers.bytes.size()));
+    warp.exec();
+    const auto renderRange = [&](std::int64_t first, std::int64_t last) {
+        auto dry = clip_edit::prepareAudioConsolidation(store,{{21},{0,first},{0,last}},48000);
+        const auto committed = clip_edit::commitMaterial(store,dry);
+        if (!committed.ok) throw std::runtime_error(committed.error);
+        const auto relative = db.execAndGet("SELECT rel_path FROM media_files m JOIN audio_clips a ON a.media_id=m.id "
+                                           "WHERE m.id<>8").getString();
+        audio::WavReader wave(media::projectFolder(store) / media::pathFromUtf8(relative));
+        std::vector<float> samples(2 * frames);
+        if (wave.frames()!=frames || wave.read(samples.data(),frames)!=frames)
+            throw std::runtime_error("tempo region range length");
+        return samples;
+    };
+    const auto slow = renderRange(0,bar);
+    check(History(store).undo().ok, "SC-178: undo the one-bar render at 120 BPM");
+    db.exec("UPDATE clips SET pos_ticks=" + std::to_string(2 * bar) + " WHERE id=7");
+    const auto fast = renderRange(2 * bar,4 * bar);
+    const auto audible = [](float value) { return std::abs(value) > .01f; };
+    check(std::any_of(slow.begin()+frames,slow.end(),audible) &&
+          std::any_of(fast.begin(),fast.begin()+frames,audible) &&
+          std::none_of(fast.begin()+frames,fast.end(),audible),
+          "SC-178: equal-length cuts at 120 and 240 BPM have different audio and the faster cut ends in silence");
+}
+void dryConsolidation() {
+    for (const auto mode : {"gap", "fade", "warp", "cut"}) {
+        Project p;
+        auto& store = *p.store;
+        auto& db = store.db();
+        auto options = p.options();
+        if (std::string_view(mode)=="warp") {
+            // A band-limited tone survives the Re-Pitch downsampler. The
+            // sawtooth used for exact frame checks has harmonics above Nyquist.
+            std::vector<float> tone(2048);
+            for (int i=0; i<1024; ++i)
+                tone.data()[2*i] = tone.data()[2*i+1] = static_cast<float>(.5*std::sin(.04*i));
+            audio::WavWriter writer(options.source,48000,2,audio::WavFormat::Float32);
+            writer.write(tone.data(),1024);
+            writer.close();
+        }
+        auto add = clip_edit::prepareImportAudio(store, options, 48000);
+        if (!clip_edit::commitMaterial(store, add).ok) throw std::runtime_error("first audio clip");
+        const bool gap = std::string_view(mode) == "gap", fade = std::string_view(mode) == "fade";
+        const bool warp = std::string_view(mode) == "warp", cut = std::string_view(mode) == "cut";
+        if (gap) {
+            options.clipId = 9;
+            options.mediaId = 10;
+            options.at.value = 32000000;
+            auto second = clip_edit::prepareImportAudio(store, options, 48000);
+            if (!clip_edit::commitMaterial(store, second).ok) throw std::runtime_error("second audio clip");
+            db.exec("UPDATE clips SET gain_db=-6 WHERE id=7");
+        }
+        if (fade) db.exec("UPDATE clips SET fade_in_ticks=61500 WHERE id=7");
+        if (warp) {
+            db.exec("UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ticks=123000,length_ns=NULL WHERE id=7");
+            const auto map = audio::writeWarpMap(std::vector<WarpMarker>{{0,0},{1024,123000}}, 1024);
+            SQLite::Statement set(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode=?,warp_markers=? WHERE clip_id=7");
+            set.bind(1, audio::warpModeName(audio::WarpMode::RePitch));
+            set.bind(2, map.bytes.data(), static_cast<int>(map.bytes.size()));
+            set.exec();
+        }
+        db.exec("UPDATE mixer_strip SET volume_db=-30,pan=1 WHERE track_id=21");
+        const auto before = digestProject(store).text;
+        const auto frames = gap ? 2560u : fade ? 1024u : 512u;
+        const auto first = cut ? 128 : 0;
+        const clip_edit::RangeSelection range{{21},{1,std::llround(first * 1.e9 / 48000.)},
+            {1,std::llround((first + static_cast<int>(frames)) * 1.e9 / 48000.)}};
+        int progress = 0;
+        render::Control control;
+        control.progress = [&](render::JobId, std::uint64_t, std::uint64_t) { ++progress; };
+        const auto prepare = [&] {
+            return clip_edit::prepareAudioConsolidation(store,range,48000,control);
+        };
+        auto result = prepare();
+        const auto committed = clip_edit::commitMaterial(store, result);
+        if (!committed.ok) std::printf("consolidate: %s\n", committed.error.c_str());
+        check(committed.ok, "SC-178: publish a dry range");
+        if (!committed.ok) continue;
+        SQLite::Statement row(db, "SELECT rel_path,gain_db,warp_enabled FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+            "JOIN media_files m ON m.id=a.media_id WHERE a.media_id<>8");
+        if (!row.executeStep()) throw std::runtime_error("missing new audio");
+        const auto path = media::projectFolder(store) / media::pathFromUtf8(row.getColumn(0).getString());
+        const double gain = std::pow(10., row.getColumn(1).getDouble()/20.);
+        check(row.getColumn(2).getInt() == static_cast<int>(warp), "SC-178: keep Warp when the contributing clip is warped");
+        row.reset();
+        audio::WavReader wav(path);
+        std::vector<float> pcm(2 * frames);
+        check(wav.read(pcm.data(), frames) == frames && wav.frames() == frames &&
+              std::abs(std::abs(*std::max_element(pcm.begin(), pcm.end(), [](float x,float y){return std::abs(x)<std::abs(y);})) - 1.f) < .0001f,
+              "SC-178: peak-normalized WAV spans exactly the selected range");
+        const auto heard = [&](std::size_t frame) { return gain * pcm.at(2 * frame); };
+        const auto sample = [](int frame) { return static_cast<double>(frame * 2 % 31) / 64.; };
+        if (gap)
+            check(std::abs(heard(50)-sample(50)*std::pow(10.,-.3))<.00001 && heard(1400)==0. &&
+                  std::abs(heard(1586)-sample(50))<.00001, "SC-178: clip gain, silence and second clip survive before the mixer");
+        if (fade)
+            check(heard(1)<sample(1)*.1 && std::abs(heard(510)-sample(510))<.00001, "SC-178: print the clip fade once");
+        if (warp)
+            check(std::abs(heard(100)-.5*std::sin(8.))<.005, "SC-178: Warp is heard in the rendered PCM");
+        if (cut)
+            check(std::abs(heard(0)-sample(128))<.00001 && db.execAndGet("SELECT count(*) FROM clips").getInt()==3,
+                  "SC-178: a cut starts at the selected source frame and keeps both outside pieces");
+        check(History(store).undo().ok && digestProject(store).text == before, "SC-178: one Undo restores every input");
+        progress = 0;
+        auto again = prepare();
+        check(again.edit.ok && progress == 0, "SC-178: repeat uses the verified recipe after Undo");
+        if (gap) {
+            const auto input = media::projectFolder(store) / media::pathFromUtf8(
+                db.execAndGet("SELECT rel_path FROM media_files WHERE id=8").getString());
+            std::ofstream(input,std::ios::app) << "changed";
+            check(!clip_edit::commitMaterial(store,again).ok && digestProject(store).text==before,
+                  "SC-178: changed input prevents publication even on a recipe hit");
+        }
+        if (cut) {
+            std::ofstream(path,std::ios::binary) << "broken";
+            auto repaired = prepare();
+            check(repaired.edit.ok && progress>0 && clip_edit::commitMaterial(store,repaired).ok && std::filesystem::file_size(path)==6,
+                  "SC-178: a corrupt WAV is rendered again without overwriting the damaged file");
+        }
+    }
+}
+
 void bounce() {
     Project p;auto& db=p.store->db();auto imported=clip_edit::prepareImportAudio(*p.store,p.options(),48000);
     check(clip_edit::commitMaterial(*p.store,imported).ok,"bounce fixture imports source");
@@ -583,4 +747,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{dryTempoRegions();dryTracks();dryConsolidation();imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
