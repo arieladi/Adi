@@ -1218,7 +1218,10 @@ rolls back only that savepoint and returns `CommitResult::retentionWarning`; the
 edit, clock rows, caller hook and applied-batch delivery continue. A final caller
 hook may still reject the whole edit. Explicit compaction returns its own failure
 result without modifying history. Fatal storage errors that prevent SQLite from
-committing remain actual write failures. Compaction can also be requested explicitly. It replaces
+committing remain actual write failures. An owner that edits interactively (the
+window's document) may defer it (SC-171): an edit that takes the history over a budget,
+but by no more than a tenth, commits without compacting, and the owner compacts the same
+way at a quiet moment between edits. Compaction can also be requested explicitly. It replaces
 an oldest complete prefix with one replayable checkpoint, retaining the prefix's
 last op as a root (`parent_seq`, `inverse` and `sel_before` NULL). The root is not
 an undo step. Compaction triggers only above a hard budget, then targets 90% of

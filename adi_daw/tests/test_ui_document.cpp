@@ -289,6 +289,47 @@ class WindowStateKnobs final : public SilentStateKnobs {
     using Scalar = std::array<std::uint8_t, sizeof(double)>;
 };
 
+// SC-171: an edit never stalls because the history is full. At the cap one edit in two hundred used
+// to compact the history inside itself (1.06 s against 0.16 s, measured at 2000 steps). A document's
+// edit over the cap now commits as it is, and the document compacts the history on its tick once
+// nothing has been written for a moment, under the same rules.
+void historyCompactsBetweenEdits(const std::filesystem::path &path) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(path, true, {}, error);
+    check(document != nullptr, "SC-171: open a project");
+    if (!document)
+        return;
+    constexpr std::int64_t cap = 30;
+    UndoRetentionPolicy policy;
+    policy.maxTransactions = cap;
+    check(History(document->store()).setUndoRetentionPolicy(policy).ok, "SC-171: a cap of thirty steps");
+    const auto steps = [&] {
+        return document->store().db().execAndGet(
+            "SELECT COUNT(DISTINCT txn_id) FROM ops WHERE tags<>'ephemeral' AND op_type<>'history.root'").getInt64();
+    };
+    bool committed = true;
+    for (int i = 0; committed && i < 3 * cap && steps() < cap + 2; ++i) {
+        std::vector<OpRequest> rename(1);
+        rename[0].opType = "project.setName";
+        rename[0].payload = {{"name", "Step " + std::to_string(i)}};
+        committed = document->ops().submit(std::move(rename)).ok && document->synchronise();
+    }
+    check(committed && steps() == cap + 2,
+          "SC-171: edits that take the history over its cap commit without compacting it inside the edit");
+    check(document->store().historyCompactionDue(), "SC-171: the compaction is left due");
+    document->tick(10'000);
+    check(steps() == cap + 2, "SC-171: the history is not compacted before the project has been quiet");
+    document->tick(10'000 + ui::ProjectDocument::kHistoryCompactionQuietMs);
+    check(steps() <= cap * 9 / 10 && !document->store().historyCompactionDue(),
+          "SC-171: a quiet moment compacts the history to its low-water mark, outside any edit");
+    std::vector<OpRequest> later(1);
+    later[0].opType = "project.setName";
+    later[0].payload = {{"name", "After"}};
+    check(document->ops().submit(std::move(later)).ok && document->synchronise() &&
+              document->store().db().execAndGet("SELECT name FROM project WHERE id=1").getString() == "After" &&
+              document->ops().undo().ok,
+          "SC-171: the compacted history still takes edits and undoes them");
+}
 void keptRedoReload(const std::filesystem::path &path) {
     std::string error;
     auto document = ui::ProjectDocument::open(path, true, {}, error);
@@ -11175,6 +11216,7 @@ int main(int argc, char **argv) {
     mixSurfacePublication(temp.path() / "mix-surface.adi");
     capturedPluginState(temp.path());
     keptRedoReload(temp.path() / "kept-redo-reload.adi");
+    historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
     reportedDeviceLatency(temp.path());
     selectedOrArmedInstrumentStaysAwake(temp.path());
     slowProjectOpen(temp.path());

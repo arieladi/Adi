@@ -275,6 +275,15 @@ public:
     /// The live owner guards its durable edits while a stopped export owns this document.
     [[nodiscard]] bool exportInProgress() const noexcept { return exportInProgress_; }
     [[nodiscard]] bool exportCaptureActive() const noexcept { return exportCaptureActive_; }
+    /// SC-171: an owner that edits interactively compacts the history between edits, not inside one.
+    /// With this on, an edit that takes the history over its undo cap commits without compacting it
+    /// and marks the compaction due; the owner then calls `History::compactUndo` at a quiet moment.
+    /// An edit past the cap by more than a tenth still compacts, so the history stays bounded even
+    /// for an owner that never finds a quiet moment.
+    void deferHistoryCompaction(bool defer) noexcept { deferHistoryCompaction_ = defer; }
+    [[nodiscard]] bool historyCompactionDeferred() const noexcept { return deferHistoryCompaction_; }
+    [[nodiscard]] bool historyCompactionDue() const noexcept { return historyCompactionDue_; }
+    void setHistoryCompactionDue(bool due) noexcept { historyCompactionDue_ = due; }
     /// Stable across Save As and copies using the preserve policy. Empty on
     /// an unassigned read-only legacy project or a schema without an identity.
     [[nodiscard]] std::string projectUuid() const;
@@ -381,6 +390,8 @@ private:
     void endFileExport() noexcept;
     bool exportInProgress_ = false;
     bool exportCaptureActive_ = false;
+    bool deferHistoryCompaction_ = false;
+    bool historyCompactionDue_ = false;
     CopyState saveCopyImpl(const std::filesystem::path&, StoreFileCollision, StoreCopyPolicy,
                            std::stop_token, StoreSaveKind = StoreSaveKind::copy) const;
     static void renewProjectUuid(SQLite::Database&);

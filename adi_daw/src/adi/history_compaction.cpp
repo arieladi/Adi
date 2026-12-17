@@ -306,9 +306,17 @@ UndoCompactionResult tryCompactUndo(Store& store) {
     try{
         db.exec("SAVEPOINT adi_optional_compaction");active=true;
         const auto policy = undoPolicy(db);
+        // SC-171: an interactive owner leaves the compaction for a quiet moment unless the history is
+        // past its cap by more than a tenth (Store::deferHistoryCompaction).
+        auto headroom = policy;
+        headroom.maxTransactions += std::max<std::int64_t>(1, policy.maxTransactions / 10);
+        headroom.maxBytes += std::max<std::int64_t>(1, policy.maxBytes / 10);
         if (undoDefinitelyWithinBudget(db, policy))
             result.ok = true;
-        else
+        else if (store.historyCompactionDeferred() && undoDefinitelyWithinBudget(db, headroom)) {
+            result.ok = true;
+            store.setHistoryCompactionDue(true);
+        } else
             result = compactUndo(store, policy);
         if(!result.ok){db.exec("ROLLBACK TO adi_optional_compaction");}
         db.exec("RELEASE adi_optional_compaction");active=false;

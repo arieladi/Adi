@@ -588,6 +588,7 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
           }
           return reader ? media::buildMediaTransients(*reader, mediaId, hash, stop) : std::vector<std::uint64_t>{};
       }) {
+    store_->deferHistoryCompaction(true); // SC-171: compacted in tick(), between edits
     sessionState_.followSelectedTrack([this](std::int64_t track) { session_.setSelectedTrack(track); });
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
     // the session's own member, alive as long as this document.
@@ -1994,6 +1995,29 @@ void ProjectDocument::tick(std::int64_t milliseconds) {
     persistReportedLatencies();
     advanceSave();
     pollTrackRender();
+    compactHistoryWhenQuiet(milliseconds);
+}
+// SC-171: the history's compaction, which an edit over the undo cap leaves undone (the store defers it,
+// set where the document is made), runs here once the project has had no write for a moment, never
+// inside an edit. It drops only what the edit itself would have dropped, under the same rules.
+void ProjectDocument::compactHistoryWhenQuiet(std::int64_t milliseconds) {
+    auto *database = store_->db().getHandle();
+    const auto changes = sqlite3_total_changes64(database);
+    if (changes != compactionChanges_) {
+        compactionChanges_ = changes;
+        compactionQuietSince_ = milliseconds;
+        return;
+    }
+    if (!store_->historyCompactionDue() || exporting() || store_->readOnly() ||
+        milliseconds - compactionQuietSince_ < kHistoryCompactionQuietMs || !sqlite3_get_autocommit(database))
+        return;
+    const bool viewWasCurrent = view_.storeCurrent(*store_);
+    (void)History(*store_).compactUndo(); // best-effort (ADR-0213 d3): a failure leaves the history as it is
+    store_->setHistoryCompactionDue(false);
+    const auto after = sqlite3_total_changes64(database);
+    if (viewWasCurrent && after > changes)
+        view_.acknowledgeAdvisoryWrite(*store_, after - changes);
+    compactionChanges_ = after;
 }
 void ProjectDocument::refreshReportedLatenciesForSave() {
     if (realisedGeneration_ != view_.generation()) return;
