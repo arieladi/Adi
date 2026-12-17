@@ -65,6 +65,8 @@ void browserSources() {
               sampler.value("role", "") == "instrument" && sampler.value("available", false) == samplerInfo->available &&
               sampler.value("deviceKey", "") == builtinKey,
           "DF-C7 built-in identity, role and build availability come from builtinCatalog");
+    check(rowNamed(page, "Pitch").value("role", "") == "midi_effect",
+          "SC-294: native and hosted MIDI effects have the same Browser role");
     const auto delay = rowNamed(page, "Twin Delay");
     const auto echo = rowNamed(page, "Twin Echo");
     const auto shaper = rowNamed(page, "Note Shaper");

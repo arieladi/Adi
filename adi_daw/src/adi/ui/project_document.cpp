@@ -2717,7 +2717,8 @@ bool ProjectDocument::insertBuiltin(const std::string &uid, std::int64_t track, 
         return finishInsert(prepareBuiltinInsert(*store_, uid, track, before, retainedDeviceId(), {}, exclusiveArm),
                             identity);
     const auto *info = findBuiltin(uid);
-    return finishInsert(prepareDeviceDrop(*store_, info && info->instrument, defaults,
+    const bool midi = info && (info->instrument || info->category == "MIDI Effects");
+    return finishInsert(prepareDeviceDrop(*store_, midi, defaults,
         [&](std::int64_t id, std::span<const OpRequest> newTrack) {
             return prepareBuiltinInsert(*store_, uid, id, before, retainedDeviceId(), newTrack, exclusiveArm);
         }), identity);

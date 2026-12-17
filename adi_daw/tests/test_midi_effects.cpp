@@ -1,0 +1,674 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "adi/builtin_catalog.hpp"
+#include "adi/history.hpp"
+#include "adi/engine/transport.hpp"
+#include "adi/store.hpp"
+#include "temp_directory.hpp"
+#include <SQLiteCpp/SQLiteCpp.h>
+#include "juce/builtin_host.hpp"
+#include "juce/device_model.hpp"
+#include "adi/audio/io_audit.hpp"
+#include "replace_operator_new.hpp"
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <string>
+
+namespace {
+using namespace adi;
+using namespace adi::engine;
+using namespace adi::device;
+int checks = 0, failures = 0;
+std::atomic<unsigned> allocations{0};
+void check(bool ok, const char* what) {
+    ++checks;
+    if (!ok) {
+        ++failures;
+        std::printf("FAIL %s\n", what);
+    }
+}
+std::unique_ptr<DeviceInstance> load(const char* slug) {
+    rows::PluginRef ref;
+    ref.format = "internal";
+    ref.uid = std::string("org.adidaw.builtin.") + slug;
+    ref.subtype = "midi_effect";
+    DeviceRequest request;
+    request.ref = &ref;
+    std::string error;
+    auto instance = makeBuiltinDevice(request, error);
+    check(instance && instance->loaded() && instance->producesNotes(), ref.uid.c_str());
+    return instance;
+}
+void set(DeviceInstance& d, const std::string& id, double v) {
+    const ParamDescriptor* p = nullptr;
+    for (int i = 0; i < d.paramCount(); ++i)
+        if (d.paramAt(i)->name == id) p = d.paramAt(i);
+    check(p && d.setParam(p->id, ParamValue::fromNormalized((v - p->minReal) / (p->maxReal - p->minReal))), id.c_str());
+}
+Event note(EventType type, int frame, int key = 60, std::uint64_t id = 1, double velocity = .5) {
+    return {frame, type, 0, static_cast<std::uint16_t>(key), id, 0, velocity};
+}
+struct Instrument final : Node {
+    std::array<Event, 512> received{};
+    int count = 0;
+    EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
+    void process(const NodeIo& io) noexcept override {
+        for (auto e : io.events)
+            if (count < 512) received[static_cast<std::size_t>(count++)] = e;
+    }
+};
+struct Fixture {
+    Instrument instrument;
+    DeviceNode effect;
+    Graph graph;
+    TransportInfo clock;
+    AudioIo io;
+    NodeId id, target;
+    explicit Fixture(DeviceInstance& instance, int capacity = 0) : effect(instance), id(graph.addNode(effect)) {
+        if (capacity) graph.setEventCapacity(capacity);
+        target = graph.addNode(instrument);
+        graph.connect(id, target);
+        graph.setOutput(target);
+        graph.prepare(48000, 4096);
+        clock.playing = true;
+        io.transport = &clock;
+    }
+    void play(std::initializer_list<Event> events, int frames = 128) {
+        instrument.count = 0;
+        for (const auto& event : events) graph.pushInputEvent(id, event);
+        io.frames = frames;
+        audio::CallbackScope callback;
+        graph.process(io);
+        clock.timelineSample += frames;
+    }
+};
+void reopen(const DeviceInstance& device) {
+    test::TempDirectory dir{"midi_effects", "project"};
+    const auto path = dir.path() / "song.adi";
+    StoreError error{};
+    auto store = Store::createNewProject(path, error);
+    if (!store) { check(false, "create MIDI effect song"); return; }
+    const auto insert = prepareBuiltinInsert(*store, device.identity().uid, 2);
+    const auto result = commitBuiltinInsert(*store, insert);
+    if (!insert.ok || !result.ok) {
+        std::printf("%s %s\n", insert.error.c_str(), result.error.c_str());
+        check(false, "insert MIDI effect in a project");
+        return;
+    }
+    OpRequest edit;
+    edit.opType = "device.setParam";
+    edit.payload = {{"dev", insert.deviceId}, {"param", "1"}, {"norm", .75}};
+    check(OpJournal(*store).commit(edit).ok && History(*store).undo().ok &&
+          store->db().execAndGet("SELECT count(*) FROM plugin_params").getInt() == 0 &&
+          History(*store).redo().ok, "one undo and redo restore the parameter");
+    store.reset();
+    store = Store::open(path, error);
+    Session session;
+    check(store && session.load(*store, withBuiltinDevices(), {2,48000,128}) && session.stats().loaded == 1,
+          "open the saved MIDI effect without a plug-in scan");
+    const auto* live = session.instanceFor(insert.deviceId);
+    check(live && live->getParam("1").normalized == .75, "reopened session plays the edited parameter");
+}
+void nativeRouting(DeviceInstance& device) {
+    Fixture f(device);
+    // No mapping exists for this release. Empty output must stay empty.
+    f.play({note(EventType::NoteOff, 7, 66, 99)});
+    check(f.instrument.count == 0, "a native effect does not leak an unmatched raw release");
+    if (device.identity().name == "Arpeggiator") f.clock.timelineSample = 5987;
+    f.play({note(EventType::NoteOn, 13),
+            {20, EventType::Controller, 0, 0, 0, 64, 0.},
+            {21, EventType::Controller, 0, 0, 0, 1, .5},
+            {22, EventType::Controller, 0, 0, 0, 129, .75},
+            {23, EventType::NoteExpression, 0, 1, 0, 0, .25}});
+    const auto& r = f.instrument.received;
+    check(f.instrument.count == 5 && r[0].type == EventType::NoteOn && r[0].frame == 13 &&
+          r[1].frame == 20 && r[1].paramId == 64 && r[1].value == 0 &&
+          r[2].frame == 21 && r[2].paramId == 1 && r[2].value == .5 &&
+          r[3].frame == 22 && r[3].paramId == 129 && r[3].value == .75 &&
+          r[4].frame == 23 && r[4].type == EventType::NoteExpression && r[4].dim == 1 && r[4].value == .25,
+          device.identity().name.c_str());
+}
+void lifetime(const char* slug) {
+    auto d = load(slug);
+    if (!d) return;
+    reopen(*d);
+    auto routing = load(slug);
+    if (routing) nativeRouting(*routing);
+    const auto* p = d->paramAt(0);
+    check(p && p->automatable && d->setParam(p->id, ParamValue::fromNormalized(.75)), "editable automatable parameter");
+    const auto saved = d->saveState("component");
+    auto other = load(slug);
+    check(other && other->loadState("component", saved) && other->getParam(p->id).normalized == .75,
+          "component state reopens with the edit");
+    check(d->setParam(p->id, p->defaultValue), "reset for playback");
+    Fixture f(*d);
+    auto& out = f.instrument.received[0];
+    const auto on = note(EventType::NoteOn, 13);
+    const auto attack = [&] {
+        if (d->identity().name == "Arpeggiator") f.clock.timelineSample = 5987;
+        f.play({on});
+        check(f.instrument.heldNotes().any() && out.frame == 13, "attack before transition");
+        return out.noteId;
+    };
+    const auto release = [&](std::uint64_t id) {
+        f.play({});
+        check(!f.instrument.heldNotes().any() && f.instrument.count && out.type == EventType::NoteOff &&
+              out.noteId == id && out.frame == 0, "release original note on transition");
+    };
+    auto held = attack();
+    f.effect.setBypassed(true);
+    release(held);
+    f.effect.setBypassed(false);
+    held = attack();
+    f.clock.timelineSample = 0;
+    release(held);
+    held = attack();
+    f.clock.playing = false;
+    release(held);
+    f.clock.playing = true;
+    held = attack();
+    Graph replacement;
+    replacement.setOutput(replacement.addNode(f.instrument));
+    replacement.prepare(48000, 4096);
+    f.instrument.count = 0;
+    replacement.process(f.io);
+    check(!f.instrument.heldNotes().any() && f.instrument.count && out.type == EventType::NoteOff &&
+          out.noteId == held, "release after removing the processor");
+}
+void midBlockWrap() {
+    auto device = load("midi-monitor");
+    if (!device) return;
+    Fixture f(*device);
+    Transport transport;
+    transport.loop(0, 96000);
+    transport.play();
+    f.clock.deviceClock = &transport;
+    f.clock.devicePosition = [](const void*, std::int64_t sample) noexcept {
+        DeviceTransport position;
+        position.sample = sample;
+        position.playing = true;
+        return position;
+    };
+    // One bar at 120 BPM, 48 kHz. The second 3.75-beat note starts halfway through block 187.
+    auto& out = f.instrument.received;
+    for (int block = 0; block <= 363; ++block) {
+        f.clock.timelineSample = transport.sampleAt(0);
+        if (block == 0 || block == 187)
+            f.play({note(EventType::NoteOn, block == 0 ? 0 : 256)}, 512);
+        else if (block == 175 || block == 363)
+            f.play({note(EventType::NoteOff, block == 175 ? 400 : 144)}, 512);
+        else
+            f.play({}, 512);
+        if (block == 187)
+            check(f.instrument.count == 1 && out[0].frame == 256 && out[0].type == EventType::NoteOn,
+                  "loop head starts exactly at sample 96000");
+        if (block == 188)
+            check(!f.instrument.count && f.instrument.heldNotes().any(), "no false jump at 96256");
+        transport.advance(512);
+    }
+    check(f.instrument.count == 1 && out[0].type == EventType::NoteOff && out[0].frame == 144 &&
+          !f.instrument.heldNotes().any(), "second pass sustains until sample 186000");
+    transport.locate(95744);
+    f.clock.timelineSample = transport.position();
+    f.play({note(EventType::NoteOn, 12)}, 512);
+    check(f.instrument.count == 2 && out[1].type == EventType::NoteOff && out[1].frame == 256 &&
+          !f.instrument.heldNotes().any(), "a voice crossing a wrap retires at the wrap itself");
+}
+void chainBypass() {
+    auto pitchDevice = load("pitch"), chordDevice = load("chord");
+    if (!pitchDevice || !chordDevice) return;
+    DeviceNode first(*pitchDevice), second(*chordDevice);
+    Instrument instrument;
+    Graph graph;
+    const auto a = graph.addNode(first), b = graph.addNode(second), c = graph.addNode(instrument);
+    graph.connect(a, b);
+    graph.connect(b, c);
+    graph.setOutput(c);
+    graph.prepare(48000, 128);
+    AudioIo io;
+    io.frames = 128;
+    const auto play = [&] {
+        instrument.count = 0;
+        audio::CallbackScope callback;
+        graph.process(io);
+    };
+    second.setBypassed(true);
+    graph.pushInputEvent(a, note(EventType::NoteOn, 5));
+    play();
+    check(instrument.heldNotes().any(), "first effect sounds through a bypassed second effect");
+    second.setBypassed(false);
+    graph.pushInputEvent(a, note(EventType::NoteOff, 7));
+    play();
+    check(!instrument.heldNotes().any(), "enabling a second effect cannot swallow an upstream release");
+    second.setBypassed(true);
+    graph.pushInputEvent(a, note(EventType::NoteOn, 5, 64, 2));
+    play();
+    first.setBypassed(true);
+    play();
+    check(!instrument.heldNotes().any(), "a bypassed effect still carries upstream retirement");
+}
+void fullInstrument() {
+    auto d = load("pitch");
+    if (!d) return;
+    Fixture f(*d, 1);
+    f.play({note(EventType::NoteOn, 10)});
+    check(f.instrument.heldNotes().any(), "instrument accepted the attack");
+    f.graph.pushInputEvent(f.target, note(EventType::Controller, 0));
+    f.play({note(EventType::NoteOff, 20)});
+    f.graph.pushInputEvent(f.target, note(EventType::Controller, 0));
+    f.play({});
+    f.play({});
+    check(!f.instrument.heldNotes().any(), "a full instrument input cannot lose the generated release");
+}
+void pitch() {
+    auto d = load("pitch");
+    if (!d) return;
+    const auto& labels = d->paramAt(0)->choiceLabels;
+    check(labels.size() == 257 && labels[128] == "0" && labels.front() == "-128" &&
+          d->paramText("1", .5) == "0", "plain panel shows real semitones instead of menu indices");
+    Fixture f(*d);
+    set(*d, "Pitch", 12);
+    f.play({note(EventType::NoteOn, 17)});
+    auto& out = f.instrument.received[0];
+    const auto voice = out.noteId;
+    check(f.instrument.count == 1 && out.dim == 72 && out.frame == 17, "pitch exact attack");
+    set(*d, "Pitch", -12);
+    f.play({note(EventType::NoteOff, 29)});
+    check(f.instrument.count == 1 && out.dim == 72 && out.frame == 29 && out.noteId == voice, "release retains attack mapping");
+    set(*d, "Lowest", 60);
+    set(*d, "Range", 12);
+    set(*d, "Mode", 1);
+    f.play({note(EventType::NoteOn, 3, 59)});
+    check(out.dim == 71, "pitch octave fold");
+    set(*d, "Mode", 2);
+    f.play({note(EventType::NoteOn, 3, 20, 2)});
+    check(out.dim == 60, "pitch limit");
+    set(*d, "Mode", 0);
+    f.play({note(EventType::NoteOn, 3, 20, 3), note(EventType::NoteOff, 4, 20, 3)});
+    check(!f.instrument.count, "blocked attack and release");
+    set(*d, "Lowest", 0);
+    set(*d, "Range", 127);
+    f.play({{11, EventType::ParamValue, 0, 0, 0, 1, 140./256.}, note(EventType::NoteOn, 27, 62, 9)});
+    check(out.dim == 74 && out.frame == 27 && d->getParam("1").real == -12,
+          "sample-positioned automation changes playback without overwriting the saved knob");
+    set(*d, "Use Current Scale", 1);
+    set(*d, "Pitch", 2);
+    f.play({note(EventType::NoteOn, 5, 60, 10)});
+    check(out.dim == 64, "pitch traverses scale degrees");
+}
+void liveScaleChange() {
+    test::TempDirectory dir{"midi_effects", "live_scale"};
+    StoreError error{};
+    auto store = Store::createNewProject(dir.path() / "key.adi", error);
+    if (!store) { check(false, "create live scale project"); return; }
+    const auto insert = prepareBuiltinInsert(*store, "org.adidaw.builtin.pitch", 2);
+    Session session;
+    if (!commitBuiltinInsert(*store, insert).ok || !session.load(*store, withBuiltinDevices(), {2, 48000, 128})) {
+        check(false, "load Pitch in a session");
+        return;
+    }
+    auto* pitchDevice = session.instanceFor(insert.deviceId);
+    if (!pitchDevice) { check(false, "live Pitch instance"); return; }
+    set(*pitchDevice, "Pitch", 1);
+    set(*pitchDevice, "Use Current Scale", 1);
+    Fixture f(*pitchDevice);
+    const auto playE = [&] {
+        f.clock = *session.graph().currentTransportState()->beginBlock();
+        f.play({note(EventType::NoteOn, 5, 64), note(EventType::NoteOff, 61, 64)});
+        return f.instrument.count == 2 ? f.instrument.received[0].dim : -1;
+    };
+    check(playE() == 65, "E plus one step in C major is F");
+    store->db().exec("INSERT INTO key_map(id,pos_ticks,root,scale_id,scale_mask) VALUES(1,0,2,'major',2741)");
+    check(session.refresh(*store) && session.instanceFor(insert.deviceId) == pitchDevice && playE() == 66,
+          "a live change to D major moves E up to F sharp without reopening Pitch");
+    store->db().exec("DELETE FROM key_map WHERE id=1");
+    check(session.refresh(*store) && playE() == 65, "removing the key change restores F");
+}
+void scaleMap() {
+    auto d = load("scale");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Map 1", 0);
+    set(*d, "Map 2", -1);
+    f.play({note(EventType::NoteOn, 9, 61), note(EventType::NoteOn, 27, 62, 2)});
+    check(f.instrument.count == 1 && f.instrument.received[0].dim == 60, "scale map and disabled note");
+    set(*d, "Map 0", 11);
+    set(*d, "Fold", 1);
+    f.play({note(EventType::NoteOn, 7, 60, 3)});
+    check(f.instrument.received[0].dim == 59, "scale nearest octave");
+}
+void randomReplay() {
+    auto d = load("random");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Chance", 1);
+    set(*d, "Keep", 1);
+    const auto pass = [&] {
+        f.clock.timelineSample = 0;
+        std::array<int, 32> keys{};
+        for (auto& key : keys) {
+            f.play({note(EventType::NoteOn, 5), note(EventType::NoteOff, 61)});
+            key = f.instrument.received[0].dim;
+            check(f.instrument.count == 2 && f.instrument.received[1].dim == key &&
+                      f.instrument.received[1].frame == 61, "random matched release");
+        }
+        return keys;
+    };
+    const auto first = pass();
+    check(pass() == first, "kept random pass repeats after a loop jump");
+    auto other = load("random");
+    check(other->loadState("component", d->saveState("component")), "saved seeded state");
+    Fixture restored(*other);
+    restored.clock.timelineSample = 17 * 128;
+    restored.play({note(EventType::NoteOn, 5)});
+    check(restored.instrument.received[0].dim == first[17], "kept note matches from a range start");
+    set(*d, "Keep", 0);
+    const auto unkept = pass();
+    check(pass() != unkept, "random varies across passes by default");
+}
+void velocityRange() {
+    auto d = load("velocity");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Out Low", .2);
+    set(*d, "Out Hi", .8);
+    f.play({note(EventType::NoteOn, 0)});
+    check(f.instrument.count == 1 && f.instrument.received[0].value == .5, "velocity normalized range");
+    set(*d, "Mode", 1);
+    set(*d, "Lowest", .7);
+    f.play({note(EventType::NoteOn, 0, 62, 2), note(EventType::NoteOff, 1, 62, 2)});
+    check(!f.instrument.count, "velocity gate suppresses both ends");
+    set(*d, "Mode", 2);
+    f.play({note(EventType::NoteOn, 22, 64, 3, .1)});
+    check(f.instrument.received[0].value == .8 && f.instrument.received[0].frame == 22, "fixed velocity");
+}
+void chordVoices() {
+    auto d = load("chord");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Shift 1", 7);
+    set(*d, "Shift 2", 12);
+    set(*d, "Shift 3", 7);
+    set(*d, "Velocity 1", 2);
+    f.play({note(EventType::NoteOn, 17)});
+    auto& out = f.instrument.received;
+    const auto second = out[1].noteId;
+    check(f.instrument.count == 3 && out[1].dim == 67 && out[1].value == 1 &&
+          out[2].dim == 72 && second != out[0].noteId, "chord voices, unique pitches and identities");
+    f.play({note(EventType::NoteExpression, 9, 1, 1, .125)});
+    check(f.instrument.count == 3 && out[1].noteId == second && out[1].value == .125,
+          "chord copies expression to each voice");
+    set(*d, "Shift 1", 0);
+    f.play({note(EventType::NoteOff, 79)});
+    check(f.instrument.count == 3 && out[1].dim == 67 && out[1].noteId == second &&
+          !f.instrument.heldNotes().any(), "chord keeps original release mapping");
+    set(*d, "Shift 2", 0);
+    set(*d, "Strum", 10);
+    f.play({note(EventType::NoteOn, 3), note(EventType::NoteOff, 39)}, 128);
+    check(f.instrument.count == 2 && out[0].frame == 3 && out[1].frame == 39, "strum original immediate");
+    f.play({}, 384);
+    const auto strummed = out[0].noteId;
+    check(f.instrument.count == 1 && out[0].frame == 355 && out[0].dim == 67, "strum attack at 483");
+    f.play({}, 32);
+    check(f.instrument.count == 1 && out[0].frame == 7 && out[0].noteId == strummed &&
+              !f.instrument.heldNotes().any(), "strum release at 519");
+    f.play({note(EventType::NoteOn, 5)});
+    f.effect.setBypassed(true);
+    f.play({});
+    f.effect.setBypassed(false);
+    f.play({}, 1024);
+    check(!f.instrument.count && !f.instrument.heldNotes().any(), "bypass cancels the delayed voice");
+    set(*d, "Strum", 0);
+    std::array<Event, 1> tiny{};
+    NoteOutput port{EventList(tiny.data(), 1), 99};
+    NodeIo io;
+    io.frames = 32;
+    io.noteOutput = &port;
+    auto send = [&](EventType type) {
+        port.events.clear();
+        const auto e = note(type, 0);
+        io.events = {&e, 1};
+        d->process(io);
+    };
+    send(EventType::NoteOn);
+    send(EventType::NoteOff);
+    int offs = 0;
+    for (int i = 0; i < 4; ++i) {
+        for (auto e : port.events) if (e.type == EventType::NoteOff) ++offs;
+        io.events = {};
+        port.events.clear();
+        d->process(io);
+    }
+    check(offs == 2, "one-event output retries both releases");
+}
+void noteLength() {
+    auto d = load("note-length");
+    if (!d) return;
+    Fixture f(*d);
+    for (int size = 32; size <= 4096; ++size) {
+        f.clock.timelineSample = 0;
+        int ons = 0, offs = 0;
+        std::uint64_t voice = 0;
+        bool exact = true;
+        for (int start = 0; start <= 4817; start += size) {
+            if (!start) f.play({note(EventType::NoteOn, 17), note(EventType::NoteOff, 23)}, size);
+            else f.play({}, size);
+            for (int i = 0; i < f.instrument.count; ++i) {
+                const auto& event = f.instrument.received[static_cast<std::size_t>(i)];
+                if (event.type == EventType::NoteOn) {
+                    exact &= start + event.frame == 17;
+                    ++ons;
+                    voice = event.noteId;
+                } else {
+                    exact &= start + event.frame == 4817 && event.noteId == voice;
+                    ++offs;
+                }
+            }
+        }
+        if (!exact || ons != 1 || offs != 1) { check(false, "note length timing 32..4096"); return; }
+    }
+    check(true, "note length timing 32..4096");
+    set(*d, "Trigger", 1);
+    set(*d, "Latch", 1);
+    f.play({note(EventType::NoteOn, 2), note(EventType::NoteOn, 4, 63, 2), note(EventType::NoteOff, 9)});
+    check(!f.instrument.count, "off latch waits for all held keys");
+    f.play({note(EventType::NoteOff, 13, 63, 2)});
+    check(f.instrument.count == 2 && f.instrument.received[0].frame == 13, "off latch starts the held chord together");
+}
+void echoRepeats() {
+    auto d = load("note-echo");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Sync", 0);
+    set(*d, "Time", 1);
+    set(*d, "Feedback", .99);
+    set(*d, "Delay Velocity", 1);
+    int ons = 0, offs = 0;
+    bool exact = true;
+    for (int at = 0; at < 6000; at += 32) {
+        if (at == 0) f.play({note(EventType::NoteOn, 0, 60, 1, 1), note(EventType::NoteOff, 5)}, 32);
+        else f.play({}, std::min(32, 6000 - at));
+        for (int i = 0; i < f.instrument.count; ++i) {
+            const auto& e = f.instrument.received[static_cast<std::size_t>(i)];
+            if (e.type == EventType::NoteOn) exact &= e.frame + at == ons++ * 48;
+            if (e.type == EventType::NoteOff) exact &= e.frame + at == offs++ * 48 + 5;
+        }
+    }
+    check(exact && ons == 125 && offs == 125, "echo repeats beyond 64 with matching releases");
+    f.clock.playing = false;
+    f.play({}, 256);
+    check(!f.instrument.count, "cancelled echo cannot restart while stopped");
+    f.clock.playing = true;
+    set(*d, "Input", 1);
+    set(*d, "Pitch", 7);
+    set(*d, "Feedback", 0);
+    f.play({note(EventType::NoteOn, 9), note(EventType::NoteOff, 19)}, 32);
+    check(!f.instrument.count, "echo mute consumes the original even when the copy is not due");
+    f.play({}, 128);
+    check(f.instrument.count == 2 && f.instrument.received[0].dim == 67 &&
+              f.instrument.received[0].frame == 25 && f.instrument.received[1].frame == 35,
+          "echo preserves duration across callback boundaries");
+}
+void arpClock() {
+    auto d = load("arpeggiator");
+    if (!d) return;
+    Fixture f(*d);
+    for (int size = 32; size <= 4096; ++size) {
+        f.clock.timelineSample = 0;
+        f.clock.timelineSample = 5983;
+        int events = 0;
+        bool exact = true;
+        for (int start = 0; start < 10000; start += size) {
+            const int n = std::min(size, 10000 - start);
+            if (!start) f.play({note(EventType::NoteOn, 17)}, n);
+            else f.play({}, n);
+            for (int i = 0; i < f.instrument.count; ++i) {
+                const auto& e = f.instrument.received[static_cast<std::size_t>(i)];
+                exact &= start + e.frame == 17 + events * 3000 &&
+                         e.type == (events % 2 ? EventType::NoteOff : EventType::NoteOn);
+                ++events;
+            }
+        }
+        if (!exact || events != 4) { check(false, "arpeggiator timing 32..4096"); return; }
+    }
+    check(true, "arpeggiator timing 32..4096");
+    f.clock.timelineSample = 0;
+    f.play({note(EventType::NoteOn, 17)}, 4096);
+    check(!f.instrument.count, "sync waits for the global grid");
+    f.play({}, 2048);
+    check(f.instrument.count == 1 && f.instrument.received[0].frame == 1904, "next grid step at sample 6000");
+    set(*d, "Sync", 0);
+    set(*d, "Time", 2);
+    for (int style = 0; style < 18; ++style) {
+        f.clock.timelineSample = 0;
+        set(*d, "Style", style);
+        f.play({note(EventType::NoteOn, 0, 64), note(EventType::NoteOn, 0, 67, 2),
+                note(EventType::NoteOn, 0, 60, 3)}, 288);
+        std::array<int, 16> keys{};
+        std::size_t n = 0;
+        for (int i = 0; i < f.instrument.count; ++i) {
+            const auto& e = f.instrument.received[static_cast<std::size_t>(i)];
+            if (e.type == EventType::NoteOn && n < keys.size()) keys[n++] = e.dim;
+        }
+        check(n == (style == 14 ? 9u : 3u), "style plays the expected count");
+        if (style == 0) check(keys[0] == 60 && keys[1] == 64 && keys[2] == 67, "up order");
+        if (style == 1) check(keys[0] == 67 && keys[1] == 64 && keys[2] == 60, "down order");
+        if (style == 7 || style == 16 || style == 17)
+            check(keys[0] != keys[1] && keys[0] != keys[2] && keys[1] != keys[2], "no skipped keys");
+    }
+    set(*d, "Style", 0);
+    f.clock.timelineSample = 0;
+    f.play({note(EventType::NoteOn, 11)}, 64);
+    d->prepare(48000, 4096);
+    f.play({}, 64);
+    check(f.instrument.count == 1 && f.instrument.received[0].frame == 43, "idempotent prepare keeps arp phase");
+    set(*d, "Hold", 1);
+    f.play({note(EventType::NoteOff, 0)}, 96);
+    check(f.instrument.count == 2, "hold keeps the note on the grid");
+    f.play({note(EventType::NoteOn, 7, 69, 8)}, 288);
+    bool replaced = false;
+    for (int i = 0; i < f.instrument.count; ++i) {
+        const auto& e = f.instrument.received[static_cast<std::size_t>(i)];
+        if (e.type == EventType::NoteOn) { replaced = true; check(e.dim == 69, "hold replaces the old set"); }
+    }
+    check(replaced, "hold sounds the new set");
+    set(*d, "Retrigger", 2);
+    f.clock.timelineSample = 23950;
+    f.play({note(EventType::NoteOn, 0, 60, 1), note(EventType::NoteOn, 0, 67, 2)}, 192);
+    check(f.instrument.count == 4 && f.instrument.received[2].dim == 60,
+          "Beat retrigger restarts the order at the quarter boundary");
+}
+void ccControl() {
+    auto d = load("cc-control");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Mod Wheel", .7);
+    f.play({});
+    const auto& out = f.instrument.received;
+    check(f.instrument.count == 1 && out[0].type == EventType::Controller &&
+          out[0].paramId == 1 && out[0].value == .7, "message-thread CC reaches the event output");
+    f.play({});
+    check(f.instrument.count == 0, "unchanged CC is not retransmitted");
+    f.play({{27, EventType::ParamValue, 0, 0, 0, 2, .75}, {39, EventType::ParamValue, 0, 0, 0, 3, .125}});
+    check(f.instrument.count == 2 && out[0].frame == 27 && out[0].paramId == 129 && out[0].value == .75 &&
+          out[1].type == EventType::NoteExpression && out[1].dim == 1 && !out[1].noteId && out[1].frame == 39,
+          "sample-stamped pitch wheel and global pressure use the host's wire units");
+    set(*d, "Send", 1);
+    f.play({note(EventType::NoteOn, 9)});
+    check(f.instrument.count == 17, "Send emits three fixed and thirteen custom controls beside the note");
+    set(*d, "Learn", 1);
+    f.play({{7, EventType::Controller, 0, 0, 0, 74, .2}});
+    check(d->getParam("4").real == 74 && d->getParam("32").real == 0, "learn CC assignment once");
+}
+void monitorFreeze() {
+    auto d = load("midi-monitor");
+    if (!d) return;
+    Fixture f(*d);
+    f.play({note(EventType::NoteOn, 17, 66, 19, .75)});
+    check(f.instrument.count == 1 && f.instrument.received[0].frame == 17 &&
+          d->getParam("2").real == 66 && d->getParam("3").real == 95, "monitor observes the incoming note and velocity");
+    set(*d, "Freeze", 1);
+    f.play({note(EventType::NoteOff, 7, 66, 19), note(EventType::NoteOn, 25, 72, 20)});
+    check(f.instrument.count == 2 && f.instrument.received[1].dim == 72 && d->getParam("2").real == 66,
+          "monitor freeze holds only the display");
+    set(*d, "Freeze", 0);
+    f.play({note(EventType::NoteExpression, 3, 1, 20, .625)});
+    check(d->getParam("4").normalized == .625, "monitor observes MPE pressure");
+}
+void mpeControl() {
+    auto d = load("mpe-control");
+    if (!d) return;
+    Fixture f(*d);
+    set(*d, "Pitch", 2);
+    set(*d, "Slide Mode", 1);
+    f.play({note(EventType::NoteOn, 7), note(EventType::NoteExpression, 9, 0, 1, .123456789),
+            note(EventType::NoteExpression, 15, 2, 1, .875)});
+    auto& out = f.instrument.received;
+    const auto has = [&](int frame, int dim, double v) {
+        return std::any_of(out.begin(), out.begin() + f.instrument.count, [&](const auto& e) {
+            return e.type == EventType::NoteExpression && e.dim == dim && e.frame == frame &&
+                   std::abs(e.value - v) < 1.e-10 && e.noteId == out[0].noteId;
+        });
+    };
+    check(has(9, 0, .246913578), "MPE pitch scaling preserves fractional semitones");
+    check(has(15, 2, .5), "relative slide starts at center");
+    set(*d, "Rise", 10);
+    f.play({note(EventType::NoteExpression, 0, 1, 1, 1)});
+    check(f.instrument.count >= 2 && out[0].value > 0 && out[0].value < out[1].value &&
+          out[1].value < 1, "pressure smoothing continues into later samples");
+    f.play({note(EventType::NoteOff, 7)});
+    check(!f.instrument.heldNotes().any(), "MPE release stays with its transformed identity");
+}
+} // namespace
+void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
+int main() {
+    pitch();
+    fullInstrument();
+    midBlockWrap();
+    chainBypass();
+    lifetime("pitch");
+    liveScaleChange();
+    scaleMap();
+    lifetime("scale");
+    randomReplay();
+    lifetime("random");
+    velocityRange();
+    lifetime("velocity");
+    chordVoices();
+    lifetime("chord");
+    noteLength();
+    lifetime("note-length");
+    echoRepeats();
+    lifetime("note-echo");
+    arpClock();
+    lifetime("arpeggiator");
+    ccControl();
+    lifetime("cc-control");
+    monitorFreeze();
+    lifetime("midi-monitor");
+    mpeControl();
+    lifetime("mpe-control");
+    check(!allocations, "MIDI effects allocate nothing on the audio thread");
+    std::printf("%d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}

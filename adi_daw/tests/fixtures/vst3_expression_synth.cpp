@@ -367,10 +367,12 @@ public:
             for (int32 i = 0; i < data.inputEvents->getEventCount(); ++i) {
                 Event e{};
                 if (data.inputEvents->getEvent(i, e) != kResultOk) continue;
-                if (e.type == Event::kNoteOnEvent && e.noteOn.pitch == 60) {
-                    e.noteOn.pitch += 12; e.noteOn.noteId = 47; e.noteOn.channel = 2;
-                } else if (e.type == Event::kNoteOffEvent && e.noteOff.pitch == 60) {
-                    e.noteOff.pitch += 12; e.noteOff.noteId = 47; e.noteOff.channel = 2;
+                if (e.type == Event::kNoteOnEvent && (e.noteOn.pitch == 60 || e.noteOn.pitch == 65)) {
+                    e.noteOn.noteId = e.noteOn.pitch == 60 ? 47 : 48;
+                    e.noteOn.pitch += 12; e.noteOn.channel = 2;
+                } else if (e.type == Event::kNoteOffEvent && (e.noteOff.pitch == 60 || e.noteOff.pitch == 65)) {
+                    e.noteOff.noteId = e.noteOff.pitch == 60 ? 47 : 48;
+                    e.noteOff.pitch += 12; e.noteOff.channel = 2;
                 } else continue;
                 e.sampleOffset += 7;
                 data.outputEvents->addEvent(e);
