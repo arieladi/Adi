@@ -682,3 +682,10 @@ For win: `codex/mixer-basics` is ready for review at `9053cc884`. The final merg
 GCC Debug with ADI_WERROR built the app. All 373 settings, 9,872 offscreen UI shell and 33 appearance checks passed, along with all six validators and Clang 19 syntax checks using CI flags. The extra -Wshadow check flagged an unchanged capture in registry.cpp. MSVC was unavailable here.
 
 For win: `codex-work/small-basics-2` is ready at `81f177955` from `288290196` for the full Windows and Clang check.
+
+## Track Ext. Out and disk overload · Codex Pro builder 2 · 17 December 2026
+
+- SC-628 / ADR-0288 decisions 5, 9 and 10 — `trackExternalOutput`, `outputModeFollowsTrackLifecycle`. Planned ~28 product additions, final product +32/-22, tests +36/-16. Mono routes now add half the stereo sum to one enabled output after delay compensation, retaining mute, solo and Cue. The reading does not give the track Audio To list, so its chooser is unchanged.
+- SC-386 — `lateBlockInfo`. Planned ~26 product additions, final product +28/-4, tests +30/-1. A missed playback read flashes Disk beside CPU even with CPU warnings off. The [Live 12 manual §39.3](https://www.ableton.com/en/live-manual/12/computer-audio-resources-and-strategies/#the-overload-indicator) gives no duration, so each miss renews ADI’s 150 ms activity interval. MIDI In occupies the measured gap between Key and MIDI.
+
+For win: `codex/ext-out-mono` is ready for review at `f603de798` after `codex/mixer-basics` (`9053cc884`). Both regressions failed first. MSVC /W4 /WX, explicit shadowing checks and nine suites passed, including 9,900 UI shell checks. GCC and Clang remain for CI.
