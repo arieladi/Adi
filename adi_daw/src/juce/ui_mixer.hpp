@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include <vector>
 namespace adi::engine {
+struct TrackProcessingBlock;
 struct StripMeter; // adi/engine/mixer.hpp: the engine's post-fader peak and RMS
 struct MidiNoteActivity;
 }
@@ -189,7 +190,7 @@ class MixerStrip final : public juce::Component,
     // Whether the Mixer View strip shows Live's Track Delay section under its mixer: when the Mixer
     // Controls' Track Options shows it and the strip has room for it and the mixer.
     bool showsTrackDelay() const noexcept { return delay_ > 0; }
-    static constexpr int kDelayHeight = 54;
+    static constexpr int kDelayHeight = 54, kImpactHeight = 16;
     // How far the Mixer View fader reaches past the meter's top (and its foot, without the numeric field):
     // half its ◁ and the outline, so the ◁ at +6 dB or -inf is pressed where it is drawn (walk-A A22).
     static constexpr int kFaderReach = 6;
@@ -299,7 +300,7 @@ class MixerStrip final : public juce::Component,
     int sendsTop() const noexcept { return kMixerTop + io_; }
     int mixerTop() const noexcept { return sendsTop() + sendsHeight(shown_); }
     // Where the Mixer View strip's mixer ends: at the Track Delay section when it shows, else the foot.
-    int mixerBottom() const noexcept { return getHeight() - delay_; }
+    int mixerBottom() const noexcept { return getHeight() - delay_ - impact_; }
     std::vector<std::unique_ptr<juce::Slider>> sends_;
     std::vector<std::unique_ptr<juce::TextButton>> returnSwitches_;
     std::string kind_;
@@ -329,6 +330,7 @@ class MixerStrip final : public juce::Component,
     void followAutomation(double volumeDb, double pan);
     std::size_t shown_ = 0;
     int io_ = 0; // the In/Out section's height in the Mixer View, 0 while it is hidden
+    int impact_ = 0;
     int delay_ = 0; // the Track Delay section's height in the Mixer View, 0 while it is hidden
     std::size_t position_ = 0; // the track's place, 1-based: its colour by place
     std::size_t number_ = 0;   // Live's track number, which skips the returns: what the activator shows
@@ -406,6 +408,7 @@ class MixerPanel final : public juce::Component {
     // attached; a refresh does the same for each strip shown).
     void resolveMeters();
     void resetPeakLevels();
+    void setProcessingTime(const engine::TrackProcessingBlock *);
     // Move Focus to Mixer (§42.16): the Track Activator of the track's strip, else of the
     // first strip shown. False when no strip is shown.
     bool focusTrack(std::int64_t track);
@@ -446,7 +449,7 @@ class MixerPanel final : public juce::Component {
     void place();
     void placeColumns();
     struct ColumnSections {
-        int inOut = 0, trackDelay = 0;
+        int inOut = 0, trackDelay = 0, impact = 0;
         std::size_t sends = 0;
     };
     ColumnSections columnSections(int height) const noexcept;
@@ -455,6 +458,13 @@ class MixerPanel final : public juce::Component {
     bool scrollSends(const juce::MouseEvent &, const juce::MouseWheelDetails &);
     // Live's frame above the rows: the band, and H and W beside the Overview's end.
     void paintTop(juce::Graphics &) const;
+    struct Impact {
+        std::uint64_t total = 0;
+        double average = 0;
+        int lit = 0;
+    };
+    std::unordered_map<std::int64_t, Impact> impactByTrack_;
+    std::uint64_t lastFrames_ = 0, lastBlock_ = 0;
     bool vertical_;
     int scrollX_ = 0;
     // The columns share one window into Main's return order. Each track has its own eligible returns.

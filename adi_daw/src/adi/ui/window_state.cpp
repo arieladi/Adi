@@ -206,6 +206,7 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
         state.mixerSends = j.value("mixerSends", true);
         state.trackOptions = j.value("trackOptions", false);
         state.mixerTrackOptions = j.value("mixerTrackOptions", false);
+        state.performanceImpact = j.value("performanceImpact", false);
         state.autoZoom = j.value("autoZoom", false);
         state.zoomHeight = std::clamp(j.value("zoomHeight", ArrangementGeometry::kDefaultZoomHeight),
                                       ArrangementGeometry::kMinTrackHeight, ArrangementGeometry::kMaxTrackHeight);
@@ -340,6 +341,7 @@ bool ViewStateStore::save(const std::string &window, const WindowState &state, s
                             {"mixerSends", state.mixerSends},
                             {"trackOptions", state.trackOptions},
                             {"mixerTrackOptions", state.mixerTrackOptions},
+                            {"performanceImpact", state.performanceImpact},
                             {"autoZoom", state.autoZoom},
                             {"zoomHeight", state.zoomHeight},
                             {"viewGroup", state.viewGroup},

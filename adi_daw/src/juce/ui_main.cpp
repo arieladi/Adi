@@ -124,10 +124,12 @@ class LiveMidiProcessor final : public engine::BlockProcessor {
         if (document_) {
             document_->session().resetMidiInput();
             document_->prepare(sampleRate, maxFrames);
+            document_->session().graph().setTrackTimingEnabled(true);
         }
     }
     void process(const engine::AudioIo &io) noexcept override {
         const auto started = juce::Time::getMillisecondCounterHiRes();
+        engine::BlockWork work;
         if (document_) {
             auto &session = document_->session();
             feed_.pump(io.streamTimeSamples, io.frames, rate_, started,
@@ -161,12 +163,15 @@ class LiveMidiProcessor final : public engine::BlockProcessor {
         averageCpuLoad_.store(previous < 0.f ? load : previous + smoothing * (load - previous),
                               std::memory_order_relaxed);
         currentCpuLoad_.store(load, std::memory_order_release);
-        if (load > 1.f)
+        if (lateBlocks_.record(io, static_cast<std::uint64_t>(elapsedMs * 1.e6),
+                               static_cast<std::uint64_t>(io.frames * 1.e9 / rate_), work))
             cpuEvents_.fetch_or(kMissedDeadline, std::memory_order_release);
     }
     void processDropout(std::int64_t streamStart, std::int32_t frames) noexcept override {
         if (document_)
             document_->processDropout(streamStart, frames);
+        lateBlocks_.dropout(streamStart, frames);
+        cpuEvents_.fetch_or(kMissedDeadline, std::memory_order_release);
     }
     void release() override {
         resetCpuLoad();
@@ -175,18 +180,26 @@ class LiveMidiProcessor final : public engine::BlockProcessor {
         if (document_)
             document_->release();
     }
+    // Message-thread reader, newest first. The reference lasts until the next read.
+    const engine::LateBlocks::History &lateBlocks() noexcept { return lateBlocks_.read(); }
     std::optional<TransportBar::CpuLoad> cpuLoad() noexcept {
         const auto events = cpuEvents_.exchange(0, std::memory_order_acquire);
         const auto current = currentCpuLoad_.load(std::memory_order_acquire);
-        if (current < 0.f)
+        const bool missed = (events & kMissedDeadline) != 0;
+        const auto &history = lateBlocks();
+        if (current < 0.f && !missed && !history.size)
             return {};
-        return TransportBar::CpuLoad{current, averageCpuLoad_.load(std::memory_order_relaxed),
-                                     (events & kMissedDeadline) != 0, (events & kDeviceReset) != 0};
+        TransportBar::CpuLoad load{current, averageCpuLoad_.load(std::memory_order_relaxed),
+                                   missed, (events & kDeviceReset) != 0};
+        if (history.size) load.late = history.blocks[0];
+        return load;
     }
     AudioTestTone testTone;
 
   private:
+    engine::LateBlocks lateBlocks_;
     void resetCpuLoad() noexcept {
+        lateBlocks_.reset();
         currentCpuLoad_.store(-1.f, std::memory_order_release);
         averageCpuLoad_.store(-1.f, std::memory_order_relaxed);
         cpuEvents_.store(kDeviceReset, std::memory_order_release);
@@ -5429,6 +5442,12 @@ class AdiApplication final : public juce::JUCEApplication,
                              !root_->devices.validExpected(hotSwap_->expected)))
                 leaveHotSwap();
             root_->transport.setCpuLoad(live_ ? live_->cpuLoad() : std::nullopt, !noAudio_ && !audioEngineOff_);
+            if (live_ && !audioEngineOff_ && root_->state().performanceImpact && root_->state().mixerView) {
+                if (const auto timing = document_->session().graph().trackProcessingTime())
+                    root_->mixerView.setProcessingTime(&*timing);
+            } else {
+                root_->mixerView.setProcessingTime(nullptr);
+            }
             const auto states = document_->recordStates();
             root_->setRecordStates(states);
             refreshRecordingPreview();
