@@ -57,7 +57,7 @@ struct Project {
     test::TempDirectory directory{"track_bounce", "project"};
     fs::path projectDirectory;
     std::unique_ptr<Store> store;
-    Project()
+    explicit Project(std::vector<float> data = {})
         : projectDirectory(directory.path() /
                            media::pathFromUtf8("Set-\xE6\x9B\xB2-\xD7\xA9\xD7\x99\xD7\xA8")) {
         fs::create_directory(projectDirectory);
@@ -77,12 +77,14 @@ struct Project {
             "VALUES(1,21);INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) "
             "VALUES(1,1,0,1,'Multiply');");
         const auto path = projectDirectory / "input.wav";
-        std::vector<float> data(2048);
-        for (std::size_t i = 0; i < data.size(); ++i)
-            data[i] = static_cast<float>(static_cast<int>(i % 37) - 18) / 64;
+        if (data.empty()) {
+            data.resize(2048);
+            for (std::size_t i = 0; i < data.size(); ++i)
+                data[i] = static_cast<float>(static_cast<int>(i % 37) - 18) / 64;
+        }
         {
             audio::WavWriter writer(path, 48000, 2, audio::WavFormat::Float32);
-            writer.write(data.data(), 1024);
+            writer.write(data.data(), static_cast<std::uint32_t>(data.size() / 2));
             writer.close();
         }
         clip_edit::ImportOptions options;
@@ -338,27 +340,28 @@ void groupSelectionBounce() {
           "SC-532: the group bounce preserves the audible post-mixer signal");
     check(History(store).undo().ok && digestProject(store).text == state, "one Undo restores the group selection");
 }
-void frozenWetCopy() {
-    Project p;
+void freezeSource(Project &p, std::int64_t track, std::int64_t endSample, bool wholeGroup = false) {
     auto &store = *p.store;
     render::FreezeCaptureSpec spec;
-    spec.tracks = {21};
-    spec.endSample = 1200;
+    spec.tracks = {track};
+    spec.wholeGroups = wholeGroup;
+    spec.endSample = endSample;
     spec.session = p.options().job.session;
     spec.documentGeneration = 7;
     auto captured = render::captureFreezeAudio(store, spec, loader());
-    check(captured.ready(), captured.error().empty() ? "source freeze renders" : captured.error().c_str());
-    if (!captured.ready())
-        return;
+    if (!captured.ready()) throw std::runtime_error(captured.error());
     auto frozen = freeze::prepareFreeze(store, std::move(captured), 7, 90);
     const auto frozenCommit = freeze::commitFreeze(store, frozen, 7);
-    check(frozenCommit.ok, frozenCommit.error.empty() ? "source is frozen with a verified cache" : frozenCommit.error.c_str());
-    if (!frozenCommit.ok)
-        return;
+    if (!frozenCommit.ok) throw std::runtime_error(frozenCommit.error);
+}
+void frozenWetCopy() {
+    Project p;
+    auto &store = *p.store;
+    freezeSource(p, 21, 1200);
     auto options = p.options();
     options.copyMixerSettings = true;
     options.job.beginSample = 0;
-    options.job.endSample = spec.endSample;
+    options.job.endSample = 1200;
     const auto before = hear(p, "frozen-before", engine::Precision::Float32, &options.job);
     const auto state = digestProject(store).text;
     processed = 0;
@@ -385,10 +388,31 @@ void frozenWetCopy() {
               store.db().execAndGet("SELECT muted FROM clips WHERE id=7").getInt() == 0 && processed == 0,
           "SC-532: silence the frozen track without editing its clips or rerunning its effect");
     check(History(store).undo().ok && digestProject(store).text == state, "one Undo restores the frozen selection");
-    auto cut = clip_edit::prepareBounceSelection(store, options, {{21}, {1, 4000000}, {1, 14000000}}, {}, loader());
-    check(clip_edit::commitTrackBounce(store, cut, 7).ok &&
-              store.db().execAndGet("SELECT count(*) FROM clips WHERE track_id=21").getInt() == 1,
-          "SC-532: a partial selection does not split frozen material");
+}
+void frozenSelectionCoverage() {
+    Project p(std::vector<float>(2400, 0.25f)); // 25 ms stereo at 48 kHz
+    auto &store = *p.store;
+    freezeSource(p, 21, 1200);
+    const auto state = digestProject(store).text;
+    auto cut = clip_edit::prepareBounceSelection(store, p.options(), {{21}, {1, 4000000}, {1, 14000000}}, {}, loader());
+    check(!cut.ready() && cut.error().find("all active clips") != std::string::npos &&
+              digestProject(store).text == state,
+          "SC-532: refuse 4-14 ms without splitting or silencing the rest of a frozen 25 ms clip");
+
+    Project pair;
+    clip_edit::ImportOptions extra;
+    extra.source = pair.projectDirectory / "input.wav";
+    extra.track = 21;
+    extra.clipId = 9;
+    extra.mediaId = 10;
+    extra.at = {1, 32000000};
+    auto imported = clip_edit::prepareImportAudio(*pair.store, extra, 48000);
+    if (!clip_edit::commitMaterial(*pair.store, imported).ok) throw std::runtime_error("second frozen clip");
+    freezeSource(pair, 21, 2880);
+    const auto first = clip_edit::prepareBounceSelection(*pair.store, pair.options(), {{21}, {1, 0}, {1, 25000000}}, {}, loader());
+    const std::array<std::int64_t, 1> picked{7};
+    const auto one = clip_edit::prepareBounceSelection(*pair.store, pair.options(), {{21}, {1, 0}, {1, 60000000}}, picked, loader());
+    check(!first.ready() && !one.ready(), "SC-532: a frozen track cannot lose an outside or unpicked active clip");
 }
 void inPlace() {
     for (const auto precision :
@@ -566,6 +590,7 @@ int main() {
         wetCopy();
         groupSelectionBounce();
         frozenWetCopy();
+        frozenSelectionCoverage();
         inPlace();
         inPlaceManualArm();
         failureRecovery();
