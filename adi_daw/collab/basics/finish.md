@@ -637,3 +637,17 @@ For win: `codex/sc-294` is ready for the full check at `f4d9a339c` with `96eae44
 Merged `origin/main` (`96eae44d1`) then `origin/codex/consolidate-audio` (`613897a9d`) into `codex/export-formats`; final command order is `TogglePerformanceImpact` (`29093`), `FreezeTrack` (`29094`), `BounceToNewTrack` (`29095`), `SaveDefaultSet` (`29096`), `SaveTemplate` (`29097`), with `LastId = SaveTemplate`.
 
 For win: `codex/export-formats` is ready at `562507fb2edbe23e2bba176fdb50d63170470daf` (`562507fb2`). Built cleanly with `-DADI_WERROR=ON` (including `adi_app`); `6/6` validators and `10/10` suites passed (`adi_library_query_tests`, `adi_browser_sample_query_tests`, `adi_store_tests`, `adi_project_files_tests`, `adi_render_queue_tests`, `adi_track_bounce_tests`, `adi_material_commands_tests`, `adi_ui_window_state_tests`, `adi_ui_document_tests`, and `adi_ui_shell_tests` with `10,039` checks, `0` failures).
+
+## Mixer basics · Codex Pro builder 2 · 17 December 2026
+
+| Row | Test | Planned product additions (estimate) | Product final | Tests final | Result |
+|---|---|---:|---:|---:|---|
+| SC-621 | `sendKnobs` | 0 | 0 | 0 | Already on main. Solo with Solo in Place off greys the return without muting it. Explicit solo and clearing solo restore the light. |
+| SC-635 | `returnFollowsDevice` | ~55 | +57/-2 | +27 | An automatic return title follows the first device on removal, insertion, move and Undo/Redo. A different user title stays. Saved songs have no flag distinguishing an identical typed name. |
+| SC-623 | `sendKnobs` | ~20 | +23/-5 | +15 | Main has disabled Edit Info Text with its reason, three existing insert commands and colours. No new command IDs. |
+| SC-648 | `mixerMeterNumbers` | ~25 | +22/-6 | +42 and mixer-view.png | Checked the painted numbers at the measured volume heights from 61 to 650 px. Between readings the last measured set stays. |
+| SC-624 / SC-629 / SC-615 | `hardwareMainOut` | ~25 for the independent fix | +24/-0 | +14/-1 | The sole open channel of Main's pair gets (L + R) × 0.5 at both precisions. An unrelated output stays silent. Stopped before saved routing changes. |
+
+The mono choices need a ruling. `docs/format/SPEC.md` defines `cue.controls.first` as an even stereo pair. `src/adi/cue_settings.cpp` enforces that for both `first` and `main_first`. To remember 1/2, 1 and 2 separately, the saved controls and the `cue.setOutput` and `mixer.setMainOutput` operations need a channel and a mono/stereo distinction, with existing values remaining stereo. No chooser or Ext. Out changes.
+
+For win: `codex/mixer-basics` is ready at `1a0421081` with `origin/main` at `288290196` merged, excluding the pending mono routing decision. MSVC /W4 /WX and explicit /we4456 through /we4459 passed. All nine suites passed, including 9,843 UI shell checks.
