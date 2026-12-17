@@ -4246,13 +4246,11 @@ bool AdiRootComponent::createFades() {
     if (!edit.crossfade)
         arrangement.startNewFadesFromChosen(edit.ops); // the fade new fades start from (sheet fades-1, 3)
     const bool committed = edit.crossfade
-        ? commitEdit(clip_edit::prepareCrossfade(submitter_.store(), edit.crossfadeClips))
+        ? commitEdit(clip_edit::prepareCrossfade(submitter_.store(), edit.crossfadeClips, {}, 1, edit.crossfadeRange, editRate()))
         : submitEdits(std::move(edit.ops));
     if (!committed)
         return false;
     arrangement.changed();
-    if (edit.crossfade && edit.touchingJoin)
-        say("Crossfaded overlaps. Skipped clips that only touch.");
     return true;
 }
 bool AdiRootComponent::deleteFades() {
@@ -5754,7 +5752,7 @@ bool AdiRootComponent::setTrackAudioOutput(std::int64_t id, std::int64_t destina
     }
 }
 
-bool AdiRootComponent::setTrackAudioOutputMode(std::int64_t id, rows::TrackAudioOutputMode mode) {
+bool AdiRootComponent::setTrackAudioOutputMode(std::int64_t id, rows::TrackAudioOutputMode mode, std::string_view ref) {
     auto &store = editStore();
     try {
         const auto head = OpJournal(store).headSeq();
@@ -5762,7 +5760,7 @@ bool AdiRootComponent::setTrackAudioOutputMode(std::int64_t id, rows::TrackAudio
         const auto sources = audioOutputSources(model, id);
         std::vector<std::int64_t> ids;
         for (const auto *source : sources) ids.push_back(source->id);
-        auto edit = prepareTrackAudioOutputMode(store, ids, mode);
+        auto edit = prepareTrackAudioOutputMode(store, ids, mode, ref);
         if (!edit.ok) return fail(edit.error);
         if (edit.requests.empty()) return true;
         std::string error;

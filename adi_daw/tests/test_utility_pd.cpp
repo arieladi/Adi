@@ -98,6 +98,10 @@ void run() {
     text << f.rdbuf();
     const auto declarations = device::parsePdDeclarations(text.str());
     check(declarations.problems.empty(), "parameters parse cleanly");
+    const auto &channel = declarations.params.at(2);
+    check(channel.id == 3 && channel.def == 1 &&
+              channel.items == std::vector<std::string>{"Left", "Stereo", "Right", "Swap"},
+          "Utility declares Live's Channel order and Stereo default");
     engine.prepare(48000, 64);
     engine.bindParameters(declarations);
     engine.requestLatencyReport();
@@ -141,6 +145,12 @@ void run() {
           "real patch -6 dB gain makes sound, neither silence nor bypass");
     std::printf("METRIC Utility Pd peak %.9f far %.12f\n", peak, floor);
     wav(audio);
+    l.fill(.6f);
+    r.fill(.2f);
+    check(engine.sendParameter(11, 0) && engine.sendParameter(3, 1), "select Stereo at unity");
+    for (int i = 0; i < 64; ++i) engine.process(io);
+    check(std::abs(ol.back() - .6f) < 1.e-5f && std::abs(orr.back() - .2f) < 1.e-5f,
+          "Pd channel 1 passes distinct left and right samples");
     for (int id = 1; id <= 14; ++id)
         check(engine.sendParameter(id, 0), "all controls route");
     block();

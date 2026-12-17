@@ -1008,14 +1008,17 @@ def main() -> int:
             if staged_routing.execute("PRAGMA user_version").fetchone()[0] != SPEC_USER_VERSION:
                 fail("staged track routing rewrote the production version")
             marker_query = ("SELECT criticality, min_reader, scope_kind, scope_id FROM extensions "
-                            "WHERE ns='org.adidaw.track-routing' AND key='audio_routes'")
+                            "WHERE ns='org.adidaw.track-routing' AND key='audio_io'")
             if (current.execute(marker_query).fetchall() or
+                    staged_routing.execute(marker_query.replace("audio_io", "audio_routes")).fetchall() or
                     staged_routing.execute(marker_query).fetchall() != [("essential", 1031, "project", None)]):
                 fail("1.31 must reserve its essential project marker for the staged schema")
             staged_routing.executescript("""
                 INSERT INTO tracks(id, kind) VALUES (1, 'audio'), (2, 'midi');
                 INSERT INTO track_inputs VALUES (1, 2, 'post_fx');
-                INSERT INTO track_outputs VALUES (1, 'sends_only'), (2, 'no_output');
+                INSERT INTO track_outputs(track_id,mode) VALUES (1, 'sends_only');
+                INSERT INTO track_outputs(track_id,mode,output_ref) VALUES (2, 'ext_out', 'ext:mono:65');
+                UPDATE track_outputs SET output_ref='ext:stereo:4' WHERE track_id=2;
             """)
             try:
                 with staged_routing:
@@ -1029,13 +1032,19 @@ def main() -> int:
                 DELETE FROM tracks WHERE id=2;
             """)
             if (staged_routing.execute("SELECT * FROM track_inputs").fetchall() or
-                    staged_routing.execute("SELECT * FROM track_outputs").fetchall() != [(1, "sends_only")] or
+                    staged_routing.execute("SELECT * FROM track_outputs").fetchall() != [(1, "sends_only", None)] or
                     staged_routing.execute("PRAGMA foreign_key_check").fetchall()):
                 fail("the captured deletion must clear the source's listeners and own output mode")
             for sql in (
                 "INSERT INTO track_inputs VALUES (1, 1, 'pre_fx')",
                 "INSERT INTO track_inputs VALUES (1, 99, 'post_mixer')",
                 "UPDATE track_outputs SET mode='unknown' WHERE track_id=1",
+                "UPDATE track_outputs SET mode='no_output'",
+                "UPDATE track_outputs SET mode='ext_out'",
+                "UPDATE track_outputs SET output_ref='ext:mono:1'",
+                *("UPDATE track_outputs SET mode='ext_out', output_ref='" + ref + "'" for ref in
+                  ("ext:mono:0", "ext:stereo:", "ext:mono:03", "ext:mono:3x", "hw:1", "ext:stereo:-1")),
+                "UPDATE track_outputs SET mode='ext_out', output_ref='ext:stereo:3'||char(0)||'x'",
             ):
                 try:
                     with staged_routing:
@@ -1048,7 +1057,7 @@ def main() -> int:
         finally:
             staged_routing.close()
         if fail.count == before_routing:  # type: ignore[attr-defined]
-            ok("1.31 is staged with owned route rows, non-owning input sources and an essential marker")
+            ok("1.31 is staged with output_ref, non-owning input sources and the audio_io marker")
 
     print("[9f] reserved record quantize 1.32")
     if spec_minor < 32:

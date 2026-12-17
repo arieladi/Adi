@@ -340,14 +340,6 @@ void ParameterControl::paint(juce::Graphics &g) {
     if (!record)
         return;
     paintCardControl(g);
-    // The automation LED (Live 12 manual 25.4): lit red while the control follows its lane, and off
-    // when its automation is overridden, so an unlit LED is what says "overridden" until the
-    // side-by-side measurement (parity-7.4 row 11). Dim, not absent, so the control still reads as
-    // an automated one; red and the dim grey are ADI's until measured.
-    if (record->overridden || record->automated) {
-        g.setColour(record->overridden ? look::textDim : juce::Colours::red);
-        g.fillEllipse(static_cast<float>(getWidth() - 7), 4.f, 5.f, 5.f);
-    }
     if (record->driven) {
         g.setColour(look::value);
         g.fillRect(2, getHeight() - 2, static_cast<int>((getWidth() - 4) * record->playing), 2);
@@ -2342,6 +2334,10 @@ void DevicePanelView::paintOverChildren(juce::Graphics &g) {
     // Wash the whole device, including its controls, while keeping them editable.
     if (data != nullptr && !data->enabledNow())
         g.fillAll(look::frame.withAlpha(0.55f));
+    if (data && data->activatorAvailable && enabled.isVisible())
+        if (const auto snapshot = strip.root.current(); snapshot && !snapshot->automationLanes.empty())
+            if (const auto *lane = envelopeOf(*snapshot, deviceActivatorTarget(*data)).lane; lane && lane->enabled)
+                controls::automationMark(g, enabled.getBounds().getCentre().translated(-4, -4), lane->overridden);
     if (!hasPlaybackProblem())
         return;
     constexpr auto size = kPlaybackProblemMarkSize;

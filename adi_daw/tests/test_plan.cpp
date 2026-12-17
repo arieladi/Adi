@@ -108,13 +108,13 @@ void testTrackOutputModes() {
                     track(5, "audio", "Grouped", 2)};
     model.routing = {route(1, 3, 1), route(2, 3, 4, "send"),
                      route(3, 5, 4, "send"), route(4, 3, 5, "sidechain")};
-    model.tracks[2].audioOutputMode = TrackAudioOutputMode::NoOutput;
+    model.tracks[2].audioOutputMode = TrackAudioOutputMode::ExtOut;
     model.tracks[4].audioOutputMode = TrackAudioOutputMode::SendsOnly;
 
     const auto plan = planGraph(model);
     check(plan.problems.empty(), "output modes produce a valid topology");
-    check(!hasEdge(plan, 3, 1) && !hasEdge(plan, 3, 4) && hasEdge(plan, 3, 5, Bus::Sidechain),
-          "No Output removes explicit main and send edges while keeping the sidechain");
+    check(!hasEdge(plan, 3, 1) && hasEdge(plan, 3, 4) && hasEdge(plan, 3, 5, Bus::Sidechain),
+          "Ext. Out removes only the explicit main edge, preserving send and sidechain");
     check(!hasEdge(plan, 5, 2) && hasEdge(plan, 5, 4),
           "Sends Only removes the implicit parent route while retaining the send");
     check(hasEdge(plan, 4, 1) && hasEdge(plan, 2, 1), "unrelated tracks still route to Main");

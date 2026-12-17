@@ -131,6 +131,7 @@ struct MonitorPoint {
 struct RealizeOptions {
     std::int32_t channels = 2;
     std::vector<MonitorPoint> monitors;
+    bool physicalOutputs = false;
 
     /// Unset means every track is bare, which is the right behaviour for a
     /// project with no plugins and for every test that is about topology.
@@ -180,6 +181,7 @@ public:
     RealizedGraph(RealizedGraph&&) = delete;
     RealizedGraph& operator=(RealizedGraph&&) = delete;
 
+    void mixExternalOutputs(const AudioIo&) const noexcept;
     [[nodiscard]] Graph& graph() noexcept { return graph_; }
     [[nodiscard]] const Graph& graph() const noexcept { return graph_; }
 
@@ -280,6 +282,7 @@ public:
         enum class Leg : std::uint8_t {
             Into,   ///< from a source into the track's junction
             Next,   ///< from the junction or a chain node to the next node
+            Physical, ///< delay-aligned post-mixer hardware feed
             Monitor, ///< private cue feed, named by its persistent monitor node
             Send,   ///< from a tap into a send's node, named by its routing row
         };
@@ -330,6 +333,7 @@ private:
     Graph graph_;
     /// Only the nodes realisation itself created. Devices are owned elsewhere.
     std::vector<std::unique_ptr<Node>> owned_;
+    std::vector<std::pair<NodeId, int>> physicalOutputs_;
     std::unordered_map<std::int64_t, Chain> chains_;
     struct RecordingTap {
         rows::TrackAudioInput input;

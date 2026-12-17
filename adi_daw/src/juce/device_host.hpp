@@ -90,6 +90,7 @@ public:
     /// real state, not a bug.
     struct RebuildSpec {
         std::vector<engine::MonitorPoint> monitors;
+        bool physicalOutputs = false;
         std::function<const rows::Model*()> model;
         std::int32_t channels = 2;
         double sampleRate = 48000.0;

@@ -847,6 +847,7 @@ add_test(NAME adi_tests COMMAND adi_tests)
 # A separate binary from adi_tests so a store failure is distinguishable from a
 # blob failure at a glance in CI, without reading the log.
 add_executable(adi_store_tests tests/test_store.cpp)
+target_compile_definitions(adi_store_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 target_link_libraries(adi_store_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_store_tests COMMAND adi_store_tests)
 add_executable(adi_project_files_tests tests/test_project_files.cpp)
@@ -1443,6 +1444,7 @@ add_test(NAME adi_realize_tests COMMAND adi_realize_tests)
 # ABIs; the JUCE half (adi_play) only has to prove a device callback
 # reaches it.
 add_executable(adi_cue_monitor_tests tests/test_cue_monitor.cpp)
+target_compile_definitions(adi_cue_monitor_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 target_link_libraries(adi_cue_monitor_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_cue_monitor_tests COMMAND adi_cue_monitor_tests)
 
@@ -2774,6 +2776,7 @@ add_test(NAME adi_gain_stage_tests COMMAND adi_gain_stage_tests)
 
 # ADR-0071/0205: queued offline master renders, isolated and published without replacement.
 add_executable(adi_render_queue_tests tests/test_render_queue.cpp)
+target_compile_definitions(adi_render_queue_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 target_link_libraries(adi_render_queue_tests PRIVATE adi_core adi_warnings)
 if(TARGET FLAC::FLAC)
     target_link_libraries(adi_render_queue_tests PRIVATE FLAC::FLAC)

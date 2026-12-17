@@ -99,7 +99,7 @@ struct FadeEdit {
     std::vector<OpRequest> ops;
     std::string refusal;
     bool crossfade = false;
-    bool touchingJoin = false;
+    std::optional<clip_edit::CrossfadeRange> crossfadeRange;
     std::vector<std::int64_t> crossfadeClips;
 };
 // Classify the time selection before building single-edge edits. A selection
@@ -131,27 +131,20 @@ inline FadeEdit createFades(const SnapshotTracks &tracks, const std::vector<std:
             const auto &later = *audioClips[index];
             const auto earlierEnd = earlier.posTicks + earlier.lengthTicks;
             const auto laterEnd = later.posTicks + later.lengthTicks;
-            if (later.posTicks > earlierEnd)
+            if (earlier.laneId != later.laneId || later.posTicks > earlierEnd)
                 continue;
             if (picked.empty() && (earlier.posTicks >= from || from > later.posTicks ||
                 std::min(earlierEnd, laterEnd) > to || to >= std::max(earlierEnd, laterEnd) ||
                 later.posTicks >= to || from >= earlierEnd))
                 continue;
             edit.crossfade = true;
-            if (later.posTicks == earlierEnd) {
-                edit.touchingJoin = true;
-                continue;
-            }
+            if (picked.empty()) edit.crossfadeRange = clip_edit::CrossfadeRange{from, to};
             for (const auto clipId : {earlier.id, later.id})
                 if (std::ranges::find(edit.crossfadeClips, clipId) == edit.crossfadeClips.end())
                     edit.crossfadeClips.push_back(clipId);
         }
     }
-    if (edit.crossfade) {
-        if (edit.crossfadeClips.empty())
-            edit.refusal = "Clips that only touch cannot crossfade. Select overlapping audio.";
-        return edit;
-    }
+    if (edit.crossfade) return edit;
     // A fade the selection gives the length it already has, playing as a plain fade of that length, is
     // no change, and no op: one the limit clamped to where it was would otherwise make an empty undo
     // step (DF-W30 c). A fade whose clock an edit pinned (a move, a split; it plays at another length
@@ -228,7 +221,7 @@ struct FadeDragTarget {
 inline std::vector<FadeDragTarget> planFadeDrag(const engine::Snapshot &snapshot,
         std::span<const std::int64_t> selected, std::int64_t anchorId, bool in, bool start,
         std::int64_t length, std::int64_t pointer, clip_edit::FadeRelation relation, bool reversed,
-        std::optional<double> tension, double bendDelta) {
+        std::optional<double> tension, double bendDelta, std::vector<clip_edit::CrossfadePlan::Join> &joins) {
     struct Target {
         const engine::ClipNode &clip;
         const engine::TrackNode &track;
@@ -248,6 +241,9 @@ inline std::vector<FadeDragTarget> planFadeDrag(const engine::Snapshot &snapshot
     }
     const auto anchor = std::ranges::find_if(targets, [anchorId](const Target &target) { return target.clip.id == anchorId; });
     if (anchor == targets.end()) return {};
+    const auto cut = anchor->clip.posTicks + (in ? 0 : anchor->clip.lengthTicks);
+    const auto across = in ? cut - pointer : pointer - cut;
+    if (across > 0 && !tension) length = across;
     const auto share = static_cast<long double>(length) / static_cast<long double>(anchor->clip.lengthTicks);
     std::vector<FadeDragTarget> result;
     for (const auto &target : targets) {
@@ -299,7 +295,22 @@ inline std::vector<FadeDragTarget> planFadeDrag(const engine::Snapshot &snapshot
             if (!in) requested = clip.lengthTicks - requested;
             break;
         }
-        const auto next = movedFadeHandle(clip, in, start, requested);
+        if (across > 0 && !start) {
+            const auto edge = clip.posTicks + (in ? 0 : clip.lengthTicks);
+            for (const auto &other : target.track.clips) {
+                if (!other || !other->audio || other->laneId != clip.laneId || other->id == clip.id ||
+                    other->posTicks + (in ? other->lengthTicks : 0) != edge) continue;
+                if (relation == FadeRelation::ToPointer) requested = in ? edge - pointer : pointer - edge;
+                requested = std::min(requested, other->lengthTicks);
+                if (requested > 0)
+                    joins.push_back(in ? clip_edit::CrossfadePlan::Join{other->id, clip.id, edge - requested, edge}
+                                       : clip_edit::CrossfadePlan::Join{clip.id, other->id, edge, edge + requested});
+                break;
+            }
+        }
+        // A valid join takes precedence on release. Otherwise clamp at the
+        // edge, including when the neighbour has no hidden source audio.
+        const auto next = movedFadeHandle(clip, in, start, across > 0 ? 0 : requested);
         if (next != old) result.push_back({clip.id, next});
     }
     return result;

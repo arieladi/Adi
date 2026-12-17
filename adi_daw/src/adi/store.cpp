@@ -447,11 +447,15 @@ std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) 
             const auto ns = rows.getColumn(0).getString();
             const auto key = rows.getColumn(1).getString();
             const auto minimum = rows.getColumn(2).getInt64();
+            if (const auto* info = findBuiltin(ns);
+                info && info->parameterVersion == "2" && key == "parameter_version" &&
+                readerVersion >= minimum && rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
+                continue;
             if (ns == "org.adidaw.session" && key == "clip_slots" &&
                 readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
                 continue;
-            if (ns == "org.adidaw.track-routing" && key == "audio_routes" &&
+            if (ns == "org.adidaw.track-routing" && key == "audio_io" &&
                 readerVersion >= kTrackRoutingSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull() &&
                 db.execAndGet("SELECT count(*) FROM main.sqlite_master WHERE type='table' "
@@ -665,7 +669,7 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                 // Match the staged schema's project marker on existing files.
                 SQLite::Statement marker(db,
                     "INSERT INTO extensions(ns,key,criticality,min_reader) "
-                    "VALUES('org.adidaw.track-routing','audio_routes','essential',?) "
+                    "VALUES('org.adidaw.track-routing','audio_io','essential',?) "
                     "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
                     "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
                 marker.bind(1, kTrackRoutingSchemaUserVersion);
