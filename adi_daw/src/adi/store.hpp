@@ -78,6 +78,7 @@ enum class StoreError {
     MigrationBackupFailed, // the safety copy could not be published, so no upgrade ran
     ProjectFolderReadOnly, // SQLite requires journal files, but cannot create them here
     UnsupportedSchema, // no supported format major in the SQLite user_version
+    Damaged,         // SC-165: SQLite's check found damaged pages; nothing was written to the file
 };
 
 const char* toString(StoreError);

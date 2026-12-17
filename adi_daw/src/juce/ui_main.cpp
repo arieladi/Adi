@@ -2185,7 +2185,16 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto failed = projectOpen_ ? projectOpen_->path : std::filesystem::path{};
         startupTake_.reset();
         clearProjectOpen();
+        // SC-165: a launch whose song cannot be opened (a damaged file named on the command line) stays
+        // and says why, with the launch's choices, instead of quitting behind an alert that may not show.
+        if (!document_ && !testLaunch())
+            startupChoices_ = "ADI could not open “" + media::pathUtf8(failed.filename()) + "”. " + error +
+                              "\n\nOpen a project you already have, or choose another folder for new projects.";
         if (!chooseProjectBackup(failed, error)) {
+            if (!document_ && !testLaunch()) {
+                offerStartupChoices(startupChoices_);
+                return;
+            }
             if (!document_ && !failed.empty())
                 error = "ADI could not open “" + media::pathUtf8(failed.filename()) + "”. " + error;
             report(error);
