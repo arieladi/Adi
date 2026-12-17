@@ -233,8 +233,14 @@ CheckpointBytes checkpointBytes(SQLite::Database &db, const std::set<std::int64_
             object.protectedState = true;
         }
         if (object.references == 0) continue;
+        // A state that protected history holds (a step on a kept branch's path, a root, a passing op)
+        // cannot be released by pruning, so it is reported as protected and does not drive the pruning:
+        // counting it there dropped every unprotected step after one Undo and an edit (SC-170 review).
+        if (object.protectedState) {
+            result.protectedOnly += object.bytes;
+            continue;
+        }
         result.all += object.bytes;
-        if (object.protectedState) result.protectedOnly += object.bytes;
     }
     return result;
 }

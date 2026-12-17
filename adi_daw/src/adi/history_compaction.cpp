@@ -184,7 +184,13 @@ Payload checkpointState(Store &store) {
     for (const auto &table : digestedTables(store)) {
         const auto names = columns(store.db(), table);
         Payload rows = Payload::array();
-        SQLite::Statement query(store.db(), "SELECT * FROM " + sqlName(table));
+        // SC-170: a stored state keeps the plug-in states its own devices hold, not the whole pool.
+        // Every restore of a stored state keeps the pool (preserveContentPools), so the states the
+        // retained steps name stay in state_blobs; a file of a newer minor keeps the whole copy.
+        const bool ownStates = table == "state_blobs" && store.schemaMinor() <= kSchemaMinor;
+        SQLite::Statement query(store.db(), "SELECT * FROM " + sqlName(table) +
+                                                (ownStates ? " WHERE hash_blake3 IN (SELECT state_hash FROM plugin_state)"
+                                                           : ""));
         while (query.executeStep()) {
             Payload values = Payload::array();
             for (std::size_t i = 0; i < names.size(); ++i)
