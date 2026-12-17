@@ -625,3 +625,9 @@ For win: `codex/consolidate-audio` is at `613897a9d9d21295fd3ff5e7aa02467df19356
 MSVC /W4 /WX and explicit shadowing checks passed. Linux Clang used warnings as errors. `adi_ui_shell_tests` passed once on Windows (9,725 checks). No timeouts increased or checks disabled.
 
 For win: `codex/chance-failures-2` is ready at `021026ca6` from `a2654d758`. The waveform worker shutdown fix is the product change.
+
+## SC-294 active hosted MIDI effects · Codex Pro builder 2 · 17 December 2026
+
+- `hostedNoteOutput` / `activeHostRelease` — All note producers now retain incoming note identities so active CLAP and VST3 effects release key 77 on Locate, a block-aligned wrap, Pitch bypass or Pitch removal. All 12 cases failed before the fix and passed after it.
+
+For win: `codex/sc-294` is ready for the full check at `f4d9a339c` with `96eae44d1` merged. MSVC /W4 /WX, explicit shadowing checks and all eight suites passed, including Session, UI shell and the three earlier regressions.
