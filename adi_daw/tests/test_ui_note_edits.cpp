@@ -508,6 +508,49 @@ void drawing() {
           "one step is one note; no step, nothing");
     check(drawNotes(c, {0}, 1, 10).ops[0].payload.at("dur") == kShortestNote && !drawNotes(c, {0}, beat, 128).refusal.empty(),
           "a drawn note is never shorter than the shortest, and there is no key past the top");
+    // SC-234: Pitch Lock off, a stroke draws a melody across the keys. What it draws over is Live's overlap
+    // rule's (manual 10.5.4), as the editor's commit applies it: a start overlapped is erased, a tail shortened.
+    const auto melody = drawMelody(c, {{0, 60}, {beat, 62}, {2 * beat, 64}, {3 * beat, 65}}, beat, 90);
+    check(melody.refusal.empty() && melody.ops.size() == 4 && melody.ops[0].label == "Draw Notes" &&
+              melody.ops[0].payload == Payload({{"clip", 7}, {"note", std::uint64_t{10}}, {"start", 0}, {"dur", beat}, {"key", 60}, {"vel", 90}}) &&
+              melody.ops[1].payload.at("key") == 62 && melody.ops[2].payload.at("key") == 64 &&
+              melody.ops[3].payload.at("key") == 65 && melody.ops[3].payload.at("start") == 3 * beat &&
+              melody.select == std::vector<std::uint64_t>({10, 11, 12, 13}),
+          "a note at each step on the key the stroke crossed there, all selected");
+    const auto findOp = [](const NoteEdit &e, const char *type, std::uint64_t id) -> const OpRequest * {
+        for (const auto &o : e.ops)
+            if (o.opType == type && o.payload.contains("note") && o.payload.at("note") == id)
+                return &o;
+        return nullptr;
+    };
+    const auto resolved = withOverlaps(c, melody);
+    const auto *shortened = findOp(resolved, "note.resize", 9);
+    check(findOp(resolved, "note.delete", 3) != nullptr && findOp(resolved, "note.delete", 9) == nullptr && shortened != nullptr &&
+              shortened->payload.at("dur") == beat,
+          "the C3 whose start it draws on is erased; the E3 (beats 1 to 3) whose tail it crosses ends at beat 2");
+    {
+        // The review's case: a long C3 the stroke reaches only at its tail is shortened, not deleted.
+        ClipDetails longNotes;
+        longNotes.id = 7;
+        longNotes.kind = "midi";
+        ClipNote low, high;
+        low.id = 1;
+        low.key = 60;
+        low.durationTicks = 4 * beat;
+        low.velocity = 100;
+        high = low;
+        high.id = 2;
+        high.key = 67;
+        longNotes.notes = {low, high};
+        const auto drawn = withOverlaps(longNotes, drawMelody(longNotes, {{0, 62}, {beat, 62}, {2 * beat, 64}, {3 * beat, 60}}, beat));
+        const auto *cut = findOp(drawn, "note.resize", 1);
+        check(findOp(drawn, "note.delete", 1) == nullptr && cut != nullptr && cut->payload.at("dur") == 3 * beat &&
+                  findOp(drawn, "note.delete", 2) == nullptr && findOp(drawn, "note.resize", 2) == nullptr,
+              "a 4-beat C3 the stroke crosses at beat 3 now ends there; the G3 it never crosses stays");
+    }
+    check(drawMelody(c, {{5 * beat, 40}}, beat).ops.size() == 1 && drawMelody(c, {{5 * beat, 40}}, beat).ops[0].label == "Draw Note" &&
+              drawMelody(c, {}, beat).ops.empty() && drawMelody(c, {{0, 128}}, beat).ops.empty(),
+          "one step is one note; no step, or no key there, nothing");
 }
 
 void chordEditing() {
