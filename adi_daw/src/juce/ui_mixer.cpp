@@ -721,8 +721,8 @@ void MixerStrip::followAutomation(double volumeDb, double panValue) {
     const auto *snapshot = panel_.root.reader().get();
     if (snapshot == nullptr)
         return;
-    if (automation_.size() != 2 + sends_.size())
-        automation_.assign(2 + sends_.size(), {});
+    if (automation_.size() != 3 + sends_.size())
+        automation_.assign(3 + sends_.size(), {});
     // The playhead the engine evaluates its lanes at, playing or parked (ADR-0164).
     const auto tick = panel_.root.timelineTick();
     bool relit = false;
@@ -742,11 +742,15 @@ void MixerStrip::followAutomation(double volumeDb, double panValue) {
     };
     follow(volume, automation_[0], "track", track_, "volume", kFloorDb, kTopDb, std::max(kFloorDb, volumeDb));
     follow(pan, automation_[1], "track", track_, "pan", -1, 1, panValue);
+    const auto *mute = laneOf(*snapshot, "track", track_, "mute");
+    const auto activator = !mute ? Automation::None : mute->overridden ? Automation::Overridden : Automation::Followed;
+    relit = relit || activator != automation_[2].state;
+    automation_[2].state = activator;
     // A send's lane is its routing row's (`sendTarget`).
     const auto &rows = panel_.root.reader().sends();
     for (std::size_t i = 0; i < sends_.size(); ++i) {
         const auto *route = findSend(rows, track_, returns_[i]);
-        follow(*sends_[i], automation_[2 + i], "routing", route != nullptr ? route->id : 0, "gain_db", kSendFloorDb,
+        follow(*sends_[i], automation_[3 + i], "routing", route != nullptr ? route->id : 0, "gain_db", kSendFloorDb,
                kSendTopDb, std::clamp(sendLevel(route), kSendFloorDb, kSendTopDb));
     }
     if (relit)
@@ -757,7 +761,9 @@ const juce::Component *MixerStrip::automatedControl(std::size_t index) const noe
         return &volume;
     if (index == 1)
         return &pan;
-    return index - 2 < sends_.size() ? sends_[index - 2].get() : nullptr;
+    if (index == 2)
+        return &active;
+    return index - 3 < sends_.size() ? sends_[index - 3].get() : nullptr;
 }
 MixerStrip::Automation MixerStrip::automation(const juce::Component &control) const noexcept {
     for (std::size_t i = 0; i < automation_.size(); ++i)
@@ -766,15 +772,20 @@ MixerStrip::Automation MixerStrip::automation(const juce::Component &control) co
     return Automation::None;
 }
 void MixerStrip::paintOverChildren(juce::Graphics &g) {
-    // The LED at the control's top right, as a device knob's (`ParameterControl::paint`): red while it
-    // follows its lane, dim once overridden (ADI's colours until measured, parity-7.4 row 11).
     for (std::size_t i = 0; i < automation_.size(); ++i) {
         const auto *control = automatedControl(i);
         if (automation_[i].state == Automation::None || control == nullptr || !control->isVisible())
             continue;
-        g.setColour(automation_[i].state == Automation::Overridden ? look::textDim : juce::Colours::red);
-        const auto b = control->getBounds();
-        g.fillEllipse(static_cast<float>(b.getRight() - 6), static_cast<float>(b.getY() + 1), 5.f, 5.f);
+        auto origin = control->getPosition().translated(1, 1);
+        if (panel_.vertical() && control == &volume) {
+            // LiveLook draws the triangle from faderX to faderX + 8, centred on the current level.
+            const int left = volume.getProperties()["live.faderX"];
+            const auto level = juce::roundToInt(volume.getPositionOfValue(volume.getValue()));
+            origin = volume.getPosition().translated(left + 8 - 3, level - 3);
+        } else if (panel_.vertical() && control != &active) {
+            origin = controls::rotaryMarkOrigin(control->getBounds());
+        }
+        controls::automationMark(g, origin, automation_[i].state == Automation::Overridden);
     }
     if (dropPreview_) {
         const auto band = panel_.rowsBand() - getY();

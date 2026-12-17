@@ -5,6 +5,10 @@
 #include "adi/automation_lanes.hpp"
 #include "adi/clip_commands.hpp"
 namespace adi::edit {
+// The clip-relative envelope recorded into a single Arrangement run.
+struct ClipEnvelopeRun { std::int64_t track, begin, end, sourceTick, loopBegin, loopEnd; };
+void stageClipAutomation(Store&, RowEdits&, clip_edit::CopyIds&, const TimeMap& placement,
+                         const TimeMap& source, const Payload& children, ClipEnvelopeRun, double rate);
 // Owned clipboard data. Preparation remains inside the caller's read snapshot.
 Payload copyAutomationTime(Store&,const TimeMap&,std::int64_t beginTicks,std::int64_t endTicks,
                            std::int64_t beginNanos,std::int64_t endNanos,double rate);

@@ -1084,6 +1084,77 @@ void testOpenSafetyHardening() {
               readAll(tamperedTrigger) == tampBefore,
           "Store::open refuses a tampered trigger borrowing a schema trigger name");
 
+    {
+        const auto path = s / "legacy-utility.adi";
+        // Stay in rollback-journal mode so going into and out of WAL cannot change the SQLite header.
+        const OneDriveRoot syncRoot(path.parent_path());
+        StoreError error{};
+        {
+            auto store = Store::create(path, error);
+            if (!store) throw std::runtime_error("create legacy Utility song");
+            store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Audio');"
+                "INSERT INTO plugin_refs(id,format,uid,version) VALUES(1,'internal','org.adidaw.builtin.utility','1');"
+                "INSERT INTO device_chains(id,track_id) VALUES(1,1);"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'Utility');"
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain) "
+                "VALUES(1,'device',1,'3',1,'normalized');"
+                "INSERT INTO macros(id,device_id,ord) VALUES(1,1,0);"
+                "INSERT INTO macro_mappings(id,macro_id,target_device_id,target_param_ref,range_min,range_max) "
+                "VALUES(1,1,1,'3',0,1)");
+        }
+        const auto before = readAll(path);
+        for (bool readOnly : {true, false}) {
+            auto song = Store::open(path, error, readOnly);
+            check(song && song->readOnly() == readOnly, "v1 Utility opens without migration");
+            song.reset();
+            check(readAll(path) == before, "v1 Utility, Channel lane and macro remain byte-identical");
+        }
+    }
+
+    const auto utility = s / "utility-marker.adi";
+    fs::copy_file(base, utility);
+    {
+        SQLite::Database raw(utility.string(), SQLite::OPEN_READWRITE);
+        raw.exec("INSERT INTO extensions(ns,key,criticality) "
+                 "VALUES('org.adidaw.builtin.utility','parameter_version','essential')");
+    }
+    {
+        auto song = Store::open(utility, err);
+        check(song && !song->readOnly() && song->essentialExtensionProblem().empty(),
+              "the exact Utility parameter marker is understood for writing and playback");
+    }
+    {
+        SQLite::Database raw(utility.string(), SQLite::OPEN_READWRITE);
+        raw.exec("UPDATE extensions SET key='parameter_version_3' WHERE ns='org.adidaw.builtin.utility'");
+    }
+    {
+        auto song = Store::open(utility, err);
+        check(song && song->readOnly() && song->lastError().find("parameter_version_3") != std::string::npos,
+              "a future sibling of the Utility marker still opens read-only");
+    }
+    check(!Store::openForHeadlessApply(utility, err) && err == StoreError::SchemaTooNew,
+          "headless apply refuses the unknown sibling marker");
+
+    const auto versioned = s / "parameter-markers.adi";
+    fs::copy_file(base, versioned);
+    {
+        SQLite::Database raw(versioned.string(), SQLite::OPEN_READWRITE);
+        raw.exec("INSERT INTO extensions(ns,key,criticality) VALUES"
+                 "('org.adidaw.builtin.auto-filter','parameter_version','essential'),"
+                 "('org.adidaw.builtin.reverb','parameter_version','essential')");
+    }
+    {
+        auto song = Store::open(versioned, err);
+        check(song && !song->readOnly() && song->essentialExtensionProblem().empty(),
+              "DF-E130: Auto Filter and Reverb parameter markers are understood");
+    }
+    {
+        SQLite::Database raw(versioned.string(), SQLite::OPEN_READWRITE);
+        raw.exec("INSERT INTO extensions(ns,key,criticality) VALUES('org.adidaw.builtin.echo','parameter_version','essential')");
+    }
+    check(!Store::openForHeadlessApply(versioned, err) && err == StoreError::SchemaTooNew,
+          "DF-E130: an unversioned built-in's unknown marker still blocks apply");
+
     // Unsupported essential extension must be checked BEFORE any write (WAL or project_uuid).
     const auto extCurrent = s / "ext_current.adi";
     fs::copy_file(base, extCurrent);

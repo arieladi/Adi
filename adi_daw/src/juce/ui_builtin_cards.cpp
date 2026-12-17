@@ -122,7 +122,7 @@ class CardButton final : public juce::TextButton {
     }
 };
 void knob(juce::Graphics &graphics, juce::Rectangle<float> area, float amount, juce::Colour tint, bool hero,
-          float opacity) {
+          float opacity, const panel::Record &parameter) {
     const float radius = .5f * std::min(area.getWidth(), area.getHeight());
     if (radius < 3.f) return;
     const auto center = area.getCentre();
@@ -156,6 +156,8 @@ void knob(juce::Graphics &graphics, juce::Rectangle<float> area, float amount, j
     graphics.setColour(tint.withAlpha(opacity));
     graphics.drawLine({center.getPointOnCircumference(ring * .6f, angle),
                        center.getPointOnCircumference(ring * .75f, angle)}, hero ? 2.f : 1.2f);
+    if (parameter.automated)
+        controls::automationMark(graphics, controls::knobMarkOrigin(center, ring + stroke * .5f), parameter.overridden);
 }
 } // namespace
 
@@ -265,6 +267,18 @@ void ParameterControl::refreshCardChoices() {
         button.setToggleState(active, juce::dontSendNotification);
     }
 }
+void ParameterControl::paintOverChildren(juce::Graphics &g) {
+    if (!record || !record->automated) return;
+    if (cardControl_) {
+        // Only the choice buttons paint over the card. The other controls use the painted geometry below.
+        if (!cardControl_->choices.empty())
+            controls::automationMark(g, {2, 2}, record->overridden);
+        return;
+    }
+    const auto origin = slider.isVisible() ? controls::rotaryMarkOrigin(slider.getBounds())
+        : (toggle.isVisible() ? toggle.getPosition() : menu.getPosition()).translated(1, 1);
+    controls::automationMark(g, origin, record->overridden);
+}
 void ParameterControl::paintCardControl(juce::Graphics &graphics) {
     if (!cardControl_ || !record) return;
     const auto &visual = *cardControl_;
@@ -283,6 +297,8 @@ void ParameterControl::paintCardControl(juce::Graphics &graphics) {
         graphics.setFont(look::font(std::clamp(static_cast<float>(bounds.getHeight()) * .62f, 8.f, 11.5f), lit));
         graphics.drawFittedText(kind == Style::Switch || record->shape == panel::Shape::Switch ? label :
             label.isEmpty() ? readout : label + "  " + readout, bounds.reduced(3, 0), juce::Justification::centred, 1, .6f);
+        if (record->automated)
+            controls::automationMark(graphics, bounds.getTopLeft().translated(1, 1), record->overridden);
         return;
     }
     auto dial = bounds;
@@ -295,7 +311,7 @@ void ParameterControl::paintCardControl(juce::Graphics &graphics) {
     const bool inside = hero || (dial.getHeight() >= 46 && dial.getWidth() >= 48);
     const auto readoutArea = inside ? dial : dial.removeFromBottom(std::clamp(dial.getHeight() / 4, 7, 13));
     const auto position = slider.valueToProportionOfLength(std::clamp(record->playing, 0., 1.));
-    knob(graphics, dial.toFloat(), static_cast<float>(position), visual.tint, hero, opacity);
+    knob(graphics, dial.toFloat(), static_cast<float>(position), visual.tint, hero, opacity, *record);
     graphics.setColour(cardInk.withAlpha(opacity));
     graphics.setFont(look::font(hero ? std::clamp(static_cast<float>(dial.getHeight()) * .20f, 11.f, 18.f) : tight ? 8.5f : 10.f, true));
     const auto textBounds = readoutArea.reduced(inside ? readoutArea.getWidth() / 8 : 1, 0);

@@ -52,8 +52,15 @@ struct FadeClipboard {
                                           const FadeChange &, std::int64_t anchor = 0);
 [[nodiscard]] PreparedEdit prepareRepeatFade(Store &, std::span<const std::int64_t> clips,
                                             const FadeChange &, std::int64_t anchor = 0);
-[[nodiscard]] PreparedEdit prepareCrossfade(Store &, std::span<const std::int64_t> clips,
-                                           std::optional<TimePoint> length = {}, std::int64_t curve = 3);
+struct CrossfadeRange { std::int64_t beginTicks, endTicks; };
+struct CrossfadePlan : PreparedEdit {
+    struct Join { std::int64_t left, right, beginTicks, endTicks; };
+    std::vector<Join> opened;
+};
+[[nodiscard]] CrossfadePlan prepareCrossfade(Store &, std::span<const std::int64_t> clips,
+                                           std::optional<TimePoint> length = {}, std::int64_t curve = 1,
+                                           std::optional<CrossfadeRange> range = {}, double rate = 48000,
+                                           std::span<const CrossfadePlan::Join> drags = {});
 [[nodiscard]] FadeClipboard copyFades(Store &, std::int64_t clip);
 [[nodiscard]] PreparedEdit preparePasteFades(Store &, std::span<const std::int64_t> clips, const FadeClipboard &);
 [[nodiscard]] PreparedEdit prepareRemoveFades(Store &, std::span<const std::int64_t> clips, FadeEdge);

@@ -24506,7 +24506,48 @@ void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const 
     sel.start = bar - bar / 4;
     sel.end = 3 * bar;
     check(!root.selectionCrossfades(), "a selection past the right clip's end is no crossfade");
-    // A shared boundary is a crossfade request, but these clips only touch.
+    // Split one bar so there is real source audio on both sides of the cut.
+    const auto half = bar / 2;
+    const auto piece = document->store().db().execAndGet("SELECT max(id)+1 FROM clips").getInt64();
+    check(root.commitEdit(clip_edit::prepareSplit(document->store(), first, piece, {0, half}, 48000)),
+          "SC-196: split one bar for a touching join");
+    root.frame();
+    sel = {};
+    sel.track = 4;
+    sel.start = half - bar / 8;
+    sel.end = half + bar / 8;
+    check(root.selectionCrossfades() && root.command(AppCommands::CreateFade), "crossfade the time selection at the cut");
+    root.frame();
+    check(clips().size() == 3 && clips()[0]->lengthTicks == half + bar / 8 && clips()[1]->posTicks == half - bar / 8 &&
+          clips()[0]->fadeOutTicks == bar / 4 && clips()[1]->fadeInTicks == bar / 4,
+          "selection exposes both sides and shares one fade interval");
+    check(root.command(AppCommands::Undo), "undo the crossfade");
+    root.frame();
+    for (const bool incoming : {false, true}) {
+        sel = {};
+        sel.track = 4;
+        sel.clip = incoming ? piece : first;
+        sel.start = incoming ? half : 0;
+        sel.end = sel.start + half;
+        root.frame();
+        const auto square = canvas.fadeHandlePoint(Handle{sel.clip, 4, incoming, false});
+        check(square.has_value(), "a peak handle beside the cut");
+        if (!square) continue;
+        const auto acrossCut = juce::Point<float>(static_cast<float>(lanes.x(incoming ? half - bar / 8 : half + bar / 8)), square->y);
+        canvas.mouseDown(pressAt(canvas, *square));
+        canvas.mouseDrag(dragAt(canvas, *square, acrossCut));
+        canvas.mouseUp(dragAt(canvas, *square, acrossCut));
+        root.frame();
+        check(clips().size() == 3 && clips()[0]->lengthTicks == (incoming ? half : half + bar / 8) &&
+              clips()[1]->posTicks == (incoming ? half - bar / 8 : half) &&
+              clips()[0]->fadeOutTicks == bar / 8 && clips()[1]->fadeInTicks == bar / 8,
+              "SC-196: dragging across a neighbour exposes only the dragged side with matching ramps");
+        check(root.command(AppCommands::Undo), "undo one crossfade drag");
+        root.frame();
+    }
+    check(root.command(AppCommands::Undo), "undo the split");
+    root.frame();
+    // These two full sources have no hidden audio at their shared boundary.
     sel = {};
     sel.track = 4;
     sel.start = bar - bar / 4;
@@ -25035,8 +25076,24 @@ void foldedBuiltinCardLook(AppCommands &commands, const std::filesystem::path &d
             utility.records[0].playing = static_cast<double>(choice) / 3.;
             const bool stereo = labels[choice] == "Stereo" || labels[choice] == "Swap";
             check(profile && profile->enabled && profile->enabled("width-or-mid-side", utility, selection) == stereo &&
-                  profile->enabled("5", utility, selection) == stereo && profile->enabled("8", utility, selection),
-                  "SC-607: Width and Mid/Side follow the Channel label across menu orders");
+                  profile->enabled("5", utility, selection) == stereo && profile->enabled("7", utility, selection) == stereo &&
+                  profile->enabled("8", utility, selection) == stereo && profile->enabled("9", utility, selection) &&
+                  profile->enabled("1", utility, selection) == (labels[choice] != "Right") &&
+                  profile->enabled("2", utility, selection) == (labels[choice] != "Left"),
+                  "SC-607: grey Width, Mid/Side, Mono, Bass Mono and unused phase by label, keeping frequency live");
+            if (!stereo) {
+                utility.records[1].playing = 1.;
+                utility.records[2].playing = .5;
+                check(profile && profile->resolve("width-or-mid-side", utility, selection) == "6" &&
+                          profile->sliderText("width-or-mid-side", utility, selection) == "0" &&
+                          !profile->enabled("6", utility, selection), "SC-607: disabled Mid/Side keeps showing 0");
+                utility.records[1].playing = 0.;
+                utility.records[2].playing = 0.;
+                utility.records[3].playing = 1.;
+                check(profile && profile->enabled("9", utility, selection),
+                      "SC-607: frequency remains available with Mono stored on in a single-input mode");
+                utility.records[3].playing = 0.;
+            }
         }
     }
     check(profile && profile->sliderText && profile->sliderText("12", utility, selection) == "50R" &&
@@ -32182,6 +32239,55 @@ void stripParamUndo(AppCommands &commands, const std::filesystem::path &dir) {
           "and one more takes the whole drag back: the parameter is never touched again, as before it (ADR-0124 d4)");
     document->release();
 }
+// ADR-0289 at 100% zoom. The four clipped corners of the red core still have a rim.
+bool automationMarkAt(const juce::Image &image, juce::Point<int> origin, bool hollow = false) {
+    const juce::Colour red{255, 77, 71};
+    for (int y = 0; y < 6; ++y)
+        for (int x = 0; x < 6; ++x) {
+            if ((x == 0 || x == 5) && (y == 0 || y == 5)) continue;
+            const auto pixel = image.getPixelAt(origin.x + x, origin.y + y);
+            const bool core = (x >= 2 && x <= 3 && y >= 1 && y <= 4) || (y >= 2 && y <= 3 && x >= 1 && x <= 4);
+            if (!core && pixel != (hollow ? look::textDim : look::ink)) return false;
+            if (core && (hollow ? pixel == red || pixel == look::textDim : pixel != red)) return false;
+        }
+    return true;
+}
+void deviceAutomationMarks(DeviceChainStrip &strip) {
+    juce::Image dial(juce::Image::ARGB, 40, 40, true);
+    { // Finish drawing before reading the pixels on Direct2D.
+        juce::Graphics graphics(dial);
+        controls::KnobLook style;
+        style.automated = true;
+        controls::ringKnob(graphics, {20, 20}, 17, .5f, style);
+    }
+    check(automationMarkAt(dial, {2, 2}), "SC-558: the shared knob has twelve coral pixels and a dark rim at 10:30");
+
+    panel::Record param;
+    param.automated = true;
+    param.stepCount = 4;
+    ParameterControl control(strip, 3, param, .5);
+    control.setSize(60, 60);
+    const auto image = [&] { return control.createComponentSnapshot(control.getLocalBounds()); };
+    for (const auto shape : {panel::Shape::Switch, panel::Shape::Menu}) {
+        param.shape = shape;
+        control.present(param, .5);
+        const auto corner = shape == panel::Shape::Switch ? control.toggle.getPosition() : control.menu.getPosition();
+        check(automationMarkAt(image(), corner.translated(1, 1)), "SC-656: mark over the switch or chooser, one pixel in");
+    }
+    builtin_card::Control card{"1", {}, builtin_card::Style::Field};
+    param.shape = panel::Shape::Continuous;
+    control.present(param, .5);
+    control.setCardControl(&card);
+    check(automationMarkAt(image(), {3, 2}), "SC-656: mark inside the card's number field");
+    card.style = builtin_card::Style::Main;
+    control.setCardControl(&card);
+    check(automationMarkAt(image(), {9, 15}), "SC-558: the mark touches the large card dial below its caption");
+    param.shape = panel::Shape::Menu;
+    control.present(param, .5);
+    card.style = builtin_card::Style::Choices;
+    control.setCardControl(&card);
+    check(automationMarkAt(image(), {2, 2}), "SC-656: the first choice button does not cover its mark");
+}
 // Re-Enable Automation lit, and Automation Arm (N26, worklist C1; Live 12 manual 25.1 and 25.4;
 // MR 6.1, audit rows 97 and 133): the control bar's two switches over the document's session,
 // wired as ui_main.cpp wires them. A3's device with a lane on its Cutoff, under the numeric id a
@@ -32251,6 +32357,13 @@ void automationArm(AppCommands &commands, const std::filesystem::path &dir) {
         document->release();
         return;
     }
+    deviceAutomationMarks(root.devices);
+    auto &knobControl = *root.devices.panels[0]->controls[0];
+    const auto cutoffMark = [&](bool hollow) {
+        return automationMarkAt(knobControl.createComponentSnapshot(knobControl.getLocalBounds()),
+                                knobControl.slider.getPosition(), hollow);
+    };
+    check(cutoffMark(false), "SC-554: Cutoff has a red mark at the knob's upper left, below its label");
     auto &cutoff = root.devices.panels[0]->controls[0]->slider;
     const auto titleBefore = root.undoTitle(false);
     cutoff.onDragStart();
@@ -32275,6 +32388,7 @@ void automationArm(AppCommands &commands, const std::filesystem::path &dir) {
         if (auto stream = file.createOutputStream())
             juce::PNGImageFormat{}.writeImageToStream(picture, *stream);
     }
+    check(cutoffMark(true), "SC-557: a manual override leaves a hollow grey rim where the red mark was");
     const auto titleOverridden = root.undoTitle(false);
     reEnable.onClick();
     root.frame();
@@ -32961,14 +33075,16 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     hardware.output = true;
     auto ports = withMidiPortSwitch(settings::Value::object(), hardware.id, "track", true, hardware.name);
     std::atomic<std::uint32_t> noteOn{0}, noteOff{0};
+    std::string openingPort;
     MidiPortHost host([&] { return ports; }, {hardware}, {}, {}, [&](const auto&) {
+        check(openingPort == hardware.name, "SC-674: the MIDI port is named before the connection starts");
         return MidiPortHost::OutputConnection{
             [&](std::uint32_t word) {
                 if (((word >> 20) & 0x0f) == 9) noteOn.store(word, std::memory_order_release);
                 if (((word >> 20) & 0x0f) == 8) noteOff.store(word, std::memory_order_release);
                 return true;
             }, [] { return true; }};
-    });
+    }, [&](const std::string &name) { openingPort = name; });
     host.setOutputFeed(&hardwareFeed);
     check(host.ports().front().open, "SC-404: the output Track switch opens the fake hardware port");
     {
@@ -36318,6 +36434,8 @@ void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &di
     root.showAutomation(4, panTarget(4));
     check(root.addAutomationPoint(4, 0, -1) && root.addAutomationPoint(4, textproj::kWhole, 0) && document->synchronise(),
           "and a Pan envelope");
+    root.showAutomation(4, activatorTarget(4));
+    check(root.addAutomationPoint(4, 0, 1) && document->synchronise(), "SC-663: Track Activator has a lane");
     // Send A raised by hand, which gives it its routing row; then its envelope, -40 dB at bar 1 to -10 dB at bar 2.
     std::int64_t returnA = 0;
     for (const auto &s : root.mixer.strips())
@@ -36336,7 +36454,7 @@ void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &di
               "and a Send A envelope");
     }
     root.setAutomationMode(false);
-    const auto strip = [&](MixerPanel &panel) -> const MixerStrip * {
+    const auto strip = [&](MixerPanel &panel) -> MixerStrip * {
         for (const auto &s : panel.strips())
             if (s->track() == 4 && s->isVisible())
                 return s.get();
@@ -36353,7 +36471,16 @@ void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &di
         Shown out;
         root.mark(DirtySet::All);
         root.frame();
-        if (const auto *row = strip(root.mixer)) {
+        if (auto *row = strip(root.mixer)) {
+            const auto image = row->createComponentSnapshot(row->getLocalBounds());
+            check(automationMarkAt(image, row->volume.getPosition().translated(1, 1),
+                                   row->automation(row->volume) == Led::Overridden) &&
+                      automationMarkAt(image, row->pan.getPosition().translated(1, 1)) &&
+                      automationMarkAt(image, row->active.getPosition().translated(1, 1)),
+                  "SC-663: volume, pan and Track Activator marks are inside their upper left corners");
+            if (!row->sendKnobs().empty())
+                check(automationMarkAt(image, row->sendKnobs()[0]->getPosition().translated(1, 1)),
+                      "SC-656: Send A's box carries the same mark");
             out.rowVolume = row->volume.getValue();
             out.rowPan = row->pan.getValue();
             out.rowVolumeLed = row->automation(row->volume);
@@ -36366,7 +36493,19 @@ void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &di
         root.command(AppCommands::ToggleMixerView);
         root.mark(DirtySet::All);
         root.frame();
-        if (const auto *column = strip(root.mixerView)) {
+        if (auto *column = strip(root.mixerView)) {
+            const auto image = column->createComponentSnapshot(column->getLocalBounds());
+            const auto &fader = column->volume;
+            const auto level = juce::roundToInt(fader.getPositionOfValue(fader.getValue()));
+            check(automationMarkAt(image, fader.getPosition().translated(15 + 8 - 3, level - 3),
+                                   column->automation(fader) == Led::Overridden),
+                  "SC-663: the mark follows the right edge of the triangle, including during override");
+            check(automationMarkAt(image, column->pan.getPosition()) &&
+                      automationMarkAt(image, column->active.getPosition().translated(1, 1)),
+                  "SC-663: Session pan and Track Activator each carry the mark");
+            if (!column->sendKnobs().empty() && column->sendKnobs()[0]->isVisible())
+                check(automationMarkAt(image, column->sendKnobs()[0]->getPosition().translated(1, 1)),
+                      "SC-656: Session Send A has its mark at 10:30");
             out.columnVolume = column->volume.getValue();
             out.columnPan = column->pan.getValue();
             out.columnVolumeLed = column->automation(column->volume);
@@ -37880,12 +38019,19 @@ void automationDeviceActivator(AppCommands &commands, const std::filesystem::pat
             return;
         panel.present(*data);
         check(!panel.enabled.getToggleState(), "the device panel shows played Off");
+        panel.setSize(180, 96);
+        const auto powerMark = [&](bool hollow) {
+            return automationMarkAt(panel.createComponentSnapshot(panel.getLocalBounds()),
+                                    panel.enabled.getBounds().getCentre().translated(-4, -4), hollow);
+        };
+        check(powerMark(false), "SC-656: Device Activator carries its mark even while playing Off");
         panel.enabled.setToggleState(true, juce::dontSendNotification);
         panel.enabled.onClick();
         const auto overridden = envelopeOf(*root.current(), *choice);
         check(overridden.lane && overridden.lane->overridden,
               "clicking played Off overrides automation even though On was already saved");
 
+        check(powerMark(true), "SC-557: the overridden Device Activator has a hollow mark");
         const auto overrideMenu = panel.commands();
         const auto *reenable = item(overrideMenu, "Re-Enable Automation");
         check(reenable && reenable->isEnabled && reenable->action, "the device menu can re-enable its Activator envelope");
@@ -44284,10 +44430,13 @@ void firstRunAudioInput(const std::filesystem::path &dir) {
         manager.addAudioDeviceType(std::move(preferred));
         manager.addAudioDeviceType(std::move(backup));
         const auto setup = audioStartupSetup(fresh);
-        check(openAudioDevice(manager, setup, fresh, false).isEmpty() && manager.getCurrentAudioDeviceType() == "Working driver" &&
+        std::string opening;
+        const auto observe = [&](const std::string &devices) { opening = devices; };
+        check(openAudioDevice(manager, setup, fresh, false, observe).isEmpty() && manager.getCurrentAudioDeviceType() == "Working driver" &&
                   manager.getAudioDeviceSetup().outputDeviceName == "Speakers" && first->inputAttempts == 0 &&
                   second->inputAttempts == 0 && manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
               "first launch finds an output on another driver without attempting either microphone");
+        check(opening == "Working driver / Speakers", "SC-674: a fallback names the driver and actual system output");
         first->outs.add("Line out");
         manager.closeAudioDevice();
         manager.setCurrentAudioDeviceType("Preferred driver", true);
@@ -44776,6 +44925,10 @@ void diagnosticLogFollowsPrivacy(const std::filesystem::path &dir) {
         check(settings.set("privacy.diagnosticLog", true, {}, why) && run.refresh(settings),
               "the Privacy setting starts this run's diagnostic log immediately");
         run.write("Opened project", "log-song.adi");
+        {
+            audio::CallbackScope callback;
+            run.write("Startup", "Audio callback");
+        }
         check(!root.command(AppCommands::DeleteTrack) && root.error() == "Select a track to delete.",
               "a refusing command puts a notice in the Status Bar");
         run.write("Alert", "Alert line one\nAlert line two");
@@ -44809,6 +44962,7 @@ void diagnosticLogFollowsPrivacy(const std::filesystem::path &dir) {
               "the readable log has the version, opened file and shown messages");
         check(text.find("Before opt-in") == std::string::npos && text.find("While paused") == std::string::npos,
               "diagnostics omit every message while the setting was off");
+        check(text.find("Audio callback") == std::string::npos, "SC-674: the audio callback cannot write diagnostics");
     }
     {
         DiagnosticLog nextRun(data, "next-version");

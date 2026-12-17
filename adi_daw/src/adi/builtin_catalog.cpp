@@ -46,7 +46,8 @@ constexpr std::array<BuiltinInfo,21> entries={{
   .inputs=2,.available=ready,.parameterVersion="2"},
  {"org.adidaw.builtin.saturator","Saturator","Audio Effects","Drive & Color",2,ready,false},
  {"org.adidaw.builtin.shifter","Shifter","Audio Effects","Pitch & Modulation",2,ready,true},
- {"org.adidaw.builtin.utility","Utility","Audio Effects","Utilities",2,ready,false},
+ {.uid="org.adidaw.builtin.utility",.name="Utility",.category="Audio Effects",.group="Utilities",
+  .inputs=2,.available=ready,.parameterVersion="2"},
  {.uid="org.adidaw.builtin.vocoder",.name="Vocoder",.category="Audio Effects",.group="Pitch & Modulation",
   .inputs=4,.available=ready,.oldRanges=vocoderRanges},
  // DEV-21: the first of the two authorized instruments; no audio in, notes in.
