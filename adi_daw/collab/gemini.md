@@ -4,6 +4,24 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-17 — Second look: `codex/export-formats` (`5da90bc7b`, SC-161 Browser template scan hardening since `20193709f`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); merge commit `becea1b43` (from `origin/main` `5f2137b54`) had zero conflict hunks; remaining menu-command merge into current `main` is known and out of scope per request.
+  - Built `adi_core`, `adi_library_query_tests`, `adi_browser_sample_query_tests`, `adi_store_tests`, `adi_project_files_tests`, and `adi_ui_document_tests` cleanly with zero warnings (no GitHub CI run was attached to `5da90bc7b`). Explicit GCC `-Wshadow` check across all three edited `.cpp` files (`store.cpp`, `library_query.cpp`, `test_library_query.cpp`): `0` warnings.
+  - `adi_store_tests`: PASS (`4.10 s`); `adi_project_files_tests`: PASS (`15.75 s`); `adi_library_query_tests`: PASS (`0.69 s`, including `templateScanValidation`); `adi_browser_sample_query_tests`: PASS (`0.42 s`); `adi_ui_document_tests`: PASS (`84.82 s`).
+- **Prior finding verified closed & cost measured (`probe_sc161_templates`, `13 checks, 0 failures`):**
+  - **Hardening & rejection (`library_query.cpp:48-66`, `schema_trigger.hpp:37`, `store.cpp:487-499`):** `isProjectTemplate` applies `detail::hardenProjectDatabase`, `PRAGMA query_only = ON`, `PRAGMA application_id == kApplicationId`, `PRAGMA user_version / 1000 > 0`, `!detail::hasUntrustedViewsOrTriggers`, and `PRAGMA main.table_list('adi_meta')` (`type == "table"`) before querying `main.adi_meta`. Scanning 13 files including the exact 5,000,000-row recursive CTE `VIEW adi_meta` (previously `5,178 ms`), a tampered schema trigger borrowing `media_blobs_forbidden`, wrong `application_id`, `user_version = 999`, `adi_meta` missing columns, 0-byte file, 2 MiB garbage file, and an exclusively locked `.adi` (`BEGIN EXCLUSIVE`) completed in `15.29 ms` total and rejected every hostile/malformed/locked file cleanly without hanging.
+  - **Well-formed templates & adjacent paths:** Saved templates (`StoreCopyPolicy::projectTemplate`) at the top of `User Library/Templates/`, inside nested subfolders, concurrently open in WAL mode via `Store::open`, and inside a `chmod 0555` read-only `Templates/` folder are all still listed; regular `.adi` songs in `Templates/` and templates outside `Templates/` are excluded, and `library::Index` skips symlinks and non-regular files before snapshot construction.
+  - **Scale cost (off the UI thread on `libraryThread_`, `ui_main.cpp:795`; only `User Library/Templates/*.adi` files are opened):**
+    - `200` real full-schema templates: bare open + `SELECT EXISTS` = `495.68 ms` (`2.478 ms/file`) vs full validated `BrowserLibrarySnapshot` = `544.70 ms` (`2.724 ms/file`), delta `+49.02 ms` (`+0.245 ms/file`).
+    - `500` real full-schema templates: bare = `1,172.71 ms` (`2.345 ms/file`) vs full validated `BrowserLibrarySnapshot` = `1,367.08 ms` (`2.734 ms/file`), delta `+194.37 ms` (`+0.389 ms/file`, including search n-gram indexing).
+- **Findings:** None.
+- **For win:** `codex/export-formats` (`5da90bc7b`) — **LAND** (ready for the known menu-command merge into `main`).
+
+---
+
 ## 2026-12-17 — Second look: `codex/track-load` (`75f69569a`, SC-676 Info View fix since `575a2bc44`)
 
 - **Verdict:** **LAND**
