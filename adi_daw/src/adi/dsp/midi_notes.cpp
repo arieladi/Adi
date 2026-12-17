@@ -929,9 +929,10 @@ void MidiNotes::process(const NodeIo& io) noexcept {
         expected_ = sample + io.frames;
         if (playing_) position_ = sample - io.blockOffset;
     }
-    if (scale_ && io.deviceTransport) {
+    const auto* scales = io.transport && io.transport->scales ? io.transport->scales : (scale_ ? &*scale_ : nullptr);
+    if (scaleIndex_ < specs_.size() && scales && io.deviceTransport) {
         const auto ticks = std::llround(io.deviceTransport->quarterNotes * textproj::kPPQ);
-        if (const auto* context = scale_->atTicks(ticks))
+        if (const auto* context = scales->atTicks(ticks))
             if (const auto* key = context->scale()) {
                 root_ = static_cast<int>(key->root);
                 mask_ = static_cast<int>(key->mask);

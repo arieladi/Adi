@@ -296,6 +296,34 @@ void pitch() {
     f.play({note(EventType::NoteOn, 5, 60, 10)});
     check(out.dim == 64, "pitch traverses scale degrees");
 }
+void liveScaleChange() {
+    test::TempDirectory dir{"midi_effects", "live_scale"};
+    StoreError error{};
+    auto store = Store::createNewProject(dir.path() / "key.adi", error);
+    if (!store) { check(false, "create live scale project"); return; }
+    const auto insert = prepareBuiltinInsert(*store, "org.adidaw.builtin.pitch", 2);
+    Session session;
+    if (!commitBuiltinInsert(*store, insert).ok || !session.load(*store, withBuiltinDevices(), {2, 48000, 128})) {
+        check(false, "load Pitch in a session");
+        return;
+    }
+    auto* pitchDevice = session.instanceFor(insert.deviceId);
+    if (!pitchDevice) { check(false, "live Pitch instance"); return; }
+    set(*pitchDevice, "Pitch", 1);
+    set(*pitchDevice, "Use Current Scale", 1);
+    Fixture f(*pitchDevice);
+    const auto playE = [&] {
+        f.clock = *session.graph().currentTransportState()->beginBlock();
+        f.play({note(EventType::NoteOn, 5, 64), note(EventType::NoteOff, 61, 64)});
+        return f.instrument.count == 2 ? f.instrument.received[0].dim : -1;
+    };
+    check(playE() == 65, "E plus one step in C major is F");
+    store->db().exec("INSERT INTO key_map(id,pos_ticks,root,scale_id,scale_mask) VALUES(1,0,2,'major',2741)");
+    check(session.refresh(*store) && session.instanceFor(insert.deviceId) == pitchDevice && playE() == 66,
+          "a live change to D major moves E up to F sharp without reopening Pitch");
+    store->db().exec("DELETE FROM key_map WHERE id=1");
+    check(session.refresh(*store) && playE() == 65, "removing the key change restores F");
+}
 void scaleMap() {
     auto d = load("scale");
     if (!d) return;
@@ -619,6 +647,7 @@ int main() {
     midBlockWrap();
     chainBypass();
     lifetime("pitch");
+    liveScaleChange();
     scaleMap();
     lifetime("scale");
     randomReplay();

@@ -55,6 +55,7 @@ class ScopeTap;
 class StripLaneBindings;
 class EventSource;
 class Transport;
+class ScaleTimeline;
 
 /// Fixed-format staging preserves compatible nodes already prepared by a
 /// graph. A mismatch refuses staging; it never re-prepares a live plug-in.
@@ -116,6 +117,7 @@ struct TransportInfo {
     const Transport* deviceClock = nullptr;
     const void* deviceClockContext = nullptr;
     DeviceTransport (*devicePosition)(const void*, std::int64_t) noexcept = nullptr;
+    const ScaleTimeline* scales = nullptr; // borrowed from the pinned transport generation
 };
 
 // SC-316: plug-in offsets are local to a segment. The graph owns the storage and
