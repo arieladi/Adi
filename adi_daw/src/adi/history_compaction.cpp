@@ -319,10 +319,16 @@ UndoCompactionResult tryCompactUndo(Store& store) {
         headroom.maxBytes += std::max<std::int64_t>(1, policy.maxBytes / 10);
         if (undoDefinitelyWithinBudget(db, policy))
             result.ok = true;
-        else if (store.historyCompactionDeferred() && undoDefinitelyWithinBudget(db, headroom)) {
-            result.ok = true;
-            store.setHistoryCompactionDue(true);
-        } else
+        else if (store.historyCompactionDeferred()) {
+            // The quick bound can include shared or protected objects that pruning cannot release.
+            const auto base = db.execAndGet("SELECT COALESCE((SELECT base_seq FROM history_checkpoint WHERE id=1),0)").getInt64();
+            const auto usage = undoRetentionStatus(db, base);
+            if (usage.transactions <= headroom.maxTransactions && usage.bytes <= headroom.maxBytes) {
+                result.ok = true;
+                if (usage.stepLimit() || usage.byteLimit()) store.setHistoryCompactionDue(true);
+            }
+        }
+        if (!result.ok)
             result = compactUndo(store, policy);
         if(!result.ok){db.exec("ROLLBACK TO adi_optional_compaction");}
         db.exec("RELEASE adi_optional_compaction");active=false;

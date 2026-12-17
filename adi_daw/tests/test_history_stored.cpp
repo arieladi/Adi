@@ -376,6 +376,40 @@ void storedStatesHoldOnlyTheirOwnPluginStates() {
                   " states)");
     }
     {
+        Project p;
+        device(p);
+        History h(*p.store);
+        auto policy = bytesCap;
+        policy.maxTransactions = 15;
+        require(h.setUndoRetentionPolicy(policy).ok, "SC-171: cap a large-state history");
+        for (int preset = 0; preset < 3; ++preset)
+            changePreset(p, preset, 55000);
+        require(h.compactUndo().ok && steps(p) == 1, "SC-171: compact to the latest large state");
+        p.store->deferHistoryCompaction(true);
+        check(history_detail::undoDefinitelyWithinBudget(p.store->db(), policy),
+              "SC-171: an unprotected baseline does not count the 55 kB state twice");
+        for (int edit = 0; edit < 15; ++edit)
+            p.name("Small_" + std::to_string(edit));
+        check(steps(p) == 16 && p.store->historyCompactionDue(),
+              "SC-171: the sixteenth step stays until quiet compaction after large states");
+    }
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        auto policy = bytesCap;
+        policy.maxTransactions = 15;
+        require(h.setUndoRetentionPolicy(policy).ok, "SC-171: cap the forked history");
+        for (int preset = 0; preset < 15; ++preset)
+            changePreset(p, preset, 10000);
+        require(h.undo().ok, "SC-171: one Undo before the fork");
+        p.store->deferHistoryCompaction(true);
+        for (int edit = 0; edit < 16 && steps(p) < 16; ++edit)
+            p.name("Fork_" + std::to_string(edit));
+        check(steps(p) == 16 && p.store->historyCompactionDue(),
+              "SC-171: use exact headroom with a protected Redo line");
+    }
+    {
         // (c) After a compaction of plug-in states, edits within the headroom are deferred again.
         Project p;
         device(p);

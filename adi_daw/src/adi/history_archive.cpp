@@ -319,12 +319,16 @@ std::string validatedContent(Store &store, const Payload &captured) {
 }
 } // namespace
 bool undoDefinitelyWithinBudget(SQLite::Database &db, const UndoRetentionPolicy &policy) {
-    // Exact edit count and journal bytes, plus every stored object. Counting
-    // unreferenced objects can only send a commit to the full retention scan.
+    // Only the references followed by checkpointBytes can charge stored rows.
+    // A baseline alone must not count the history's plug-in states twice.
     SQLite::Statement totals(db, std::string("SELECT COUNT(DISTINCT txn_id),COALESCE(SUM(") +
         undoRowBytes + "),0)+" + protectedMetadataBytes +
-        "+COALESCE((SELECT SUM(length(data)) FROM history_state_manifests),0)"
-        "+COALESCE((SELECT SUM(length(data)) FROM history_state_rows),0)+" + historyStateBlobBytes +
+        "+CASE WHEN EXISTS(SELECT 1 FROM op_branches WHERE is_current=0 AND head_seq IS NOT NULL)"
+        " OR EXISTS(SELECT 1 FROM history_snapshots WHERE auto=0)"
+        " OR EXISTS(SELECT 1 FROM adi_meta WHERE key GLOB 'history.kept_redo.*' OR key GLOB 'history.pending_redo.*')"
+        " OR EXISTS(SELECT 1 FROM ops WHERE op_type='history.restoreState')"
+        " THEN COALESCE((SELECT SUM(length(data)) FROM history_state_manifests),0)"
+        "+COALESCE((SELECT SUM(length(data)) FROM history_state_rows),0) ELSE 0 END+" + historyStateBlobBytes +
         undoRowsFilter + "COALESCE((SELECT base_seq FROM history_checkpoint WHERE id=1),0)");
     return totals.executeStep() && totals.getColumn(0).getInt64() <= policy.maxTransactions &&
            totals.getColumn(1).getInt64() <= policy.maxBytes;
