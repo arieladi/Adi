@@ -262,7 +262,7 @@ private:
     // Meter values are observations, never editable state or captured automation.
     std::array<std::atomic<double>, 8> display_{};
     void observe(const Event& e) noexcept {
-        if (value(0)) return;
+        if (value(0) != 0.0) return;
         const auto show = [&](std::size_t i, double n) {
             display_[i].store(std::clamp(n, 0., 1.), std::memory_order_relaxed);
         };
@@ -280,7 +280,7 @@ private:
     }
     std::array<double, 64> sent_{};
     void controls(int frame) noexcept {
-        const bool all = value(30) && sent_[30] < .5;
+        const bool all = value(30) != 0.0 && sent_[30] < .5;
         sent_[30] = current_[30];
         for (std::size_t i = 0; i < 29; ++i) {
             if ((i >= 3 && i % 2) || (!all && sent_[i] == current_[i])) continue;
@@ -304,7 +304,7 @@ private:
     void mpeUntil(int end) noexcept;
     std::int64_t nextControl_ = 0;
     void handle(const Event&) noexcept;
-    double period() const noexcept { return value(1) ? rate_ * 60 / bpm_ * value(3) : rate_ * .001 * value(2); }
+    double period() const noexcept { return value(1) != 0.0 ? rate_ * 60 / bpm_ * value(3) : rate_ * .001 * value(2); }
     void arpUntil(int end) noexcept;
     std::size_t arpIndex(int style, std::size_t total, std::size_t step) noexcept;
     std::array<std::size_t, HeldNotes::kCapacity * 9> permutation_{};
@@ -574,7 +574,7 @@ void MidiNotes::attack(const Event& e, Voice& v) noexcept {
         const auto pitch = static_cast<int>(value(5));
         const double level = e.value * value(6), feedback = value(7);
         if (level < 1. / 16384 || key + pitch < 0 || key + pitch > 127) break;
-        const double ms = value(0) ? 60000 / bpm_ * value(2) * .25 * value(3) : value(1);
+        const double ms = value(0) != 0.0 ? 60000 / bpm_ * value(2) * .25 * value(3) : value(1);
         const auto delay = std::max<std::int64_t>(1, std::llround(ms * .001 * rate_));
         auto& copy = v.output[v.count];
         copy = e;
@@ -598,7 +598,7 @@ void MidiNotes::attack(const Event& e, Voice& v) noexcept {
             step_ = 0;
             permutationSize_ = 0;
             next_ = static_cast<double>(v.started);
-            if (value(1) && playing_) {
+            if (value(1) != 0.0 && playing_) {
                 const auto interval = period();
                 const auto phase = std::fmod(grid_ + e.frame, interval);
                 if (phase > .5) next_ += interval - phase;
@@ -684,7 +684,7 @@ void MidiNotes::arpUntil(int end) noexcept {
         std::array<Voice*, HeldNotes::kCapacity> order{};
         std::size_t held = 0;
         for (auto& v : voices_) {
-            if (v.released && !value(5)) v.active = false;
+            if (v.released && value(5) == 0.0) v.active = false;
             if (v.active) order[held++] = &v;
         }
         if (!held) { running_ = false; return; }
@@ -697,7 +697,7 @@ void MidiNotes::arpUntil(int end) noexcept {
         const auto beat = std::floor((grid_ + static_cast<double>(tick - origin_)) * bpm_ / (60 * rate_));
         if (value(9) == 2 && beat != lastBeat_) step_ = 0;
         lastBeat_ = beat;
-        if (value(10) && step_ / total >= static_cast<std::size_t>(value(10))) continue;
+        if (value(10) != 0.0 && step_ / total >= static_cast<std::size_t>(value(10))) continue;
         const auto play = [&](std::size_t index) {
             auto& voice = *order[index % held];
             auto on = voice.input;
@@ -775,11 +775,11 @@ void MidiNotes::mpe(Voice& v, Event e, bool update) noexcept {
     v.changed[i] = at;
     v.smoothed[i] = e.value;
     v.hasExpression[i] = std::abs(e.value - target) > 1.e-9;
-    if (i && value(6)) e.dim = static_cast<std::uint16_t>(3 - i);
-    if (i == 1 && value(7)) e.dim = 2;
-    if (i == 2 && value(8)) e.dim = 1;
+    if (i && value(6) != 0.0) e.dim = static_cast<std::uint16_t>(3 - i);
+    if (i == 1 && value(7) != 0.0) e.dim = 2;
+    if (i == 2 && value(8) != 0.0) e.dim = 1;
     emit(e);
-    if (value(i == 0 ? 11 : i == 1 ? 9 : 10)) {
+    if (value(i == 0 ? 11 : i == 1 ? 9 : 10) != 0.0) {
         e.noteId = 0;
         e.dim = i;
         if (i == 2) {
@@ -814,7 +814,7 @@ void MidiNotes::handle(const Event& e) noexcept {
     }
     if (!isNoteStream(e.type)) return;
     if (kind_ == Kind::Monitor) observe(e);
-    if (kind_ == Kind::CCControl && e.type == EventType::Controller && e.paramId < 128 && value(31)) {
+    if (kind_ == Kind::CCControl && e.type == EventType::Controller && e.paramId < 128 && value(31) != 0.0) {
         const int index = 1 + 2 * static_cast<int>(value(31));
         const auto learn = [&](int i, double n) {
             current_[static_cast<std::size_t>(i)] = n;
@@ -865,7 +865,7 @@ void MidiNotes::handle(const Event& e) noexcept {
         if (kind_ == Kind::Arpeggiator) {
             if (e.type == EventType::NoteOff) {
                 voice.released = true;
-                if (!value(5)) voice.active = false;
+                if (value(5) == 0.0) voice.active = false;
                 return;
             }
             if (e.dim < voice.expression.size()) {
@@ -902,7 +902,7 @@ void MidiNotes::handle(const Event& e) noexcept {
             }
             auto repeat = voice.echo;
             if (kind_ == Kind::NoteEcho && voice.delay[i] && e.type == EventType::NoteExpression) {
-                if (!value(8)) continue;
+                if (value(8) == 0.0) continue;
                 repeat.decay = value(e.dim == 0 ? 11 : e.dim == 1 ? 9 : 10);
                 mapped.value *= repeat.decay;
             }
