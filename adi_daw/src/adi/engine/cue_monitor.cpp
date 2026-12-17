@@ -354,6 +354,24 @@ void CueMonitor::process(const GraphHost& graph,const AudioIo& io,Click click) n
             mainOut = packedMain;
             moveMainOutput(io.out, io.frames, mainOut);
             moveMainOutput(io.out64, io.frames, mainOut);
+        } else if (io.numOut == 1 && io.frames <= buffers.frames &&
+                   (packedOutput(io.outputChannels, physicalMain) == 0 ||
+                    packedOutput(io.outputChannels, physicalMain + 1) == 0)) {
+            // SC-615. Only one hardware buffer was written. Both sides of Main
+            // are still in the rendered graph, before any hardware routing.
+            double* stereo[]{buffers.scratch.data(), buffers.scratch.data() + buffers.frames};
+            AudioIo copy;
+            copy.out64 = stereo;
+            copy.numOut = 2;
+            copy.frames = io.frames;
+            mainHeard[1] = false;
+            if (graph.copyRenderedMain(copy)) {
+                for (int i = 0; i < io.frames; ++i) {
+                    const double mono = (stereo[0][i] + stereo[1][i]) * .5;
+                    if (io.out && io.out[0]) io.out[0][i] = static_cast<float>(mono);
+                    if (io.out64 && io.out64[0]) io.out64[0][i] = mono;
+                }
+            }
         } else if (packedMain < 0) {
             // The graph wrote Main into the first two packed buffers. With an incomplete
             // hardware pair, keep only channels that already carry their own Main output.

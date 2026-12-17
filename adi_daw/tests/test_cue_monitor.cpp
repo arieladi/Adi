@@ -881,7 +881,20 @@ void hardwareMainOut() {
     mono.io.outputChannels.enabled = 0b1;
     single.process(mono);
     check(near(mono.wide[0][511], .075) && near(mono.narrow[0][511], .075),
-          "SC-261: a one-channel device still plays Main's left on its own output 1");
+          "SC-261: a one-channel device still plays a centred mix at unity on output 1");
+    for (const auto precision : {Precision::Float32, Precision::Float64}) {
+        Fixture asymmetric;
+        asymmetric.main.rightFactor = -0.5; // Main renders .075 left and .0375 right.
+        check(asymmetric.load(precision), "SC-615: render an asymmetric stereo mix");
+        for (const auto mask : {1u, 2u, 4u}) {
+            Block one(512, 1);
+            one.io.outputChannels.enabled = mask;
+            asymmetric.process(one);
+            const double expected = mask == 4u ? 0. : (.075 + .0375) * .5;
+            check(near(one.wide[0][511], expected) && near(one.narrow[0][511], expected),
+                  "SC-615: either sole output of Main's pair gets half the sum, an unrelated output stays silent");
+        }
+    }
     Block half(512, 3);
     half.io.outputChannels.enabled = 0b1101; // physical 1, 3 and 4: the right of Main Out 1/2 is missing
     single.process(half);
