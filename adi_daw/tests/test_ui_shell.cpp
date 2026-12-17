@@ -33416,6 +33416,27 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         root.frame();
         check(list(Chooser::MainOut)[1] == "2*" && list(Chooser::CueOut)[0] == "1*" &&
                   root.undoTitle(false) == undo, "SC-629: independent mono selections without an Undo step");
+        const auto separateCue = [&](engine::OutputChannelMap outputs, const char *label) {
+            grantedOutputs = outputs;
+            check(root.setCueMode(true), label);
+            grantedOutputs = engine::OutputChannelMap{15, 5, 0};
+            check(root.setCueMode(true), "save Cue mode with two stereo pairs available");
+            grantedOutputs = outputs;
+            root.frame();
+            check(root.current()->cue.cueMode, "SC-629: separate outputs keep saved Cue mode on refresh");
+            grantedOutputs = engine::OutputChannelMap{15, 5, 0};
+            root.setCueMode(false);
+        };
+        separateCue({3, 0, 3}, "SC-624: mono Main 2 and Cue 1");
+        configuredPairs = speakers;
+        check(root.setMainOutput(0) && root.setCueOutput(2, true), "select Main 1/2 and Cue 3");
+        separateCue({7, 1, 4}, "SC-624: stereo Main and a separate mono Cue");
+        check(root.setMainOutput(0, true), "select mono Main 1");
+        separateCue({7, 0, 5}, "SC-624: mono Main 1 and Cue 3");
+        check(root.setCueOutput(1), "select Cue 2/3");
+        separateCue({7, 2, 1}, "SC-624: a pair at an odd index and a separate mono");
+        grantedOutputs = engine::OutputChannelMap{15, 3, 2};
+        check(!root.setCueMode(true), "SC-625: overlapping configured outputs cannot separate Cue");
     } else
         check(false, "SC-624: Main is visible");
     configuredPairs = pairs;

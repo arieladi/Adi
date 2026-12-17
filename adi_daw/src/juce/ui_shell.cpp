@@ -46,11 +46,19 @@
 #include <vector>
 namespace adi::ui {
 namespace {
-bool hasSeparateCueOutput(const engine::OutputChannelMap &outputs) {
-    int pairs = 0;
-    for (int first = 0; first < engine::OutputChannelMap::maximumChannels; first += 2)
-        if (outputs.packedPair(first) >= 0 && ++pairs == 2)
-            return true;
+bool hasSeparateCueOutput(const engine::OutputChannelMap &outputs, const Store &store) {
+    // As in the choosers, older songs can only store conventional stereo pairs.
+    const bool staged = hasTrackAudioOutputStorage(store);
+    bool found = false;
+    for (int first = 0; first < engine::OutputChannelMap::maximumChannels; ++first) {
+        // Prefer the shortest destination and skip both channels of a chosen pair.
+        const bool mono = staged && outputs.packedMono(first) >= 0;
+        if (!mono && ((!staged && first % 2 != 0) || !outputs.pairConfigured(first) || outputs.packedPair(first) < 0))
+            continue;
+        if (found) return true;
+        found = true;
+        if (!mono) ++first;
+    }
     return false;
 }
 bool deviceOrTrackEditCommand(int id) noexcept {
@@ -2353,7 +2361,8 @@ void AdiRootComponent::frame() noexcept {
         }
     }
     const auto outputs = physicalOutputChannels ? physicalOutputChannels() : std::nullopt;
-    if (const auto *snapshot = reader_->get(); snapshot && snapshot->cue.cueMode && outputs && !hasSeparateCueOutput(*outputs)) {
+    if (const auto *snapshot = reader_->get(); snapshot && snapshot->cue.cueMode && outputs &&
+        !hasSeparateCueOutput(*outputs, submitter_.store())) {
         if (submitCue(cueModeEdit(*snapshot, false), "Cue Switches need an open project."))
             reader_.emplace(view_.current());
     }
@@ -6857,7 +6866,7 @@ bool AdiRootComponent::submitCue(TrackEdit edit, const char *needs) {
 bool AdiRootComponent::cueSwitchesAvailable() const {
     if (physicalOutputChannels) {
         const auto channels = physicalOutputChannels();
-        return channels && hasSeparateCueOutput(*channels);
+        return channels && hasSeparateCueOutput(*channels, submitter_.store());
     }
     return externalAudioOutputs && externalAudioOutputs().size() >= 2;
 }

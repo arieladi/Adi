@@ -42,11 +42,11 @@ int checks=0,failures=0;
 void check(bool good,const char* name){++checks;if(!good){++failures;std::printf("FAIL: %s\n",name);}}
 bool near(double a,double b,double tolerance=1e-6){return std::abs(a-b)<tolerance;}
 struct Tone final:Node {
-    double value; double rightFactor=1.; std::int64_t frames=0;
+    double value; double leftFactor=1., rightFactor=1.; std::int64_t frames=0;
     explicit Tone(double v):value(v){}
     bool processesDouble() const noexcept override{return true;}
     void process(const NodeIo& io) noexcept override {
-        for(int c=0;c<io.channels;++c)for(int i=0;i<io.frames;++i)if(io.wide())io.out64[c][io.blockOffset+i]=value*(c?rightFactor:1.);else io.out[c][io.blockOffset+i]=static_cast<float>(value*(c?rightFactor:1.));
+        for(int c=0;c<io.channels;++c)for(int i=0;i<io.frames;++i)if(io.wide())io.out64[c][io.blockOffset+i]=value*(c?rightFactor:leftFactor);else io.out[c][io.blockOffset+i]=static_cast<float>(value*(c?rightFactor:leftFactor));
         frames+=io.frames;
     }
 };
@@ -984,6 +984,16 @@ void hardwareMainOut() {
             check(near(one.wide[0][511], expected) && near(one.narrow[0][511], expected),
                   "SC-615: either sole output of Main's pair gets half the sum, an unrelated output stays silent");
         }
+    }
+    for (const auto precision : {Precision::Float32, Precision::Float64}) {
+        Fixture rightOnly;
+        rightOnly.reference.leftFactor = 0.;
+        rightOnly.reference.rightFactor = 2.;
+        check(rightOnly.op("cue.setReference", {{"on", true}, {"id", 2}}) && rightOnly.load(precision),
+              "SC-615: a right-only reference on default Main 1/2");
+        rightOnly.process(mono);
+        check(near(mono.wide[0][511], .5) && near(mono.narrow[0][511], .5),
+              "SC-615: one open output receives half the right-only Reference");
     }
     Block half(512, 3);
     half.io.outputChannels.enabled = 0b1101; // physical 1, 3 and 4: the right of Main Out 1/2 is missing

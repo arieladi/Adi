@@ -477,7 +477,7 @@ void CueMonitor::process(const GraphHost& graph,const AudioIo& io,Click click) n
         const double monoRef = (reference[0][index] + reference[1][index]) * .5 * ref * gain;
         for(int c=0;c<2;++c) {
             const double r=reference[c][index]*ref*gain;
-            if(mainHeard[c])add(mainOut + c, i, scene->settings.monoMainOutput ? monoRef : r);
+            if(mainHeard[c])add(mainOut + c, i, !mainHeard[1] ? monoRef : r);
             // An output shared with Main already has the reference. Cue Out
             // also receives it on its separate outputs, past Main's chain.
             if (first >= 0 && (!monoCue || c == 0)) {
