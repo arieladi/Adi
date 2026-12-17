@@ -322,6 +322,7 @@ public:
     /// ADR-0091: an instrument consumes the note stream. CACHED, because
     /// `getPluginDescription()` builds a `PluginDescription` full of `String`s
     /// and this is read on the audio thread every block.
+    [[nodiscard]] bool producesNotes() const noexcept override { return inst_ && inst_->producesMidi(); }
     [[nodiscard]] engine::EventFlow eventFlow() const noexcept override {
         return instrument_ ? engine::EventFlow::Consume : engine::EventFlow::Through;
     }
@@ -392,7 +393,7 @@ private:
     std::atomic<std::int64_t> tail_{engine::kInfiniteTail};
     /// What the plug-in says its tail is now. Message thread, set up.
     [[nodiscard]] std::int64_t readTail() const noexcept;
-    Vst3EventList   events_;
+    Vst3EventList   events_, outputEvents_;
 
     // ADR-0097. The router's output is sized at prepare and reused.
     engine::ExpressionCaps caps_{};
