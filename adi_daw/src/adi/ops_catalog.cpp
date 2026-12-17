@@ -2245,9 +2245,53 @@ Payload capturePanel(OpContext& c, std::int64_t dev) {
 
 // --- device.insert / device.remove -----------------------------------------
 
+// SC-635. Older songs store the automatic name (including the return letters).
+// Compare before the chain edit, then follow its first device in the same
+// transaction. The inverse device edit follows the identical rule.
+struct ReturnDeviceName {
+    std::int64_t track{};
+    std::string prefix;
+
+    static std::string first(SQLite::Database& db, std::int64_t trackId) {
+        SQLite::Statement device(db,
+            "SELECT COALESCE(NULLIF(d.name,''),p.name,'Return') FROM device_chains c "
+            "JOIN devices d ON d.chain_id=c.id LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+            "WHERE c.track_id=? ORDER BY c.ord,c.id,d.ord,d.id LIMIT 1");
+        device.bind(1, trackId);
+        return device.executeStep() ? device.getColumn(0).getString() : "Return";
+    }
+
+    ReturnDeviceName(SQLite::Database& db, std::int64_t chain, std::int64_t device = 0) {
+        SQLite::Statement row(db, "SELECT t.id,t.name,t.parent_id FROM tracks t JOIN device_chains c ON c.track_id=t.id "
+            "WHERE t.kind='return' AND c.id=COALESCE(?,(SELECT chain_id FROM devices WHERE id=?))");
+        if (device) row.bind(1); else row.bind(1, chain);
+        row.bind(2, device);
+        if (!row.executeStep()) return;
+        const auto id = row.getColumn(0).getInt64();
+        const auto name = row.getColumn(1).getString();
+        const auto previous = first(db, id);
+        if (!name.ends_with(previous)) return;
+        prefix = name.substr(0, name.size() - previous.size());
+        const auto upper = [](char ch) { return ch >= 'A' && ch <= 'Z'; };
+        if (prefix.empty() || (prefix.size() == 2 && upper(prefix[0]) && prefix[1] == ' ') ||
+            (!row.getColumn(2).isNull() && prefix.size() == 3 && upper(prefix[0]) && upper(prefix[1]) && prefix[2] == ' '))
+            track = id;
+    }
+
+    void follow(SQLite::Database& db) const {
+        if (!track) return;
+        SQLite::Statement update(db, "UPDATE tracks SET name=? WHERE id=? AND name<>?1");
+        update.bind(1, prefix + first(db, track));
+        update.bind(2, track);
+        update.exec();
+    }
+};
+
 bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const auto id = deviceInteger(p,"id");
+        const auto chain = deviceInteger(p, "chain");
+        const ReturnDeviceName title(c.db, chain);
         if (p.contains("contents")) {
             detail::restoreDevice(c.db, id, p.at("contents"));
             if (!c.replay) {
@@ -2258,9 +2302,9 @@ bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
                 detail::requireDeviceInsertTrack(c.db,
                     detail::deviceChainOwner(c.db, restored.getColumn(0).getInt64()));
             }
+            title.follow(c.db);
             return true;
         }
-        const auto chain = deviceInteger(p, "chain");
         if (!c.replay) detail::requireDeviceInsertTrack(c.db, detail::deviceChainOwner(c.db, chain));
         SQLite::Statement st(c.db,
             "INSERT INTO devices(id, chain_id, ord, plugin_ref_id, name, enabled, "
@@ -2304,6 +2348,7 @@ bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
             r.bind(2, p.at("route").get<std::string>());
             r.exec();
         }
+        title.follow(c.db);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -2316,7 +2361,13 @@ bool deviceInsertInverse(OpContext&, const Payload& p, Payload& inv, std::string
 }
 
 bool deviceRemoveApply(OpContext& c, const Payload& p, std::string& err) {
-    try {detail::deleteDevice(c.db,p.at("id").get<std::int64_t>());return true;}
+    try {
+        const auto id = p.at("id").get<std::int64_t>();
+        const ReturnDeviceName title(c.db, 0, id);
+        detail::deleteDevice(c.db, id);
+        title.follow(c.db);
+        return true;
+    }
     catch(const std::exception& e){err=e.what();return false;}
 }
 
@@ -2371,12 +2422,16 @@ bool deviceRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::stri
 
 bool deviceMoveApply(OpContext& c, const Payload& p, std::string& err) {
     try {
+        const ReturnDeviceName source(c.db, 0, deviceInteger(p, "id"));
+        const ReturnDeviceName destination(c.db, deviceInteger(p, "chain"));
         SQLite::Statement st(c.db,
             "UPDATE devices SET chain_id = ?, ord = ? WHERE id = ?");
         st.bind(1, p.at("chain").get<std::int64_t>());
         st.bind(2, p.at("ord").get<std::int64_t>());
         st.bind(3, p.at("id").get<std::int64_t>());
         if (st.exec() == 0) { err = "no such device"; return false; }
+        source.follow(c.db);
+        if (source.track != destination.track) destination.follow(c.db);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
