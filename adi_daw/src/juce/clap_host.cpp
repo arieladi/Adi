@@ -346,6 +346,7 @@ void ClapDevice::readNotePorts() {
     if (notePortsExt_ == nullptr || notePortsExt_->count == nullptr || notePortsExt_->get == nullptr)
         return;
     notePorts_.extension = true;
+    noteOutputPort_ = notePortsExt_->count(plugin_, false) != 0;
     if (notePortsExt_->count(plugin_, true) == 0) return;
     clap_note_port_info_t info{};
     if (!notePortsExt_->get(plugin_, 0, true, &info)) return;
@@ -1200,9 +1201,8 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
         addBus(outBuses_, channels_);
     }
     readInputBusRoles();
-    // A plugin with no output bus cannot be rendered; give it one so the
-    // graph gets silence rather than a null dereference.
-    if (outBuses_.empty()) addBus(outBuses_, channels_);
+    // Note-only effects must see the zero audio outputs they declared.
+    if (outBuses_.empty() && !noteOutputPort_) addBus(outBuses_, channels_);
 
     // ADR-0207 d2. Double buses beside the float ones, which stay: the
     // graph's precision is not this device's to know, and at 32 it is handed
@@ -1362,11 +1362,26 @@ bool ClapDevice::outPush(const clap_output_events_t* list, const clap_event_head
     // as output events of `process`: a gesture bracket and the values inside
     // it. They go into the device's ring (ADR-0110 d4: a lock-free queue to
     // the message thread, where the op is made; ADR-0124) and nowhere else.
-    // Note ends and anything else are still accepted and dropped. Returning
-    // false would tell the plugin we are broken.
+    // NOTE_END retires an input voice, unlike a generated NOTE_OFF.
     if (list == nullptr || h == nullptr || h->space_id != CLAP_CORE_EVENT_SPACE_ID) return true;
     auto* self = static_cast<ClapDevice*>(list->ctx);
     if (self == nullptr) return true;
+    if (auto* out = self->noteOutput_; out && h->time < static_cast<std::uint32_t>(out->frames)) {
+        const auto frame = static_cast<int>(h->time);
+        if ((h->type == CLAP_EVENT_NOTE_ON || h->type == CLAP_EVENT_NOTE_OFF || h->type == CLAP_EVENT_NOTE_CHOKE) &&
+            h->size >= sizeof(clap_event_note_t)) {
+            const auto& note = *reinterpret_cast<const clap_event_note_t*>(h);
+            return note.port_index != 0 || out->note(frame, h->type == CLAP_EVENT_NOTE_ON, note.channel,
+                                                      note.key, note.note_id, note.velocity);
+        }
+        if (h->type == CLAP_EVENT_MIDI && h->size >= sizeof(clap_event_midi_t)) {
+            const auto& midi = *reinterpret_cast<const clap_event_midi_t*>(h);
+            const auto status = midi.data[0] & 0xf0;
+            if (midi.port_index == 0 && (status == 0x80 || status == 0x90))
+                return out->note(frame, status == 0x90 && midi.data[2] != 0, midi.data[0] & 15,
+                                 midi.data[1], -1, midi.data[2] / 127.);
+        }
+    }
     if (h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN || h->type == CLAP_EVENT_PARAM_GESTURE_END) {
         const auto* g = reinterpret_cast<const clap_event_param_gesture_t*>(h);
         const std::int32_t i = self->indexOfParam(g->param_id);
@@ -1581,13 +1596,15 @@ void ClapDevice::process(const engine::NodeIo& io) noexcept {
         pd.transport = &transport;
     }
     pd.audio_inputs = inBufs_.empty() ? nullptr : inBufs_.data();
-    pd.audio_outputs = outBufs_.data();
+    pd.audio_outputs = outBufs_.empty() ? nullptr : outBufs_.data();
     pd.audio_inputs_count = static_cast<std::uint32_t>(inBufs_.size());
     pd.audio_outputs_count = static_cast<std::uint32_t>(outBufs_.size());
     pd.in_events = events_.inputEvents();
     pd.out_events = &outEvents_;
 
+    noteOutput_ = io.noteOutput;
     const clap_process_status st = plugin_->process(plugin_, &pd);
+    noteOutput_ = nullptr;
 
     // CLAP_PROCESS_ERROR means the plugin did not write the output, so
     // copying it out would hand the graph uninitialised memory -- which on a

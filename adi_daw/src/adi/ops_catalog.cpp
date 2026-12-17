@@ -15,6 +15,7 @@
 //             before apply, in the same transaction.
 
 #include "adi/split_pan_ops.hpp"
+#include "adi/track_colours.hpp"
 #include "adi/device_key_routes.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/engine/launch_ops.hpp"
@@ -529,6 +530,7 @@ bool trackCreateApply(OpContext& c, const Payload& p, std::string& err) {
         SQLite::Statement ms(c.db, "INSERT OR IGNORE INTO mixer_strip(track_id) VALUES (?)");
         ms.bind(1, p.at("id").get<std::int64_t>());
         ms.exec();
+        stepTrackColour(c.db, p.at("kind").get_ref<const std::string&>(), 1);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -545,6 +547,11 @@ bool trackCreateInverse(OpContext&, const Payload& p, Payload& inv, std::string&
 
 bool trackDeleteApply(OpContext& c, const Payload& p, std::string& err) {
     try {
+        if (c.replay && c.replay->asInverse && c.replay->opType == "track.create") {
+            SQLite::Statement track(c.db, "SELECT kind FROM tracks WHERE id=?");
+            track.bind(1, p.at("id").get<std::int64_t>());
+            if (track.executeStep()) stepTrackColour(c.db, track.getColumn(0).getString(), -1);
+        }
         detail::deleteTrack(c.db,p.at("id").get<std::int64_t>());
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
@@ -1634,7 +1641,8 @@ constexpr Field kFDeviceState[] = {{"dev", FieldType::Int, true},
 // absent in an inverse) is Live's default panel; an array, even empty, is a
 // configured one. The handler insists the key is present.
 constexpr Field kFDevicePanel[] = {{"dev", FieldType::Int, true},
-                                   {"params", FieldType::Array, false}};
+                                   {"params", FieldType::Array, false},
+                                   {"macroMappings", FieldType::Array, false}};
 constexpr Field kFDeviceRoute[] = {{"dev", FieldType::Int, true},
                                    {"route", FieldType::Text, false}};
 constexpr Field kFDevicePreset[] = {{"dev", FieldType::Int, true},
@@ -2565,7 +2573,18 @@ bool deviceSetPanelApply(OpContext& c, const Payload& p, std::string& err) {
             err = "device.setPanel needs a 'params' key; use null for Live's default panel";
             return false;
         }
-        writePanel(c, p.at("dev").get<std::int64_t>(), p.at("params"));
+        const auto dev = p.at("dev").get<std::int64_t>();
+        writePanel(c, dev, p.at("params"));
+        // SC-652: ids remove mappings. Undo supplies their exact captured rows.
+        if (p.contains("macroMappings")) {
+            for (const auto& mapping : p.at("macroMappings")) {
+                if (mapping.is_object() && mapping.at("target_device_id") == dev)
+                    detail::restoreRow(c.db, "macro_mappings", mapping);
+                else if (detail::eraseRowKey(c.db, "macro_mappings", {{"id", detail::signedInteger(mapping)},
+                                                                      {"target_device_id", dev}}) != 1)
+                    throw std::runtime_error("The macro mapping changed.");
+            }
+        }
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -2576,6 +2595,11 @@ bool deviceSetPanelInverse(OpContext& c, const Payload& p, Payload& inv, std::st
         inv = Payload::object();
         inv["dev"] = dev;
         inv["params"] = capturePanel(c, dev);
+        if (p.contains("macroMappings")) {
+            for (const auto& mapping : p.at("macroMappings"))
+                inv["macroMappings"].push_back(mapping.is_object() ? mapping.at("id") :
+                    detail::captureRow(c.db, "macro_mappings", "id", detail::signedInteger(mapping)).value());
+        }
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }

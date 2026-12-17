@@ -84,6 +84,23 @@ void timelines() {
     double ignored = 0;
     check(!program->valueAt(0, 50, ignored), "controller clip end is exclusive");
     input = model();
+    input.clips[0].contentOffsetTicks = 1200;
+    input.clips[0].endMarkerTicks = 3600;
+    input.controllers[0].controller = 64;
+    input.controllers.push_back(input.controllers.front());
+    input.controllers.back().id = 101;
+    input.controllers.back().controller = controllers::kChannelPressure;
+    MidiControllerPrograms cropped(input, 48048);
+    const auto shortClip = cropped.forTrack(1);
+    check(shortClip && shortClip->size() == 2, "SC-598: cropped clip has pedal and pressure");
+    for (std::size_t lane : {0u, 1u})
+        check(shortClip && shortClip->valueAt(lane, 9, ignored) && ignored == 1 &&
+                  !shortClip->valueAt(lane, 10, ignored) && shortClip->changesOwnerAt(lane, 10),
+              "SC-598: release at the End marker, before the placement ends");
+    input.clips[0].endMarkerTicks = 1200;
+    MidiControllerPrograms invalid(input, 48048);
+    check(invalid.problems().size() == 2, "SC-598: refuse an End marker at the source start like notes");
+    input = model();
     input.controllers[0].points[0].value = 0.123456789012345;
     input.controllers[0].points[0].curve = 0;
     MidiControllerPrograms precise(input, 48048);
@@ -210,10 +227,22 @@ void wire() {
     check(midi && midi->header.time == 3 && midi->data[0] == 0xb3 && midi->data[1] == 7 &&
               midi->data[2] == 16,
           "CLAP MIDI control uses segment-relative time and the declared channel");
-    event.paramId = 128;
+    event.paramId = controllers::kChannelPressure;
+    const auto pressure = controllerAddress(15, controllers::kChannelPressure);
+    check(controllerChannel(pressure) == 15 && controllerNumber(pressure) == controllers::kChannelPressure &&
+              pressure != controllerAddress(15, controllers::kPitchBend) && pressure < kControllerAddressCount,
+          "SC-596: channel pressure occupies its own playback address through channel 16");
+    caps.pressureParam[3] = 1235;
+    router.configure(ExpressionRoute::NoteExpression, caps);
     output.clear();
     router.route(&event, 1, 16, output);
-    check(output.size() == 0, "ordinary CC number cannot turn into a pitch-bend pseudo-controller");
+    check(output.size() == 1 && output.begin()->ctrl == kCtrlAfterTouch && output.begin()->paramId == 1235 &&
+              output.begin()->channel == 3 && output.begin()->word == 16,
+          "SC-596: channel pressure uses the host pressure mapping outside the CC array");
+    event.paramId = 130;
+    output.clear();
+    router.route(&event, 1, 16, output);
+    check(output.size() == 0, "addresses above channel pressure and pitch bend are refused");
 }
 struct Silence : Node {
     int delay = 0;

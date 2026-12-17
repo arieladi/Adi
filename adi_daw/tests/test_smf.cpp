@@ -202,7 +202,7 @@ void clipInterchange() {
         {120, 0x92, 0, {60, 111}}, {120, 0xe2, 0, {0, 0}},
         {240, 0xb2, 0, {1, 32}}, {240, 0xe2, 0, {37, 73}}, {360, 0x82, 0, {60, 7}},
         {360, 0xe2, 0, {0, 64}}, {420, 0xe2, 0, {127, 127}}, {480, 0xff, 0x2f, {}}}});
-    file.chunks.emplace_back(Track{{{0, 0x94, 0, {67, 92}}, {480, 0x94, 0, {67, 0}}, {480, 0xff, 0x2f, {}}}});
+    file.chunks.emplace_back(Track{{{0, 0x94, 0, {67, 92}}, {240, 0xd4, 0, {83}}, {480, 0x94, 0, {67, 0}}, {480, 0xff, 0x2f, {}}}});
     const auto wire = write(file);
     const auto* bytes = std::get_if<Bytes>(&wire);
     check(bytes != nullptr, "write an SMF1 import fixture");
@@ -259,6 +259,23 @@ void clipInterchange() {
               lanes.lanes[1].points[0].value == 0. && lanes.lanes[1].points[1].timeTicks == beat / 2 &&
               lanes.lanes[1].points[2].value == .5 && lanes.lanes[1].points[3].value == 1.,
           "SMF channel pitch wheel imports into a normalized editable lane");
+
+    const auto pressure = adi::controllers::readLanes(*store, second);
+    check(pressure.ok && pressure.lanes.size() == 1 && pressure.lanes.front().controller == 128 &&
+              pressure.lanes.front().points.size() == 1 && pressure.lanes.front().points.front().timeTicks == beat / 2 &&
+              pressure.lanes.front().points.front().value == 83. / 127.,
+          "SC-596: SMF channel pressure lands in an editable seven-bit clip envelope");
+    std::string pressureError;
+    const auto roundTrip = read(adi::interchange::encodeMidiClipFile(*store, second, pressureError));
+    const auto* pressureFile = std::get_if<File>(&roundTrip);
+    bool foundPressure = false;
+    if (pressureFile)
+        for (const auto& chunk : pressureFile->chunks)
+            if (const auto* track = std::get_if<Track>(&chunk))
+                for (const auto& event : track->events)
+                    if (event.tick == 48 && event.status == 0xd0 && event.data == Bytes{83})
+                        foundPressure = true;
+    check(foundPressure, "SC-596: export writes a one-byte channel pressure message");
 
     std::string exportError;
     const auto exported = adi::interchange::encodeMidiClipFile(*store, first, exportError);

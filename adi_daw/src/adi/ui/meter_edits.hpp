@@ -110,8 +110,10 @@ inline MeterEdit editMeter(const std::vector<textproj::Meter> &meters, std::int6
     }
     if (*value == MeterValue{meters[at].numerator, meters[at].denominator})
         return edit;
-    edit.ops.push_back(meter_edits_detail::remove(pos, "Edit Time Signature"));
-    edit.ops.push_back(meter_edits_detail::insert(pos, *value, "Edit Time Signature"));
+    const auto *label = meters[at].denominator == value->denominator
+                            ? R"(Change "Time Signature Numerator")" : "Edit Time Signature";
+    edit.ops.push_back(meter_edits_detail::remove(pos, label));
+    edit.ops.push_back(meter_edits_detail::insert(pos, *value, label));
     return edit;
 }
 // Insert Time Signature Change at `pos` (the insert marker), with the value typed. Where a marker

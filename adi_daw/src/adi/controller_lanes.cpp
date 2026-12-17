@@ -114,13 +114,13 @@ struct Stream {
     }
 };
 const char *streamKind(Address location) noexcept {
-    return location.controller == kPitchBend ? "pitchbend" : "cc";
+    return controllers::streamKind(location.controller);
 }
 void bindSlot(SQLite::Statement &statement, int first, Address location) {
     statement.bind(first, location.clipId);
     statement.bind(first + 1, streamKind(location));
     statement.bind(first + 2, location.channel);
-    if (location.controller == kPitchBend)
+    if (!validCc(location.controller))
         statement.bind(first + 3);
     else
         statement.bind(first + 3, location.controller);
@@ -138,7 +138,7 @@ std::optional<std::vector<std::byte>> readSlot(SQLite::Database &db, Address loc
     std::optional<std::vector<std::byte>> result;
     while (rows.executeStep()) {
         const auto controller = rows.getColumn(4);
-        const bool matchesController = location.controller == kPitchBend ? controller.isNull()
+        const bool matchesController = !validCc(location.controller) ? controller.isNull()
             : !controller.isNull() && controller.getInt64() == location.controller;
         if (result || rows.getColumn(0).getInt64() != location.id ||
             rows.getColumn(1).getInt64() != location.clipId || rows.getColumn(2).getString() != streamKind(location) ||
@@ -359,7 +359,7 @@ ReadResult readLanes(const Store &store, std::optional<std::int64_t> clip) {
             transaction.emplace(db, SQLite::TransactionBehavior::DEFERRED);
         SQLite::Statement query(
             db, "SELECT id,clip_id,channel,controller,data,stream_kind FROM event_streams "
-                "WHERE stream_kind IN ('cc','pitchbend') AND (? IS NULL OR clip_id=?) "
+                "WHERE stream_kind IN ('cc','pitchbend','aftertouch') AND (? IS NULL OR clip_id=?) "
                 "ORDER BY clip_id,channel,stream_kind,controller,id");
         if (clip) {
             query.bind(1, *clip);
@@ -378,12 +378,12 @@ ReadResult readLanes(const Store &store, std::optional<std::int64_t> clip) {
                 lane.controller = query.getColumn(3).getInt64();
             lane.data = blob(query.getColumn(4));
             try {
-                const bool pitch = query.getColumn(5).getString() == "pitchbend";
+                const auto kind = query.getColumn(5).getString();
                 if (!lane.channel || *lane.channel < 0 || *lane.channel > 15 ||
-                    (pitch ? lane.controller.has_value() : !lane.controller || !validCc(*lane.controller)))
+                    (kind != "cc" ? lane.controller.has_value() : !lane.controller || !validCc(*lane.controller)))
                     throw std::runtime_error("invalid/unbound controller lane address");
-                if (pitch)
-                    lane.controller = kPitchBend;
+                if (kind != "cc")
+                    lane.controller = kind == "pitchbend" ? kPitchBend : kChannelPressure;
                 const Stream stream(lane.data);
                 for (const auto &record : stream.records) {
                     const auto &value = record.point;

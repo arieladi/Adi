@@ -2967,6 +2967,12 @@ class AdiApplication final : public juce::JUCEApplication,
                 document_->setChaseMidiNotes(on);
         };
         document_->setChaseMidiNotes(commands_->chaseMidiNotes());
+        root->overrideLane = [this](std::int64_t lane) {
+            const bool ok = document_->overrideAutomationLane(lane);
+            if (!ok && root_)
+                root_->say(document_->error());
+            return ok;
+        };
         root->reenableLane = [this](std::int64_t lane) {
             const bool ok = document_->reenableAutomation(lane);
             if (!ok && root_)

@@ -81,7 +81,7 @@ ControllerOwners readControllerOwners(SQLite::Database& db) {
     SQLite::Statement rows(db,
         "SELECT t.id,c.id,e.id FROM main.event_streams e JOIN main.clips c ON c.id=e.clip_id "
         "JOIN main.tracks t ON t.id=c.track_id "
-        "WHERE e.stream_kind IN ('cc','pitchbend') AND t.kind='midi' AND t.monitor_mode=0 AND t.record_armed=0 "
+        "WHERE e.stream_kind IN ('cc','pitchbend','aftertouch') AND t.kind='midi' AND t.monitor_mode=0 AND t.record_armed=0 "
         "ORDER BY t.id,c.id,e.id");
     while (rows.executeStep())
         owners[rows.getColumn(0).getInt64()].emplace_back(rows.getColumn(1).getInt64(), rows.getColumn(2).getInt64());
@@ -95,13 +95,12 @@ struct ControllerProof {
 };
 
 bool matchesControllerStream(SQLite::Database& db, std::int64_t stream, const ControllerProof& expected) {
-    const bool pitch = expected.controller == controllers::kPitchBend;
     SQLite::Statement row(db,
         "SELECT data FROM main.event_streams WHERE id=? AND channel=? AND stream_kind=? AND controller IS ?");
     row.bind(1, stream);
     row.bind(2, expected.channel);
-    row.bind(3, pitch ? "pitchbend" : "cc");
-    if (pitch) row.bind(4);
+    row.bind(3, controllers::streamKind(expected.controller));
+    if (!controllers::validCc(expected.controller)) row.bind(4);
     else row.bind(4, expected.controller);
     if (!row.executeStep()) return false;
     const auto bytes = row.getColumn(0);
@@ -281,7 +280,7 @@ const Payload* firstChild(const Payload& image, const char* table) {
 
 bool isController(const Payload& row) {
     const auto& kind = row.at("stream_kind");
-    return kind == "cc" || kind == "pitchbend";
+    return kind == "cc" || kind == "pitchbend" || kind == "aftertouch";
 }
 
 const Payload* firstController(const Payload& image) {
@@ -294,9 +293,8 @@ const Payload& controllerAt(const Payload& image, std::int64_t channel, std::int
     const auto& streams = image.at("children").at("event_streams");
     const auto found = std::find_if(streams.begin(), streams.end(), [&](const auto& row) {
         if (!isController(row) || row.at("channel") != channel) return false;
-        if (controller == controllers::kPitchBend)
-            return row.at("stream_kind") == "pitchbend" && row.at("controller").is_null();
-        return row.at("stream_kind") == "cc" && row.at("controller") == controller;
+        return row.at("stream_kind") == controllers::streamKind(controller) &&
+            (controllers::validCc(controller) ? row.at("controller") == controller : row.at("controller").is_null());
     });
     if (found == streams.end())
         throw std::runtime_error("Session controller address changed during the performance");
@@ -339,12 +337,17 @@ std::vector<ControllerProof> checkHeldControllers(Store& store, const Payload& i
 
     std::vector<ControllerProof> proofs;
     proofs.reserve(read.lanes.size());
+    // readLanes groups by channel. The player puts every CC address before pressure.
+    std::stable_partition(read.lanes.begin(), read.lanes.end(), [](const auto& lane) {
+        return lane.controller != controllers::kChannelPressure;
+    });
     for (auto& lane : read.lanes) {
         if (!lane.error.empty() || !lane.channel || !lane.controller || lane.points.empty())
             throw std::runtime_error("Session capture needs valid MIDI controller lanes");
         const bool pitch = *lane.controller == controllers::kPitchBend;
-        if (!pitch && (*lane.controller >= 120 || *lane.controller == 64 || *lane.controller == 66 || *lane.controller == 69))
-            throw std::runtime_error("Session capture needs ordinary non-pedal MIDI controller lanes or isolated pitch bend");
+        if (controllers::validCc(*lane.controller) &&
+            (*lane.controller >= 120 || *lane.controller == 64 || *lane.controller == 66 || *lane.controller == 69))
+            throw std::runtime_error("Session capture needs ordinary non-pedal MIDI controller lanes, pressure or isolated pitch bend");
         const auto& stream = controllerAt(image, *lane.channel, *lane.controller);
         const auto& bytes = stream.at("data").get_binary();
         const auto frozen = std::as_bytes(std::span(bytes.data(), bytes.size()));

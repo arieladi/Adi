@@ -118,6 +118,24 @@ struct TransportInfo {
     DeviceTransport (*devicePosition)(const void*, std::int64_t) noexcept = nullptr;
 };
 
+// SC-316: plug-in offsets are local to a segment. The graph owns the storage and
+// the producer's identity, shared by every segment and stable across graph swaps.
+struct NoteOutput {
+    EventList events;
+    std::uint32_t owner = 0;
+    std::int32_t offset = 0, frames = 0;
+
+    bool note(int frame, bool on, int channel, int key, int wireId, double velocity) noexcept {
+        if (frame < 0 || frame >= frames || channel < 0 || channel > 15 || key < 0 || key > 127 ||
+            !(velocity >= 0 && velocity <= 1)) return false;
+        const auto voice = wireId < 0 ? 0x80000000u + static_cast<unsigned>(channel * 128 + key)
+                                      : static_cast<unsigned>(wireId);
+        return events.push({offset + frame, on ? EventType::NoteOn : EventType::NoteOff,
+                            static_cast<std::uint8_t>(channel), static_cast<std::uint16_t>(key),
+                            (std::uint64_t{owner} << 32) | voice, owner, velocity});
+    }
+};
+
 /// What a node is handed for one SEGMENT of one block.
 struct NodeIo {
     /// Summed inputs. Null when the node has none — an instrument or a clip
@@ -170,6 +188,8 @@ struct NodeIo {
     std::int32_t configuredLatency = 0; ///< this graph publication's cached slot latency
     bool exporting = false; ///< explicit quality intent, not inferred from transport state
     const DeviceTransport* deviceTransport = nullptr; ///< valid only during this call
+
+    NoteOutput* noteOutput = nullptr; // writable only during this segment
 
     /// This call is at full width: `out64` is the buffer to write.
     [[nodiscard]] bool wide() const noexcept { return out64 != nullptr; }
@@ -469,6 +489,10 @@ public:
 
 protected:
     Node() = default;
+    void enableNoteOutput() noexcept {
+        static std::atomic<std::uint32_t> next{0x40000000u};
+        noteOwner_ = next.fetch_add(1, std::memory_order_relaxed);
+    }
 
 private:
     friend class Graph;
@@ -480,6 +504,8 @@ private:
         bool known = false, ready = false;
     } preparation_;
     HeldNotes held_;
+    std::uint32_t noteOwner_ = 0;
+    bool notesPlaying_ = false;
     const std::shared_ptr<ScopePorts> scopePorts_ = std::make_shared<ScopePorts>();
     std::atomic<EventSource*> eventSource_{nullptr};
     std::shared_ptr<void> eventSourceOwner_;
@@ -1294,7 +1320,9 @@ private:
         std::vector<double*> widePtrs;
         /// At 64, the node said `processesDouble()` at prepare.
         bool doubles = false;
-        std::vector<Event> eventStore;
+        std::vector<Event> eventStore, outputStore;
+        NoteOutput output;
+        std::vector<NodeId> producers; // only the main paths, ending at the instrument
         EventList events;
         // Forwarding precedes event sorting, so these parallel origins can be
         // carried through further delayed hops without changing Event's ABI.
@@ -1408,7 +1436,8 @@ private:
     /// by. Doing it up front is what keeps a forwarded event on a segment
     /// boundary -- forwarding as nodes run would put it in a segment chosen
     /// before it existed.
-    void forwardEvents(std::int32_t frames) noexcept;
+    std::vector<std::vector<NodeId>> afterEffects_;
+    void forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bool late = false) noexcept;
 
     /// ADR-0042's split points, computed from a per-frame mark rather than
     /// while walking slots. See the comment at the call.

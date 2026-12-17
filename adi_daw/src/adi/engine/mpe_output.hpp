@@ -101,7 +101,7 @@ enum class RouteChoice : std::uint8_t {
 
 /// VST3's controller numbers for the two MIDI messages that are not CCs, from
 /// `ivstmidicontrollers.h`. Asserted against the SDK in `vst3_events.hpp`.
-inline constexpr std::uint16_t kCtrlAfterTouch = 128;
+inline constexpr std::uint16_t kCtrlAfterTouch = controllers::kChannelPressure;
 inline constexpr std::uint16_t kCtrlPitchBend  = controllers::kPitchBend;
 
 /// MPE's timbre (Y) controller. The same number as the input parser's

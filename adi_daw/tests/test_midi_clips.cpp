@@ -60,10 +60,16 @@ struct Instrument final:device::DeviceInstance {
     bool loaded()const noexcept override{return true;}
     bool processesDouble()const noexcept override{return true;}
     EventFlow eventFlow()const noexcept override{return flow;}
+    bool producesNotes()const noexcept override{return flow == EventFlow::Through;}
     std::int64_t tailSamples()const noexcept override{return tail;}
     void process(const NodeIo& io)noexcept override{
         ++calls;
         for(const auto& e:io.events)if(count<heard.size())heard[count++]={e,clock+e.frame};
+        if (io.noteOutput)
+            for (const auto& e : io.events)
+                if (e.type == EventType::NoteOn || e.type == EventType::NoteOff)
+                    io.noteOutput->note(e.frame - io.blockOffset, e.type == EventType::NoteOn, e.channel,
+                                        e.dim + 12, -1, e.value);
         if(audible) {
             auto event=io.events.begin();
             for(int frame=io.blockOffset;frame<io.blockOffset+io.frames;++frame) {
@@ -138,6 +144,44 @@ struct Fixture {
     }
     void refresh(){if(!session.refresh(*store))throw std::runtime_error(session.error());}
 };
+void armedMidiMeter() {
+    Fixture f;
+    f.store->db().exec("UPDATE tracks SET record_armed=1, monitor_mode=0 WHERE id=1");
+    f.load();
+    check(f.session.enqueueMidiInput(17, {0, EventType::NoteOn, 1, 60, 7, 0, 96./127.}), "queue an armed note");
+    f.render();
+    const auto reading = f.session.midiClips()->noteActivity(1);
+    check(reading.onsets == 1 && reading.held && reading.velocity == 96,
+          "SC-645: the armed meter sees live notes even with monitoring off");
+    f.render();
+    check(f.session.midiClips()->noteActivity(1).held, "the peak survives silent blocks");
+    check(f.session.enqueueMidiInput(f.clock, {0, EventType::NoteOff, 1, 60, 7, 0, 0.}) &&
+          f.session.enqueueMidiInput(f.clock + 1, {0, EventType::Controller, 1, 0, 0, 1, .5}), "release and send CC");
+    f.render();
+    const auto released = f.session.midiClips()->noteActivity(1);
+    check(!released.held && released.onsets == 1 && released.data == 1, "release clears the peak and CC lights data");
+    f.clip();
+    f.refresh();
+    f.session.transport().locate(0);
+    f.render();
+    const auto played = f.session.midiClips()->noteActivity(1);
+    check(played.onsets == 2 && played.held && played.velocity == 93, "playback shares the live meter");
+}
+void monitoredNoteEffect() {
+    Fixture f(48000, 128);
+    f.firstDeviceFlow = EventFlow::Through;
+    f.store->db().exec("UPDATE tracks SET monitor_mode=1 WHERE id=1;"
+                       "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(3,1,1,1,'Synth')");
+    f.load();
+    check(f.session.enqueueMidiInput(17, {0, EventType::NoteOn, 1, 60, 7, 0, .5}) &&
+          f.session.enqueueMidiInput(95, {0, EventType::NoteOff, 1, 60, 7, 0, 0.}), "queue a monitored note");
+    f.render();
+    const auto& synth = *f.otherInstrument;
+    check(f.instrument->count == 2 && synth.count == 2 && synth.heard[0].clock == 17 &&
+          synth.heard[0].e.dim == 72 && synth.heard[1].clock == 95 && synth.heard[1].e.dim == 72 &&
+          synth.heard[0].e.noteId == synth.heard[1].e.noteId && synth.balance() == 0,
+          "SC-316: live notes reach the effect before the instrument, with matching unnumbered offs");
+}
 void unavailableClip() {
     Fixture f;
     f.clip(1);
@@ -2727,6 +2771,9 @@ void storedSessionMidiPitchBend() {
 
 int main(int argc,char** argv){
     std::setvbuf(stdout,nullptr,_IONBF,0);const std::string only=argc>1?argv[1]:"all";
+    try { if (only == "all" || only == "meter") armedMidiMeter();
+          if (only == "all" || only == "effect") monitoredNoteEffect(); }
+    catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "unavailable") unavailableClip(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "signed") signedOrigins(); }
