@@ -1084,7 +1084,6 @@ void testOpenSafetyHardening() {
               readAll(tamperedTrigger) == tampBefore,
           "Store::open refuses a tampered trigger borrowing a schema trigger name");
 
-<<<<<<< HEAD
     // SC-628: a reader that knows the retired preview must not silently play 1.31.
     const auto stagedRouting = s / "track-routing.adi";
     fs::copy_file(base, stagedRouting);
@@ -1106,7 +1105,7 @@ void testOpenSafetyHardening() {
         check(st && st->readOnly() && st->lastError().find("track-routing/audio_routes") != std::string::npos,
               "SC-628: the retired routing marker opens read-only");
     }
-=======
+
     {
         const auto path = s / "legacy-utility.adi";
         // Stay in rollback-journal mode so going into and out of WAL cannot change the SQLite header.
@@ -1178,7 +1177,6 @@ void testOpenSafetyHardening() {
     check(!Store::openForHeadlessApply(versioned, err) && err == StoreError::SchemaTooNew,
           "DF-E130: an unversioned built-in's unknown marker still blocks apply");
 
->>>>>>> origin/main
     // Unsupported essential extension must be checked BEFORE any write (WAL or project_uuid).
     const auto extCurrent = s / "ext_current.adi";
     fs::copy_file(base, extCurrent);
