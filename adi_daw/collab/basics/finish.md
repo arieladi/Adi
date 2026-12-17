@@ -721,3 +721,20 @@ For win: `codex-work/small-basics-3` is ready at `d028e1416` from `dfc55048a` fo
 - 3 · Choosers unchanged. `adi_ui_shell_tests` passed on the unchanged base with MSVC Release and ADI_WERROR on an isolated desktop.
 
 For win: `codex/plugin-outputs` is blocked on the saved routing format at `dfc55048a` (unchanged origin/main base). No feature commit is ready.
+
+## Project safety and Phase Nudge · Codex Pro builder 2 · 17 December 2026
+
+- SC-171 — `storedStatesHoldOnlyTheirOwnPluginStates` (`41b427e66`). Three failures first. The estimate skips unreferenced checkpoint copies, and an interactive edit checks actual usage before pruning. The sixteenth step survives with both three 55 kB states and a fork after fifteen 10 kB states.
+- SC-170 — `storedStatesHoldOnlyTheirOwnPluginStates` and `undoHistoryBudgetChoices` (`d117604c7`). Four failures first. Protected-only byte excess warns on immediate and deferred edits and in History, without pruning or scheduling pruning.
+
+For win: `codex/project-safety` is ready at `d117604c7` above `2baba6ae8`. MSVC /W4 /WX and /we4456–4459 passed. All eleven suites passed, including 17,114 retention fuzz, 1,495 document and 9,838 shell checks. GCC and Clang remain for CI.
+
+SC-358 scope check on `5f7d1ce2e`. I read `9b8311e45` and ran `phaseOffsetProbe` outside the checkout using the real Session fixture in test_external_tempo.cpp. The probe projects positions without a locate, revision change, tempo edit or graph rebuild. Remaining test names below are proposed, unimplemented cases.
+
+- Recording — proposed `phaseNudgePlacement`. Audio checks position + frames (audio_recording.cpp 615–717), MIDI spans require the same increment (midi_input_capture.cpp 149–162), and punch cuts take the sample difference as a frame count (session.cpp 4789). Map input, automation write and punch edges through the same clock, including latency and loop passes.
+- Transport actions — proposed `phaseNudgeTransport`. [Live 12 §9.1.3](https://www.ableton.com/en/live-manual/12/audio-clips-tempo-and-warping/) and [Arrangement playback](https://www.ableton.com/en/live-manual/12/arrangement-view/) imply a temporary rate with the phase in the running position. Keep it on marker clicks and Continue after one Stop. Follow ADI’s second Stop to zero, start selection and stopped Record at their targets, wrap without replaying a rate change and leave loop recording and Freeze on the song tempo.
+- Press and release — `phaseOffsetProbe`. With a 20-sample note at 30,000, 48 kHz and 120 BPM, one 200-frame block advanced by 248 from 29,780 skipped it, and 150 from 29,830 played it twice. Both normal-speed controls played it once. Projecting each frame from 29,900 gave five and seven starts. MIDI schedules due minus start as device frames and treats the next non-unit step as a jump (midi_clips.cpp 691, 753–810).
+- Repeated holds — proposed `phaseNudgeRelease`. A playing-only, lock-free held direction must be clearable even when the transport queue is full or export holds it (window_state.hpp 187–198). Stop and lost capture must cancel it.
+- Clock consumers — proposed `phaseNudgeClock`. Use a fractional song position, per-block mapping in both directions, real wrap boundaries and delayed clock history. Schedule MIDI, warped reads including Complex, automation and metronome crossings against those spans. The click currently expects adjacent samples (session.cpp 5415).
+
+For win: `codex/phase-nudge` stopped locally at its base `5f7d1ce2e` before widening the transport contract. No feature commit or push. The unmodified external tempo, transport and shell suites passed (102, 66 and 9,998 checks). The probe patch and output accompany the handoff. A ruling is needed on the wider engine work above.
