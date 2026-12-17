@@ -735,6 +735,7 @@ int main() {
     state.mixerSends = false;
     state.trackOptions = true;
     state.mixerTrackOptions = true;
+    state.performanceImpact = true;
     state.autoZoom = true;
     state.zoomHeight = 300;
     state.viewGroup = 42;
@@ -792,6 +793,7 @@ int main() {
           "the Mixer View's own In/Out is kept per window, hidden until shown (Live 12's Mixer Controls)");
     check(!restored.mixerSends && views.load("other").mixerSends,
           "so are the Mixer View's own sends, shown until hidden (Live 12's Mixer Controls)");
+    check(restored.performanceImpact && !views.load("other").performanceImpact, "SC-266: Performance Impact is per view, off by default");
     check(restored.trackOptions && restored.mixerTrackOptions && !views.load("other").trackOptions &&
               !views.load("other").mixerTrackOptions,
           "whether the Track Delay shows is kept per window, the track controls' and the Mixer View's apart, hidden "
