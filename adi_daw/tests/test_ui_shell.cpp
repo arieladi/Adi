@@ -28724,6 +28724,22 @@ void clipWaveforms(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.showClipView(), "open the audio clip's Clip View for Gain");
     root.frame();
     auto &panel = root.clipView;
+    // SC-214: the four bursts occupy only the first half of this eight-beat placement.
+    const auto selector = root.status.clipToggle.getBounds().reduced(5, 4);
+    const auto miniature = root.status.createComponentSnapshot(selector);
+    const auto waveInk = panel.colour().darker(0.45f);
+    const auto inkHeight = [&](int x) {
+        int ink = 0;
+        for (int y = 1; y < miniature.getHeight() - 1; ++y)
+            if (miniature.getPixelAt(x, y) == waveInk)
+                ++ink;
+        return ink;
+    };
+    const int beatWidth = selector.getWidth() / 8;
+    check(panel.audio() && inkHeight(2) > inkHeight(beatWidth - 3) + 2 && inkHeight(beatWidth + 2) > 3,
+          "SC-214: the Status Bar shows the bursts and their decay from the Arrangement peaks");
+    check(inkHeight(6 * beatWidth) == 0 && waves.builds() == 1,
+          "SC-214: the selector leaves the empty tail clear and reuses the worker's one build");
     using Field = ClipViewPanel::Field;
     const auto gain = panel.fieldBox(Field::Gain).getCentre().toFloat();
     check(ClipFieldGesture(panel, gain).open(), "focus Gain and press Enter to type");

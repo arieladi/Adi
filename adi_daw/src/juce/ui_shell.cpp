@@ -1848,7 +1848,7 @@ void StatusBar::paint(juce::Graphics &g) {
         g.fillRect(message.reduced(3));
     }
     // The Mixer View Control's arrow, pointing down to its menu.
-    // The Clip View Selector: the shown clip's notes in miniature, in its colour; lit while the
+    // The Clip View Selector: the shown clip in miniature, in its colour; lit while the
     // Clip View is open.
     controls::button(g, second.reduced(2).toFloat(),
                      controls::stateOf(clipToggle.getToggleState(), clipToggle.isOver(), clipToggle.isDown(),
@@ -1857,8 +1857,13 @@ void StatusBar::paint(juce::Graphics &g) {
         const auto inner = second.reduced(5, 4).toFloat();
         const double length = static_cast<double>(*clip->lengthTicks);
         const auto range = keyRange(clip->notes);
-        g.setColour(root_.clipView.colour().darker(0.45f));
-        if (!range)
+        const auto ink = root_.clipView.colour().darker(0.45f);
+        g.setColour(ink);
+        if (root_.clipView.audio()) {
+            if (const auto *node = root_.clipView.node())
+                root_.arrangement.canvas.paintWaveform(g, *node, node->posTicks, inner.getX(), inner.getRight(),
+                                                       inner.getY(), inner.getBottom(), ink);
+        } else if (!range)
             g.fillRect(inner.withSizeKeepingCentre(inner.getWidth(), 2.f));
         else
             for (const auto &note : clip->notes) {
