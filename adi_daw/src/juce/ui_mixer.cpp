@@ -49,6 +49,25 @@ double stripMeterDepth(double db) noexcept {
     const double knee = engine::meterDepth(kMeterKnee);
     return std::lerp(kMeterKneeDepth, 1., (engine::meterDepth(db) - knee) / (1. - knee));
 }
+// SC-648, Live 12.4. The readings are for the volume section alone, in 18 px steps.
+std::span<const int> meterNumbers(int height) noexcept {
+    static constexpr int shortest[]{0, -24, -48};
+    static constexpr int at89[]{0, -12, -24, -36, -60};
+    static constexpr int at107[]{0, -12, -24, -36, -48};
+    static constexpr int at123[]{0, -12, -24, -36, -48, -60};
+    static constexpr int at125[]{0, -6, -12, -18, -24, -36, -48, -60};
+    static constexpr int at143[]{0, -6, -12, -18, -24, -30, -36, -48, -60};
+    static constexpr int at179[]{6, 0, -6, -12, -18, -24, -30, -36, -42, -48, -60};
+    static constexpr int at215[]{6, 0, -6, -12, -18, -24, -30, -36, -42, -48, -54, -60};
+    if (height >= 215) return at215;
+    if (height >= 179) return at179;
+    if (height >= 143) return at143;
+    if (height >= 125) return at125;
+    if (height >= 123) return at123;
+    if (height >= 107) return at107;
+    if (height >= 89) return at89;
+    return shortest;
+}
 double stripFaderLevel(double depth) noexcept {
     if (depth <= kMeterKneeDepth)
         return 6. - depth * (6. - kMeterKnee) / kMeterKneeDepth;
@@ -1795,16 +1814,13 @@ void MixerStrip::paintMeter(juce::Graphics &g, juce::Rectangle<int> area) const 
     }
     if (!panel_.vertical())
         return;
-    // Live's scale beside the fader: 0 to 60 dB every 12, every 6 on a tall strip.
-    const bool tall = getHeight() >= MixerPanel::kTallHeight;
     g.setFont(look::font(look::fontBody));
-    for (int db = 0; db >= -60; db -= tall ? 6 : 12) {
+    for (int db : meterNumbers(mixerBottom() - mixerTop())) {
         const int y = area.getY() + static_cast<int>(height * stripMeterDepth(db));
         g.setColour(look::text);
         g.fillRect(area.getRight() + 5, y, 3, 1);
-        if (db % 12 == 0)
-            g.drawText(juce::String(-db), area.getRight() + 11, y - 7, 24, 14,
-                       juce::Justification::centredLeft);
+        g.drawText(juce::String(std::abs(db)), area.getRight() + 11, y - 7, 24, 14,
+                   juce::Justification::centredLeft);
     }
 }
 bool MixerStrip::hitTest(int x, int y) {

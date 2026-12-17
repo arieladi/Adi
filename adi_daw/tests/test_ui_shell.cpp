@@ -3584,6 +3584,47 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
 }
 // The sends (ADR-0203 d3) on Live's default set: one per return on every track's controls, Live's
 // value boxes on the row under volume and pan, and its knobs under "Sends" in the Mixer View.
+// With In/Out, Sends and Track Delay hidden, only the 19 px title precedes the volume section.
+void mixerMeterNumbers(MixerStrip &strip) {
+    const auto original = strip.getBounds();
+    const auto matches = [&](int height, std::initializer_list<int> numbers) {
+        strip.setSize(MixerPanel::kStripWidth, 19 + height);
+        juce::Image painted(juce::Image::ARGB, strip.getWidth(), strip.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics actual(painted);
+            strip.paint(actual);
+        }
+        // Read the tick positions from the strip itself, independent of the fader taper.
+        juce::Image expected(painted.createCopy());
+        juce::Graphics labels(expected);
+        labels.setColour(painted.getPixelAt(75, 20));
+        labels.fillRect(77, 19, 16, height);
+        labels.setColour(look::text);
+        labels.setFont(look::font(look::fontBody));
+        auto next = numbers.begin();
+        for (int y = 19; y < strip.getHeight(); ++y)
+            if (painted.getPixelAt(71, y) == look::text) {
+                if (next == numbers.end()) return false;
+                labels.drawText(juce::String(*next++), 77, y - 7, 24, 14, juce::Justification::centredLeft);
+            }
+        for (int y = 19; y < strip.getHeight(); ++y)
+            for (int x = 77; x < 93; ++x)
+                if (painted.getPixelAt(x, y) != expected.getPixelAt(x, y)) return false;
+        return next == numbers.end();
+    };
+    check(matches(61, {0, 24, 48}) && matches(71, {0, 24, 48}), "SC-648: shortest volume sections");
+    check(matches(89, {0, 12, 24, 36, 60}) && matches(107, {0, 12, 24, 36, 48}), "SC-648: 89 and 107 px");
+    check(matches(123, {0, 12, 24, 36, 48, 60}) && matches(125, {0, 6, 12, 18, 24, 36, 48, 60}),
+          "SC-648: default height and first 6 dB divisions");
+    for (int h : {143, 161})
+        check(matches(h, {0, 6, 12, 18, 24, 30, 36, 48, 60}), "SC-648: add 30");
+    for (int h : {179, 197})
+        check(matches(h, {6, 0, 6, 12, 18, 24, 30, 36, 42, 48, 60}), "SC-648: add 6 above zero and 42");
+    for (int h : {215, 650})
+        check(matches(h, {6, 0, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60}), "SC-648: every 6 dB");
+    strip.setBounds(original);
+}
+
 void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
     auto store = Store::createEmpty(dir / "sends.adi", err);
@@ -4097,6 +4138,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
               column->volume.getY() + MixerStrip::kFaderReach == 19 + 6 && mainStrip != nullptr && mainStrip->returnSwitches().size() == 2 &&
               !mainStrip->returnSwitches()[0]->isVisible(),
           "the Mixer View strips lose their Sends section, Main's Pre/Post switches with it");
+    if (column) mixerMeterNumbers(*column);
     render("adi-sends-hidden.png");
     // Live's cueing (manual 18.6; MX-08): Cue Switches turn the Solo buttons into Cue buttons; Main's
     // Cue Volume and Cue Out. Discrete value gestures on Cue Volume are undoable.
