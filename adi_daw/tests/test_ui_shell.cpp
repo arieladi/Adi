@@ -288,6 +288,8 @@ juce::Rectangle<int> maskRootText(AdiRootComponent &root, juce::Image &image) {
             const auto m = root.mixer.getBounds();
             g.fillRect(m.getRight() - 44, m.getY() + 3, 42, 17);
         }
+        if (root.devices.isVisible() && !root.devices.panels.empty())
+            g.fillRect(root.devices.getX() + 10, root.devices.getY() + 12, 18, root.devices.getHeight() - 24);
         int chainEnd = root.devices.getX();
         for (const auto &device : root.devices.panels) {
             const auto b = root.getLocalArea(device.get(), device->getLocalBounds());
@@ -10586,7 +10588,7 @@ void deviceDropInstructions(AppCommands &commands, const std::filesystem::path &
         root.frame();
         auto &strip = root.devices;
         return strip.panels.empty() && !strip.getLocalBounds().isEmpty() &&
-               strip.dropInstructionArea() == strip.getLocalBounds().withTrimmedLeft(10) &&
+               strip.dropInstructionArea() == strip.getLocalBounds().withTrimmedLeft(track > 0 ? 36 : 10) &&
                strip.dropInstruction() == instruction && renderedPixel(strip, {1, 1}) == look::panel;
     };
     check(showsInstruction(2, "Drop a MIDI Effect, Instrument or Sample Here"),
@@ -10596,6 +10598,32 @@ void deviceDropInstructions(AppCommands &commands, const std::filesystem::path &
     check(showsInstruction(4, "Drop Audio Effects Here"), "an empty audio track still points to audio effects");
     check(showsInstruction(0, "Select a Track to Add Devices"),
           "the empty Device View asks for a destination when there is no selected track");
+
+    // SC-296: the Arrangement sheet's 22-point tab reads upwards from the foot of the Device View.
+    auto &strip = root.devices;
+    const auto nameHeight = [&](std::int64_t owner) {
+        root.arrangement.geometry.selection.track = owner;
+        root.frame();
+        const auto rows = root.arrangement.geometry.rows(root.reader());
+        const auto colour = root.arrangement.colourFor(rows.find(owner));
+        const auto image = strip.createComponentSnapshot(strip.getLocalBounds());
+        const int middle = strip.getHeight() / 2;
+        check(image.getPixelAt(8, middle) == colour && image.getPixelAt(29, middle) == colour &&
+                  image.getPixelAt(7, middle) == look::panel && image.getPixelAt(30, middle) == look::panel,
+              "SC-296: the tab follows the selected track's colour and the sheet's width");
+        for (int y = 14; y < strip.getHeight() - 12; ++y)
+            for (int x = 10; x < 28; ++x)
+                if (image.getPixelAt(x, y) != colour && image.getPixelAt(x, y) != look::panel)
+                    return strip.getHeight() - y;
+        return 0;
+    };
+    check(nameHeight(2) > 18, "SC-296: the MIDI track's name is visible");
+    check(root.submitEdit("track.rename", {{"id", 4}, {"name", "I"}}, "Rename Track"), "a short audio track name");
+    const int shortName = nameHeight(4);
+    check(root.submitEdit("track.rename", {{"id", 4}, {"name", "Lead Vocals"}}, "Rename Track"), "a longer name");
+    const int longName = nameHeight(4);
+    check(shortName > 18 && shortName < 36 && longName > shortName + 25,
+          "SC-296: renaming the same track extends its name upwards");
 }
 void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     const auto path = dir / "Scale.mid";
@@ -10971,7 +10999,7 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     auto &devices = root.devices;
     check(devices.panels.empty() && devices.isInterestedInFileDrag({path}),
           "an empty MIDI Device View accepts a sample file");
-    const juce::Point<int> instrumentStartMark{3, devices.getHeight() / 2};
+    const juce::Point<int> instrumentStartMark{30, devices.getHeight() / 2};
     devices.fileDragEnter(files, 10, 10);
     check(renderedPixel(devices, instrumentStartMark) == look::dropTarget,
           "SC-38: hovering over the empty MIDI Device View marks the instrument's insertion point");

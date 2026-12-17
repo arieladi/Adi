@@ -3324,7 +3324,7 @@ void DeviceChainStrip::filesDropped(const juce::StringArray &files, int, int) {
     root.loadSampleAsInstrument(selectedTrack, media::pathFromUtf8(files[0].toStdString()));
 }
 std::optional<std::int64_t> DeviceChainStrip::dropBefore(int x) const {
-    const int at = x + scroll.getViewPositionX();
+    const int at = x - scroll.getX() + scroll.getViewPositionX();
     for (const auto &p : panels)
         if (at < p->getBounds().getCentreX())
             return p->id;
@@ -3883,7 +3883,7 @@ void DeviceChainStrip::frame(std::int64_t track) {
     frameOutputMeters();
 }
 juce::Rectangle<int> DeviceChainStrip::outputMeterBounds(std::size_t gap) const noexcept {
-    return {panels[gap + 1]->getX() - scroll.getViewPositionX() - 8, getHeight() / 2 - 12, 5, 24};
+    return {scroll.getX() + panels[gap + 1]->getX() - scroll.getViewPositionX() - 8, getHeight() / 2 - 12, 5, 24};
 }
 void DeviceChainStrip::releaseOutputMeters() {
     if (outputMeters_.empty())
@@ -3914,7 +3914,7 @@ void DeviceChainStrip::frameOutputMeters() {
         const auto *after = panels[gap + 1]->data;
         const auto previousLevels = meter.levels;
         const auto previousClipping = meter.clipping;
-        if (!getLocalBounds().intersects(bounds) || !before || !before->available || !after ||
+        if (!scroll.getBounds().intersects(bounds) || !before || !before->available || !after ||
             before->chain != after->chain) {
             meter = {};
         } else {
@@ -3963,10 +3963,10 @@ void DeviceChainStrip::frameOutputMeters() {
         broker->requestFrame();
 }
 void DeviceChainStrip::resized() {
-    scroll.setBounds(getLocalBounds());
+    // Arrangement sheet: a fixed 22 pt track tab at x=8, then 6 pt to the first device.
+    scroll.setBounds(getLocalBounds().withTrimmedLeft(selectedTrack > 0 ? 30 : 0));
     const int h = getHeight();
-    // Live's chain: devices 11 pt apart, a margin before the first.
-    int x = 10;
+    int x = selectedTrack > 0 ? 6 : 10;
     for (auto &p : panels) {
         const int width = p->widthFor(h);
         p->setBounds(x, 0, width, h);
@@ -3974,7 +3974,7 @@ void DeviceChainStrip::resized() {
     }
     end_ = x;
     addTab.setBounds(x + 2, 2, 28, 22);
-    content.setSize(std::max(x + (addTab.isVisible() ? 34 : 0), getWidth()), h);
+    content.setSize(std::max(x + (addTab.isVisible() ? 34 : 0), scroll.getWidth()), h);
 }
 const char *DeviceChainStrip::dropInstruction() const {
     const auto *track = root.reader().findTrack(selectedTrack);
@@ -3990,11 +3990,26 @@ const char *DeviceChainStrip::dropInstruction() const {
     return "Drop Audio Effects Here";
 }
 juce::Rectangle<int> DeviceChainStrip::dropInstructionArea() const noexcept {
-    const int from = std::max(0, end_ + (addTab.isVisible() ? 36 : 0) - scroll.getViewPositionX());
+    const int from = scroll.getX() + std::max(0, end_ + (addTab.isVisible() ? 36 : 0) - scroll.getViewPositionX());
     return {from, 0, std::max(0, getWidth() - from), getHeight()};
 }
 void DeviceChainStrip::paint(juce::Graphics &g) {
     g.fillAll(look::panel);
+    const auto rows = root.arrangement.geometry.rows(root.reader());
+    if (const auto row = rows.find(selectedTrack); row < rows.size() && getHeight() > 16) {
+        juce::Graphics::ScopedSaveState restore(g);
+        const auto tab = juce::Rectangle<int>(8, 8, 22, getHeight() - 16);
+        g.setColour(root.arrangement.colourFor(row));
+        g.fillRoundedRectangle(tab.toFloat(), 5.f);
+        const auto name = displayName(rows[row].track->name, rows[row].number());
+        g.setColour(look::ink);
+        g.setFont(look::font(11.5f, true));
+        g.addTransform(juce::AffineTransform::rotation(-juce::MathConstants<float>::halfPi)
+                           .translated(8.f, static_cast<float>(tab.getBottom() - 10)));
+        g.drawText(juce::String::fromUTF8(name.c_str()), 0, 0, std::max(0, tab.getHeight() - 20), 22,
+                   juce::Justification::centredLeft);
+    }
+    g.reduceClipRegion(scroll.getBounds());
     // Each gap shows the two channels leaving the device on its left.
     for (std::size_t gap = 0; gap + 1 < panels.size(); ++gap) {
         const auto bounds = outputMeterBounds(gap);
@@ -4015,7 +4030,7 @@ void DeviceChainStrip::paint(juce::Graphics &g) {
     // The chosen end: where a paste goes, marked as Live marks an insert point.
     if (endChosen()) {
         g.setColour(look::accent);
-        g.fillRect(std::max(0, end_ - scroll.getViewPositionX() - 7), 4, 2, std::max(0, getHeight() - 8));
+        g.fillRect(scroll.getX() + std::max(0, end_ - scroll.getViewPositionX() - 7), 4, 2, std::max(0, getHeight() - 8));
     }
 }
 void DeviceChainStrip::paintOverChildren(juce::Graphics &g) {
@@ -4029,7 +4044,7 @@ void DeviceChainStrip::paintOverChildren(juce::Graphics &g) {
                 insertX = device->getX() - 7;
                 break;
             }
-    const int x = std::clamp(insertX - scroll.getViewPositionX(), 0, std::max(0, getWidth() - 2));
+    const int x = scroll.getX() + std::clamp(insertX - scroll.getViewPositionX(), 0, std::max(0, scroll.getWidth() - 2));
     g.setColour(look::dropTarget);
     g.fillRect(x, 4, 2, std::max(0, getHeight() - 8));
 }
