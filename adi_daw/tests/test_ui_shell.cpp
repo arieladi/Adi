@@ -6731,13 +6731,15 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     root.arrangement.geometry.selection.track = 4;
     refresh();
     auto &browser = root.browser;
-    int instruments = -1, audioEffects = -1, pdDevices = -1, plugIns = -1;
+    int instruments = -1, audioEffects = -1, midiEffects = -1, pdDevices = -1, plugIns = -1;
     for (std::size_t i = 0; i < browser.sidebar().size(); ++i) {
         const auto &e = browser.sidebar()[i];
         if (e.name == "Instruments")
             instruments = static_cast<int>(i);
         if (e.name == "Audio Effects")
             audioEffects = static_cast<int>(i);
+        if (e.name == "MIDI Effects")
+            midiEffects = static_cast<int>(i);
         if (e.name == "Pd Devices")
             pdDevices = static_cast<int>(i);
         if (e.name == "Plug-Ins")
@@ -6861,6 +6863,36 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
 #endif
     root.arrangement.geometry.selection.track = 4;
     root.say({});
+    check(midiEffects == audioEffects + 1, "SC-294: MIDI Effects follows Audio Effects");
+    if (midiEffects >= 0) {
+        browser.choose(midiEffects);
+        check(browser.rows().size() == 11 && find("Arpeggiator") == 0 && find("Velocity") == 10 &&
+                  std::ranges::all_of(browser.rows(), [](const auto &row) {
+                      return row.device && row.device->category == "MIDI Effects" && row.device->available;
+                  }), "SC-294: eleven available native MIDI effects, by name");
+        root.arrangement.geometry.selection.track = 2;
+        rows::PluginRef synth;
+        synth.format = "clap";
+        synth.uid = "test.sc294";
+        synth.name = "Synth";
+        synth.subtype = "instrument";
+        check(document->insertPlugin(synth, 2, {}), "SC-294: an existing instrument");
+        refresh();
+        const int pitchRow = find("Pitch");
+        check(pitchRow >= 0 && browser.load(pitchRow) &&
+                  value(document->store(), "SELECT d.name FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                                           "WHERE c.track_id=2 ORDER BY d.ord,d.id LIMIT 1") == "Pitch",
+              "SC-294: double-click inserts Pitch ahead of the instrument");
+        refresh();
+        const auto published = document->parameterFeed().current();
+        const auto pitchData = std::ranges::find(*published, "org.adidaw.builtin.pitch", &DevicePanelData::uid);
+        check(pitchData != published->end() && pitchData->available && !pitchData->parameters().empty(),
+              "SC-294: the plain parameter panel receives Pitch controls");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "SC-294: undo both loads");
+        refresh();
+        root.arrangement.geometry.selection.track = 4;
+        root.say({});
+    }
     // Plug-Ins (DF-W9): outside the app nothing scans, and it says where they list.
     browser.choose(plugIns);
     check(root.error().find("list in the application") != std::string::npos && browser.rows().empty(),
@@ -11461,7 +11493,7 @@ void browserRoster(AppCommands &commands, const std::filesystem::path &dir) {
         return labels;
     };
     const juce::StringArray roster{"Collections", "Favorites", "", "Categories", "All", "Sounds", "Drums", "Instruments",
-                                   "Audio Effects", "Pd Devices", "Plug-Ins", "Samples", "Templates", "", "Places", "User Library",
+                                   "Audio Effects", "MIDI Effects", "Pd Devices", "Plug-Ins", "Samples", "Templates", "", "Places", "User Library",
                                    "Add Folder..."};
     check(names() == roster, "SC-127: the empty Browser has the ordered roster of built labels");
     const juce::Rectangle<int> first(4, 28, 113, 19);
@@ -11474,7 +11506,7 @@ void browserRoster(AppCommands &commands, const std::filesystem::path &dir) {
     const auto currentLabel = [&] {
         return browser.selected() < 0 ? juce::String{} : browser.sidebar()[static_cast<std::size_t>(browser.selected())].name;
     };
-    for (const auto *hidden : {"Current Project", "MIDI Effects", "Grooves", "AI"}) {
+    for (const auto *hidden : {"Current Project", "Grooves", "AI"}) {
         check(prefs.set("browser.lastLabel", "label:" + std::string(hidden), {}, error),
               "SC-127: an old hidden label can still be read from settings");
         browser.restoreLabel(prefs);

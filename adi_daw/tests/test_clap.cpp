@@ -1115,16 +1115,16 @@ void testHostedNoteOutput() {
             const auto* h = input->get(input, i);
             if (h->type != CLAP_EVENT_NOTE_ON && h->type != CLAP_EVENT_NOTE_OFF) continue;
             auto note = *reinterpret_cast<const clap_event_note_t*>(h);
-            if (note.key != 60) continue;
+            if (note.key != 60 && note.key != 65) continue;
             note.header.time += 7;
-            note.note_id = 47;
+            note.note_id = note.key == 60 ? 47 : 48;
             note.channel = 2;
             note.key += 12;
             if (Fake::self(plugin).notePreferred == CLAP_NOTE_DIALECT_MIDI) {
                 clap_event_midi_t midi{};
                 midi.header = {sizeof(midi), note.header.time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, 0};
                 midi.data[0] = 0x92;
-                midi.data[1] = 72;
+                midi.data[1] = static_cast<std::uint8_t>(note.key);
                 midi.data[2] = h->type == CLAP_EVENT_NOTE_ON ? 95 : 0;
                 block->out_events->try_push(block->out_events, &midi.header);
             } else block->out_events->try_push(block->out_events, &note.header);

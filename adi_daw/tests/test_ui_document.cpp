@@ -1740,6 +1740,13 @@ void dropDeviceOnNewTrack(const std::filesystem::path &dir) {
                   OpJournal(document->store()).headSeq() == beforeHead,
               "SC-84/61: one Undo removes the track and the device");
     }
+    {
+        std::string error;
+        auto document = ui::ProjectDocument::open(dir / "new-track-midi-effect.adi", true, device::withBuiltinDevices(), error);
+        const bool loaded = document && document->insertBuiltin("org.adidaw.builtin.chord", 0, {});
+        const auto *track = loaded ? document->view().current()->findTrack(document->sessionState().selection().track) : nullptr;
+        check(track && track->kind == "midi", "SC-294: dropping Chord below the tracks creates a MIDI track");
+    }
     const auto *builtin = findBuiltin("org.adidaw.builtin.auto-filter");
     if (builtin != nullptr && builtin->available) {
         std::string error;
@@ -2686,7 +2693,8 @@ void builtinDeviceControls(const std::filesystem::path &dir) {
     constexpr std::int64_t audioTrack = 4;
     for (const auto &builtin : builtinCatalog()) {
         const auto message = "SC-454: insert " + std::string(builtin.name);
-        check(document->insertBuiltin(std::string(builtin.uid), builtin.instrument ? 0 : audioTrack, {}), message.c_str());
+        const auto target = builtin.instrument ? 0 : builtin.category == "MIDI Effects" ? 2 : audioTrack;
+        check(document->insertBuiltin(std::string(builtin.uid), target, {}), message.c_str());
     }
     constexpr std::string_view eqUid = "org.adidaw.builtin.eq-eight";
     constexpr std::string_view shaperUid = "org.adidaw.builtin.adi-shaper";
