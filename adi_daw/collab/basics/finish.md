@@ -663,3 +663,10 @@ For win: `codex/mixer-basics` is ready at `1a0421081` with `origin/main` at `288
 Linux GCC Debug with ADI_WERROR passed the app build, 9,858 offscreen shell checks and 33 appearance checks. All six validators and Clang syntax checks with CI flags passed. Extra -Wshadow checks flagged only unchanged lines on main (four GCC test locals and two Clang lambda captures). MSVC was unavailable here.
 
 For win: `codex-work/small-basics` is ready at `46148b75d` from `288290196` for the MSVC /W4 /WX and shadowing check.
+
+## Mixer basics, mono outputs · Codex Pro builder 2 · 17 December 2026
+
+- SC-624 / SC-629 / SC-615 — `monitorDestinations`, `routingChooserMenus`, `hardwareMainOut`, `allocation`. Planned about 200 product additions. Final product +266/-142, tests +142/-3, reservation and specification +10/-1. Main and Cue share Output Config choices, retain disabled destinations in grey and send half the stereo sum only to the selected mono channel. The 1.31 reservation covers `cue.controls` and both operations under ADR-0291. Songs without the staged routing tables still read and write the original stereo indices.
+- ADR-0288 d9 — `outputModeFollowsTrackLifecycle` and `trackExternalOutput`. Planned 0, final 0. The refusal stays. `RealizedGraph::mixExternalOutputs` runs after monitoring and still calls `Graph::addOutputPair`. A track needs its own mono destination mapping and additive half-sum from its rendered node to one packed hardware channel.
+
+For win: `codex/mixer-basics` is ready for review at `9053cc884`. The final merge found `origin/main` at `288290196` already included. Schema validation, MSVC /W4 /WX with explicit shadowing checks and nine suites passed, including 9,894 UI shell checks. WSL timed out at startup, so GCC and Clang remain for CI.
