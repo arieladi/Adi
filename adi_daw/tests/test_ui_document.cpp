@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/audio/wav_file.hpp"
+#include "adi/audio/io_audit.hpp"
 #include "adi/automation_lanes.hpp"
 #include "adi/controller_lanes.hpp"
 #include "adi/digest.hpp"
@@ -1236,6 +1237,65 @@ void playbackProblemProjection() {
     const auto empty = ui::projectPlaybackProblems({});
     check(empty.reasons.empty() && empty.clipIds.empty() && empty.deviceIds.empty(),
           "SC-151: clearing engine warnings clears all lists and markers");
+}
+
+// SC-674: each check reads the file as another process would, before the call returns.
+void interruptedStartup(const std::filesystem::path &dir) {
+    const auto file = dir / "loading-project.json";
+    ui::LoadingGuard guard(file);
+    check(guard.beginStartup().empty(), "SC-674: no notice on the first launch");
+    std::vector<std::string> trace;
+    guard.log = [&](const std::string &line) { trace.push_back(line); };
+    const auto interrupted = [&](const char *step, const char *detail, const char *action) {
+        const auto saved = ui::LoadingGuard::read(file);
+        return saved && saved->project.empty() && saved->step == step && saved->detail == detail &&
+               saved->notice().find(detail) != std::string::npos && saved->notice().find(action) != std::string::npos;
+    };
+    check(interrupted("settings", "", "Settings"), "SC-674: recover an interrupted settings read");
+    guard.step("audio", "ASIO / Studio USB");
+    check(interrupted("audio", "ASIO / Studio USB", "Settings > Audio"), "SC-674: recover the driver and output");
+    guard.step("scan");
+    guard.step("midi", {}, true);
+    guard.progress("Stage Keys");
+    check(interrupted("midi", "Stage Keys", "Tempo & MIDI"), "SC-674: recover the MIDI port");
+    guard.step("scan", {}, true);
+    guard.progress("VST3 Echo");
+    check(interrupted("scan", "VST3 Echo", "Alt"), "SC-674: recover the file being scanned");
+    guard.step("song", "Blue.adi");
+    guard.arm(dir / "Blue.adi");
+    check(interrupted("song", "Blue.adi", "backup"), "SC-674: recover the song without holding off its plug-ins");
+    guard.loading("clap", "echo", "Echo");
+    const auto plugin = ui::LoadingGuard::read(file);
+    check(plugin && plugin->step == "plugin" && plugin->uid == "echo" &&
+              plugin->notice().find("Echo") != std::string::npos && plugin->notice().find("Blue.adi") != std::string::npos,
+          "SC-674: the plug-in load identifies its step as well as its song");
+    ui::LoadingGuard next(file);
+    check(plugin && next.beginStartup() == plugin->notice(), "SC-674: the next launch names the interruption");
+    next.step("song", "Other.adi");
+    next.arm(dir / "Other.adi");
+    next.disarm();
+    next.started();
+    const auto pending = ui::LoadingGuard::read(file);
+    check(pending && pending->notice().empty() && ui::LoadingGuard::names(*pending, dir / "Blue.adi"),
+          "SC-674: opening a different song keeps SC-320 recovery without repeating the startup notice");
+    guard.ended();
+    guard.disarm();
+    check(interrupted("song", "Blue.adi", "backup"), "SC-674: between plug-in calls the song is still opening");
+    {
+        audio::CallbackScope callback;
+        check(!ui::LoadingGuard::read(file), "SC-674: the audio callback cannot read the marker");
+        guard.progress("not on the audio thread");
+    }
+    check(interrupted("song", "Blue.adi", "backup"), "SC-674: the callback cannot replace the marker");
+    guard.started();
+    check(!std::filesystem::exists(file) && guard.beginStartup().empty(),
+          "SC-674: a completed launch leaves no warning even if the app later stops");
+    guard.started(true);
+    check(!std::filesystem::exists(file), "SC-674: a clean cancellation leaves no interrupted launch");
+    check(trace == std::vector<std::string>{"End settings", "Begin audio ASIO / Studio USB", "End audio",
+              "Begin scan", "Begin midi", "midi Stage Keys", "End midi", "scan VST3 Echo", "End scan",
+              "Begin song Blue.adi", "Begin plugin Echo", "End plugin Echo", "End song", "Started"},
+          "SC-674: the trace brackets each startup step once, including the overlapping scan and MIDI ports");
 }
 
 // SC-320 (ADR-0258 d16): a plug-in that brought ADI down as the project loaded leaves the marker naming it;
@@ -11037,6 +11097,7 @@ int main(int argc, char **argv) {
     unusableFormatSaid(temp.path());
     refusedBeginOwnership(temp.path());
     playbackProblemProjection();
+    interruptedStartup(temp.path());
     heldOffAfterACrash(temp.path());
     rememberedRouteStartsANewInstance(temp.path());
     importWithChoices(temp.path());

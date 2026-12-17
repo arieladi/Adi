@@ -32812,14 +32812,16 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     hardware.output = true;
     auto ports = withMidiPortSwitch(settings::Value::object(), hardware.id, "track", true, hardware.name);
     std::atomic<std::uint32_t> noteOn{0}, noteOff{0};
+    std::string openingPort;
     MidiPortHost host([&] { return ports; }, {hardware}, {}, {}, [&](const auto&) {
+        check(openingPort == hardware.name, "SC-674: the MIDI port is named before the connection starts");
         return MidiPortHost::OutputConnection{
             [&](std::uint32_t word) {
                 if (((word >> 20) & 0x0f) == 9) noteOn.store(word, std::memory_order_release);
                 if (((word >> 20) & 0x0f) == 8) noteOff.store(word, std::memory_order_release);
                 return true;
             }, [] { return true; }};
-    });
+    }, [&](const std::string &name) { openingPort = name; });
     host.setOutputFeed(&hardwareFeed);
     check(host.ports().front().open, "SC-404: the output Track switch opens the fake hardware port");
     {
@@ -44084,10 +44086,13 @@ void firstRunAudioInput(const std::filesystem::path &dir) {
         manager.addAudioDeviceType(std::move(preferred));
         manager.addAudioDeviceType(std::move(backup));
         const auto setup = audioStartupSetup(fresh);
-        check(openAudioDevice(manager, setup, fresh, false).isEmpty() && manager.getCurrentAudioDeviceType() == "Working driver" &&
+        std::string opening;
+        const auto observe = [&](const std::string &devices) { opening = devices; };
+        check(openAudioDevice(manager, setup, fresh, false, observe).isEmpty() && manager.getCurrentAudioDeviceType() == "Working driver" &&
                   manager.getAudioDeviceSetup().outputDeviceName == "Speakers" && first->inputAttempts == 0 &&
                   second->inputAttempts == 0 && manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
               "first launch finds an output on another driver without attempting either microphone");
+        check(opening == "Working driver / Speakers", "SC-674: a fallback names the driver and actual system output");
         first->outs.add("Line out");
         manager.closeAudioDevice();
         manager.setCurrentAudioDeviceType("Preferred driver", true);
@@ -44576,6 +44581,10 @@ void diagnosticLogFollowsPrivacy(const std::filesystem::path &dir) {
         check(settings.set("privacy.diagnosticLog", true, {}, why) && run.refresh(settings),
               "the Privacy setting starts this run's diagnostic log immediately");
         run.write("Opened project", "log-song.adi");
+        {
+            audio::CallbackScope callback;
+            run.write("Startup", "Audio callback");
+        }
         check(!root.command(AppCommands::DeleteTrack) && root.error() == "Select a track to delete.",
               "a refusing command puts a notice in the Status Bar");
         run.write("Alert", "Alert line one\nAlert line two");
@@ -44609,6 +44618,7 @@ void diagnosticLogFollowsPrivacy(const std::filesystem::path &dir) {
               "the readable log has the version, opened file and shown messages");
         check(text.find("Before opt-in") == std::string::npos && text.find("While paused") == std::string::npos,
               "diagnostics omit every message while the setting was off");
+        check(text.find("Audio callback") == std::string::npos, "SC-674: the audio callback cannot write diagnostics");
     }
     {
         DiagnosticLog nextRun(data, "next-version");
