@@ -446,6 +446,22 @@ public:
                            std::uint64_t serial, const std::function<bool()>& publishGuard,
                            const std::function<bool()>& sourceCurrent);
     void cancelExternalTempo(std::uint64_t serial) noexcept;
+    /// Owner only. Live 12's Phase Nudge Down and Up (SC-358): while a nudge is held the song plays
+    /// slower or faster from `tick` (Live 12 measured about -25 % and +24 %); the saved tempo rows stay as
+    /// they are. `direction` -1 or 1 starts or changes a nudge, 0 ends it at `tick`, where the tempo in
+    /// force before the nudge resumes. The performed time stays until forgetNudges, so the song is shifted
+    /// in phase as the nudge meant. False leaves the clock as it was, error() says why.
+    static constexpr double kNudgeDownRate = 0.75, kNudgeUpRate = 1.24;
+    bool nudgeTempo(const Store&, int direction, std::int64_t tick);
+    /// Owner only. Whether the clock holds nudged time (a nudge held or done since forgetNudges).
+    [[nodiscard]] bool nudged() const noexcept { return nudgeBase_.has_value(); }
+    /// Owner only. The session plays by the clock it had before the nudges again, primed at `tick`. Call it
+    /// where the position is set anew (a locate, a stop): a nudge is a moment of a performance, not of the
+    /// song, so playing the place again must not repeat it.
+    bool forgetNudges(const Store&, std::int64_t tick);
+    /// Owner only. The musical tick heard at a timeline sample on the clock now playing, nudges included;
+    /// none before anything is published.
+    [[nodiscard]] std::optional<std::int64_t> playbackTickAt(std::int64_t sample) const noexcept;
     /// Tests only, owner only: the external tempo candidate the worker holds for the owner, its serial and
     /// whether it is primed and ready to publish; none once it is published, cancelled or retired.
     struct ExternalTempoCandidateForTest {
@@ -839,6 +855,9 @@ private:
     std::uint16_t storedLaunchChannels_ = 0;
     std::int32_t storedLaunchBlockFrames_ = 0;
     std::vector<rows::TempoEvent> performedTempo_; // owner-only performance history
+    // Owner only: the external tempo in force before the first nudge since forgetNudges (none: the saved
+    // tempo), and while a nudge is held, the one to resume when it ends.
+    std::optional<std::optional<double>> nudgeBase_, nudgeResume_;
     std::vector<rows::TimeSignature> performedSignatures_;
     std::shared_ptr<const PreparedSceneLaunch> preparedScene_;
     std::uint64_t preparedSceneToken_ = 0;

@@ -3562,7 +3562,51 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     check(submitter.nextUndo() && submitter.nextUndo()->label == R"(Change "Song Tempo")",
           "SC-530: releasing a Control Bar tempo drag names Song Tempo in Undo");
 
-    BarItem *const unavailable[] = {&bar.link, &bar.nudgeDown, &bar.nudgeUp, &bar.quantize,
+    // SC-358: Live's Phase Nudge Down and Up act for as long as they are held, and only during playback.
+    std::vector<std::pair<int, std::int64_t>> nudges;
+    root.nudgePlayback = [&nudges](int direction, std::int64_t tick) {
+        nudges.emplace_back(direction, tick);
+        return true;
+    };
+    const auto hold = [](BarItem &item) {
+        item.mouseDown(pressAt(item, item.getLocalBounds().getCentre().toFloat(), juce::ModifierKeys::leftButtonModifier));
+    };
+    const auto letGo = [](BarItem &item) { item.mouseUp(pressAt(item, item.getLocalBounds().getCentre().toFloat())); };
+    hold(bar.nudgeUp);
+    letGo(bar.nudgeUp);
+    check(bar.nudgeDown.isEnabled() && bar.nudgeUp.isEnabled() && nudges.empty(),
+          "SC-358: the nudge buttons are available, and a press while stopped does nothing");
+    {
+        engine::Transport driver;
+        mailbox.setSampleRate(48000);
+        check(mailbox.post(TransportMailbox::Command::Locate, 0) && mailbox.post(TransportMailbox::Command::Play),
+              "playback starts for the nudges");
+        mailbox.drain(driver);
+        driver.advance(24000);
+        mailbox.publish(driver);
+        root.frame();
+        const auto heard = root.timelineTick();
+        hold(bar.nudgeUp);
+        hold(bar.nudgeDown);
+        letGo(bar.nudgeDown);
+        letGo(bar.nudgeUp);
+        const std::vector<std::pair<int, std::int64_t>> held{{1, heard}, {-1, heard}, {1, heard}, {0, heard}};
+        check(heard > 0 && nudges == held, "SC-358: Up held, then Down over it, then each let go: the session plays faster, "
+                              "slower, faster again and then at its tempo, from the heard beat");
+        std::vector<std::int64_t> forgotten;
+        std::int64_t nudgedTick = 5 * q;
+        root.playbackTickAt = [nudgedTick](std::int64_t) -> std::optional<std::int64_t> { return nudgedTick; };
+        root.forgetNudges = [&forgotten](std::int64_t tick) { forgotten.push_back(tick); };
+        check(root.timelineTick() == 5 * q && root.locate(2 * q) && forgotten == std::vector<std::int64_t>{2 * q},
+              "SC-358: the play position follows the session's nudged clock, and a locate forgets the nudges");
+        root.nudgePlayback = {};
+        root.playbackTickAt = {};
+        root.forgetNudges = {};
+        check(mailbox.post(TransportMailbox::Command::Stop), "playback stops after the nudges");
+        mailbox.drain(driver);
+        root.frame();
+    }
+    BarItem *const unavailable[] = {&bar.link, &bar.quantize,
                                     &bar.sessionRecord,
                                     &bar.key, &bar.midi};
     for (auto *item : unavailable)

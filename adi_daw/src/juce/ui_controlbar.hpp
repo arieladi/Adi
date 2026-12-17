@@ -49,6 +49,8 @@ class BarItem : public juce::Button {
     bool focusRing() const noexcept { return ring_; }
     std::function<void()> onFocus;
     std::function<void()> onDropdown;
+    // A press (true) and its release (false) on the button, for the controls that act while held.
+    std::function<void(bool held)> onHold;
     juce::String text;
     Glyph glyph;
     bool boxed, dropdown;
@@ -178,6 +180,8 @@ class TransportBar final : public juce::Component {
     std::optional<CpuLoad> cpuLoad_;
     int shownCpuPercent_ = -1;
     bool audioEngineOn_ = false;
+    bool nudgeDownHeld_ = false, nudgeUpHeld_ = false;
+    int heldNudge_ = 0; // the Phase Nudge in force: -1 Down, 1 Up, 0 none
     void refreshCpuMeter();
     void setCpuOverload(bool);
     juce::PopupMenu cpuMenu();

@@ -740,6 +740,12 @@ class AdiRootComponent final : public juce::Component,
     // project open.
     std::function<bool(bool)> applyDelayCompensation; // false: refused, and the reason said
     std::function<void(bool)> applyChaseMidiNotes;    // SC-232: the session follows Options > Chase MIDI Notes
+    // SC-358: Live's Phase Nudge, the session's side. nudgePlayback starts (-1 slower, 1 faster) or ends (0) a
+    // nudge at a tick; playbackTickAt reads the tick heard at a sample on the session's clock while it holds
+    // nudged time (none otherwise); forgetNudges returns the clock to the saved tempo at a tick.
+    std::function<bool(int direction, std::int64_t tick)> nudgePlayback;
+    std::function<std::optional<std::int64_t>(std::int64_t sample)> playbackTickAt;
+    std::function<void(std::int64_t tick)> forgetNudges;
     // The current audio device's granted physical output channels, read on the message thread.
     // Empty when no device is running, and Cue Out offers the default 1/2.
     std::function<std::optional<engine::OutputChannelMap>()> physicalOutputChannels;
@@ -1191,6 +1197,9 @@ class AdiRootComponent final : public juce::Component,
     // tempo follows the taps. A run is one undo step ("Tap Tempo"): each tap replaces the run's step
     // while it is still the latest.
     bool tapTempo(std::int64_t nowMs);
+    // Live's Phase Nudge Down and Up (manual 9.1.3): while one is held (direction -1 or 1) the song plays
+    // slower or faster; 0 ends it. Only while playing; the tempo stays as it is.
+    bool nudgeTempo(int direction);
     // Live's Arrangement Position fields (manual 6.1): "Adjusting the Arrangement Position fields
     // automatically moves the insert marker". A position typed, bar.beat.sixteenth in the project's
     // meters, puts the insert marker and the playhead there; up and down step a bar from the play

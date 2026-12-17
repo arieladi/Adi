@@ -12,6 +12,7 @@
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -99,6 +100,66 @@ void preservesLateFirstTempo() {
     check(project.recorder->last.timelineSample == 128000 && project.recorder->last.bpm == 140,
           "the tempo change is heard at the original 90 BPM bar boundary");
 }
+// SC-358: Live 12's Phase Nudge. While held the song plays faster (Up) or slower (Down) than its tempo;
+// on release the tempo resumes and the song stays ahead or behind by what the nudge took. The saved
+// tempo is not touched, and a place played again after a locate is not nudged again.
+void phaseNudge() {
+    Project project;
+    auto& db = project.store->db();
+    db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0)");
+    const auto original = digestProject(*project.store).text;
+    Session session;
+    constexpr double rate = 48000;
+    constexpr auto width = Precision::Float32;
+    load(project, session, {2,rate,256});
+    (void)render(project, session, rate, width, 1);
+    session.transport().locate(0);
+    check(!session.nudged() && session.nudgeTempo(*project.store, 1, 0) && session.nudged(),
+          "Phase Nudge Up starts at the play position");
+    (void)render(project, session, rate, width, 12000);
+    check(std::abs(project.recorder->last.bpm - 120 * Session::kNudgeUpRate) < 1e-9,
+          "while Nudge Up is held the song plays at 24 % over its tempo");
+    const auto released = session.playbackTickAt(session.transport().position());
+    check(released && std::llabs(*released - q * 62 / 100) <= 1,
+          "a quarter second of Nudge Up at 120 BPM plays 0.62 beats, not 0.5");
+    check(released && session.nudgeTempo(*project.store, 0, *released), "releasing Nudge Up resumes the tempo");
+    project.recorder->count = 0;
+    (void)render(project, session, rate, width, 24000);
+    std::printf("Nudge: released at tick %lld, note on %lld\n", static_cast<long long>(released.value_or(0)),
+                static_cast<long long>(project.recorder->heard[0].sample));
+    // The note at 1.25 beats now sounds 0.63 beats (15120 samples) after the release, not 0.75 beats.
+    check(project.recorder->count >= 1 && std::llabs(project.recorder->heard[0].sample - 15120) <= 2 &&
+          project.recorder->last.bpm == 120,
+          "after the release the song plays at its tempo, ahead by what the nudge took");
+    check(digestProject(*project.store).text == original &&
+          project.store->db().execAndGet("SELECT count(*) FROM ops").getInt() == 0,
+          "a nudge changes no saved row and writes no journal entry");
+    check(session.forgetNudges(*project.store, 0) && !session.nudged(), "a locate forgets the nudges");
+    session.transport().locate(0);
+    project.recorder->count = 0;
+    (void)render(project, session, rate, width, 36000);
+    // The locate first ends the note still sounding; the note then starts again at its own time.
+    const auto events = project.recorder->heard.begin();
+    const auto noteOn = std::find_if(events, events + static_cast<std::ptrdiff_t>(project.recorder->count),
+                                     [](const Heard& heard) { return heard.type == EventType::NoteOn; });
+    check(noteOn != events + static_cast<std::ptrdiff_t>(project.recorder->count) && noteOn->sample == 30000,
+          "played again from the start, the note sounds at its own time: the nudge is not repeated");
+    check(session.nudgeTempo(*project.store, -1, *session.playbackTickAt(session.transport().position())),
+          "Phase Nudge Down starts while playing");
+    (void)render(project, session, rate, width, 256);
+    check(std::abs(project.recorder->last.bpm - 120 * Session::kNudgeDownRate) < 1e-9,
+          "while Nudge Down is held the song plays at 25 % under its tempo");
+    check(session.nudgeTempo(*project.store, 1, *session.playbackTickAt(session.transport().position())),
+          "pressing Nudge Up while Nudge Down is held changes the nudge");
+    (void)render(project, session, rate, width, 256);
+    check(std::abs(project.recorder->last.bpm - 120 * Session::kNudgeUpRate) < 1e-9,
+          "the changed nudge starts from the song's tempo, not from the nudged one");
+    check(session.nudgeTempo(*project.store, 0, *session.playbackTickAt(session.transport().position())),
+          "releasing the nudge");
+    (void)render(project, session, rate, width, 256);
+    check(project.recorder->last.bpm == 120 && session.nudgeTempo(*project.store, 0, 0),
+          "the tempo resumes, and a release with no nudge held does nothing");
+}
 void coherent() {
     for(double rate:{44100.,48000.})for(auto width:{Precision::Float32,Precision::Float64}){
         Project project,reference;reference.store->db().exec("DELETE FROM tempo_map;INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,60,0)");const auto original=digestProject(*project.store).text;const auto changes=sqlite3_total_changes(project.store->db().getHandle());
@@ -130,4 +191,4 @@ void frozen() {
     const auto original=digestProject(*project.store).text;Session candidate;SessionSpec external;external.externalTempoBpm=60;check(!candidate.load(*project.store,project.loader(),external) && candidate.error().find("unfreeze")!=std::string::npos && digestProject(*project.store).text==original,"external tempo refuses existing absolute-time frozen material without silently changing its timing or source");
 }
 }
-int main(){try{coherent();preservesLateFirstTempo();refusal();frozen();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{phaseNudge();coherent();preservesLateFirstTempo();refusal();frozen();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

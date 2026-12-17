@@ -2558,6 +2558,10 @@ void AdiRootComponent::refreshHistoryControls() {
     present(transport.redo, true);
 }
 std::int64_t AdiRootComponent::timelineTick() const noexcept {
+    // After a Phase Nudge the session's clock is ahead of or behind the saved tempo (SC-358).
+    if (playbackTickAt)
+        if (const auto tick = playbackTickAt(position_))
+            return *tick;
     const auto *tempo = reader_->tempo();
     const double rate = sampleRate_ > 0 ? sampleRate_ : reader_->sampleRate();
     return tempo && rate > 0 ? tempo->secondsToTicks(static_cast<double>(position_) / rate) : 0;
@@ -2568,6 +2572,9 @@ bool AdiRootComponent::locate(std::int64_t tick, bool fromInsertMarker) {
     const double rate = mailbox_.sampleRate() > 0 ? mailbox_.sampleRate() : current->sampleRate;
     if (!current->tempo || !mailbox_.hasRoom())
         return false;
+    // A nudge belongs to the moment it was played: a place located to plays by the saved tempo (SC-358).
+    if (forgetNudges)
+        forgetNudges(tick);
     const auto command = fromInsertMarker ? TransportMailbox::Command::LocateMarker : TransportMailbox::Command::Locate;
     const bool posted = mailbox_.post(command, static_cast<std::int64_t>(current->tempo->ticksToSeconds(tick) * rate));
     return posted;
@@ -2612,10 +2619,7 @@ bool AdiRootComponent::playOrStopFrom(std::int64_t tick) {
 }
 double AdiRootComponent::bpm() const noexcept {
     const auto *tempo = reader_->tempo();
-    const double rate = sampleRate_ > 0 ? sampleRate_ : reader_->sampleRate();
-    return tempo ? tempo->bpmAt(
-                       tempo->secondsToTicks(rate > 0 ? static_cast<double>(position_) / rate : 0))
-                 : 120.;
+    return tempo ? tempo->bpmAt(timelineTick()) : 120.;
 }
 int AdiRootComponent::shownPanelWidth(const PanelGeometry &panel) const noexcept {
     const int width = state_.panels.occupied(panel);
@@ -7312,6 +7316,15 @@ bool AdiRootComponent::setMeterAtPlay(const std::string &text) {
     if (!surely && edit.ops.size() == 1 && edit.ops.front().payload.at("pos").get<std::int64_t>() == 0)
         return submitStartEdit(std::move(edit.ops), setMeterAt(current->meters, at, text, true).ops);
     return submitEdits(std::move(edit.ops));
+}
+bool AdiRootComponent::nudgeTempo(int direction) {
+    // A press while stopped does nothing (manual 9.1.3: it speeds up or slows down playback); a release
+    // always ends what is held.
+    if (direction != 0 && !playing())
+        return false;
+    if (!nudgePlayback)
+        return direction == 0 || fail("Phase Nudge needs the audio engine.");
+    return nudgePlayback(direction, timelineTick());
 }
 bool AdiRootComponent::tapTempo(std::int64_t nowMs) {
     const auto bpm = tap_.tap(nowMs);

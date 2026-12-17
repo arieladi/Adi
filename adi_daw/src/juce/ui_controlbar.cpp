@@ -348,10 +348,13 @@ void BarItem::clicked(const juce::ModifierKeys &modifiers) {
 }
 void BarItem::mouseDown(const juce::MouseEvent &event) {
     dropdownPress_ = onDropdown && (event.mods.isPopupMenu() || event.x >= getWidth() - 10);
-    if (dropdownPress_)
+    if (dropdownPress_) {
         onDropdown();
-    else
-        juce::Button::mouseDown(event);
+        return;
+    }
+    juce::Button::mouseDown(event);
+    if (onHold && isEnabled())
+        onHold(true);
 }
 void BarItem::mouseUp(const juce::MouseEvent &event) {
     if (dropdownPress_) {
@@ -359,6 +362,8 @@ void BarItem::mouseUp(const juce::MouseEvent &event) {
         return;
     }
     juce::Button::mouseUp(event);
+    if (onHold)
+        onHold(false);
 }
 void BarItem::paintButton(juce::Graphics &g, bool over, bool down) {
     auto r = getLocalBounds().toFloat();
@@ -618,8 +623,10 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         {&tap, "Tap Tempo", "Click once every beat: the tempo follows your clicking."},
         {&tempo, "Tempo", "The tempo at the play location, from 20 to 999 BPM. Drag anywhere to adjust whole BPM. "
                           "Scroll or use Up and Down to adjust whole BPM or hundredths. Click to type."},
-        {&nudgeDown, "Nudge Down", "Unavailable until playback supports temporary tempo changes.", false},
-        {&nudgeUp, "Nudge Up", "Unavailable until playback supports temporary tempo changes.", false},
+        {&nudgeDown, "Nudge Down", "While held during playback, the song plays slower, to fall back into step with "
+                                   "another source. The tempo stays as it is."},
+        {&nudgeUp, "Nudge Up", "While held during playback, the song plays faster, to catch up with another "
+                               "source. The tempo stays as it is."},
         {&signature, "Time Signature", "Drag, scroll or use Up and Down to adjust the numerator or denominator "
                                        "at the play location. Click to type a signature such as 3/4."},
         {&metronome, "Metronome", "O toggles the metronome. Its menu sets the click, Count-In, Metronome level and Cue Volume."},
@@ -712,6 +719,15 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
             root_.setTempoAtPlay(text.toStdString());
         return text;
     };
+    // Live's Phase Nudge (manual 9.1.3, SC-358): the song plays slower or faster for as long as a button is
+    // held. The later press of the two wins while both are held.
+    for (const int direction : {-1, 1})
+        (direction < 0 ? nudgeDown : nudgeUp).onHold = [this, direction](bool held) {
+            (direction < 0 ? nudgeDownHeld_ : nudgeUpHeld_) = held;
+            const int wanted = held ? direction : nudgeUpHeld_ ? 1 : nudgeDownHeld_ ? -1 : 0;
+            if (wanted != heldNudge_)
+                heldNudge_ = root_.nudgeTempo(wanted) ? wanted : 0;
+        };
     // On the press, so each tap is timed when it lands.
     tap.setTriggeredOnMouseDown(true);
     tap.onClick = [this] { root_.tapTempo(root_.input.ms()); };

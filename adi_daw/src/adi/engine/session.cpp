@@ -3377,6 +3377,38 @@ void Session::cancelExternalTempo(std::uint64_t serial) noexcept {
     if (liveTempoPrime_->current->serial == serial) liveTempoPrime_->cancel();
 }
 
+bool Session::nudgeTempo(const Store& store, int direction, std::int64_t tick) {
+    if (direction == 0) {
+        if (!nudgeResume_) return true;
+        if (!setExternalTempoAt(store, *nudgeResume_, tick)) return false;
+        nudgeResume_.reset();
+        return true;
+    }
+    // A held nudge changed for the other one still starts from the tempo the song had.
+    const auto resume = nudgeResume_ ? *nudgeResume_ : spec_.externalTempoBpm;
+    const double base = resume ? *resume : TempoMap::fromRows(model_.tempo).bpmAt(tick);
+    const double bpm = std::clamp(base * (direction < 0 ? kNudgeDownRate : kNudgeUpRate), 20.0, 999.0);
+    const auto before = nudgeBase_ ? *nudgeBase_ : spec_.externalTempoBpm;
+    if (!setExternalTempoAt(store, bpm, tick)) return false;
+    nudgeBase_ = before;
+    nudgeResume_ = resume;
+    return true;
+}
+
+bool Session::forgetNudges(const Store& store, std::int64_t tick) {
+    if (!nudgeBase_) return true;
+    if (!setExternalTempo(store, *nudgeBase_, {}, tick)) return false;
+    nudgeBase_.reset();
+    nudgeResume_.reset();
+    return true;
+}
+
+std::optional<std::int64_t> Session::playbackTickAt(std::int64_t sample) const noexcept {
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (!timing || timing->sampleRate <= 0) return std::nullopt;
+    return timing->tempo.secondsToTicks(static_cast<double>(sample) / timing->sampleRate);
+}
+
 bool Session::applyPerformedTempoAt(const Store& store, std::optional<double> bpm, std::int64_t tick,
                                     const std::function<bool()>& publishGuard) {
     if (!loaded_ || !spec_.performanceState || tick < 0 ||

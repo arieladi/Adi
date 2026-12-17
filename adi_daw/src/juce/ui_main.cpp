@@ -3019,6 +3019,25 @@ class AdiApplication final : public juce::JUCEApplication,
                 document_->setChaseMidiNotes(on);
         };
         document_->setChaseMidiNotes(commands_->chaseMidiNotes());
+        // Live's Phase Nudge (SC-358): the session plays slower or faster while a button is held, and its
+        // clock stays ahead or behind until the next locate.
+        root->nudgePlayback = [this](int direction, std::int64_t tick) {
+            if (!document_)
+                return false;
+            const bool ok = document_->session().nudgeTempo(document_->store(), direction, tick);
+            if (!ok && root_)
+                root_->say("Phase Nudge: " + document_->session().error());
+            return ok;
+        };
+        root->playbackTickAt = [this](std::int64_t sample) -> std::optional<std::int64_t> {
+            if (!document_ || !document_->session().nudged())
+                return std::nullopt;
+            return document_->session().playbackTickAt(sample);
+        };
+        root->forgetNudges = [this](std::int64_t tick) {
+            if (document_ && !document_->session().forgetNudges(document_->store(), tick) && root_)
+                root_->say("Phase Nudge: " + document_->session().error());
+        };
         root->overrideLane = [this](std::int64_t lane) {
             const bool ok = document_->overrideAutomationLane(lane);
             if (!ok && root_)
