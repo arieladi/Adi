@@ -651,3 +651,15 @@ For win: `codex/export-formats` is ready at `562507fb2edbe23e2bba176fdb50d631704
 The mono choices need a ruling. `docs/format/SPEC.md` defines `cue.controls.first` as an even stereo pair. `src/adi/cue_settings.cpp` enforces that for both `first` and `main_first`. To remember 1/2, 1 and 2 separately, the saved controls and the `cue.setOutput` and `mixer.setMainOutput` operations need a channel and a mono/stereo distinction, with existing values remaining stereo. No chooser or Ext. Out changes.
 
 For win: `codex/mixer-basics` is ready at `1a0421081` with `origin/main` at `288290196` merged, excluding the pending mono routing decision. MSVC /W4 /WX and explicit /we4456 through /we4459 passed. All nine suites passed, including 9,843 UI shell checks.
+
+## Small basics · Codex Work builder · 17 December 2026
+
+| Row | Test | Planned additions (product / tests) | Final product | Final tests | Result |
+|---|---|---:|---:|---:|---|
+| SC-472 | `projectOpenStageLabels` (temporary offscreen probe) | 0 / 0 | 0 | 0 | Already on main at `288290196`. All three project-open labels rendered with three plain dots. No commit. |
+| SC-164 | `projectFileDrop` in `audioDrop` and `colorCabTile` | ~20 / ~25 | +24/−6 | +27/−0 | 11 failures before `b7096ff8e`. Six drop locations now hand one .adi file to the existing Open callback. The separate JUCE peer probe passed 3/3. |
+| SC-364 | `locators` | ~20 / ~15 | +24/−21 | +11/−2 and 9 PNGs | 15 failures before `46148b75d`. All 111 locator checks passed. Only the 28 pixels of the Next arrow changed in each reference. |
+
+Linux GCC Debug with ADI_WERROR passed the app build, 9,858 offscreen shell checks and 33 appearance checks. All six validators and Clang syntax checks with CI flags passed. Extra -Wshadow checks flagged only unchanged lines on main (four GCC test locals and two Clang lambda captures). MSVC was unavailable here.
+
+For win: `codex-work/small-basics` is ready at `46148b75d` from `288290196` for the MSVC /W4 /WX and shadowing check.
