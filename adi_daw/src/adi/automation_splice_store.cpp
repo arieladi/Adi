@@ -141,6 +141,8 @@ namespace {
 struct SpliceWork {
     std::optional<double> simplification;
     bool knot = false;
+    // The native time the envelope ends at: no knot after it is kept (SC-552).
+    std::optional<std::int64_t> endsAt;
 };
 } // namespace
 
@@ -247,6 +249,16 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
     require(splice.ok, splice.error.c_str());
     if (splice.knots.empty())
         return;
+    if (work.endsAt) {
+        // The moved tail has no following segment to guard. Keep both sides of an authored step.
+        while (splice.knots.size() > 1 &&
+               (splice.knots.back().knot.point.time > *work.endsAt ||
+                (splice.knots.back().knot.point.time == *work.endsAt &&
+                 splice.knots.back().pointOrigin.part == SplicePart::Guard)))
+            splice.knots.pop_back();
+        splice.knots.back().knot.slice.reset();
+        splice.knots.back().rangeOrigin.reset();
+    }
     for (const auto &knot : original.knots)
         require(inLane(knot.point.value), "original automation value is outside lane bounds");
     for (const auto &knot : splice.knots)
@@ -374,21 +386,22 @@ PreparedEnvelopeSplice prepareEnvelopeSplice(Store &store, std::int64_t laneId, 
                                              std::int64_t end,
                                              std::span<const NativeSpliceKnot> replacement,
                                              double rate, std::size_t budget, std::string_view label,
-                                             std::optional<Payload> selection) {
+                                             std::optional<Payload> selection,
+                                             std::optional<std::int64_t> endsAt) {
     return prepareSplice(store, laneId, begin, end, replacement, rate, budget, label,
-                         std::move(selection), {});
+                         std::move(selection), {std::nullopt, false, endsAt});
 }
 
 PreparedEnvelopeSplice prepareSimplifyEnvelope(Store &store, std::int64_t laneId, std::int64_t begin,
                                                 std::int64_t end, double rate, double maxValueError,
                                                 std::optional<Payload> selection) {
     return prepareSplice(store, laneId, begin, end, {}, rate, kSplicePointBudget, "Simplify Envelope",
-                         std::move(selection), {maxValueError, false});
+                         std::move(selection), {maxValueError, false, std::nullopt});
 }
 
 PreparedEnvelopeSplice prepareEnvelopeKnot(Store &store, std::int64_t laneId, std::int64_t at, double rate,
                                            std::string_view label, std::optional<Payload> selection) {
     return prepareSplice(store, laneId, at, at, {}, rate, kSplicePointBudget, label, std::move(selection),
-                         {std::nullopt, true});
+                         {std::nullopt, true, std::nullopt});
 }
 } // namespace adi::automation

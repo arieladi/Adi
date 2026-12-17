@@ -275,6 +275,8 @@ class TrackHeaderList final : public juce::Component,
     // what the Status Bar says.
     bool foldPressed_ = false;
     bool laneButtonPressed_ = false;
+    // The automation choosers' Show Automated Parameters Only: they list only what has automation.
+    bool showAutomatedOnly_ = false;
     Drop drop_;
 };
 // What a screen reader finds for one clip on screen (UI-ARCHITECTURE §6). The
