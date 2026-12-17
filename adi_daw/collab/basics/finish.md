@@ -713,3 +713,11 @@ For win: `codex/control-bar-titles` is ready at `3eaa72ffd` from `dfc55048a`. Al
 GCC Debug with ADI_WERROR built the app. All 9,863 offscreen UI shell checks, 33 appearance checks and six validators passed. Clang 19 syntax checks passed with CI flags. Extra -Wshadow checks found two existing captures in ui_shell.cpp and ui_devices.cpp, unchanged from main. MSVC was unavailable here.
 
 For win: `codex-work/small-basics-3` is ready at `d028e1416` from `dfc55048a` for the full Windows and Clang check.
+
+## SC-331 · Separate plug-in outputs · Codex Pro · 17 December 2026
+
+- 1 · Engine stopped at the saved-route check. No VST3/CLAP delivery, export, Freeze or route-removal tests were added or run.
+- 2 · In-memory SQLite probes against the repository DDL. `test_current_track_inputs` failed on absent storage in 1.24, `test_staged_existing_taps` passed and `test_staged_separate_plugin_outputs` failed on the 1.31 tap constraint. Audio From needs a source device instance and output identifier (VST3 audio output bus index or CLAP output port ID) alongside the source track, exclusive with the three ordinary taps. Preserve the choice in routing edits and Undo, and clear it on device or receiver deletion.
+- 3 · Choosers unchanged. `adi_ui_shell_tests` passed on the unchanged base with MSVC Release and ADI_WERROR on an isolated desktop.
+
+For win: `codex/plugin-outputs` is blocked on the saved routing format at `dfc55048a` (unchanged origin/main base). No feature commit is ready.
