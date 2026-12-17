@@ -117,7 +117,7 @@ struct WindowState {
     // Live's Track Options (manual 18.7): the Track Delay field, hidden until shown; the track
     // controls' (the D selector, the Arrangement Track Controls submenu) and the Mixer View's own
     // (the Mixer Controls submenu and the Mixer View Control's menu), apart as In/Out and Sends are.
-    bool trackOptions = false, mixerTrackOptions = false;
+    bool trackOptions = false, mixerTrackOptions = false, performanceImpact = false;
     // Auto-zoom, as Bitwig 6 does it (Shift+Z): the selected track or automation lane at the zoom
     // size, which resizing the zoomed one sets. Off until switched on. A state saved before it, with
     // Bitwig 5's Use Large Track Height in its place, loads with Auto-zoom off.

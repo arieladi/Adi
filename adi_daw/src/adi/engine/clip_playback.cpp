@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/clip_playback.hpp"
+#include "adi/engine/late_blocks.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/timeline_clips.hpp"
 #include "adi/engine/snapshot.hpp"
@@ -1191,7 +1192,10 @@ public:
                 }
             }
             if(page) clip->release(page);
-            if(missing) clip->underruns.fetch_add(missing,std::memory_order_relaxed);
+            if (missing) {
+                clip->underruns.fetch_add(missing,std::memory_order_relaxed);
+                if (BlockWork::current) BlockWork::current->disk = true;
+            }
         }
         if(sum) for(std::int32_t c=0;c<io.channels;++c) for(std::int32_t i=0;i<io.frames;++i)
             out[c][io.blockOffset+i]=static_cast<float>(at(c,i));
@@ -1975,7 +1979,10 @@ public:
         reader_.page = nullptr;
         reader_.number = -1;
         clip_.releaseAdmission();
-        if (missing_) clip_.underruns.fetch_add(missing_,std::memory_order_relaxed);
+        if (missing_) {
+            clip_.underruns.fetch_add(missing_,std::memory_order_relaxed);
+            if (BlockWork::current) BlockWork::current->disk = true;
+        }
         missing_ = 0;
     }
 
