@@ -24886,8 +24886,24 @@ void foldedBuiltinCardLook(AppCommands &commands, const std::filesystem::path &d
             utility.records[0].playing = static_cast<double>(choice) / 3.;
             const bool stereo = labels[choice] == "Stereo" || labels[choice] == "Swap";
             check(profile && profile->enabled && profile->enabled("width-or-mid-side", utility, selection) == stereo &&
-                  profile->enabled("5", utility, selection) == stereo && profile->enabled("8", utility, selection),
-                  "SC-607: Width and Mid/Side follow the Channel label across menu orders");
+                  profile->enabled("5", utility, selection) == stereo && profile->enabled("7", utility, selection) == stereo &&
+                  profile->enabled("8", utility, selection) == stereo && profile->enabled("9", utility, selection) &&
+                  profile->enabled("1", utility, selection) == (labels[choice] != "Right") &&
+                  profile->enabled("2", utility, selection) == (labels[choice] != "Left"),
+                  "SC-607: grey Width, Mid/Side, Mono, Bass Mono and unused phase by label, keeping frequency live");
+            if (!stereo) {
+                utility.records[1].playing = 1.;
+                utility.records[2].playing = .5;
+                check(profile && profile->resolve("width-or-mid-side", utility, selection) == "6" &&
+                          profile->sliderText("width-or-mid-side", utility, selection) == "0" &&
+                          !profile->enabled("6", utility, selection), "SC-607: disabled Mid/Side keeps showing 0");
+                utility.records[1].playing = 0.;
+                utility.records[2].playing = 0.;
+                utility.records[3].playing = 1.;
+                check(profile && profile->enabled("9", utility, selection),
+                      "SC-607: frequency remains available with Mono stored on in a single-input mode");
+                utility.records[3].playing = 0.;
+            }
         }
     }
     check(profile && profile->sliderText && profile->sliderText("12", utility, selection) == "50R" &&

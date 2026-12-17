@@ -32,6 +32,7 @@
 #include "adi/library/index.hpp"
 #include "adi/sample_defaults.hpp"
 #include "juce/builtin_samples.hpp"
+#include "juce/builtin_values.hpp"
 #include "juce/mix_function_host.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -3026,6 +3027,23 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
                     throw std::runtime_error("The preset contains an unsupported or empty state stream.");
                 if (!recordedStates.contains(role))
                     addState(role, std::move(old->second));
+            }
+        }
+        // device.setParam follows loadState. Convert the preset's explicit Channel as well,
+        // before moving the state bytes. A first registration is still pending in this batch.
+        if (presetValue.device.format == "internal" && presetValue.device.uid == "org.adidaw.builtin.utility") {
+            if (auto channel = presetValue.parameters.find("3"); channel != presetValue.parameters.end()) {
+                bool fromLegacy = true;
+                if (const auto state = presetValue.state.find("state"); state != presetValue.state.end()) {
+                    const auto *data = reinterpret_cast<const std::uint8_t *>(state->second.data());
+                    fromLegacy = Payload::from_cbor(data, data + state->second.size()).value("parameterVersion", 1) == 1;
+                }
+                SQLite::Statement ref(store_->db(), "SELECT 1 FROM plugin_refs WHERE format='internal' "
+                                                    "AND uid='org.adidaw.builtin.utility' AND shell_id IS NULL "
+                                                    "AND version IN ('','1')");
+                const bool toLegacy = ref.executeStep();
+                if (fromLegacy != toLegacy)
+                    channel->second = device::builtin_values::convertUtilityChannel(channel->second, toLegacy);
             }
         }
         for (auto &[role, bytes] : presetValue.state)

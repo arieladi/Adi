@@ -2877,6 +2877,19 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
         const auto *instance = panel ? document.session().instanceFor(panel->id) : nullptr;
         return instance && instance->loaded() ? instance->getParam(utilityGain).normalized : -1.;
     };
+    // The source is an existing v1 song. The destination registers its first Utility on load.
+    source->store().db().exec("INSERT INTO plugin_refs(id, format, uid, version, name, subtype) "
+                              "VALUES(91, 'internal', 'org.adidaw.builtin.utility', '1', 'Utility', 'effect')");
+    const auto stereoAt = [&](ui::ProjectDocument &document, double position) {
+        const auto panel = panelOn(document, audioTrack);
+        const auto *runtime = panel ? document.session().instanceFor(panel->id) : nullptr;
+        if (!runtime) return false;
+        SQLite::Statement query(document.store().db(),
+            "SELECT normalized_value FROM plugin_params WHERE device_id=? AND param_id='3'");
+        query.bind(1, panel->id);
+        return query.executeStep() && std::abs(query.getColumn(0).getDouble() - position) < 1.e-6 &&
+               std::abs(runtime->getParam("3").normalized - position) < 1.e-6 && runtime->paramText("3", position) == "Stereo";
+    };
     // Save the Utility's default twice from the source: once into the song's folder, once into the library.
     const bool inserted = source->insertBuiltin(utilityUid, audioTrack, {});
     const auto saveAt = [&](double gain, const std::filesystem::path &root) {
@@ -2897,6 +2910,7 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     const auto insertedGain = [&] {
         const bool ok = song->insertBuiltin(utilityUid, audioTrack, {});
         const double gain = gainOf(*song);
+        check(ok && stereoAt(*song, 1./3), "SC-607: an old default preset recalls Stereo in a new song");
         const bool undone = ok && song->ops().undo().ok && song->synchronise();
         return undone ? gain : -1.;
     };
@@ -2907,6 +2921,38 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     std::filesystem::remove_all(folder / "Defaults");
     song->devicePresetLibrary = [library] { return library; };
     check(std::abs(insertedGain() - libraryGain) < 1e-7, "SC-668: without it the User Library's default applies again");
+
+    const auto saved = preset::readDefault(library, {"internal", utilityUid, {}});
+    check(saved && song->loadDevicePreset(*saved, audioTrack, {}) && stereoAt(*song, 1./3),
+          "SC-607: the explicit v1 preset converts both state and subsequent parameter writes");
+    song.reset();
+    song = ui::ProjectDocument::open(folder / "song.adi", false, loader, error);
+    check(song && stereoAt(*song, 1./3), "SC-607: Stereo survives a reopen after preset conversion");
+    if (!song) return;
+    const auto newer = panelOn(*song, audioTrack);
+    const auto older = panelOn(*source, audioTrack);
+    std::filesystem::path file;
+    if (newer) {
+        song->setParameterDemand(song.get(), {newer->id});
+        song->tick(0);
+    }
+    const auto refreshed = panelOn(*song, audioTrack);
+    const bool swapped = refreshed && older && song->saveDevicePreset(*refreshed, library, "New Stereo", file) &&
+                         source->hotSwapPreset(*older, preset::read(file)) == older->id;
+    source->tick(0);
+    check(swapped && stereoAt(*source, 1.), "SC-607: Hot-Swap converts v2 Stereo back to v1");
+    for (auto *document : {source.get(), song.get()}) {
+        const bool legacy = document == source.get();
+        const auto path = document->store().path();
+        const auto target = dir / (legacy ? "from-v1.adi" : "from-v2.adi");
+        auto copy = ui::ProjectDocument::open(target, true, loader, error, nullptr, path);
+        check(copy && copy->insertBuiltin(utilityUid, 5, {}) &&
+              copy->store().db().execAndGet("SELECT version FROM plugin_refs WHERE uid='org.adidaw.builtin.utility'").getInt()
+                  == (legacy ? 1 : 2) &&
+              copy->store().db().execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.builtin.utility' "
+                                           "AND key='parameter_version'").getInt() == (legacy ? 0 : 1),
+              "SC-607: templates reuse the reference order and marker for later Utilities");
+    }
 }
 
 void deviceDefaultPresets(const std::filesystem::path &dir) {
@@ -2989,9 +3035,13 @@ void deviceDefaultPresets(const std::filesystem::path &dir) {
             choice.device = {"internal", utilityUid, {}};
             choice.name = "Explicit Utility Preset";
             choice.parameters.emplace(utilityGain, explicitGain);
+            choice.parameters.emplace("3", 1.); // parameter-only, predates parameterVersion
             const auto explicitDevice = target->loadDevicePreset(choice, audioTrack, {});
             check(explicitDevice != 0 && hasGain(*target, explicitDevice, explicitGain),
                   "SC-299: loading an explicit Utility preset applies its gain over the saved default");
+            const auto *loadedUtility = target->session().instanceFor(explicitDevice);
+            check(loadedUtility && std::abs(loadedUtility->getParam("3").normalized - 1./3) < 1.e-6,
+                  "SC-607: a parameter-only preset without a version means v1");
         }
     }
 

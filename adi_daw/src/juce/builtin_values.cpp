@@ -9,6 +9,14 @@
 
 namespace adi::device::builtin_values {
 
+double convertUtilityChannel(double position, bool toLegacy) noexcept {
+    // v1 Left, Right, Swap, Stereo. v2 Left, Stereo, Right, Swap.
+    constexpr int toV2[]{0, 2, 3, 1}, toV1[]{0, 3, 1, 2};
+    if (!(position >= 0 && position <= 1)) return position; // leave invalid preset input for validation
+    const auto mode = static_cast<int>(std::round(position * 3));
+    return (toLegacy ? toV1[mode] : toV2[mode]) / 3.;
+}
+
 double natural(const PdParamDecl& declaration, double normalized) noexcept {
     normalized = std::clamp(normalized, 0.0, 1.0);
     double value = declaration.min + (declaration.max - declaration.min) * normalized;
