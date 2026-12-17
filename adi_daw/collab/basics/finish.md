@@ -689,3 +689,16 @@ For win: `codex-work/small-basics-2` is ready at `81f177955` from `288290196` fo
 - SC-386 — `lateBlockInfo`. Planned ~26 product additions, final product +28/-4, tests +30/-1. A missed playback read flashes Disk beside CPU even with CPU warnings off. The [Live 12 manual §39.3](https://www.ableton.com/en/live-manual/12/computer-audio-resources-and-strategies/#the-overload-indicator) gives no duration, so each miss renews ADI’s 150 ms activity interval. MIDI In occupies the measured gap between Key and MIDI.
 
 For win: `codex/ext-out-mono` is ready for review at `f603de798` after `codex/mixer-basics` (`9053cc884`). Both regressions failed first. MSVC /W4 /WX, explicit shadowing checks and nine suites passed, including 9,900 UI shell checks. GCC and Clang remain for CI.
+
+## Mixer review and Control Bar titles · Codex Pro builder 2 · 17 December 2026
+
+- SC-624 / SC-629 — `routingChooserMenus`, `sendKnobs` (`612b1394f`). Cue now accepts two disjoint configured destinations that the song can store and keeps its saved mode across a frame. Nine checks failed first.
+- SC-615 — `hardwareMainOut` (`05aa41694`). A right-only Reference now reaches the one open output at 0.5 with default Main 1/2. Both precisions failed first.
+- SC-635 — `returnFollowsDevice` (`b83631969`). An automatic return name follows its first device through rename, removal and Undo. A user name stays put. Three checks failed first.
+- SC-592 — `controlBarAdjustments`, `armAndRecord`, `lateBlockInfo` and the shell’s transport glyph and SC-433 tooltip checks (`3eaa72ffd`). Ported the twelve titles and checks from `d2b3c8f90`. Both phase nudges remain unavailable and the late-block causes are unchanged. Sixteen checks failed first.
+
+MSVC /W4 /WX builds and explicit /we4456 through /we4459 checks passed. GCC and Clang remain for CI.
+
+For win: `codex/mixer-basics` is ready at `b83631969`. All seven suites passed, including 9,910 shell checks.
+For win: `codex/ext-out-mono` includes the fixed mixer branch at merge `b6c2a4dd2`. All 14 suites passed, including 9,916 shell checks.
+For win: `codex/control-bar-titles` is ready at `3eaa72ffd` from `dfc55048a`. All 9,903 shell checks passed. No SC-358 changes.
