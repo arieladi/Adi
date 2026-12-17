@@ -810,7 +810,7 @@ std::string plainly(const std::string& name, audio::DecodeProblem problem) {
 }
 } // namespace
 MediaResult prepareImport(Store& store, const fs::path& path, std::int64_t id, std::int64_t time, OpRequest& request,
-                          audio::DecodeCache* cache,std::stop_token stop,bool headerOnly) {
+                          audio::DecodeCache* cache,std::stop_token stop,bool headerOnly,const HashResult* privateHash) {
     if(audio::onAudioThread)return {};
     request = {};
     const auto name = pathUtf8(path.filename());
@@ -819,7 +819,7 @@ MediaResult prepareImport(Store& store, const fs::path& path, std::int64_t id, s
         // still requires a writable Store.
         const auto source = path.is_absolute() ? path : projectFolder(store) / path;
         if(stop.stop_requested())throw std::runtime_error("media import cancelled");
-        const auto hash = blake3File(source,stop);
+        const auto hash = privateHash ? *privateHash : blake3File(source,stop);
         if (!hash)
             return {false, stop.stop_requested() ? std::string("Cancelled.") : plainly(name, audio::DecodeProblem::Unreadable)};
         Payload row = Payload::object(); for (const auto* key : columns) row[key] = nullptr;
@@ -831,7 +831,7 @@ MediaResult prepareImport(Store& store, const fs::path& path, std::int64_t id, s
             return {false, pathUtf8(source.filename()) + " has " + std::to_string(info->channels) +
                                " channels: ADI plays mono and stereo files. Split it into mono or stereo files to "
                                "import it."};
-        const auto verified=blake3File(source,stop);
+        const auto verified = privateHash ? *privateHash : blake3File(source,stop);
         if(stop.stop_requested())throw std::runtime_error("media import cancelled");
         if (!verified || hash.hex!=verified.hex) return {false,"\u201c" + name + "\u201d changed while it was read: drop it again."};
         SQLite::Statement existing(store.db(), "SELECT id FROM media_files WHERE hash_blake3=?"); existing.bind(1, hash.hex);

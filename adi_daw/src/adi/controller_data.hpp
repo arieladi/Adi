@@ -6,14 +6,17 @@
 #include <string>
 #include <vector>
 namespace adi::controllers {
-// Runtime and op address for the per-channel 'pitchbend' ACTL stream.
-// Standard CC numbers retain their ordinary 0..127 addresses.
+// Per-channel ACTL addresses follow MIDI mapping numbers after the 128 CCs.
+inline constexpr std::uint16_t kChannelPressure = 128;
 inline constexpr std::uint16_t kPitchBend = 129;
 constexpr bool validCc(std::int64_t controller) noexcept {
     return controller >= 0 && controller < 128;
 }
 constexpr bool validController(std::int64_t controller) noexcept {
-    return validCc(controller) || controller == kPitchBend;
+    return validCc(controller) || controller == kChannelPressure || controller == kPitchBend;
+}
+constexpr const char *streamKind(std::int64_t controller) noexcept {
+    return controller == kPitchBend ? "pitchbend" : controller == kChannelPressure ? "aftertouch" : "cc";
 }
 // Normalized lane values put the center at .5 on both sides of the
 // asymmetric 14-bit MIDI wire range.

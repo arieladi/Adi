@@ -186,7 +186,8 @@ bool noteExpressionOut(const Event& in, const ExpressionCaps& caps, MpeOut& out)
             }
             out.value = in.value;
             out.word = static_cast<std::uint16_t>(std::lround(in.value * 127.0));
-            out.paramId = caps.controllerParam[in.channel][in.paramId];
+            out.paramId = in.paramId == kCtrlAfterTouch ? caps.pressureParam[in.channel]
+                                                        : caps.controllerParam[in.channel][in.paramId];
             return true;
         }
         case EventType::ParamValue:
@@ -397,7 +398,7 @@ void MpeRouter::route(const Event* events, std::int32_t n, std::int32_t segmentS
                     MpeOut wheel;
                     if (noteExpressionOut(mapped, caps_, wheel))
                         out.push(wheel);
-                } else if (channel < 16 && event.paramId < 128 && std::isfinite(event.value) &&
+                } else if (channel < 16 && event.paramId <= kCtrlAfterTouch && std::isfinite(event.value) &&
                            event.value >= 0 && event.value <= 1)
                     control(channel, static_cast<std::uint16_t>(event.paramId), event.value,
                             event.frame, event.noteId, out, true);

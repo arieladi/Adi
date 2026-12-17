@@ -672,6 +672,41 @@ int noteEditorItem(int id, const NoteEditor &notes) {
         return 0;
     }
 }
+// ED-04 is per clip. Only the Note Editor's MIDI crop is defined so far (DF-E38).
+struct ArrangementCrop {
+    std::int64_t clip = 0;
+    std::optional<std::pair<std::int64_t, std::int64_t>> range;
+};
+ArrangementCrop arrangementCrop(AdiRootComponent &root) {
+    const auto &lanes = root.arrangement;
+    const auto &sel = lanes.geometry.selection;
+    if (!lanes.isVisible() || lanes.canvas.hasAutomationSelection() || root.editStore().readOnly() ||
+        !sel.pickedClips.empty() || !sel.picked.empty() || (sel.toTrack && sel.toTrack != sel.track))
+        return {};
+    const auto snapshot = root.current();
+    const auto *track = snapshot ? snapshot->findTrack(sel.track) : nullptr;
+    if (!track || !isMidiTrack(*track) || !lanes.geometry.shown(sel.track))
+        return {};
+    ArrangementCrop result;
+    const auto [start, end] = std::minmax(sel.start, sel.end);
+    for (const auto &clip : track->clips) {
+        if (sel.clip) {
+            if (clip->id == sel.clip && !clip->audio)
+                return {clip->id, std::nullopt};
+            continue;
+        }
+        const auto from = std::max(start, clip->posTicks);
+        const auto to = std::min(end, clip->posTicks + clip->lengthTicks);
+        if (to <= from)
+            continue;
+        // A repeated pass cannot be mapped to a single linear source interval.
+        if (result.clip || clip->audio || (clip->loopEnabled && clip->loopLengthTicks &&
+            clip->contentOffsetTicks + (to - clip->posTicks) > clip->loopStartTicks + *clip->loopLengthTicks))
+            return {};
+        result = {clip->id, std::pair{from, to}};
+    }
+    return result;
+}
 } // namespace
 void AppCommands::getAllCommands(juce::Array<juce::CommandID> &ids) {
     for (int id = PlayStop; id <= LastId; ++id)
@@ -1308,7 +1343,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     // The Note Editor's own (manual 10.5.2, 10.5.8, 10.7.1): Invert Selection on Ctrl/Cmd+Shift+A,
     // Quantize on Ctrl/Cmd+U and its settings on Ctrl/Cmd+Shift+U, Crop Clip on Ctrl/Cmd+Shift+J.
-    // The editor supplies the note context below. Quantize can also use a selected Arrangement clip.
+    // The editor supplies the note context below. Quantize and Crop also work in the Arrangement.
     case InvertSelection:
         info.addDefaultKeypress('a', cmd | shift);
         info.setActive(false);
@@ -1328,7 +1363,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     }
     case CropClip:
         info.addDefaultKeypress('j', cmd | shift);
-        info.setActive(false);
+        info.setActive(active_ && arrangementCrop(*active_).clip != 0);
         break;
     case FitToTimeRange: // manual 10.5.5: the editor's, in the Edit menu too
         info.addDefaultKeypress('j', cmd | alt);
@@ -4703,7 +4738,7 @@ bool AdiRootComponent::insertTrack(bool midi, std::optional<std::int64_t> after)
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     // Its own colour in the same step (ADR-0211 d2): the others keep theirs.
-    colourNewTrack(current->tracks, edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
+    colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     edit.ops.front().selBefore = session_.advisory();
     const auto result = submitter_.submit(std::move(edit.ops));
     if (!result)
@@ -4763,7 +4798,7 @@ bool AdiRootComponent::insertReturnTrack(std::int64_t group) {
         return fail(std::move(edit.refusal));
     const auto id = edit.select;
     edit.ops.front().selBefore = session_.advisory();
-    colourNewTrack(current->tracks, edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); }); // ADR-0211 d2
+    colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); }); // ADR-0211 d2
     // The tracks' sends to it, fully down, in the same step, so a first drag is heard (walk-A A10).
     const std::string stepLabel = edit.ops.front().label;
     for (auto &send : newReturnSends(*current, id, group, stepLabel.c_str()))
@@ -5392,7 +5427,7 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
     // A new group's own colour in the same step (ADR-0211 d2); ungrouping creates none.
-    colourNewTrack(current->tracks, edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
+    colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     edit.ops.front().selBefore = session_.advisory();
     const auto result = submitter_.submit(std::move(edit.ops));
     if (!result)
@@ -6601,7 +6636,7 @@ bool AdiRootComponent::insertAutomationKnot(std::int64_t track, const Automation
         return heldValue ? addAutomationPoint(track, target, tick, *heldValue) : fail("That segment is gone.");
     }
     auto edit = automation::prepareEnvelopeKnot(submitter_.store(), envelope.lane->id, tick, editRate(),
-                                                "Add Automation Point", session_.advisory());
+                                                "Add Breakpoint", session_.advisory());
     if (!edit.ok)
         return fail(std::move(edit.error));
     return edited(submitter_.submit(std::move(edit.requests)));
@@ -6637,7 +6672,7 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
         return fail("This envelope uses absolute time.");
     const std::uint8_t curve = stepped || target.stepped ? 0 : 1;
     const auto valueAt = [&](double value) { return writtenAutomationValue(target, value); };
-    constexpr const char *label = "Draw Automation";
+    constexpr const char *label = "Draw Envelope";
     if (env.lane) {
         // A mouse click at a close zoom can span less than one rendered
         // sample. Give the stroke at least one sample before splicing.
@@ -7334,7 +7369,7 @@ bool AdiRootComponent::setTempoChange(std::int64_t pos, const std::string &text)
     const auto bpm = parseTempo(text);
     if (!bpm) return fail("Type a tempo from 20 to 999 BPM, such as 128 or 97.50.");
     if (pos < 0) return fail("A tempo change cannot precede the start of the song.");
-    constexpr auto *label = "Change Tempo";
+    constexpr auto *label = R"(Change "Song Tempo")";
     CommitOptions options;
     std::vector<OpRequest> ops;
     auto &store = submitter_.store();
@@ -7634,8 +7669,26 @@ bool AdiRootComponent::command(int id) {
         toggleClipViewFull();
         return true;
     }
+    if (id == AppCommands::CropClip) {
+        const auto target = arrangementCrop(*this);
+        if (!target.clip)
+            return false;
+        const auto read = engine::readClipDetails(editStore(), target.clip);
+        if (!read.clip)
+            return fail(read.error);
+        const auto &clip = *read.clip;
+        const auto window = ClipWindow::of(clip);
+        const auto from = target.range ? window.toSource(target.range->first)
+                                       : clip.loopEnabled ? clip.loopStartTicks : clip.startMarkerTicks;
+        const auto to = target.range ? window.toSource(target.range->second)
+                                     : clip.loopEnabled ? clip.loopStartTicks + loopLengthOf(clip) : endMarkerOf(clip);
+        auto edit = cropNotes(clip, from, to, target.range || clip.loopEnabled);
+        if (!edit.refusal.empty())
+            return fail(std::move(edit.refusal));
+        return submitEdits(withOverlaps(clip, std::move(edit)).ops);
+    }
     // The editor's own Edit commands outside it: nothing to act on.
-    if ((id >= AppCommands::InvertSelection && id <= AppCommands::CropClip) || id == AppCommands::FitToTimeRange)
+    if ((id >= AppCommands::InvertSelection && id < AppCommands::CropClip) || id == AppCommands::FitToTimeRange)
         return false;
     // The application's own: files and Settings.
     // In a window of its own, the Mix View is the application's to open and close (its floating
@@ -8103,6 +8156,8 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::SelectAll:
         if (!arrangement.selectAll())
             return false;
+        if (arrangement.geometry.selection.start == arrangement.geometry.selection.end)
+            return true; // A marker alone leaves the current Status Bar message intact.
         break;
     case AppCommands::SoloSelected:
         // With Cue Switches, S cues the track as its Cue button does (MX-08); complete on its own.

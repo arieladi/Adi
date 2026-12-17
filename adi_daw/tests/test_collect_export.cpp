@@ -20,6 +20,12 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 namespace {
 using namespace adi;
 namespace fs = std::filesystem;
@@ -634,10 +640,250 @@ void documentRollbackWarning() {
     check(sqlite3_create_function_v2(db.getHandle(),"replace_and_abort",1,SQLITE_UTF8,nullptr,nullptr,nullptr,nullptr,nullptr)==SQLITE_OK,
           "remove document SQL replacement fixture");
 }
+#if !defined(_WIN32)
+struct InodeReuseAbort {
+    fs::path folder, target;
+    bool reused = false;
+    static void run(sqlite3_context* sql, int argc, sqlite3_value** argv) noexcept {
+        auto& self = *static_cast<InodeReuseAbort*>(sqlite3_user_data(sql));
+        try {
+            if (argc != 1 || sqlite3_value_type(argv[0]) != SQLITE_TEXT)
+                throw std::runtime_error("missing collected path");
+            self.target = self.folder / media::pathFromUtf8(reinterpret_cast<const char*>(sqlite3_value_text(argv[0])));
+            struct stat before{};
+            if (::lstat(self.target.c_str(), &before) != 0) throw std::runtime_error("stat collected target");
+            std::error_code ec;
+            fs::remove(self.target, ec);
+            const auto dir = self.target.parent_path();
+            std::vector<fs::path> probes;
+            fs::path matched;
+            for (int i = 0; i < 64; ++i) {
+                const auto probe = dir / (".inode-probe-" + std::to_string(i));
+                write(probe, "different file reusing inode");
+                struct stat st{};
+                if (::lstat(probe.c_str(), &st) == 0 && st.st_dev == before.st_dev && st.st_ino == before.st_ino) {
+                    matched = probe;
+                    break;
+                }
+                probes.push_back(probe);
+            }
+            if (!matched.empty()) fs::rename(matched, self.target, ec);
+            for (const auto& probe : probes) fs::remove(probe, ec);
+            struct stat after{};
+            self.reused = !matched.empty() && ::lstat(self.target.c_str(), &after) == 0 &&
+                          after.st_dev == before.st_dev && after.st_ino == before.st_ino;
+            sqlite3_result_error(sql, "intentional SQL abort after inode reuse", -1);
+        } catch (const std::exception& error) {
+            sqlite3_result_error(sql, error.what(), -1);
+        }
+    }
+};
+void inodeReuseDuringCollectRollback() {
+    bool exercised = false;
+    for (int attempt = 0; attempt < 50 && !exercised; ++attempt) {
+        Fixture f;
+        f.add("source.bin", "original owned bytes " + std::to_string(attempt), 10);
+        InodeReuseAbort abort;
+        abort.folder = f.temp.path();
+        auto& db = f.store->db();
+        if (sqlite3_create_function_v2(db.getHandle(), "reuse_and_abort", 1, SQLITE_UTF8, &abort,
+                                       &InodeReuseAbort::run, nullptr, nullptr, nullptr) != SQLITE_OK) {
+            check(false, "install inode-reuse SQL fixture");
+            return;
+        }
+        db.exec("CREATE TEMP TRIGGER reuse_before_rollback BEFORE UPDATE OF rel_path ON media_files "
+                "WHEN NEW.id=10 BEGIN SELECT reuse_and_abort(NEW.rel_path); END");
+        const auto result = f.store->collectAllAndSave();
+        db.exec("DROP TRIGGER reuse_before_rollback");
+        (void)sqlite3_create_function_v2(db.getHandle(), "reuse_and_abort", 1, SQLITE_UTF8, nullptr,
+                                         nullptr, nullptr, nullptr, nullptr);
+        if (!abort.reused) continue;
+        exercised = true;
+        check(!result.ok && !result.warning.empty(),
+              "collect rollback reports retained file when a recreated file reused the published inode");
+        check(fs::exists(abort.target) && read(abort.target) == "different file reusing inode",
+              "collect rollback preserves a different file recreated under the same inode");
+        bool leftoverRollback = false;
+        for (const auto& entry : fs::directory_iterator(abort.target.parent_path()))
+            if (media::pathUtf8(entry.path().filename()).starts_with(".adi-rollback-"))
+                leftoverRollback = true;
+        check(!leftoverRollback, "refused inode-reuse rollback leaves no sibling rollback directory behind");
+    }
+    if (!exercised)
+        std::printf("NOTE: this filesystem did not reuse the freed inode; DF-E121 collect inode test not exercised\n");
+}
+#endif
+fs::path swapSavedPath;
+bool swapWithSymlink = false;
+std::error_code swapAfterRenameHook(const fs::path& source, const fs::path& dest) {
+    std::error_code ec;
+    fs::rename(source, dest, ec);
+    if (ec) return ec;
+    fs::rename(dest, swapSavedPath, ec);
+    if (ec) return ec;
+    if (swapWithSymlink) {
+        fs::create_symlink(swapSavedPath, dest, ec);
+        return ec;
+    }
+    write(dest, "swapped replacement");
+    return {};
+}
+void swapAfterRenameIsRefused() {
+    {
+        Fixture f;
+        const auto staged = f.temp.path() / "swap-stage";
+        const auto target = f.temp.path() / "swap-target";
+        const auto saved = f.temp.path() / "swap-saved";
+        swapSavedPath = saved;
+        swapWithSymlink = false;
+        write(staged, "original bytes");
+        media::PublishHooks hooks;
+        hooks.rename = swapAfterRenameHook;
+        const auto result = media::publishFile(staged, target, hooks, media::PublishPolicy::AtomicOnly);
+        check(result.status == media::PublishStatus::failed,
+              "a regular file swapped in after the rename is not accepted as published");
+        check(read(target) == "swapped replacement" && read(saved) == "original bytes",
+              "swap after rename leaves both the swapped file and the original bytes intact");
+    }
+#if !defined(_WIN32)
+    {
+        Fixture f;
+        const auto staged = f.temp.path() / "sym-stage";
+        const auto target = f.temp.path() / "sym-target";
+        const auto saved = f.temp.path() / "sym-saved";
+        swapSavedPath = saved;
+        swapWithSymlink = true;
+        write(staged, "original symlink target");
+        media::PublishHooks hooks;
+        hooks.rename = swapAfterRenameHook;
+        const auto result = media::publishFile(staged, target, hooks, media::PublishPolicy::AtomicOnly);
+        check(result.status == media::PublishStatus::failed,
+              "a symlink swapped in after the rename (even pointing to the moved original) is not accepted as published");
+        check(fs::is_symlink(fs::symlink_status(target)) && read(saved) == "original symlink target",
+              "symlink swap after rename preserves both symlink and referent");
+    }
+#endif
+}
+#if !defined(_WIN32)
+void collectUnderLowFdLimit() {
+    struct rlimit original{};
+    if (::getrlimit(RLIMIT_NOFILE, &original) != 0) {
+        check(false, "read RLIMIT_NOFILE");
+        return;
+    }
+    constexpr int count = 80;
+    constexpr rlim_t lowLimit = 64;
+    struct LimitGuard {
+        struct rlimit saved;
+        bool active = false;
+        ~LimitGuard() { if (active) (void)::setrlimit(RLIMIT_NOFILE, &saved); }
+    } guard{original, false};
+    // Prepare the 80-file fixtures before lowering RLIMIT_NOFILE, then lower
+    // below the file count for Collect and Save (both success and rollback).
+    auto prepareFixture = [&](Fixture& f) {
+        for (int i = 0; i < count; ++i)
+            f.add("src/clip-" + std::to_string(i) + ".wav", "audio payload " + std::to_string(i), 100 + i);
+    };
+    Fixture okFixture;
+    prepareFixture(okFixture);
+    Fixture rollbackFixture;
+    prepareFixture(rollbackFixture);
+    if (original.rlim_cur > lowLimit) {
+        struct rlimit lowered = original;
+        lowered.rlim_cur = lowLimit;
+        if (::setrlimit(RLIMIT_NOFILE, &lowered) == 0) guard.active = true;
+    }
+    const auto collected = okFixture.store->collectAllAndSave();
+    check(collected.ok, "large Collect and Save (80 files) succeeds under a 64-fd limit");
+    // Also exercise full 80-file rollback under the same 64-fd limit.
+    auto& db = rollbackFixture.store->db();
+    db.exec("CREATE TEMP TRIGGER fail_after_collect BEFORE UPDATE OF rel_path ON media_files "
+            "WHEN NEW.id=100 BEGIN SELECT RAISE(ABORT, 'intentional rollback under low fd limit'); END");
+    const auto failed = rollbackFixture.store->collectAllAndSave();
+    db.exec("DROP TRIGGER fail_after_collect");
+    check(!failed.ok && failed.warning.empty() && fs::is_empty(rollbackFixture.temp.path() / "audio"),
+          "large Collect and Save rollback (80 files) cleans every published file under a 64-fd limit");
+}
+void digestRemovalAndFifo() {
+    adi::test::TempDirectory temp{"collect_export", "digest-fifo"};
+    const auto owned = temp.path() / "owned.wav";
+    write(owned, "published payload");
+    std::error_code idError;
+    const auto id = media::readFileIdentity(owned, idError);
+    const auto digest = media::blake3FileNoBlock(owned);
+    check(id && digest && !digest.hex.empty(), "blake3FileNoBlock hashes a regular file");
+    if (!id || !digest) return;
+
+    const std::string wrongDigest(64, '0');
+    check(media::removePublishedFile(owned, *id, "") == std::errc::state_not_recoverable && fs::exists(owned),
+          "3-arg removePublishedFile refuses an empty digest on POSIX");
+    check(media::removePublishedFile(owned, *id, wrongDigest) == std::errc::state_not_recoverable &&
+              read(owned) == "published payload",
+          "3-arg removePublishedFile refuses a digest mismatch even with matching identity");
+    bool leftoverRollback = false;
+    for (const auto& entry : fs::directory_iterator(temp.path()))
+        if (media::pathUtf8(entry.path().filename()).starts_with(".adi-rollback-"))
+            leftoverRollback = true;
+    check(!leftoverRollback, "digest mismatch refusal creates no rollback directory");
+
+    const auto linkPath = temp.path() / "link.wav";
+    fs::create_symlink(owned, linkPath);
+    check(media::removePublishedFile(linkPath, *id, digest.hex) == std::errc::state_not_recoverable &&
+              fs::is_symlink(fs::symlink_status(linkPath)) && read(owned) == "published payload",
+          "3-arg removePublishedFile refuses a symlink even when its referent matches identity and digest");
+    check(!media::blake3FileNoBlock(linkPath), "blake3FileNoBlock refuses a symlink");
+    fs::remove(linkPath);
+
+    check(!media::removePublishedFile(owned, *id, digest.hex) && !fs::exists(owned),
+          "3-arg removePublishedFile removes a regular file when identity and digest both match");
+
+    // FIFO: pass the FIFO's actual (st_dev, st_ino) inside a forked child with a
+    // 2-second SIGALRM watchdog so removing O_NONBLOCK causes a deterministic failure.
+    const auto fifo = temp.path() / "named.pipe";
+    if (::mkfifo(fifo.c_str(), 0600) != 0) {
+        check(false, "create FIFO fixture");
+        return;
+    }
+    struct stat fifoStat{};
+    if (::lstat(fifo.c_str(), &fifoStat) != 0 || !S_ISFIFO(fifoStat.st_mode)) {
+        check(false, "stat FIFO fixture");
+        return;
+    }
+    const media::FileIdentity fifoId{static_cast<std::uint64_t>(fifoStat.st_dev),
+                                     static_cast<std::uint64_t>(fifoStat.st_ino)};
+    const pid_t child = ::fork();
+    if (child == 0) {
+        ::alarm(2);
+        const auto hash = media::blake3FileNoBlock(fifo);
+        if (hash || hash.error != media::HashError::open) ::_exit(10);
+        const auto removed = media::removePublishedFile(fifo, fifoId, wrongDigest);
+        if (removed != std::errc::state_not_recoverable) ::_exit(11);
+        ::_exit(0);
+    }
+    int status = 0;
+    const bool waited = child > 0 && ::waitpid(child, &status, 0) == child;
+    struct stat afterFifo{};
+    const bool fifoIntact = ::lstat(fifo.c_str(), &afterFifo) == 0 && S_ISFIFO(afterFifo.st_mode);
+    check(waited && WIFEXITED(status) && WEXITSTATUS(status) == 0 && fifoIntact,
+          "FIFO is refused without blocking by both blake3FileNoBlock and 3-arg removePublishedFile");
+}
+#endif
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    try { publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory(); collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true); resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning(); }
+    try {
+        publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory();
+        collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true);
+        resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning();
+#if !defined(_WIN32)
+        inodeReuseDuringCollectRollback();
+#endif
+        swapAfterRenameIsRefused();
+#if !defined(_WIN32)
+        collectUnderLowFdLimit();
+        digestRemovalAndFifo();
+#endif
+    }
     catch (const std::exception& e) { check(false, e.what()); }
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;

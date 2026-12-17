@@ -28,10 +28,12 @@ class PluginServerLatencyTest(unittest.TestCase):
         process.terminate()
         process.communicate(timeout=5)
 
-    def run_probe(self, port, *options):
+    def run_probe(self, port, *options, timeout_ms=1000):
+        # DF-E135: a 320 ms pause in the echo process loses three replies at the
+        # 100 ms default. Allow scheduling time separately from the RTT deadline.
         return subprocess.run(
             [sys.executable, "-W", "error", str(PROBE), "run", "127.0.0.1", str(port),
-             *options],
+             "--timeout-ms", str(timeout_ms), *options],
             capture_output=True, text=True, timeout=5, check=False,
         )
 
@@ -79,7 +81,7 @@ class PluginServerLatencyTest(unittest.TestCase):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
             silent.bind(("127.0.0.1", 0))
             result = self.run_probe(silent.getsockname()[1], "--count", "3",
-                                    "--timeout-ms", "10", "--deadline-us", "1000")
+                                    "--deadline-us", "1000", timeout_ms=10)
         self.assertEqual(result.returncode, 1, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["received"], 0)

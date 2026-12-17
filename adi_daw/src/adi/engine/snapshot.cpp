@@ -8,6 +8,7 @@
 #include "adi/clip_volume.hpp"
 #include "adi/freeze_groups.hpp"
 #include "adi/track_recording.hpp"
+#include "adi/return_name.hpp"
 #include "adi/freeze_state.hpp"
 
 #include "adi/controller_lanes.hpp"
@@ -579,6 +580,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     // This deterministic flat traversal is not a display order. The window
     // orders the tree using parent and indexInParent from the snapshot.
     {
+        std::map<std::int64_t, std::size_t> returnPlaces;
         const auto manualArms = readManualTrackArms(db);
         const bool hasFrozenRenders = db.tableExists("frozen_renders");
         SQLite::Statement st(db,
@@ -587,8 +589,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             "  IFNULL(t.parent_id, 0), t.index_in_parent, t.kind, t.color, IFNULL(m.delay_samples,0), " +
             std::string(hasRole?"t.role ":"NULL ")+ ", t.frozen, t.freeze_media_id, " +
             std::string(hasFrozenRenders ? "f.track_id, " : "NULL, ") +
-            "t.record_armed, t.monitor_mode, t.input_ref "
-            "FROM tracks t LEFT JOIN mixer_strip m ON m.track_id = t.id " +
+            "t.record_armed, t.monitor_mode, t.input_ref, parent.name "
+            "FROM tracks t LEFT JOIN tracks parent ON parent.id=t.parent_id LEFT JOIN mixer_strip m ON m.track_id = t.id " +
             std::string(hasFrozenRenders ? "LEFT JOIN frozen_renders f ON f.track_id=t.id " : "") +
             "ORDER BY t.index_in_parent, t.id");
         while (st.executeStep()) {
@@ -606,7 +608,9 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             t.parent = st.getColumn(6).getInt64();
             t.indexInParent = st.getColumn(7).getInt64();
             t.kind = st.getColumn(8).getString();
-            if ((t.kind == "midi" || t.kind == "instrument") && t.name == "# MIDI") {
+            if (t.kind == "return") {
+                t.name = returnTitle(returnPlaces[t.parent]++, t.parent != 0, st.getColumn(18).getString(), t.name);
+            } else if ((t.kind == "midi" || t.kind == "instrument") && t.name == "# MIDI") {
                 if (const auto instrument = instrumentNames.find(t.id); instrument != instrumentNames.end())
                     t.name = "# " + instrument->second;
             } else if (t.kind == "audio" && t.name == "# Audio") {

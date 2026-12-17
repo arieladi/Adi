@@ -4021,9 +4021,7 @@ void Session::setAutomationWriteState(bool armed, bool recording) noexcept {
     automationRecording_ = recording;
 }
 
-bool Session::beginAutomationWrite(std::int64_t laneId) {
-    if (!loaded_ || !automationArmed_ || !automationRecording_) return false;
-    if (writingAutomation_.contains(laneId)) return true;
+bool Session::hasAutomationLane(std::int64_t laneId) const {
     bool known = false;
     if (stripAutomation_)
         for (const auto& [key, id] : stripAutomation_->laneFor) known = known || id == laneId;
@@ -4031,7 +4029,20 @@ bool Session::beginAutomationWrite(std::int64_t laneId) {
         for (const auto& [key, id] : stripAutomation_->sendLaneFor) known = known || id == laneId;
     if (deviceAutomation_)
         for (const auto& [key, id] : deviceAutomation_->laneFor) known = known || id == laneId;
-    if (!known) return false;
+    return known;
+}
+
+bool Session::overrideAutomationLane(std::int64_t laneId) {
+    if (overridden_.contains(laneId) || writingAutomation_.contains(laneId)) return true;
+    if (!hasAutomationLane(laneId)) return false;
+    overridden_.insert(laneId);
+    return rebuild();
+}
+
+bool Session::beginAutomationWrite(std::int64_t laneId) {
+    if (!loaded_ || !automationArmed_ || !automationRecording_) return false;
+    if (writingAutomation_.contains(laneId)) return true;
+    if (!hasAutomationLane(laneId)) return false;
     overridden_.erase(laneId);
     writingAutomation_.insert(laneId);
     return rebuild();

@@ -281,6 +281,8 @@ struct ArrangementGeometry {
             return true;
         if (selection.toTrack == 0 || selection.toTrack == selection.track)
             return id == selection.track;
+        if (!shown(id))
+            return false;
         const auto all = rows(reader);
         const auto from = all.find(selection.track), to = all.find(selection.toTrack), at = all.find(id);
         if (from == all.size() || to == all.size() || at == all.size())

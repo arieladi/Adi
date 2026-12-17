@@ -13,6 +13,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/render/private_copy.hpp"
+#include "adi/render/heavy_job.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/store.hpp"
@@ -94,6 +95,10 @@ FreezeEdit prepareFreeze(Store &store, render::FreezeAudioCapture capture, std::
         const auto plan = engine::planGraph(model);
         if (!plan.problems.empty() || !model.problems.empty())
             throw std::runtime_error("freeze requires a fully resolved project");
+        const auto job = files->capture.heavyJob();
+        const auto stop = files->capture.stopToken();
+        const double taps = 2.0 * static_cast<double>(files->capture.streams().size());
+        double completed = 0;
         std::map<std::string, std::int64_t> mediaByHash;
         for (const auto &stream : files->capture.streams()) {
             const auto id = stream.track;
@@ -143,7 +148,12 @@ FreezeEdit prepareFreeze(Store &store, render::FreezeAudioCapture capture, std::
                 if (frames <= 0 || static_cast<long double>(frames) * 1000000000.0L / static_cast<long double>(rate) >
                                        static_cast<long double>(std::numeric_limits<std::int64_t>::max()))
                     throw std::runtime_error("unsupported freeze duration");
-                const auto hash = media::blake3File(source);
+                const auto size = static_cast<double>(fs::file_size(source));
+                const auto hash = media::blake3File(source, stop, [&](std::uintmax_t bytes) {
+                    if (job) job->setProgress((completed + static_cast<double>(bytes) / size) / taps);
+                });
+                if (stop.stop_requested()) throw std::runtime_error("freeze preparation cancelled");
+                ++completed;
                 if (!hash)
                     throw std::runtime_error("cannot hash freeze cache");
                 if (const auto local = mediaByHash.find(hash.hex); local != mediaByHash.end()) {
@@ -151,7 +161,8 @@ FreezeEdit prepareFreeze(Store &store, render::FreezeAudioCapture capture, std::
                     continue;
                 }
                 OpRequest mediaRequest;
-                const auto imported = media::prepareImport(store, source, nextId++, utc, mediaRequest);
+                const auto imported = media::prepareImport(store, source, nextId++, utc, mediaRequest,
+                                                           nullptr, stop, false, &hash);
                 if (!imported.ok)
                     throw std::runtime_error(imported.error);
                 mediaIds[point] = imported.mediaId;
