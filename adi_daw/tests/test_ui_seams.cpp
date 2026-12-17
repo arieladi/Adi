@@ -2042,6 +2042,12 @@ void returnFollowsDevice() {
     const auto edit = [&](const char* type, Payload payload) {
         return sub.submit(ui::track_edits_detail::op(type, std::move(payload), "Edit Return")).ok;
     };
+    check(edit("device.rename", {{"id", 1}, {"name", "Hall"}}) && title() == "A Hall",
+          "SC-635: renaming the first device updates the automatic return name");
+    check(edit("device.remove", {{"id", 1}}) && title() == "A Return",
+          "SC-635: removing the renamed device restores A Return");
+    check(sub.undo().ok && title() == "A Hall", "SC-635: Undo restores the renamed device and return");
+    check(sub.undo().ok && title() == "A Reverb", "SC-635: Undo restores the original device and return");
     check(title() == "A Reverb" && edit("device.remove", {{"id", 1}}) && title() == "A Return",
           "removing the sole Reverb empties the return title");
     check(sub.undo().ok && title() == "A Reverb" && sub.redo().ok && title() == "A Return",
@@ -2051,8 +2057,9 @@ void returnFollowsDevice() {
     check(edit("device.move", {{"id", 2}, {"chain", 1}, {"ord", 1}}) && title() == "A Delay" &&
               view.current()->findTrack(7)->name == "B Return" && sub.undo().ok &&
               view.current()->findTrack(7)->name == "B Delay", "moving a device updates only the affected titles");
-    check(edit("track.rename", {{"id", 6}, {"name", "Space"}}) && edit("device.remove", {{"id", 3}}) &&
-              title() == "A Space", "a user name survives removal");
+    check(edit("track.rename", {{"id", 6}, {"name", "Space"}}) &&
+              edit("device.rename", {{"id", 3}, {"name", "Echo"}}) && title() == "A Space" &&
+              edit("device.remove", {{"id", 3}}) && title() == "A Space", "a user name survives device rename and removal");
 }
 
 void insertReturnTrackStandsBeforeMain() {

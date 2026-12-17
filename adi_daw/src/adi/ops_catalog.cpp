@@ -251,6 +251,8 @@ void checkKindChange(const OpContext& c, const Payload& p) {
     if (routed) throw std::runtime_error("clear the track's input and its Audio From or MIDI To before it changes kind");
 }
 
+int renameDevice(SQLite::Database& db, std::int64_t id, SQLite::Statement& update);
+
 template <std::size_t I>
 bool scalarApply(OpContext& c, const Payload& p, std::string& err) {
     constexpr auto& S = kScalars[I];
@@ -274,8 +276,10 @@ bool scalarApply(OpContext& c, const Payload& p, std::string& err) {
         SQLite::Statement st(c.db, std::string("UPDATE ") + S.table + " SET " + S.col +
                                        " = ? WHERE " + S.idCol + " = ?");
         bindValue(st, 1, p.at(S.key), S.type);
-        st.bind(2, p.at("id").get<std::int64_t>());
-        if (st.exec() == 0) { err = std::string("no such row in ") + S.table; return false; }
+        const auto rowId = p.at("id").get<std::int64_t>();
+        st.bind(2, rowId);
+        const int changed = std::string_view(S.op) == "device.rename" ? renameDevice(c.db, rowId, st) : st.exec();
+        if (changed == 0) { err = std::string("no such row in ") + S.table; return false; }
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -2287,6 +2291,13 @@ struct ReturnDeviceName {
         update.exec();
     }
 };
+
+int renameDevice(SQLite::Database& db, std::int64_t id, SQLite::Statement& update) {
+    const ReturnDeviceName title(db, 0, id);
+    const int changed = update.exec();
+    if (changed != 0) title.follow(db);
+    return changed;
+}
 
 bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
     try {
