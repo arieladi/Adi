@@ -2059,6 +2059,9 @@ class AdiApplication final : public juce::JUCEApplication,
                     chooseStartupProject(true);
                 else {
                     startupChoices_.clear();
+                    // The user chose to quit: no song was being opened, so the next launch must not
+                    // read the launch marker installNew() left as an interrupted open (SC-173 review).
+                    projectPlugins_.guard->started(true);
                     setApplicationReturnValue(1);
                     stopTimer();
                     quit();
