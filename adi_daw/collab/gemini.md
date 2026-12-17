@@ -4,6 +4,25 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-17 — Pre-landing review: `codex/ext-out-mono` (`f603de798`, commits `3f5e1b71b` and `f603de798` on `codex/mixer-basics` `9053cc884`; SC-628 mono Ext. Out, SC-386 Disk indicator)
+
+- **Verdict:** **LAND** *(these two commits are clean on their own; they sit on `codex/mixer-basics` `9053cc884`, whose separate fixes are tracked under that branch.)*
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Built `adi_track_delete_tests`, `adi_cue_monitor_tests`, `adi_ui_shell_tests`, and `CMakeFiles/adi_app.dir/src/juce/ui_main.cpp.o` cleanly with zero warnings. Explicit GCC `-Wshadow` check across all eight C++ files edited by the two commits (`graph.cpp`, `plan.cpp`, `realize.cpp`, `track_audio_output.cpp`, `ui_controlbar.cpp`, `ui_main.cpp`, `test_cue_monitor.cpp`, `test_track_delete.cpp`): `0` warnings.
+  - `adi_track_delete_tests`: PASS (`2.69 s`); `adi_cue_monitor_tests`: PASS (`6.02 s`, includes stereo & mono `trackExternalOutput` at Float32 and Float64); `adi_ui_shell_tests`: PASS (`164.96 s` under Xvfb with clean `test_home`, includes `lateBlockInfo`).
+- **What verified clean (code inspection + standalone Xvfb probe `probe_ext_out_mono`):**
+  - **Commit `3f5e1b71b` (mono Ext. Out):**
+    - `Graph::addHardwareOutput()` (`graph.cpp:2379-2398`), `planGraph()` (`plan.cpp:67-73`), and `RealizedGraph::mixExternalOutputs()` (`realize.cpp:102-110, 475-479`) sum stereo tracks as `(L + R) * 0.5` onto the single packed mono hardware channel (`ext:mono:1` through `ext:mono:64`, out-of-range numbers ignored without wrap), preserve 1-channel mono sessions without halving (`E5_MONO_SESSION`: `ch3=0.4000`), sum multiple tracks routed to the same mono channel (`E2_SUM_TWO_MONO`: `ch3=0.6000`, `ch4=0.0000`), keep Mute, Solo, Cue PFL, and delay compensation (`E4_SLOW_MONO_ALIGN`: Main waits 100 samples for a slower mono Ext. Out path, aligning at sample 100), leave Ext. Out direct audio out of offline Main export while preserving post-fader sends to Returns (`E3_OFFLINE_EXPORT`: `mainL=0.6000, mainR=0.2000, ch3=0.0000`), and allocate nothing on the audio thread.
+    - Unstaged `1.24` songs still refuse `ext:mono:3` (`E1_UNSTAGED_1_24`: `ok=0`, `"Track output mode storage is unavailable."`), and the Audio To chooser is unchanged.
+  - **Commit `f603de798` (SC-386 Disk indicator):**
+    - Every engine disk-underrun counter (`clip_playback.cpp:1196-1197, 1983-1984`, also wrapped by `LaunchPagedAudio`) sets `BlockWork::current->disk = true`; `LiveMidiProcessor` (`ui_main.cpp:168, 194-195, 218`) latches `kDiskUnderrun` lock-free onto the message thread (`LateBlocks::record()` returns true even when the callback finished within its deadline).
+    - `TransportBar::setCpuLoad()` (`ui_controlbar.cpp:1070-1077`) and `TransportBar::paint()` (`ui_controlbar.cpp:1126-1135`) light the `28 px` orange (`0xffff7e43`) `"Disk"` box beside CPU for the exact `150 ms` activity interval (`U3_DISK_LIFECYCLE`: `litOnUnderrun=1`, `litAt149=1`, `offAt150=1`), clear it cleanly on `deviceReset`, `audioEngineOn == false`, `std::nullopt`, and backward clock jumps, keep CPU-only misses from lighting it, and fit cleanly without clipping or overlapping `midiOutIndicator` across `Compact` (`wDisk=20.0 <= 28`) and `Open` (`wDisk=23.5 <= 28`) densities and narrow widths (`1440` down to `800`).
+- **Findings:** None.
+- **For win:** `codex/ext-out-mono` (`f603de798`, commits `3f5e1b71b` and `f603de798`) — **LAND** (clean on their own once `codex/mixer-basics` underneath is fixed).
+
+---
+
 ## 2026-12-17 — Second look: `claude/note-editor-basics` (`4ce608116`, fix commits `722acd6eb`, `794618d9f`, `4ce608116` since `f4a617c88`; SC-238, SC-234)
 
 - **Verdict:** **LAND**
