@@ -284,19 +284,23 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
             }
         }
         std::vector<std::int64_t> omit;
+        std::set<std::int64_t> uncovered;
         for (const auto &clip : model.clips) {
             if (clip.laneId || clip.muted || !tracks.contains(clip.trackId)) continue;
+            const auto source = group ? group : clip.trackId;
+            const auto frozenSource = frozen.contains(source) ? source : frozen.contains(clip.trackId) ? clip.trackId : 0;
             if (!selected.empty() && !selected.contains(clip.id)) {
-                if (!frozen.contains(clip.trackId)) omit.push_back(clip.id);
+                if (frozenSource) uncovered.insert(frozenSource);
+                else omit.push_back(clip.id);
                 continue;
             }
             const auto start = clip.timeBase ? *clip.posNs : clock.nanos(*clip.posTicks);
             const auto last = clip.timeBase ? edit::addTime(start,*clip.lengthNs)
                                             : clock.nanos(edit::addTime(*clip.posTicks,*clip.lengthTicks));
-            if (sample(start)>=sample(end) || sample(last)<=sample(begin)) continue;
             const bool left = sample(start)<sample(begin), right = sample(last)>sample(end);
-            const auto source = group ? group : clip.trackId;
-            const auto frozenSource = frozen.contains(source) ? source : frozen.contains(clip.trackId) ? clip.trackId : 0;
+            // Muting the cache also silences clips completely outside the selection.
+            if (frozenSource && (left || right)) uncovered.insert(frozenSource);
+            if (sample(start)>=sample(end) || sample(last)<=sample(begin)) continue;
             if (!frozenSource && (left || right))
                 splits.push_back({clip.id,left ? range.begin : range.end,
                                   left && right ? std::optional(range.end) : std::nullopt});
@@ -305,6 +309,9 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
         if (pieces.empty()) throw std::runtime_error("no active clips to bounce");
         std::erase_if(model.tracks,[&](const auto &track) { return !pieces.contains(track.id); });
         for (const auto &track : model.tracks) {
+            for (const auto &piece : pieces.at(track.id))
+                if (uncovered.contains(piece.frozenSource))
+                    throw std::runtime_error("To bounce a frozen track, include all active clips in full.");
             if (track.kind!="midi" && track.kind!="instrument") continue;
             SQLite::Statement instrument(store.db(),
                 "SELECT 1 FROM device_chains c JOIN devices d ON d.chain_id=c.id "
