@@ -8628,6 +8628,27 @@ void trimClipStart(AppCommands &commands, const std::filesystem::path &dir) {
     commands.detach(root);
 }
 
+// SC-164: JUCE offers an external file to the first interested component up the parent chain.
+void projectFileDrop(AdiRootComponent &root, juce::Component &over) {
+    const auto project = juce::File::getCurrentWorkingDirectory().getChildFile("Second song.ADI");
+    const juce::StringArray files{project.getFullPathName()};
+    juce::File opened;
+    root.openProjectFile = [&](const juce::File &file) { opened = file; };
+    for (auto *part = &over; part; part = part->getParentComponent()) {
+        auto *target = dynamic_cast<juce::FileDragAndDropTarget *>(part);
+        if (!target || !target->isInterestedInFileDrag(files))
+            continue;
+        check(part == &root, "SC-164: a project reaches the window instead of a sample target");
+        if (part == &root) {
+            check(!target->isInterestedInFileDrag({"beat.wav"}) && !target->isInterestedInFileDrag({files[0], "beat.wav"}),
+                  "SC-164: audio and multi-file drops do not replace the project");
+            target->filesDropped(files, 0, 0);
+        }
+        break;
+    }
+    check(opened == project, "SC-164: the dropped project goes through the application's Open callback");
+    root.openProjectFile = {};
+}
 // D5: Color Cab's Impulse tile (MR 9.8; N28, #414). The tile is drawn on Color Cab's panel
 // beside its controls, with no wrench (a built-in has no plug-in window). A file dropped assigns the
 // slot and Clear empties it, each one undo step, with Pd; with Pd off the drop says the device does
@@ -8707,6 +8728,7 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
               !panels[0]->sample->clear.isVisible() && !panels[0]->wrench.isVisible(),
           "Color Cab's panel draws its Impulse tile, empty, with no Clear and no wrench");
     {
+        projectFileDrop(root, *panels[0]->sample);
         // Built-in devices load only with Pd: without it Color Cab has no controls to keep clear of.
         const auto tile = panels[0]->sample->getBounds();
         const auto tooltip = panels[0]->sample->getTooltip();
@@ -10880,6 +10902,9 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     const auto bar2 = textproj::kWhole;
     const int x = static_cast<int>(geometry.x(bar2) + 3);
     const int audioY = laneTop(root, 1) + 10, midiY = laneTop(root, 2) + 10;
+    projectFileDrop(root, root);
+    projectFileDrop(root, canvas);
+    projectFileDrop(root, root.arrangement.headers);
     const juce::Point<int> sampleMark{x - 3, audioY};
     const juce::StringArray files{path};
     geometry.selection.insert = textproj::kPPQ + textproj::kPPQ / 2;
@@ -10895,6 +10920,7 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     check(row != strips.end(), "SC-38: an audio mixer strip to accept the file");
     if (row != strips.end()) {
         auto &strip = **row;
+        projectFileDrop(root, strip);
         const juce::Point<int> mixerMark{1, 10};
         strip.fileDragEnter(files, 15, audioY);
         check(renderedPixel(strip, mixerMark) == look::dropTarget, "SC-38: the mixer outlines the receiving strip");
@@ -11032,6 +11058,7 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     auto &devices = root.devices;
     check(devices.panels.empty() && devices.isInterestedInFileDrag({path}),
           "an empty MIDI Device View accepts a sample file");
+    projectFileDrop(root, devices);
     const juce::Point<int> instrumentStartMark{3, devices.getHeight() / 2};
     devices.fileDragEnter(files, 10, 10);
     check(renderedPixel(devices, instrumentStartMark) == look::dropTarget,
@@ -23211,9 +23238,13 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
     const auto located = [&] { return locatorsOf(*document->view().current()); };
     const auto step = [&] { return document->ops().nextUndo() ? document->ops().nextUndo()->txnId : 0; };
     auto click = [&](ArrangementView::TopButton which) {
-        const auto at = arrangement.topButton(which).getCentre();
-        arrangement.mouseDown(pressAt(arrangement, at));
+        const auto box = arrangement.topButton(which);
+        const auto fill = box.getPosition().toInt().translated(3, 3);
+        arrangement.mouseDown(pressAt(arrangement, box.getCentre(), juce::ModifierKeys::leftButtonModifier));
         root.frame();
+        check(renderedPixel(arrangement, fill) == look::buttonPressed, "SC-364: the held locator button shows a press");
+        arrangement.mouseUp(pressAt(arrangement, box.getCentre()));
+        check(renderedPixel(arrangement, fill) == look::buttonRest, "SC-364: the locator button returns to rest");
     };
 
     // Set while stopped (manual 6.4): a locator at the insert marker, one undo step, selected.
@@ -23385,6 +23416,11 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
           "Set over a time selection: at its start, named 2");
 
     // Previous and Next.
+    const auto arrowInk = [&](ArrangementView::TopButton which) {
+        return renderedPixel(arrangement, arrangement.topButton(which).getCentre().toInt());
+    };
+    check(arrowInk(ArrangementView::TopButton::Next) == arrowInk(ArrangementView::TopButton::Previous),
+          "SC-364: Next Locator uses the same active ink as Previous");
     arrangement.selectedLocator = 0;
     sel.insert = sel.start = sel.end = 0;
     click(ArrangementView::TopButton::Next);

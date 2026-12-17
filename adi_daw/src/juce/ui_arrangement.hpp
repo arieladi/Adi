@@ -1477,6 +1477,7 @@ class ArrangementView final : public juce::Component {
     bool namesFirst_ = false;
     [[maybe_unused]] bool menuKeyHeld_ = false; // read only where JUCE reports the Menu key (Windows, X11)
     int controlsGap_ = 0;
+    std::optional<TopButton> pressedTopButton_;
     std::optional<float> elapsedTimeRulerDragX_;
     bool elapsedTimeRulerMoved_ = false; // past the shared drag threshold (movedPastSlop)
 };
