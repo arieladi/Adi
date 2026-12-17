@@ -477,6 +477,7 @@ const StableEntry *stableEntry(int id) noexcept {
         {"transport.play-selection", "Transport"}, // PlaySelection
         {"arrangement.show-take-lanes", "Arrangement"}, // ShowTakeLanes
         {"create.insert-take-lane", "Create"}, // InsertTakeLane
+        {"view.performance-impact", "View"}, // TogglePerformanceImpact
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -777,7 +778,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Toggle Blue Collection", "Toggle Purple Collection", "Toggle Gray Collection",
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
-                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane"};
+                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
+                                  "Performance Impact"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1084,6 +1086,9 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     case ToggleTrackOptions: // Live's Track Options (manual 18.7): the track controls' Track Delay; no key
         info.setTicked(active_ != nullptr && active_->state().trackOptions);
+        break;
+    case TogglePerformanceImpact:
+        info.setTicked(active_ != nullptr && active_->state().performanceImpact);
         break;
     case ToggleMixerTrackOptions: // Live 12's Mixer Controls Track Options: the Mixer View's own Track Delay
         info.setTicked(active_ != nullptr && active_->state().mixerTrackOptions);
@@ -3161,8 +3166,8 @@ bool AdiRootComponent::flushPersist() {
 }
 juce::PopupMenu AdiRootComponent::mixerOptionsMenu(bool viewMenu) {
     // Live 12's order (manual 18.1, the Mixer View Control's options menu). Volume always shows in
-    // ADI; Track Options is the Mixer View's Track Delay section (manual 18.7); the crossfader and
-    // Performance Impact wait on the engine. The View menu's Mixer Controls submenu (manual 6.1,
+    // ADI; Track Options is the Mixer View's Track Delay section (manual 18.7); Performance Impact (18.9)
+    // follows the crossfader. The View menu's Mixer Controls submenu (manual 6.1,
     // its figure) draws a separator after Volume too; the Mixer View Control's own menu (18.1, its
     // figure) only the one before Return Tracks.
     commands_.activate(*this);
@@ -3174,7 +3179,7 @@ juce::PopupMenu AdiRootComponent::mixerOptionsMenu(bool viewMenu) {
         menu.addSeparator();
     menu.addCommandItem(&commands_.manager, AppCommands::ToggleMixerTrackOptions, "Track Options");
     menu.addItem(juce::PopupMenu::Item("Crossfader (requires Session View)").setEnabled(false));
-    menu.addItem(juce::PopupMenu::Item("Performance Impact (requires per-track CPU timings)").setEnabled(false));
+    menu.addCommandItem(&commands_.manager, AppCommands::TogglePerformanceImpact);
     menu.addSeparator();
     menu.addCommandItem(&commands_.manager, AppCommands::ToggleReturnTracks);
     return menu;
@@ -7966,10 +7971,11 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::ToggleMixerInOut:
     case AppCommands::ToggleMixerSends:
     case AppCommands::ToggleTrackOptions:
+    case AppCommands::TogglePerformanceImpact:
     case AppCommands::ToggleMixerTrackOptions:
     case AppCommands::ToggleSends: {
         const bool mixerWasOpen = state_.mixerView;
-        if (id == AppCommands::ToggleMixerSends || id == AppCommands::ToggleSends)
+        if (id == AppCommands::ToggleMixerSends || id == AppCommands::ToggleSends || id == AppCommands::TogglePerformanceImpact)
             state_.mixerView = true;
         auto &shown = id == AppCommands::ToggleOverview  ? state_.overview
                       : id == AppCommands::ToggleInOut   ? state_.inOut
@@ -7978,6 +7984,7 @@ bool AdiRootComponent::command(int id) {
                       : id == AppCommands::ToggleMixerSends ? state_.mixerSends
                       : id == AppCommands::ToggleTrackOptions ? state_.trackOptions
                       : id == AppCommands::ToggleMixerTrackOptions ? state_.mixerTrackOptions
+                      : id == AppCommands::TogglePerformanceImpact ? state_.performanceImpact
                                                          : state_.mixerInOut;
         shown = !shown;
         if (!persist()) {

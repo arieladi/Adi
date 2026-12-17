@@ -229,7 +229,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         PlaySelection,
         ShowTakeLanes,
         InsertTakeLane,
-        LastId = InsertTakeLane
+        TogglePerformanceImpact,
+        LastId = TogglePerformanceImpact
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -852,6 +853,10 @@ class AdiRootComponent final : public juce::Component,
     // What the Info View shows: the element under the mouse, read in the frame.
     const juce::String &infoText() const noexcept { return infoText_; }
     void hover(juce::Component *, juce::Point<int> position = {});
+    void refreshInfoFor(juce::Component &control) {
+        if (hovered_ == &control)
+            refreshHoveredInfo();
+    }
     // Laid-out rectangles, in the root's logical units, for tests and children.
     juce::Rectangle<int> deviceArea() const noexcept { return deviceArea_; }
     juce::Rectangle<int> clipArea() const noexcept { return clipArea_; }
