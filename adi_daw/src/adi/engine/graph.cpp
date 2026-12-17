@@ -1726,7 +1726,7 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
             const auto forward = [&](Event e, Node* origin) {
                 // A voice started on the dry side also needs its original address when
                 // the effect comes back and begins transposing releases again.
-                if (u.output.owner && u.bypassForBlock && (!e.paramId || u.node->transformsNotes_) &&
+                if (u.output.owner && u.bypassForBlock &&
                     (e.type == EventType::NoteOn || e.type == EventType::NoteOff))
                     e.paramId = u.output.owner | 0x80000000u;
                 const bool ownedOff = e.type == EventType::NoteOff && e.paramId && !s.producers.empty();
@@ -1888,10 +1888,10 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
     // once, and came back for a moment when the off woke it. Held notes keep
     // it running and keep re-arming its tail, so the tail is counted from the
     // last release -- where a release tail actually starts.
-    // Even on bypass a native transform owns the dry route. Retain the
+    // A bypassed note producer owns the dry route. Retain the
     // upstream identities here so retirement can still send their offs.
     if (hasEvents) s.node->heldNotes().take(s.events, s.eventFlowForBlock == EventFlow::Consume ||
-                                                      s.node->transformsNotes_);
+                                                      s.node->transformsNotes_ || (bypass && s.output.owner));
     const bool holding = s.node->heldNotes().any();
 
     const bool measuredTail = s.measuredTail && !bypass;

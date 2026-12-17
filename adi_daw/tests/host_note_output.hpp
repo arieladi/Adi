@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "juce/device_model.hpp"
+#include "juce/builtin_host.hpp"
 
 namespace adi::test {
 // The owned fixtures transpose by an octave seven samples into a split segment.
@@ -95,5 +96,38 @@ void hostedNoteOutput(device::DeviceInstance& effect, Check check) {
     delayed.process(io);
     check(instrument.count == 0 && !instrument.heldNotes().any(), "bypass cancels a queued generated onset");
     graph.release();
+
+    // The bypassed host must own its dry route even when Pitch already owns the note.
+    rows::PluginRef ref;
+    ref.format = "internal";
+    ref.uid = "org.adidaw.builtin.pitch";
+    ref.subtype = "midi_effect";
+    DeviceRequest request;
+    request.ref = &ref;
+    std::string error;
+    auto pitch = device::makeBuiltinDevice(request, error);
+    check(pitch && pitch->setParam("1", device::ParamValue::fromNormalized(133. / 256.)), "native Pitch +5");
+    if (!pitch) return;
+    device::DeviceNode first(*pitch);
+    Graph chain;
+    const auto input = chain.addNode(first), host = chain.addNode(node), synth = chain.addNode(instrument);
+    chain.connect(input, host);
+    chain.connect(host, synth);
+    chain.setOutput(synth);
+    chain.prepare(48000, 128);
+    node.setBypassed(true);
+    instrument.count = 0;
+    chain.pushInputEvent(input, {5, EventType::NoteOn, 0, 60, 23, 0, .75});
+    chain.process(io);
+    check(instrument.count == 1 && note.dim == 65 && instrument.heldNotes().any(), "Pitch through a bypassed host");
+    const auto dry = note.noteId;
+    node.setBypassed(false);
+    clock.timelineSample += io.frames;
+    instrument.count = 0;
+    chain.pushInputEvent(input, {7, EventType::NoteOff, 0, 60, 23, 0, 0.});
+    chain.process(io);
+    check(instrument.count && note.type == EventType::NoteOff && note.dim == 65 && note.noteId == dry &&
+          !instrument.heldNotes().any(), "enabling the hosted effect releases Pitch's dry key 65");
+    chain.release();
 }
 } // namespace adi::test
