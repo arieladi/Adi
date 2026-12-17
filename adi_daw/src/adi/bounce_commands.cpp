@@ -274,21 +274,26 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
         const auto head = OpJournal(store).headSeq();
         auto model = rows::readModel(store);
         const std::set<std::int64_t> selected(picked.begin(),picked.end());
-        std::set<std::int64_t> tracks(range.tracks.begin(),range.tracks.end()), frozen;
+        std::set<std::int64_t> tracks(range.tracks.begin(),range.tracks.end());
+        std::map<std::int64_t,std::int64_t> frozen;
         std::int64_t group = 0;
         for (const auto &track : model.tracks) {
-            if (track.frozen) frozen.insert(track.id);
+            if (track.frozen) frozen[track.id] = track.id;
             if (selected.empty() && tracks.size()==1 && tracks.contains(track.id) && track.kind=="group") {
                 group = track.id;
                 tracks = freeze::groupMembers(model,group);
             }
         }
+        // Group members share the root's cache even though their own frozen flag is clear.
+        for (const auto &[root,members] : freeze::groups(store.db()))
+            for (const auto &member : members) frozen[member.id] = root;
         std::vector<std::int64_t> omit;
         std::set<std::int64_t> uncovered;
         for (const auto &clip : model.clips) {
             if (clip.laneId || clip.muted || !tracks.contains(clip.trackId)) continue;
             const auto source = group ? group : clip.trackId;
-            const auto frozenSource = frozen.contains(source) ? source : frozen.contains(clip.trackId) ? clip.trackId : 0;
+            const auto owner = frozen.find(frozen.contains(source) ? source : clip.trackId);
+            const auto frozenSource = owner == frozen.end() ? 0 : owner->second;
             if (!selected.empty() && !selected.contains(clip.id)) {
                 if (frozenSource) uncovered.insert(frozenSource);
                 else omit.push_back(clip.id);
@@ -301,6 +306,8 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
             // Muting the cache also silences clips completely outside the selection.
             if (frozenSource && (left || right)) uncovered.insert(frozenSource);
             if (sample(start)>=sample(end) || sample(last)<=sample(begin)) continue;
+            if (frozenSource && (group ? !tracks.contains(frozenSource) : frozenSource != source))
+                throw std::runtime_error("To bounce a frozen Group, select the whole Group.");
             if (!frozenSource && (left || right))
                 splits.push_back({clip.id,left ? range.begin : range.end,
                                   left && right ? std::optional(range.end) : std::nullopt});

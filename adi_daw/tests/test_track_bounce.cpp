@@ -448,6 +448,8 @@ void nestedFrozenGroupBounce() {
     const auto cut = clip_edit::prepareBounceSelection(store, p.options(), {{10}, {1, 4000000}, {1, 14000000}}, {}, loader());
     check(!cut.ready() && cut.error().find("all active clips") != std::string::npos,
           "SC-532: partial coverage of the inner Group is refused before rendering");
+    const auto child = clip_edit::prepareBounceSelection(store, p.options(), {{21}, {1, 0}, {1, 25000000}}, {}, loader());
+    check(!child.ready(), "SC-532: a member alone cannot stand in for the frozen Group's mix");
 }
 void inPlace() {
     for (const auto precision :
