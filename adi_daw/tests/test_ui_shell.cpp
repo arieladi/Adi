@@ -13756,6 +13756,41 @@ void mixViewDetailSelectors(AppCommands &commands, const std::filesystem::path &
     bar.clipToggle.clicked({});
     check(!root.state().mixView && root.state().clipView,
           "a drag on the Clip View Selector in the docked Mix View still leads back on release");
+
+    // SC-360: the View menu should reveal the requested pane whatever its saved Arrangement state.
+    commands.activate(root);
+    const auto reveal = [&](int id, juce::Component &pane) {
+        for (const bool previouslyShown : {false, true}) {
+            if (pane.isVisible() != previouslyShown)
+                root.command(id);
+            check(root.setMixView(true, false) && !pane.isVisible(), "SC-360: Mix View covers the pane");
+            check(!bar.mixerToggle.getToggleState() && !bar.clipToggle.getToggleState(),
+                  "SC-360: the selectors are unlit while their panes are covered");
+            juce::ApplicationCommandInfo item(id);
+            commands.getCommandInfo(id, item);
+            check((item.flags & juce::ApplicationCommandInfo::isTicked) == 0,
+                  "SC-360: a covered pane is not ticked as visible");
+            check(root.command(id) && root.arrangement.isVisible() && pane.isVisible() &&
+                      !document->views().load("mix-detail").mixView,
+                  "SC-360: one View command returns to the Arrangement with the pane shown");
+            check(root.command(id) && !pane.isVisible(), "SC-360: a second command hides it");
+        }
+    };
+    reveal(AppCommands::ToggleBrowser, root.browser);
+    reveal(AppCommands::ToggleOverview, root.arrangement.overview);
+    reveal(AppCommands::ToggleMixerView, root.mixerView);
+    reveal(AppCommands::ToggleClipView, root.clipView);
+    reveal(AppCommands::ToggleDeviceView, root.devices);
+    check(root.setMixView(true, false), "SC-360: cover the Mixer");
+    bar.mixerToggle.onClick();
+    check(!root.mixerViewArea().isEmpty(), "SC-360: the Mixer corner button shows the Mixer");
+    const bool hadInfo = commands.infoView();
+    check(root.setMixView(true, false), "SC-360: cover the Info View");
+    bar.infoToggle.onClick();
+    check(!root.infoArea().isEmpty(), "SC-360: the Info corner button shows the Browser with Info");
+    if (commands.infoView() != hadInfo)
+        bar.infoToggle.onClick();
+    commands.detach(root);
 }
 // The director's Mac test of 1 December: the Browser closed by its round button could not be opened
 // again. Hidden, it keeps that button on screen, where it stood, and the button, the View menu and
