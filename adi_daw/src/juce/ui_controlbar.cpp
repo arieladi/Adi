@@ -617,20 +617,21 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         const char *title, *tip;
         bool available = true;
     };
-    // The Info View's words for each item (ADR-0131), in Live's order.
+    // The Info View's words for each item (ADR-0131), in Live's order, under Live 12's titles (SC-592, read in
+    // Live 12.4: docs/LIVE-READINGS-14-December-2026.md).
     const Info infos[] = {
         {&link, "Link", "Unavailable until the app can join a Link session.", false},
         {&tap, "Tap Tempo", "Click once every beat: the tempo follows your clicking."},
         {&tempo, "Tempo", "The tempo at the play location, from 20 to 999 BPM. Drag anywhere to adjust whole BPM. "
                           "Scroll or use Up and Down to adjust whole BPM or hundredths. Click to type."},
-        {&nudgeDown, "Nudge Down", "While held during playback, the song plays slower, to fall back into step with "
-                                   "another source. The tempo stays as it is."},
-        {&nudgeUp, "Nudge Up", "While held during playback, the song plays faster, to catch up with another "
-                               "source. The tempo stays as it is."},
+        {&nudgeDown, "Phase Nudge Down", "While held during playback, the song plays slower, to fall back into step "
+                                         "with another source. The tempo stays as it is."},
+        {&nudgeUp, "Phase Nudge Up", "While held during playback, the song plays faster, to catch up with another "
+                                     "source. The tempo stays as it is."},
         {&signature, "Time Signature", "Drag, scroll or use Up and Down to adjust the numerator or denominator "
                                        "at the play location. Click to type a signature such as 3/4."},
         {&metronome, "Metronome", "O toggles the metronome. Its menu sets the click, Count-In, Metronome level and Cue Volume."},
-        {&quantize, "Launch Quantization", "Unavailable until Session View can launch clips.", false},
+        {&quantize, "Quantization Menu", "Unavailable until Session View can launch clips.", false},
         {&undo, "Undo", "Nothing to Undo"},
         {&redo, "Redo", "Nothing to Redo"},
         {&follow, "Follow", "The arrangement follows the playhead while it plays. An edit, a "
@@ -638,30 +639,30 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
                             "(Option+Shift+F on the Mac)."},
         {&position, "Arrangement Position", "Drag, scroll or use Up and Down on a number to move the insert marker "
                                             "by bars, beats or sixteenths. Click to type a position such as 5.2.3."},
-        {&play, "Play", "Starts playback from the insert marker, or stops it. Space."},
-        {&stop, "Stop", "Stops playback. Press while stopped to return to the start."},
-        {&record, "Arrangement Record", "Records into the arrangement. F9."},
+        {&play, "Play Button", "Starts playback from the insert marker, or stops it. Space."},
+        {&stop, "Stop Button", "Stops playback. Press while stopped to return to the start."},
+        {&record, "Arrangement Record Button", "Records into the arrangement. F9."},
         {&overdub, "MIDI Arrangement Overdub", "Adds notes to MIDI clips during Arrangement Record."},
         {&automationArm, "Automation Arm", "While on, moving a control during Arrangement Record writes automation."},
         {&reEnable, "Re-Enable Automation", "Lit while a control you moved overrides its automation. "
                                             "Click to follow every envelope again."},
         {&capture, "Capture MIDI", "Turns recently played MIDI into clips."},
-        {&sessionRecord, "Session Record", "Unavailable until Session View can record clips.", false},
-        {&loopStart, "Loop Start", "Drag, scroll or use Up and Down on a number to move the loop without changing "
-                                   "its length. Click to type a start such as 5.1.1."},
+        {&sessionRecord, "Session Record Button", "Unavailable until Session View can record clips.", false},
+        {&loopStart, "Loop Start/Punch-In Point", "Drag, scroll or use Up and Down on a number to move the loop "
+                                                  "without changing its length. Click to type a start such as 5.1.1."},
         {&punchIn, "Punch-In", "Records from the loop brace's start."},
-        {&loop, "Loop Switch", "Loops the arrangement between the loop brace's ends. Ctrl/Cmd+L loops the selection."},
+        {&loop, "Arrangement Loop", "Loops the arrangement between the loop brace's ends. Ctrl/Cmd+L loops the selection."},
         {&punchOut, "Punch-Out", "Ends the recording at the loop brace's end."},
-        {&loopLength, "Loop Length", "Drag, scroll or use Up and Down on a number to move the loop's end. "
-                                     "Click to type a length such as 8.0.0."},
+        {&loopLength, "Loop/Punch-Region Length", "Drag, scroll or use Up and Down on a number to move the loop's "
+                                                  "end. Click to type a length such as 8.0.0."},
         {&draw, "Draw Mode", "Draws notes and automation with the mouse. B."},
         {&keyboard, "Computer MIDI Keyboard", "Plays MIDI notes from the computer keyboard (M). Z and X change the octave. C and V change velocity."},
         {&key, "Key Map Mode", "Unavailable until controls can be mapped to computer keys.", false},
         {&midi, "MIDI Map Mode", "Unavailable until the app can act on MIDI controller mappings.", false},
-        {&cpu, "CPU Load Meter", "How much of the audio thread's time is used."},
+        {&cpu, "CPU Meter", "How much of the audio thread's time is used."},
         {&indicators, "MIDI In", "Lights when MIDI arrives from a port."},
         {&midiOutIndicator, "MIDI Out", "Lights when MIDI is sent to a port."},
-        {&arrangementPage, "Arrangement", "Return to the Arrangement workspace (F4)."},
+        {&arrangementPage, "Arrangement View Selector", "Return to the Arrangement workspace (F4)."},
         {&mix, "Mix View", "Open the channel chains and analysers (F4)."}};
     for (const auto &info : infos) {
         info.item->setTitle(info.title);
@@ -1059,8 +1060,8 @@ void TransportBar::setCpuOverload(bool on) {
     if (cpu.overloadLed == on)
         return;
     cpu.overloadLed = on;
-    cpu.setTooltip(on ? "CPU Load Meter. Audio processing missed a buffer deadline."
-                      : "CPU Load Meter. How much of the audio thread's time is used.");
+    cpu.setTooltip(on ? "CPU Meter. Audio processing missed a buffer deadline."
+                      : "CPU Meter. How much of the audio thread's time is used.");
     cpu.repaint();
 }
 juce::PopupMenu TransportBar::cpuMenu() {

@@ -3625,6 +3625,24 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
               bar.capture.getTitle() == "Capture MIDI" &&
               bar.capture.getTooltip() == "Capture MIDI. Turns recently played MIDI into clips.",
           "Capture MIDI has an action and starts disabled until there is input to capture");
+    // SC-592: hovering the bar shows Live 12's titles in the Info View (read in Live 12.4), left to right.
+    const std::pair<juce::Component *, const char *> titles[] = {
+        {&bar.tap, "Tap Tempo"}, {&bar.tempo, "Tempo"}, {&bar.nudgeDown, "Phase Nudge Down"},
+        {&bar.nudgeUp, "Phase Nudge Up"}, {&bar.metronome, "Metronome"}, {&bar.quantize, "Quantization Menu"},
+        {&bar.follow, "Follow"}, {&bar.position, "Arrangement Position"}, {&bar.play, "Play Button"},
+        {&bar.stop, "Stop Button"}, {&bar.record, "Arrangement Record Button"},
+        {&bar.overdub, "MIDI Arrangement Overdub"}, {&bar.automationArm, "Automation Arm"},
+        {&bar.reEnable, "Re-Enable Automation"}, {&bar.capture, "Capture MIDI"},
+        {&bar.sessionRecord, "Session Record Button"}, {&bar.loopStart, "Loop Start/Punch-In Point"},
+        {&bar.punchIn, "Punch-In"}, {&bar.loop, "Arrangement Loop"}, {&bar.punchOut, "Punch-Out"},
+        {&bar.loopLength, "Loop/Punch-Region Length"}, {&bar.draw, "Draw Mode"},
+        {&bar.keyboard, "Computer MIDI Keyboard"}, {&bar.key, "Key Map Mode"}, {&bar.midi, "MIDI Map Mode"},
+        {&bar.cpu, "CPU Meter"}, {&bar.arrangementPage, "Arrangement View Selector"}};
+    for (const auto &[item, title] : titles) {
+        auto *tip = dynamic_cast<juce::TooltipClient *>(item);
+        check(item->getTitle() == title && tip != nullptr && tip->getTooltip().startsWith(juce::String(title) + ". "),
+              (std::string("SC-592: the Info View names the Control Bar's ") + title + " as Live 12 does").c_str());
+    }
 }
 // The sends (ADR-0203 d3) on Live's default set: one per return on every track's controls, Live's
 // value boxes on the row under volume and pan, and its knobs under "Sends" in the Mixer View.
@@ -34134,7 +34152,7 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
               recordInfo.defaultKeypresses.contains(juce::KeyPress(juce::KeyPress::F9Key)),
           "Arrangement Record is named as Live's and on F9 (manual 21.1) [P:recording#17]");
     auto &record = root.transport.record;
-    check(record.getTitle() == "Arrangement Record" && !record.getToggleState(), "the Record switch, unlit");
+    check(record.getTitle() == "Arrangement Record Button" && !record.getToggleState(), "the Record switch, unlit");
     bool inputGranted = false;
     std::function<void(bool)> afterPermission;
     root.prepareRecordingInput = [&](std::function<void(bool)> complete) {
@@ -45480,7 +45498,7 @@ int main(int argc, char **argv) {
     check(a.reader().get() == b.reader().get() && a.generation() == b.generation(),
           "windows initially present same generation");
     check(a.bpm() == 120, "TransportBar reads initial BPM from ProjectView");
-    check(a.transport.play.getTitle() == "Play" && a.transport.stop.getTitle() == "Stop" &&
+    check(a.transport.play.getTitle() == "Play Button" && a.transport.stop.getTitle() == "Stop Button" &&
               a.transport.play.glyph == BarItem::Glyph::Play,
           "the transport's buttons are Live's glyphs, named for the Info View");
     {
@@ -46284,7 +46302,7 @@ int main(int argc, char **argv) {
     a.hover(&a.transport.play);
     check(a.infoText().contains("Play") && a.infoText().contains("Space"),
           "the Info View describes the element under the mouse");
-    check(windowTooltipLabel(a.transport.play) == "Play" && windowTooltipLabel(a.status.infoToggle) == "Info View" &&
+    check(windowTooltipLabel(a.transport.play) == "Play Button" && windowTooltipLabel(a.status.infoToggle) == "Info View" &&
               windowTooltipLabel(a.transport.tempo).isEmpty() && windowTooltipLabel(a.arrangement.canvas).isEmpty(),
           "SC-433: only an explicitly marked icon gets its short name in the tooltip");
     const auto canvasSpace = juce::Point<int>{a.arrangement.canvas.getWidth() - 1, 5};
