@@ -4,6 +4,27 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-17 — Second look: `codex/mixer-basics` (`b83631969`, fix commits `612b1394f`, `05aa41694`, `b83631969` since `9053cc884`; SC-624, SC-629, SC-615, SC-635)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`dfc55048a`).
+  - Built `adi_ops_tests`, `adi_cue_monitor_tests`, `adi_ui_seams_tests`, and `adi_ui_shell_tests` cleanly with zero warnings. Explicit GCC `-Wshadow` check across all three edited product `.cpp` files (`cue_monitor.cpp`, `ops_catalog.cpp`, `ui_shell.cpp`) and `test_cue_monitor.cpp`: `0` warnings.
+  - `adi_ops_tests`: PASS (`2.57 s`); `adi_cue_monitor_tests`: PASS (`6.12 s`); `adi_ui_seams_tests`: PASS (`12.95 s`); `adi_ui_shell_tests`: PASS (`185.41 s` under Xvfb with clean `test_home`, including `routingChooserMenus`).
+- **All three earlier findings verified closed in `probe_mixer_basics` under Xvfb (with zero regressions to 1.24 compatibility or stereo routing):**
+  1. **Finding 1 (`612b1394f`, High — Cue switches with mono-split Main/Cue, `ui_shell.cpp:49-63, 2364-2365, 6869`):** `hasSeparateCueOutput(outputs, store)` now checks for two disjoint destinations usable in the current song (earliest-finish greedy scan over monos and configured stereo pairs when staged 1.31, and only configured even stereo pairs on unstaged 1.24). Verified:
+     - 2 channels (`Main = 2`, `Cue = 1`, `{0b11, 0b01, 0b11}`): `cueSwitchesAvailable=1`, `setCueMode(true)=1`, `menuCmdEnabled=1`, saved `cueMode` survives `root.frame()` (`savedCueAfterFrame=1`).
+     - 3 channels (`Main = 1/2`, `Cue = 3`, `{0b111, 0b001, 0b111}`): `cueSwitchesAvailable=1`, `savedCueAfterFrame=1`.
+     - Non-adjacent monos `1` and `3` (`{0b0101, 0, 0b0101}`): `cueSwitchesAvailable=1`, `savedCueAfterFrame=1`.
+     - Overlapping destinations where no two disjoint channels exist (`{0b11, 0b01, 0b01}` stereo `1/2` + mono `1`, `{0b11, 0b01, 0b10}` stereo `1/2` + mono `2`, `{0b111, 0b011, 0b010}` `1/2` + `2/3` + mono `2`, `{0b11, 0b01, 0}` only `1/2`): all refuse Cue and clear saved `cueMode` (`avail=0`, `setOk=0`, `savedAfterFrame=0`).
+     - Unstaged 1.24 song on 4-channel device with stereo `3/4` switched off (`{0b1111, 0b0001, 0b1111}`): `cueSwitchesAvailable=0`, legacy `first`-only storage preserved.
+  2. **Finding 2 (`05aa41694`, Medium — Reference track on a 1-channel output, `cue_monitor.cpp:480`):** Switching `monoRef` selection to `!mainHeard[1]` folds a right-only Reference signal (`L = 0.0, R = 1.0`) to `(L + R) * 0.5 = 0.5000` on a 1-channel device for both channel-1-only (`0b01`) and channel-2-only (`0b10`) openings (`ch1Only=0.5000`, `ch2Only=0.5000`), at both Float32 and Float64 (`test_cue_monitor.cpp`).
+  3. **Finding 3 (`b83631969`, Medium — `device.rename` on unrenamed returns, `ops_catalog.cpp:254, 281, 2295-2300`):** `renameDevice()` wraps `device.rename` with `ReturnDeviceName`. Verified: renaming the second device (`Delay -> Tape`) leaves `"A Reverb"` untouched; renaming the first device (`Reverb -> Hall`) updates the return to `"A Hall"`; removing the first shifts to `"A Tape"` and removing the second restores `"A Return"`; Undo restores `"A Tape" -> "A Hall" -> "A Reverb"`; a user-renamed return (`"A Vox"`) is untouched by both `device.rename` and `device.remove`.
+- **Findings:** None.
+- **For win:** `codex/mixer-basics` (`b83631969`) — **LAND** (all three findings are closed with clean regressions and zero new issues).
+
+---
+
 ## 2026-12-17 — Pre-landing review: `codex/ext-out-mono` (`f603de798`, commits `3f5e1b71b` and `f603de798` on `codex/mixer-basics` `9053cc884`; SC-628 mono Ext. Out, SC-386 Disk indicator)
 
 - **Verdict:** **LAND** *(these two commits are clean on their own; they sit on `codex/mixer-basics` `9053cc884`, whose separate fixes are tracked under that branch.)*
