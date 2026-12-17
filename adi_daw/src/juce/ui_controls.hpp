@@ -147,11 +147,15 @@ void separator(juce::Graphics &, float x, float top, float height);
 void groupCell(juce::Graphics &, juce::Rectangle<float>, juce::Colour fill);
 // The snowflake shown beside a frozen track's name.
 void frozenTrackBadge(juce::Graphics &, juce::Rectangle<float>);
+// ADR-0289. The origin includes the one-pixel rim.
+void automationMark(juce::Graphics &, juce::Point<int> origin, bool overridden = false);
+juce::Point<int> rotaryMarkOrigin(juce::Rectangle<int> slider) noexcept;
+juce::Point<int> knobMarkOrigin(juce::Point<float> centre, float outerRadius) noexcept;
 // The ring knob (part C): the value is the ring. `radius` from look::knobSmall, knobMedium or
 // knobLarge, or the knob's bounds.
 struct KnobLook {
     bool fromCentre = false;     // a two-sided knob (pan) fills its ring from the middle
-    bool automated = false;      // a red dot at its upper right
+    bool automated = false;      // ADR-0289, at 10:30
     bool disabled = false;       // grey
     bool over = false;           // the pointer over it: a lighter dial
     std::optional<std::pair<float, float>> modulation; // a second arc outside the ring, 0 to 1

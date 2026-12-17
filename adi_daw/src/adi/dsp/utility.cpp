@@ -39,16 +39,16 @@ void Utility::process(const float *il, const float *ir, float *ol, float *orr,
     const double target = p_[Mute] >= .5 || p_[Gain] <= -120 ? 0 : std::pow(10., p_[Gain] / 20),
                  pan = p_[Balance] / 100;
     const int mode = static_cast<int>(std::round(p_[Channel]));
-    const bool mono = p_[Mono] >= .5, stereo = mode >= 2;
+    const bool mono = p_[Mono] >= .5, stereo = mode == 1 || mode == 3;
     const bool ms = stereo && !mono && p_[MidSideMode] >= .5;
     const bool bass = !mono && p_[BassMono] >= .5;
     const bool listen = bass && p_[BassAudition] >= .5;
     const double left = p_[PhaseL] >= .5 ? -1 : 1, right = p_[PhaseR] >= .5 ? -1 : 1;
     const double m = ms ? 1 - std::max(0., p_[MidSide] / 100) : 1;
     const double width = ms ? 1 + std::min(0., p_[MidSide] / 100) : p_[Width] / 100;
-    const double s = stereo ? width * (mode == 2 ? -.5 : .5) : 0;
+    const double s = stereo ? width * (mode == 3 ? -.5 : .5) : 0;
     const std::array<double, 7> next{
-        left * (stereo ? .5 * m : double(mode == 0)), right * (stereo ? .5 * m : double(mode == 1)),
+        left * (stereo ? .5 * m : double(mode == 0)), right * (stereo ? .5 * m : double(mode == 2)),
         left * s, -right * s, double(stereo && !mono && !bass), double(stereo && bass && !listen), double(listen)};
     if (next != destination_) {
         destination_ = next;

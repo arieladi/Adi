@@ -4,6 +4,7 @@
 #include "adi/engine/snapshot.hpp"
 #include <algorithm>
 #include "adi/freeze_commands.hpp"
+#include "adi/render/heavy_job.hpp"
 #include "adi/freeze_fingerprint.hpp"
 #include "adi/freeze_state.hpp"
 #include "adi/history.hpp"
@@ -485,6 +486,32 @@ void warmSession() {
     check(!session.auditionedTakeLane(1) && session.auditionTakeLane(*p.store, 1, 20),
           "the preserved take is auditionable again after unfreeze");
 }
+void finalizingProgress() {
+    Project p;
+    Counts counts;
+    auto spec = p.spec();
+    spec.endSample = 24000;
+    render::Control control;
+    control.heavyJob = render::tryStartHeavyJob("Freeze Track", render::HeavyJobPlayback::unrestricted);
+    const auto raw = render::captureFreezeAudio(*p.store, spec, p.loader(counts), control);
+    check(raw.ready() && control.heavyJob && control.heavyJob->status().phase == render::HeavyJobPhase::finalizing,
+          "DF-E132: the capture enters finalizing");
+    if (!raw.ready() || !control.heavyJob) return;
+    // Fail the second tap deterministically. A single update at completion cannot pass.
+    fs::remove(raw.streams().front().postFx);
+    const auto partial = freeze::prepareFreeze(*p.store, raw, 0, 100);
+    const auto fraction = control.heavyJob->status().fraction;
+    check(!partial.ready() && fraction > 0 && fraction < 1,
+          "DF-E132: finishing the first private WAV advances progress before the second tap");
+    const auto &first = raw.streams().front().preFx;
+    std::uintmax_t hashed = 0;
+    const auto stopped = media::blake3File(first, raw.stopToken(), [&](std::uintmax_t bytes) {
+        hashed = bytes;
+        control.heavyJob->requestStop();
+    });
+    check(stopped.error == media::HashError::cancelled && hashed > 0 && hashed < fs::file_size(first),
+          "DF-E132: Stop during a hash prevents reading the rest of the WAV");
+}
 void integrity() {
     Project p;
     Counts counts;
@@ -683,6 +710,7 @@ int main() {
         refusals();
         mutedMidiDoesNotForward();
         warmSession();
+        finalizingProgress();
         integrity();
         schemaInvalidation();
         clipVolumeFreezeStaleness();

@@ -60,6 +60,17 @@ public:
         return {};
     }
 
+    // An effect can disappear while its instrument survives in the next graph.
+    // Keep the release address on the instrument until it has taken the off.
+    template<class Connected>
+    void releaseMissing(EventList& events, Connected connected) const noexcept {
+        for (std::int32_t i = 0; i < count_; ++i) {
+            const auto k = static_cast<std::size_t>(i);
+            if (owners_[k] && !connected(owners_[k]))
+                events.push({0, EventType::NoteOff, channels_[k], keys_[k], ids_[k], owners_[k], 0.});
+        }
+    }
+
     // A quiescent driver releases all instruments when the audio device closes.
     void clear() noexcept {
         count_ = untracked_ = 0;
@@ -96,6 +107,8 @@ private:
         }
         ids_[static_cast<std::size_t>(count_)] = e.noteId;
         keys_[static_cast<std::size_t>(count_)] = e.dim;
+        owners_[static_cast<std::size_t>(count_)] = e.paramId;
+        channels_[static_cast<std::size_t>(count_)] = e.channel;
         ++count_;
     }
 
@@ -104,6 +117,8 @@ private:
             const auto k = static_cast<std::size_t>(i);
             if (ids_[k] != e.noteId || (e.noteId == 0 && keys_[k] != e.dim)) continue;
             --count_;
+            owners_[k] = owners_[static_cast<std::size_t>(count_)];
+            channels_[k] = channels_[static_cast<std::size_t>(count_)];
             ids_[k] = ids_[static_cast<std::size_t>(count_)];   // order does not matter
             keys_[k] = keys_[static_cast<std::size_t>(count_)];
             return;
@@ -112,6 +127,8 @@ private:
     }
 
     std::array<std::uint64_t, kCapacity> ids_{};
+    std::array<std::uint32_t, kCapacity> owners_{};
+    std::array<std::uint8_t, kCapacity> channels_{};
     std::array<std::uint16_t, kCapacity> keys_{};
     std::array<std::atomic<std::uint64_t>, 2> keyMask_{};
     std::atomic<std::uint32_t> keyRevision_{0};

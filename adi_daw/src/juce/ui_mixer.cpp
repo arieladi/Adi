@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "adi/row_ids.hpp"
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_mpe_menu.hpp"
@@ -6,6 +7,7 @@
 #include "adi/engine/midi_input_route.hpp"
 #include "ui_controls.hpp"
 #include "ui_shell.hpp"
+#include "ui_automation_menu.hpp"
 #include "ui_value_entry.hpp"
 #include "adi/engine/midi_clips.hpp"
 #include "adi/engine/mixer.hpp"
@@ -28,7 +30,7 @@ namespace {
 constexpr double kLevelFallDbPerSecond = 20., kPeakFallDbPerSecond = 75.;
 constexpr double kPeakHoldSeconds = 2., kLevelRiseSeconds = .2;
 // A note shorter than a window frame still needs a visible flash.
-constexpr double kMidiPulseSeconds = .10;
+constexpr double kMidiPulseSeconds = .125, kMidiDataSeconds = .45;
 // `shown` after `seconds` of falling at the rate, never under `now`, the engine's value; silence
 // once under the meter's floor.
 float fallen(float shown, float now, double seconds, double dbPerSecond) noexcept {
@@ -306,7 +308,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     volume.onDragStart = [this] {
         dragging_ = true;
         if (!volume.isDiscreteEdit())
-            beginLive(gesture::ScalarKind::TrackVolume, track_, {kFloorDb, kTopDb, kSilenceDb}, "Change Track Volume");
+            beginLive(gesture::ScalarKind::TrackVolume, track_, {kFloorDb, kTopDb, kSilenceDb}, "Change \"Track Volume\"");
     };
     pan.onDragStart = [this] {
         dragging_ = true;
@@ -317,7 +319,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
         dragging_ = false;
         if (volume.isDiscreteEdit() || !endLive())
             panel_.submit("mixer.setVolume", {{"id", track_}, {"db", writtenVolume(volume.getValue())}},
-                          "Change Track Volume");
+                          "Change \"Track Volume\"");
     };
     pan.onDragEnd = [this] {
         dragging_ = false;
@@ -329,7 +331,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
             panel_.root.mixerDrag(volume.getValue());
         else if (!dragging_)
             panel_.submit("mixer.setVolume", {{"id", track_}, {"db", writtenVolume(volume.getValue())}},
-                          "Change Track Volume");
+                          "Change \"Track Volume\"");
     };
     pan.onValueChange = [this] {
         if (live_ && !pan.isDiscreteEdit())
@@ -495,9 +497,10 @@ void MixerStrip::bind(std::int64_t id) {
     position_ = number_ = 0;
     levels_ = {};
     lastFrame_ = -1;
-    midiOnsets_ = 0;
-    midiPulseUntil_ = 0;
-    midiLit_ = false;
+    midiOnsets_ = midiData_ = 0;
+    midiPulseUntil_ = midiDataUntil_ = midiFall_ = 0;
+    midiVelocity_ = 0;
+    midiYellow_ = false;
     // The Peak Level is the track's: what it held on the strip that showed it before, else -Inf.
     const auto held = panel_.peakLevels.find(id);
     peakHold.held = held != panel_.peakLevels.end() ? held->second : 0.f;
@@ -663,10 +666,18 @@ void MixerStrip::frame(bool changed) noexcept {
         const auto notes = panel_.midiActivity ? panel_.midiActivity(track_) : engine::MidiNoteActivity{};
         if (!firstFrame && notes.onsets != midiOnsets_)
             midiPulseUntil_ = now + kMidiPulseSeconds;
+        if (!firstFrame && notes.data != midiData_)
+            midiDataUntil_ = now + kMidiDataSeconds;
         midiOnsets_ = notes.onsets;
-        const bool lit = notes.held || now < midiPulseUntil_;
-        if (lit != midiLit_) {
-            midiLit_ = lit;
+        midiData_ = notes.data;
+        // SC-645: the column falls immediately. Keep the peak for the held note or short flash.
+        const double fall = std::clamp((midiPulseUntil_ - now) / kMidiPulseSeconds, 0., 1.);
+        const int velocity = notes.held || fall > 0 ? notes.velocity : 0;
+        const bool yellow = now < midiDataUntil_;
+        if (velocity != midiVelocity_ || fall != midiFall_ || yellow != midiYellow_) {
+            midiVelocity_ = velocity;
+            midiFall_ = fall;
+            midiYellow_ = yellow;
             repaint(meterArea().expanded(1));
         }
         return;
@@ -710,8 +721,8 @@ void MixerStrip::followAutomation(double volumeDb, double panValue) {
     const auto *snapshot = panel_.root.reader().get();
     if (snapshot == nullptr)
         return;
-    if (automation_.size() != 2 + sends_.size())
-        automation_.assign(2 + sends_.size(), {});
+    if (automation_.size() != 3 + sends_.size())
+        automation_.assign(3 + sends_.size(), {});
     // The playhead the engine evaluates its lanes at, playing or parked (ADR-0164).
     const auto tick = panel_.root.timelineTick();
     bool relit = false;
@@ -731,11 +742,15 @@ void MixerStrip::followAutomation(double volumeDb, double panValue) {
     };
     follow(volume, automation_[0], "track", track_, "volume", kFloorDb, kTopDb, std::max(kFloorDb, volumeDb));
     follow(pan, automation_[1], "track", track_, "pan", -1, 1, panValue);
+    const auto *mute = laneOf(*snapshot, "track", track_, "mute");
+    const auto activator = !mute ? Automation::None : mute->overridden ? Automation::Overridden : Automation::Followed;
+    relit = relit || activator != automation_[2].state;
+    automation_[2].state = activator;
     // A send's lane is its routing row's (`sendTarget`).
     const auto &rows = panel_.root.reader().sends();
     for (std::size_t i = 0; i < sends_.size(); ++i) {
         const auto *route = findSend(rows, track_, returns_[i]);
-        follow(*sends_[i], automation_[2 + i], "routing", route != nullptr ? route->id : 0, "gain_db", kSendFloorDb,
+        follow(*sends_[i], automation_[3 + i], "routing", route != nullptr ? route->id : 0, "gain_db", kSendFloorDb,
                kSendTopDb, std::clamp(sendLevel(route), kSendFloorDb, kSendTopDb));
     }
     if (relit)
@@ -746,7 +761,9 @@ const juce::Component *MixerStrip::automatedControl(std::size_t index) const noe
         return &volume;
     if (index == 1)
         return &pan;
-    return index - 2 < sends_.size() ? sends_[index - 2].get() : nullptr;
+    if (index == 2)
+        return &active;
+    return index - 3 < sends_.size() ? sends_[index - 3].get() : nullptr;
 }
 MixerStrip::Automation MixerStrip::automation(const juce::Component &control) const noexcept {
     for (std::size_t i = 0; i < automation_.size(); ++i)
@@ -755,15 +772,20 @@ MixerStrip::Automation MixerStrip::automation(const juce::Component &control) co
     return Automation::None;
 }
 void MixerStrip::paintOverChildren(juce::Graphics &g) {
-    // The LED at the control's top right, as a device knob's (`ParameterControl::paint`): red while it
-    // follows its lane, dim once overridden (ADI's colours until measured, parity-7.4 row 11).
     for (std::size_t i = 0; i < automation_.size(); ++i) {
         const auto *control = automatedControl(i);
         if (automation_[i].state == Automation::None || control == nullptr || !control->isVisible())
             continue;
-        g.setColour(automation_[i].state == Automation::Overridden ? look::textDim : juce::Colours::red);
-        const auto b = control->getBounds();
-        g.fillEllipse(static_cast<float>(b.getRight() - 6), static_cast<float>(b.getY() + 1), 5.f, 5.f);
+        auto origin = control->getPosition().translated(1, 1);
+        if (panel_.vertical() && control == &volume) {
+            // LiveLook draws the triangle from faderX to faderX + 8, centred on the current level.
+            const int left = volume.getProperties()["live.faderX"];
+            const auto level = juce::roundToInt(volume.getPositionOfValue(volume.getValue()));
+            origin = volume.getPosition().translated(left + 8 - 3, level - 3);
+        } else if (panel_.vertical() && control != &active) {
+            origin = controls::rotaryMarkOrigin(control->getBounds());
+        }
+        controls::automationMark(g, origin, automation_[i].state == Automation::Overridden);
     }
     if (dropPreview_) {
         const auto band = panel_.rowsBand() - getY();
@@ -1073,9 +1095,16 @@ void MixerStrip::paintMidiMeter(juce::Graphics &g, juce::Rectangle<int> area) co
     // Live's MIDI meter: a column of dots down the meter's place that light while notes play.
     const float d = std::min(5.5f, static_cast<float>(area.getWidth())), pitch = d + 2.5f;
     const float x = static_cast<float>(area.getCentreX()) - d / 2;
-    g.setColour(midiLit_ ? look::accent : look::display);
-    for (float y = static_cast<float>(area.getY()); y + d <= static_cast<float>(area.getBottom()); y += pitch)
-        g.fillEllipse(x, y, d, d);
+    const int dots = static_cast<int>((static_cast<float>(area.getHeight()) + 2.5f) / pitch);
+    const int peak = midiVelocity_ ? std::max(1, (midiVelocity_ * dots + 63) / 127) : 0;
+    const int column = static_cast<int>(std::lround(peak * midiFall_));
+    for (int i = 0; i < dots; ++i) {
+        const int level = dots - i;
+        const bool note = level == peak || level <= column;
+        g.setColour(note ? juce::Colour(255, 156, 57) :
+                    level == 1 && midiYellow_ ? juce::Colour(240, 220, 0) : look::display);
+        g.fillEllipse(x, static_cast<float>(area.getY()) + static_cast<float>(i) * pitch, d, d);
+    }
 }
 void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
     // The track's input and monitoring go above its output.
@@ -2324,36 +2353,72 @@ void MixerStrip::enableAllSends() {
         panel_.root.submitEdits(std::move(edit.ops));
 }
 namespace {
-void addMixerAutomationItems(juce::PopupMenu &menu, AdiRootComponent &root, const engine::Snapshot &snapshot,
-                             std::int64_t track, const AutomationTarget &target) {
+void addMixerAutomationItems(juce::PopupMenu &menu, AdiRootComponent &root, const AutomationTarget &target,
+                             std::int64_t track) {
     if (menu.getNumItems() > 0)
         menu.addSeparator();
-    menu.addItem("Show Automation", [safe = juce::Component::SafePointer<AdiRootComponent>(&root), track, target] {
+    const auto safe = juce::Component::SafePointer<AdiRootComponent>(&root);
+    menu.addItem("Show Automation", [safe, track, target] {
         if (safe)
             safe->showAutomation(track, target);
     });
-    root.addAutomationDeleteItem(menu, target);
-    root.addReenableAutomation(menu, laneOf(snapshot, target.ownerKind, target.ownerId, target.paramRef));
+    addControlAutomationItems(menu, root, track, target, [safe, track, target] {
+        const auto current = safe ? safe->current() : nullptr;
+        if (!current || !current->findTrack(track)) return;
+        const auto *lane = laneOf(*current, target.ownerKind, target.ownerId, target.paramRef);
+        if (!lane) return;
+        // Session refresh overrides changed baselines. An unchanged default
+        // needs the same override without putting a redundant edit in Undo.
+        const bool send = target.ownerKind == "routing";
+        if (safe->automationCurrent(target) == (send ? kSendSilenceDb : 0.)) {
+            if (safe->overrideLane) safe->overrideLane(lane->id);
+        } else if (send) {
+            for (const auto &route : current->sends)
+                if (route && route->id == target.ownerId && route->sourceId == track) {
+                    safe->submitEdits(setSend(*current, track, route->destinationId, kSendFloorDb).ops);
+                    return;
+                }
+        } else if (target.paramRef == "mute")
+            safe->activateTrack(track, false);
+        else if (target.paramRef == "pan")
+            safe->submitEdit("mixer.setPan", {{"id", track}, {"pan", 0.}}, "Change \"Track Panning\"");
+        else
+            safe->submitEdit("mixer.setVolume", {{"id", track}, {"db", 0.}}, "Change Track Volume");
+    });
 }
-void showSendAutomation(AdiRootComponent &root, std::int64_t track, std::int64_t destination) {
+void showSendAutomation(AdiRootComponent &root, std::int64_t track, std::int64_t destination, bool newLane) {
     const auto current = root.current();
     if (!current || !current->findTrack(track))
         return;
     // The popup can stay open as strips are recycled or a return is moved.
     std::vector<std::int64_t> returns;
     returnsFor(current->tracks, track, returns);
-    if (std::find(returns.begin(), returns.end(), destination) == returns.end())
+    const auto found = std::find(returns.begin(), returns.end(), destination);
+    if (found == returns.end())
         return;
     auto preparation = prepareSendAutomation(*current, track, destination);
     if (!preparation.refusal.empty()) {
         root.say(std::move(preparation.refusal));
         return;
     }
+    // The silent route and its visible lane belong to the same Undo step.
+    if (newLane && !preparation.ops.empty()) {
+        const auto route = preparation.ops.front().payload.at("id").get<std::int64_t>();
+        auto lane = automationLaneSpec(sendTarget(route, current->tracks, destination), kSendSilenceDb,
+                                       RowIds(root.editStore().db()).next("automation_lanes"), true);
+        lane.visible = true;
+        preparation.ops.push_back(automation::createLane(lane));
+        preparation.ops.front().label = "Add Automation Lane";
+    }
     if (!root.submitEdits(std::move(preparation.ops)))
         return;
     if (const auto snapshot = root.current())
-        if (const auto *send = findSend(snapshot->sends, track, destination))
-            root.showAutomation(track, sendTarget(send->id, {}));
+        if (const auto *send = findSend(snapshot->sends, track, destination)) {
+            if (newLane)
+                root.addAutomationLane(track, sendTarget(send->id, {}));
+            else
+                root.showAutomation(track, sendTarget(send->id, {}));
+        }
 }
 } // namespace
 juce::PopupMenu MixerStrip::sendMenuItems(std::size_t index) {
@@ -2390,15 +2455,18 @@ juce::PopupMenu MixerStrip::sendMenuItems(std::size_t index) {
             });
         }
         const auto destination = returns_[index];
-        if (const auto *send = findSend(current->sends, track_, destination))
-            addMixerAutomationItems(m, panel_.root, *current, track_, sendTarget(send->id, {}));
-        else {
+        if (const auto *send = findSend(current->sends, track_, destination)) {
+            const auto target = sendTarget(send->id, current->tracks, destination);
+            addMixerAutomationItems(m, panel_.root, target, id);
+        } else {
             m.addSeparator();
-            m.addItem("Show Automation", !panel_.root.editStore().readOnly(), false,
-                      [safe = SafePointer<AdiRootComponent>(&panel_.root), track = track_, destination] {
-                          if (safe)
-                              showSendAutomation(*safe, track, destination);
-                      });
+            for (const bool newLane : {false, true})
+                m.addItem(newLane ? "Show Automation In New Lane" : "Show Automation",
+                          !panel_.root.editStore().readOnly(), false,
+                          [owner = SafePointer<AdiRootComponent>(&panel_.root), id, destination, newLane] {
+                              if (owner)
+                                  showSendAutomation(*owner, id, destination, newLane);
+                          });
         }
     }
     return m;
@@ -2442,9 +2510,10 @@ void MixerMenuButton::mouseDown(const juce::MouseEvent &e) {
 juce::PopupMenu MixerStrip::activatorMenuItems() {
     juce::PopupMenu m;
     const auto target = activatorTarget(track_);
-    if (const auto current = panel_.root.current())
-        panel_.root.addReenableAutomation(m, laneOf(*current, target.ownerKind, target.ownerId, target.paramRef));
-    panel_.root.addAutomationDeleteItem(m, target);
+    if (const auto current = panel_.root.current(); current && envelopeOf(*current, target).lane) {
+        addMixerAutomationItems(m, panel_.root, target, track_);
+    } else
+        panel_.root.addAutomationDeleteItem(m, target);
     return m;
 }
 juce::PopupMenu MixerStrip::panMenuItems() {
@@ -2454,7 +2523,7 @@ juce::PopupMenu MixerStrip::panMenuItems() {
     // strip in the format and the mixer: the engine's (collab/window.md, N12).
     m.addItem(2, "Split Stereo Pan", false, false);
     if (const auto current = panel_.root.current(); current && current->findTrack(track_))
-        addMixerAutomationItems(m, panel_.root, *current, track_, panTarget(track_));
+        addMixerAutomationItems(m, panel_.root, panTarget(track_), track_);
     return m;
 }
 void MixerStrip::panMenu() {
@@ -2463,7 +2532,7 @@ void MixerStrip::panMenu() {
 juce::PopupMenu MixerStrip::volumeMenuItems() {
     juce::PopupMenu m;
     if (const auto current = panel_.root.current(); current && current->findTrack(track_))
-        addMixerAutomationItems(m, panel_.root, *current, track_, volumeTarget(track_));
+        addMixerAutomationItems(m, panel_.root, volumeTarget(track_), track_);
     return m;
 }
 void MixerStrip::volumeMenu() {

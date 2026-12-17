@@ -39,6 +39,9 @@
 
 namespace adi::device::builtin_values {
 
+/// ADR-0287: translate a normalized Channel position between Utility's two menu orders.
+[[nodiscard]] double convertUtilityChannel(double position, bool toLegacy) noexcept;
+
 /// The value at a knob position, by the declaration's curve.
 [[nodiscard]] double natural(const PdParamDecl& declaration, double normalized) noexcept;
 /// The knob position of a value, clamped to the range.

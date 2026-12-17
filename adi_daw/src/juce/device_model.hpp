@@ -338,6 +338,7 @@ public:
     // needing a bus reactivation do it under their existing preparation gate.
     virtual bool configureSidechain(bool active) { return !active || sidechainInputChannels()>0; }
 
+    [[nodiscard]] virtual bool producesNotes() const noexcept { return false; }
     /// Whether this device turns notes into audio, and so stops the note
     /// stream (ADR-0091). Through by default, the harmless failure: see
     /// `engine::Node::eventFlow`, including its rule that this is read on the

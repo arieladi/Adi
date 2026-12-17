@@ -1240,9 +1240,9 @@ void cutKnots(const std::filesystem::path &directory) {
     const auto packet = prepareEnvelopeKnot(*store, 2, at, 48000);
     if (!packet.ok)
         std::printf("cut diagnostic %s\n", packet.error.c_str());
-    check(packet.ok && packet.requests.size() == 1 && packet.requests.front().label == "Add Automation Point" &&
+    check(packet.ok && packet.requests.size() == 1 && packet.requests.front().label == "Add Breakpoint" &&
               OpJournal(*store).commit(packet.requests).ok,
-          "a knot cut into a segment is one sealed Add Automation Point edit");
+          "a knot cut into a segment is one sealed Add Breakpoint edit");
     const auto output = decoded(*store, 1);
     const bool placed = output.size() == 4 && output[1].point.time == at && output[1].point.curve == 3 &&
                         output[1].point.tension == 0.6f && output[1].point.point_id != 5 &&

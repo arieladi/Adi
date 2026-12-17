@@ -21,6 +21,17 @@
 #include <unordered_set>
 #include <utility>
 namespace adi::engine {
+void MidiNoteActivity::observe(const Event& event) noexcept {
+    if (event.type == EventType::NoteOn) {
+        ++onsets;
+        velocity = static_cast<std::uint8_t>(std::clamp(std::lround(event.value * 127), 1L, 127L));
+    } else if (event.type == EventType::Controller ||
+               (event.type == EventType::NoteExpression &&
+                (event.dim == static_cast<std::uint16_t>(ExpressionDim::Pressure) ||
+                 event.dim == static_cast<std::uint16_t>(ExpressionDim::Pitch)))) {
+        ++data;
+    }
+}
 namespace {
 constexpr std::size_t maxActive = 128;
 constexpr std::size_t maxOccurrences = 1000000;
@@ -110,8 +121,8 @@ struct TrackState {
     std::uint32_t serial=0;
     bool arrangement = true;
     std::atomic<std::uint32_t> dropped{0};
-    std::uint32_t noteOnsets = 0;
-    std::atomic<std::uint64_t> noteActivity{0}; // onset count and held flag, published together
+    MidiNoteActivity meter;
+    std::atomic<std::uint64_t> noteActivity{0};
 };
 struct Scheduled { std::int64_t time; std::size_t note; bool on; };
 class Source final : public Node {
@@ -222,12 +233,12 @@ public:
     std::uint32_t controllerSourcePrefix() const noexcept override {
         return state->controlPrefix;
     }
-    static constexpr std::array<int, 4> releaseControllers{64, 66, 69, controllers::kPitchBend};
+    static constexpr std::array<int, 5> releaseControllers{64, 66, 69, controllers::kChannelPressure, controllers::kPitchBend};
     static bool managesRelease(std::uint16_t address) noexcept {
         return std::ranges::find(releaseControllers, controllerNumber(address)) != releaseControllers.end();
     }
     static double neutralValue(std::uint16_t address) noexcept {
-        return address >= kCcAddressCount ? .5 : 0.;
+        return address >= kWheelAddress ? .5 : 0.;
     }
     bool control(EventList &out, std::int32_t frame, std::uint16_t address, double value,
                  bool force = false) noexcept {
@@ -395,7 +406,7 @@ public:
         // Addresses are sorted. The last sixteen possible lanes are pitch wheels.
         for (auto i = controls->size(); i > 0;) {
             const auto address = controls->address(--i);
-            if (address < kCcAddressCount) break;
+            if (address < kWheelAddress) break;
             if (!(channels & (1u << controllerChannel(address))) || controls->changesOwnerAt(i, sample))
                 continue; // An owner change already performs its own release and chase.
             double value = 0;
@@ -515,7 +526,6 @@ public:
         for(auto& a:state->active)if(!a.used) {
             auto e=n.start;e.frame=frame;e.noteId=state->prefix | ++state->serial;
             if(!out.push(e))return;
-            if (meterNotes) ++state->noteOnsets;
             a.note=n;a.used=true;a.pending=false;a.releasing=false;a.sounding=false;a.retryOn=false;a.occurrence=n.start.noteId;
             a.retainedOn=0;a.retainedOff=0;
             a.generation=generation;
@@ -576,7 +586,10 @@ public:
         return true;
     }
     void publishNoteActivity(bool held) noexcept {
-        const auto reading = (std::uint64_t{state->noteOnsets} << 1) | static_cast<std::uint64_t>(held);
+        // One snapshot: 32 onset bits, 24 data bits, seven velocity bits and the held flag.
+        const auto& meter = state->meter;
+        const auto reading = (std::uint64_t{meter.onsets} << 32) | ((meter.data & 0xffffffu) << 8) |
+                             (std::uint64_t{meter.velocity} << 1) | static_cast<std::uint64_t>(held);
         if (state->noteActivity.load(std::memory_order_relaxed) != reading)
             state->noteActivity.store(reading, std::memory_order_relaxed);
     }
@@ -584,11 +597,18 @@ public:
         if (meterNotes) publishNoteActivity(false);
     }
     void sourceEvents(EventList& out, std::int32_t frames) noexcept override {
+        const auto first = out.size();
         scheduleEvents(out, frames);
-        if (meterNotes && frames > 0)
-            publishNoteActivity(transport.playing() && ((launched && launched->holdingNotes()) ||
+        if (meterNotes && frames > 0) {
+            // Stopping sends cleanup controllers (including All Notes Off), not played data.
+            if (transport.playing())
+                for (auto i = first; i < out.size(); ++i) state->meter.observe(out.at(i));
+            // The input history sets held before each render. Consume it so disarming clears the dot.
+            const bool live = std::exchange(state->meter.held, false);
+            publishNoteActivity(live || (transport.playing() && ((launched && launched->holdingNotes()) ||
                 std::any_of(state->active.begin(), state->active.end(),
-                    [](const Active& note) { return note.used && !note.releasing; })));
+                    [](const Active& note) { return note.used && !note.releasing; }))));
+        }
     }
 
     bool leaveArrangement(EventList& out, std::int32_t frame) noexcept {
@@ -645,7 +665,6 @@ public:
                         return 0;
                     return owner.prefix | ++owner.serial;
                 }};
-                const auto before = out.size();
                 const auto dropped = launched->droppedNotes();
                 if (!launched->render(range.block, range.section, range.baseOffset,
                                       launchClip(range.section.clip), launchRevision(), ids, out, midiControls)) {
@@ -655,10 +674,6 @@ public:
                 if (launched->droppedNotes() != dropped)
                     state->dropped.fetch_add(static_cast<std::uint32_t>(launched->droppedNotes() - dropped),
                                              std::memory_order_relaxed);
-                if (meterNotes)
-                    for (auto i = before; i < out.size(); ++i)
-                        if (out.at(i).type == EventType::NoteOn)
-                            ++state->noteOnsets;
                 frame = begin + range.section.frames;
             }
         }
@@ -1261,12 +1276,19 @@ std::span<const MidiMonitorRange> MidiClips::monitorRanges(std::int64_t track) c
         return source->second->monitorRanges;
     return {};
 }
+std::shared_ptr<MidiNoteActivity> MidiClips::inputMeter(std::int64_t track) const noexcept {
+    const auto source = impl_->tracks.find(track);
+    if (source == impl_->tracks.end()) return {};
+    const auto& state = source->second->state;
+    return {state, &state->meter};
+}
 MidiNoteActivity MidiClips::noteActivity(std::int64_t track) const noexcept {
     const auto source = impl_->tracks.find(track);
     if (source == impl_->tracks.end() || !source->second->meterNotes)
         return {};
     const auto reading = source->second->state->noteActivity.load(std::memory_order_relaxed);
-    return {static_cast<std::uint32_t>(reading >> 1), (reading & 1u) != 0};
+    return {static_cast<std::uint32_t>(reading >> 32), (reading & 1u) != 0,
+            static_cast<std::uint8_t>((reading >> 1) & 127u), static_cast<std::uint32_t>(reading) >> 8};
 }
 const std::vector<std::string>& MidiClips::problems() const noexcept{return impl_->problems;}
 bool MidiClips::clipUnavailable(std::int64_t clipId) const noexcept{return impl_->unavailableClips.contains(clipId);}

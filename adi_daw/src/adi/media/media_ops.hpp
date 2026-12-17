@@ -8,6 +8,7 @@
 #include <string_view>
 namespace adi::audio { class DecodeCache; }
 namespace adi::media {
+struct HashResult;
 struct AudioInfo {
     std::int64_t sampleRate = 0, channels = 0, frames = 0;
 };
@@ -32,7 +33,9 @@ MediaResult prepareImport(Store&, const std::filesystem::path&, std::int64_t id,
 // dimensions are captured without validating the whole PCM payload; a later
 // decode error is surfaced by playback. Unknown lengths use full validation.
 MediaResult prepareImport(Store&, const std::filesystem::path&, std::int64_t id,
-                          std::int64_t importedUtc, OpRequest&, audio::DecodeCache*,std::stop_token,bool headerOnly);
+                          std::int64_t importedUtc, OpRequest&, audio::DecodeCache*,std::stop_token,bool headerOnly,
+                          // Only for a private freeze WAV verified again at publication.
+                          const HashResult* privateHash = nullptr);
 MediaResult importMedia(Store&, const std::filesystem::path&, std::int64_t id,
                         std::int64_t importedUtc, Actor actor = Actor::User);
 MediaResult relinkMedia(Store&, std::int64_t id, const std::filesystem::path&,

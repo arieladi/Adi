@@ -18,6 +18,7 @@
 
 namespace adi::engine {
 
+struct MidiNoteActivity;
 class MidiInputCapture;
 class Transport;
 enum class RecordingPunch : std::uint8_t;
@@ -75,6 +76,7 @@ public:
         History(std::int64_t identity, std::int64_t track, std::uint32_t rate, MidiInputFilter route)
             : memory(identity, track, rate, NoteChannelBase::Zero, 16384), inputId(identity), sampleRate(rate), filter(route) {}
         MidiMemory memory;
+        std::shared_ptr<MidiNoteActivity> meter;
         const std::int64_t inputId;
         const std::uint32_t sampleRate;
         const MidiInputFilter filter;

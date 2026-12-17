@@ -443,6 +443,8 @@ class AdiApplication final : public juce::JUCEApplication,
             if (smokeOutput_ != juce::File{})
                 std::fprintf(stderr, "ADI: a smoke run without ADI_HOME keeps its settings beside its project\n");
         }
+        if (!testLaunch() || !home.isEmpty())
+            startupNotice_ = projectPlugins_.guard->beginStartup();
         if (smokeOutput_ != juce::File{})
             settings_ = std::make_unique<settings::AppSettings>(
                 appdata::App::Daw, pathFromUtf8(project.getParentDirectory()
@@ -455,6 +457,12 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!testLaunch() || !home.isEmpty()) {
             diagnosticLog_.emplace(appdata::pathsFor(appdata::App::Daw).data, ADI_VERSION_STRING);
             refreshDiagnosticLog();
+            // The opt-in itself comes from the settings we just read.
+            projectPlugins_.guard->log = [this](const std::string &line) { diagnosticLog_->write("Startup", line); };
+            projectPlugins_.guard->log("Begin settings");
+            if (settings_->status() == settings::LoadStatus::CorruptKept ||
+                settings_->status() == settings::LoadStatus::ForeignApp)
+                startupProblem("ADI could not read settings.json — check the defaults in Settings.");
         }
         commands_ = std::make_unique<AppCommands>(*settings_);
         refreshCacheLimits();
@@ -501,8 +509,12 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     void startAfterFirstOpen() {
-        if (headlessProbe())
+        auto &launch = *projectPlugins_.guard;
+        if (headlessProbe()) {
+            launch.started();
+            showStartupNotice();
             return;
+        }
         startLibrary();
         // The catalogue the first project read is listed at once; an Incremental discovery then finds
         // what was installed or removed since, in the background (engine-win's N58 handoff).
@@ -512,7 +524,10 @@ class AdiApplication final : public juce::JUCEApplication,
             auto opening = root_ && document_->store().upgradedFromMinor() ? root_->error() : std::string{};
             if (!skip && !opening.empty())
                 startupScanNotice_ = StartupScanNotice{std::move(opening)};
+            if (!skip) launch.step("scan");
             catalogue_->startup(skip);
+            if (!skip && !catalogue_->running() && !catalogue_->state().listing.complete)
+                startupProblem(pluginScanStatus(catalogue_->state()));
             if (!catalogue_->running())
                 startupScanNotice_.reset();
             if (!skip)
@@ -522,6 +537,7 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         // The MIDI ports (SRF-05): listed and opened by the Settings' MIDI Ports; never in a smoke run.
         if (smokeOutput_ == juce::File{}) {
+            launch.step("midi", {}, catalogue_ && catalogue_->running());
             // A port's record keeps its name, and follows the port to a new identifier (N61): written and
             // saved as a switch is.
             midiPorts_ = std::make_unique<MidiPortHost>([this] { return settings_->get("midi.ports"); },
@@ -536,7 +552,12 @@ class AdiApplication final : public juce::JUCEApplication,
                                                             return true;
                                                         }, [this] {
                                                             return settings_->get(settings::kNewMidiInputTrackKey).get<bool>();
-                                                        });
+                                                        }, [&launch](const std::string &name) { launch.progress(name); });
+            for (const auto &port : midiPorts_->ports())
+                if (!port.open && (port.switches.track || (port.input && port.switches.remote))) {
+                    startupProblem("ADI could not open MIDI port “" + port.name + "” — check Settings > Tempo & MIDI.");
+                    break;
+                }
             midiPorts_->setFeed(&midiFeed_);
             midiPorts_->setOutputFeed(&midiOutputFeed_);
             midiPorts_->onInputsChanged = [this] {
@@ -572,6 +593,21 @@ class AdiApplication final : public juce::JUCEApplication,
                 root_->mark(DirtySet::Content);
             }
         }
+        showStartupNotice();
+        if (catalogue_ && catalogue_->running()) {
+            launch.step("scan", {}, true);
+            startupScanJob_ = catalogue_->job();
+        } else {
+            launch.started();
+        }
+    }
+    void startupProblem(const std::string &message) {
+        if (diagnosticLog_) diagnosticLog_->write("Startup", message);
+        if (startupNotice_.empty()) startupNotice_ = message;
+    }
+    void showStartupNotice() {
+        if (root_ && !startupNotice_.empty())
+            root_->say(std::exchange(startupNotice_, {}));
     }
     void refreshMidiInputPorts(AdiRootComponent &root) const {
         root.midiInputPorts.clear();
@@ -1574,6 +1610,14 @@ class AdiApplication final : public juce::JUCEApplication,
     void startPluginCatalogue() {
         catalogue_ = std::make_unique<PluginCatalogueService>(discoveryPort());
         catalogue_->onChange = [this] {
+            if (startupScanJob_ != 0 && catalogue_) {
+                if (catalogue_->job() != startupScanJob_) {
+                    startupScanJob_ = 0;
+                    projectPlugins_.guard->started();
+                } else if (const auto &scan = catalogue_->state(); !scan.current.empty()) {
+                    projectPlugins_.guard->progress(scan.format + " " + scan.current);
+                }
+            }
             if (catalogue_ && settingsWindow_)
                 settingsWindow_->panel().setPluginScanning(catalogue_->running()); // SC-651
             if (!root_ || !catalogue_)
@@ -2035,6 +2079,9 @@ class AdiApplication final : public juce::JUCEApplication,
             auto &open = projectOpen_.emplace(PendingProjectOpen{});
             open.file = file;
             open.path = pathFromUtf8(file.getFullPathName().toStdString());
+            if (projectPlugins_.guard->starting()) open.plugins.guard = projectPlugins_.guard;
+            if (!document_)
+                open.plugins.guard->step("song", file.getFileName().toStdString());
             if (!testLaunch()) {
                 openProgress_ = std::make_unique<ProjectProgressWindow>("Open ADI Project", file, window_.get());
                 openProgress_->showStage("Reading the project...");
@@ -2062,6 +2109,8 @@ class AdiApplication final : public juce::JUCEApplication,
         startupTake_.reset();
         clearProjectOpen();
         if (!chooseProjectBackup(failed, error)) {
+            if (!document_ && !failed.empty())
+                error = "ADI could not open “" + media::pathUtf8(failed.filename()) + "”. " + error;
             report(error);
             quitAfterFailedOpen();
         }
@@ -2131,8 +2180,10 @@ class AdiApplication final : public juce::JUCEApplication,
             const bool first = !document_;
             auto plugins = projectOpen_->plugins;
             auto crashed = std::move(projectOpen_->crashed);
-            if (crashed)
+            if (crashed) {
                 plugins.guard->disarm();
+                if (first) startupNotice_.clear(); // the held-off prompt gives this warning
+            }
             clearProjectOpen();
             if (!install(file, false, std::move(next), std::move(plugins)))
                 return;
@@ -2213,6 +2264,8 @@ class AdiApplication final : public juce::JUCEApplication,
             libraryThread_.join();
     }
     void shutdown() override {
+        // A cancelled open or a normal Quit during discovery is not an interrupted launch.
+        if (getApplicationReturnValue() == 0) projectPlugins_.guard->started(true);
         stopTimer();
         appControl_.reset();
         clearProjectOpen();
@@ -2403,6 +2456,7 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     bool installNew(const juce::File &file) {
+        if (!document_) projectPlugins_.guard->step("song", file.getFileName().toStdString());
         if (file == juce::File{}) {
             report("Cannot create an Untitled project folder in " + projectsFolder(*settings_).getFullPathName().toStdString());
             return false;
@@ -2413,6 +2467,8 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto projectPath = pathFromUtf8(file.getFullPathName().toStdString());
         const auto templatePath = media::pathFromUtf8(settings_->get("files.startTemplate").get<std::string>());
         ProjectPluginLoad plugins;
+        if (projectPlugins_.guard->starting()) plugins.guard = projectPlugins_.guard;
+        if (!document_ && !templatePath.empty()) plugins.guard->progress(media::pathUtf8(templatePath.filename()));
         const juce::ScopedValueSetter<bool> installing(installingDocument_, true);
         std::unique_ptr<ProjectDocument> next;
         {
@@ -2424,6 +2480,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!next) {
             if (diagnosticLog_)
                 diagnosticLog_->write("Project creation failed", file.getFileName().toStdString());
+            if (!document_) error = "ADI could not create “" + file.getFileName().toStdString() + "”. " + error;
             report(error);
             return false;
         }
@@ -2962,6 +3019,12 @@ class AdiApplication final : public juce::JUCEApplication,
                 document_->setChaseMidiNotes(on);
         };
         document_->setChaseMidiNotes(commands_->chaseMidiNotes());
+        root->overrideLane = [this](std::int64_t lane) {
+            const bool ok = document_->overrideAutomationLane(lane);
+            if (!ok && root_)
+                root_->say(document_->error());
+            return ok;
+        };
         root->reenableLane = [this](std::int64_t lane) {
             const bool ok = document_->reenableAutomation(lane);
             if (!ok && root_)
@@ -3423,9 +3486,8 @@ class AdiApplication final : public juce::JUCEApplication,
             return;
         }
         const auto text = juce::String::fromUTF8(
-            ("ADI closed while " + (who.empty() ? std::string("this project's plug-ins were") : who + " was") +
-             " loading in this project, so its plug-ins are held off. Each stands as a placeholder that keeps "
-             "its settings.").c_str());
+            ("ADI stopped loading " + (who.empty() ? std::string("a plug-in") : who) +
+             " in this project — choose Keep Held Off to leave its plug-ins disabled.").c_str());
         auto *prompt = new juce::AlertWindow("Plug-ins held off", text, juce::MessageBoxIconType::WarningIcon);
         if (!who.empty())
             prompt->addButton(juce::String::fromUTF8(("Load All but " + who).c_str()), 1,
@@ -3550,6 +3612,16 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void attachAudio() {
         const auto setup = audioStartupSetup(*settings_);
+        const auto requested = settings_->get("audio.driverType").get<std::string>();
+        std::function<void(const std::string &)> openingDevice;
+        if (projectPlugins_.guard->starting() && startupScanJob_ == 0) {
+            auto devices = requested.empty() ? std::string("system driver") : requested;
+            devices += " / " + (setup.outputDeviceName.isEmpty() ? std::string("system output") : setup.outputDeviceName.toStdString());
+            if (setup.inputDeviceName.isNotEmpty() && setup.inputDeviceName != kNoInputDevice)
+                devices += " / " + setup.inputDeviceName.toStdString();
+            projectPlugins_.guard->step("audio", devices);
+            openingDevice = [this](const std::string &name) { projectPlugins_.guard->progress(name); };
+        }
         const auto audioProblem = [this](std::string message) {
             if (!root_) {
                 report(message);
@@ -3560,7 +3632,6 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->status.setAudioDeviceProblem(juce::String::fromUTF8(message.c_str()));
             root_->say(std::move(message));
         };
-        const auto requested = settings_->get("audio.driverType").get<std::string>();
         bool matched = requested.empty();
         if (!requested.empty())
             for (auto *type : manager_.getAvailableDeviceTypes()) {
@@ -3580,7 +3651,7 @@ class AdiApplication final : public juce::JUCEApplication,
         // The devices named, an empty one the system's, then the channels each device's record keeps
         // in use: Live's 1, 2 and 1/2 in and out where none is kept (N20; Live 12 manual 17.2).
         else if (const auto error = openAudioDevice(manager_, setup, *settings_,
-                                                    audioInputPermission() == AudioInputPermission::granted);
+                                                    audioInputPermission() == AudioInputPermission::granted, openingDevice);
                  error.isNotEmpty())
             audioProblem(error.toStdString());
         if (document_)
@@ -5461,6 +5532,8 @@ class AdiApplication final : public juce::JUCEApplication,
     std::unique_ptr<control::AppControl> appControl_;
     std::string controlSettings_;
     std::optional<DiagnosticLog> diagnosticLog_;
+    std::string startupNotice_;
+    std::uint64_t startupScanJob_ = 0;
     audio::DecodeCacheLimits cacheLimits_;
     std::unique_ptr<AppCommands> commands_;
     device::JuceDeviceLoader loader_;

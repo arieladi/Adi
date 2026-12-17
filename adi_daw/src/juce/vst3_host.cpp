@@ -839,6 +839,7 @@ void Vst3Device::prepare(double sampleRate, std::int32_t maxFrames) {
     // Allocate for the graph's full note and expression block during prepare.
     const auto eventCapacity = engine::Graph::deriveEventCapacity(sampleRate, maxFrames, 16);
     events_.reserve(eventCapacity);
+    if (producesNotes()) outputEvents_.reserve(eventCapacity);
     // ADR-0097: every queue holds a block's worth of one dimension's stream,
     // which is what MpeMidi's IMidiMapping path puts into one parameter.
     const double updates = (sampleRate > 0.0)
@@ -1025,7 +1026,8 @@ void Vst3Device::process(const engine::NodeIo& io) noexcept {
         pd.inputs = inputBuses_.empty()?nullptr:inputBuses_.data();
         pd.outputs = outputBuses_.empty()?nullptr:outputBuses_.data();
         pd.inputEvents = &events_;
-        pd.outputEvents = nullptr;
+        outputEvents_.clear();
+        pd.outputEvents = io.noteOutput ? &outputEvents_ : nullptr;
         pd.inputParameterChanges = &paramChanges_;
         pd.outputParameterChanges = &outParams_;
         Steinberg::Vst::ProcessContext context{};
@@ -1061,6 +1063,17 @@ void Vst3Device::process(const engine::NodeIo& io) noexcept {
             return;
         }
 
+        for (int i = 0; io.noteOutput && i < outputEvents_.getEventCount(); ++i) {
+            SV::Event event{};
+            if (outputEvents_.getEvent(i, event) != Steinberg::kResultOk || event.busIndex != 0) continue;
+            if (event.type == SV::Event::kNoteOnEvent) {
+                const auto& on = event.noteOn;
+                io.noteOutput->note(event.sampleOffset, true, on.channel, on.pitch, on.noteId, on.velocity);
+            } else if (event.type == SV::Event::kNoteOffEvent) {
+                const auto& offNote = event.noteOff;
+                io.noteOutput->note(event.sampleOffset, false, offNote.channel, offNote.pitch, offNote.noteId, offNote.velocity);
+            }
+        }
         copyOut(io, n, ch);
         continuousTime_ += n;
         return;

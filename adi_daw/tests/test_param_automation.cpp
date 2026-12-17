@@ -865,7 +865,7 @@ int main() {
         testFullListAndAudit();
         testDeterministic();
         testBinding();
-        checkReopenedBuiltin("utility", {{11, -120, 35, .5, .9}});
+        checkReopenedBuiltin("utility", {{3, 0, 3, 1./3, 1., true}, {11, -120, 35, .5, .9}});
         testThroughTheGraph();
         checkReopenedBuiltin("vocoder", {{12, 0, 4, .25, 1., true}, {25, -60, 0, .15, 1.}}, 2);
         checkReopenedBuiltin("overdrive", {{1, 50, 12000, .2, 1.}, {2, .1, 6, .15, 1.}}, 2);

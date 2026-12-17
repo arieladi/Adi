@@ -261,7 +261,7 @@ std::vector<OpRequest> corpus() {
     // media does (ADR-0032, ADR-0038). An op that inlined the bytes would put
     // a sampler's embedded content into the undo log twice.
     const Payload builtinRow={{"id",400},{"format","internal"},{"uid","org.adidaw.builtin.utility"},
-        {"vendor","ADI"},{"name","Utility"},{"version","1"},{"subtype","effect"},
+        {"vendor","ADI"},{"name","Utility"},{"version","2"},{"subtype","effect"},
         {"path_hint",""},{"is_shell",0},{"shell_id",nullptr}};
     op("pluginRef.register", {{"id",400},{"row",builtinRow}}, "Register Utility");
     op("pluginRef.unregister", {{"id",400}}, "Forget unused Utility reference");
@@ -403,6 +403,10 @@ void testReplayUnderDifferentAmbience() {
 
     check(applyCorpus(*a), "corpus applied to A");
     check(applyCorpus(*b), "corpus applied to B");
+
+    check(b->db().execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.builtin.utility' "
+                             "AND key='parameter_version' AND criticality='essential'").getInt() == 1,
+          "replaying Utility registration restores its essential marker");
 
     const auto da = digestProject(*a);
     const auto db_ = digestProject(*b);

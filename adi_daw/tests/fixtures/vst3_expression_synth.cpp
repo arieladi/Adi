@@ -143,6 +143,7 @@ std::array<std::array<std::atomic<int>, 6>, 8> g_legacyMidi{};
 std::atomic<int> g_legacyMidiCount{0};
 std::array<std::array<std::atomic<int>, 3>, 128> g_noteWire{};
 std::atomic<int> g_noteWireCount{0};
+std::atomic<bool> g_transpose{false};
 std::atomic<double> g_mappedMemberBend{-1.0};
 // SC-310: Drive as the PROCESSOR last received it, through IParameterChanges and nothing else. The
 // fixture is one object, so its controller's own value would reach the sound without the host; a VST3
@@ -248,7 +249,7 @@ public:
             if (variant_ == Variant::NoteExpr) return dir == kInput ? 4 : 3;
             return dir == kInput ? 2 : 1;
         }
-        if (type == kEvent && dir == kInput) return 1;
+        if (type == kEvent && (dir == kInput || g_transpose.load())) return 1;
         return 0;
     }
     tresult PLUGIN_API getBusInfo(MediaType type, BusDirection dir, int32 index, BusInfo& bus) override {
@@ -361,6 +362,19 @@ public:
             const bool valid = sampleSize_ == kSample64 ? extraBuses<double>(data) : extraBuses<float>(data);
             g_auxiliaryBuffersValid.store(valid ? 1 : 0, std::memory_order_relaxed);
             if (!valid) return kInvalidArgument;
+        }
+        if (g_transpose.load() && data.inputEvents && data.outputEvents) {
+            for (int32 i = 0; i < data.inputEvents->getEventCount(); ++i) {
+                Event e{};
+                if (data.inputEvents->getEvent(i, e) != kResultOk) continue;
+                if (e.type == Event::kNoteOnEvent && e.noteOn.pitch == 60) {
+                    e.noteOn.pitch += 12; e.noteOn.noteId = 47; e.noteOn.channel = 2;
+                } else if (e.type == Event::kNoteOffEvent && e.noteOff.pitch == 60) {
+                    e.noteOff.pitch += 12; e.noteOff.noteId = 47; e.noteOff.channel = 2;
+                } else continue;
+                e.sampleOffset += 7;
+                data.outputEvents->addEvent(e);
+            }
         }
         if (const auto* context = data.processContext) {
             const std::array<double, 12> fields{
@@ -877,7 +891,7 @@ public:
         info->cardinality = PClassInfo::kManyInstances;
         std::snprintf(info->category, sizeof info->category, "%s", kVstAudioEffectClass);
         std::snprintf(info->name, sizeof info->name, "%s", names[index]);
-        std::snprintf(info->subCategories, sizeof info->subCategories, "Instrument|Synth");
+        std::snprintf(info->subCategories, sizeof info->subCategories, "%s", g_transpose.load() ? "Fx" : "Instrument|Synth");
         std::snprintf(info->vendor, sizeof info->vendor, "adi_daw tests");
         std::snprintf(info->version, sizeof info->version, "%s",
             scanner_case::enabled() && scanner_case::option("ADI_SCAN_VERSION_TWO")?"2.0.0":"1.0.0");
@@ -918,6 +932,7 @@ extern "C" SMTG_EXPORT_SYMBOL IPluginFactory* PLUGIN_API GetPluginFactory() {
 }
 
 /// Not part of the format: a test's window onto the plugin objects alive.
+extern "C" SMTG_EXPORT_SYMBOL void adiFixtureTranspose(bool on) { g_transpose.store(on); }
 extern "C" SMTG_EXPORT_SYMBOL int adiFixtureLiveSynths() { return g_liveSynths.load(); }
 extern "C" SMTG_EXPORT_SYMBOL int adiFixtureOverlaps() { return g_overlaps.load(); }
 extern "C" SMTG_EXPORT_SYMBOL int adiFixtureInProcess() { return g_inProcess.load(); }

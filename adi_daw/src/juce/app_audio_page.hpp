@@ -62,7 +62,8 @@ MicrophoneNotice microphoneNotice(AudioInputPermission);
 // Opens the named devices and the channels their records keep in use. At startup an input is opened
 // only when named and permitted. An empty output name lets JUCE choose the system output.
 juce::String openAudioDevice(juce::AudioDeviceManager &, const juce::AudioDeviceManager::AudioDeviceSetup &,
-                             const settings::AppSettings &, bool inputPermitted);
+                             const settings::AppSettings &, bool inputPermitted,
+                             const std::function<void(const std::string &)> &openingDevice = {});
 // Opens the configured or default input for recording, beside the running output. Call after permission.
 juce::String openRecordingInput(juce::AudioDeviceManager &, const settings::AppSettings &);
 // SC-383: `audio.inputDevice` when the user chose No Device: no input, never the system's (which is the

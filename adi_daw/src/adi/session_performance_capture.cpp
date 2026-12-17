@@ -3,6 +3,7 @@
 #include "adi/clip_fade_shapes.hpp"
 
 #include "adi/applied_batches.hpp"
+#include "adi/automation_clipboard.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -81,7 +82,7 @@ ControllerOwners readControllerOwners(SQLite::Database& db) {
     SQLite::Statement rows(db,
         "SELECT t.id,c.id,e.id FROM main.event_streams e JOIN main.clips c ON c.id=e.clip_id "
         "JOIN main.tracks t ON t.id=c.track_id "
-        "WHERE e.stream_kind IN ('cc','pitchbend') AND t.kind='midi' AND t.monitor_mode=0 AND t.record_armed=0 "
+        "WHERE e.stream_kind IN ('cc','pitchbend','aftertouch') AND t.kind='midi' AND t.monitor_mode=0 AND t.record_armed=0 "
         "ORDER BY t.id,c.id,e.id");
     while (rows.executeStep())
         owners[rows.getColumn(0).getInt64()].emplace_back(rows.getColumn(1).getInt64(), rows.getColumn(2).getInt64());
@@ -95,13 +96,12 @@ struct ControllerProof {
 };
 
 bool matchesControllerStream(SQLite::Database& db, std::int64_t stream, const ControllerProof& expected) {
-    const bool pitch = expected.controller == controllers::kPitchBend;
     SQLite::Statement row(db,
         "SELECT data FROM main.event_streams WHERE id=? AND channel=? AND stream_kind=? AND controller IS ?");
     row.bind(1, stream);
     row.bind(2, expected.channel);
-    row.bind(3, pitch ? "pitchbend" : "cc");
-    if (pitch) row.bind(4);
+    row.bind(3, controllers::streamKind(expected.controller));
+    if (!controllers::validCc(expected.controller)) row.bind(4);
     else row.bind(4, expected.controller);
     if (!row.executeStep()) return false;
     const auto bytes = row.getColumn(0);
@@ -281,7 +281,7 @@ const Payload* firstChild(const Payload& image, const char* table) {
 
 bool isController(const Payload& row) {
     const auto& kind = row.at("stream_kind");
-    return kind == "cc" || kind == "pitchbend";
+    return kind == "cc" || kind == "pitchbend" || kind == "aftertouch";
 }
 
 const Payload* firstController(const Payload& image) {
@@ -294,9 +294,8 @@ const Payload& controllerAt(const Payload& image, std::int64_t channel, std::int
     const auto& streams = image.at("children").at("event_streams");
     const auto found = std::find_if(streams.begin(), streams.end(), [&](const auto& row) {
         if (!isController(row) || row.at("channel") != channel) return false;
-        if (controller == controllers::kPitchBend)
-            return row.at("stream_kind") == "pitchbend" && row.at("controller").is_null();
-        return row.at("stream_kind") == "cc" && row.at("controller") == controller;
+        return row.at("stream_kind") == controllers::streamKind(controller) &&
+            (controllers::validCc(controller) ? row.at("controller") == controller : row.at("controller").is_null());
     });
     if (found == streams.end())
         throw std::runtime_error("Session controller address changed during the performance");
@@ -339,12 +338,17 @@ std::vector<ControllerProof> checkHeldControllers(Store& store, const Payload& i
 
     std::vector<ControllerProof> proofs;
     proofs.reserve(read.lanes.size());
+    // readLanes groups by channel. The player puts every CC address before pressure.
+    std::stable_partition(read.lanes.begin(), read.lanes.end(), [](const auto& lane) {
+        return lane.controller != controllers::kChannelPressure;
+    });
     for (auto& lane : read.lanes) {
         if (!lane.error.empty() || !lane.channel || !lane.controller || lane.points.empty())
             throw std::runtime_error("Session capture needs valid MIDI controller lanes");
         const bool pitch = *lane.controller == controllers::kPitchBend;
-        if (!pitch && (*lane.controller >= 120 || *lane.controller == 64 || *lane.controller == 66 || *lane.controller == 69))
-            throw std::runtime_error("Session capture needs ordinary non-pedal MIDI controller lanes or isolated pitch bend");
+        if (controllers::validCc(*lane.controller) &&
+            (*lane.controller >= 120 || *lane.controller == 64 || *lane.controller == 66 || *lane.controller == 69))
+            throw std::runtime_error("Session capture needs ordinary non-pedal MIDI controller lanes, pressure or isolated pitch bend");
         const auto& stream = controllerAt(image, *lane.channel, *lane.controller);
         const auto& bytes = stream.at("data").get_binary();
         const auto frozen = std::as_bytes(std::span(bytes.data(), bytes.size()));
@@ -567,9 +571,6 @@ Payload arrangeRun(Store& store, const Payload& image, const engine::LaunchCaptu
             return point.posTicks > span.begin.tick && point.posTicks < span.end.tick && point.bpm != fixed.bpmAt(0);
         })) throw std::runtime_error("Session audio spanning a tempo change needs a performed source range trace");
     const auto& sourceChildren = image.at("children");
-    if (!muted && (!sourceChildren.at("automation_data").empty() ||
-                   !sourceChildren.at("automation_segment_ranges").empty()))
-        throw std::runtime_error("Session clip envelopes are not present in this performance trace");
     const bool warped = audio && audio->at("warp_enabled") == 1;
     const auto extent = sourceExtent(image, fixed, !midi && !warped);
     if (span.sourceTick < 0 || span.sourceTick >= (extent.loopEnd > 0 ? extent.loopEnd : extent.end))
@@ -598,6 +599,9 @@ Payload arrangeRun(Store& store, const Payload& image, const engine::LaunchCaptu
         row["loop_start_ticks"] = extent.loopBegin;
         row["loop_len_ticks"] = extent.loopEnd - extent.loopBegin;
     }
+    // The performed envelopes now live on the track. A cloned clip envelope would mask them.
+    children["automation_data"] = Payload::array();
+    children["automation_segment_ranges"] = Payload::array();
     // The Session renderer reads the source without Arrangement fades.
     row["fade_in_ticks"] = 0;
     row["fade_out_ticks"] = 0;
@@ -792,6 +796,8 @@ void validateCaptureRows(OpContext& context, const Payload& changes) {
             if (row.is_null()) continue;
             if (root && !row.at("lane_id").is_null())
                 throw std::runtime_error("Session performance capture may only change the Arrangement main lane");
+            if ((table == "automation_data" || table == "automation_segment_ranges") && row.at("clip_id").is_null())
+                continue;
             if (hasSlots) {
                 SQLite::Statement slot(context.db, "SELECT 1 FROM main.clip_slots WHERE clip_id=?");
                 slot.bind(1, detail::signedInteger(row.at(root ? "id" : table == "extensions" ? "scope_id" : "clip_id")));
@@ -901,6 +907,7 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
         if (capture.spans.empty() && clock.changes.empty())
             throw std::runtime_error("no Session material or scene clock was performed in this capture");
         edit_plan::detail::PlacementBatch placement;
+        edit::RowEdits envelopes(store.db());
         std::map<std::int64_t, engine::LaunchCaptureTime> trackEnds;
         std::map<std::filesystem::path, media::FileRevision> mediaProofs;
         std::optional<ControllerOwners> currentOwners;
@@ -949,6 +956,12 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
             if (!needsPcm)
                 placed = arrangeRun(store, image->second, span, clock.clock, fixed, rate, audio, ids, authoredClock);
             const auto* audioRow = firstChild(image->second, "audio_clips");
+            if (row.at("muted") == 0 && firstChild(image->second, "automation_data")) {
+                const auto extent = sourceExtent(image->second, fixed, audioRow && audioRow->at("warp_enabled") == 0);
+                edit::stageClipAutomation(store, envelopes, ids, prospective, edit::TimeMap(fixed),
+                    image->second.at("children"), {span.track, span.begin.tick, span.end.tick, span.sourceTick,
+                                                  extent.loopBegin, extent.loopEnd}, rate);
+            }
             const SessionPerformanceSource::Data::SourceFile* verified = nullptr;
             if (audioRow && row.at("muted") == 0) {
                 const auto file = frozen.mediaFiles.find(detail::signedInteger(audioRow->at("media_id")));
@@ -1003,6 +1016,7 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
             result.ok = true;
         }
         auto changes = std::move(clock.changes);
+        for (auto& change : envelopes.changes()) changes.push_back(std::move(change));
         if (!result.requests.empty()) {
             if (result.requests.size() != 1 || result.requests.front().opType != "arranger.splice")
                 throw std::runtime_error("unexpected Arrangement capture packet");

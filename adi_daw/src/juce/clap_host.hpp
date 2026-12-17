@@ -243,6 +243,7 @@ public:
     [[nodiscard]] bool loaded() const noexcept override { return plugin_ != nullptr; }
 
     /// ADR-0091: an instrument consumes the note stream.
+    [[nodiscard]] bool producesNotes() const noexcept override { return noteOutputPort_; }
     [[nodiscard]] engine::EventFlow eventFlow() const noexcept override {
         return instrument_ ? engine::EventFlow::Consume : engine::EventFlow::Through;
     }
@@ -560,6 +561,8 @@ private:
     engine::MpeOutList routed_;
     std::vector<engine::Event> injected_;   ///< from pushEvent, block-relative
     std::size_t injectedUsed_ = 0;
+    bool noteOutputPort_ = false;
+    engine::NoteOutput* noteOutput_ = nullptr;
     clap_output_events_t outEvents_{};
     std::int64_t steadyTime_ = 0;
     std::int32_t channels_ = 2;

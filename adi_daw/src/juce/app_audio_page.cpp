@@ -237,12 +237,24 @@ MicrophoneNotice microphoneNotice(AudioInputPermission permission) {
 }
 
 juce::String openAudioDevice(juce::AudioDeviceManager &manager, const juce::AudioDeviceManager::AudioDeviceSetup &setup,
-                             const settings::AppSettings &store, bool inputPermitted) {
+                             const settings::AppSettings &store, bool inputPermitted,
+                             const std::function<void(const std::string &)> &openingDevice) {
     auto requested = setup;
     if (!inputPermitted || requested.inputDeviceName == kNoInputDevice)
         requested.inputDeviceName.clear();
     const auto openOutput = [&](const juce::AudioDeviceManager::AudioDeviceSetup &candidate) -> juce::String {
         auto opening = candidate;
+        if (openingDevice) {
+            (void)manager.getAvailableDeviceTypes();
+            if (const auto *driver = manager.getCurrentDeviceTypeObject()) {
+                auto output = opening.outputDeviceName;
+                if (output.isEmpty())
+                    output = driver->getDeviceNames(false)[driver->getDefaultDeviceIndex(false)];
+                auto devices = driver->getTypeName() + " / " + (output.isEmpty() ? "system output" : output);
+                if (opening.inputDeviceName.isNotEmpty()) devices += " / " + opening.inputDeviceName;
+                openingDevice(devices.toStdString());
+            }
+        }
 #if JUCE_WINDOWS
         // JUCE uses 44.1 kHz for automatic requests when the unopened WASAPI device reports zero.
         // Read the endpoint's mix format to request its own rate.

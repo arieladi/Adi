@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/audio/wav_file.hpp"
+#include "adi/audio/io_audit.hpp"
 #include "adi/automation_lanes.hpp"
 #include "adi/controller_lanes.hpp"
 #include "adi/digest.hpp"
@@ -58,6 +59,7 @@
 #include <utility>
 #if !defined(_WIN32)
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 #if defined(_MSC_VER) && defined(_DEBUG)
@@ -1235,6 +1237,65 @@ void playbackProblemProjection() {
     const auto empty = ui::projectPlaybackProblems({});
     check(empty.reasons.empty() && empty.clipIds.empty() && empty.deviceIds.empty(),
           "SC-151: clearing engine warnings clears all lists and markers");
+}
+
+// SC-674: each check reads the file as another process would, before the call returns.
+void interruptedStartup(const std::filesystem::path &dir) {
+    const auto file = dir / "loading-project.json";
+    ui::LoadingGuard guard(file);
+    check(guard.beginStartup().empty(), "SC-674: no notice on the first launch");
+    std::vector<std::string> trace;
+    guard.log = [&](const std::string &line) { trace.push_back(line); };
+    const auto interrupted = [&](const char *step, const char *detail, const char *action) {
+        const auto saved = ui::LoadingGuard::read(file);
+        return saved && saved->project.empty() && saved->step == step && saved->detail == detail &&
+               saved->notice().find(detail) != std::string::npos && saved->notice().find(action) != std::string::npos;
+    };
+    check(interrupted("settings", "", "Settings"), "SC-674: recover an interrupted settings read");
+    guard.step("audio", "ASIO / Studio USB");
+    check(interrupted("audio", "ASIO / Studio USB", "Settings > Audio"), "SC-674: recover the driver and output");
+    guard.step("scan");
+    guard.step("midi", {}, true);
+    guard.progress("Stage Keys");
+    check(interrupted("midi", "Stage Keys", "Tempo & MIDI"), "SC-674: recover the MIDI port");
+    guard.step("scan", {}, true);
+    guard.progress("VST3 Echo");
+    check(interrupted("scan", "VST3 Echo", "Alt"), "SC-674: recover the file being scanned");
+    guard.step("song", "Blue.adi");
+    guard.arm(dir / "Blue.adi");
+    check(interrupted("song", "Blue.adi", "backup"), "SC-674: recover the song without holding off its plug-ins");
+    guard.loading("clap", "echo", "Echo");
+    const auto plugin = ui::LoadingGuard::read(file);
+    check(plugin && plugin->step == "plugin" && plugin->uid == "echo" &&
+              plugin->notice().find("Echo") != std::string::npos && plugin->notice().find("Blue.adi") != std::string::npos,
+          "SC-674: the plug-in load identifies its step as well as its song");
+    ui::LoadingGuard next(file);
+    check(plugin && next.beginStartup() == plugin->notice(), "SC-674: the next launch names the interruption");
+    next.step("song", "Other.adi");
+    next.arm(dir / "Other.adi");
+    next.disarm();
+    next.started();
+    const auto pending = ui::LoadingGuard::read(file);
+    check(pending && pending->notice().empty() && ui::LoadingGuard::names(*pending, dir / "Blue.adi"),
+          "SC-674: opening a different song keeps SC-320 recovery without repeating the startup notice");
+    guard.ended();
+    guard.disarm();
+    check(interrupted("song", "Blue.adi", "backup"), "SC-674: between plug-in calls the song is still opening");
+    {
+        audio::CallbackScope callback;
+        check(!ui::LoadingGuard::read(file), "SC-674: the audio callback cannot read the marker");
+        guard.progress("not on the audio thread");
+    }
+    check(interrupted("song", "Blue.adi", "backup"), "SC-674: the callback cannot replace the marker");
+    guard.started();
+    check(!std::filesystem::exists(file) && guard.beginStartup().empty(),
+          "SC-674: a completed launch leaves no warning even if the app later stops");
+    guard.started(true);
+    check(!std::filesystem::exists(file), "SC-674: a clean cancellation leaves no interrupted launch");
+    check(trace == std::vector<std::string>{"End settings", "Begin audio ASIO / Studio USB", "End audio",
+              "Begin scan", "Begin midi", "midi Stage Keys", "End midi", "scan VST3 Echo", "End scan",
+              "Begin song Blue.adi", "Begin plugin Echo", "End plugin Echo", "End song", "Started"},
+          "SC-674: the trace brackets each startup step once, including the overlapping scan and MIDI ports");
 }
 
 // SC-320 (ADR-0258 d16): a plug-in that brought ADI down as the project loaded leaves the marker naming it;
@@ -2816,6 +2877,19 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
         const auto *instance = panel ? document.session().instanceFor(panel->id) : nullptr;
         return instance && instance->loaded() ? instance->getParam(utilityGain).normalized : -1.;
     };
+    // The source is an existing v1 song. The destination registers its first Utility on load.
+    source->store().db().exec("INSERT INTO plugin_refs(id, format, uid, version, name, subtype) "
+                              "VALUES(91, 'internal', 'org.adidaw.builtin.utility', '1', 'Utility', 'effect')");
+    const auto stereoAt = [&](ui::ProjectDocument &document, double position) {
+        const auto panel = panelOn(document, audioTrack);
+        const auto *runtime = panel ? document.session().instanceFor(panel->id) : nullptr;
+        if (!runtime) return false;
+        SQLite::Statement query(document.store().db(),
+            "SELECT normalized_value FROM plugin_params WHERE device_id=? AND param_id='3'");
+        query.bind(1, panel->id);
+        return query.executeStep() && std::abs(query.getColumn(0).getDouble() - position) < 1.e-6 &&
+               std::abs(runtime->getParam("3").normalized - position) < 1.e-6 && runtime->paramText("3", position) == "Stereo";
+    };
     // Save the Utility's default twice from the source: once into the song's folder, once into the library.
     const bool inserted = source->insertBuiltin(utilityUid, audioTrack, {});
     const auto saveAt = [&](double gain, const std::filesystem::path &root) {
@@ -2836,6 +2910,7 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     const auto insertedGain = [&] {
         const bool ok = song->insertBuiltin(utilityUid, audioTrack, {});
         const double gain = gainOf(*song);
+        check(ok && stereoAt(*song, 1./3), "SC-607: an old default preset recalls Stereo in a new song");
         const bool undone = ok && song->ops().undo().ok && song->synchronise();
         return undone ? gain : -1.;
     };
@@ -2846,6 +2921,38 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     std::filesystem::remove_all(folder / "Defaults");
     song->devicePresetLibrary = [library] { return library; };
     check(std::abs(insertedGain() - libraryGain) < 1e-7, "SC-668: without it the User Library's default applies again");
+
+    const auto saved = preset::readDefault(library, {"internal", utilityUid, {}});
+    check(saved && song->loadDevicePreset(*saved, audioTrack, {}) && stereoAt(*song, 1./3),
+          "SC-607: the explicit v1 preset converts both state and subsequent parameter writes");
+    song.reset();
+    song = ui::ProjectDocument::open(folder / "song.adi", false, loader, error);
+    check(song && stereoAt(*song, 1./3), "SC-607: Stereo survives a reopen after preset conversion");
+    if (!song) return;
+    const auto newer = panelOn(*song, audioTrack);
+    const auto older = panelOn(*source, audioTrack);
+    std::filesystem::path file;
+    if (newer) {
+        song->setParameterDemand(song.get(), {newer->id});
+        song->tick(0);
+    }
+    const auto refreshed = panelOn(*song, audioTrack);
+    const bool swapped = refreshed && older && song->saveDevicePreset(*refreshed, library, "New Stereo", file) &&
+                         source->hotSwapPreset(*older, preset::read(file)) == older->id;
+    source->tick(0);
+    check(swapped && stereoAt(*source, 1.), "SC-607: Hot-Swap converts v2 Stereo back to v1");
+    for (auto *document : {source.get(), song.get()}) {
+        const bool legacy = document == source.get();
+        const auto path = document->store().path();
+        const auto target = dir / (legacy ? "from-v1.adi" : "from-v2.adi");
+        auto copy = ui::ProjectDocument::open(target, true, loader, error, nullptr, path);
+        check(copy && copy->insertBuiltin(utilityUid, 5, {}) &&
+              copy->store().db().execAndGet("SELECT version FROM plugin_refs WHERE uid='org.adidaw.builtin.utility'").getInt()
+                  == (legacy ? 1 : 2) &&
+              copy->store().db().execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.builtin.utility' "
+                                           "AND key='parameter_version'").getInt() == (legacy ? 0 : 1),
+              "SC-607: templates reuse the reference order and marker for later Utilities");
+    }
 }
 
 void deviceDefaultPresets(const std::filesystem::path &dir) {
@@ -2928,9 +3035,13 @@ void deviceDefaultPresets(const std::filesystem::path &dir) {
             choice.device = {"internal", utilityUid, {}};
             choice.name = "Explicit Utility Preset";
             choice.parameters.emplace(utilityGain, explicitGain);
+            choice.parameters.emplace("3", 1.); // parameter-only, predates parameterVersion
             const auto explicitDevice = target->loadDevicePreset(choice, audioTrack, {});
             check(explicitDevice != 0 && hasGain(*target, explicitDevice, explicitGain),
                   "SC-299: loading an explicit Utility preset applies its gain over the saved default");
+            const auto *loadedUtility = target->session().instanceFor(explicitDevice);
+            check(loadedUtility && std::abs(loadedUtility->getParam("3").normalized - 1./3) < 1.e-6,
+                  "SC-607: a parameter-only preset without a version means v1");
         }
     }
 
@@ -7377,6 +7488,10 @@ void commitKeepsClipSounding(const std::filesystem::path &dir) {
             silent += block() == 0;
         return silent;
     };
+    // DF-E134: the drag shares the playing reader. Two back-to-back bursts outrun its
+    // 16,384-frame read-ahead. Prime only the existing reader, before any edit.
+    auto *playing = doc->session().clips();
+    check(playing && playing->prime(), "the playing reader covers the drag");
     gesture::RelativeScalarSelection fader{gesture::ScalarKind::TrackVolume, 4, {}, {-70, 6, -150}};
     check(doc->beginMixerDrag(fader, -3, "Change Track Volume") && doc->mixerDrag(-6), "a fader drag while playing");
     check(silentAfter() == 0, "the drag itself is heard without a gap");
@@ -9094,6 +9209,311 @@ void firstSavePreservesLaterSourceEdits(const std::filesystem::path &dir) {
               active->db().execAndGet("SELECT name FROM project").getString() != "A later source edit",
           "first-save cleanup preserves a newer source revision after its writer closes");
 }
+
+#if !defined(_WIN32)
+double callingThreadCpuMs() noexcept {
+    struct timespec stamp{};
+    if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &stamp) != 0)
+        return 0.0;
+    return static_cast<double>(stamp.tv_sec) * 1000.0 + static_cast<double>(stamp.tv_nsec) * 1e-6;
+}
+#endif
+
+// DF-E121 review finding 1, Case A: an unwritable old Samples/Recorded folder must retire the entry
+// without hashing the file, and ticks after First Save must stay short instead of freezing the UI.
+void unwritableUntitledCleanupRetires(const std::filesystem::path &dir) {
+#if defined(_WIN32)
+    (void)dir;
+#else
+    if (::geteuid() == 0)
+        return;
+    namespace fs = std::filesystem;
+    using SaveKind = ui::ProjectDocument::SaveKind;
+    using Phase = ui::ProjectDocument::SaveProgress::Phase;
+    using namespace std::chrono_literals;
+    const auto staging = dir / "Untitled";
+    const auto song = dir / "Song";
+    const auto rel = fs::path("Samples") / "Recorded" / "take.wav";
+    const auto oldMedia = staging / rel;
+    const auto mediaDir = oldMedia.parent_path();
+    fs::create_directories(mediaDir);
+    fs::create_directories(song);
+    struct RestoreMode {
+        fs::path path;
+        ~RestoreMode() {
+            if (!path.empty())
+                (void)::chmod(path.c_str(), 0755);
+        }
+    } restore{mediaDir};
+    {
+        std::ofstream out(oldMedia, std::ios::binary | std::ios::trunc);
+        std::array<char, 65536> block{};
+        for (std::size_t chunk = 0; chunk < 32 * 16; ++chunk) {
+            block.fill(static_cast<char>((chunk & 0x7f) + 1));
+            out.write(block.data(), static_cast<std::streamsize>(block.size()));
+        }
+        check(out.good(), "DF-E121 Case A: write 32 MiB untitled media file");
+    }
+    std::string error;
+    auto doc = ui::ProjectDocument::open(staging / "Untitled.adi", true, {}, error);
+    check(doc != nullptr, "DF-E121 Case A: open untitled project");
+    if (!doc)
+        return;
+    check(media::importMedia(doc->store(), rel, 10, 1).ok && doc->synchronise(),
+          "DF-E121 Case A: register untitled media");
+    std::error_code idError;
+    const auto oldId = media::readFileIdentity(oldMedia, idError);
+    check(oldId.has_value(), "DF-E121 Case A: identify untitled media");
+    if (!oldId)
+        return;
+    const double hashStart = callingThreadCpuMs();
+    const auto baselineHash = media::blake3FileNoBlock(oldMedia);
+    const double hashCpuMs = callingThreadCpuMs() - hashStart;
+    check(static_cast<bool>(baselineHash) && hashCpuMs > 0.0,
+          "DF-E121 Case A: measure single-pass BLAKE3 CPU time");
+
+    check(::chmod(mediaDir.c_str(), 0555) == 0, "DF-E121 Case A: make old Samples/Recorded read-only");
+    // Passing a mismatched digest while the parent folder is read-only must fail with permission_denied
+    // before reading/hashing the file (not state_not_recoverable after hashing).
+    const std::string wrongDigest(64, '0');
+    const auto directError = media::removePublishedFile(oldMedia, *oldId, wrongDigest);
+    check(directError == std::errc::permission_denied,
+          "DF-E121 Case A: unwritable parent folder fails before hashing");
+
+    const auto named = song / "Song.adi";
+    bool saved = false;
+    if (doc->startSave(named, SaveKind::firstSave)) {
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        while (const auto progress = doc->saveProgress()) {
+            if (progress->phase == Phase::succeeded && progress->switched) {
+                saved = true;
+                break;
+            }
+            if (progress->phase == Phase::failed || progress->phase == Phase::cancelled ||
+                std::chrono::steady_clock::now() >= deadline)
+                break;
+            std::this_thread::sleep_for(1ms);
+            doc->advanceSave();
+        }
+        doc->clearSave();
+    }
+    check(saved && fs::exists(named) && fs::exists(song / rel),
+          "DF-E121 Case A: first save succeeds while old Samples/Recorded is read-only");
+    if (!saved)
+        return;
+
+    const double tickStart = callingThreadCpuMs();
+    for (int i = 0; i < 5; ++i)
+        doc->tick(0);
+    const double fiveTicksCpuMs = callingThreadCpuMs() - tickStart;
+    check(fiveTicksCpuMs < hashCpuMs,
+          "DF-E121 Case A: ticks after first save stay short and do not re-hash unwritable old media");
+
+    // Restoring write permissions and ticking / calling finishUntitledSave must leave the file alone
+    // because the unwritable entry was already retired.
+    check(::chmod(mediaDir.c_str(), 0755) == 0, "DF-E121 Case A: restore permissions on old Samples/Recorded");
+    restore.path.clear();
+    const auto waitUntil = std::chrono::steady_clock::now() + 400ms;
+    while (std::chrono::steady_clock::now() < waitUntil) {
+        doc->tick(0);
+        std::this_thread::sleep_for(10ms);
+    }
+    doc->store().finishUntitledSave();
+    check(fs::exists(oldMedia),
+          "DF-E121 Case A: unwritable old media entry is retired and not retried later");
+    doc->release();
+#endif
+}
+
+// DF-E121 review finding 1, Case B: when another handle holds Untitled.adi during retirement,
+// the deferred cleanup retry after that handle closes must run on a background worker, never
+// hashing on the UI thread inside ProjectDocument::tick().
+void deferredUntitledCleanupRunsOffUiThread(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    using SaveKind = ui::ProjectDocument::SaveKind;
+    using Phase = ui::ProjectDocument::SaveProgress::Phase;
+    using namespace std::chrono_literals;
+    const auto staging = dir / "Untitled";
+    const auto song = dir / "Song";
+    const auto rel = fs::path("Samples") / "Recorded" / "take.wav";
+    const auto oldProject = staging / "Untitled.adi";
+    const auto oldMedia = staging / rel;
+    fs::create_directories(oldMedia.parent_path());
+    fs::create_directories(song);
+    {
+        std::ofstream out(oldMedia, std::ios::binary | std::ios::trunc);
+        std::array<char, 65536> block{};
+        for (std::size_t chunk = 0; chunk < 32 * 16; ++chunk) {
+            block.fill(static_cast<char>((chunk & 0x7f) + 3));
+            out.write(block.data(), static_cast<std::streamsize>(block.size()));
+        }
+        check(out.good(), "DF-E121 Case B: write 32 MiB untitled media file");
+    }
+    std::string error;
+    auto doc = ui::ProjectDocument::open(oldProject, true, {}, error);
+    check(doc != nullptr, "DF-E121 Case B: open untitled project");
+    if (!doc)
+        return;
+    check(media::importMedia(doc->store(), rel, 10, 1).ok && doc->synchronise(),
+          "DF-E121 Case B: register untitled media");
+
+    StoreError holdError{};
+    auto other = Store::open(oldProject, holdError);
+    check(other != nullptr, "DF-E121 Case B: open second handle holding Untitled.adi");
+    if (!other)
+        return;
+
+    const auto named = song / "Song.adi";
+    bool saved = false;
+    if (doc->startSave(named, SaveKind::firstSave)) {
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        while (const auto progress = doc->saveProgress()) {
+            if (progress->phase == Phase::succeeded && progress->switched) {
+                saved = true;
+                break;
+            }
+            if (progress->phase == Phase::failed || progress->phase == Phase::cancelled ||
+                std::chrono::steady_clock::now() >= deadline)
+                break;
+            std::this_thread::sleep_for(1ms);
+            doc->advanceSave();
+        }
+        doc->clearSave();
+    }
+    check(saved && fs::exists(oldProject) && fs::exists(oldMedia) && fs::exists(song / rel),
+          "DF-E121 Case B: first save succeeds while second handle keeps Untitled.adi alive");
+    if (!saved)
+        return;
+
+#if !defined(_WIN32)
+    const double hashStart = callingThreadCpuMs();
+    const auto baselineHash = media::blake3FileNoBlock(oldMedia);
+    const double hashCpuMs = callingThreadCpuMs() - hashStart;
+    check(static_cast<bool>(baselineHash) && hashCpuMs > 0.0,
+          "DF-E121 Case B: measure single-pass BLAKE3 CPU time");
+#endif
+
+    check(other->close(), "DF-E121 Case B: close second handle");
+    other.reset();
+
+#if !defined(_WIN32)
+    const double firstTickStart = callingThreadCpuMs();
+#endif
+    doc->tick(0);
+#if !defined(_WIN32)
+    double maxTickCpuMs = callingThreadCpuMs() - firstTickStart;
+#endif
+    check(fs::exists(oldMedia),
+          "DF-E121 Case B: first tick after handle closes does not synchronously clean up on the UI thread");
+
+    const auto cleanupDeadline = std::chrono::steady_clock::now() + 10s;
+    while (fs::exists(staging) && std::chrono::steady_clock::now() < cleanupDeadline) {
+        std::this_thread::sleep_for(5ms);
+#if !defined(_WIN32)
+        const double tickBegin = callingThreadCpuMs();
+#endif
+        doc->tick(0);
+#if !defined(_WIN32)
+        maxTickCpuMs = std::max(maxTickCpuMs, callingThreadCpuMs() - tickBegin);
+#endif
+    }
+    check(!fs::exists(oldProject) && !fs::exists(oldMedia) && !fs::exists(staging) && fs::exists(song / rel),
+          "DF-E121 Case B: background worker completes deferred Untitled cleanup after second handle closes");
+#if !defined(_WIN32)
+    check(maxTickCpuMs < hashCpuMs * 0.5,
+          "DF-E121 Case B: no UI tick hashes the old media on the calling thread");
+#endif
+    doc->release();
+}
+
+// Windows landing regression (PR #911 / run 49539875084): when First Save defers Untitled cleanup
+// (on Windows because a retired Session graph still holds an open handle to the old take until
+// ProjectDocument closes; reproduced cross-platform by holding a second handle during retirement),
+// closing ProjectDocument must still complete the cleanup after internal readers close, both when
+// closed immediately without ticking and when closed after tick() exhausts its bounded retries.
+void closingAfterDeferredUntitledCleanupRemovesUnnamedCopy(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    using SaveKind = ui::ProjectDocument::SaveKind;
+    using Phase = ui::ProjectDocument::SaveProgress::Phase;
+    using namespace std::chrono_literals;
+
+    const auto exercise = [&](const char *tag, bool exhaustRetries) {
+        const auto root = dir / tag;
+        const auto staging = root / "Untitled";
+        const auto song = root / "Song";
+        const auto rel = fs::path("Samples") / "Recorded" / "take.wav";
+        const auto oldProject = staging / "Untitled.adi";
+        const auto oldMedia = staging / rel;
+        fs::create_directories(oldMedia.parent_path());
+        fs::create_directories(song);
+        {
+            std::ofstream out(oldMedia, std::ios::binary | std::ios::trunc);
+            out << "recorded untitled take bytes";
+            check(out.good(), "DF-E121 close-cleanup: write untitled media");
+        }
+        std::string openError;
+        auto doc = ui::ProjectDocument::open(oldProject, true, {}, openError);
+        check(doc != nullptr, "DF-E121 close-cleanup: open untitled project");
+        if (!doc)
+            return;
+        check(media::importMedia(doc->store(), rel, 10, 1).ok && doc->synchronise(),
+              "DF-E121 close-cleanup: register untitled media");
+
+        StoreError holdError{};
+        auto other = Store::open(oldProject, holdError);
+        check(other != nullptr, "DF-E121 close-cleanup: open handle holding Untitled.adi");
+        if (!other)
+            return;
+
+        const auto named = song / "Song.adi";
+        bool saved = false;
+        if (doc->startSave(named, SaveKind::firstSave)) {
+            const auto deadline = std::chrono::steady_clock::now() + 30s;
+            while (const auto progress = doc->saveProgress()) {
+                if (progress->phase == Phase::succeeded && progress->switched) {
+                    saved = true;
+                    break;
+                }
+                if (progress->phase == Phase::failed || progress->phase == Phase::cancelled ||
+                    std::chrono::steady_clock::now() >= deadline)
+                    break;
+                std::this_thread::sleep_for(1ms);
+                doc->advanceSave();
+            }
+            doc->clearSave();
+        }
+        check(saved && fs::exists(oldProject) && fs::exists(oldMedia) && fs::exists(song / rel),
+              "DF-E121 close-cleanup: first save defers cleanup while handle stays open");
+        if (!saved)
+            return;
+
+        if (exhaustRetries) {
+            // Tick past the 8 x 250 ms bounded retry window while the handle stays open.
+            const auto retryEnd = std::chrono::steady_clock::now() + 2500ms;
+            while (std::chrono::steady_clock::now() < retryEnd) {
+                doc->tick(0);
+                std::this_thread::sleep_for(25ms);
+            }
+            doc->tick(0);
+            check(fs::exists(oldProject) && fs::exists(oldMedia),
+                  "DF-E121 close-cleanup: held Untitled stays intact across exhausted retries");
+        }
+
+        check(other->close(), "DF-E121 close-cleanup: release held handle");
+        other.reset();
+        doc->release();
+        doc.reset();
+
+        check(!fs::exists(oldProject) && !fs::exists(oldMedia) && !fs::exists(staging) &&
+                  fs::is_regular_file(song / rel),
+              exhaustRetries
+                  ? "DF-E121 close-cleanup: closing after exhausted retries removes the unnamed copy"
+                  : "DF-E121 close-cleanup: closing without ticking removes the unnamed copy");
+    };
+
+    exercise("immediate", false);
+    exercise("after-exhausted-retries", true);
+}
 // A save copies on a worker while the window stays in use. What is written to the project meanwhile (a
 // click that moves the selection, Play, an edit) must not fail the save: the copy is made again.
 // N9: the first save is made again because a click moved the selection while it copied, and the repeat is
@@ -9655,6 +10075,12 @@ int main(int argc, char **argv) {
         firstSaveMovesTheTake(firstSaveReplacement.path(), true);
         test::TempDirectory firstSaveHeld("ui_document", "first-save-held");
         firstSavePreservesLaterSourceEdits(firstSaveHeld.path());
+        test::TempDirectory firstSaveUnwritable("ui_document", "first-save-unwritable");
+        unwritableUntitledCleanupRetires(firstSaveUnwritable.path());
+        test::TempDirectory firstSaveDeferred("ui_document", "first-save-deferred");
+        deferredUntitledCleanupRunsOffUiThread(firstSaveDeferred.path());
+        test::TempDirectory firstSaveCloseCleanup("ui_document", "first-save-close-cleanup");
+        closingAfterDeferredUntitledCleanupRemovesUnnamedCopy(firstSaveCloseCleanup.path());
         test::TempDirectory saveInUseDir("ui_document", "save-in-use");
         saveWhileTheWindowIsUsed(saveInUseDir.path());
         test::TempDirectory cancelledRepeatDir("ui_document", "cancelled-repeat");
@@ -10721,6 +11147,7 @@ int main(int argc, char **argv) {
     unusableFormatSaid(temp.path());
     refusedBeginOwnership(temp.path());
     playbackProblemProjection();
+    interruptedStartup(temp.path());
     heldOffAfterACrash(temp.path());
     rememberedRouteStartsANewInstance(temp.path());
     importWithChoices(temp.path());

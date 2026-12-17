@@ -19,6 +19,7 @@
 // note brighter instead of sharper, and nothing fails.
 
 #include "temp_directory.hpp"
+#include "host_note_output.hpp"
 
 #include "juce/clap_host.hpp"
 #include "adi/engine/project_view.hpp"
@@ -1093,6 +1094,47 @@ void testSavedExpressionBurstThroughClap() {
         check(exact, "every tagged expression reaches the CLAP processor at its exact time");
         check(log.onset.size() == voices && log.release == log.onset, "every sounding note receives its release");
     }
+}
+
+void testHostedNoteOutput() {
+    Fake f;
+    f.declareNotePorts = true;
+    f.notePorts.count = [](const clap_plugin_t*, bool) -> std::uint32_t { return 1; };
+    f.plugin.get_extension = [](const clap_plugin_t* p, const char* name) -> const void* {
+        static const clap_plugin_audio_ports_t none{
+            [](const clap_plugin_t*, bool) -> std::uint32_t { return 0; },
+            [](const clap_plugin_t*, std::uint32_t, bool, clap_audio_port_info_t*) { return false; }};
+        if (std::strcmp(name, CLAP_EXT_AUDIO_PORTS) == 0) return &none;
+        if (std::strcmp(name, CLAP_EXT_NOTE_PORTS) == 0) return &Fake::self(p).notePorts;
+        return nullptr;
+    };
+    f.plugin.process = [](const clap_plugin_t* plugin, const clap_process_t* block) -> clap_process_status {
+        if (block->audio_outputs_count != 0) return CLAP_PROCESS_ERROR;
+        const auto* input = block->in_events;
+        for (std::uint32_t i = 0; i < input->size(input); ++i) {
+            const auto* h = input->get(input, i);
+            if (h->type != CLAP_EVENT_NOTE_ON && h->type != CLAP_EVENT_NOTE_OFF) continue;
+            auto note = *reinterpret_cast<const clap_event_note_t*>(h);
+            if (note.key != 60) continue;
+            note.header.time += 7;
+            note.note_id = 47;
+            note.channel = 2;
+            note.key += 12;
+            if (Fake::self(plugin).notePreferred == CLAP_NOTE_DIALECT_MIDI) {
+                clap_event_midi_t midi{};
+                midi.header = {sizeof(midi), note.header.time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, 0};
+                midi.data[0] = 0x92;
+                midi.data[1] = 72;
+                midi.data[2] = h->type == CLAP_EVENT_NOTE_ON ? 95 : 0;
+                block->out_events->try_push(block->out_events, &midi.header);
+            } else block->out_events->try_push(block->out_events, &note.header);
+        }
+        return CLAP_PROCESS_CONTINUE;
+    };
+    ClapDevice dev(&f.plugin, {});
+    test::hostedNoteOutput(dev, check);
+    f.notePreferred = CLAP_NOTE_DIALECT_MIDI;
+    test::hostedNoteOutput(dev, check);
 }
 
 void testMpePlusReachesThePluginThroughTheGraph() {
@@ -4068,6 +4110,7 @@ int main() {
     testProcessErrorSilencesRatherThanLeaking();
     testEventOverflowIsCountedNotTruncated();
     testSavedExpressionBurstThroughClap();
+    testHostedNoteOutput();
     testMpePlusReachesThePluginThroughTheGraph();
     testTheSegmentBoundItself();
     testRestartCausesAreDistinguished();

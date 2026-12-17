@@ -3,6 +3,8 @@
 #include "adi/engine/snapshot.hpp"
 #include "adi/ops.hpp"
 #include "adi/track_recording.hpp"
+#include "adi/track_colours.hpp"
+#include "adi/return_name.hpp"
 #include "adi/ui/track_order.hpp"
 #include <algorithm>
 #include <cmath>
@@ -179,31 +181,30 @@ inline TrackEdit colourTracks(const SnapshotTracks &tracks, const std::vector<st
             edit.ops.push_back(track_edits_detail::op("track.setColor", {{"id", id}, {"color", index}}, label));
     return edit;
 }
-// Live's auto-colour for a new track (ADR-0211 d2; manual 2.3.2): the previous track's palette index
-// plus one, stored by the batch whose first op creates it, so no track's colour moves as others are
-// inserted or grouped. The previous track is the one before its place in its parent (Main aside; a
-// track before the returns), else the group that holds it: its own colour in `tracks`, else
-// `colourOf`'s, the index the window shows for it by place.
+// SC-662: put the concrete colour in the same undo step as the creation. A group takes
+// its first member's displayed colour, including the fallback for a track with no stored colour.
 template <class ColourOf>
-inline void colourNewTrack(const SnapshotTracks &tracks, std::vector<OpRequest> &ops, ColourOf &&colourOf) {
-    using namespace track_edits_detail;
+inline void colourNewTrack(SQLite::Database &db, std::vector<OpRequest> &ops, ColourOf &&colourOf) {
     if (ops.empty() || ops.front().opType != "track.create")
         return;
     const auto &made = ops.front();
     const auto &p = made.payload;
-    const auto parent = p.contains("parent") && p["parent"].is_number_integer() ? p["parent"].get<std::int64_t>() : 0;
-    const bool ret = p.value("kind", std::string()) == "return";
-    auto order = children(tracks, parent);
-    order.erase(std::remove_if(order.begin(), order.end(), [ret](const auto *k) { return rank(*k) > (ret ? 1 : 0); }),
-                order.end());
-    const auto index = std::clamp<std::int64_t>(p.value("index", std::int64_t{0}), 0, static_cast<std::int64_t>(order.size()));
-    const auto previous = index > 0 ? order[static_cast<std::size_t>(index - 1)]->id : parent;
-    const auto *before = find(tracks, previous);
-    const auto colour = before == nullptr ? -1
-                        : before->color && *before->color >= 0 && *before->color < kPaletteColours
-                            ? *before->color
-                            : std::max<std::int64_t>(colourOf(previous), -1);
-    auto set = op("track.setColor", {{"id", p.at("id")}, {"color", (colour + 1) % kPaletteColours}}, made.label.c_str());
+    const auto kind = p.at("kind").get<std::string>();
+    std::int64_t colour = -1;
+    if (kind == "group") {
+        if (ops.size() > 1 && ops[1].opType == "track.setParent")
+            colour = colourOf(ops[1].payload.at("id").get<std::int64_t>());
+    } else if (const auto *key = colourCounter(kind)) {
+        SQLite::Statement cursor(db, "SELECT (SELECT value FROM adi_meta WHERE key='track_colour_seed'),"
+                                     "(SELECT value FROM adi_meta WHERE key=?)");
+        cursor.bind(1, key);
+        cursor.executeStep();
+        const auto seed = std::clamp(cursor.getColumn(0).getInt(), 0, 135);
+        const auto count = cursor.getColumn(1).isNull() ? existingTrackCount(db, kind) : cursor.getColumn(1).getInt();
+        colour = trackColourAt(seed, kind == "return" ? -2 - count % 17 : count);
+    }
+    if (colour < 0) return;
+    auto set = track_edits_detail::op("track.setColor", {{"id", p.at("id")}, {"color", colour}}, made.label.c_str());
     ops.insert(ops.begin() + 1, std::move(set));
 }
 namespace track_edits_detail {
@@ -624,21 +625,10 @@ inline TrackEdit insertReturnTrack(const SnapshotTracks &tracks, std::int64_t co
         : std::find_if(order.begin(), order.end(), [](const auto *track) { return rank(*track) == 2; });
     const auto at = static_cast<std::size_t>(next - order.begin());
     auto ordinal = std::count_if(order.begin(), next, [](const auto *track) { return track->kind == "return"; });
-    std::string groupPrefix;
-    if (into != nullptr) {
-        char initial = 'G';
-        for (const char c : into->name)
-            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
-                initial = static_cast<char>(c >= 'a' ? c - 'a' + 'A' : c);
-                break;
-            }
-        groupPrefix.push_back(initial);
-    }
-    const auto letterAt = [&](std::ptrdiff_t position) {
-        return groupPrefix + static_cast<char>('A' + position % 26);
+    const auto title = [&](std::string_view name) {
+        return returnTitle(static_cast<std::size_t>(ordinal), into != nullptr, into ? std::string_view(into->name) : "", name);
     };
-    const auto letter = letterAt(ordinal);
-    Payload create = {{"id", id}, {"kind", "return"}, {"name", letter + " Return"}, {"index", static_cast<std::int64_t>(at)}};
+    Payload create = {{"id", id}, {"kind", "return"}, {"name", title("Return")}, {"index", static_cast<std::int64_t>(at)}};
     if (into != nullptr)
         create["parent"] = group;
     edit.ops.push_back(op("track.create", std::move(create), label));
@@ -647,11 +637,8 @@ inline TrackEdit insertReturnTrack(const SnapshotTracks &tracks, std::int64_t co
         if (order[i]->indexInParent != place)
             edit.ops.push_back(op("track.reorder", {{"id", order[i]->id}, {"index", place}}, label));
         if (i >= at && order[i]->kind == "return") {
-            const auto oldPrefix = letterAt(ordinal++) + " ";
-            auto title = order[i]->name;
-            if (title.starts_with(oldPrefix)) title.erase(0, oldPrefix.size());
-            edit.ops.push_back(op("track.rename", {{"id", order[i]->id},
-                {"name", letterAt(ordinal) + " " + (title.empty() ? "Return" : title)}}, label));
+            ++ordinal;
+            edit.ops.push_back(op("track.rename", {{"id", order[i]->id}, {"name", title(order[i]->name)}}, label));
         }
     }
     edit.select = id;

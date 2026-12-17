@@ -10,7 +10,9 @@
 #include "adi/media/media_ops.hpp"
 
 #include "adi/blob.hpp"
+#include "adi/digest.hpp"
 #include "adi/store.hpp"
+#include "adi/track_colours.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
@@ -116,6 +118,58 @@ void testCreateAndOpen() {
     auto again = Store::create(p, err);
     check(again == nullptr && err == StoreError::AlreadyExists,
           "create() refuses to overwrite an existing file");
+}
+
+void testNewProjectColourReplay() {
+    section("SC-662 -- replay carries the new song's colour cycle across different draws");
+    Scratch scratch("colour-replay");
+    StoreError error{};
+    auto song = Store::createNewProject(scratch / "song.adi", error);
+    auto replay = Store::createNewProject(scratch / "replay.adi", error);
+    check(song && replay, "create two new songs");
+    if (!song || !replay) return;
+    constexpr auto seedSql = "SELECT value FROM adi_meta WHERE key='track_colour_seed'";
+    const int seed = song->db().execAndGet(seedSql).getInt();
+    // Force a different draw even when the two random starts happen to agree.
+    auto& db = replay->db();
+    const int other = (seed + 1) % 136;
+    SQLite::Statement draw(db, "UPDATE adi_meta SET value=? WHERE key='track_colour_seed'");
+    draw.bind(1, other);
+    draw.exec();
+    for (int id = 1; id <= 5; ++id) {
+        SQLite::Statement colour(db, "UPDATE tracks SET color=? WHERE id=?");
+        colour.bind(1, trackColourAt(other, id - 2));
+        colour.bind(2, id);
+        colour.exec();
+    }
+    db.exec("INSERT INTO session_state(key,value) VALUES('selection','other')");
+    const auto root = digestProject(*song).text;
+    OpRequest edit;
+    edit.opType = "track.setColor";
+    edit.payload = {{"id", 2}, {"color", 30}};
+    check(OpJournal(*song).commit(edit).ok, "recolour a starter track as the first edit");
+    SQLite::Statement log(song->db(), "SELECT op_type,payload FROM ops ORDER BY seq");
+    if (!log.executeStep()) { check(false, "first edit logged"); return; }
+    const auto bytes = log.getColumn(1);
+    std::string reason;
+    auto payload = decodeFromLog({static_cast<const std::byte*>(bytes.getBlob()),
+                                  static_cast<std::size_t>(bytes.getBytes())}, reason);
+    if (!payload) { check(false, reason); return; }
+    OpRequest recorded;
+    recorded.opType = log.getColumn(0).getString();
+    recorded.payload = *payload;
+    recorded.payload["_rootTrackColourSeed"] = 136;
+    check(!OpJournal(*replay).commit(recorded).ok && db.execAndGet(seedSql).getInt() == other,
+          "reject a draw outside the eight cycles of seventeen positions");
+    recorded.payload = *payload;
+    check(OpJournal(*replay).commit(recorded).ok && digestProject(*replay).text == digestProject(*song).text,
+          "the first logged edit restores Main and the four starter colours before applying the edit");
+    check(db.execAndGet(seedSql).getInt() == seed, "the next source and return continue the original cycle");
+    check(History(*replay).undo().ok && digestProject(*replay).text == root,
+          "undo restores the original song's first MIDI colour, with no extra colour step");
+    check(!OpJournal(*replay).commit(recorded).ok && History(*replay).redo().ok &&
+              digestProject(*replay).text == digestProject(*song).text,
+          "undoing to the root cannot authorize a second draw or lose redo");
 }
 
 void testNewProjectDefaults() {
@@ -1030,6 +1084,7 @@ void testOpenSafetyHardening() {
               readAll(tamperedTrigger) == tampBefore,
           "Store::open refuses a tampered trigger borrowing a schema trigger name");
 
+<<<<<<< HEAD
     // SC-628: a reader that knows the retired preview must not silently play 1.31.
     const auto stagedRouting = s / "track-routing.adi";
     fs::copy_file(base, stagedRouting);
@@ -1051,6 +1106,79 @@ void testOpenSafetyHardening() {
         check(st && st->readOnly() && st->lastError().find("track-routing/audio_routes") != std::string::npos,
               "SC-628: the retired routing marker opens read-only");
     }
+=======
+    {
+        const auto path = s / "legacy-utility.adi";
+        // Stay in rollback-journal mode so going into and out of WAL cannot change the SQLite header.
+        const OneDriveRoot syncRoot(path.parent_path());
+        StoreError error{};
+        {
+            auto store = Store::create(path, error);
+            if (!store) throw std::runtime_error("create legacy Utility song");
+            store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Audio');"
+                "INSERT INTO plugin_refs(id,format,uid,version) VALUES(1,'internal','org.adidaw.builtin.utility','1');"
+                "INSERT INTO device_chains(id,track_id) VALUES(1,1);"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'Utility');"
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain) "
+                "VALUES(1,'device',1,'3',1,'normalized');"
+                "INSERT INTO macros(id,device_id,ord) VALUES(1,1,0);"
+                "INSERT INTO macro_mappings(id,macro_id,target_device_id,target_param_ref,range_min,range_max) "
+                "VALUES(1,1,1,'3',0,1)");
+        }
+        const auto before = readAll(path);
+        for (bool readOnly : {true, false}) {
+            auto song = Store::open(path, error, readOnly);
+            check(song && song->readOnly() == readOnly, "v1 Utility opens without migration");
+            song.reset();
+            check(readAll(path) == before, "v1 Utility, Channel lane and macro remain byte-identical");
+        }
+    }
+
+    const auto utility = s / "utility-marker.adi";
+    fs::copy_file(base, utility);
+    {
+        SQLite::Database raw(utility.string(), SQLite::OPEN_READWRITE);
+        raw.exec("INSERT INTO extensions(ns,key,criticality) "
+                 "VALUES('org.adidaw.builtin.utility','parameter_version','essential')");
+    }
+    {
+        auto song = Store::open(utility, err);
+        check(song && !song->readOnly() && song->essentialExtensionProblem().empty(),
+              "the exact Utility parameter marker is understood for writing and playback");
+    }
+    {
+        SQLite::Database raw(utility.string(), SQLite::OPEN_READWRITE);
+        raw.exec("UPDATE extensions SET key='parameter_version_3' WHERE ns='org.adidaw.builtin.utility'");
+    }
+    {
+        auto song = Store::open(utility, err);
+        check(song && song->readOnly() && song->lastError().find("parameter_version_3") != std::string::npos,
+              "a future sibling of the Utility marker still opens read-only");
+    }
+    check(!Store::openForHeadlessApply(utility, err) && err == StoreError::SchemaTooNew,
+          "headless apply refuses the unknown sibling marker");
+
+    const auto versioned = s / "parameter-markers.adi";
+    fs::copy_file(base, versioned);
+    {
+        SQLite::Database raw(versioned.string(), SQLite::OPEN_READWRITE);
+        raw.exec("INSERT INTO extensions(ns,key,criticality) VALUES"
+                 "('org.adidaw.builtin.auto-filter','parameter_version','essential'),"
+                 "('org.adidaw.builtin.reverb','parameter_version','essential')");
+    }
+    {
+        auto song = Store::open(versioned, err);
+        check(song && !song->readOnly() && song->essentialExtensionProblem().empty(),
+              "DF-E130: Auto Filter and Reverb parameter markers are understood");
+    }
+    {
+        SQLite::Database raw(versioned.string(), SQLite::OPEN_READWRITE);
+        raw.exec("INSERT INTO extensions(ns,key,criticality) VALUES('org.adidaw.builtin.echo','parameter_version','essential')");
+    }
+    check(!Store::openForHeadlessApply(versioned, err) && err == StoreError::SchemaTooNew,
+          "DF-E130: an unversioned built-in's unknown marker still blocks apply");
+
+>>>>>>> origin/main
     // Unsupported essential extension must be checked BEFORE any write (WAL or project_uuid).
     const auto extCurrent = s / "ext_current.adi";
     fs::copy_file(base, extCurrent);
@@ -1098,6 +1226,7 @@ int main() {
     std::printf("adi_store_tests -- SPEC 2, 3, 11 and ADR-0009\n\n");
     testCreateAndOpen();
     testNewProjectDefaults();
+    testNewProjectColourReplay();
     testProjectUuid();
     testHeadlessApplyLease();
     testWalSidecarRule();

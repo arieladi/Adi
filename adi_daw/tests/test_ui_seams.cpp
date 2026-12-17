@@ -1926,6 +1926,109 @@ void returnsStandBeforeMain() {
           "the rows carry the index; none, or a value outside the palette, is -1");
 }
 
+void newSongColours() {
+    section("SC-662: Main and the first four tracks follow one of Live's 17-colour cycles");
+    test::TempDirectory temp("ui_seams", "song-colours");
+    StoreError err{};
+    const auto path = temp.path() / "song.adi";
+    auto store = Store::createNewProject(path, err);
+    check(store != nullptr, "new song for automatic colours");
+    if (!store) return;
+    const auto colours = [&store] {
+        std::vector<int> result;
+        SQLite::Statement tracks(store->db(), "SELECT color FROM tracks ORDER BY id");
+        while (tracks.executeStep()) result.push_back(tracks.getColumn(0).getInt());
+        return result;
+    };
+    const auto first = colours(); // Main, MIDI, MIDI, Audio, Audio
+    constexpr int cycles[][17] = {
+        {22,3,2,19,18,6,20,7,17,16,1,4,5,21,10,9,23},
+        {24,11,0,16,2,1,3,15,17,6,20,23,22,10,25,26,12},
+        {14,1,4,19,18,20,21,6,17,16,3,2,0,25,10,12,26},
+        {17,16,3,1,2,15,0,26,14,12,24,10,25,8,20,22,21},
+        {21,7,22,8,10,9,24,23,25,11,12,0,26,2,1,16,3},
+        {1,14,16,0,3,2,26,24,11,25,12,9,10,23,20,6,8},
+        {19,4,2,17,1,3,18,6,5,21,20,8,7,10,9,11,25},
+        {0,1,2,16,15,17,18,6,4,3,7,8,10,22,24,12,25}
+    };
+    bool matched = false;
+    for (const auto& cycle : cycles)
+        for (int start = 0; start < 17; ++start)
+            matched |= first == std::vector<int>{cycle[(start+16)%17], cycle[start], cycle[(start+1)%17],
+                                                  cycle[(start+2)%17], cycle[(start+3)%17]};
+    check(matched, "Main precedes the first MIDI track and the four tracks go forward in a measured cycle");
+    store.reset();
+    store = Store::open(path, err);
+    check(store && colours() == first, "reopening a song never draws its colours again");
+    if (!store) return;
+    bool exact = true;
+    for (int seed = 0; seed < 136; ++seed)
+        for (int i = -19; i <= 34; ++i)
+            exact &= trackColourAt(seed, i) == cycles[seed % 8][(seed / 8 + i + 34) % 17];
+    check(exact, "all eight cycles wrap in both directions from each start");
+
+    store->db().exec("UPDATE adi_meta SET value=0 WHERE key='track_colour_seed'");
+    engine::ProjectView view;
+    ui::OpSubmitter sub(*store, view);
+    view.refresh(*store);
+    const auto insert = [&](ui::TrackEdit edit, int expected) {
+        ui::colourNewTrack(store->db(), edit.ops, [](std::int64_t) { return -1; });
+        if (!sub.submit(std::move(edit.ops)).ok) return false;
+        const auto* track = view.current()->findTrack(edit.select);
+        return track && track->color == expected;
+    };
+    check(insert(ui::insertReturnTrack(view.current()->tracks, 0, 6), 9) &&
+              insert(ui::insertReturnTrack(view.current()->tracks, 0, 7), 10), "returns run backwards from Main");
+    check(insert(ui::insertTrack(view.current()->tracks, 2, false, nullptr, 8), 18) &&
+              sub.submit(ui::track_edits_detail::op("track.delete", {{"id", 8}}, "Delete Track")).ok &&
+              insert(ui::insertTrack(view.current()->tracks, 4, true, nullptr, 9), 6),
+          "deleting a source does not rewind the shared counter");
+    check(sub.undo().ok && insert(ui::insertTrack(view.current()->tracks, 2, false, nullptr, 10), 6),
+          "undoing the MIDI creation steps back for audio on another branch");
+
+    store->db().exec("DELETE FROM adi_meta WHERE key GLOB 'track_colour_*'");
+    check(insert(ui::insertTrack(view.current()->tracks, 2, true, nullptr, 11), 6) &&
+              sub.submit(ui::track_edits_detail::op("track.delete", {{"id", 11}}, "Delete Track")).ok &&
+              insert(ui::insertTrack(view.current()->tracks, 2, false, nullptr, 12), 20),
+          "in an older song count the five existing sources once, then follow creation even after deletion");
+}
+
+void returnNamesOnOpen() {
+    section("SC-612: a saved return's name and current letter");
+    test::TempDirectory temp("ui_seams", "return-names");
+    StoreError err{};
+    const auto path = temp.path() / "p.adi";
+    auto store = test::createProjectWithReturns(path, err);
+    store.reset();
+    store = Store::open(path, err);
+    check(store != nullptr, "reopen a song with authored returns");
+    if (!store) return;
+    engine::ProjectView view;
+    ui::OpSubmitter sub(*store, view);
+    view.refresh(*store);
+    const auto named = [&view](int id, const char* title) {
+        const auto* track = view.current()->findTrack(id);
+        return track && track->name == title;
+    };
+    check(named(6, "A Reverb") && named(7, "B Delay") && !sub.nextUndo() &&
+              store->db().execAndGet("SELECT count(*) FROM tracks WHERE name IN ('A Reverb','B Delay')").getInt() == 2,
+          "opening preserves both display names and stored text without an edit");
+    const auto edit = [&sub](const char* type, Payload payload) {
+        return sub.submit(ui::track_edits_detail::op(type, std::move(payload), "Edit Return")).ok;
+    };
+    const bool deleted = edit("track.delete", {{"id", 6}});
+    check(deleted && named(7, "A Delay") && ui::sendLevelLabel(view.current()->tracks, 7) == R"(Change "A-Delay")",
+          "deleting A promotes B in the title and send");
+    check(deleted && sub.undo().ok && named(7, "B Delay"), "undo restores both letters");
+    const bool moved = edit("track.reorder", {{"id", 7}, {"index", 3}});
+    check(moved && named(7, "A Delay") && named(6, "B Reverb"), "moving B ahead of A exchanges letters");
+    check(moved && sub.undo().ok && named(6, "A Reverb"), "undo restores return order");
+    check(edit("track.rename", {{"id", 6}, {"name", "Verb"}}) && named(6, "A Verb"),
+          "an unlettered rename immediately shows the current letter");
+    check(edit("track.rename", {{"id", 6}, {"name", "A Wash"}}) && named(6, "A Wash"),
+          "typing the prefix does not double it");
+}
+
 void insertReturnTrackStandsBeforeMain() {
     section("Insert Return Track: after the returns, before Main; every index its own (manual 18.2)");
     adi::test::TempDirectory temp("ui_seams", "insert-return");
@@ -2138,6 +2241,43 @@ void meterGrid() {
         const auto pinnedFade = ui::createFades(fadeTracks, {1}, -10, 200);
         check(pinnedFade.ops.size() == 1 && pinnedFade.refusal.empty(),
               "a fade of that length playing at another (its clock pinned) still takes the op");
+    }
+}
+
+void fadeAcrossEdge() {
+    auto clip = std::make_shared<engine::ClipNode>();
+    clip->id = 1;
+    clip->posTicks = 1000;
+    clip->lengthTicks = 1000;
+    clip->audio.emplace();
+    clip->fadeInHandles = clip->fadeOutHandles = {125, 250};
+    auto track = std::make_shared<engine::TrackNode>();
+    track->id = 1;
+    track->clips = {clip};
+    engine::Snapshot snapshot;
+    snapshot.tracks = {track};
+    const std::array<std::int64_t, 1> selected{1};
+    for (const bool in : {false, true}) {
+        track->clips = {clip};
+        const auto drag = [&](bool start, bool touching) {
+            std::vector<clip_edit::CrossfadePlan::Join> joins;
+            const auto targets = ui::planFadeDrag(snapshot, selected, 1, in, start, 0, in ? 990 : 2010,
+                clip_edit::FadeRelation::SameLength, false, {}, 0, joins);
+            check(targets.size() == 1 && targets[0].handles.zeroTicks == 0 &&
+                  targets[0].handles.peakTicks == (start ? 250 : 0),
+                  "SC-196: past the edge, clamp the dragged handle even when the source cannot extend");
+            check(joins.size() == (touching && !start ? 1u : 0u),
+                  "SC-196: only a peak dragged over a neighbour asks for a crossfade");
+        };
+        drag(false, false);
+        auto neighbour = std::make_shared<engine::ClipNode>();
+        neighbour->id = 2;
+        neighbour->posTicks = in ? 0 : 2000;
+        neighbour->lengthTicks = 1000;
+        neighbour->audio.emplace();
+        track->clips.push_back(neighbour);
+        drag(false, true);
+        drag(true, true);
     }
 }
 
@@ -2920,6 +3060,7 @@ int main() {
     referenceTapAndHold();
     momentaryLatch();
     meterGrid();
+    fadeAcrossEdge();
     closeZoomClipColumns();
     positionsTyped();
     fragmentaryBars();
@@ -2930,6 +3071,8 @@ int main() {
     soloRules();
     undoHistoryRestores();
     recordingDefaultsRideTheBatch();
+    newSongColours();
+    returnNamesOnOpen();
     insertReturnTrackStandsBeforeMain();
 
     std::printf("%s -- %d checks, %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
