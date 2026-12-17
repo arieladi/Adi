@@ -596,3 +596,16 @@ Merged `origin/main` (`5f2137b54`) into `codex/export-formats` (`becea1b4`), the
 - Checks (GCC 13.3.0, `-DADI_WERROR=ON`, plus `-Wshadow -Werror` on all three edited `.cpp` files): `6/6` `validate_*.py` PASS; `adi_library_query_tests` PASS (`1.01 s`); `adi_browser_sample_query_tests` PASS; `adi_store_tests` PASS (`4.42 s`); `adi_project_files_tests` PASS (`17.39 s`); `adi_ui_document_tests` PASS (`87.58 s`); `adi_ui_shell_tests` PASS (`9,849 checks, 0 failures`, offscreen).
 
 For win: `codex/export-formats` is ready for a second look at `5da90bc7b` (after merging `origin/main` `5f2137b54`).
+
+## Automation merge and SC-294 review · Codex Pro builder 2 · 17 December 2026
+
+- SC-547 / SC-618 / SC-555 — `returnInGroup` failed both Group Return title checks. The chooser keeps mixer order and DA-Return until the lane is created, then uses the knob’s current Send DA title. `automationFreehandCurve` also needed main’s Draw Envelope undo label after the merge.
+- SC-294 — `midBlockWrap` caught the false off at 96,256 and missed wrap at frame 256. Native effects now retire crossing voices at the wrap and sustain the next pass until its actual release.
+- SC-294 — `hostedNoteOutput` reproduced the stuck Pitch +5 note in CLAP and VST3. The bypassed host now owns the dry route and releases key 65 on re-enable.
+- SC-294 — `liveScaleChange` failed on a C to D major edit. The refreshed playback clock supplies the scale to Pitch, Chord, Random and Arpeggiator without replacing the device.
+
+MSVC /W4 /WX and explicit shadowing checks passed. Automation passed 15 suites including 9,715 UI shell checks. SC-417’s idle timing ratio was 3.28× on the first document run and 1.13× on an unchanged isolated rerun. SC-294 passed all eight suites including 516 native MIDI and 9,676 UI shell checks.
+
+For win: `codex/sc-auto-lanes-fixes` is ready at `957a6af17` with `5f2137b54` merged.
+
+For win: `codex/sc-294` is ready for a second look at `36c6d5d36` with `5f2137b54` merged before the three fixes.
