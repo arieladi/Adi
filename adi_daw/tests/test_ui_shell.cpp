@@ -23149,9 +23149,13 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
     const auto located = [&] { return locatorsOf(*document->view().current()); };
     const auto step = [&] { return document->ops().nextUndo() ? document->ops().nextUndo()->txnId : 0; };
     auto click = [&](ArrangementView::TopButton which) {
-        const auto at = arrangement.topButton(which).getCentre();
-        arrangement.mouseDown(pressAt(arrangement, at));
+        const auto box = arrangement.topButton(which);
+        const auto fill = box.getPosition().toInt().translated(3, 3);
+        arrangement.mouseDown(pressAt(arrangement, box.getCentre(), juce::ModifierKeys::leftButtonModifier));
         root.frame();
+        check(renderedPixel(arrangement, fill) == look::buttonPressed, "SC-364: the held locator button shows a press");
+        arrangement.mouseUp(pressAt(arrangement, box.getCentre()));
+        check(renderedPixel(arrangement, fill) == look::buttonRest, "SC-364: the locator button returns to rest");
     };
 
     // Set while stopped (manual 6.4): a locator at the insert marker, one undo step, selected.
@@ -23323,6 +23327,11 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
           "Set over a time selection: at its start, named 2");
 
     // Previous and Next.
+    const auto arrowInk = [&](ArrangementView::TopButton which) {
+        return renderedPixel(arrangement, arrangement.topButton(which).getCentre().toInt());
+    };
+    check(arrowInk(ArrangementView::TopButton::Next) == arrowInk(ArrangementView::TopButton::Previous),
+          "SC-364: Next Locator uses the same active ink as Previous");
     arrangement.selectedLocator = 0;
     sel.insert = sel.start = sel.end = 0;
     click(ArrangementView::TopButton::Next);
