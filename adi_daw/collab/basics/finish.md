@@ -670,3 +670,15 @@ For win: `codex-work/small-basics` is ready at `46148b75d` from `288290196` for 
 - ADR-0288 d9 — `outputModeFollowsTrackLifecycle` and `trackExternalOutput`. Planned 0, final 0. The refusal stays. `RealizedGraph::mixExternalOutputs` runs after monitoring and still calls `Graph::addOutputPair`. A track needs its own mono destination mapping and additive half-sum from its rendered node to one packed hardware channel.
 
 For win: `codex/mixer-basics` is ready for review at `9053cc884`. The final merge found `origin/main` at `288290196` already included. Schema validation, MSVC /W4 /WX with explicit shadowing checks and nine suites passed, including 9,894 UI shell checks. WSL timed out at startup, so GCC and Clang remain for CI.
+
+## Small basics 2 · Codex Work builder · 17 December 2026
+
+| Row | Test | Planned additions (product / tests) | Final product | Final tests | Result |
+|---|---|---:|---:|---:|---|
+| SC-670 | `testMidiClockSyncDelay` | ~20 / ~20 | +24/−0 | +22/−0 | 3 failures before `a0801fbd2`. Port settings clamp to ±300 ms on entry, reload and save. Main has no delay editor, so the test enters values through settings. |
+| SC-602 | `browserFavorites` | ~10 / ~20 | +7/−5 | +20/−4 | 3 failures before `6800ff6ab`. All 23 checks passed. Only the first three marks in collection order take space, counting Favorite and Red separately. |
+| SC-360 | `mixViewDetailSelectors` | ~23 / ~35 | +29/−13 | +35/−0 | 25 failures before `81f177955`. All 69 checks passed. The menu and corner buttons leave docked Mix View and reveal the requested pane. |
+
+GCC Debug with ADI_WERROR built the app. All 373 settings, 9,872 offscreen UI shell and 33 appearance checks passed, along with all six validators and Clang 19 syntax checks using CI flags. The extra -Wshadow check flagged an unchanged capture in registry.cpp. MSVC was unavailable here.
+
+For win: `codex-work/small-basics-2` is ready at `81f177955` from `288290196` for the full Windows and Clang check.
