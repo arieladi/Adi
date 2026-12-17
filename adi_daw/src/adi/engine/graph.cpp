@@ -1888,10 +1888,9 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
     // once, and came back for a moment when the off woke it. Held notes keep
     // it running and keep re-arming its tail, so the tail is counted from the
     // last release -- where a release tail actually starts.
-    // A bypassed note producer owns the dry route. Retain the
-    // upstream identities here so retirement can still send their offs.
-    if (hasEvents) s.node->heldNotes().take(s.events, s.eventFlowForBlock == EventFlow::Consume ||
-                                                      s.node->transformsNotes_ || (bypass && s.output.owner));
+    // Active and bypassed note producers both need the input identities
+    // to release their output when the upstream route retires.
+    if (hasEvents) s.node->heldNotes().take(s.events, s.eventFlowForBlock == EventFlow::Consume || s.output.owner != 0);
     const bool holding = s.node->heldNotes().any();
 
     const bool measuredTail = s.measuredTail && !bypass;
