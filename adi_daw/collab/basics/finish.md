@@ -586,3 +586,13 @@ For win: `codex/names-and-colours` is at `8998bbc9426cb1a1bd99d98d66396004491af8
 - `nestedFrozenGroupBounce` — Bounce of the outer Group now mutes the inner Group that owns the freeze, leaves its members intact and preserves playback through one Undo.
 
 For win: `codex/consolidate-audio` is at `731d505818bf9c31915cc4644f314687e8075ec5` with `5f2137b54` merged. Both regressions failed before their fixes. All five suites passed with MSVC /W4 /WX, including UI shell. Group Return sends are unchanged.
+
+## SC-161 · Harden Browser template scan · Gemini builder · 17 December 2026
+
+Merged `origin/main` (`5f2137b54`) into `codex/export-formats` (`becea1b4`), then fixed the bare `SQLite::Database` template scan in `adi_daw/src/adi/ui/library_query.cpp`.
+
+- Test: `templateScanValidation` in `adi_library_query_tests` (`adi_daw/tests/test_library_query.cpp`) — failed before the fix on view-backed `adi_meta`, untrusted views/triggers, and non-ADI SQLite files, and passes after the fix while still listing well-formed templates.
+- Fix (`5da90bc7b`): moved `hasUntrustedViewsOrTriggers` into `adi::detail` (`schema_trigger.hpp`, `store.cpp`) and validated candidate template files in `library_query.cpp` with `detail::hardenProjectDatabase`, `PRAGMA query_only = ON`, `PRAGMA application_id == kApplicationId`, `PRAGMA user_version / 1000 > 0`, `!detail::hasUntrustedViewsOrTriggers`, and `PRAGMA main.table_list('adi_meta')` (`type == "table"`) before querying `main.adi_meta`. Nothing visible changed.
+- Checks (GCC 13.3.0, `-DADI_WERROR=ON`, plus `-Wshadow -Werror` on all three edited `.cpp` files): `6/6` `validate_*.py` PASS; `adi_library_query_tests` PASS (`1.01 s`); `adi_browser_sample_query_tests` PASS; `adi_store_tests` PASS (`4.42 s`); `adi_project_files_tests` PASS (`17.39 s`); `adi_ui_document_tests` PASS (`87.58 s`); `adi_ui_shell_tests` PASS (`9,849 checks, 0 failures`, offscreen).
+
+For win: `codex/export-formats` is ready for a second look at `5da90bc7b` (after merging `origin/main` `5f2137b54`).
