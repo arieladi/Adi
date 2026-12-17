@@ -2690,8 +2690,8 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
 }
 void FadeEditorPanel::findPairs() {
     // Two selected audio clips on one lane, the later starting inside the earlier: the overlap left to
-    // crossfade, past the earlier's fade in and before the later's fade out. Clips that only touch are
-    // counted, never paired (ADR-0273 d7).
+    // crossfade, past the earlier's fade in and before the later's fade out. At a cut,
+    // ask the edit for its actual source-limited overlap (ADR-0273 d7).
     pairs_.clear();
     touching_ = false;
     auto *r = root_.getComponent();
@@ -2735,7 +2735,12 @@ void FadeEditorPanel::findPairs() {
             if (later.posTicks > earlierEnd)
                 continue;
             if (later.posTicks == earlierEnd) {
-                touching_ = true;
+                const std::array ids{earlier.id, later.id};
+                const auto plan = clip_edit::prepareCrossfade(r->editStore(), ids, {}, 1, {}, r->editRate());
+                if (plan.ok && !plan.opened.empty()) {
+                    const auto &join = plan.opened.front();
+                    pairs_.push_back({earlier.id, later.id, {join.beginTicks, join.endTicks}});
+                } else touching_ = true;
                 continue;
             }
             // The room prepareCrossfade leaves: past the earlier's fade in and its last loop restart, before
@@ -2767,7 +2772,7 @@ void FadeEditorPanel::findPairs() {
         return c.manualFadeShapes && (*c.manualFadeShapes)[side].size() >= 2 ? std::optional((*c.manualFadeShapes)[side])
                                                                                : std::nullopt;
     };
-    crossExisted_ = inside(outRamp) && inside(inRamp);
+    crossExisted_ = earlierEnd > later->posTicks && inside(outRamp) && inside(inRamp);
     const bool power = !crossExisted_ || later->fadeInCurve != 1;
     equalPowerSwitch.setToggleState(power, juce::dontSendNotification);
     if (crossExisted_) {
@@ -3554,7 +3559,7 @@ bool FadeEditorPanel::crossfadeOps(std::vector<OpRequest> &ops, std::vector<std:
             if (std::ranges::find(paired, id) == paired.end())
                 paired.push_back(id);
     // The engine's own judgement of the overlaps first: audio in them, room left by other fades and loops.
-    const auto judged = clip_edit::prepareCrossfade(r->editStore(), paired, std::nullopt, power ? 3 : 1);
+    const auto judged = clip_edit::prepareCrossfade(r->editStore(), paired, std::nullopt, power ? 3 : 1, {}, r->editRate());
     if (!judged.ok) {
         refusal = judged.error;
         return false;
@@ -3581,6 +3586,8 @@ bool FadeEditorPanel::crossfadeOps(std::vector<OpRequest> &ops, std::vector<std:
                                                        static_cast<double>(first.end - first.begin)
                                                  : .5;
     ops.clear();
+    for (const auto &op : judged.requests)
+        if (op.opType == "arranger.splice") ops.push_back(op);
     for (std::size_t pairIndex = 0; pairIndex < pairs_.size(); ++pairIndex) {
         const auto &pair = pairs_[pairIndex];
         const auto *earlier = fadeEditorClip(*now, pair.earlier);
@@ -3599,9 +3606,10 @@ bool FadeEditorPanel::crossfadeOps(std::vector<OpRequest> &ops, std::vector<std:
         const auto meet = pair.window.begin + static_cast<std::int64_t>(std::llround(share * static_cast<double>(span)));
         const Ramp inRamp = pairIndex == 0 ? crossfadeRamp(true) : centred(meet, inLength);
         const Ramp outRamp = pairIndex == 0 ? crossfadeRamp(false) : centred(meet + outShift_, outLength);
-        const auto earlierEnd = earlier->posTicks + earlier->lengthTicks;
+        const auto earlierEnd = std::max(earlier->posTicks + earlier->lengthTicks, pair.window.end);
+        const auto laterStart = std::min(later->posTicks, pair.window.begin);
         const auto outPeak = earlierEnd - outRamp.begin, outZero = earlierEnd - outRamp.end;
-        const auto inPeak = inRamp.end - later->posTicks, inZero = inRamp.begin - later->posTicks;
+        const auto inPeak = inRamp.end - laterStart, inZero = inRamp.begin - laterStart;
         covered.emplace_back(earlier->id, false);
         covered.emplace_back(later->id, true);
         if (!already(*earlier, false, crossOut_, outPeak, outZero)) {
@@ -4296,7 +4304,7 @@ juce::PopupMenu ArrangementView::clipFadeMenu(const engine::Snapshot &snapshot, 
         juce::PopupMenu laws;
         for (const auto &[curve, label] : std::array{std::pair{3, "Equal Power"}, std::pair{1, "Equal Gain"}}) {
             laws.addItem(label, [safe, active, clips, curve] {
-                if (active()) safe->root.commitEdit(clip_edit::prepareCrossfade(safe->root.editStore(), clips, {}, curve));
+                if (active()) safe->root.commitEdit(clip_edit::prepareCrossfade(safe->root.editStore(), clips, {}, curve, {}, safe->root.editRate()));
             });
         }
         menu.addSubMenu("Crossfade", std::move(laws));
@@ -8361,6 +8369,11 @@ void ArrangementCanvas::fadesOf(const engine::ClipNode &c, engine::ClipFadeHandl
     outTension = c.fadeOutTension;
     if (!fadeDrag_ || fadeDragCancelled_)
         return;
+    if (fadeJoin_.ok)
+        for (const auto &join : fadeJoin_.opened) {
+            if (join.left == c.id) out = {};
+            if (join.right == c.id) in = {};
+        }
     const auto changed = std::ranges::find(fadeDragTargets_, c.id, &FadeDragTarget::clip);
     if (changed == fadeDragTargets_.end())
         return;
@@ -8399,9 +8412,19 @@ void ArrangementCanvas::planHeldFadeDrag() {
             fadeDragRecipe_.gradeReversed = leftward;
             fadeDragRecipe_.pointer = clip_edit::TimePoint{0, at};
         }
+        std::vector<clip_edit::CrossfadePlan::Join> joins;
         fadeDragTargets_ = planFadeDrag(*current, clips, fadeDrag_->clip, fadeDrag_->in, fadeDrag_->start,
             fadeTicks_, at, relation, leftward, fadeDrag_->curve ? std::optional{fadeTension_} : std::nullopt,
-            fadeTension_ - fadeTensionFrom_);
+            fadeTension_ - fadeTensionFrom_, joins);
+        fadeJoin_ = {};
+        if (!joins.empty()) {
+            std::vector<std::int64_t> pairIds;
+            for (const auto &join : joins) {
+                pairIds.push_back(join.left);
+                pairIds.push_back(join.right);
+            }
+            fadeJoin_ = clip_edit::prepareCrossfade(view.root.editStore(), pairIds, {}, 1, {}, view.root.editRate(), joins);
+        }
     }
     showFadeDragCount();
     repaint();
@@ -8541,13 +8564,13 @@ void ArrangementCanvas::paintFades(juce::Graphics &g, const engine::ClipNode &c,
     const auto nearView = [&](float at, float radius) {
         return at + radius >= visibleLeft && at - radius <= visibleRight;
     };
-    const auto draw = [&](float x0, float x1, bool fadeIn, std::int64_t curve, const std::optional<double> &tension) {
+    const auto draw = [&](float x0, float x1, bool fadeIn, std::int64_t curve, const std::optional<double> &tension, bool joining = false) {
         const auto width = static_cast<double>(x1) - x0;
         const float from = std::max(x0, visibleLeft), to = std::min(x1, visibleRight);
         if (width < 1. || to <= from)
             return;
         juce::Path line, shade;
-        const auto points = fadeShapeOf(c, fadeIn);
+        const auto points = joining ? std::span<const engine::FadeShapePoint>{} : fadeShapeOf(c, fadeIn);
         // At close zoom even a short fade can span millions of pixels. Sample the visible
         // section only, using the original endpoints to evaluate its shape.
         const int steps = std::max(2, static_cast<int>((to - from) / 3.f));
@@ -8583,6 +8606,13 @@ void ArrangementCanvas::paintFades(juce::Graphics &g, const engine::ClipNode &c,
     shadeOutside(startOut, right);
     draw(startIn, xIn, true, inCurve, inTension);
     draw(xOut, startOut, false, outCurve, outTension);
+    if (fadeDrag_ && !fadeDragCancelled_ && fadeJoin_.ok)
+        for (const auto &join : fadeJoin_.opened) {
+            if ((fadeDrag_->in ? join.left : join.right) != c.id) continue;
+            const auto a = static_cast<float>(geo.x(join.beginTicks)), b = static_cast<float>(geo.x(join.endTicks));
+            draw(a, b, false, 1, {}, true);
+            draw(a, b, true, 1, {}, true);
+        }
     if (!fadeHandlesShown(c))
         return;
     const auto &active = fadeDrag_ ? fadeDrag_ : selectedFade_;
@@ -10272,6 +10302,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
                     selectedFade_ = h;
                     fadeDragCancelled_ = false;
                     fadeDragTargets_.clear();
+                    fadeJoin_ = {};
                     fadeBendFromAlt_ = e.mods.isAltDown() && !h->curve;
                     if (fadeBendFromAlt_) fadeDrag_->curve = true;
                     const auto handles = fadeHandles(*b.clip, h->in);
@@ -10943,13 +10974,17 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         const auto h = *fadeDrag_;
         fadeDrag_.reset();
         clearFadeDragCount();
-        if (!std::exchange(fadeDragCancelled_, false) && !fadeDragTargets_.empty()) {
+        const bool cancelled = std::exchange(fadeDragCancelled_, false);
+        if (!cancelled && fadeJoin_.ok) {
+            view.root.commitEdit(std::move(fadeJoin_));
+        } else if (!cancelled && !fadeDragTargets_.empty()) {
             auto edit = commitFadeDrag(fadeDragTargets_, h.in, h.start, h.curve ? std::optional{fadeTension_} : std::nullopt);
             if (!h.curve)
                 view.startNewFadesFromChosen(edit.ops); // a fade made where there was none: the chosen curve
             if (view.root.submitEdits(std::move(edit.ops)) && !h.curve) view.lastFade_ = std::move(fadeDragRecipe_);
         }
         fadeDragTargets_.clear();
+        fadeJoin_ = {};
         view.changed();
         return;
     }
