@@ -168,7 +168,11 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
             state.noteGridFixedQuarters = std::clamp(quarters, 1. / 8, 32.);
         state.highlightScale = j.value("highlightScale", state.highlightScale);
         state.noteColours = std::clamp(j.value("noteColours", 0), 0, 4);
-        state.noteLaneHeight = std::clamp(j.value("noteLaneHeight", 56), 50, 2000);
+        // 0: the Velocity lane hidden (SC-238); otherwise as its divider left it.
+        if (const int lane = j.value("noteLaneHeight", 56); lane <= 0)
+            state.noteLaneHeight = 0;
+        else
+            state.noteLaneHeight = std::clamp(lane, 50, 2000);
         state.noteSpelling = std::clamp(j.value("noteSpelling", 0), 0, 4);
         state.clipPanelsFolded = j.value("clipPanelsFolded", false);
         // Kept under a new name since the stacked column became the default (the director's Mac test of

@@ -3293,7 +3293,7 @@ void lateBlockInfo(const std::filesystem::path &dir) {
     const auto hoverMeter = [&] { root.hover(&bar.cpu, bar.cpu.getLocalBounds().getCentre()); };
     hoverMeter();
     const auto normal = root.infoText();
-    check(normal.contains("CPU Load Meter. How much of the audio thread's time is used."),
+    check(normal.contains("CPU Meter. How much of the audio thread's time is used."),
           "SC-676: an empty history leaves the default CPU description");
     engine::LateBlock late;
     late.cause = engine::LateCause::Disk;
@@ -3649,6 +3649,24 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
               bar.capture.getTitle() == "Capture MIDI" &&
               bar.capture.getTooltip() == "Capture MIDI. Turns recently played MIDI into clips.",
           "Capture MIDI has an action and starts disabled until there is input to capture");
+    // SC-592: hovering the bar shows Live 12's titles in the Info View (read in Live 12.4), left to right.
+    const std::pair<juce::Component *, const char *> titles[] = {
+        {&bar.tap, "Tap Tempo"}, {&bar.tempo, "Tempo"}, {&bar.nudgeDown, "Phase Nudge Down"},
+        {&bar.nudgeUp, "Phase Nudge Up"}, {&bar.metronome, "Metronome"}, {&bar.quantize, "Quantization Menu"},
+        {&bar.follow, "Follow"}, {&bar.position, "Arrangement Position"}, {&bar.play, "Play Button"},
+        {&bar.stop, "Stop Button"}, {&bar.record, "Arrangement Record Button"},
+        {&bar.overdub, "MIDI Arrangement Overdub"}, {&bar.automationArm, "Automation Arm"},
+        {&bar.reEnable, "Re-Enable Automation"}, {&bar.capture, "Capture MIDI"},
+        {&bar.sessionRecord, "Session Record Button"}, {&bar.loopStart, "Loop Start/Punch-In Point"},
+        {&bar.punchIn, "Punch-In"}, {&bar.loop, "Arrangement Loop"}, {&bar.punchOut, "Punch-Out"},
+        {&bar.loopLength, "Loop/Punch-Region Length"}, {&bar.draw, "Draw Mode"},
+        {&bar.keyboard, "Computer MIDI Keyboard"}, {&bar.key, "Key Map Mode"}, {&bar.midi, "MIDI Map Mode"},
+        {&bar.cpu, "CPU Meter"}, {&bar.arrangementPage, "Arrangement View Selector"}};
+    for (const auto &[item, title] : titles) {
+        auto *tip = dynamic_cast<juce::TooltipClient *>(item);
+        check(item->getTitle() == title && tip != nullptr && tip->getTooltip().startsWith(juce::String(title) + ". "),
+              (std::string("SC-592: the Info View names the Control Bar's ") + title + " as Live 12 does").c_str());
+    }
 }
 // The sends (ADR-0203 d3) on Live's default set: one per return on every track's controls, Live's
 // value boxes on the row under volume and pan, and its knobs under "Sends" in the Mixer View.
@@ -16485,10 +16503,14 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
           "Z fills the editor with the selected note");
     check(ed.keyPressed(juce::KeyPress('x')) && ed.time.scale == scale && ed.time.left == left, "X goes back to the view before");
 
-    // Draw Mode (B, or the header's switch): a stroke across empty space draws a note at each grid step on
-    // the key it began on, one undo step; steps a note already fills are skipped; a click on a note deletes it.
+    // Draw Mode (B, or the header's switch): with Pitch Lock, a stroke across empty space draws a note at each grid
+    // step on the key it began on, one undo step; steps a note already fills are skipped; a click on a note deletes it.
     check(panel.chooseGrid(15), "use beat-long steps for the Draw, Quantize and Chop gestures below");
     check(!ed.drawMode() && ed.keyPressed(juce::KeyPress('b')) && ed.drawMode() && !panel.drawBox().isEmpty(), "B turns Draw Mode on");
+    std::string pitchLockError;
+    auto &appSettings = commands.writableSettings();
+    check(appSettings.get("editing.drawPitchLock") == false, "SC-234: Draw Mode with Pitch Lock is off by default, as Live 12's");
+    check(appSettings.set("editing.drawPitchLock", true, {}, pitchLockError), "switch Pitch Lock on");
     const auto area = ed.notesArea();
     const auto xAt = [&](std::int64_t tick) { return static_cast<float>(area.getX() + static_cast<int>(ed.time.x(tick))); };
     const auto yOf = [&](int key) { return static_cast<float>(area.getY() + *ed.keys.y(key) + kh / 2); };
@@ -16517,6 +16539,87 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
     const auto beforeDouble = submitter.nextUndo()->txnId;
     ed.mouseDoubleClick(pressAt(ed, {xAt(7 * beat) + 5.f, yOf(62)}));
     check(submitter.nextUndo()->txnId == beforeDouble, "a double-click adds nothing of its own in Draw Mode");
+
+    // SC-234: Pitch Lock off (Live 12's default), a stroke draws a melody freehand across the keys, either way;
+    // drawn back, it takes its steps back; a note it draws on top of is erased. Alt draws the other way.
+    check(appSettings.set("editing.drawPitchLock", false, {}, pitchLockError), "switch Pitch Lock off");
+    {
+        const auto keyCount = [&](int key, std::int64_t start) {
+            int found = 0;
+            for (const auto &n : panel.details()->notes)
+                found += n.key == key && n.startTicks == start ? 1 : 0;
+            return found;
+        };
+        const auto before = panel.details()->notes.size();
+        check(keyCount(67, 5 * beat) == 1 && keyCount(62, 7 * beat) == 0, "a G3 at beat five, nothing on D3 at beat seven");
+        const juce::Point<float> start(xAt(7 * beat) + 5.f, yOf(62));
+        ed.mouseDown(pressAt(ed, start));
+        check(!ed.strokeLocked(), "the stroke is freehand");
+        ed.mouseDrag(dragAt(ed, start, {xAt(6 * beat) + 5.f, yOf(65)}));
+        ed.mouseDrag(dragAt(ed, start, {xAt(5 * beat) + 5.f, yOf(67)}));
+        ed.mouseDrag(dragAt(ed, start, {xAt(4 * beat) + 5.f, yOf(60)}));
+        const auto shown = ed.drawnMelody();
+        check(shown.size() == 4 && shown[0].start == 4 * beat && shown[0].key == 60 && shown[1].key == 67 && shown[2].key == 65 &&
+                  shown[3].start == 7 * beat && shown[3].key == 62 && panel.details()->notes.size() == before,
+              "a stroke drawn leftwards across four steps shows a note on the key it crossed at each, nothing written yet");
+        ed.mouseDrag(dragAt(ed, start, {xAt(5 * beat) + 5.f, yOf(67)}));
+        check(ed.drawnSteps() == std::vector<std::int64_t>({5 * beat, 6 * beat, 7 * beat}),
+              "drawn back towards its first note, the stroke takes its last step back");
+        ed.mouseUp(pressAt(ed, {xAt(5 * beat) + 5.f, yOf(67)}));
+        const bool melodyDrawn = panel.details()->notes.size() == before + 2 && keyCount(67, 5 * beat) == 1 &&
+                                 keyCount(65, 6 * beat) == 1 && keyCount(62, 7 * beat) == 1 && keyCount(60, 4 * beat) == 0;
+        check(melodyDrawn, "let go, three notes on the keys it crossed, the G3 it drew over erased and replaced");
+        check(ed.selected().size() == 3 && undoIs("Draw Notes", 1), "the three selected, one undo step");
+        check(root.command(AppCommands::Undo), "undo the melody");
+        root.frame();
+        const juce::Point<float> held(xAt(7 * beat) + 5.f, yOf(62));
+        ed.mouseDown(pressAt(ed, held, juce::ModifierKeys::altModifier));
+        check(ed.strokeLocked(), "with Alt held, the stroke keeps to its key");
+        ed.mouseDrag(dragAt(ed, held, {xAt(6 * beat) + 5.f, yOf(65)}, juce::ModifierKeys::altModifier));
+        const auto locked = ed.drawnMelody();
+        check(locked.size() == 2 && locked[0].key == 62 && locked[1].key == 62, "Alt: the stroke stays on D3");
+        ed.mouseUp(pressAt(ed, {xAt(6 * beat) + 5.f, yOf(65)}, juce::ModifierKeys::altModifier));
+        check(keyCount(62, 6 * beat) == 1 && keyCount(62, 7 * beat) == 1, "two D3s");
+        check(undoIs("Draw Notes", 1), "one undo step");
+        check(root.command(AppCommands::Undo), "undo the D3s");
+        root.frame();
+        check(panel.details()->notes.size() == before, "back as it was");
+
+        // Taken back to its first step and drawn on at another key, a stroke keeps nothing of the steps it took back.
+        const juce::Point<float> first(xAt(4 * beat) + 5.f, yOf(61));
+        ed.mouseDown(pressAt(ed, first));
+        ed.mouseDrag(dragAt(ed, first, {xAt(5 * beat) + 5.f, yOf(65)}));
+        ed.mouseDrag(dragAt(ed, first, {xAt(6 * beat) + 5.f, yOf(65)}));
+        ed.mouseDrag(dragAt(ed, first, {xAt(4 * beat) + 5.f, yOf(61)}));
+        ed.mouseDrag(dragAt(ed, first, {xAt(6 * beat) + 5.f, yOf(66)}));
+        const auto redrawn = ed.drawnMelody();
+        check(redrawn.size() == 3 && redrawn[0].key == 61 && redrawn[1].key == 66 && redrawn[2].key == 66,
+              "drawn back to its start, then on across a skipped step at another key: the skipped step takes the new key");
+        ed.mouseUp(pressAt(ed, {xAt(6 * beat) + 5.f, yOf(66)}));
+        check(keyCount(61, 4 * beat) == 1 && keyCount(66, 5 * beat) == 1 && keyCount(66, 6 * beat) == 1 && keyCount(65, 5 * beat) == 0,
+              "and so it draws: nothing of the key it took back");
+        check(root.command(AppCommands::Undo), "undo the stroke");
+        root.frame();
+
+        // In 3/4 on a half-note grid the lines fall at 0, 2, 3 and 5 beats: a stroke draws on those, each on its key.
+        const bool threeFour = root.setMeterAtPlay("3/4");
+        root.frame();
+        check(threeFour && panel.chooseGrid(14) && ed.time.snap(4 * beat, false) == 3 * beat && ed.time.snap(5 * beat, false) == 5 * beat,
+              "a song in 3/4 on a half-note grid");
+        const juce::Point<float> down(xAt(0) + 5.f, yOf(61));
+        ed.mouseDown(pressAt(ed, down));
+        ed.mouseDrag(dragAt(ed, down, {xAt(2 * beat) + 5.f, yOf(63)}));
+        ed.mouseDrag(dragAt(ed, down, {xAt(3 * beat) + 5.f, yOf(65)}));
+        ed.mouseDrag(dragAt(ed, down, {xAt(5 * beat) + 5.f, yOf(66)}));
+        check(ed.drawnSteps() == std::vector<std::int64_t>({0, 2 * beat, 3 * beat, 5 * beat}), "the stroke's steps are the grid's lines");
+        ed.mouseUp(pressAt(ed, {xAt(5 * beat) + 5.f, yOf(66)}));
+        check(keyCount(61, 0) == 1 && keyCount(63, 2 * beat) == 1 && keyCount(65, 3 * beat) == 1 && keyCount(66, 5 * beat) == 1,
+              "and each note sits on its line, on the key crossed there, in the second bar as in the first");
+        check(root.command(AppCommands::Undo), "undo the stroke");
+        check(root.setMeterAtPlay("4/4") && panel.chooseGrid(15), "back to 4/4 and the quarter-note grid");
+        root.frame();
+        check(panel.details()->notes.size() == before, "back as it was");
+    }
     panel.mouseDown(pressAt(panel, panel.drawBox().getCentre().toFloat()));
     panel.mouseUp(pressAt(panel, panel.drawBox().getCentre().toFloat()));
     check(!ed.drawMode(), "the header's switch turns it off");
@@ -18346,7 +18449,22 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         check(ed.notesArea().getHeight() == NoteEditor::kKeysFloor, "dragged to the top, the key tracks keep their floor");
         ed.mouseDrag(dragAt(ed, {grip.x, grip.y - 30.f}, {grip.x, grip.y + 2000.f}));
         ed.mouseUp(dragAt(ed, {grip.x, grip.y - 30.f}, {grip.x, grip.y + 2000.f}));
-        check(ed.velocityArea().getHeight() == NoteEditor::kLaneFloor, "dragged to the foot, the lane keeps the height its header needs");
+        // SC-238: as in Live (manual 10.1), the divider dragged to the foot hides the lane and the notes take its room.
+        check(ed.velocityArea().isEmpty() && ed.laneHeight() == 0 && ed.notesArea().getBottom() == ed.getHeight(),
+              "dragged to the foot, the Velocity lane hides and the key tracks reach the editor's foot");
+        panel.keepSettings();
+        check(ViewStateStore(*store).load("clip-view-clip-time").noteLaneHeight == 0, "the hidden lane is kept with the window");
+        const auto foot = ed.laneDivider();
+        check(!foot.isEmpty() && foot.getBottom() == ed.getHeight(), "the hidden lane's divider waits at the foot");
+        const juce::Point<float> low(300.f, static_cast<float>(ed.getHeight() - 1));
+        ed.mouseDown(pressAt(ed, low));
+        ed.mouseDrag(dragAt(ed, low, {low.x, low.y - 60.f}));
+        ed.mouseUp(dragAt(ed, low, {low.x, low.y - 60.f}));
+        check(ed.velocityArea().getHeight() == 60, "dragged up from the foot, the lane shows again");
+        ed.mouseDown(pressAt(ed, {low.x, low.y - 60.f}));
+        ed.mouseDrag(dragAt(ed, {low.x, low.y - 60.f}, {low.x, low.y - 25.f}));
+        ed.mouseUp(dragAt(ed, {low.x, low.y - 60.f}, {low.x, low.y - 25.f}));
+        check(ed.velocityArea().getHeight() == NoteEditor::kLaneFloor, "dragged a little below its floor, the lane keeps the floor");
         ed.setLaneHeight(NoteEditor::kVelocityHeight);
         panel.keepSettings();
         check(ed.velocityArea().getHeight() == 56 && ed.notesArea().getHeight() == keysBefore, "and back at 56");
@@ -34374,7 +34492,7 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
               recordInfo.defaultKeypresses.contains(juce::KeyPress(juce::KeyPress::F9Key)),
           "Arrangement Record is named as Live's and on F9 (manual 21.1) [P:recording#17]");
     auto &record = root.transport.record;
-    check(record.getTitle() == "Arrangement Record" && !record.getToggleState(), "the Record switch, unlit");
+    check(record.getTitle() == "Arrangement Record Button" && !record.getToggleState(), "the Record switch, unlit");
     bool inputGranted = false;
     std::function<void(bool)> afterPermission;
     root.prepareRecordingInput = [&](std::function<void(bool)> complete) {
@@ -46192,7 +46310,7 @@ int main(int argc, char **argv) {
     check(a.reader().get() == b.reader().get() && a.generation() == b.generation(),
           "windows initially present same generation");
     check(a.bpm() == 120, "TransportBar reads initial BPM from ProjectView");
-    check(a.transport.play.getTitle() == "Play" && a.transport.stop.getTitle() == "Stop" &&
+    check(a.transport.play.getTitle() == "Play Button" && a.transport.stop.getTitle() == "Stop Button" &&
               a.transport.play.glyph == BarItem::Glyph::Play,
           "the transport's buttons are Live's glyphs, named for the Info View");
     {
@@ -46996,7 +47114,7 @@ int main(int argc, char **argv) {
     a.hover(&a.transport.play);
     check(a.infoText().contains("Play") && a.infoText().contains("Space"),
           "the Info View describes the element under the mouse");
-    check(windowTooltipLabel(a.transport.play) == "Play" && windowTooltipLabel(a.status.infoToggle) == "Info View" &&
+    check(windowTooltipLabel(a.transport.play) == "Play Button" && windowTooltipLabel(a.status.infoToggle) == "Info View" &&
               windowTooltipLabel(a.transport.tempo).isEmpty() && windowTooltipLabel(a.arrangement.canvas).isEmpty(),
           "SC-433: only an explicitly marked icon gets its short name in the tooltip");
     const auto canvasSpace = juce::Point<int>{a.arrangement.canvas.getWidth() - 1, 5};
