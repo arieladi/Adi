@@ -609,3 +609,9 @@ MSVC /W4 /WX and explicit shadowing checks passed. Automation passed 15 suites i
 For win: `codex/sc-auto-lanes-fixes` is ready at `957a6af17` with `5f2137b54` merged.
 
 For win: `codex/sc-294` is ready for a second look at `36c6d5d36` with `5f2137b54` merged before the three fixes.
+
+## Consolidate audio · Command order · 17 December 2026
+
+Merged `origin/main` (`a2654d758`) then `origin/codex/track-load` (`75f69569a`) into `codex/consolidate-audio`. Final order is `TogglePerformanceImpact` (29093), `FreezeTrack` (29094), `BounceToNewTrack` (29095), with `LastId = BounceToNewTrack`.
+
+For win: `codex/consolidate-audio` is at `613897a9d9d21295fd3ff5e7aa02467df1935615`. All five suites passed, including UI shell.
