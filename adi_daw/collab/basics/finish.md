@@ -631,3 +631,9 @@ For win: `codex/chance-failures-2` is ready at `021026ca6` from `a2654d758`. The
 - `hostedNoteOutput` / `activeHostRelease` — All note producers now retain incoming note identities so active CLAP and VST3 effects release key 77 on Locate, a block-aligned wrap, Pitch bypass or Pitch removal. All 12 cases failed before the fix and passed after it.
 
 For win: `codex/sc-294` is ready for the full check at `f4d9a339c` with `96eae44d1` merged. MSVC /W4 /WX, explicit shadowing checks and all eight suites passed, including Session, UI shell and the three earlier regressions.
+
+## Export formats · Command order · Gemini builder · 17 December 2026
+
+Merged `origin/main` (`96eae44d1`) then `origin/codex/consolidate-audio` (`613897a9d`) into `codex/export-formats`; final command order is `TogglePerformanceImpact` (`29093`), `FreezeTrack` (`29094`), `BounceToNewTrack` (`29095`), `SaveDefaultSet` (`29096`), `SaveTemplate` (`29097`), with `LastId = SaveTemplate`.
+
+For win: `codex/export-formats` is ready at `562507fb2edbe23e2bba176fdb50d63170470daf` (`562507fb2`). Built cleanly with `-DADI_WERROR=ON` (including `adi_app`); `6/6` validators and `10/10` suites passed (`adi_library_query_tests`, `adi_browser_sample_query_tests`, `adi_store_tests`, `adi_project_files_tests`, `adi_render_queue_tests`, `adi_track_bounce_tests`, `adi_material_commands_tests`, `adi_ui_window_state_tests`, `adi_ui_document_tests`, and `adi_ui_shell_tests` with `10,039` checks, `0` failures).
