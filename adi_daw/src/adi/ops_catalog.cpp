@@ -1703,7 +1703,8 @@ constexpr Field kFMarkerColor[]={{"id",FieldType::Int,true},{"color",FieldType::
 constexpr Field kFMarkerText[]={{"id",FieldType::Int,true},{"text",FieldType::Text,true}};
 constexpr Field kFMarkerLength[]={{"id",FieldType::Int,true},{"length",FieldType::Int,true}};
 
-constexpr Field kFCueFirst[]={{"first",FieldType::Int,true}};
+constexpr Field kFCueFirst[]={{"first",FieldType::Int,false,"legacy stereo pair"},
+                              {"output_ref",FieldType::Text,false,"ext:stereo:L or ext:mono:N"}};
 constexpr Field kFCueDb[]={{"db",FieldType::Real,true}};
 constexpr Field kFCueTrack[]={{"id",FieldType::Int,true},{"on",FieldType::Bool,true}};
 constexpr Field kFCueReference[]={{"on",FieldType::Bool,true},{"id",FieldType::Int,false}};
@@ -2264,7 +2265,7 @@ struct ReturnDeviceName {
     ReturnDeviceName(SQLite::Database& db, std::int64_t chain, std::int64_t device = 0) {
         SQLite::Statement row(db, "SELECT t.id,t.name,t.parent_id FROM tracks t JOIN device_chains c ON c.track_id=t.id "
             "WHERE t.kind='return' AND c.id=COALESCE(?,(SELECT chain_id FROM devices WHERE id=?))");
-        if (device) row.bind(1); else row.bind(1, chain);
+        if (device != 0) row.bind(1); else row.bind(1, chain);
         row.bind(2, device);
         if (!row.executeStep()) return;
         const auto id = row.getColumn(0).getInt64();
@@ -2279,7 +2280,7 @@ struct ReturnDeviceName {
     }
 
     void follow(SQLite::Database& db) const {
-        if (!track) return;
+        if (track == 0) return;
         SQLite::Statement update(db, "UPDATE tracks SET name=? WHERE id=? AND name<>?1");
         update.bind(1, prefix + first(db, track));
         update.bind(2, track);
@@ -2862,7 +2863,7 @@ const OpDescriptor kHandWritten[] = {
 
     {"cue.setMode", "Use solo buttons as Cue", Scope::Transport, EngineImpact::GraphRebuild,
      kFTransportFlag,false,true,cueModeApply,nullptr,""},
-    {"cue.setOutput", "Select the stereo Cue Out pair", Scope::Transport, EngineImpact::Snapshot,
+    {"cue.setOutput", "Select Cue Out", Scope::Transport, EngineImpact::Snapshot,
      kFCueFirst,false,true,cueOutputApply,nullptr,""},
     {"cue.setVolume", "Set Cue Volume", Scope::Transport, EngineImpact::Snapshot,
      kFCueDb,false,true,cueVolumeApply,nullptr,""},
@@ -2872,7 +2873,7 @@ const OpDescriptor kHandWritten[] = {
      kFCueTrack,false,true,cueTrackApply,nullptr,""},
     {"cue.setReference", "Select and audition the exclusive reference", Scope::Transport, EngineImpact::GraphRebuild,
      kFCueReference,false,true,cueReferenceApply,nullptr,""},
-    {"mixer.setMainOutput", "Select the stereo Main Out pair", Scope::Transport, EngineImpact::Snapshot,
+    {"mixer.setMainOutput", "Select Main Out", Scope::Transport, EngineImpact::Snapshot,
      kFCueFirst,false,true,mainOutputApply,nullptr,""},
     {"mixer.setSoloInPlace", "Keep a soloed track's returns audible", Scope::Transport, EngineImpact::GraphRebuild,
      kFTransportFlag,false,true,soloInPlaceApply,nullptr,""},

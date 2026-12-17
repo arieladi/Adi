@@ -225,8 +225,8 @@ class MixerStrip final : public juce::Component,
     std::span<const std::pair<int, std::string>> stereoOutputs() const;
     std::string_view externalOutputRef() const noexcept;
     std::pair<juce::String, bool> outputChannel() const;
-    juce::String stereoOutputLabel(RoutingChooser) const;
-    int selectedStereoOutput(RoutingChooser) const;
+    std::pair<int, bool> selectedOutput(RoutingChooser) const;
+    std::pair<juce::String, bool> monitorOutput(RoutingChooser) const;
     void paintInOut(juce::Graphics &, int x) const;
     const char *audioInputLabel() const;
     bool audioInputIsResampling() const;
@@ -310,6 +310,7 @@ class MixerStrip final : public juce::Component,
     const void *devices_ = nullptr; // the device publication the strip last read
     int label_ = 0; // what the activator shows: a track's number, or -1 - a return's place
     int cueFirstChannel_ = 0;
+    bool cueMono_ = false;
     // Throws a return's own Pre/Post switch (`TrackNode::returnSendTap`): one `return.setSendTap`,
     // one undo step, which the engine spreads over every send into the return.
     void throwPrePost(std::int64_t ret);

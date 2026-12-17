@@ -306,6 +306,17 @@ void moveMainOutput(T* const* output, int frames, int first) noexcept {
         if (output[first + 1]) output[first + 1][i] = r;
     }
 }
+template<class T>
+void moveMonoMain(T* const* output, int frames, int destination) noexcept {
+    if (!output) return;
+    for (int i = 0; i < frames; ++i) {
+        const auto left = output[0] ? output[0][i] : T{};
+        const auto right = output[1] ? output[1][i] : T{};
+        if (output[0]) output[0][i] = T{};
+        if (output[1]) output[1][i] = T{};
+        if (output[destination]) output[destination][i] = (left + right) * T{0.5};
+    }
+}
 int packedOutput(const OutputChannelMap& map, int physical) noexcept {
     if (physical < 0 || physical >= OutputChannelMap::maximumChannels)
         return -1;
@@ -349,14 +360,22 @@ void CueMonitor::process(const GraphHost& graph,const AudioIo& io,Click click) n
     bool mainHeard[2]{true, true};
     if (!io.exporting && buffers.channels == 2) {
         const int physicalMain = scene->settings.firstMainOutputChannel;
-        const int packedMain = io.packedOutputPair(physicalMain);
-        if (packedMain > 0) {
+        const bool monoMain = scene->settings.monoMainOutput;
+        const bool pair = !monoMain && io.outputChannels.pairConfigured(physicalMain);
+        const int packedMain = monoMain ? io.outputChannels.packedMono(physicalMain)
+                                       : pair ? io.packedOutputPair(physicalMain) : -1;
+        if (monoMain && packedMain >= 0 && packedMain < io.numOut && io.numOut >= 2) {
+            mainOut = packedMain;
+            mainHeard[1] = false;
+            moveMonoMain(io.out, io.frames, mainOut);
+            moveMonoMain(io.out64, io.frames, mainOut);
+        } else if (pair && packedMain > 0) {
             mainOut = packedMain;
             moveMainOutput(io.out, io.frames, mainOut);
             moveMainOutput(io.out64, io.frames, mainOut);
         } else if (io.numOut == 1 && io.frames <= buffers.frames &&
-                   (packedOutput(io.outputChannels, physicalMain) == 0 ||
-                    packedOutput(io.outputChannels, physicalMain + 1) == 0)) {
+                   (packedMain == 0 || (!monoMain && (io.outputChannels.packedMono(physicalMain) == 0 ||
+                                                      io.outputChannels.packedMono(physicalMain + 1) == 0)))) {
             // SC-615. Only one hardware buffer was written. Both sides of Main
             // are still in the rendered graph, before any hardware routing.
             double* stereo[]{buffers.scratch.data(), buffers.scratch.data() + buffers.frames};
@@ -372,11 +391,11 @@ void CueMonitor::process(const GraphHost& graph,const AudioIo& io,Click click) n
                     if (io.out64 && io.out64[0]) io.out64[0][i] = mono;
                 }
             }
-        } else if (packedMain < 0) {
+        } else if (packedMain < 0 || packedMain >= io.numOut) {
             // The graph wrote Main into the first two packed buffers. With an incomplete
             // hardware pair, keep only channels that already carry their own Main output.
             for (int c = 0; c < 2; ++c) {
-                mainHeard[c] = c < io.numOut && packedOutput(io.outputChannels, physicalMain + c) == c;
+                mainHeard[c] = pair && c < io.numOut && packedOutput(io.outputChannels, physicalMain + c) == c;
                 if (!mainHeard[c] && c < io.numOut) {
                     silenceOutput(io.out, io.frames, c);
                     silenceOutput(io.out64, io.frames, c);
@@ -385,9 +404,13 @@ void CueMonitor::process(const GraphHost& graph,const AudioIo& io,Click click) n
         }
     }
     const auto physicalFirst=scene->settings.firstOutputChannel;
-    const auto first=io.packedOutputPair(physicalFirst);
+    const bool monoCue = scene->settings.monoOutput;
+    const int first = monoCue ? io.outputChannels.packedMono(physicalFirst)
+                              : io.outputChannels.pairConfigured(physicalFirst) ? io.packedOutputPair(physicalFirst) : -1;
     auto* preview=impl_->preview;
-    const bool sampleActive=preview && preview->active() && SamplePreview::canOutput(io,physicalFirst);
+    const bool sampleActive = preview && preview->active() && first >= 0 && first < io.numOut &&
+        (monoCue ? !io.exporting && ((io.out && io.out[first]) || (io.out64 && io.out64[first]))
+                 : SamplePreview::canOutput(io,physicalFirst));
     // Checked vector iterators can take a lock on the audio thread in MSVC Debug.
     const auto* voices=scene->voices.data();
     const auto voiceCount=scene->voices.size();
@@ -450,16 +473,18 @@ void CueMonitor::process(const GraphHost& graph,const AudioIo& io,Click click) n
             if(io.out && io.out[c])io.out[c][i]*=static_cast<float>(main);
             if(io.out64 && io.out64[c])io.out64[c][i]*=main;
         }
+        const auto index=static_cast<std::size_t>(i);
+        const double monoRef = (reference[0][index] + reference[1][index]) * .5 * ref * gain;
         for(int c=0;c<2;++c) {
-            const auto index=static_cast<std::size_t>(i);
             const double r=reference[c][index]*ref*gain;
-            if(mainHeard[c])add(mainOut + c, i, r);
+            if(mainHeard[c])add(mainOut + c, i, scene->settings.monoMainOutput ? monoRef : r);
             // An output shared with Main already has the reference. Cue Out
             // also receives it on its separate outputs, past Main's chain.
-            if (first >= 0) {
+            if (first >= 0 && (!monoCue || c == 0)) {
                 const int cueChannel = first + c;
                 const bool onMain = cueChannel >= mainOut && cueChannel < mainOut + 2 && mainHeard[cueChannel - mainOut];
-                add(cueChannel, i, cue[c][index] * main * gain + (onMain ? 0 : r));
+                const double signal = monoCue ? (cue[0][index] + cue[1][index]) * .5 : cue[c][index];
+                add(cueChannel, i, signal * main * gain + (onMain ? 0. : monoCue ? monoRef : r));
             }
         }
     }

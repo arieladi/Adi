@@ -4444,7 +4444,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         if (cueControls && mainStrip) {
             const std::array<std::pair<int, std::string>, 2> outputPairs{{{0, "1/2"}, {2, "3/4"}}};
             root.externalAudioOutputs = [&] { return std::span<const std::pair<int, std::string>>(outputPairs); };
-            root.physicalOutputChannels = [] { return engine::OutputChannelMap{0x1f}; };
+            root.physicalOutputChannels = [] { return engine::OutputChannelMap{0x1f, 0b0101, 0}; };
             int configured = 0;
             root.openAudioSettings = [&] { ++configured; };
             juce::PopupMenu cueMenu;
@@ -33333,6 +33333,63 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         grantedOutputs.reset();
     });
     check(root.current()->cue.firstOutputChannel == 6, "SC-261: an open Cue Out menu rejects a disconnected endpoint");
+    // SC-624/629: a pair and its two mono outputs share the same physical grant.
+    grantedOutputs = engine::OutputChannelMap{3, 1};
+    const std::array<std::pair<int, std::string>, 1> speakers{{{0, "1/2"}}};
+    configuredPairs = speakers;
+    check(root.setMainOutput(0) && root.setCueOutput(0), "store 1/2 on Main and Cue");
+    root.frame();
+    if (auto *master = row(root.mixerView, mainId)) {
+        const auto list = [&](Chooser which, const juce::String &pick = {}) {
+            juce::StringArray items;
+            master->onRoutingMenu = [&](Chooser actual, juce::PopupMenu menu) {
+                check(actual == which, "SC-624: the requested output chooser opens");
+                for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+                    const auto &item = it.getItem();
+                    items.add(item.isSeparator ? "|" : item.text + (item.isTicked ? "*" : ""));
+                    if (item.text == pick && item.isEnabled && item.action) item.action();
+                }
+            };
+            master->mouseDown(pressAt(*master, {12.f, which == Chooser::CueOut ? 96.f : 125.f},
+                                      juce::ModifierKeys::leftButtonModifier));
+            master->onRoutingMenu = {};
+            return items;
+        };
+        for (auto which : {Chooser::MainOut, Chooser::CueOut})
+            check(list(which) == juce::StringArray{"1/2*", "1", "2", "|", "Configure..."},
+                  "SC-624: Main and Cue both offer 1/2, 1, 2, a separator and Configure");
+        configuredPairs = {};
+        grantedOutputs->trackStereoPairs = 0;
+        for (auto which : {Chooser::MainOut, Chooser::CueOut})
+            check(list(which) == juce::StringArray{"1", "2", "|", "Configure..."},
+                  "SC-629: disabling the pair leaves both monos without retargeting the saved pair");
+        const std::array<std::pair<int, std::string>, 1> offset{{{3, "4/5"}}};
+        grantedOutputs = engine::OutputChannelMap{0b11000, 0b1000, 0b11000};
+        configuredPairs = offset;
+        check(list(Chooser::MainOut) == juce::StringArray{"4/5", "4", "5", "|", "Configure..."},
+              "SC-624: the pair can start on an even physical channel");
+        configuredPairs = speakers;
+        grantedOutputs = engine::OutputChannelMap{3, 1};
+        check(list(Chooser::MainOut)[0] == "1/2*" && list(Chooser::CueOut)[0] == "1/2*",
+              "SC-629: switching the pair back on restores both ticks");
+        grantedOutputs->monoOutputs = 1;
+        check(list(Chooser::MainOut) == juce::StringArray{"1/2*", "1", "|", "Configure..."},
+              "SC-624: a mono switch is independent of the stereo pair");
+        choose(master, {12.f, 96.f}, Chooser::CueOut, "1/2", "1", "2", [&] { grantedOutputs->monoOutputs = 0; });
+        root.frame();
+        check(list(Chooser::CueOut)[0] == "1/2*", "SC-624: an open menu rechecks the mono switch");
+        grantedOutputs->monoOutputs = 3;
+        configuredPairs = {};
+        grantedOutputs->trackStereoPairs = 0;
+        list(Chooser::MainOut, "2");
+        root.frame();
+        list(Chooser::CueOut, "1");
+        root.frame();
+        check(list(Chooser::MainOut)[1] == "2*" && list(Chooser::CueOut)[0] == "1*" &&
+                  root.undoTitle(false) == undo, "SC-629: independent mono selections without an Undo step");
+    } else
+        check(false, "SC-624: Main is visible");
+    configuredPairs = pairs;
     grantedOutputs = engine::OutputChannelMap{0b11000011};
     MidiOutputFeed hardwareFeed;
     MidiPortHost::Port hardware;
@@ -44815,8 +44872,10 @@ void deviceOutputGrantPublication() {
     check(processor.rendered.enabled == sparseGrant.enabled && processor.rendered.trackStereoPairs == 0,
           "SC-628: a restarted driver keeps track pairs silent until Output Config is published");
     bridge.setTrackStereoPairs(1u << 6);
+    bridge.setMonoOutputs(0b1100);
     bridge.audioDeviceIOCallbackWithContext(nullptr, 0, nullptr, 4, 1, {});
-    check(processor.rendered == engine::OutputChannelMap{0b11001100, 1u << 6},
+    check(processor.rendered == engine::OutputChannelMap{0b11001100, 1u << 6, 0b1100} &&
+              bridge.configuredOutputs() == processor.rendered,
           "SC-628: Output Config can split 3/4 without disabling either physical channel");
     configure({});
     check(duringPrepare == sparseGrant && bridge.physicalOutputChannels() == engine::OutputChannelMap{0},

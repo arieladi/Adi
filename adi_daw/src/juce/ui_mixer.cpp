@@ -112,18 +112,40 @@ void drawChooser(juce::Graphics &g, juce::Rectangle<float> r, const juce::String
     }
     controls::chooser(g, r, label, look::fontBody, enabled);
 }
-constexpr int kCuePairCount = engine::OutputChannelMap::maximumChannels / 2;
+constexpr int kCuePairCount = engine::OutputChannelMap::maximumChannels - 1;
+// Main and Cue share the same configured destinations. An open physical pair
+// alone does not tell us whether its stereo or mono entries are switched on.
+bool monitorAvailable(const AdiRootComponent &root, int first, bool mono,
+                      const std::optional<engine::OutputChannelMap> &grant) {
+    if (grant) {
+        if (mono ? grant->packedMono(first) < 0 : !grant->pairConfigured(first) || grant->packedPair(first) < 0)
+            return false;
+    } else if (root.physicalOutputChannels) {
+        return false;
+    }
+    const auto &configured = mono ? root.monoAudioOutputs : root.externalAudioOutputs;
+    if (!configured) return grant ? mono || first % 2 == 0 : !mono && first == 0;
+    const auto choices = configured();
+    return std::ranges::find(choices, first, &std::pair<int, std::string>::first) != choices.end();
+}
+juce::String monitorName(const AdiRootComponent &root, int first, bool mono) {
+    const auto &configured = mono ? root.monoAudioOutputs : root.externalAudioOutputs;
+    if (configured)
+        for (const auto &[channel, name] : configured())
+            if (channel == first) return juce::String::fromUTF8(name.c_str());
+    return mono ? juce::String(first + 1) : juce::String(first + 1) + "/" + juce::String(first + 2);
+}
 const juce::String &cuePairLabel(int first) {
     // The compact button uses channel numbers. Build the labels before its first frame.
     static const auto labels = [] {
         std::array<juce::String, kCuePairCount> pairs;
         for (int pair = 0; pair < kCuePairCount; ++pair) {
-            const auto channel = pair * 2 + 1;
+            const auto channel = pair + 1;
             pairs[static_cast<std::size_t>(pair)] = juce::String(channel) + "/" + juce::String(channel + 1);
         }
         return pairs;
     }();
-    return labels[static_cast<std::size_t>(std::clamp(first / 2, 0, kCuePairCount - 1))];
+    return labels[static_cast<std::size_t>(std::clamp(first, 0, kCuePairCount - 1))];
 }
 class InputMenuReading {
   public:
@@ -437,7 +459,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     };
     addChildComponent(cueVolume);
     cueOut.setTitle("Cue Out");
-    cueOut.setTooltip("Chooses the stereo output pair for cued tracks and the metronome.");
+    cueOut.setTooltip("Chooses the output for cued tracks and the metronome.");
     cueOut.getProperties().set("live.small", true);
     cueOut.onClick = [this] { cueOutMenu(); };
     addChildComponent(cueOut);
@@ -599,11 +621,18 @@ void MixerStrip::frame(bool changed) noexcept {
         if (const auto *snapshot = panel_.root.reader().get()) {
             if (!cueDragging_)
                 cueVolume.setValue(std::max(kCueFloorDb, snapshot->cue.volumeDb), juce::dontSendNotification);
-            if (!panel_.vertical() && cueFirstChannel_ != snapshot->cue.firstOutputChannel) {
+            if (!panel_.vertical() && (cueFirstChannel_ != snapshot->cue.firstOutputChannel ||
+                                       cueMono_ != snapshot->cue.monoOutput)) {
                 cueFirstChannel_ = snapshot->cue.firstOutputChannel;
-                cueOut.setButtonText(cuePairLabel(cueFirstChannel_));
+                cueMono_ = snapshot->cue.monoOutput;
+                cueOut.setButtonText(cueMono_ ? juce::String(cueFirstChannel_ + 1) : cuePairLabel(cueFirstChannel_));
             }
         }
+    if (!panel_.vertical() && kind_ == "master") {
+        const auto &root = panel_.root;
+        const auto grant = root.physicalOutputChannels ? root.physicalOutputChannels() : std::nullopt;
+        cueOut.setAlpha(monitorAvailable(root, cueFirstChannel_, cueMono_, grant) ? 1.f : .45f);
+    }
     if (changed && t && !dragging_) {
         volume.setValue(std::max(kFloorDb, static_cast<double>(t->volumeDb)),
                         juce::dontSendNotification);
@@ -1148,7 +1177,12 @@ void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
     // Main plays to the outputs, a return and a group to Main or their group; none records, so none
     // has an input or the monitoring switch, as Live's (manual 18.3: a group "cannot contain clips").
     if (kind_ == "master" || kind_ == "return" || kind_ == "group") {
-        chooser(0, outputLabel(), true);
+        if (kind_ == "master") {
+            const auto [name, enabled] = monitorOutput(RoutingChooser::MainOut);
+            chooser(0, name, enabled);
+        } else {
+            chooser(0, outputLabel(), true);
+        }
         if (!externalOutputRef().empty()) {
             const auto [name, enabled] = outputChannel();
             chooser(1, name, enabled);
@@ -1415,23 +1449,19 @@ std::pair<juce::String, bool> MixerStrip::outputChannel() const {
     return {juce::String(left + "/" + right), false};
 }
 
-int MixerStrip::selectedStereoOutput(RoutingChooser chooser) const {
+std::pair<int, bool> MixerStrip::selectedOutput(RoutingChooser chooser) const {
     const auto *project = panel_.root.reader().get();
-    if (!project)
-        return 0;
-    return chooser == RoutingChooser::MainOut ? project->cue.firstMainOutputChannel : project->cue.firstOutputChannel;
+    if (!project) return {};
+    const auto &cue = project->cue;
+    return chooser == RoutingChooser::MainOut ? std::pair{cue.firstMainOutputChannel, cue.monoMainOutput}
+                                              : std::pair{cue.firstOutputChannel, cue.monoOutput};
 }
 
-juce::String MixerStrip::stereoOutputLabel(RoutingChooser chooser) const {
-    const int first = selectedStereoOutput(chooser);
-    if (first == 0 && !panel_.root.externalAudioOutputs)
-        return "1/2";
-    const auto pairs = stereoOutputs();
-    const auto selected = std::ranges::find(pairs, first, &std::pair<int, std::string>::first);
-    if (selected != pairs.end())
-        return juce::String::fromUTF8(selected->second.c_str());
-    const auto pairName = juce::String(first + 1) + "/" + juce::String(first + 2);
-    return chooser == RoutingChooser::CueOut ? pairName : pairName + " (Unavailable)";
+std::pair<juce::String, bool> MixerStrip::monitorOutput(RoutingChooser chooser) const {
+    const auto [first, mono] = selectedOutput(chooser);
+    const auto &root = panel_.root;
+    const auto grant = root.physicalOutputChannels ? root.physicalOutputChannels() : std::nullopt;
+    return {monitorName(root, first, mono), monitorAvailable(root, first, mono, grant)};
 }
 
 juce::String MixerStrip::midiInputLabel(RoutingChooser chooser) const {
@@ -1545,53 +1575,34 @@ void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
         break;
     case RoutingChooser::MainOut:
     case RoutingChooser::CueOut: {
-        const auto outputs = stereoOutputs();
-        const auto &physicalChannels = panel_.root.physicalOutputChannels;
-        const auto grant = physicalChannels ? physicalChannels() : std::nullopt;
-        const int first = selectedStereoOutput(chooser);
-        const auto addPair = [&](int pair, const juce::String &name) {
-            menu.addItem(name, true, pair == first, [safe, pair, chooser, track = track_, hadGrant = grant.has_value()] {
-                if (!safe || safe->track_ != track || safe->kind_ != "master")
-                    return;
+        auto &owner = panel_.root;
+        const auto grant = owner.physicalOutputChannels ? owner.physicalOutputChannels() : std::nullopt;
+        const auto selected = selectedOutput(chooser);
+        const auto add = [&](int first, bool mono) {
+            if (!monitorAvailable(owner, first, mono, grant)) return;
+            menu.addItem(monitorName(owner, first, mono), true, selected == std::pair{first, mono},
+                         [safe, first, mono, chooser, track = track_, hadGrant = grant.has_value()] {
+                if (!safe || safe->track_ != track || safe->kind_ != "master") return;
                 auto &root = safe->panel_.root;
-                const auto &readGrant = root.physicalOutputChannels;
-                const bool main = chooser == RoutingChooser::MainOut;
-                if (readGrant || hadGrant) {
-                    const auto currentGrant = readGrant ? readGrant() : std::nullopt;
-                    const bool defaultCue = !hadGrant && !main && pair == 0;
-                    if (currentGrant ? currentGrant->packedPair(pair) < 0 : !defaultCue)
-                        return;
-                }
-                if (main || !readGrant) {
-                    const auto pairs = safe->stereoOutputs();
-                    if (std::ranges::find(pairs, pair, &std::pair<int, std::string>::first) == pairs.end())
-                        return;
-                }
-                if (main)
-                    root.setMainOutput(pair);
+                const auto current = root.physicalOutputChannels ? root.physicalOutputChannels() : std::nullopt;
+                if ((hadGrant && !current) || !monitorAvailable(root, first, mono, current)) return;
+                if (chooser == RoutingChooser::MainOut)
+                    root.setMainOutput(first, mono);
                 else
-                    root.setCueOutput(pair);
+                    root.setCueOutput(first, mono);
             });
         };
-        if (chooser == RoutingChooser::CueOut && physicalChannels) {
-            for (int pair = 0; pair < engine::OutputChannelMap::maximumChannels; pair += 2) {
-                if (grant ? grant->packedPair(pair) < 0 : pair != 0)
-                    continue;
-                const auto named = std::ranges::find(outputs, pair, &std::pair<int, std::string>::first);
-                addPair(pair, named == outputs.end() ? juce::String(pair + 1) + "/" + juce::String(pair + 2)
-                                                     : juce::String::fromUTF8(named->second.c_str()));
-            }
-            if (menu.getNumItems() == 0 && !onRoutingMenu && !panel_.contextMenuPresenter) {
-                panel_.root.say("Enable a stereo output pair in Settings > Audio.");
-                return;
-            }
-        } else {
-            for (const auto &output : outputs)
-                if (output.first % 2 == 0 && (!physicalChannels || (grant && grant->packedPair(output.first) >= 0)))
-                    addPair(output.first, juce::String::fromUTF8(output.second.c_str()));
+        const bool staged = hasTrackAudioOutputStorage(owner.editStore());
+        for (int first = 0; first < engine::OutputChannelMap::maximumChannels; ++first) {
+            if (staged || first % 2 == 0) add(first, false);
+            if (staged) add(first, true);
         }
-        if (menu.getNumItems() == 0)
-            menu.addItem("No enabled stereo outputs", false, false, [] {});
+        if (chooser == RoutingChooser::CueOut && owner.physicalOutputChannels && !grant)
+            menu.addItem("1/2", true, selected == std::pair{0, false}, [safe, track = track_] {
+                if (safe && safe->track_ == track && safe->kind_ == "master" &&
+                    safe->panel_.root.physicalOutputChannels && !safe->panel_.root.physicalOutputChannels())
+                    safe->panel_.root.setCueOutput(0);
+            });
         configure(menu, false);
         break;
     }
@@ -1730,7 +1741,7 @@ juce::String MixerStrip::statusTextFor(const juce::Component *target) const {
 }
 juce::String MixerStrip::outputLabel() const {
     if (kind_ == "master")
-        return stereoOutputLabel(RoutingChooser::MainOut);
+        return monitorOutput(RoutingChooser::MainOut).first;
     if (!audio_)
         return midiOutputLabel();
     if (const auto *track = panel_.root.reader().findTrack(track_)) {
@@ -1755,11 +1766,12 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
         drawChooser(g, {4.f, static_cast<float>(top + y), static_cast<float>(w - 8), 13.f}, text, enabled);
     };
     if (kind_ == "master") {
-        // Live's Cue Out (manual 18.6; MX-08): the stereo pair the cued tracks play to, chosen here.
+        const auto cue = monitorOutput(RoutingChooser::CueOut);
+        const auto main = monitorOutput(RoutingChooser::MainOut);
         label(60, "Cue Out");
-        chooser(73, stereoOutputLabel(RoutingChooser::CueOut), true);
+        chooser(73, cue.first, cue.second);
         label(90, "Main Out");
-        chooser(103, stereoOutputLabel(RoutingChooser::MainOut), true);
+        chooser(103, main.first, main.second);
         return;
     }
     if (kind_ == "return" || kind_ == "group") {

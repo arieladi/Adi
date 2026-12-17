@@ -1377,6 +1377,15 @@ never serialized into this metadata. `referenceFromRole` distinguishes a zero
 role still takes effect after a Cue Volume/output edit. Reference designation belongs to project
 format N38; an explicit performance audition target is not a substitute role.
 
+In staged 1.31 (ADR-0291), `cue.controls` writes `output_ref` (Cue) and
+`main_output_ref` (Main) as `ext:stereo:L` or `ext:mono:N`. Physical numbers
+are one-based, 1 through 64, with stereo pairs starting on 1 through 63.
+The existing `cue.setOutput` and `mixer.setMainOutput` operations each take
+`output_ref`. Readers still accept the old zero-based stereo pair indices
+`first` and `main_first` (both operations used `first`). Absent Main means 1/2.
+These are saved performance controls in the existing session row. Until the
+1.31 routing tables are present, writers retain the old stereo indices.
+
 The monitor identity matters: restoring a plugin window to `x=3200` on a machine
 that no longer has a second monitor puts it offscreen. Readers MUST clamp
 restored windows to the currently available display arrangement.
