@@ -545,9 +545,18 @@ class BrowserShowButton final : public juce::Button {
     AdiRootComponent &root_;
 };
 
+// JUCE asks the child first. Leave a single project for the window, even over a sample slot.
+inline bool isProjectFileDrag(const juce::StringArray &files) {
+    return files.size() == 1 && files[0].endsWithIgnoreCase(".adi");
+}
+inline bool isMediaFileDrag(const juce::StringArray &files) {
+    return !files.isEmpty() && !isProjectFileDrag(files);
+}
+
 // The window is JUCE's drag container, so a browser row can be dragged onto the lanes (D1).
 class AdiRootComponent final : public juce::Component,
                                public juce::DragAndDropContainer,
+                               public juce::FileDragAndDropTarget,
                                private juce::FocusChangeListener {
   public:
     AdiRootComponent(engine::ProjectView &, OpSubmitter &, TransportMailbox &, AppCommands &,
@@ -656,6 +665,12 @@ class AdiRootComponent final : public juce::Component,
     bool setCpuOverloadWarning(bool);
     bool needsFirstSave = false;
     std::function<void(const juce::File &)> openProjectFile;
+    bool isInterestedInFileDrag(const juce::StringArray &files) override { return isProjectFileDrag(files); }
+    void filesDropped(const juce::StringArray &files, int, int) override {
+        // As in Open Recent, opening the file can replace this component.
+        if (auto open = openProjectFile; open && isProjectFileDrag(files))
+            open(juce::File(files[0]));
+    }
     std::function<void()> afterEdit;
     // The app stops audio and reloads the document for cross-checkpoint navigation.
     std::function<bool(HistoryRestoreTarget)> restoreStoredHistory;

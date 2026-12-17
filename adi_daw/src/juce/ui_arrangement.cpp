@@ -5974,7 +5974,7 @@ void TrackHeaderList::itemDropped(const SourceDetails &details) {
     filesDropped(BrowserPanel::droppedFiles(details.description), details.localPosition.x, details.localPosition.y);
 }
 bool TrackHeaderList::isInterestedInFileDrag(const juce::StringArray &files) {
-    return !files.isEmpty();
+    return isMediaFileDrag(files);
 }
 void TrackHeaderList::fileDragMove(const juce::StringArray &files, int, int y) {
     view.canvas.previewSampleDrop(y, view.geometry.selection.insert, files.size(), true);
@@ -12406,7 +12406,7 @@ bool isMidiFileDrop(const juce::String &path) {
 } // namespace
 bool ArrangementCanvas::isInterestedInFileDrag(const juce::StringArray &files) {
     // One file or several, as Live takes them; what each holds is read on the drop.
-    return !files.isEmpty();
+    return isMediaFileDrag(files);
 }
 bool ArrangementCanvas::isInterestedInDragSource(const SourceDetails &details) {
     return view.root.devices.isMovingDevice(details) ||
