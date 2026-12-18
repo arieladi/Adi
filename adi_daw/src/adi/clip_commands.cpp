@@ -1506,6 +1506,7 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
         };
         std::vector<CapturedClip> sources;
         std::set<std::uint64_t> reservedNoteIds;
+        Payload commonProgram;
         std::string name;
         OpContext context{store,db};
         edit::TimeMap time(db);
@@ -1547,6 +1548,15 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
                 !sourceChildren.at("clip_properties").empty() || !sourceChildren.at("clip_playback_details").empty() ||
                 !sourceChildren.at("clip_warp_fade_domains").empty())
                 throw std::runtime_error("Consolidate cannot yet combine muted, linked or specially configured clips.");
+            // SC-56: a consolidated clip can send only one set of selectors.
+            // Compare the optional rows under their destination ID, including
+            // each NULL and the absence of a row when all three are unset.
+            auto program = sourceChildren.value("midi_clip_programs", Payload::array());
+            if (!program.empty()) program.front()["clip_id"] = output;
+            if (sources.empty())
+                commonProgram = std::move(program);
+            else if (commonProgram != program)
+                throw std::runtime_error("Consolidate cannot combine clips with different Bank, Sub-Bank or Program settings.");
             if (sources.empty())
                 name = row.at("name").get<std::string>();
             auto& captured = sources.emplace_back();
@@ -1587,6 +1597,8 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
 
         auto children = Payload::object();
         auto expressions = Payload::array();
+        if (!commonProgram.empty())
+            children["midi_clip_programs"] = std::move(commonProgram);
         notes::Diff noteDiff;
         // Reserve every source ID before assigning any replacement. A note in
         // a later clip keeps its ID even if it is an early allocation candidate.

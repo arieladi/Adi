@@ -2528,12 +2528,60 @@ void expressionKnotFollowsNoteClock() {
 }
 
 // SC-56. The migration is staged; exercise the same DDL without changing today's format.
+void consolidatePrograms(const std::string& migration) {
+    Fixture f;
+    auto& db = f.store->db();
+    db.exec(migration);
+    f.clip(1);
+    f.clip(2);
+    db.exec("UPDATE clips SET pos_ticks=length_ticks WHERE id=2");
+    const std::array<std::int64_t, 2> ids{1, 2};
+    const auto prepare = [&] {
+        return clip_edit::prepareMidiConsolidation(*f.store, {{1}, {0, 0}, {0, 2 * textproj::kPPQ}}, ids, {48000, {}});
+    };
+    const auto set = [&](int clip, int bank, int subBank, int program) {
+        OpRequest op;
+        op.opType = "clip.setProgram";
+        op.payload = {{"id", clip}, {"bank", bank}, {"subBank", subBank}, {"program", program}};
+        if (!OpJournal(*f.store).commit(op).ok) throw std::runtime_error("set consolidation program");
+    };
+    const auto count = [&] { return db.execAndGet("SELECT count(*) FROM midi_clip_programs").getInt(); };
+    const auto matches = [&] {
+        return db.execAndGet("SELECT count(*) FROM midi_clip_programs WHERE bank=2 AND sub_bank=5 AND program=42").getInt();
+    };
+    History history(*f.store);
+    const auto unset = prepare();
+    check(unset.edit.ok && clip_edit::commitPrepared(*f.store, unset.edit).ok && count() == 0 && history.undo().ok,
+          "SC-56 consolidating two unset clips creates no program row");
+    set(1, 2, 5, 42);
+    const auto refused = [&] {
+        const auto before = history.head();
+        const auto result = prepare();
+        return !result.edit.ok && result.edit.error.find("Program") != std::string::npos && before == history.head();
+    };
+    check(refused() && count() == 1 && matches() == 1, "SC-56 refuses a program alongside an unset clip");
+    set(2, 1, 5, 42);
+    check(refused(), "different banks prevent consolidation");
+    set(2, 2, 6, 42);
+    check(refused(), "different sub-banks prevent consolidation");
+    set(2, 2, 5, 43);
+    check(refused(), "different programs prevent consolidation");
+    set(2, 2, 5, 42);
+    const auto same = prepare();
+    check(same.edit.ok && clip_edit::commitPrepared(*f.store, same.edit).ok && count() == 1 && matches() == 1 &&
+          db.execAndGet("SELECT clip_id FROM midi_clip_programs").getInt64() == same.clip,
+          "SC-56 consolidation preserves all three matching selectors on the new clip");
+    check(history.undo().ok && count() == 2 && matches() == 2 && history.redo().ok && count() == 1 && matches() == 1,
+          "undo restores both source programs and redo restores the consolidated one");
+}
+
 void clipPrograms() {
     const auto ddl = std::filesystem::path(__FILE__).parent_path().parent_path() /
                      "docs/format/pending/midi-clip-program-1.33.sql";
     std::ifstream sql(ddl);
     const std::string migration{std::istreambuf_iterator<char>{sql}, {}};
     if (migration.empty()) throw std::runtime_error("missing clip program migration");
+    consolidatePrograms(migration);
     Fixture f(48000, 64);
     f.clip(1, 0, 24024);
     auto& db = f.store->db();
