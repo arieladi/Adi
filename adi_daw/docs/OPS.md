@@ -740,6 +740,7 @@ supported commands and explicit refusals.
 | `audioClip.setSourceWindow` | e | S | sym | P0 |
 | `audioClip.setWarpEnabled` | e | S | sym | P1 |
 | `audioClip.setWarpMode` | e | S | sym | P1 |
+| `audioClip.setEnvelope` | e | G | sym | P1 |
 | `audioClip.insertWarpMarker` | e | S | pair `removeWarpMarker` | P1 |
 | `audioClip.moveWarpMarker` | e | S | sym, coalescable | P1 |
 | `audioClip.removeWarpMarker` | e | S | cap | P1 |
@@ -748,6 +749,16 @@ supported commands and explicit refusals.
 | `audioClip.setFormant` | e | S | sym | P2 |
 | `audioClip.setReverse` | e | S | sym | P1 |
 | `audioClip.setChannelMode` | e | S | sym | P2 |
+
+**Clip modulation (SC-217, staged for 1.35).** `audioClip.setEnvelope`
+takes the audio clip `id`, the `lane` (`gain`, `transpose` or `sample_offset`)
+and an `envelope` object. Its `linked` and `loop` switches are booleans.
+`start`, `end`, `loopStart` and `length` are local ticks. Each entry of
+`points` is `[tick, value, curve, pointId]` in playback order, with curve 0
+for hold or 1 for linear. The empty object clears the lane. Undo restores
+the previous envelope and its row identity, or removes the first edit.
+The editor submits a whole drag on release. Only authored points enter
+history. See SPEC §6.4 for units and clocks.
 
 **Warp material edits (N17).** The captured clip/range/Time producers also
 accept attached Warp audio. They preserve AWRP/source windows and capture

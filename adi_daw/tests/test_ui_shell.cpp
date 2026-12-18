@@ -58,6 +58,7 @@
 #include "mix_seek_fixture.hpp"
 #include "ui_picture_compare.hpp"
 #include "ui_test_hygiene.hpp"
+#include "clip_modulation_fixture.hpp"
 #include "temp_directory.hpp"
 #include "return_project_fixture.hpp"
 #include "ui_fake_peer.hpp"
@@ -25182,6 +25183,7 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     check(document != nullptr, "a project for the Clip View Warp switch");
     if (!document)
         return;
+    test::applyClipModulation(document->store().db());
     const auto wav = dir / "clip-warp.wav";
     {
         std::vector<float> frames(96000, .3f);
@@ -25261,6 +25263,46 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         }
         check(!panel.warpModeBox().isEmpty() && choices == 6 && beats && texture > 0,
               "a placed warped clip offers the same six modes as import and shows its current mode");
+        const auto clipEnvelopeControls = [&] {
+            check(panel.envelopesTab().isVisible(), "SC-217: a warped audio clip has an Envelopes tab");
+            panel.showEnvelopes(true);
+            auto& editor = panel.audioEnvelopes;
+            check(panel.envelopesShown() && editor.isVisible() && !panel.sample.isVisible() &&
+                  editor.choose(clip_mod::Offset) && editor.choose(clip_mod::Transpose) && editor.choose(clip_mod::Gain),
+                  "SC-217: Beats exposes all three clip lanes above the editor");
+            const auto press = pressAt(editor, editor.plotArea().getCentre().toFloat(), juce::ModifierKeys::leftButtonModifier);
+            editor.mouseDown(press);
+            editor.mouseUp(press);
+            root.frame();
+            auto& db = document->store().db();
+            const auto knot = [&] { return clip_mod::read(db,id)[id][clip_mod::Gain]; };
+            const auto before = knot();
+            check(before.points.size() == 1 && std::abs(before.points.front().value - .5) < .03 && before.linked,
+                  "SC-217: draw a relative Gain breakpoint");
+            if (before.points.empty()) {
+                panel.showEnvelopes(false);
+                return;
+            }
+            check(editor.toggleLink() && editor.toggleLoop(), "SC-217: unlink and enable the envelope loop");
+            root.frame();
+            check(!knot().linked && knot().loop, "SC-217: the envelope has its own loop");
+            check(panel.toggleWarp(), "SC-217: switch off Warp with an envelope");
+            root.frame();
+            check(!panel.envelopesTab().isVisible() && !editor.isVisible() && panel.sample.isVisible() &&
+                  knot().points.size() == 1, "SC-217: Warp off hides the tab and retains its stream");
+            check(root.command(AppCommands::Undo), "SC-217: restore Warp");
+            root.frame();
+            const auto after = knot();
+            check(panel.envelopesTab().isVisible() && after.points.size() == 1 &&
+                  after.points.front().time == before.points.front().time &&
+                  after.points.front().value == before.points.front().value && !after.linked && after.loop,
+                  "SC-217: restoring Warp brings back the same beat, value and loop");
+            panel.showEnvelopes(false);
+            check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                  knot().points.empty(), "SC-217: Undo restores the absent envelope");
+            root.frame();
+        };
+        clipEnvelopeControls();
         check(panel.chooseWarpMode(texture), "choose Texture for the already-placed clip");
         root.frame();
         check(warped() && panel.node()->audio->warpMode == "texture" && root.undoTitle(false) == "Undo Change Warp Mode" &&

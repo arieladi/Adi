@@ -7681,6 +7681,8 @@ bool AdiRootComponent::focusView(int id) {
         else if (clipView.midi())
             focusIfShowing(clipView.envelopesShown() ? static_cast<juce::Component &>(clipView.envelopes)
                                                      : static_cast<juce::Component &>(clipView.notes));
+        else if (clipView.envelopesShown())
+            focusIfShowing(clipView.audioEnvelopes);
         else
             focusIfShowing(clipView.sample);
         return true;

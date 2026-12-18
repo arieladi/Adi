@@ -469,6 +469,11 @@ std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) 
                 readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
                 continue;
+            if (ns == "org.adidaw.clip-modulation" && key == "envelopes" &&
+                readerVersion >= kClipModulationSchemaUserVersion && readerVersion >= minimum &&
+                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull() &&
+                db.tableExists("clip_modulation"))
+                continue;
             if (ns == "org.adidaw.track-routing" && key == "audio_io" &&
                 readerVersion >= kTrackRoutingSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull() &&
@@ -581,6 +586,8 @@ const std::vector<MigrationStep>& migrationSteps() {
                 {"track_inputs", "track_inputs_source", "track_outputs"}});
         if constexpr (kUserVersion >= kRecordQuantizeSchemaUserVersion)
             released.push_back({kRecordQuantizeSchemaUserVersion % 1000, {"track_record_quantize_triplets"}});
+        if constexpr (kUserVersion >= kClipModulationSchemaUserVersion)
+            released.push_back({kClipModulationSchemaUserVersion % 1000, {"clip_modulation"}});
         return released;
     }();
     return steps;
@@ -665,6 +672,11 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                         db.exec(obj.sql);
                 }
             }
+            if (step.toMinor == kClipModulationSchemaUserVersion % 1000)
+                db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
+                        "VALUES('org.adidaw.clip-modulation','envelopes','essential',1035) "
+                        "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
+                        "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
             if (step.toMinor == kTrackRoutingSchemaUserVersion % 1000) {
                 // Match the staged schema's project marker on existing files.
                 SQLite::Statement marker(db,

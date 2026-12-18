@@ -4325,7 +4325,7 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
     int pendingTenths_ = 0;
 };
 
-ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sample(*this), envelopes(*this) {
+ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sample(*this), envelopes(*this), audioEnvelopes(*this) {
     setTitle("Clip View");
     setMouseClickGrabsKeyboardFocus(false);
     setOpaque(true);
@@ -4333,9 +4333,10 @@ ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sampl
     addChildComponent(notes);
     addChildComponent(sample);
     addChildComponent(envelopes);
+    addChildComponent(audioEnvelopes);
     addChildComponent(envelopesTab_);
     envelopesTab_.setTitle("Clip Envelopes");
-    envelopesTab_.setTooltip("Switch between the Note Editor and its MIDI controller envelopes.");
+    envelopesTab_.setTooltip("Switch between the clip and its envelopes.");
     envelopesTab_.onClick = [this] { showEnvelopes(!envelopesShown()); };
     for (std::size_t i = 1; i < valueFields_.size(); ++i) {
         const auto field = static_cast<Field>(i);
@@ -4939,7 +4940,7 @@ void ClipViewPanel::visibilityChanged() {
     }
 }
 void ClipViewPanel::showEnvelopes(bool show) {
-    if ((show && !midi()) || envelopesShown_ == show)
+    if ((show && !midi() && !audioLanes()) || envelopesShown_ == show)
         return;
     envelopesShown_ = show;
     if (show)
@@ -4948,7 +4949,10 @@ void ClipViewPanel::showEnvelopes(bool show) {
         envelopes.cancelGesture();
     resized();
     repaint();
-    if (show)
+    if (audio()) {
+        if (show) focusIfShowing(audioEnvelopes);
+        else focusIfShowing(sample);
+    } else if (show)
         focusIfShowing(envelopes);
     else
         focusIfShowing(notes);
@@ -4965,14 +4969,18 @@ void ClipViewPanel::resized() {
     sample.setBounds(editorArea());
     const auto header = headerArea();
     const int width = std::clamp(header.getWidth() - 8, 0, 86);
-    const int left = std::max(header.getX() + 4,
+    const int left = audioLanes() ? sampleToolsRight() + 4 : std::max(header.getX() + 4,
         std::min(coloursBox().getRight() + 8, gridBox().getX() - width - 4));
     envelopesTab_.setBounds(left, header.getY() + 1, width, std::max(0, header.getHeight() - 2));
-    envelopesTab_.setVisible(midi());
+    envelopesTab_.setVisible(midi() || (audioLanes() && left + width + 84 <= header.getRight()));
     envelopesTab_.setToggleState(envelopesShown(), juce::dontSendNotification);
     notes.setVisible(midi() && !envelopesShown());
     envelopes.setBounds(editorArea());
-    envelopes.setVisible(envelopesShown());
+    envelopes.setVisible(midi() && envelopesShown());
+    audioEnvelopes.setBounds(editorArea());
+    audioEnvelopes.setVisible(audioLanes() && envelopesShown());
+    if (audioEnvelopes.isVisible()) audioEnvelopes.sync();
+    sample.setVisible(audio() && !envelopesShown());
     layoutValueFields();
 }
 void ClipViewPanel::read(const SnapshotReader &reader) {
@@ -5169,7 +5177,7 @@ void ClipViewPanel::frame(const SnapshotReader &reader) {
         generation_ = generation;
         read_ = true;
         read(reader);
-        sample.setVisible(audio());
+        if (audio() && !audioLanes()) envelopesShown_ = false;
         notes.prune();
         resized();
         if (other) {
@@ -5184,7 +5192,7 @@ void ClipViewPanel::frame(const SnapshotReader &reader) {
     }
     if (midi())
         notes.frame();
-    if (envelopesShown()) {
+    if (midi() && envelopesShown()) {
         std::shared_ptr<const engine::ClipNode> selectedNode;
         if (details_) {
             if (const auto* track = reader.findTrack(details_->trackId)) {
@@ -5928,12 +5936,14 @@ juce::Rectangle<int> ClipViewPanel::sampleEditBox() const noexcept {
         return {};
     auto area = headerArea().withTrimmedRight(84);
     const auto edit = area.removeFromRight(36).reduced(0, 2);
-    return edit.getX() >= sampleToolsRight() + 4 ? edit : juce::Rectangle<int>{};
+    const int right = audioLanes() && envelopesTab_.isVisible() ? envelopesTab_.getRight() : sampleToolsRight();
+    return edit.getX() >= right + 4 ? edit : juce::Rectangle<int>{};
 }
 juce::Rectangle<int> ClipViewPanel::sampleMetadataArea() const noexcept {
     const auto header = headerArea();
     const int trimRight = sampleEditBox().isEmpty() ? 84 : 124;
-    return header.withTrimmedLeft(sampleToolsRight() + 4 - header.getX()).withTrimmedRight(trimRight);
+    const int right = audioLanes() && envelopesTab_.isVisible() ? envelopesTab_.getRight() : sampleToolsRight();
+    return header.withTrimmedLeft(right + 4 - header.getX()).withTrimmedRight(trimRight);
 }
 void ClipViewPanel::editSample() {
     if (!node_ || !node_->audio)
@@ -6584,7 +6594,7 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
                                  });
         return;
     }
-    if (envelopesShown() && headerArea().contains(at))
+    if (midi() && envelopesShown() && headerArea().contains(at))
         return;
     if (coloursBox().contains(at)) {
         juce::Component::SafePointer<ClipViewPanel> safe(this);

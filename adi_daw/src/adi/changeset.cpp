@@ -89,7 +89,8 @@ void trackClipWrites(SQLite::Database& db) {
     for (const std::string_view table : {"clips", "clip_properties", "clip_playback_details",
                                          "clip_warp_fade_domains", "event_streams", "note_expression",
                                          "audio_clips", "automation_lanes", "automation_data",
-                                         "automation_segment_ranges"}) {
+                                         "automation_segment_ranges", "clip_modulation"}) {
+        if (table == "clip_modulation" && !db.tableExists("clip_modulation")) continue;
         const auto record = [table](std::string_view row) {
             const std::string column = std::string(row) + ".";
             std::string id = column + "clip_id";

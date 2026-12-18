@@ -68,6 +68,7 @@ struct ClipProject {
     std::optional<std::map<std::int64_t,std::optional<media::FileRevision>>> launchFiles;
     clip_edit::ProjectPitchEditsRead pitchEdits;
     std::map<std::int64_t, clip_volume::Envelope> volumeEnvelopes;
+    std::map<std::int64_t,clip_mod::Lanes> modulations;
 };
 
 namespace {
@@ -159,6 +160,7 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
     }
     p->pitchEdits=clip_edit::readProjectPitchEdits(store);
     p->volumeEnvelopes = clip_volume::readProject(store);
+    p->modulations=clip_mod::read(store.db());
     return p;
 }
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject& project) noexcept {
@@ -409,6 +411,7 @@ struct Clip {
     std::int64_t volumeSourceStart = 0;
     double constantVolumeGain = 1;
     fs::path path;
+    std::optional<ClipModulation> modulation;
     std::unique_ptr<WarpClipPlayer> streamingWarp;
     std::unique_ptr<WarpR3Pages> r3Warp;
     std::int32_t playbackDelay = 0;
@@ -506,6 +509,7 @@ struct Clip {
                 volumeEnvelope, static_cast<double>(volumeSourceStart) + volumeRelativeFrame(time)));
         else if (constantVolumeGain != 1)
             gainValue *= static_cast<V>(constantVolumeGain);
+        if (modulation) gainValue*=static_cast<V>(modulation->gain(time));
         return gainValue;
     }
     template<class Value>
@@ -1487,6 +1491,10 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             if(row.contentOffsetTicks<0 && (a->warpEnabled || !row.contentOffsetNs))
                 throw std::runtime_error("negative clip content offset needs an unwarped source clock");
             const auto sourceOrigin=a->warpEnabled?origin-row.contentOffsetTicks:origin;
+            if (const auto it=project->modulations.find(row.id);a->warpEnabled && it!=project->modulations.end())
+                clip->modulation.emplace(warpClock,it->second,static_cast<double>(sourceOrigin),
+                    static_cast<double>(row.contentOffsetTicks),static_cast<double>(row.loopStartTicks),
+                    static_cast<double>(row.loopEnabled?row.loopLenTicks.value_or(0):0),a->transposeSemis);
             std::optional<audio::WarpRenderPlan> pitchWarp;
             std::int64_t endTicks=origin;
             if(row.timeBase==0) {
@@ -1640,11 +1648,13 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 const auto warpSourceOrigin=static_cast<double>(sourceOrigin);
                 if (r3) {
                     clip->r3Warp=std::make_unique<WarpR3Pages>(spec,clip->sourceRate,clip->channels,
-                        map.markers,warpClock,warpSourceOrigin,static_cast<double>(end),loopStart,loopLength,clip->end);
+                        map.markers,warpClock,warpSourceOrigin,static_cast<double>(end),loopStart,loopLength,clip->end,
+                        clip->modulation?&*clip->modulation:nullptr);
                 } else {
                     clip->streamingWarp=std::make_unique<WarpClipPlayer>(warpClock,std::move(spec),
                         std::move(map.markers),clip->sourceRate,clip->channels,warpSourceOrigin,
-                        static_cast<double>(end),loopStart,loopLength,reverseSynthesis);
+                        static_cast<double>(end),loopStart,loopLength,reverseSynthesis,
+                        clip->modulation?&*clip->modulation:nullptr);
                 }
             }
             if(!std::isfinite(row.gainDb) || std::abs(row.gainDb)>120) throw std::runtime_error("invalid clip gain");

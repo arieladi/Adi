@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/engine/warp_r3_pages.hpp"
+#include "adi/engine/clip_modulation.hpp"
 
 #include "adi/audio/io_audit.hpp"
 #include "adi/engine/warp_arrangement_clock.hpp"
@@ -79,10 +80,12 @@ WarpR3Pages::WarpR3Pages(const audio::WarpRenderPlan& plan, std::uint32_t source
                          std::uint16_t channels, std::span<const WarpMarker> markers,
                          const WarpArrangementClock& tempo, double sourceOriginTick,
                          double endTick, double loopStartTick, double loopLengthTicks,
-                         std::optional<std::int64_t> placementEndFrame)
+                         std::optional<std::int64_t> placementEndFrame,const ClipModulation* modulation)
     : tempo_(tempo), markers_(markers.begin(), markers.end()), sourceStart_(plan.sourceStart),
       sourceRate_(sourceRate), channels_(channels), originTick_(sourceOriginTick), loopStartTick_(loopStartTick),
-      loopLengthTicks_(loopLengthTicks), steadyFramesPerTick_(tempo.constantFramesPerTick()) {
+      loopLengthTicks_(loopLengthTicks), modulation_(modulation && modulation->pitched()?modulation:nullptr),
+      // An unlinked envelope can differ on every lap even at fixed tempo.
+      steadyFramesPerTick_(modulation_?0.:tempo.constantFramesPerTick()) {
     if (!audio::RealtimeWarpR3::supports(plan, sourceRate_, channels_) ||
         markers_.size() < 2 || markers_.front() != WarpMarker{} || plan.sourceFrames == 0 ||
         plan.sourceFrames >= static_cast<std::uint64_t>(frameLimit) ||
@@ -316,7 +319,7 @@ WarpR3Pages::RenderTile* WarpR3Pages::renderTile(std::int64_t first, const WarpR
         const std::int64_t& frame;
         std::int64_t latency;
     } inputs{*this, reader, ratioAt, frame, latency};
-    const audio::R3WarpInput input{&inputs,
+    audio::R3WarpInput input{&inputs,
         [](void* context, std::int64_t sourceFrame, std::span<float> pcm) {
             const auto& i = *static_cast<const Inputs*>(context);
             if (i.pages.steadyFramesPerTick_ == 0)
@@ -330,6 +333,12 @@ WarpR3Pages::RenderTile* WarpR3Pages::renderTile(std::int64_t first, const WarpR
             const auto& i = *static_cast<const Inputs*>(context);
             return i.ratioAtFrame(i.frame + i.latency);
         }};
+    if (modulation_) input.pitchFactor=[](void* context) noexcept {
+        const auto& i=*static_cast<const Inputs*>(context);
+        const auto& pages=i.pages;
+        const auto at=std::min(pages.firstOutputFrame_+i.frame+i.latency,pages.endOutputFrame_-1);
+        return pages.modulation_->pitch(pages.originTick_+pages.relativeTickAt(at));
+    };
     std::array<float, 64> history{};
     for (; frame < first + framesInTile + tileOverlap + maxStitchLag; ++frame) {
         auto* output = frame < first-maxStitchLag ? history.data() :

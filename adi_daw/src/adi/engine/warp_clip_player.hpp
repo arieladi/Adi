@@ -3,6 +3,7 @@
 
 #include "adi/audio/streaming_warp.hpp"
 #include "adi/engine/warp_arrangement_clock.hpp"
+#include "adi/engine/clip_modulation.hpp"
 #include "adi/engine/warp_onset_cache.hpp"
 #include <algorithm>
 #include <atomic>
@@ -26,14 +27,16 @@ public:
     WarpClipPlayer(const WarpArrangementClock& tempo, audio::WarpRenderPlan plan,
                    std::vector<WarpMarker> markers, std::uint32_t sourceRate,
                    std::uint16_t channels, double sourceOrigin, double endTick,
-                   double loopStart, double loopLength, bool reverseSynthesis = false)
+                   double loopStart, double loopLength, bool reverseSynthesis = false,
+                   const ClipModulation* modulation = nullptr)
         : tempo_(tempo), pendingPlan_(std::move(plan)), markers_(std::move(markers)),
           sourceRate_(sourceRate), channels_(channels), endTick_(endTick),
           loopStart_(loopStart), loopLength_(loopLength),
           arrangement_{sourceOrigin, std::numeric_limits<std::int64_t>::min(), endFrame(sourceOrigin)},
           framesPerTick_(tempo.constantFramesPerTick()),
           reverseEndTick_(reverseSynthesis && !markers_.empty() ? static_cast<double>(markers_.back().tick) : 0),
-          reverseTexture_(reverseSynthesis && pendingPlan_.mode == audio::WarpMode::Texture) {
+          reverseTexture_(reverseSynthesis && pendingPlan_.mode == audio::WarpMode::Texture),
+          modulation_(modulation), offset_(modulation && modulation->displaced() && pendingPlan_.mode == audio::WarpMode::Beats) {
         if (pendingPlan_.mode == audio::WarpMode::Beats && pendingPlan_.transients.empty())
             onsetJob_ = requestWarpOnsets(pendingPlan_.source, pendingPlan_.sourceStart,
                                          pendingPlan_.sourceFrames);
@@ -73,7 +76,7 @@ public:
 
     bool renderFrame(std::int64_t frame, audio::WarpStreamInput input,
                      std::span<float> output) const noexcept {
-        return renderFrame(arrangement_, frame, input, output);
+        return renderFrame(arrangement_, offset_ ? modulation_->displacedFrame(frame) : frame, input, output);
     }
 
     /// Nominal source phase after reflecting and folding the same clock
@@ -104,6 +107,15 @@ public:
 
     template<class Add>
     void sourceRanges(std::int64_t first, std::int64_t last, Add&& add) const noexcept {
+        if (offset_) {
+            // Request the current attack first, then the reachable source
+            // interval, including jumps between adjacent offset steps.
+            const auto actual = modulation_->displacedFrame(first);
+            sourceRanges(arrangement_, actual, actual, add);
+            const auto bounds = modulation_->bounds(first,last);
+            first = bounds.first;
+            last = bounds.second;
+        }
         sourceRanges(arrangement_, first, last, add);
     }
 
@@ -146,6 +158,7 @@ private:
         double reverseEndTick;
         std::int64_t reverseFrames, textureGridShift;
         bool causalTextureCenters;
+        const ClipModulation* modulation;
 
         [[nodiscard]] std::int64_t processorFrame(std::int64_t arrangementFrame) const noexcept {
             const auto relative = arrangementFrame-frameOrigin;
@@ -153,7 +166,7 @@ private:
         }
 
         [[nodiscard]] audio::WarpStreamClock clock() const noexcept {
-            return {this, [](const void* context, double frame) noexcept {
+            audio::WarpStreamClock result{this, [](const void* context, double frame) noexcept {
                 const auto& self = *static_cast<const ClockView*>(context);
                 if (self.reverseEndTick > 0)
                     frame = static_cast<double>(self.reverseFrames)-frame;
@@ -167,6 +180,15 @@ private:
                     self.tempo->frameAtTick(tick + self.originTick) - self.originFrame;
                 return self.reverseEndTick > 0 ? static_cast<double>(self.reverseFrames)-frame : frame;
             }, tempo->maxTicksPerFrame(), textureGridShift, causalTextureCenters};
+            if (modulation && modulation->pitched()) {
+                result.pitchBound = modulation->pitchBound();
+                result.meanPitch = [](const void* context,double a,double b) noexcept {
+                    const auto& self = *static_cast<const ClockView*>(context);
+                    if (self.reverseEndTick > 0) { a=self.reverseEndTick-a; b=self.reverseEndTick-b; }
+                    return self.modulation->meanPitch(self.originTick+a,self.originTick+b);
+                };
+            }
+            return result;
         }
     };
 
@@ -193,7 +215,7 @@ private:
         const auto frame = tempo_.frameAtTick(tick);
         const auto rounded = std::llround(frame);
         if (reverseEndTick_ == 0)
-            return {&tempo_, tick, static_cast<double>(rounded), rounded, framesPerTick_, 0, 0, 0, false};
+            return {&tempo_, tick, static_cast<double>(rounded), rounded, framesPerTick_, 0, 0, 0, false, modulation_};
         // Keep the forward slice boundaries and envelopes. Reflect the
         // playback clock and the requested frame together.
         const auto duration = framesPerTick_ != 0 ? reverseEndTick_*framesPerTick_ :
@@ -209,7 +231,7 @@ private:
             textureGridShift = reverseFrames - phaseFrames;
         }
         return {&tempo_, tick, frame, rounded, framesPerTick_, reverseEndTick_,
-            reverseFrames, textureGridShift, causalTextureCenters};
+            reverseFrames, textureGridShift, causalTextureCenters, modulation_};
     }
 
 public:
@@ -258,6 +280,8 @@ private:
     Placement arrangement_;
     double framesPerTick_, reverseEndTick_;
     bool reverseTexture_;
+    const ClipModulation* modulation_;
+    bool offset_;
     std::shared_ptr<const WarpOnsetJob> onsetJob_;
     std::unique_ptr<audio::StreamingWarp> player_;
     std::atomic<const audio::StreamingWarp*> compiled_{nullptr};

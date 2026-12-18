@@ -857,8 +857,10 @@ class ClipViewPanel final : public juce::Component,
     NoteEditor notes;
     SampleEditor sample;
     ClipControllerEditor envelopes;
+    AudioEnvelopeEditor audioEnvelopes;
+    bool audioLanes() const noexcept { return audio() && details_->modulation && others_.empty(); }
     void showEnvelopes(bool);
-    bool envelopesShown() const noexcept { return midi() && envelopesShown_; }
+    bool envelopesShown() const noexcept { return (midi() || audioLanes()) && envelopesShown_; }
     juce::Button &envelopesTab() noexcept { return envelopesTab_; }
     void visibilityChanged() override;
 

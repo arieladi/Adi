@@ -185,6 +185,8 @@ ClipDetailsRead readClipDetails(const Store& store,std::int64_t clipId,bool incl
         clip.fadeInCurve = query.getColumn(19).getInt64(); clip.fadeOutCurve = query.getColumn(20).getInt64();
         clip.aliasOf = integer(query, 21); clip.startMarkerTicks = clip.contentOffsetTicks;
         if (!query.getColumn(22).isNull()) {
+            if (query.getColumn(23).getInt() != 0 && db.tableExists("clip_modulation"))
+                clip.modulation = clip_mod::read(db, clipId)[clipId];
             clip.transposeSemis = query.getColumn(22).getDouble();
             clip.pitchEnabled = query.getColumn(23).getInt() == 0 || query.getColumn(24).getString() != "re-pitch";
         }

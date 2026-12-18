@@ -14,6 +14,7 @@
 namespace adi::engine {
 
 class WarpArrangementClock;
+class ClipModulation;
 
 struct WarpR3Source {
     void* context = nullptr;
@@ -30,7 +31,8 @@ public:
                 std::uint16_t channels, std::span<const WarpMarker>,
                 const WarpArrangementClock&, double sourceOriginTick, double endTick,
                 double loopStartTick, double loopLengthTicks,
-                std::optional<std::int64_t> placementEndFrame = std::nullopt);
+                std::optional<std::int64_t> placementEndFrame = std::nullopt,
+                const ClipModulation* modulation = nullptr);
 
     [[nodiscard]] std::int32_t latencySamples() const noexcept;
     /// Nominal physical phase for a clip envelope outside the Warp DSP.
@@ -75,6 +77,7 @@ private:
     const std::uint32_t sourceRate_;
     const std::uint16_t channels_;
     const double originTick_, loopStartTick_, loopLengthTicks_;
+    const ClipModulation* modulation_;
     const double steadyFramesPerTick_;
     double endFileFrame_ = 0;
     double loopStartFileFrame_ = 0, loopLengthFileFrames_ = 0;
