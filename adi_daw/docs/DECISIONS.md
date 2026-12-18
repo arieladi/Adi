@@ -23099,3 +23099,124 @@ is on main with #915, switched off. This entry puts the answers in the record. N
 | SC-562 | built and switched off on main (#915); the switch-on is DF-E136 |
 | `collab/README.md` | ADR 0290 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0291; DF-E132 to DF-E136 used |
+
+## ADR-0291 — Main Out and Cue Out may each be a stereo pair or one mono output, saved in ADR-0288's reference grammar and staged with 1.31 — `DECIDED` (2026-12-17) — **THE LEAD'S RULING OF 17 DECEMBER ON SC-624, SC-629 AND SC-615, HIS TO STRIKE; RECORDED ON 18 DECEMBER, AFTER #939 BUILT IT; EXTENDS ADR-0288 d7 AND d9 TO MAIN AND CUE; JOINS SCHEMA 1.31's RESERVATION**
+
+**What this records.** Live's Main Out and Cue Out choosers offer each output pair as one stereo out and
+as two mono outs (1/2, 1, 2), read in Live 12.4 on 14 December (`docs/LIVE-READINGS-14-December-2026.md`,
+SC-624 and SC-629). ADI saved Main and Cue as the zero-based left channel of a stereo pair, so a mono
+choice had nowhere to go. The builder stopped there on 17 December and asked for a ruling
+(`collab/basics/finish.md` on `basics/finish-log`). The lead ruled the same day, and `codex/mixer-basics`
+with `codex/ext-out-mono` built it; both landed with #939 on 18 December. This entry says what was ruled
+and what is built, no more.
+
+### Decisions
+
+1. **Main Out and Cue Out may each be a stereo pair or a single mono output,** as Live's choosers offer
+   them. A mono output takes half the sum of left and right, (L + R) x 0.5, on the chosen channel only,
+   as ADR-0288 d5 rules for a track. Main and Cue offer the same Output Config choices, and a saved
+   destination the device lacks stays in the list, greyed.
+2. **The choice is saved in the reference grammar of ADR-0288 d7,** `ext:stereo:L` and `ext:mono:N`,
+   with one-based channel numbers from 1 to 64; a stereo pair starts on 1 to 63. It is stored in the
+   existing session row `cue.controls`, as `main_output_ref` for Main and `output_ref` for Cue, and
+   `mixer.setMainOutput` and `cue.setOutput` each take `output_ref` (SPEC, the cue controls).
+3. **It is staged for schema 1.31, with the external track outputs** (ADR-0288 d7 to d9). Until a song
+   has the 1.31 routing tables, the writers keep the old stereo indices, the two operations refuse
+   `output_ref`, and the choosers offer only the stereo pairs 1/2, 3/4 and so on, as before.
+4. **Old settings read as before.** A reader still accepts the zero-based left channel of a stereo pair,
+   `first` for Cue and `main_first` for Main, which is what both operations wrote until now. A song with
+   no Main entry plays Main on 1/2.
+5. **Built with it, and not staged:** when only one channel of Main's stereo pair is open, that channel
+   gets (L + R) x 0.5 at both precisions, and the Reference track folds the same way; the Cue switches are
+   offered only when Main and Cue can have two destinations that share no channel in the song as it is.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d5 | SC-624, SC-629 and SC-615 on main (#939): `src/adi/cue_settings.cpp`, `src/adi/engine/cue_monitor.cpp`; tests `monitorDestinations`, `hardwareMainOut`, `routingChooserMenus` |
+| d2, d3 | `collab/RESERVATIONS.md`, schema minor 1.31; `docs/format/SPEC.md` |
+| d3, the switch-on | the normal 1.31 promotion, after the minors below it land |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0288 d7, d9 | the grammar and the mono refs reach Main Out and Cue Out (d2) |
+| ADR-0288 d5 | the mono sum is the same for Main and Cue (d1) |
+| SC-624, SC-629 | built on main, staged for 1.31 (#939) |
+| SC-615 | Main's half-sum on one open channel built; the mono choices staged (#939) |
+| `collab/README.md` | ADR 0291 used |
+| `collab/RESERVATIONS.md` | schema minor 1.31 also carries Main Out and Cue Out (written with #939) |
+
+## ADR-0292 — A hosted plug-in's separate outputs on tracks of their own: Audio From takes a plug-in output, staged with 1.31 — `DECIDED` (2026-12-18) — **THE LEAD'S RULING OF 18 DECEMBER ON SC-331, HIS TO STRIKE; ADDS A FOURTH TAP TO SC-277's AUDIO FROM IN SCHEMA 1.31; THE BUILDING BRANCH IS IN REVIEW, NOT ON MAIN**
+
+**What this records.** SC-331 asks that a hosted instrument with several outputs (a drum sampler's
+separate outs) can send each to a track of its own. The builder stopped on 17 December at the saved
+route: Audio From stores a source track and one of three taps, and a plug-in's output has no place in it
+(`collab/basics/finish.md` on `basics/finish-log`). The lead ruled on 18 December. The building branch,
+`codex/plugin-outputs`, is in review and not on main.
+
+### Decisions
+
+1. **A track's Audio From gains the choice of a plug-in output:** one audio output of a hosted
+   instrument on another track, heard on the receiving track.
+2. **It is saved with the source track, the device instance, and the output's identity:** the VST3 audio
+   output bus index, or the CLAP output port id. It is a fourth tap beside SC-277's three (before the
+   effects, after them, after the mixer), and excludes them.
+3. **The receiving track owns the route.** Routing edits and Undo keep it. Deleting the source track or
+   the device clears it in the same step, and Undo brings it back. An output that is not available stays
+   silent.
+4. **It is staged for schema 1.31,** in SC-277's Audio From table; songs of today's format keep their
+   routing as it is.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d4 | SC-331, on `codex/plugin-outputs` (in review, not on main) |
+| d4 | `collab/RESERVATIONS.md`, schema minor 1.31, written by the branch when it lands |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-277's Audio From (1.31) | a fourth tap, the plug-in output (d2) |
+| SC-331 | ruled (d1 to d4) |
+| `collab/README.md` | ADR 0292 used |
+
+## ADR-0293 — A built-in device's A and B settings: Live's behaviour where its manual gives it; otherwise the banks live with the open document, and a switch is one step of Undo — `DECIDED` (2026-12-18) — **THE LEAD'S RULING OF 18 DECEMBER ON SC-298, HIS TO STRIKE; CLOSES AWAITING 45; NO CHANGE TO THE SAVED FORMAT; THE ROW IS BEING BUILT ON A BRANCH, NOT ON MAIN**
+
+**What this records.** SC-298 asks for Live's two settings of one device, A and B, to compare. AWAITING
+45 asked since 29 November whether the bank not in use survives closing and reopening the song, and
+which bank is selected after an Undo. The builder of SC-298 asked the same on 18 December and
+recommended document-local banks with one step of Undo for a changed switch (`collab/basics/finish.md`
+on `basics/finish-log`). The director handed the lead the manager's role on 9 December; the lead rules
+it here.
+
+### Decisions
+
+1. **Where Live 12's manual describes the behaviour, ADI follows it.** As `docs/LIVE-REFERENCE.md`
+   records the manual: built-in devices have A and B states that start equal; copying a device or saving
+   a preset uses only the selected state; A and B do not apply to Racks, Max devices or plug-ins; and a
+   switch between A and B switches off that device's parameter automation until it is re-enabled.
+2. **Otherwise, the two banks live with the open document and are not saved in the song.** Nothing
+   changes in the saved format.
+3. **A switch between A and B is one step of Undo,** and Undo restores the earlier selection.
+4. **After a song is reopened, the device has the settings that were in use when it was saved, as bank
+   A, and bank B starts as a copy of it.**
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d4 | SC-298, being built on a branch (not on main) |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| AWAITING 45 | closed by this entry |
+| SC-298 | ruled (d1 to d4) |
+| `collab/README.md` | ADR 0293 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0294 |
