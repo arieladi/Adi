@@ -2200,6 +2200,55 @@ void referenceTapAndHold() {
     check(!ref.on(), "latched, then held and let go: off");
 }
 
+void adaptiveArrangementGrid() {
+    section("SC-577: Narrow follows the measured Live 12 zoom thresholds");
+    ui::ArrangementGeometry geo;
+    check(geo.grid.narrow == 1, "SC-577: a new Arrangement starts one step from Narrowest");
+    const auto step = [&](double barPixels) {
+        geo.scale = barPixels / 4;
+        return geo.gridQuarters();
+    };
+    check(step(6.) == 16 && step(12.) == 8 && step(18.5) == 4 && step(36.) == 2 && step(72.) == 1,
+          "SC-577: Narrow selects four bars, two bars, a bar, a half and a quarter");
+    check(step(12.) == 8 && geo.gridReadout() == "2/1" && step(18.5) == 4 && geo.gridReadout() == "1/1",
+          "SC-577: the adaptive readout names whole bars as fractions");
+    check(step(14.1) == 8 && step(14.2) == 4 && step(28.2) == 4 && step(28.3) == 2,
+          "SC-577: the closest power of two changes at 20 pixels divided or multiplied by sqrt(2)");
+    check(step(2560.) == 1. / 32, "SC-577: zooming in reaches a 1/128 adaptive grid");
+    const auto labelsSixteenth = [&](double pixels) {
+        geo.scale = pixels * 4;
+        bool labelled = false;
+        geo.forEachRulerSubdivision(0, textproj::kPPQ / 4, {}, [&](auto tick, const auto &label) {
+            if (tick == textproj::kPPQ / 4)
+                labelled = label == ui::BarPosition{1, 1, 2};
+        });
+        return labelled;
+    };
+    check(!labelsSixteenth(73.) && labelsSixteenth(83.8), "SC-577: a sub-beat label needs about 80 pixels");
+}
+
+void adaptiveTriplets() {
+    section("SC-578: triplets return when the adaptive grid goes below a bar");
+    ui::ArrangementGeometry geo;
+    geo.grid.triplet = true;
+    geo.scale = 9.;
+    check(geo.gridReadout() == "1/2T" && geo.nextGridLine(0, true) == textproj::kWhole / 3,
+          "SC-578: a half-note grid takes triplets");
+    geo.zoom(.5, 0.);
+    check(geo.gridReadout() == "1/1" && geo.nextGridLine(0, true) == textproj::kWhole,
+          "SC-578: zooming to a bar suspends triplets for display and snapping");
+    const std::vector<textproj::Meter> threeFour{{0, 3, 4}};
+    geo.meters = &threeFour;
+    geo.zoom(.5, 0.);
+    check(geo.gridReadout() == "2/1" && geo.nextGridLine(0, true) == 6 * textproj::kPPQ,
+          "SC-578: a two-bar grid follows the song's meter even with triplets remembered");
+    geo.zoom(4., 0.);
+    check(geo.gridReadout() == "1/2T" && geo.nextGridLine(0, true) == textproj::kWhole / 3,
+          "SC-578: zooming back in restores the triplet spacing");
+    geo.scale = 640.;
+    check(geo.gridReadout() == "1/128T", "SC-578: the finest measured triplet grid");
+}
+
 void meterGrid() {
     section("the editing grid in the project's meters: from each bar line, bars of the meter (Live 12 manual 6.10)");
     const auto q = textproj::kPPQ;
@@ -3113,6 +3162,8 @@ int main() {
     rangeEditsSplitCrossingClips();
     referenceTapAndHold();
     momentaryLatch();
+    adaptiveArrangementGrid();
+    adaptiveTriplets();
     meterGrid();
     fadeAcrossEdge();
     closeZoomClipColumns();

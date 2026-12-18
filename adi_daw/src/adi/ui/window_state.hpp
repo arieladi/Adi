@@ -132,7 +132,7 @@ struct WindowState {
     std::set<std::int64_t> foldedTracks; // compact ordinary tracks, per window
     // The arrangement's editing grid (§6.10), as ArrangementGeometry::Grid holds it.
     bool gridSnap = true, gridFixed = false, gridTriplet = false;
-    int gridNarrow = 0;
+    int gridNarrow = 1; // Narrow (SC-577)
     double gridFixedQuarters = .25;
     // The strip expands upward only: a height below the floor becomes the floor.
     void setDeviceHeight(int h) noexcept { deviceHeight = h < deviceFloor ? deviceFloor : h; }

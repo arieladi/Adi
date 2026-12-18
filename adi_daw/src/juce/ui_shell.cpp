@@ -1362,7 +1362,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     case TripletGrid:
         info.addDefaultKeypress('3', cmd);
-        info.setTicked(active_ != nullptr && active_->arrangement.geometry.grid.triplet);
+        info.setActive(active_ != nullptr && active_->arrangement.geometry.tripletsAvailable());
+        info.setTicked(active_ != nullptr && active_->arrangement.geometry.tripletsActive());
         break;
     case SnapToGrid:
         info.addDefaultKeypress('4', cmd);
@@ -1480,6 +1481,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
             info.shortName = "Rename";
             info.setActive(true);
         } else if (id == TripletGrid) {
+            info.setActive(true);
             info.setTicked(notes.time.grid.triplet);
         } else if (id == SnapToGrid) {
             info.setTicked(notes.time.grid.snap);
