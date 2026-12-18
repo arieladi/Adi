@@ -87,8 +87,8 @@ std::uint8_t encodeMpeMidi1(const MpeOut& event, std::array<std::uint8_t, 3>& by
                 bytes = {status(0xe0), low, static_cast<std::uint8_t>((event.word >> 7) & 0x7f)};
                 return 3;
             }
-            if (event.ctrl == kCtrlAfterTouch) {
-                bytes = {status(0xd0), low, 0};
+            if (event.ctrl == kCtrlAfterTouch || event.ctrl == kCtrlProgramChange) {
+                bytes = {status(event.ctrl == kCtrlProgramChange ? 0xc0 : 0xd0), low, 0};
                 return 2;
             }
             if (event.ctrl < 128) {
@@ -170,7 +170,7 @@ bool noteExpressionOut(const Event& in, const ExpressionCaps& caps, MpeOut& out)
         }
 
         case EventType::Controller: {
-            if (in.channel > 15 || !controllers::validController(in.paramId) || !std::isfinite(in.value) || in.value < 0 ||
+            if (in.channel > 15 || (in.paramId != kCtrlProgramChange && !controllers::validController(in.paramId)) || !std::isfinite(in.value) || in.value < 0 ||
                 in.value > 1)
                 return false;
             out.kind = MpeOut::Kind::Control;
@@ -186,8 +186,9 @@ bool noteExpressionOut(const Event& in, const ExpressionCaps& caps, MpeOut& out)
             }
             out.value = in.value;
             out.word = static_cast<std::uint16_t>(std::lround(in.value * 127.0));
-            out.paramId = in.paramId == kCtrlAfterTouch ? caps.pressureParam[in.channel]
-                                                        : caps.controllerParam[in.channel][in.paramId];
+            if (in.paramId == kCtrlProgramChange) out.paramId = caps.programParam[in.channel];
+            else if (in.paramId == kCtrlAfterTouch) out.paramId = caps.pressureParam[in.channel];
+            else out.paramId = caps.controllerParam[in.channel][in.paramId];
             return true;
         }
         case EventType::ParamValue:
@@ -356,6 +357,7 @@ void MpeRouter::control(std::uint8_t chan, std::uint16_t ctrl, double v, std::in
         o.value = u;
         if (ctrl < 128 && caps_.controllerParam[c][ctrl] != kNoParam)
             o.paramId = caps_.controllerParam[c][ctrl];
+        else if (ctrl == kCtrlProgramChange) o.paramId = caps_.programParam[c];
         else if (ctrl == kCtrlAfterTouch)
             o.paramId = caps_.pressureParam[c];
         else if (ctrl == kCtrlTimbre) o.paramId = caps_.timbreParam[c];
@@ -398,7 +400,7 @@ void MpeRouter::route(const Event* events, std::int32_t n, std::int32_t segmentS
                     MpeOut wheel;
                     if (noteExpressionOut(mapped, caps_, wheel))
                         out.push(wheel);
-                } else if (channel < 16 && event.paramId <= kCtrlAfterTouch && std::isfinite(event.value) &&
+                } else if (channel < 16 && (event.paramId <= kCtrlAfterTouch || event.paramId == kCtrlProgramChange) && std::isfinite(event.value) &&
                            event.value >= 0 && event.value <= 1)
                     control(channel, static_cast<std::uint16_t>(event.paramId), event.value,
                             event.frame, event.noteId, out, true);

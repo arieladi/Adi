@@ -294,8 +294,8 @@ bool ClapEventList::addOut(const engine::MpeOut& o, ClapDialect dialect,
                     b0 = static_cast<std::uint8_t>(0xE0 | ch);
                     b1 = static_cast<std::uint8_t>(o.word & 0x7F);
                     b2 = static_cast<std::uint8_t>((o.word >> 7) & 0x7F);
-                } else if (o.ctrl == engine::kCtrlAfterTouch) {
-                    b0 = static_cast<std::uint8_t>(0xD0 | ch);
+                } else if (o.ctrl == engine::kCtrlAfterTouch || o.ctrl == engine::kCtrlProgramChange) {
+                    b0 = static_cast<std::uint8_t>((o.ctrl == engine::kCtrlProgramChange ? 0xC0 : 0xD0) | ch);
                     b1 = static_cast<std::uint8_t>(o.word & 0x7F);
                 } else if (o.ctrl < 128) {
                     b0 = static_cast<std::uint8_t>(0xB0 | ch);
