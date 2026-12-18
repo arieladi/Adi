@@ -943,6 +943,8 @@ CLAIMED SC-243, inspector, 2026-12-18
 
 QUESTION FOR WIN: reserve a schema minor for SC-243: MIDI Tool parameters saved with the song, including Velocity Shaper breakpoints and range, Euclidean voices and pattern settings, seed and chosen chord bank (MI-07). Should these be per project or per clip, and what should be retained for user tools and a missing bank? Live 12 ch. 11 installs user tools as AMXD files and loads .stacks JSON from Places. ADR-0203 d8 gives ADI an embedded Pd tier and a translator, but I found no contract for an installable MIDI Tool. Which format should ADI accept for a user tool?
 
+NEEDS A LIVE READING: SC-243: when checking tool persistence, please also read the minimum, maximum and reset values of Velocity Shaper Loop, Rotate and Division and Euclidean Steps, Density, Division, voice pitch, velocity and Rotation. With 16 steps, Density 8 and zero rotations, which steps fire on each of the four voices? Live 12 pp. 315 and 323 show examples but omit the endpoints and the precise allocation of hits. Proceeding with the documented controls and open-document settings as directed.
+
 ## Clip review fixes · Codex Pro DAW builder · 18 December 2026
 
 SC-190 · `clipboardFirstSave` · `6f65928de` · planned about 10 implementation lines plus a regression, final +86 / −5 including 66 test lines. The held audio follows first Save even when a collision renames it. The test closes the source and pastes into another project after the original file is gone.
