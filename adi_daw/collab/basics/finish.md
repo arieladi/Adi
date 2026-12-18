@@ -920,6 +920,8 @@ CLAIMED SC-242, inspector, 2026-12-18
 
 QUESTION FOR WIN: reserve a schema minor for SC-242: per MIDI track, the chosen controller layout and its custom mapping (Live 12 §15.3.2, ADR-0178 d5). What fields should a Custom Controller Layout retain? The manual names the dialog and says it is saved with the Set but does not give the controls or ranges.
 
+SC-56: `clipPrograms`, `testClipProgram`, `clipViewTools`. Planned 450 lines, final +428/−34. `codex/editor-keys-midi` at `0b8a58ab2`. Six failures before the change, 17 focused checks green, 27 GUI suites passed. Bank, Sub-Bank and Program are staged at 1.33. Branch checks continue with the R67 follow-up.
+
 ## Clip review fixes · Codex Pro DAW builder · 18 December 2026
 
 SC-190 · `clipboardFirstSave` · `6f65928de` · planned about 10 implementation lines plus a regression, final +86 / −5 including 66 test lines. The held audio follows first Save even when a collision renames it. The test closes the source and pastes into another project after the original file is gone.
