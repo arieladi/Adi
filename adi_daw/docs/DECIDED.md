@@ -337,6 +337,7 @@ backlog; ADR-0064's six rules above apply to every item.
 
 ## Browser
 
+- A library clip (a clip dragged into the Browser to keep) is an ordinary ADI project holding one track with one clip, its settings, envelopes, the track's devices and its media, named `<name>.clip.adi`; no new field, marker, format or minor; it opens as a project; dropped on a track it brings the clip and its devices as Live's Live Clip; its media travels in its own folder. ADR-0295 d1 to d5. State: in work (SC-143, on a branch).
 - The sample library is app-wide and searchable with no project open. ADR-0104 d1. State: built.
 - Samples audition with no project open. ADR-0104 d2. State: deferred (DF-E82).
 - With no project open, actions that need one are greyed with the reason shown. ADR-0104 d4. State: planned (WIN-06).
@@ -372,6 +373,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - Reverb and Delay gain a Duck control, off by default. ADR-0254 d6. State: in work (suite S2 chain; DEV-33).
 - Multiband Dynamics keeps its strip for dragging band edges. ADR-0267 d5. State: planned (SC-455).
 - One Auto Filter cuts lows and highs at once (Low + High). ADR-0267 d6. State: planned (SC-480).
+- Every track can carry one Transition line, owned by the track, for filter moves and risers: the first point drawn puts a visible Transition device at the end of the chain, movable anywhere; zero in the middle does nothing and takes the device out of the path bit for bit; the default is a DJ filter on SC-480's low and high cutoffs; the device is a rack of ADI's devices and hosted plug-ins with a mapping's own range and side, a riser being a preset; first the DJ filter alone; named Transition; a user default can be saved; where it is drawn, tails at zero, its look and Session clips are not decided. ADR-0294 d1 to d10. State: planned (DEV-40), waiting while new features pause.
 - Redux and Shifter are in ADI; each is to be measured against Live and matched to it, sound and behaviour first. Today Redux does not act as Live's, and Shifter's range does not work well. ADR-0169 d4, d5; ADR-0280 d7 (widens the parity lists of ADR-0267 to every device); his note with ADR-0283 d13. State: built (the two devices); deferred (DF-E119) and planned (SC-511, SC-512) for the measuring and matching.
 - Shifter reports its Pitch mode's half-Window delay, so compensation lines the track up, and changing Window changes the track's delay; Live's Shifter reports none, and that is not copied. ADR-0247 d9 as replaced by ADR-0283 d13. State: planned (SC-603).
 - Pd devices first, starting with Shifter, Redux, Delay and Reverb. ADR-0187 d1, ADR-0188 d8. State: built.
