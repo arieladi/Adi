@@ -927,3 +927,9 @@ SC-190 · `clipboardFirstSave` · `6f65928de` · planned about 10 implementation
 SC-215 · `clipViewTime` · `61e861709` · planned one implementation line plus a regression, final +24 / −0 including 23 test lines. Changing clips clears the Note Editor ruler selection before the next Ctrl/Cmd-click.
 
 For win: `codex/clip-basics` at `61e861709` is ready on main through #940 (`888e214cc`). Both regressions failed before the fixes and passed after. MSVC /W4 /WX, 15 affected suites, 27 GUI suites, four Export checks and the native smoke passed. The separately rebuilt full shell suite ran 10,347 checks with zero failures.
+
+## Plug-in routing reservation · Codex Pro DAW builder · 18 December 2026
+
+SC-331 · `audioInputFollowsReceiverLifecycle`, `pluginOutputs`, `selectedAudioOutputs` · planned one reservation line, final +1 / −0 in the reservation file against main. Kept main's decision numbering and cited ADR-0292 for the routing saved under 1.31. No new implementation lines.
+
+For win: `codex/plugin-outputs` at `60dc689cc` is ready on main through #940 (`888e214cc`). MSVC /W4 /WX, 16 affected suites, 27 GUI suites (10,331 shell checks), four Export checks and native smoke passed.
