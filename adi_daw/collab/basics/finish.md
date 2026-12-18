@@ -1016,3 +1016,9 @@ SC-298 · `colorDeviceUndo` and `compareDeviceSettings` · `bcc477549` · planne
 SC-306 · `deviceSelectorList` · `832f01f72` · planned for review +89, final +89 / −33. Duplicate before the next displayed sibling or at the end of the same chain. Covered single devices, a selected range and Undo inside a nested rack.
 
 For win: codex/device-navigation at 832f01f72 is ready after both review fixes, main through #941. MSVC warnings as errors, 46/46 suites including the whole GUI set (1,687 document and 10,353 shell checks), native smoke, six validators and the landing tools test passed.
+
+## Keyboard controls · Codex Pro windows · 19 December 2026
+
+CLAIMED SC-630, windows, 2026-12-19
+
+SC-630 · `sendArrowKeys` · planned 1 source line and about 30 test lines. Verify the 1 dB and Shift 0.1 dB steps from the bottom to unity against the December reading.
