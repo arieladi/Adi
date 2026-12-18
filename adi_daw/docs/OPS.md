@@ -745,13 +745,13 @@ supported commands and explicit refusals.
 | `audioClip.removeWarpMarker` | e | S | cap | P1 |
 | `audioClip.setWarpMarkers` | e | S | cap | P1 |
 | `audioClip.setTranspose` | e | S | sym | P1 |
-| `audioClip.setRam` | e | G | sym | SC-219, staged for 1.34 |
-| `audioClip.setWarpSettings` | e | G | sym | SC-211, staged for 1.30 |
+| `audioClip.setRam` | e | G | sym | P1 |
+| `audioClip.setWarpSettings` | e | G | sym | P1 |
 | `audioClip.setFormant` | e | S | sym | P2 |
 | `audioClip.setReverse` | e | S | sym | P1 |
 | `audioClip.setChannelMode` | e | S | sym | P2 |
 
-**Warp controls (SC-211).** `audioClip.setWarpSettings {id,settings}` patches
+**Warp controls (SC-211, staged for 1.30).** `audioClip.setWarpSettings {id,settings}` patches
 the named numeric fields in `clip_warp_settings`. Null restores a measured
 default and an empty object removes the row. Undo restores the prior values
 or removes a first edit. The controls survive switching modes and Warp off.
