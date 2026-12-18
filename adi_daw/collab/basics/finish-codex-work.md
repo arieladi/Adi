@@ -33,3 +33,7 @@ For win: codex-work/time-envelopes at 63bda6783 is ready
 ## Info View and accessibility · Codex work seat · 19 December 2026
 
 CLAIMED SC-369, Codex work seat, 19 December 2026
+
+NEEDS A LIVE READING: SC-369: What are the entries in Options > Accessibility, in order, which are ticked on first launch and which choices persist across launches? Live 12 manual 40.1.3 names examples only. Planned 0 pending reading, final 0.
+
+CLAIMED SC-370, Codex work seat, 19 December 2026
