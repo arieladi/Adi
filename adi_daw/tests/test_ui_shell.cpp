@@ -25,6 +25,7 @@
 #include "adi/automation_lanes.hpp"
 #include "adi/blob.hpp"
 #include "adi/cue_settings.hpp"
+#include "adi/material_commands.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
 #include "adi/clip_volume.hpp"
@@ -9545,6 +9546,70 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     check(captures == 6, "SC-80: each source operation captures once and Paste uses the held state");
     commands.clipClipboard().held = std::monostate{};
 }
+void clipboardFirstSave(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    const auto staging = dir / "clipboard-untitled" / "Untitled", saved = dir / "clipboard-saved";
+    fs::create_directories(staging);
+    fs::create_directories(saved);
+    std::string error;
+    auto source = ProjectDocument::open(staging / "Untitled.adi", true, {}, error);
+    if (!source) { check(false, "SC-190: open an unnamed source"); return; }
+    clip_edit::ImportOptions options;
+    options.source = dir / "clipboard-source.wav";
+    options.track = 4;
+    options.clipId = 70;
+    options.mediaId = 71;
+    options.copyIn = true;
+    {
+        audio::WavWriter writer(options.source, 48000, 1, audio::WavFormat::Pcm16);
+        std::vector<float> samples(4800, .25f);
+        writer.write(samples.data(), 4800);
+    }
+    auto audioEdit = clip_edit::prepareImportAudio(source->store(), options, 48000);
+    if (!clip_edit::commitMaterial(source->store(), audioEdit).ok) {
+        check(false, "SC-190: import into the unnamed source");
+        return;
+    }
+    AppCommands::ClipClipboard clipboard;
+    clipboard.held = clip_edit::copyClip(source->store(), 70, 48000);
+    const auto before = source->deviceCopyIdentity();
+    const auto original = media::mediaRow(source->store().db(), 71).at("rel_path").get<std::string>();
+    const auto conflict = saved / media::pathFromUtf8(original);
+    fs::create_directories(conflict.parent_path());
+    {
+        audio::WavWriter writer(conflict, 48000, 1, audio::WavFormat::Pcm16);
+        std::vector<float> samples(4800, .75f);
+        writer.write(samples.data(), 4800);
+    }
+    fs::remove(options.source);
+    const auto song = saved / "Song.adi";
+    StoreError openError{};
+    auto previous = Store::createNewProject(song, openError);
+    if (!previous || !previous->close()) { check(false, "SC-190: prepare the project being replaced"); return; }
+    previous.reset();
+    std::error_code identityError;
+    const auto expected = media::readFileIdentity(song, identityError);
+    if (!expected || !source->saveAs(song, true, StoreFileCollision::ReplaceConfirmed, &*expected)) {
+        check(false, ("SC-190: first Save with a filename collision: " + source->error()).c_str());
+        return;
+    }
+    const auto moved = media::mediaRow(source->store().db(), 71);
+    clipboard.rebase(before, source->deviceCopyIdentity(), source->store());
+    const auto &held = std::get<clip_edit::ClipCopy>(clipboard.held);
+    const auto &locator = held.image.at("audioSource");
+    check(held.sourceFile == source->deviceCopyIdentity() && moved.at("rel_path") != original &&
+              locator.at("folder") == media::pathUtf8(media::projectFolder(source->store())) &&
+              locator.at("rel_path") == moved.at("rel_path") && locator.at("abs_path_hint") == moved.at("abs_path_hint"),
+          "SC-190: the clipboard follows first Save and its renamed audio");
+    source.reset();
+    check(!fs::exists(staging / media::pathFromUtf8(original)), "SC-190: first Save retired the staged audio");
+    auto destination = ProjectDocument::open(dir / "clipboard-receiver.adi", true, {}, error);
+    if (!destination) { check(false, "SC-190: open a receiving project"); return; }
+    const auto paste = clip_edit::preparePaste(destination->store(), held, 80, 4, {0, 0}, 48000);
+    check(clip_edit::commitPrepared(destination->store(), paste).ok,
+          "SC-190: paste the copied sound after first Save removed its original folder");
+}
+
 void clipClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "clipboard.adi", true, {}, error);
@@ -51027,6 +51092,7 @@ int main(int argc, char **argv) {
     trace("arrangementClipSelectionPaint", [&] { arrangementClipSelectionPaint(commands, temp.path()); });
     trace("trimClipStart", [&] { trimClipStart(commands, temp.path()); });
     trace("clipClipboard", [&] { clipClipboard(commands, temp.path()); });
+    trace("clipboardFirstSave", [&] { clipboardFirstSave(temp.path()); });
     trace("trackClipboard", [&] { trackClipboard(commands, temp.path()); });
     trace("consolidateMidiCommand", [&] { consolidateMidiCommand(commands, temp.path()); });
     trace("timeCommands", [&] { timeCommands(commands, temp.path()); });

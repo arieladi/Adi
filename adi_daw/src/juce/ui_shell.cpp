@@ -3666,6 +3666,24 @@ std::string imageKind(const Payload &image) {
 }
 std::string kindWord(std::string_view kind) { return kind == "midi" ? "a MIDI" : "an audio"; }
 } // namespace
+void AppCommands::ClipClipboard::rebase(const std::string &from, const std::string &to, Store &saved) {
+    auto *file = std::visit([](auto &copy) { return fileOf(copy); }, held);
+    if (!file || *file != from) return;
+    *file = to;
+    auto *clip = std::get_if<clip_edit::ClipCopy>(&held);
+    if (!clip || !clip->image.contains("audioSource")) return;
+    // First Save can retire the whole Untitled folder and rename an owned file
+    // at a collision. Follow the same media, never a different row reusing its id.
+    auto &source = clip->image.at("audioSource");
+    SQLite::Statement row(saved.db(), "SELECT rel_path,abs_path_hint FROM media_files "
+                                      "WHERE id=? AND coalesce(hash_blake3,'')=?");
+    row.bind(1, clip->image.at("mediaKeys").front().at("id").get<std::int64_t>());
+    row.bind(2, source.at("hash_blake3").get<std::string>());
+    if (!row.executeStep()) return;
+    source["folder"] = media::pathUtf8(media::projectFolder(saved));
+    source["rel_path"] = row.isColumnNull(0) ? Payload(nullptr) : Payload(row.getColumn(0).getString());
+    source["abs_path_hint"] = row.isColumnNull(1) ? Payload(nullptr) : Payload(row.getColumn(1).getString());
+}
 std::uint64_t AppCommands::clipboardWritten(ClipboardSource source) {
     latestClipboardSource_ = source;
     if (source != ClipboardSource::Arrangement)
