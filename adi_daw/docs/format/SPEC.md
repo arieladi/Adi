@@ -1063,7 +1063,9 @@ loading a plugin with blank state silently discards a patch, which is the exact
 failure §7.1 exists to prevent.
 
 Orphaned blobs — referenced by no `plugin_state` row and no live op — MAY be
-collected during op-log compaction (§8.3) or an explicit vacuum. They MUST NOT
+collected during op-log compaction (§8.3) or an explicit vacuum. A blob that no `plugin_state` row
+holds counts toward the history's byte budget (§8.3), and compaction collects
+each blob that only its pruned steps named (SC-170). They MUST NOT
 be collected at any other time, because an op that is only reachable through an
 undo branch is still live. The optional `device.loadState` payload hash
 `undoLiveHash` and the inverse hash `liveHash` also keep their blob reachable.
@@ -1218,7 +1220,10 @@ rolls back only that savepoint and returns `CommitResult::retentionWarning`; the
 edit, clock rows, caller hook and applied-batch delivery continue. A final caller
 hook may still reject the whole edit. Explicit compaction returns its own failure
 result without modifying history. Fatal storage errors that prevent SQLite from
-committing remain actual write failures. Compaction can also be requested explicitly. It replaces
+committing remain actual write failures. An owner that edits interactively (the
+window's document) may defer it (SC-171): an edit that takes the history over a budget,
+but by no more than a tenth, commits without compacting, and the owner compacts the same
+way at a quiet moment between edits. Compaction can also be requested explicitly. It replaces
 an oldest complete prefix with one replayable checkpoint, retaining the prefix's
 last op as a root (`parent_seq`, `inverse` and `sel_before` NULL). The root is not
 an undo step. Compaction triggers only above a hard budget, then targets 90% of
@@ -1376,6 +1381,15 @@ never serialized into this metadata. `referenceFromRole` distinguishes a zero
 (default-role) preference from an explicit audition target, so changing the native
 role still takes effect after a Cue Volume/output edit. Reference designation belongs to project
 format N38; an explicit performance audition target is not a substitute role.
+
+In staged 1.31 (ADR-0291), `cue.controls` writes `output_ref` (Cue) and
+`main_output_ref` (Main) as `ext:stereo:L` or `ext:mono:N`. Physical numbers
+are one-based, 1 through 64, with stereo pairs starting on 1 through 63.
+The existing `cue.setOutput` and `mixer.setMainOutput` operations each take
+`output_ref`. Readers still accept the old zero-based stereo pair indices
+`first` and `main_first` (both operations used `first`). Absent Main means 1/2.
+These are saved performance controls in the existing session row. Until the
+1.31 routing tables are present, writers retain the old stereo indices.
 
 The monitor identity matters: restoring a plugin window to `x=3200` on a machine
 that no longer has a second monitor puts it offscreen. Readers MUST clamp

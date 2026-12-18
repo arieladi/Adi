@@ -51,25 +51,27 @@ inline TrackEdit cueVolumeEdit(const engine::Snapshot &snapshot, double db) {
         edit.ops.push_back(track_edits_detail::op("cue.setVolume", {{"db", written}}, "Change Cue Volume"));
     return edit;
 }
-// Cue Out: the stereo pair whose first channel is `first` (0-based, as the op takes it).
-inline TrackEdit cueOutputEdit(const engine::Snapshot &snapshot, int first) {
+inline TrackEdit monitorOutputEdit(const engine::Snapshot &snapshot, int first, bool mono, bool main) {
     TrackEdit edit;
-    if (first < 0 || first > 62 || first % 2 != 0) {
-        edit.refusal = "Cue Out is a stereo pair of the audio device's outputs.";
+    if (first < 0 || first > (mono ? 63 : 62)) {
+        edit.refusal = "Choose a mono output or a stereo pair.";
         return edit;
     }
-    if (first != snapshot.cue.firstOutputChannel)
-        edit.ops.push_back(track_edits_detail::op("cue.setOutput", {{"first", first}}, "Change Cue Out"));
+    const auto &cue = snapshot.cue;
+    if (first != (main ? cue.firstMainOutputChannel : cue.firstOutputChannel) ||
+        mono != (main ? cue.monoMainOutput : cue.monoOutput)) {
+        // Keep conventional pairs usable in songs that predate the 1.31 routing tables.
+        auto target = !mono && first % 2 == 0 ? Payload{{"first", first}}
+                                              : Payload{{"output_ref", monitorOutputRef(first, mono)}};
+        edit.ops.push_back(track_edits_detail::op(main ? "mixer.setMainOutput" : "cue.setOutput",
+            std::move(target), main ? "Change Main Out" : "Change Cue Out"));
+    }
     return edit;
 }
-inline TrackEdit mainOutputEdit(const engine::Snapshot &snapshot, int first) {
-    TrackEdit edit;
-    if (first < 0 || first > 62 || first % 2 != 0) {
-        edit.refusal = "Main Out is a stereo pair of the audio device's outputs.";
-        return edit;
-    }
-    if (first != snapshot.cue.firstMainOutputChannel)
-        edit.ops.push_back(track_edits_detail::op("mixer.setMainOutput", {{"first", first}}, "Change Main Out"));
-    return edit;
+inline TrackEdit cueOutputEdit(const engine::Snapshot &snapshot, int first, bool mono = false) {
+    return monitorOutputEdit(snapshot, first, mono, false);
+}
+inline TrackEdit mainOutputEdit(const engine::Snapshot &snapshot, int first, bool mono = false) {
+    return monitorOutputEdit(snapshot, first, mono, true);
 }
 } // namespace adi::ui

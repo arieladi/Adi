@@ -844,8 +844,10 @@ void TransportBar::resized() {
     const int segment = look::workspaceSegmentWidth;
     std::array right{
         Slot{arrangementPage, segment, 0, Overflow::Workspace}, Slot{mix, segment, look::gap, Overflow::Workspace},
-        Slot{draw, 17, 2, Overflow::EditTools}, Slot{keyboard, 17, 2, Overflow::EditTools}, Slot{key, 26, 12, Overflow::Mapping},
-        Slot{midi, 28, 2, Overflow::Mapping}, Slot{cpu, 58, 2, Overflow::CpuMeter}, Slot{indicators, 13, 1, Overflow::MidiActivity},
+        Slot{draw, 17, 2, Overflow::EditTools}, Slot{keyboard, 17, 2, Overflow::EditTools}, Slot{key, 26, 1, Overflow::Mapping},
+        // Live's first activity light sits between Key and MIDI, leaving room after CPU for overload.
+        Slot{indicators, 10, 1, Overflow::MidiActivity}, Slot{midi, 28, 2, Overflow::Mapping},
+        Slot{cpu, 58, 30, Overflow::CpuMeter},
         Slot{midiOutIndicator, 18, 0, Overflow::MidiActivity},
     };
     const auto widthOf = [](std::span<const Slot> group) {
@@ -1065,6 +1067,14 @@ juce::String lateBlockText(AdiRootComponent &root, const engine::LateBlock &bloc
 } // namespace
 void TransportBar::setCpuLoad(std::optional<CpuLoad> load, bool audioEngineOn) {
     audioEngineOn_ = audioEngineOn;
+    const auto now = root_.input.ms();
+    const bool wasLit = diskUntil_ != 0;
+    if (audioEngineOn && load && load->diskUnderrun)
+        diskUntil_ = now + 150; // Same flash interval as the MIDI activity indicators.
+    else if (!audioEngineOn || !load || load->deviceReset || now >= diskUntil_ || diskUntil_ - now > 150)
+        diskUntil_ = 0;
+    if (wasLit != (diskUntil_ != 0))
+        repaint();
     // Resolve track and device names on a new miss or the first sample with history.
     const bool newLate = load && load->late && (load->missedDeadline || !cpuLoad_ || !cpuLoad_->late);
     cpuLoad_ = load;
@@ -1113,6 +1123,16 @@ juce::PopupMenu TransportBar::cpuMenu() {
 }
 void TransportBar::paint(juce::Graphics &g) {
     g.fillAll(look::frame);
+    if (cpu.isVisible()) {
+        const juce::Rectangle<int> light(cpu.getRight() + 1, cpu.getY(), 28, cpu.getHeight());
+        g.setColour(diskUntil_ != 0 ? juce::Colour(0xffff7e43) : look::field);
+        g.fillRect(light);
+        if (diskUntil_ != 0) {
+            g.setColour(look::ink);
+            g.setFont(look::font(look::fontBody));
+            g.drawText("Disk", light, juce::Justification::centred);
+        }
+    }
     const auto group = arrangementPage.getBounds().getUnion(mix.getBounds()).toFloat();
     if (!group.isEmpty()) {
         g.setColour(look::field);

@@ -37,8 +37,8 @@ bool applyMode(OpContext& context, const Payload& payload, std::string& error) {
             throw std::runtime_error("Unknown audio output mode.");
         const auto ref = payload.value("ref", std::string{});
         if ((mode == "ext_out") != payload.contains("ref") ||
-            (mode == "ext_out" && (!rows::validOutputRef(ref) || (!context.replay && !ref.starts_with("ext:stereo:")))))
-            throw std::runtime_error("Only Ext. Out takes a channel. Choose a stereo pair.");
+            (mode == "ext_out" && !rows::validOutputRef(ref)))
+            throw std::runtime_error("Only Ext. Out takes a channel. Choose a mono channel or a stereo pair.");
         SQLite::Statement track(context.db, "SELECT kind FROM tracks WHERE id=?");
         track.bind(1, id);
         if (id <= 0 || !track.executeStep() || !isAudioOutputTrack(track.getColumn(0).getString()))
@@ -83,7 +83,7 @@ bool inverseMode(OpContext& context, const Payload& payload, Payload& inverse, s
 constexpr Field modeFields[]{
     {"id", FieldType::Int, true, "Source track"},
     {"mode", FieldType::Text, true, "Audio output mode", rows::kTrackAudioOutputModeKeys},
-    {"ref", FieldType::Text, false, "Ext. Out physical stereo pair"},
+    {"ref", FieldType::Text, false, "Ext. Out physical channel or stereo pair"},
 };
 const OpDescriptor modeOps[]{
     {modeOp, "Choose a track's audio output mode", Scope::Edit, EngineImpact::GraphRebuild,
@@ -100,8 +100,8 @@ TrackAudioOutputEdit prepareTrackAudioOutputMode(const Store& store, std::span<c
     TrackAudioOutputEdit edit;
     try {
         const auto key = modeKey(mode);
-        if (mode == TrackAudioOutputMode::ExtOut ? (!rows::validOutputRef(ref) || !ref.starts_with("ext:stereo:")) : !ref.empty())
-            throw std::runtime_error("Only Ext. Out takes a channel. Choose a stereo pair.");
+        if (mode == TrackAudioOutputMode::ExtOut ? !rows::validOutputRef(ref) : !ref.empty())
+            throw std::runtime_error("Only Ext. Out takes a channel. Choose a mono channel or a stereo pair.");
         const std::set<std::int64_t> selected(sources.begin(), sources.end());
         if (selected.empty() || selected.size() != sources.size())
             throw std::runtime_error("Select distinct tracks to route.");

@@ -456,7 +456,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     juce::TextButton playbackIssues{""};
     bool setPlaybackProblems(const std::vector<std::string> &problems);
     std::function<void(const std::vector<std::string> &)> onPlaybackProblems;
-    void setMissingCueOutput(std::optional<int> firstChannel);
+    void setMissingCueOutput(std::optional<int> firstChannel, bool mono = false);
     void showZoom(float zoom);
     void expireZoom();
     juce::String messageText() const;
@@ -509,6 +509,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     friend class AdiRootComponent;
     juce::String playbackIssueLabel_;
     std::optional<int> missingCueOutput_;
+    bool missingCueMono_ = false;
     juce::String cueOutputProblem_;
     juce::Point<int> selectorLast_;
     bool selectorDragged_ = false;
@@ -763,7 +764,7 @@ class AdiRootComponent final : public juce::Component,
     std::function<std::optional<engine::OutputChannelMap>()> physicalOutputChannels;
     bool cueSwitchesAvailable() const;
     // Physical stereo pairs actually available in the audio device, with their configured names.
-    std::function<std::span<const std::pair<int, std::string>>()> externalAudioOutputs;
+    std::function<std::span<const std::pair<int, std::string>>()> externalAudioOutputs, monoAudioOutputs;
     std::function<void()> configureMidiRouting;
     std::function<std::vector<MidiPortListing>()> midiTrackOutputs;
     std::vector<MidiPortListing> midiInputPorts;
@@ -1182,8 +1183,8 @@ class AdiRootComponent final : public juce::Component,
     bool setCueMode(bool cue);
     bool cueTrack(std::int64_t track);
     bool setCueVolume(double db, bool undoable = false);
-    bool setMainOutput(int firstChannel);
-    bool setCueOutput(int firstChannel);
+    bool setMainOutput(int firstChannel, bool mono = false);
+    bool setCueOutput(int firstChannel, bool mono = false);
     bool submitCue(TrackEdit edit, const char *needs);
     // A track's Rec-Q or Play-Q ("off" or a grid) and its Keep Monitoring Latency in Recorded Audio
     // (#397, N31; MR V.2 §9; Live 12 manual 18.8), each one undo step. Nothing follows them yet.
@@ -1480,6 +1481,10 @@ juce::File projectsFolder(const settings::AppSettings &settings);
 // Live's New Live Set (manual 5.4.1): a new project is untitled and asks nothing; Save As names and
 // places it. Reserve an exclusive Untitled, Untitled(2), ... directory for launch or New.
 juce::File nextUntitledProject(const settings::AppSettings &settings);
+// SC-173: what the user reads when a launch cannot make its new Untitled song in `folder` (the projects
+// folder): what is wrong, in plain words, and what can be done instead. `detail` is the store's own
+// reason, when it gave one.
+std::string untitledFolderProblem(const juce::File &folder, const std::string &detail = {});
 // After the Store closes, discard an untouched Untitled or keep its file in Open Recent.
 void finishClosingUntitledProject(const std::filesystem::path &, const media::FileIdentity &,
                                   const std::filesystem::path &privateFolder, bool mayDiscard,

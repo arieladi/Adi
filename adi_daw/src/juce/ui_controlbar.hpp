@@ -111,6 +111,7 @@ class TransportBar final : public juce::Component {
         float current, average;
         bool missedDeadline = false, deviceReset = false;
         std::optional<engine::LateBlock> late{};
+        bool diskUnderrun = false;
     };
     // The application supplies a sample at its message-thread timer rate.
     void setCpuLoad(std::optional<CpuLoad>, bool audioEngineOn = true);
@@ -178,6 +179,7 @@ class TransportBar final : public juce::Component {
     enum class CpuMode { Average, Current, Off };
     CpuMode cpuMode_ = CpuMode::Average;
     std::optional<CpuLoad> cpuLoad_;
+    std::int64_t diskUntil_ = 0;
     int shownCpuPercent_ = -1;
     bool audioEngineOn_ = false;
     void refreshCpuMeter();

@@ -2029,6 +2029,39 @@ void returnNamesOnOpen() {
           "typing the prefix does not double it");
 }
 
+void returnFollowsDevice() {
+    section("SC-635: an unrenamed return follows its first device");
+    test::TempDirectory temp("ui_seams", "return-device");
+    StoreError err{};
+    auto store = test::createProjectWithReturns(temp.path() / "p.adi", err);
+    if (!store) { check(false, "create a song with A Reverb"); return; }
+    engine::ProjectView view;
+    ui::OpSubmitter sub(*store, view);
+    view.refresh(*store);
+    const auto title = [&] { return view.current()->findTrack(6)->name; };
+    const auto edit = [&](const char* type, Payload payload) {
+        return sub.submit(ui::track_edits_detail::op(type, std::move(payload), "Edit Return")).ok;
+    };
+    check(edit("device.rename", {{"id", 1}, {"name", "Hall"}}) && title() == "A Hall",
+          "SC-635: renaming the first device updates the automatic return name");
+    check(edit("device.remove", {{"id", 1}}) && title() == "A Return",
+          "SC-635: removing the renamed device restores A Return");
+    check(sub.undo().ok && title() == "A Hall", "SC-635: Undo restores the renamed device and return");
+    check(sub.undo().ok && title() == "A Reverb", "SC-635: Undo restores the original device and return");
+    check(title() == "A Reverb" && edit("device.remove", {{"id", 1}}) && title() == "A Return",
+          "removing the sole Reverb empties the return title");
+    check(sub.undo().ok && title() == "A Reverb" && sub.redo().ok && title() == "A Return",
+          "the automatic name follows Undo and Redo with the device");
+    check(edit("device.insert", {{"id", 3}, {"chain", 1}, {"ord", 0}, {"ref", 2}, {"name", "Delay"}, {"latency", 0}}) &&
+              title() == "A Delay", "a new effect names the empty return");
+    check(edit("device.move", {{"id", 2}, {"chain", 1}, {"ord", 1}}) && title() == "A Delay" &&
+              view.current()->findTrack(7)->name == "B Return" && sub.undo().ok &&
+              view.current()->findTrack(7)->name == "B Delay", "moving a device updates only the affected titles");
+    check(edit("track.rename", {{"id", 6}, {"name", "Space"}}) &&
+              edit("device.rename", {{"id", 3}, {"name", "Echo"}}) && title() == "A Space" &&
+              edit("device.remove", {{"id", 3}}) && title() == "A Space", "a user name survives device rename and removal");
+}
+
 void insertReturnTrackStandsBeforeMain() {
     section("Insert Return Track: after the returns, before Main; every index its own (manual 18.2)");
     adi::test::TempDirectory temp("ui_seams", "insert-return");
@@ -3073,6 +3106,7 @@ int main() {
     recordingDefaultsRideTheBatch();
     newSongColours();
     returnNamesOnOpen();
+    returnFollowsDevice();
     insertReturnTrackStandsBeforeMain();
 
     std::printf("%s -- %d checks, %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);

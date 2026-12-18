@@ -60,6 +60,17 @@ public:
     void setTrackStereoPairs(std::uint64_t pairs) noexcept {
         trackPairs_.store(pairs, std::memory_order_release);
     }
+    void setMonoOutputs(std::uint64_t channels) noexcept {
+        monoOutputs_.store(channels, std::memory_order_release);
+    }
+    [[nodiscard]] std::optional<engine::OutputChannelMap> configuredOutputs() const noexcept {
+        auto grant = physicalOutputChannels();
+        if (grant) {
+            grant->trackStereoPairs = trackPairs_.load(std::memory_order_acquire);
+            grant->monoOutputs = monoOutputs_.load(std::memory_order_acquire);
+        }
+        return grant;
+    }
     [[nodiscard]] const DeviceCore& core() const { return core_; }
     [[nodiscard]] std::optional<engine::OutputChannelMap> physicalOutputChannels() const noexcept {
         if (!hasOutputGrant_.load(std::memory_order_acquire))
@@ -109,6 +120,7 @@ public:
             // has an empty mask, which is distinct from a stopped device.
             // A new grant may belong to another device with the same channels.
             setTrackStereoPairs(0);
+            setMonoOutputs(0);
             outputMask_.store(outputMask, std::memory_order_release);
             hasOutputGrant_.store(true, std::memory_order_release);
             currentDevice_ = {device->getTypeName(), device->getName()};
@@ -122,7 +134,8 @@ public:
                                           int numSamples,
                                           const juce::AudioIODeviceCallbackContext& context) override {
         const engine::OutputChannelMap outputs{outputMask_.load(std::memory_order_acquire),
-                                                trackPairs_.load(std::memory_order_acquire)};
+                                                trackPairs_.load(std::memory_order_acquire),
+                                                monoOutputs_.load(std::memory_order_acquire)};
         CallbackTiming timing;
         if (context.hostTimeNs != nullptr)
             timing.hostTimeNs = *context.hostTimeNs;
@@ -191,7 +204,7 @@ private:
     engine::BlockProcessor* proc_ = nullptr;
     DeviceCore core_;
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
-    std::atomic<std::uint64_t> outputMask_{0}, trackPairs_{0};
+    std::atomic<std::uint64_t> outputMask_{0}, trackPairs_{0}, monoOutputs_{0};
     std::atomic<bool> hasOutputGrant_{false};
     std::int32_t requested_ = 0;
     OpenResult last_;

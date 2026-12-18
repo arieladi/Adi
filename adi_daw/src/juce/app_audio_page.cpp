@@ -139,13 +139,19 @@ std::vector<ExternalAudioInput> readExternalAudioInputs(juce::AudioDeviceManager
     return externalAudioInputsFor(config, device->getActiveInputChannels(), inputs);
 }
 std::vector<std::pair<int, std::string>> readExternalAudioOutputs(juce::AudioDeviceManager &manager,
-    const settings::AppSettings &store, const engine::OutputChannelMap &granted) {
+    const settings::AppSettings &store, const engine::OutputChannelMap &granted,
+    std::vector<std::pair<int, std::string>> &monos) {
+    monos.clear();
     auto *device = manager.getCurrentAudioDevice();
     if (!device || !device->isOpen())
         return {};
     const auto setup = manager.getAudioDeviceSetup();
     const auto config = channelConfigFor(store, setup.outputDeviceName.toStdString(),
         device->getInputChannelNames().size(), device->getOutputChannelNames().size());
+    for (const auto &mono : config.monoOutputs)
+        if (mono.on && mono.channel >= 1 && mono.channel <= engine::OutputChannelMap::maximumChannels &&
+            granted.packedMono(mono.channel - 1) >= 0)
+            monos.emplace_back(mono.channel - 1, mono.name.empty() ? std::to_string(mono.channel) : mono.name);
     std::vector<std::pair<int, std::string>> choices;
     for (const auto &pair : config.stereoOutputs)
         if (pair.left >= 1 && pair.left <= 63 &&
