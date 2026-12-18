@@ -867,6 +867,10 @@ CLAIMED SC-403, windows, 2026-12-18
 
 SC-403 · `browserProjectTrackDrop`, `libraryTrackImport` · planned about 240 source and 150 test lines. Import a track from another project with its clips, devices and media in one undoable edit.
 
+SC-140 · refreshed nine window references after checking that the only differences were the 38 × 15 filter strip. No masks or timing limits changed. The 27 GUI suites, four export probes and 24 additional suites passed across runs. The document timer and analysis worker each missed a five-second deadline on the first pass and passed on rerun. The separate history stress test passed all 17,114 checks without the harness timeout.
+
+For win: codex/project-refresh at 8a9ae5002 is ready. SC-166, SC-141, SC-140. Open SC-140: saved labels hold the matching results. Whether later matching additions join them was not observed.
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
