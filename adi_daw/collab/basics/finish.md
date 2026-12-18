@@ -854,6 +854,8 @@ CLAIMED SC-144, windows, 2026-12-18
 
 SC-144 · `browserTrackSave`, `libraryTrackSave` · planned about 95 source and 140 test lines. Save a dragged track with its clips, devices and media as a standalone project in a Browser folder.
 
+SC-144 · `browserTrackSave`, `libraryTrackSave` · planned about 95 source and 140 test lines, final +26/−13 source and +91 tests. `e059e8547` on `codex/library-transfer`, merged main at `043377366`. The header drop failed first. All 97 track checks and 14 focused Browser checks passed, including cancellation, media, positions and device envelopes.
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
