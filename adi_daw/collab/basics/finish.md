@@ -853,3 +853,5 @@ SC-618: already on main, test mixerAutomationMenus, returnInGroup. Planned 0, fi
 SC-656: already on main, test deviceAutomationMarks, mixerShowsAutomation. Planned 0, final 0.
 
 SC-663: already on main, test mixerShowsAutomation. Planned 0, final 0.
+
+CLAIMED SC-545, Codex work seat, 18 December 2026
