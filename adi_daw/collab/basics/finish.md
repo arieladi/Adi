@@ -1017,6 +1017,10 @@ SC-306 · `deviceSelectorList` · `832f01f72` · planned for review +89, final +
 
 For win: codex/device-navigation at 832f01f72 is ready after both review fixes, main through #941. MSVC warnings as errors, 46/46 suites including the whole GUI set (1,687 document and 10,353 shell checks), native smoke, six validators and the landing tools test passed.
 
+## Empty Browser racks · Codex Pro DAW builder · 19 December 2026
+
+SC-307 · `browserDevices` and `browserStarterDrums` · `add75ba1f` on codex/track-defaults · planned for review +130, final +130 / −35 and six window references. Live 12 ch. 4 and §24.2. The Browser offers four empty rack kinds. Undo and Redo cover the drop. An empty-space drop creates the right track too. Only the two added instrument icons changed the reference pixels.
+
 ## Keyboard controls · Codex Pro windows · 19 December 2026
 
 CLAIMED SC-630, windows, 2026-12-19
