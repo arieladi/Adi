@@ -256,7 +256,8 @@ double pastedValue(double value,const Payload& source,const Payload& destination
 
 bool placeLane(Store& store,RowEdits& rows,clip_edit::CopyIds& ids,const TimeMap& time,
                const Payload& staged,const Payload& lane,const Payload* source,clip_edit::TimePoint first,
-               clip_edit::TimePoint last,double rate,bool crossParameter=false) {
+               clip_edit::TimePoint last,double rate,bool crossParameter=false,
+               automation::ClipMove move=automation::ClipMove::None) {
     const auto base=static_cast<int>(detail::signedInteger(lane.at("time_base")));
     const auto begin=nativePosition(first,base,time),end=nativePosition(last,base,time);
     if(begin>=end || sampleAt(time,base,begin,rate)==sampleAt(time,base,end,rate))return false;
@@ -270,6 +271,9 @@ bool placeLane(Store& store,RowEdits& rows,clip_edit::CopyIds& ids,const TimeMap
         for(const auto& range:source->at("ranges"))addRange(envelope,range);
         const auto length=envelope.points.back().time;
         for(std::size_t i=0;i<envelope.points.size();++i) {
+            // At a step on the clip start only the inside value travels.
+            if(move!=automation::ClipMove::None && i+1<envelope.points.size() && envelope.points[i+1].time==0)
+                continue;
             auto point=envelope.points[i];
             if(i+1==envelope.points.size())point.time=end;
             else if(length==end-begin)point.time=addTime(begin,point.time);
@@ -294,7 +298,8 @@ bool placeLane(Store& store,RowEdits& rows,clip_edit::CopyIds& ids,const TimeMap
         incoming.push_back({guard,{}});
         guard.time=end;incoming.push_back({guard,{}});
     }
-    automation::stageEnvelopeSplice(store,rows,ids,time,laneId,begin,end,incoming,rate);
+    automation::stageEnvelopeSplice(store,rows,ids,time,laneId,begin,end,incoming,rate,nullptr,
+                                    automation::kSplicePointBudget,move);
     return true;
 }
 } // namespace
@@ -779,7 +784,7 @@ Payload copyAutomationMaterial(Store& store,const TimeMap& time,std::int64_t tra
 
 void placeAutomationMaterial(Store& store,RowEdits& rows,clip_edit::CopyIds& ids,const TimeMap& time,
                              std::int64_t track,clip_edit::TimePoint first,clip_edit::TimePoint last,
-                             const Payload& copied,double rate) {
+                             const Payload& copied,double rate,automation::ClipMove move) {
     const auto owners=trackOwners(store.db(),track);
     const auto staged=rows.changes();
     for(const auto& owner:owners) {
@@ -808,7 +813,7 @@ void placeAutomationMaterial(Store& store,RowEdits& rows,clip_edit::CopyIds& ids
             const auto source=std::find_if(matching.begin(),matching.end(),[&](const auto* envelope) {
                 return sameControl(lane,envelope->at("lane"));
             });
-            placeLane(store,rows,ids,time,staged,lane,source==matching.end()?nullptr:*source,first,last,rate);
+            placeLane(store,rows,ids,time,staged,lane,source==matching.end()?nullptr:*source,first,last,rate,false,move);
         }
         for(const auto* envelope:matching) {
             auto lane=envelope->at("lane");
