@@ -6481,6 +6481,125 @@ void browserSidebarScroll(AppCommands &commands, const std::filesystem::path &di
               viewport.contains(browser.sidebarRowBounds(browser.selected())),
           "SC-124: removing folders clamps the sidebar to its shorter extent");
 }
+void browserLabelEditing(const std::filesystem::path &dir) {
+    const auto file = dir / "browser-labels.json";
+    settings::AppSettings settings(appdata::App::Daw, file);
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-labels.adi", true, {}, error);
+    check(document != nullptr, "SC-141: open a project for editing the sidebar");
+    if (!document)
+        return;
+    const auto makeRoot = [&] {
+        return std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                  document->views(), document->sessionState(), "browser-labels");
+    };
+    auto root = makeRoot();
+    auto &browser = root->browser;
+    browser.setSize(308, 500);
+    browser.restoreLabel(settings);
+    const auto row = [&](const juce::String &name) {
+        for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
+            if (browser.sidebar()[i].name == name)
+                return static_cast<int>(i);
+        return -1;
+    };
+    const int sounds = row("Sounds"), drums = row("Drums"), all = row("All"), categories = row("Categories");
+    const int collections = row("Collections"), favorites = row("Favorites"), instruments = row("Instruments");
+    if (std::min({sounds, drums, all, categories, collections, favorites, instruments}) < 0) {
+        check(false, "SC-141: the default sidebar labels are present");
+        return;
+    }
+    const auto click = [&](int index, bool popup = false) {
+        const auto bounds = browser.sidebarRowBounds(index);
+        const auto point = juce::Point<int>{bounds.getRight() - 16, bounds.getCentreY()}.toFloat();
+        browser.mouseMove(pressAt(browser, point));
+        browser.mouseDown(pressAt(browser, point, popup ? juce::ModifierKeys::rightButtonModifier
+                                                       : juce::ModifierKeys::leftButtonModifier));
+    };
+    const auto former = browser.sidebarRowBounds(sounds);
+    click(categories);
+    click(sounds);
+    check(browser.sidebarRowBounds(sounds) == former && browser.selected() != sounds,
+          "SC-141: clearing a checkbox leaves the row in view until Done and does not choose it");
+    click(categories);
+    check(browser.sidebarRowBounds(sounds).isEmpty() && browser.sidebarRowBounds(drums) == former,
+          "SC-141: Done hides the label and closes the gap");
+    click(all);
+    browser.keyPressed(juce::KeyPress(juce::KeyPress::downKey));
+    check(browser.selected() == drums, "SC-141: Down passes over a hidden label");
+    juce::PopupMenu menu;
+    browser.onContextMenu = [&](juce::PopupMenu requested, juce::Point<int>) { menu = std::move(requested); };
+    click(drums, true);
+    std::function<void()> renameLabel;
+    for (juce::PopupMenu::MenuItemIterator item(menu); item.next();)
+        if (item.getItem().text == "Rename")
+            renameLabel = item.getItem().action;
+    if (renameLabel)
+        renameLabel();
+    const auto editor = [&]() -> juce::TextEditor * {
+        for (auto *child : browser.getChildren())
+            if (auto *box = dynamic_cast<juce::TextEditor *>(child); box && box != &browser.search && box->isVisible())
+                return box;
+        return nullptr;
+    };
+    auto *box = editor();
+    check(box && box->getText() == "Drums", "SC-141: the label's menu opens its name for editing");
+    if (box) {
+        box->setText("My kits");
+        box->onReturnKey();
+    }
+    check(row("My kits") == drums && settings.get("browser.lastLabel") == "label:Drums",
+          "SC-141: renaming keeps the same category selected under its permanent key");
+    click(favorites);
+    const bool shortcut = browser.keyPressed(juce::KeyPress('r', juce::ModifierKeys::commandModifier, 0));
+    box = editor();
+    if (box) {
+        box->setText("Cancel this");
+        box->onEscapeKey();
+    }
+    check(shortcut && box && !editor() && row("Favorites") == favorites,
+          "SC-141: the collection rename shortcut opens its editor and Escape cancels");
+    click(drums);
+    click(collections);
+    click(favorites);
+    click(collections);
+    check(browser.sidebarRowBounds(favorites).isEmpty(), "SC-141: Collections can also be edited");
+    click(categories);
+    click(sounds);
+    click(categories);
+    check(!browser.sidebarRowBounds(sounds).isEmpty(), "SC-141: Edit can bring a hidden label back");
+    root.reset();
+    settings::AppSettings reopened(appdata::App::Daw, file);
+    auto again = makeRoot();
+    again->browser.setSize(308, 500);
+    again->browser.restoreLabel(reopened);
+    check(again->browser.selected() == drums && again->browser.sidebar()[static_cast<std::size_t>(drums)].name == "My kits" &&
+              again->browser.sidebarRowBounds(favorites).isEmpty() && !again->browser.sidebarRowBounds(sounds).isEmpty(),
+          "SC-141: name, visibility and selection return in a fresh Browser");
+    auto &panel = again->browser;
+    panel.setSize(308, 175);
+    juce::MouseWheelDetails wheel{};
+    wheel.deltaY = -10.f;
+    panel.mouseWheelMove(pressAt(panel, panel.sidebarArea().getCentre().toFloat()), wheel);
+    const int last = static_cast<int>(panel.sidebar().size()) - 1;
+    const auto library = panel.sidebarRowBounds(last - 1).getCentre();
+    panel.mouseDown(pressAt(panel, library.toFloat(), juce::ModifierKeys::leftButtonModifier));
+    check(panel.selected() == last - 1 && panel.hasInfoAt(library) &&
+              panel.sidebarRowBounds(last).getBottom() == panel.sidebarArea().getBottom(),
+          "SC-141: hit testing and scroll extent agree below hidden labels");
+    panel.setSize(308, 500);
+    panel.mouseDown(pressAt(panel, panel.sidebarRowBounds(instruments).getCentre().toFloat(),
+                            juce::ModifierKeys::leftButtonModifier));
+    for (std::size_t i = 0; i < panel.rows().size(); ++i)
+        if (panel.rows()[i].device) {
+            panel.list.selectRow(static_cast<int>(i));
+            break;
+        }
+    check(panel.toggleSelectionMark(1) && !panel.sidebarRowBounds(favorites).isEmpty() &&
+              panel.toggleSelectionMark(1) && !panel.sidebarRowBounds(favorites).isEmpty(),
+          "SC-141: the first mark shows a hidden collection and removing the mark keeps it shown");
+}
 void browserSidebarResize(const std::filesystem::path &dir) {
     const auto settingsFile = dir / "browser-sidebar-width.json";
     settings::AppSettings settings(appdata::App::Daw, settingsFile);
@@ -46427,6 +46546,11 @@ int main(int argc, char **argv) {
         fixture();
         std::fprintf(stderr, "[shell] end %s\n", name);
     };
+    if (argc == 2 && std::string(argv[1]) == "--browser-labels-only") {
+        browserLabelEditing(temp.path());
+        std::printf("%d checks, %d failures (Browser labels)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--audio-export-ui-only") {
         exportPage(commands, temp.path());
         exportAdvanced(temp.path());
@@ -50953,6 +51077,7 @@ int main(int argc, char **argv) {
     trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });
+    trace("browserLabelEditing", [&] { browserLabelEditing(temp.path()); });
     trace("browserSidebarResize", [&] { browserSidebarResize(temp.path()); });
     trace("browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });
     trace("splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });

@@ -76,6 +76,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     void mouseMove(const juce::MouseEvent &) override;
+    void mouseExit(const juce::MouseEvent &) override;
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     bool isInterestedInFileDrag(const juce::StringArray &) override;
     void filesDropped(const juce::StringArray &, int, int) override;
@@ -95,6 +96,9 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
         bool samples = false; // the Samples label
         std::string place;    // a Place's volume id, matched by identity: two folders may share a name
         bool missing = false; // SC-142: a Place whose folder could not be read, drawn dim
+        int section = -1; // SC-141: index of an editable heading, including the heading itself
+        juce::String factoryName;
+        bool hidden = false;
     };
     const std::vector<Entry> &sidebar() const noexcept { return sidebar_; }
     int selected() const noexcept { return selected_; }
@@ -372,6 +376,15 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::size_t baseEntries_ = 0;
     AdiRootComponent &root_;
     std::vector<Entry> sidebar_;
+    int editingSection_ = -1, hoverHeading_ = -1, renaming_ = -1;
+    juce::TextEditor labelEditor_;
+    bool collapsed(int index) const noexcept;
+    int visibleBefore(int index) const noexcept;
+    int sidebarRowAt(juce::Point<int>) const noexcept;
+    void saveLabel(int index);
+    void beginLabelRename(int index);
+    void endLabelRename(bool accept);
+    void editSection(int index);
     int selected_ = -1;
     settings::AppSettings *labelSettings_ = nullptr;
     std::string pendingLabel_;
