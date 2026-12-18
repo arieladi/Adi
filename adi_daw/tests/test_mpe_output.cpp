@@ -522,7 +522,7 @@ void testPlainRoute() {
 
 void testClipProgram() {
     // SC-56. This selector is a two-byte message, never a lane or channel pressure.
-    const Event program{7, EventType::Controller, 4, 0, 0, kCtrlProgramChange, 1.0};
+    const Event program{7, EventType::ProgramChange, 4, 0, 0, 0, 1.0};
     ExpressionCaps caps;
     caps.programParam[4] = 23;
     MpeOut native;

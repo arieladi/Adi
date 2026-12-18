@@ -2576,7 +2576,7 @@ void clipPrograms() {
           heard[0].clock == 100 && heard[0].e.type == EventType::Controller &&
           heard[0].e.paramId == 0 && heard[0].e.value == 0.0 &&
           heard[1].clock == 100 && heard[1].e.paramId == 32 && std::abs(heard[1].e.value - 16.0 / 127.0) < 1e-6 &&
-          heard[2].clock == 100 && heard[2].e.paramId == 130 && heard[2].e.value == 1.0 &&
+          heard[2].clock == 100 && heard[2].e.type == EventType::ProgramChange && heard[2].e.value == 1.0 &&
           heard[3].clock == 100 && heard[3].e.type == EventType::NoteOn,
           "SC-56 sends bank MSB, LSB, then program before the first note at the clip frame");
     HardwareTrace trace;
@@ -2613,13 +2613,13 @@ void clipPrograms() {
     check(slots.session.postLaunchGesture(std::array{launch}), "launch the program-only slot");
     slots.render();
     const auto& slot = slots.instrument->heard;
-    check(slots.instrument->count >= 2 && slot[0].clock == 24000 && slot[0].e.type == EventType::Controller &&
-          slot[0].e.paramId == kCtrlProgramChange && slot[0].e.value == 0 && slot[1].e.type == EventType::NoteOn,
+    check(slots.instrument->count >= 2 && slot[0].clock == 24000 && slot[0].e.type == EventType::ProgramChange &&
+          slot[0].e.value == 0 && slot[1].e.type == EventType::NoteOn,
           "the quantized launch sends Program 1 before its onset and no bank messages");
     for (int i = 0; i < 5; ++i) slots.render();
     const auto programs = [&] {
         return std::ranges::count_if(std::span(slot).first(slots.instrument->count), [](const Heard& item) {
-            return item.e.type == EventType::Controller;
+            return item.e.type == EventType::ProgramChange;
         });
     };
     check(programs() == 1 && slots.instrument->count > 4, "the slot loops without resending Program");

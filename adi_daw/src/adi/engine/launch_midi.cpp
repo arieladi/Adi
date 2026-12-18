@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/engine/launch_midi.hpp"
-#include "adi/engine/mpe_output.hpp"
 #include "adi/engine/midi_expression_clock.hpp"
 
 #include "adi/engine/clip_details.hpp"
@@ -94,13 +93,13 @@ bool sendMidiProgram(EventList& out, std::int32_t frame, MidiProgram selectors) 
     const int required = (selectors.bank != 0) + (selectors.subBank != 0) + (selectors.program != 0);
     if (out.capacity() - out.size() < required) return false;
     // The track's hardware output applies its own channel at the destination.
-    const auto send = [&](std::uint32_t control, int value) {
+    const auto send = [&](EventType type, std::uint32_t control, int value) {
         if (value > 0 && value <= 128)
-            out.push({frame, EventType::Controller, 0, 0, 0, control, (value - 1) / 127.0});
+            out.push({frame, type, 0, 0, 0, control, (value - 1) / 127.0});
     };
-    send(0, selectors.bank);
-    send(32, selectors.subBank);
-    send(kCtrlProgramChange, selectors.program);
+    send(EventType::Controller, 0, selectors.bank);
+    send(EventType::Controller, 32, selectors.subBank);
+    send(EventType::ProgramChange, 0, selectors.program);
     return true;
 }
 

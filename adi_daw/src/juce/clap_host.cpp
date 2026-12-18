@@ -139,7 +139,7 @@ bool ClapEventList::add(const engine::Event& in, std::int32_t blockOffset,
         engine::MpeOut o;
         if (!engine::noteExpressionOut(in, nativeCaps, o))
             return false;
-        return addOut(o, in.type == engine::EventType::Controller ? ClapDialect::Midi : ClapDialect::Clap,
+        return addOut(o, o.kind == engine::MpeOut::Kind::Control ? ClapDialect::Midi : ClapDialect::Clap,
                       blockOffset, segmentFrames);
     }
 
@@ -148,6 +148,7 @@ bool ClapEventList::add(const engine::Event& in, std::int32_t blockOffset,
         case engine::EventType::NoteOn:
         case engine::EventType::NoteOff:
         case engine::EventType::NoteExpression:
+        case engine::EventType::ProgramChange:
         case engine::EventType::Controller:
             return false;                 // handled above
 
@@ -1532,10 +1533,10 @@ void ClapDevice::process(const engine::NodeIo& io) noexcept {
     }
     if (dialect_ == ClapDialect::None) {
         for (const auto &event : io.events)
-            if (event.type == engine::EventType::Controller)
+            if (event.type == engine::EventType::Controller || event.type == engine::EventType::ProgramChange)
                 unsupportedControllers_.fetch_add(1, std::memory_order_relaxed);
         for (std::size_t i = 0; i < injectedUsed_; ++i)
-            if (injected_[i].type == engine::EventType::Controller)
+            if (injected_[i].type == engine::EventType::Controller || injected_[i].type == engine::EventType::ProgramChange)
                 unsupportedControllers_.fetch_add(1, std::memory_order_relaxed);
     }
     // Parameters address the plugin and are never a note stream (ADR-0091).
