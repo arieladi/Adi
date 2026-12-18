@@ -8730,6 +8730,13 @@ bool isTestLaunch(const juce::String &commandLine) {
             return true;
     return false;
 }
+int windowRenderer(const juce::StringArray &engines, bool accelerated) {
+    if (accelerated)
+        for (const auto *name : {"Direct2D", "CoreGraphics Renderer"})
+            if (const int index = engines.indexOf(name); index >= 0)
+                return index;
+    return engines.indexOf("Software Renderer");
+}
 juce::File defaultProjectsFolder(const settings::AppSettings &settings, const juce::File &documents) {
     if (documents != juce::File{})
         return documents.getChildFile("ADI").getChildFile("Projects");
