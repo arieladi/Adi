@@ -850,7 +850,7 @@ void BrowserPanel::refillFavorites(const LibraryQuery &query) {
         }
     if (favoriteMarks_.empty())
         return;
-    for (const auto &device : builtinCatalog()) {
+    for (const auto &device : browserCatalog()) {
         Row row{nullptr, &device, {}};
         if (favoriteMarks(row) && query.matches(device.name))
             rows_.push_back(row);
@@ -957,7 +957,7 @@ void BrowserPanel::refillRows() {
     LibraryQueryResults hits;
     if (all) {
         hits.files.swap(shown_);
-        queryLibrary(query, {library_.get(), builtinCatalog(), pluginScan_.listing.plugins, &devicePresets_,
+        queryLibrary(query, {library_.get(), browserCatalog(), pluginScan_.listing.plugins, &devicePresets_,
                              projectLibrary_.get()}, hits);
         hits.files.swap(shown_);
     } else if (chosen.glyph == Project) {
@@ -1015,7 +1015,7 @@ void BrowserPanel::refillRows() {
     };
     const auto addBuiltin = [&](const BuiltinInfo &d, int depth, const char *heading = nullptr) {
         const auto role = d.instrument ? Role::Instrument : d.category == "MIDI Effects" ? Role::MidiEffect : Role::AudioEffect;
-        if (swappingDevices && (!d.available || swapRole != role))
+        if (swappingDevices && (!d.rackKind.empty() || !d.available || swapRole != role))
             return false;
         const bool ownMatch = all ? std::ranges::binary_search(hits.builtins, &d) : query.matches(d.name);
         const auto presets = visiblePresets("internal", d.uid, std::nullopt, ownMatch);
@@ -1047,7 +1047,7 @@ void BrowserPanel::refillRows() {
         for (const char *folder : {"EQ & Filters", "Delay & Loop", "Dynamics", "Drive & Color", "Pitch & Modulation",
                                    "Reverb & Resonance", "Utilities"}) {
             std::vector<const BuiltinInfo *> in;
-            for (const auto &d : builtinCatalog())
+            for (const auto &d : browserCatalog())
                 if (d.category == "Audio Effects" && d.group == folder)
                     in.push_back(&d);
             std::sort(in.begin(), in.end(), [](const BuiltinInfo *a, const BuiltinInfo *b) { return a->name < b->name; });
@@ -1066,15 +1066,19 @@ void BrowserPanel::refillRows() {
     for (const auto &[glyph, category] : {std::pair{Instruments, "Instruments"}, std::pair{MidiFx, "MIDI Effects"}}) {
         if (!swappingDevices && !all && chosen.glyph != glyph) continue;
         std::vector<const BuiltinInfo *> in;
-        for (const auto &d : builtinCatalog())
+        for (const auto &d : browserCatalog())
             if (d.category == category)
                 in.push_back(&d);
         std::sort(in.begin(), in.end(), [](const BuiltinInfo *a, const BuiltinInfo *b) { return a->name < b->name; });
         for (const auto *d : in)
             addBuiltin(*d, 0);
     }
+    if (!hotSwap_ && chosen.glyph == Drums)
+        for (const auto &d : browserCatalog())
+            if (d.rackKind == "drum")
+                addBuiltin(d, 0);
     if (swappingDevices || all || chosen.glyph == Pd) {
-        for (const auto &d : builtinCatalog())
+        for (const auto &d : browserCatalog())
             if (d.category == "ADI")
                 addBuiltin(d, 0);
     }
@@ -1524,7 +1528,7 @@ std::string BrowserPanel::droppedDevice(const juce::var &description) {
     if (!text.startsWith("adi-device:"))
         return {};
     const auto uid = text.fromFirstOccurrenceOf("adi-device:", false, false).toStdString();
-    return findBuiltin(uid) != nullptr ? uid : std::string();
+    return findBrowserDevice(uid) != nullptr ? uid : std::string();
 }
 const PluginEntry *BrowserPanel::draggedPlugin(const juce::DragAndDropTarget::SourceDetails &details) const {
     const auto *parts = details.description.getArray();

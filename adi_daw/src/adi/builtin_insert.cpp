@@ -56,7 +56,7 @@ void requireDeviceInsertTrack(const SQLite::Database& db, std::int64_t track, De
 }
 DeviceRole deviceRole(std::string_view subtype) noexcept {
     if (subtype == "midi_effect") return DeviceRole::MidiEffect;
-    if (subtype == "instrument") return DeviceRole::Instrument;
+    if (subtype == "instrument" || subtype == "drum") return DeviceRole::Instrument;
     return DeviceRole::AudioEffect;
 }
 std::vector<ChainDevice> deviceChainOrder(const SQLite::Database& db, std::int64_t chain) {
@@ -96,7 +96,7 @@ bool midiTrackNeedsFirstInstrument(SQLite::Database& db, std::int64_t track) {
     SQLite::Statement eligible(db, "SELECT 1 FROM tracks t WHERE t.id=? AND t.kind IN ('midi','instrument') "
         "AND NOT EXISTS (SELECT 1 FROM device_chains c JOIN devices d ON d.chain_id=c.id "
         "LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE c.track_id=t.id "
-        "AND COALESCE(NULLIF(p.subtype,''),d.rack_kind,'')='instrument')");
+        "AND COALESCE(NULLIF(p.subtype,''),d.rack_kind,'') IN ('instrument','drum'))");
     eligible.bind(1, track);
     return eligible.executeStep();
 }
@@ -191,7 +191,8 @@ static Payload registrationRow(SQLite::Database &db, std::int64_t id, const rows
 }
 static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& ref,std::int64_t track,
     std::optional<std::int64_t> before,std::int64_t retainedDeviceId,std::span<const OpRequest> newTrack,bool exclusiveArm,
-    const PluginInsertOptions* plugin = nullptr, std::optional<std::int64_t> replace = {}) {
+    const PluginInsertOptions* plugin = nullptr, std::optional<std::int64_t> replace = {},
+    std::string_view rackKind = {}) {
     PreparedBuiltinInsert result;
     try {
         if(store.readOnly())throw std::runtime_error("project is read-only");
@@ -239,11 +240,13 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
             OpRequest request;request.opType=type;request.payload=std::move(payload);request.label=label;
             request.targetKind=kind;request.targetId=id;result.requests.push_back(std::move(request));
         };
-        if(registered)result.referenceId=reference.getColumn(0).getInt64();
-        else {
-            result.referenceId=ids.next("plugin_refs");
-            auto row = registrationRow(db, result.referenceId, ref);
-            append("pluginRef.register",{{"id",result.referenceId},{"row",row}},"plugin",result.referenceId);
+        if (rackKind.empty()) {
+            if (registered) result.referenceId=reference.getColumn(0).getInt64();
+            else {
+                result.referenceId=ids.next("plugin_refs");
+                auto row = registrationRow(db, result.referenceId, ref);
+                append("pluginRef.register",{{"id",result.referenceId},{"row",row}},"plugin",result.referenceId);
+            }
         }
         if (!replace && before) {
             SQLite::Statement selected(db,"SELECT chain_id FROM devices WHERE id=?");selected.bind(1,*before);
@@ -303,9 +306,12 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
         }
         ids.reserve("devices",retainedDeviceId);
         result.deviceId=ids.next("devices");
-        append("device.insert",{{"id",result.deviceId},{"chain",result.chainId},
+        Payload insert{{"id",result.deviceId},{"chain",result.chainId},
             {"ord",replacementOrd.value_or(static_cast<std::int64_t>(position))},
-            {"ref",result.referenceId},{"name",ref.name},{"enabled",enabled},{"rack",false}},"device",result.deviceId);
+            {"name",ref.name},{"enabled",enabled},{"rack",!rackKind.empty()}};
+        if (rackKind.empty()) insert["ref"] = result.referenceId;
+        else insert["rackKind"] = std::string(rackKind);
+        append("device.insert",std::move(insert),"device",result.deviceId);
         if (plugin && plugin->expressionRoute && *plugin->expressionRoute != engine::RouteChoice::Auto)
             append("device.setExpressionRoute",{{"dev",result.deviceId},{"route",engine::routeChoiceName(*plugin->expressionRoute)}},
                    "device",result.deviceId);
@@ -400,14 +406,14 @@ std::vector<std::int64_t> detail::appendDefaultChain(Store &store, std::vector<O
 
 static PreparedBuiltinInsert prepareBuiltin(Store& store,std::string_view uid,std::int64_t track,std::optional<std::int64_t> before,
     std::int64_t retainedDeviceId,std::span<const OpRequest> newTrack,bool exclusiveArm,std::optional<std::int64_t> replace = {}) {
-    const auto* info=findBuiltin(uid);
+    const auto* info=replace ? findBuiltin(uid) : findBrowserDevice(uid);
     if(!info || !info->available) {
         PreparedBuiltinInsert result;
         result.error=info?std::string(info->name)+" is not available through this built-in loader":"unknown built-in device";
         return result;
     }
     const auto ref = builtinReference(*info);
-    return prepareInsert(store,ref,track,before,retainedDeviceId,newTrack,exclusiveArm,nullptr,replace);
+    return prepareInsert(store,ref,track,before,retainedDeviceId,newTrack,exclusiveArm,nullptr,replace,info->rackKind);
 }
 static PreparedBuiltinInsert preparePlugin(Store& store,const rows::PluginRef& ref,std::int64_t track,
     std::optional<std::int64_t> before,const PluginInsertOptions& options,std::int64_t retainedDeviceId,

@@ -28,7 +28,11 @@ struct BuiltinInfo {
     std::span<const BuiltinRange> oldRanges{};
     // Normalized automation and macro ranges belong to this declaration version.
     std::string_view parameterVersion="1";
+    // A Browser rack is a container, with no hosted instance or plug-in reference.
+    std::string_view rackKind{};
 };
+[[nodiscard]] std::span<const BuiltinInfo> browserCatalog() noexcept;
+[[nodiscard]] const BuiltinInfo* findBrowserDevice(std::string_view uid) noexcept;
 [[nodiscard]] std::span<const BuiltinInfo> builtinCatalog() noexcept;
 [[nodiscard]] const BuiltinInfo* findBuiltin(std::string_view uid) noexcept;
 /// Canonical compiled canvas, never the working directory or an installed

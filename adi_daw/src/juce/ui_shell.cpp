@@ -2183,7 +2183,7 @@ bool AdiRootComponent::loadDeviceWithStatus(std::string factoryName, const std::
     return true;
 }
 bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
-    const auto *info = findBuiltin(uid);
+    const auto *info = findBrowserDevice(uid);
     const std::string name = info != nullptr ? std::string(info->name) : std::string("the device");
     if (!loadBuiltin)
         return fail("Devices load in the application.");

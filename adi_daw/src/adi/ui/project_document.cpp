@@ -2740,7 +2740,7 @@ bool ProjectDocument::insertBuiltin(const std::string &uid, std::int64_t track, 
     if (track != 0)
         return finishInsert(prepareBuiltinInsert(*store_, uid, track, before, retainedDeviceId(), {}, exclusiveArm),
                             identity);
-    const auto *info = findBuiltin(uid);
+    const auto *info = findBrowserDevice(uid);
     const bool midi = info && (info->instrument || info->category == "MIDI Effects");
     return finishInsert(prepareDeviceDrop(*store_, midi, defaults,
         [&](std::int64_t id, std::span<const OpRequest> newTrack) {
@@ -3241,7 +3241,7 @@ bool ProjectDocument::finishInsert(PreparedBuiltinInsert prepared, const preset:
     }
     try {
         for (const auto &root : defaultRoots())
-            if (!root.empty())
+            if (prepared.referenceId && !root.empty())
                 if (auto saved = preset::readDefault(root, identity)) {
                     // Earlier plug-in defaults also contain a patch. Only restore the configured controls.
                     if (identity.format != "internal") {
