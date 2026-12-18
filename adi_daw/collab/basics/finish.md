@@ -740,3 +740,13 @@ SC-358 scope check on `5f7d1ce2e`. I read `9b8311e45` and ran `phaseOffsetProbe`
 - Clock consumers — proposed `phaseNudgeClock`. Use a fractional song position, per-block mapping in both directions, real wrap boundaries and delayed clock history. Schedule MIDI, warped reads including Complex, automation and metronome crossings against those spans. The click currently expects adjacent samples (session.cpp 5415).
 
 For win: `codex/phase-nudge` stopped locally at its base `5f7d1ce2e` before widening the transport contract. No feature commit or push. The unmodified external tempo, transport and shell suites passed (102, 66 and 9,998 checks). The probe patch and output accompany the handoff. A ruling is needed on the wider engine work above.
+
+## SC-331 · Separate plug-in outputs · Codex Pro · 18 December 2026
+
+The ADR-0292 ruling resolves the 17 December block. The new tap is staged with schema 1.31. Current songs keep their existing routing.
+
+- Saved routing — `audioInputFollowsReceiverLifecycle` (`063b5f1a`) checks device ownership, port identity, route Undo and removal of the device, source or receiver.
+- Playback and rendering — `pluginOutputs` (`267ac1bb`) checks VST3 and CLAP output isolation, unchanged main, receiver mute and solo, export and Freeze audio.
+- Audio From — `selectedAudioOutputs` and `pluginOutputs` (`de5167dd5`) check tap and port order, declared names and IDs, seven samples of compensation, Freeze commit and Undo.
+
+For win: `codex/plugin-outputs` is ready at `de5167dd5`. All 17 MSVC /W4 /WX suites passed, including 10,056 shell checks. GCC and Clang passed syntax checks with warnings as errors on the changed C++ files.
