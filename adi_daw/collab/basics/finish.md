@@ -933,3 +933,7 @@ For win: `codex/clip-basics` at `61e861709` is ready on main through #940 (`888e
 SC-331 · `audioInputFollowsReceiverLifecycle`, `pluginOutputs`, `selectedAudioOutputs` · planned one reservation line, final +1 / −0 in the reservation file against main. Kept main's decision numbering and cited ADR-0292 for the routing saved under 1.31. No new implementation lines.
 
 For win: `codex/plugin-outputs` at `60dc689cc` is ready on main through #940 (`888e214cc`). MSVC /W4 /WX, 16 affected suites, 27 GUI suites (10,331 shell checks), four Export checks and native smoke passed.
+
+## Track and sample defaults · Codex Pro DAW builder · 18 December 2026
+
+CLAIMED SC-281, daw-builder, 2026-12-18
