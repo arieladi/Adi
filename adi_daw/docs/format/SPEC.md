@@ -1063,7 +1063,9 @@ loading a plugin with blank state silently discards a patch, which is the exact
 failure §7.1 exists to prevent.
 
 Orphaned blobs — referenced by no `plugin_state` row and no live op — MAY be
-collected during op-log compaction (§8.3) or an explicit vacuum. They MUST NOT
+collected during op-log compaction (§8.3) or an explicit vacuum. A blob that no `plugin_state` row
+holds counts toward the history's byte budget (§8.3), and compaction collects
+each blob that only its pruned steps named (SC-170). They MUST NOT
 be collected at any other time, because an op that is only reachable through an
 undo branch is still live. The optional `device.loadState` payload hash
 `undoLiveHash` and the inverse hash `liveHash` also keep their blob reachable.
@@ -1218,7 +1220,10 @@ rolls back only that savepoint and returns `CommitResult::retentionWarning`; the
 edit, clock rows, caller hook and applied-batch delivery continue. A final caller
 hook may still reject the whole edit. Explicit compaction returns its own failure
 result without modifying history. Fatal storage errors that prevent SQLite from
-committing remain actual write failures. Compaction can also be requested explicitly. It replaces
+committing remain actual write failures. An owner that edits interactively (the
+window's document) may defer it (SC-171): an edit that takes the history over a budget,
+but by no more than a tenth, commits without compacting, and the owner compacts the same
+way at a quiet moment between edits. Compaction can also be requested explicitly. It replaces
 an oldest complete prefix with one replayable checkpoint, retaining the prefix's
 last op as a root (`parent_seq`, `inverse` and `sel_before` NULL). The root is not
 an undo step. Compaction triggers only above a hard budget, then targets 90% of

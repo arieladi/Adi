@@ -184,7 +184,13 @@ Payload checkpointState(Store &store) {
     for (const auto &table : digestedTables(store)) {
         const auto names = columns(store.db(), table);
         Payload rows = Payload::array();
-        SQLite::Statement query(store.db(), "SELECT * FROM " + sqlName(table));
+        // SC-170: a stored state keeps the plug-in states its own devices hold, not the whole pool.
+        // Every restore of a stored state keeps the pool (preserveContentPools), so the states the
+        // retained steps name stay in state_blobs; a file of a newer minor keeps the whole copy.
+        const bool ownStates = table == "state_blobs" && store.schemaMinor() <= kSchemaMinor;
+        SQLite::Statement query(store.db(), "SELECT * FROM " + sqlName(table) +
+                                                (ownStates ? " WHERE hash_blake3 IN (SELECT state_hash FROM plugin_state)"
+                                                           : ""));
         while (query.executeStep()) {
             Payload values = Payload::array();
             for (std::size_t i = 0; i < names.size(); ++i)
@@ -306,9 +312,24 @@ UndoCompactionResult tryCompactUndo(Store& store) {
     try{
         db.exec("SAVEPOINT adi_optional_compaction");active=true;
         const auto policy = undoPolicy(db);
+        // SC-171: an interactive owner leaves the compaction for a quiet moment unless the history is
+        // past its cap by more than a tenth (Store::deferHistoryCompaction).
+        auto headroom = policy;
+        headroom.maxTransactions += std::max<std::int64_t>(1, policy.maxTransactions / 10);
+        headroom.maxBytes += std::max<std::int64_t>(1, policy.maxBytes / 10);
         if (undoDefinitelyWithinBudget(db, policy))
             result.ok = true;
-        else
+        else if (store.historyCompactionDeferred()) {
+            // The quick bound can include shared or protected objects that pruning cannot release.
+            const auto base = db.execAndGet("SELECT COALESCE((SELECT base_seq FROM history_checkpoint WHERE id=1),0)").getInt64();
+            const auto usage = undoRetentionStatus(db, base);
+            if (usage.transactions <= headroom.maxTransactions && usage.bytes <= headroom.maxBytes) {
+                result.ok = true;
+                result.protectedHistory = usage.protectedOverBudget();
+                if (usage.stepLimit() || usage.byteLimit()) store.setHistoryCompactionDue(true);
+            }
+        }
+        if (!result.ok)
             result = compactUndo(store, policy);
         if(!result.ok){db.exec("ROLLBACK TO adi_optional_compaction");}
         db.exec("RELEASE adi_optional_compaction");active=false;

@@ -709,6 +709,9 @@ const char* toString(StoreError e) {
         case StoreError::SchemaTooNew:  return "the project format is newer than this build";
         case StoreError::UnsupportedSchema: return "the project has an unsupported format version";
         case StoreError::SchemaCorrupt: return "schema present but unreadable";
+        case StoreError::Damaged:
+            return "the project file is damaged: some of it can no longer be read. Nothing was written to it. "
+                   "Open one of its backups, or a copy made before the damage.";
         case StoreError::SqlError:      return "sql error";
         case StoreError::MigrationBackupFailed:
             return "could not save a safety copy before upgrade. The project was left unchanged.";
@@ -1093,6 +1096,24 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
     } catch (const std::exception&) {
         err = StoreError::SchemaCorrupt;
         return nullptr;
+    }
+
+    // SC-165: a damaged file is noticed before anything is written to it, not in the middle of an
+    // edit. SQLite's quick check reads every page of every table and index (it leaves out only the
+    // indexes' agreement with their tables), so pages zeroed by a failing disk or a broken copy are
+    // found here. An open for writing is checked; ADI's own readers open read-only, many times, a
+    // file its owner has already checked.
+    if (!readOnly) {
+        try {
+            SQLite::Statement quick(*db, "PRAGMA quick_check(1)");
+            if (!quick.executeStep() || quick.getColumn(0).getString() != "ok") {
+                err = StoreError::Damaged;
+                return nullptr;
+            }
+        } catch (const SQLite::Exception&) {
+            err = StoreError::Damaged;
+            return nullptr;
+        }
     }
 
     // SPEC §11. A newer MAJOR opens read-only and never read-write: this build

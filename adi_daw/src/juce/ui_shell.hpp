@@ -1481,6 +1481,10 @@ juce::File projectsFolder(const settings::AppSettings &settings);
 // Live's New Live Set (manual 5.4.1): a new project is untitled and asks nothing; Save As names and
 // places it. Reserve an exclusive Untitled, Untitled(2), ... directory for launch or New.
 juce::File nextUntitledProject(const settings::AppSettings &settings);
+// SC-173: what the user reads when a launch cannot make its new Untitled song in `folder` (the projects
+// folder): what is wrong, in plain words, and what can be done instead. `detail` is the store's own
+// reason, when it gave one.
+std::string untitledFolderProblem(const juce::File &folder, const std::string &detail = {});
 // After the Store closes, discard an untouched Untitled or keep its file in Open Recent.
 void finishClosingUntitledProject(const std::filesystem::path &, const media::FileIdentity &,
                                   const std::filesystem::path &privateFolder, bool mayDiscard,
