@@ -6540,6 +6540,79 @@ void browserTrackSave(AdiRootComponent &root, ProjectDocument &document, const s
           "SC-144: the track project preserves both clips, the second clip's position and the first clip's notes");
     browser.requestLibraryRescan = {};
 }
+void browserProjectTrackDrop(AdiRootComponent &root, ProjectDocument &document, const std::filesystem::path &folder) {
+    // SC-403. A project from the Browser merges. A desktop project still opens (SC-164).
+    const auto path = folder / "Other song.adi";
+    StoreError error{};
+    {
+        auto other = Store::create(path, error);
+        if (!other)
+            return check(false, "SC-403: create a second song");
+        other->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'midi','Flute',0),"
+                         "(3,'midi','Clarinet',1),(4,'return','Hall',2),(5,'master','Main',3);"
+                         "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+                         "(50,2,'midi','Wind',350,700),(51,3,'midi','Wood',700,350);");
+    }
+    LibraryListing listing;
+    listing.places.push_back({"Songs", folder, "songs"});
+    listing.files.push_back({"Other song.adi", path, "songs", LibraryFile::Kind::Project});
+    auto &browser = root.browser;
+    browser.setListing(std::move(listing));
+    for (int i = 0; i < static_cast<int>(browser.sidebar().size()); ++i)
+        if (browser.sidebar()[static_cast<std::size_t>(i)].place == "songs") {
+            browser.choose(i);
+            break;
+        }
+    auto &model = *browser.list.getListBoxModel();
+    const auto drag = [&](int row) {
+        juce::SparseSet<int> selection;
+        selection.addRange({row, row + 1});
+        return model.getDragSourceDescription(selection);
+    };
+    check(model.getNumRows() == 1 && !drag(0).isVoid(), "SC-403: a Browser project can be dragged into the song");
+    if (model.getNumRows() != 1)
+        return;
+    const auto project = drag(0);
+    const auto until = [&](const auto &ready) {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (!ready() && std::chrono::steady_clock::now() < limit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            root.frame();
+        }
+        return ready();
+    };
+    const auto head = OpJournal(document.store()).headSeq();
+    if (!browser.rows()[0].folds())
+        return check(false, "SC-403: a project has a disclosure arrow for its tracks");
+    model.listBoxItemClicked(0, pressAt(browser.list, {9.f, 8.f}, juce::ModifierKeys::leftButtonModifier));
+    check(until([&] { return model.getNumRows() == 3; }) && model.getNameForRow(1) == "Flute" &&
+              model.getNameForRow(2) == "Clarinet" && browser.rows()[1].depth == 1,
+          "SC-403: unfold the other project to see source tracks in order without Main or returns");
+    if (model.getNumRows() != 3)
+        return;
+    auto &db = document.store().db();
+    const auto imported = [&] { return OpJournal(document.store()).headSeq() != head; };
+    const auto count = [&] { return db.execAndGet("SELECT count(*) FROM tracks WHERE name IN ('Flute','Clarinet')").getInt(); };
+    auto &canvas = root.arrangement.canvas;
+    using Drop = juce::DragAndDropTarget;
+    Drop::SourceDetails one(drag(2), &browser.list, {120, laneTop(root, 2) + 6});
+    check(canvas.isInterestedInDragSource(one), "SC-403: lanes accept a track from another song");
+    canvas.itemDropped(one);
+    check(until(imported) && count() == 1 &&
+              db.execAndGet("SELECT count(*) FROM tracks t JOIN clips c ON t.id=c.track_id "
+                            "WHERE t.name='Clarinet' AND c.name='Wood' AND c.pos_ticks=700").getInt() == 1,
+          "SC-403: drop one track without replacing the current lane or moving the source clip");
+    check(document.ops().undo().ok && count() == 0 && !imported(), "SC-403: one Undo takes the track back out");
+    document.synchronise();
+    root.frame();
+    auto &headers = root.arrangement.headers;
+    Drop::SourceDetails all(project, &browser.list, {60, laneTop(root, 2) + 16});
+    check(headers.isInterestedInDragSource(all), "SC-403: a title accepts the whole Browser project");
+    headers.itemDropped(all);
+    check(until(imported) && count() == 2 && db.execAndGet("SELECT count(*) FROM tracks WHERE name='Hall'").getInt() == 0,
+          "SC-403: the project brings both source tracks without returns");
+    check(document.ops().undo().ok && count() == 0 && !imported(), "SC-403: one Undo removes both tracks");
+}
 void browserClipDrop(const std::filesystem::path &dir) {
     settings::AppSettings settings(appdata::App::Daw, dir / "browser-clip.json");
     AppCommands commands(settings);
@@ -6630,6 +6703,7 @@ void browserClipDrop(const std::filesystem::path &dir) {
           "SC-143: one Undo removes the imported clip");
     document->synchronise();
     browserTrackSave(root, *document, clips, place);
+    browserProjectTrackDrop(root, *document, clips);
     owner.reset();
     document->release();
 }

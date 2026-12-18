@@ -391,7 +391,7 @@ std::optional<Identity> referencedRow(const ForeignKey &foreign, const Payload &
 class TrackCopyImage {
   public:
     TrackCopyImage(SQLite::Database &db, const Catalog &catalog, const Payload &capture, std::int64_t retainedDeviceId,
-                   bool foreignProject = false)
+                   bool foreignProject = false, RowIds *sharedIds = nullptr)
         : originalRoot_(signedInteger(capture.at("root"))), foreignProject_(foreignProject) {
         for (const auto &entry : capture.at("rows")) {
             if (!entry.at("after").is_null())
@@ -470,7 +470,8 @@ class TrackCopyImage {
         for (const auto &identity : omitted)
             rows_.erase(identity);
 
-        RowIds allocator(db);
+        RowIds localIds(db);
+        auto &allocator = sharedIds ? *sharedIds : localIds;
         if (retainedDeviceId > 0)
             allocator.reserve("devices", retainedDeviceId);
         for (const auto &[identity, row] : rows_)
@@ -579,9 +580,9 @@ Payload captureLibraryRows(SQLite::Database &db, std::int64_t track, std::option
     return capture;
 }
 ClipDropTrack cloneLibraryRows(SQLite::Database &db, const Payload &capture, std::optional<std::int64_t> clip,
-                               std::int64_t index, std::int64_t retainedDeviceId) {
+                               std::int64_t index, std::int64_t retainedDeviceId, RowIds &ids) {
     const Catalog catalog(db);
-    const TrackCopyImage prepared(db, catalog, capture, retainedDeviceId, true);
+    const TrackCopyImage prepared(db, catalog, capture, retainedDeviceId, true, &ids);
     ClipDropTrack result;
     result.contents = prepared.clone(db, catalog, 0, index);
     result.id = signedInteger(result.contents.at("root"));

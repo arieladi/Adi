@@ -10,6 +10,7 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <set>
+#include <span>
 #include <stdexcept>
 
 namespace adi::library {
@@ -23,7 +24,8 @@ void append(Transfer &transfer, std::string type, Payload payload, const char *k
     op.targetId = id;
     op.label = transfer.clip ? "Import Clip" : "Import Track";
 }
-void dependencies(SQLite::Database &db, const Item &item, Payload &rows, Transfer &transfer, bool withDevices) {
+void dependencies(SQLite::Database &db, const Item &item, Payload &rows, Transfer &transfer, bool withDevices,
+                  std::span<detail::ClipDropTrack> otherTracks = {}) {
     std::set<Id> audio;
     if (!withDevices)
         for (const auto &entry : rows)
@@ -75,13 +77,18 @@ void dependencies(SQLite::Database &db, const Item &item, Payload &rows, Transfe
         row["id"] = next;
         append(transfer, "pluginRef.register", {{"id", next}, {"row", row}}, "plugin", next);
     }
-    for (auto &entry : rows) {
-        auto &row = entry.at("before");
-        if (entry.at("table") == "audio_clips")
-            row["media_id"] = mediaIds.at(row.at("media_id").get<Id>());
-        if (entry.at("table") == "devices" && !row.at("plugin_ref_id").is_null())
-            row["plugin_ref_id"] = pluginIds.at(row.at("plugin_ref_id").get<Id>());
-    }
+    const auto remap = [&](Payload &entries) {
+        for (auto &entry : entries) {
+            auto &row = entry.at("before");
+            if (entry.at("table") == "audio_clips")
+                row["media_id"] = mediaIds.at(row.at("media_id").get<Id>());
+            if (entry.at("table") == "devices" && !row.at("plugin_ref_id").is_null())
+                row["plugin_ref_id"] = pluginIds.at(row.at("plugin_ref_id").get<Id>());
+        }
+    };
+    remap(rows);
+    for (auto &other : otherTracks)
+        remap(other.contents.at("rows"));
     if (withDevices)
         for (const auto &[hash, bytes] : item.states)
             transfer.inputs.stateBlobs.push_back({hash, bytes});
@@ -166,40 +173,52 @@ Item capture(Store &store, Id track, std::optional<Id> clip) {
     SQLite::Transaction snapshot(db);
     item.clip = clip;
     item.folder = media::projectFolder(store);
-    item.contents = detail::captureLibraryRows(db, track, clip);
-    for (const auto &entry : item.contents.at("rows")) {
-        if (!entry.at("after").is_null())
-            continue;
-        const auto &row = entry.at("before");
-        const auto &table = entry.at("table");
-        if (table == "audio_clips") {
-            const auto id = row.at("media_id").get<Id>();
-            if (!item.media.contains(id))
-                item.media.emplace(id, media::mediaRow(db, id));
-        } else if (table == "devices" && !row.at("plugin_ref_id").is_null()) {
-            const auto id = row.at("plugin_ref_id").get<Id>();
-            if (!item.plugins.contains(id))
-                item.plugins.emplace(id, detail::captureRow(db, "plugin_refs", "id", id).value());
-        } else if (table == "plugin_state") {
-            const auto hash = row.at("state_hash").get<std::string>();
-            if (!item.states.contains(hash)) {
-                auto bytes = store.getStateBlob(hash);
-                if (!bytes)
-                    throw std::runtime_error("A device state is missing from this project.");
-                item.states.emplace(hash, std::move(*bytes));
-            }
-            if (row.at("stream_role").get<std::string>().starts_with("sample:")) {
-                const auto &bytes = item.states.at(hash);
-                const auto *first = reinterpret_cast<const std::uint8_t *>(bytes.data());
-                const auto sample = device::inspectBuiltinSample(Payload::from_cbor(first, first + bytes.size()));
-                SQLite::Statement find(db, "SELECT id FROM media_files WHERE hash_blake3=?");
-                find.bind(1, sample.mediaHash);
-                if (!find.executeStep())
-                    throw std::runtime_error("A device sample is missing from this project.");
-                const auto id = find.getColumn(0).getInt64();
-                item.media.try_emplace(id, media::mediaRow(db, id));
+    const auto collect = [&](Id source) {
+        const auto &image = item.tracks.emplace_back(detail::captureLibraryRows(db, source, clip));
+        for (const auto &entry : image.at("rows")) {
+            if (!entry.at("after").is_null())
+                continue;
+            const auto &row = entry.at("before");
+            const auto &table = entry.at("table");
+            if (table == "audio_clips") {
+                const auto id = row.at("media_id").get<Id>();
+                if (!item.media.contains(id))
+                    item.media.emplace(id, media::mediaRow(db, id));
+            } else if (table == "devices" && !row.at("plugin_ref_id").is_null()) {
+                const auto id = row.at("plugin_ref_id").get<Id>();
+                if (!item.plugins.contains(id))
+                    item.plugins.emplace(id, detail::captureRow(db, "plugin_refs", "id", id).value());
+            } else if (table == "plugin_state") {
+                const auto hash = row.at("state_hash").get<std::string>();
+                if (!item.states.contains(hash)) {
+                    auto bytes = store.getStateBlob(hash);
+                    if (!bytes)
+                        throw std::runtime_error("A device state is missing from this project.");
+                    item.states.emplace(hash, std::move(*bytes));
+                }
+                if (row.at("stream_role").get<std::string>().starts_with("sample:")) {
+                    const auto &bytes = item.states.at(hash);
+                    const auto *first = reinterpret_cast<const std::uint8_t *>(bytes.data());
+                    const auto sample = device::inspectBuiltinSample(Payload::from_cbor(first, first + bytes.size()));
+                    SQLite::Statement find(db, "SELECT id FROM media_files WHERE hash_blake3=?");
+                    find.bind(1, sample.mediaHash);
+                    if (!find.executeStep())
+                        throw std::runtime_error("A device sample is missing from this project.");
+                    const auto id = find.getColumn(0).getInt64();
+                    item.media.try_emplace(id, media::mediaRow(db, id));
+                }
             }
         }
+    };
+    if (track != 0 || clip) {
+        collect(track);
+    } else {
+        SQLite::Statement read(db, "SELECT id FROM tracks WHERE parent_id IS NULL AND kind NOT IN ('master','return') "
+                                   "ORDER BY index_in_parent,id");
+        while (read.executeStep())
+            collect(read.getColumn(0).getInt64());
+        if (item.tracks.empty())
+            throw std::runtime_error("The project contains no tracks to import.");
     }
     snapshot.commit();
     return item;
@@ -210,42 +229,55 @@ Transfer prepare(Store &store, const Item &item, Id target, Id tick, Id retained
     transfer.source = appliedSource(store);
     SQLite::Transaction snapshot(db);
     transfer.options.expectHead.emplace(OpJournal(store).headSeq());
-    const auto index = db.execAndGet("SELECT coalesce(max(index_in_parent),-1)+1 FROM tracks "
+    auto index = db.execAndGet("SELECT coalesce(max(index_in_parent),-1)+1 FROM tracks "
                                      "WHERE parent_id IS NULL AND kind NOT IN ('master','return')").getInt64();
-    auto copy = detail::cloneLibraryRows(db, item.contents, item.clip, index, retainedDeviceId);
-    transfer.track = copy.id;
-    transfer.clip = copy.clip;
-    auto &rows = copy.contents.at("rows");
-    // The journal admits state bytes only for explicit device.loadState ops.
-    // Keep those in the same transaction, after creating their devices.
-    std::vector<Payload> states;
-    rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const auto &entry) {
-        if (entry.at("table") != "plugin_state")
-            return false;
-        states.push_back(entry.at("before"));
-        return true;
-    }), rows.end());
-    std::string kind;
-    for (auto &entry : rows) {
-        auto &row = entry.at("before");
-        if (entry.at("table") == "tracks" && row.at("id") == copy.id)
-            kind = row.at("kind").get<std::string>();
-        if (item.clip && entry.at("table") == "clips") {
-            const bool linear = row.at("time_base") == 1;
-            const auto start = linear ? edit::TimeMap(db).nanos(tick) : tick;
-            const auto &length = row.at(linear ? "length_ns" : "length_ticks");
-            if (!length.is_null())
-                (void)edit::addTime(start, length.get<Id>());
-            row[linear ? "pos_ns" : "pos_ticks"] = start;
-            row["lane_id"] = nullptr;
-        }
+    if (item.tracks.empty() || (item.clip && item.tracks.size() != 1))
+        throw std::runtime_error("Invalid Browser track selection.");
+    // A single allocation context prevents separate roots from receiving the same new IDs.
+    RowIds ids(db);
+    std::vector<detail::ClipDropTrack> copies;
+    for (const auto &image : item.tracks) {
+        if (!copies.empty())
+            index = edit::addTime(index, 1);
+        copies.push_back(detail::cloneLibraryRows(db, image, item.clip, index, retainedDeviceId, ids));
     }
-    if (target != 0 && item.clip) {
-        placeClip(db, item, rows, transfer, target);
-    } else {
-        dependencies(db, item, rows, transfer, true);
-        append(transfer, "track.create", {{"id", copy.id}, {"kind", kind}, {"contents", std::move(copy.contents)}},
-               "track", copy.id);
+    transfer.track = copies.front().id;
+    transfer.clip = copies.front().clip;
+    if (!item.clip || target == 0)
+        dependencies(db, item, copies.front().contents.at("rows"), transfer, true,
+                     std::span<detail::ClipDropTrack>(copies).subspan(1));
+    std::vector<Payload> states;
+    for (auto &copy : copies) {
+        auto &rows = copy.contents.at("rows");
+        // The journal admits state bytes only for explicit device.loadState ops.
+        // Keep those in the same transaction, after creating their devices.
+        rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const auto &entry) {
+            if (entry.at("table") != "plugin_state")
+                return false;
+            states.push_back(entry.at("before"));
+            return true;
+        }), rows.end());
+        std::string kind;
+        for (auto &entry : rows) {
+            auto &row = entry.at("before");
+            if (entry.at("table") == "tracks" && row.at("id") == copy.id)
+                kind = row.at("kind").get<std::string>();
+            if (item.clip && entry.at("table") == "clips") {
+                const bool linear = row.at("time_base") == 1;
+                const auto start = linear ? edit::TimeMap(db).nanos(tick) : tick;
+                const auto &length = row.at(linear ? "length_ns" : "length_ticks");
+                if (!length.is_null())
+                    (void)edit::addTime(start, length.get<Id>());
+                row[linear ? "pos_ns" : "pos_ticks"] = start;
+                row["lane_id"] = nullptr;
+            }
+        }
+        if (target != 0 && item.clip) {
+            placeClip(db, item, rows, transfer, target);
+        } else {
+            append(transfer, "track.create", {{"id", copy.id}, {"kind", kind}, {"contents", std::move(copy.contents)}},
+                   "track", copy.id);
+        }
     }
     if (!transfer.inputs.stateBlobs.empty())
         for (const auto &state : states) {

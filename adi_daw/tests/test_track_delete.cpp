@@ -355,6 +355,34 @@ void audioInputFollowsReceiverLifecycle() {
           "Redo clears the restored source references without changing the copied group");
 }
 
+void libraryTrackImport(Store &source, const std::filesystem::path &target) {
+    StoreError error{};
+    auto into = Store::create(target, error);
+    if (!into)
+        throw std::runtime_error(toString(error));
+    auto &db = into->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Existing');"
+            "INSERT INTO media_files(id,hash_blake3,orig_name) VALUES(1,'other','Drum.wav');"
+            "INSERT INTO plugin_refs(id,format,uid) VALUES(1,'internal','other-effect');");
+    const auto before = digestProject(source).text;
+    const auto transfer = library::prepare(*into, library::capture(source, 1, std::nullopt));
+    const auto result = library::commit(*into, transfer, Actor::User);
+    check(result.ok && transfer.track != 1 && db.execAndGet("SELECT count(*) FROM tracks").getInt() == 2,
+          "SC-403: import a track alongside the destination track: " + result.error);
+    if (!result.ok)
+        return;
+    check(db.execAndGet("SELECT count(*) FROM clips c JOIN tracks t ON t.id=c.track_id "
+                        "JOIN audio_clips a ON a.clip_id=c.id JOIN media_files m ON m.id=a.media_id "
+                        "WHERE t.name='Voice' AND m.orig_name='Voice.wav'").getInt() == 2 &&
+              db.execAndGet("SELECT count(*) FROM devices d JOIN plugin_state p ON p.device_id=d.id "
+                            "JOIN state_blobs b ON b.hash_blake3=p.state_hash JOIN plugin_refs r ON r.id=d.plugin_ref_id "
+                            "WHERE r.uid='source-effect' AND b.data=X'010203'").getInt() == 1,
+          "SC-403: remap the two clips, their media, the device reference and its state");
+    const auto after = digestProject(*into).text;
+    check(History(*into).undo().ok && db.execAndGet("SELECT count(*) FROM tracks").getInt() == 1 &&
+              History(*into).redo().ok && after == digestProject(*into).text && before == digestProject(source).text,
+          "SC-403: Undo and Redo are local to the target and restore all imported state");
+}
 void libraryTrackSave(Store &source, const std::filesystem::path &target) {
     std::filesystem::create_directory(target.parent_path());
     const auto before = digestProject(source).text;
@@ -475,6 +503,7 @@ void libraryClipTransfer() {
     check(redone.ok && digestProject(*into).text == after, "SC-143: Redo restores the exact import: " + redone.error);
     check(digestProject(*from).text == source, "SC-143: the source song remains untouched");
     libraryTrackSave(*from, folder.path() / "Tracks" / "Voice.adi");
+    libraryTrackImport(*from, folder.path() / "Import.adi");
     const auto destination = folder.path() / "Clips" / "Verse.clip.adi";
     std::filesystem::create_directory(destination.parent_path());
     const auto saved = library::save(item, destination);

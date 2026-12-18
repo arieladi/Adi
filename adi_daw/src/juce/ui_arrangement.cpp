@@ -6003,10 +6003,14 @@ bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
     return view.canvas.keyPressed(key);
 }
 bool TrackHeaderList::isInterestedInDragSource(const SourceDetails &details) {
+    if (BrowserPanel::projectDrag(details.description))
+        return true;
     return view.root.devices.isMovingDevice(details) || view.root.browser.acceptsDeviceDrop(details) ||
            !BrowserPanel::droppedFiles(details.description).isEmpty();
 }
 void TrackHeaderList::itemDragMove(const SourceDetails &details) {
+    if (BrowserPanel::projectDrag(details.description))
+        return;
     if (view.root.devices.isMovingDevice(details) || view.root.browser.acceptsDeviceDrop(details)) {
         view.canvas.previewDeviceDrop(details.localPosition.y, true);
         return;
@@ -6016,6 +6020,8 @@ void TrackHeaderList::itemDragMove(const SourceDetails &details) {
 void TrackHeaderList::itemDragExit(const SourceDetails &) { view.canvas.clearDropPreview(); }
 void TrackHeaderList::itemDropped(const SourceDetails &details) {
     view.canvas.clearDropPreview();
+    if (view.root.browser.dropProject(details.description))
+        return;
     if (view.root.devices.isMovingDevice(details)) {
         view.dropMovedDevice(details);
         return;
@@ -12496,6 +12502,8 @@ bool ArrangementCanvas::isInterestedInFileDrag(const juce::StringArray &files) {
     return isMediaFileDrag(files);
 }
 bool ArrangementCanvas::isInterestedInDragSource(const SourceDetails &details) {
+    if (BrowserPanel::projectDrag(details.description))
+        return true;
     return view.root.devices.isMovingDevice(details) ||
            !BrowserPanel::droppedFiles(details.description).isEmpty() ||
            view.root.browser.acceptsDeviceDrop(details);
@@ -12586,6 +12594,8 @@ void ArrangementCanvas::clearDropPreview() { setDropPreview({}); }
 void ArrangementCanvas::fileDragExit(const juce::StringArray &) { clearDropPreview(); }
 void ArrangementCanvas::itemDragEnter(const SourceDetails &details) { itemDragMove(details); }
 void ArrangementCanvas::itemDragMove(const SourceDetails &details) {
+    if (BrowserPanel::projectDrag(details.description))
+        return;
     const bool moving = view.root.devices.isMovingDevice(details);
     if (moving || view.root.browser.acceptsDeviceDrop(details)) {
         previewDeviceDrop(details.localPosition.y, moving);
@@ -12602,6 +12612,8 @@ void ArrangementView::dropMovedDevice(const juce::DragAndDropTarget::SourceDetai
 }
 void ArrangementCanvas::itemDropped(const SourceDetails &details) {
     clearDropPreview();
+    if (view.root.browser.dropProject(details.description))
+        return;
     if (details.description.toString() == DevicePanelView::kDeviceMoveDrag) {
         view.dropMovedDevice(details);
         return;

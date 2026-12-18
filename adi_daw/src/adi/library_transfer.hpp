@@ -8,12 +8,13 @@
 namespace adi::library {
 // An owned snapshot. No database handle or borrowed row crosses to a file worker.
 struct Item {
-    Payload contents;
+    std::vector<Payload> tracks;
     std::optional<std::int64_t> clip;
     std::filesystem::path folder;
     std::map<std::int64_t, Payload> media, plugins;
     std::map<std::string, std::vector<std::byte>> states;
 };
+// Track zero captures all ordinary top-level tracks, including each group as a unit.
 Item capture(Store &, std::int64_t track, std::optional<std::int64_t> clip);
 
 struct Transfer {

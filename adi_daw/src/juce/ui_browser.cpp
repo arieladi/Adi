@@ -86,6 +86,8 @@ bool presetNameLess(const preset::Entry &a, const preset::Entry &b) {
     return order != 0 ? order < 0 : a.path < b.path;
 }
 juce::String rowName(const BrowserPanel::Row &row) {
+    if (row.sourceTrack)
+        return row.trackName;
     if (row.folder)
         return juce::String::fromUTF8(row.folder->name.c_str());
     if (row.device)
@@ -637,6 +639,7 @@ struct BrowserPanel::LibraryJob {
     std::int64_t track = 0, tick = 0;
     std::optional<std::int64_t> clip;
     std::future<std::optional<library::Item>> work;
+    std::future<TrackTree> tracks;
 };
 bool BrowserPanel::saveLibraryItemAt(juce::Point<int> point, std::int64_t track,
                                      std::optional<std::int64_t> clip) {
@@ -771,7 +774,115 @@ bool BrowserPanel::dropLibraryFile(const juce::StringArray &files, std::int64_t 
     }
     return true;
 }
+// SC-403, manual 5.4.3. Inspect a project only when it is unfolded. Read its actual
+// contents on drop, using a separate read-only store and no second audio engine.
+void BrowserPanel::openBrowserProject(std::filesystem::path path, std::optional<std::int64_t> sourceTrack) {
+    if (libraryJob_) {
+        root_.say("Finish the current Browser transfer first.");
+        return;
+    }
+    try {
+        auto job = std::make_shared<LibraryJob>();
+        job->path = path;
+        auto open = [path = std::move(path)] {
+            StoreError error{};
+            auto source = Store::open(path, error, true);
+            if (!source)
+                throw std::runtime_error(toString(error));
+            return source;
+        };
+        if (sourceTrack) {
+            job->work = std::async(std::launch::async, [open, id = *sourceTrack]() -> std::optional<library::Item> {
+                auto source = open();
+                return library::capture(*source, id, std::nullopt);
+            });
+        } else {
+            job->tracks = std::async(std::launch::async, [open] {
+                auto source = open();
+                TrackTree tracks;
+                SQLite::Statement read(source->db(), "SELECT id,coalesce(parent_id,0),name FROM tracks "
+                    "WHERE kind NOT IN ('master','return') ORDER BY index_in_parent,id");
+                while (read.executeStep())
+                    tracks[read.getColumn(1).getInt64()].emplace_back(
+                        read.getColumn(0).getInt64(), juce::String::fromUTF8(read.getColumn(2).getString().c_str()));
+                return tracks;
+            });
+        }
+        libraryJob_ = std::move(job);
+    } catch (const std::exception &e) {
+        root_.say(e.what());
+    }
+}
+bool BrowserPanel::projectDrag(const juce::var &description) {
+    const auto *fields = description.getArray();
+    return fields && fields->size() == 3 && (*fields)[0].toString() == "adi-project" &&
+           (*fields)[1].isString() && (*fields)[2].isInt64();
+}
+bool BrowserPanel::dropProject(const juce::var &description) {
+    if (!projectDrag(description))
+        return false;
+    const auto &fields = *description.getArray();
+    openBrowserProject(media::pathFromUtf8(fields[1].toString().toStdString()), static_cast<juce::int64>(fields[2]));
+    return true;
+}
+void BrowserPanel::expandProjects() {
+    if (hotSwap_)
+        return;
+    // Insert the tracks after the files have been sorted. A group's children
+    // stay in song order even when the folder is sorted by file size or date.
+    for (std::size_t i = rows_.size(); i-- > 0;) {
+        auto &entry = rows_[i];
+        const auto *file = entry.file;
+        if (!file || file->kind != LibraryFile::Kind::Project || isLibraryClip(*file))
+            continue;
+        entry.project = true;
+        const auto found = unfolded_.find(file->path);
+        if (found == unfolded_.end())
+            continue;
+        entry.folderOpen = true;
+        const auto &tree = found->second;
+        std::vector<Row> children;
+        const auto append = [&](auto &self, std::int64_t parent, int depth) -> void {
+            const auto group = tree.find(parent);
+            if (group == tree.end())
+                return;
+            for (const auto &[id, name] : group->second) {
+                if (id <= 0)
+                    continue;
+                Row child{file, nullptr, {}, nullptr, depth};
+                child.sourceTrack = id;
+                child.trackName = name;
+                if (tree.contains(id)) {
+                    child.group = "track:" + std::to_string(id) + ":" + media::pathUtf8(file->path);
+                    child.folderOpen = openGroups_.contains(child.group);
+                }
+                children.push_back(child);
+                if (child.folderOpen)
+                    self(self, id, depth + 1);
+            }
+        };
+        append(append, 0, entry.depth + 1);
+        rows_.insert(rows_.begin() + static_cast<std::ptrdiff_t>(i + 1), children.begin(), children.end());
+    }
+}
 void BrowserPanel::pollLibraryTransfer() {
+    if (libraryJob_ && libraryJob_->tracks.valid()) {
+        if (libraryJob_->tracks.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            return;
+        auto job = std::move(libraryJob_);
+        try {
+            auto tracks = job->tracks.get();
+            if (tracks.empty())
+                root_.say("This project contains no tracks to import.");
+            else {
+                unfolded_[job->path] = std::move(tracks);
+                refill(list.getLastRowSelected());
+            }
+        } catch (const std::exception &e) {
+            root_.say(e.what());
+        }
+        return;
+    }
     if (!libraryJob_ || !libraryJob_->work.valid() ||
         libraryJob_->work.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
         return;
@@ -793,7 +904,16 @@ bool AdiRootComponent::placeLibraryItem(const library::Item &item, std::int64_t 
         if (!edited(submitter_.commitPrepared(std::move(transfer), library::commit)))
             return false;
         arrangement.revealTrack = placed;
-        selectClip(clip);
+        if (clip)
+            selectClip(clip);
+        else {
+            auto &selection = arrangement.geometry.selection;
+            selection.track = placed;
+            selection.toTrack = 0;
+            selection.picked.clear();
+            selection.clearMaterial();
+            publishSelection();
+        }
         return true;
     } catch (const std::exception &e) {
         return fail(e.what());
@@ -1094,6 +1214,7 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
     }
     refillRows();
     sortRows();
+    expandProjects();
     noteEmptySearch();
     if (previous) {
         juce::SparseSet<int> selected;
@@ -1501,6 +1622,8 @@ juce::Rectangle<int> BrowserPanel::columnHeaderArea(Column column) const {
 }
 juce::String BrowserPanel::columnText(const Row &row, Column column) const {
     const auto *file = row.file;
+    if (row.sourceTrack)
+        return column == Column::Name ? row.trackName : column == Column::Kind ? "Track" : juce::String{};
     switch (column) {
     case Column::Name: {
         if (!file)
@@ -1570,6 +1693,8 @@ int BrowserPanel::getNumRows() { return static_cast<int>(rows_.size()); }
 juce::String BrowserPanel::getNameForRow(int row) {
     if (row >= 0 && row < getNumRows()) {
         const auto &item = rows_[static_cast<std::size_t>(row)];
+        if (item.sourceTrack || item.project)
+            return rowName(item);
         if (item.folds())
             return rowName(item) + (item.folderOpen ? ", expanded" : ", collapsed");
         if (item.file != nullptr)
@@ -1624,7 +1749,7 @@ void BrowserPanel::paintListBoxItem(int row, juce::Graphics &g, int rowWidth, in
         g.setColour(look::text);
         g.fillPath(chevron);
         g.setFont(look::font(look::fontHeading));
-        g.drawText(rowName(r), 24 + in, 0, width - 28 - in, height, juce::Justification::centredLeft, true);
+        g.drawText(columnText(r, Column::Name), 24 + in, 0, width - 28 - in, height, juce::Justification::centredLeft, true);
         return;
     }
     if (r.savedPreset != nullptr) {
@@ -1683,6 +1808,9 @@ juce::var BrowserPanel::getDragSourceDescription(const juce::SparseSet<int> &row
     for (int i = 0; i < rows.size(); ++i)
         if (const int r = rows[i]; r >= 0 && r < static_cast<int>(rows_.size())) {
             const auto &row = rows_[static_cast<std::size_t>(r)];
+            if (rows.size() == 1 && (row.project || row.sourceTrack))
+                return juce::var(juce::Array<juce::var>{"adi-project", nativeFilePath(row.file->path),
+                                                       static_cast<juce::int64>(row.sourceTrack)});
             if (row.savedPreset != nullptr)
                 return {};
             // Carry the catalogue identity. A scan may replace the rows while the drag is running.
@@ -1831,8 +1959,12 @@ bool BrowserPanel::load(int row) {
     const auto &entry = rows_[static_cast<std::size_t>(row)];
     if (hotSwap_)
         return loadHotSwap(entry);
-    if (entry.folds())
+    if (entry.folds() && !entry.project)
         return toggleFolder(row);
+    if (entry.sourceTrack) {
+        openBrowserProject(entry.file->path, entry.sourceTrack);
+        return true;
+    }
     if (const auto *saved = entry.savedPreset) {
         if (!loadDevicePreset) {
             root_.say("Loading a device preset needs the application.");
@@ -1902,6 +2034,15 @@ bool BrowserPanel::load(int row) {
 }
 bool BrowserPanel::toggleFolder(int row) {
     const auto &entry = rows_[static_cast<std::size_t>(row)];
+    if (entry.project) {
+        if (entry.folderOpen) {
+            unfolded_.erase(entry.file->path);
+            refill(row);
+        } else {
+            openBrowserProject(entry.file->path, std::nullopt);
+        }
+        return true;
+    }
     if (!entry.group.empty()) {
         if (entry.folderOpen)
             openGroups_.erase(entry.group);
