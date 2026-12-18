@@ -256,10 +256,10 @@ double pastedValue(double value,const Payload& source,const Payload& destination
 
 bool placeLane(Store& store,RowEdits& rows,clip_edit::CopyIds& ids,const TimeMap& time,
                const Payload& staged,const Payload& lane,const Payload* source,clip_edit::TimePoint first,
-               clip_edit::TimePoint last,double rate,bool crossParameter=false) {
+               clip_edit::TimePoint last,double rate,bool crossParameter=false,bool deleteRange=false) {
     const auto base=static_cast<int>(detail::signedInteger(lane.at("time_base")));
     const auto begin=nativePosition(first,base,time),end=nativePosition(last,base,time);
-    if(begin>=end || sampleAt(time,base,begin,rate)==sampleAt(time,base,end,rate))return false;
+    if(begin>=end || (!deleteRange && sampleAt(time,base,begin,rate)==sampleAt(time,base,end,rate)))return false;
     const auto laneId=detail::signedInteger(lane.at("id"));
     std::vector<automation::NativeSpliceKnot> incoming;
     if(source) {
@@ -290,6 +290,10 @@ bool placeLane(Store& store,RowEdits& rows,clip_edit::CopyIds& ids,const TimeMap
         }
     } else {
         if(!hasGlobalEnvelope(store.db(),staged,laneId))return false;
+        if(deleteRange) {
+            automation::stageEnvelopeDelete(store,rows,ids,time,laneId,begin,end,rate);
+            return true;
+        }
         AutomationPoint guard{};guard.value=lane.at("default_value");guard.time=begin;
         incoming.push_back({guard,{}});
         guard.time=end;incoming.push_back({guard,{}});
@@ -423,7 +427,7 @@ clip_edit::PreparedEdit prepareLaneRange(Store& store,std::span<const automation
             auto lane=rangeLane(db,targets[i]);
             if(!lane && !copy)continue;
             const auto* source=copy?&copy->envelopes[i]:nullptr;
-            if(lane)placeLane(store,rows,ids,time,Payload::array(),*lane,source,{0,begin},{0,end},rate,copy!=nullptr);
+            if(lane)placeLane(store,rows,ids,time,Payload::array(),*lane,source,{0,begin},{0,end},rate,copy!=nullptr,!copy);
             else {
                 const auto id=ids.next("automation_lanes");
                 lane=newRangeLane(db,targets[i],id);
@@ -779,7 +783,7 @@ Payload copyAutomationMaterial(Store& store,const TimeMap& time,std::int64_t tra
 
 void placeAutomationMaterial(Store& store,RowEdits& rows,clip_edit::CopyIds& ids,const TimeMap& time,
                              std::int64_t track,clip_edit::TimePoint first,clip_edit::TimePoint last,
-                             const Payload& copied,double rate) {
+                             const Payload& copied,double rate,bool deleteRange) {
     const auto owners=trackOwners(store.db(),track);
     const auto staged=rows.changes();
     for(const auto& owner:owners) {
@@ -808,7 +812,7 @@ void placeAutomationMaterial(Store& store,RowEdits& rows,clip_edit::CopyIds& ids
             const auto source=std::find_if(matching.begin(),matching.end(),[&](const auto* envelope) {
                 return sameControl(lane,envelope->at("lane"));
             });
-            placeLane(store,rows,ids,time,staged,lane,source==matching.end()?nullptr:*source,first,last,rate);
+            placeLane(store,rows,ids,time,staged,lane,source==matching.end()?nullptr:*source,first,last,rate,false,deleteRange);
         }
         for(const auto* envelope:matching) {
             auto lane=envelope->at("lane");

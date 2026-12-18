@@ -143,6 +143,7 @@ struct SpliceWork {
     bool knot = false;
     // The native time the envelope ends at: no knot after it is kept (SC-552).
     std::optional<std::int64_t> endsAt;
+    bool deleteRange = false;
 };
 } // namespace
 
@@ -241,13 +242,35 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
     const SpliceBounds bounds{splicePosition(time, base, begin, rate),
                               splicePosition(time, base, end, rate)};
     const auto playedFloor = laneFloor(*lane);
-    auto splice = work.knot ? planEnvelopeKnot(original.knots, bounds.begin, budget, playedFloor)
+    SplicePlan splice;
+    if (work.deleteRange) {
+        // SC-545: unlike a paste of empty material, Delete writes no default or edge guards.
+        for (std::size_t i = 0; i < original.knots.size(); ++i) {
+            const auto &knot = original.knots[i];
+            if (knot.point.time >= begin && knot.point.time < end)
+                continue;
+            const SpliceOrigin origin{SplicePart::Original, i};
+            splice.knots.push_back({knot, origin, origin});
+            if (knot.point.time < begin && i + 1 < original.knots.size() &&
+                original.knots[i + 1].point.time >= begin && original.knots[i + 1].point.time < end) {
+                auto &left = splice.knots.back();
+                left.knot.point.curve = static_cast<std::uint8_t>(engine::CurveShape::Linear);
+                left.knot.point.tension = 0;
+                left.knot.slice.reset();
+                left.rangeOrigin.reset();
+            }
+        }
+        if (splice.knots.size() == original.knots.size())
+            return;
+        splice.ok = true;
+    } else
+        splice = work.knot ? planEnvelopeKnot(original.knots, bounds.begin, budget, playedFloor)
         : simplification
         ? planEnvelopeSimplification(original.knots, bounds, *simplification, budget, playedFloor)
         : planEnvelopeSplice(original.knots, lane->at("default_value"), bounds, incoming, budget,
                              playedFloor);
     require(splice.ok, splice.error.c_str());
-    if (splice.knots.empty())
+    if (!work.deleteRange && splice.knots.empty())
         return;
     if (work.endsAt) {
         // The moved tail has no following segment to guard. Keep both sides of an authored step.
@@ -333,6 +356,13 @@ void stageEnvelopeSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds
                          std::int64_t end, std::span<const NativeSpliceKnot> replacement,
                          double rate, OpTransactionInputs *guards, std::size_t budget) {
     stageSplice(store, edits, ids, time, laneId, begin, end, replacement, rate, guards, budget, {});
+}
+
+void stageEnvelopeDelete(Store &store, edit::RowEdits &edits, clip_edit::CopyIds &ids,
+                         const edit::TimeMap &time, std::int64_t laneId, std::int64_t begin,
+                         std::int64_t end, double rate) {
+    stageSplice(store, edits, ids, time, laneId, begin, end, {}, rate, nullptr, kSplicePointBudget,
+                {std::nullopt, false, std::nullopt, true});
 }
 
 static PreparedEnvelopeSplice prepareSplice(Store &store, std::int64_t laneId, std::int64_t begin,

@@ -327,7 +327,7 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
             }
             for(const auto& envelope:batch.envelopes)
                 edit::placeAutomationMaterial(store,rows,ids,time,envelope.track,envelope.begin,
-                                               envelope.end,envelope.envelopes,options.referenceRate);
+                                               envelope.end,envelope.envelopes,options.referenceRate,envelope.deleteRange);
         }
         const auto changes=rows.changes();std::string error;
         if(!changes.empty() && !edit::validateRows(context,{{"changes",changes}},error))throw std::runtime_error(error);

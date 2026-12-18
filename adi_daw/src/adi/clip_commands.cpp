@@ -1472,7 +1472,7 @@ PreparedEdit prepareDeleteRange(Store& store,const RangeSelection& selection,con
         for(const auto& lane:scope.targets) {
             batch.clear.push_back({lane,scope.bounds});
             if(options.policy.automationFollowsClips)
-                batch.envelopes.push_back({lane.track,selection.begin,selection.end,Payload::array()});
+                batch.envelopes.push_back({lane.track,selection.begin,selection.end,Payload::array(),true});
         }
         result=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),options,ids,"Delete Material");
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}

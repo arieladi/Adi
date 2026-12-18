@@ -27,6 +27,9 @@ void stageEnvelopeSplice(Store &, edit::RowEdits &, clip_edit::CopyIds &, const 
                          std::span<const NativeSpliceKnot> replacement, double sampleRate,
                          OpTransactionInputs *guards = nullptr,
                          std::size_t pointBudget = kSplicePointBudget);
+/// Remove authored knots in the native half-open interval, leaving time in place (ADR-0283).
+void stageEnvelopeDelete(Store &, edit::RowEdits &, clip_edit::CopyIds &, const edit::TimeMap &,
+                         std::int64_t laneId, std::int64_t begin, std::int64_t end, double sampleRate);
 struct PreparedEnvelopeSplice {
     bool ok = false;
     std::string error;
