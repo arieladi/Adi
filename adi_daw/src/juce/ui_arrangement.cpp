@@ -1764,15 +1764,17 @@ void ArrangementView::mouseDown(const juce::MouseEvent &e) {
         elapsedTimeRulerMoved_ = false;
         return;
     }
-    // The window's rule for a control that cannot act yet: a click says what it waits for.
-    using B = TopButton;
-    // Live's locator controls (manual 6.4).
-    if (topButton(B::Set).expanded(1.f).contains(e.position)) {
-        root.setLocator();
-        return;
-    }
-    if (topButton(B::Previous).expanded(1.f).contains(e.position) || topButton(B::Next).expanded(1.f).contains(e.position)) {
-        root.jumpLocator(topButton(B::Next).expanded(1.f).contains(e.position));
+    // Live's locator controls (manual 6.4) act on mouse-down.
+    for (const auto which : {TopButton::Set, TopButton::Previous, TopButton::Next}) {
+        const auto box = topButton(which);
+        if (!box.expanded(1.f).contains(e.position))
+            continue;
+        pressedTopButton_ = which;
+        repaint(box.toNearestInt());
+        if (which == TopButton::Set)
+            root.setLocator();
+        else
+            root.jumpLocator(which == TopButton::Next);
         return;
     }
 }
@@ -1786,6 +1788,8 @@ void ArrangementView::mouseDrag(const juce::MouseEvent &e) {
     }
 }
 void ArrangementView::mouseUp(const juce::MouseEvent &) {
+    if (const auto held = std::exchange(pressedTopButton_, std::nullopt))
+        repaint(topButton(*held).toNearestInt());
     const bool flush = elapsedTimeRulerDragX_.has_value() && std::exchange(elapsedTimeRulerMoved_, false);
     elapsedTimeRulerDragX_.reset();
     if (flush)
@@ -1796,19 +1800,17 @@ void ArrangementView::paint(juce::Graphics &g) {
     // top sit on it.
     g.fillAll(look::band);
     // Under the bar over the headers: Live's locator buttons ("Set", previous, next).
-    // The shared button (language.png part B); none of these tracks the pointer, so each is at rest.
-    const auto set = topButton(TopButton::Set);
-    controls::button(g, set, controls::ButtonState::Rest, root.setLocatorDeletes() ? "Del" : "Set", look::fontLabel);
-    for (int i = 0; i < 2; ++i) {
-        const auto c = topButton(i == 0 ? TopButton::Previous : TopButton::Next);
-        // Live's round locator buttons, in the shared button's colours at rest.
-        g.setColour(look::buttonRest);
-        g.fillEllipse(c);
-        g.setColour(look::buttonEdge);
-        g.drawEllipse(c.reduced(look::hairline / 2), look::hairline);
+    const auto buttonState = [this](TopButton which) {
+        return pressedTopButton_ == which ? controls::ButtonState::Pressed : controls::ButtonState::Rest;
+    };
+    controls::button(g, topButton(TopButton::Set), buttonState(TopButton::Set),
+                     root.setLocatorDeletes() ? "Del" : "Set", look::fontLabel);
+    for (const auto which : {TopButton::Previous, TopButton::Next}) {
+        const auto c = topButton(which);
+        controls::roundButton(g, c, buttonState(which));
         // Live's arrows: back to the previous locator, on to the next.
-        const float dir = i == 0 ? -1.f : 1.f, cy = c.getCentreY(), cx = c.getCentreX();
-        g.setColour(i == 0 ? controls::labelColour(controls::ButtonState::Rest) : look::textDim);
+        const float dir = which == TopButton::Previous ? -1.f : 1.f, cy = c.getCentreY(), cx = c.getCentreX();
+        g.setColour(controls::labelColour(buttonState(which)));
         g.drawLine(cx - 3.f * dir, cy, cx + 3.f * dir, cy, 1.5f);
         g.drawLine(cx + 3.f * dir, cy, cx, cy - 3.f, 1.5f);
         g.drawLine(cx + 3.f * dir, cy, cx, cy + 3.f, 1.5f);
@@ -3970,6 +3972,9 @@ bool ArrangementView::deleteTakeHeader() {
     changed();
     return true;
 }
+namespace {
+juce::String automationChooserLabel(const AutomationTarget &target, bool device);
+}
 juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
     auto &commands = root.commands();
     commands.activate(root);
@@ -4079,7 +4084,7 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
             const auto key = t.ownerKind == "device" ? t.device + "#" + std::to_string(t.ownerId) : std::string("Mixer");
             if (!byDevice.count(key))
                 order.push_back(key);
-            auto label = juce::String::fromUTF8(t.paramName.c_str());
+            auto label = automationChooserLabel(t, false);
             if (t.lastTouched) label += " (last touched)";
             byDevice[key].addItem(label, true, t == shown,
                                   [safe = SafePointer<ArrangementView>(this), track, t,
@@ -4980,6 +4985,8 @@ juce::String automationChooserLabel(const AutomationTarget &target, bool device)
             return "Track Volume";
         if (target.paramRef == "pan")
             return "Track Panning";
+        if (target.paramRef == "mute")
+            return "Speaker On";
     }
     return juce::String::fromUTF8(target.paramName.c_str());
 }
@@ -5382,7 +5389,9 @@ juce::PopupMenu TrackHeaderList::automationChooserMenu(std::int64_t track, bool 
     if (!device && !overlay)
         return menu;
     const auto shown = view.root.automationTarget(track);
-    const auto choices = view.root.automationChoices(track);
+    // Live lists the devices in chain order before Mixer.
+    auto choices = view.root.automationChoices(track);
+    std::stable_partition(choices.begin(), choices.end(), [](const auto &t) { return t.ownerKind == "device"; });
     const juce::Component::SafePointer<TrackHeaderList> safe(this);
     if (device)
         menu.addItem("None", true, !overlay, [safe, track] {
@@ -5403,6 +5412,8 @@ juce::PopupMenu TrackHeaderList::automationChooserMenu(std::int64_t track, bool 
                 return inDevice(parameter) && hasAutomationPoints(*current, parameter);
             })
             : hasAutomationPoints(*current, target);
+        if (showAutomatedOnly_ && !authored)
+            continue;
         if (authored) {
             auto dot = std::make_unique<juce::DrawablePath>();
             juce::Path circle;
@@ -5412,10 +5423,24 @@ juce::PopupMenu TrackHeaderList::automationChooserMenu(std::int64_t track, bool 
             item.image = std::move(dot);
         }
         auto choice = target;
+        // A device opens on its first parameter the list shows, and Mixer on Track Volume (SC-547, SC-553).
+        const auto opening = [&](auto &&usable) {
+            const auto volume = std::find_if(choices.begin(), choices.end(), [&](const auto &candidate) {
+                return candidate.ownerKind == "track" && candidate.paramRef == "volume" && usable(candidate);
+            });
+            return volume != choices.end() ? volume : std::find_if(choices.begin(), choices.end(), usable);
+        };
+        const auto listed = [&](const auto &candidate) {
+            return inDevice(candidate) && (!showAutomatedOnly_ || hasAutomationPoints(*current, candidate));
+        };
+        if (device) {
+            if (const auto first = opening(listed); first != choices.end())
+                choice = *first;
+        }
         if (device && !overlay && view.root.automationLanesExpanded(track)) {
             const auto &pinned = view.root.additionalAutomationLanes(track);
-            const auto available = std::find_if(choices.begin(), choices.end(), [&](const auto &candidate) {
-                return inDevice(candidate) && std::none_of(pinned.begin(), pinned.end(), [&](const auto &lane) {
+            const auto available = opening([&](const auto &candidate) {
+                return listed(candidate) && std::none_of(pinned.begin(), pinned.end(), [&](const auto &lane) {
                     return lane.target == candidate;
                 });
             });
@@ -5433,6 +5458,11 @@ juce::PopupMenu TrackHeaderList::automationChooserMenu(std::int64_t track, bool 
         };
         menu.addItem(std::move(item));
     }
+    if (device)
+        menu.addItem("Show Automated Parameters Only", true, showAutomatedOnly_, [safe] {
+            if (safe)
+                safe->showAutomatedOnly_ = !safe->showAutomatedOnly_;
+        });
     return menu;
 }
 juce::PopupMenu TrackHeaderList::quantizeMenu(std::int64_t track, bool record) {
@@ -5992,7 +6022,7 @@ void TrackHeaderList::itemDropped(const SourceDetails &details) {
     filesDropped(BrowserPanel::droppedFiles(details.description), details.localPosition.x, details.localPosition.y);
 }
 bool TrackHeaderList::isInterestedInFileDrag(const juce::StringArray &files) {
-    return !files.isEmpty();
+    return isMediaFileDrag(files);
 }
 void TrackHeaderList::fileDragMove(const juce::StringArray &files, int, int y) {
     view.canvas.previewSampleDrop(y, view.geometry.selection.insert, files.size(), true);
@@ -6680,9 +6710,21 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
     for (const auto &body : laneBodies()) {
         const auto &target = body.target;
         const bool active = editingLane && editingLane->first == body.track->id && editingLane->second == target;
-        const auto envelopeColour = active ? look::record : look::automationInactive;
         const auto range = automationRange(target);
         const auto env = envelopeOf(*current, target);
+        // An overridden lane (moved by hand) is drawn dashed and grey until re-enabled, as Live draws it.
+        const bool overridden = env.lane != nullptr && env.lane->overridden;
+        const auto envelopeColour = overridden ? look::textDim : active ? look::record : look::automationInactive;
+        const auto strokeEnvelope = [&](const juce::Path &path) {
+            if (!overridden) {
+                g.strokePath(path, automationLineStroke());
+                return;
+            }
+            const float dash[] = {4.f, 3.f};
+            juce::Path dashes;
+            automationLineStroke().createDashedStroke(dashes, path, dash, 2);
+            g.fillPath(dashes);
+        };
         const AutomationCurveProjection projection{geo, range, body.top, body.scaleBottom,
             automationFloor(target)};
         const auto curvePreview = automationCurvePreview(body, env);
@@ -6751,7 +6793,7 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
                 g.drawLine(0, y, right, y, kAutomationLineWidth);
                 return;
             }
-            g.strokePath(projection.path(points, 0, right), automationLineStroke());
+            strokeEnvelope(projection.path(points, 0, right));
             if (chosenSegment_ && active && env.lane && env.data &&
                 chosenSegment_->left.lane == env.lane->id && chosenSegment_->left.data == env.data->id) {
                 for (std::size_t i = 1; i < points.size(); ++i) {
@@ -6786,7 +6828,7 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
             }
             // The draft is part of this lane's envelope: pale when the lane is not the one being edited.
             g.setColour(envelopeColour);
-            g.strokePath(projection.path(draft, left, std::max(rightEdge, left + 1.f)), automationLineStroke());
+            strokeEnvelope(projection.path(draft, left, std::max(rightEdge, left + 1.f)));
         };
         if (dragLane && drag->spliceBounds && drag->valueDelta != 0) {
             std::vector<AutomationMark> draft;
@@ -7341,6 +7383,7 @@ constexpr float kAutomationTransformMinSize = 24.f;
 constexpr float kAutomationTransformHandleSize = 7.f;
 constexpr float kAutomationTransformHandleHit = 6.f;
 constexpr float kAutomationTransformFineScale = .1f;
+constexpr double kAutomationFineValueScale = 1. / 25.; // SC-551: Live's measured Shift drag
 constexpr double kAutomationTransformMinSpanningValue = .01;
 } // namespace
 
@@ -7496,7 +7539,10 @@ void ArrangementCanvas::finishAutomationTransform(const juce::MouseEvent &e) {
         drag.bounds.begin != bounds->begin || drag.bounds.end != bounds->end)
         return;
 
-    edit::AutomationTransform transform{bounds->begin, bounds->end, drag.begin, drag.end, std::nullopt};
+    // SC-552: Shift on a side handle pushes the automation after the selection instead of cutting it, as Live.
+    const bool pushLater = e.mods.isShiftDown() && (drag.handle == AutomationTransformHandle::Left ||
+                                                    drag.handle == AutomationTransformHandle::Right);
+    edit::AutomationTransform transform{bounds->begin, bounds->end, drag.begin, drag.end, std::nullopt, pushLater};
     if (drag.values != std::array<double, 4>{0.0, 1.0, 0.0, 1.0}) {
         const auto range = automationRange(bounds->target.second);
         // The handles move by the lane's own height; a fader's lane is drawn on the fader's scale (SC-513),
@@ -7975,10 +8021,10 @@ void ArrangementCanvas::updateAutomationDrag(const juce::MouseEvent &e) {
             updateOverwrittenAutomationPoints(drag, *current);
         }
     }
-    // Use the same fine resolution as Draw Mode. Integrating pointer steps
+    // Shift moves values finely, as measured in Live. Integrating pointer steps
     // keeps the value steady when Shift is pressed or released mid-drag.
     const auto vertical = -static_cast<double>(step.y) / std::max(1.f, drag.height);
-    drag.valueDelta = std::clamp(drag.valueDelta + vertical * (e.mods.isShiftDown() ? .1 : 1.),
+    drag.valueDelta = std::clamp(drag.valueDelta + vertical * (e.mods.isShiftDown() ? kAutomationFineValueScale : 1.),
                                  minimumValue, maximumValue);
     if (!drag.movesSelection && !drag.verticalOnly) {
         const auto &lane = drag.lanes.front();
@@ -12424,7 +12470,7 @@ bool isMidiFileDrop(const juce::String &path) {
 } // namespace
 bool ArrangementCanvas::isInterestedInFileDrag(const juce::StringArray &files) {
     // One file or several, as Live takes them; what each holds is read on the drop.
-    return !files.isEmpty();
+    return isMediaFileDrag(files);
 }
 bool ArrangementCanvas::isInterestedInDragSource(const SourceDetails &details) {
     return view.root.devices.isMovingDevice(details) ||

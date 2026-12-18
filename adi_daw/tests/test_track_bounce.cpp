@@ -9,6 +9,7 @@
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -56,7 +57,7 @@ struct Project {
     test::TempDirectory directory{"track_bounce", "project"};
     fs::path projectDirectory;
     std::unique_ptr<Store> store;
-    Project()
+    explicit Project(std::vector<float> data = {})
         : projectDirectory(directory.path() /
                            media::pathFromUtf8("Set-\xE6\x9B\xB2-\xD7\xA9\xD7\x99\xD7\xA8")) {
         fs::create_directory(projectDirectory);
@@ -76,12 +77,14 @@ struct Project {
             "VALUES(1,21);INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) "
             "VALUES(1,1,0,1,'Multiply');");
         const auto path = projectDirectory / "input.wav";
-        std::vector<float> data(2048);
-        for (std::size_t i = 0; i < data.size(); ++i)
-            data[i] = static_cast<float>(static_cast<int>(i % 37) - 18) / 64;
+        if (data.empty()) {
+            data.resize(2048);
+            for (std::size_t i = 0; i < data.size(); ++i)
+                data[i] = static_cast<float>(static_cast<int>(i % 37) - 18) / 64;
+        }
         {
             audio::WavWriter writer(path, 48000, 2, audio::WavFormat::Float32);
-            writer.write(data.data(), 1024);
+            writer.write(data.data(), static_cast<std::uint32_t>(data.size() / 2));
             writer.close();
         }
         clip_edit::ImportOptions options;
@@ -136,6 +139,74 @@ std::vector<float> hear(Project &p, const std::string &name, engine::Precision p
     check(reader.frames() == frames && reader.read(data.data(), frames) == frames,
           "audition reads exact bounced range");
     return data;
+}
+void selectionBounce() {
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    auto insert = [&](std::int64_t track, std::int64_t clipId, std::int64_t start) {
+        clip_edit::ImportOptions options;
+        options.source = p.projectDirectory / "input.wav";
+        options.track = track;
+        options.clipId = clipId;
+        options.mediaId = clipId + 100;
+        options.at = {1,start};
+        auto imported = clip_edit::prepareImportAudio(store, options, 48000);
+        if (!clip_edit::commitMaterial(store, imported).ok) throw std::runtime_error("selection bounce fixture");
+    };
+    insert(21,9,32000000);
+    insert(21,10,64000000);
+    insert(22,11,0);
+    db.exec("UPDATE clips SET muted=1 WHERE id=9; UPDATE clips SET name='Last' WHERE id=10;"
+            "UPDATE tracks SET muted=1 WHERE id=21");
+    const auto prepare = [&](const clip_edit::RangeSelection &range, std::vector<std::int64_t> picked = {}) {
+        auto options = p.options();
+        return clip_edit::prepareBounceSelection(store,options,range,picked,loader());
+    };
+    const auto before = digestProject(store).text;
+    auto bounced = prepare({{21,22},{1,4000000},{1,74000000}});
+    const auto committed = clip_edit::commitTrackBounce(store,bounced,7);
+    check(committed.ok, bounced.ready() || bounced.error().empty() ? "SC-532: commit a partial two-track bounce"
+                                                                   : bounced.error().c_str());
+    if (!committed.ok) std::printf("selection bounce: %s\n",committed.error.c_str());
+    if (committed.ok) {
+        check(db.execAndGet("SELECT group_concat(name,'|') FROM (SELECT name FROM tracks WHERE parent_id=10 "
+                            "ORDER BY index_in_parent)").getString()=="Source|Source (Bounce)|Sibling|Sibling (Bounce)",
+              "SC-532: each new track is directly under its source");
+        check(db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND muted=1").getInt()==3 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND muted=0").getInt()==2 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22 AND muted=0").getInt()==1,
+              "SC-532: mute only the covered pieces and keep both outside tails");
+        check(db.execAndGet("SELECT count(*) FROM clips JOIN tracks ON tracks.id=track_id WHERE tracks.name='Source (Bounce)' "
+                            "AND tracks.muted=1 AND clips.muted=0").getInt()==2 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE name='Last' AND pos_ns=64000000 AND length_ns=10000000 "
+                            "AND muted=0").getInt()==1,
+              "SC-532: keep source names and gaps, skip disabled clips, copy the disabled mixer switch");
+        SQLite::Statement file(db, "SELECT rel_path,count(*) FROM media_files JOIN audio_clips ON media_id=media_files.id "
+                                   "JOIN clips ON clip_id=clips.id JOIN tracks ON track_id=tracks.id "
+                                   "WHERE tracks.name='Source (Bounce)' GROUP BY media_id");
+        if (!file.executeStep()) throw std::runtime_error("missing bounced file");
+        audio::WavReader wav(p.projectDirectory / media::pathFromUtf8(file.getColumn(0).getString()));
+        std::vector<float> pcm(3360*2);
+        check(file.getColumn(1).getInt()==2 && wav.frames()==3360 && wav.read(pcm.data(),3360)==3360 &&
+              std::abs(pcm[0] - static_cast<float>(384%37-18)/256.f)<.00001f && pcm[3200]==0.f,
+              "SC-532: both clips share one wet, pre-mixer file with sound and the disabled middle silent");
+        file.reset();
+        check(History(store).undo().ok && digestProject(store).text==before,"SC-532: one Undo restores all sources");
+    }
+    auto disabled = prepare({{21},{1,32000000},{1,53000000}},{9});
+    check(!disabled.ready(), "SC-532: disabled clips alone do not bounce");
+    auto picked = prepare({{21},{1,0},{1,85333333}},{7,9,10});
+    check(clip_edit::commitTrackBounce(store,picked,7).ok &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE track_id NOT IN (21,22)").getInt()==2,
+          "SC-532: picked clips leave the switched-off clip out");
+    if (digestProject(store).text!=before && !History(store).undo().ok) throw std::runtime_error("undo picked");
+    db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(51,'midi','1-MIDI',5);"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(52,51,'midi',0,100000)");
+    const auto initial = digestProject(store).text;
+    auto rejected = prepare({{21,51},{1,0},{1,85333333}});
+    check(!rejected.ready() && rejected.error()=="Track \"1-MIDI\" cannot be bounced because it has no audio output." &&
+          digestProject(store).text==initial, "SC-532: a MIDI track with no instrument blocks the whole bounce");
 }
 void command() {
     for (const auto precision :
@@ -243,27 +314,54 @@ void wetCopy() {
     check(History(store).undo().ok && digestProject(store).text == state,
           "one Undo restores the original clips, strip and routes");
 }
-void frozenWetCopy() {
+void groupSelectionBounce() {
     Project p;
     auto &store = *p.store;
+    auto &db = store.db();
+    db.exec("DELETE FROM routing WHERE id=80");
+    const auto state = digestProject(store).text;
+    auto job = p.options().job;
+    job.beginSample = 192;
+    job.endSample = 672;
+    const auto before = hear(p, "group-before", engine::Precision::Float32, &job);
+    auto bounced = clip_edit::prepareBounceSelection(store, p.options(), {{10}, {1, 4000000}, {1, 14000000}}, {}, loader());
+    check(bounced.ready(), bounced.error().empty() ? "SC-532: render child material through its group" : bounced.error().c_str());
+    if (!bounced.ready()) return;
+    const auto result = clip_edit::commitTrackBounce(store, bounced, 7);
+    check(result.ok, result.error.empty() ? "SC-532: commit group bounce" : result.error.c_str());
+    if (!result.ok) return;
+    check(db.execAndGet("SELECT count(*) FROM clips c JOIN tracks t ON c.track_id=t.id "
+                        "WHERE t.parent_id IS NULL AND c.pos_ns=4000000 AND c.length_ns=10000000").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND muted=0").getInt() == 2 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND muted=1 AND pos_ns=4000000").getInt() == 1,
+          "SC-532: one group clip and only the covered source interval switched off");
+    const auto after = hear(p, "group-after", engine::Precision::Float32, &job);
+    check(before == after && std::any_of(before.begin(), before.end(), [](float value) { return value != 0; }),
+          "SC-532: the group bounce preserves the audible post-mixer signal");
+    check(History(store).undo().ok && digestProject(store).text == state, "one Undo restores the group selection");
+}
+void freezeSource(Project &p, std::int64_t track, std::int64_t endSample, bool wholeGroup = false) {
+    auto &store = *p.store;
     render::FreezeCaptureSpec spec;
-    spec.tracks = {21};
-    spec.endSample = 1200;
+    spec.tracks = {track};
+    spec.wholeGroups = wholeGroup;
+    spec.endSample = endSample;
     spec.session = p.options().job.session;
     spec.documentGeneration = 7;
     auto captured = render::captureFreezeAudio(store, spec, loader());
-    check(captured.ready(), captured.error().empty() ? "source freeze renders" : captured.error().c_str());
-    if (!captured.ready())
-        return;
+    if (!captured.ready()) throw std::runtime_error(captured.error());
     auto frozen = freeze::prepareFreeze(store, std::move(captured), 7, 90);
     const auto frozenCommit = freeze::commitFreeze(store, frozen, 7);
-    check(frozenCommit.ok, frozenCommit.error.empty() ? "source is frozen with a verified cache" : frozenCommit.error.c_str());
-    if (!frozenCommit.ok)
-        return;
+    if (!frozenCommit.ok) throw std::runtime_error(frozenCommit.error);
+}
+void frozenWetCopy() {
+    Project p;
+    auto &store = *p.store;
+    freezeSource(p, 21, 1200);
     auto options = p.options();
     options.copyMixerSettings = true;
     options.job.beginSample = 0;
-    options.job.endSample = spec.endSample;
+    options.job.endSample = 1200;
     const auto before = hear(p, "frozen-before", engine::Precision::Float32, &options.job);
     const auto state = digestProject(store).text;
     processed = 0;
@@ -279,6 +377,79 @@ void frozenWetCopy() {
     const auto after = hear(p, "frozen-after", engine::Precision::Float32, &options.job);
     check(before == after && !before.empty() && processed == 0, "new audio matches frozen playback without rerunning the frozen effect");
     check(History(store).undo().ok && digestProject(store).text == state, "one Undo restores the frozen source's hearing state");
+
+    auto selected = clip_edit::prepareBounceSelection(store, options, {{21}, {1, 0}, {1, 25000000}}, {}, loader());
+    check(selected.ready(), "SC-532: prepare a selection on a frozen track");
+    if (!selected.ready()) return;
+    const auto applied = clip_edit::commitTrackBounce(store, selected, 7);
+    check(applied.ok, applied.error.empty() ? "SC-532: commit the frozen selection" : applied.error.c_str());
+    if (!applied.ok) return;
+    check(store.db().execAndGet("SELECT muted FROM tracks WHERE id=21").getInt() == 1 &&
+              store.db().execAndGet("SELECT muted FROM clips WHERE id=7").getInt() == 0 && processed == 0,
+          "SC-532: silence the frozen track without editing its clips or rerunning its effect");
+    check(History(store).undo().ok && digestProject(store).text == state, "one Undo restores the frozen selection");
+}
+void frozenSelectionCoverage() {
+    Project p(std::vector<float>(2400, 0.25f)); // 25 ms stereo at 48 kHz
+    auto &store = *p.store;
+    freezeSource(p, 21, 1200);
+    const auto state = digestProject(store).text;
+    auto cut = clip_edit::prepareBounceSelection(store, p.options(), {{21}, {1, 4000000}, {1, 14000000}}, {}, loader());
+    check(!cut.ready() && cut.error().find("all active clips") != std::string::npos &&
+              digestProject(store).text == state,
+          "SC-532: refuse 4-14 ms without splitting or silencing the rest of a frozen 25 ms clip");
+
+    Project pair;
+    clip_edit::ImportOptions extra;
+    extra.source = pair.projectDirectory / "input.wav";
+    extra.track = 21;
+    extra.clipId = 9;
+    extra.mediaId = 10;
+    extra.at = {1, 32000000};
+    auto imported = clip_edit::prepareImportAudio(*pair.store, extra, 48000);
+    if (!clip_edit::commitMaterial(*pair.store, imported).ok) throw std::runtime_error("second frozen clip");
+    freezeSource(pair, 21, 2880);
+    const auto first = clip_edit::prepareBounceSelection(*pair.store, pair.options(), {{21}, {1, 0}, {1, 25000000}}, {}, loader());
+    const std::array<std::int64_t, 1> picked{7};
+    const auto one = clip_edit::prepareBounceSelection(*pair.store, pair.options(), {{21}, {1, 0}, {1, 60000000}}, picked, loader());
+    check(!first.ready() && !one.ready(), "SC-532: a frozen track cannot lose an outside or unpicked active clip");
+}
+void nestedFrozenGroupBounce() {
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    db.exec("DELETE FROM routing WHERE id=80;"
+            "INSERT INTO tracks(id,kind,name,parent_id,index_in_parent) VALUES(11,'group','Inner',10,2);"
+            "INSERT INTO mixer_strip(track_id) VALUES(11);"
+            "UPDATE tracks SET parent_id=11 WHERE id=21");
+    freezeSource(p, 11, 1200, true);
+    check(db.execAndGet("SELECT frozen FROM tracks WHERE id=21").getInt() == 0 &&
+              engine::SnapshotBuilder::fromStore(store)->findTrack(21)->frozenByGroup == 11,
+          "SC-532: the inner Group owns the source clip's freeze");
+    auto job = p.options().job;
+    job.beginSample = 0;
+    job.endSample = 1200;
+    const auto state = digestProject(store).text;
+    const auto before = hear(p, "nested-before", engine::Precision::Float32, &job);
+    auto bounced = clip_edit::prepareBounceSelection(store, p.options(), {{10}, {1, 0}, {1, 25000000}}, {}, loader());
+    check(bounced.ready(), bounced.error().empty() ? "SC-532: render the outer Group" : bounced.error().c_str());
+    if (!bounced.ready()) return;
+    const auto result = clip_edit::commitTrackBounce(store, bounced, 7);
+    check(result.ok, result.error.empty() ? "SC-532: commit the outer Group bounce" : result.error.c_str());
+    if (!result.ok) return;
+    check(db.execAndGet("SELECT muted FROM tracks WHERE id=11").getInt() == 1 &&
+              db.execAndGet("SELECT sum(muted) FROM tracks WHERE id IN (10,21)").getInt() == 0 &&
+              db.execAndGet("SELECT muted FROM clips WHERE id=7").getInt() == 0,
+          "SC-532: mute only the cached inner Group and leave its child intact");
+    check(hear(p, "nested-after", engine::Precision::Float32, &job) == before &&
+              std::any_of(before.begin(), before.end(), [](float v) { return v != 0; }),
+          "SC-532: the outer Group bounce preserves audible playback");
+    check(History(store).undo().ok && digestProject(store).text == state, "one Undo restores the nested Group");
+    const auto cut = clip_edit::prepareBounceSelection(store, p.options(), {{10}, {1, 4000000}, {1, 14000000}}, {}, loader());
+    check(!cut.ready() && cut.error().find("all active clips") != std::string::npos,
+          "SC-532: partial coverage of the inner Group is refused before rendering");
+    const auto child = clip_edit::prepareBounceSelection(store, p.options(), {{21}, {1, 0}, {1, 25000000}}, {}, loader());
+    check(!child.ready(), "SC-532: a member alone cannot stand in for the frozen Group's mix");
 }
 void inPlace() {
     for (const auto precision :
@@ -451,9 +622,13 @@ void failureRecovery() {
 } // namespace
 int main() {
     try {
+        selectionBounce();
         command();
         wetCopy();
+        groupSelectionBounce();
         frozenWetCopy();
+        frozenSelectionCoverage();
+        nestedFrozenGroupBounce();
         inPlace();
         inPlaceManualArm();
         failureRecovery();

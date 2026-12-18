@@ -179,7 +179,7 @@ void stoppedDriverWaitsForDisk() {
     ClipPlayback::RequestSnapshotProbeForTest probe;
     probe.context=&phase;
     probe.afterSnapshot=[](void* context,std::int64_t page) noexcept {
-        if(page>=0)holdOnce(context,0);
+        holdOnce(context,page<0?0:2);
     };
     Fixture fixture;
     auto ready=fixture.clips->readiness();
@@ -212,9 +212,13 @@ void stoppedDriverWaitsForDisk() {
             return std::all_of(channel.begin(),channel.end(),[](float value) {return value==0;});
         });
     };
+    // A service pass can already have fetched the previous (null) probe. Wait
+    // for the worker to see ours on an empty request before posting Locate.
+    if(!waitPhase(phase,1))throw std::runtime_error("worker did not pause on the empty request");
     post(Command::Locate,first);
     block();
-    const bool prefetched=waitPhase(phase,1); // worker cannot fill a page until released
+    phase.store(2,std::memory_order_release);
+    const bool prefetched=waitPhase(phase,3); // worker cannot fill a page until released
     check(prefetched && silent() && fixture.live.position()==first,
           "a stopped Locate requests the disk page without audio or advancing the song clock");
     post(Command::Play);
@@ -235,7 +239,7 @@ void stoppedDriverWaitsForDisk() {
     block();
     check(!fixture.live.playing() && silent() && fixture.live.position()==second && mailbox.desiredPlaying(),
           "a second Locate retargets pending Play while the worker is still held");
-    phase.store(2,std::memory_order_release);
+    phase.store(4,std::memory_order_release);
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
     while(!fixture.live.playing() && std::chrono::steady_clock::now()<deadline) {
         block();

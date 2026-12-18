@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-#include "adi/material_commands.hpp"
+#include "adi/consolidate.hpp"
+#include "adi/freeze_fingerprint.hpp"
+#include "adi/version.hpp"
+#include "adi/audio/warp_map.hpp"
+#include <mutex>
 #include "adi/render/admitted_render.hpp"
 #include "adi/sample_defaults.hpp"
 #include "adi/library/index.hpp"
@@ -71,7 +75,7 @@ bool matchesFadeInput(const fs::path& resolved, const fs::path& input, const med
 }
 }
 struct MaterialFiles {
-    fs::path directory,staged,target;
+    fs::path directory,staged,target,recipePart,recipeRef;
     std::string hash;
     bool published=false,committed=false;
     std::stop_token stop;
@@ -132,7 +136,7 @@ struct ImportedPlacement {
 };
 MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double referenceRate,
                           const library::Index* index, ImportedHashes* hashes = nullptr,
-                          ImportedPlacement* placement = nullptr) {
+                          ImportedPlacement* placement = nullptr, const std::vector<WarpMarker>* exactMap = nullptr) {
     // The callback refusal is a prvalue built in the caller's slot: guaranteed
     // elision, not optional NRVO, so it costs exactly one empty result.
     if(audio::onAudioThread)return {};
@@ -168,7 +172,7 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
         audio::ShortSampleWarpPlan shortWarp{WarpAction::UseAutoWarp,{},{}};
         auto warpSettings=options.warpAnalysis;
         if(options.shortSamplePolicy) warpSettings.transientSensitivity=options.shortSamplePolicy->transientSensitivity;
-        if(options.warp && !saved && info.frames>0)
+        if(options.warp && !saved && !exactMap && info.frames>0)
             shortWarp=library::resolveSampleWarpPlan(audio::ShortSampleWarpTrigger::ImportWarp,
                 options.shortSample,options.shortSamplePolicy,source,capturedHash,
                 static_cast<std::uint64_t>(info.frames),static_cast<std::uint32_t>(info.sampleRate),
@@ -177,7 +181,10 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
             if(referenceRate<44100 || referenceRate!=std::floor(referenceRate) || info.sampleRate<8000 ||
                info.sampleRate>768000 || info.channels<1 || info.channels>64 || info.frames<=0 || info.frames>0x7fffffff ||
                !audio::warpModeName(options.warpMode))throw std::runtime_error("audio source is outside supported warp bounds");
-            if(shortWarp.loopMarkers) {
+            if(exactMap) {
+                warped.emplace();
+                warped->markers=*exactMap;
+            } else if(shortWarp.loopMarkers) {
                 warped.emplace();
                 warped->markers.assign(shortWarp.loopMarkers->begin(),shortWarp.loopMarkers->end());
             } else if(shortWarp.action==WarpAction::WarpedOneShot) {
@@ -225,6 +232,10 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
             const auto hash=media::blake3File(source);
             if(!hash)throw std::runtime_error("cannot verify copied import");
             files->hash=hash.hex;files->target=folder/("import-"+std::to_string(imported.mediaId)+"-"+hash.hex.substr(0,16)+extension);
+            // A damaged derivative may still belong to another undo branch.
+            // Keep it intact and give the replacement a fresh publication path.
+            if (exactMap && fs::exists(files->target) && media::blake3File(files->target,options.stop).hex!=files->hash)
+                files->target = folder/(files->directory.filename().string()+"-consolidated.wav");
             if(imported.existing) {
                 mediaRequest.opType="media.relink";
                 mediaRequest.payload={{"id",imported.mediaId},{"hash",files->hash},{"paths",Payload::object()}};
@@ -503,6 +514,269 @@ MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::Dev
     } catch(const std::exception& exception){result.edit.ok=false;result.edit.error=exception.what();}
     return result;
 }
+namespace {
+struct DryTrack {
+    std::int64_t id = 0, clip = 0;
+    bool warp = false;
+    engine::Node* node = nullptr;
+    std::string key;
+    fs::path ref, wav;
+    std::shared_ptr<MaterialFiles> scratch;
+    std::unique_ptr<render::NormalizationCapture> capture;
+    double gain = 0;
+};
+
+std::string recipeHash(const Payload& value) {
+    const auto hash = media::blake3Bytes(encodePayload(value));
+    if (!hash) throw std::runtime_error("cannot hash render recipe");
+    return hash.hex;
+}
+
+std::string dryRecipe(Store& store, std::int64_t id, std::int64_t ns, std::int64_t tick,
+                      std::int64_t frames, std::uint32_t rate) {
+    auto source = freeze::fingerprint(store, {id,false,false,{},true}).source;
+    // Device rows and identities are in the fingerprint. No plug-in is
+    // instantiated at this tap. Make clip placement relative to the cut.
+    std::size_t tempoRows = 0;
+    for (auto& entry : source.at("rows")) {
+        if (entry.at("table") == "tempo_map") ++tempoRows;
+        auto& row = entry.at("value");
+        if (entry.at("table") == "clips") {
+            for (const auto field : {"pos_ticks","pos_ns"})
+                if (!row.at(field).is_null())
+                    row[field] = row.at(field).get<std::int64_t>() - (field == std::string_view("pos_ns") ? ns : tick);
+        }
+    }
+    // Tempo points in the fingerprint are absolute. Equal frame counts can span
+    // different beats once the tempo changes, even at identical clip offsets.
+    if (tempoRows > 1) source["start_tick"] = tick;
+    return recipeHash({{"version",1},{"kind","PreFx"},{"source",source},{"engine",kVersion},
+                       {"rate",rate},{"frames",frames},{"format","stereo-f32-peak"}});
+}
+
+// A reference is only a hint. Neither its contents nor the named WAV is
+// trusted, and the private copy used for import is what we verify.
+bool reuseDry(DryTrack& track, std::stop_token stop) {
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::symlink_status(track.ref,ec)) || fs::file_size(track.ref,ec)>1024 || ec)
+        return false;
+    std::ifstream stream(track.ref);
+    auto hint = Payload::parse(stream,nullptr,false);
+    if (!hint.is_object() || !hint["gain"].is_number() || !hint["file"].is_string() ||
+        !hint["hash"].is_string() || !hint["check"].is_string()) return false;
+    const auto check = hint.at("check");
+    hint.erase("check");
+    if (hint["key"] != track.key || check != recipeHash(hint)) return false;
+    const auto file = media::pathFromUtf8(hint["file"].get<std::string>());
+    if (file != file.filename() || file.extension() != ".wav") return false;
+    const auto source = track.ref.parent_path()/file;
+    if (!fs::is_regular_file(fs::symlink_status(source,ec))) return false;
+    fs::copy_file(source,track.wav,ec);
+    if (ec) return false;
+    const auto hash = media::blake3File(track.wav,stop);
+    if (!hash || hint["hash"] != hash.hex) {
+        fs::remove(track.wav,ec);
+        return false;
+    }
+    track.gain = hint["gain"].get<double>();
+    return true;
+}
+
+void renderDry(engine::ClipPlayback& playback, engine::Transport& transport, std::vector<DryTrack>& tracks,
+               std::uint32_t rate, std::int64_t first, std::int64_t length, const render::Control& control) {
+    constexpr int block = 512;
+    int delay = 0;
+    bool needed = false;
+    for (auto& track : tracks) {
+        if (!track.capture) continue;
+        needed = true;
+        const auto nodes = playback.sourcesFor(track.id);
+        if (nodes.size()!=1) throw std::runtime_error("missing clip playback source");
+        track.node = nodes.front();
+        delay = std::max(delay,track.node->latencySamples());
+    }
+    if (!needed) return;
+    if (!playback.waitForWarp(control.stop)) throw std::runtime_error("cannot prepare warped audio");
+    std::array<float,2*block> planar{};
+    float* out[]{planar.data(),planar.data()+block};
+    std::array<double,2*block> pcm{};
+    engine::NodeIo io;
+    io.channels = 2;
+    io.sampleRate = rate;
+    io.exporting = true;
+    io.out = out;
+    transport.locate(first);
+    transport.play();
+    const auto service = [&] {
+        if (control.stop.stop_requested()) throw std::runtime_error("Consolidate cancelled");
+    };
+    for (std::int64_t pos = 0; pos < length+delay; pos += io.frames) {
+        service();
+        io.frames = static_cast<int>(std::min<std::int64_t>(block,length+delay-pos));
+        if (!playback.prime(std::chrono::seconds(10),control.stop))
+            throw std::runtime_error("could not read clip playback pages");
+        for (auto& track : tracks) {
+            if (!track.node) continue;
+            planar.fill(0);
+            track.node->process(io);
+            const auto start = pos-track.node->latencySamples();
+            const auto skip = std::max<std::int64_t>(0,-start);
+            const auto count = std::min<std::int64_t>(io.frames,length-start)-skip;
+            if (count<=0) continue;
+            for (int i=0; i<count; ++i) {
+                pcm.data()[2*i] = out[0][skip+i];
+                pcm.data()[2*i+1] = out[1][skip+i];
+            }
+            track.capture->append({pcm.data(),static_cast<std::size_t>(2*count)},static_cast<std::uint32_t>(count));
+        }
+        transport.advance(io.frames);
+        if (playback.readErrors() || playback.underrunSamples()) throw std::runtime_error("clip audio unavailable");
+        if (control.progress) control.progress(0,static_cast<std::uint64_t>(pos+io.frames),static_cast<std::uint64_t>(length+delay));
+    }
+    for (auto& track : tracks)
+        if (track.capture)
+            track.gain = -track.capture->finish(track.wav,audio::WavFormat::Float32,audio::WavDither::None,0,service).appliedGainDb;
+}
+}
+
+MaterialEdit prepareAudioConsolidation(Store& store, const RangeSelection& selection, std::uint32_t rate,
+                                       render::Control control) {
+    if (audio::onAudioThread) return {};
+    MaterialEdit result;
+    try {
+        const auto callerStop = control.stop;
+        render::detail::RenderAdmission admission(control,"Consolidate");
+        std::optional<SQLite::Transaction> read;
+        if (sqlite3_get_autocommit(store.db().getHandle())!=0)
+            read.emplace(store.db(),SQLite::TransactionBehavior::DEFERRED);
+        edit::TimeMap time(store.db());
+        const auto ns = [&](TimePoint p) { return p.base==0 ? time.nanos(p.value) : p.value; };
+        const auto sample = [rate](std::int64_t n) { return std::llround(static_cast<double>(n)*1.e-9*rate); };
+        const auto begin = ns(selection.begin), end = ns(selection.end);
+        const auto first = sample(begin), length = sample(end)-first;
+        if (begin<0 || length<=0 || rate<8000 || rate>768000) throw std::runtime_error("invalid Consolidate range");
+        const auto tick = time.ticks(begin);
+        auto model = rows::readModel(store);
+        std::map<std::int64_t,bool> warp;
+        for (const auto& audioClip : model.audioClips) warp.emplace(audioClip.clipId,audioClip.warpEnabled);
+        std::map<std::int64_t,bool> active;
+        std::erase_if(model.clips,[&](const rows::Clip& clip) {
+            if (clip.laneId || clip.kind!="audio" || clip.muted ||
+                std::find(selection.tracks.begin(),selection.tracks.end(),clip.trackId)==selection.tracks.end()) return true;
+            const auto start = clip.timeBase==0 ? time.nanos(*clip.posTicks) : *clip.posNs;
+            const auto finish = clip.timeBase==0 ? time.nanos(edit::addTime(*clip.posTicks,*clip.lengthTicks))
+                                                : edit::addTime(start,*clip.lengthNs);
+            if (start>=end || finish<=begin) return true;
+            active[clip.trackId] |= warp.at(clip.id);
+            return false;
+        });
+        if (active.empty()) throw std::runtime_error("no audio clips in selection");
+        engine::Transport transport;
+        engine::ClipPlayback playback(engine::readClipProject(store,model),transport,rate,2,512,nullptr,true);
+        const auto fatal = playback.fatalProblems();
+        if (!fatal.empty()) throw std::runtime_error(fatal.front());
+        for (const auto& clip : model.clips)
+            if (playback.clipUnavailable(clip.id)) throw std::runtime_error("clip audio unavailable");
+        const auto sources = playback.externalSources();
+        const auto verify = [inputs=std::vector<engine::ClipMediaSource>(sources.begin(),sources.end()),callerStop]
+                            (SQLite::Database&,std::int64_t,std::string& error) {
+            for (const auto& input : inputs) {
+                const auto actual = media::blake3File(input.path,callerStop);
+                if (!actual || actual.hex!=input.storedBlake3) {
+                    error = "audio source changed during Consolidate";
+                    return false;
+                }
+            }
+            return true;
+        };
+        std::string why;
+        if (!verify(store.db(),0,why)) throw std::runtime_error(why);
+        const auto folder = media::projectFolder(store);
+        std::vector<DryTrack> tracks;
+        auto range = selection;
+        range.tracks.clear();
+        RowIds ids(store.db());
+        // RenderAdmission serializes top-level jobs. Nested callers sharing
+        // one lease must not render the same key concurrently either.
+        static std::mutex mutex;
+        static std::set<std::string> running;
+        struct Release {
+            std::vector<std::string> keys;
+            ~Release() { std::lock_guard lock(mutex); for (const auto& key : keys) running.erase(key); }
+        } release;
+        for (const auto& [id,warped] : active) {
+            range.tracks.push_back(id);
+            auto& track = tracks.emplace_back();
+            track.id = id;
+            track.clip = ids.next("clips");
+            track.warp = warped;
+            track.scratch = stage(folder);
+            track.wav = track.scratch->directory/"Consolidated.wav";
+            track.key = dryRecipe(store,id,begin,tick,length,rate);
+            {
+                std::lock_guard lock(mutex);
+                if (!running.insert(track.key).second) throw std::runtime_error("Consolidate already running");
+                release.keys.push_back(track.key);
+            }
+            track.ref = folder/"audio"/(track.key+".ref");
+            if (!reuseDry(track,control.stop)) {
+                render::Normalization settings;
+                settings.mode = render::NormalizeMode::Peak;
+                track.capture = std::make_unique<render::NormalizationCapture>(track.scratch->directory/"raw",rate,2,settings);
+            }
+        }
+        renderDry(playback,transport,tracks,rate,first,length,control);
+        edit_plan::Options placement{static_cast<double>(rate),{}};
+        placement.policy.automationFollowsClips = false;
+        result.edit = prepareDeleteRange(store,range,placement,tracks.back().clip);
+        if (!result.edit.ok) return result;
+        result.edit.options.beforeCommit = verify;
+        ImportedHashes hashes;
+        std::map<std::string,fs::path> targets;
+        for (auto& track : tracks) {
+            ImportOptions options;
+            options.source = track.wav;
+            options.copyIn = true;
+            options.stop = control.stop;
+            options.track = track.id;
+            options.mediaId = ids.next("media_files");
+            options.clipId = track.clip;
+            options.warp = track.warp;
+            options.at = track.warp ? TimePoint{0,tick} : TimePoint{1,begin};
+            std::vector<WarpMarker> markers{{0,0}};
+            for (const auto& point : model.tempo) {
+                const auto frame = sample(time.nanos(point.posTicks))-first;
+                if (frame>markers.back().sourceFrame && frame<length && point.posTicks>tick)
+                    markers.push_back({frame,point.posTicks-tick});
+            }
+            markers.push_back({length,time.ticks(end)-tick});
+            auto add = prepareAudio(store,options,rate,nullptr,&hashes,nullptr,&markers);
+            if (!add.edit.ok) throw std::runtime_error(add.edit.error);
+            auto files = add.files.front();
+            files->stop = callerStop.stop_possible() ? callerStop : control.stop;
+            const auto& target = targets.try_emplace(files->hash,files->target).first->second;
+            files->recipePart = files->directory/"recipe.part";
+            files->recipeRef = track.ref;
+            Payload ref = {{"file",media::pathUtf8(target.filename())},{"hash",files->hash},
+                           {"key",track.key},{"gain",track.gain}};
+            ref["check"] = recipeHash(ref);
+            std::ofstream(files->recipePart) << ref.dump();
+            result.files.push_back(files);
+            auto& requests = result.edit.requests;
+            requests.insert(requests.end(),add.edit.requests.begin(),add.edit.requests.end());
+            OpRequest gain;
+            gain.opType = "clip.setGain";
+            gain.payload = {{"id",track.clip},{"gain",track.gain}};
+            requests.push_back(std::move(gain));
+        }
+        for (auto& request : result.edit.requests) request.label = "Consolidate";
+    } catch (const std::exception& error) {
+        result.edit.ok = false;
+        result.edit.error = error.what();
+    }
+    return result;
+}
+
 MaterialEdit prepareWriteFadesIntoAudio(Store& store, std::int64_t clipId, std::int64_t mediaId,
                                        std::int64_t importedUtc, std::stop_token stop) {
     return prepareWriteFadesIntoAudio(store, {clipId, mediaId, importedUtc, std::nullopt, stop});
@@ -733,7 +1007,10 @@ CommitResult commitMaterial(Store& store,MaterialEdit& material,Actor actor) {
     }
     auto result = commitPrepared(store, prepared, actor);
     for (const auto& files : material.files) {
-        if (result.ok) files->committed = true;
+        if (result.ok) {
+            files->committed = true;
+            if (!files->recipeRef.empty()) (void)media::replaceCacheFile(files->recipePart,files->recipeRef);
+        }
         else if (files->published && !files->committed) {
             std::error_code error;
             fs::remove(files->target, error);

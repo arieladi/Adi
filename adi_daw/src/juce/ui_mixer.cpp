@@ -1893,7 +1893,7 @@ void MixerStrip::itemDropped(const SourceDetails &details) {
     filesDropped(BrowserPanel::droppedFiles(details.description), details.localPosition.x, details.localPosition.y);
 }
 bool MixerStrip::isInterestedInFileDrag(const juce::StringArray &files) {
-    return track_ != 0 && !files.isEmpty();
+    return track_ != 0 && isMediaFileDrag(files);
 }
 void MixerStrip::fileDragEnter(const juce::StringArray &files, int, int) {
     const bool instrument = files.size() == 1 && panel_.root.loadSampleInstrument &&

@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/bounce_commands.hpp"
+#include "adi/audio/io_audit.hpp"
+#include "adi/store_rows.hpp"
+#include "adi/media/media_ops.hpp"
+#include <algorithm>
+#include <map>
+#include <set>
+#include <tuple>
 #include "adi/render/admitted_render.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/freeze_commands.hpp"
+#include "adi/freeze_groups.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/store.hpp"
@@ -127,7 +135,7 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
             const Payload parent =
                 source.getColumn(2).isNull() ? Payload(nullptr) : Payload(source.getColumn(2).getInt64());
             const auto oldIndex = source.getColumn(3).getInt64();
-            if (oldIndex == std::numeric_limits<std::int64_t>::max())
+            if (options.priorSiblings<0 || oldIndex >= std::numeric_limits<std::int64_t>::max()-options.priorSiblings)
                 throw std::runtime_error("bounce sibling index overflows");
             const auto index = oldIndex + 1;
             SQLite::Statement siblings(store.db(), "SELECT id,index_in_parent FROM tracks WHERE parent_id IS "
@@ -139,13 +147,13 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
             siblings.bind(2, index);
             while (siblings.executeStep()) {
                 const auto previous = siblings.getColumn(1).getInt64();
-                if (previous == std::numeric_limits<std::int64_t>::max())
+                if (previous >= std::numeric_limits<std::int64_t>::max()-options.priorSiblings)
                     throw std::runtime_error("bounce sibling index overflows");
                 add(prefix, "track.reorder",
-                    {{"id", siblings.getColumn(0).getInt64()}, {"index", previous + 1}});
+                    {{"id", siblings.getColumn(0).getInt64()}, {"index", previous + 1 + options.priorSiblings}});
             }
             Payload track{{"id", options.newTrack}, {"kind", "audio"}, {"name", name},
-                          {"parent", parent}, {"index", index}};
+                          {"parent", parent}, {"index", index + options.priorSiblings}};
             if (options.copyMixerSettings) {
                 auto mixer = detail::captureRow(store.db(), "mixer_strip", "track_id", options.sourceTrack);
                 if (mixer) {
@@ -233,6 +241,212 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
         requests.insert(requests.end(), silence.begin(), silence.end());
         for (auto &op : requests)
             op.label = "Bounce to New Track";
+        result.data_ = std::move(data);
+    } catch (const std::exception &error) {
+        result.error_ = error.what();
+    }
+    return result;
+}
+TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &settings, const RangeSelection &range,
+                                   std::span<const std::int64_t> picked, engine::DeviceLoader loader, render::Control control) {
+    if (audio::onAudioThread) return {};
+    TrackBounce result;
+    try {
+        const render::detail::RenderAdmission admission(control, "Bounce to New Track");
+        const auto rate = settings.job.session.sampleRate;
+        edit::TimeMap clock(store.db());
+        const auto ns = [&](TimePoint point) { return point.base ? point.value : clock.nanos(point.value); };
+        const auto sample = [rate](std::int64_t time) {
+            return static_cast<std::int64_t>(std::llround(static_cast<double>(time)*rate/1.e9));
+        };
+        const auto begin = ns(range.begin), end = ns(range.end);
+        if (!std::isfinite(rate) || rate<8000 || rate>768000 || begin<0 || end<=begin || sample(begin)>=sample(end))
+            throw std::runtime_error("invalid Bounce selection");
+
+        struct Piece {
+            std::int64_t source, start, finish;
+            std::string name;
+            bool startsInside;
+            std::int64_t frozenSource;
+        };
+        std::map<std::int64_t,std::vector<Piece>> pieces;
+        std::vector<ClipSplit> splits;
+        const auto head = OpJournal(store).headSeq();
+        auto model = rows::readModel(store);
+        const std::set<std::int64_t> selected(picked.begin(),picked.end());
+        std::set<std::int64_t> tracks(range.tracks.begin(),range.tracks.end());
+        std::map<std::int64_t,std::int64_t> frozen;
+        std::int64_t group = 0;
+        for (const auto &track : model.tracks) {
+            if (track.frozen) frozen[track.id] = track.id;
+            if (selected.empty() && tracks.size()==1 && tracks.contains(track.id) && track.kind=="group") {
+                group = track.id;
+                tracks = freeze::groupMembers(model,group);
+            }
+        }
+        // Group members share the root's cache even though their own frozen flag is clear.
+        for (const auto &[root,members] : freeze::groups(store.db()))
+            for (const auto &member : members) frozen[member.id] = root;
+        std::vector<std::int64_t> omit;
+        std::set<std::int64_t> uncovered;
+        for (const auto &clip : model.clips) {
+            if (clip.laneId || clip.muted || !tracks.contains(clip.trackId)) continue;
+            const auto source = group ? group : clip.trackId;
+            const auto owner = frozen.find(frozen.contains(source) ? source : clip.trackId);
+            const auto frozenSource = owner == frozen.end() ? 0 : owner->second;
+            if (!selected.empty() && !selected.contains(clip.id)) {
+                if (frozenSource) uncovered.insert(frozenSource);
+                else omit.push_back(clip.id);
+                continue;
+            }
+            const auto start = clip.timeBase ? *clip.posNs : clock.nanos(*clip.posTicks);
+            const auto last = clip.timeBase ? edit::addTime(start,*clip.lengthNs)
+                                            : clock.nanos(edit::addTime(*clip.posTicks,*clip.lengthTicks));
+            const bool left = sample(start)<sample(begin), right = sample(last)>sample(end);
+            // Muting the cache also silences clips completely outside the selection.
+            if (frozenSource && (left || right)) uncovered.insert(frozenSource);
+            if (sample(start)>=sample(end) || sample(last)<=sample(begin)) continue;
+            if (frozenSource && (group ? !tracks.contains(frozenSource) : frozenSource != source))
+                throw std::runtime_error("To bounce a frozen Group, select the whole Group.");
+            if (!frozenSource && (left || right))
+                splits.push_back({clip.id,left ? range.begin : range.end,
+                                  left && right ? std::optional(range.end) : std::nullopt});
+            pieces[source].push_back({clip.id,left ? begin : start,right ? end : last,clip.name,left,frozenSource});
+        }
+        if (pieces.empty()) throw std::runtime_error("no active clips to bounce");
+        std::erase_if(model.tracks,[&](const auto &track) { return !pieces.contains(track.id); });
+        for (const auto &track : model.tracks) {
+            for (const auto &piece : pieces.at(track.id))
+                if (uncovered.contains(piece.frozenSource))
+                    throw std::runtime_error("To bounce a frozen track, include all active clips in full.");
+            if (track.kind!="midi" && track.kind!="instrument") continue;
+            SQLite::Statement instrument(store.db(),
+                "SELECT 1 FROM device_chains c JOIN devices d ON d.chain_id=c.id "
+                "LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE c.track_id=? "
+                "AND COALESCE(NULLIF(p.subtype,''),d.rack_kind,'')='instrument'");
+            instrument.bind(1,track.id);
+            if (!instrument.executeStep())
+                throw std::runtime_error("Track \""+track.name+"\" cannot be bounced because it has no audio output.");
+        }
+        // Isolate disjoint picks before processing effects so a skipped clip
+        // cannot feed a delay or compressor on the next selected one.
+        if (!omit.empty()) {
+            control.pinnedProject = render::PinnedProject::capture(store);
+            SQLite::Database copy(media::pathUtf8(control.pinnedProject->path()),SQLite::OPEN_READWRITE);
+            SQLite::Statement silence(copy,"UPDATE clips SET muted=1 WHERE id=?");
+            for (const auto id : omit) {
+                silence.bind(1,id);
+                silence.exec();
+                silence.reset();
+            }
+        }
+        auto data = std::make_shared<TrackBounce::Data>();
+        data->generation = settings.documentGeneration;
+        auto &batch = data->material;
+        auto &requests = batch.edit.requests;
+        RowIds ids(store.db());
+        std::map<std::int64_t,std::int64_t> rightIds;
+        if (!splits.empty()) {
+            auto captured = prepareSplits(store,splits,rate);
+            if (!captured.refused.empty()) throw std::runtime_error(captured.refused.front().error);
+            if (!captured.edit.ok) throw std::runtime_error(captured.edit.error);
+            requests = std::move(captured.edit.requests);
+            for (const auto &split : requests) {
+                const auto original = split.payload.at("id").get<std::int64_t>();
+                for (const auto &change : split.payload.at("changes")) {
+                    if (change.at("table")!="clips" || !change.at("before").is_null()) continue;
+                    const auto id = change.at("id").get<std::int64_t>();
+                    ids.reserve("clips",id);
+                    // Two cuts allocate the middle before the right tail.
+                    auto &middle = rightIds[original];
+                    if (!middle || id<middle) middle = id;
+                }
+            }
+        }
+        std::sort(model.tracks.begin(),model.tracks.end(),[](const auto &a,const auto &b) {
+            return std::tie(a.parentId,a.indexInParent,a.id)<std::tie(b.parentId,b.indexInParent,b.id);
+        });
+        std::map<std::optional<std::int64_t>,std::int64_t> inserted;
+        std::map<std::string,std::int64_t> mediaByHash;
+        for (const auto &track : model.tracks) {
+            auto options = settings;
+            options.sourceTrack = track.id;
+            options.newTrack = ids.next("tracks");
+            options.clipId = ids.next("clips");
+            options.routingId = ids.next("routing");
+            options.mediaId = ids.next("media_files");
+            options.priorSiblings = inserted[track.parentId]++;
+            // A Group lane produces one post-mixer clip spanning the selection.
+            options.copyMixerSettings = !group || track.frozen;
+            options.muteOriginal = false;
+            options.job.beginSample = sample(begin);
+            options.job.endSample = sample(end);
+            auto wet = prepareBounceToNewTrack(store,options,loader,control);
+            if (!wet.ready()) throw std::runtime_error(wet.error());
+            auto &rendered = wet.data_->material;
+            if (!rendered.edit.options.expectHead || *rendered.edit.options.expectHead!=head)
+                throw std::runtime_error("project changed during Bounce");
+            batch.edit.sourceFile = rendered.edit.sourceFile;
+            batch.edit.options.expectHead = rendered.edit.options.expectHead;
+            std::optional<std::int64_t> shared;
+            for (auto &request : rendered.edit.requests) {
+                if (request.opType=="routing.connect") ids.reserve("routing",request.payload.at("id").get<std::int64_t>());
+                if (request.opType=="media.import" || request.opType=="media.relink") {
+                    const auto &row = request.opType=="media.import" ? request.payload.at("row") : request.payload;
+                    const auto hash = row.at(request.opType=="media.import" ? "hash_blake3" : "hash").get<std::string>();
+                    const auto [it,fresh] = mediaByHash.try_emplace(hash,request.payload.at("id").get<std::int64_t>());
+                    if (!fresh) {
+                        shared = it->second;
+                        continue;
+                    }
+                }
+                if (!group && request.opType=="clip.setName") continue;
+                if (group || request.opType!="clip.duplicate") {
+                    requests.push_back(std::move(request));
+                    continue;
+                }
+                // Reuse the import's complete Warp-off image. Each clip is
+                // a window into the same file on the selection's sample clock.
+                bool first = true;
+                for (const auto &piece : pieces.at(track.id)) {
+                    const auto id = first ? options.clipId : ids.next("clips");
+                    first = false;
+                    auto window = request;
+                    window.targetId = id;
+                    window.payload["id"] = id;
+                    for (auto &change : window.payload.at("changes")) {
+                        change["id"] = id;
+                        auto &row = change.at("after");
+                        const auto table = change.at("table").get<std::string>();
+                        row[table=="clips" ? "id" : "clip_id"] = id;
+                        if (table=="clips") {
+                            row["name"] = piece.name;
+                            row["pos_ns"] = piece.start;
+                            row["length_ns"] = piece.finish-piece.start;
+                        } else if (table=="clip_playback_details") {
+                            row["content_offset_ns"] = edit::nanosFromSeconds(
+                                static_cast<double>(sample(piece.start)-sample(begin))/rate);
+                        } else if (table=="audio_clips" && shared) row["media_id"] = *shared;
+                    }
+                    requests.push_back(std::move(window));
+                }
+            }
+            for (const auto &piece : pieces.at(track.id)) {
+                // A frozen source is one verified file. Leave its clips intact.
+                if (piece.frozenSource) {
+                    if (frozen.erase(piece.frozenSource))
+                        add(requests,"track.setMute",{{"id",piece.frozenSource},{"muted",true}});
+                    continue;
+                }
+                const auto muted = piece.startsInside ? rightIds.at(piece.source) : piece.source;
+                add(requests,"clip.setMute",{{"id",muted},{"muted",true}});
+            }
+            if (!shared) batch.files.insert(batch.files.end(),rendered.files.begin(),rendered.files.end());
+            if (track.muted) add(requests,"track.setMute",{{"id",options.newTrack},{"muted",true}});
+        }
+        for (auto &request : requests)
+            request.label = pieces.size()>1 ? "Bounce to New Tracks" : "Bounce to New Track";
+        batch.edit.ok = true;
         result.data_ = std::move(data);
     } catch (const std::exception &error) {
         result.error_ = error.what();

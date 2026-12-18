@@ -211,15 +211,19 @@ inline bool returnTapMixed(const engine::Snapshot &snapshot, std::int64_t ret) n
     const auto *r = track_edits_detail::find(snapshot.tracks, ret);
     return r != nullptr && r->returnSendTap && r->returnSendTap->legacyMixed;
 }
-inline std::string sendLevelLabel(const SnapshotTracks &tracks, std::int64_t destination) {
+inline std::string sendLevelName(const SnapshotTracks &tracks, std::int64_t destination) {
     const auto *ret = track_edits_detail::find(tracks, destination);
-    if (!ret || ret->kind != "return") return "Change Value";
+    if (!ret || ret->kind != "return") return {};
     std::array<char, 2> letters{};
     const auto count = returnLetter(tracks, destination, letters);
     const std::string letter(letters.data(), count);
     std::string_view name(ret->name);
     if (name.starts_with(letter + " ")) name.remove_prefix(count + 1);
-    return "Change \"" + letter + "-" + (name.empty() ? "Return" : std::string(name)) + "\"";
+    return letter + "-" + (name.empty() ? "Return" : std::string(name));
+}
+inline std::string sendLevelLabel(const SnapshotTracks &tracks, std::int64_t destination) {
+    const auto name = sendLevelName(tracks, destination);
+    return name.empty() ? "Change Value" : "Change \"" + name + "\"";
 }
 // The send from `source` to `destination` set to `db`, as one batch: the row's level when the row
 // exists; else the row, then its level (a new row starts at the format's 0 dB, and the batch lands
