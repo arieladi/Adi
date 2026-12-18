@@ -1996,6 +1996,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     browser.syncPreviewToggle();
     undoHistory.setLookAndFeel(&look::liveLook());
     auto& store = submitter_.store();
+    if (store.db().tableExists("groove_pool")) browser.enableGrooves();
     const auto opening = store.openingHistory();
     undoHistory.openingHead = opening ? opening->seq : OpJournal(store).headSeq();
     if (!opening && !store.readOnly())

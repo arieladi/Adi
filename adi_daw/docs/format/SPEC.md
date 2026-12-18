@@ -734,6 +734,16 @@ Readers stride by rec_size, retaining future record tails and stream trailer
 bytes in the original BLOB; a producer that needs to rewrite unknown fields
 must refuse rather than discard them.
 
+**Project grooves (MI-05, reserved 1.36).** Each `groove_pool` row has
+a positive ID, name, pattern length and Base in ticks. Its `data` holds
+ANOT v1 notes in ascending onset order in the half-open pattern interval.
+Quantize, Timing and Random range from 0 to 100 percent. Velocity ranges
+from −100 to 100 percent. A row of `clip_grooves` assigns one pool ID to
+a clip. Deleting either end removes the assignment. No row means None.
+The optional singleton `groove_global` holds a percentage from 0 to 130
+with an absent default of 100. It scales Timing, Random and Velocity
+after straight Quantize. See `pending/grooves-1.36.sql`.
+
 **Relative audio clip envelopes (SC-217, AU-06, reserved 1.35).**
 `clip_modulation` stores one row per audio clip and lane, with an integer
 identity and a cascading foreign key to `audio_clips`. Its `data` is an AAUT

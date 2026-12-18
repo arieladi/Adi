@@ -741,6 +741,9 @@ supported commands and explicit refusals.
 | `audioClip.setWarpEnabled` | e | S | sym | P1 |
 | `audioClip.setWarpMode` | e | S | sym | P1 |
 | `audioClip.setEnvelope` | e | G | sym | P1 |
+| `groove.set` | e | G | sym | P2 |
+| `clip.setGroove` | e | G | sym | P2 |
+| `groove.setAmount` | e | G | sym | P2 |
 | `audioClip.insertWarpMarker` | e | S | pair `removeWarpMarker` | P1 |
 | `audioClip.moveWarpMarker` | e | S | sym, coalescable | P1 |
 | `audioClip.removeWarpMarker` | e | S | cap | P1 |
@@ -749,6 +752,15 @@ supported commands and explicit refusals.
 | `audioClip.setFormant` | e | S | sym | P2 |
 | `audioClip.setReverse` | e | S | sym | P1 |
 | `audioClip.setChannelMode` | e | S | sym | P2 |
+
+**Grooves (MI-05, staged for 1.36).** `groove.set` takes a positive pool
+`id` and a `pattern` object containing the complete `groove_pool` row.
+An empty object removes the groove. Its inverse carries the previous row
+and the list of assignments in `_clips`. Changing a pattern in place keeps
+every assignment. `clip.setGroove` takes a clip `id` and a pool ID in
+`groove`, or zero to select None. `groove.setAmount` takes the global
+percentage `amount` or an empty request to restore the absent default.
+These operations leave the clip's source notes and Warp markers intact.
 
 **Clip modulation (SC-217, staged for 1.35).** `audioClip.setEnvelope`
 takes the audio clip `id`, the `lane` (`gain`, `transpose` or `sample_offset`)

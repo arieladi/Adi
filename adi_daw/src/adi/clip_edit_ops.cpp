@@ -3,6 +3,7 @@
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/clip_modulation.hpp"
+#include "adi/groove.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/row_capture.hpp"
@@ -224,7 +225,7 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
     } catch(const std::exception& exception){error=exception.what();return false;}
 }
 constexpr char pitchExtractions[]="clip_pitch_extractions";
-const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","clip_modulation","automation_data","automation_segment_ranges","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_pitch_edits",pitchExtractions,clip_volume::kTable,clip_fade_shapes::kTable,"extensions"};
+const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","clip_modulation","clip_grooves","automation_data","automation_segment_ranges","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_pitch_edits",pitchExtractions,clip_volume::kTable,clip_fade_shapes::kTable,"extensions"};
 void validDuplicate(const Payload& payload) {
     const auto id=detail::signedInteger(payload.at("id"));std::size_t roots=0;
     bool midi=false,audio=false,extraction=false,fadeOrVolume=false;
@@ -443,8 +444,9 @@ bool sourceReplacementInverse(OpContext& context,const Payload& payload,Payload&
 constexpr std::array<Field,4> fields={{{"id",FieldType::Int},{"in",FieldType::Object,false},{"out",FieldType::Object,false},{"_restore",FieldType::Object,false}}};
 constexpr std::array<Field,2> changeFields={{{"id",FieldType::Int},{"changes",FieldType::Array}}};
 constexpr std::array<Field,3> arrangerFields={{{"id",FieldType::Int},{"changes",FieldType::Array},{"loop",FieldType::Object,false}}};
-const std::array<OpDescriptor,7> descriptors={{
+const std::array<OpDescriptor,10> descriptors={{
     clip_mod::operation(),
+    groove::setPattern(), groove::assign(), groove::setAmount(),
     {"arranger.splice","Apply a captured arrangement edit",Scope::Edit,EngineImpact::GraphRebuild,arrangerFields,false,false,arrangerApply,arrangerInverse,""},
     {"clip.split","Split a clip with captured source clocks",Scope::Edit,EngineImpact::GraphRebuild,changeFields,false,false,splitApply<false>,splitInverse<false>,"clip.join"},
     {"clip.join","Restore the pieces of a captured split",Scope::Edit,EngineImpact::GraphRebuild,changeFields,false,false,splitApply<true>,splitInverse<true>,"clip.split"},

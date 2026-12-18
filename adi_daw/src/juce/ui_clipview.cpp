@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_clipview.hpp"
+#include "adi/groove.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/warp_commands.hpp"
 #include "ui_controls.hpp"
@@ -4334,6 +4335,13 @@ ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sampl
     addChildComponent(sample);
     addChildComponent(envelopes);
     addChildComponent(audioEnvelopes);
+    addChildComponent(grooveChooser_);
+    grooveChooser_.setTitle("Clip Groove");
+    grooveChooser_.setTooltip("Choose a groove from the Groove Pool.");
+    grooveChooser_.onChange = [this] {
+        const auto index = static_cast<std::size_t>(grooveChooser_.getSelectedItemIndex());
+        if (index < grooveIds_.size() && !pickGroove(clip_, grooveIds_[index])) refreshGrooveChooser();
+    };
     addChildComponent(envelopesTab_);
     envelopesTab_.setTitle("Clip Envelopes");
     envelopesTab_.setTooltip("Switch between the clip and its envelopes.");
@@ -4974,6 +4982,10 @@ void ClipViewPanel::resized() {
     envelopesTab_.setBounds(left, header.getY() + 1, width, std::max(0, header.getHeight() - 2));
     envelopesTab_.setVisible(midi() || (audioLanes() && left + width + 84 <= header.getRight()));
     envelopesTab_.setToggleState(envelopesShown(), juce::dontSendNotification);
+    const int grooveLeft = envelopesTab_.isVisible() ? envelopesTab_.getRight() + 4 : sampleToolsRight() + 4;
+    const int room = (midi() ? gridBox().getX() : header.getRight() - 84) - grooveLeft - 4;
+    grooveChooser_.setBounds(grooveLeft, header.getY() + 1, std::clamp(room, 0, 124), std::max(0, header.getHeight() - 2));
+    grooveChooser_.setVisible(!grooveIds_.empty() && room >= 60);
     notes.setVisible(midi() && !envelopesShown());
     envelopes.setBounds(editorArea());
     envelopes.setVisible(midi() && envelopesShown());
@@ -4984,6 +4996,7 @@ void ClipViewPanel::resized() {
     layoutValueFields();
 }
 void ClipViewPanel::read(const SnapshotReader &reader) {
+    grooveIds_.clear();
     details_.reset();
     node_ = nullptr;
     problem_.clear();
@@ -5039,6 +5052,7 @@ void ClipViewPanel::read(const SnapshotReader &reader) {
                     }
         others_.push_back(std::move(layer));
     }
+    refreshGrooveChooser();
 }
 bool ClipViewPanel::activate(std::int64_t clip) {
     if (!midi())
@@ -5129,10 +5143,80 @@ void ClipViewPanel::filesDropped(const juce::StringArray &files, int, int) {
                                                     source.sampleRate, std::move(source.media))))
         reread();
 }
+void ClipViewPanel::refreshGrooveChooser() {
+    grooveIds_.clear();
+    grooveChooser_.clear(juce::dontSendNotification);
+    if (!details_ || details_->aliasOf || !(midi() || (node_ && node_->audio && node_->audio->warpEnabled))) return;
+    try {
+        const auto pool = groove::read(root.editStore().db());
+        if (!pool.available) return;
+        grooveIds_.push_back(0);
+        grooveChooser_.addItem("None", 1);
+        int selection = 1;
+        for (const auto& [key, pattern] : pool.patterns) {
+            grooveIds_.push_back(key);
+            const int item = static_cast<int>(grooveIds_.size());
+            grooveChooser_.addItem(juce::String::fromUTF8(pattern.name.c_str()), item);
+            if (pool.assignments.contains(clip_) && pool.assignments.at(clip_) == key) selection = item;
+        }
+        grooveChooser_.setSelectedId(selection, juce::dontSendNotification);
+    } catch (const std::exception& ex) { root.say(ex.what()); }
+}
+bool ClipViewPanel::pickGroove(std::int64_t target, std::int64_t key) {
+    try {
+        const auto pool = groove::read(root.editStore().db());
+        if (!pool.available) return false;
+        std::vector<OpRequest> edits;
+        if (key < 0) {
+            const auto& swings = groove::swings();
+            if (!swings.contains(key)) return false;
+            const auto& chosen = swings.at(key);
+            const auto existing = std::ranges::find_if(pool.patterns, [&](const auto& pair) {
+                const auto& p = pair.second;
+                return p.name == chosen.name && p.length == chosen.length && p.notes.size() == 2 &&
+                       p.notes.front().start_ticks == 0 && p.notes.back().start_ticks == chosen.notes.back().start_ticks;
+            });
+            if (existing == pool.patterns.end()) {
+                key = pool.nextId();
+                auto& op = edits.emplace_back();
+                op.opType = "groove.set";
+                op.label = target ? "Set Clip Groove" : "Add Groove";
+                op.payload = groove::edit(key, chosen);
+            } else key = existing->first;
+        } else if (key && !pool.patterns.contains(key)) return false;
+        if (target) {
+            const auto source = engine::readClipDetails(root.editStore(), target);
+            if (!source.clip || source.clip->aliasOf) return false;
+            if (source.clip->kind == "audio") {
+                const auto* track = root.reader().findTrack(source.clip->trackId);
+                if (!track || !std::ranges::any_of(track->clips, [target](const auto& node) {
+                    return node->id == target && node->audio && node->audio->warpEnabled;
+                })) {
+                    root.say("Turn on Warp to apply a groove to this audio clip.");
+                    return false;
+                }
+            }
+            auto& op = edits.emplace_back();
+            op.opType = "clip.setGroove";
+            op.label = "Set Clip Groove";
+            op.payload = {{"id",target},{"groove",key}};
+        }
+        if (!root.submitEdits(std::move(edits))) return false;
+        root.browser.refreshGrooves();
+        reread();
+        resized();
+        return true;
+    } catch (const std::exception& ex) { root.say(ex.what()); return false; }
+}
 bool ClipViewPanel::isInterestedInDragSource(const SourceDetails &details) {
+    if (BrowserPanel::droppedGroove(details.description)) return !grooveIds_.empty();
     return isInterestedInFileDrag(BrowserPanel::droppedFiles(details.description));
 }
 void ClipViewPanel::itemDropped(const SourceDetails &details) {
+    if (const auto key = BrowserPanel::droppedGroove(details.description)) {
+        if (clip_) pickGroove(clip_, key);
+        return;
+    }
     filesDropped(BrowserPanel::droppedFiles(details.description), details.localPosition.x, details.localPosition.y);
 }
 void ClipViewPanel::frame(const SnapshotReader &reader) {
@@ -5936,13 +6020,15 @@ juce::Rectangle<int> ClipViewPanel::sampleEditBox() const noexcept {
         return {};
     auto area = headerArea().withTrimmedRight(84);
     const auto edit = area.removeFromRight(36).reduced(0, 2);
-    const int right = audioLanes() && envelopesTab_.isVisible() ? envelopesTab_.getRight() : sampleToolsRight();
+    const int right = grooveChooser_.isVisible() ? grooveChooser_.getRight() :
+        audioLanes() && envelopesTab_.isVisible() ? envelopesTab_.getRight() : sampleToolsRight();
     return edit.getX() >= right + 4 ? edit : juce::Rectangle<int>{};
 }
 juce::Rectangle<int> ClipViewPanel::sampleMetadataArea() const noexcept {
     const auto header = headerArea();
     const int trimRight = sampleEditBox().isEmpty() ? 84 : 124;
-    const int right = audioLanes() && envelopesTab_.isVisible() ? envelopesTab_.getRight() : sampleToolsRight();
+    const int right = grooveChooser_.isVisible() ? grooveChooser_.getRight() :
+        audioLanes() && envelopesTab_.isVisible() ? envelopesTab_.getRight() : sampleToolsRight();
     return header.withTrimmedLeft(right + 4 - header.getX()).withTrimmedRight(trimRight);
 }
 void ClipViewPanel::editSample() {
@@ -6859,6 +6945,7 @@ std::vector<juce::Rectangle<int>> ClipViewPanel::textAreas() const {
             out.push_back(r + notes.getPosition());
     if (envelopesTab_.isVisible())
         out.push_back(envelopesTab_.getBounds().reduced(2, 0));
+    if (grooveChooser_.isVisible()) out.push_back(grooveChooser_.getBounds().reduced(2, 0));
     if (sample.isVisible())
         out.push_back(juce::Rectangle<int>(0, 0, sample.getWidth(), SampleEditor::kRulerHeight) + sample.getPosition());
     return out;

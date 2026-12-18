@@ -531,6 +531,7 @@ target_link_libraries(adi_core PRIVATE adi_rubberband)
 target_sources(adi_core PRIVATE src/adi/row_capture.cpp src/adi/clip_edit_ops.cpp src/adi/take_lane_ops.cpp src/adi/edit_rows.cpp src/adi/edit_time.cpp
   src/adi/clip_volume.cpp
   src/adi/clip_modulation.cpp
+  src/adi/groove.cpp
   src/adi/clip_fade_shapes.cpp
   src/adi/row_ids.cpp src/adi/automation_time_edit.cpp src/adi/automation_clipboard.cpp src/adi/automation_splice.cpp src/adi/automation_splice_store.cpp src/adi/clip_image.cpp src/adi/clip_commands.cpp src/adi/fade_commands.cpp
   src/adi/edit_placement.cpp src/adi/edit_plan.cpp

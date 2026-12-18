@@ -12482,6 +12482,7 @@ bool ArrangementCanvas::isInterestedInFileDrag(const juce::StringArray &files) {
     return isMediaFileDrag(files);
 }
 bool ArrangementCanvas::isInterestedInDragSource(const SourceDetails &details) {
+    if (BrowserPanel::droppedGroove(details.description)) return true;
     return view.root.devices.isMovingDevice(details) ||
            !BrowserPanel::droppedFiles(details.description).isEmpty() ||
            view.root.browser.acceptsDeviceDrop(details);
@@ -12588,6 +12589,12 @@ void ArrangementView::dropMovedDevice(const juce::DragAndDropTarget::SourceDetai
 }
 void ArrangementCanvas::itemDropped(const SourceDetails &details) {
     clearDropPreview();
+    if (const auto key = BrowserPanel::droppedGroove(details.description)) {
+        const auto* target = view.geometry.trackAt(view.reader(), details.localPosition.y);
+        if (const auto* clip = target ? view.geometry.hit(*target, view.geometry.tick(details.localPosition.x)) : nullptr)
+            view.root.clipView.pickGroove(clip->id, key);
+        return;
+    }
     if (details.description.toString() == DevicePanelView::kDeviceMoveDrag) {
         view.dropMovedDevice(details);
         return;

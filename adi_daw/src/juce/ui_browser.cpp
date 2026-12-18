@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_browser.hpp"
+#include "adi/groove.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "ui_controls.hpp"
 #include "ui_look.hpp"
@@ -936,12 +937,52 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
     }
     list.repaint();
 }
+void BrowserPanel::enableGrooves() {
+    const auto after = std::ranges::find(sidebar_, Samples, &Entry::glyph);
+    if (after != sidebar_.end() && std::ranges::find(sidebar_, Grooves, &Entry::glyph) == sidebar_.end())
+        sidebar_.insert(after + 1, Entry{"Grooves", Grooves});
+}
+void BrowserPanel::showGrooves() {
+    const auto found = std::ranges::find(sidebar_, Grooves, &Entry::glyph);
+    if (found == sidebar_.end()) return;
+    search.clear();
+    choose(static_cast<int>(found - sidebar_.begin()));
+}
+void BrowserPanel::refreshGrooves() {
+    if (selected_ >= 0 && sidebar_[static_cast<std::size_t>(selected_)].glyph == Grooves) refill();
+}
+juce::var BrowserPanel::grooveDescription(std::int64_t id) {
+    juce::Array<juce::var> data;
+    data.add("adi-groove");
+    data.add(juce::var(static_cast<juce::int64>(id)));
+    return juce::var(std::move(data));
+}
+std::int64_t BrowserPanel::droppedGroove(const juce::var& description) {
+    const auto* data = description.getArray();
+    if (!data || data->size() != 2 || (*data)[0].toString() != "adi-groove" || !(*data)[1].isInt64()) return 0;
+    return static_cast<juce::int64>((*data)[1]);
+}
 void BrowserPanel::refillRows() {
     shown_.clear();
     const Entry none{};
     const auto &chosen = !hotSwap_ && selected_ >= 0 ? sidebar_[static_cast<std::size_t>(selected_)] : none;
     const bool all = chosen.glyph == All;
     const bool sounds = chosen.glyph == Sounds;
+    if (chosen.glyph == Grooves) {
+        rows_.clear();
+        const auto append = [&](const auto& patterns) {
+            for (const auto& [key, pattern] : patterns) {
+                Row row;
+                row.grooveId = key;
+                row.heading = juce::String::fromUTF8(pattern.name.c_str());
+                if (search.getText().trim().isEmpty() || row.heading.containsIgnoreCase(search.getText().trim())) rows_.push_back(std::move(row));
+            }
+        };
+        append(groove::swings());
+        try { append(groove::read(root_.editStore().db()).patterns); }
+        catch (const std::exception& ex) { root_.say(ex.what()); }
+        return;
+    }
     const bool swappingDevices = hotSwap_ && !hotSwap_->samples;
     const bool showPlugins = swappingDevices || all || chosen.glyph == PlugIns;
     using Role = ::adi::detail::DeviceRole;
@@ -1401,6 +1442,13 @@ void BrowserPanel::paintListBoxItem(int row, juce::Graphics &g, int rowWidth, in
         g.fillAll(look::selection);
     // A heading or a notice keeps the whole row; an entry keeps its name inside the Name column and
     // shows the other columns beside it (SC-138).
+    if (r.grooveId) {
+        icon(g, Grooves, {6.f, (static_cast<float>(height) - 13.f) / 2.f, 13.f, 13.f});
+        g.setColour(look::text);
+        g.setFont(look::font(look::fontHeading));
+        g.drawText(r.heading, 24, 0, rowWidth - 28, height, juce::Justification::centredLeft, true);
+        return;
+    }
     if (r.heading.isNotEmpty() && !r.folds()) {
         g.setColour(r.tooltip.isEmpty() ? look::textDim : look::error);
         g.setFont(look::font(look::fontField, true));
@@ -1491,6 +1539,7 @@ juce::var BrowserPanel::getDragSourceDescription(const juce::SparseSet<int> &row
     for (int i = 0; i < rows.size(); ++i)
         if (const int r = rows[i]; r >= 0 && r < static_cast<int>(rows_.size())) {
             const auto &row = rows_[static_cast<std::size_t>(r)];
+            if (row.grooveId) return grooveDescription(row.grooveId);
             if (row.savedPreset != nullptr)
                 return {};
             // Carry the catalogue identity. A scan may replace the rows while the drag is running.
@@ -1639,6 +1688,8 @@ bool BrowserPanel::load(int row) {
     const auto &entry = rows_[static_cast<std::size_t>(row)];
     if (hotSwap_)
         return loadHotSwap(entry);
+    if (entry.grooveId)
+        return root_.clipView.pickGroove(0, entry.grooveId);
     if (entry.folds())
         return toggleFolder(row);
     if (const auto *saved = entry.savedPreset) {

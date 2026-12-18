@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/clip_playback.hpp"
+#include "adi/groove.hpp"
 #include "adi/engine/late_blocks.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/timeline_clips.hpp"
@@ -59,6 +60,7 @@ struct DecodeProblem {
 }
 struct ClipProject {
     rows::Model rows;
+    groove::Pool grooves;
     AutoFadeConfiguration autoFades;
     fs::path folder;
     bool folderIsNetwork = false;
@@ -161,7 +163,11 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
     p->pitchEdits=clip_edit::readProjectPitchEdits(store);
     p->volumeEnvelopes = clip_volume::readProject(store);
     p->modulations=clip_mod::read(store.db());
+    p->grooves=groove::read(store.db());
     return p;
+}
+void projectMidiGrooves(const ClipProject& project, rows::Model& model) {
+    project.grooves.projectMidi(model);
 }
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject& project) noexcept {
     return project.noteExpressions;

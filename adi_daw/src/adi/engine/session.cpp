@@ -2596,6 +2596,7 @@ bool Session::readPlayback(const Store &store) {
         });
         playbackModel_.auditionedTakeLanes = auditionedTakeLanes_;
         clipProject_ = readClipProject(store, playbackModel_, storedLaunchIncarnation_ != 0);
+        projectMidiGrooves(*clipProject_, playbackModel_);
         if (read) read->commit();
         return true;
     } catch (const std::exception &e) {

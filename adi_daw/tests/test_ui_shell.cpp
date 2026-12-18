@@ -59,6 +59,8 @@
 #include "ui_picture_compare.hpp"
 #include "ui_test_hygiene.hpp"
 #include "clip_modulation_fixture.hpp"
+#include "groove_fixture.hpp"
+#include "adi/groove.hpp"
 #include "temp_directory.hpp"
 #include "return_project_fixture.hpp"
 #include "ui_fake_peer.hpp"
@@ -25184,6 +25186,7 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     if (!document)
         return;
     test::applyClipModulation(document->store().db());
+    test::applyGrooves(document->store().db());
     const auto wav = dir / "clip-warp.wav";
     {
         std::vector<float> frames(96000, .3f);
@@ -25303,6 +25306,34 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
             root.frame();
         };
         clipEnvelopeControls();
+        const auto groovePicker = [&] {
+            auto& browser = root.browser;
+            browser.showGrooves();
+            const auto& rows = browser.rows();
+            check(rows.size() == 10 && rows.front().grooveId < 0 &&
+                  browser.columnText(rows.front(), BrowserPanel::Column::Name).contains("Swing"),
+                  "SC-228: Browser offers generated 1/8 and 1/16 swing");
+            if (rows.empty()) return;
+            const auto source = BrowserPanel::grooveDescription(rows.front().grooveId);
+            const juce::DragAndDropTarget::SourceDetails drop(source, &browser.list, {4,4});
+            check(panel.isInterestedInDragSource(drop), "SC-228: drop a groove onto a warped clip");
+            panel.itemDropped(drop);
+            root.frame();
+            const auto pool = [&] { return groove::read(document->store().db()); };
+            check(pool().patterns.size() == 1 && pool().forClip(id) && panel.grooveChooser().isVisible() &&
+                  panel.grooveChooser().getText().contains("Swing"),
+                  "SC-228: the clip chooser shows the newly assigned pool entry");
+            check(panel.pickGroove(id, 0) && !pool().forClip(id), "SC-228: choose None");
+            root.frame();
+            panel.grooveChooser().setSelectedItemIndex(1, juce::sendNotificationSync);
+            root.frame();
+            check(pool().forClip(id) != nullptr, "SC-228: choose the stored groove from Clip View");
+            check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                  root.command(AppCommands::Undo) && pool().patterns.empty(),
+                  "SC-228: first drop was one Undo step including the pool entry");
+            root.frame();
+        };
+        groovePicker();
         check(panel.chooseWarpMode(texture), "choose Texture for the already-placed clip");
         root.frame();
         check(warped() && panel.node()->audio->warpMode == "texture" && root.undoTitle(false) == "Undo Change Warp Mode" &&
@@ -46469,6 +46500,11 @@ int main(int argc, char **argv) {
         fixture();
         std::fprintf(stderr, "[shell] end %s\n", name);
     };
+    if (argc == 2 && std::string(argv[1]) == "--clip-grooves-only") {
+        clipWarpSwitch(commands, temp.path());
+        std::printf("%d checks, %d failures (clip envelopes and grooves)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--audio-export-ui-only") {
         exportPage(commands, temp.path());
         exportAdvanced(temp.path());

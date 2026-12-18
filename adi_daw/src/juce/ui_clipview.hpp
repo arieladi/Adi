@@ -862,6 +862,8 @@ class ClipViewPanel final : public juce::Component,
     void showEnvelopes(bool);
     bool envelopesShown() const noexcept { return (midi() || audioLanes()) && envelopesShown_; }
     juce::Button &envelopesTab() noexcept { return envelopesTab_; }
+    juce::ComboBox &grooveChooser() noexcept { return grooveChooser_; }
+    bool pickGroove(std::int64_t target, std::int64_t key);
     void visibilityChanged() override;
 
   private:
@@ -907,6 +909,9 @@ class ClipViewPanel final : public juce::Component,
     // What follows a number field's change: a Ramp value ramps; the Randomize amount typed randomizes.
     void numberChanged(Field, bool typed);
     juce::TextButton envelopesTab_{"Envelopes"};
+    juce::ComboBox grooveChooser_;
+    std::vector<std::int64_t> grooveIds_;
+    void refreshGrooveChooser();
     bool envelopesShown_ = false;
     bool panelsFolded_ = false;
     Panels arrangement_ = Panels::Vertical;
