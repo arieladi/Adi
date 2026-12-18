@@ -17267,6 +17267,23 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
         check(ed.rulerSelection() == Part::StartMarker && submitter.nextUndo()->txnId == beforeRefusal, "a click on a marker selects it and writes nothing");
         check(ed.keyPressed(key(left)) && details().startMarkerTicks == 0 && !root.error().empty() && submitter.nextUndo()->txnId == beforeRefusal,
               "Left at the clip's beginning is refused, with the reason");
+        const auto markerClick = [&](std::int64_t songTick, int modifiers) {
+            const juce::Point<float> point(xAt(songTick) + 1.f, static_cast<float>(area.getY() + 3));
+            ed.mouseDown(pressAt(ed, point, juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier | modifiers)));
+            ed.mouseUp(pressAt(ed, point));
+            root.frame();
+        };
+        markerClick(5 * beat, command);
+        const bool movedStart = details().startMarkerTicks == beat;
+        check(movedStart && undoIs("Set Clip Start", 1), "SC-215: Ctrl/Cmd+click in the notes sets the selected region's Start");
+        markerClick(8 * beat, command | shift);
+        const bool movedEnd = endMarkerOf(details()) == 5 * beat;
+        check(movedEnd && undoIs("Set Clip End", 1), "SC-215: Ctrl/Cmd+Shift+click sets End relative to the new Start");
+        if (movedEnd)
+            check(root.command(AppCommands::Undo), "undo the Note Editor End shortcut");
+        if (movedStart)
+            check(root.command(AppCommands::Undo), "undo the Note Editor Start shortcut");
+        root.frame();
         const juce::Point<float> away(xAt(9 * beat) + 4.f, static_cast<float>(area.getY() + 3));
         ed.mouseDown(pressAt(ed, away));
         ed.mouseUp(pressAt(ed, away));
