@@ -1160,6 +1160,8 @@ class AdiRootComponent final : public juce::Component,
                              double value, bool exactValue = false);
     bool deleteAutomationPoint(std::int64_t track, std::uint64_t point);
     bool deleteAutomationPoint(std::int64_t track, const AutomationTarget &, std::uint64_t point);
+    bool editSongTempo(std::vector<engine::AutomationPointNode> points, std::vector<std::uint64_t> remove,
+                       const char *label);
     bool submitAutomationMove(std::vector<OpRequest> requests, std::span<const TrackEnvelope> envelopes);
     bool replaceAutomationRange(std::int64_t lane, std::int64_t begin, std::int64_t end,
                                 std::span<const automation::NativeSpliceKnot>, const char *label);

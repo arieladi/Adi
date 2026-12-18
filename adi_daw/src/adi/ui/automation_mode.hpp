@@ -18,6 +18,7 @@
 #include "adi/ui/automation_override.hpp"
 #include "adi/ui/parameter_feed.hpp"
 #include "adi/ui/send_edits.hpp"
+#include "adi/ui/tempo_edits.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -82,6 +83,19 @@ inline AutomationTarget panTarget(std::int64_t track) {
     t.maximum = 1;
     t.footIsSilence = false;
     return t;
+}
+inline AutomationTarget songTempoTarget(std::int64_t track) {
+    auto t = panTarget(track);
+    t.paramRef = "songTempo";
+    t.paramName = "Song Tempo";
+    t.unit = "BPM";
+    t.minimum = kMinTempo;
+    t.maximum = kMaxTempo;
+    t.defaultValue = 120.;
+    return t;
+}
+inline bool isSongTempo(const AutomationTarget &target) {
+    return target.ownerKind == "track" && target.paramRef == "songTempo";
 }
 inline AutomationTarget activatorTarget(std::int64_t track) {
     auto t = volumeTarget(track);
@@ -205,6 +219,8 @@ inline std::vector<AutomationTarget> automationChoices(const engine::Snapshot &s
         out.push_back(activatorTarget(track));
     out.push_back(panTarget(track));
     out.push_back(volumeTarget(track));
+    if (t->kind == "master")
+        out.push_back(songTempoTarget(track));
     // Each send by its return's letter and name, "A-Reverb", in the returns' order.
     std::vector<std::int64_t> returns;
     returnsFor(snapshot.tracks, track, returns);
@@ -248,6 +264,12 @@ struct TrackEnvelope {
 };
 // The lane the engine plays for the target (`laneOf`: the first enabled one in its domain).
 inline TrackEnvelope envelopeOf(const engine::Snapshot &snapshot, const AutomationTarget &target) {
+    if (isSongTempo(target)) {
+        const auto *track = snapshot.findTrack(target.ownerId);
+        if (track && track->kind == "master" && snapshot.songTempo)
+            return {snapshot.songTempo.get(), snapshot.songTempo->envelopes.front().get()};
+        return {};
+    }
     TrackEnvelope out;
     out.lane = laneOf(snapshot, target.ownerKind, target.ownerId, target.paramRef);
     if (out.lane && !target.inverted && out.lane->valueDomain != target.valueDomain)

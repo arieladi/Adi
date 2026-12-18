@@ -38360,6 +38360,69 @@ void automationChooserPersistence(AppCommands &commands, const std::filesystem::
         check(root.automationTarget(2) == selected, "the MIDI track still shows its Pan envelope after reopening");
     }
 }
+void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "song-tempo.adi", true, {}, error);
+    check(document != nullptr, "a project for Song Tempo on Main");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "song-tempo");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.setAutomationMode(true);
+    root.frame();
+    auto &headers = root.arrangement.headers;
+    const auto menu = headers.automationChooserMenu(1, false);
+    std::function<void()> chooseTempo;
+    bool grooveWaiting = false;
+    for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+        const auto &item = it.getItem();
+        if (item.text == "Song Tempo" && item.isEnabled)
+            chooseTempo = item.action;
+        if (item.text.contains("Global Groove Amount") && item.text.contains("Groove Pool"))
+            grooveWaiting = !item.isEnabled;
+    }
+    const auto ordinary = root.automationChoices(2);
+    check(chooseTempo && std::none_of(ordinary.begin(), ordinary.end(), [](const auto &target) {
+              return target.paramName == "Song Tempo";
+          }), "SC-547: only Main offers Song Tempo in Mixer");
+    check(grooveWaiting, "SC-547: Global Groove Amount is disabled with the Groove Pool reason");
+    if (!chooseTempo)
+        return;
+    chooseTempo();
+    const auto tempo = root.automationTarget(1);
+    constexpr auto beat = textproj::kPPQ;
+    const auto count = root.current()->automationLanes.size();
+    check(tempo.paramName == "Song Tempo" && tempo.unit == "BPM" &&
+              root.addAutomationPoint(1, beat, 100.) && root.addAutomationPoint(1, 3 * beat, 160.) &&
+              root.current()->tempo->bpmAt(2 * beat) == 130.,
+          "SC-547: adding Main breakpoints creates a linear ramp in the playback tempo map");
+    const auto pointAt = [&](std::int64_t tick) -> std::uint64_t {
+        if (const auto *data = envelopeOf(*root.current(), tempo).data)
+            for (const auto &point : data->points)
+                if (point.time == tick && point.value == root.current()->tempo->bpmAt(tick))
+                    return point.id;
+        return 0;
+    };
+    check(pointAt(beat) && root.moveAutomationPoint(1, pointAt(beat), 2 * beat, 110.) &&
+              !pointAt(beat) && pointAt(2 * beat) &&
+              root.moveAutomationPoint(1, pointAt(2 * beat), 2 * beat, 110.25, true) &&
+              root.current()->tempo->bpmAt(2 * beat) == 110.25,
+          "SC-547: moving and typing a tempo edits the displayed map");
+    check(root.deleteAutomationPoint(1, pointAt(2 * beat)) && !pointAt(2 * beat) &&
+              root.command(AppCommands::Undo) && document->synchronise() && pointAt(2 * beat),
+          "SC-547: deleting a tempo breakpoint and Undo update the same envelope");
+    check(root.drawAutomationStroke(1, tempo, 0, 2 * beat, {{0, 90.}, {beat, 145.}}, true, root.committedGeneration()) &&
+              root.current()->tempo->bpmAt(beat / 2) == 90. && root.current()->tempo->bpmAt(beat) == 145. &&
+              root.current()->tempo->bpmAt(2 * beat) == 110.25 && root.command(AppCommands::Undo) &&
+              document->synchronise() && !pointAt(beat), "SC-547: one pencil stroke edits only its span in one undo step");
+    check(root.drawAutomationStroke(1, tempo, 0, 2 * beat + 1, {{0, 90.}, {beat, 105.}, {2 * beat, 150.}},
+                                    false, root.committedGeneration()) &&
+              root.current()->tempo->events.front().curve == 2 && root.current()->tempo->events.front().tension != 0. &&
+              root.current()->automationLanes.size() == count,
+          "SC-547: a fitted freehand bend uses the map's own curve and tension with no automation row");
+}
 void automationChooserControls(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "automation-chooser-controls.adi", true, test::knobsLoader("7"), error);
@@ -50914,6 +50977,7 @@ int main(int argc, char **argv) {
     trace("automationMode", [&] { automationMode(commands, temp.path()); });
     trace("automationFollowsControl", [&] { automationFollowsControl(commands, temp.path()); });
     trace("automationChooserPersistence", [&] { automationChooserPersistence(commands, temp.path()); });
+    trace("songTempoEnvelope", [&] { songTempoEnvelope(commands, temp.path()); });
     trace("automationChooserControls", [&] { automationChooserControls(commands, temp.path()); });
     trace("steppedDeviceAutomation", [&] { steppedDeviceAutomation(commands, temp.path()); });
     trace("nativeActivatorReset", [&] { nativeActivatorReset(commands, temp.path()); });

@@ -6099,6 +6099,8 @@ AutomationTarget AdiRootComponent::automationTarget(std::int64_t track) const {
                target.paramRef == chosen.paramRef;
     };
     if (chosen.ownerKind == "track" && chosen.ownerId == track) {
+        if (chosen.paramRef == "songTempo" && node->kind == "master")
+            return songTempoTarget(track);
         if (chosen.paramRef == "pan")
             return panTarget(track);
         if (chosen.paramRef == "mute" && node->kind != "master")
@@ -6416,6 +6418,8 @@ bool AdiRootComponent::addAutomationLane(std::int64_t track, const AutomationTar
             return fail("That control is no longer available.");
         chosen = *found;
     }
+    if (isSongTempo(chosen))
+        return false;
     const auto envelope = envelopeOf(*snapshot, chosen);
     if (!envelope.lane || !envelope.lane->visible) {
         OpRequest request;
@@ -6574,6 +6578,8 @@ double AdiRootComponent::automationCurrent(const AutomationTarget &target) const
         const auto *t = current->findTrack(target.ownerId);
         if (!t)
             return target.minimum;
+        if (isSongTempo(target))
+            return current->tempo ? current->tempo->bpmAt(0) : target.defaultValue;
         if (target.paramRef == "mute")
             return t->muted ? 1.0 : 0.0;
         return target.paramRef == "pan" ? t->pan : t->volumeDb;
@@ -6598,6 +6604,65 @@ double AdiRootComponent::automationCurrent(const AutomationTarget &target) const
             }
     return target.defaultValue;
 }
+// SC-547: Main displays the tempo map. Replace only touched rows and keep the row id on a move.
+// The projected point with id zero, if present, is the engine's implicit start, never a row to remove.
+bool AdiRootComponent::editSongTempo(std::vector<engine::AutomationPointNode> points,
+                                     std::vector<std::uint64_t> remove, const char *label) {
+    const auto current = view_.current();
+    if (!current || !current->songTempo || !current->tempo)
+        return false;
+    const auto &before = current->songTempo->envelopes.front()->points;
+    auto &store = submitter_.store();
+    CommitOptions options;
+    std::vector<OpRequest> ops;
+    try {
+        options.expectHead.emplace(History(store).head());
+        std::set<std::uint64_t> erase(remove.begin(), remove.end());
+        std::set<std::int64_t> ticks;
+        for (const auto &point : points) {
+            if (point.time < 0 || !ticks.insert(point.time).second || !std::isfinite(point.value) ||
+                point.value < kMinTempo || point.value > kMaxTempo)
+                return fail("Song Tempo needs one value from 20 to 999 BPM per tick.");
+            if (point.id)
+                erase.insert(point.id);
+        }
+        SQLite::Statement rows(store.db(), "SELECT id,pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks");
+        for (const auto &old : before) {
+            if (!old.id)
+                continue;
+            const auto event = std::lower_bound(current->tempo->events.begin(), current->tempo->events.end(), old.time,
+                [](const auto &entry, auto tick) { return entry.posTicks < tick; });
+            if (event == current->tempo->events.end() || !rows.executeStep() ||
+                static_cast<std::uint64_t>(rows.getColumn(0).getInt64()) != old.id ||
+                rows.getColumn(1).getInt64() != old.time || rows.getColumn(2).getDouble() != old.value ||
+                rows.getColumn(3).getInt() != event->curve || rows.getColumn(4).getDouble() != event->tension)
+                return fail("Song Tempo changed during the edit.");
+            if (erase.erase(old.id) || ticks.contains(old.time))
+                ops.push_back(track_edits_detail::op("project.removeTempoEvent", {{"pos", old.time}}, label));
+        }
+        if (!erase.empty() || rows.executeStep())
+            return fail("Song Tempo changed during the edit.");
+        RowIds ids(store.db());
+        for (const auto &point : points) {
+            const bool bend = point.curve == static_cast<std::uint8_t>(engine::CurveShape::Bezier);
+            if (point.curve > 1 && !bend)
+                return fail("Song Tempo supports steps, straight ramps and bends.");
+            const auto id = point.id ? static_cast<std::int64_t>(point.id) : ids.next("tempo_map");
+            ops.push_back(track_edits_detail::op("project.insertTempoEvent",
+                {{"id", id}, {"pos", point.time}, {"bpm", point.value}, {"curve", bend ? 2 : point.curve},
+                 {"tension", bend ? point.tension : 0.f}}, label));
+        }
+    } catch (const std::exception &error) {
+        return fail(error.what());
+    }
+    if (ops.empty())
+        return false;
+    ops.front().selBefore = session_.advisory();
+    return edited(submitter_.commitPrepared(ops, [&](Store &target, Actor) {
+        return OpJournal(target).commit(ops, options);
+    }));
+}
+
 bool AdiRootComponent::addAutomationPoint(std::int64_t track, std::int64_t tick, double value, bool exactValue) {
     return addAutomationPoint(track, automationTarget(track), tick, value, exactValue);
 }
@@ -6615,6 +6680,9 @@ bool AdiRootComponent::addAutomationPoint(std::int64_t track, const AutomationTa
         if (!validExactAutomationValue(envelope, target, value))
             return fail("Enter a finite value in the envelope's range.");
     }
+    if (isSongTempo(target))
+        return envelope.data && target.ownerId == track &&
+               editSongTempo({{0, tick, writtenAutomationValue(target, value)}}, {}, "Add Breakpoint");
     RowIds rows(submitter_.store().db()); // one allocation context for the edit (DF-E16)
     AutomationIds ids;
     ids.lane = rows.next("automation_lanes");
@@ -6635,6 +6703,19 @@ bool AdiRootComponent::moveAutomationPoint(std::int64_t track, const AutomationT
     if (automationMode_ && !automationTargetShown(track, target))
         return fail("That automation lane is no longer visible.");
     const auto envelope = envelopeOf(*current, target);
+    if (isSongTempo(target)) {
+        if (!envelope.data || target.ownerId != track)
+            return false;
+        for (auto changed : envelope.data->points)
+            if (changed.id == point) {
+                if (exactValue && (changed.time != tick || !validExactAutomationValue(envelope, target, value)))
+                    return fail("Check the breakpoint and enter a value from 20 to 999 BPM.");
+                changed.time = tick;
+                changed.value = writtenAutomationValue(target, value);
+                return editSongTempo({changed}, {}, exactValue ? "Edit Automation Point Value" : "Moving Breakpoints");
+            }
+        return false;
+    }
     if (exactValue) {
         if (!envelope.lane || !envelope.data)
             return fail("That breakpoint is gone.");
@@ -6662,6 +6743,9 @@ bool AdiRootComponent::deleteAutomationPoint(std::int64_t track, const Automatio
         return false;
     if (automationMode_ && !automationTargetShown(track, target))
         return fail("That automation lane is no longer visible.");
+    if (isSongTempo(target))
+        return target.ownerId == track && envelopeOf(*current, target).data && point &&
+               editSongTempo({}, {point}, "Delete Automation Point");
     auto ops = ::adi::ui::deleteAutomationPoint(envelopeOf(*current, target), point);
     return !ops.empty() && submitEdits(std::move(ops));
 }
@@ -6721,6 +6805,32 @@ bool AdiRootComponent::submitAutomationMove(std::vector<OpRequest> requests,
 
 bool AdiRootComponent::replaceAutomationRange(std::int64_t lane, std::int64_t begin, std::int64_t end,
                                               std::span<const automation::NativeSpliceKnot> knots, const char *label) {
+    const auto current = view_.current();
+    if (current && current->songTempo && lane == current->songTempo->id) {
+        if (!current->tempo || knots.empty() || begin < 0 || end <= begin)
+            return false;
+        std::vector<engine::AutomationPointNode> points;
+        std::vector<std::uint64_t> remove;
+        engine::AutomationPointNode resume{0, end, current->tempo->bpmAt(end), 0.f, 0};
+        bool atEnd = false;
+        for (const auto &old : current->songTempo->envelopes.front()->points) {
+            if (old.time < end) {
+                resume.curve = old.curve;
+                resume.tension = old.tension;
+                if (old.id && old.time >= begin)
+                    remove.push_back(old.id);
+            } else if (old.time == end)
+                atEnd = true;
+        }
+        for (const auto &knot : knots) {
+            const auto &p = knot.point;
+            if (p.time >= begin && p.time < end)
+                points.push_back({0, p.time, p.value, p.tension, p.curve});
+        }
+        if (!atEnd)
+            points.push_back(resume);
+        return editSongTempo(std::move(points), std::move(remove), label);
+    }
     auto edit = automation::prepareEnvelopeSplice(submitter_.store(), lane, begin, end, knots, editRate(),
                                                   automation::kSplicePointBudget, label, session_.advisory());
     if (!edit.ok)
@@ -6742,6 +6852,15 @@ bool AdiRootComponent::insertAutomationKnot(std::int64_t track, const Automation
     if (target.stepped) {
         const auto heldValue = envelopeValue(*envelope.data, tick, true, automationFloor(target));
         return heldValue ? addAutomationPoint(track, target, tick, *heldValue) : fail("That segment is gone.");
+    }
+    if (isSongTempo(target) && current->tempo) {
+        engine::AutomationPointNode knot{0, tick, current->tempo->bpmAt(tick), 0.f, 0};
+        for (const auto &old : envelope.data->points)
+            if (old.time <= tick) {
+                knot.curve = old.curve;
+                knot.tension = old.tension;
+            }
+        return editSongTempo({knot}, {}, "Add Breakpoint");
     }
     auto edit = automation::prepareEnvelopeKnot(submitter_.store(), envelope.lane->id, tick, editRate(),
                                                 "Add Breakpoint", session_.advisory());
@@ -6776,6 +6895,8 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
     if (points.empty() || begin < 0 || points.begin()->first != begin || points.rbegin()->first >= end)
         return false;
     const auto env = envelopeOf(*current, target);
+    if (isSongTempo(target) && !env.data)
+        return false;
     if (!editableEnvelope(env))
         return fail("This envelope uses absolute time.");
     const std::uint8_t curve = stepped || target.stepped ? 0 : 1;
