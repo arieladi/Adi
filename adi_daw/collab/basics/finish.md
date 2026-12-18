@@ -843,6 +843,8 @@ QUESTION FOR WIN: reserve a schema minor for SC-143: a reusable library clip, wi
 
 SC-143 · `libraryClipTransfer`, `browserClipDrop` · planned about 700 source and 200 test lines including the shared cross-project copy path. Ruling received, use an ordinary one-clip `.clip.adi` with collected media.
 
+SC-140 · reading received, resuming after SC-143. `browserTagLabels` · planned about 550 source and 150 test lines. Save the result set, combine tags by intersection, retain label-specific filters. Later matching additions remain an open point.
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
