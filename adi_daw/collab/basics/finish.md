@@ -906,3 +906,11 @@ Reserve: schema minor for SC-56, optional Bank, Sub-Bank and Program per MIDI cl
 NEEDS A LIVE READING: SC-323: R67, with a track selected, does Delete or Backspace in the plug-in frame outside a text field delete anything in Live? ADR-0261 d24 cites that reading. Both local test editors changed project history on frame Delete. Delete in the preset field edited the name. The text fix leaves frame Delete unchanged.
 
 SC-323: `pluginWindows`, planned 40 lines, final +38. `codex/editor-keys-midi` at `079205b03`. Red on uncommitted Space in a focused preset field, then 962/962 focused checks passed. Separate JUCE and Win32 CLAP fixtures passed 13 checks for frame Space, Undo and preset typing. R67 still needed for frame Delete. Full GUI run pending.
+
+CLAIMED SC-235, inspector, 2026-12-18
+
+NEEDS A LIVE READING: SC-235: R60. In the MIDI Note Editor with a note selected, what exactly do Alt+Left/Right and Ctrl+Shift+Up/Down change? With the clip region selected, what do Alt+arrows and Shift+arrows move or resize? What do + and − do on a selected group? Ctrl+Shift+F was settled by SC-587, tested in adi_ui_shell_tests. Planned 0 lines before the reading, final 0 so far.
+
+CLAIMED SC-242, inspector, 2026-12-18
+
+QUESTION FOR WIN: reserve a schema minor for SC-242: per MIDI track, the chosen controller layout and its custom mapping (Live 12 §15.3.2, ADR-0178 d5). What fields should a Custom Controller Layout retain? The manual names the dialog and says it is saved with the Set but does not give the controls or ranges.
