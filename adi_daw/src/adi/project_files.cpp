@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/store.hpp"
+#include "adi/library_transfer.hpp"
 #include "adi/project_backup.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/gesture_navigation_detail.hpp"
@@ -1921,6 +1922,32 @@ void Store::finishUntitledSave() noexcept {
 }
 
 namespace adi {
+// SC-143. Assemble only the selected material in a private project. Collection
+// rewrites its history too. First Save publishes the media and file together
+// with the usual collision and rollback rules.
+StoreFileResult library::save(const Item &item, const std::filesystem::path &destination) {
+    try {
+        const Stage stage(destination.parent_path());
+        StoreError error{};
+        auto project = Store::create(stage.path / "library.adi", error);
+        if (!project)
+            return {false, toString(error), {}};
+        {
+            SQLite::Statement title(project->db(), "UPDATE project SET name=? WHERE id=1");
+            title.bind(1, media::pathUtf8(destination.stem()));
+            title.exec();
+        }
+        const auto result = commit(*project, prepare(*project, item), Actor::User);
+        if (!result.ok)
+            return {false, result.error, {}};
+        const auto collected = project->collectAllAndSave();
+        if (!collected.ok)
+            return collected;
+        return project->saveUntitledAs(destination);
+    } catch (const std::exception &e) {
+        return {false, e.what(), {}};
+    }
+}
 StoreFileResult Store::collectAllAndSave() {
     if(detail::appliedDispatchActive(*this))return {false,"reentrant collection during applied-batch delivery",{}};
     media::detail::PublishedRollback files;

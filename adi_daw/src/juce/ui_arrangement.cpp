@@ -6033,7 +6033,8 @@ void TrackHeaderList::fileDragExit(const juce::StringArray &) { view.canvas.clea
 void TrackHeaderList::filesDropped(const juce::StringArray &files, int, int y) {
     view.canvas.clearDropPreview();
     if (const auto *target = view.geometry.trackAt(view.reader(), y))
-        view.root.dropAudioPaths(files, target->id, view.geometry.selection.insert);
+        if (!view.root.browser.dropLibraryFile(files, target->id, view.geometry.selection.insert))
+            view.root.dropAudioPaths(files, target->id, view.geometry.selection.insert);
 }
 void ArrangementCanvas::paint(juce::Graphics &g) {
     // Live's lanes: grey, every other group of bars a shade lighter, the selected
@@ -11107,6 +11108,15 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         view.changed(); // Clear the destination outline even if the range stayed where it was.
         return;
     }
+    if (moving_ && clipMoveStarted_ &&
+        view.root.browser.saveClipAt(view.root.browser.getLocalPoint(this, e.getPosition()), movingSource_, moving_)) {
+        moving_ = 0;
+        movingAcross_.clear();
+        movingToNewTrack_ = copying_ = selectOnUp_ = clipMoveStarted_ = false;
+        toggleOnUp_ = 0;
+        repaint();
+        return;
+    }
     const auto *dropTrack = moving_ != 0 && getLocalBounds().contains(e.getPosition())
         ? view.geometry.trackAt(view.reader(), e.y) : nullptr;
     if (dropTrack && dropTrack->kind == "return")
@@ -12610,6 +12620,8 @@ void ArrangementCanvas::filesDropped(const juce::StringArray &files, int x, int 
         return;
     const auto [track, bounds] = dropLane(y);
     if (bounds.isEmpty())
+        return;
+    if (view.root.browser.dropLibraryFile(files, track ? track->id : 0, audioDropTick(x)))
         return;
     // Several files go one after another on that track, or each on a track of its own with Ctrl/Cmd
     // held, as Live places them; one undo step for them all.

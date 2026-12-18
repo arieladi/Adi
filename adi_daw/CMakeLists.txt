@@ -412,6 +412,7 @@ add_library(adi_core STATIC
     src/adi/row_capture.cpp
     src/adi/row_capture.cpp
     src/adi/track_image.cpp
+    src/adi/library_transfer.cpp
     src/adi/row_capture.cpp
     src/adi/return_send_tap.cpp
     src/adi/note_transforms.cpp

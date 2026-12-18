@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_browser.hpp"
+#include "adi/library_transfer.hpp"
+#include <SQLiteCpp/SQLiteCpp.h>
+#include <future>
 #include "adi/ui/midi_tracks.hpp"
 #include "ui_controls.hpp"
 #include "ui_look.hpp"
@@ -216,6 +219,16 @@ BrowserPanel::BrowserPanel(AdiRootComponent &root) : root_(root) {
     search.setColour(juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
     search.setColour(juce::TextEditor::focusedOutlineColourId, juce::Colours::transparentBlack);
     addAndMakeVisible(search);
+    libraryName_.setTitle("Save Clip");
+    libraryName_.setFont(look::font(look::fontHeading));
+    libraryName_.onReturnKey = [this] { confirmLibrarySave(); };
+    libraryName_.onEscapeKey = libraryName_.onFocusLost = [this] {
+        if (libraryName_.isVisible()) {
+            libraryName_.setVisible(false);
+            libraryJob_.reset();
+        }
+    };
+    addChildComponent(libraryName_);
     addChildComponent(searchClear_);
     searchClear_.onClick = [this] { clearSearch(); };
     baseEntries_ = sidebar_.size();
@@ -401,7 +414,14 @@ bool BrowserPanel::SearchKeys::keyPressed(const juce::KeyPress &k, juce::Compone
     panel.enterList();
     return true;
 }
+namespace {
+bool isLibraryClip(const LibraryFile &file) {
+    return file.kind == LibraryFile::Kind::Project && nativeFilePath(file.path).endsWithIgnoreCase(".clip.adi");
+}
+} // namespace
 juce::String BrowserPanel::dragDescription(const std::vector<const LibraryFile *> &files) {
+    if (files.size() == 1 && isLibraryClip(*files.front()))
+        return "adi-clip:" + nativeFilePath(files.front()->path);
     juce::StringArray paths;
     // The native spelling, as a file dragged from the desktop arrives: JUCE names a file by its last
     // native separator, so a generic path on Windows would name the clip after the whole path.
@@ -414,6 +434,8 @@ juce::StringArray BrowserPanel::droppedFiles(const juce::var &description) {
     if (!description.isString())
         return {};
     const auto text = description.toString();
+    if (text.startsWith("adi-clip:"))
+        return {text.substring(9)};
     if (!text.startsWith("adi-sample:"))
         return {};
     return juce::StringArray::fromLines(text.fromFirstOccurrenceOf("adi-sample:", false, false));
@@ -580,6 +602,8 @@ void BrowserPanel::revealSample(std::filesystem::path path) {
         return;
     const auto priorLabel = labelKey(selected_);
     revealedSample_ = LibraryFile{media::pathUtf8(path.filename()), std::move(path), {}};
+    if (nativeFilePath(revealedSample_->path).endsWithIgnoreCase(".adi"))
+        revealedSample_->kind = LibraryFile::Kind::Project;
     addFolderFocused_ = false;
     pendingLabel_.clear();
     selectRevealedSampleLabel();
@@ -606,6 +630,165 @@ bool BrowserPanel::selectExported(const std::filesystem::path &file) {
     list.selectRow(static_cast<int>(found - rows_.begin()));
     list.scrollToEnsureRowIsOnscreen(static_cast<int>(found - rows_.begin()));
     return true;
+}
+// SC-143. Only owned data crosses to the worker. The open song is read
+// and the prepared import committed on its owner thread.
+struct BrowserPanel::LibraryJob {
+    std::filesystem::path path;
+    std::int64_t track = 0, clip = 0, tick = 0;
+    std::future<std::optional<library::Item>> work;
+};
+bool BrowserPanel::saveClipAt(juce::Point<int> point, std::int64_t track, std::int64_t clip) {
+    if (!isVisible() || !getLocalBounds().contains(point))
+        return false;
+    if (hotSwap_ || libraryJob_)
+        return true;
+    try {
+        std::filesystem::path destination;
+        int label = selected_;
+        const bool sidebar = sidebarArea_.contains(point);
+        if (sidebar) {
+            label = -1;
+            for (int i = 0; i < static_cast<int>(sidebar_.size()); ++i)
+                if (sidebarRowBounds(i).contains(point)) {
+                    label = i;
+                    break;
+                }
+        }
+        if (label >= 0 && label < static_cast<int>(sidebar_.size())) {
+            const auto &entry = sidebar_[static_cast<std::size_t>(label)];
+            if (entry.glyph == Project)
+                destination = media::projectFolder(root_.editStore());
+            else if (!entry.place.empty()) {
+                for (const auto &place : listing().places)
+                    if (entry.place == place.volumeId && !place.starterDrums && place.problem.empty())
+                        destination = place.root;
+            }
+        }
+        if (!sidebar) {
+            if (!list.getBounds().contains(point))
+                return true;
+            const auto at = point - list.getPosition();
+            const int row = list.getRowContainingPosition(at.x, at.y);
+            if (!destination.empty() && row >= 0 && row < static_cast<int>(rows_.size())) {
+                const auto &result = rows_[static_cast<std::size_t>(row)];
+                if (result.folder)
+                    destination /= result.folder->path;
+                else if (result.file)
+                    destination = result.file->path.parent_path();
+            }
+        }
+        if (destination.empty()) {
+            root_.say("Drop the clip on Current Project or a folder in Places.");
+            return true;
+        }
+        SQLite::Statement read(root_.editStore().db(), "SELECT name FROM clips WHERE id=? AND track_id=?");
+        read.bind(1, clip);
+        read.bind(2, track);
+        if (!read.executeStep())
+            return true;
+        auto title = juce::File::createLegalFileName(juce::String::fromUTF8(read.getColumn(0).getString().c_str()));
+        auto job = std::make_shared<LibraryJob>();
+        job->track = track;
+        job->clip = clip;
+        job->path = std::move(destination);
+        libraryJob_ = std::move(job);
+        libraryName_.setText(title.isEmpty() ? "Clip" : title, false);
+        const auto row = contentArea_.withHeight(kRowHeight);
+        libraryName_.setBounds(row.withY(std::clamp(point.y - kRowHeight / 2, row.getY(),
+                                                    std::max(row.getY(), contentArea_.getBottom() - kRowHeight))));
+        libraryName_.setVisible(true);
+        libraryName_.toFront(false);
+        if (libraryName_.isShowing())
+            libraryName_.grabKeyboardFocus();
+        libraryName_.selectAll();
+    } catch (const std::exception &e) {
+        root_.say(e.what());
+    }
+    return true;
+}
+void BrowserPanel::confirmLibrarySave() {
+    if (!libraryJob_ || !libraryName_.isVisible())
+        return;
+    const auto title = libraryName_.getText().trim();
+    if (title.isEmpty() || title == "." || title == ".." || title != juce::File::createLegalFileName(title)) {
+        root_.say("Choose a valid clip name.");
+        return;
+    }
+    libraryName_.setVisible(false);
+    try {
+        auto &job = *libraryJob_;
+        job.path /= media::pathFromUtf8(title.toStdString() + ".clip.adi");
+        auto item = library::capture(root_.editStore(), job.track, job.clip);
+        job.work = std::async(std::launch::async, [item = std::move(item), path = job.path]() -> std::optional<library::Item> {
+            const auto result = library::save(item, path);
+            if (!result.ok)
+                throw std::runtime_error(result.error);
+            return std::nullopt;
+        });
+    } catch (const std::exception &e) {
+        libraryJob_.reset();
+        root_.say(e.what());
+    }
+}
+bool BrowserPanel::dropLibraryFile(const juce::StringArray &files, std::int64_t track, std::int64_t tick) {
+    if (files.size() != 1 || !files[0].endsWithIgnoreCase(".clip.adi"))
+        return false;
+    if (libraryJob_) {
+        root_.say("Finish the current Browser transfer first.");
+        return true;
+    }
+    try {
+        auto job = std::make_shared<LibraryJob>();
+        job->track = track;
+        job->tick = tick;
+        job->path = media::pathFromUtf8(files[0].toStdString());
+        job->work = std::async(std::launch::async, [path = job->path]() -> std::optional<library::Item> {
+            StoreError error{};
+            auto source = Store::open(path, error, true);
+            if (!source)
+                throw std::runtime_error(toString(error));
+            SQLite::Statement read(source->db(), "SELECT id,track_id FROM clips LIMIT 2");
+            if (!read.executeStep())
+                throw std::runtime_error("The library file has no clip.");
+            const auto clip = read.getColumn(0).getInt64(), from = read.getColumn(1).getInt64();
+            if (read.executeStep())
+                throw std::runtime_error("The library file contains more than one clip.");
+            return library::capture(*source, from, clip);
+        });
+        libraryJob_ = std::move(job);
+    } catch (const std::exception &e) {
+        root_.say(e.what());
+    }
+    return true;
+}
+void BrowserPanel::pollLibraryTransfer() {
+    if (!libraryJob_ || !libraryJob_->work.valid() ||
+        libraryJob_->work.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        return;
+    auto job = std::move(libraryJob_);
+    try {
+        if (auto item = job->work.get())
+            root_.placeLibraryItem(*item, job->track, job->tick);
+        else
+            revealExported(job->path);
+    } catch (const std::exception &e) {
+        root_.say(e.what());
+    }
+}
+bool AdiRootComponent::placeLibraryItem(const library::Item &item, std::int64_t track, std::int64_t tick) {
+    try {
+        auto transfer = library::prepare(editStore(), item, track, tick, retainedDeviceId ? retainedDeviceId() : 0);
+        transfer.requests.front().selBefore = session_.advisory();
+        const auto placed = transfer.track, clip = transfer.clip;
+        if (!edited(submitter_.commitPrepared(std::move(transfer), library::commit)))
+            return false;
+        arrangement.revealTrack = placed;
+        selectClip(clip);
+        return true;
+    } catch (const std::exception &e) {
+        return fail(e.what());
+    }
 }
 void BrowserPanel::revealExported(std::filesystem::path file) {
     const SafePointer<BrowserPanel> alive(this);
@@ -1316,7 +1499,7 @@ juce::String BrowserPanel::columnText(const Row &row, Column column) const {
         auto name = juce::String::fromUTF8(file->name.c_str());
         // A name that is all extension (".wav") keeps it.
         if (const int dot = name.lastIndexOfChar('.'); !showExtensions_ && dot > 0)
-            name = name.substring(0, dot);
+            name = isLibraryClip(*file) && dot > 5 ? name.substring(0, dot - 5) : name.substring(0, dot);
         return name;
     }
     case Column::DateModified:
@@ -1335,7 +1518,7 @@ juce::String BrowserPanel::columnText(const Row &row, Column column) const {
         if (file->kind == LibraryFile::Kind::Midi)
             return kKindMidi;
         if (file->kind == LibraryFile::Kind::Project)
-            return kKindProject;
+            return isLibraryClip(*file) ? "Clip" : kKindProject;
         return juce::String::fromUTF8(media::pathUtf8(file->path.extension()).c_str()).substring(1).toUpperCase();
     }
     return {};
@@ -1470,7 +1653,7 @@ void BrowserPanel::paintListBoxItem(int row, juce::Graphics &g, int rowWidth, in
         glyph = r.device->category == "Instruments" ? Instruments :
                 r.device->category == "MIDI Effects" ? MidiFx : AudioFx;
     else if (r.file->kind == LibraryFile::Kind::Project)
-        glyph = Project;
+        glyph = isLibraryClip(*r.file) ? Clips : Project;
     else if (r.file->kind == LibraryFile::Kind::Midi)
         glyph = Sounds;
     icon(g, glyph,

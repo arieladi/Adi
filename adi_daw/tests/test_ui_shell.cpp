@@ -6481,6 +6481,97 @@ void browserSidebarScroll(AppCommands &commands, const std::filesystem::path &di
               viewport.contains(browser.sidebarRowBounds(browser.selected())),
           "SC-124: removing folders clamps the sidebar to its shorter extent");
 }
+void browserClipDrop(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "browser-clip.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-clip.adi", true, {}, error);
+    check(document != nullptr, "SC-143: open the source song");
+    if (!document)
+        return;
+    auto owner = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                   document->views(), document->sessionState(), "browser-clip");
+    auto &root = *owner;
+    root.afterEdit = [&] { document->synchronise(); };
+    constexpr std::int64_t beat = textproj::kPPQ;
+    check(root.submitEdit("clip.create", {{"id", 50}, {"track", 2}, {"kind", "midi"}, {"pos", beat},
+                                           {"length", 4 * beat}, {"name", "Idea"}}, "Add MIDI Clip") &&
+              root.submitEdit("note.insert", {{"clip", 50}, {"note", 1}, {"start", beat},
+                                               {"dur", beat}, {"key", 60}, {"vel", 100}}, "Add Note"),
+          "SC-143: make the MIDI idea");
+    const auto clips = dir / "My clips";
+    std::filesystem::create_directory(clips);
+    auto &browser = root.browser;
+    browser.restoreLabel(settings);
+    auto &canvas = root.arrangement.canvas;
+    auto &geo = root.arrangement.geometry;
+    geo.left = 0.;
+    geo.scale = 64.;
+    geo.resizeTrack(2, 72);
+    root.setSize(1440, 900);
+    if (!browser.isVisible())
+        root.command(AppCommands::ToggleBrowser);
+    root.frame();
+    LibraryListing listing;
+    listing.places.push_back({"My clips", clips, "ideas"});
+    browser.setListing(listing);
+    int place = -1;
+    for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
+        if (browser.sidebar()[i].place == "ideas")
+            place = static_cast<int>(i);
+    if (place < 0) {
+        check(false, "SC-143: the destination Place is listed");
+        return;
+    }
+    const auto before = OpJournal(document->store()).headSeq();
+    const auto from = juce::Point<float>{static_cast<float>(geo.x(2 * beat)), static_cast<float>(laneTop(root, 2) + 5)};
+    const auto to = canvas.getLocalPoint(&browser, browser.sidebarRowBounds(place).getCentre().toFloat());
+    const auto left = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+    canvas.mouseDown(pressAt(canvas, from, left));
+    canvas.mouseDrag(dragAt(canvas, from, to, left));
+    canvas.mouseUp(dragAt(canvas, from, to));
+    juce::TextEditor *editor = nullptr;
+    for (auto *child : browser.getChildren())
+        if (auto *box = dynamic_cast<juce::TextEditor *>(child); box && box != &browser.search && box->isVisible())
+            editor = box;
+    check(editor && editor->getText() == "Idea" && OpJournal(document->store()).headSeq() == before,
+          "SC-143: dragging onto a Place proposes the clip name and leaves the original alone");
+    if (!editor)
+        return;
+    int scanned = 0;
+    browser.requestLibraryRescan = [&] { ++scanned; };
+    editor->setText("Melody");
+    editor->onReturnKey();
+    const auto wait = [&](const auto &ready) {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (!ready() && std::chrono::steady_clock::now() < limit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            root.frame();
+        }
+        return ready();
+    };
+    const auto file = clips / "Melody.clip.adi";
+    check(wait([&] { return scanned > 0; }) && std::filesystem::is_regular_file(file) &&
+              OpJournal(document->store()).headSeq() == before,
+          "SC-143: Enter saves the library clip and asks for a rescan without changing the song");
+    if (!std::filesystem::is_regular_file(file))
+        return;
+    LibraryFile saved{file.filename().string(), file, "ideas", LibraryFile::Kind::Project};
+    const auto paths = BrowserPanel::droppedFiles(BrowserPanel::dragDescription({&saved}));
+    check(paths.size() == 1, "SC-143: a library clip drags from the Browser");
+    if (paths.isEmpty())
+        return;
+    canvas.filesDropped(paths, static_cast<int>(geo.x(6 * beat)), laneTop(root, 2) + 5);
+    auto &db = document->store().db();
+    check(wait([&] { return OpJournal(document->store()).headSeq() != before; }) &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=2").getInt() == 2 &&
+              db.execAndGet("SELECT count(DISTINCT clip_id) FROM event_streams WHERE stream_kind='notes'").getInt() == 2,
+          "SC-143: drop the saved MIDI clip back onto an occupied lane with its notes");
+    check(document->ops().undo().ok && OpJournal(document->store()).headSeq() == before,
+          "SC-143: one Undo removes the imported clip");
+    owner.reset();
+    document->release();
+}
 void browserSidebarResize(const std::filesystem::path &dir) {
     const auto settingsFile = dir / "browser-sidebar-width.json";
     settings::AppSettings settings(appdata::App::Daw, settingsFile);
@@ -46427,6 +46518,11 @@ int main(int argc, char **argv) {
         fixture();
         std::fprintf(stderr, "[shell] end %s\n", name);
     };
+    if (argc == 2 && std::string(argv[1]) == "--browser-clip-only") {
+        browserClipDrop(temp.path());
+        std::printf("%d checks, %d failures (Browser clip)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--audio-export-ui-only") {
         exportPage(commands, temp.path());
         exportAdvanced(temp.path());
@@ -50953,6 +51049,7 @@ int main(int argc, char **argv) {
     trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });
+    trace("browserClipDrop", [&] { browserClipDrop(temp.path()); });
     trace("browserSidebarResize", [&] { browserSidebarResize(temp.path()); });
     trace("browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });
     trace("splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });

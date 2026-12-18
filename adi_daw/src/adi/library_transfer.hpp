@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#pragma once
+#include "adi/applied_batches.hpp"
+#include "adi/op_transaction_resources.hpp"
+#include "adi/store.hpp"
+#include <map>
+
+namespace adi::library {
+// An owned snapshot. No database handle or borrowed row crosses to a file worker.
+struct Item {
+    Payload contents;
+    std::optional<std::int64_t> clip;
+    std::filesystem::path folder;
+    std::map<std::int64_t, Payload> media, plugins;
+    std::map<std::string, std::vector<std::byte>> states;
+};
+Item capture(Store &, std::int64_t track, std::optional<std::int64_t> clip);
+
+struct Transfer {
+    AppliedSource source;
+    CommitOptions options;
+    OpTransactionInputs inputs;
+    std::vector<OpRequest> requests;
+    std::int64_t track = 0, clip = 0;
+};
+Transfer prepare(Store &, const Item &, std::int64_t target = 0, std::int64_t tick = 0,
+                 std::int64_t retainedDeviceId = 0);
+CommitResult commit(Store &, const Transfer &, Actor);
+StoreFileResult save(const Item &, const std::filesystem::path &destination);
+} // namespace adi::library
