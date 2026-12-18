@@ -47,11 +47,19 @@
 #include <vector>
 namespace adi::ui {
 namespace {
-bool hasSeparateCueOutput(const engine::OutputChannelMap &outputs) {
-    int pairs = 0;
-    for (int first = 0; first < engine::OutputChannelMap::maximumChannels; first += 2)
-        if (outputs.packedPair(first) >= 0 && ++pairs == 2)
-            return true;
+bool hasSeparateCueOutput(const engine::OutputChannelMap &outputs, const Store &store) {
+    // As in the choosers, older songs can only store conventional stereo pairs.
+    const bool staged = hasTrackAudioOutputStorage(store);
+    bool found = false;
+    for (int first = 0; first < engine::OutputChannelMap::maximumChannels; ++first) {
+        // Prefer the shortest destination and skip both channels of a chosen pair.
+        const bool mono = staged && outputs.packedMono(first) >= 0;
+        if (!mono && ((!staged && first % 2 != 0) || !outputs.pairConfigured(first) || outputs.packedPair(first) < 0))
+            continue;
+        if (found) return true;
+        found = true;
+        if (!mono) ++first;
+    }
     return false;
 }
 bool deviceOrTrackEditCommand(int id) noexcept {
@@ -1667,13 +1675,17 @@ bool StatusBar::setPlaybackProblems(const std::vector<std::string> &problems) {
     repaint();
     return true;
 }
-void StatusBar::setMissingCueOutput(std::optional<int> firstChannel) {
-    if (firstChannel == missingCueOutput_)
+void StatusBar::setMissingCueOutput(std::optional<int> firstChannel, bool mono) {
+    if (firstChannel == missingCueOutput_ && mono == missingCueMono_)
         return;
     missingCueOutput_ = firstChannel;
-    cueOutputProblem_ = firstChannel ? "Cue Out " + juce::String(*firstChannel + 1) + "/" +
-                                           juce::String(*firstChannel + 2) + " unavailable. Metronome and sample preview are silent."
-                                     : juce::String{};
+    missingCueMono_ = mono;
+    cueOutputProblem_.clear();
+    if (firstChannel) {
+        cueOutputProblem_ = "Cue Out " + juce::String(*firstChannel + 1);
+        if (!mono) cueOutputProblem_ += "/" + juce::String(*firstChannel + 2);
+        cueOutputProblem_ += " unavailable. Metronome and sample preview are silent.";
+    }
     setTooltip(cueOutputProblem_);
     repaint();
 }
@@ -2361,15 +2373,21 @@ void AdiRootComponent::frame() noexcept {
         }
     }
     const auto outputs = physicalOutputChannels ? physicalOutputChannels() : std::nullopt;
-    if (const auto *snapshot = reader_->get(); snapshot && snapshot->cue.cueMode && outputs && !hasSeparateCueOutput(*outputs)) {
+    if (const auto *snapshot = reader_->get(); snapshot && snapshot->cue.cueMode && outputs &&
+        !hasSeparateCueOutput(*outputs, submitter_.store())) {
         if (submitCue(cueModeEdit(*snapshot, false), "Cue Switches need an open project."))
             reader_.emplace(view_.current());
     }
     std::optional<int> missingCue;
-    if (const auto *snapshot = reader_->get(); snapshot != nullptr && outputs &&
-                                              outputs->packedPair(snapshot->cue.firstOutputChannel) < 0)
-        missingCue = snapshot->cue.firstOutputChannel;
-    status.setMissingCueOutput(missingCue);
+    bool monoCue = false;
+    if (const auto *snapshot = reader_->get(); snapshot != nullptr && outputs) {
+        const int first = snapshot->cue.firstOutputChannel;
+        monoCue = snapshot->cue.monoOutput;
+        if (monoCue ? outputs->packedMono(first) < 0
+                    : !outputs->pairConfigured(first) || outputs->packedPair(first) < 0)
+            missingCue = first;
+    }
+    status.setMissingCueOutput(missingCue, monoCue);
     if (automationMode_)
         refreshAdditionalAutomationLanes();
     const auto generation = view_.generation();
@@ -6979,7 +6997,7 @@ bool AdiRootComponent::submitCue(TrackEdit edit, const char *needs) {
 bool AdiRootComponent::cueSwitchesAvailable() const {
     if (physicalOutputChannels) {
         const auto channels = physicalOutputChannels();
-        return channels && hasSeparateCueOutput(*channels);
+        return channels && hasSeparateCueOutput(*channels, submitter_.store());
     }
     return externalAudioOutputs && externalAudioOutputs().size() >= 2;
 }
@@ -7003,13 +7021,13 @@ bool AdiRootComponent::setCueVolume(double db, bool undoable) {
         edit.ops.front().opType = "cue.changeVolume";
     return submitCue(std::move(edit), "Cue Volume needs an open project.");
 }
-bool AdiRootComponent::setMainOutput(int firstChannel) {
+bool AdiRootComponent::setMainOutput(int firstChannel, bool mono) {
     const auto current = view_.current();
-    return submitCue(current ? mainOutputEdit(*current, firstChannel) : TrackEdit{}, "Main Out needs an open project.");
+    return submitCue(current ? mainOutputEdit(*current, firstChannel, mono) : TrackEdit{}, "Main Out needs an open project.");
 }
-bool AdiRootComponent::setCueOutput(int firstChannel) {
+bool AdiRootComponent::setCueOutput(int firstChannel, bool mono) {
     const auto current = view_.current();
-    return submitCue(current ? cueOutputEdit(*current, firstChannel) : TrackEdit{}, "Cue Out needs an open project.");
+    return submitCue(current ? cueOutputEdit(*current, firstChannel, mono) : TrackEdit{}, "Cue Out needs an open project.");
 }
 bool AdiRootComponent::restoreHistoryHead(std::optional<std::int64_t> head) {
     return restoreHistory([this, head] {

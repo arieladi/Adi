@@ -3046,9 +3046,10 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         // The same granted channel map the bridge passes to the engine's Cue bus.
         root->physicalOutputChannels = [this] {
-            return bridge_ ? bridge_->physicalOutputChannels() : std::nullopt;
+            return bridge_ ? bridge_->configuredOutputs() : std::nullopt;
         };
         root->externalAudioOutputs = [this] { return std::span<const std::pair<int, std::string>>(audioOutputs_); };
+        root->monoAudioOutputs = [this] { return std::span<const std::pair<int, std::string>>(monoAudioOutputs_); };
         root->validateAudioRouting = [this](const rows::Model &model, std::string &error) {
             return document_->session().validateRouting(model, error);
         };
@@ -5206,14 +5207,20 @@ class AdiApplication final : public juce::JUCEApplication,
         document_->setExternalAudioInputs(readExternalAudioInputs(manager_, *settings_));
         const auto outputs = bridge_ ? bridge_->physicalOutputChannels() : std::nullopt;
         if (outputs)
-            audioOutputs_ = readExternalAudioOutputs(manager_, *settings_, *outputs);
-        else
+            audioOutputs_ = readExternalAudioOutputs(manager_, *settings_, *outputs, monoAudioOutputs_);
+        else {
             audioOutputs_.clear();
+            monoAudioOutputs_.clear();
+        }
         if (bridge_) {
             std::uint64_t pairs = 0;
             for (const auto &pair : audioOutputs_)
                 pairs |= std::uint64_t{1} << pair.first;
             bridge_->setTrackStereoPairs(pairs);
+            std::uint64_t singles = 0;
+            for (const auto &mono : monoAudioOutputs_)
+                singles |= std::uint64_t{1} << mono.first;
+            bridge_->setMonoOutputs(singles);
         }
         if (root_) {
             root_->mixer.repaint();
@@ -5566,7 +5573,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::optional<StartupScanNotice> startupScanNotice_;
     std::string pluginSourcesKey_;
     bool discoverWakePending_ = false;
-    std::vector<std::pair<int, std::string>> audioOutputs_;
+    std::vector<std::pair<int, std::string>> audioOutputs_, monoAudioOutputs_;
     // The MIDI port host (SRF-05) and until when the MIDI Indicators stay lit.
     // The ports' one consumer (N60), declared before the port host that publishes to it and the
     // processor and the bridge that pump it, so it outlives all three.

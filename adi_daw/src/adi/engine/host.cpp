@@ -398,6 +398,11 @@ bool GraphHost::copyRenderedOutput(const Node& node,const AudioIo& io) const noe
     return graph.copyNodeOutput(graph.find(node),io);
 }
 
+bool GraphHost::copyRenderedMain(const AudioIo& io) const noexcept {
+    const auto* adopted = lastSnap_.load(std::memory_order_relaxed);
+    return adopted && adopted->graph().graph().copyMainOutput(io);
+}
+
 std::int32_t GraphHost::renderedLatency() const noexcept {
     const auto* adopted = lastSnap_.load(std::memory_order_relaxed);
     return adopted ? adopted->graph().graph().latencySamples() : 0;
