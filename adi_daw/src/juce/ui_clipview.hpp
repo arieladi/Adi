@@ -910,6 +910,7 @@ class ClipViewPanel final : public juce::Component,
     void numberChanged(Field, bool typed);
     juce::TextButton envelopesTab_{"Envelopes"};
     juce::ComboBox grooveChooser_;
+    juce::TextButton grooveSwap_{"Swap"}, grooveCommit_{"Commit"};
     std::vector<std::int64_t> grooveIds_;
     void refreshGrooveChooser();
     bool envelopesShown_ = false;

@@ -375,6 +375,9 @@ void BrowserPanel::selectedRowsChanged(int row) {
         return;
     if (row < 0 || row >= static_cast<int>(rows_.size()) || rows_[static_cast<std::size_t>(row)].selectable()) {
         lastSelected_ = row;
+        if (row >= 0 && row < static_cast<int>(rows_.size()) && root_.grooves.swapping())
+            if (const auto key = rows_[static_cast<std::size_t>(row)].grooveId)
+                root_.grooves.audition(key);
         updatePreviewSelection();
         if (labelSettings_)
             root_.commands().manager.commandStatusChanged();
@@ -1688,8 +1691,10 @@ bool BrowserPanel::load(int row) {
     const auto &entry = rows_[static_cast<std::size_t>(row)];
     if (hotSwap_)
         return loadHotSwap(entry);
-    if (entry.grooveId)
+    if (entry.grooveId) {
+        if (root_.grooves.swapping()) return root_.grooves.swap(0,0);
         return root_.clipView.pickGroove(0, entry.grooveId);
+    }
     if (entry.folds())
         return toggleFolder(row);
     if (const auto *saved = entry.savedPreset) {
@@ -1898,7 +1903,7 @@ void BrowserPanel::paint(juce::Graphics &g) {
     g.fillRoundedRectangle(0, bar - 4, w, h - bar - footer + 8, look::radiusControl);
     if (previewRowShown_)
         g.fillRoundedRectangle(strip, h - bar - 4, w - strip, bar + 4, look::radiusControl);
-    // The top round button hides the Browser. MI-05 will bring in the Groove Pool.
+    // The upper button hides the Browser. The lower one opens the Groove Pool.
     controls::roundButton(g, {0, 0.5f, 19, 19}, controls::ButtonState::Rest);
     look::triangle(g, {7, 5.5f, 7, 9}, 0, controls::labelColour(controls::ButtonState::Rest));
     // The search field.
@@ -1907,6 +1912,10 @@ void BrowserPanel::paint(juce::Graphics &g) {
     for (auto area : {sidebarArea_, contentArea_}) {
         g.setColour(look::panel);
         g.fillRect(area);
+    }
+    if (root_.grooves.available) {
+        controls::roundButton(g, {0, h-19.5f, 19, 19}, controls::ButtonState::Rest);
+        icon(g, Grooves, {3.f,h-16.f,13.f,13.f});
     }
     // Draw only the rows that meet the sidebar pane.
     {
@@ -2071,6 +2080,10 @@ void BrowserPanel::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     if (e.mods.isLeftButtonDown() && !e.mods.isPopupMenu()) {
+        if (root_.grooves.available && hideButtonArea().translated(0,getHeight()-20).contains(e.getPosition())) {
+            root_.command(AppCommands::ToggleGroovePool);
+            return;
+        }
         if (hideButtonArea().contains(e.getPosition())) {
             root_.command(AppCommands::ToggleBrowser);
             return;

@@ -2,6 +2,9 @@
 #include "replace_operator_new.hpp"
 #include "temp_directory.hpp"
 #include "clip_modulation_fixture.hpp"
+#include "adi/groove.hpp"
+#include "adi/groove_edit.hpp"
+#include "groove_fixture.hpp"
 #include "adi/blob.hpp"
 #include "adi/engine/clip_modulation.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -645,6 +648,54 @@ void audioClipEnvelopeHistory() {
     check(save() && saved(7).points.empty() && history.undo().ok && saved(7).id==before.id,
           "SC-217: clearing and undoing an envelope restores its row");
 }
+void grooveAudio() {
+    const auto render = [](bool assign, bool written, bool warp, bool sparse = false) {
+        Fixture f;
+        auto& db = f.store->db();
+        test::applyGrooves(db);
+        db.exec("UPDATE audio_clips SET warp_mode='re-pitch'");
+        if (!warp) db.exec("UPDATE audio_clips SET warp_enabled=0");
+        const auto& swing = groove::swings().at(-5);
+        const auto odd = written ? swing.notes.back().start_ticks : q/4;
+        const auto map = audio::writeWarpMap(sparse ? std::vector<WarpMarker>{{0,0},{12000,q}} :
+            std::vector<WarpMarker>{{0,0},{3000,odd},{6000,q/2},{9000,q/2+odd},{12000,q}},12000);
+        SQLite::Statement update(db,"UPDATE audio_clips SET warp_markers=?");
+        update.bind(1,map.bytes.data(),static_cast<int>(map.bytes.size()));
+        update.exec();
+        if (assign) {
+            OpRequest add;
+            add.opType = "groove.set";
+            add.payload = groove::edit(1,swing);
+            if (!OpJournal(*f.store).commit(add).ok) throw std::runtime_error("add audio groove");
+            db.exec("INSERT INTO clip_grooves VALUES(7,1)");
+        }
+        const auto before = db.execAndGet("SELECT hex(warp_markers) FROM audio_clips").getString();
+        f.load(Precision::Float64);
+        const auto output = f.render(24000,Precision::Float64);
+        check(db.execAndGet("SELECT hex(warp_markers) FROM audio_clips").getString() == before,
+              "SC-240: audition preserves authored Warp markers");
+        if (assign && warp) {
+            const auto edit = clip_edit::prepareCommitGroove(*f.store,7,48000);
+            check(edit.ok && clip_edit::commitPrepared(*f.store,edit).ok && groove::read(db).assignments.empty(),
+                  "SC-240: audio Commit assigns None");
+            const auto audioRows = rows::readModel(*f.store).audioClips;
+            const auto changed = audio::readWarpMap(*audioRows.at(0).warpMarkers,12000);
+            check(changed && changed.markers.size()==5 && changed.markers[1].tick==swing.notes.back().start_ticks &&
+                  History(*f.store).undo().ok && groove::read(db).forClip(7) &&
+                  db.execAndGet("SELECT hex(warp_markers) FROM audio_clips").getString()==before,
+                  "SC-240: audio Commit writes heard anchors and Undo restores both");
+        }
+        return output;
+    };
+    const auto straight = render(false,false,true);
+    const auto expected = render(false,true,true);
+    const auto heard = render(true,false,true);
+    check(straight != expected && expected == heard,
+          "SC-240: a live groove sounds like moving the two offbeat Warp markers");
+    check(render(true,false,true,true)==expected, "SC-240: a two-anchor source gains offbeat Warp markers");
+    check(render(true,false,false) == render(false,false,false),
+          "SC-240: Warp off bypasses the assignment");
+}
 void trimAtWarpMarker() {
     for(const auto width:{Precision::Float32,Precision::Float64}) {
         Fixture f;const auto markers=audio::writeWarpMap(std::vector<WarpMarker>{{0,0},{6000,q/2},{12000,q}},12000);
@@ -766,9 +817,10 @@ int main(int argc,char** argv) {
         if(setenv("ADI_HOME",home.path().c_str(),1)!=0)throw std::runtime_error("set Warp playback app data");
 #endif
         if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
+        else if(argc==2 && std::string_view(argv[1])=="--groove-only")grooveAudio();
         else if(argc==2 && std::string_view(argv[1])=="--clip-modulation-only"){audioClipModulation();audioClipEnvelopeHistory();}
         else {
-            audioClipModulation();audioClipEnvelopeHistory();modesAndLoops();longWarpResponse();sharedBeatsOnsets();sourceRatesAndTempoBoundary();
+            grooveAudio();audioClipModulation();audioClipEnvelopeHistory();modesAndLoops();longWarpResponse();sharedBeatsOnsets();sourceRatesAndTempoBoundary();
             rampProjection();modelAndRefusals();workerFailure();
             replacementSourceInvalidatesWarp();
             unwarpedPitch();compressedPitchAndRecordingWarp();

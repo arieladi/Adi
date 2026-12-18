@@ -20,6 +20,8 @@
 #include "session_schema_fixture.hpp"
 #include "groove_fixture.hpp"
 #include "adi/groove.hpp"
+#include "adi/groove_edit.hpp"
+#include "adi/store_rows.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -146,6 +148,67 @@ struct Fixture {
     }
     void refresh(){if(!session.refresh(*store))throw std::runtime_error(session.error());}
 };
+void grooveExtract() {
+    Fixture f;
+    f.clip();
+    const auto grid = textproj::kPPQ / 4;
+    auto source = *engine::readClipDetails(*f.store,1).clip;
+    source.contentOffsetTicks = grid;
+    auto hit = source.notes.front();
+    hit.startTicks = grid + grid/8;
+    source.notes.push_back(hit);
+    hit.startTicks = 3*grid;
+    source.notes.push_back(hit);
+    hit.startTicks = 2*grid;
+    hit.active = false;
+    source.notes.push_back(hit);
+    const auto extracted = clip_edit::extractGroove(source,2*grid);
+    check(extracted.length == 2*grid && extracted.notes.size()==1 && extracted.notes.front().start_ticks==grid/8 &&
+          extracted.notes.front().vel_on==93,"SC-240: only sounding hits inside the playing portion become a groove");
+    OpRequest create;
+    create.opType = "clip.create";
+    create.payload = {{"id",2},{"track",1},{"kind","midi"},{"pos",4*grid},{"length",2*grid}};
+    const std::array requests{create,clip_edit::grooveNotes(*f.store,2,20,extracted)};
+    check(OpJournal(*f.store).commit(requests).ok,"SC-240: drop the groove as a new editable MIDI clip");
+    source.kind = "audio";
+    source.loopEnabled = true;
+    source.loopLengthTicks = 2*grid;
+    source.loopStartTicks = 0;
+    const std::array<clip_edit::GrooveHit,3> hits{{{0,92},{grid,74},{2*grid,110}}};
+    const auto audioPattern = clip_edit::extractGroove(source,5*grid,hits);
+    check(audioPattern.length==2*grid && audioPattern.notes.size()==2 &&
+          audioPattern.notes[0].start_ticks==0 && audioPattern.notes[0].vel_on==74 &&
+          audioPattern.notes[1].start_ticks==grid && audioPattern.notes[1].vel_on==92,
+          "SC-240: rotate a loop to its audible start, omitting the transient beyond the loop");
+    const auto copy = engine::readClipDetails(*f.store,2);
+    check(copy.clip && copy.clip->notes.size()==1 && copy.clip->notes.front().velocity==93 &&
+          copy.clip->notes.front().startTicks==grid/8 && History(*f.store).undo().ok &&
+          !engine::readClipDetails(*f.store,2).clip,"SC-240: the new notes and clip undo together");
+}
+void grooveCommit() {
+    Fixture f;
+    f.clip(1,textproj::kPPQ/4);
+    auto& db = f.store->db();
+    test::applyGrooves(db);
+    const auto before = f.store->getEventStream(1,"notes");
+    OpRequest add;
+    add.opType = "groove.set";
+    add.payload = groove::edit(1,groove::swings().at(-5));
+    check(OpJournal(*f.store).commit(add).ok,"SC-240: add swing for Commit");
+    db.exec("INSERT INTO clip_grooves VALUES(1,1)");
+    const auto edit = clip_edit::prepareCommitGroove(*f.store,1,48000);
+    check(edit.ok && edit.requests.size()==2 && edit.requests.front().opType=="note.applyDiff" &&
+          clip_edit::commitPrepared(*f.store,edit).ok,"SC-240: Commit writes one note diff and clears Groove");
+    const auto after = f.store->getEventStream(1,"notes");
+    const auto notes = rows::readModel(*f.store).notes;
+    check(notes.size()==1 && notes.front().startTicks==groove::swings().at(-5).notes.back().start_ticks &&
+          notes.front().noteId==42 && notes.front().tuningCents==31.25 && notes.front().velOff==37 &&
+          after!=before && groove::read(db).assignments.empty(),"SC-240: preserve identity and articulation");
+    History history(*f.store);
+    check(history.undo().ok && f.store->getEventStream(1,"notes")==before && groove::read(db).forClip(1) &&
+          history.redo().ok && f.store->getEventStream(1,"notes")==after && groove::read(db).assignments.empty(),
+          "SC-240: one Undo and Redo restore the exact stream and assignment");
+}
 void grooveHistory() {
     const auto& swings = groove::swings();
     check(swings.size() == 10 && swings.at(-10).base == textproj::kPPQ/2 &&
@@ -2878,7 +2941,7 @@ void storedSessionMidiPitchBend() {
 
 int main(int argc,char** argv){
     std::setvbuf(stdout,nullptr,_IONBF,0);const std::string only=argc>1?argv[1]:"all";
-    try { if (only == "all" || only == "groove") { groovePlayback(); grooveHistory(); } }
+    try { if (only == "all" || only == "groove") { groovePlayback(); grooveHistory(); grooveCommit(); grooveExtract(); } }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "meter") armedMidiMeter();
           if (only == "all" || only == "effect") monitoredNoteEffect(); }

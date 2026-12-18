@@ -762,6 +762,15 @@ every assignment. `clip.setGroove` takes a clip `id` and a pool ID in
 percentage `amount` or an empty request to restore the absent default.
 These operations leave the clip's source notes and Warp markers intact.
 
+Commit Groove groups one `note.applyDiff` on MIDI or a captured
+`arranger.splice` on Warp markers with `clip.setGroove` set to None.
+An unchanged performance needs only the assignment cleared. Undo restores
+both the performance and the assignment. Extract Groove reads only the
+playing portion of the source, beginning at its content offset. Dragging
+a groove to empty time on a MIDI track makes one editable clip and its
+note stream together. Re-extracting those notes creates a pool entry
+that can replace another through Hot-Swap.
+
 **Clip modulation (SC-217, staged for 1.35).** `audioClip.setEnvelope`
 takes the audio clip `id`, the `lane` (`gain`, `transpose` or `sample_offset`)
 and an `envelope` object. Its `linked` and `loop` switches are booleans.

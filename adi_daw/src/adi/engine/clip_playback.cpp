@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/clip_playback.hpp"
-#include "adi/groove.hpp"
+#include "adi/groove_edit.hpp"
 #include "adi/engine/late_blocks.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/timeline_clips.hpp"
@@ -164,6 +164,7 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
     p->volumeEnvelopes = clip_volume::readProject(store);
     p->modulations=clip_mod::read(store.db());
     p->grooves=groove::read(store.db());
+    clip_edit::projectAudioGrooves(p->rows,p->grooves);
     return p;
 }
 void projectMidiGrooves(const ClipProject& project, rows::Model& model) {

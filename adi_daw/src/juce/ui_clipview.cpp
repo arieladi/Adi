@@ -4335,6 +4335,12 @@ ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sampl
     addChildComponent(sample);
     addChildComponent(envelopes);
     addChildComponent(audioEnvelopes);
+    addChildComponent(grooveSwap_);
+    addChildComponent(grooveCommit_);
+    grooveSwap_.setTooltip("Hot-Swap Groove");
+    grooveSwap_.onClick = [this] { root.grooves.swap(0,clip_); };
+    grooveCommit_.setTooltip("Commit Groove");
+    grooveCommit_.onClick = [this] { root.grooves.commit(clip_); };
     addChildComponent(grooveChooser_);
     grooveChooser_.setTitle("Clip Groove");
     grooveChooser_.setTooltip("Choose a groove from the Groove Pool.");
@@ -4984,8 +4990,16 @@ void ClipViewPanel::resized() {
     envelopesTab_.setToggleState(envelopesShown(), juce::dontSendNotification);
     const int grooveLeft = envelopesTab_.isVisible() ? envelopesTab_.getRight() + 4 : sampleToolsRight() + 4;
     const int room = (midi() ? gridBox().getX() : header.getRight() - 84) - grooveLeft - 4;
-    grooveChooser_.setBounds(grooveLeft, header.getY() + 1, std::clamp(room, 0, 124), std::max(0, header.getHeight() - 2));
-    grooveChooser_.setVisible(!grooveIds_.empty() && room >= 60);
+    const bool grooveVisible = !grooveIds_.empty() && room >= 60;
+    const int grooveTools = room >= 168 ? 104 : 0;
+    const int toolHeight = std::max(0,header.getHeight()-2);
+    grooveSwap_.setBounds(grooveLeft,header.getY()+1,42,toolHeight);
+    grooveCommit_.setBounds(grooveLeft+44,header.getY()+1,58,toolHeight);
+    grooveSwap_.setVisible(grooveVisible && grooveTools>0);
+    grooveCommit_.setVisible(grooveVisible && grooveTools>0);
+    grooveCommit_.setEnabled(grooveChooser_.getSelectedId()>1);
+    grooveChooser_.setBounds(grooveLeft+grooveTools,header.getY()+1,std::clamp(room-grooveTools,0,124),toolHeight);
+    grooveChooser_.setVisible(grooveVisible);
     notes.setVisible(midi() && !envelopesShown());
     envelopes.setBounds(editorArea());
     envelopes.setVisible(midi() && envelopesShown());
@@ -5202,7 +5216,7 @@ bool ClipViewPanel::pickGroove(std::int64_t target, std::int64_t key) {
             op.payload = {{"id",target},{"groove",key}};
         }
         if (!root.submitEdits(std::move(edits))) return false;
-        root.browser.refreshGrooves();
+        if (!root.grooves.swapping()) root.browser.refreshGrooves();
         reread();
         resized();
         return true;
@@ -6393,6 +6407,7 @@ bool ClipViewPanel::commitForAll(const std::function<TrackEdit(const engine::Cli
 juce::PopupMenu ClipViewPanel::titleMenu() const {
     juce::PopupMenu menu, colours;
     menu.addItem(1, "Rename");
+    if (root.grooves.available) menu.addItem(AppCommands::ExtractGroove,"Extract Groove");
     for (int i = 0; i < kTitleColours; ++i) {
         juce::PopupMenu::Item item("Color " + juce::String(i + 1));
         item.itemID = 100 + i;
@@ -6414,6 +6429,7 @@ juce::PopupMenu ClipViewPanel::titleMenu() const {
     return menu;
 }
 bool ClipViewPanel::chooseTitleItem(int item) {
+    if (item == AppCommands::ExtractGroove) return root.grooves.extract(clip_);
     if (!details_)
         return false;
     if (item == 1) {

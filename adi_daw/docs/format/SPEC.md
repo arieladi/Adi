@@ -744,6 +744,14 @@ The optional singleton `groove_global` holds a percentage from 0 to 130
 with an absent default of 100. It scales Timing, Random and Velocity
 after straight Quantize. See `pending/grooves-1.36.sql`.
 
+The Browser generates swing pairs from the Quantize odd division. The
+percentage names the position of the second onset within the pair. Adding
+one to a project stores the resulting notes, so playback is independent
+of the Browser. Random offsets are repeatable for a given clip and voice.
+Warp audition projects interior markers onto the same timing pattern,
+adding missing Base divisions between sparse anchors. Only Commit stores
+the moved map. Both source endpoints and the original sample stay fixed.
+
 **Relative audio clip envelopes (SC-217, AU-06, reserved 1.35).**
 `clip_modulation` stores one row per audio clip and lane, with an integer
 identity and a cascading foreign key to `audio_clips`. Its `data` is an AAUT
