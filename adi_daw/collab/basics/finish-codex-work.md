@@ -43,3 +43,11 @@ CLAIMED SC-370, Codex work seat, 19 December 2026
 CLAIMED SC-230, Codex work seat, 19 December 2026
 
 QUESTION FOR WIN: reserve a schema minor for SC-230: MI-09 per-note velocity deviation in a side table keyed by clip and note id, with the plan's optional probability group. Chance already lives in the note record. Planned 0 pending reservation, final 0.
+
+## Audio defaults · Codex work seat · 19 December 2026
+
+CLAIMED SC-393, Codex work seat, 19 December 2026
+
+CLAIMED SC-609, Codex work seat, 19 December 2026
+
+QUESTION FOR WIN: SC-609: Should the saved sample settings follow the corrected 14 December row (Loop off, Warp on for long samples), superseding ADR-0283 d14 (loop long samples, never warp on load)? OneShot has no Warp parameter. If the row supersedes d14, what Warp state should be saved for the instrument? Planned 0 pending ruling, final 0.
