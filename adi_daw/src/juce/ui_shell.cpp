@@ -4165,9 +4165,9 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
             return fail("Copy a clip or a time selection first.");
         // At the insert marker, or a time selection's start.
         const auto at = from != to ? from : sel.marked ? sel.insert : 0;
-        // A copy from another project: the engine refuses it, so say so before reading its tracks.
+        // Range and time copies still refer to their project's tracks.
         const auto heldFile = board.sourceFile();
-        if (!heldFile.empty() && heldFile != projectFile(store))
+        if (!heldFile.empty() && heldFile != projectFile(store) && !std::holds_alternative<clip_edit::ClipCopy>(board.held))
             return fail("The clipboard holds a copy from another project: copy again in this one.");
         const auto origin = pasteOrigin();
         const auto *track = reader().findTrack(origin);
@@ -4183,9 +4183,15 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
             auto id = audio_drop_detail::newClipId(*current);
             if (copy->image.contains("id") && copy->image["id"].is_number_integer())
                 id = std::max(id, copy->image["id"].get<std::int64_t>() + 1);
-            if (!commitEdit(clip_edit::preparePaste(store, *copy, id, track->id, {0, at}, options)))
+            auto paste = clip_edit::preparePaste(store, *copy, id, track->id, {0, at}, options);
+            auto notice = std::move(paste.notice);
+            if (!commitEdit(std::move(paste)))
                 return false;
             chooseClip(id);
+            succeeded();
+            if (!notice.empty())
+                say(std::move(notice));
+            return true;
         } else {
             // A Time copy's material goes back onto the tracks it came from, at the paste point,
             // without inserting time (Paste Time inserts it). Its track list is the whole Set's,

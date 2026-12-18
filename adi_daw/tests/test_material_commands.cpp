@@ -37,6 +37,54 @@ struct Project {
         result.clipId=7;result.mediaId=8;result.at={1,0};result.copyIn=true;return result;
     }
 };
+void pasteDeviceEnvelope() {
+    Project source,target;
+    source.store->db().exec(
+        "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(7,21,'midi',0,5765760);"
+        "INSERT INTO plugin_refs(id,format,uid) VALUES(1,'clap','filter'),(2,'clap','eq');"
+        "INSERT INTO device_chains(id,track_id) VALUES(1,21);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id) VALUES(1,1,0,1),(2,1,1,2);"
+        "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(1,'device',1,'cutoff'),(2,'device',2,'gain');"
+        "INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(1,1,7,X'01'),(2,2,7,X'02');"
+        "INSERT INTO automation_segment_ranges(id,data_id,clip_id,record_index,progress_begin,progress_end,source_first,source_last)"
+        " VALUES(1,1,7,0,0.2,0.7,0,1),(2,2,7,0,0.2,0.7,0,1)");
+    const auto copy=clip_edit::copyClip(*source.store,7,48000);
+    source.store.reset();
+    auto& db=target.store->db();
+    db.exec("INSERT INTO plugin_refs(id,format,uid) VALUES(2,'clap','unrelated'),(3,'clap','filter');"
+            "INSERT INTO device_chains(id,track_id) VALUES(2,21);"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id) VALUES(2,2,1,2),(3,2,0,3);"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(2,'device',2,'gain'),(3,'device',3,'cutoff')");
+    const auto paste=clip_edit::preparePaste(*target.store,copy,8,21,{0,0},48000);
+    check(clip_edit::commitPrepared(*target.store,paste).ok && !paste.notice.empty() &&
+          db.execAndGet("SELECT count(*) FROM automation_data").getInt()==1 &&
+          db.execAndGet("SELECT count(*) FROM automation_segment_ranges").getInt()==1 &&
+          db.execAndGet("SELECT count(*) FROM automation_data d JOIN automation_segment_ranges r ON d.id=r.data_id "
+                        "WHERE d.lane_id=3 AND d.clip_id=8 AND d.data=X'01'").getInt()==1,
+          "SC-190: keep the matching plug-in's envelope and trim, never target an unrelated device by ID");
+}
+void pasteBetweenProjects() {
+    Project source, target;
+    auto staged=clip_edit::prepareImportAudio(*source.store,source.options(),48000);
+    check(clip_edit::commitMaterial(*source.store,staged).ok,"SC-190: import in the first project");
+    source.store->db().exec("UPDATE clips SET gain_db=-4 WHERE id=7");
+    const auto copy=clip_edit::copyClip(*source.store,7,48000);
+    check(copy.ok,"SC-190: copy an imported audio clip");
+    source.store.reset();
+    auto& db=target.store->db();
+    db.exec("INSERT INTO media_files(id,hash_blake3,orig_name,format) VALUES(8,'different','unrelated.wav','wav')");
+    const auto paste=clip_edit::preparePaste(*target.store,copy,9,21,{0,0},48000);
+    const auto committed=clip_edit::commitPrepared(*target.store,paste);
+    check(committed.ok,"SC-190: import the audio with a fresh ID after the first store closes");
+    if(!committed.ok)return;
+    const auto file=target.temporary.path()/db.execAndGet("SELECT rel_path FROM media_files WHERE id<>8").getString();
+    check(file.parent_path()==target.temporary.path()/"audio" && std::filesystem::is_regular_file(file) &&
+          db.execAndGet("SELECT count(*) FROM audio_clips a JOIN clips c ON c.id=a.clip_id WHERE a.media_id<>8 AND c.gain_db=-4").getInt()==1,
+          "SC-190: the receiver owns its audio and keeps the source clip gain");
+    check(History(*target.store).undo().ok && db.execAndGet("SELECT count(*) FROM clips").getInt()==0 &&
+          db.execAndGet("SELECT count(*) FROM media_files").getInt()==1 && History(*target.store).redo().ok,
+          "SC-190: one Undo and Redo for the clip and media");
+}
 void imports() {
     Project p;auto& db=p.store->db();auto options=p.options();
     auto prepared=clip_edit::prepareImportAudio(*p.store,options,48000);
@@ -747,4 +795,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTempoRegions();dryTracks();dryConsolidation();imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

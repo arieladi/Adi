@@ -9506,6 +9506,55 @@ void clipClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     // Nothing held: Paste says what to do.
     marker(3, 2 * bar);
     check(!root.command(AppCommands::Paste) && !root.error().empty(), "Paste with nothing copied says to copy first");
+    {
+        StoreError openError{};
+        auto source = Store::create(dir / "clipboard-source.adi", openError);
+        if (!source) { check(false, "SC-190: open the source project"); return; }
+        source->db().exec("INSERT INTO tracks(id,kind,name) VALUES(2,'midi','Source');"
+                          "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(50,2,'midi',0,5765760);"
+                          "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
+                          "INSERT INTO key_map(id,pos_ticks,root) VALUES(1,0,0);"
+                          "INSERT INTO tuning_systems(id,name,source) VALUES(1,'Custom','edo');"
+                          "INSERT INTO key_map_tunings VALUES(1,1);"
+                          "INSERT INTO plugin_refs(id,format,uid,name) VALUES(1,'vst3','filter','Filter');"
+                          "INSERT INTO device_chains(id,track_id) VALUES(1,2);"
+                          "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'Filter');"
+                          "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain)"
+                          " VALUES(101,'device',1,'cutoff','real'),(102,'clip',50,'pressure','normalized')");
+        AutomationPoint point{};
+        point.point_id = 1;
+        point.value = .5;
+        const auto curve = writeStream<AutomationPoint>(FourCC::Automation, std::vector<AutomationPoint>{point});
+        check(source->putAutomationData(101, 50, curve) && source->putAutomationData(102, 50, curve),
+              "SC-190: write a device envelope and a clip envelope");
+        NoteRecord note{};
+        note.dur_ticks = 1000;
+        note.note_id = 1;
+        note.key = 64;
+        note.vel_on = 96;
+        note.probability = 10000;
+        const auto notes = writeStream<NoteRecord>(FourCC::Notes, std::vector<NoteRecord>{note});
+        check(source->putEventStream(50, "notes", notes), "SC-190: write the source notes");
+        auto copied = clip_edit::copyClip(*source, 50, 48000.);
+        check(copied.ok, "SC-190: capture a MIDI clip with its envelopes");
+        commands.setArrangementClipboard(std::move(copied));
+        source.reset();
+        marker(2, 2 * bar);
+        const bool pasted = root.command(AppCommands::Paste);
+        check(pasted, "SC-190: paste after closing the source despite identical clip and track IDs");
+        if (pasted) {
+            auto &db = document->store().db();
+            check(db.execAndGet("SELECT count(*) FROM event_streams WHERE clip_id>51 AND stream_kind='notes'").getInt() == 1 &&
+                      db.execAndGet("SELECT count(*) FROM automation_data d JOIN automation_lanes l ON l.id=d.lane_id "
+                                    "WHERE d.clip_id>51 AND l.owner_kind='clip' AND l.owner_id=d.clip_id").getInt() == 1,
+                  "SC-190: the notes and clip envelope belong to the new clip");
+            check(root.error().find("device") != std::string::npos && root.error().find("tuning") != std::string::npos &&
+                      root.error().find('\n') == std::string::npos, "SC-190: omitted device and tuning in one status line");
+            check(root.command(AppCommands::Undo) && db.execAndGet("SELECT count(*) FROM clips").getInt() == 2,
+                  "SC-190: one Undo removes the paste");
+            root.frame();
+        }
+    }
     // Copy a clip, Paste on another track at the marker: a new clip, one undo step, chosen.
     clickClip(2, 50, 0, bar);
     check(root.keyPressed(copyKey) && !commands.clipClipboard().empty(), "Ctrl/Cmd+C on 1 MIDI's clip");

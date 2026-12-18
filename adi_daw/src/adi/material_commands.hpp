@@ -16,6 +16,8 @@ struct MaterialEdit {
     std::optional<std::size_t> refusedImport;
     std::optional<std::int64_t> renderedMediaId{}; // actual pool identity, including reuse
 };
+/// Stage just the source file. The clipboard provides the complete clip image.
+[[nodiscard]] MaterialEdit prepareClipboardAudio(Store&,const Payload& source,double referenceRate);
 struct ImportOptions {
     std::filesystem::path source;
     std::int64_t track=0,clipId=0,mediaId=0,importedUtc=0;
