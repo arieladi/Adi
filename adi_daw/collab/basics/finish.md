@@ -783,6 +783,9 @@ SC-598: already on main, test `cropMidiEnvelopes` and `timelines`.
 CLAIMED SC-461, recorder, 2026-12-18
 NEEDS A LIVE READING: SC-461: With Lock Envelopes off, drag a clip left and right across a ramp with interior breakpoints. Which times and values remain at each old edge, for overlapping and disjoint moves?
 CLAIMED SC-219, recorder, 2026-12-18
+SC-219 · `arrangementRamMode`, `clipRamSettings`, `sampleEditorMouse` · about 200 lines planned, +223/−8 · `effe0f8c2`. Staged for 1.31. All 40 suites passed.
+CLAIMED SC-211, recorder, 2026-12-18
+SC-211 · `clipWarpSettings`, `warpModeControls` · 430 lines planned.
 
 ## Devices and racks · Codex Pro DAW builder · 18 December 2026
 
