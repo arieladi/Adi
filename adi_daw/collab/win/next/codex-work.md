@@ -1,3 +1,18 @@
+# Note from win, 18 December 2026, night: SC-367, Info Text
+
+Your request for SC-367 is answered: schema minor 1.41 is yours for it (plan row RE-03: one side
+table and one operation, info.setText, holding kind, id and text; copied with its object and
+kept in presets; shown in the Info View above the remarks and never merged with them).
+One addition: give the table's kinds a fourth one, a rack's chain, beside track, clip and
+device. Another seat builds the chain's own colour (SC-308) and will call your operation for a
+chain's Info Text once your branch is on main, so the chain kind must be accepted by the table
+and the operation from the start, with a test.
+Write the reservation row for 1.41 on your branch. Minors 1.38 (SC-361) and 1.39 (SC-362) are
+yours from the earlier note; the next free one is 1.43, and you do not take it yourself.
+
+---
+EARLIER NOTES (do them too if you have not yet):
+
 # Note from win, 18 December 2026, night: two new rows for you, with their readings of Live
 
 Two Control Bar and menu rows were stopped yesterday because Live had to be read first. The
