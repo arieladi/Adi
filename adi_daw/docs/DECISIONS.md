@@ -23220,3 +23220,97 @@ it here.
 | SC-298 | ruled (d1 to d4) |
 | `collab/README.md` | ADR 0293 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0294 |
+
+## ADR-0294 — The Transition line: a fast line per track for filter moves and risers, built as a shortcut to a real device — `DECIDED` (2026-12-18) — **DIRECTOR'S ANSWERS OF 18 DECEMBER, IN A CONSULTATION WITH THE LEAD; ADDS A TRACK LINE BESIDE THE CLIP'S VOLUME CURVE (ADR-0115 d1, ADR-0273 d8); TAKES SC-480's FILTER AS ITS DEFAULT; WAITS FOR ITS TURN WHILE NEW FEATURES PAUSE (ADR-0278 d14 AS AMENDED BY ADR-0284 d8)**
+
+**What this records.** On 18 December the director talked with the lead about a quick way to draw a
+filter move or a riser on any track, with a commercial transition effect he named as his model. These
+are his answers. Nothing is built by this entry; it is recorded now so that it is not lost (his words:
+"dont forget to put in the roadmap so it wont be lost"), and plan row DEV-40 carries it.
+
+### Decisions
+
+1. **Every track can carry one Transition line:** audio, MIDI, group, return and Main. It is a second
+   fast line beside the clip's volume curve (ADR-0115 d1, ADR-0273 d8). Unlike the volume curve it
+   belongs to the track, not to the clip, and the waveform does not react to it.
+2. **It is a shortcut to a real device, not hidden processing.** The first time a point is drawn on the
+   line, ADI puts a Transition device at the end of that track's device chain. The device is visible and
+   can be moved anywhere in the chain. The line is the automation of that device's one control. A track
+   that was never drawn on has no device and costs nothing. His words: "i like your idea it will put that
+   device in when first drawing and we can move the device to be where we want in the chain".
+3. **One scale for every effect:** the middle is zero and does nothing; down and up are two directions.
+   At exactly zero the whole device is out of the signal path, bit for bit, whatever it holds.
+4. **The default is a DJ filter:** down closes a low-pass, up opens a high-pass. The same filter device
+   carries the low and the high cutoff as controls of their own, which is his wish of 28 November
+   (SC-480), so one piece of sound work serves both.
+5. **What the line does can be changed per track.** The Transition device is a rack whose first macro is
+   the line. It can hold ADI's own devices and hosted plug-ins (VST3 and CLAP). Each mapping has its own
+   range and its own side: only when the line goes up, only when it goes down, or both. The rack's other
+   macros stay free for ordinary knobs and automation. A riser is a preset of this rack. He asked that it
+   "not only hold our built in effects but maybe also allow us to add a knob and map to other effects ...
+   we can do to external effects as well".
+6. **A hosted plug-in inside it:** zero still takes the whole device out of the path (d3), and the
+   plug-in's latency stays compensated for as long as it sits in the device.
+7. **The first version is the DJ filter alone,** with the preset chooser in place for more; risers follow
+   when racks and macros are built.
+8. **The name is "Transition".** He chose it over "Sweep" and "FX line".
+9. **The user's own default can be saved,** as other defaults are.
+10. **Order.** New ADI features are paused and the plug-ins come first (ADR-0278 d14 as amended by
+    ADR-0284 d8). This is recorded now so that it is not lost, and it is built in its turn.
+
+### Not decided yet
+
+- Where the line is drawn, and its key.
+- What happens to effect tails when the line returns to zero.
+- Its look: a sheet first (ADR-0243).
+- How it shows in Session View's clips.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d10 | plan row DEV-40 in `docs/PLAN.md` |
+| d4 | SC-480 in `docs/SANITY-CHECK.md` (the filter with a low and a high cutoff) |
+| d5, d7 | the racks and macros of milestone R (DEV-01, DEV-06) |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0115 d1, ADR-0273 d8 | a second line beside the clip's volume curve, owned by the track (d1) |
+| ADR-0267 d6 (SC-480) | its filter is the Transition device's default (d4) |
+| ADR-0278 d14 | stands: built in its turn (d10) |
+| `collab/README.md` | ADR 0294 used |
+
+## ADR-0295 — A library clip is an ordinary ADI project with one track and one clip, named <name>.clip.adi — `DECIDED` (2026-12-18) — **THE LEAD'S RULING OF 18 DECEMBER ON SC-143, HIS TO STRIKE; NO NEW FORMAT, NO MARKER, NO SCHEMA MINOR; THE ROW IS BEING BUILT ON A BRANCH, NOT ON MAIN**
+
+**What this records.** SC-143 asks that a clip dragged into the Browser, with its devices, can be kept in
+the library and used in another song. Its builder asked on 18 December whether this needs a schema minor,
+a format of its own or a marker, or whether a one-clip project will do (`collab/basics/finish.md` on
+`basics/finish-log`). The lead ruled the same day.
+
+### Decisions
+
+1. **A library clip is an ordinary ADI project** holding one track with one clip: the clip's settings
+   and envelopes, the track's devices and the clip's media.
+2. **Its file is named `<name>.clip.adi`.** There is no new project field, no marker, no new format and
+   no schema minor: the ending of the name makes the Browser list it as a clip.
+3. **It opens as a project like any other.**
+4. **Dropping it on a track brings the clip;** its devices come with it as Live 12's manual describes for
+   a Live Clip.
+5. **Its media travels inside the clip's own folder,** as in any saved project, so a library clip never
+   points into the song it came from.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d5 | SC-143, being built on a branch (not on main) |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-143 | ruled (d1 to d5) |
+| `collab/README.md` | ADR 0295 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0296 |
