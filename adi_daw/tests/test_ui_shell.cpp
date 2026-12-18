@@ -18067,6 +18067,29 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
         if (auto stream = file.createOutputStream())
             juce::PNGImageFormat{}.writeImageToStream(picture, *stream);
     }
+    // SC-215: the ruler selection belongs to the clip that was clicked.
+    const bool twoClips = submitter.submit(std::vector<OpRequest>{
+        op("clip.create", {{"id", 85}, {"track", 1}, {"kind", "midi"}, {"pos", 20 * bar}, {"length", bar}}, "Create clip"),
+        op("clip.create", {{"id", 86}, {"track", 1}, {"kind", "midi"}, {"pos", 21 * bar}, {"length", bar}}, "Create clip")}).ok;
+    check(twoClips, "SC-215: two other clips in the Note Editor");
+    if (!twoClips) return;
+    geo.selection.pickedClips.clear();
+    geo.selection.clip = 85;
+    root.frame();
+    const juce::Point<float> startAt(xAt(20 * bar) + 1.f, static_cast<float>(ed.rulerArea().getBottom() - 3));
+    ed.mouseDown(pressAt(ed, startAt));
+    ed.mouseUp(pressAt(ed, startAt));
+    check(ed.rulerSelection() == NoteEditor::RulerPart::StartMarker, "SC-215: select the first clip's Start");
+    geo.selection.clip = 86;
+    root.frame();
+    const auto untouched = submitter.nextUndo()->txnId;
+    const juce::Point<float> inNotes(xAt(21 * bar + beat) + 1.f, static_cast<float>(ed.notesArea().getY() + 3));
+    ed.mouseDown(pressAt(ed, inNotes, juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier | command)));
+    ed.mouseUp(pressAt(ed, inNotes));
+    root.frame();
+    check(panel.details() && panel.details()->id == 86 && panel.details()->startMarkerTicks == 0 &&
+              ed.rulerSelection() == NoteEditor::RulerPart::None && submitter.nextUndo()->txnId == untouched,
+          "SC-215: Ctrl/Cmd-click in a different clip leaves its markers untouched");
 }
 
 // Time inside the clip (manual 10.7): Crop Clip, Duplicate, Delete and Insert Time, Duplicate Loop.

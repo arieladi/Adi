@@ -3043,6 +3043,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     return false;
 }
 void NoteEditor::showClip() {
+    picked_ = RulerPart::None;
     releasePianoPreview();
     fitPending_ = true;
     resized();
