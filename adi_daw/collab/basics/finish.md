@@ -750,3 +750,13 @@ The ADR-0292 ruling resolves the 17 December block. The new tap is staged with s
 - Audio From — `selectedAudioOutputs` and `pluginOutputs` (`de5167dd5`) check tap and port order, declared names and IDs, seven samples of compensation, Freeze commit and Undo.
 
 For win: `codex/plugin-outputs` is ready at `de5167dd5`. All 17 MSVC /W4 /WX suites passed, including 10,056 shell checks. GCC and Clang passed syntax checks with warnings as errors on the changed C++ files.
+
+## Mixer landing and clip basics · Codex Pro builder 2 · 18 December 2026
+
+For win: `codex/mixer-basics` at `6b6cc7e5f` includes main through `674b26a83`. Kept both sets of shell checks and combined the locator and meter numbers in the mixer reference. All 18 suites passed, including 10,131 shell checks.
+
+For win: `codex/ext-out-mono` at `93e152eec` includes that mixer merge. All 18 suites passed, including 10,137 shell checks.
+
+For win: SC-190 · `codex/clip-basics` · `afda708c4` · `clipClipboard`, `pasteBetweenProjects`, `pasteDeviceEnvelope` — a single clip crosses projects with its notes or imported audio and matching envelopes. One Undo covers the import and clip. Missing controls and a different source tuning get one status line. Range and time copies stay within their project.
+
+For win: SC-215 · `codex/clip-basics` ready for review at `aec86b38a` · `clipViewTime` — with the brace or a marker selected, Ctrl/Cmd-click sets Start and adding Shift sets End in the MIDI Note Editor. Main already covers warped edge stretching and Shift+Alt time selection in `trimClipStart`, audio marker clicks in `sampleEditorMouse` and splitting in `clipViewClipTime`. All 10 suites passed, including 10,065 shell checks. MSVC /W4 /WX and the explicit shadowing checks passed. GCC 15 and Clang 21 passed syntax checks with warnings as errors on all seven changed clip translation units.
