@@ -380,6 +380,8 @@ subject, say so in your log instead of writing it twice.
 | 0291 | win | `win/records-18-December-2026` | Main Out and Cue Out may each be a stereo pair or one mono output (SC-624, SC-629, SC-615), saved as `ext:stereo:L` / `ext:mono:N` in `cue.controls`, staged with 1.31 | used |
 | 0292 | win | `win/records-18-December-2026` | a hosted plug-in's separate outputs on tracks of their own (SC-331): Audio From takes a plug-in output, saved with the source track, the device instance and the VST3 bus index or CLAP port id, staged with 1.31 | used |
 | 0293 | win | `win/records-18-December-2026` | a built-in device's A and B settings (SC-298): Live's manual where it speaks; otherwise the banks live with the open document, a switch is one step of Undo; closes AWAITING 45 | used |
+| 0294 | win | `win/records-b-18-December-2026` | the director's Transition line: a fast line per track for filter moves and risers, a shortcut to a real device (DEV-40) | used |
+| 0295 | win | `win/records-b-18-December-2026` | a library clip (SC-143) is an ordinary one-track, one-clip ADI project named `<name>.clip.adi`; no new format, marker or minor | used |
 
 `tools/validate_schema.py` check 8 enforces it: a number that exists in
 `DECISIONS.md` while its row still says `reserved` is a row someone forgot, a

@@ -32,7 +32,10 @@ Main is at 1.24. PLAN PD-10's register of pending minors is this table. Minors l
 | 1.30 | the clips queue (engine, lent), or the stretcher seat if it reaches the row first | TM-WT-02's minor: each clip's own Warp mode settings (SC-211; the modes of ADR-0273 d14 need them) and a clip origin for Set 1.1.1 Here (SC-210), as a field of its own so that pickups stay addressable and the existing marker stream stays readable (the queue's recommendation, taken). Asked in `basics/clips-log` on 28 November | none yet | reserved 29 November |
 | 1.31 | the routing session (engine, lent) | SC-277, a track's input from and output to another track, with the tap it takes (pre or post its effects), so a submix, a resampled track and an instrument recorded as audio work (MX-24, MX-25); with it, from ADR-0288 d7 to d9, Ext. Out: `track_outputs` takes mode `sends_only` or `ext_out` (`no_output` leaves) and the column `output_ref` in the `ext:` grammar of `tracks.input_ref`, mono refs refused by the op until SC-615, and the marker renamed from `org.adidaw.track-routing/audio_routes` to `org.adidaw.track-routing/audio_io` (14 December). ADR-0291 on `codex/mixer-basics` adds Main Out and Cue Out to the same 1.31 reservation. `cue.controls` stores `main_output_ref` and `output_ref` in the `ext:stereo:L` / `ext:mono:N` grammar and still reads the legacy pair indices | none yet | reserved 2 December |
 | 1.32 | the basics queue that builds SC-562 | SC-562's Record Quantization with triplets: the table `track_record_quantize_triplets`, one row per track beside `track_recording_options`, no marker (ADR-0286 d5 to d7). Staged under 1.32; when its code is ready it takes the lowest free minor after 1.25, and the rows it passes move up by one (ADR-0286 d6) | none yet | reserved 14 December (ADR-0286) |
-| 1.34 | Codex Pro recorder | SC-219, the optional `clip_ram` row keyed to `audio_clips`, shared with the Session launch setting | none yet | reserved 18 December |
+| 1.33 | assigned by the lead | SC-56: an optional Bank, Sub-Bank and Program per MIDI clip, each unset or 1 to 128 (Live 12 manual, 8.3.2); one staged row per clip, absent when all three are unset | none yet | reserved 18 December |
+| 1.34 | assigned by the lead | SC-219: a clip's RAM flag, in a new side table keyed to `audio_clips`, one optional row per clip, absent when off (ADR-0144 d3: a minor only adds) | none yet | reserved 18 December |
+| 1.35 | assigned by the lead | SC-217: the relative clip envelopes on an audio clip (Gain, Transpose, Sample Offset) as plan row AU-06 and ADR-0230 d4 rule them, breakpoints in the clip's beat time; the case of Warp switched off waits for a reading of Live | none yet | reserved 18 December |
+| 1.36 | assigned by the lead | SC-228 and SC-240 together: the groove pool (plan row MI-05) | none yet | reserved 18 December |
 | 1.37 | — | the next minor, by reservation here | — | free |
 
 **Changed on 29 November (ADR-0272 d8).** By the director's word Session View takes the next step and does not wait for racks: its minor became 1.24, the rack macro tables moved to 1.25 and the modulation routes to 1.26. Nothing was on main under any of the three numbers, so nothing is burned. The next note moved two of the three again.
@@ -41,7 +44,7 @@ Main is at 1.24. PLAN PD-10's register of pending minors is this table. Minors l
 
 **The order of the minors.** The file on main is at 1.24. A later minor is staged under its number and switched on only when every minor below it is on main. Session View's 1.25 is next. Modulation's 1.26, pitch's 1.27 and routing's 1.28 wait for it, and the rack macros' 1.29 and TM-WT-02's 1.30 wait for those. When work is ready and a lower number is not, win lands or renumbers, as on 30 November: ready work for the basics does not wait behind a number.
 
-Known to want a minor and not yet reserved: DF-W6, the `tracks.role` column (win); chain volume and pan, a side table (DF-E73, ADR-0253 d8); AU-06's Arrangement clip-envelope modulation streams (ADR-0230 d4, M6; SC-217's relative Gain, Transpose and Sample Offset wait on it and on the clock rulings); the linked overlap bounds of a crossfade (SC-196: 1.24 is released without it, so it takes a minor of its own, and waits for a Live reading where one side has no hidden audio); engine-win queue item 8, only if the device ref must store the VST3 class ID. From ADR-0254, each reserved when its row starts: MX-39's per-device gain-match flag and fixed gain; TM-FC-05's lane kind that plays along with the main lane; AGT-12, only if a request's scope needs a new object beside `agent_requests`.
+Known to want a minor and not yet reserved: DF-W6, the `tracks.role` column (win); chain volume and pan, a side table (DF-E73, ADR-0253 d8); the linked overlap bounds of a crossfade (SC-196: 1.24 is released without it, so it takes a minor of its own, and waits for a Live reading where one side has no hidden audio); engine-win queue item 8, only if the device ref must store the VST3 class ID. From ADR-0254, each reserved when its row starts: MX-39's per-device gain-match flag and fixed gain; TM-FC-05's lane kind that plays along with the main lane; AGT-12, only if a request's scope needs a new object beside `agent_requests`. (SC-217 took 1.35 and SC-219 took 1.34 on 18 December.) Since 18 December a seat does not pick a minor: it asks, and the lead assigns it.
 
 ## ADR numbers
 
@@ -49,7 +52,7 @@ The reservation table stays in `collab/README.md` ("Reserved ADR numbers"), wher
 `tools/validate_schema.py` reads it. #210, win's earlier fix that makes check 8 catch stray and missing
 rows, is kept open and folded into this work.
 
-Next free: **ADR-0294** (ADR-0278 and ADR-0279 used on 30 November, ADR-0280 on 2 December, ADR-0281 on 3 December, ADR-0282, ADR-0283 and ADR-0284 on 6 December, ADR-0285 on 9 December, ADR-0286 to ADR-0289 on 14 December, ADR-0290 on 16 December, ADR-0291 to ADR-0293 on 18 December). The three proposals of 14 December for SC-562, SC-607 and SC-628 each named ADR-0286; they became ADR-0286, ADR-0287 and ADR-0288.
+Next free: **ADR-0296** (ADR-0278 and ADR-0279 used on 30 November, ADR-0280 on 2 December, ADR-0281 on 3 December, ADR-0282, ADR-0283 and ADR-0284 on 6 December, ADR-0285 on 9 December, ADR-0286 to ADR-0289 on 14 December, ADR-0290 on 16 December, ADR-0291 to ADR-0295 on 18 December). The three proposals of 14 December for SC-562, SC-607 and SC-628 each named ADR-0286; they became ADR-0286, ADR-0287 and ADR-0288.
 
 ## Register ids (`docs/DEFERRED.md`)
 
@@ -57,8 +60,8 @@ Next free: **ADR-0294** (ADR-0278 and ADR-0279 used on 30 November, ADR-0280 on 
 |---|---|---|---|---|
 | DF-C | Control | the control seat, through win | DF-C14 | DF-C15 |
 | DF-M | Mix View | the Mix View seat, through win | DF-M82 | DF-M83 |
-| DF-W | Window | the window lane and win | DF-W81 | DF-W82 |
-| DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E141 | DF-E142 |
+| DF-W | Window | the window lane and win | DF-W83 | DF-W84 |
+| DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E143 | DF-E144 |
 | DF-R | Repository | win | DF-R16 | DF-R17 |
 
 Three seats share DF-E, so each DF-E id is reserved here first.
