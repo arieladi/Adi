@@ -819,6 +819,11 @@ SC-166 · `outsideProjectEdits` · planned about 75 source and 70 test lines, fi
 
 CLAIMED SC-140, windows, 2026-12-18
 
+NEEDS A LIVE READING: SC-140: With files tagged A only, B only, A+B and neither, select A then Ctrl/Cmd-click B in one Filter View group. Which files remain? With B in a different group, which remain? Save the filtered search with Add Label, then tag a new matching file. Does that label include it, and is the original Library or Place scope retained? Manual 4.2.1 and 4.4.1 give the gestures but omit the matching rule.
+
+CLAIMED SC-141, windows, 2026-12-18
+SC-141 · planned `browserLabelEditing`, about 200 source and 75 test lines.
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
