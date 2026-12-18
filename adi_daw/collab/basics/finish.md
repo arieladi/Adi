@@ -803,3 +803,21 @@ CLAIMED SC-166, windows, 2026-12-18
 CLAIMED SC-664, Codex work seat, 18 December 2026
 
 SC-670: already on main, test `testMidiClockSyncDelay`. Planned 0, final 0.
+
+SC-652: already on main, test `pluginConfigureTouches`. Planned 0, final 0.
+
+SC-544: already on main, test `overriddenEnvelopeDashed`. Planned 0, final 0.
+
+CLAIMED SC-547, Codex work seat, 18 December 2026
+
+QUESTION FOR WIN: SC-547: `returnInGroup`, `automationChooserControls` and `mixerShowsAutomation` cover the mixer names. Should Song Tempo edit the existing tempo map directly, and where should Global Groove Amount and its envelope be saved before MI-05 supplies a Groove Pool? Planned 0 pending storage decision, final 0.
+
+CLAIMED SC-367, Codex work seat, 18 December 2026
+
+Reserve: schema minor for SC-367, RE-03 object Info Text (kind, id, text) and `info.setText`. The reservations list has 1.31 for routing and 1.32 for record quantization. Please reserve the next free minor for staging. Planned 0 pending reservation, final 0.
+
+SC-386: already on main, test `lateBlockInfo`. Planned 0, final 0.
+
+CLAIMED SC-359, Codex work seat, 18 December 2026
+
+SC-360: already on main, test `mixViewDetailSelectors`. Planned 0, final 0.
