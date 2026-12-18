@@ -1665,6 +1665,7 @@ Node* Session::tapFor(std::int64_t trackId, Tap tap) {
     for (std::size_t i = 0; i < nodes.size(); ++i)
         if (nodes[i] == strip) at = i;
     switch (tap) {
+        case Tap::PluginOutput: return nullptr; // needs the device and port as well
         case Tap::Tail:
             return nodes.empty() ? nullptr : nodes.back();
         case Tap::PostFader:

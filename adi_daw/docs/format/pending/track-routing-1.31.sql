@@ -5,7 +5,11 @@ CREATE TABLE track_inputs (
     -- The receiver owns the row. A source deletion removes its listeners in
     -- the captured edit, so a generic copy only walks the receiver's FK.
     source_track_id INTEGER NOT NULL REFERENCES tracks(id),
-    tap             TEXT NOT NULL CHECK (tap IN ('pre_fx','post_fx','post_mixer')),
+    tap             TEXT NOT NULL CHECK (tap IN ('pre_fx','post_fx','post_mixer','plugin_output')),
+    source_device_id INTEGER REFERENCES devices(id) ON DELETE CASCADE,
+    output_index     INTEGER CHECK (output_index BETWEEN 0 AND 4294967294),
+    CHECK ((tap='plugin_output') = (source_device_id IS NOT NULL)),
+    CHECK ((tap='plugin_output') = (output_index IS NOT NULL)),
     CHECK (track_id <> source_track_id)
 ) STRICT;
 

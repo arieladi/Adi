@@ -300,6 +300,32 @@ void audioInputFollowsReceiverLifecycle() {
     check(write(12, std::nullopt) && !input(12) && History(*store).undo().ok && input(12) == internal,
           "one Undo restores the cleared audio input and its tap");
 
+    store->db().exec("INSERT INTO plugin_refs(id,format,uid) VALUES(51,'clap','multi');"
+                     "INSERT INTO device_chains(id,track_id) VALUES(51,11);"
+                     "INSERT INTO devices(id,chain_id,plugin_ref_id) VALUES(52,51,51)");
+    const auto pluginRoute = [&](std::int64_t source, std::int64_t port) {
+        return OpJournal(*store).commit(op("routing.setTrackAudioInput",
+            {{"id",12},{"source",source},{"tap","plugin_output"},{"device",52},{"output",port}})).ok;
+    };
+    const auto portStored = [&] {
+        return store->db().execAndGet("SELECT COUNT(*) FROM track_inputs WHERE track_id=12 "
+            "AND tap='plugin_output' AND source_device_id=52 AND output_index=37").getInt() == 1;
+    };
+    check(!pluginRoute(21,37) && !pluginRoute(11,-1) && !pluginRoute(11,4294967295LL),
+          "SC-331: reject foreign devices and invalid port IDs");
+    const bool connected = pluginRoute(11,37);
+    check(connected, "SC-331: Audio From stores one device output on its source track");
+    if (connected) {
+        check(portStored() && write(12,internal) && History(*store).undo().ok && portStored(),
+              "SC-331: Undo restores the CLAP port after an ordinary tap");
+        for (const auto& removal : {op("device.remove",{{"id",52}}),op("track.delete",{{"id",11}}),
+                                    op("track.delete",{{"id",12}})}) {
+            check(OpJournal(*store).commit(removal).ok && !input(12) && History(*store).undo().ok && portStored(),
+                  "SC-331: deleting device, source or receiver clears the route and Undo restores it");
+        }
+        check(write(12,internal), "SC-331: restore regular tap");
+    }
+
     const auto duplicate = [&](std::int64_t track, std::string_view kind) -> std::int64_t {
         const auto capture = detail::captureTrackForCopy(store->db(), track);
         const auto copy = detail::copyTrackContents(store->db(), capture, 0, 4);
