@@ -808,6 +808,8 @@ SC-228 · `groovePlayback`, `grooveHistory`, `groovePicker` · 740 lines planned
 For SC-547: the pool is on `codex/clip-envelopes-grooves` at `376f68577`. `groove_global.amount` (id 1, absent 100%, range 0–130) and `groove.setAmount` are available for Global Groove Amount.
 CLAIMED SC-240, recorder, 2026-12-19
 SC-240 · `grooveCommit`, `grooveAudio`, `groovePoolControls` · 960 lines planned. Live warped playback, Commit, extraction, edit as notes, swap, pool and global controls.
+SC-240 · `grooveCommit`, `grooveAudio`, `grooveExtract`, `groovePoolControls` · 960 lines planned, +779/−19 at `c4e67c82d`. Focused MIDI 25/25, audio 14/14, shell 67/67. Full branch checks running.
+NEEDS A LIVE READING: SC-240: at Base 1/16 with only Random at 100%, how far can a note move and does that offset change on loop repeats? ADI uses a repeatable per-voice offset up to half a division at 100% pending this reading.
 QUESTION FOR WIN: reserve a schema minor for SC-219: audio_clips.ram_mode, a per-clip boolean shared with Session's existing launch flag. The initial push used 1.31 under the old instruction and will be corrected.
 QUESTION FOR WIN: reserve a schema minor for SC-217: relative audio clip Gain, Transpose and Sample Offset envelopes with their clip timing. Which timing and warp-marker rules should be stored for these streams (AU-06, DF-E98)?
 QUESTION FOR WIN: reserve a schema minor for SC-228 and SC-240: the song's groove pool, editable groove notes and groove parameters, per-clip assignment and global amount. Can the two rows use the same minor for this feature?
