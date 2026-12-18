@@ -1,3 +1,99 @@
+# Note from win, 18 December 2026, night: two new rows for you, with their readings of Live
+
+Two Control Bar and menu rows were stopped yesterday because Live had to be read first. The
+readings are in (Live 12.4, 18 December 2026) and follow below in full. Take both rows after
+the row you are on, on one branch.
+- SC-361, Time Ruler Format in the Options menu: six entries in Live's order, the rulers and the
+  status bar's time as the reading shows, the things that do not change left alone. Live saves
+  the choice with the Set, so it is a saved field of the song: schema minor 1.38 is yours for it.
+- SC-362, Scale Mode in the Control Bar: its place between the Quantization menu and Follow, its
+  three parts, Live's 35 scale names in Live's order, a new song starting with Scale Mode on,
+  C, Major, and what it changes for a MIDI clip. Live saves it with the Set and with each MIDI
+  clip. First check what main already saves for a clip's scale; whatever is missing is schema
+  minor 1.39, yours. The next free minor after these is 1.40; do not take it yourself.
+Write each reservation row on the branch in adi_daw/collab/RESERVATIONS.md.
+
+## 3. SC-361: Time Ruler Format (Options menu)
+
+**Steps.** Options > Time Ruler Format was opened and each entry chosen in turn. Each time, three things were read: the Arrangement's time ruler (under the tracks), the Clip View of an unwarped audio clip (8 s), and the status bar after clicking a point in time. Then the Set was saved with one format, a new Set was made, and the first Set was opened again.
+
+**Entries, in order:**
+1. Time (ticked in a new Set)
+2. 24 fps (Film)
+3. 25 fps (PAL)
+4. 30 fps
+5. 29.97 fps (Drop Frame / NTSC-TV)
+6. 29.97 fps (Non-Drop / NTSC)
+
+**What changes on screen.**
+
+| Format | Arrangement time ruler | Unwarped clip's ruler | Status bar for a point at 10.667 s |
+|---|---|---|---|
+| Time | 0:10, 0:20, 0:30 … 1:00, 1:10 | 0:00, 0:01 … 0:07 | "Insert Mark 5.1.1 (Time: 0:10:667)" (min:s:ms) |
+| 24 fps (Film) | 00:00:10:00, 00:00:20:00 … | 00:00:00:00, 00:00:01:00 … | Time: 00:00:10:16 |
+| 25 fps (PAL) | 00:00:10:00, 00:00:20:00 … | 00:00:00:00, 00:00:01:00 … | Time: 00:00:10:17 |
+| 30 fps | 00:00:10:00 … | 00:00:00:00 … | Time: 00:00:10:20 |
+| 29.97 Drop Frame | 00:00:10:00 … 00:00:50:00, **00:01:00:02**, 00:01:10:02 … | 00:00:00:00 … | Time: 00:00:10:20 |
+| 29.97 Non-Drop | **00:00:09:29, 00:00:19:29, 00:00:29:28, 00:00:39:28, 00:00:49:27, 00:00:59:26, 00:01:09:26, 00:01:19:25** | 00:00:00:00, 00:00:01:00 … | Time: 00:00:10:20 |
+
+- **The frame formats are written hh:mm:ss:ff**, with colons only, Drop Frame included (Live used no semicolon).
+- **Under Drop Frame**, the ruler's label at one minute reads 00:01:00:02: frames 00 and 01 are skipped.
+- **Under Non-Drop**, the labels stand at the same real-time places as under the other formats, but count 29.97 frames a second, so they read a little behind.
+- The status bar's "Time:" for a point follows the format. For a time selection the status bar adds "(Duration: …)", for example "0:04" under Time; that duration was not read under the frame formats.
+- **What does not change:**
+  - The unwarped clip's own **Start, End, Position and Length** fields: they stayed 0:0:0 / 0:8:0 under every format.
+  - The Control Bar's position fields: these stay in bars.beats.sixteenths.
+  - The beat ruler above the tracks: it stays in bars.
+- For the two 29.97 formats the status line showed 00:00:10:20 for the 10.667 s point. Under Non-Drop that is one frame more than 10.667 s × 29.97 = 319.7 frames gives. It was read once and not checked further.
+
+**Saved with the Set, not a preference.**
+- With 29.97 fps (Non-Drop) chosen and the Set saved, the file holds it: `SmpteFormat` = 5. An earlier copy of the same Set, saved under Time, holds `SmpteFormat` = 0.
+- **A new Set** (File > New) then showed **Time** ticked.
+- **The first Set opened again** showed **29.97 fps (Non-Drop / NTSC)** ticked, and its rulers in that format.
+
+Screenshots: `SC-361-time.png`, `SC-361-25fps.png`, `SC-361-2997-non-drop.png`, `SC-361-reopened-keeps-format.png`
+
+## 4. SC-362: Scale Mode in the Control Bar
+
+**Steps.** In a new Set, each part of the Control Bar was hovered and its Info View text read, and both choosers were opened. An empty MIDI clip was made in track 1's first Session slot and looked at in the Clip View, with Scale Mode on and off. Then the Set was saved in a non-default scale, a new Set was made, and the first Set was opened again. Stored values were read from the saved file.
+
+**Where it sits.** Left to right: … Metronome, the **Quantization Menu** ("1 Bar ▾"), then **Scale Mode**, then **Follow** (the arrow before the Arrangement Position fields). In Info View, Follow's title is "Follow".
+
+**Its parts**, left to right:
+1. **The switch**: a small square icon, lit purple when on. Info View title "Scale Mode". Its text says that, when on, the root and name choosers show the active scale of the selected clips, and can set a scale for new clips or change it in selected clips.
+2. **The root chooser** ("C ▾"): C, C#/Db, D, D#/Eb, E, F, F#/Gb, G, G#/Ab, A, A#/Bb, B.
+3. **The scale name chooser** ("Major ▾").
+- With the switch off, the root and name stay visible but greyed.
+
+**Every scale name, in order (35):** Major, Minor, Dorian, Mixolydian, Lydian, Phrygian, Locrian, Whole Tone, Half-whole Dim., Whole-half Dim., Minor Blues, Minor Pentatonic, Major Pentatonic, Harmonic Minor, Harmonic Major, Dorian #4, Phrygian Dominant, Melodic Minor, Lydian Augmented, Lydian Dominant, Super Locrian, 8-Tone Spanish, Bhairav, Hungarian Minor, Hirajoshi, In-Sen, Iwato, Kumoi, Pelog Selisir, Pelog Tembung, Messiaen 3, Messiaen 4, Messiaen 5, Messiaen 6, Messiaen 7. The list ends at Messiaen 7 (End key and scrolling go no further).
+
+**A new Set starts with Scale Mode on, C, Major.**
+
+**What switching it on changes for a MIDI clip** (Clip View, Notes tab):
+
+| | Scale Mode on | Scale Mode off |
+|---|---|---|
+| Piano keys at the left | the scale's keys carry a purple mark | plain black and white keys |
+| Note grid rows | the scale's rows are shaded lighter (purple-grey) | all rows the same |
+| Clip View header | "Fold", "**Scale**" and a ticked "**Highlight Scale**" box | only "Fold" |
+| The clip's own Scale section | switch lit, root and name | switch unlit, root and name shown |
+| Octave labels beside the keys | at the root: with D#/Eb Dorian they read D#3, D#2 … | C3, C2 … |
+
+Only the octave-label row was read with D#/Eb as root.
+
+**Saved with the Set** (and with each clip):
+- The Set stores `InKey` (the switch) and `ScaleInformation` (Root, Name).
+- Each MIDI clip stores its own `IsInKey` and `ScaleInformation`.
+- **Saved with the switch off:** Set InKey false, Root 0, Name 0, and the clip had IsInKey false.
+- **Saved with the switch on, D#/Eb and Dorian:** Set InKey true, Root 3, Name 2. The selected clip got the same.
+- **A new Set** then showed C Major, on.
+- **The first Set opened again** showed D#/Eb Dorian, on, and the clip with D#/Eb Dorian.
+
+Screenshots: `SC-362-scale-names.png`, `SC-362-midi-clip-scale-mode-on.png`, `SC-362-midi-clip-scale-mode-off.png`, `SC-362-reopened-keeps-scale.png`
+
+---
+EARLIER NOTES (do them too if you have not yet):
+
 # Note from win, 18 December 2026: one rule corrected
 
 Your mission said that a new saved field is staged behind schema 1.31. That was too short. Each
