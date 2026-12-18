@@ -783,6 +783,8 @@ SC-598: already on main, test `cropMidiEnvelopes` and `timelines`.
 CLAIMED SC-461, recorder, 2026-12-18
 NEEDS A LIVE READING: SC-461: With Lock Envelopes off, drag a clip left and right across a ramp with interior breakpoints. Which times and values remain at each old edge, for overlapping and disjoint moves?
 CLAIMED SC-219, recorder, 2026-12-18
+SC-219 correction · `aa1934621` · staging uses 1.34. SC-211 keeps 1.30, SC-217 takes 1.35, SC-228 and SC-240 share 1.36.
+QUESTION FOR WIN: SC-219: ADR-0144 d3 and validate_schema.py check 9 forbid changing an existing table without an ADR and a separate migration mechanism. Keep the assigned audio_clips.ram_mode with a new ADR, or use a new clip_ram table keyed to audio_clips in 1.34? I recommend the side table.
 SC-219 · `arrangementRamMode`, `clipRamSettings`, `sampleEditorMouse` · about 200 lines planned, +223/−8 · `effe0f8c2`. Staged for 1.31. All 40 suites passed.
 CLAIMED SC-211, recorder, 2026-12-18
 SC-211 · `clipWarpSettings`, `warpModeControls` · 430 lines planned.
