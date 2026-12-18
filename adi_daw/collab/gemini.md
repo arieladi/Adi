@@ -4,6 +4,29 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-18 — First look: `codex/clip-basics` (`aec86b38a`; commits `afda708c4` SC-190, `aec86b38a` SC-215)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`d65416101`).
+  - Built `adi_material_commands_tests`, `adi_edit_plan_tests`, `adi_automation_edits_tests`, `adi_automation_range_undo_tests`, `adi_ui_document_tests`, and `adi_ui_shell_tests` cleanly with zero warnings. Explicit GCC `-Wshadow -Werror` syntax checks across all five edited `.cpp` source files (`automation_clipboard.cpp`, `clip_commands.cpp`, `material_commands.cpp`, `ui_clipview.cpp`, `ui_shell.cpp`): `0` warnings.
+  - `adi_material_commands_tests`: PASS (`12.99 s`, includes `pasteDeviceEnvelope`, `pasteBetweenProjects`); `adi_edit_plan_tests`: PASS (`17.69 s`); `adi_automation_edits_tests`: PASS (`3.24 s`); `adi_automation_range_undo_tests`: PASS (`10.24 s`); `adi_ui_document_tests`: PASS (`198.66 s`); `adi_ui_shell_tests`: PASS (`407.56 s` under Xvfb, includes `clipClipboard`, `clipViewTime`, `sampleEditorMouse`, `trimClipStart`, `clipViewClipTime`).
+  - Additional probes verified clean: repeated cross-project paste of the same audio clip and Undo/Redo; cross-project paste onto a track with a matching plug-in that has no pre-existing `automation_lanes` row (simultaneous device clip envelope, device track automation, Track Volume automation on a different track ID, and clip-owned envelope — `checkProject` reports 0 errors and one Undo removes the clip, streams, and newly created lanes); Lock Envelopes on (`automationFollowsClips = false`) with clip envelopes; modified source audio refusal.
+- **Findings:**
+  1. **Medium — SC-190: Cross-project audio clip paste fails after first Save of an Untitled project (`src/adi/clip_commands.cpp:722-730`, `src/juce/ui_shell.hpp:357-360`, `src/juce/ui_main.cpp:4150`):**
+     - **Reproduce:** Start in an Untitled project, import an audio clip (copied into `Untitled/audio/`), copy the clip (`Ctrl/Cmd+C`), save the project (`File -> Save` / `StoreSaveKind::firstSave` to `SavedSong/SavedSong.adi`, which moves owned audio to `SavedSong/audio/` and deletes the old `Untitled/audio/` files in `finishUntitledSave()`), open another project, and press `Ctrl/Cmd+V`.
+     - **What happens:** Paste is refused with `missing media: <name>` (reproduced in standalone probe `[P1]`: `paste after firstSave ok=0 error='missing media: kick.wav'`), even though the audio file exists in the saved project's `audio/` folder.
+     - **Cause:** `clip_edit::copyClip()` records `copy.image["audioSource"]["folder"]` as the project folder at copy time. On first Save / Save As, `ui_main.cpp:4150` calls `commands_->clipClipboard().rebase(before, after)` (`ui_shell.hpp:357-360`), which updates `copy.sourceFile` to the new `.adi` path, but leaves `copy.image["audioSource"]["folder"]` pointing at the deleted `Untitled` folder (and leaves `rel_path` stale if Save As relocated a colliding filename).
+     - **Fix size:** Small (~10 lines) — update `ClipClipboard::rebase` (or refresh `audioSource` from the saved store/path at `ui_main.cpp:4150`) so a held `ClipCopy` carrying `"audioSource"` updates its folder (and `rel_path`/`abs_path_hint` if relocated) alongside `sourceFile`.
+  2. **Medium — SC-215: Note Editor marker selection persists across clip switches and hijacks Ctrl/Cmd-click in the next MIDI clip (`src/juce/ui_clipview.cpp:2219-2225, 3045-3049`):**
+     - **Reproduce:** Open Clip View on MIDI Clip A, click its Start marker, End marker, or Loop brace in the Note Editor ruler (`picked_ != RulerPart::None`). Select MIDI Clip B in the Arrangement, then `Ctrl/Cmd+click` (or `Ctrl/Cmd+Shift+click`, or `Cmd+drag` a note's velocity on macOS) in Clip B's notes area.
+     - **What happens:** Instead of acting on Clip B's notes or grid, `NoteEditor::mouseDown` moves Clip B's Start (or End) marker to the clicked beat.
+     - **Cause:** Unlike `SampleEditor::showClip()` (`ui_clipview.cpp:3638`), which clears `markerRegionSelected_ = false` when Clip View switches clips, `NoteEditor::showClip()` (`ui_clipview.cpp:3045-3049`) never resets `picked_` to `RulerPart::None`. `NoteEditor::mouseDown` checks `picked_ != RulerPart::None` at line 2219 before clearing `picked_` at line 2265, so the stale marker selection from Clip A fires on Clip B.
+     - **Fix size:** 1 line (`picked_ = RulerPart::None;` in `NoteEditor::showClip()`), plus a regression check in `clipViewTime`.
+- **For win:** `codex/clip-basics` (`aec86b38a`) — **LAND AFTER FIXES** (two small, concrete fixes above; everything else passes cleanly).
+
+---
+
 ## 2026-12-18 — Third look: `codex/project-safety` (`d117604c7`, fix commits `41b427e66` and `d117604c7` on `claude/project-safety-basics` `2baba6ae8`; SC-171, SC-170)
 
 - **Verdict:** **LAND**
