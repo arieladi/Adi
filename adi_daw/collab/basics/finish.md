@@ -827,3 +827,29 @@ SC-386: already on main, test `lateBlockInfo`. Planned 0, final 0.
 CLAIMED SC-359, Codex work seat, 18 December 2026
 
 SC-360: already on main, test `mixViewDetailSelectors`. Planned 0, final 0.
+
+## Automation checks · Codex work seat · 18 December 2026
+
+SC-550: already on main, test automationFreehandCurve. Planned 0, final 0.
+
+SC-551: already on main, test automationBreakpointModifiers. Planned 0, final 0.
+
+SC-552: already on main, test automationShiftStretch, rangeTransforms. Planned 0, final 0.
+
+SC-553: already on main, test automationChooserControls. Planned 0, final 0.
+
+SC-554: already on main, test automationArm, reenableArrangementEnvelope. Planned 0, final 0.
+
+SC-555: already on main, test automationArm, mixerAutomationMenus. Planned 0, final 0.
+
+CLAIMED SC-556, Codex work seat, 18 December 2026
+
+SC-557: already on main, test automationArm, automationDeviceActivator. Planned 0, final 0.
+
+SC-558: already on main, test deviceAutomationMarks. Planned 0, final 0.
+
+SC-618: already on main, test mixerAutomationMenus, returnInGroup. Planned 0, final 0.
+
+SC-656: already on main, test deviceAutomationMarks, mixerShowsAutomation. Planned 0, final 0.
+
+SC-663: already on main, test mixerShowsAutomation. Planned 0, final 0.
