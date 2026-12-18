@@ -968,3 +968,11 @@ CLAIMED SC-281, daw-builder, 2026-12-18
 SC-331 · `validate_schema.py` §9e, `audioInputFollowsReceiverLifecycle`, `pluginOutputs` · `243747838` · planned about 23 lines plus regressions, final +77 / −5 including 42 C++ test lines. Named the original routing columns and exercised the plug-in constraints. Paste omits a missing instrument route. Freeze and Bounce follow plug-in sources when finding the end. Both formats completed a full source beat through `ProjectDocument::freezeTrack` with no clips on the receiver.
 
 For win: `codex/plugin-outputs` at `74237d055` is ready on main through #941 (`c758af516`). All three findings reproduced before the fixes. The six validators and landing-tools tests passed. MSVC /W4 /WX, all 47 suites (including 88 track deletion checks, 279 plug-in checks and 10,331 shell checks) and native smoke passed.
+
+## Empty racks and chain presets · Codex Pro DAW builder · 18 December 2026
+
+CLAIMED SC-307, daw-builder, 2026-12-18
+
+CLAIMED SC-308, daw-builder, 2026-12-18
+
+QUESTION FOR WIN: reserve a schema minor for SC-308: a rack chain's own colour and Info Text, keyed by device_chains.id. SC-367 also asks for RE-03 object Info Text. Should chains share its info.setText table and op with a chain kind, with only chain colour in the SC-308 minor?
