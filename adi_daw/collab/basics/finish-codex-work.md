@@ -17,3 +17,15 @@ SC-359: stackEqSpectrum. Planned 20 product / 18 test lines. Final +22/-5 produc
 Merged main through #941. GCC warnings as errors, 29/29 suites including all 27 GUI targets, settings and appearance. Clang syntax checks passed with existing shadow warnings. Native MSVC and accelerated windows await platform CI.
 
 For win: codex-work/window-basics at 88113af24 is ready
+
+## Time and automation · Codex work seat · 19 December 2026
+
+SC-556: timeClipboards, lockEnvelopes. Planned 10 product / 30 test lines. Final +7/-4 product and +28/-0 tests.
+
+SC-545: deleteEnvelopeJoin. Planned 50 product / 40 test lines. Final +48/-10 product and +39/-1 tests.
+
+SC-547: songTempoEnvelope. Planned 200 product / 65 test lines. Final +198/-3 product and +64/-0 tests. Main edits tempo_map directly. It holds one value per tick, steps, straight ramps and Bézier bends. It cannot represent coincident boundary points, exponential, logarithmic or S curves, or retained curve slices. Mixed drags with ordinary automation are declined. Global Groove Amount is disabled pending MI-05 per win.
+
+Merged main through #941. GCC warnings as errors, 41/41 suites including all 27 GUI targets and 10,139 shell checks. Clang syntax checks passed with existing shadow warnings allowed. MSVC awaits platform CI.
+
+For win: codex-work/time-envelopes at 63bda6783 is ready
