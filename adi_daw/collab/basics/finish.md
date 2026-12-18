@@ -902,3 +902,5 @@ CLAIMED SC-56, inspector, 2026-12-18
 Reserve: schema minor for SC-56, optional Bank, Sub-Bank and Program per MIDI clip, each unset or 1–128 (Live 12 §8.3.2). One staged row per clip, absent when all three are unset. No change to the current format.
 
 NEEDS A LIVE READING: SC-323: R67, with a track selected, does Delete or Backspace in the plug-in frame outside a text field delete anything in Live? ADR-0261 d24 cites that reading. Both local test editors changed project history on frame Delete. Delete in the preset field edited the name. The text fix leaves frame Delete unchanged.
+
+SC-323: `pluginWindows`, planned 40 lines, final +38. `codex/editor-keys-midi` at `079205b03`. Red on uncommitted Space in a focused preset field, then 962/962 focused checks passed. Separate JUCE and Win32 CLAP fixtures passed 13 checks for frame Space, Undo and preset typing. R67 still needed for frame Delete. Full GUI run pending.
