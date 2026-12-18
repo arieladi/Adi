@@ -2043,6 +2043,8 @@ bool ArrangementView::command(int id) {
         break;
     }
     case AppCommands::TripletGrid:
+        if (!geometry.tripletsAvailable())
+            return false;
         geometry.grid.triplet = !geometry.grid.triplet;
         break;
     case AppCommands::SnapToGrid:

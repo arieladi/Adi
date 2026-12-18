@@ -333,16 +333,21 @@ struct ArrangementGeometry {
     static constexpr int kGridNarrowest = 2;
     // The Clip View editors share these coordinates but have their own grid and ruler.
     bool clipEditor = false;
+    // SC-578: zooming out suspends adaptive Arrangement triplets without clearing the choice.
+    bool tripletsAvailable() const noexcept {
+        return grid.fixed || clipEditor || plainGridQuarters() < 4.;
+    }
+    bool tripletsActive() const noexcept { return grid.triplet && tripletsAvailable(); }
     // The step between grid lines, in quarter notes.
     double gridQuarters() const noexcept {
-        return grid.triplet ? plainGridQuarters() * 2 / 3 : plainGridQuarters();
+        return tripletsActive() ? plainGridQuarters() * 2 / 3 : plainGridQuarters();
     }
     // In the lanes a whole bar reads 1/1 on the adaptive grid. Fixed choices keep their bar names.
     std::string gridReadout() const {
         const double step = gridQuarters();
-        if (!grid.fixed && step >= 4. && !grid.triplet)
+        if (!grid.fixed && step >= 4.)
             return std::to_string(std::llround(step / 4)) + "/1";
-        return gridLabel(step, grid.triplet);
+        return gridLabel(step, tripletsActive());
     }
     // The same step before triplets.
     double plainGridQuarters() const noexcept {
@@ -384,7 +389,7 @@ struct ArrangementGeometry {
             });
             return up ? std::min<std::int64_t>(line, bar.end) : line;
         }
-        const double unit = plain / 4 * (grid.triplet ? 2. / 3 : 1.);
+        const double unit = gridQuarters() / 4;
         const double at = static_cast<double>(bar.index) +
                           static_cast<double>(tick - bar.start) / static_cast<double>(std::max<std::int64_t>(1, bar.end - bar.start));
         return pickLine(tick, at / unit, up,

@@ -14264,6 +14264,28 @@ void adaptiveSubQuarterGrid(AppCommands &commands, const std::filesystem::path &
     geometry.zoom(2., 0.);
     check(geometry.gridQuarters() == .5 && geometry.nextGridLine(0, true) == beat / 2,
           "zooming doubles the grid resolution to eighths");
+    commands.activate(root);
+    const auto tripletState = [&] {
+        juce::ApplicationCommandInfo info(AppCommands::TripletGrid);
+        commands.getCommandInfo(AppCommands::TripletGrid, info);
+        return std::pair{(info.flags & juce::ApplicationCommandInfo::isDisabled) == 0,
+                         (info.flags & juce::ApplicationCommandInfo::isTicked) != 0};
+    };
+    const juce::KeyPress triplets('3', juce::ModifierKeys::commandModifier, 0);
+    geometry.scale = 4.5;
+    root.keyPressed(triplets);
+    check(tripletState() == std::pair{false, false} && !geometry.grid.triplet,
+          "SC-578: Triplet Grid is grey at a bar and Ctrl+3 leaves it off");
+    geometry.scale = 9.;
+    check(root.keyPressed(triplets) && tripletState() == std::pair{true, true},
+          "SC-578: the half-note grid accepts Ctrl+3");
+    geometry.scale = 2.25;
+    root.keyPressed(triplets);
+    check(tripletState() == std::pair{false, false} && geometry.grid.triplet,
+          "SC-578: Ctrl+3 at two bars leaves the remembered triplets alone");
+    geometry.scale = 9.;
+    check(tripletState() == std::pair{true, true} && root.keyPressed(triplets) && !geometry.grid.triplet,
+          "SC-578: the tick returns on zooming in and Ctrl+3 can switch it off");
     geometry.scale = 320;
     std::vector<std::pair<std::int64_t, std::optional<BarPosition>>> marks;
     geometry.forEachRulerSubdivision(0, beat / 2, root.reader().meters(), [&](auto tick, auto label) {

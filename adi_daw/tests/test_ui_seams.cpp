@@ -2226,6 +2226,28 @@ void adaptiveArrangementGrid() {
     check(!labelsSixteenth(73.) && labelsSixteenth(83.8), "SC-577: a sub-beat label needs about 80 pixels");
 }
 
+void adaptiveTriplets() {
+    section("SC-578: triplets return when the adaptive grid goes below a bar");
+    ui::ArrangementGeometry geo;
+    geo.grid.triplet = true;
+    geo.scale = 9.;
+    check(geo.gridReadout() == "1/2T" && geo.nextGridLine(0, true) == textproj::kWhole / 3,
+          "SC-578: a half-note grid takes triplets");
+    geo.zoom(.5, 0.);
+    check(geo.gridReadout() == "1/1" && geo.nextGridLine(0, true) == textproj::kWhole,
+          "SC-578: zooming to a bar suspends triplets for display and snapping");
+    const std::vector<textproj::Meter> threeFour{{0, 3, 4}};
+    geo.meters = &threeFour;
+    geo.zoom(.5, 0.);
+    check(geo.gridReadout() == "2/1" && geo.nextGridLine(0, true) == 6 * textproj::kPPQ,
+          "SC-578: a two-bar grid follows the song's meter even with triplets remembered");
+    geo.zoom(4., 0.);
+    check(geo.gridReadout() == "1/2T" && geo.nextGridLine(0, true) == textproj::kWhole / 3,
+          "SC-578: zooming back in restores the triplet spacing");
+    geo.scale = 640.;
+    check(geo.gridReadout() == "1/128T", "SC-578: the finest measured triplet grid");
+}
+
 void meterGrid() {
     section("the editing grid in the project's meters: from each bar line, bars of the meter (Live 12 manual 6.10)");
     const auto q = textproj::kPPQ;
@@ -3120,6 +3142,7 @@ int main() {
     referenceTapAndHold();
     momentaryLatch();
     adaptiveArrangementGrid();
+    adaptiveTriplets();
     meterGrid();
     fadeAcrossEdge();
     closeZoomClipColumns();
