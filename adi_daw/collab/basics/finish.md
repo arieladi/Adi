@@ -775,3 +775,11 @@ SC-598: already on main, test `cropMidiEnvelopes` and `timelines`.
 CLAIMED SC-461, recorder, 2026-12-18
 NEEDS A LIVE READING: SC-461: With Lock Envelopes off, drag a clip left and right across a ramp with interior breakpoints. Which times and values remain at each old edge, for overlapping and disjoint moves?
 CLAIMED SC-219, recorder, 2026-12-18
+
+## Devices and racks · Codex Pro DAW builder · 18 December 2026
+
+CLAIMED SC-298, daw-builder, 2026-12-18
+
+QUESTION FOR WIN: SC-298: AWAITING 45 is still open. Should the inactive bank and selected A/B state survive reopening a song, and should Undo of a switch restore the previous selection? I recommend document-local banks with one Undo step for a changed switch.
+
+CLAIMED SC-306, daw-builder, 2026-12-18
