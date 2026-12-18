@@ -848,6 +848,8 @@ SC-140 · reading received, resuming after SC-143. `browserTagLabels` · planned
 
 SC-143 · `libraryClipTransfer`, `browserClipDrop` · planned about 700 source and 200 test lines, final +631/−11 source and build, +242/−1 tests. `37de441b8` on `codex/library-transfer`. 93 track checks and eight focused Browser checks passed. The same two small runtime allocations were reported before and after the UI change.
 
+SC-140 · `browserTagLabels`, `annotations` · planned about 550 source and 150 test lines, final +554/−11 source and build, +171 tests. `4db05deaa` on `codex/project-refresh`. All 18 focused checks and both library suites passed. The focused debug run reports the same allocation count as before implementation. Full checks running.
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
