@@ -4,6 +4,8 @@
 #include "adi/controller_data.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/engine/midi_clips.hpp"
+#include "adi/engine/scale_timeline.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/engine/transport.hpp"
 
 #include <algorithm>
@@ -14,6 +16,47 @@ namespace adi::engine {
 namespace {
 constexpr std::array<std::uint32_t, 3> pedals{64, 66, 69};
 constexpr auto pitch = static_cast<std::uint16_t>(ExpressionDim::Pitch);
+
+// SC-242. Translate the physical key once, before queuing a quantized
+// attack. Off and expression still find this voice by its source note ID.
+std::optional<MidiPitch> mappedKey(const LiveMidiInput::PlayClock& clock, const Transport& transport,
+                                   ControllerLayout layout, const Event& event) noexcept {
+    const auto key = static_cast<int>(event.dim);
+    const MidiPitch original{static_cast<std::uint8_t>(key), 0, 0};
+    if (!clock.scales || !clock.projectClock) return original;
+    const auto frame = transport.sampleAt(transport.playing() ? event.frame : 0);
+    const auto tick = clock.projectClock->tickAtFrame(static_cast<double>(frame));
+    if (!std::isfinite(tick) || tick < 0 || tick >= static_cast<double>(std::numeric_limits<std::int64_t>::max()))
+        return original;
+    const auto* context = clock.scales->atTicks(std::llround(tick));
+    const auto* scale = context ? context->scale() : nullptr;
+    if (!scale || !scale->tuningId) return original;
+    const auto root = 60 + static_cast<int>(scale->root);
+    const double tonic = root * 100.;
+    if (layout == ControllerLayout::Closest) {
+        const auto found = context->nearest(key * 100., tonic);
+        if (!found) return {};
+        return encodeMidiPitch(found->cents);
+    }
+
+    int offset = key - root;
+    if (layout != ControllerLayout::All) {
+        // Index the two keyboards from C3 and C#3 respectively. -1 is a silent key.
+        constexpr std::array white{0, -1, 1, -1, 2, 3, -1, 4, -1, 5, -1, 6};
+        constexpr std::array black{-1, 0, -1, 1, -1, -1, 2, -1, 3, -1, 4, -1};
+        const auto index = static_cast<std::size_t>(key % 12);
+        const bool whites = layout == ControllerLayout::White;
+        const int degree = whites ? white[index] : black[index];
+        if (degree < 0) return {};
+        offset = (key / 12 - 5) * (whites ? 7 : 5) + degree;
+    }
+    const auto degrees = context->degrees();
+    if (degrees.empty()) return {};
+    const auto count = static_cast<int>(degrees.size());
+    const int index = (offset % count + count) % count;
+    const int period = (offset - index) / count;
+    return encodeMidiPitch(tonic + period * context->periodCents() + degrees[static_cast<std::size_t>(index)].cents);
+}
 
 std::int64_t playDelay(const LiveMidiInput::Route& route, const LiveMidiInput::PlayClock& clock,
                        const Transport& transport, std::int32_t frame) noexcept {
@@ -141,11 +184,15 @@ void LiveMidiInput::deliver(const GraphHost::RenderBlock& block, const Route& ro
         voice = std::find_if(state.active.begin(), state.active.end(),
                              [](const Voices::Voice& v) { return v.sourceId == 0; });
         if (voice == state.active.end()) return;
+        const auto mapped = mappedKey(clock, transport, route.layout, event);
+        if (!mapped) return;
         auto off = event;
+        off.dim = mapped->key;
         off.noteId = kLiveNoteIdPrefix | ++voiceSerial_;
         off.type = EventType::NoteOff;
         off.value = 0;
-        *voice = {event.noteId, off, false, true, playDelay(route, clock, transport, event.frame)};
+        *voice = {event.noteId, off, false, true, playDelay(route, clock, transport, event.frame),
+                  mapped->tuningCents / 100.};
     }
     if (voice == state.active.end() || voice->releasing) return;
     if (voice->playDelay == 0) {
@@ -179,10 +226,15 @@ void LiveMidiInput::sendVoice(const GraphHost::RenderBlock& block, const Route& 
     auto note = event;
     note.noteId = voice.off.noteId;
     if (note.type == EventType::NoteOn) {
-        if (block.pushInputEvent(route.slot, note))
+        note.dim = voice.off.dim;
+        if (block.pushInputEvent(route.slot, note)) {
             voice.awaitingOn = false;
-        else
+            if (voice.tuning != 0.)
+                (void)block.pushInputEvent(route.slot, {note.frame, EventType::NoteExpression, note.channel,
+                                                       pitch, note.noteId, 0, voice.tuning});
+        } else {
             voice = {};
+        }
         return;
     }
     if (voice.releasing || voice.awaitingOn) return;
@@ -198,6 +250,7 @@ void LiveMidiInput::sendVoice(const GraphHost::RenderBlock& block, const Route& 
             route.voices->retry = true;
         }
     } else {
+        if (note.type == EventType::NoteExpression && note.dim == pitch) note.value += voice.tuning;
         (void)block.pushInputEvent(route.slot, note);
     }
 }

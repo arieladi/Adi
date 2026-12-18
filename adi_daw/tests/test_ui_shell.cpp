@@ -33672,6 +33672,34 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     choose(row(root.mixer, midiId), {12.f, 8.f}, Chooser::MidiFrom, "All Ins", "Configure...");
     choose(row(root.mixerView, midiId), {12.f, 54.f}, Chooser::MidiChannel, "All Channels", "Configure...");
     choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "No Output", "Configure...");
+    {
+        auto &db = document->store().db();
+        check(!root.current()->findTrack(midiId)->controllerLayout, "SC-242 no layout on an untuned track");
+        std::ifstream ddl(ADI_CONTROLLER_LAYOUT_SCHEMA);
+        check(static_cast<bool>(ddl), "read the staged controller layout schema");
+        db.exec(std::string{std::istreambuf_iterator<char>(ddl), std::istreambuf_iterator<char>()});
+        db.exec("INSERT INTO tuning_systems(id,name,source,period_cents,description) VALUES(47,'Four','edo',1200,'');"
+                "INSERT INTO tuning_degrees(tuning_id,degree,cents,name) VALUES(47,0,0,''),(47,1,300,''),(47,2,600,''),(47,3,900,'')");
+        const Payload scale = {{"root", 0}, {"scale", "four"}, {"mask", 4095}, {"tuning", 47}, {"degrees", {0, 1, 2, 3}}};
+        check(root.submitEdit("project.insertKeyEvent", {{"id", 74}, {"pos", 1}, {"scale", scale}}, "Load Tuning"),
+              "SC-242 load a tuning on the key map");
+        root.arrangement.geometry.resizeTrack(midiId, 108);
+        root.mark(DirtySet::Layout);
+        root.frame();
+        check(root.current()->findTrack(midiId)->controllerLayout == ControllerLayout::All &&
+              !root.current()->findTrack(audioId)->controllerLayout, "only MIDI tracks gain a layout chooser");
+        choose(row(root.mixerView, midiId), {12.f, 69.f}, Chooser::MidiLayout, "All Keys", "Black Keys Only", "Custom Controller Layout");
+        root.frame();
+        choose(row(root.mixer, midiId), {12.f, 42.f}, Chooser::MidiLayout, "Black Keys Only", "White Keys Only");
+        root.frame();
+        choose(row(root.mixerView, midiId), {12.f, 69.f}, Chooser::MidiLayout, "White Keys Only", "Closest in Pitch to Keyboard");
+        check(root.current()->findTrack(midiId)->controllerLayout == ControllerLayout::Closest &&
+              root.command(AppCommands::Undo) && root.current()->findTrack(midiId)->controllerLayout == ControllerLayout::White,
+              "SC-242 both strips use the same undoable MIDI layout");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+              !root.current()->findTrack(midiId)->controllerLayout, "removing the tuning hides the selector");
+        root.frame();
+    }
     check(configureMidi == 3, "SC-261: each MIDI chooser can open MIDI Settings");
     root.midiInputPorts = {{"in:keys", "Keyboard"}, {"in:pads", "Drum Pads"}};
     choose(row(root.mixer, midiId), {12.f, 8.f}, Chooser::MidiFrom, "All Ins", "Keyboard");

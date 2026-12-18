@@ -1860,6 +1860,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
         MidiInputFilter filter;
         std::int64_t playGrid;
         std::int64_t playForgiveness;
+        ControllerLayout layout;
         Node* effect = nullptr;
     };
     std::map<const Node*, Target> monitored;
@@ -1868,6 +1869,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
         route.filter = target.filter;
         route.playGrid = target.playGrid;
         route.playForgiveness = target.playForgiveness;
+        route.layout = target.layout;
         if (!target.blockedRanges.empty()) {
             route.blockedRanges.assign(target.blockedRanges.begin(), target.blockedRanges.end());
             route.authoredPitchChase = clips.pitchChaseFor(target.track);
@@ -1910,7 +1912,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
             ? trackRecordingGridTicks(recording.playGrid) * playQuantizePpq / textproj::kPPQ : 0;
         const auto playForgiveness = playGrid != 0 && std::isfinite(recording.playForgivenessMs)
             ? std::llround(std::clamp(recording.playForgivenessMs, 0., 1000.) * timing.sampleRate / 1000.) : 0;
-        Target target{track.id, blocked, filter, playGrid, playForgiveness};
+        Target target{track.id, blocked, filter, playGrid, playForgiveness, track.layout};
         if (const auto output = timing.midiHardware.find(track.id); output != timing.midiHardware.end()) {
             auto& voices = output->second->liveVoices;
             if (!voices) voices = std::make_shared<LiveMidiInput::Voices>();
@@ -1966,7 +1968,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
         timing.midiInputRoutes.push_back(std::move(route));
     }
     if (std::any_of(timing.midiInputRoutes.begin(), timing.midiInputRoutes.end(),
-                    [](const auto& route) { return route.processes && route.playGrid != 0; }))
+                    [&](const auto& route) { return route.processes && (route.playGrid != 0 || !model.keyTunings.empty()); }))
         timing.playQuantizeClock.emplace(timing.tempo, timing.sampleRate);
     midiHistories_.swap(histories);
     prepareMidiPreview(timing, model);
@@ -2465,7 +2467,7 @@ bool Session::readPlayback(const Store &store) {
         model_ = rows::readModel(store);
         // A key edit reuses the MIDI devices but publishes a new playback clock.
         scales_.reset();
-        if (std::ranges::any_of(model_.pluginRefs, [](const auto& ref) {
+        if (!model_.keyTunings.empty() || std::ranges::any_of(model_.pluginRefs, [](const auto& ref) {
                 return ref.format == "internal" && ref.subtype == "midi_effect";
             }))
             scales_ = readScaleTimeline(store).timeline;
@@ -4861,7 +4863,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
             ? session_.midiInputCapture_.get() : nullptr;
         const auto* playClock = timing->playQuantizeClock ? &*timing->playQuantizeClock : nullptr;
         session_.midiInput_->render(graph_, io, timing->midiInputRoutes, timing->midiHistories, session_.transport_,
-                                    {{}, 0, playClock}, capture, punch, punchWindow);
+                                    {{}, 0, playClock, timing->scales ? &*timing->scales : nullptr}, capture, punch, punchWindow);
         session_.midiInput_->renderPreview(graph_, io.frames, timing->midiPreviewRoutes, timing->sampleRate);
     }
     const auto* midiSink = timing && timing->spec.performanceState && !block.exporting && !io.exporting &&

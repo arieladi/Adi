@@ -150,6 +150,18 @@ static PitchExtractionRows readPitchExtractionRows(const SQLite::Database& db) {
     }
 }
 
+std::map<std::int64_t, ControllerLayout> readControllerLayouts(const Store& store) {
+    std::map<std::int64_t, ControllerLayout> result;
+    if (!store.db().tableExists("track_controller_layouts")) return result;
+    SQLite::Statement layouts(store.db(), "SELECT track_id,layout FROM track_controller_layouts");
+    while (layouts.executeStep()) {
+        const auto layout = controllerLayout(layouts.getColumn(1).getString());
+        if (!layout) throw std::runtime_error("unknown MIDI controller layout");
+        result.emplace(layouts.getColumn(0).getInt64(), *layout);
+    }
+    return result;
+}
+
 static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pitchEdits,
                        PitchExtractionRows* extractions) {
     Model m;
@@ -301,6 +313,9 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                       ? TrackAudioOutputMode::SendsOnly : TrackAudioOutputMode::ExtOut;
                   track->second->outputRef = ref;
               });
+    for (const auto& [id, layout] : readControllerLayouts(store))
+        if (const auto track = trackById.find(id); track != trackById.end())
+            track->second->layout = layout;
     query(m,db,"track_recording_options",trackRecordingOptionsQuery(store),
         [&](const SQLite::Statement& statement) {
             const auto found=trackById.find(statement.getColumn(0).getInt64());if(found==trackById.end())return;

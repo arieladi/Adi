@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include "adi/controller_layout.hpp"
 #include "adi/engine/host.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/engine/midi_input_route.hpp"
@@ -21,6 +22,7 @@ namespace adi::engine {
 struct MidiNoteActivity;
 class MidiInputCapture;
 class Transport;
+class ScaleTimeline;
 enum class RecordingPunch : std::uint8_t;
 struct RecordingPunchWindow;
 
@@ -32,6 +34,7 @@ public:
         std::span<const PlayTempoPoint> tempo;
         std::uint32_t sampleRate = 0;
         const WarpArrangementClock* projectClock = nullptr;
+        const ScaleTimeline* scales = nullptr;
     };
     struct Voices {
         enum class Bend : std::uint8_t { None, Controller, Expression };
@@ -40,6 +43,7 @@ public:
             Event off;
             bool releasing = false, awaitingOn = false;
             std::int64_t playDelay = 0;
+            double tuning = 0; // semitones at attack, retained across key changes
         };
         struct Pending {
             std::int64_t due;
@@ -71,6 +75,7 @@ public:
         std::int64_t playGrid = 0, playForgiveness = 0; // in 960-PPQ ticks and samples
         mutable NodeId slot = kInvalidNode;
         std::shared_ptr<std::uint16_t> authoredPitchChase;
+        ControllerLayout layout = ControllerLayout::All;
     };
     struct History {
         History(std::int64_t identity, std::int64_t track, std::uint32_t rate, MidiInputFilter route)
