@@ -1026,3 +1026,7 @@ SC-307 · `browserDevices` and `browserStarterDrums` · `add75ba1f` on codex/tra
 CLAIMED SC-630, windows, 2026-12-19
 
 SC-630 · `sendArrowKeys` · planned 1 source line and about 30 test lines. Verify the 1 dB and Shift 0.1 dB steps from the bottom to unity against the December reading.
+
+CLAIMED SC-368, windows, 2026-12-19
+
+SC-368 · `tapTempoPlayback` · planned 7 source lines, 25 test lines and 3 key map lines. An assignable Tap Tempo command with no default chord (manual 9.1.2), on the same tap clock and start preference as the button.
