@@ -790,6 +790,12 @@ SC-331 · `audioInputFollowsReceiverLifecycle`, `pluginOutputs`, `selectedAudioO
 
 For win: `codex/plugin-outputs` at `cf0ad11ea` is ready on main through #939 (`d65416101`). MSVC /W4 /WX, all 16 affected suites, all 27 GUI suites, four Export checks and the native window smoke passed.
 
+SC-190 · `clipClipboard`, `pasteBetweenProjects`, `pasteDeviceEnvelope` · merge only, planned 0 new feature lines, final 0. Original change +290 / −17.
+
+SC-215 · `clipViewTime` · merge only, planned 0 new feature lines, final 0. Original change +24 / −0.
+
+For win: `codex/clip-basics` at `48c339af5` is ready on main through #939 (`d65416101`). MSVC /W4 /WX, all 15 affected suites, all 27 GUI suites, four Export checks and the native window smoke passed.
+
 ## Browser, files and projects · Codex Pro windows · 18 December 2026
 
 SC-472: already on main, test `projectOpenStageLabels` (earlier off-screen probe). Confirmed three plain dots at all three project-open stages. Planned 0, final 0.
