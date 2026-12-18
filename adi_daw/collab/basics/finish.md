@@ -794,6 +794,8 @@ Main #941 merged, WERROR build and 16 MSVC shadow checks clean, schema and op va
 For win: codex/clip-playback-controls at 6e847c096 is ready
 SC-183 and SC-461 · Live 12.4 readings received 18 December. `pasteAudioTwice` planned 45 lines, `moveAutomationEdges` planned 155 lines. SC-217 keeps, hides and bypasses its clip envelopes with Warp off.
 SC-183: as Live, test `pasteAudioTwice` · 45 lines planned, +48/−0 · `3fe283b8f`. The second paste replaces the first. One Undo brings the first copy back.
+SC-461 · `moveAutomationEdges` · 155 lines planned, +126/−13 · `8ad51302a`. All four moves with dB interpolation and coincident steps, Undo and Redo. Main #941 included. WERROR and five MSVC shadow checks clean. All 53 suites passed including 27 GUI targets and 10,162 shell checks.
+For win: codex/clip-paste-and-moves at 8ad51302a is ready
 CLAIMED SC-217, recorder, 2026-12-18
 SC-217 · `audioClipModulation`, `clipEnvelopeControls` · 740 lines planned. Minor 1.35. The Warp-off reading covers storage, visibility and bypass.
 QUESTION FOR WIN: reserve a schema minor for SC-219: audio_clips.ram_mode, a per-clip boolean shared with Session's existing launch flag. The initial push used 1.31 under the old instruction and will be corrected.
