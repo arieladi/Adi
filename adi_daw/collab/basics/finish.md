@@ -783,3 +783,9 @@ CLAIMED SC-298, daw-builder, 2026-12-18
 QUESTION FOR WIN: SC-298: AWAITING 45 is still open. Should the inactive bank and selected A/B state survive reopening a song, and should Undo of a switch restore the previous selection? I recommend document-local banks with one Undo step for a changed switch.
 
 CLAIMED SC-306, daw-builder, 2026-12-18
+
+## Plug-in outputs and clip basics · Codex Pro DAW builder · 18 December 2026
+
+SC-331 · `audioInputFollowsReceiverLifecycle`, `pluginOutputs`, `selectedAudioOutputs` · merge only, planned 0 new feature lines, final 0. The branch remains +498 / −45 against main. Kept mono and instrument output providers and both schema reservations.
+
+For win: `codex/plugin-outputs` at `cf0ad11ea` is ready on main through #939 (`d65416101`). MSVC /W4 /WX, all 16 affected suites, all 27 GUI suites, four Export checks and the native window smoke passed.
