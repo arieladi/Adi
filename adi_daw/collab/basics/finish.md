@@ -803,6 +803,11 @@ NEEDS A LIVE READING: SC-240: MI-05 A6M-078. Save an original two-bar MIDI groov
 SC-217 · `audioClipModulation`, `audioClipEnvelopeHistory`, `clipEnvelopeControls` · 740 lines planned, +884/−47 at `c226c8557`. 22 focused checks pass, shell run in progress.
 CLAIMED SC-228, recorder, 2026-12-19
 SC-228 · `groovePlayback`, `groovePicker` · 740 lines planned. Pool, assignment, live MIDI timing and velocity, Browser and Clip View. Minor 1.36 shared with SC-240.
+SC-217 · full shell passed 10,163 checks.
+SC-228 · `groovePlayback`, `grooveHistory`, `groovePicker` · 740 lines planned, +699/−14 at `376f68577`. 17 MIDI and 59 focused UI checks pass. Ten generated swings per win. The Live reader owns .agr import.
+For SC-547: the pool is on `codex/clip-envelopes-grooves` at `376f68577`. `groove_global.amount` (id 1, absent 100%, range 0–130) and `groove.setAmount` are available for Global Groove Amount.
+CLAIMED SC-240, recorder, 2026-12-19
+SC-240 · `grooveCommit`, `grooveAudio`, `groovePoolControls` · 960 lines planned. Live warped playback, Commit, extraction, edit as notes, swap, pool and global controls.
 QUESTION FOR WIN: reserve a schema minor for SC-219: audio_clips.ram_mode, a per-clip boolean shared with Session's existing launch flag. The initial push used 1.31 under the old instruction and will be corrected.
 QUESTION FOR WIN: reserve a schema minor for SC-217: relative audio clip Gain, Transpose and Sample Offset envelopes with their clip timing. Which timing and warp-marker rules should be stored for these streams (AU-06, DF-E98)?
 QUESTION FOR WIN: reserve a schema minor for SC-228 and SC-240: the song's groove pool, editable groove notes and groove parameters, per-clip assignment and global amount. Can the two rows use the same minor for this feature?
