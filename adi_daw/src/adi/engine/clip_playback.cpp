@@ -28,6 +28,7 @@
 #include "adi/media/clip_pitch_render.hpp"
 #include "adi/pitch_edit_store.hpp"
 #include "adi/store.hpp"
+#include "adi/textproj.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <samplerate.h>
 #include <algorithm>
@@ -246,6 +247,58 @@ std::int64_t playbackSample(const Transport& transport, std::int32_t offset, std
 std::int32_t contiguousPlayback(const Transport& transport,std::int32_t offset,std::int32_t frames,
                                 std::int32_t delay) noexcept {
     return transport.inputContiguousFrames(playbackSample(transport,offset,delay),frames);
+}
+// SC-211. Both Arrangement and Session use the clip's own parameters. Grid
+// Preserve divides musical time, then projects back through the saved AWRP map.
+void configureWarp(audio::WarpRenderPlan& plan,const ClipWarpSettings& settings,
+                   std::span<const WarpMarker> markers,const rows::Clip& clip,
+                   const rows::Model& model,std::int64_t position) {
+    using audio::WarpMode;
+    if (plan.mode == WarpMode::Tones) plan.grainSeconds=settings.tonesGrain/1000.;
+    if (plan.mode == WarpMode::Texture) {
+        plan.grainSeconds=settings.textureGrain/1000.;
+        plan.fluctuation=settings.fluctuation/100.;
+        plan.seed=settings.seed;
+    }
+    if (plan.mode == WarpMode::ComplexPro && plan.transposeSemis != 0) {
+        // R3 divides by the pitch ratio. At 0% the formants move with pitch,
+        // at 100% they stay at the source frequencies.
+        plan.formantScale*=std::exp2((1.-settings.formants/100.)*plan.transposeSemis/12.);
+    }
+    if (plan.mode != WarpMode::Beats) return;
+    plan.transientEnvelope=settings.transientEnvelope/100.;
+    plan.transientLoop=static_cast<audio::TransientLoop>(settings.loopMode);
+    if (settings.preserve == 0) return;
+    if (markers.size()<2 || settings.preserve<1 || settings.preserve>32)
+        throw std::runtime_error("invalid Beats Preserve grid");
+    std::int64_t step=textproj::kWhole/settings.preserve;
+    if (settings.preserve == 1) {
+        rows::TimeSignature meter;
+        for (const auto& change:model.signatures) {
+            if (change.posTicks>position) break;
+            meter=change;
+        }
+        const auto n=clip.signatureNumerator.value_or(meter.numerator);
+        const auto d=clip.signatureDenominator.value_or(meter.denominator);
+        if (n<=0 || n>std::numeric_limits<std::int64_t>::max()/textproj::kWhole || d<=0)
+            throw std::runtime_error("invalid Beats Preserve meter");
+        step=textproj::kWhole*n/d;
+    }
+    if (step<=0 || (markers.back().tick-1)/step>=1'000'000)
+        throw std::runtime_error("Beats Preserve grid exceeds the onset limit");
+    plan.transients.push_back(0);
+    std::size_t next=1;
+    for (auto tick=step;tick<markers.back().tick;) {
+        while (markers[next].tick<tick) ++next;
+        const auto& left=markers[next-1];
+        const auto& right=markers[next];
+        const auto fraction=static_cast<double>(tick-left.tick)/static_cast<double>(right.tick-left.tick);
+        const auto frame=static_cast<std::uint64_t>(left.sourceFrame+
+            std::llround(fraction*static_cast<double>(right.sourceFrame-left.sourceFrame)));
+        if (frame>plan.transients.back() && frame<plan.sourceFrames) plan.transients.push_back(frame);
+        if (markers.back().tick-tick<=step) break;
+        tick+=step;
+    }
 }
 bool supportsR3Ratios(std::span<const WarpMarker> markers,const WarpArrangementClock& clock,
                       double sourceOrigin,double endTick) noexcept {
@@ -1516,7 +1569,6 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 spec.sourceFrames=clip->sourceLength;
                 spec.outputRate=clip->rate;
                 spec.mode=*warpMode;
-                if(spec.mode==audio::WarpMode::Tones)spec.grainSeconds=0.03;
                 // Re-Pitch derives pitch from the rate and preserves the
                 // authored transpose for selection of another mode.
                 spec.transposeSemis=*warpMode==audio::WarpMode::RePitch?0.0:a->transposeSemis;
@@ -1535,6 +1587,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             if(row.contentOffsetTicks<0 && (a->warpEnabled || !row.contentOffsetNs))
                 throw std::runtime_error("negative clip content offset needs an unwarped source clock");
             const auto sourceOrigin=a->warpEnabled?origin-row.contentOffsetTicks:origin;
+            if (warpMode) configureWarp(spec,a->warpSettings,map.markers,row,project->rows,origin);
             std::optional<audio::WarpRenderPlan> pitchWarp;
             std::int64_t endTicks=origin;
             if(row.timeBase==0) {
@@ -1600,6 +1653,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     }
                     if (!clip->volumeEnvelope.empty()) clip->volumeWarpAnchors = spec.anchors;
                     const bool nativeIdentity = clip->reader && spec.mode == audio::WarpMode::Beats &&
+                        spec.transientEnvelope == 1 &&
                         clip->sourceRate == clip->rate && spec.transposeSemis == 0 && spec.formantScale == 1 &&
                         std::all_of(spec.anchors.begin(), spec.anchors.end(), [](const auto& anchor) {
                             return anchor.sourceFrame == anchor.outputFrame;
@@ -2183,6 +2237,7 @@ static LaunchAudioClip prepareStreamingLaunchClip(const ClipProject& project, co
     plan.sourceStart=start;plan.sourceFrames=count;plan.outputRate=rate;
     plan.mode=mode;
     plan.transposeSemis=mode==audio::WarpMode::RePitch?0.0:audioRow.transposeSemis;
+    configureWarp(plan,audioRow.warpSettings,markers.markers,clip,project.rows,0);
     LaunchWarpMedia prepared{clock,std::move(plan),std::move(markers.markers),input.wav.sampleRate(),
         nativeChannels,static_cast<int>(audioRow.channelMode),static_cast<float>(std::pow(10.0,clip.gainDb/20.0)),endTick};
     if (const auto volume = project.volumeEnvelopes.find(clip.id); volume != project.volumeEnvelopes.end())

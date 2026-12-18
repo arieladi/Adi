@@ -448,6 +448,7 @@ bool hasInvalidTimingMaps(SQLite::Database& db) {
     return false;
 }
 
+constexpr int clipWarpSettingsVersion = 1030; // SC-211, staged
 std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) {
     try {
         SQLite::Statement exists(db, "SELECT 1 FROM main.sqlite_master "
@@ -468,6 +469,11 @@ std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) 
             if (ns == "org.adidaw.session" && key == "clip_slots" &&
                 readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
+                continue;
+            if (ns == "org.adidaw.clip-warp" && key == "settings" &&
+                readerVersion >= clipWarpSettingsVersion && readerVersion >= minimum &&
+                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull() &&
+                db.tableExists("clip_warp_settings"))
                 continue;
             if (ns == "org.adidaw.track-routing" && key == "audio_io" &&
                 readerVersion >= kTrackRoutingSchemaUserVersion && readerVersion >= minimum &&
@@ -576,6 +582,8 @@ const std::vector<MigrationStep>& migrationSteps() {
         // 1.28 adds optional keys to the existing channel_map. No row rewrites.
         if constexpr (kUserVersion >= kMidiMpeSchemaUserVersion)
             released.push_back({kMidiMpeSchemaUserVersion % 1000, {}});
+        if constexpr (kUserVersion >= clipWarpSettingsVersion)
+            released.push_back({clipWarpSettingsVersion % 1000, {"clip_warp_settings"}});
         if constexpr (kUserVersion >= kTrackRoutingSchemaUserVersion)
             released.push_back({kTrackRoutingSchemaUserVersion % 1000,
                 {"track_inputs", "track_inputs_source", "track_outputs"}});
@@ -666,6 +674,12 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                     if (obj.table == "project" && (obj.type == "index" || obj.type == "trigger"))
                         db.exec(obj.sql);
                 }
+            }
+            if (step.toMinor == clipWarpSettingsVersion % 1000) {
+                db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
+                        "VALUES('org.adidaw.clip-warp','settings','essential',1030) "
+                        "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
+                        "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
             }
             if (step.toMinor == 34)
                 db.exec("INSERT INTO clip_ram(clip_id) SELECT l.clip_id FROM clip_launch l "

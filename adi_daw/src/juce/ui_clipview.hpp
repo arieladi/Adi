@@ -697,7 +697,7 @@ class ClipViewPanel final : public juce::Component,
         None, Start, End, Position, Length, Signature, Transpose,
         VelocityAmount, VelocityPercent, VelocityLow, VelocityHigh, Voices,
         RandomAmount, RampStart, RampEnd, FilterA, FilterB, FilterC, QuantizeAmount, QuantizeSwing, Interval, Stretch, Name, Gain,
-        SourceTempo, Pitch, Detune
+        SourceTempo, WarpValue, WarpFlux, Pitch, Detune
     };
     // The title bar's context menu (manual 8.1.1): Rename, which opens the name for typing, and the
     // colour, one of the palette's fourteen. With several clips shown both act on all of them
@@ -773,6 +773,9 @@ class ClipViewPanel final : public juce::Component,
     juce::Rectangle<int> warpBox() const noexcept;
     juce::Rectangle<int> warpModeBox() const noexcept;
     juce::Rectangle<int> ramBox() const noexcept;
+    juce::Rectangle<int> beatsBox(bool loop) const noexcept;
+    juce::PopupMenu beatsMenu(bool loop) const;
+    bool chooseBeats(bool loop, int item);
     juce::PopupMenu warpModeMenu() const;
     bool chooseWarpMode(int item);
     juce::Rectangle<int> sourceTempoFactorBox(bool doubleTempo) const noexcept;
@@ -878,6 +881,12 @@ class ClipViewPanel final : public juce::Component,
     juce::Rectangle<int> scaleFoldSlot() const noexcept;
     juce::Rectangle<int> sampleMetadataArea() const noexcept;
     int sampleToolsRight() const noexcept;
+    struct WarpControl {
+        const char *key, *label;
+        double value, low, high, initial;
+    };
+    std::optional<WarpControl> warpControl(Field) const noexcept;
+    bool commitWarpValue(const char *key, double value);
     void editSample();
     bool setGain(double db);
     int pitchPart(Field, bool preview = false) const noexcept;

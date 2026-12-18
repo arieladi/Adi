@@ -29,6 +29,7 @@
 
 #include "adi/track_recording.hpp"
 #include "adi/tempo_ramp.hpp"
+#include "adi/clip_warp_settings.hpp"
 #include "adi/return_send_tap.hpp"
 #include "adi/engine/clip_fade.hpp"
 
@@ -230,6 +231,7 @@ struct AudioClip {
     std::int64_t channelMode = 0;
     std::optional<std::vector<std::byte>> warpMarkers{};
     bool ramMode = false;
+    ClipWarpSettings warpSettings{};
     bool operator==(const AudioClip&) const = default;
 };
 

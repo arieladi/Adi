@@ -5367,6 +5367,17 @@ constexpr int kFieldLabel = 15, kFieldBox = 16;
 constexpr int kDenominators[] = {1, 2, 4, 8, 16};
 }
 juce::Rectangle<int> ClipViewPanel::fieldBox(Field field) const noexcept {
+    if (field == Field::WarpValue || field == Field::WarpFlux) {
+        const auto mode = warpModeBox();
+        if (mode.isEmpty() || !warpControl(field))
+            return {};
+        const auto left = std::max({mode.getRight(), ramBox().getRight(), beatsBox(false).getRight(),
+                                    beatsBox(true).getRight()}) + 4 + (field == Field::WarpFlux ? 110 : 0);
+        const int width = field == Field::WarpFlux ? 78 : 106;
+        if (left + width + 84 > headerArea().getRight())
+            return {};
+        return {left, mode.getY(), width, mode.getHeight()};
+    }
     if (field == Field::SourceTempo) {
         const auto header = headerArea();
         const auto warp = warpBox();
@@ -5928,9 +5939,68 @@ juce::Rectangle<int> ClipViewPanel::ramBox() const noexcept {
         return {};
     return {left, mode.getY(), 36, mode.getHeight()};
 }
+namespace {
+constexpr int preserveValues[] = {0, 1, 2, 4, 8, 16, 32};
+constexpr const char *preserveNames[] = {"Transients", "1 Bar", "1/2", "1/4", "1/8", "1/16", "1/32"};
+constexpr const char *loopNames[] = {"Off", "Forward", "Back-and-Forth"};
+}
+std::optional<ClipViewPanel::WarpControl> ClipViewPanel::warpControl(Field field) const noexcept {
+    if (!details_ || !details_->warpSettings || !others_.empty() || !node_ || !node_->audio ||
+        !node_->audio->warpEnabled)
+        return {};
+    const auto mode = audio::parseWarpMode(node_->audio->warpMode);
+    const auto &s = *details_->warpSettings;
+    if (field == Field::WarpFlux && mode == audio::WarpMode::Texture)
+        return WarpControl{"fluctuation", "Flux", s.fluctuation, 0., 100., 25.};
+    if (field != Field::WarpValue)
+        return {};
+    if (mode == audio::WarpMode::Beats)
+        return WarpControl{"transient_envelope", "Envelope", static_cast<double>(s.transientEnvelope), 0., 100., 100.};
+    if (mode == audio::WarpMode::Tones)
+        return WarpControl{"tones_grain", "Grain Size", s.tonesGrain, 1., 1000., 30.};
+    if (mode == audio::WarpMode::Texture)
+        return WarpControl{"texture_grain", "Grain Size", s.textureGrain, 1., 1000., 65.};
+    if (mode == audio::WarpMode::ComplexPro)
+        return WarpControl{"formants", "Formants", s.formants, 0., 100., 100.};
+    return {};
+}
+bool ClipViewPanel::commitWarpValue(const char *key, double value) {
+    if (!root.submitEdit("audioClip.setWarpSettings", {{"id", clip_}, {"settings", {{key, value}}}}, "Change Warp Settings"))
+        return false;
+    reread();
+    return true;
+}
+juce::Rectangle<int> ClipViewPanel::beatsBox(bool loop) const noexcept {
+    const auto mode = warpModeBox();
+    if (mode.isEmpty() || !details_ || !details_->warpSettings || !others_.empty() ||
+        audio::parseWarpMode(node_->audio->warpMode) != audio::WarpMode::Beats)
+        return {};
+    const auto left = std::max(mode.getRight(), ramBox().getRight()) + 4 + (loop ? 94 : 0);
+    const int width = loop ? 108 : 90;
+    if (left + width + 84 > headerArea().getRight())
+        return {};
+    return {left, mode.getY(), width, mode.getHeight()};
+}
+juce::PopupMenu ClipViewPanel::beatsMenu(bool loop) const {
+    juce::PopupMenu menu;
+    if (beatsBox(loop).isEmpty())
+        return menu;
+    const auto &s = *details_->warpSettings;
+    for (int i = 0; i < (loop ? 3 : 7); ++i)
+        menu.addItem(i + 1, loop ? loopNames[i] : preserveNames[i], true,
+                     loop ? i == s.loopMode : preserveValues[i] == s.preserve);
+    return menu;
+}
+bool ClipViewPanel::chooseBeats(bool loop, int item) {
+    if (beatsBox(loop).isEmpty() || item < 1 || item > (loop ? 3 : 7))
+        return false;
+    return commitWarpValue(loop ? "loop_mode" : "preserve", loop ? item - 1 : preserveValues[item - 1]);
+}
 int ClipViewPanel::sampleToolsRight() const noexcept {
     return std::max({headerArea().getX() + 72, warpBox().getRight(), fieldBox(Field::SourceTempo).getRight(),
-                     sourceTempoFactorBox(true).getRight(), warpModeBox().getRight(), ramBox().getRight()});
+                     sourceTempoFactorBox(true).getRight(), warpModeBox().getRight(), ramBox().getRight(),
+                     beatsBox(false).getRight(), beatsBox(true).getRight(), fieldBox(Field::WarpValue).getRight(),
+                     fieldBox(Field::WarpFlux).getRight()});
 }
 juce::Rectangle<int> ClipViewPanel::sampleEditBox() const noexcept {
     if (!others_.empty() || !node_ || !node_->audio || !node_->audio->mediaInfo)
@@ -6039,6 +6109,8 @@ bool ClipViewPanel::loopAvailable() const noexcept {
                       std::all_of(others_.begin(), others_.end(), [](const ClipLayer &layer) { return layer.warped; }));
 }
 bool ClipViewPanel::fieldEnabled(Field field) const noexcept {
+    if (field == Field::WarpValue || field == Field::WarpFlux)
+        return warpControl(field).has_value();
     if (field == Field::Pitch || field == Field::Detune)
         return details_ && details_->pitchEnabled;
     return (field != Field::Position && field != Field::Length) || loopAvailable();
@@ -6056,7 +6128,8 @@ ClipViewPanel::Field ClipViewPanel::fieldAt(juce::Point<int> at) const noexcept 
                              Field::Transpose, Field::VelocityAmount, Field::VelocityPercent, Field::VelocityLow,
                              Field::VelocityHigh, Field::Voices, Field::RandomAmount, Field::RampStart, Field::RampEnd,
                              Field::FilterA, Field::FilterB, Field::FilterC, Field::QuantizeAmount, Field::QuantizeSwing,
-                             Field::Interval, Field::Stretch, Field::Gain, Field::SourceTempo, Field::Pitch, Field::Detune})
+                             Field::Interval, Field::Stretch, Field::Gain, Field::SourceTempo, Field::WarpValue, Field::WarpFlux,
+                             Field::Pitch, Field::Detune})
         if (fieldEnabled(field) && fieldBox(field).contains(at) && (midi() || field != Field::Transpose))
             return field;
     return Field::None;
@@ -6150,6 +6223,13 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
         return false;
     if (field == Field::Name)
         return rename(typed);
+    if (const auto control = warpControl(field)) {
+        const auto number = decimal::parse(typed.trim().toStdString());
+        if (!number || !(*number >= control->low && *number <= control->high) ||
+            (std::string_view(control->key) == "transient_envelope" && std::round(*number) != *number))
+            return false;
+        return *number == control->value || commitWarpValue(control->key, *number);
+    }
     if (field == Field::SourceTempo) {
         const auto bpm = decimal::parse(typed.trim().toStdString());
         if (!bpm || !(*bpm > 0 && *bpm < 1000)) {
@@ -6380,6 +6460,8 @@ bool ClipViewPanel::setWarp(bool enabled, std::optional<double> sourceBpm) {
     return root.commitEdit(clip_edit::prepareSetWarp(root.editStore(), node_->id, options, root.editRate()));
 }
 juce::String ClipViewPanel::fieldText(Field field) {
+    if (const auto control = warpControl(field))
+        return juce::String(control->value, 2);
     if (unwarpedTimeField(field))
         return sourceClockText(fieldMilliseconds(field));
     if (field == Field::Name)
@@ -6546,6 +6628,18 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
     if (warpBox().contains(at)) {
         toggleWarp();
         return;
+    }
+    for (const auto loop : {false, true}) {
+        if (const auto box = beatsBox(loop); box.contains(at)) {
+            juce::Component::SafePointer<ClipViewPanel> safe(this);
+            beatsMenu(loop).showMenuAsync(
+                juce::PopupMenu::Options().withTargetComponent(this).withTargetScreenArea(localAreaToGlobal(box)),
+                [safe, clip = clip_, loop](int item) {
+                    if (item > 0 && safe != nullptr && safe->clip() == clip)
+                        safe->chooseBeats(loop, item);
+                });
+            return;
+        }
     }
     if (ramBox().contains(at)) {
         if (root.submitEdit("audioClip.setRam", {{"id", clip_}, {"ram", !*node_->audio->ramMode}}, "Set RAM Mode"))
@@ -6763,6 +6857,12 @@ void ClipViewPanel::adjustField(Field field, int part, double amount) {
     if (amount == 0.)
         return;
     const int steps = static_cast<int>(amount);
+    if (const auto control = warpControl(field)) {
+        const double next = std::clamp(control->value + steps, control->low, control->high);
+        if (next != control->value)
+            commitWarpValue(control->key, next);
+        return;
+    }
     if (int low = 0, high = 0; auto *value = plainField(field, &low, &high)) {
         *value = std::clamp(*value + steps, low, high);
         repaint();
@@ -6791,6 +6891,8 @@ void ClipViewPanel::adjustField(Field field, int part, double amount) {
     }
 }
 bool ClipViewPanel::resetField(Field field) {
+    if (const auto control = warpControl(field))
+        return control->value == control->initial || commitWarpValue(control->key, control->initial);
     if (!details_ || !fieldEnabled(field))
         return true;
     if (int low = 0, high = 0; auto *value = plainField(field, &low, &high)) {
@@ -7236,6 +7338,28 @@ void ClipViewPanel::paint(juce::Graphics &g) {
                              doubleTempo ? "×2" : "/2", look::fontSmall);
             labels_.push_back(factorBox);
         }
+    }
+    for (const bool loop : {false, true}) {
+        const auto box = beatsBox(loop);
+        if (box.isEmpty())
+            continue;
+        const auto &s = *details_->warpSettings;
+        const auto division = std::find(std::begin(preserveValues), std::end(preserveValues), s.preserve);
+        const auto index = division == std::end(preserveValues) ? 0 : static_cast<int>(division - std::begin(preserveValues));
+        controls::chooser(g, box.toFloat(), loop ? loopNames[std::clamp(s.loopMode, 0, 2)] : preserveNames[index],
+                          look::fontSmall, true);
+        labels_.push_back(box);
+    }
+    for (const auto which : {Field::WarpValue, Field::WarpFlux}) {
+        const auto box = fieldBox(which);
+        if (box.isEmpty())
+            continue;
+        const auto control = *warpControl(which);
+        const auto value = std::clamp(control.value + (pressed_ == which && dragged_ ? dragSteps_ : 0),
+                                      control.low, control.high);
+        const auto warpText = juce::String(control.label) + " " + juce::String(value, value == std::round(value) ? 0 : 1);
+        controls::valueBox(g, box.toFloat(), warpText, std::nullopt, look::fontSmall);
+        labels_.push_back(box);
     }
     if (const auto box = ramBox(); !box.isEmpty()) {
         controls::button(g, box.toFloat(), *node_->audio->ramMode ? controls::ButtonState::On : controls::ButtonState::Rest,

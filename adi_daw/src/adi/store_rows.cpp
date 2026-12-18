@@ -19,6 +19,29 @@
 #include <cstring>
 #include <set>
 
+std::map<std::int64_t,adi::ClipWarpSettings> adi::readClipWarpSettings(
+    const SQLite::Database& db,std::optional<std::int64_t> clip) {
+    std::map<std::int64_t,ClipWarpSettings> result;
+    if (!db.tableExists("clip_warp_settings")) return result;
+    const std::string sql="SELECT clip_id,preserve,loop_mode,transient_envelope,tones_grain,texture_grain,"
+                          "fluctuation,formants,envelope,seed FROM clip_warp_settings";
+    SQLite::Statement st(db,clip ? sql+" WHERE clip_id=?" : sql);
+    if (clip) st.bind(1,*clip);
+    while (st.executeStep()) {
+        auto& value=result[st.getColumn(0).getInt64()];
+        if (!st.isColumnNull(1)) value.preserve=st.getColumn(1).getInt();
+        if (!st.isColumnNull(2)) value.loopMode=st.getColumn(2).getInt();
+        if (!st.isColumnNull(3)) value.transientEnvelope=st.getColumn(3).getInt();
+        if (!st.isColumnNull(4)) value.tonesGrain=st.getColumn(4).getDouble();
+        if (!st.isColumnNull(5)) value.textureGrain=st.getColumn(5).getDouble();
+        if (!st.isColumnNull(6)) value.fluctuation=st.getColumn(6).getDouble();
+        if (!st.isColumnNull(7)) value.formants=st.getColumn(7).getDouble();
+        if (!st.isColumnNull(8)) value.envelope=st.getColumn(8).getInt();
+        if (!st.isColumnNull(9)) value.seed=static_cast<std::uint64_t>(st.getColumn(9).getInt64());
+    }
+    return result;
+}
+
 namespace adi::rows {
 namespace {
 
@@ -441,6 +464,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               });
     }
 
+    const auto warpSettings = readClipWarpSettings(db);
     const std::string audioQuery =
           "SELECT clip_id, media_id, src_start_frames, src_len_frames, warp_enabled, "
           "       warp_mode, transpose_semis, formant_shift, reverse, channel_mode, length(warp_markers), "
@@ -451,6 +475,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               AudioClip a;
               a.ramMode = flag(st, 12);
               a.clipId = st.getColumn(0).getInt64();
+              if (auto it=warpSettings.find(a.clipId); it!=warpSettings.end()) a.warpSettings=it->second;
               a.mediaId = st.getColumn(1).getInt64();
               a.srcStartFrames = st.getColumn(2).getInt64();
               a.srcLenFrames = st.getColumn(3).getInt64();
