@@ -583,6 +583,8 @@ const std::vector<MigrationStep>& migrationSteps() {
             released.push_back({kRecordQuantizeSchemaUserVersion % 1000, {"track_record_quantize_triplets"}});
         if constexpr (kUserVersion >= kTimeRulerSchemaUserVersion)
             released.push_back({kTimeRulerSchemaUserVersion % 1000, {"project_time_ruler"}});
+        if constexpr (kUserVersion >= kScaleModeSchemaUserVersion)
+            released.push_back({kScaleModeSchemaUserVersion % 1000, {"project_scale_mode"}});
         return released;
     }();
     return steps;

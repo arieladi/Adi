@@ -53,6 +53,7 @@
 #include "adi/track_recording.hpp"
 #include "adi/return_send_tap.hpp"
 #include "adi/clip_property_ops.hpp"
+#include "adi/ui/scales.hpp"
 #include "adi/pitch_edit_store.hpp"
 #include "adi/summing_flavors.hpp"
 #include "adi/track_image.hpp"
@@ -424,6 +425,46 @@ bool summingDriveInverse(OpContext& c, const Payload& p, Payload& inv, std::stri
 // Hand-written: creation, deletion, and anything touching a blob
 // ---------------------------------------------------------------------------
 
+// SC-362: remember the Set choice independently of a clip's active or remembered scale.
+static Payload songScale(SQLite::Database& db) {
+    SQLite::Statement read(db, "SELECT enabled,root,scale_id FROM project_scale_mode WHERE project_id=1");
+    if (read.executeStep())
+        return {{"enabled", read.getColumn(0).getInt() != 0}, {"root", read.getColumn(1).getInt()},
+                {"scale", read.getColumn(2).getString()}};
+    return {{"enabled", true}, {"root", 0}, {"scale", "major"}};
+}
+bool setScaleModeApply(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto root = p.at("root").get<std::int64_t>();
+        const auto& name = p.at("scale").get_ref<const std::string&>();
+        const bool enabled = p.at("enabled").get<bool>();
+        if (root < 0 || root > 11 || !ui::findScale(name)) {
+            err = "Unknown root or scale";
+            return false;
+        }
+        if (enabled && root == 0 && name == "major")
+            c.db.exec("DELETE FROM project_scale_mode WHERE project_id=1");
+        else {
+            SQLite::Statement write(c.db, "INSERT OR REPLACE INTO project_scale_mode(project_id,enabled,root,scale_id) VALUES(1,?,?,?)");
+            write.bind(1, enabled ? 1 : 0);
+            write.bind(2, root);
+            write.bind(3, name);
+            write.exec();
+        }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+bool setScaleModeInverse(OpContext& c, const Payload&, Payload& inv, std::string& err) {
+    try {
+        if (!c.db.tableExists("project_scale_mode")) {
+            err = "Scale Mode requires the staged project format";
+            return false;
+        }
+        inv = songScale(c.db);
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
 // SC-361. Only the staged schema can accept a ruler choice. Time needs no row.
 bool setTimeRulerApply(OpContext& c, const Payload& p, std::string& err) {
     try {
@@ -662,6 +703,18 @@ bool clipCreateApply(OpContext& c, const Payload& p, std::string& err) {
         st.bind(5, p.at("pos").get<std::int64_t>());
         st.bind(6, p.at("length").get<std::int64_t>());
         st.exec();
+        if (p.at("kind") == "midi" && c.db.tableExists("project_scale_mode")) {
+            const auto chosen = songScale(c.db);
+            const auto* scale = ui::findScale(chosen.at("scale").get_ref<const std::string&>());
+            if (!scale)
+                throw std::runtime_error("Unknown project scale");
+            Payload value{{"root", chosen.at("root")}, {"scale", scale->id}, {"mask", scale->mask}};
+            if (!chosen.at("enabled").get<bool>())
+                value = Payload{{"remember", value}};
+            value["id"] = p.at("id");
+            if (!clip_properties::scale(c, value, err))
+                return false;
+        }
         if(p.contains("audio")) {
             if(p.at("kind")!="audio")throw std::runtime_error("captured audio needs an audio clip");
             restoreClipAudio(c.db,p.at("id").get<std::int64_t>(),p.at("audio"));
@@ -1533,6 +1586,8 @@ bool transportMetronome(OpContext& c,const Payload& p,std::string& error){return
 
 // --- field tables ---------------------------------------------------------------
 
+constexpr Field kFScaleMode[] = {{"enabled", FieldType::Bool, true}, {"root", FieldType::Int, true},
+                                 {"scale", FieldType::Text, true}};
 constexpr Field kFTimeRuler[] = {{"format", FieldType::Int, true}};
 constexpr Field kFProjectName[] = {{"name", FieldType::Text, true}};
 constexpr Field kFSummingEnabled[] = {{"id", FieldType::Int, true}, {"enabled", FieldType::Bool, true}};
@@ -2790,6 +2845,8 @@ const OpDescriptor kHandWritten[] = {
      kFId, false, false, media::unlinkApply, media::unlinkInverse, "media.import"},
     {"media.relink", "Relink the same media content", Scope::Edit, EngineImpact::Snapshot, kFMediaRelink,
      false, false, media::relinkApply, media::relinkInverse, ""},
+    {"project.setScaleMode", "Change Scale Mode", Scope::Edit, EngineImpact::Snapshot,
+     kFScaleMode, false, false, setScaleModeApply, setScaleModeInverse, ""},
     {"project.setTimeRulerFormat", "Change Time Ruler Format", Scope::Edit, EngineImpact::Snapshot,
      kFTimeRuler, false, false, setTimeRulerApply, setTimeRulerInverse, ""},
     {"project.setName", "Rename the project", Scope::Edit, EngineImpact::None, kFProjectName, false, false,

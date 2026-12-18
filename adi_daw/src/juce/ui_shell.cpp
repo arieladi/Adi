@@ -2501,6 +2501,7 @@ void AdiRootComponent::frame() noexcept {
     {
         const auto shown = clipView.clip();
         clipView.frame(reader());
+        transport.refreshScale();
         if (shown != clipView.clip() || (lastDrain_ & DirtySet::Content) != 0)
             status.repaint();
     }

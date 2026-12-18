@@ -92,6 +92,46 @@ bool run(OpJournal& j, const char* type, Payload p, std::string& err) {
 
 // --- registry shape -------------------------------------------------------------
 
+void testSongScale() {
+    Fixture f("song-scale");
+    auto& store = *f.store;
+    OpJournal journal(store);
+    std::string error;
+    const auto set = [&](bool on, int root, const char* name) {
+        return run(journal, "project.setScaleMode", {{"enabled", on}, {"root", root}, {"scale", name}}, error);
+    };
+    check(!set(true, 3, "dorian"), "SC-362: scale defaults wait for the reserved project format");
+    std::ifstream sql(fs::path(__FILE__).parent_path().parent_path() / "docs/format/pending/scale-mode-1.39.sql");
+    if (sql)
+        store.db().exec(std::string(std::istreambuf_iterator<char>(sql), {}));
+    check(run(journal, "track.create", {{"id", 1}, {"kind", "midi"}, {"name", "Keys"}}, error), "scale track");
+    const auto clip = [&](int id) {
+        return run(journal, "clip.create", {{"id", id}, {"track", 1}, {"kind", "midi"},
+                                           {"pos", id * 5765760}, {"length", 5765760}}, error);
+    };
+    const auto name = [&](int id) { return scalarText(store, "SELECT scale_id FROM clip_properties WHERE clip_id=?", id); };
+    check(clip(1) && name(1) == "major" && scalarInt(store, "SELECT scale_root FROM clip_properties WHERE clip_id=?", 1) == 0,
+          "SC-362: a new Set starts with C Major active for new MIDI clips");
+    check(set(true, 3, "dorian") && clip(2) && name(2) == "dorian" && name(1) == "major" &&
+              scalarInt(store, "SELECT scale_root FROM clip_properties WHERE clip_id=?", 2) == 3,
+          "SC-362: a new MIDI clip takes the Set's D sharp Dorian, leaving unselected clips alone");
+    check(!set(true, 12, "major") && !set(true, 0, "unknown"), "SC-362: reject a bad root or unknown scale");
+    check(set(false, 3, "dorian") && clip(3) && countRows(store,
+              "SELECT count(*) FROM clip_properties WHERE clip_id=3 AND scale_id IS NOT NULL") == 0 &&
+              countRows(store, "SELECT count(*) FROM extensions WHERE scope_kind='clip' AND scope_id=3") == 1,
+          "SC-362: a new clip with Scale Mode off remembers the inactive choice");
+    check(History(store).undo().ok && History(store).undo().ok && clip(4) && name(4) == "dorian",
+          "SC-362: undoing the switch restores the active scale");
+    f.store.reset();
+    StoreError status{};
+    f.store = Store::open(f.dir / "p.adi", status);
+    check(f.store && countRows(*f.store,
+              "SELECT count(*) FROM project_scale_mode WHERE enabled=1 AND root=3 AND scale_id='dorian'") == 1 &&
+              scalarText(*f.store, "SELECT scale_id FROM clip_properties WHERE clip_id=?", 2) == "dorian" &&
+              scalarInt(*f.store, "SELECT scale_root FROM clip_properties WHERE clip_id=?", 2) == 3,
+          "SC-362: the Set and selected clip reopen in D sharp Dorian");
+}
+
 void testTimeRulerFormat() {
     Fixture f("ruler");
     std::string error;
@@ -453,6 +493,7 @@ int main() {
     std::printf("adi_catalog_tests -- OPS.md 9\n\n");
     try {
         testTimeRulerFormat();
+        testSongScale();
         testRegistryGrew();
         testScalarSetters();
         testClips();

@@ -391,6 +391,7 @@ silent truncation in JSON, a non-issue in CBOR.
 | Op | S | E | Inv | P |
 |---|---|---|---|---|
 | `project.setName` | e | N | sym | P0 |
+| `project.setScaleMode` | e | S | sym | SC-362, staged 1.39, enabled, root and scale id |
 | `project.setTimeRulerFormat` | e | S | sym | SC-361, staged 1.38, format 0 to 5 |
 | `project.setTempo` | e | S | sym | P0 |
 | `project.insertTempoEvent` | e | S | pair `removeTempoEvent` | P0 |

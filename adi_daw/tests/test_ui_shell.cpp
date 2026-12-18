@@ -40366,6 +40366,53 @@ void overriddenEnvelopeDashed(AppCommands &commands, const std::filesystem::path
     document->release();
 }
 
+void controlBarScale(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "scale-controls.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "scale-controls.adi", true, {}, error);
+    check(document != nullptr, "SC-362: a Set for Scale Mode");
+    if (!document)
+        return;
+    std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() / "docs/format/pending/scale-mode-1.39.sql");
+    document->store().db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+    OpRequest make;
+    make.opType = "clip.create";
+    make.payload = {{"id", 52}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    check(document->ops().submit(make).ok && document->synchronise(), "SC-362: create a MIDI clip");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "scale-controls");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1920, 900);
+    auto &selection = root.arrangement.geometry.selection;
+    selection.track = 2;
+    selection.clip = 52;
+    root.publishSelection();
+    root.frame();
+    auto &bar = root.transport;
+    check(bar.scaleMode.isVisible() && bar.scaleMode.getToggleState() && bar.scaleRoot.text == "C" &&
+              bar.scaleName.text == "Major" && bar.quantize.getRight() <= bar.scaleMode.getX() &&
+              bar.scaleMode.getRight() <= bar.scaleRoot.getX() && bar.scaleRoot.getRight() <= bar.scaleName.getX() &&
+              bar.scaleName.getRight() <= bar.follow.getX(), "SC-362: active C Major between Quantization and Follow");
+    check(bar.scaleMenu(true).getNumItems() == 12 && bar.scaleMenu(false).getNumItems() == 35 &&
+              bar.changeScale(true, 3, 2), "SC-362: twelve roots and 35 scales, choose D sharp Dorian");
+    root.frame();
+    const auto read = engine::readClipDetails(document->store(), 52, false);
+    check(read.clip && read.clip->scale.local && read.clip->scale.root == 3 && read.clip->scale.id == "dorian" &&
+              bar.scaleRoot.text == "D#/Eb" && bar.scaleName.text == "Dorian" && root.clipView.notes.highlightScale,
+          "SC-362: the selection follows the bar and Highlight Scale starts on");
+    bar.scaleMode.onClick();
+    root.frame();
+    check(!bar.scaleMode.getToggleState() && !bar.scaleRoot.isEnabled() && !bar.scaleName.isEnabled() &&
+              bar.scaleRoot.isVisible() && bar.scaleName.isVisible() && bar.scaleRoot.text == "D#/Eb" &&
+              bar.scaleName.text == "Dorian" && root.clipView.scaleFoldBox().isEmpty(),
+          "SC-362: switching off keeps both choices visible and dimmed and hides the editor's Scale button");
+    check(root.command(AppCommands::Undo) && document->synchronise(), "SC-362: undo both scale changes together");
+    root.frame();
+    check(bar.scaleMode.getToggleState() && bar.scaleName.isEnabled() && root.current()->scaleMode->enabled,
+          "SC-362: one Undo restores the Set and clip together");
+}
+
 void timeRulerMenu(const std::filesystem::path &dir) {
     settings::AppSettings settings(appdata::App::Daw, dir / "ruler-settings.json");
     AppCommands commands(settings);
@@ -50976,6 +51023,7 @@ int main(int argc, char **argv) {
     trace("automationKeyboardEdits", [&] { automationKeyboardEdits(commands, temp.path()); });
     trace("reenableArrangementEnvelope", [&] { reenableArrangementEnvelope(commands, temp.path()); });
     trace("overriddenEnvelopeDashed", [&] { overriddenEnvelopeDashed(commands, temp.path()); });
+    trace("controlBarScale", [&] { controlBarScale(temp.path()); });
     trace("timeRulerMenu", [&] { timeRulerMenu(temp.path()); });
     trace("lockEnvelopes", [&] { lockEnvelopes(temp.path()); });
     trace("sendKnobs", [&] { sendKnobs(commands, temp.path()); });
