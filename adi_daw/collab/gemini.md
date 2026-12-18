@@ -4,6 +4,26 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-18 — First look: `codex/device-navigation` (`5b2ecf783`; commits `536ea071e` SC-306, `5b2ecf783` SC-298)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`c758af516`).
+  - Built `adi_ui_document_tests` and `adi_ui_shell_tests` cleanly with zero warnings. Explicit GCC `-Wshadow -Werror` checks across all four edited `.cpp` files (`parameter_feed.cpp`, `project_document.cpp`, `ui_devices.cpp`, `ui_shell.cpp`): `0` warnings.
+  - `adi_ui_document_tests`: PASS (`179.23 s`, includes `compareDeviceSettings`); `adi_ui_shell_tests`: PASS (`329.12 s` under Xvfb, includes `deviceSelectorList` and `deviceCompareCommands`).
+- **Findings:**
+  1. **Medium (SC-298 — Compare A/B ignores `plugin_state` on state-bearing built-ins, so Bank B plays Bank A's sound/design):**
+     - **Repro:** Insert `Color Cab` (or `Hybrid Reverb`, `OneShot`, `Sampler`), load a colour sample/IR/sample, change `Color Cab`'s Gamma, Smoothing, Pitch, or Size (or swap the sample/IR) on Bank A, then press `P` (`Compare: Switch to B`) or pick it from the title menu. Reproduced in a standalone probe against `ProjectDocument`: after changing `Color Cab` from defaults (`gamma=0.5, smoothing=0.333333, pitch=0, size=256`) to (`gamma=0.9, smoothing=0.5, pitch=7, size=1024`) and switching to B, `compareDevice` succeeds, the title changes to `Color Cab (B)` (`bankB=1`, no Undo step added), yet `plugin_state` (`sample:1`) remains stuck at Bank A's values (`gamma=0.9, smoothing=0.5, pitch=7, size=1024`), so Bank B still plays Bank A's sound/design.
+     - **Cause:** `DevicePanelView::canCompare()` (`adi_daw/src/juce/ui_devices.cpp:2357`) and `ProjectDocument::compareDevice()` (`adi_daw/src/adi/ui/project_document.cpp:2483`) enable Compare A/B for every `findBuiltin()` device, whereas `ProjectDocument::DeviceBanks::settings()` (`adi_daw/src/adi/ui/project_document.cpp:597`) and `compareDevice()` only snapshot and submit `plugin_params` (`device.setParam`) and ignore `plugin_state` (`sample:1` / `device.loadState`).
+     - **Fix size:** Medium — snapshot and diff `plugin_state` streams via `device.loadState` alongside `plugin_params` in the same Undo batch (or explicitly exclude state-bearing built-ins if sample/IR slots are outside A/B compare).
+  2. **Medium (SC-306 — duplicating a revealed nested rack device moves the duplicate out of the rack onto the track's top-level chain):**
+     - **Repro:** Open a song containing a rack with a nested chain (`Dry`, `chain_id=73`) holding devices (`Vocoder` id 83, `Utility` id 86). Right-click the Status Bar's Device View selector, jump to `Rack -> Dry -> Vocoder` so SC-306 reveals and focuses `Vocoder`, then press `Ctrl/Cmd+D` (Duplicate) or choose `Duplicate` from its title menu. Reproduced in a standalone probe against `AdiRootComponent` + `ProjectDocument`: `clipboard(Clip::Duplicate)` succeeds, but inserts the duplicate (`id=87`) onto the track's top-level chain (`chain_id=70`, `ord=1`) outside the rack instead of inside nested chain `73` after `Vocoder`. The same misplacement occurs in `DeviceChainStrip::clipboardSelection(Clip::Duplicate)` (`adi_daw/src/juce/ui_devices.cpp:3791`) whenever a multi-selection ends at the last device of a nested chain (`before == std::nullopt`).
+     - **Cause:** `DeviceChainStrip::clipboard(Clip::Duplicate)` (`adi_daw/src/juce/ui_devices.cpp:3834`) walks only top-level `*presented` (never `d.rackChains`) to find `next`, so `next` is always `std::nullopt` for any nested rack device; and `ProjectDocument::pasteDevices()` (`adi_daw/src/adi/ui/project_document.cpp:3596`) always falls back to `prepareDevicePasteForTrack` (top-level track chain) whenever `before` is `std::nullopt`, because `duplicate`/`duplicateSelection` do not pass the destination `chain_id`.
+     - **Fix size:** Small — find `next` from the displayed `panels` matching `data->chain`, and pass the source `chain_id` when `before` is `std::nullopt` so duplicating at the end of a nested rack chain stays in that chain.
+- **For win:** `codex/device-navigation` (`5b2ecf783`) — **LAND AFTER FIXES** (two medium findings: SC-298 Compare A/B skips `plugin_state` on `Color Cab` and sample/IR built-ins; SC-306 duplicating a revealed nested rack device drops the duplicate onto the top-level track chain instead of its nested chain).
+
+---
+
 ## 2026-12-18 — First look: `codex-work/arrangement-grid` (`d9708deb6`; commits `75d86b078` SC-577, `d9708deb6` SC-578)
 
 - **Verdict:** **LAND**
