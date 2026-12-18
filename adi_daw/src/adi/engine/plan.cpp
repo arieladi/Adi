@@ -64,10 +64,13 @@ GraphPlan planGraph(const rows::Model& m) {
         n.trackId = t->id;
         n.kind = kindOf(t->kind);
         n.name = t->name;
-        if (t->audioOutputMode == rows::TrackAudioOutputMode::ExtOut && t->outputRef.starts_with("ext:stereo:") &&
-            rows::validOutputRef(t->outputRef) && t->outputRef.size() <= 13) {
-            const auto left = std::stoi(t->outputRef.substr(11));
-            if (left < OutputChannelMap::maximumChannels) n.externalPair = left - 1;
+        if (t->audioOutputMode == rows::TrackAudioOutputMode::ExtOut && rows::validOutputRef(t->outputRef)) {
+            n.externalMono = t->outputRef.starts_with("ext:mono:");
+            const auto channel = std::string_view(t->outputRef).substr(n.externalMono ? 9u : 11u);
+            if (channel.size() <= 2) {
+                const int first = std::stoi(std::string(channel)) - 1;
+                if (first <= OutputChannelMap::maximumChannels - (n.externalMono ? 1 : 2)) n.externalFirst = first;
+            }
         }
         byId[t->id] = plan.nodes.size();
         plan.nodes.push_back(std::move(n));

@@ -333,7 +333,8 @@ private:
     Graph graph_;
     /// Only the nodes realisation itself created. Devices are owned elsewhere.
     std::vector<std::unique_ptr<Node>> owned_;
-    std::vector<std::pair<NodeId, int>> physicalOutputs_;
+    struct PhysicalOutput { NodeId node; int first; bool mono; };
+    std::vector<PhysicalOutput> physicalOutputs_;
     std::unordered_map<std::int64_t, Chain> chains_;
     struct RecordingTap {
         rows::TrackAudioInput input;

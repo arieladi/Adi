@@ -3295,11 +3295,40 @@ void lateBlockInfo(const std::filesystem::path &dir) {
     const auto normal = root.infoText();
     check(normal.contains("CPU Meter. How much of the audio thread's time is used."),
           "SC-676: an empty history leaves the default CPU description");
+    std::int64_t nowMs = 1000;
+    root.input.now = [&] { return nowMs; };
+    const auto diskLit = [&] {
+        juce::Image image(juce::Image::ARGB, bar.getWidth(), bar.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics graphics(image);
+            bar.paintEntireComponent(graphics, false);
+        }
+        return image.getPixelAt(bar.cpu.getRight() + 4, bar.cpu.getY() + 2) == juce::Colour(0xffff7e43);
+    };
     engine::LateBlock late;
     late.cause = engine::LateCause::Disk;
-    bar.setCpuLoad(Load{.25f, .2f, true, false, late});
+    check(!diskLit(), "SC-386: no disk warning before the first missed read");
+    bar.setCpuLoad(Load{.25f, .2f, true, false, late, true});
     check(!bar.cpu.overloadLed && root.infoText().contains("disk") && windowTooltipLabel(bar.cpu).isEmpty(),
           "SC-676: the first miss updates a stationary hover with warnings off and no popup");
+    check(diskLit(), "SC-386: a missed read flashes orange beside CPU with CPU warnings off");
+    nowMs += 100;
+    bar.setCpuLoad(Load{.2f, .2f, false, false, late});
+    check(diskLit(), "SC-386: the flash survives a quiet timer tick");
+    auto other = late;
+    other.cause = engine::LateCause::Processing;
+    bar.setCpuLoad(Load{.2f, .2f, true, false, other, true});
+    nowMs += 100;
+    bar.setCpuLoad(Load{.2f, .2f, false, false, other});
+    check(diskLit(), "SC-386: another miss extends the flash even if a CPU miss followed it");
+    nowMs += 51;
+    bar.setCpuLoad(Load{.2f, .2f, true, false, other});
+    check(!diskLit(), "SC-386: a CPU miss alone does not signal disk overload");
+    bar.setCpuLoad(Load{.2f, .2f, true, false, late, true});
+    nowMs += 151;
+    bar.setCpuLoad(Load{.2f, .2f, false, false, late});
+    check(!diskLit(), "SC-386: the last disk cause in history does not keep the light on");
+    root.input.now = {};
     root.hover(nullptr);
     bar.setCpuLoad(Load{.2f, .2f});
     hoverMeter();

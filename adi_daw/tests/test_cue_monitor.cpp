@@ -133,7 +133,7 @@ void referenceSwap(Precision precision) {
     check(f.op("cue.setOutput",{{"first",0}}) && f.op("cue.setReference",{{"on",true}}),"reference can share the monitor stereo pair");f.process(b);
     check(near(b.wide[0][511],0.5) && b.wide[2][511]==0,"shared monitor/Cue Out receives reference once at the right level");
 }
-void trackExternalOutput(Precision precision) {
+void trackExternalOutput(Precision precision, bool mono) {
     {
         Fixture slow;
         std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
@@ -155,33 +155,40 @@ void trackExternalOutput(Precision precision) {
     const auto choose = [&](const char* ref) {
         return f.op("routing.setTrackAudioOutputMode", {{"id",1},{"mode","ext_out"},{"ref",ref}});
     };
-    check(choose("ext:stereo:3") && f.load(precision), "SC-628: load Ext. Out and a delayed Main");
+    // Exercise a saved mono route independently of the op that creates it.
+    if (mono) f.store->db().exec("INSERT INTO track_outputs VALUES(1,'ext_out','ext:mono:3')");
+    const double left = mono ? .1875 : .25;
+    const double right = mono ? 0. : .125;
+    check((mono || choose("ext:stereo:3")) && f.load(precision), "SC-628: load Ext. Out and a delayed Main");
     Block b;
     f.process(b);
     check(near(b.wide[0][99],0) && near(b.wide[0][100],.01) && near(b.wide[2][99],0) &&
-          near(b.wide[2][100],.25) && near(b.wide[3][100],.125) && near(b.narrow[3][100],.125),
-          "SC-628: external post-mixer stereo reaches 3/4 aligned with Main, bypassing its gain and FX");
+          near(b.wide[2][100],left) && near(b.wide[3][100],right) &&
+          near(b.narrow[2][100],left) && near(b.narrow[3][100],right),
+          "SC-615: Ext. Out sends stereo or half the sum to channel 3 alone, aligned with Main");
     b.io.outputChannels.enabled = 0b11011;
     f.process(b);
     check(near(b.wide[0][511],.01) && b.wide[2][511]==0 && b.wide[3][511]==0 && f.session.problems().empty(),
           "SC-628: a missing channel is silent without reassignment or a playback problem");
-    check(choose("ext:stereo:4"), "SC-628: change pair without changing mode");
+    check(choose(mono ? "ext:mono:4" : "ext:stereo:4"), "SC-628: change channel without changing mode");
     f.process(b);
-    check(near(b.wide[2][511],.25) && near(b.wide[3][511],.125),
+    check(near(b.wide[2][511],left) && near(b.wide[3][511],right),
           "SC-628: physical 4/5 packs to the third and fourth callback buffers");
-    b.io.outputChannels.trackStereoPairs = 1;
+    if (mono) b.io.outputChannels.monoOutputs = 1;
+    else b.io.outputChannels.trackStereoPairs = 1;
     f.process(b);
-    check(b.wide[2][511]==0 && b.wide[3][511]==0, "SC-628: two enabled monos do not reactivate a split pair");
-    b.io.outputChannels.trackStereoPairs |= 1u << 3;
+    check(b.wide[2][511]==0 && b.wide[3][511]==0, "SC-628: the other output format cannot reactivate a disabled destination");
+    if (mono) b.io.outputChannels.monoOutputs |= 1u << 3;
+    else b.io.outputChannels.trackStereoPairs |= 1u << 3;
     f.process(b);
-    check(near(b.wide[2][511],.25), "SC-628: restoring the pair restores the saved output");
+    check(near(b.wide[2][511],left), "SC-628: restoring the channel restores the saved output");
     check(f.op("track.setSolo",{{"id",2},{"soloed",true}}), "solo the other track");
     f.process(b);
     check(b.wide[2][511]==0 && near(b.wide[0][511],.01), "SC-628: solo gates the external output");
     check(f.op("track.setSolo",{{"id",2},{"soloed",false}}) && f.op("track.setSolo",{{"id",1},{"soloed",true}}),
           "solo the external track");
     f.process(b);
-    check(near(b.wide[2][511],.25) && near(b.wide[0][511],0), "SC-628: soloed Ext. Out stays out of Main");
+    check(near(b.wide[2][511],left) && near(b.wide[0][511],0), "SC-628: soloed Ext. Out stays out of Main");
     check(f.op("track.setMute",{{"id",1},{"muted",true}}), "mute the external track");
     f.process(b);
     check(near(b.wide[2][511],0), "SC-628: mute silences Ext. Out");
@@ -195,8 +202,19 @@ void trackExternalOutput(Precision precision) {
     countAllocations.store(true);
     for (int i=0;i<10;++i) f.process(b);
     countAllocations.store(false);
-    check(allocations.load()==0 && near(b.wide[2][511],.25), "SC-628: restored output allocates nothing on the callback");
-    check(choose("ext:stereo:999999999999999999999999"), "SC-628: store an out-of-range physical pair");
+    check(allocations.load()==0 && near(b.wide[2][511],left), "SC-628: restored output allocates nothing on the callback");
+    if (mono) {
+        check(choose("ext:mono:64"), "SC-615: the final hardware output is addressable");
+        b.io.outputChannels.enabled = (std::uint64_t{1} << 63) | 3u;
+        b.io.outputChannels.monoOutputs = b.io.outputChannels.enabled;
+        f.process(b);
+        check(near(b.wide[2][511],left) && b.wide[3][511] == 0., "SC-615: mono 64 packs to the last open buffer");
+        check(choose("ext:mono:1"), "SC-615: share Main's first output");
+        f.process(b);
+        check(near(b.wide[0][511], .26 + left) && near(b.wide[1][511], .135),
+              "SC-615: mono adds to Main and Cue without overwriting either side");
+    }
+    check(choose(mono ? "ext:mono:999999999999999999999999" : "ext:stereo:999999999999999999999999"), "SC-628: store an out-of-range physical pair");
     f.process(b);
     check(near(b.wide[2][511],0) && near(b.wide[0][511],.26), "SC-628: a large channel number cannot wrap");
 }
@@ -1017,5 +1035,5 @@ void allocation() {
 }
 
 }
-int main(){try{settings();trackExternalOutput(Precision::Float32);trackExternalOutput(Precision::Float64);referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();allocation();}
+int main(){try{settings();for (const bool mono : {false,true}) {trackExternalOutput(Precision::Float32, mono);trackExternalOutput(Precision::Float64, mono);}referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();monitorDestinations();hardwareMainOut();inactiveBits();coldReference();allocation();}
     catch(const std::exception& e){check(false,e.what());}std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
