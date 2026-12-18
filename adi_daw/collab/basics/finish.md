@@ -794,6 +794,8 @@ Main #941 merged, WERROR build and 16 MSVC shadow checks clean, schema and op va
 For win: codex/clip-playback-controls at 6e847c096 is ready
 SC-183 and SC-461 · Live 12.4 readings received 18 December. `pasteAudioTwice` planned 45 lines, `moveAutomationEdges` planned 155 lines. SC-217 keeps, hides and bypasses its clip envelopes with Warp off.
 SC-183: as Live, test `pasteAudioTwice` · 45 lines planned, +48/−0 · `3fe283b8f`. The second paste replaces the first. One Undo brings the first copy back.
+CLAIMED SC-217, recorder, 2026-12-18
+SC-217 · `audioClipModulation`, `clipEnvelopeControls` · 740 lines planned. Minor 1.35. The Warp-off reading covers storage, visibility and bypass.
 QUESTION FOR WIN: reserve a schema minor for SC-219: audio_clips.ram_mode, a per-clip boolean shared with Session's existing launch flag. The initial push used 1.31 under the old instruction and will be corrected.
 QUESTION FOR WIN: reserve a schema minor for SC-217: relative audio clip Gain, Transpose and Sample Offset envelopes with their clip timing. Which timing and warp-marker rules should be stored for these streams (AU-06, DF-E98)?
 QUESTION FOR WIN: reserve a schema minor for SC-228 and SC-240: the song's groove pool, editable groove notes and groove parameters, per-clip assignment and global amount. Can the two rows use the same minor for this feature?
