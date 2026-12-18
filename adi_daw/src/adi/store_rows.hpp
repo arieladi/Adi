@@ -214,6 +214,9 @@ struct Clip {
     bool operator==(const Clip&) const = default;
 };
 
+// SC-219 is staged until the project format includes the per-source switch.
+[[nodiscard]] bool clipRamAvailable(const Store& store);
+
 struct AudioClip {
     std::int64_t clipId = 0;
     std::int64_t mediaId = 0;
@@ -226,6 +229,7 @@ struct AudioClip {
     bool reverse = false;
     std::int64_t channelMode = 0;
     std::optional<std::vector<std::byte>> warpMarkers{};
+    bool ramMode = false;
     bool operator==(const AudioClip&) const = default;
 };
 

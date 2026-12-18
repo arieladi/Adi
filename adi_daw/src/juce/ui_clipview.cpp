@@ -5919,9 +5919,18 @@ juce::Rectangle<int> ClipViewPanel::warpBox() const noexcept {
         return {};
     return {header.getX() + 72, header.getY() + 2, 52, 13};
 }
+juce::Rectangle<int> ClipViewPanel::ramBox() const noexcept {
+    const auto mode = warpModeBox();
+    if (mode.isEmpty() || !node_->audio->ramMode.has_value() || !others_.empty())
+        return {};
+    const auto left = mode.getRight() + 4;
+    if (headerArea().getRight() - left < 36 + 84)
+        return {};
+    return {left, mode.getY(), 36, mode.getHeight()};
+}
 int ClipViewPanel::sampleToolsRight() const noexcept {
     return std::max({headerArea().getX() + 72, warpBox().getRight(), fieldBox(Field::SourceTempo).getRight(),
-                     sourceTempoFactorBox(true).getRight(), warpModeBox().getRight()});
+                     sourceTempoFactorBox(true).getRight(), warpModeBox().getRight(), ramBox().getRight()});
 }
 juce::Rectangle<int> ClipViewPanel::sampleEditBox() const noexcept {
     if (!others_.empty() || !node_ || !node_->audio || !node_->audio->mediaInfo)
@@ -6536,6 +6545,11 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
         }
     if (warpBox().contains(at)) {
         toggleWarp();
+        return;
+    }
+    if (ramBox().contains(at)) {
+        if (root.submitEdit("audioClip.setRam", {{"id", clip_}, {"ram", !*node_->audio->ramMode}}, "Set RAM Mode"))
+            reread();
         return;
     }
     if (const auto mode = warpModeBox(); mode.contains(at)) {
@@ -7222,6 +7236,11 @@ void ClipViewPanel::paint(juce::Graphics &g) {
                              doubleTempo ? "×2" : "/2", look::fontSmall);
             labels_.push_back(factorBox);
         }
+    }
+    if (const auto box = ramBox(); !box.isEmpty()) {
+        controls::button(g, box.toFloat(), *node_->audio->ramMode ? controls::ButtonState::On : controls::ButtonState::Rest,
+                         "RAM", look::fontSmall);
+        labels_.push_back(box);
     }
     if (const auto box = warpModeBox(); !box.isEmpty()) {
         const auto mode = audio::parseWarpMode(node_->audio->warpMode);

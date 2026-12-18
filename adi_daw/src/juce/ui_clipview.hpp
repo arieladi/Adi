@@ -772,6 +772,7 @@ class ClipViewPanel final : public juce::Component,
     juce::Rectangle<int> loopBox() const noexcept;
     juce::Rectangle<int> warpBox() const noexcept;
     juce::Rectangle<int> warpModeBox() const noexcept;
+    juce::Rectangle<int> ramBox() const noexcept;
     juce::PopupMenu warpModeMenu() const;
     bool chooseWarpMode(int item);
     juce::Rectangle<int> sourceTempoFactorBox(bool doubleTempo) const noexcept;

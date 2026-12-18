@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "clip_ram_fixture.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/engine/late_blocks.hpp"
 #include "adi/engine/audio_recording.hpp"
@@ -1680,6 +1681,26 @@ void absoluteLinearEndSamples() {
              "a physical source End keeps its source sample count at a fractional placement");
 }
 
+void arrangementRamMode() {
+    Fixture f;
+    f.add(1,0,90000,7,90000);
+    // Exercise the staged column without changing the default project format.
+    auto& db=f.store->db();
+    test::applyClipRamSchema(*f.store);
+    db.exec("UPDATE audio_clips SET ram_mode=1 WHERE clip_id=1");
+    f.load(4096);
+    (void)f.render(4096);
+    f.session.clips()->stallForTest(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    f.session.transport().locate(70003);
+    const auto before=f.session.clips()->underrunSamples();
+    const auto pcm=f.render(4096,false);
+    f.session.clips()->stallForTest(false);
+    check(pcm.front()==f.media[140020] && pcm[4095]==f.media[148210] &&
+          f.session.clips()->underrunSamples()==before,
+          "SC-219: Arrangement RAM mode plays a distant source window with the disk worker stalled");
+}
+
 void seeksAndStalls() {
     Fixture f;f.add(1,0,90000,0,90000);f.load(4096);(void)f.render(4096);
     f.session.transport().locate(70003);
@@ -2642,7 +2663,7 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="auto-fades")automaticFades();
         if(only=="all" || only=="smooth-comp-edges")smoothCompEdges();
         if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
-        if(only=="all" || only=="seeks")seeksAndStalls();
+        if(only=="all" || only=="seeks"){seeksAndStalls();arrangementRamMode();}
         if(only=="all" || only=="conversion"){conversion();stereoConversionMatchesSinc();}
         if(only=="realtime-conversion")realtimeConversion();
         if(only=="all" || only=="markers"){sourceMarkers();editPinnedSourceMarkers();endSourceClocks();absoluteLinearEndSamples();}

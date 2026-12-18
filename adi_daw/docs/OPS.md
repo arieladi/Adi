@@ -745,9 +745,19 @@ supported commands and explicit refusals.
 | `audioClip.removeWarpMarker` | e | S | cap | P1 |
 | `audioClip.setWarpMarkers` | e | S | cap | P1 |
 | `audioClip.setTranspose` | e | S | sym | P1 |
+| `audioClip.setRam` | e | G | sym | SC-219, staged for 1.31 |
 | `audioClip.setFormant` | e | S | sym | P2 |
 | `audioClip.setReverse` | e | S | sym | P1 |
 | `audioClip.setChannelMode` | e | S | sym | P2 |
+
+**RAM mode (SC-219).** `audioClip.setRam {id,ram}` stores the boolean on an
+Arrangement audio clip. The pending 1.31 migration defaults to disk playback
+and carries forward the RAM setting of existing Session clips. Assigning a
+clip to a slot copies its RAM choice into the launch settings. For a slotted
+clip, `session.setLaunchSettings` updates both rows in one undo step.
+Real-time playback prepares resident pages off the audio thread. If their
+total would exceed the resident audio budget, the player reports the affected
+clip and streams it. Offline rendering keeps its existing paged reader.
 
 **Warp material edits (N17).** The captured clip/range/Time producers also
 accept attached Warp audio. They preserve AWRP/source windows and capture

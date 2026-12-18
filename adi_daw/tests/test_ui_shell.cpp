@@ -59,6 +59,7 @@
 #include "ui_picture_compare.hpp"
 #include "ui_test_hygiene.hpp"
 #include "temp_directory.hpp"
+#include "clip_ram_fixture.hpp"
 #include "return_project_fixture.hpp"
 #include "ui_fake_peer.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -25758,6 +25759,8 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     check(document != nullptr, "a project to exercise the Sample Editor");
     if (!document)
         return;
+    auto &ramDb = document->store().db();
+    test::applyClipRamSchema(document->store());
     const auto wav = dir / "sample-gestures.wav";
     {
         std::vector<float> frames(192000, .3f);
@@ -25826,6 +25829,18 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
         root.frame();
         check(panel.details() && panel.details()->scale.local && panel.details()->scale.root == 2 && panel.details()->scale.id == "minor-blues",
               "undo restores the audio clip's authored scale");
+    }
+    const auto ram = panel.ramBox();
+    check(!ram.isEmpty() && !ram.intersects(panel.warpModeBox()) && !ram.intersects(panel.sampleEditBox()),
+          "SC-219: RAM has its own hit target beside the sample controls");
+    if (!ram.isEmpty()) {
+        const auto loaded = [&] { return ramDb.execAndGet("SELECT ram_mode FROM audio_clips").getInt() != 0; };
+        check(!loaded(), "SC-219: an imported clip streams by default");
+        panel.mouseDown(pressAt(panel, ram.getCentre().toFloat(), juce::ModifierKeys::leftButtonModifier));
+        root.frame();
+        check(loaded() && root.undoTitle(false) == "Undo Set RAM Mode", "SC-219: click RAM to load this clip");
+        check(root.command(AppCommands::Undo) && !loaded(), "SC-219: Undo returns to disk playback");
+        root.frame();
     }
     check(root.commandSettings().get("files.sampleEditorOpens") == "inPlace",
           "the external editor opens the project sample in place by default");

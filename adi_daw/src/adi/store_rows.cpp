@@ -64,6 +64,13 @@ bool query(Model& m, const SQLite::Database& db, const char* table, const char* 
 
 }  // namespace
 
+bool clipRamAvailable(const Store& store) {
+    SQLite::Statement columns(store.db(), "PRAGMA main.table_info(audio_clips)");
+    while (columns.executeStep())
+        if (columns.getColumn(1).getString() == "ram_mode") return true;
+    return false;
+}
+
 bool midiMpeRoutingAvailable(const Store& store) {
     SQLite::Statement version(store.db(), "PRAGMA user_version");
     return version.executeStep() && version.getColumn(0).getInt() >= kMidiMpeSchemaUserVersion;
@@ -437,13 +444,15 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               });
     }
 
-    query(m, db, "audio_clips",
+    const std::string audioQuery =
           "SELECT clip_id, media_id, src_start_frames, src_len_frames, warp_enabled, "
           "       warp_mode, transpose_semis, formant_shift, reverse, channel_mode, length(warp_markers), "
           "       CASE WHEN typeof(warp_markers)='blob' AND length(warp_markers)<=67108864 THEN warp_markers END "
-          "FROM audio_clips",
+          + std::string(clipRamAvailable(store) ? ",ram_mode" : ",0") + " FROM audio_clips";
+    query(m, db, "audio_clips", audioQuery.c_str(),
           [&](const SQLite::Statement& st) {
               AudioClip a;
+              a.ramMode = flag(st, 12);
               a.clipId = st.getColumn(0).getInt64();
               a.mediaId = st.getColumn(1).getInt64();
               a.srcStartFrames = st.getColumn(2).getInt64();

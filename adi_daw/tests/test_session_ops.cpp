@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "clip_ram_fixture.hpp"
 #include "session_schema_fixture.hpp"
 
 #include "adi/history.hpp"
@@ -121,6 +122,40 @@ void scenesAndSettings() {
         "submission rejects the private restoration image");
     require(p.rows() == before && p.scalar("SELECT count(*) FROM ops") == count,
         "failed scene edits preserve store and journal");
+}
+
+void clipRamSettings() {
+    Project p;
+    p.edit("scene.create",{{"id",11},{"ord",0}});
+    // Migrate a clip which already uses RAM in a Session slot.
+    p.edit("session.setSlotClip",{{"track",21},{"scene",11},{"clip",42}});
+    p.edit("session.setLaunchSettings",{{"clip",42},{"ram",true}});
+    const Payload on{{"id",41},{"ram",true}};
+    if (!rows::clipRamAvailable(*p.store))
+        require(p.refuses("audioClip.setRam",on),"SC-219: no RAM edit on the older Arrangement schema");
+    test::applyClipRamSchema(*p.store);
+    require(p.scalar("SELECT ram_mode FROM audio_clips WHERE clip_id=42")==1,
+            "SC-219: migrate a Session clip's existing RAM preference");
+    require(p.refuses("audioClip.setRam",{{"id",42},{"ram",false}}),
+            "SC-219: an Arrangement edit cannot bypass the slot's launch settings");
+    p.edit("session.setLaunchSettings",{{"clip",42},{"ram",false}});
+    p.edit("audioClip.setRam",on);
+    require(p.scalar("SELECT sum(ram_mode) FROM audio_clips")==1,
+            "SC-219: only the selected clip loads the shared file into RAM");
+    p.undo();
+    require(p.scalar("SELECT sum(ram_mode) FROM audio_clips")==0,"SC-219: undo the RAM switch");
+    p.redo();
+    p.edit("scene.create",{{"id",12},{"ord",1}});
+    p.edit("session.setSlotClip",{{"track",21},{"scene",12},{"clip",41}});
+    require(p.scalar("SELECT ram_mode FROM clip_launch WHERE clip_id=41")==1,
+            "SC-219: the clip keeps RAM mode on moving into Session");
+    p.edit("session.setLaunchSettings",{{"clip",41},{"ram",false}});
+    require(p.scalar("SELECT ram_mode FROM audio_clips WHERE clip_id=41")==0,
+            "SC-219: the source keeps the new setting for Arrangement copies");
+    p.undo();
+    require(p.scalar("SELECT ram_mode FROM audio_clips WHERE clip_id=41")==1 &&
+            p.scalar("SELECT ram_mode FROM clip_launch WHERE clip_id=41")==1,
+            "SC-219: Undo restores both views together");
 }
 
 void slotsAndReplacement() {
@@ -277,6 +312,7 @@ int main() {
     try {
         require(sessionEditOps().size() == 14,"fourteen persisted Session edit operations");
         scenesAndSettings();
+        clipRamSettings();
         slotsAndReplacement();
         sceneDeletionAndAtomicFailure();
         genericDeletionUndo();

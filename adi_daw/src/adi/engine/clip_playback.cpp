@@ -424,6 +424,13 @@ struct Clip {
     Clip(const Clip&) = delete;
     Clip& operator=(const Clip&) = delete;
     std::array<Page, slots> pages;
+    // RAM pages have a permanent index. One worker fills them, then publishes
+    // the complete bank once. The callback never waits or touches their files.
+    std::unique_ptr<Page[]> ram;
+    std::int64_t firstRamPage = 0;
+    std::size_t ramCount = 0, ramFilled = 0;
+    std::atomic<bool> ramReady{false};
+    bool ramOverflow = false;
     // Only the page writer allocates or releases storage while it owns a slot.
     std::size_t allocatedPages = 0;
     std::chrono::steady_clock::time_point releaseAfter{};
@@ -448,6 +455,23 @@ struct Clip {
     std::int64_t pageSourceEnd() const noexcept {
         if (r3Warp) return end;
         return streamingWarp ? static_cast<std::int64_t>(sourceLength) : length;
+    }
+    void prepareRam(std::uint64_t& remaining) {
+        // R3 pages use absolute timeline positions. Never charge for silence
+        // before the placement. Other modes index the clip's own read window.
+        firstRamPage = r3Warp ? std::max<std::int64_t>(0,start) / pageFrames : 0;
+        if (pageSourceEnd() <= 0) return;
+        const auto last = (pageSourceEnd() - 1) / pageFrames;
+        if (last < firstRamPage) return;
+        const auto count = static_cast<std::uint64_t>(last - firstRamPage) + 1;
+        const auto bytes = static_cast<std::uint64_t>(pageFrames) * channels * sizeof(float);
+        if (count > remaining / bytes) {
+            ramOverflow = true;
+            return;
+        }
+        ramCount = static_cast<std::size_t>(count);
+        ram = std::make_unique<Page[]>(ramCount);
+        remaining -= count * bytes;
     }
     std::int64_t sourceAt(std::int64_t time) const noexcept {
         if (time < start || time >= end) return -1;
@@ -603,6 +627,7 @@ struct Clip {
             retained[static_cast<std::size_t>(page - firstPage)] = page;
     }
     void request(const std::array<std::int64_t,slots>& requestedPages) noexcept {
+        if (ram) return;
         const auto& w = retainedPages ? *retainedPages : requestedPages;
         // The same horizon lasts across many callbacks. Keep an in-flight
         // worker snapshot valid until the single producer changes its pages.
@@ -622,9 +647,15 @@ struct Clip {
         }
     }
     void release(Page* page) noexcept {
+        if (ram) return;
         if(std::find(admitted.begin(),admitted.end(),page)==admitted.end())page->state.store(2,std::memory_order_release);
     }
     Page* acquire(std::int64_t number) noexcept {
+        if (ram) {
+            if (number < firstRamPage || !ramReady.load(std::memory_order_acquire)) return nullptr;
+            const auto index = static_cast<std::size_t>(number - firstRamPage);
+            return index < ramCount ? &ram[index] : nullptr;
+        }
         for(auto* page:admitted)if(page && page->number.load(std::memory_order_relaxed)==number)return page;
         for (auto& p : pages) {
             // Unowned peek as a filter only, so the worker never sees a slot
@@ -668,6 +699,7 @@ struct Clip {
         }
     };
     bool reserve(std::int64_t number) noexcept {
+        if (ram) return acquire(number) != nullptr;
         for(auto* page:admitted)if(page && page->number.load(std::memory_order_relaxed)==number)return true;
         for(auto& page:admitted)if(!page){page=acquire(number);return page!=nullptr;}
         return false;
@@ -848,6 +880,21 @@ struct Clip {
             const auto status=progressive->snapshot().status;
             if(status==audio::ProgressiveStatus::Failed || status==audio::ProgressiveStatus::Cancelled) {
                 failed=true;errors.fetch_add(1,std::memory_order_relaxed);return false;
+            }
+        }
+        if (ram) {
+            if (ramFilled == ramCount) return false;
+            // Yield after each page so a large file cannot starve other clips.
+            try {
+                fill(ram[ramFilled],firstRamPage + static_cast<std::int64_t>(ramFilled));
+                if (++ramFilled == ramCount) ramReady.store(true,std::memory_order_release);
+                return true;
+            } catch (const PrefixPending&) {
+                return false;
+            } catch (...) {
+                failed=true;
+                errors.fetch_add(1,std::memory_order_relaxed);
+                return false;
             }
         }
         std::array<std::int64_t,slots> w;
@@ -1332,6 +1379,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
         }
         if (!known->second) impl_->unavailableMedia.insert(clipId);
     };
+    auto ramBudget = kSessionResidentPcmBudget;
     for(const auto& row:timelineClips(project->rows)) {
         if(row.kind!="audio") continue;
         const auto a=std::find_if(project->rows.audioClips.begin(),project->rows.audioClips.end(),[&](const auto& x){return x.clipId==row.id;});
@@ -1666,6 +1714,8 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 impl_->tracks.push_back(std::make_unique<TrackSource>(transport,maxFrames,channels,row.trackId,impl_->pitchComparisons));
                 track=impl_->tracks.end()-1;
             }
+            if (a->ramMode && arrangementStreaming && !synchronousReads)
+                clip->prepareRam(ramBudget);
             if (clip->r3Warp && warpPlayback == WarpPlayback::Streaming)
                 (*track)->playbackDelay=std::max((*track)->playbackDelay,clip->r3Warp->latencySamples());
             (*track)->clips.push_back(clip.get()); impl_->clips.push_back(std::move(clip));
@@ -1683,6 +1733,9 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
     impl_->fatalProblemCount = impl_->problems.size();
     impl_->externalSources.reserve(impl_->clips.size());
     for(auto& clip:impl_->clips) {
+        if (clip->ramOverflow)
+            impl_->problems.push_back("clips#"+std::to_string(clip->clipId)+
+                                      ": RAM mode exceeds the resident audio budget, streaming from disk");
         if (clip->prepared && (!clip->pitchComparisonPlan || clip->pitchComparisonPlan->warp))
             impl_->problems.push_back("clips#"+std::to_string(clip->clipId)+
                                       ": tempo changes need a new prepared Warp render");
@@ -2686,7 +2739,7 @@ std::uint32_t ClipPlayback::readErrors() const noexcept { std::uint32_t n=0;for(
 std::uint64_t ClipPlayback::pageBytesCeiling() const noexcept {
     std::uint64_t bytes = 0;
     for (const auto& clip : impl_->clips)
-        bytes += slots * static_cast<std::uint64_t>(clip->pageFrames) * clip->channels * sizeof(float);
+        bytes += (clip->ram ? clip->ramCount : slots) * static_cast<std::uint64_t>(clip->pageFrames) * clip->channels * sizeof(float);
     return bytes;
 }
 
