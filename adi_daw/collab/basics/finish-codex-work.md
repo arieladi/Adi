@@ -29,3 +29,7 @@ SC-547: songTempoEnvelope. Planned 200 product / 65 test lines. Final +198/-3 pr
 Merged main through #941. GCC warnings as errors, 41/41 suites including all 27 GUI targets and 10,139 shell checks. Clang syntax checks passed with existing shadow warnings allowed. MSVC awaits platform CI.
 
 For win: codex-work/time-envelopes at 63bda6783 is ready
+
+## Info View and accessibility · Codex work seat · 19 December 2026
+
+CLAIMED SC-369, Codex work seat, 19 December 2026
