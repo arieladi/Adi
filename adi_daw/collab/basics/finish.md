@@ -975,6 +975,8 @@ For win: `codex/plugin-outputs` at `60dc689cc` is ready on main through #940 (`8
 
 CLAIMED SC-281, daw-builder, 2026-12-18
 
+SC-281 · `trackDefaults`, `dropSampleInstrument`, `defaultPreset`, `deviceClipboard` · `89a7c6256` · planned for review +662, final +662 / -138. Live 12 ch. 23. Save as Default Audio/MIDI Track retains the ordered device presets, without sends. Sample drop defaults are independent. Song defaults override the User Library. One Undo restores the previous state. Of 51 suites, 50 passed together. A silent block in `playRightAfterAStoppedCommit` did not recur on the unchanged document suite rerun (1,676 checks). The six validators, landing-tools test and native smoke passed. Rack work follows before the ready line.
+
 ## Plug-in output review fixes · Codex Pro DAW builder · 18 December 2026
 
 SC-331 · `validate_schema.py` §9e, `audioInputFollowsReceiverLifecycle`, `pluginOutputs` · `243747838` · planned about 23 lines plus regressions, final +77 / −5 including 42 C++ test lines. Named the original routing columns and exercised the plug-in constraints. Paste omits a missing instrument route. Freeze and Bounce follow plug-in sources when finding the end. Both formats completed a full source beat through `ProjectDocument::freezeTrack` with no clips on the receiver.
