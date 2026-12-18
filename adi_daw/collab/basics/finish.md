@@ -789,3 +789,11 @@ CLAIMED SC-306, daw-builder, 2026-12-18
 SC-331 · `audioInputFollowsReceiverLifecycle`, `pluginOutputs`, `selectedAudioOutputs` · merge only, planned 0 new feature lines, final 0. The branch remains +498 / −45 against main. Kept mono and instrument output providers and both schema reservations.
 
 For win: `codex/plugin-outputs` at `cf0ad11ea` is ready on main through #939 (`d65416101`). MSVC /W4 /WX, all 16 affected suites, all 27 GUI suites, four Export checks and the native window smoke passed.
+
+## Browser, files and projects · Codex Pro windows · 18 December 2026
+
+SC-472: already on main, test `projectOpenStageLabels` (earlier off-screen probe). Confirmed three plain dots at all three project-open stages. Planned 0, final 0.
+SC-602: already on main, test `browserFavorites`. Planned 0, final 0.
+SC-164: already on main, test `projectFileDrop`. Planned 0, final 0.
+
+CLAIMED SC-166, windows, 2026-12-18
