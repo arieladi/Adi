@@ -885,6 +885,8 @@ For win: codex/project-refresh at 8a9ae5002 is ready. SC-166, SC-141, SC-140. Op
 
 SC-403 · `browserProjectTrackDrop`, `libraryTrackImport` · planned about 240 source and 150 test lines, final +280/−83 source and +103 tests. `5b797f8a3` on `codex/library-transfer`. Both missing Browser gestures failed first. All 100 track checks and 22 focused Browser checks passed. Drag one track or the project, excluding Main and returns. One Undo removes the import. The separate desktop Open gesture remains. Full checks running.
 
+For win: codex/library-transfer at 5b797f8a3 is ready. SC-143, SC-144 and SC-403. Main through #941 included. Warning-as-error build passed, 27/27 GUI suites, 4/4 export probes and 16/16 related suites passed. Browser drops merge tracks. A project dropped from the desktop still opens through SC-164.
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
