@@ -829,6 +829,10 @@ NEEDS A LIVE READING: SC-140: With files tagged A only, B only, A+B and neither,
 CLAIMED SC-141, windows, 2026-12-18
 SC-141 · planned `browserLabelEditing`, about 200 source and 75 test lines.
 
+SC-141 · `browserLabelEditing` · planned about 200 source and 75 test lines, final +215/−18 source and +125 tests. `900d04a0e` on `codex/project-refresh`. Focused test passed after eight failures. Full checks running.
+
+CLAIMED SC-143, windows, 2026-12-18
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
