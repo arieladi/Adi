@@ -31736,6 +31736,16 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
         check(body->hasKeyboardFocus(false) && press(space) && mailbox.desiredPlaying(),
               "SC-323: unhandled Space in a plug-in window starts playback");
         check(press(space) && !mailbox.desiredPlaying(), "SC-323: Space also stops playback");
+        // R67. An unhandled destructive key on the frame must stop at the editor.
+        root.arrangement.geometry.selection.track = 2;
+        for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey}) {
+            const bool consumed = press(juce::KeyPress(code));
+            const auto step = document->ops().nextUndo();
+            check(consumed && undoStep && step && step->txnId == undoStep->txnId && document->view().current()->findTrack(2),
+                  "SC-323: frame Delete and Backspace leave the selected track and project history intact");
+            if (undoStep && step && step->txnId != undoStep->txnId)
+                root.command(AppCommands::Undo);
+        }
         juce::TextEditor preset;
         body->addAndMakeVisible(preset);
         preset.setBounds(0, 0, 180, 24);
