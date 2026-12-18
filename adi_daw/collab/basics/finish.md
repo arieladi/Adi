@@ -1001,3 +1001,11 @@ CLAIMED SC-307, daw-builder, 2026-12-18
 CLAIMED SC-308, daw-builder, 2026-12-18
 
 QUESTION FOR WIN: reserve a schema minor for SC-308: a rack chain's own colour and Info Text, keyed by device_chains.id. SC-367 also asks for RE-03 object Info Text. Should chains share its info.setText table and op with a chain kind, with only chain colour in the SC-308 minor?
+
+## Device review fixes · Codex Pro DAW builder · 19 December 2026
+
+SC-298 · `colorDeviceUndo` and `compareDeviceSettings` · `bcc477549` · planned for review +116, final +116 / −13. Each bank keeps the loaded streams. Switching restores the live sample and its design together with parameters. One Undo and Redo cover both. Copying equal settings adds no history.
+
+SC-306 · `deviceSelectorList` · `832f01f72` · planned for review +89, final +89 / −33. Duplicate before the next displayed sibling or at the end of the same chain. Covered single devices, a selected range and Undo inside a nested rack.
+
+For win: codex/device-navigation at 832f01f72 is ready after both review fixes, main through #941. MSVC warnings as errors, 46/46 suites including the whole GUI set (1,687 document and 10,353 shell checks), native smoke, six validators and the landing tools test passed.
