@@ -6481,6 +6481,159 @@ void browserSidebarScroll(AppCommands &commands, const std::filesystem::path &di
               viewport.contains(browser.sidebarRowBounds(browser.selected())),
           "SC-124: removing folders clamps the sidebar to its shorter extent");
 }
+void browserTagLabels(const std::filesystem::path &dir) {
+    const auto folder = dir / "Tagged";
+    std::filesystem::create_directory(folder);
+    for (const auto *name : {"Upright close.wav", "Upright far.wav", "Acoustic horn.wav", "Solo.wav"})
+        std::ofstream(folder / name) << name;
+    std::string error;
+    auto index = library::Index::open(dir / "tags.db", error);
+    if (!index)
+        return check(false, "SC-140: open the library index");
+    library::MarkerVolumeProvider volumes;
+    const std::vector<LibraryFolder> places{{"Tagged", folder}};
+    (void)scanLibrary(*index, places, volumes);
+    index->waitIdle();
+    auto annotations = settings::Value::object();
+    for (const auto &entry : index->entries()) {
+        std::vector<std::string> tags;
+        if (entry.relativePath.starts_with("Upright"))
+            tags = {"Bass", "Acoustic"};
+        if (entry.relativePath.starts_with("Upright close"))
+            tags.push_back("Basic");
+        if (entry.relativePath.starts_with("Acoustic"))
+            tags = {"Brass", "Acoustic", "Bright"};
+        if (entry.relativePath.starts_with("Solo"))
+            tags = {"Bass", "Analog"};
+        annotations[entry.hash] = {{"tags", tags}, {"rating", 4}, {"bpm", 110}};
+    }
+    const settings::Value data{{"version", 1}, {"media", annotations}};
+    check(annotations.size() == 4 && index->importJson(data.dump(), error), "SC-140: tags indexed by content hash");
+    const auto file = dir / "browser-tags.json";
+    settings::AppSettings settings(appdata::App::Daw, file);
+    AppCommands commands(settings);
+    auto document = ProjectDocument::open(dir / "browser-tags.adi", true, {}, error);
+    if (!document)
+        return check(false, "SC-140: open the Browser project");
+    const auto makeRoot = [&] {
+        return std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                  document->views(), document->sessionState(), "browser-tags");
+    };
+    auto root = makeRoot();
+    auto &browser = root->browser;
+    browser.setSize(460, 510);
+    browser.restoreLabel(settings);
+    browser.setListing(scanLibrary(*index, places, volumes));
+    const auto label = [&](const juce::String &text) {
+        for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
+            if (browser.sidebar()[i].name == text)
+                return static_cast<int>(i);
+        return -1;
+    };
+    browser.choose(label("Sounds"));
+    const auto controlFor = [&](const juce::String &id) {
+        const auto find = [&](auto &self, juce::Component &parent) -> juce::Component * {
+            for (auto *child : parent.getChildren()) {
+                if (!child->isVisible())
+                    continue;
+                if (child->getComponentID() == id)
+                    return child;
+                if (auto *match = self(self, *child))
+                    return match;
+            }
+            return nullptr;
+        };
+        return find(find, browser);
+    };
+    const auto button = [&](const juce::String &id) { return dynamic_cast<juce::Button *>(controlFor(id)); };
+    const auto click = [&](const juce::String &id, bool multiple = false) {
+        auto *control = button(id);
+        if (!control || !control->isEnabled())
+            return false;
+        if (multiple)
+            static_cast<juce::Component *>(control)->mouseDown(pressAt(*control, {3.f, 3.f}, juce::ModifierKeys::leftButtonModifier |
+                                                             juce::ModifierKeys::commandModifier));
+        else if (auto action = control->onClick)
+            action();
+        else
+            return false;
+        return true;
+    };
+    check(click("Show Filters") && button("Bass") && button("Brass"), "SC-140: the filter toggle shows indexed tags");
+    if (!button("Bass"))
+        return;
+    check(click("Bass") && browser.shown().size() == 3 && button("Brass") && button("Brass")->isEnabled(),
+          "SC-140: Bass gives all basses and another Sounds tag stays available");
+    check(button("Bright") && !button("Bright")->isEnabled(), "SC-140: an impossible Character tag is grey");
+    check(click("Brass", true) && browser.shown().empty(), "SC-140: two tags in one group require both");
+    check(click("Clear") && click("Bass") && click("Acoustic") && browser.shown().size() == 2,
+          "SC-140: two groups require both tags");
+    browser.search.setText("upright", false);
+    browser.search.onTextChange();
+    check(click("Add Label"), "SC-140: save the matching items");
+    const int saved = label("upright Acoustic Bass");
+    check(saved > label("Samples") && browser.selected() == saved && browser.search.isEmpty() &&
+              browser.shown().size() == 2 && !button("Clear") && button("Basic") && !button("Analog"),
+          "SC-140: a named user label has its own results, no active search and only its items' tags");
+    if (saved < 0)
+        return;
+    for (auto *child : browser.getChildren())
+        if (auto *box = dynamic_cast<juce::TextEditor *>(child); box && box != &browser.search && box->isVisible()) {
+            box->setText("My basses");
+            box->onReturnKey();
+        }
+    check(click("Basic") && browser.shown().size() == 1 && browser.shown().front()->name == "Upright close.wav",
+          "SC-140: filtering within a user label narrows only its members");
+    click("Clear");
+    browser.choose(label("Sounds"));
+    check(browser.shown().size() == 2 && browser.search.isEmpty(), "SC-140: the source label retains its filters");
+    browser.choose(saved);
+    check(browser.shown().size() == 2 && label("My basses") == saved, "SC-140: the saved label reopens with both items");
+    juce::PopupMenu menu;
+    browser.onContextMenu = [&](juce::PopupMenu requested, juce::Point<int>) { menu = std::move(requested); };
+    const auto invoke = [&](const juce::String &name) {
+        for (juce::PopupMenu::MenuItemIterator item(menu); item.next();)
+            if (item.getItem().text == name && item.getItem().action) {
+                auto action = item.getItem().action;
+                action();
+                return true;
+            }
+        return false;
+    };
+    int edits = 0;
+    browser.editFileTag = [&](const LibraryFile &target, std::string tag, bool assigned) {
+        if (index->editTag(target.volumeId, target.indexedPath, tag, assigned, error))
+            ++edits;
+    };
+    browser.list.selectRow(0);
+    check(click("Filter View Menu") && invoke("Tag Editor"), "SC-140: open the Tag Editor");
+    if (auto *add = dynamic_cast<juce::TextEditor *>(controlFor("Add Tag"))) {
+        add->setText("My tag");
+        add->onReturnKey();
+    }
+    browser.setListing(scanLibrary(*index, places, volumes));
+    browser.list.selectRow(0);
+    check(edits == 1 && button("My tag") && button("My tag")->getToggleState(),
+          "SC-140: assigning a custom tag changes the selected file in the index");
+    check(click("My tag") && edits == 2, "SC-140: clear the assigned tag in the editor");
+    browser.setListing(scanLibrary(*index, places, volumes));
+    check(click("Show Filters") && !button("Bass") && !controlFor("Add Tag"), "SC-140: hide the filter panel");
+    root.reset();
+    settings::AppSettings reopened(appdata::App::Daw, file);
+    auto again = makeRoot();
+    again->browser.setSize(460, 510);
+    again->browser.restoreLabel(reopened);
+    again->browser.setListing(scanLibrary(*index, places, volumes));
+    check(again->browser.selected() == saved && again->browser.shown().size() == 2 &&
+              again->browser.sidebar()[static_cast<std::size_t>(saved)].name == "My basses",
+          "SC-140: the saved results and edited name return in a new Browser");
+    auto &restored = again->browser;
+    restored.onContextMenu = [&](juce::PopupMenu requested, juce::Point<int>) { menu = std::move(requested); };
+    const auto point = restored.sidebarRowBounds(saved).getCentre().toFloat();
+    restored.mouseDown(pressAt(restored, point, juce::ModifierKeys::rightButtonModifier));
+    check(invoke("Remove from Sidebar") && reopened.get(settings::kBrowserLabelsKey).empty(),
+          "SC-140: removing the custom label forgets it without deleting the files");
+}
 void browserLabelEditing(const std::filesystem::path &dir) {
     const auto file = dir / "browser-labels.json";
     settings::AppSettings settings(appdata::App::Daw, file);
@@ -46546,6 +46699,11 @@ int main(int argc, char **argv) {
         fixture();
         std::fprintf(stderr, "[shell] end %s\n", name);
     };
+    if (argc == 2 && std::string(argv[1]) == "--browser-tags-only") {
+        browserTagLabels(temp.path());
+        std::printf("%d checks, %d failures (Browser tags)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--browser-labels-only") {
         browserLabelEditing(temp.path());
         std::printf("%d checks, %d failures (Browser labels)\n", checks, failures);
@@ -51077,6 +51235,7 @@ int main(int argc, char **argv) {
     trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });
+    trace("browserTagLabels", [&] { browserTagLabels(temp.path()); });
     trace("browserLabelEditing", [&] { browserLabelEditing(temp.path()); });
     trace("browserSidebarResize", [&] { browserSidebarResize(temp.path()); });
     trace("browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });

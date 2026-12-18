@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_browser.hpp"
+#include "ui_browser_tag_groups.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "ui_controls.hpp"
 #include "ui_look.hpp"
@@ -234,6 +235,7 @@ BrowserPanel::BrowserPanel(AdiRootComponent &root) : root_(root) {
     labelEditor_.onReturnKey = labelEditor_.onFocusLost = [this] { endLabelRename(true); };
     labelEditor_.onEscapeKey = [this] { endLabelRename(false); };
     addChildComponent(labelEditor_);
+    initialiseTags();
     // The search narrows the list as it is typed; Enter or the down arrow goes into it (§41.4.1.6).
     search.onTextChange = [this] { searchEdited(); };
     search.onReturnKey = [this] { enterList(); };
@@ -390,6 +392,7 @@ void BrowserPanel::selectedRowsChanged(int row) {
     if (row < 0 || row >= static_cast<int>(rows_.size()) || rows_[static_cast<std::size_t>(row)].selectable()) {
         lastSelected_ = row;
         updatePreviewSelection();
+        updateTags();
         if (labelSettings_)
             root_.commands().manager.commandStatusChanged();
         return;
@@ -447,6 +450,8 @@ std::string BrowserPanel::labelKey(int index) const {
     const auto &entry = sidebar_[i];
     if (entry.heading || entry.glyph == AddFolder)
         return {};
+    if (!entry.userLabel.empty())
+        return entry.userLabel;
     const auto &key = entry.section >= 0 ? entry.factoryName : entry.name;
     return i < baseEntries_ - 1 ? "label:" + key.toStdString() : "place:" + entry.place;
 }
@@ -463,7 +468,9 @@ void BrowserPanel::saveLabel(int index) {
     const auto &entry = sidebar_[static_cast<std::size_t>(index)];
     auto labels = labelSettings_->get(settings::kBrowserLabelsKey);
     const auto key = labelKey(index);
-    if (!entry.hidden && entry.name == entry.factoryName)
+    if (!entry.userLabel.empty())
+        labels[key] = {{"name", entry.name.toStdString()}, {"hidden", entry.hidden}, {"members", entry.members}};
+    else if (!entry.hidden && entry.name == entry.factoryName)
         labels.erase(key);
     else
         labels[key] = {{"name", entry.name.toStdString()}, {"hidden", entry.hidden}};
@@ -511,10 +518,37 @@ void BrowserPanel::editSection(int index) {
         choose(fallback);
     }
 }
+int BrowserPanel::insertUserLabel(std::string key, juce::String title, std::set<std::string> members) {
+    const int samples = findLabel(kSamplesLabel);
+    int at = samples + 1;
+    while (at < static_cast<int>(sidebar_.size()) && !sidebar_[static_cast<std::size_t>(at)].userLabel.empty())
+        ++at;
+    Entry entry(title, Clips);
+    entry.factoryName = title;
+    entry.userLabel = std::move(key);
+    entry.members = std::move(members);
+    entry.section = sidebar_[static_cast<std::size_t>(samples)].section;
+    sidebar_.insert(sidebar_.begin() + at, std::move(entry));
+    ++baseEntries_;
+    if (selected_ >= at)
+        ++selected_;
+    return at;
+}
 void BrowserPanel::restoreLabel(settings::AppSettings &settings) {
     labelSettings_ = &settings;
     loadFavoriteMarks();
     const auto labels = settings.get(settings::kBrowserLabelsKey);
+    baseEntries_ -= std::erase_if(sidebar_, [](const Entry &entry) { return !entry.userLabel.empty(); });
+    for (const auto &[key, label] : labels.items()) {
+        if (!key.starts_with("label:user:") || !label.contains("members") || !label.at("members").is_array())
+            continue;
+        std::set<std::string> members;
+        for (const auto &value : label.at("members"))
+            if (value.is_string())
+                members.insert(value.get<std::string>());
+        if (!members.empty())
+            insertUserLabel(key, juce::String::fromUTF8(label.at("name").get_ref<const std::string &>().c_str()), std::move(members));
+    }
     for (int i = 0; i < static_cast<int>(baseEntries_); ++i) {
         auto &entry = sidebar_[static_cast<std::size_t>(i)];
         if (entry.factoryName.isEmpty())
@@ -994,6 +1028,7 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
         }
     }
     refillRows();
+    filterRows();
     sortRows();
     noteEmptySearch();
     if (previous) {
@@ -1027,13 +1062,14 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
         if (selectRow >= 0)
             list.selectRow(selectRow);
     }
+    updateTags();
     list.repaint();
 }
 void BrowserPanel::refillRows() {
     shown_.clear();
     const Entry none{};
     const auto &chosen = !hotSwap_ && selected_ >= 0 ? sidebar_[static_cast<std::size_t>(selected_)] : none;
-    const bool all = chosen.glyph == All;
+    const bool all = chosen.glyph == All || !chosen.userLabel.empty();
     const bool sounds = chosen.glyph == Sounds;
     const bool swappingDevices = hotSwap_ && !hotSwap_->samples;
     const bool showPlugins = swappingDevices || all || chosen.glyph == PlugIns;
@@ -1046,7 +1082,7 @@ void BrowserPanel::refillRows() {
     }
     // Keep the typed results separate from how a panel groups them for display.
     const bool samples = hotSwap_ ? hotSwap_->samples : chosen.samples;
-    const bool browsePlace = !samples && query.empty() && !chosen.place.empty();
+    const bool browsePlace = !samples && query.empty() && !chosen.place.empty() && !hasTagFilters();
     LibraryQueryResults hits;
     if (all) {
         hits.files.swap(shown_);
@@ -1069,6 +1105,17 @@ void BrowserPanel::refillRows() {
         library_->appendSamples(query, nullptr, shown_);
     } else if (library_ && !browsePlace && !chosen.place.empty()) {
         library_->appendFiles(query, &chosen.place, shown_);
+    }
+    if (library_ && (sounds || chosen.glyph == Drums)) {
+        std::vector<const LibraryFile *> files;
+        library_->appendSamples(query, nullptr, files);
+        for (const auto *file : files) {
+            const auto matches = [sounds](const std::string &tag) {
+                return sounds ? browser_tags::soundTags.contains(tag) : tag == "Drums";
+            };
+            if (file->volumeId != kStarterDrumsVolumeId && std::ranges::any_of(file->tags, matches))
+                shown_.push_back(file);
+        }
     }
     if (library_ && chosen.glyph == Drums) {
         static const std::string drumVolume{kStarterDrumsVolumeId};
@@ -1901,7 +1948,7 @@ void BrowserPanel::resized() {
     // buttons; the panes run the panel's width between them, one dark-edged block.
     const auto r = getLocalBounds();
     const int edge = look::border;
-    search.setBounds(kStripWidth + edge, edge, std::max(0, r.getWidth() - kStripWidth - 2 * edge), 21);
+    search.setBounds(kStripWidth + edge, edge, std::max(0, r.getWidth() - kStripWidth - 2 * edge - 38), 21);
     syncSearchClearButton();
     const int top = kBarHeight, bottom = r.getHeight() - (previewRowShown_ ? kBarHeight : 0) - edge;
     const bool keepInView = selected_ >= 0 &&
@@ -1915,6 +1962,7 @@ void BrowserPanel::resized() {
         revealSidebarSelection();
     contentArea_ = {sidebarArea_.getRight() + 2, top,
                     std::max(0, r.getWidth() - sidebarArea_.getRight() - 2 - edge), sidebarArea_.getHeight()};
+    contentArea_ = contentArea_.withTrimmedTop(filterHeight(contentArea_.getWidth(), contentArea_.getHeight()));
     // The list fills the content pane below its header.
     list.setBounds(contentArea_.withTrimmedTop(19));
     previewToggle.setVisible(previewRowShown_);
@@ -2235,6 +2283,11 @@ void BrowserPanel::sidebarClick(int row, const juce::MouseEvent &e) {
                 safe->beginLabelRename(row);
         });
     }
+    if (!entry.userLabel.empty())
+        menu.addItem("Remove from Sidebar", [safe = SafePointer<BrowserPanel>(this), key = entry.userLabel] {
+            if (safe)
+                safe->removeUserLabel(key);
+        });
     if (place != places.end()) {
         addRevealItem(menu, place->root);
         // SC-142: a Place whose folder has gone is located again in its place.
@@ -2457,7 +2510,8 @@ void BrowserPanel::choose(int i) {
     }
 }
 bool BrowserPanel::keyPressed(const juce::KeyPress &k) {
-    if (!hotSwap_ && favoritesShown() && !addFolderFocused_ &&
+    if (!hotSwap_ && selected_ >= 0 && !addFolderFocused_ &&
+        (favoritesShown() || !sidebar_[static_cast<std::size_t>(selected_)].userLabel.empty()) &&
         root_.commands().manager.getKeyMappings()->findCommandForKeyPress(k) == AppCommands::RenameTrack) {
         beginLabelRename(selected_);
         return true;

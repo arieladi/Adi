@@ -643,10 +643,15 @@ class AdiApplication final : public juce::JUCEApplication,
         bool hashing = false;
         std::stop_token stop;
     };
+    struct TagChange {
+        std::string volume, relative, tag;
+        bool assigned;
+    };
     struct LibraryOwner {
         std::mutex mutex;
         std::condition_variable wake;
         std::optional<LibraryRequest> pending;
+        std::vector<TagChange> tags; // authored edits survive cancellation of a scan
         std::stop_source cancel;
         bool stop = false, scanning = false;
     };
@@ -805,17 +810,31 @@ class AdiApplication final : public juce::JUCEApplication,
             bool hashing = false;
             for (;;) {
                 LibraryRequest request;
+                std::vector<TagChange> tags;
                 {
                     std::unique_lock lock(owner->mutex);
                     owner->wake.wait(lock, [&owner] { return owner->stop || owner->pending.has_value(); });
-                    if (owner->stop)
+                    if (owner->stop && owner->tags.empty())
+                        return;
+                    tags.swap(owner->tags);
+                    if (!owner->pending)
                         return;
                     request = std::move(*owner->pending);
                     owner->pending.reset();
                     owner->scanning = true;
                 }
                 LibraryListing listing;
+                std::string tagError;
                 try {
+                    for (const auto &change : tags) {
+                        if (!index) {
+                            tagError = "The library index is unavailable.";
+                            break;
+                        }
+                        std::string error;
+                        if (!index->editTag(change.volume, change.relative, change.tag, change.assigned, error))
+                            tagError = std::move(error);
+                    }
                     if (index && hashing != request.hashing) {
                         if (request.hashing)
                             index->start();
@@ -839,6 +858,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 } catch (const std::exception &e) {
                     listing.error = std::string("The library could not be indexed: ") + e.what();
                 }
+                if (!tagError.empty())
+                    listing.error = std::move(tagError);
                 std::shared_ptr<const BrowserLibrarySnapshot> snapshot;
                 std::string searchError;
                 if (!request.stop.stop_requested()) {
@@ -2745,6 +2766,17 @@ class AdiApplication final : public juce::JUCEApplication,
         root->browser.restoreLabel(*settings_);
         root->browser.setLibrarySnapshot(library_, libraryReady_);
         root->browser.requestLibraryRescan = [this] { startLibrary(true); };
+        root->browser.editFileTag = [this](const LibraryFile &file, std::string tag, bool assigned) {
+            if (!libraryOwner_ || file.indexedPath.empty()) {
+                root_->say("Choose a file in an indexed folder.");
+                return;
+            }
+            {
+                std::lock_guard lock(libraryOwner_->mutex);
+                libraryOwner_->tags.push_back({file.volumeId, file.indexedPath, std::move(tag), assigned});
+            }
+            startLibrary(true);
+        };
         root->browser.requestAddFolder = [this] { chooseBrowserFolder(); };
         root->browser.addFolders = [this](std::span<const std::filesystem::path> folders) {
             editBrowserFolders(folders, ContentFolderEdit::Add);
