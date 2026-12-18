@@ -13916,6 +13916,91 @@ void clickControl(juce::Component &control, juce::Point<int> at) {
     control.mouseDown(pressAt(control, at.toFloat(), juce::ModifierKeys::leftButtonModifier));
     control.mouseUp(pressAt(control, at.toFloat()));
 }
+// SC-306, Live 12 manual 24. The menu works even when the strip has no visible panels.
+void deviceSelectorList(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    const auto path = dir / "device-list.adi";
+    auto document = ProjectDocument::open(path, true, {}, error);
+    check(document != nullptr, "SC-306: a project for device navigation");
+    if (!document) return;
+    document->store().db().exec(
+        "INSERT INTO device_chains(id,track_id) VALUES(70,2),(71,1);"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack) VALUES"
+        "(80,70,0,'First',0),(81,70,1,'Rack',1),(82,71,0,'Other track',0);"
+        "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(72,81,1,'Wet'),(73,81,0,'Dry');"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack) VALUES"
+        "(83,73,0,'Tone',0),(84,72,0,'Nested',1);"
+        "INSERT INTO device_chains(id,parent_device_id,name) VALUES(74,84,'Inside');"
+        "INSERT INTO devices(id,chain_id,name) VALUES(85,74,'Tone');"
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<18)"
+        " INSERT INTO devices(id,chain_id,ord,name) SELECT 100+i,70,i+1,'FX '||i FROM n;");
+    document.reset();
+    document = ProjectDocument::open(path, false, {}, error);
+    check(document != nullptr, "SC-306: reopen the nested rack");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "device-list");
+    UiPeerRoot host;
+    host.setSize(1600, 1000);
+    host.addAndMakeVisible(root);
+    host.setVisible(true);
+    host.addToDesktop(0);
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+        document->setParameterDemand(owner, ids);
+    };
+    root.setSize(1200, 800);
+    auto &track = root.arrangement.geometry.selection.track;
+    track = 2;
+    document->tick(0);
+    root.frame();
+    check(root.setDetailViews(false, false) && root.setMixView(true, false), "SC-306: start with Device View covered");
+    std::optional<juce::PopupMenu> menu;
+    auto &bar = root.status;
+    bar.onDeviceMenu = [&](juce::PopupMenu shown) { menu = std::move(shown); };
+    const auto point = bar.deviceSelector().getCentre().toFloat();
+    const auto popup = juce::ModifierKeys::rightButtonModifier;
+    bar.mouseDown(pressAt(bar, point.translated(-90.f, 0.f), popup));
+    check(!menu, "SC-306: only the device selector opens the list");
+    bar.mouseDown(pressAt(bar, point, popup));
+    bar.mouseUp(pressAt(bar, point));
+    check(menu && menu->getNumItems() == 20 && !root.devices.isVisible(),
+          "SC-306: right-click lists just this track in signal order without toggling the view");
+    if (!menu) return;
+    const auto at = [](const juce::PopupMenu *list, int position) -> juce::PopupMenu::Item {
+        if (list)
+            for (juce::PopupMenu::MenuItemIterator it(*list); it.next();)
+                if (position-- == 0) return it.getItem();
+        return {};
+    };
+    const auto first = at(&*menu, 0), rack = at(&*menu, 1), last = at(&*menu, 19);
+    const auto dry = at(rack.subMenu.get(), 0), wet = at(rack.subMenu.get(), 1);
+    const auto nested = at(wet.subMenu.get(), 0), inside = at(nested.subMenu.get(), 0);
+    const auto tone = at(inside.subMenu.get(), 0);
+    check(first.text == "First" && rack.text == "Rack" && rack.action && last.text == "FX 18" &&
+              dry.text == "Dry" && wet.text == "Wet" && nested.text == "Nested" && inside.text == "Inside" &&
+              tone.text == "Tone" && tone.action, "SC-306: racks are selectable and list chains in authored order");
+    const auto selected = [&](std::int64_t id) {
+        root.frame();
+        for (const auto &panel : root.devices.panels)
+            if (panel->id == id)
+                return root.devices.focusedDevice() == id && root.devices.insertPoint() == id &&
+                       root.devices.getLocalBounds().contains(root.devices.getLocalPoint(panel.get(), juce::Point<int>{5, 5}));
+        return false;
+    };
+    if (last.action) last.action();
+    check(!root.state().mixView && root.devices.isVisible() && selected(118),
+          "SC-306: choosing the last device reveals, selects and scrolls to it");
+    if (tone.action) tone.action();
+    check(selected(85), "SC-306: the inner Tone, not its namesake on the other chain");
+    if (rack.action) rack.action();
+    check(selected(81), "SC-306: jump back to the owning rack");
+    track = 1;
+    root.setDetailViews(false, false);
+    if (first.action) first.action();
+    check(!root.devices.isVisible() && track == 1, "SC-306: an old menu cannot reopen another track's devices");
+}
+
 // The director's Mac test of 4 December: in the Mix View a click on the Status Bar's Clip View or
 // Device View selector did nothing. It leaves the Mix View for the Arrangement with that view shown;
 // in the Arrangement the selectors show and hide their views as before. The track's name is Live's
@@ -50983,6 +51068,7 @@ int main(int argc, char **argv) {
     trace("detailViewSwitch", [&] { detailViewSwitch(commands, temp.path()); });
     trace("browserShowControl", [&] { browserShowControl(commands, temp.path()); });
     trace("mixViewDetailSelectors", [&] { mixViewDetailSelectors(commands, temp.path()); });
+    trace("deviceSelectorList", [&] { deviceSelectorList(commands, temp.path()); });
     trace("mixerOptionsHitArea", [&] { mixerOptionsHitArea(commands, temp.path()); });
     trace("showHideControls", [&] { showHideControls(commands, temp.path()); });
     trace("adaptiveSubQuarterGrid", [&] { adaptiveSubQuarterGrid(commands, temp.path()); });

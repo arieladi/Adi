@@ -3570,11 +3570,69 @@ void DeviceChainStrip::visibilityChanged() {
 }
 void DeviceChainStrip::parentHierarchyChanged() { visibilityChanged(); }
 const DevicePanelData *DeviceChainStrip::dataOf(std::int64_t device) const {
-    if (presented)
-        for (const auto &d : *presented)
-            if (d.id == device)
-                return &d;
+    for (const auto &panel : panels)
+        if (panel->id == device)
+            return panel->data;
     return nullptr;
+}
+// SC-306, Live 12 manual 24. Read the publication even with the Device View closed.
+// Each rack title is itself a destination as well as the parent of its chains.
+juce::PopupMenu DeviceChainStrip::deviceMenu() {
+    juce::PopupMenu menu;
+    const auto source = latestPublication();
+    if (!source) return menu;
+    const auto track = root.arrangement.geometry.selection.track;
+    const SafePointer<DeviceChainStrip> safe(this);
+    std::vector<std::int64_t> path;
+    const auto append = [&](const auto &self, juce::PopupMenu &list, const ParameterPublication &rows) -> void {
+        for (const auto &d : rows) {
+            if (d.track != track) continue;
+            juce::PopupMenu::Item item(juce::String::fromUTF8(d.name.c_str()));
+            const PickedDevice target{d.id, d.track, d.chain, d.instance};
+            item.action = [safe, target, path] { if (safe) safe->reveal(target, path); };
+            for (const auto &chain : d.rackChains) {
+                if (chain.devices.empty()) continue;
+                juce::PopupMenu children;
+                path.push_back(chain.id);
+                self(self, children, chain.devices);
+                path.pop_back();
+                if (!item.subMenu) item.subMenu = std::make_unique<juce::PopupMenu>();
+                item.subMenu->addSubMenu(juce::String::fromUTF8(chain.name.c_str()), std::move(children));
+            }
+            list.addItem(std::move(item));
+        }
+    };
+    append(append, menu, *source);
+    return menu;
+}
+void DeviceChainStrip::reveal(const PickedDevice &target, const std::vector<std::int64_t> &path) {
+    const SafePointer<DeviceChainStrip> safe(this);
+    const auto source = latestPublication();
+    if (!safe || !source || root.arrangement.geometry.selection.track != target.track) return;
+    const auto *level = source.get();
+    for (const auto id : path) {
+        const ParameterPublication *child = nullptr;
+        for (const auto &d : *level)
+            for (const auto &chain : d.rackChains)
+                if (chain.id == id) child = &chain.devices;
+        if (!child) return;
+        level = child;
+    }
+    if (std::none_of(level->begin(), level->end(), [&](const auto &d) { return target.matches(d); })) return;
+    if (!isVisible() && !root.command(AppCommands::ToggleDeviceView)) return;
+    if (!safe || root.arrangement.geometry.selection.track != target.track) return;
+    openChains_ = path;
+    pathChanged_ = true;
+    frame(target.track);
+    if (!safe) return;
+    for (const auto &panel : panels)
+        if (panel->data && target.matches(*panel->data)) {
+            const SafePointer<DevicePanelView> destination(panel.get());
+            selectTitle(*panel, false);
+            scroll.setViewPosition(panel->getX(), 0);
+            if (destination) focusIfShowing(*destination);
+            return;
+        }
 }
 bool DeviceChainStrip::PickedDevice::matches(const DevicePanelData &data) const {
     return data.id == id && data.track == track && data.chain == chain && data.instance == instance;
@@ -3794,25 +3852,38 @@ void DeviceChainStrip::frame(std::int64_t track) {
     // publication. No strip member is touched after the callback until checked.
     auto next = publication ? publication() : nullptr;
     if (!current()) return;
+    if (track != selectedTrack && !pathChanged_) openChains_.clear();
+    // Only expose the chosen path, in place after each rack. Demand and panel layout
+    // must visit the same devices, including the inner chain on the next frame.
+    const auto visit = [&](const auto &self, const ParameterPublication &rows, std::size_t depth,
+                           const auto &show) -> void {
+        for (const auto &d : rows) {
+            if (d.track != track) continue;
+            show(d);
+            if (depth < openChains_.size())
+                for (const auto &chain : d.rackChains)
+                    if (chain.id == openChains_[depth]) self(self, chain.devices, depth + 1, show);
+        }
+    };
     if (parameterDemand) {
         std::vector<std::int64_t> demanded;
         if (next)
-            for (const auto &device : *next)
-                if (device.track == track && !folded(device.id)) {
-                    const auto panel = std::find_if(panels.begin(), panels.end(), [&](const auto &candidate) {
-                        return candidate->id == device.id;
-                    });
-                    if (track == selectedTrack && panel != panels.end() && !(*panel)->configureSession_ &&
-                        !scroll.getViewArea().isEmpty() &&
-                        !(*panel)->getBounds().intersects(scroll.getViewArea())) continue;
-                    demanded.push_back(device.id);
-                }
+            visit(visit, *next, 0, [&](const DevicePanelData &device) {
+                if (folded(device.id)) return;
+                const auto panel = std::find_if(panels.begin(), panels.end(), [&](const auto &candidate) {
+                    return candidate->id == device.id;
+                });
+                if (track == selectedTrack && panel != panels.end() && !(*panel)->configureSession_ &&
+                    !scroll.getViewArea().isEmpty() &&
+                    !(*panel)->getBounds().intersects(scroll.getViewArea())) return;
+                demanded.push_back(device.id);
+            });
         updateParameterDemand(std::move(demanded));
         if (!current()) return;
         next = publication ? publication() : nullptr;
         if (!current()) return;
     }
-    if (next == presented && track == selectedTrack) {
+    if (!std::exchange(pathChanged_, false) && next == presented && track == selectedTrack) {
         frameOutputMeters();
         return;
     }
@@ -3824,10 +3895,7 @@ void DeviceChainStrip::frame(std::int64_t track) {
     selectedTrack = track;
     // Keep the old publication alive until every control has adopted the new one.
     std::vector<const DevicePanelData *> visible;
-    if (next)
-        for (const auto &d : *next)
-            if (d.track == track)
-                visible.push_back(&d);
+    if (next) visit(visit, *next, 0, [&](const DevicePanelData &d) { visible.push_back(&d); });
     // A selected ID reused for another runtime must never join a later edit.
     if (std::any_of(selected_.begin(), selected_.end(), [&](const auto &picked) {
             return std::none_of(visible.begin(), visible.end(), [&](const auto *d) { return picked.matches(*d); });

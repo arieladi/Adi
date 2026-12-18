@@ -444,6 +444,7 @@ class DeviceChainStrip final : public juce::Component,
     void suspendParameters(bool);
     bool parametersSuspended() const noexcept { return parametersSuspended_; }
     void frame(std::int64_t track);
+    juce::PopupMenu deviceMenu();
     void settleParameterTouches() { handleUpdateNowIfNeeded(); }
     // The engine projection supplies sorted, unique device IDs.
     void setPlaybackProblemIds(std::vector<std::int64_t> ids);
@@ -593,6 +594,9 @@ class DeviceChainStrip final : public juce::Component,
         std::uint64_t instance;
         bool matches(const DevicePanelData &) const;
     };
+    void reveal(const PickedDevice &, const std::vector<std::int64_t> &path);
+    std::vector<std::int64_t> openChains_;
+    bool pathChanged_ = false;
     bool isSelected(std::int64_t) const;
     bool selectionActsOn(std::int64_t) const;
     void selectTitle(const DevicePanelView &, bool extend);

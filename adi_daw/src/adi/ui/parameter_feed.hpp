@@ -37,6 +37,13 @@ struct PluginParameterTouch {
     bool operator==(const PluginParameterTouch &) const = default;
 };
 struct DevicePanelData {
+    // A rack's devices belong to its chains, never to the enclosing track's serial list.
+    struct RackChain {
+        std::int64_t id;
+        std::string name;
+        std::vector<DevicePanelData> devices;
+    };
+    std::vector<RackChain> rackChains;
     std::int64_t id = 0, track = 0;
     // The track's device chain holding it (`device_chains.id`): where a paste in front of it goes.
     std::int64_t chain = 0;

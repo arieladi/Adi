@@ -1777,7 +1777,16 @@ void StatusBar::mouseUp(const juce::MouseEvent &e) {
 }
 void StatusBar::mouseDown(const juce::MouseEvent &e) {
     if (e.eventComponent == this) {
-        devicePressed_ = deviceSelector().contains(e.getPosition()) && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+        const bool overSelector = deviceSelector().contains(e.getPosition());
+        devicePressed_ = overSelector && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+        if (overSelector && e.mods.isPopupMenu()) {
+            auto menu = root_.devices.deviceMenu();
+            if (menu.getNumItems() == 0) return;
+            if (onDeviceMenu)
+                onDeviceMenu(std::move(menu));
+            else
+                menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetScreenArea(localAreaToGlobal(deviceSelector())));
+        }
         return;
     }
     if (e.eventComponent != &clipToggle)
