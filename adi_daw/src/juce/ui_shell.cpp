@@ -4506,7 +4506,7 @@ bool AdiRootComponent::timeCommand(int id) {
         return fail("A clip's copy has no time to paste: use Paste (Ctrl/Cmd+V), or Copy Time.");
     }
     case AppCommands::DuplicateTime: {
-        if (!commitEdit(clip_edit::prepareDuplicateTime(store, from, to, rate, edgeFades)))
+        if (!commitEdit(clip_edit::prepareDuplicateTime(store, from, to, rate, edgeFades, commands_.envelopesLocked())))
             return false;
         select(to, to + length);
         return done();

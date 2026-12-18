@@ -40448,6 +40448,21 @@ void lockEnvelopes(const std::filesystem::path &parent) {
     check(!follows() && savedLock.get("editing.automationFollowsClips") == false &&
               button.getToggleState() && menuMatches(true) && undoStep() == baseline,
           "the padlock toggles and saves the setting, ticks Options, and adds no Undo step");
+    auto &selection = root.arrangement.geometry.selection;
+    selection.track = track;
+    selection.start = start;
+    selection.end = start + bar;
+    root.publishSelection();
+    const bool duplicated = root.command(AppCommands::DuplicateTime);
+    root.frame();
+    const auto held = points();
+    const auto *copiedTrack = root.reader().findTrack(track);
+    check(duplicated && copiedTrack && copiedTrack->clips.size() == 2 &&
+              std::none_of(held.begin(), held.end(), [&](const auto &point) { return point.time == start + bar + inside; }),
+          "SC-556: with the padlock on, Duplicate Time copies the clip without its Volume breakpoint");
+    check(duplicated && root.command(AppCommands::Undo) && points() == original && undoStep() == baseline,
+          "SC-556: one Undo restores the original locked selection's envelope");
+    root.frame();
     const auto move = [&] {
         const bool moved = root.placeClips({{clipId, track, destination}}, "Move Clip");
         root.frame();
