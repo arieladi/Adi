@@ -231,6 +231,7 @@ class MixerStrip final : public juce::Component,
     const char *audioInputLabel() const;
     bool audioInputIsResampling() const;
     juce::String audioInputSourceLabel() const;
+    juce::String inputTapLabel(const rows::TrackAudioInput&) const;
     std::optional<rows::TrackAudioInput> trackAudioInput() const;
     bool onAudioInputChannel(juce::Point<int>) const noexcept;
     void showAudioInputMenu(bool tapOnly);

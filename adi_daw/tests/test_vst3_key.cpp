@@ -2,7 +2,8 @@
 // Owned SDK fixture only. No editor, desktop input or audio device.
 #include "adi/blob.hpp"
 #include "adi/audio/wav_file.hpp"
-#include "adi/render/freeze_capture.hpp"
+#include "adi/freeze_commands.hpp"
+#include "adi/history.hpp"
 #include "adi/track_audio_input.hpp"
 #include "juce/clap_host.hpp"
 #include <fstream>
@@ -791,6 +792,15 @@ void pluginOutputs(const engine::DeviceLoader& loader, bool clap) {
             std::printf("%s got %.6f/%.6f expected %.6f\n",clap?"CLAP":"VST3",left.back(),right.back(),expected);
         return left.back()==expected && right.back()==expected;
     };
+    const auto chain = session.chainFor(2);
+    check(chain.size() == 1 && chain.front()->processingDeviceId() == 8,
+          "SC-331: chooser identifies the instrument by device instance");
+    if (chain.size() == 1) {
+        const auto ports = chain.front()->instance().additionalOutputs();
+        check(ports.size() == 2 && ports[0].name == "Kick" && ports[1].name == "Snare" &&
+              ports[0].index == (clap ? 37u : 1u) && ports[1].index == (clap ? 11u : 2u),
+              "SC-331: expose the declared additional ports in order, including dormant ones");
+    }
     check(hears(mainLevel),"SC-331: only the unchanged main output before routing");
     check(route(3,clap?37u:1u) && route(4,clap?11u:2u) && session.refresh(*store) &&
           hears(mainLevel+kick+snare),"SC-331: both additional outputs on Monitor In");
@@ -820,8 +830,20 @@ void pluginOutputs(const engine::DeviceLoader& loader, bool clap) {
     freeze.session=job.session; freeze.endSample=1024; freeze.tracks={3};
     const auto capture=render::captureFreezeAudio(*store,freeze,loader);
     check(capture.ready(),capture.error().c_str());
+    if (clap && capture.ready())
+        check(capture.streams().front().preFxLatency == 7,
+              "SC-331: receiver carries the instrument's seven samples of latency");
     check(capture.ready() && matches(capture.streams().front().preFx,kick) &&
           matches(capture.streams().front().postFx,kick),"SC-331: Freeze captures the isolated Kick");
+    auto prepared = adi::freeze::prepareFreeze(*store, capture, 0, 100);
+    check(prepared.ready(), prepared.error().c_str());
+    if (prepared.ready()) {
+        const auto committed = adi::freeze::commitFreeze(*store, prepared, 0);
+        check(committed.ok, "SC-331: commit the receiver Freeze");
+        if (committed.ok)
+            check(History(*store).undo().ok && session.refresh(*store) && hears(mainLevel+kick+snare),
+                  "SC-331: Undo Freeze restores both routed outputs");
+    }
     check(OpJournal(*store).commit(setTrackAudioInput(3,std::nullopt)).ok &&
           OpJournal(*store).commit(setTrackAudioInput(4,std::nullopt)).ok &&
           session.refresh(*store) && hears(mainLevel),"SC-331: clearing listeners leaves the main output intact");

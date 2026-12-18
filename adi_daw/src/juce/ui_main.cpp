@@ -3049,6 +3049,17 @@ class AdiApplication final : public juce::JUCEApplication,
             return bridge_ ? bridge_->physicalOutputChannels() : std::nullopt;
         };
         root->externalAudioOutputs = [this] { return std::span<const std::pair<int, std::string>>(audioOutputs_); };
+        root->instrumentOutputs = [this](std::int64_t track) {
+            std::vector<std::pair<rows::TrackAudioInput, std::string>> result;
+            for (auto* node : document_->session().chainFor(track)) {
+                for (auto& port : node->instance().additionalOutputs()) {
+                    rows::TrackAudioInput input{track, engine::Tap::PluginOutput,
+                                                node->processingDeviceId(), port.index};
+                    result.emplace_back(input, std::move(port.name));
+                }
+            }
+            return result;
+        };
         root->validateAudioRouting = [this](const rows::Model &model, std::string &error) {
             return document_->session().validateRouting(model, error);
         };
