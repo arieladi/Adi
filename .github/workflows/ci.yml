@@ -367,8 +367,26 @@ jobs:
             cmake -S adi_daw -B adi_daw/build -DCMAKE_BUILD_TYPE=Debug -DADI_ACCEPTANCE=ON \
                   -DCMAKE_OSX_ARCHITECTURES="$OSX_ARCHS" -DADI_AGENT_HELPER_TESTS="$AGENT_HELPER_TESTS"
           else
+            # DISK ON THE HOSTED WINDOWS RUNNER (19 December). Its work drive is small, and the
+            # Debug build of the tree with its 390 test programs has grown to fill it: the leg
+            # died twice at "LNK1180: insufficient disk space to complete link", "cannot grow
+            # ilk file" and "No space left on device", while another pull request's run of the
+            # same tree squeezed through. A program database per target and per test, and an
+            # incremental-link file per test, are most of what the drive holds, and nothing in
+            # this job reads them. So this leg compiles without debug information and links
+            # without the incremental file; the debug runtime and its checks (/MDd, /RTC1) are
+            # untouched, so the tests check what they checked before. The project's own Windows
+            # runner (WIN_RUNNER=self) keeps the full Debug build.
+            small=()
+            if [ "${RUNNER_OS:-}" = "Windows" ] && [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+              small=('-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:RelWithDebInfo>:ProgramDatabase>'
+                     '-DCMAKE_EXE_LINKER_FLAGS_DEBUG=-INCREMENTAL:NO'
+                     '-DCMAKE_SHARED_LINKER_FLAGS_DEBUG=-INCREMENTAL:NO'
+                     '-DCMAKE_MODULE_LINKER_FLAGS_DEBUG=-INCREMENTAL:NO')
+            fi
+            df -h . 2>/dev/null || true
             cmake -S adi_daw -B adi_daw/build -DCMAKE_BUILD_TYPE=Debug -DADI_ACCEPTANCE=ON \
-                  -DADI_AGENT_HELPER_TESTS="$AGENT_HELPER_TESTS"
+                  -DADI_AGENT_HELPER_TESTS="$AGENT_HELPER_TESTS" ${small[@]+"${small[@]}"}
           fi
 
       # --config is required by the multi-config Visual Studio generator on
@@ -388,6 +406,7 @@ jobs:
         run: |
           jobs="${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
           cmake --build adi_daw/build --config Debug --parallel "$jobs"
+          df -h . 2>/dev/null || true
 
       # A HUNG TEST MUST NAME ITSELF, and before this step it could not. Turning
       # the Pd tier on for MSVC (ADR-0192 d5) left this step running for 4h39m
