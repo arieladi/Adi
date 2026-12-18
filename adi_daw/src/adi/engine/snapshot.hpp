@@ -258,6 +258,7 @@ struct Snapshot : Sequenced {
     std::int64_t maxRoutingId = 0;
     std::vector<std::shared_ptr<const SampleSlotNode>> sampleSlots;
     int sampleRate = 44100;
+    std::optional<int> timeRulerFormat; // absent before schema 1.38
     TransportSettings transport;
     std::vector<std::shared_ptr<const MarkerNode>> markers; // id order, not a mixed-units display order
     std::vector<std::shared_ptr<const AutomationLaneNode>> automationLanes; // lane id order

@@ -424,6 +424,36 @@ bool summingDriveInverse(OpContext& c, const Payload& p, Payload& inv, std::stri
 // Hand-written: creation, deletion, and anything touching a blob
 // ---------------------------------------------------------------------------
 
+// SC-361. Only the staged schema can accept a ruler choice. Time needs no row.
+bool setTimeRulerApply(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto format = p.at("format").get<std::int64_t>();
+        if (format < 0 || format > 5) {
+            err = "Unknown time ruler format";
+            return false;
+        }
+        if (!format)
+            c.db.exec("DELETE FROM project_time_ruler WHERE project_id=1");
+        else {
+            SQLite::Statement write(c.db, "INSERT OR REPLACE INTO project_time_ruler(project_id,format) VALUES(1,?)");
+            write.bind(1, format);
+            write.exec();
+        }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+bool setTimeRulerInverse(OpContext& c, const Payload&, Payload& inv, std::string& err) {
+    try {
+        if (!c.db.tableExists("project_time_ruler")) {
+            err = "Time Ruler Format requires the staged project format";
+            return false;
+        }
+        SQLite::Statement read(c.db, "SELECT format FROM project_time_ruler WHERE project_id=1");
+        inv = {{"format", read.executeStep() ? read.getColumn(0).getInt() : 0}};
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
 bool setProjectNameApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         SQLite::Statement st(c.db, "UPDATE project SET name = ? WHERE id = 1");
@@ -1503,6 +1533,7 @@ bool transportMetronome(OpContext& c,const Payload& p,std::string& error){return
 
 // --- field tables ---------------------------------------------------------------
 
+constexpr Field kFTimeRuler[] = {{"format", FieldType::Int, true}};
 constexpr Field kFProjectName[] = {{"name", FieldType::Text, true}};
 constexpr Field kFSummingEnabled[] = {{"id", FieldType::Int, true}, {"enabled", FieldType::Bool, true}};
 constexpr Field kFSummingFlavor[] = {{"id", FieldType::Int, true}, {"flavor", FieldType::Text, true}};
@@ -2759,6 +2790,8 @@ const OpDescriptor kHandWritten[] = {
      kFId, false, false, media::unlinkApply, media::unlinkInverse, "media.import"},
     {"media.relink", "Relink the same media content", Scope::Edit, EngineImpact::Snapshot, kFMediaRelink,
      false, false, media::relinkApply, media::relinkInverse, ""},
+    {"project.setTimeRulerFormat", "Change Time Ruler Format", Scope::Edit, EngineImpact::Snapshot,
+     kFTimeRuler, false, false, setTimeRulerApply, setTimeRulerInverse, ""},
     {"project.setName", "Rename the project", Scope::Edit, EngineImpact::None, kFProjectName, false, false,
      setProjectNameApply, setProjectNameInverse, ""},
 

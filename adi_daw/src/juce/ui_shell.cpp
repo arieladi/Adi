@@ -2,6 +2,7 @@
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
+#include "adi/ui/time_ruler.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include "adi/engine/plan.hpp"
@@ -4790,7 +4791,10 @@ juce::String AdiRootComponent::selectionText() const {
     }
     const auto insert = s.marked ? s.insert : 0;
     const auto offGrid = arrangement.geometry.snap(insert, false) != insert;
-    return "Insert Mark " + where(insert) + (offGrid ? "+ (Time: " : " (Time: ") + seconds(timeAt(insert)) + ")";
+    const auto *snapshot = reader_->get();
+    const auto format = snapshot ? snapshot->timeRulerFormat.value_or(0) : 0;
+    return "Insert Mark " + where(insert) + (offGrid ? "+ (Time: " : " (Time: ") +
+           juce::String(timeRulerText(timeAt(insert), format, true)) + ")";
 }
 bool AdiRootComponent::recordingHoldsHistory() const {
     return kHoldHistoryUntilArrangementTakeLands && (isRecording() || (landingRecording && landingRecording()));
@@ -8531,7 +8535,7 @@ struct MenuEntries {
     std::vector<int> items;
 };
 // Live 12's View menu submenus, in a menu's items: Arrangement Track Controls and Mixer Controls.
-constexpr int kTrackControlsMenu = -1, kMixerControlsMenu = -2, kOpenRecentMenu = -3;
+constexpr int kTrackControlsMenu = -1, kMixerControlsMenu = -2, kOpenRecentMenu = -3, kTimeRulerMenu = -4;
 constexpr int kFirstRecentProject = 0x4000;
 constexpr int kClearRecentProjects = kFirstRecentProject + kRecentProjectLimit;
 constexpr int kRemoveUnavailableProjects = kClearRecentProjects + 1;
@@ -8585,12 +8589,12 @@ const std::vector<MenuEntries> &menuBar() {
 #if JUCE_MAC
         {"Options",
          {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
-          C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
+          C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, kTimeRulerMenu, 0,
           C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace}},
 #else
         {"Options",
          {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
-          C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
+          C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, kTimeRulerMenu, 0,
           C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, C::Settings}},
 #endif
         // The views ADI has, in Live's order (§41.4.1): Session View, the Groove Pool and the
@@ -8629,6 +8633,23 @@ class ShellMenu final : public juce::MenuBarModel {
                         menu.addSeparator();
                     else if (id == kTrackControlsMenu)
                         menu.addSubMenu("Arrangement Track Controls", root.trackControlsMenu());
+                    else if (id == kTimeRulerMenu) {
+                        juce::PopupMenu formats;
+                        const auto snapshot = root.current();
+                        const auto selected = snapshot ? snapshot->timeRulerFormat : std::nullopt;
+                        int format = 0;
+                        for (const auto *label : kTimeRulerFormats) {
+                            formats.addItem(label, selected.has_value(), selected.value_or(0) == format,
+                                [safe = juce::Component::SafePointer<AdiRootComponent>(&root), format] {
+                                    const auto current = safe ? safe->current() : nullptr;
+                                    if (current && current->timeRulerFormat && *current->timeRulerFormat != format)
+                                        safe->submitEdit("project.setTimeRulerFormat", {{"format", format}},
+                                                         "Change Time Ruler Format");
+                                });
+                            ++format;
+                        }
+                        menu.addSubMenu("Time Ruler Format", std::move(formats), selected.has_value());
+                    }
                     else if (id == kMixerControlsMenu)
                         menu.addSubMenu("Mixer Controls", root.mixerOptionsMenu(true));
                     else if (id == AppCommands::ToggleReferenceTrack || id == AppCommands::PlayReference)

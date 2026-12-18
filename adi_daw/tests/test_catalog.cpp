@@ -22,6 +22,8 @@
 #include <cstdio>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 
 namespace {
@@ -89,6 +91,32 @@ bool run(OpJournal& j, const char* type, Payload p, std::string& err) {
 }
 
 // --- registry shape -------------------------------------------------------------
+
+void testTimeRulerFormat() {
+    Fixture f("ruler");
+    std::string error;
+    const auto choose = [&](int format) {
+        OpJournal journal(*f.store);
+        return run(journal, "project.setTimeRulerFormat", {{"format", format}}, error);
+    };
+    check(!choose(1), "SC-361: no format write before the reserved schema step");
+    std::ifstream sql(fs::path(__FILE__).parent_path().parent_path() / "docs/format/pending/time-ruler-1.38.sql");
+    if (sql)
+        f.store->db().exec(std::string(std::istreambuf_iterator<char>(sql), {}));
+    check(choose(5), "SC-361: the Set accepts 29.97 Non-Drop after the format step");
+    if (!f.store->db().tableExists("project_time_ruler"))
+        return;
+    const auto format = [&] { return countRows(*f.store, "SELECT coalesce(max(format),0) FROM project_time_ruler"); };
+    check(format() == 5 && !choose(6) && !choose(-1), "SC-361: exactly six choices");
+    check(History(*f.store).undo().ok && format() == 0 && History(*f.store).redo().ok && format() == 5,
+          "SC-361: Undo returns to Time and Redo restores Non-Drop");
+    f.store.reset();
+    StoreError status{};
+    f.store = Store::open(f.dir / "p.adi", status);
+    check(f.store && format() == 5, "SC-361: the format survives closing and reopening this Set");
+    Fixture other("ruler-other");
+    check(!other.store->db().tableExists("project_time_ruler"), "SC-361: other Sets stay on the released schema");
+}
 
 void testRegistryGrew() {
     section("the catalogue");
@@ -424,6 +452,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("adi_catalog_tests -- OPS.md 9\n\n");
     try {
+        testTimeRulerFormat();
         testRegistryGrew();
         testScalarSetters();
         testClips();

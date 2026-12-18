@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_clipview.hpp"
+#include "adi/ui/time_ruler.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/warp_commands.hpp"
 #include "ui_controls.hpp"
@@ -4104,7 +4105,29 @@ void SampleEditor::paint(juce::Graphics &g) {
         return;
     }
     const auto &meters = *time.meters;
-    paintRuler(g, ruler, time, meters);
+    const auto *node = panel.node();
+    const auto *snapshot = panel.root.reader().get();
+    if (node && node->audio && !node->audio->warpEnabled && snapshot && snapshot->timeRulerFormat) {
+        const int format = *snapshot->timeRulerFormat;
+        const int width = format ? 86 : 50;
+        g.setColour(look::band);
+        g.fillRect(ruler);
+        g.setFont(look::font(look::fontLabel, true));
+        const double first = std::max(0., sourceTicksToSeconds(time.tick(0.)));
+        const double last = sourceTicksToSeconds(std::min(sourceEnd_, time.tick(getWidth())));
+        double step = 1.;
+        while ((last - first) / step > std::max(1, getWidth() / width))
+            step *= 2.;
+        for (double t = std::ceil(first / step) * step; t < last; t += step) {
+            const int x = static_cast<int>(time.drawableX(sourceSecondsToTicks(t)));
+            g.setColour(look::rulerLabel);
+            g.fillRect(x, kRulerHeight - 9, 1, 7);
+            g.setColour(look::textOnBand);
+            g.drawText(juce::String(timeRulerText(t, format)), x + 4, kRulerHeight - 14, width, 13,
+                       juce::Justification::centredLeft);
+        }
+    } else
+        paintRuler(g, ruler, time, meters);
     g.setColour(look::field);
     g.fillRect(scrubArea());
     const auto area = waveArea();
@@ -4133,7 +4156,6 @@ void SampleEditor::paint(juce::Graphics &g) {
         g.fillRect(x - 3.f, static_cast<float>(scrubArea().getBottom() + kMarkerHeight + 1), 7.f, static_cast<float>(kMarkerHeight - 2));
         g.fillRect(x, static_cast<float>(area.getY()), 1.f, static_cast<float>(area.getHeight()));
     }
-    const auto *node = panel.node();
     auto *waveforms = panel.root.arrangement.waveforms;
     if (node && node->audio && node->audio->sourceStartFrames >= 0 && node->audio->sourceLengthFrames > 0 && !markers_.empty()) {
         const auto band = warpMarkerArea();

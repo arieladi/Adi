@@ -37,6 +37,7 @@
 #include "adi/ui/momentary_latch.hpp"
 #include "adi/ui/tap_tempo.hpp"
 #include "adi/ui/tempo_edits.hpp"
+#include "adi/ui/time_ruler.hpp"
 #include "adi/ui/reference_audition.hpp"
 #include "adi/ui/session_state.hpp"
 #include "adi/ui/send_edits.hpp"
@@ -2402,6 +2403,26 @@ void tapTempo() {
     check(!taps.tap(5000 + 600 * 30) && taps.taps() == 1, "a tap at the same moment starts again");
 }
 
+void timeRulerFormat() {
+    using ui::timeRulerText;
+    check(timeRulerText(10., 0) == "0:10" && timeRulerText(60., 0) == "1:00" &&
+              timeRulerText(10.667, 0, true) == "0:10:667", "SC-361: default ruler and status time");
+    constexpr std::array<const char *, 5> status{"00:00:10:16", "00:00:10:17", "00:00:10:20",
+                                                 "00:00:10:20", "00:00:10:20"};
+    for (int format = 1; format <= 5; ++format)
+        check(timeRulerText(10.667, format, true) == status[static_cast<std::size_t>(format - 1)],
+              "SC-361: insert time rounds to a frame in the selected format");
+    check(timeRulerText(60., 4) == "00:01:00:02" && timeRulerText(70., 4) == "00:01:10:02" &&
+              timeRulerText(600., 4, true) == "00:10:00:00", "SC-361: drop-frame minute and tenth minute");
+    constexpr std::array<const char *, 8> nonDrop{"00:00:09:29", "00:00:19:29", "00:00:29:28", "00:00:39:28",
+                                                 "00:00:49:27", "00:00:59:26", "00:01:09:26", "00:01:19:25"};
+    int seconds = 0;
+    for (const auto *label : nonDrop) {
+        seconds += 10;
+        check(timeRulerText(seconds, 5) == label, "SC-361: measured Non-Drop ruler labels");
+    }
+}
+
 void tempoField() {
     section("the control bar's Tempo field: 20 to 999 BPM, at the play location (Live 12 manual 9.1.1)");
     for (const auto &[text, ok, bpm] :
@@ -3098,6 +3119,7 @@ int main() {
     positionsTyped();
     fragmentaryBars();
     tapTempo();
+    timeRulerFormat();
     tempoField();
     meterMarkers();
     midiTrackMixer();

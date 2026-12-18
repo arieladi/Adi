@@ -40366,6 +40366,61 @@ void overriddenEnvelopeDashed(AppCommands &commands, const std::filesystem::path
     document->release();
 }
 
+void timeRulerMenu(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "ruler-settings.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "ruler-format.adi", true, {}, error);
+    check(document != nullptr, "SC-361: new Set for the time ruler");
+    if (!document)
+        return;
+    auto content = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+        commands, document->views(), document->sessionState(), "ruler-format");
+    AdiWindow window(std::move(content), commands, false);
+    window.setSize(1440, 900);
+    auto &root = window.root();
+    root.afterEdit = [&] { document->synchronise(); };
+    root.frame();
+    const auto choice = [&](int selected, bool enabled, int choose) {
+        auto *barMenu = window.menu();
+        if (!barMenu)
+            return false;
+        const auto options = barMenu->getMenuForIndex(barMenu->getMenuBarNames().indexOf("Options"), "Options");
+        for (juce::PopupMenu::MenuItemIterator it(options); it.next();) {
+            const auto &menu = it.getItem();
+            if (menu.text != "Time Ruler Format" || !menu.subMenu)
+                continue;
+            const juce::StringArray names{"Time", "24 fps (Film)", "25 fps (PAL)", "30 fps",
+                                          "29.97 fps (Drop Frame / NTSC-TV)", "29.97 fps (Non-Drop / NTSC)"};
+            int i = 0;
+            for (juce::PopupMenu::MenuItemIterator entry(*menu.subMenu); entry.next(); ++i) {
+                const auto &item = entry.getItem();
+                if (i >= names.size() || item.text != names[i] || item.isEnabled != enabled ||
+                    item.isTicked != (i == selected))
+                    return false;
+                if (i == choose && enabled && item.action)
+                    item.action();
+            }
+            return i == names.size();
+        }
+        return false;
+    };
+    check(choice(0, false, -1), "SC-361: the released schema leaves the six formats in order and disabled");
+    std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() / "docs/format/pending/time-ruler-1.38.sql");
+    document->store().db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+    check(root.setTempoChange(0, "90") && document->synchronise(), "SC-361: 90 BPM for the 10.667 second mark");
+    root.frame();
+    root.arrangement.placeInsertMarker(4 * textproj::kWhole);
+    check(root.selectionText().contains("5.1.1 (Time: 0:10:667)") && choice(0, true, 5),
+          "SC-361: Time for a fresh Set, then choose Non-Drop");
+    root.frame();
+    check(choice(5, true, -1) && root.selectionText().contains("5.1.1 (Time: 00:00:10:20)"),
+          "SC-361: only the elapsed part of the status changes");
+    check(root.command(AppCommands::Undo) && document->synchronise(), "SC-361: Undo the ruler choice");
+    root.frame();
+    check(choice(0, true, -1), "SC-361: Time is ticked again after Undo");
+}
+
 void lockEnvelopes(const std::filesystem::path &parent) {
     const auto dir = parent / "lock-envelopes";
     std::filesystem::create_directories(dir);
@@ -50921,6 +50976,7 @@ int main(int argc, char **argv) {
     trace("automationKeyboardEdits", [&] { automationKeyboardEdits(commands, temp.path()); });
     trace("reenableArrangementEnvelope", [&] { reenableArrangementEnvelope(commands, temp.path()); });
     trace("overriddenEnvelopeDashed", [&] { overriddenEnvelopeDashed(commands, temp.path()); });
+    trace("timeRulerMenu", [&] { timeRulerMenu(temp.path()); });
     trace("lockEnvelopes", [&] { lockEnvelopes(temp.path()); });
     trace("sendKnobs", [&] { sendKnobs(commands, temp.path()); });
     trace("mixerSendOverflow", [&] { mixerSendOverflow(commands, temp.path()); });
