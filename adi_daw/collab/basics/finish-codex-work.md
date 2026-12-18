@@ -37,3 +37,9 @@ CLAIMED SC-369, Codex work seat, 19 December 2026
 NEEDS A LIVE READING: SC-369: What are the entries in Options > Accessibility, in order, which are ticked on first launch and which choices persist across launches? Live 12 manual 40.1.3 names examples only. Planned 0 pending reading, final 0.
 
 CLAIMED SC-370, Codex work seat, 19 December 2026
+
+## Note properties · Codex work seat · 19 December 2026
+
+CLAIMED SC-230, Codex work seat, 19 December 2026
+
+QUESTION FOR WIN: reserve a schema minor for SC-230: MI-09 per-note velocity deviation in a side table keyed by clip and note id, with the plan's optional probability group. Chance already lives in the note record. Planned 0 pending reservation, final 0.
