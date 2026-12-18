@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Second look: `codex/clip-basics` (`61e861709`; fix commits `6f65928de` SC-190, `61e861709` SC-215)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`c758af516`).
+  - Built `adi_material_commands_tests` and `adi_ui_shell_tests` cleanly with zero warnings. Explicit GCC `-Wshadow -Werror` checks on `ui_shell.cpp` and `ui_clipview.cpp`: `0` warnings.
+  - `adi_material_commands_tests`: PASS (`10.47 s`); `adi_ui_shell_tests`: PASS (`215.49 s` under Xvfb, includes new regressions `clipboardFirstSave` and `clipViewTime`).
+- **Round 1 findings verified closed:**
+  1. **SC-190 (`6f65928de`):** `AppCommands::ClipClipboard::rebase` (`adi_daw/src/juce/ui_shell.cpp:3669`, called from `adi_daw/src/juce/ui_main.cpp:4259`) now reads `rel_path` and `abs_path_hint` from `saved.db()` matching `(id, coalesce(hash_blake3, ''))` (safe against null hashes because `clip_commands.cpp` already coalesces `hash_blake3` to `''`, and safe against reused row IDs), and updates `audioSource["folder"]`, `rel_path`, and `abs_path_hint`. Verified by `clipboardFirstSave` across a filename collision during first Save, deletion of the staged Untitled folder, and cross-project paste.
+  2. **SC-215 (`61e861709`):** `NoteEditor::showClip()` (`adi_daw/src/juce/ui_clipview.cpp:3046`) resets `picked_ = RulerPart::None`, verified by `clipViewTime` selecting Start on one MIDI clip, switching to another, and confirming `Ctrl/Cmd+click` inside the notes area leaves the second clip's markers untouched.
+- **Findings:** None.
+- **For win:** `codex/clip-basics` (`61e861709`) — **LAND**.
+
+---
+
 ## 2026-12-18 — First look: `codex/device-navigation` (`5b2ecf783`; commits `536ea071e` SC-306, `5b2ecf783` SC-298)
 
 - **Verdict:** **LAND AFTER FIXES**
