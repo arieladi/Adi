@@ -1,38 +1,71 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/cue_settings.hpp"
 #include "adi/store.hpp"
+#include "adi/track_audio_output.hpp"
+#include <charconv>
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <cmath>
 #include <algorithm>
 namespace adi {
+std::string monitorOutputRef(int first, bool mono) {
+    return (mono ? "ext:mono:" : "ext:stereo:") + std::to_string(first + 1);
+}
 namespace {
-bool validPair(int first) { return first >= 0 && first <= 62 && first % 2 == 0; }
+bool validOutput(int first, bool mono) {
+    return first >= 0 && first <= (mono ? 63 : 62);
+}
+// ADR-0291. Old settings and audit rows used the zero-based left channel.
+bool readOutput(const Payload& data, const char* key, const char* legacy, int& first, bool& mono) {
+    if (data.contains(key) == data.contains(legacy)) return false;
+    if (data.contains(legacy)) {
+        const auto& value = data.at(legacy);
+        if (!value.is_number_integer() || value < 0 || value > 62) return false;
+        first = value.get<int>();
+        if (first % 2 != 0) return false;
+        mono = false;
+    } else {
+        const auto& ref = data.at(key).get_ref<const std::string&>();
+        if (!rows::validOutputRef(ref)) return false;
+        mono = ref.starts_with("ext:mono:");
+        const auto* end = ref.data() + ref.size();
+        int channel = 0;
+        if (std::from_chars(ref.data() + (mono ? 9 : 11), end, channel).ec != std::errc{}) return false;
+        first = channel - 1;
+    }
+    return validOutput(first, mono);
+}
 bool valid(const CueSettings& s) {
-    return validPair(s.firstOutputChannel) && validPair(s.firstMainOutputChannel) && std::isfinite(s.volumeDb) && s.volumeDb>=-150 && s.volumeDb<=6 &&
+    return validOutput(s.firstOutputChannel, s.monoOutput) && validOutput(s.firstMainOutputChannel, s.monoMainOutput) && std::isfinite(s.volumeDb) && s.volumeDb>=-150 && s.volumeDb<=6 &&
         s.referenceTrack>=0 && (!s.referenceOn || s.referenceTrack!=0) &&
         std::is_sorted(s.selectedTracks.begin(),s.selectedTracks.end()) &&
         std::adjacent_find(s.selectedTracks.begin(),s.selectedTracks.end())==s.selectedTracks.end() &&
         std::all_of(s.selectedTracks.begin(),s.selectedTracks.end(),[](std::int64_t id){return id>0;});
 }
-Payload value(const CueSettings& s) {
-    Payload data = {{"cue",s.cueMode},{"sip",s.soloInPlace},{"first",s.firstOutputChannel},{"db",s.volumeDb},{"reference",s.referenceFromRole?0:s.referenceTrack},{"reference_on",s.referenceOn},{"selected",s.selectedTracks}};
-    if (s.firstMainOutputChannel != 0)
-        data["main_first"] = s.firstMainOutputChannel;
+Payload value(const CueSettings& s, bool staged) {
+    Payload data = {{"cue",s.cueMode},{"sip",s.soloInPlace},{"db",s.volumeDb},{"reference",s.referenceFromRole?0:s.referenceTrack},{"reference_on",s.referenceOn},{"selected",s.selectedTracks}};
+    if (staged) {
+        data["output_ref"] = monitorOutputRef(s.firstOutputChannel, s.monoOutput);
+        data["main_output_ref"] = monitorOutputRef(s.firstMainOutputChannel, s.monoMainOutput);
+    } else {
+        data["first"] = s.firstOutputChannel;
+        if (s.firstMainOutputChannel != 0) data["main_first"] = s.firstMainOutputChannel;
+    }
     return data;
 }
 bool update(OpContext& c,const Payload& p,std::string& error,int field) {
     try {
         auto s=readCueSettings(c.store);
+        const bool staged = hasTrackAudioOutputStorage(c.store);
         switch(field) {
             case 0:s.cueMode=p.at("on").get<bool>();break;
             case 1:
             case 6: {
-                const auto first = p.at("first").get<std::int64_t>();
-                if (first < 0 || first > 62 || first % 2 != 0) {
-                    error = "The output must be a stereo pair from 0 through 62";
+                if ((!staged && p.contains("output_ref")) || !readOutput(p, "output_ref", "first",
+                                field == 6 ? s.firstMainOutputChannel : s.firstOutputChannel,
+                                field == 6 ? s.monoMainOutput : s.monoOutput)) {
+                    error = "Choose a mono output or a stereo pair.";
                     return false;
                 }
-                (field == 6 ? s.firstMainOutputChannel : s.firstOutputChannel) = static_cast<int>(first);
                 break;
             }
             case 2:s.volumeDb=p.at("db").get<double>();break;
@@ -62,7 +95,7 @@ bool update(OpContext& c,const Payload& p,std::string& error,int field) {
             if(kind!="audio" && kind!="midi" && kind!="instrument" && kind!="group" && kind!="return"){error="reference must be an audio-carrying non-Main track";return false;}
         }
         SQLite::Statement q(c.db,"INSERT INTO session_state(key,value) VALUES('cue.controls',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value");
-        q.bind(1,value(s).dump());q.exec();return true;
+        q.bind(1,value(s, staged).dump());q.exec();return true;
     }catch(const std::exception& e){error=e.what();return false;}
 }
 }
@@ -80,11 +113,13 @@ CueSettings readCueSettings(const Store& store) {
     if(!q.executeStep())return s;
     try {
         const auto p=Payload::parse(q.getColumn(0).getString());
-        s.cueMode=p.at("cue").get<bool>();s.soloInPlace=p.at("sip").get<bool>();s.firstOutputChannel=p.at("first").get<int>();
-        if (p.contains("main_first")) {
-            const auto first = p.at("main_first").get<std::int64_t>();
-            if (first >= 0 && first <= 62 && first % 2 == 0)
-                s.firstMainOutputChannel = static_cast<int>(first);
+        s.cueMode=p.at("cue").get<bool>();s.soloInPlace=p.at("sip").get<bool>();
+        if (!readOutput(p, "output_ref", "first", s.firstOutputChannel, s.monoOutput)) return defaults;
+        if (p.contains("main_output_ref") || p.contains("main_first")) {
+            if (!readOutput(p, "main_output_ref", "main_first", s.firstMainOutputChannel, s.monoMainOutput)) {
+                s.firstMainOutputChannel = 0;
+                s.monoMainOutput = false;
+            }
         }
         s.volumeDb=p.at("db").get<double>();s.referenceTrack=p.at("reference").get<std::int64_t>();s.referenceOn=p.at("reference_on").get<bool>();
         s.referenceFromRole=s.referenceTrack==0;

@@ -1214,6 +1214,52 @@ void testOpenSafetyHardening() {
 
 }  // namespace
 
+// SC-165: the probe of the row. A project with three of its pages zeroed (what a failing disk or a
+// broken copy leaves) used to open for writing and take an edit. It is refused, named as damaged, and
+// left exactly as it was.
+void testDamagedProjectIsRefused() {
+    section("SC-165: a damaged project is noticed when it opens");
+    Scratch s("damaged");
+    StoreError err = StoreError::Ok;
+    const auto path = s / "damaged.adi";
+    {
+        auto st = Store::create(path, err);
+        check(st != nullptr && st->close(), "create the fixture");
+    }
+    std::int64_t pageSize = 0, pages = 0;
+    {
+        SQLite::Database raw(path.string(), SQLite::OPEN_READWRITE);
+        raw.exec("CREATE TABLE probe_fill(x BLOB)");
+        raw.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000) "
+                 "INSERT INTO probe_fill SELECT zeroblob(1500) FROM n");
+        pageSize = raw.execAndGet("PRAGMA page_size").getInt64();
+        pages = raw.execAndGet("PRAGMA page_count").getInt64();
+    }
+    check(pageSize > 0 && pages > 40, "the fixture has pages of table data to damage");
+    {
+        std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+        const std::vector<char> zeros(static_cast<std::size_t>(pageSize), 0);
+        for (std::int64_t page = pages - 6; page < pages - 3; ++page) {
+            file.seekp(static_cast<std::streamoff>((page - 1) * pageSize));
+            file.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+        }
+        check(static_cast<bool>(file), "three pages of the fixture are zeroed");
+    }
+    const auto readAll = [](const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    const auto before = readAll(path);
+    auto st = Store::open(path, err);
+    check(st == nullptr && err == StoreError::Damaged,
+          "a project with zeroed pages is not opened for writing; the error names it damaged");
+    st.reset();
+    check(readAll(path) == before, "the refused damaged project is left byte for byte as it was");
+    check(std::string(toString(StoreError::Damaged)).find("damaged") != std::string::npos &&
+              std::string(toString(StoreError::Damaged)).find("backup") != std::string::npos,
+          "the message says the file is damaged, that nothing was written and points to its backups");
+}
+
 int main() {
     // Unbuffered, so the last line before a crash survives. On Windows a
     // crashing test binary loses its whole block-buffered stdout, and the
@@ -1238,6 +1284,7 @@ int main() {
     testCreateIsOneTransaction();
     testCloseChecksCheckpointAndJournalMode();
     testOpenSafetyHardening();
+    testDamagedProjectIsRefused();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;

@@ -22,6 +22,12 @@ constexpr auto protectedMetadataBytes =
     "COALESCE((SELECT SUM(length(CAST(name AS BLOB))+40) FROM history_snapshots WHERE auto=0),0)+"
     "COALESCE((SELECT SUM(length(CAST(name AS BLOB))+40) FROM op_branches b WHERE is_current=0 "
     "AND NOT EXISTS(SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.' || b.id)),0)";
+// SC-170: the plug-in states (state_blobs) the song itself does not hold. Only the history holds them
+// (or nothing does), so they count toward its size cap. length(data), not size_bytes: a column after
+// a large blob is read through the blob's overflow pages.
+constexpr auto historyStateBlobBytes =
+    "COALESCE((SELECT SUM(length(data)) FROM state_blobs WHERE hash_blake3 NOT IN "
+    "(SELECT state_hash FROM plugin_state)),0)";
 
 struct UndoRow {
     std::int64_t seq, txn, bytes;
@@ -64,6 +70,27 @@ std::vector<std::byte> bytesOf(const SQLite::Column &column) {
     return bytes;
 }
 
+// SC-170: every state hash of `wanted` that `column` names. A hash is 64 lowercase hex characters,
+// stored as text inside an op's or a stored row's CBOR; every 64-character window of a longer hex run
+// is tried, so a hash next to a hex-looking byte is still found (it can only keep more, never less).
+template <class Wanted>
+void namedHashes(const SQLite::Column &column, const Wanted &wanted, std::set<std::string> &out) {
+    if (wanted.empty() || column.isNull())
+        return;
+    const auto *data = static_cast<const char *>(column.getBlob());
+    const auto size = static_cast<std::size_t>(column.getBytes());
+    std::size_t run = 0;
+    for (std::size_t i = 0; i < size; ++i) {
+        const char c = data[i];
+        run = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ? run + 1 : 0;
+        if (run >= 64) {
+            std::string candidate(data + i - 63, 64);
+            if (wanted.contains(candidate))
+                out.insert(std::move(candidate));
+        }
+    }
+}
+
 struct CheckpointBytes {
     struct Object {
         std::int64_t bytes = 0;
@@ -78,23 +105,33 @@ struct CheckpointBytes {
     std::map<std::string, Manifest> manifests;
     std::map<std::string, Object> rows;
     std::map<std::int64_t, std::set<std::string>> byTransaction;
+    // SC-170: plug-in states only the history holds, and the Undo steps that hold each.
+    std::map<std::string, Object> blobs;
+    std::map<std::int64_t, std::set<std::string>> blobsByTransaction;
 
     // A candidate only releases its edges. A saved point, other restore or
     // another manifest may still require the exact same immutable bytes.
     std::int64_t releaseTransaction(std::int64_t txn) {
-        const auto found = byTransaction.find(txn);
-        if (found == byTransaction.end()) return 0;
         std::int64_t reclaimed = 0;
-        for (const auto &hash : found->second) {
-            auto &manifest = manifests.at(hash);
-            if (--manifest.object.references != 0) continue;
-            reclaimed += manifest.object.bytes;
-            for (const auto &rowHash : manifest.rows) {
-                auto &row = rows.at(rowHash);
-                if (--row.references == 0) reclaimed += row.bytes;
+        if (const auto found = byTransaction.find(txn); found != byTransaction.end()) {
+            for (const auto &hash : found->second) {
+                auto &manifest = manifests.at(hash);
+                if (--manifest.object.references != 0) continue;
+                reclaimed += manifest.object.bytes;
+                for (const auto &rowHash : manifest.rows) {
+                    auto &row = rows.at(rowHash);
+                    if (--row.references == 0) reclaimed += row.bytes;
+                }
             }
+            byTransaction.erase(found);
         }
-        byTransaction.erase(found);
+        if (const auto held = blobsByTransaction.find(txn); held != blobsByTransaction.end()) {
+            for (const auto &hash : held->second) {
+                auto &blob = blobs.at(hash);
+                if (--blob.references == 0) reclaimed += blob.bytes;
+            }
+            blobsByTransaction.erase(held);
+        }
         return reclaimed;
     }
 };
@@ -159,6 +196,51 @@ CheckpointBytes checkpointBytes(SQLite::Database &db, const std::set<std::int64_
         object.bytes = row.getColumn(0).getInt64();
         result.all += object.bytes;
         if (object.protectedState) result.protectedOnly += object.bytes;
+    }
+    // SC-170: a plug-in state only the history holds counts toward the cap. Each Undo step whose ops
+    // name it (as the state loaded or the one it replaced) holds it, and pruning the last of them
+    // releases it; a root or a passing (ephemeral) op that names it keeps it. A stored state (and the
+    // older whole-state checkpoint) keeps its own copy of the pool among its rows, counted with them,
+    // so it does not hold this one. A state no op names is not counted.
+    SQLite::Statement blobs(db, "SELECT hash_blake3,length(data) FROM state_blobs WHERE hash_blake3 NOT IN "
+                                "(SELECT state_hash FROM plugin_state)");
+    while (blobs.executeStep())
+        result.blobs[blobs.getColumn(0).getString()].bytes = blobs.getColumn(1).getInt64();
+    if (result.blobs.empty())
+        return result;
+    std::set<std::string> pinned;
+    SQLite::Statement journal(db, "SELECT txn_id,op_type='history.root' OR tags='ephemeral',payload,inverse,sel_before FROM ops");
+    while (journal.executeStep()) {
+        std::set<std::string> named;
+        for (int column : {2, 3, 4})
+            namedHashes(journal.getColumn(column), result.blobs, named);
+        if (named.empty())
+            continue;
+        if (journal.getColumn(1).getInt() != 0) {
+            pinned.insert(named.begin(), named.end());
+            continue;
+        }
+        const auto txn = journal.getColumn(0).getInt64();
+        for (const auto &hash : named) {
+            auto &object = result.blobs.at(hash);
+            if (result.blobsByTransaction[txn].insert(hash).second) ++object.references;
+            object.protectedState = object.protectedState || protectedTxns.contains(txn);
+        }
+    }
+    for (auto &[hash, object] : result.blobs) {
+        if (pinned.contains(hash)) {
+            ++object.references;
+            object.protectedState = true;
+        }
+        if (object.references == 0) continue;
+        // A state that protected history holds (a step on a kept branch's path, a root, a passing op)
+        // cannot be released by pruning, so it is reported as protected and does not drive the pruning:
+        // counting it there dropped every unprotected step after one Undo and an edit (SC-170 review).
+        if (object.protectedState) {
+            result.protectedOnly += object.bytes;
+            continue;
+        }
+        result.all += object.bytes;
     }
     return result;
 }
@@ -237,12 +319,16 @@ std::string validatedContent(Store &store, const Payload &captured) {
 }
 } // namespace
 bool undoDefinitelyWithinBudget(SQLite::Database &db, const UndoRetentionPolicy &policy) {
-    // Exact edit count and journal bytes, plus every stored object. Counting
-    // unreferenced objects can only send a commit to the full retention scan.
+    // Only the references followed by checkpointBytes can charge stored rows.
+    // A baseline alone must not count the history's plug-in states twice.
     SQLite::Statement totals(db, std::string("SELECT COUNT(DISTINCT txn_id),COALESCE(SUM(") +
         undoRowBytes + "),0)+" + protectedMetadataBytes +
-        "+COALESCE((SELECT SUM(length(data)) FROM history_state_manifests),0)"
-        "+COALESCE((SELECT SUM(length(data)) FROM history_state_rows),0)" +
+        "+CASE WHEN EXISTS(SELECT 1 FROM op_branches WHERE is_current=0 AND head_seq IS NOT NULL)"
+        " OR EXISTS(SELECT 1 FROM history_snapshots WHERE auto=0)"
+        " OR EXISTS(SELECT 1 FROM adi_meta WHERE key GLOB 'history.kept_redo.*' OR key GLOB 'history.pending_redo.*')"
+        " OR EXISTS(SELECT 1 FROM ops WHERE op_type='history.restoreState')"
+        " THEN COALESCE((SELECT SUM(length(data)) FROM history_state_manifests),0)"
+        "+COALESCE((SELECT SUM(length(data)) FROM history_state_rows),0) ELSE 0 END+" + historyStateBlobBytes +
         undoRowsFilter + "COALESCE((SELECT base_seq FROM history_checkpoint WHERE id=1),0)");
     return totals.executeStep() && totals.getColumn(0).getInt64() <= policy.maxTransactions &&
            totals.getColumn(1).getInt64() <= policy.maxBytes;
@@ -278,10 +364,10 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
         result.retention = usage;
         result.transactions = usage.transactions;
         result.bytes = usage.bytes;
-        result.protectedHistory = usage.stepLimit() || usage.byteLimit();
+        result.protectedHistory = usage.stepLimit() || usage.byteLimit() || usage.protectedOverBudget();
     };
     setUsage(budgetUsage(policy, rows, protectedTxns, content));
-    if (!result.protectedHistory) {
+    if (!result.retention.stepLimit() && !result.retention.byteLimit()) {
         result.ok = true;
         return result;
     }
@@ -300,6 +386,7 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
     std::int64_t cut = 0;
     std::vector<std::int64_t> prunedTransactions;
     std::set<std::int64_t> removed;
+    std::set<std::string> releasedBlobs;
     for (std::size_t i = 0;
          i < rows.size() && (result.transactions > lowTransactions || result.bytes > lowBytes);) {
         const auto txn = rows[i].txn;
@@ -314,6 +401,8 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
         if (!protectedTxns.contains(txn)) {
             cut = rows[end - 1].seq;
             prunedTransactions.push_back(txn);
+            if (const auto held = content.blobsByTransaction.find(txn); held != content.blobsByTransaction.end())
+                releasedBlobs.insert(held->second.begin(), held->second.end());
             for (auto j = i; j < end; ++j) removed.insert(rows[j].seq);
             --result.transactions;
             result.bytes -= bytes + content.releaseTransaction(txn);
@@ -502,6 +591,29 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
     db.exec("DELETE FROM agent_requests WHERE NOT EXISTS(SELECT 1 FROM ops WHERE "
             "ops.txn_id=agent_requests.txn_id)");
     pruneCheckpointContent(db, [] {});
+    // SC-170: the plug-in states only the pruned steps held go with them (SPEC 7.2 allows it during
+    // compaction). One still named by the song or by a retained op stays. A stored state and the older
+    // whole-state checkpoint keep their own copy of the pool among their rows, and restoring one puts
+    // its states back, so they need not hold these. A file of a newer format minor is left alone: its
+    // newer tables may name one.
+    if (!releasedBlobs.empty() && store.schemaMinor() <= kSchemaMinor) {
+        std::set<std::string> kept;
+        SQLite::Statement song(db, "SELECT state_hash FROM plugin_state");
+        while (song.executeStep())
+            kept.insert(song.getColumn(0).getString());
+        SQLite::Statement named(db, "SELECT payload FROM ops UNION ALL SELECT inverse FROM ops UNION ALL "
+                                    "SELECT sel_before FROM ops");
+        while (named.executeStep())
+            namedHashes(named.getColumn(0), releasedBlobs, kept);
+        SQLite::Statement collect(db, "DELETE FROM state_blobs WHERE hash_blake3=?");
+        for (const auto &hash : releasedBlobs) {
+            if (kept.contains(hash))
+                continue;
+            collect.reset();
+            collect.bind(1, hash);
+            (void)collect.exec();
+        }
+    }
     const auto current = rootForPoint(db, OpJournal(store).headSeq());
     result.baseSeq = current;
     setUsage(undoRetentionStatus(db, current));

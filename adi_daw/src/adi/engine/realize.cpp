@@ -102,10 +102,10 @@ NodeId RealizedGraph::inputFor(std::int64_t trackId) const noexcept {
 void RealizedGraph::mixExternalOutputs(const AudioIo& io) const noexcept {
     const auto* outputs = physicalOutputs_.data();
     for (std::size_t i = 0; i < physicalOutputs_.size(); ++i) {
-        const auto [node, first] = outputs[i];
-        if ((io.outputChannels.trackStereoPairs & (std::uint64_t{1} << first)) == 0) continue;
-        const int packed = io.packedOutputPair(first);
-        if (packed >= 0) graph_.addOutputPair(node, packed, io);
+        const auto [node, first, mono] = outputs[i];
+        if (!mono && !io.outputChannels.pairConfigured(first)) continue;
+        const int packed = mono ? io.outputChannels.packedMono(first) : io.packedOutputPair(first);
+        if (packed >= 0) graph_.addHardwareOutput(node, packed, mono, io);
     }
 }
 
@@ -472,11 +472,11 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
             return sink;
         };
         for (const auto& track : plan.nodes) {
-            if (track.externalPair < 0 || track.externalPair >= OutputChannelMap::maximumChannels - 1 ||
+            if (track.externalFirst < 0 ||
                 track.trackId == mainTrack || !r->has(track.trackId)) continue;
             if (clock == kInvalidNode) clock = junction();
             const auto sink = aligned(track.trackId, r->outputFor(track.trackId));
-            r->physicalOutputs_.emplace_back(sink, track.externalPair);
+            r->physicalOutputs_.push_back({sink, track.externalFirst, track.externalMono});
         }
         if (clock != kInvalidNode) mainOutput = aligned(mainTrack, mainOutput);
     }
