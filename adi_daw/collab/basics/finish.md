@@ -815,6 +815,10 @@ SC-164: already on main, test `projectFileDrop`. Planned 0, final 0.
 
 CLAIMED SC-166, windows, 2026-12-18
 
+SC-166 · `outsideProjectEdits` · planned about 75 source and 70 test lines, final +71/−5 source and +70 tests. `e0c3777c0` on `codex/project-refresh`. All 1,514 document checks passed.
+
+CLAIMED SC-140, windows, 2026-12-18
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
