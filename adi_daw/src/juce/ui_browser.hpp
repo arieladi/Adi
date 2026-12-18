@@ -168,7 +168,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     // the rescan it asks for comes in (its folder until then). Outside every Place, the file is shown as an
     // unindexed source is, under Current Project. Its folder on the computer is the row's own right-click.
     void revealExported(std::filesystem::path);
-    bool saveClipAt(juce::Point<int>, std::int64_t track, std::int64_t clip);
+    bool saveLibraryItemAt(juce::Point<int>, std::int64_t track, std::optional<std::int64_t> clip = std::nullopt);
     bool dropLibraryFile(const juce::StringArray &, std::int64_t track, std::int64_t tick);
     void pollLibraryTransfer();
     std::function<void()> requestAddFolder;

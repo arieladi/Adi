@@ -355,6 +355,35 @@ void audioInputFollowsReceiverLifecycle() {
           "Redo clears the restored source references without changing the copied group");
 }
 
+void libraryTrackSave(Store &source, const std::filesystem::path &target) {
+    std::filesystem::create_directory(target.parent_path());
+    const auto before = digestProject(source).text;
+    auto item = library::capture(source, 1, std::nullopt);
+    const auto saved = library::save(item, target);
+    check(saved.ok && before == digestProject(source).text, "SC-144: save the entire track from a snapshot: " + saved.error);
+    if (!saved.ok)
+        return;
+    StoreError error{};
+    auto project = Store::open(target, error, true);
+    if (!project)
+        throw std::runtime_error(toString(error));
+    auto &db = project->db();
+    check(db.execAndGet("SELECT count(*) FROM clips").getInt() == 2 &&
+              db.execAndGet("SELECT min(pos_ticks) FROM clips").getInt() == 400 &&
+              db.execAndGet("SELECT max(pos_ticks) FROM clips").getInt() == 640 &&
+              db.execAndGet("SELECT count(DISTINCT media_id) FROM audio_clips").getInt() == 1,
+          "SC-144: both audio clips retain their offsets and share one sample");
+    check(db.execAndGet("SELECT count(*) FROM devices d JOIN plugin_state p ON p.device_id=d.id "
+                        "JOIN state_blobs b ON b.hash_blake3=p.state_hash JOIN automation_lanes l ON "
+                        "l.owner_kind='device' AND l.owner_id=d.id JOIN automation_data a ON a.lane_id=l.id "
+                        "JOIN clips c ON c.id=a.clip_id WHERE c.name='Verse' AND b.data=X'010203'").getInt() == 1,
+          "SC-144: the device, its state and its clip envelope remain connected");
+    const auto id = db.execAndGet("SELECT media_id FROM audio_clips").getInt64();
+    std::string problem;
+    const auto sound = media::resolveMedia(media::projectFolder(*project), media::mediaRow(db, id), problem);
+    check(!sound.empty() && sound.parent_path().parent_path() == target.parent_path(),
+          "SC-144: the saved track has its own audio: " + problem);
+}
 void libraryClipTransfer() {
     test::TempDirectory folder("track_delete", "library-clip");
     StoreError error{};
@@ -445,6 +474,7 @@ void libraryClipTransfer() {
     const auto redone = History(*into).redo();
     check(redone.ok && digestProject(*into).text == after, "SC-143: Redo restores the exact import: " + redone.error);
     check(digestProject(*from).text == source, "SC-143: the source song remains untouched");
+    libraryTrackSave(*from, folder.path() / "Tracks" / "Voice.adi");
     const auto destination = folder.path() / "Clips" / "Verse.clip.adi";
     std::filesystem::create_directory(destination.parent_path());
     const auto saved = library::save(item, destination);

@@ -6481,6 +6481,65 @@ void browserSidebarScroll(AppCommands &commands, const std::filesystem::path &di
               viewport.contains(browser.sidebarRowBounds(browser.selected())),
           "SC-124: removing folders clamps the sidebar to its shorter extent");
 }
+void browserTrackSave(AdiRootComponent &root, ProjectDocument &document, const std::filesystem::path &folder, int place) {
+    auto &browser = root.browser;
+    auto &headers = root.arrangement.headers;
+    auto &store = document.store();
+    constexpr std::int64_t beat = textproj::kPPQ;
+    check(root.submitEdit("track.rename", {{"id", 2}, {"name", "Keys"}}, "Rename Track") &&
+              root.submitEdit("clip.create", {{"id", 51}, {"track", 2}, {"kind", "midi"}, {"pos", 6 * beat},
+                                               {"length", 2 * beat}, {"name", "Outro"}}, "Add MIDI Clip"),
+          "SC-144: two separated clips on a named track");
+    root.frame();
+    const auto head = OpJournal(store).headSeq();
+    const auto drag = [&]() -> juce::TextEditor * {
+        const auto from = juce::Point<float>{60.f, static_cast<float>(laneTop(root, 2) + 16)};
+        const auto to = headers.getLocalPoint(&browser, browser.sidebarRowBounds(place).getCentre().toFloat());
+        const auto left = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+        headers.mouseDown(pressAt(headers, from, left));
+        headers.mouseDrag(dragAt(headers, from, to, left));
+        headers.mouseUp(dragAt(headers, from, to));
+        for (auto *child : browser.getChildren())
+            if (auto *box = dynamic_cast<juce::TextEditor *>(child); box && box != &browser.search && box->isVisible())
+                return box;
+        return nullptr;
+    };
+    int rescans = 0;
+    browser.requestLibraryRescan = [&] { ++rescans; };
+    auto *name = drag();
+    check(name && name->getText() == "Keys" && OpJournal(store).headSeq() == head,
+          "SC-144: dropping a track header on a Place proposes the track name instead of reordering the song");
+    if (!name)
+        return;
+    name->onEscapeKey();
+    check(!name->isVisible() && !std::filesystem::exists(folder / "Keys.adi") && rescans == 0,
+          "SC-144: escape cancels a track save");
+    name = drag();
+    if (!name)
+        return check(false, "SC-144: a second drag can save the track");
+    name->setText("Final keys.clip");
+    name->onReturnKey();
+    check(name->isVisible() && rescans == 0, "SC-144: a whole track cannot accidentally take the library clip ending");
+    name->setText("Final keys");
+    name->onReturnKey();
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (!rescans && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        root.frame();
+    }
+    const auto file = folder / "Final keys.adi";
+    check(rescans == 1 && std::filesystem::is_regular_file(file) && OpJournal(store).headSeq() == head,
+          "SC-144: Enter creates a separate native project and rescans the Browser without editing the source");
+    StoreError problem{};
+    auto copy = Store::open(file, problem, true);
+    check(copy && copy->db().execAndGet("SELECT count(*) FROM tracks WHERE kind<>'master'").getInt() == 1 &&
+              copy->db().execAndGet("SELECT count(*) FROM clips c JOIN tracks t ON t.id=c.track_id "
+                                    "WHERE t.name='Keys' AND c.kind='midi'").getInt() == 2 &&
+              copy->db().execAndGet("SELECT max(pos_ticks) FROM clips").getInt64() == 6 * beat &&
+              copy->db().execAndGet("SELECT count(*) FROM event_streams WHERE stream_kind='notes'").getInt() == 1,
+          "SC-144: the track project preserves both clips, the second clip's position and the first clip's notes");
+    browser.requestLibraryRescan = {};
+}
 void browserClipDrop(const std::filesystem::path &dir) {
     settings::AppSettings settings(appdata::App::Daw, dir / "browser-clip.json");
     AppCommands commands(settings);
@@ -6569,6 +6628,8 @@ void browserClipDrop(const std::filesystem::path &dir) {
           "SC-143: drop the saved MIDI clip back onto an occupied lane with its notes");
     check(document->ops().undo().ok && OpJournal(document->store()).headSeq() == before,
           "SC-143: one Undo removes the imported clip");
+    document->synchronise();
+    browserTrackSave(root, *document, clips, place);
     owner.reset();
     document->release();
 }

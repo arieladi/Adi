@@ -219,7 +219,6 @@ BrowserPanel::BrowserPanel(AdiRootComponent &root) : root_(root) {
     search.setColour(juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
     search.setColour(juce::TextEditor::focusedOutlineColourId, juce::Colours::transparentBlack);
     addAndMakeVisible(search);
-    libraryName_.setTitle("Save Clip");
     libraryName_.setFont(look::font(look::fontHeading));
     libraryName_.onReturnKey = [this] { confirmLibrarySave(); };
     libraryName_.onEscapeKey = libraryName_.onFocusLost = [this] {
@@ -631,14 +630,16 @@ bool BrowserPanel::selectExported(const std::filesystem::path &file) {
     list.scrollToEnsureRowIsOnscreen(static_cast<int>(found - rows_.begin()));
     return true;
 }
-// SC-143. Only owned data crosses to the worker. The open song is read
+// SC-143, SC-144. Only owned data crosses to the worker. The open song is read
 // and the prepared import committed on its owner thread.
 struct BrowserPanel::LibraryJob {
     std::filesystem::path path;
-    std::int64_t track = 0, clip = 0, tick = 0;
+    std::int64_t track = 0, tick = 0;
+    std::optional<std::int64_t> clip;
     std::future<std::optional<library::Item>> work;
 };
-bool BrowserPanel::saveClipAt(juce::Point<int> point, std::int64_t track, std::int64_t clip) {
+bool BrowserPanel::saveLibraryItemAt(juce::Point<int> point, std::int64_t track,
+                                     std::optional<std::int64_t> clip) {
     if (!isVisible() || !getLocalBounds().contains(point))
         return false;
     if (hotSwap_ || libraryJob_)
@@ -679,12 +680,15 @@ bool BrowserPanel::saveClipAt(juce::Point<int> point, std::int64_t track, std::i
             }
         }
         if (destination.empty()) {
-            root_.say("Drop the clip on Current Project or a folder in Places.");
+            root_.say(clip ? "Drop the clip on Current Project or a folder in Places."
+                           : "Drop the track on Current Project or a folder in Places.");
             return true;
         }
-        SQLite::Statement read(root_.editStore().db(), "SELECT name FROM clips WHERE id=? AND track_id=?");
-        read.bind(1, clip);
-        read.bind(2, track);
+        SQLite::Statement read(root_.editStore().db(), clip ? "SELECT name FROM clips WHERE track_id=? AND id=?"
+                                                          : "SELECT name FROM tracks WHERE id=?");
+        read.bind(1, track);
+        if (clip)
+            read.bind(2, *clip);
         if (!read.executeStep())
             return true;
         auto title = juce::File::createLegalFileName(juce::String::fromUTF8(read.getColumn(0).getString().c_str()));
@@ -693,7 +697,8 @@ bool BrowserPanel::saveClipAt(juce::Point<int> point, std::int64_t track, std::i
         job->clip = clip;
         job->path = std::move(destination);
         libraryJob_ = std::move(job);
-        libraryName_.setText(title.isEmpty() ? "Clip" : title, false);
+        libraryName_.setTitle(clip ? "Save Clip" : "Save Track");
+        libraryName_.setText(title.isEmpty() ? (clip ? "Clip" : "Track") : title, false);
         const auto row = contentArea_.withHeight(kRowHeight);
         libraryName_.setBounds(row.withY(std::clamp(point.y - kRowHeight / 2, row.getY(),
                                                     std::max(row.getY(), contentArea_.getBottom() - kRowHeight))));
@@ -712,13 +717,17 @@ void BrowserPanel::confirmLibrarySave() {
         return;
     const auto title = libraryName_.getText().trim();
     if (title.isEmpty() || title == "." || title == ".." || title != juce::File::createLegalFileName(title)) {
-        root_.say("Choose a valid clip name.");
+        root_.say(libraryJob_->clip ? "Choose a valid clip name." : "Choose a valid track name.");
+        return;
+    }
+    if (!libraryJob_->clip && title.endsWithIgnoreCase(".clip")) {
+        root_.say("The .clip ending is reserved for library clips. Choose a different track name.");
         return;
     }
     libraryName_.setVisible(false);
     try {
         auto &job = *libraryJob_;
-        job.path /= media::pathFromUtf8(title.toStdString() + ".clip.adi");
+        job.path /= media::pathFromUtf8(title.toStdString() + (job.clip ? ".clip.adi" : ".adi"));
         auto item = library::capture(root_.editStore(), job.track, job.clip);
         job.work = std::async(std::launch::async, [item = std::move(item), path = job.path]() -> std::optional<library::Item> {
             const auto result = library::save(item, path);
