@@ -914,3 +914,11 @@ NEEDS A LIVE READING: SC-235: R60. In the MIDI Note Editor with a note selected,
 CLAIMED SC-242, inspector, 2026-12-18
 
 QUESTION FOR WIN: reserve a schema minor for SC-242: per MIDI track, the chosen controller layout and its custom mapping (Live 12 §15.3.2, ADR-0178 d5). What fields should a Custom Controller Layout retain? The manual names the dialog and says it is saved with the Set but does not give the controls or ranges.
+
+## Clip review fixes · Codex Pro DAW builder · 18 December 2026
+
+SC-190 · `clipboardFirstSave` · `6f65928de` · planned about 10 implementation lines plus a regression, final +86 / −5 including 66 test lines. The held audio follows first Save even when a collision renames it. The test closes the source and pastes into another project after the original file is gone.
+
+SC-215 · `clipViewTime` · `61e861709` · planned one implementation line plus a regression, final +24 / −0 including 23 test lines. Changing clips clears the Note Editor ruler selection before the next Ctrl/Cmd-click.
+
+For win: `codex/clip-basics` at `61e861709` is ready on main through #940 (`888e214cc`). Both regressions failed before the fixes and passed after. MSVC /W4 /WX, 15 affected suites, 27 GUI suites, four Export checks and the native smoke passed. The separately rebuilt full shell suite ran 10,347 checks with zero failures.
