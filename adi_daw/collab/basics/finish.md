@@ -760,3 +760,9 @@ For win: `codex/ext-out-mono` at `93e152eec` includes that mixer merge. All 18 s
 For win: SC-190 · `codex/clip-basics` · `afda708c4` · `clipClipboard`, `pasteBetweenProjects`, `pasteDeviceEnvelope` — a single clip crosses projects with its notes or imported audio and matching envelopes. One Undo covers the import and clip. Missing controls and a different source tuning get one status line. Range and time copies stay within their project.
 
 For win: SC-215 · `codex/clip-basics` ready for review at `aec86b38a` · `clipViewTime` — with the brace or a marker selected, Ctrl/Cmd-click sets Start and adding Shift sets End in the MIDI Note Editor. Main already covers warped edge stretching and Shift+Alt time selection in `trimClipStart`, audio marker clicks in `sampleEditorMouse` and splitting in `clipViewClipTime`. All 10 suites passed, including 10,065 shell checks. MSVC /W4 /WX and the explicit shadowing checks passed. GCC 15 and Clang 21 passed syntax checks with warnings as errors on all seven changed clip translation units.
+
+## Arrangement grid · Codex work seat · 18 December 2026
+
+CLAIMED SC-577, Codex work seat, 18 December 2026
+
+CLAIMED SC-578, Codex work seat, 18 December 2026
