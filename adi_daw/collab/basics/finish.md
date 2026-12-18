@@ -797,3 +797,9 @@ SC-602: already on main, test `browserFavorites`. Planned 0, final 0.
 SC-164: already on main, test `projectFileDrop`. Planned 0, final 0.
 
 CLAIMED SC-166, windows, 2026-12-18
+
+## Window basics · Codex work seat · 18 December 2026
+
+CLAIMED SC-664, Codex work seat, 18 December 2026
+
+SC-670: already on main, test `testMidiClockSyncDelay`. Planned 0, final 0.
