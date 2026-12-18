@@ -2143,6 +2143,31 @@ bool droppedDirectory(const juce::String &file) {
     return juce::File::isAbsolutePath(file) && juce::File(file).isDirectory();
 }
 } // namespace
+// Only accept a device over one of the User Library's two default folders.
+// A similarly named folder in an added Place is not a preset destination.
+std::optional<bool> BrowserPanel::sampleDropFolder(const SourceDetails &details) const {
+    if (!root_.devices.saveSampleDropDefault || !root_.devices.isMovingDevice(details) || selected_ < 0)
+        return {};
+    const auto &place = sidebar_[static_cast<std::size_t>(selected_)];
+    if (place.glyph != User || place.missing || place.place.empty()) return {};
+    const auto &places = listing().places;
+    const auto volume = std::ranges::find(places, place.place, &LibraryPlace::volumeId);
+    if (volume == places.end() || !volume->userLibrary) return {};
+    const auto pos = list.getLocalPoint(this, details.localPosition);
+    const auto row = list.getRowContainingPosition(pos.x, pos.y);
+    if (row < 0 || static_cast<std::size_t>(row) >= rows_.size()) return {};
+    const auto *folder = rows_[static_cast<std::size_t>(row)].folder;
+    if (!folder || folder->path.parent_path() != std::filesystem::path("Defaults") / "Dropping Samples") return {};
+    if (folder->name == "On Device View") return false;
+    if (folder->name == "On Drum Rack") return true;
+    return {};
+}
+bool BrowserPanel::isInterestedInDragSource(const SourceDetails &details) {
+    return sampleDropFolder(details).has_value();
+}
+void BrowserPanel::itemDropped(const SourceDetails &details) {
+    if (const auto drumRack = sampleDropFolder(details)) root_.devices.saveSampleDrop(details, *drumRack);
+}
 bool BrowserPanel::isInterestedInFileDrag(const juce::StringArray &files) {
     return addFolders && std::ranges::any_of(files, droppedDirectory);
 }

@@ -101,7 +101,9 @@ inline bool provisionDefaultUserLibrary(const std::filesystem::path& root, std::
         return false;
     }
     std::vector<fs::path> created;
-    for (const auto* name : {"Clips", "Defaults", "Grooves", "Presets", "Samples"}) {
+    for (const auto* name : {"Clips", "Defaults", "Defaults/Dropping Samples",
+                             "Defaults/Dropping Samples/On Device View", "Defaults/Dropping Samples/On Drum Rack",
+                             "Grooves", "Presets", "Samples"}) {
         const auto folder = root / name;
         if (fs::create_directory(folder, status))
             created.push_back(folder);

@@ -1886,6 +1886,21 @@ void dropSampleInstrument(const std::filesystem::path &dir) {
               mediaCount() == beforeMedia && OpJournal(document->store()).headSeq() == head,
           "SC-283: a late state refusal rolls back instrument replacement and media import");
     db.exec("DROP TRIGGER reject_sample_state");
+    const auto library = dir / "drop-library";
+    document->devicePresetLibrary = [library] { return library; };
+    const auto visible = document->parameterFeed().current();
+    const auto emptyInstrument = std::find_if(visible->begin(), visible->end(),
+                                              [&](const auto &row) { return row.id == original; });
+    check(emptyInstrument != visible->end() && document->saveSampleDropDefault(*emptyInstrument, true) &&
+              preset::readSampleDrop(library, true).has_value() && !preset::readSampleDrop(library, false),
+          "SC-281: save the empty instrument for pads without changing Device View");
+    const auto folder = library / "Defaults" / "Dropping Samples" / "On Device View";
+    std::filesystem::create_directories(folder);
+    preset::Preset drop;
+    drop.name = drop.deviceName = "OneShot";
+    drop.device = {"internal", "org.adidaw.builtin.oneshot", {}};
+    drop.parameters["18"] = .625;
+    std::filesystem::copy_file(preset::write(library, drop), folder / "OneShot.adipreset");
     const bool loaded = document->loadSampleInstrument(midiTrack, file, 7);
     const auto instrument = deviceOnTrack();
     const auto hasSample = [&] {
@@ -1898,6 +1913,9 @@ void dropSampleInstrument(const std::filesystem::path &dir) {
           "SC-283: dropping one sample creates a filled OneShot on the MIDI track");
     if (!loaded)
         return;
+    const auto *dropped = document->session().instanceFor(instrument);
+    check(dropped && dropped->getParam("18").normalized == .625 && hasSample(),
+          "SC-281: a Device View drop uses the saved instrument settings and the newly dropped sound");
     check(play() > .05f, "SC-283: the MIDI clip's note plays the dropped sample through the live document");
     const auto step = document->ops().nextUndo();
     check(step && step->label == "Load Sample Instrument" && document->ops().undo().ok && document->synchronise() &&
@@ -1905,6 +1923,9 @@ void dropSampleInstrument(const std::filesystem::path &dir) {
           "SC-283: one Undo restores the previous instrument and removes the sample import");
     check(document->ops().redo().ok && document->synchronise() && deviceOnTrack() == instrument && hasSample() && play() > .05f,
           "SC-283: Redo restores the same loaded instrument and its sound");
+    const auto *restored = document->session().instanceFor(instrument);
+    check(restored && restored->getParam("18").normalized == .625,
+          "SC-281: one Redo restores the sample and the settings from the drop");
     document->release();
 }
 
@@ -3002,6 +3023,62 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
                                            "AND key='parameter_version'").getInt() == (legacy ? 0 : 1),
               "SC-607: templates reuse the reference order and marker for later Utilities");
     }
+}
+
+void trackDefaults(const std::filesystem::path &dir) {
+    constexpr auto utility = "org.adidaw.builtin.utility";
+    if (const auto *info = findBuiltin(utility); !info || !info->available) return;
+    const auto library = dir / "track-library";
+    const auto folder = dir / "track-default-target";
+    std::filesystem::create_directories(folder);
+    std::string why;
+    auto source = ui::ProjectDocument::open(dir / "track-default-source.adi", true, device::withBuiltinDevices(), why);
+    auto target = ui::ProjectDocument::open(folder / "song.adi", true, device::withBuiltinDevices(), why);
+    if (!source || !target) { check(false, "SC-281: open track default projects"); return; }
+    source->devicePresetLibrary = target->devicePresetLibrary = [library] { return library; };
+    check(source->insertBuiltin(utility, 4, {}) && source->insertBuiltin(utility, 4, {}),
+          "SC-281: two devices sharing one identity on the source track");
+    const auto panels = source->parameterFeed().current();
+    if (panels->size() < 2) { check(false, "SC-281: both devices available"); return; }
+    const auto first = panels->front().id;
+    auto *runtime = source->session().instanceFor(first);
+    using engine::ParamEventKind;
+    check(runtime && source->parameterGesture(first, "11", ParamEventKind::Begin, runtime->getParam("11").normalized) &&
+              source->parameterGesture(first, "11", ParamEventKind::Value, .8125) &&
+              source->parameterGesture(first, "11", ParamEventKind::End, .8125),
+          "SC-281: change only the first device");
+    source->tick(0);
+    const auto before = OpJournal(source->store()).headSeq();
+    const bool saved = source->saveTrackDefault(4);
+    check(saved && OpJournal(source->store()).headSeq() == before,
+          ("SC-281: saving the track leaves the source untouched: " + source->error()).c_str());
+    if (!saved) return;
+    auto &db = target->store().db();
+    const auto insert = [&](std::int64_t id) {
+        auto edit = ui::insertTrack(target->view().current()->tracks, 4, false, nullptr, id);
+        const auto result = target->submitNewTrack(std::move(edit.ops));
+        if (!result && id != 42) std::printf("SC-281: %s\n", result.error.c_str());
+        return result.ok && target->synchronise();
+    };
+    const auto count = [&] { return db.execAndGet("SELECT count(*) FROM devices").getInt(); };
+    const auto hasSetting = [&] {
+        const auto id = db.execAndGet("SELECT coalesce(min(id),0) FROM devices").getInt64();
+        const auto *instance = target->session().instanceFor(id);
+        return instance && std::abs(instance->getParam("11").normalized - .8125) < 1e-7;
+    };
+    check(insert(40) && count() == 2 && hasSetting(), "SC-281: a new audio track gets the saved chain and settings");
+    check(target->ops().undo().ok && target->synchronise() && !target->view().current()->findTrack(40) && count() == 0,
+          "SC-281: one Undo removes the track and both devices");
+    preset::writeTrackDefault(folder, false, {});
+    check(target->ops().redo().ok && target->synchronise() && count() == 2 && hasSetting(),
+          "SC-281: Redo uses the captured chain even after defaults change");
+    check(insert(41) && count() == 2, "SC-281: an empty song default overrides the User Library");
+    preset::Preset unavailable;
+    unavailable.name = unavailable.deviceName = "Unavailable";
+    unavailable.device = {"clap", "org.adi.test.absent", {}};
+    preset::writeTrackDefault(folder, false, {{unavailable, true}});
+    check(!insert(42) && !target->view().current()->findTrack(42) && count() == 2,
+          "SC-281: a failed default leaves no partial track");
 }
 
 void deviceDefaultPresets(const std::filesystem::path &dir) {
@@ -11239,6 +11316,7 @@ int main(int argc, char **argv) {
     builtinDeviceControls(temp.path());
     builtinEqPairedGesture(temp.path());
     builtinEqNameOnReopen(temp.path());
+    trackDefaults(temp.path());
     deviceDefaultPresets(temp.path());
     songFolderDevicePresets(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");

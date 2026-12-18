@@ -2679,6 +2679,9 @@ class AdiApplication final : public juce::JUCEApplication,
         if (appControl_) appControl_->attach(document_.get());
         projectPlugins_ = std::move(plugins);
         document_->devicePresetLibrary = [this] { return userLibraryPath(); };
+        document_->resolvePresetPlugin = [this](const preset::Identity &identity, bool midi) {
+            return installedPresetDevice(identity, midi);
+        };
         // SC-447. AudioDeviceManager::getXRunCount adds two causes: the driver's own under- and overruns
         // (the device's count, -1 where the driver cannot count) and the callbacks that overran their time
         // (the computer fell behind). Each is reported as what it is.
@@ -3007,6 +3010,17 @@ class AdiApplication final : public juce::JUCEApplication,
         root->retainedDeviceId = [this] { return document_->retainedDeviceId(); };
         root->devices.savePreset = [this](const DevicePanelData &target) { promptDevicePreset(target); };
         root->devices.saveDefaultPreset = [this](const DevicePanelData &target) { saveDefaultPreset(target); };
+        root->submitNewTrack = [this](std::vector<OpRequest> requests) {
+            return document_->submitNewTrack(std::move(requests));
+        };
+        root->saveTrackDefault = [this](std::int64_t track) {
+            const bool saved = document_->saveTrackDefault(track);
+            root_->say(saved ? "Saved the default track." : document_->error());
+        };
+        root->devices.saveSampleDropDefault = [this](const DevicePanelData &target, bool drumRack) {
+            const bool saved = document_->saveSampleDropDefault(target, drumRack);
+            root_->say(saved ? "Saved the sample drop default." : document_->error());
+        };
         root->devices.hotSwap = [this](const DevicePanelData &target, std::optional<std::int32_t> slot) {
             beginHotSwap(target, slot);
         };

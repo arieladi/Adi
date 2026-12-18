@@ -5178,6 +5178,14 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                       (menuItem("Delete Track") || menuItem("Delete")) && menuItem("Group Tracks") &&
                       colour && colour->customComponent && !menuItem("Auto Gain Stage: gated RMS, -18 dBFS"),
                   "a channel-name popup selects that track, clears the old edit target and offers its track menu");
+            std::int64_t defaultTrack = 0;
+            root.saveTrackDefault = [&](std::int64_t track) { defaultTrack = track; };
+            two->mouseDown(pressAt(*two, {20.f, 8.f}, right));
+            const auto saveMidi = menuItem("Save as Default MIDI Track");
+            if (saveMidi && saveMidi->isEnabled && saveMidi->action) saveMidi->action();
+            root.saveTrackDefault = {};
+            check(defaultTrack == 2 && !menuItem("Save as Default Audio Track"),
+                  "SC-281: the MIDI track header can save the default MIDI chain");
             four->mouseDown(pressAt(*four, {20.f, 8.f}, juce::ModifierKeys::commandModifier));
             four->mouseDown(pressAt(*four, {20.f, 8.f}, right));
             const auto rename = menuItem("Rename");
@@ -11382,6 +11390,8 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
         check(provisionDefaultUserLibrary(library, why) &&
                   std::filesystem::is_directory(library / "Clips") &&
                   std::filesystem::is_directory(library / "Defaults") &&
+                  std::filesystem::is_directory(library / "Defaults/Dropping Samples/On Device View") &&
+                  std::filesystem::is_directory(library / "Defaults/Dropping Samples/On Drum Rack") &&
                   std::filesystem::is_directory(library / "Grooves") &&
                   std::filesystem::is_directory(library / "Presets") &&
                   std::filesystem::is_directory(library / "Samples"),
@@ -30736,6 +30746,32 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
         refresh();
         return undone && chain() == order;
     };
+    {
+        auto &browser = root.browser;
+        LibraryListing defaults;
+        defaults.places.push_back({"User Library", dir / "Drop Library", "user-defaults", true, {},
+                                   {"Defaults/Dropping Samples/On Device View", "Defaults/Dropping Samples/On Drum Rack"}});
+        browser.setListing(std::move(defaults));
+        for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
+            if (browser.sidebar()[i].place == "user-defaults") browser.choose(static_cast<int>(i));
+        const auto findFolder = [&](std::string_view name) {
+            const auto &rows = browser.rows();
+            const auto found = std::find_if(rows.begin(), rows.end(), [&](const auto &row) {
+                return row.folder && row.folder->name == name;
+            });
+            return found == rows.end() ? -1 : static_cast<int>(found - rows.begin());
+        };
+        const bool opened = browser.load(findFolder("Defaults")) && browser.load(findFolder("Dropping Samples"));
+        std::int64_t saved = 0;
+        root.devices.saveSampleDropDefault = [&](const DevicePanelData &target, bool pad) {
+            if (!pad) saved = target.id;
+        };
+        const auto row = findFolder("On Device View");
+        const auto point = browser.getLocalPoint(&browser.list, browser.list.getRowPosition(row, true).getCentre());
+        check(opened && row >= 0 && move(browser, point) && saved == duplicateId && chain() == order,
+              "SC-281: a title drag to On Device View sends the captured device without moving it");
+        root.devices.saveSampleDropDefault = {};
+    }
     check(move(root.devices, {0, root.devices.getHeight() / 2}) &&
               chain() == std::vector<std::int64_t>{duplicateId, 3} && undoMove(),
           "dropping a plug-in before another device reorders their IDs in one undo step");

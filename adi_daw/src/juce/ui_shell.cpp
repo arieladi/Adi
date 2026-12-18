@@ -4840,7 +4840,7 @@ bool AdiRootComponent::insertTrack(bool midi, std::optional<std::int64_t> after)
     // Its own colour in the same step (ADR-0211 d2): the others keep theirs.
     colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     edit.ops.front().selBefore = session_.advisory();
-    const auto result = submitter_.submit(std::move(edit.ops));
+    const auto result = submitNewTrack ? submitNewTrack(std::move(edit.ops)) : submitter_.submit(std::move(edit.ops));
     if (!result)
         return fail(result.error);
     arrangement.followPaused = true;

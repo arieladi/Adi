@@ -17,7 +17,6 @@
 #include <stdexcept>
 namespace adi {
 namespace {
-constexpr std::string_view sampleInstrumentUid = "org.adidaw.builtin.oneshot";
 constexpr std::int32_t sampleInstrumentSlot = 1;
 constexpr std::string_view colorCabUid = "org.adidaw.builtin.color-cab";
 constexpr std::string_view sampleStateHint = "adi.builtin.sample.cbor.v1";
@@ -166,7 +165,7 @@ PreparedSampleAssignment prepareColorCabDesign(Store& store,std::int64_t deviceI
 }
 PreparedSampleAssignment prepareSampleInstrument(Store& store, std::int64_t track,
     const std::filesystem::path& file, double rate, std::int64_t utc,
-    audio::DecodeCache* cache, std::int64_t retainedDeviceId) {
+    audio::DecodeCache* cache, std::int64_t retainedDeviceId, std::string_view sampleInstrumentUid) {
     try {
         if (audio::onAudioThread) throw std::runtime_error("sample assignment belongs off the audio thread");
         auto& db = store.db();

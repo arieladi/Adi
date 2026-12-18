@@ -387,6 +387,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool saveDevicePreset(const DevicePanelData &, const std::filesystem::path &library,
                           const std::string &name, std::filesystem::path &saved);
     bool saveDefaultDevicePreset(const DevicePanelData &, const std::filesystem::path &library);
+    bool saveSampleDropDefault(const DevicePanelData &, bool drumRack);
+    bool saveTrackDefault(std::int64_t track);
+    SubmitResult submitNewTrack(std::vector<OpRequest> requests);
+    std::function<std::optional<rows::PluginRef>(const preset::Identity &, bool midi)> resolvePresetPlugin;
     // The current User Library, read when a new device is loaded. An empty path has no defaults.
     std::function<std::filesystem::path()> devicePresetLibrary;
     // The audio device's dropout count (its driver's own under- and overruns only), read on this thread
@@ -526,8 +530,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     void pollTrackRender();
     void stopTrackRender();
     bool refuseDuringExport();
+    std::vector<std::filesystem::path> defaultRoots() const;
     enum class PresetLoad { Insert, InPlace, Default };
     std::optional<preset::Preset> captureDevicePreset(const DevicePanelData &, bool asDefault = false);
+    void appendDevicePreset(PreparedBuiltinInsert &, preset::Preset &, bool inPlace, OpTransactionInputs &);
     bool finishInsert(PreparedBuiltinInsert, const preset::Identity &);
     std::int64_t finishDevicePreset(PreparedBuiltinInsert, preset::Preset, PresetLoad = PresetLoad::Insert);
     void publishDeviceEdit(std::optional<std::int64_t> newTrack);

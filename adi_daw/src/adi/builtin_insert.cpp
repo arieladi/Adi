@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <array>
 #include <iterator>
+#include <map>
+#include <tuple>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -182,6 +184,11 @@ const std::array<OpDescriptor,2> ops={{
 }};
 }
 std::span<const OpDescriptor> builtinReferenceOps(){return ops;}
+static Payload registrationRow(SQLite::Database &db, std::int64_t id, const rows::PluginRef &ref) {
+    return referenceRow(db, {{"id", id}, {"format", ref.format}, {"uid", ref.uid}, {"vendor", ref.vendor},
+        {"name", ref.name}, {"version", ref.version}, {"subtype", ref.subtype}, {"path_hint", ref.pathHint},
+        {"is_shell", ref.isShell ? 1 : 0}, {"shell_id", ref.shellId ? Payload(*ref.shellId) : Payload(nullptr)}});
+}
 static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& ref,std::int64_t track,
     std::optional<std::int64_t> before,std::int64_t retainedDeviceId,std::span<const OpRequest> newTrack,bool exclusiveArm,
     const PluginInsertOptions* plugin = nullptr, std::optional<std::int64_t> replace = {}) {
@@ -235,9 +242,7 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
         if(registered)result.referenceId=reference.getColumn(0).getInt64();
         else {
             result.referenceId=ids.next("plugin_refs");
-            auto row=referenceRow(db,{{"id",result.referenceId},{"format",ref.format},{"uid",ref.uid},{"vendor",ref.vendor},
-                {"name",ref.name},{"version",ref.version},{"subtype",ref.subtype},{"path_hint",ref.pathHint},{"is_shell",ref.isShell?1:0},
-                {"shell_id",ref.shellId ? Payload(*ref.shellId) : Payload(nullptr)}});
+            auto row = registrationRow(db, result.referenceId, ref);
             append("pluginRef.register",{{"id",result.referenceId},{"row",row}},"plugin",result.referenceId);
         }
         if (!replace && before) {
@@ -324,6 +329,75 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
     }catch(const std::exception& exception){result.error=exception.what();}
     return result;
 }
+static rows::PluginRef builtinReference(const BuiltinInfo &info) {
+    rows::PluginRef ref;
+    ref.format="internal";ref.uid=info.uid;ref.name=info.name;ref.vendor="ADI";ref.version=info.oldRanges.empty()?info.parameterVersion:"2";
+    ref.subtype=info.instrument?"instrument":info.category=="MIDI Effects"?"midi_effect":"effect";
+    return ref;
+}
+
+std::vector<std::int64_t> detail::appendDefaultChain(Store &store, std::vector<OpRequest> &requests,
+        std::span<const TrackDeviceSpec> devices, std::int64_t retainedDeviceId) {
+    if (devices.empty()) return {};
+    if (requests.empty() || requests.front().opType != "track.create")
+        throw std::runtime_error("A default chain needs a new track.");
+    const auto track = integer(requests.front().payload.at("id"));
+    const bool midi = requests.front().payload.at("kind") == "midi";
+    auto &db = store.db();
+    RowIds ids(db);
+    ids.reserve("devices", retainedDeviceId);
+    const auto chain = ids.next("device_chains");
+    const auto append = [&](const char *type, Payload payload, const char *kind, std::int64_t id) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        request.targetKind = kind;
+        request.targetId = id;
+        requests.push_back(std::move(request));
+    };
+    append("chain.create", {{"id", chain}, {"track", track}, {"ord", 0}, {"name", "Devices"}}, "chain", chain);
+    std::vector<std::int64_t> added;
+    std::vector<ChainDevice> order;
+    std::map<std::tuple<std::string, std::string, std::optional<std::int64_t>>, std::int64_t> references;
+    bool instrument = false;
+    for (const auto &device : devices) {
+        auto ref = device.ref;
+        if (ref.format == "internal") {
+            const auto *info = findBuiltin(ref.uid);
+            if (!info || !info->available || ref.shellId)
+                throw std::runtime_error("A built-in device in the track default is unavailable.");
+            ref = builtinReference(*info);
+        } else if ((ref.format != "clap" && ref.format != "vst3") || ref.uid.empty() || ref.name.empty()) {
+            throw std::runtime_error("Invalid plug-in in the track default.");
+        }
+        auto &reference = references[{ref.format, ref.uid, ref.shellId}];
+        if (!reference) {
+            SQLite::Statement existing(db, "SELECT id FROM plugin_refs WHERE format=? AND uid=? AND shell_id IS ?");
+            existing.bind(1, ref.format);
+            existing.bind(2, ref.uid);
+            if (ref.shellId) existing.bind(3, *ref.shellId); else existing.bind(3);
+            if (existing.executeStep()) reference = existing.getColumn(0).getInt64();
+            else {
+                reference = ids.next("plugin_refs");
+                append("pluginRef.register", {{"id", reference}, {"row", registrationRow(db, reference, ref)}},
+                       "plugin", reference);
+            }
+        }
+        const auto role = deviceRole(ref.subtype);
+        if ((!midi && role != DeviceRole::AudioEffect) || (role == DeviceRole::Instrument && instrument) ||
+            deviceInsertPosition(order, role, order.size()) != order.size())
+            throw std::runtime_error("Invalid device order in the track default.");
+        if (role == DeviceRole::Instrument) instrument = true;
+        const auto id = ids.next("devices");
+        const auto index = static_cast<std::int64_t>(order.size());
+        append("device.insert", {{"id", id}, {"chain", chain}, {"ord", index}, {"ref", reference},
+            {"name", device.name}, {"enabled", device.enabled}, {"rack", false}}, "device", id);
+        order.push_back({id, index, role, false});
+        added.push_back(id);
+    }
+    return added;
+}
+
 static PreparedBuiltinInsert prepareBuiltin(Store& store,std::string_view uid,std::int64_t track,std::optional<std::int64_t> before,
     std::int64_t retainedDeviceId,std::span<const OpRequest> newTrack,bool exclusiveArm,std::optional<std::int64_t> replace = {}) {
     const auto* info=findBuiltin(uid);
@@ -332,9 +406,7 @@ static PreparedBuiltinInsert prepareBuiltin(Store& store,std::string_view uid,st
         result.error=info?std::string(info->name)+" is not available through this built-in loader":"unknown built-in device";
         return result;
     }
-    rows::PluginRef ref;
-    ref.format="internal";ref.uid=uid;ref.name=info->name;ref.vendor="ADI";ref.version=info->oldRanges.empty()?info->parameterVersion:"2";
-    ref.subtype=info->instrument?"instrument":info->category=="MIDI Effects"?"midi_effect":"effect";
+    const auto ref = builtinReference(*info);
     return prepareInsert(store,ref,track,before,retainedDeviceId,newTrack,exclusiveArm,nullptr,replace);
 }
 static PreparedBuiltinInsert preparePlugin(Store& store,const rows::PluginRef& ref,std::int64_t track,

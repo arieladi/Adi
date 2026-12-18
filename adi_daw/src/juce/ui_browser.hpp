@@ -63,7 +63,7 @@ class BrowserList final : public juce::ListBox {
 // (DF-W34); double-click, Enter and drag load through the engine's insert (N57).
 // Sounds lists the user's saved device presets (SC-85).
 class BrowserPanel final : public juce::Component, public juce::SettableTooltipClient,
-                           public juce::FileDragAndDropTarget, private juce::ListBoxModel {
+                           public juce::FileDragAndDropTarget, public juce::DragAndDropTarget, private juce::ListBoxModel {
   public:
     explicit BrowserPanel(AdiRootComponent &);
     ~BrowserPanel() override {
@@ -77,6 +77,9 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     void mouseUp(const juce::MouseEvent &) override;
     void mouseMove(const juce::MouseEvent &) override;
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
+    bool isInterestedInDragSource(const SourceDetails &) override;
+    void itemDropped(const SourceDetails &) override;
+    std::optional<bool> sampleDropFolder(const SourceDetails &) const;
     bool isInterestedInFileDrag(const juce::StringArray &) override;
     void filesDropped(const juce::StringArray &, int, int) override;
     // With the focus, the up and down arrows move between the sidebar's labels (§41.4.1.6).

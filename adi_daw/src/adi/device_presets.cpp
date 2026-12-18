@@ -293,7 +293,7 @@ std::vector<Entry> list(const fs::path &library) {
     });
     return entries;
 }
-Preset read(const fs::path &file) {
+static Json readDocument(const fs::path &file) {
     requireOwner();
     if (!hasExtension(file) || !fs::is_regular_file(fs::symlink_status(file)))
         throw std::runtime_error("Choose an ADI device preset file");
@@ -305,7 +305,14 @@ Preset read(const fs::path &file) {
         throw std::runtime_error("The device preset file is too large to open");
     stream.seekg(0);
     try {
-        return decodePreset(Json::parse(stream), file);
+        return Json::parse(stream);
+    } catch (const Json::exception &error) {
+        throw std::runtime_error(std::string("Invalid ADI device preset: ") + error.what());
+    }
+}
+Preset read(const fs::path &file) {
+    try {
+        return decodePreset(readDocument(file), file);
     } catch (const Json::exception &error) {
         throw std::runtime_error(std::string("Invalid ADI device preset: ") + error.what());
     }
@@ -364,6 +371,16 @@ std::optional<Preset> readDefault(const fs::path &library, const Identity &ident
         throw std::runtime_error("The default preset does not match this device");
     return loaded;
 }
+static void publishDefault(const fs::path &file, const Json &document) {
+    const auto directory = file.parent_path();
+    const PresetStage stage(directory);
+    writeDocument(stage.file(), document);
+    auto result = media::publishFile(stage.file(), file, {}, media::PublishPolicy::AtomicOnly);
+    if (result.status == media::PublishStatus::exists)
+        result = media::replaceFile(stage.file(), file);
+    if (result.status != media::PublishStatus::published)
+        throw std::runtime_error("Could not save the default device preset: " + result.error);
+}
 fs::path writeDefault(const fs::path &library, const Preset &preset) {
     requireOwner();
     if (library.empty())
@@ -376,13 +393,86 @@ fs::path writeDefault(const fs::path &library, const Preset &preset) {
     fs::create_directories(library);
     ensureDirectory(directory.parent_path());
     ensureDirectory(directory);
-    const PresetStage stage(directory);
-    writeDocument(stage.file(), document);
-    auto result = media::publishFile(stage.file(), file, {}, media::PublishPolicy::AtomicOnly);
-    if (result.status == media::PublishStatus::exists)
-        result = media::replaceFile(stage.file(), file);
-    if (result.status != media::PublishStatus::published)
-        throw std::runtime_error("Could not save the default device preset: " + result.error);
+    publishDefault(file, document);
     return file;
+}
+
+namespace {
+fs::path defaultFolder(const fs::path &library, const char *group, const char *name, bool create) {
+    requireOwner();
+    if (library.empty()) {
+        if (create) throw std::runtime_error("Choose a User Library folder first.");
+        return {};
+    }
+    if (create) fs::create_directories(library);
+    auto directory = library;
+    for (const auto *component : {"Defaults", group, name}) {
+        directory /= component;
+        if (create) ensureDirectory(directory);
+        else {
+            const auto status = fs::symlink_status(directory);
+            if (!fs::exists(status)) return {};
+            if (!fs::is_directory(status)) throw std::runtime_error("Invalid defaults folder");
+        }
+    }
+    return directory;
+}
+fs::path trackFile(const fs::path &library, bool midi, bool create) {
+    const auto folder = defaultFolder(library, "Creating Tracks", midi ? "MIDI Track" : "Audio Track", create);
+    if (folder.empty()) return {};
+    return folder / (midi ? "Default MIDI Track.adipreset" : "Default Audio Track.adipreset");
+}
+fs::path sampleFile(const fs::path &library, bool drumRack, bool create) {
+    const auto folder = defaultFolder(library, "Dropping Samples", drumRack ? "On Drum Rack" : "On Device View", create);
+    if (folder.empty()) return {};
+    fs::path file;
+    for (const auto &item : fs::directory_iterator(folder)) {
+        if (!hasExtension(item.path())) continue;
+        if (!file.empty() || !fs::is_regular_file(item.symlink_status()))
+            throw std::runtime_error("Keep one instrument preset in the sample drop folder.");
+        file = item.path();
+    }
+    return create && file.empty() ? folder / "Default.adipreset" : file;
+}
+void checkSampler(const Identity &device) {
+    if (device.format != "internal" || device.shellId ||
+        (device.uid != "org.adidaw.builtin.oneshot" && device.uid != "org.adidaw.builtin.sampler"))
+        throw std::runtime_error("Choose an empty OneShot or Sampler.");
+}
+} // namespace
+
+std::optional<TrackDefault> readTrackDefault(const fs::path &library, bool midi) {
+    const auto file = trackFile(library, midi, false);
+    if (file.empty() || !fs::exists(fs::symlink_status(file))) return std::nullopt;
+    const auto doc = readDocument(file);
+    if (doc.at("format") != "adi.track-default" || doc.at("version") != 1 ||
+        doc.at("midi") != midi || !doc.at("devices").is_array())
+        throw std::runtime_error("Invalid track default");
+    TrackDefault chain;
+    for (const auto &item : doc.at("devices"))
+        chain.push_back({decodePreset(item.at("preset"), file), item.at("enabled").get<bool>()});
+    return chain;
+}
+void writeTrackDefault(const fs::path &library, bool midi, const TrackDefault &chain) {
+    const auto file = trackFile(library, midi, true);
+    Json devices = Json::array();
+    for (const auto &item : chain) {
+        checkName(item.preset);
+        devices.push_back({{"enabled", item.enabled}, {"preset", encodePreset(item.preset, deviceKey(item.preset.device))}});
+    }
+    publishDefault(file, {{"format", "adi.track-default"}, {"version", 1}, {"midi", midi}, {"devices", std::move(devices)}});
+}
+std::optional<Preset> readSampleDrop(const fs::path &library, bool drumRack) {
+    const auto file = sampleFile(library, drumRack, false);
+    if (file.empty()) return std::nullopt;
+    auto preset = read(file);
+    checkSampler(preset.device);
+    return preset;
+}
+void writeSampleDrop(const fs::path &library, bool drumRack, const Preset &preset) {
+    checkSampler(preset.device);
+    checkName(preset);
+    const auto file = sampleFile(library, drumRack, true);
+    publishDefault(file, encodePreset(preset, deviceKey(preset.device)));
 }
 } // namespace adi::preset

@@ -504,6 +504,8 @@ class DeviceChainStrip final : public juce::Component,
     void itemDragExit(const SourceDetails &) override;
     void itemDropped(const SourceDetails &) override;
     bool isMovingDevice(const SourceDetails &) const;
+    void saveSampleDrop(const SourceDetails &, bool drumRack);
+    std::function<void(const DevicePanelData &, bool)> saveSampleDropDefault;
     bool moveDroppedDevice(const SourceDetails &, std::int64_t track, std::optional<std::int64_t> before = {});
     bool isInterestedInFileDrag(const juce::StringArray &) override;
     void fileDragEnter(const juce::StringArray &, int, int) override;

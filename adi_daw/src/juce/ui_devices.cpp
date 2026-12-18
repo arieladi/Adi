@@ -3373,6 +3373,16 @@ DevicePanelView *DeviceChainStrip::moveSource(const SourceDetails &details) cons
         return nullptr;
     return source;
 }
+void DeviceChainStrip::saveSampleDrop(const SourceDetails &details, bool drumRack) {
+    auto *source = moveSource(details);
+    if (!source || !saveSampleDropDefault) return;
+    const auto selected = std::exchange(source->draggedDevices_, {});
+    if (selected.size() != 1) {
+        root.say("Drag one empty OneShot or Sampler.");
+        return;
+    }
+    saveSampleDropDefault(selected.front(), drumRack);
+}
 bool DeviceChainStrip::isMovingDevice(const SourceDetails &details) const {
     return moveSource(details) != nullptr;
 }

@@ -87,6 +87,15 @@ struct PreparedDeviceMove {
 std::span<const OpDescriptor> builtinReferenceOps();
 
 namespace detail {
+// Append the devices of a new track before it exists in the database. The
+// caller adds each device's preset and commits the whole insertion together.
+struct TrackDeviceSpec {
+    rows::PluginRef ref;
+    std::string name;
+    bool enabled;
+};
+std::vector<std::int64_t> appendDefaultChain(Store &, std::vector<OpRequest> &,
+                                              std::span<const TrackDeviceSpec>, std::int64_t retainedDeviceId);
 enum class DeviceRole { MidiEffect, Instrument, AudioEffect };
 struct ChainDevice {
     std::int64_t id, ord;

@@ -185,6 +185,24 @@ void defaultPreset() {
     values.state = {{"chunk", {std::byte{0xff}, std::byte{0}, std::byte{0x12}}}};
     values.panel = std::vector<std::string>{"22", "3", "13"};
     const auto originalPanel = values.panel;
+    check(!preset::readTrackDefault(library, true), "SC-281: no initial MIDI default");
+    preset::writeTrackDefault(library, true, {{values, false}, {values, true}});
+    const auto chain = preset::readTrackDefault(library, true);
+    check(chain && chain->size() == 2 && !chain->front().enabled && chain->back().enabled &&
+              chain->front().preset.state == values.state && chain->back().preset.panel == values.panel &&
+              !preset::readTrackDefault(library, false), "SC-281: ordered track devices, independent of the audio default");
+    preset::writeTrackDefault(library, true, {});
+    const auto empty = preset::readTrackDefault(library, true);
+    check(empty && empty->empty(), "SC-281: an explicitly empty track replaces an earlier default");
+    check(refuses([&] { preset::writeSampleDrop(library, false, values); }),
+          "SC-281: only a sample instrument can become the drop default");
+    auto sampler = values;
+    sampler.device = {"internal", "org.adidaw.builtin.sampler", {}};
+    sampler.state.clear();
+    preset::writeSampleDrop(library, false, sampler);
+    check(preset::readSampleDrop(library, false)->device == sampler.device &&
+              !preset::readSampleDrop(library, true), "SC-281: independent Device View and pad defaults");
+
     check(!preset::readDefault(library, values.device), "SC-299 a missing User Library has no default");
     const auto namedFile = preset::write(library, values);
     check(!preset::readDefault(library, values.device) && preset::read(namedFile).panel == values.panel,

@@ -43,4 +43,16 @@ struct Entry {
 [[nodiscard]] std::optional<Preset> readDefault(const std::filesystem::path &library, const Identity &);
 // Atomically create or replace the device's default.
 [[nodiscard]] std::filesystem::path writeDefault(const std::filesystem::path &library, const Preset &);
+
+// Track defaults are ordered device presets in the library, separate from the song.
+// An empty chain is a deliberate override of the User Library's chain.
+struct TrackDevice {
+    Preset preset;
+    bool enabled = true;
+};
+using TrackDefault = std::vector<TrackDevice>;
+[[nodiscard]] std::optional<TrackDefault> readTrackDefault(const std::filesystem::path &library, bool midi);
+void writeTrackDefault(const std::filesystem::path &library, bool midi, const TrackDefault &);
+[[nodiscard]] std::optional<Preset> readSampleDrop(const std::filesystem::path &library, bool drumRack);
+void writeSampleDrop(const std::filesystem::path &library, bool drumRack, const Preset &);
 } // namespace adi::preset
