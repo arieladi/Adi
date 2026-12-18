@@ -766,3 +766,12 @@ For win: SC-215 · `codex/clip-basics` ready for review at `aec86b38a` · `clipV
 CLAIMED SC-577, Codex work seat, 18 December 2026
 
 CLAIMED SC-578, Codex work seat, 18 December 2026
+
+## Clips, warping and grooves · Codex Pro recorder · 18 December 2026
+
+CLAIMED SC-183, recorder, 2026-12-18
+NEEDS A LIVE READING: SC-183: Copy one Arrangement clip, click empty time and press Ctrl+V twice without moving the marker. Are there two adjacent copies or one replaced copy, and what is selected after the first paste?
+SC-598: already on main, test `cropMidiEnvelopes` and `timelines`.
+CLAIMED SC-461, recorder, 2026-12-18
+NEEDS A LIVE READING: SC-461: With Lock Envelopes off, drag a clip left and right across a ramp with interior breakpoints. Which times and values remain at each old edge, for overlapping and disjoint moves?
+CLAIMED SC-219, recorder, 2026-12-18
