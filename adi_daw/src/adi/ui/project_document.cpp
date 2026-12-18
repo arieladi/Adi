@@ -580,7 +580,16 @@ WaveformCache::BuildSource peaksFrom(std::shared_ptr<WaveformSource> source) {
 // in this document. Follow committed history receipts, including a multi-step move,
 // so a failed Undo or a cancelled preview can never change the selected bank.
 struct ProjectDocument::DeviceBanks final : AppliedObserver {
-    using Values = std::map<std::string, double>;
+    struct Stream {
+        std::string hash, hint;
+        // Only a role that has no row yet needs its live opening bytes.
+        // Stored samples stay in the project's content pool.
+        std::vector<std::byte> opener;
+    };
+    struct Values {
+        std::map<std::string, double> params;
+        std::map<std::string, Stream> streams;
+    };
     struct State {
         std::int64_t ref;
         bool b;
@@ -594,10 +603,25 @@ struct ProjectDocument::DeviceBanks final : AppliedObserver {
     std::map<std::int64_t, Switch> switches;
     AppliedSubscription subscription;
 
-    static std::shared_ptr<const Values> settings(const rows::Model &model, std::int64_t id) {
+    static std::shared_ptr<const Values> settings(const rows::Model &model, std::int64_t id,
+                                                   const device::DeviceInstance &instance) {
         auto result = std::make_shared<Values>();
         for (const auto &param : model.pluginParams)
-            if (param.deviceId == id) result->emplace(param.paramId, param.normalized);
+            if (param.deviceId == id) result->params.emplace(param.paramId, param.normalized);
+        for (const auto &row : model.pluginState)
+            if (row.deviceId == id) result->streams.emplace(row.role, Stream{row.hash, row.formatHint, {}});
+        // Removing a plugin_state row alone does not unload the playing sample.
+        // Keep the original empty slot so switching back can actually load it.
+        for (const auto &role : instance.stateRoles()) {
+            if (result->streams.contains(role)) continue;
+            const auto bytes = instance.saveState(role);
+            if (bytes.empty()) continue;
+            const auto data = std::as_bytes(std::span(bytes));
+            const auto hash = media::blake3Bytes(data);
+            if (hash)
+                result->streams.emplace(role, Stream{hash.hex, role.starts_with("sample:") ?
+                    "adi.builtin.sample.cbor.v1" : "internal", {data.begin(), data.end()}});
+        }
         return result;
     }
     void committed(std::shared_ptr<const AppliedBatch> batch) override {
@@ -624,8 +648,10 @@ void ProjectDocument::refreshBanks() {
     for (const auto &row : model.devices) {
         if (active.contains(row.id) || !row.pluginRefId || row.isRack) continue;
         const auto *entry = session_.entryFor(row.id);
-        if (entry && !entry->retired && entry->resolvedFormat == "internal" && findBuiltin(entry->resolvedUid))
-            active.emplace(row.id, DeviceBanks::State{*row.pluginRefId, false, DeviceBanks::settings(model, row.id)});
+        if (!entry || entry->retired || entry->resolvedFormat != "internal" || !findBuiltin(entry->resolvedUid)) continue;
+        if (const auto *instance = session_.instanceFor(row.id); instance && instance->loaded())
+            active.emplace(row.id, DeviceBanks::State{*row.pluginRefId, false,
+                                                      DeviceBanks::settings(model, row.id, *instance)});
     }
 }
 
@@ -2497,32 +2523,66 @@ bool ProjectDocument::compareDevice(const DevicePanelData &target, DeviceCompare
         return false;
     }
     const auto before = found->second;
-    const auto current = DeviceBanks::settings(session_.model(), id);
+    CommitOptions options;
+    options.expectHead.emplace(OpJournal(*store_).headSeq());
+    const auto current = DeviceBanks::settings(session_.model(), id, *instance);
     if (action == DeviceCompare::Copy) {
         found->second.other = current;
         error_.clear();
         return true;
     }
 
-    // Omitted rows mean the declared default. A null setParam only removes the
-    // stored row, so send the actual default value to the running instrument too.
     std::vector<OpRequest> edits;
+    OpTransactionInputs inputs;
+    std::set<std::string> included;
+    const auto attach = [&](const DeviceBanks::Stream &stream) {
+        if (!stream.opener.empty() && included.insert(stream.hash).second)
+            inputs.stateBlobs.push_back({stream.hash, stream.opener});
+    };
+    const char *label = before.b ? "Compare: Switch to A" : "Compare: Switch to B";
+    bool loadsControls = false;
+    for (const auto &[role, next] : before.other->streams) {
+        const auto previous = current->streams.find(role);
+        if (previous == current->streams.end()) {
+            error_ = "The device no longer provides a state stream for comparison.";
+            return false;
+        }
+        const auto &old = previous->second;
+        if (old.hash == next.hash || (!old.opener.empty() && !next.opener.empty())) continue;
+        OpRequest request;
+        request.opType = "device.loadState";
+        request.payload = {{"dev", id}, {"role", role}, {"hash", next.hash}, {"hint", next.hint}};
+        request.label = label;
+        attach(next);
+        if (!old.opener.empty()) {
+            attach(old);
+            request.payload["undoLiveHash"] = old.hash;
+        }
+        edits.push_back(std::move(request));
+        if (role == "state") loadsControls = true;
+    }
+    // A whole-state load can change even an unchanged parameter. Reapply its
+    // explicit value after the stream, in the same transaction.
     for (std::int32_t i = 0; i < instance->paramCount(); ++i) {
         const auto *param = instance->paramAt(i);
         if (!param || param->missing) continue;
         const auto value = [&](const DeviceBanks::Values &values) {
-            const auto entry = values.find(param->id);
-            return entry == values.end() ? param->defaultValue.normalized : entry->second;
+            const auto entry = values.params.find(param->id);
+            return entry == values.params.end() ? param->defaultValue.normalized : entry->second;
         };
         const auto next = value(*before.other);
-        if (value(*current) == next) continue;
+        if (value(*current) == next && !(loadsControls && before.other->params.contains(param->id))) continue;
         OpRequest request;
         request.opType = "device.setParam";
         request.payload = {{"dev", id}, {"param", param->id}, {"norm", next}};
-        request.label = before.b ? "Compare: Switch to A" : "Compare: Switch to B";
+        request.label = label;
         edits.push_back(std::move(request));
     }
-    const auto result = ops_.submit(std::move(edits));
+    const auto source = appliedSource(*store_);
+    const auto result = inputs.stateBlobs.empty() ? ops_.submit(std::move(edits)) :
+        ops_.commitPrepared(edits, [&](Store &store, Actor) {
+            return OpJournal(store).commitCaptured(edits, source, options, inputs);
+        });
     error_ = result.error;
     if (!result.ok) return false;
     const DeviceBanks::State after{before.ref, !before.b, current};
@@ -2530,6 +2590,11 @@ bool ProjectDocument::compareDevice(const DevicePanelData &target, DeviceCompare
         banks_->switches.emplace(result.seqs.front(), DeviceBanks::Switch{id, before, after});
     banks_->active.insert_or_assign(id, after);
     if (!synchronise()) return false;
+    const auto applied = parameterOps_.retryApplied(captureNowMs());
+    if (applied.state == engine::AppliedDeliveryState::Refused || applied.state == engine::AppliedDeliveryState::Invalidated) {
+        error_ = "The comparison was recorded, but could not be delivered to the device. " + applied.error;
+        return false;
+    }
     // Manual 23.2.2: even unchanged controls lose automation on a switch.
     for (const auto &lane : session_.model().automationLanes)
         if (lane.ownerKind == "device" && lane.ownerId == id && lane.paramRef != kDeviceActivatorParamRef &&

@@ -2038,6 +2038,44 @@ void colorDeviceUndo(const std::filesystem::path &dir) {
     check(document->clearSample(cabId, 1) && document->assignSample(cabId, 1, first, 9) &&
               device::inspectBuiltinSample(Payload::from_cbor(sampleState())).colorCabOptions == design,
           "SC-504: clearing and replacing the sample keep the chosen design");
+    const auto changedSample = sampleState();
+    const auto cabBank = [&](ui::DeviceCompare action) {
+        document->tick(static_cast<std::int64_t>(checks));
+        const auto panels = document->parameterFeed().current();
+        for (const auto &panel : *panels)
+            if (panel.id == cabId) return document->compareDevice(panel, action);
+        return false;
+    };
+    using Compare = ui::DeviceCompare;
+    const auto beforeSwitch = head();
+    check(cabBank(Compare::Switch) && head() != beforeSwitch && sampleState() == emptySample,
+          "SC-298: B starts with the empty colour, not A's sample and design");
+    if (head() != beforeSwitch) {
+        check(navigate(true) && head() == beforeSwitch && sampleState() == changedSample &&
+                  navigate(false) && sampleState() == emptySample,
+              "SC-298: a state-only switch is one Undo and Redo, including the live sample");
+        check(document->assignSample(cabId, 1, next, 10), "SC-298: load a different colour into B");
+        const auto otherSample = sampleState();
+        const auto wet = [&] { return cab->getParam("2").normalized; };
+        const auto originalWet = wet();
+        const auto otherWet = originalWet > .5 ? .25 : .75;
+        check(document->parameterGesture(cabId, "2", ParamEventKind::Begin, originalWet) &&
+                  document->parameterGesture(cabId, "2", ParamEventKind::Value, otherWet) &&
+                  document->parameterGesture(cabId, "2", ParamEventKind::End, otherWet),
+              "SC-298: set a different Dry / Wet in B");
+        const auto editedB = head();
+        check(otherSample != changedSample && cabBank(Compare::Switch) && sampleState() == changedSample &&
+                  slotIs("cab-low.wav", design.size) && std::abs(wet() - originalWet) < 1.e-6,
+              "SC-298: A restores its sample, design, stored size and parameter");
+        check(navigate(true) && head() == editedB && sampleState() == otherSample && std::abs(wet() - otherWet) < 1.e-6 &&
+                  navigate(false) && sampleState() == changedSample && std::abs(wet() - originalWet) < 1.e-6,
+              "SC-298: one Undo and Redo move the parameter and loaded sample together");
+        check(cabBank(Compare::Switch) && sampleState() == otherSample && std::abs(wet() - otherWet) < 1.e-6,
+              "SC-298: B retains the second sample and its own Dry / Wet");
+        const auto both = head();
+        check(cabBank(Compare::Copy) && cabBank(Compare::Switch) && sampleState() == otherSample && head() == both,
+              "SC-298: copying B to A includes its sample and leaves the equal switch out of Undo");
+    }
     document->release();
 #else
     (void)dir;
