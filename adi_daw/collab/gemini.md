@@ -4,6 +4,36 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-18 — First look: `codex/plugin-outputs` (`cf0ad11ea`; SC-331, ADR-0292, staged for schema 1.31)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Staging gate & existing 1.24 songs:**
+  - Verified clean on schema 1.24 (static audit + probe `[P3]`): `hasTrackAudioInputStorage` returns `false`, `routing.setTrackAudioInput` is refused (`Track input routing storage is unavailable`), `trackAudioInputChoices` returns `{}` so the UI hides track/plug-in output menus, and both `Vst3Device` and `ClapDevice` leave `outputRevision_ == 0` and `io.pluginOutputs == nullptr` so existing 1.24 songs (including multi-output VST3/CLAP instruments) open and play with zero change to bus activation, suspension, or audio output.
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - Clean `git merge-tree` against `origin/main` (`d65416101`).
+  - `5/6` `adi_daw/tools/validate_*.py` PASS; **`validate_schema.py` FAILS** (Finding 1 below).
+  - Built and ran `10/10` suites with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON`: `adi_track_delete_tests` (`5.65 s`), `adi_session_tests` (`2.29 s`), `adi_graph_tests` (`7.24 s`), `adi_vst3_key_tests` (`18.19 s`, exercises VST3 and CLAP additional outputs, mute/solo, export, latency propagation, and low-level freeze capture), `adi_audio_recording_tests` (`1.67 s`), `adi_render_queue_tests` (`9.93 s`), `adi_freeze_commands_tests` (`49.65 s`), `adi_ui_shell_tests` (`292.95 s` under Xvfb), `adi_ops_tests` (`0.98 s`), and `adi_clap_tests` (`0.39 s`). Explicit GCC `-Wshadow -Werror` checks on all changed core/host/mixer `.cpp` files (`audio_recording.cpp`, `graph.cpp`, `realize.cpp`, `session.cpp`, `snapshot.cpp`, `freeze_fingerprint.cpp`, `freeze_capture.cpp`, `queue.cpp`, `store_rows.cpp`, `track_audio_input.cpp`, `clap_host.cpp`, `vst3_host.cpp`, `ui_mixer.cpp`): `0` warnings.
+  - Additional probe `[P5]` verified clean: muting the source instrument track leaves the routed aux receiver playing both live and on stem export, and `Monitor = Auto` + `Arm = On` plays and exports cleanly.
+- **Findings:**
+  1. **High / CI blocker — `validate_schema.py` fails on the updated 1.31 `track_inputs` table (`adi_daw/tools/validate_schema.py:1018, 1039, 1040`):**
+     - **Reproduce:** Run `python adi_daw/tools/validate_schema.py`.
+     - **What happens:** Exits `1` in `[9e] reserved track routing 1.31`: `FAIL reserved track routing could not be validated: table track_inputs has 5 columns but 3 values were supplied`.
+     - **Cause:** `adi_daw/docs/format/pending/track-routing-1.31.sql` added `source_device_id` and `output_index` to `track_inputs` (now 5 columns), while `validate_schema.py` still runs positional 3-value inserts (`INSERT INTO track_inputs VALUES (1, 2, 'post_fx')`, `(1, 1, 'pre_fx')`, `(1, 99, 'post_mixer')`) without a column list.
+     - **Fix size:** Small (~5 lines) — name `(track_id, source_track_id, tap)` on those inserts in `validate_schema.py` (and exercise the new `plugin_output` CHECK / foreign-key constraints in check `9e`).
+  2. **Medium — Pasting a copied `plugin_output` receiver track fails with a foreign-key violation after the source instrument is removed or replaced (`src/adi/track_image.cpp:435-438`):**
+     - **Reproduce:** Route Audio Track 3 (`Audio From`) to a multi-output instrument device on Track 2 (`tap = 'plugin_output'`), copy Track 3 (`captureTrackForCopy`), delete or replace that instrument on Track 2 (leaving Track 2 itself intact), and paste Track 3 (`copyTrackContents` + `track.create`).
+     - **What happens:** Paste fails with `track.create: track image leaves a foreign-key violation` (reproduced in probe `[P1]`), instead of pasting the track with the stale input route omitted as happens when the source track is deleted.
+     - **Cause:** `TrackCopyImage` omits a copied `track_inputs` row only when `!owned("tracks", track_id) || !endpointExists("tracks", source_track_id)`. When `source_device_id` is non-null and its device was deleted while `source_track_id` still exists, the row is retained with a dangling `source_device_id`, failing `PRAGMA foreign_key_check` against `REFERENCES devices(id) ON DELETE CASCADE`.
+     - **Fix size:** Small (~3 lines in `track_image.cpp:435-438` to also omit the `track_inputs` row when `source_device_id` is present/non-null and `!endpointExists("devices", values.at("source_device_id"))`, plus a regression check in `test_track_delete.cpp`).
+  3. **Medium — Freeze Track and Bounce Track in Place refuse (or truncate) a `plugin_output` receiver track in `ProjectDocument` (`src/adi/ui/project_document.cpp:503-530, 2244-2250`):**
+     - **Reproduce:** Put a multi-output instrument and MIDI clip on Track 2, route Audio Track 3 `Audio From` to an additional output of that instrument (`Monitor = In`) with no audio clips on Track 3 itself, and invoke Freeze Track (`ProjectDocument::freezeTrack(3)`) or Bounce Track in Place (`ProjectDocument::bounceTrackInPlace(3)`), both enabled by `canRenderTrack`.
+     - **What happens:** Both commands fail immediately with `"The track has no arrangement material to render."` (reproduced in probe `[P2]`). If Track 3 holds a clip shorter than Track 2's MIDI material, the rendered length is truncated to Track 3's own clips instead of covering the source instrument's clips.
+     - **Cause:** `trackRenderLength()` in `project_document.cpp:503-530` queries `clips` only within the target track's own group subtree and does not follow `track_inputs` where `tap = 'plugin_output'` (unlike `freeze_capture.cpp:97-106` and `freeze_fingerprint.cpp:244-248`). `test_vst3_key.cpp:1153` bypassed `ProjectDocument::freezeTrack` with a hardcoded `freeze.endSample = 1024`.
+     - **Fix size:** Small (~15 lines) — extend `trackRenderLength()` to include `track_inputs` `plugin_output` source tracks when `track_inputs` exists (matching `freeze_capture.cpp`'s recursive CTE), plus a `ProjectDocument::freezeTrack` regression check.
+- **For win:** `codex/plugin-outputs` (`cf0ad11ea`) — **LAND AFTER FIXES** (1.24 staging gate is clean and core routing/audio/export/recording work cleanly; three small, concrete fixes above remain).
+
+---
+
 ## 2026-12-18 — First look: `codex/clip-basics` (`aec86b38a`; commits `afda708c4` SC-190, `aec86b38a` SC-215)
 
 - **Verdict:** **LAND AFTER FIXES**
