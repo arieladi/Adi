@@ -241,6 +241,11 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
                     selected.insert(plan.nodes.at(edge.from).trackId);
                     changed = true;
                 }
+            for (const auto& [receiver, input] : plan.trackInputs) {
+                if (input.tap == engine::Tap::PluginOutput && selected.contains(receiver) &&
+                    selected.insert(input.sourceTrack).second)
+                    changed = true;
+            }
             for (const auto &strip : model.strips)
                 if (selected.contains(strip.trackId) && strip.vcaGroupId && strip.trackId != spec.root &&
                     !selected.contains(*strip.vcaGroupId)) {

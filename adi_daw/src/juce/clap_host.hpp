@@ -250,6 +250,9 @@ public:
 
     [[nodiscard]] std::shared_ptr<DeviceEditor> createEditor(EditorMode, std::string& error) override;
 
+    std::vector<OutputPort> additionalOutputs() const override { return outputPorts_; }
+    void configureOutputs(std::span<const std::uint32_t> ports) override;
+    std::uint64_t preparationShapeEpoch() const noexcept override { return shapeEpoch() + outputRevision_; }
     void prepare(double sampleRate, std::int32_t maxFrames) override;
     void setOffline(bool offline) noexcept override { requestedOffline_ = offline; }
 
@@ -535,7 +538,11 @@ private:
     /// It appeared to work standalone because the object next to it on the
     /// stack was readable. That is what undefined behaviour looks like when
     /// it is being polite.
+    std::vector<OutputPort> outputPorts_;
+    std::vector<std::uint32_t> requestedOutputs_;
+    std::uint64_t outputRevision_ = 0, preparedOutputs_ = 0;
     struct Bus {
+        clap_id port = CLAP_INVALID_ID;
         std::int32_t channels = 0;
         std::vector<float> storage;      ///< channels * maxFrames
         std::vector<float*> ptrs;

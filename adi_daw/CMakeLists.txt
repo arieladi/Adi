@@ -1987,6 +1987,12 @@ if(ADI_WITH_JUCE)
             JUCE_STANDALONE_APPLICATION=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0
             JUCE_DISABLE_JUCE_VERSION_PRINTING=1 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_VST=0
             JUCE_PLUGINHOST_AU=0 JUCE_PLUGINHOST_LV2=0 JUCE_PLUGINHOST_LADSPA=0 JUCE_PLUGINHOST_ARA=0)
+        target_compile_definitions(adi_vst3_key_tests PRIVATE
+            ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
+        if(TARGET adi_native_host_clap_fixture)
+            target_compile_definitions(adi_vst3_key_tests PRIVATE ADI_OUTPUT_CLAP="${_adi_native_host_clap}")
+            add_dependencies(adi_vst3_key_tests adi_native_host_clap_fixture)
+        endif()
         add_dependencies(adi_vst3_key_tests adi_plugin_scanner adi_test_vst3)
         add_test(NAME adi_vst3_key_tests COMMAND adi_vst3_key_tests)
 

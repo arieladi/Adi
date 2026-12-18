@@ -1011,6 +1011,10 @@ void Session::syncFlags() {
     std::set<std::int64_t> keyed;
     for(const auto& route:model_.routing)
         if(route.enabled && route.kind=="sidechain" && route.dstKind=="device")keyed.insert(route.dstId);
+    std::map<std::int64_t, std::vector<std::uint32_t>> listeners;
+    for (const auto& track : model_.tracks)
+        if (track.audioInput && track.audioInput->tap == Tap::PluginOutput && !track.frozen)
+            listeners[track.audioInput->sourceDevice].push_back(track.audioInput->outputIndex);
     std::set<std::int64_t> awakeTracks;
     for (const auto& track : model_.tracks)
         if (track.id == selectedTrack_ || recordArmed(track)) awakeTracks.insert(track.id);
@@ -1030,6 +1034,9 @@ void Session::syncFlags() {
             node.setInstrumentAwake(!e.placeholder && awakeTracks.contains(e.trackId) &&
                                     node.instance().eventFlow() == EventFlow::Consume);
             if (!e.placeholder) {
+                const auto outputs = listeners.find(e.deviceId);
+                node.instance().configureOutputs(outputs == listeners.end() ? std::span<const std::uint32_t>{}
+                                                                           : std::span<const std::uint32_t>{outputs->second});
                 syncRoute(e, node.instance());
                 if(!node.instance().configureSidechain(keyed.contains(e.deviceId))) {
                     const auto problem="devices#"+std::to_string(e.deviceId)+": key input is unavailable";
@@ -1601,8 +1608,9 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
 }
 
 void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model, ClipPlayback& clips) {
-    if (!timing.spec.performanceState || timing.spec.exporting) return;
+    const bool render = !timing.spec.performanceState || timing.spec.exporting;
     for (const auto& track : model.tracks) {
+        if (render && (!track.audioInput || track.audioInput->tap != Tap::PluginOutput)) continue;
         if (!inputMonitorEligible(track)) continue;
         const bool inputOnly = track.monitorMode == 1;
         const bool armed = recordArmed(track);

@@ -137,6 +137,12 @@ std::optional<TrackProcessingBlock> Graph::trackProcessingTime() const {
     return {};
 }
 
+void Graph::bindPluginOutput(NodeId source, PluginOutput& output) {
+    auto& slot = slots_.at(static_cast<std::size_t>(source));
+    output.next = slot.pluginOutputs;
+    slot.pluginOutputs = &output;
+}
+
 bool Graph::setEventSource(NodeId id, EventSourceBinding binding) {
     if (prepared_ || id < 0 || id >= static_cast<NodeId>(slots_.size())) return false;
     auto& slot = slots_[static_cast<std::size_t>(id)];
@@ -2057,7 +2063,8 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
     // less was never heard at all, and every longer one lost its final partial
     // block -- up to 85 ms at the 4096-frame blocks this engine is built for.
     // The old test accepted "3 to 6 blocks" for a tail that is exactly 4.
-    bool canSuspend = !infinite && !s.node->alwaysProcess() && !serviceBypass && !active &&
+    // A quiet main output says nothing about the other instrument buses.
+    bool canSuspend = !s.pluginOutputs && !infinite && !s.node->alwaysProcess() && !serviceBypass && !active &&
         s.tailRemaining == 0 && !(measuredTail && exporting_);
     if (canSuspend && s.hasBypass && s.dryDelay.due()) canSuspend = false;
     // AND NOTHING IS STILL DUE ON AN INPUT LINE (`DelayLine::due`). The tail
@@ -2194,6 +2201,7 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
         nio.sidechainSilent = sideSilent;
         nio.sampleRate = sampleRate_;
         nio.renderBlock = renderBlock_;
+        nio.pluginOutputs = s.pluginOutputs;
         nio.configuredLatency = configuredLatency;
         nio.exporting = exporting_;
         nio.deviceTransport = deviceTiming ? &devicePosition : nullptr;
