@@ -789,6 +789,7 @@ SC-219 · `arrangementRamMode`, `clipRamSettings`, `sampleEditorMouse` · about 
 CLAIMED SC-211, recorder, 2026-12-18
 SC-211 · `clipWarpSettings`, `warpModeControls` · 430 lines planned.
 SC-183 and SC-461 · Live 12.4 readings received 18 December. `pasteAudioTwice` planned 45 lines, `moveAutomationEdges` planned 155 lines. SC-217 keeps, hides and bypasses its clip envelopes with Warp off.
+SC-183: as Live, test `pasteAudioTwice` · 45 lines planned, +48/−0 · `3fe283b8f`. The second paste replaces the first. One Undo brings the first copy back.
 QUESTION FOR WIN: reserve a schema minor for SC-219: audio_clips.ram_mode, a per-clip boolean shared with Session's existing launch flag. The initial push used 1.31 under the old instruction and will be corrected.
 QUESTION FOR WIN: reserve a schema minor for SC-217: relative audio clip Gain, Transpose and Sample Offset envelopes with their clip timing. Which timing and warp-marker rules should be stored for these streams (AU-06, DF-E98)?
 QUESTION FOR WIN: reserve a schema minor for SC-228 and SC-240: the song's groove pool, editable groove notes and groove parameters, per-clip assignment and global amount. Can the two rows use the same minor for this feature?
