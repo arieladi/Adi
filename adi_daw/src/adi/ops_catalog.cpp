@@ -149,8 +149,6 @@ constexpr ScalarSpec kScalars[] = {
      FieldType::Bool, EngineImpact::Snapshot, false},
     {"clip.setGain", "Set a clip's gain", "clips", "id", "gain_db", "gain",
      FieldType::Real, EngineImpact::Snapshot, true},
-    {"audioClip.setRam", "Load the audio clip into RAM", "audio_clips", "clip_id", "ram_mode", "ram",
-     FieldType::Bool, EngineImpact::GraphRebuild, false},
     {"audioClip.setTranspose", "Set an audio clip's pitch", "audio_clips", "clip_id", "transpose_semis", "semitones",
      FieldType::Real, EngineImpact::Snapshot, true},
     {"clip.setColor", "Recolour a clip", "clips", "id", "color", "color",
@@ -269,13 +267,6 @@ bool scalarApply(OpContext& c, const Payload& p, std::string& err) {
                 track.bind(1, id);
                 if (track.executeStep() && otherMainOutput(c.db, track.getColumn(0).getInt64(), id))
                     throw std::runtime_error("track already has an enabled main output");
-            }
-        }
-        if constexpr (std::string_view(S.op) == "audioClip.setRam") {
-            if (c.db.tableExists("clip_slots")) {
-                SQLite::Statement slot(c.db, "SELECT 1 FROM clip_slots WHERE clip_id=?");
-                slot.bind(1, detail::signedInteger(p.at("id")));
-                if (slot.executeStep()) throw std::runtime_error("use the Session clip's launch settings for RAM mode");
             }
         }
         if constexpr (std::string_view(S.op) == "audioClip.setTranspose") {

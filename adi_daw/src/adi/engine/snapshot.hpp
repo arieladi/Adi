@@ -102,7 +102,7 @@ struct AudioClipSource {
     std::optional<std::vector<std::byte>> warpMarkers; // NULL differs from empty
     double transposeSemis=0,formantShift=0;
     std::optional<AudioMediaIdentity> mediaInfo; // absent if pool row is missing
-    std::optional<bool> ramMode; // absent before the staged SC-219 column
+    std::optional<bool> ramMode; // absent before the staged SC-219 table
     friend bool operator==(const AudioClipSource&,const AudioClipSource&)=default;
 };
 

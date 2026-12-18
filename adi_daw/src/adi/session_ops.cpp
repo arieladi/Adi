@@ -276,8 +276,7 @@ void editSlotClip(OpContext& context, Patch& patch, Key key, const Payload& payl
             setSlot(patch,*old,std::move(previous));
             const Key settings{Table::Launch,newClip};
             patch.set(settings,patch.current(settings));
-        } else if (const auto audio = patch.clips.current("audio_clips",newClip);
-                   audio && audio->value("ram_mode",0) != 0) {
+        } else if (context.db.tableExists("clip_ram") && patch.clips.current("clip_ram",newClip)) {
             auto settings = launchDefaults(newClip);
             settings["ram_mode"] = 1;
             patch.set({Table::Launch,newClip},std::move(settings));
@@ -363,12 +362,12 @@ Payload plan(OpContext& context, const Payload& payload, Action action) {
             setFlag(row,payload,"legato","legato");
             setFlag(row,payload,"fade","clip_fade");
             setFlag(row,payload,"ram","ram_mode");
-            if (clip && present(payload,"ram")) {
-                auto audio = patch.clips.current("audio_clips",key.id);
-                if (audio && audio->contains("ram_mode")) {
-                    (*audio)["ram_mode"] = row.at("ram_mode");
-                    patch.clips.set("audio_clips",key.id,std::move(audio));
-                }
+            if (clip && present(payload,"ram") && context.db.tableExists("clip_ram") &&
+                patch.clips.current("audio_clips",key.id)) {
+                if (payload.at("ram").get<bool>())
+                    patch.clips.set("clip_ram",key.id,Payload{{"clip_id",key.id}});
+                else
+                    patch.clips.set("clip_ram",key.id,std::nullopt);
             }
             if (present(payload,"velocity")) row["velocity_amount"] = payload.at("velocity");
         }

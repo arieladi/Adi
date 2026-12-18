@@ -750,8 +750,8 @@ supported commands and explicit refusals.
 | `audioClip.setReverse` | e | S | sym | P1 |
 | `audioClip.setChannelMode` | e | S | sym | P2 |
 
-**RAM mode (SC-219).** `audioClip.setRam {id,ram}` stores the boolean on an
-Arrangement audio clip. The pending 1.34 migration defaults to disk playback
+**RAM mode (SC-219).** `audioClip.setRam {id,ram}` adds or removes the
+Arrangement audio clip's `clip_ram` row. The pending 1.34 migration defaults to disk playback
 and carries forward the RAM setting of existing Session clips. Assigning a
 clip to a slot copies its RAM choice into the launch settings. For a slotted
 clip, `session.setLaunchSettings` updates both rows in one undo step.

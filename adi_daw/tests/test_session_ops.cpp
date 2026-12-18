@@ -134,26 +134,26 @@ void clipRamSettings() {
     if (!rows::clipRamAvailable(*p.store))
         require(p.refuses("audioClip.setRam",on),"SC-219: no RAM edit on the older Arrangement schema");
     test::applyClipRamSchema(*p.store);
-    require(p.scalar("SELECT ram_mode FROM audio_clips WHERE clip_id=42")==1,
+    require(p.scalar("SELECT count(*) FROM clip_ram WHERE clip_id=42")==1,
             "SC-219: migrate a Session clip's existing RAM preference");
     require(p.refuses("audioClip.setRam",{{"id",42},{"ram",false}}),
             "SC-219: an Arrangement edit cannot bypass the slot's launch settings");
     p.edit("session.setLaunchSettings",{{"clip",42},{"ram",false}});
     p.edit("audioClip.setRam",on);
-    require(p.scalar("SELECT sum(ram_mode) FROM audio_clips")==1,
+    require(p.scalar("SELECT count(*) FROM clip_ram")==1,
             "SC-219: only the selected clip loads the shared file into RAM");
     p.undo();
-    require(p.scalar("SELECT sum(ram_mode) FROM audio_clips")==0,"SC-219: undo the RAM switch");
+    require(p.scalar("SELECT count(*) FROM clip_ram")==0,"SC-219: undo the RAM switch");
     p.redo();
     p.edit("scene.create",{{"id",12},{"ord",1}});
     p.edit("session.setSlotClip",{{"track",21},{"scene",12},{"clip",41}});
     require(p.scalar("SELECT ram_mode FROM clip_launch WHERE clip_id=41")==1,
             "SC-219: the clip keeps RAM mode on moving into Session");
     p.edit("session.setLaunchSettings",{{"clip",41},{"ram",false}});
-    require(p.scalar("SELECT ram_mode FROM audio_clips WHERE clip_id=41")==0,
+    require(p.scalar("SELECT count(*) FROM clip_ram WHERE clip_id=41")==0,
             "SC-219: the source keeps the new setting for Arrangement copies");
     p.undo();
-    require(p.scalar("SELECT ram_mode FROM audio_clips WHERE clip_id=41")==1 &&
+    require(p.scalar("SELECT count(*) FROM clip_ram WHERE clip_id=41")==1 &&
             p.scalar("SELECT ram_mode FROM clip_launch WHERE clip_id=41")==1,
             "SC-219: Undo restores both views together");
 }

@@ -223,7 +223,7 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
     } catch(const std::exception& exception){error=exception.what();return false;}
 }
 constexpr char pitchExtractions[]="clip_pitch_extractions";
-const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","automation_data","automation_segment_ranges","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_pitch_edits",pitchExtractions,clip_volume::kTable,clip_fade_shapes::kTable,"extensions"};
+const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","automation_data","automation_segment_ranges","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_ram","clip_pitch_edits",pitchExtractions,clip_volume::kTable,clip_fade_shapes::kTable,"extensions"};
 void validDuplicate(const Payload& payload) {
     const auto id=detail::signedInteger(payload.at("id"));std::size_t roots=0;
     bool midi=false,audio=false,extraction=false,fadeOrVolume=false;
@@ -439,10 +439,38 @@ bool sourceReplacementInverse(OpContext& context,const Payload& payload,Payload&
     try{validSourceReplacement(payload);return edit::inverseRows(context,payload,inverse,error);}
     catch(const std::exception& exception){error=exception.what();return false;}
 }
+bool ramInverse(OpContext& context,const Payload& payload,Payload& inverse,std::string& error) {
+    try {
+        if (!context.db.tableExists("clip_ram")) throw std::runtime_error("clip RAM mode is unavailable in this format");
+        const auto id=detail::signedInteger(payload.at("id"));
+        inverse={{"id",id},{"ram",detail::captureRow(context.db,"clip_ram","clip_id",id).has_value()}};
+        return true;
+    } catch (const std::exception& e) { error=e.what(); return false; }
+}
+bool ramApply(OpContext& context,const Payload& payload,std::string& error) {
+    try {
+        const auto id=detail::signedInteger(payload.at("id"));
+        SQLite::Statement owner(context.db,"SELECT 1 FROM audio_clips WHERE clip_id=?");
+        owner.bind(1,id);
+        if (!owner.executeStep()) throw std::runtime_error("RAM mode requires an audio clip");
+        if (context.db.tableExists("clip_slots")) {
+            SQLite::Statement slot(context.db,"SELECT 1 FROM clip_slots WHERE clip_id=?");
+            slot.bind(1,id);
+            if (slot.executeStep()) throw std::runtime_error("use the Session clip's launch settings for RAM mode");
+        }
+        const Payload key{{"clip_id",id}};
+        if (!payload.at("ram").get<bool>()) detail::eraseRowKey(context.db,"clip_ram",key);
+        else if (!detail::captureRow(context.db,"clip_ram","clip_id",id))
+            detail::restoreRow(context.db,"clip_ram",key);
+        return true;
+    } catch (const std::exception& e) { error=e.what(); return false; }
+}
+constexpr std::array<Field,2> ramFields={{{"id",FieldType::Int},{"ram",FieldType::Bool}}};
 constexpr std::array<Field,4> fields={{{"id",FieldType::Int},{"in",FieldType::Object,false},{"out",FieldType::Object,false},{"_restore",FieldType::Object,false}}};
 constexpr std::array<Field,2> changeFields={{{"id",FieldType::Int},{"changes",FieldType::Array}}};
 constexpr std::array<Field,3> arrangerFields={{{"id",FieldType::Int},{"changes",FieldType::Array},{"loop",FieldType::Object,false}}};
-const std::array<OpDescriptor,6> descriptors={{
+const std::array<OpDescriptor,7> descriptors={{
+    {"audioClip.setRam","Set clip RAM mode",Scope::Edit,EngineImpact::GraphRebuild,ramFields,false,false,ramApply,ramInverse,""},
     {"arranger.splice","Apply a captured arrangement edit",Scope::Edit,EngineImpact::GraphRebuild,arrangerFields,false,false,arrangerApply,arrangerInverse,""},
     {"clip.split","Split a clip with captured source clocks",Scope::Edit,EngineImpact::GraphRebuild,changeFields,false,false,splitApply<false>,splitInverse<false>,"clip.join"},
     {"clip.join","Restore the pieces of a captured split",Scope::Edit,EngineImpact::GraphRebuild,changeFields,false,false,splitApply<true>,splitInverse<true>,"clip.split"},

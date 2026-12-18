@@ -1684,10 +1684,20 @@ void absoluteLinearEndSamples() {
 void arrangementRamMode() {
     Fixture f;
     f.add(1,0,90000,7,90000);
-    // Exercise the staged column without changing the default project format.
+    // Exercise the staged table without changing the default project format.
     auto& db=f.store->db();
     test::applyClipRamSchema(*f.store);
-    db.exec("UPDATE audio_clips SET ram_mode=1 WHERE clip_id=1");
+    db.exec("INSERT INTO clip_ram(clip_id) VALUES(1)");
+    const auto copies=[&] { return db.execAndGet("SELECT count(*) FROM clip_ram").getInt(); };
+    const auto duplicate=clip_edit::prepareDuplicate(*f.store,1,2,1,{1,ns(96000)},48000);
+    check(duplicate.ok && clip_edit::commitPrepared(*f.store,duplicate).ok && copies()==2,
+          "SC-219: Duplicate keeps the RAM row on both clips");
+    OpRequest erase;
+    erase.opType="clip.delete";
+    erase.payload={{"id",2}};
+    check(OpJournal(*f.store).commit(erase).ok && copies()==1 && History(*f.store).undo().ok && copies()==2,
+          "SC-219: Delete and Undo move the RAM row with its clip");
+    check(History(*f.store).undo().ok && copies()==1,"SC-219: undo the duplicate independently");
     f.load(4096);
     (void)f.render(4096);
     f.session.clips()->stallForTest(true);

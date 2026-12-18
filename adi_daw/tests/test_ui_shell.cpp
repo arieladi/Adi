@@ -25834,7 +25834,7 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     check(!ram.isEmpty() && !ram.intersects(panel.warpModeBox()) && !ram.intersects(panel.sampleEditBox()),
           "SC-219: RAM has its own hit target beside the sample controls");
     if (!ram.isEmpty()) {
-        const auto loaded = [&] { return ramDb.execAndGet("SELECT ram_mode FROM audio_clips").getInt() != 0; };
+        const auto loaded = [&] { return ramDb.execAndGet("SELECT count(*) FROM clip_ram").getInt() != 0; };
         check(!loaded(), "SC-219: an imported clip streams by default");
         panel.mouseDown(pressAt(panel, ram.getCentre().toFloat(), juce::ModifierKeys::leftButtonModifier));
         root.frame();

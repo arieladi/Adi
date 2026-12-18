@@ -581,6 +581,8 @@ const std::vector<MigrationStep>& migrationSteps() {
                 {"track_inputs", "track_inputs_source", "track_outputs"}});
         if constexpr (kUserVersion >= kRecordQuantizeSchemaUserVersion)
             released.push_back({kRecordQuantizeSchemaUserVersion % 1000, {"track_record_quantize_triplets"}});
+        if constexpr (kUserVersion >= 1034)
+            released.push_back({34, {"clip_ram"}});
         return released;
     }();
     return steps;
@@ -665,6 +667,9 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                         db.exec(obj.sql);
                 }
             }
+            if (step.toMinor == 34)
+                db.exec("INSERT INTO clip_ram(clip_id) SELECT l.clip_id FROM clip_launch l "
+                        "JOIN audio_clips a ON a.clip_id=l.clip_id WHERE l.ram_mode=1");
             if (step.toMinor == kTrackRoutingSchemaUserVersion % 1000) {
                 // Match the staged schema's project marker on existing files.
                 SQLite::Statement marker(db,

@@ -734,6 +734,15 @@ Readers stride by rec_size, retaining future record tails and stream trailer
 bytes in the original BLOB; a producer that needs to rewrite unknown fields
 must refuse rather than discard them.
 
+**Clip RAM mode (SC-219, reserved 1.34).** An optional `clip_ram` row keyed
+to `audio_clips.clip_id` requests resident playback. No row means streaming.
+Delete, Undo, duplicate and split carry that row with the source. The migration
+seeds the table from existing audio clips whose `clip_launch.ram_mode` is on.
+Assigning an Arrangement clip to a slot copies its choice to the launch flag.
+For a slotted clip, the Session launch flag controls playback. Changing it
+also adds or removes the audio clip's RAM row in the same undo step, so a
+copy back to Arrangement keeps that choice. No sample data is stored here.
+
 ### 6.5 Session scenes, slots and clip launch settings (reserved schema 1.25)
 
 Through schema 1.24, clips are placed on the Arrangement timeline. ADR-0101 and

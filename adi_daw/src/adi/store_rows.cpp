@@ -65,10 +65,7 @@ bool query(Model& m, const SQLite::Database& db, const char* table, const char* 
 }  // namespace
 
 bool clipRamAvailable(const Store& store) {
-    SQLite::Statement columns(store.db(), "PRAGMA main.table_info(audio_clips)");
-    while (columns.executeStep())
-        if (columns.getColumn(1).getString() == "ram_mode") return true;
-    return false;
+    return store.db().tableExists("clip_ram");
 }
 
 bool midiMpeRoutingAvailable(const Store& store) {
@@ -448,7 +445,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
           "SELECT clip_id, media_id, src_start_frames, src_len_frames, warp_enabled, "
           "       warp_mode, transpose_semis, formant_shift, reverse, channel_mode, length(warp_markers), "
           "       CASE WHEN typeof(warp_markers)='blob' AND length(warp_markers)<=67108864 THEN warp_markers END "
-          + std::string(clipRamAvailable(store) ? ",ram_mode" : ",0") + " FROM audio_clips";
+          + std::string(clipRamAvailable(store) ? ",EXISTS(SELECT 1 FROM clip_ram r WHERE r.clip_id=audio_clips.clip_id)" : ",0") + " FROM audio_clips";
     query(m, db, "audio_clips", audioQuery.c_str(),
           [&](const SQLite::Statement& st) {
               AudioClip a;
