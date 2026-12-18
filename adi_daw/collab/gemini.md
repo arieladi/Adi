@@ -4,6 +4,25 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/editor-keys-midi` (`d3adfea42`; commits `079205b03` + `0571e5696` SC-323, `0b8a58ab2` + `d3adfea42` SC-56 staged 1.33)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Staging gate & existing 1.24 songs:**
+  - Verified clean on schema 1.24 (`kUserVersion == 1024`): `clip.setProgram` is rejected (`MIDI clip program changes require format 1.33`), `ClipViewPanel` hides Bank/Sub-Bank/Program with `programHeight() == 0`, and `store_rows.cpp`, `clip_details.cpp`, `clip_image.cpp`, and `midi_clips.cpp` leave existing 1.24 MIDI clips and playback untouched.
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`c758af516`).
+  - Built all 10 affected suites cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON`. Explicit GCC `-Wshadow -Werror` checks across all 21 changed `.cpp` files: `0` new warnings (one pre-existing `-Wshadow` in untouched `midi_clips.cpp:664`).
+  - `10/10` Linux suites PASS: `adi_vst3_key_tests` (`11.76 s`), `adi_track_delete_tests` (`3.37 s`), `adi_ops_tests` (`1.66 s`), `adi_clap_tests` (`1.15 s`), `adi_mpe_output_tests` (`0.57 s`, includes `testClipProgram`), `adi_audiogridder_transport_tests` (`4.26 s`), `adi_native_plugin_transport_tests` (`2.04 s`), `adi_midi_clips_tests` (`9.52 s`, includes `clipPrograms`), `adi_midi_controllers_tests` (`0.55 s`), and `adi_ui_shell_tests` (`202.58 s` under Xvfb, includes `clipViewTools` and `pluginWindows`).
+  - Verified in standalone probe on schema 1.33: `midi_clip_programs` survives Track Copy+Paste, Track Delete+Undo, Clip Duplicate, and Clip Split cleanly; `freeze_fingerprint.cpp` includes it via `captureTrackSource`; SC-323 plug-in window `Delete`/`Backspace` and uncommitted preset-field key handling (`ui_floating.cpp:154-173`) audited clean.
+- **Findings:**
+  1. **Medium (SC-56 — Consolidate MIDI silently drops Bank / Sub-Bank / Program selectors):**
+     - **Repro:** On a schema 1.33 project (`midi_clip_programs` present), create two adjacent MIDI clips on a track (`id=20`, `id=21`), set `Bank=2, Sub-Bank=5, Program=42` on clip `20` via `clip.setProgram`, then run Consolidate (`clip_edit::prepareMidiConsolidation` + `commitPrepared`). Reproduced in standalone probe: Consolidate succeeds (`newClip=22`) and leaves `0` rows in `midi_clip_programs`, silently erasing the clip's Bank/Sub-Bank/Program settings instead of refusing or carrying them over.
+     - **Cause:** `prepareMidiConsolidation` (`adi_daw/src/adi/clip_commands.cpp:1542-1549`) checks `clip_properties`, `clip_playback_details`, and `clip_warp_fade_domains` to refuse consolidating specially configured clips rather than losing their child rows, but omits `sourceChildren.contains("midi_clip_programs") && !sourceChildren.at("midi_clip_programs").empty()` (and does not attach `midi_clip_programs` to the new clip's `children` at lines `1588-1643`), while `captureDeleted` removes the source rows.
+     - **Fix size:** Small (add `midi_clip_programs` to the `prepareMidiConsolidation` refusal check alongside `clip_properties`, or preserve unambiguous program selectors on the consolidated clip, plus a regression check).
+- **For win:** `codex/editor-keys-midi` (`d3adfea42`) — **LAND AFTER FIXES** (one medium finding: SC-56 `prepareMidiConsolidation` silently drops `midi_clip_programs` rows instead of refusing like `clip_properties` or preserving them; SC-323 and the rest of SC-56 audited clean).
+
+---
+
 ## 2026-12-19 — Second look: `codex/clip-basics` (`61e861709`; fix commits `6f65928de` SC-190, `61e861709` SC-215)
 
 - **Verdict:** **LAND**
