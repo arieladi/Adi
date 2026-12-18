@@ -1030,3 +1030,31 @@ SC-630 · `sendArrowKeys` · planned 1 source line and about 30 test lines. Veri
 CLAIMED SC-368, windows, 2026-12-19
 
 SC-368 · `tapTempoPlayback` · planned 7 source lines, 25 test lines and 3 key map lines. An assignable Tap Tempo command with no default chord (manual 9.1.2), on the same tap clock and start preference as the button.
+
+## Register checks · Codex Pro windows · 19 December 2026
+
+SC-109 · skipped, needs the high-DPI and second-display walk.
+SC-271 · skipped, awaiting the measured palette (also SC-434).
+SC-280 · skipped, Solo awaits a ruling (AWAITING 36).
+SC-381 · skipped, requires the headset listening check.
+SC-434 · skipped, the measured palette is awaited (AWAITING 51).
+SC-455 · skipped, Slice and the expanded device sheets are still owed.
+SC-463 · skipped, the theme names are the director’s choice.
+SC-478 · skipped, the live menu walk and comparison are with win.
+SC-482 · skipped, Slice controls await their sheet.
+SC-488 · skipped, the scan check needs the Mac walk.
+SC-489 · skipped, the instrument check is with the Mac session.
+SC-492 · skipped, picture owed (DF-W74).
+SC-502 · skipped, needs a measured recording loop.
+SC-503 · skipped, needs the driver dropout reproduced in a walk.
+SC-506 · skipped, needs the native Save dialog walk.
+SC-509 · skipped, requires the Mac comparison.
+SC-660 · skipped, author’s description awaited.
+SC-661 · skipped, author’s description awaited.
+
+NEEDS A LIVE READING: SC-287: with an audio track selected, double-click an instrument in the Browser. Is a new MIDI track made, where, and what is selected? The no-selection case is on main.
+NEEDS A LIVE READING: SC-507: during playback, does opening Export Audio/Video stop playback immediately, or only starting the render? What happens on Cancel?
+
+CLAIMED SC-610, windows, 2026-12-19
+
+SC-610 · `mixerMonitorControls` · check only per 14 December ruling, planned 12 probe lines and no change to monitoring or Keep Latency defaults. Compare button state and drawing with Monitor Off and In.
