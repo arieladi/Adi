@@ -3596,6 +3596,12 @@ bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip
         return fail(e.what());
     }
 }
+bool AdiRootComponent::commitNoteDiff(notes::PreparedDiff prepared) {
+    if (!prepared.ok) return fail(prepared.error);
+    if (prepared.requests.empty()) return true;
+    prepared.requests.front().selBefore = session_.advisory();
+    return edited(submitter_.commitPrepared(std::move(prepared), notes::commitDiff));
+}
 bool AdiRootComponent::commitEdit(clip_edit::PreparedEdit prepared, std::optional<OpRequest> appended) {
     if (!prepared.ok)
         return fail(prepared.error.empty() ? "The edit could not be prepared." : prepared.error);

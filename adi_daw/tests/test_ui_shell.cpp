@@ -17,6 +17,8 @@
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
+#include "../src/juce/ui_midi_tools.hpp"
+#include "adi/history.hpp"
 #include "../src/juce/ui_project_media.hpp"
 #include "../src/juce/window_release.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -16192,6 +16194,65 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
               panel.sample.getX() == ClipViewPanel::kPanelWidth + 1 && !panel.scaleNameBox().isEmpty(),
           "an audio clip has Scale controls in Main and the Sample Editor beside them");
     open(1);
+    // SC-243. Preview from the same three notes on each change. Auto Apply
+    // off cancels a pending image, and a new selection commits it once.
+    {
+        const auto head = [&] { return History(*store).head(); };
+        const auto before = head();
+        click(panel.tabBox(3));
+        auto *tools = panel.midiTools();
+        check(tools && tools->automatic.getToggleState() && !tools->reset.isEnabled(), "Velocity Shaper defaults");
+        if (!tools) return;
+        ed.select({1});
+        tools->high.setValue(68, juce::sendNotificationSync);
+        check(head() == before && note(1).velocity == 68 && note(2).velocity == 100 &&
+              engine::readClipDetails(*store, 11).clip->notes.front().velocity == 100,
+              "a selected note previews immediately without changing the song");
+        tools->high.setValue(59, juce::sendNotificationSync);
+        tools->automatic.onClick();
+        check(!tools->image() && note(1).velocity == 100 && head() == before, "Auto Apply off restores the original");
+        tools->high.setValue(70, juce::sendNotificationSync);
+        check(!tools->image() && ed.keyPressed(juce::KeyPress(juce::KeyPress::returnKey, juce::ModifierKeys::commandModifier, 0)) &&
+              undoIs("Velocity Shaper", 1) && note(1).velocity == 70, "Ctrl or Cmd Enter applies the tool once");
+        check(root.command(AppCommands::Undo) && tools->high.getValue() == 70., "Undo leaves the tool settings alone");
+        root.frame();
+        tools->automatic.onClick();
+        ed.select({2});
+        check(undoIs("Velocity Shaper", 1) && note(1).velocity == 70 && !tools->image(),
+              "selection change commits the pending image");
+        const auto afterSelection = head();
+        tools->reset.onClick();
+        check(!tools->reset.isEnabled() && head() == afterSelection && note(1).velocity == 70,
+              "Reset restores only the controls");
+        check(root.command(AppCommands::Undo), "undo the selected-note preview");
+        root.frame();
+        ed.select({});
+        const auto centre = tools->graph().getCentre().toFloat();
+        tools->mouseDown(pressAt(*tools, centre));
+        tools->mouseDrag(pressAt(*tools, centre.translated(12.f, -15.f)));
+        tools->mouseUp(pressAt(*tools, centre));
+        check(tools->reset.isEnabled() && tools->image() && head() == before, "the envelope can be edited in place");
+        tools->automatic.onClick();
+        click(panel.tabBox(4));
+        check(tools->automatic.getToggleState() && tools->amount.getValue() == 16. && tools->offset.getValue() == 8.,
+              "Euclidean has independent Auto Apply and Pattern settings");
+        tools->voices.onClick();
+        for (std::size_t i = 1; i < 4; ++i) tools->enabled[i].onClick();
+        tools->up.onClick();
+        tools->velocity[0].setValue(86, juce::sendNotificationSync);
+        check(tools->pitch[0].getValue() == 61. && tools->pitch[3].getValue() == 68.,
+              "the voice arrows transpose all four pitches");
+        tools->pattern.onClick();
+        tools->rotation[0].setValue(1, juce::sendNotificationSync);
+        check(head() == before && tools->image() && panel.details()->notes.size() > 3,
+              "the pattern tab previews new notes and preserves other pitches");
+        tools->accept.onClick();
+        check(undoIs("Euclidean", 1) && !tools->image() && root.command(AppCommands::Undo),
+              "one Euclidean Apply is one undo step");
+        root.frame();
+        check(head() == before && panel.details()->notes.size() == 3, "restore the three input notes");
+        panel.setToolsTab(0);
+    }
     const int both = ClipViewPanel::kToolsWidth;
     check(panel.midi() && !panel.toolsArea().isEmpty() && panel.panelWidth() == both && ed.getX() == both + 1 &&
               panel.toolsArea().getY() == panel.mainArea().getBottom() + 1 &&
@@ -18276,8 +18337,14 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         };
         check(undo() && details().notes.size() == 5, "the duplicate taken back: five notes");
         panel.setToolsTab(0);
-        check(apart({panel.tabBox(0), panel.tabBox(1), panel.tabBox(2)}) && panel.tabBox(3).isEmpty() && panel.toolsTab() == 0,
-              "the tools panel has three tabs: Pitch and Time, Functions and Chords");
+        check(apart({panel.tabBox(0), panel.tabBox(1), panel.tabBox(2), panel.tabBox(3), panel.tabBox(4)}) &&
+              panel.tabBox(5).isEmpty() && panel.toolsTab() == 0, "SC-243 Transform and Generate sit beside the existing tools");
+        for (int tab : {3, 4}) {
+            panel.setToolsTab(tab);
+            check(panel.toolsTab() == tab && panel.toolBox(Tool::Chord).isEmpty() && panel.rangeBox().isEmpty(),
+                  "SC-243 each MIDI Tool has its own panel");
+        }
+        panel.setToolsTab(0);
         check(apart({panel.rangeBox(), panel.fieldBox(Field::Transpose), panel.toolBox(Tool::FitToScale), panel.toolBox(Tool::Invert),
                      panel.toolBox(Tool::Reverse), panel.fieldBox(Field::Interval), panel.toolBox(Tool::AddInterval), panel.fieldBox(Field::Stretch),
                      panel.toolBox(Tool::Double), panel.toolBox(Tool::Halve), panel.durationBox(), panel.toolBox(Tool::FixedLength),
@@ -18854,6 +18921,7 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
             for (int tab = 0; tab < ClipViewPanel::kToolTabs; ++tab) {
                 panel.setToolsTab(tab);
                 int lowest = tab == 1 ? panel.fieldBox(Field::QuantizeAmount).getBottom() : 0;
+                if (tab >= 3) lowest = panel.midiToolBox().getBottom();
                 for (const auto tool : ClipViewPanel::kTools)
                     lowest = std::max(lowest, panel.toolBox(tool).getBottom());
                 fitted = fitted && lowest + 5 == panel.columnHeight();
@@ -46538,6 +46606,12 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--arrangement-take-lanes-only") {
         arrangementTakeLanes(commands, temp.path());
         std::printf("%d checks, %d failures (Arrangement take lanes)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--midi-tools-only") {
+        clipViewTools(commands, temp.path());
+        clipViewClipTime(commands, temp.path());
+        std::printf("%d checks, %d failures (MIDI tools)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--routing-choosers-only") {

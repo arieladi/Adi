@@ -37,7 +37,8 @@ Main is at 1.24. PLAN PD-10's register of pending minors is this table. Minors l
 | 1.35 | assigned by the lead | SC-217: the relative clip envelopes on an audio clip (Gain, Transpose, Sample Offset) as plan row AU-06 and ADR-0230 d4 rule them, breakpoints in the clip's beat time; the case of Warp switched off waits for a reading of Live | none yet | reserved 18 December |
 | 1.36 | assigned by the lead | SC-228 and SC-240 together: the groove pool (plan row MI-05) | none yet | reserved 18 December |
 | 1.37 | assigned by the lead | SC-242: the controller layout per MIDI track, with its custom mapping to follow the reading of the dialog (Live 12 manual, 15.3.2 and ADR-0178 d5) | `track_controller_layouts` | reserved 18 December |
-| 1.38 | — | the next minor, by reservation here | — | free |
+| 1.40 | assigned by the lead | SC-243: MIDI Tool settings, pending the reading of what the song retains (Live 12 manual, 11.1 and plan MI-07) | none yet | reserved 18 December |
+| 1.41 | — | the next minor, by reservation here | — | free |
 
 **Changed on 29 November (ADR-0272 d8).** By the director's word Session View takes the next step and does not wait for racks: its minor became 1.24, the rack macro tables moved to 1.25 and the modulation routes to 1.26. Nothing was on main under any of the three numbers, so nothing is burned. The next note moved two of the three again.
 
