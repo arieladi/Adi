@@ -800,6 +800,12 @@ QUESTION FOR WIN: SC-298: AWAITING 45 is still open. Should the inactive bank an
 
 CLAIMED SC-306, daw-builder, 2026-12-18
 
+SC-306 · `deviceSelectorList` · `536ea071e` · planned for review +216, final +216 / −28. Live 12 ch. 24. The selector lists the track's devices and rack chains even with the view closed. Selection reveals the path and scrolls to the device.
+
+SC-298 · `compareDeviceSettings` and `deviceCompareCommands` · `5b2ecf783` · planned for review +374, final +374 / −10. Live 12 §23.2.2 and §41.4. The lead resolved AWAITING 45. Both banks live in the open document. Undo restores the previous selection and sound. A reopened song starts on A with the saved sound in both banks.
+
+For win: `codex/device-navigation` at `5b2ecf783` is ready on `d65416101`. MSVC /W4 /WX. All 42 tests passed including all 27 GUI suites, four Export checks, 10,347 shell checks and 1,679 document checks. Native window smoke passed.
+
 ## Plug-in outputs and clip basics · Codex Pro DAW builder · 18 December 2026
 
 SC-331 · `audioInputFollowsReceiverLifecycle`, `pluginOutputs`, `selectedAudioOutputs` · merge only, planned 0 new feature lines, final 0. The branch remains +498 / −45 against main. Kept mono and instrument output providers and both schema reservations.
