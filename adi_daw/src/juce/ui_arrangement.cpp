@@ -1764,15 +1764,17 @@ void ArrangementView::mouseDown(const juce::MouseEvent &e) {
         elapsedTimeRulerMoved_ = false;
         return;
     }
-    // The window's rule for a control that cannot act yet: a click says what it waits for.
-    using B = TopButton;
-    // Live's locator controls (manual 6.4).
-    if (topButton(B::Set).expanded(1.f).contains(e.position)) {
-        root.setLocator();
-        return;
-    }
-    if (topButton(B::Previous).expanded(1.f).contains(e.position) || topButton(B::Next).expanded(1.f).contains(e.position)) {
-        root.jumpLocator(topButton(B::Next).expanded(1.f).contains(e.position));
+    // Live's locator controls (manual 6.4) act on mouse-down.
+    for (const auto which : {TopButton::Set, TopButton::Previous, TopButton::Next}) {
+        const auto box = topButton(which);
+        if (!box.expanded(1.f).contains(e.position))
+            continue;
+        pressedTopButton_ = which;
+        repaint(box.toNearestInt());
+        if (which == TopButton::Set)
+            root.setLocator();
+        else
+            root.jumpLocator(which == TopButton::Next);
         return;
     }
 }
@@ -1786,6 +1788,8 @@ void ArrangementView::mouseDrag(const juce::MouseEvent &e) {
     }
 }
 void ArrangementView::mouseUp(const juce::MouseEvent &) {
+    if (const auto held = std::exchange(pressedTopButton_, std::nullopt))
+        repaint(topButton(*held).toNearestInt());
     const bool flush = elapsedTimeRulerDragX_.has_value() && std::exchange(elapsedTimeRulerMoved_, false);
     elapsedTimeRulerDragX_.reset();
     if (flush)
@@ -1796,19 +1800,17 @@ void ArrangementView::paint(juce::Graphics &g) {
     // top sit on it.
     g.fillAll(look::band);
     // Under the bar over the headers: Live's locator buttons ("Set", previous, next).
-    // The shared button (language.png part B); none of these tracks the pointer, so each is at rest.
-    const auto set = topButton(TopButton::Set);
-    controls::button(g, set, controls::ButtonState::Rest, root.setLocatorDeletes() ? "Del" : "Set", look::fontLabel);
-    for (int i = 0; i < 2; ++i) {
-        const auto c = topButton(i == 0 ? TopButton::Previous : TopButton::Next);
-        // Live's round locator buttons, in the shared button's colours at rest.
-        g.setColour(look::buttonRest);
-        g.fillEllipse(c);
-        g.setColour(look::buttonEdge);
-        g.drawEllipse(c.reduced(look::hairline / 2), look::hairline);
+    const auto buttonState = [this](TopButton which) {
+        return pressedTopButton_ == which ? controls::ButtonState::Pressed : controls::ButtonState::Rest;
+    };
+    controls::button(g, topButton(TopButton::Set), buttonState(TopButton::Set),
+                     root.setLocatorDeletes() ? "Del" : "Set", look::fontLabel);
+    for (const auto which : {TopButton::Previous, TopButton::Next}) {
+        const auto c = topButton(which);
+        controls::roundButton(g, c, buttonState(which));
         // Live's arrows: back to the previous locator, on to the next.
-        const float dir = i == 0 ? -1.f : 1.f, cy = c.getCentreY(), cx = c.getCentreX();
-        g.setColour(i == 0 ? controls::labelColour(controls::ButtonState::Rest) : look::textDim);
+        const float dir = which == TopButton::Previous ? -1.f : 1.f, cy = c.getCentreY(), cx = c.getCentreX();
+        g.setColour(controls::labelColour(buttonState(which)));
         g.drawLine(cx - 3.f * dir, cy, cx + 3.f * dir, cy, 1.5f);
         g.drawLine(cx + 3.f * dir, cy, cx, cy - 3.f, 1.5f);
         g.drawLine(cx + 3.f * dir, cy, cx, cy + 3.f, 1.5f);
@@ -6004,7 +6006,7 @@ void TrackHeaderList::itemDropped(const SourceDetails &details) {
     filesDropped(BrowserPanel::droppedFiles(details.description), details.localPosition.x, details.localPosition.y);
 }
 bool TrackHeaderList::isInterestedInFileDrag(const juce::StringArray &files) {
-    return !files.isEmpty();
+    return isMediaFileDrag(files);
 }
 void TrackHeaderList::fileDragMove(const juce::StringArray &files, int, int y) {
     view.canvas.previewSampleDrop(y, view.geometry.selection.insert, files.size(), true);
@@ -12459,7 +12461,7 @@ bool isMidiFileDrop(const juce::String &path) {
 } // namespace
 bool ArrangementCanvas::isInterestedInFileDrag(const juce::StringArray &files) {
     // One file or several, as Live takes them; what each holds is read on the drop.
-    return !files.isEmpty();
+    return isMediaFileDrag(files);
 }
 bool ArrangementCanvas::isInterestedInDragSource(const SourceDetails &details) {
     return view.root.devices.isMovingDevice(details) ||

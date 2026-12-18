@@ -91,13 +91,17 @@ Json callTool(int id, const char* name, const Json& arguments, const char* key) 
         {"_meta", {{std::string(McpEndpoint::kMetaPrefix) + "idempotencyKey", key}}}});
 }
 
-Json exchange(Client& client, const Json& requestFrame) {
+Json receiveReply(Client& client, const Json& requestFrame) {
     std::string frame;
-    require(client.send(dumpJson(requestFrame)), "send a WebSocket request");
     require(client.read(frame) == httplib::ws::Text, "receive its WebSocket reply");
     auto reply = Json::parse(frame);
     require(reply.at("id") == requestFrame.at("id"), "the reply matches the request id");
     return reply.at("result");
+}
+
+Json exchange(Client& client, const Json& requestFrame) {
+    require(client.send(dumpJson(requestFrame)), "send a WebSocket request");
+    return receiveReply(client, requestFrame);
 }
 
 int toolError(const Json& reply) {
@@ -255,7 +259,9 @@ void testAppControl(const std::filesystem::path& executable) {
 
     args["ops"][0]["payload"]["name"] = "Pending before Stop";
     const auto interruptedFrame = callTool(9, "changeset_propose", args, "interrupted");
-    auto interrupted = std::async(std::launch::async, [&] { return exchange(client, interruptedFrame); });
+    // This test holds the owner turn that produces the reply. Start the socket
+    // read only after releasing that turn, outside the Stop and history checks.
+    require(client.send(dumpJson(interruptedFrame)), "send the proposal to interrupt");
     auto interruptedTurn = owner.takeFor(3s);
     require(static_cast<bool>(interruptedTurn), "the second proposal is already waiting on the owner thread");
     const auto stopped = app.stopAgent("test surface");
@@ -280,7 +286,7 @@ void testAppControl(const std::filesystem::path& executable) {
     require(!app.agentStopped() && !app.review(oldId, true).ok,
             "re-arming cannot make the rejected proposal reviewable");
     interruptedTurn();
-    require(toolError(interrupted.get()) == errc::AgentStopped && app.takeConsentQuestions().empty(),
+    require(toolError(receiveReply(client, interruptedFrame)) == errc::AgentStopped && app.takeConsentQuestions().empty(),
             "an owner turn queued before Stop is refused even after re-arming");
     require(OpJournal(document->store()).headSeq() == currentHead,
             "stopping the agent and refusing its in-flight edit write nothing");

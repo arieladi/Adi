@@ -52,7 +52,7 @@ struct WindowState {
     double noteGridFixedQuarters = .25;
     bool highlightScale = false;
     int noteColours = 0;
-    int noteLaneHeight = 56; // the Velocity lane, as its divider left it
+    int noteLaneHeight = 56; // the Velocity lane, as its divider left it; 0 hidden
     int noteSpelling = 0;    // sharps, flats, both, auto, numbers (manual 10.6)
     bool clipPanelsFolded = false; // the Clip View's panels folded to a strip (manual 8.1.1)
     // By the view's height, side by side, stacked (manual 8.1.2): stacked in one left column until

@@ -52,22 +52,24 @@ constexpr std::array<BrowserColumnName, BrowserPanel::kColumnCount> kColumnNames
 constexpr auto kKindFolder = "Folder", kKindMidi = "MIDI", kKindProject = "Project";
 constexpr auto kDateFormat = "%Y-%m-%d %H:%M";
 constexpr int kColumnTextInset = 4;
-int favoriteMarkWidth(unsigned marks) { return std::popcount(marks) * kFavoriteMarkPitch; }
+int favoriteMarkWidth(unsigned marks) { return std::min(3, std::popcount(marks)) * kFavoriteMarkPitch; }
 void paintFavoriteMarks(juce::Graphics &g, unsigned marks, int width, int height) {
     if (marks == 0)
         return;
-    int x = width - kFavoriteMarkInset;
+    // Live shows the first three in collection order, left to right at the row's end.
+    const int right = width - kFavoriteMarkInset;
+    int x = right - favoriteMarkWidth(marks);
     const int y = (height - kFavoriteMarkSize) / 2;
     if ((marks & (1u << kFavoriteSlot)) != 0) {
-        x -= kFavoriteMarkPitch;
         g.setColour(look::favourite);
         g.drawRect(x, y, kFavoriteMarkSize, kFavoriteMarkSize);
+        x += kFavoriteMarkPitch;
     }
-    for (std::size_t i = 0; i < kCollectionColours.size(); ++i) {
+    for (std::size_t i = 0; i < kCollectionColours.size() && x < right; ++i) {
         if ((marks & (2u << i)) != 0) {
-            x -= kFavoriteMarkPitch;
             g.setColour(collectionColour(i));
             g.fillRect(x, y, kFavoriteMarkSize, kFavoriteMarkSize);
+            x += kFavoriteMarkPitch;
         }
     }
 }
@@ -196,7 +198,7 @@ BrowserPanel::BrowserPanel(AdiRootComponent &root) : root_(root) {
     sidebar_ = {{"Collections", None, true}, {"Favorites", Favorite}, {{}, None, true},
                 {"Categories", None, true}, {"All", All}, {"Sounds", Sounds},
                 {"Drums", Drums},
-                {"Instruments", Instruments}, {"Audio Effects", AudioFx},
+                {"Instruments", Instruments}, {"Audio Effects", AudioFx}, {"MIDI Effects", MidiFx},
                 {"Pd Devices", Pd}, {"Plug-Ins", PlugIns}, {"Samples", Samples, false, true},
                 {{}, None, true}, {"Places", None, true}, {"User Library", User},
                 {"Add Folder...", AddFolder}};
@@ -1012,7 +1014,8 @@ void BrowserPanel::refillRows() {
         }
     };
     const auto addBuiltin = [&](const BuiltinInfo &d, int depth, const char *heading = nullptr) {
-        if (swappingDevices && (!d.available || swapRole != (d.instrument ? Role::Instrument : Role::AudioEffect)))
+        const auto role = d.instrument ? Role::Instrument : d.category == "MIDI Effects" ? Role::MidiEffect : Role::AudioEffect;
+        if (swappingDevices && (!d.available || swapRole != role))
             return false;
         const bool ownMatch = all ? std::ranges::binary_search(hits.builtins, &d) : query.matches(d.name);
         const auto presets = visiblePresets("internal", d.uid, std::nullopt, ownMatch);
@@ -1060,11 +1063,11 @@ void BrowserPanel::refillRows() {
                     heading = nullptr;
         }
     }
-    if (swappingDevices || all || chosen.glyph == Instruments) {
-        // ADI's own instruments, by name, where Live lists its instruments (walk-A A7, DF-W48).
+    for (const auto &[glyph, category] : {std::pair{Instruments, "Instruments"}, std::pair{MidiFx, "MIDI Effects"}}) {
+        if (!swappingDevices && !all && chosen.glyph != glyph) continue;
         std::vector<const BuiltinInfo *> in;
         for (const auto &d : builtinCatalog())
-            if (d.category == "Instruments")
+            if (d.category == category)
                 in.push_back(&d);
         std::sort(in.begin(), in.end(), [](const BuiltinInfo *a, const BuiltinInfo *b) { return a->name < b->name; });
         for (const auto *d : in)
@@ -1464,7 +1467,8 @@ void BrowserPanel::paintListBoxItem(int row, juce::Graphics &g, int rowWidth, in
     const int indent = kFolderIndent * r.depth;
     int glyph = Samples;
     if (device)
-        glyph = r.device->category == "Instruments" ? Instruments : AudioFx;
+        glyph = r.device->category == "Instruments" ? Instruments :
+                r.device->category == "MIDI Effects" ? MidiFx : AudioFx;
     else if (r.file->kind == LibraryFile::Kind::Project)
         glyph = Project;
     else if (r.file->kind == LibraryFile::Kind::Midi)

@@ -354,13 +354,13 @@ void measurements() {
         band(base, 0, C::Peak, 1200, 9);
         base.set(C::HiQuality, quality);
         base.prepare(48000);
-        const auto expected = render(base, x, 32);
+        const auto reference = render(base, x, 32);
         for (std::size_t block : {32u, 64u, 128u, 256u, 512u, 1024u, 2048u, 4096u}) {
             C same;
             band(same, 0, C::Peak, 1200, 9);
             same.set(C::HiQuality, quality);
             same.prepare(48000);
-            check(render(same, x, block) == expected, "EQ stream identical across all block sizes");
+            check(render(same, x, block) == reference, "EQ stream identical across all block sizes");
         }
     }
     std::vector<float> input(4096, .1f), out(4096), right(4096);

@@ -451,12 +451,61 @@ std::vector<std::int64_t> NoteEditor::drawnSteps() const {
     const auto area = notesArea();
     const auto window = ClipWindow::of(*clip);
     const auto end = time.tick(static_cast<double>(to_.x - area.getX()));
-    const auto a = time.snap(std::min(dragStartTick_, end), false);
-    const auto b = std::max(dragStartTick_, end);
-    const auto step = gridTicks();
-    for (auto at = a; at <= b && out.size() < 4096; at += step)
+    for (const auto at : gridLines(std::min(dragStartTick_, end), std::max(dragStartTick_, end)))
         out.push_back(window.toSource(at));
     return out;
+}
+std::vector<std::int64_t> NoteEditor::gridLines(std::int64_t from, std::int64_t to) const {
+    // The grid's own lines, which restart at each bar line in meters other than 4/4 (manual 6.10).
+    std::vector<std::int64_t> out;
+    for (auto at = time.snap(from, false); at <= to && out.size() < 4096;) {
+        out.push_back(at);
+        const auto next = time.nextGridLine(at, true);
+        if (next <= at)
+            break;
+        at = next;
+    }
+    return out;
+}
+std::vector<DrawnStep> NoteEditor::drawnMelody() const {
+    std::vector<DrawnStep> out;
+    const auto *clip = panel.details();
+    if (clip == nullptr || drag_ != Drag::Draw)
+        return out;
+    const auto area = notesArea();
+    const auto window = ClipWindow::of(*clip);
+    const auto end = time.tick(static_cast<double>(to_.x - area.getX()));
+    for (const auto at : gridLines(std::min(dragStartTick_, end), std::max(dragStartTick_, end))) {
+        const auto crossed = lockedStroke_ ? melody_.end() : melody_.find(at);
+        out.push_back({window.toSource(at), crossed != melody_.end() ? crossed->second : drawKey_});
+    }
+    return out;
+}
+void NoteEditor::drawFreehand() {
+    const auto *clip = panel.details();
+    if (clip == nullptr || drag_ != Drag::Draw || lockedStroke_)
+        return;
+    const auto area = notesArea();
+    const auto key = keys.keyAt(std::clamp(to_.y - area.getY(), 0, std::max(0, area.getHeight() - 1)));
+    if (!key)
+        return;
+    const auto at = time.snap(time.tick(static_cast<double>(to_.x - area.getX())), false);
+    if (!melody_.empty()) {
+        // The steps the pointer jumped over take the key it reached.
+        for (const auto skipped : gridLines(std::min(lastStep_, at), std::max(lastStep_, at)))
+            if (skipped != lastStep_ && skipped != at)
+                melody_[skipped] = *key;
+    }
+    // The steps taken back (outside the first step to here) are forgotten.
+    const auto first = time.snap(dragStartTick_, false);
+    const auto low = std::min(first, at), high = std::max(first, at);
+    std::erase_if(melody_, [low, high](const std::pair<const std::int64_t, int> &entry) {
+        return entry.first < low || entry.first > high;
+    });
+    if (const auto was = melody_.find(at); was == melody_.end() || was->second != *key)
+        audition(clip->trackId, *key);
+    melody_[at] = *key;
+    lastStep_ = at;
 }
 bool NoteEditor::scaleOn() const noexcept {
     const auto *clip = panel.details();
@@ -838,18 +887,26 @@ juce::Rectangle<int> NoteEditor::scrubArea() const noexcept {
 }
 juce::Rectangle<int> NoteEditor::velocityArea() const noexcept {
     // As high as its divider left it, while the key tracks keep their floor; with no room for both, no lane.
+    // Hidden (its divider dragged to the foot, manual 10.1), no lane.
     const int room = getHeight() - scrubArea().getBottom() - kStretchHeight - kKeysFloor;
-    const int h = room >= kLaneFloor ? std::clamp(laneHeight_, kLaneFloor, room) : 0;
+    const int h = room >= kLaneFloor && laneHeight_ > 0 ? std::clamp(laneHeight_, kLaneFloor, room) : 0;
     return {kKeysWidth, getHeight() - h, std::max(0, getWidth() - kKeysWidth), h};
 }
 void NoteEditor::setLaneHeight(int height) {
-    // Held to the room there is once the editor has a size; before that, kept as given.
+    // Held to the room there is once the editor has a size; before that, kept as given. Dragged below
+    // half its floor, the lane hides, as Live's divider shows or hides the lanes (manual 10.1).
     const int room = getHeight() - scrubArea().getBottom() - kStretchHeight - kKeysFloor;
-    laneHeight_ = getHeight() > 0 ? std::clamp(height, kLaneFloor, std::max(kLaneFloor, room)) : std::max(kLaneFloor, height);
+    if (height < kLaneFloor / 2)
+        laneHeight_ = 0;
+    else
+        laneHeight_ = getHeight() > 0 ? std::clamp(height, kLaneFloor, std::max(kLaneFloor, room)) : std::max(kLaneFloor, height);
     keys.clampScroll(notesArea().getHeight());
     repaint();
 }
 juce::Rectangle<int> NoteEditor::laneDivider() const noexcept {
+    // A hidden lane keeps its divider at the editor's foot, to be dragged up again.
+    if (laneHeight_ == 0)
+        return {0, getHeight() - 3, getWidth(), 3};
     const auto lane = velocityArea();
     return lane.isEmpty() ? lane : juce::Rectangle<int>(0, lane.getY() - 3, getWidth(), 6);
 }
@@ -2329,9 +2386,16 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
             commit(deleteNotes(*clip, {n->id}));
         } else if (const auto key = keys.keyAt(from_.y - notesArea().getY())) {
             drawKey_ = *key;
+            // Pitch Lock (Display & Input) keeps the stroke on this key; Alt draws the other way.
+            lockedStroke_ = (panel.root.commandSettings().get("editing.drawPitchLock") == true) != e.mods.isAltDown();
+            melody_.clear();
             selected_.clear();
             drag_ = Drag::Draw;
             audition(clip->trackId, drawKey_);
+            if (!lockedStroke_) {
+                melody_[time.snap(dragStartTick_, false)] = drawKey_;
+                lastStep_ = time.snap(dragStartTick_, false);
+            }
         }
         repaint();
         return;
@@ -2474,6 +2538,8 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
         velocityDrag();
     } else if (drag_ == Drag::LaneDraw) {
         laneDrawStroke(e.mods);
+    } else if (drag_ == Drag::Draw) {
+        drawFreehand();
     } else if (drag_ == Drag::LaneSize) {
         setLaneHeight(laneFrom_ + (from_.y - to_.y));
     } else if (drag_ == Drag::Stretch) {
@@ -2631,8 +2697,13 @@ void NoteEditor::mouseUp(const juce::MouseEvent &e) {
     } else if (kind == Drag::Draw) {
         drag_ = Drag::Draw;
         const auto steps = drawnSteps();
+        const auto melody = drawnMelody();
         drag_ = Drag::None;
-        commit(drawNotes(*clip, steps, gridTicks(), drawKey_));
+        melody_.clear();
+        if (lockedStroke_)
+            commit(drawNotes(*clip, steps, gridTicks(), drawKey_));
+        else
+            commit(drawMelody(*clip, melody, gridTicks()));
     }
     mouseMove(e);
 }
@@ -3176,10 +3247,10 @@ void NoteEditor::paint(juce::Graphics &g) {
         if (drag_ == Drag::Draw) {
             // The stroke held: the notes it would draw.
             const auto step = gridTicks();
-            for (const auto start : drawnSteps()) {
+            for (const auto &drawn : drawnMelody()) {
                 engine::ClipNote ghost;
-                ghost.key = static_cast<std::uint8_t>(drawKey_);
-                ghost.startTicks = start;
+                ghost.key = static_cast<std::uint8_t>(drawn.key);
+                ghost.startTicks = drawn.start;
                 ghost.durationTicks = step;
                 if (const auto box = boxOf(ghost)) {
                     const juce::Rectangle<float> r(static_cast<float>(box->x), static_cast<float>(box->y),

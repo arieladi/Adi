@@ -706,6 +706,9 @@ void SampleTile::setDropPreview(bool on) {
     dropPreview_ = on;
     repaint();
 }
+bool SampleTile::isInterestedInFileDrag(const juce::StringArray &files) {
+    return isMediaFileDrag(files);
+}
 void SampleTile::fileDragEnter(const juce::StringArray &files, int, int) {
     setDropPreview(!files.isEmpty() && strip_.assignSample && (!targetValid || targetValid()));
 }
@@ -3307,7 +3310,7 @@ bool DeviceChainStrip::acceptsSample() const {
     return panels.empty() && root.sampleInstrumentTarget(selectedTrack);
 }
 bool DeviceChainStrip::isInterestedInFileDrag(const juce::StringArray &files) {
-    return !files.isEmpty() && acceptsSample();
+    return isMediaFileDrag(files) && acceptsSample();
 }
 void DeviceChainStrip::fileDragEnter(const juce::StringArray &files, int x, int) {
     setDropPreview(files.size() == 1 && acceptsSample() && root.loadSampleInstrument ? std::optional{x} : std::nullopt);
