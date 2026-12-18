@@ -2769,6 +2769,22 @@ std::vector<DeviceMoveSource> ProjectDocument::deviceRange(std::span<const Devic
     for (const auto &device : selected) {
         if (device.chain != chain || device.track != track || !ids.insert(device.id).second)
             throw std::runtime_error("Select distinct devices from one chain.");
+        // A rack child can have a displayed identity but no playback runtime
+        // yet. Require that exact nested publication before copying its rows.
+        if (!mutation && device.runtime.claimIdentity().expired()) {
+            const auto matches = [&](const auto &self, const ParameterPublication &list) -> bool {
+                for (const auto &parent : list)
+                    for (const auto &nested : parent.rackChains) {
+                        for (const auto &item : nested.devices)
+                            if (item.id == device.id && item.chain == chain && item.track == track &&
+                                item.instance == device.instance && item.runtime.claimIdentity().expired())
+                                return true;
+                        if (self(self, nested.devices)) return true;
+                    }
+                return false;
+            };
+            if (synchronise() && matches(matches, *feed_.current())) continue;
+        }
         if ((selected.size() > 1 && device.runtime.claimIdentity().expired()) ||
             !deviceTargetCurrent(device.id, device.runtime, device.instance))
             throw std::runtime_error("One of the selected devices changed or belongs to another project.");
@@ -3609,7 +3625,7 @@ bool ProjectDocument::pasteDevice(const DeviceCopy &copy, std::int64_t track, st
     return pasteDevices(std::span<const DeviceCopy>(&copy, 1), track, before);
 }
 bool ProjectDocument::pasteDevices(std::span<const DeviceCopy> copies, std::int64_t track,
-                                   std::optional<std::int64_t> before) {
+                                   std::optional<std::int64_t> before, DevicePaste mode) {
     PreparedDevicePaste prepared;
     try {
         if (copies.empty())
@@ -3635,18 +3651,20 @@ bool ProjectDocument::pasteDevices(std::span<const DeviceCopy> copies, std::int6
             if (exists.executeStep())
                 throw std::runtime_error("That function is already present on this channel.");
         }
-        // A paste can go before a device in a nested chain or at the end of
-        // the track chain. The first paste can also create that track chain.
-        std::int64_t chain = 0;
+        // Only a plain paste without an anchor falls back to the track chain.
+        std::int64_t chain = mode == DevicePaste::Duplicate ? copies.front().insert.at("chain").get<std::int64_t>() : 0;
         if (before) {
             SQLite::Statement q(db, "SELECT chain_id FROM devices WHERE id = ?");
             q.bind(1, *before);
             if (!q.executeStep())
                 throw std::runtime_error("The device selected for pasting before is gone.");
-            chain = q.getColumn(0).getInt64();
-            if (adi::detail::deviceChainOwner(db, chain) != track)
-                throw std::runtime_error("The paste position is on a different track.");
+            const auto destination = q.getColumn(0).getInt64();
+            if (chain && chain != destination)
+                throw std::runtime_error("The next device changed chains.");
+            chain = destination;
         }
+        if (chain && adi::detail::deviceChainOwner(db, chain) != track)
+            throw std::runtime_error("The paste position is on a different track.");
         auto floor = retainedDeviceId();
         for (const auto &copy : copies)
             if (copy.ok && copy.insert.contains("id") && copy.insert.at("id").is_number_integer())
@@ -3657,8 +3675,8 @@ bool ProjectDocument::pasteDevices(std::span<const DeviceCopy> copies, std::int6
         newIds.reserve(copies.size());
         for (std::size_t n = 0; n < copies.size(); ++n)
             newIds.push_back(ids.next("devices"));
-        prepared = before ? prepareDevicePaste(*store_, copies, newIds, chain, before)
-                          : prepareDevicePasteForTrack(*store_, copies, newIds, track);
+        prepared = chain ? prepareDevicePaste(*store_, copies, newIds, chain, before)
+                         : prepareDevicePasteForTrack(*store_, copies, newIds, track);
     } catch (const std::exception &e) {
         error_ = e.what();
         return false;

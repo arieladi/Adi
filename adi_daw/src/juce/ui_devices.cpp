@@ -3788,6 +3788,14 @@ bool DeviceChainStrip::canClipboard(Clip c) const {
         if (const auto *data = dataOf(*device); data && !data->plugin && mix::functionForUid(data->uid)) return false;
     return device.has_value();
 }
+std::optional<std::int64_t> DeviceChainStrip::nextInChain(const DevicePanelData &device) const {
+    const auto here = std::find_if(panels.begin(), panels.end(), [&](const auto &p) { return p->id == device.id; });
+    if (here != panels.end())
+        for (auto i = std::next(here); i != panels.end(); ++i)
+            if ((*i)->data && (*i)->data->chain == device.chain)
+                return (*i)->id;
+    return {};
+}
 bool DeviceChainStrip::clipboardSelection(Clip c) {
     const auto targets = selectedTargets();
     if (targets.size() < 2) return false;
@@ -3795,15 +3803,7 @@ bool DeviceChainStrip::clipboardSelection(Clip c) {
         return copySelection && copySelection(targets, c == Clip::Cut);
     if (c != Clip::Duplicate || !duplicateSelection) return false;
     const auto &last = targets.back();
-    const auto after = std::find_if(panels.begin(), panels.end(), [&](const auto &p) { return p->id == last.id; });
-    if (after == panels.end()) return false;
-    std::optional<std::int64_t> before;
-    for (auto i = std::next(after); i != panels.end(); ++i)
-        if ((*i)->data && (*i)->data->chain == last.chain) {
-            before = (*i)->id;
-            break;
-        }
-    return duplicateSelection(targets, last.track, before);
+    return duplicateSelection(targets, last.track, nextInChain(last));
 }
 bool DeviceChainStrip::pasteAt(std::int64_t track, std::optional<std::int64_t> before) {
     if (!paste || !holdsCopy || !holdsCopy())
@@ -3837,17 +3837,7 @@ bool DeviceChainStrip::clipboard(Clip c, std::optional<std::int64_t> device, boo
         if (data == nullptr || !duplicate || (!data->plugin && mix::functionForUid(data->uid)))
             return false;
         // In front of the next device in its chain, else at the chain's end.
-        std::optional<std::int64_t> next;
-        bool after = false;
-        if (presented)
-            for (const auto &d : *presented) {
-                if (after && d.chain == data->chain) {
-                    next = d.id;
-                    break;
-                }
-                after = after || d.id == data->id;
-            }
-        return duplicate(*device, data->track, next);
+        return duplicate(*device, data->track, nextInChain(*data));
     }
     }
     return false;

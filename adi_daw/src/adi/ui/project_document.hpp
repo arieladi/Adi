@@ -366,7 +366,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool pasteDevice(const DeviceCopy &copy, std::int64_t track, std::optional<std::int64_t> before);
     bool copyDevices(std::span<const DevicePanelData>, std::vector<DeviceCopy> &out, bool cut = false);
     bool removeDevices(std::span<const DevicePanelData>);
-    bool pasteDevices(std::span<const DeviceCopy>, std::int64_t track, std::optional<std::int64_t> before);
+    // Duplicate keeps the captured chain even when there is no following sibling.
+    enum class DevicePaste { Target, Duplicate };
+    bool pasteDevices(std::span<const DeviceCopy>, std::int64_t track, std::optional<std::int64_t> before,
+                      DevicePaste = DevicePaste::Target);
     // The file the engine names a device copy's project by (`DeviceCopy::sourceFile`): after Save As
     // the app moves a held copy over to the new file, the same project under a new name.
     std::string deviceCopyIdentity() const;

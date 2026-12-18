@@ -13991,7 +13991,8 @@ void deviceSelectorList(AppCommands &commands, const std::filesystem::path &dir)
         "INSERT INTO devices(id,chain_id,ord,name,is_rack) VALUES"
         "(83,73,0,'Tone',0),(84,72,0,'Nested',1);"
         "INSERT INTO device_chains(id,parent_device_id,name) VALUES(74,84,'Inside');"
-        "INSERT INTO devices(id,chain_id,name) VALUES(85,74,'Tone');"
+        "INSERT INTO plugin_refs(id,format,uid,name) VALUES(78,'clap','test.nested','Tone');"
+        "INSERT INTO devices(id,chain_id,ord,name,plugin_ref_id) VALUES(85,74,0,'Tone',78),(86,74,1,'Tail',78);"
         "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<18)"
         " INSERT INTO devices(id,chain_id,ord,name) SELECT 100+i,70,i+1,'FX '||i FROM n;");
     document.reset();
@@ -14053,6 +14054,47 @@ void deviceSelectorList(AppCommands &commands, const std::filesystem::path &dir)
           "SC-306: choosing the last device reveals, selects and scrolls to it");
     if (tone.action) tone.action();
     check(selected(85), "SC-306: the inner Tone, not its namesake on the other chain");
+    auto &strip = root.devices;
+    strip.duplicate = [&](std::int64_t id, std::int64_t owner, std::optional<std::int64_t> before) {
+        DeviceCopy copy;
+        return document->copyDevice(id, copy) &&
+               document->pasteDevices(std::span(&copy, 1), owner, before, ProjectDocument::DevicePaste::Duplicate);
+    };
+    strip.duplicateSelection = [&](std::span<const DevicePanelData> targets, std::int64_t owner,
+                                   std::optional<std::int64_t> before) {
+        std::vector<DeviceCopy> copies;
+        return document->copyDevices(targets, copies) &&
+               document->pasteDevices(copies, owner, before, ProjectDocument::DevicePaste::Duplicate);
+    };
+    const auto contents = [&] {
+        return value(document->store(), "SELECT group_concat(name,',') FROM "
+                       "(SELECT name FROM devices WHERE chain_id=74 ORDER BY ord,id)");
+    };
+    const auto restore = [&] {
+        const bool undone = document->ops().undo().ok && document->synchronise();
+        document->tick(1);
+        root.frame();
+        if (tone.action) tone.action();
+        return undone && contents() == "Tone,Tail";
+    };
+    using Clip = DeviceChainStrip::Clip;
+    bool made = strip.clipboard(Clip::Duplicate, 85);
+    check(made && contents() == "Tone,Tone,Tail", "SC-306: duplicate before the next nested sibling");
+    if (made) check(restore(), "SC-306: Undo the nested duplicate");
+    made = strip.clipboard(Clip::Duplicate, 86);
+    check(made && contents() == "Tone,Tail,Tail", "SC-306: the last duplicate stays in its nested chain");
+    if (made) check(restore(), "SC-306: Undo the last nested duplicate");
+    for (const auto &panel : strip.panels) {
+        if (panel->id != 85 && panel->id != 86) continue;
+        auto mods = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+        if (panel->id == 86) mods = mods.withFlags(juce::ModifierKeys::shiftModifier);
+        panel->mouseDown(pressAt(panel->title, {4.f, 4.f}, mods));
+        panel->mouseUp(pressAt(panel->title, {4.f, 4.f}));
+    }
+    made = strip.clipboard(Clip::Duplicate, 86, true);
+    check(made && contents() == "Tone,Tail,Tone,Tail",
+          "SC-306: a range ending at the nested chain's end duplicates in order in that chain");
+    if (made) check(restore(), "SC-306: Undo the nested range duplicate");
     if (rack.action) rack.action();
     check(selected(81), "SC-306: jump back to the owning rack");
     track = 1;

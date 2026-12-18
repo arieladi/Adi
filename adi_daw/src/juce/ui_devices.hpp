@@ -608,6 +608,7 @@ class DeviceChainStrip final : public juce::Component,
     void clearSelection();
     void chooseEnd();
     std::vector<DevicePanelData> selectedTargets() const;
+    std::optional<std::int64_t> nextInChain(const DevicePanelData &) const;
     bool clipboardSelection(Clip);
     DevicePanelView *focusedHotSwapPanel() const;
     DevicePanelView *moveSource(const SourceDetails &) const;
