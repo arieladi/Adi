@@ -767,6 +767,14 @@ CLAIMED SC-577, Codex work seat, 18 December 2026
 
 CLAIMED SC-578, Codex work seat, 18 December 2026
 
+SC-577: `adaptiveArrangementGrid`, `adaptiveSubQuarterGrid`. Planned 35 product / 50 test lines, final +32/-17 product, +52/-13 tests.
+
+SC-578: `adaptiveTriplets`, `adaptiveSubQuarterGrid`. Planned 15 product / 45 test lines, final +14/-5 product, +45/-0 tests.
+
+Merged main. GCC warnings as errors, all 27 GUI suites plus appearance and UI seams passed. Clang syntax checks passed with one existing shadow warning. Native MSVC awaits CI. The separate Xvfb save-dialog probes could not start in this sandbox.
+
+For win: codex-work/arrangement-grid at d9708deb6 is ready
+
 ## Clips, warping and grooves · Codex Pro recorder · 18 December 2026
 
 CLAIMED SC-183, recorder, 2026-12-18
