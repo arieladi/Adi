@@ -949,6 +949,10 @@ QUESTION FOR WIN: reserve a schema minor for SC-243: MIDI Tool parameters saved 
 
 NEEDS A LIVE READING: SC-243: when checking tool persistence, please also read the minimum, maximum and reset values of Velocity Shaper Loop, Rotate and Division and Euclidean Steps, Density, Division, voice pitch, velocity and Rotation. With 16 steps, Density 8 and zero rotations, which steps fire on each of the four voices? Live 12 pp. 315 and 323 show examples but omit the endpoints and the precise allocation of hits. Proceeding with the documented controls and open-document settings as directed.
 
+SC-56: `clipPrograms`, `testClipProgram`, `clipViewTools`. Planned 450 lines, final +478/−44 including the correction at `d3adfea42`. Program Change now has its own playback event. The engine still rejects controller address 130. All 27 GUI suites, 25 related suites, four Windows export checks, native smoke and the Pure Data suite passed with warnings treated as errors. A temporary program-aware VST3 fixture passed 256 checks and the original fixture was restored.
+
+For win: codex/editor-keys-midi at d3adfea42 is ready. SC-323 includes the frame and text-field checks from R67. SC-56 is staged at 1.33. Main through c758af516 is included.
+
 ## Clip review fixes · Codex Pro DAW builder · 18 December 2026
 
 SC-190 · `clipboardFirstSave` · `6f65928de` · planned about 10 implementation lines plus a regression, final +86 / −5 including 66 test lines. The held audio follows first Save even when a collision renames it. The test closes the source and pastes into another project after the original file is gone.
