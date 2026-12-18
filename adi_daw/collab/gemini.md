@@ -4,6 +4,27 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-18 — Third look: `codex/project-safety` (`d117604c7`, fix commits `41b427e66` and `d117604c7` on `claude/project-safety-basics` `2baba6ae8`; SC-171, SC-170)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 13.3.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`5f7d1ce2e` / current `origin/main`).
+  - Built `adi_store_tests`, `adi_history_compaction_tests`, `adi_history_stored_tests`, `adi_ui_document_tests`, and `adi_ui_shell_tests` cleanly with zero warnings. Explicit GCC `-Wshadow` check across all four edited `.cpp` files (`history_archive.cpp`, `history_compaction.cpp`, `ui_history.cpp`, `test_history_stored.cpp`): `0` warnings.
+  - `adi_store_tests`: PASS (`5.61 s`); `adi_ui_document_tests`: PASS (`90.12 s`, includes `historyCompactsBetweenEdits`); `adi_history_compaction_tests`: PASS (`13.77 s`); `adi_history_stored_tests`: PASS (`9.72 s`, includes the new regression checks in `storedStatesHoldOnlyTheirOwnPluginStates`); `adi_ui_shell_tests`: PASS (`170.57 s` under Xvfb with clean `test_home`, includes `undoHistoryBudgetChoices` and `untitledProjects`).
+- **Both remaining findings verified closed in `probe_project_safety_v2` and unit/UI suites:**
+  1. **Finding 1 (`41b427e66`, Medium — SC-171 deferral with large plug-in states and protected Redo lines, `history_archive.cpp:321-334`, `history_compaction.cpp:322-332`):**
+     - `undoDefinitelyWithinBudget()` now charges `history_state_manifests`/`history_state_rows` only when one of the exact four reference sources followed by `checkpointBytes()` exists (non-current branch head, manual snapshot, kept/pending redo metadata, or `history.restoreState`), preserving a sound conservative upper bound; when deferred, `tryCompactUndo()` verifies exact `undoRetentionStatus(db, base)` against `headroom` before compacting synchronously.
+     - **Repro 1 (`C1_LARGE_STATE`, `3 × 55 KB` against `100 KB` cap / `110 KB` headroom, `maxTransactions = 15`):** After quiet compaction (`1` step, `histRows = 55,770 B`, `histBlobs = 55,000 B`, real `statusBytes = 55,300 B`), `quickWithin = 1` on all `15` subsequent tiny `project.setName` edits (`syncCompacts = 0`), and edit 15 defers cleanly (`before = 15 -> after = 16`, `due = 1`, `finalSteps = 16`).
+     - **Repro 2 (`C2_AFTER_UNDO_DEFERRAL`, `15 × 10 KB` + 1 Undo + `"BranchEdit"` under deferral):** Edit 16 defers cleanly (`maxStepsSeen = 16`, `compactedAt16 = 0`, `dueCount = 2`), compacting back to `13` only once a further edit exceeds the `10%` headroom.
+  2. **Finding 2 (`d117604c7`, Medium — protected-history budget warning & Undo History panel summary, `history_archive.cpp:367-370`, `history_compaction.cpp:328`, `ui_history.cpp:24-31`):**
+     - `compactStoredUndo()` and `tryCompactUndo()` now report `result.protectedHistory` whenever `usage.protectedOverBudget()` is true while keeping pruning gated strictly on `stepLimit() || byteLimit()`.
+     - **`Q2B_PROT_OVER_BUDGET`:** With two protected branches holding `150 KB` of plug-in states under `maxBytes = 100,000` (`bytes = 38,878`, `protBytes = 188,623`, `byteLimit = 0`, `protOver = 1`), both immediate and deferred edits emit `retentionWarning = "history remains above its undo budget; protected content retained"` without scheduling or performing extra pruning (`Q2A_GROWTH_1BRANCH` unchanged: `totalBlobs = 16`, `steps = 14`, `bytes = 97,840`; `Q2C_SHARED_BLOB` and `Q4_COMPAT` remain clean).
+     - **`ui_history.cpp:24-31` & `undoHistoryBudgetChoices`:** When `protectedBytes > maxBytes` while `bytes <= maxBytes`, `retentionSummaryFor()` displays `"Byte limit exceeded by protected history"` and omits `"Limits ..."` above the `"Allow Growth"` / drop-branch controls.
+- **Findings:** None.
+- **For win:** `codex/project-safety` (`d117604c7`) — **LAND** (both remaining findings are closed with clean regressions and zero new issues).
+
+---
+
 ## 2026-12-17 — Second look: `codex/mixer-basics` (`b83631969`, fix commits `612b1394f`, `05aa41694`, `b83631969` since `9053cc884`; SC-624, SC-629, SC-615, SC-635)
 
 - **Verdict:** **LAND**
