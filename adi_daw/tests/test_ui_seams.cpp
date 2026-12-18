@@ -2199,6 +2199,33 @@ void referenceTapAndHold() {
     check(!ref.on(), "latched, then held and let go: off");
 }
 
+void adaptiveArrangementGrid() {
+    section("SC-577: Narrow follows the measured Live 12 zoom thresholds");
+    ui::ArrangementGeometry geo;
+    check(geo.grid.narrow == 1, "SC-577: a new Arrangement starts one step from Narrowest");
+    const auto step = [&](double barPixels) {
+        geo.scale = barPixels / 4;
+        return geo.gridQuarters();
+    };
+    check(step(6.) == 16 && step(12.) == 8 && step(18.5) == 4 && step(36.) == 2 && step(72.) == 1,
+          "SC-577: Narrow selects four bars, two bars, a bar, a half and a quarter");
+    check(step(12.) == 8 && geo.gridReadout() == "2/1" && step(18.5) == 4 && geo.gridReadout() == "1/1",
+          "SC-577: the adaptive readout names whole bars as fractions");
+    check(step(14.1) == 8 && step(14.2) == 4 && step(28.2) == 4 && step(28.3) == 2,
+          "SC-577: the closest power of two changes at 20 pixels divided or multiplied by sqrt(2)");
+    check(step(2560.) == 1. / 32, "SC-577: zooming in reaches a 1/128 adaptive grid");
+    const auto labelsSixteenth = [&](double pixels) {
+        geo.scale = pixels * 4;
+        bool labelled = false;
+        geo.forEachRulerSubdivision(0, textproj::kPPQ / 4, {}, [&](auto tick, const auto &label) {
+            if (tick == textproj::kPPQ / 4)
+                labelled = label == ui::BarPosition{1, 1, 2};
+        });
+        return labelled;
+    };
+    check(!labelsSixteenth(73.) && labelsSixteenth(83.8), "SC-577: a sub-beat label needs about 80 pixels");
+}
+
 void meterGrid() {
     section("the editing grid in the project's meters: from each bar line, bars of the meter (Live 12 manual 6.10)");
     const auto q = textproj::kPPQ;
@@ -3092,6 +3119,7 @@ int main() {
     rangeEditsSplitCrossingClips();
     referenceTapAndHold();
     momentaryLatch();
+    adaptiveArrangementGrid();
     meterGrid();
     fadeAcrossEdge();
     closeZoomClipColumns();
