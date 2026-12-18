@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-18 — First look: `codex-work/arrangement-grid` (`d9708deb6`; commits `75d86b078` SC-577, `d9708deb6` SC-578)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`888e214cc`).
+  - Built `adi_ui_seams_tests`, `adi_ui_window_state_tests`, and `adi_ui_shell_tests` cleanly with zero warnings. Explicit GCC `-Wshadow -Werror` checks across all four edited `.cpp` files (`window_state.cpp`, `ui_arrangement.cpp`, `ui_clipview.cpp`, `ui_shell.cpp`): `0` warnings.
+  - `adi_ui_seams_tests`: PASS (`13.75 s`, includes `adaptiveArrangementGrid` and `adaptiveTriplets`); `adi_ui_window_state_tests`: PASS (`0.32 s`); `adi_ui_shell_tests`: PASS (`389.08 s` under Xvfb, includes `adaptiveSubQuarterGrid` and `clipViewNoteGrid`).
+- **Audit summary:**
+  - SC-577: Default adaptive grid starts at `Narrow` (`grid.narrow = 1`), matching Live 12.4's `20 px` log-midpoint spacing (`4/1` down to `1/128`), `40 px` bar/beat ruler label spacing, `80 px` sub-beat label spacing, and `1/1`/`2/1` adaptive whole-bar readouts while Fixed Grid choices keep `1 Bar`/`2 Bars` and clamp at `1/32` when switching from `1/64`/`1/128`. Saved window states carrying `gridNarrow` keep their stored width, and Note Editor / Sample Editor keep their own clip-editor spacing and defaults (`clipEditor = true`).
+  - SC-578: Adaptive Arrangement triplets suspend cleanly at `>= 1 bar` (`tripletsAvailable() == false`, `Ctrl/Cmd+3` and menu item greyed without altering the remembered `grid.triplet` flag, snapping and readout revert to plain `1/1` / metered whole bars) and return automatically on zooming back below a bar, without disabling Note Editor's `TripletGrid` command.
+- **Findings:** None.
+- **For win:** `codex-work/arrangement-grid` (`d9708deb6`) — **LAND**.
+
+---
+
 ## 2026-12-18 — First look: `codex/plugin-outputs` (`cf0ad11ea`; SC-331, ADR-0292, staged for schema 1.31)
 
 - **Verdict:** **LAND AFTER FIXES**
