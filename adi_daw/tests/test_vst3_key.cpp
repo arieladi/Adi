@@ -12,6 +12,8 @@
 #include "juce/vst3_host.hpp"
 #include <pluginterfaces/vst/ivsteditcontroller.h>
 #include "temp_directory.hpp"
+#include "track_render_wait.hpp"
+#include "adi/textproj.hpp"
 #include "host_note_output.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -847,6 +849,35 @@ void pluginOutputs(const engine::DeviceLoader& loader, bool clap) {
     check(OpJournal(*store).commit(setTrackAudioInput(3,std::nullopt)).ok &&
           OpJournal(*store).commit(setTrackAudioInput(4,std::nullopt)).ok &&
           session.refresh(*store) && hears(mainLevel),"SC-331: clearing listeners leaves the main output intact");
+
+    // Unlike the fixed-length capture above, Freeze Track must find its own end.
+    // Only the source has Arrangement material (one beat at 120 BPM).
+    db.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(7,2,'midi',0," +
+            std::to_string(textproj::kPPQ) + ")");
+    if (!route(3, clap ? 37u : 1u) || !store->close()) {
+        check(false, "SC-331: prepare an empty receiving track for Freeze");
+        return;
+    }
+    std::string why;
+    auto document = ui::ProjectDocument::open(folder.path() / "outputs.adi", false, loader, why);
+    if (!document) {
+        check(false, ("SC-331: open receiver for Freeze: " + why).c_str());
+        return;
+    }
+    document->prepare(48000., 128);
+    document->configureFreezeTail(0.);
+    if (!document->freezeTrack(3)) {
+        check(false, ("SC-331: Freeze follows the instrument's MIDI clip: " + document->error()).c_str());
+        return;
+    }
+    std::int64_t tick = 0;
+    const auto outcome = test::waitWhileAdvancing([&] { return document->trackRenderRunning(); },
+        [&] { document->tick(++tick); }, std::chrono::seconds(30), std::chrono::seconds(300));
+    const auto status = document->takeTrackRenderStatus();
+    check(outcome.finished && document->store().db().execAndGet(
+              "SELECT coalesce(max(frames),0) FROM frozen_renders WHERE track_id=3").getInt64() >= 24000,
+          ("SC-331: Freeze covers the full source beat: " + status.value_or(outcome.describe())).c_str());
+    document->release();
 }
 
 void contract() {

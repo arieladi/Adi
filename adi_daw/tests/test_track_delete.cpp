@@ -325,6 +325,17 @@ void audioInputFollowsReceiverLifecycle() {
             check(OpJournal(*store).commit(removal).ok && !input(12) && History(*store).undo().ok && portStored(),
                   "SC-331: deleting device, source or receiver clears the route and Undo restores it");
         }
+        const auto captured = detail::captureTrackForCopy(store->db(), 12);
+        check(OpJournal(*store).commit(op("device.remove", {{"id", 52}})).ok,
+              "SC-331: remove only the instrument after copying its receiver");
+        const auto pasted = detail::copyTrackContents(store->db(), captured, 0, 4);
+        const auto pastedId = pasted.at("root").get<std::int64_t>();
+        const auto created = OpJournal(*store).commit(
+            op("track.create", {{"id", pastedId}, {"kind", "audio"}, {"contents", pasted}}));
+        check(created.ok && !input(pastedId),
+              "SC-331: paste the receiver without its missing source device: " + created.error);
+        if (created.ok) check(History(*store).undo().ok, "Undo the receiver paste");
+        check(History(*store).undo().ok && portStored(), "Undo restores the source device and its route");
         check(write(12,internal), "SC-331: restore regular tap");
     }
 
