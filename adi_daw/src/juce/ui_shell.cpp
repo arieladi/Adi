@@ -2,6 +2,7 @@
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
+#include "adi/mix_functions.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include "adi/engine/plan.hpp"
@@ -8079,7 +8080,7 @@ bool AdiRootComponent::command(int id) {
             return fail(error_);
         }
         break;
-    case AppCommands::ShowChannelEq:
+    case AppCommands::ShowChannelEq: {
         // ADR-0204 d1's one window is the Mix View's STACK (ADR-0209 d11): opened there, wherever
         // it opens, on the selected track's row.
         if (!state_.mixView) {
@@ -8089,9 +8090,25 @@ bool AdiRootComponent::command(int id) {
         }
         if (!chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack)))
             return false;
+        // SC-359: reveal the channel's own EQ. A channel without one still opens on
+        // its row, without adding a processor or changing the song.
+        const auto track = arrangement.geometry.selection.track;
+        std::int64_t eqDevice = 0;
+        if (const auto feed = devices.publication ? devices.publication() : nullptr)
+            for (const auto &entry : *feed) {
+                if (entry.track != track || entry.plugin)
+                    continue;
+                if (const auto *function = mix::functionForUid(entry.uid); function && function->kind == mix::Function::Eq) {
+                    eqDevice = entry.id;
+                    if (devices.folded(eqDevice))
+                        devices.fold(eqDevice);
+                    break;
+                }
+            }
         mixViewPanel.frame(reader());
-        mixViewPanel.stack.focus(arrangement.geometry.selection.track);
+        mixViewPanel.stack.focus(track, eqDevice);
         break;
+    }
     case AppCommands::ToggleReferenceTrack:
         if (referenceTrack(SnapshotReader(view_.current())) == 0)
             return fail(kNoReferenceTrack);
