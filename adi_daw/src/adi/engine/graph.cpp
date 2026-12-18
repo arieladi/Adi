@@ -1308,6 +1308,8 @@ void Graph::prepare(double sampleRate, std::int32_t maxFrames) {
         if (!slot.producers.empty()) {
             std::sort(slot.producers.begin(), slot.producers.end());
             slot.producers.erase(std::unique(slot.producers.begin(), slot.producers.end()), slot.producers.end());
+            // A generated release has no clip source to resend it on overflow.
+            slot.pending.resize(slot.pending.size() + HeldNotes::kCapacity);
             afterEffects_[static_cast<std::size_t>(slot.level)].push_back(id);
         }
         if(slot.node && slot.node->retainsQueuedSourceEvents())slot.pendingSources.push_back(slot.node);
@@ -1795,6 +1797,8 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
                     e.frame = f > 0 ? static_cast<std::int32_t>(f) : 0;
                     const auto at=s.events.size();
                     if(s.events.push(e))s.eventOrigins[static_cast<std::size_t>(at)]=p.retainedSource;
+                    else if (e.type == EventType::NoteOff && e.paramId && !s.producers.empty())
+                        s.pending[static_cast<std::size_t>(w++)] = p;
                     else rejected(e); // overflow counted by list
                 } else {
                     s.pending[static_cast<std::size_t>(w++)] = p;
@@ -1837,9 +1841,10 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
             const auto forward = [&](Event e, Node* origin) {
                 // A voice started on the dry side also needs its original address when
                 // the effect comes back and begins transposing releases again.
-                if (u.output.owner && u.bypassForBlock && !e.paramId &&
+                if (u.output.owner && u.bypassForBlock &&
                     (e.type == EventType::NoteOn || e.type == EventType::NoteOff))
                     e.paramId = u.output.owner | 0x80000000u;
+                const bool ownedOff = e.type == EventType::NoteOff && e.paramId && !s.producers.empty();
                 const std::int64_t due = now_ + e.frame + delay;
                 if (due < end) {
                     Event f = e;
@@ -1850,8 +1855,12 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
                         s.eventOrigins[static_cast<std::size_t>(at)]=origin;
                         ++stats_.eventsForwarded;
                     }
-                    else rejected(f);
-                } else if (s.pendingCount < static_cast<std::int32_t>(s.pending.size())) {
+                    else if (ownedOff && static_cast<std::size_t>(s.pendingCount) < s.pending.size()) {
+                        s.pending[static_cast<std::size_t>(s.pendingCount++)] = Slot::Pending{end, e, origin};
+                        ++stats_.eventsDeferred;
+                    } else rejected(f);
+                } else if (s.pendingCount < eventCapacity_ ||
+                           (ownedOff && static_cast<std::size_t>(s.pendingCount) < s.pending.size())) {
                     s.pending[static_cast<std::size_t>(s.pendingCount++)] =
                         Slot::Pending{due, e,origin};
                     ++stats_.eventsForwarded;
@@ -1864,11 +1873,12 @@ void Graph::forwardEvents(std::int32_t frames, std::span<const NodeId> nodes, bo
                     rejected(e);
                 }
             };
-            // Hosted output ports capture notes only. Keep the input controller
-            // and expression stream on the same compensated edge.
+            // Native processors emit the entire stream. Only hosted note ports
+            // need their input controllers and expression forwarded beside it.
             for (const Event& input : u.events) {
                 if (!isNoteStream(input.type)) continue;
-                if (generated && (input.type == EventType::NoteOn || input.type == EventType::NoteOff)) continue;
+                if (generated && (u.node->transformsNotes_ || input.type == EventType::NoteOn ||
+                                  input.type == EventType::NoteOff)) continue;
                 forward(input, u.eventOrigins[static_cast<std::size_t>(&input - u.events.begin())]);
             }
             if (generated)
@@ -1995,7 +2005,9 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
     // once, and came back for a moment when the off woke it. Held notes keep
     // it running and keep re-arming its tail, so the tail is counted from the
     // last release -- where a release tail actually starts.
-    if (hasEvents) s.node->heldNotes().take(s.events, s.eventFlowForBlock == EventFlow::Consume);
+    // Active and bypassed note producers both need the input identities
+    // to release their output when the upstream route retires.
+    if (hasEvents) s.node->heldNotes().take(s.events, s.eventFlowForBlock == EventFlow::Consume || s.output.owner != 0);
     const bool holding = s.node->heldNotes().any();
 
     const bool measuredTail = s.measuredTail && !bypass;
@@ -2485,10 +2497,22 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
     for (auto& s : slots_) {
         if (!s.node) continue;
         const bool stopped = io.transport && !io.transport->playing && s.node->notesPlaying_;
+        const bool jumped = io.transport && s.node->notesPlaying_ &&
+            (io.transport->timelineSample != s.node->expectedNoteSample_ ||
+             io.transport->transportRevision != s.node->noteRevision_);
         s.node->notesPlaying_ = io.transport && io.transport->playing;
+        if (io.transport) {
+            // Advance from the last contiguous segment. A wrap exactly at the next
+            // block's first frame must still retire the old route there.
+            s.node->expectedNoteSample_ = io.transport->deviceClock
+                ? io.transport->deviceClock->sampleAt(frames - 1) + 1
+                : io.transport->timelineSample + frames;
+            s.node->noteRevision_ = io.transport->transportRevision;
+        }
         const auto connected = [&](std::uint32_t owner) {
             return !stopped && std::any_of(s.producers.begin(), s.producers.end(), [&](NodeId id) {
                 const auto& source = slots_[static_cast<std::size_t>(id)];
+                if (jumped && source.node->transformsNotes_) return false;
                 return (source.output.owner | (source.bypassForBlock ? 0x80000000u : 0u)) == owner;
             });
         };

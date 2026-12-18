@@ -45,9 +45,12 @@ struct AutomationValueTransform {
     bool faderHeights=false;
 };
 
+// With `pushLater` (Shift on a side handle, as in Live; SC-552) the envelope
+// after the source span moves by the change of its end instead of being cut.
 struct AutomationTransform {
     std::int64_t sourceBegin=0,sourceEnd=0,destinationBegin=0,destinationEnd=0;
     std::optional<AutomationValueTransform> values;
+    bool pushLater=false;
 };
 
 // Transform one existing musical Arrangement envelope. Outside the combined

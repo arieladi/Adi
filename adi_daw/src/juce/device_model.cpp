@@ -177,7 +177,7 @@ bool MissingDevice::loadState(const std::string& role, const std::vector<std::ui
 
 DeviceNode::DeviceNode(DeviceInstance& inst) : inst_(&inst),
     hosted_(inst.loaded() && (inst.identity().format == "clap" || inst.identity().format == "vst3")) {
-    if (inst.producesNotes() && inst.eventFlow() == engine::EventFlow::Through) enableNoteOutput();
+    if (inst.producesNotes() && inst.eventFlow() == engine::EventFlow::Through) enableNoteOutput(inst.identity().format == "internal");
 }
 
 bool DeviceNode::suspensionInhibited() const noexcept {

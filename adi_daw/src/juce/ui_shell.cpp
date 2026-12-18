@@ -2,6 +2,7 @@
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
+#include "adi/consolidate.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include "adi/engine/plan.hpp"
 #include "adi/ui/playback_problems.hpp"
@@ -486,6 +487,8 @@ const StableEntry *stableEntry(int id) noexcept {
         {"arrangement.show-take-lanes", "Arrangement"}, // ShowTakeLanes
         {"create.insert-take-lane", "Create"}, // InsertTakeLane
         {"view.performance-impact", "View"}, // TogglePerformanceImpact
+        {"edit.freeze-track", "Edit"},
+        {"edit.bounce-to-new-track", "Edit"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -787,7 +790,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
                                   "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
-                                  "Performance Impact"};
+                                  "Performance Impact", "Freeze Track", "Bounce to New Track"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -823,9 +826,23 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case PlayStop:
         info.addDefaultKeypress(juce::KeyPress::spaceKey, 0);
         break;
+    case FreezeTrack: {
+        using Action = AdiRootComponent::TrackRenderAction;
+        const auto *track = active_ ? active_->reader().findTrack(active_->arrangement.geometry.selection.track) : nullptr;
+        const auto action = track && track->frozen ? Action::Unfreeze : Action::Freeze;
+        if (action == Action::Unfreeze)
+            info.setInfo("Unfreeze Track", "Unfreeze Track", category(id), 0);
+        info.addDefaultKeypress('f', cmd | alt | shift);
+        info.setActive(track && active_->canRenderTrack(action, *track));
+        break;
+    }
+    case BounceToNewTrack:
+        info.addDefaultKeypress('b', cmd);
+        info.setActive(active_ && active_->renderSelection(true).has_value());
+        break;
     case ConsolidateMidi:
         info.addDefaultKeypress('j', cmd);
-        info.setActive(active_ != nullptr && active_->canConsolidateMidi());
+        info.setActive(active_ != nullptr && (active_->renderSelection(false) || active_->canConsolidateMidi()));
         break;
     case BrowserBack:
         info.addDefaultKeypress('[', cmd);
@@ -867,13 +884,13 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         // Live 12: the View menu's Mixer and the toggle in the window's bottom-right
         // corner open the Mixer View in the Arrangement (manual 6.1, p. 162; §41.1).
         info.addDefaultKeypress('m', cmd | alt);
-        info.setTicked(active_ != nullptr && active_->state().mixerView);
+        info.setTicked(active_ != nullptr && active_->mixerView.isVisible());
         break;
     case ToggleClipView:
         // Live 12: the View menu's Clip View and the Clip View Selector at the window's foot
         // (manual 8; §41.1).
         info.addDefaultKeypress('3', cmd | alt);
-        info.setTicked(active_ != nullptr && active_->state().clipView);
+        info.setTicked(active_ != nullptr && active_->clipView.isVisible());
         break;
     case ToggleDeviceView:
         info.addDefaultKeypress('4', cmd | alt);
@@ -1329,7 +1346,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     case ToggleOverview:
         info.addDefaultKeypress('o', cmd | alt);
-        info.setTicked(active_ != nullptr && active_->state().overview);
+        info.setTicked(active_ != nullptr && active_->arrangement.overview.isVisible());
         break;
     case ToggleInOut:
         info.addDefaultKeypress('i', cmd | alt);
@@ -1744,19 +1761,14 @@ void StatusBar::DetailButton::clicked(const juce::ModifierKeys &mods) {
     bar_.chooseDetailView(clip_, mods);
 }
 void StatusBar::chooseDetailView(bool clip, const juce::ModifierKeys &mods) {
-    const auto &state = root_.state();
-    if (state.mixView && !state.mixViewDetached) {
-        // The docked Mix View hides the Arrangement and its detail views, so a click here did nothing:
-        // it now leaves for the Arrangement with the view clicked shown, the other as it was.
-        if (!root_.setMixView(false, false))
+    if (mods.isAltDown()) {
+        const auto &state = root_.state();
+        if (state.mixView && !state.mixViewDetached && !root_.setMixView(false, false))
             return;
-        root_.setDetailViews(clip || mods.isAltDown() || state.clipView, !clip || mods.isAltDown() || state.docked);
-        return;
-    }
-    if (mods.isAltDown())
         root_.setDetailViews(true, true);
-    else
+    } else {
         root_.command(clip ? AppCommands::ToggleClipView : AppCommands::ToggleDeviceView);
+    }
 }
 void StatusBar::mouseUp(const juce::MouseEvent &e) {
     if (e.eventComponent == this && std::exchange(devicePressed_, false) && deviceSelector().contains(e.getPosition()) &&
@@ -2672,6 +2684,8 @@ void AdiRootComponent::resized() {
     transport.mix.setToggleState(state_.mixView, juce::dontSendNotification);
     transport.arrangementPage.setToggleState(!state_.mixView, juce::dontSendNotification);
     if (fullMix) {
+        status.mixerToggle.setToggleState(false, juce::dontSendNotification);
+        status.clipToggle.setToggleState(false, juce::dontSendNotification);
         for (auto *child : std::initializer_list<juce::Component*>{
                  &arrangement, &arrangement.overview, &namesBar, &mixer, &browser, &browserResizer,
                  &browserShow, &mixerView, &mixerViewResizer, &clipView, &clipResizer, &devices, &dockResizer, &infoSpectrum})
@@ -3747,6 +3761,57 @@ clip_edit::MidiConsolidation AdiRootComponent::prepareMidiConsolidation() const 
     const edit_plan::Options options{editRate(), edit_plan::capturePolicy(commands_.settings())};
     return clip_edit::prepareMidiConsolidation(submitter_.store(), {std::move(tracks), {0, begin}, {0, end}}, picked, options);
 }
+std::optional<clip_edit::RangeSelection> AdiRootComponent::renderSelection(bool bounce) const {
+    const auto current = view_.current();
+    const auto &geo = arrangement.geometry;
+    const auto &sel = geo.selection;
+    if (!current || !arrangement.isVisible() || arrangement.canvas.hasAutomationSelection() ||
+        noteEditorHasContext() || sel.track == 0 || submitter_.store().readOnly() ||
+        (bounce && !trackRenderDocument_) || (trackRenderDocument_ && trackRenderDocument_->trackRenderRunning()))
+        return {};
+    const bool picked = sel.clip != 0;
+    auto begin = picked ? std::numeric_limits<std::int64_t>::max() : std::min(sel.start, sel.end);
+    auto end = picked ? std::int64_t{} : std::max(sel.start, sel.end);
+    const auto selected = geo.selectedTracks(reader());
+    if (bounce && !picked && begin < end && selected.size() == 1 && arrangement.tree().isGroup(sel.track)) {
+        const auto *group = current->findTrack(sel.track);
+        if (!group || !geo.shown(sel.track) || !canRenderTrack(TrackRenderAction::BounceToNewTrack, *group))
+            return {};
+        const auto members = arrangement.tree().shows(sel.track);
+        for (const auto &member : current->tracks)
+            if (member->kind != "master" && members.contains(member->id))
+                for (const auto &clip : member->clips)
+                    if (!clip->laneId && !clip->muted && clip->posTicks < end && clip->posTicks + clip->lengthTicks > begin)
+                        return clip_edit::RangeSelection{{sel.track}, {0, begin}, {0, end}};
+        return {};
+    }
+    std::vector<std::int64_t> tracks;
+    std::size_t count = 0;
+    for (const auto &track : current->tracks) {
+        if (!picked && std::find(selected.begin(), selected.end(), track->id) == selected.end())
+            continue;
+        bool included = false;
+        for (const auto &clip : track->clips) {
+            const auto last = clip->posTicks + clip->lengthTicks;
+            if (clip->laneId || (picked ? !geo.clipSelected(clip->id) : clip->posTicks >= end || last <= begin))
+                continue;
+            if (!geo.shown(track->id) || (bounce ? !canRenderTrack(TrackRenderAction::BounceToNewTrack, *track)
+                                                 : track->frozen || track->frozenByGroup || track->kind != "audio"))
+                return {};
+            if (picked) {
+                begin = std::min(begin, clip->posTicks);
+                end = std::max(end, last);
+                ++count;
+            }
+            included |= !clip->muted;
+        }
+        if (included)
+            tracks.push_back(track->id);
+    }
+    if (tracks.empty() || begin >= end || (picked && count != geo.selectedClips().size()))
+        return {};
+    return clip_edit::RangeSelection{std::move(tracks), {0, begin}, {0, end}};
+}
 bool AdiRootComponent::canConsolidateMidi() const {
     return prepareMidiConsolidation().edit.ok;
 }
@@ -4645,7 +4710,12 @@ void AdiRootComponent::addTrackRenderItems(juce::PopupMenu &menu, std::int64_t i
         else
             add("Freeze Track", TrackRenderAction::Freeze);
     }
-    add("Bounce to New Track", TrackRenderAction::BounceToNewTrack);
+    const auto range = renderSelection(true);
+    const bool selected = range && std::find(range->tracks.begin(), range->tracks.end(), id) != range->tracks.end();
+    menu.addItem("Bounce to New Track", selected, false, [safe, id] {
+        if (safe)
+            safe->renderTrack(TrackRenderAction::BounceToNewTrack, id);
+    });
     if (regular)
         add("Bounce Track in Place", TrackRenderAction::BounceInPlace);
 }
@@ -4664,10 +4734,14 @@ bool AdiRootComponent::renderTrack(TrackRenderAction action, std::int64_t id) {
     case TrackRenderAction::Unfreeze:
         ok = trackRenderDocument_->unfreezeTrack(id);
         break;
-    case TrackRenderAction::BounceToNewTrack:
-        ok = trackRenderDocument_->bounceTrackToNewTrack(id);
+    case TrackRenderAction::BounceToNewTrack: {
+        const auto range = renderSelection(true);
+        if (!range || std::find(range->tracks.begin(), range->tracks.end(), id) == range->tracks.end())
+            return false;
+        ok = trackRenderDocument_->bounceSelection(*range, arrangement.geometry.selectedClips());
         renderStatus = "Bouncing to a new track...";
         break;
+    }
     case TrackRenderAction::BounceInPlace:
         ok = trackRenderDocument_->bounceTrackInPlace(id);
         if (!track->frozen)
@@ -6126,8 +6200,9 @@ bool sameAutomationLaneStructure(const engine::Snapshot *a, const engine::Snapsh
         return true;
     if (!a || !b)
         return false;
+    // A track's name names the lanes of the sends to it (SC-547).
     const auto sameTrack = [](const auto &left, const auto &right) {
-        return left == right || (left && right && left->id == right->id);
+        return left == right || (left && right && left->id == right->id && left->name == right->name);
     };
     const auto sameSend = [](const auto &left, const auto &right) {
         return left == right || (left && right && left->id == right->id && left->sourceKind == right->sourceKind &&
@@ -6175,8 +6250,13 @@ std::optional<std::pair<std::int64_t, AutomationTarget>> additionalLaneTarget(
         if (send == snapshot.sends.end())
             return std::nullopt;
         track = (*send)->sourceId;
-        if (lane.paramRef == "gain_db")
+        // A send's lane is named by its return as it is now, as the chooser names it (SC-547).
+        if (lane.paramRef == "gain_db") {
+            for (auto &choice : ::adi::ui::automationChoices(snapshot, track, nullptr))
+                if (choice.ownerKind == "routing" && choice.ownerId == lane.ownerId)
+                    return std::pair{track, std::move(choice)};
             return std::pair{track, sendTarget(lane.ownerId, lane.paramName.empty() ? "Send" : lane.paramName)};
+        }
     } else if (lane.ownerKind == "device" && devices) {
         const auto dev = std::find_if(devices->begin(), devices->end(), [&](const auto &entry) {
             return entry.id == lane.ownerId;
@@ -6322,8 +6402,10 @@ bool AdiRootComponent::addAutomationLane(std::int64_t track, const AutomationTar
     if (!snapshot || !snapshot->findTrack(track))
         return fail("That track is gone.");
     auto chosen = automationTarget(track);
-    if (chosen != target) {
-        const auto choices = automationChoices(track);
+    if (chosen != target || target.ownerKind == "routing") {
+        const auto choices = target.ownerKind == "routing"
+            ? ::adi::ui::automationChoices(*snapshot, track, nullptr, target.ownerId)
+            : automationChoices(track);
         const auto found = std::find(choices.begin(), choices.end(), target);
         if (found == choices.end())
             return fail("That control is no longer available.");
@@ -6694,6 +6776,58 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
     const std::uint8_t curve = stepped || target.stepped ? 0 : 1;
     const auto valueAt = [&](double value) { return writtenAutomationValue(target, value); };
     constexpr const char *label = "Draw Envelope";
+    std::vector<automation::NativeSpliceKnot> drawn;
+    // SC-550: keep one bend wherever it stays within 4% of the drawn lane height. On a fader
+    // that height follows the same meter scale as playback (SC-513).
+    if (curve == 1 && points.size() > 2) {
+        const auto range = automationRange(target);
+        struct Sample { std::int64_t tick; double value, height; };
+        std::vector<Sample> samples;
+        samples.reserve(points.size());
+        for (const auto &[tick, value] : points) {
+            const auto written = valueAt(value);
+            samples.push_back({tick, written, automationLevel(range, written)});
+        }
+        // Fit left to right. Stack only the pending ends so a long jagged stroke can't exhaust the call stack.
+        std::vector<std::size_t> ends{samples.size() - 1};
+        std::size_t first = 0;
+        while (!ends.empty()) {
+            const auto last = ends.back();
+            const auto &a = samples[first], &b = samples[last];
+            const auto width = static_cast<double>(b.tick - a.tick);
+            // ADI's unit Bezier has area 1/2 - t/3 (ADR-0159 d4).
+            double area = 0.;
+            for (auto i = first + 1; i <= last; ++i)
+                area += static_cast<double>(samples[i].tick - samples[i - 1].tick) *
+                        (samples[i].height + samples[i - 1].height - 2 * a.height) / 2;
+            float fitted = a.height == b.height ? 0.f : static_cast<float>(
+                std::clamp(1.5 - 3 * area / width / (b.height - a.height), -1., 1.));
+            if (std::abs(fitted) < 1e-3f)
+                fitted = 0.f;
+            const auto bend = fitted == 0.f ? curve : static_cast<std::uint8_t>(engine::CurveShape::Bezier);
+            double worst = .04;
+            auto split = last;
+            for (auto i = first + 1; i < last; ++i) {
+                const auto x = static_cast<double>(samples[i].tick - a.tick) / width;
+                const auto error = std::abs(engine::curveValue(a.height, b.height, x, bend, fitted) - samples[i].height);
+                if (error > worst) {
+                    worst = error;
+                    split = i;
+                }
+            }
+            if (split != last) {
+                ends.push_back(split);
+                continue;
+            }
+            drawn.push_back({{a.tick, a.value, fitted, bend, 0, 0, 0}, {}});
+            first = last;
+            ends.pop_back();
+        }
+        drawn.push_back({{samples.back().tick, samples.back().value, 0.f, curve, 0, 0, 0}, {}});
+    } else {
+        for (const auto &[tick, value] : points)
+            drawn.push_back({{tick, valueAt(value), 0.f, curve, 0, 0, 0}, {}});
+    }
     if (env.lane) {
         // A mouse click at a close zoom can span less than one rendered
         // sample. Give the stroke at least one sample before splicing.
@@ -6704,12 +6838,8 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
             return fail("The automation stroke is beyond the timeline range.");
         if (std::llround(until) <= std::llround(at))
             end = std::max(end, current->tempo->secondsToTicks(static_cast<double>(std::llround(at) + 1) / rate));
-        std::vector<automation::NativeSpliceKnot> knots;
-        knots.reserve(points.size() + 1);
-        for (const auto &[tick, value] : points)
-            knots.push_back({{tick, valueAt(value), 0.f, curve, 0, 0, 0}, {}});
-        knots.push_back({{end, knots.back().point.value, 0.f, curve, 0, 0, 0}, {}});
-        return replaceAutomationRange(env.lane->id, begin, end, knots, label);
+        drawn.push_back({{end, drawn.back().point.value, 0.f, curve, 0, 0, 0}, {}});
+        return replaceAutomationRange(env.lane->id, begin, end, drawn, label);
     }
 
     RowIds rows(submitter_.store().db());
@@ -6717,13 +6847,14 @@ bool AdiRootComponent::drawAutomationStroke(std::int64_t track, const Automation
     const auto base = valueAt(automationCurrent(target));
     auto knots = Payload::array();
     std::uint64_t pointId = 1;
-    auto addPoint = [&](std::int64_t tick, double value, std::uint8_t kind) {
-        knots.push_back({{"id", pointId++}, {"time", tick}, {"value", value}, {"curve", kind}, {"tension", 0.0}});
+    auto addPoint = [&](std::int64_t tick, double value, std::uint8_t kind, float tension = 0.f) {
+        knots.push_back({{"id", pointId++}, {"time", tick}, {"value", value}, {"curve", kind},
+                         {"tension", static_cast<double>(tension)}});
     };
     if (begin > 0)
         addPoint(0, base, 0);
-    for (const auto &[tick, value] : points)
-        addPoint(tick, valueAt(value), curve);
+    for (const auto &knot : drawn)
+        addPoint(knot.point.time, knot.point.value, knot.point.curve, knot.point.tension);
     if (curve != 0 && points.rbegin()->first < end - 1)
         addPoint(end - 1, valueAt(points.rbegin()->second), 0);
     addPoint(end, base, 0);
@@ -7738,6 +7869,25 @@ bool AdiRootComponent::command(int id) {
         namesBar.autoZoom.setToggleState(state_.autoZoom, juce::dontSendNotification);
         return done;
     }
+    // The docked Mix View covers the Arrangement. Returning may already reveal the requested
+    // pane, in which case the ordinary toggle below would immediately hide it again.
+    if (state_.mixView && !state_.mixViewDetached) {
+        const juce::Component *pane = nullptr;
+        switch (id) {
+        case AppCommands::ToggleBrowser: pane = &browser; break;
+        case AppCommands::ToggleOverview: pane = &arrangement.overview; break;
+        case AppCommands::ToggleMixerView: pane = &mixerView; break;
+        case AppCommands::ToggleClipView: pane = &clipView; break;
+        case AppCommands::ToggleDeviceView: pane = &devices; break;
+        default: break;
+        }
+        if (pane != nullptr || id == AppCommands::ToggleInfoView) {
+            if (!setMixView(false, false))
+                return false;
+            if (pane != nullptr ? pane->isVisible() : !infoArea_.isEmpty())
+                return true;
+        }
+    }
     // No action carries the presented frame into an edit: OpSubmitter resolves
     // current store/history state on arrival, even when this window is a frame behind.
     bool recordStartRefused = false;
@@ -8164,7 +8314,25 @@ bool AdiRootComponent::command(int id) {
         arrangement.selectedMeter = markerAt(current->meters, pos) != 0 ? pos : -1;
         return arrangement.scrub.beginMeterEdit(pos, true);
     }
+    case AppCommands::FreezeTrack: {
+        const auto *track = reader().findTrack(arrangement.geometry.selection.track);
+        return track && renderTrack(track->frozen ? TrackRenderAction::Unfreeze : TrackRenderAction::Freeze, track->id);
+    }
+    case AppCommands::BounceToNewTrack: {
+        const auto range = renderSelection(true);
+        return range && renderTrack(TrackRenderAction::BounceToNewTrack, range->tracks.front());
+    }
     case AppCommands::ConsolidateMidi: {
+        if (const auto range = renderSelection(false)) {
+            if (trackRenderDocument_)
+                return trackRenderDocument_->consolidateAudio(*range) || fail(trackRenderDocument_->error());
+            // A standalone shell owns its store directly, without a document worker.
+            auto material = clip_edit::prepareAudioConsolidation(submitter_.store(), *range,
+                                                                static_cast<std::uint32_t>(editRate()));
+            return edited(submitter_.commitPrepared(material.edit.requests, [&](Store &target, Actor actor) {
+                return clip_edit::commitMaterial(target, material, actor);
+            }));
+        }
         auto prepared = prepareMidiConsolidation();
         if (!commitEdit(std::move(prepared.edit)))
             return false;
@@ -8381,7 +8549,7 @@ const std::vector<MenuEntries> &menuBar() {
         // Live's menu is to be read on Live.
         {"Edit", {C::Undo, C::Redo, 0, C::Cut, C::Copy, C::Paste, C::Duplicate, C::DeleteTrack, C::DeleteAutomation, 0, C::CutTime, C::CopyTime,
                   C::PasteTime, C::DuplicateTime, C::DeleteTime, C::InsertSilence, 0, C::RenameTrack, C::EditInfoText, C::SelectAll,
-                  C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, C::ConsolidateMidi, 0,
+                  C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, C::ConsolidateMidi, 0, C::FreezeTrack, C::BounceToNewTrack, 0,
                   C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0,
                   C::GroupTracks, C::UngroupTracks}},
         // Add Locator and Delete Locator (manual 6.4) after Insert Time Signature Change, then

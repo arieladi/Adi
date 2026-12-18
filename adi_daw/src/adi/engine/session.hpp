@@ -56,6 +56,7 @@
 #include "adi/engine/mixer.hpp"
 #include "adi/engine/cue_monitor.hpp"
 #include "adi/engine/scope.hpp"
+#include "adi/engine/scale_timeline.hpp"
 #include "adi/engine/summing.hpp"
 #include "adi/engine/param_automation.hpp"
 #include "adi/engine/process.hpp"
@@ -778,6 +779,7 @@ private:
         std::int64_t loopBegin=0,loopEnd=0;
     std::int64_t punchOutSample=0; // brace end without the one-frame minimum for loops
         TempoMap tempo;
+        std::optional<ScaleTimeline> scales;
         std::vector<rows::TimeSignature> signatures;
         std::vector<std::pair<std::int64_t, std::int64_t>> deviceClockChanges; ///< sample, tick
         std::vector<LiveMidiInput::Route> midiInputRoutes;
@@ -827,6 +829,7 @@ private:
     MainLoudness mainLoudness_;
     CueSettings cueSettings_;
     CueMonitor cueMonitor_;
+    std::optional<ScaleTimeline> scales_;
     TransportSettings transportSettings_; // message thread, copied into TimingView
     std::uint64_t storedLaunchIncarnation_ = 0;
     std::shared_ptr<const ClipProject> storedLaunchSource_;

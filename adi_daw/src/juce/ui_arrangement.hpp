@@ -275,6 +275,8 @@ class TrackHeaderList final : public juce::Component,
     // what the Status Bar says.
     bool foldPressed_ = false;
     bool laneButtonPressed_ = false;
+    // The automation choosers' Show Automated Parameters Only: they list only what has automation.
+    bool showAutomatedOnly_ = false;
     Drop drop_;
 };
 // What a screen reader finds for one clip on screen (UI-ARCHITECTURE §6). The
@@ -1475,6 +1477,7 @@ class ArrangementView final : public juce::Component {
     bool namesFirst_ = false;
     [[maybe_unused]] bool menuKeyHeld_ = false; // read only where JUCE reports the Menu key (Windows, X11)
     int controlsGap_ = 0;
+    std::optional<TopButton> pressedTopButton_;
     std::optional<float> elapsedTimeRulerDragX_;
     bool elapsedTimeRulerMoved_ = false; // past the shared drag threshold (movedPastSlop)
 };
