@@ -1969,8 +1969,8 @@ void DevicePanelView::present(const DevicePanelData &d) {
                                            : loadFailed ? "This plug-in is unavailable."
                                                         : "Switches the device on or off.");
     if (enabled.getTooltip() != activatorHint) enabled.setTooltip(activatorHint);
-    const auto caption = d.processingIssue.empty() ? juce::String(d.name)
-                                                  : "Configuration failed: " + juce::String(d.name);
+    const auto name = juce::String(d.name) + (d.bankB ? " (B)" : "");
+    const auto caption = d.processingIssue.empty() ? name : "Configuration failed: " + name;
     if (title.getButtonText() != caption) {
         title.setButtonText(caption);
     }
@@ -2354,6 +2354,13 @@ void DevicePanelView::paintOverChildren(juce::Graphics &g) {
         paintPlaybackProblemMark(g, {static_cast<float>(title.getRight()) + 1.f, 4.f, size, size});
     }
 }
+bool DevicePanelView::canCompare() const {
+    if (!strip.compareDevice || !data || !data->available || data->format != "internal" ||
+        !findBuiltin(data->uid) || nativeFunction()) return false;
+    const auto current = strip.root.current();
+    const auto *track = current ? current->findTrack(data->track) : nullptr;
+    return track && !track->frozen && !track->frozenByGroup;
+}
 bool DevicePanelView::canHotSwap() const {
     if (!strip.hotSwap || mixCard_ || !data || !data->available || data->uid.empty() || nativeFunction())
         return false;
@@ -2729,6 +2736,22 @@ juce::PopupMenu DevicePanelView::commands() {
         if (safe && safe->validTarget())
             safe->strip.fold(safe->id);
     });
+    if (canCompare()) {
+        m.addSeparator();
+        for (const auto action : {DeviceCompare::Switch, DeviceCompare::Copy}) {
+            juce::PopupMenu::Item item(DeviceChainStrip::compareLabel(data->bankB, action));
+            const auto command = action == DeviceCompare::Switch ? AppCommands::CompareSwitch : AppCommands::CompareCopy;
+            const auto keys = strip.root.commands().manager.getKeyMappings()->getKeyPressesAssignedToCommand(command);
+            if (!keys.isEmpty()) item.shortcutKeyDescription = keys[0].getTextDescriptionWithIcons();
+            item.action = [safe, epoch, action, expected = *data] {
+                if (!safe || safe->menuEpoch_ != epoch) return;
+                safe->endInteraction(Interaction::Menu);
+                if (safe && safe->canCompare() && safe->data->bankB == expected.bankB && safe->validTarget() && safe)
+                    safe->strip.compareDevice(expected, action);
+            };
+            m.addItem(std::move(item));
+        }
+    }
     if (strip.hotSwap && !mixCard_) {
         juce::PopupMenu::Item item("Hot-Swap");
         const auto keys = strip.root.commands().manager.getKeyMappings()->getKeyPressesAssignedToCommand(AppCommands::HotSwap);
@@ -3726,6 +3749,25 @@ DevicePanelView *DeviceChainStrip::focusedHotSwapPanel() const {
         if (auto *panel = dynamic_cast<DevicePanelView *>(component))
             return &panel->strip == this && !panel->rename.isVisible() && panel->canHotSwap() ? panel : nullptr;
     return nullptr;
+}
+const char *DeviceChainStrip::compareLabel(bool bankB, DeviceCompare action) {
+    if (action == DeviceCompare::Copy) return bankB ? "Compare: Copy B to A" : "Compare: Copy A to B";
+    return bankB ? "Compare: Switch to A" : "Compare: Switch to B";
+}
+const DevicePanelData *DeviceChainStrip::comparisonTarget() const {
+    auto *focus = juce::Component::getCurrentlyFocusedComponent();
+    if (dynamic_cast<const juce::TextEditor *>(focus)) return nullptr;
+    for (auto *component = focus; component; component = component->getParentComponent())
+        if (auto *panel = dynamic_cast<DevicePanelView *>(component))
+            return &panel->strip == this && !panel->rename.isVisible() && panel->canCompare() ? panel->data : nullptr;
+    return nullptr;
+}
+bool DeviceChainStrip::compareFocused(DeviceCompare action) {
+    if (const auto *target = comparisonTarget()) {
+        const auto expected = *target;
+        return compareDevice(expected, action);
+    }
+    return false;
 }
 bool DeviceChainStrip::hasHotSwapContext() const { return focusedHotSwapPanel() != nullptr; }
 bool DeviceChainStrip::hotSwapFocused() {

@@ -17,7 +17,7 @@ panel::Declared declarationOf(const device::ParamDescriptor &descriptor, bool mo
 bool samePanel(const DevicePanelData &a, const DevicePanelData &b) {
     const auto card = [](const DevicePanelData &d) {
         // The instance stamp includes the preparation shape and token epoch.
-        return std::tie(d.id, d.track, d.chain, d.instance, d.available, d.latency,
+        return std::tie(d.id, d.track, d.chain, d.instance, d.bankB, d.available, d.latency,
                         d.name, d.enabled, d.activatorAvailable, d.playingEnabled,
                         d.instrument, d.plugin, d.uid, d.route, d.sidechainChannels,
                         d.processingIssue, d.loadIssue,
@@ -147,6 +147,7 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
             if (row.chainId != chain.id) continue;
             DevicePanelData data;
             data.id = row.id; data.track = track; data.chain = chain.id;
+            data.bankB = comparingB && comparingB(row.id);
             if (row.isRack)
                 for (const auto &child : model.deviceChains)
                     if (child.parentDeviceId == row.id) {

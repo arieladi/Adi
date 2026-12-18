@@ -232,7 +232,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         TogglePerformanceImpact,
         FreezeTrack,
         BounceToNewTrack,
-        LastId = BounceToNewTrack
+        CompareSwitch,
+        CompareCopy,
+        LastId = CompareCopy
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();

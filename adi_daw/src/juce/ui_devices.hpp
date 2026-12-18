@@ -338,6 +338,7 @@ class DevicePanelView final : public juce::Component,
     bool panelTargetCurrent(const DevicePanelData &);
     void chooseLastTouch(const DevicePanelData &, bool showAutomation);
     bool canHotSwap() const;
+    bool canCompare() const;
     bool requestHotSwap(DevicePanelData expected, std::optional<std::int32_t> slot, std::uint64_t epoch);
     bool editFunctionParameter(const std::string &, engine::ParamEventKind, double);
     void endFunctionParameter();
@@ -488,6 +489,9 @@ class DeviceChainStrip final : public juce::Component,
     std::optional<std::int64_t> focusedDevice() const;
     bool hasHotSwapContext() const;
     bool hotSwapFocused();
+    const DevicePanelData *comparisonTarget() const;
+    bool compareFocused(DeviceCompare);
+    static const char *compareLabel(bool bankB, DeviceCompare);
     bool deleteDevices(std::optional<std::int64_t> device = {});
     // The strip itself has focus when the insertion point after the last device is chosen.
     bool endChosen() const { return hasKeyboardFocus(false); }
@@ -536,6 +540,7 @@ class DeviceChainStrip final : public juce::Component,
     // The application names and saves a preset for this exact loaded device.
     std::function<void(const DevicePanelData &)> savePreset;
     std::function<void(const DevicePanelData &)> saveDefaultPreset;
+    std::function<bool(const DevicePanelData &, DeviceCompare)> compareDevice;
     // A slot is present when the Browser should offer samples for this device slot.
     std::function<void(const DevicePanelData &, std::optional<std::int32_t> slot)> hotSwap;
     std::function<std::vector<DeviceKeyChoice>(const DevicePanelData&)> keyChoices;

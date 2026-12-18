@@ -2,6 +2,7 @@
 #pragma once
 #include "adi/engine/session.hpp"
 #include "adi/panel.hpp"
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -36,7 +37,9 @@ struct PluginParameterTouch {
     std::uint64_t sequence = 0;
     bool operator==(const PluginParameterTouch &) const = default;
 };
+enum class DeviceCompare { Switch, Copy };
 struct DevicePanelData {
+    bool bankB = false;
     // A rack's devices belong to its chains, never to the enclosing track's serial list.
     struct RackChain {
         std::int64_t id;
@@ -104,6 +107,7 @@ using ParameterPublication = std::vector<DevicePanelData>;
 class ParameterFeed {
   public:
     ParameterFeed() = default;
+    std::function<bool(std::int64_t)> comparingB;
     explicit ParameterFeed(const engine::ParamOps &parameterOps) : parameterOps_(&parameterOps) {}
     void publish(engine::Session &, std::uint64_t modelRevision);
     // Read declarations and defaults for an explicit lane chooser on one

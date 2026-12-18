@@ -5,6 +5,8 @@
 #include "adi/bounce_commands.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/controller_data.hpp"
+#include "adi/applied_batches.hpp"
+#include "adi/builtin_catalog.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
@@ -574,6 +576,59 @@ WaveformCache::BuildSource peaksFrom(std::shared_ptr<WaveformSource> source) {
     };
 }
 } // namespace
+// SC-298. The song always contains the active settings. The other side lives only
+// in this document. Follow committed history receipts, including a multi-step move,
+// so a failed Undo or a cancelled preview can never change the selected bank.
+struct ProjectDocument::DeviceBanks final : AppliedObserver {
+    using Values = std::map<std::string, double>;
+    struct State {
+        std::int64_t ref;
+        bool b;
+        std::shared_ptr<const Values> other;
+    };
+    struct Switch {
+        std::int64_t id;
+        State before, after;
+    };
+    std::map<std::int64_t, State> active;
+    std::map<std::int64_t, Switch> switches;
+    AppliedSubscription subscription;
+
+    static std::shared_ptr<const Values> settings(const rows::Model &model, std::int64_t id) {
+        auto result = std::make_shared<Values>();
+        for (const auto &param : model.pluginParams)
+            if (param.deviceId == id) result->emplace(param.paramId, param.normalized);
+        return result;
+    }
+    void committed(std::shared_ptr<const AppliedBatch> batch) override {
+        if (batch->kind() == AppliedBatchKind::Commit) return;
+        for (const auto &op : batch->operations()) {
+            const auto step = switches.find(op.seq);
+            if (step == switches.end()) continue;
+            const auto &change = step->second;
+            active.insert_or_assign(change.id, op.inverse ? change.before : change.after);
+        }
+    }
+    void sourceInvalidated(const AppliedSource &, AppliedSourceInvalidation) override {}
+};
+
+void ProjectDocument::refreshBanks() {
+    if (!banks_->subscription.active())
+        banks_->subscription = std::move(appliedSource(*store_).observe(banks_).subscription);
+    const auto &model = session_.model();
+    auto &active = banks_->active;
+    std::erase_if(active, [&](const auto &item) {
+        const auto *entry = session_.entryFor(item.first);
+        return !entry || entry->retired || entry->resolvedPluginRef != item.second.ref;
+    });
+    for (const auto &row : model.devices) {
+        if (active.contains(row.id) || !row.pluginRefId || row.isRack) continue;
+        const auto *entry = session_.entryFor(row.id);
+        if (entry && !entry->retired && entry->resolvedFormat == "internal" && findBuiltin(entry->resolvedUid))
+            active.emplace(row.id, DeviceBanks::State{*row.pluginRefId, false, DeviceBanks::settings(model, row.id)});
+    }
+}
+
 ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
     : store_(std::move(s)), name_(std::move(name)), dailyHistory_(*store_),
       dailyHistorySource_(appliedSource(*store_)), dailyHistorySequence_(dailyHistorySource_.sequence()),
@@ -594,6 +649,11 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
     // the session's own member, alive as long as this document.
     ops_.followOverrides(session_.overriddenLanes());
+    banks_ = std::make_shared<DeviceBanks>();
+    feed_.comparingB = [this](std::int64_t id) {
+        const auto it = banks_->active.find(id);
+        return it != banks_->active.end() && it->second.b;
+    };
     ops_.prepareProjectUndo([this](std::string &reason) {
         if (settlePluginEditors()) return true;
         reason = error_;
@@ -990,6 +1050,7 @@ void ProjectDocument::OpenJob::advance() {
         }
         doc.realisedGeneration_ = doc.view_.generation();
         doc.parameterOps_.attachSession(doc.session_);
+        doc.refreshBanks();
         doc.feed_.publish(doc.session_, doc.realisedGeneration_);
         doc.persistReportedLatencies();
         appendSharedStorageWarning(*doc.store_, doc.warning_);
@@ -1451,6 +1512,7 @@ StoreFileResult ProjectDocument::runCollectAndExport(const ExportJob &job, const
     }
 }
 void ProjectDocument::refreshSessionSources() {
+    refreshBanks();
     refreshLimiterReductionSources();
     realisedGeneration_ = view_.generation();
     // A retained retiree can share its row ID with a newer instance.
@@ -2416,6 +2478,68 @@ void ProjectDocument::stopTrackRender() {
 
 std::optional<std::string> ProjectDocument::takeTrackRenderStatus() {
     return std::exchange(trackRenderStatus_, std::nullopt);
+}
+
+bool ProjectDocument::compareDevice(const DevicePanelData &target, DeviceCompare action) {
+    if (refuseDuringExport() || !settleParameters()) return false;
+    if (!target.available || target.format != "internal" || !findBuiltin(target.uid) ||
+        !deviceTargetCurrent(target.id, target.runtime, target.instance)) {
+        error_ = "The device is no longer available for comparison.";
+        return false;
+    }
+    refreshBanks();
+    const auto id = target.id;
+    const auto found = banks_->active.find(id);
+    const auto *instance = session_.instanceFor(id);
+    if (!instance || found == banks_->active.end() || found->second.b != target.bankB ||
+        !banks_->subscription.active()) {
+        error_ = "The device changed while the Compare menu was open.";
+        return false;
+    }
+    const auto before = found->second;
+    const auto current = DeviceBanks::settings(session_.model(), id);
+    if (action == DeviceCompare::Copy) {
+        found->second.other = current;
+        error_.clear();
+        return true;
+    }
+
+    // Omitted rows mean the declared default. A null setParam only removes the
+    // stored row, so send the actual default value to the running instrument too.
+    std::vector<OpRequest> edits;
+    for (std::int32_t i = 0; i < instance->paramCount(); ++i) {
+        const auto *param = instance->paramAt(i);
+        if (!param || param->missing) continue;
+        const auto value = [&](const DeviceBanks::Values &values) {
+            const auto entry = values.find(param->id);
+            return entry == values.end() ? param->defaultValue.normalized : entry->second;
+        };
+        const auto next = value(*before.other);
+        if (value(*current) == next) continue;
+        OpRequest request;
+        request.opType = "device.setParam";
+        request.payload = {{"dev", id}, {"param", param->id}, {"norm", next}};
+        request.label = before.b ? "Compare: Switch to A" : "Compare: Switch to B";
+        edits.push_back(std::move(request));
+    }
+    const auto result = ops_.submit(std::move(edits));
+    error_ = result.error;
+    if (!result.ok) return false;
+    const DeviceBanks::State after{before.ref, !before.b, current};
+    if (!result.seqs.empty())
+        banks_->switches.emplace(result.seqs.front(), DeviceBanks::Switch{id, before, after});
+    banks_->active.insert_or_assign(id, after);
+    if (!synchronise()) return false;
+    // Manual 23.2.2: even unchanged controls lose automation on a switch.
+    for (const auto &lane : session_.model().automationLanes)
+        if (lane.ownerKind == "device" && lane.ownerId == id && lane.paramRef != kDeviceActivatorParamRef &&
+            !session_.overrideDeviceAutomation(id, lane.paramRef)) {
+            error_ = session_.error();
+            return false;
+        }
+    followOverrides();
+    feed_.publish(session_, realisedGeneration_);
+    return true;
 }
 
 bool ProjectDocument::deviceAction(const std::string &op, Payload payload) {

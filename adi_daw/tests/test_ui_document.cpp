@@ -2724,6 +2724,93 @@ void devicePresetRoundTrip(const std::filesystem::path &dir) {
     recall->release();
 }
 
+// SC-298. Live 12 manual 23.2.2. Both settings start at the loaded sound.
+void compareDeviceSettings(const std::filesystem::path &dir) {
+    constexpr auto uid = "org.adidaw.builtin.utility";
+    const auto *utility = findBuiltin(uid);
+    if (!utility || !utility->available) return;
+    using ui::DeviceCompare;
+    const auto path = dir / "compare-device.adi";
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    const bool ready = doc && doc->insertBuiltin(uid, 4, {});
+    check(ready, "SC-298: one Utility to compare");
+    if (!ready) return;
+    const auto panel = [&] {
+        doc->tick(0);
+        const auto feed = doc->parameterFeed().current();
+        for (const auto &data : *feed)
+            if (data.track == 4 && data.uid == uid) return data;
+        return ui::DevicePanelData{};
+    };
+    const auto id = panel().id;
+    const auto gain = [&] {
+        const auto *runtime = doc->session().instanceFor(id);
+        return runtime ? runtime->getParam("11").normalized : -1.;
+    };
+    const auto setGain = [&](double value) {
+        using engine::ParamEventKind;
+        return doc->parameterGesture(id, "11", ParamEventKind::Begin, gain()) &&
+               doc->parameterGesture(id, "11", ParamEventKind::Value, value) &&
+               doc->parameterGesture(id, "11", ParamEventKind::End, value);
+    };
+    const auto at = [&](bool b, double value) {
+        const auto shown = panel();
+        return shown.id == id && shown.bankB == b && std::abs(gain() - value) < 1.e-6;
+    };
+    const auto change = [&] { return doc->compareDevice(panel(), DeviceCompare::Switch); };
+    const auto original = gain();
+    check(original >= 0. && setGain(.8125) && at(false, .8125), "SC-298: the first edit affects only A");
+    const auto before = doc->ops().nextUndo();
+    const auto old = panel();
+    const bool switched = change();
+    check(switched && at(true, original), "SC-298: switch to the original sound in B");
+    if (!switched) return;
+    check(!doc->compareDevice(old, DeviceCompare::Switch) && at(true, original),
+          "SC-298: a stale Switch to B action cannot switch back to A");
+    check(doc->ops().undo().ok && doc->synchronise() && at(false, .8125) && before && doc->ops().nextUndo() &&
+              doc->ops().nextUndo()->txnId == before->txnId, "SC-298: one Undo restores A and its values");
+    check(doc->ops().redo().ok && doc->synchronise() && at(true, original), "SC-298: Redo selects B again");
+    check(setGain(.375) && change() && at(false, .8125) && change() && at(true, .375),
+          "SC-298: both sides retain their own changes");
+    check(doc->compareDevice(panel(), DeviceCompare::Copy) && at(true, .375) && setGain(.625) &&
+              change() && at(false, .375), "SC-298: Copy B to A leaves B selected and editable");
+    check(change() && at(true, .625), "SC-298: save while B is selected");
+    DeviceCopy copied;
+    const auto duplicateStartsHere = [&] {
+        if (!doc->copyDevice(id, copied) || !doc->pasteDevice(copied, 5, {})) return false;
+        const auto feed = doc->parameterFeed().current();
+        for (const auto &data : *feed) {
+            if (data.track != 5 || data.uid != uid || data.bankB) continue;
+            const auto *other = doc->session().instanceFor(data.id);
+            return other && std::abs(other->getParam("11").normalized - .625) < 1.e-6 &&
+                   doc->compareDevice(data, DeviceCompare::Switch) &&
+                   std::abs(other->getParam("11").normalized - .625) < 1.e-6;
+        }
+        return false;
+    };
+    check(duplicateStartsHere() && at(true, .625), "SC-298: both sides of a pasted device use only the active values");
+    doc.reset();
+    doc = ui::ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+    check(doc && at(false, .625), "SC-298: reopen with the saved values as A");
+    if (!doc) return;
+    const auto saved = doc->ops().nextUndo();
+    check(change() && at(true, .625) && saved && doc->ops().nextUndo() &&
+              doc->ops().nextUndo()->txnId == saved->txnId, "SC-298: B starts equal, switching adds no empty Undo");
+    automation::LaneSpec lane;
+    lane.id = 1;
+    lane.ownerKind = "device";
+    lane.ownerId = id;
+    lane.paramRef = "11";
+    lane.paramName = "Gain";
+    lane.defaultValue = .5;
+    check(doc->ops().submit(automation::createLane(lane)).ok && doc->synchronise() &&
+              !doc->session().overriddenLanes().contains(1), "SC-298: automation starts active");
+    check(change() && doc->session().overriddenLanes().contains(1) && change() &&
+              doc->session().overriddenLanes().contains(1) && doc->reenableAutomation(1) &&
+              !doc->session().overriddenLanes().contains(1), "SC-298: returning to a bank does not re-enable automation");
+}
+
 void builtinDeviceControls(const std::filesystem::path &dir) {
 #if ADI_WITH_PD
     std::string error;
@@ -11236,6 +11323,7 @@ int main(int argc, char **argv) {
         test::TempDirectory pluginWindowStateDir("ui_document", "plugin-window-state");
         pluginWindowStateUndo(pluginWindowStateDir.path());
     }
+    compareDeviceSettings(temp.path());
     builtinDeviceControls(temp.path());
     builtinEqPairedGesture(temp.path());
     builtinEqNameOnReopen(temp.path());
