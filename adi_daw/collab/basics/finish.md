@@ -874,3 +874,7 @@ CLAIMED SC-545, Codex work seat, 18 December 2026
 ## Notes, MIDI and plug-in hosting · Codex Pro inspector · 18 December 2026
 
 CLAIMED SC-323, inspector, 2026-12-18
+
+CLAIMED SC-56, inspector, 2026-12-18
+
+Reserve: schema minor for SC-56, optional Bank, Sub-Bank and Program per MIDI clip, each unset or 1–128 (Live 12 §8.3.2). One staged row per clip, absent when all three are unset. No change to the current format.
