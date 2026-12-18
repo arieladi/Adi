@@ -3,6 +3,7 @@
 #include "arrangement_geometry.hpp"
 #include "adi/audio/decode.hpp"
 #include "adi/bounce_commands.hpp"
+#include "adi/consolidate.hpp"
 #include "adi/controller_data.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/midi_input_capture.hpp"
@@ -471,7 +472,7 @@ struct ProjectDocument::UntitledCleanupJob {
     bool active() const noexcept { return static_cast<bool>(pending) || worker.valid(); }
 };
 struct ProjectDocument::TrackRenderWork {
-    using Result = std::variant<std::string, freeze::FreezeEdit, clip_edit::TrackBounce>;
+    using Result = std::variant<std::string, freeze::FreezeEdit, clip_edit::TrackBounce, clip_edit::MaterialEdit>;
     AppliedSource source;
     std::uint64_t generation = 0;
     std::int64_t dataVersion = 0;
@@ -588,6 +589,7 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
           }
           return reader ? media::buildMediaTransients(*reader, mediaId, hash, stop) : std::vector<std::uint64_t>{};
       }) {
+    store_->deferHistoryCompaction(true); // SC-171: compacted in tick(), between edits
     sessionState_.followSelectedTrack([this](std::int64_t track) { session_.setSelectedTrack(track); });
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
     // the session's own member, alive as long as this document.
@@ -1994,6 +1996,29 @@ void ProjectDocument::tick(std::int64_t milliseconds) {
     persistReportedLatencies();
     advanceSave();
     pollTrackRender();
+    compactHistoryWhenQuiet(milliseconds);
+}
+// SC-171: the history's compaction, which an edit over the undo cap leaves undone (the store defers it,
+// set where the document is made), runs here once the project has had no write for a moment, never
+// inside an edit. It drops only what the edit itself would have dropped, under the same rules.
+void ProjectDocument::compactHistoryWhenQuiet(std::int64_t milliseconds) {
+    auto *database = store_->db().getHandle();
+    const auto changes = sqlite3_total_changes64(database);
+    if (changes != compactionChanges_) {
+        compactionChanges_ = changes;
+        compactionQuietSince_ = milliseconds;
+        return;
+    }
+    if (!store_->historyCompactionDue() || exporting() || store_->readOnly() ||
+        milliseconds - compactionQuietSince_ < kHistoryCompactionQuietMs || !sqlite3_get_autocommit(database))
+        return;
+    const bool viewWasCurrent = view_.storeCurrent(*store_);
+    (void)History(*store_).compactUndo(); // best-effort (ADR-0213 d3): a failure leaves the history as it is
+    store_->setHistoryCompactionDue(false);
+    const auto after = sqlite3_total_changes64(database);
+    if (viewWasCurrent && after > changes)
+        view_.acknowledgeAdvisoryWrite(*store_, after - changes);
+    compactionChanges_ = after;
 }
 void ProjectDocument::refreshReportedLatenciesForSave() {
     if (realisedGeneration_ != view_.generation()) return;
@@ -2147,7 +2172,17 @@ bool ProjectDocument::bounceTrackInPlace(std::int64_t track) {
     return startTrackRender(TrackRenderKind::BounceInPlace, track);
 }
 
-bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track) {
+bool ProjectDocument::consolidateAudio(const clip_edit::RangeSelection &range) {
+    return !range.tracks.empty() && startTrackRender(TrackRenderKind::Consolidate, range.tracks.front(), range);
+}
+
+bool ProjectDocument::bounceSelection(const clip_edit::RangeSelection &range, std::vector<std::int64_t> picked) {
+    return !range.tracks.empty() &&
+           startTrackRender(TrackRenderKind::BounceToNew, range.tracks.front(), range, std::move(picked));
+}
+
+bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track, clip_edit::RangeSelection range,
+                                       std::vector<std::int64_t> picked) {
     if (refuseDuringExport()) return false;
     try {
         if (trackRender_)
@@ -2160,7 +2195,8 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
             throw std::runtime_error("Finish the current edit before rendering a track.");
         if (!deviceStopped_.load(std::memory_order_acquire) && (mailbox_.playing() || mailbox_.desiredPlaying()))
             throw std::runtime_error("Stop playback before rendering a track.");
-        const char *label = kind == TrackRenderKind::Freeze ? "Freeze Track"
+        const char *label = kind == TrackRenderKind::Consolidate ? "Consolidate"
+                            : kind == TrackRenderKind::Freeze ? "Freeze Track"
                             : kind == TrackRenderKind::BounceToNew ? "Bounce to New Track" : "Bounce Track in Place";
         auto lease = render::tryStartHeavyJob(label, render::HeavyJobPlayback::stoppedOnly);
         if (!lease)
@@ -2173,7 +2209,7 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
             if (trackNode && trackNode->frozen)
                 return flattenTrack(track);
         }
-        if (!requirePluginState())
+        if (kind != TrackRenderKind::Consolidate && !requirePluginState())
             return false;
         const auto snapshot = view_.committed();
         const auto *node = snapshot ? snapshot->findTrack(track) : nullptr;
@@ -2204,13 +2240,15 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
             SQLite::Transaction read(store_->db(), SQLite::TransactionBehavior::DEFERRED);
             work->dataVersion = store_->db().execAndGet("PRAGMA main.data_version").getInt64();
             work->head = OpJournal(*store_).headSeq();
-            const auto frames = std::ceil(trackRenderLength(*store_, *node, freezeTailSeconds_) *
-                                          job.session.sampleRate);
-            if (!std::isfinite(frames) || frames > (std::int64_t{1} << 50))
-                throw std::runtime_error("The track is too long to render.");
-            if (frames <= 0)
-                throw std::runtime_error("The track has no arrangement material to render.");
-            job.endSample = static_cast<std::int64_t>(frames);
+            if (range.tracks.empty()) {
+                const auto frames = std::ceil(trackRenderLength(*store_, *node, freezeTailSeconds_) *
+                                              job.session.sampleRate);
+                if (!std::isfinite(frames) || frames > (std::int64_t{1} << 50))
+                    throw std::runtime_error("The track is too long to render.");
+                if (frames <= 0)
+                    throw std::runtime_error("The track has no arrangement material to render.");
+                job.endSample = static_cast<std::int64_t>(frames);
+            }
             RowIds rows(store_->db());
             mediaId = rows.next("media_files");
             if (kind == TrackRenderKind::Freeze) {
@@ -2227,7 +2265,7 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
                 newTrack.routingId = rows.next("routing");
                 newTrack.documentGeneration = work->generation;
                 newTrack.copyMixerSettings = true;
-            } else {
+            } else if (kind == TrackRenderKind::BounceInPlace) {
                 inPlace.job = job;
                 inPlace.sourceTrack = track;
                 inPlace.clipId = rows.next("clips");
@@ -2235,13 +2273,15 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
                 inPlace.documentGeneration = work->generation;
                 inPlace.replaceDevices = true;
             }
-            pinned = render::PinnedProject::capture(*store_);
+            if (range.tracks.empty())
+                pinned = render::PinnedProject::capture(*store_);
             read.commit();
         }
         const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
                              std::chrono::system_clock::now().time_since_epoch()).count();
         std::packaged_task<TrackRenderWork::Result(std::stop_token)> prepare(
-            [kind, path = std::move(job.project), head = work->head, host = work->host, lease = work->lease,
+            [kind, range = std::move(range), picked = std::move(picked), rate = engineRate_,
+             path = std::move(job.project), head = work->head, host = work->host, lease = work->lease,
              pinned = std::move(pinned), post = postTrackRenderHost_,
              loader = renderLoader_, freezeSpec = std::move(freezeSpec), newTrack = std::move(newTrack),
              inPlace = std::move(inPlace), mediaId, now](std::stop_token stop) mutable -> TrackRenderWork::Result {
@@ -2267,6 +2307,9 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
                             post([host] { (void)host->service(); });
                     });
                 };
+                if (kind == TrackRenderKind::Consolidate)
+                    return clip_edit::prepareAudioConsolidation(*reader, range, static_cast<std::uint32_t>(rate),
+                                                                std::move(control));
                 if (kind == TrackRenderKind::Freeze) {
                     const auto generation = freezeSpec.documentGeneration;
                     auto capture = render::captureFreezeAudio(*reader, std::move(freezeSpec), std::move(loader),
@@ -2275,6 +2318,9 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
                         return capture.error();
                     return freeze::prepareFreeze(*reader, std::move(capture), generation, mediaId, now);
                 }
+                if (kind == TrackRenderKind::BounceToNew && !range.tracks.empty())
+                    return clip_edit::prepareBounceSelection(*reader, newTrack, range, picked, std::move(loader),
+                                                             std::move(control));
                 if (kind == TrackRenderKind::BounceToNew)
                     return clip_edit::prepareBounceToNewTrack(*reader, newTrack, std::move(loader), std::move(control));
                 return clip_edit::prepareBounceInPlace(*reader, inPlace, std::move(loader), std::move(control));
@@ -2332,6 +2378,10 @@ void ProjectDocument::pollTrackRender() {
                 }).error;
             else
                 failure = freezeEdit->error();
+        } else if (auto *material = std::get_if<clip_edit::MaterialEdit>(&prepared)) {
+            failure = ops_.commitPrepared(material->edit.requests, [&](Store &s, Actor actor) {
+                return clip_edit::commitMaterial(s, *material, actor);
+            }).error;
         } else {
             auto &bounce = std::get<clip_edit::TrackBounce>(prepared);
             if (bounce.ready())
@@ -2691,7 +2741,8 @@ bool ProjectDocument::insertBuiltin(const std::string &uid, std::int64_t track, 
         return finishInsert(prepareBuiltinInsert(*store_, uid, track, before, retainedDeviceId(), {}, exclusiveArm),
                             identity);
     const auto *info = findBuiltin(uid);
-    return finishInsert(prepareDeviceDrop(*store_, info && info->instrument, defaults,
+    const bool midi = info && (info->instrument || info->category == "MIDI Effects");
+    return finishInsert(prepareDeviceDrop(*store_, midi, defaults,
         [&](std::int64_t id, std::span<const OpRequest> newTrack) {
             return prepareBuiltinInsert(*store_, uid, id, before, retainedDeviceId(), newTrack, exclusiveArm);
         }), identity);

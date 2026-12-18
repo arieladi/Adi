@@ -288,6 +288,8 @@ juce::Rectangle<int> maskRootText(AdiRootComponent &root, juce::Image &image) {
             const auto m = root.mixer.getBounds();
             g.fillRect(m.getRight() - 44, m.getY() + 3, 42, 17);
         }
+        if (root.devices.isVisible() && !root.devices.panels.empty())
+            g.fillRect(root.devices.getX() + 10, root.devices.getY() + 12, 18, root.devices.getHeight() - 24);
         int chainEnd = root.devices.getX();
         for (const auto &device : root.devices.panels) {
             const auto b = root.getLocalArea(device.get(), device->getLocalBounds());
@@ -3293,13 +3295,42 @@ void lateBlockInfo(const std::filesystem::path &dir) {
     const auto hoverMeter = [&] { root.hover(&bar.cpu, bar.cpu.getLocalBounds().getCentre()); };
     hoverMeter();
     const auto normal = root.infoText();
-    check(normal.contains("CPU Load Meter. How much of the audio thread's time is used."),
+    check(normal.contains("CPU Meter. How much of the audio thread's time is used."),
           "SC-676: an empty history leaves the default CPU description");
+    std::int64_t nowMs = 1000;
+    root.input.now = [&] { return nowMs; };
+    const auto diskLit = [&] {
+        juce::Image image(juce::Image::ARGB, bar.getWidth(), bar.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics graphics(image);
+            bar.paintEntireComponent(graphics, false);
+        }
+        return image.getPixelAt(bar.cpu.getRight() + 4, bar.cpu.getY() + 2) == juce::Colour(0xffff7e43);
+    };
     engine::LateBlock late;
     late.cause = engine::LateCause::Disk;
-    bar.setCpuLoad(Load{.25f, .2f, true, false, late});
+    check(!diskLit(), "SC-386: no disk warning before the first missed read");
+    bar.setCpuLoad(Load{.25f, .2f, true, false, late, true});
     check(!bar.cpu.overloadLed && root.infoText().contains("disk") && windowTooltipLabel(bar.cpu).isEmpty(),
           "SC-676: the first miss updates a stationary hover with warnings off and no popup");
+    check(diskLit(), "SC-386: a missed read flashes orange beside CPU with CPU warnings off");
+    nowMs += 100;
+    bar.setCpuLoad(Load{.2f, .2f, false, false, late});
+    check(diskLit(), "SC-386: the flash survives a quiet timer tick");
+    auto other = late;
+    other.cause = engine::LateCause::Processing;
+    bar.setCpuLoad(Load{.2f, .2f, true, false, other, true});
+    nowMs += 100;
+    bar.setCpuLoad(Load{.2f, .2f, false, false, other});
+    check(diskLit(), "SC-386: another miss extends the flash even if a CPU miss followed it");
+    nowMs += 51;
+    bar.setCpuLoad(Load{.2f, .2f, true, false, other});
+    check(!diskLit(), "SC-386: a CPU miss alone does not signal disk overload");
+    bar.setCpuLoad(Load{.2f, .2f, true, false, late, true});
+    nowMs += 151;
+    bar.setCpuLoad(Load{.2f, .2f, false, false, late});
+    check(!diskLit(), "SC-386: the last disk cause in history does not keep the light on");
+    root.input.now = {};
     root.hover(nullptr);
     bar.setCpuLoad(Load{.2f, .2f});
     hoverMeter();
@@ -3649,9 +3680,68 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
               bar.capture.getTitle() == "Capture MIDI" &&
               bar.capture.getTooltip() == "Capture MIDI. Turns recently played MIDI into clips.",
           "Capture MIDI has an action and starts disabled until there is input to capture");
+    // SC-592: hovering the bar shows Live 12's titles in the Info View (read in Live 12.4), left to right.
+    const std::pair<juce::Component *, const char *> titles[] = {
+        {&bar.tap, "Tap Tempo"}, {&bar.tempo, "Tempo"}, {&bar.nudgeDown, "Phase Nudge Down"},
+        {&bar.nudgeUp, "Phase Nudge Up"}, {&bar.metronome, "Metronome"}, {&bar.quantize, "Quantization Menu"},
+        {&bar.follow, "Follow"}, {&bar.position, "Arrangement Position"}, {&bar.play, "Play Button"},
+        {&bar.stop, "Stop Button"}, {&bar.record, "Arrangement Record Button"},
+        {&bar.overdub, "MIDI Arrangement Overdub"}, {&bar.automationArm, "Automation Arm"},
+        {&bar.reEnable, "Re-Enable Automation"}, {&bar.capture, "Capture MIDI"},
+        {&bar.sessionRecord, "Session Record Button"}, {&bar.loopStart, "Loop Start/Punch-In Point"},
+        {&bar.punchIn, "Punch-In"}, {&bar.loop, "Arrangement Loop"}, {&bar.punchOut, "Punch-Out"},
+        {&bar.loopLength, "Loop/Punch-Region Length"}, {&bar.draw, "Draw Mode"},
+        {&bar.keyboard, "Computer MIDI Keyboard"}, {&bar.key, "Key Map Mode"}, {&bar.midi, "MIDI Map Mode"},
+        {&bar.cpu, "CPU Meter"}, {&bar.arrangementPage, "Arrangement View Selector"}};
+    for (const auto &[item, title] : titles) {
+        auto *tip = dynamic_cast<juce::TooltipClient *>(item);
+        check(item->getTitle() == title && tip != nullptr && tip->getTooltip().startsWith(juce::String(title) + ". "),
+              (std::string("SC-592: the Info View names the Control Bar's ") + title + " as Live 12 does").c_str());
+    }
 }
 // The sends (ADR-0203 d3) on Live's default set: one per return on every track's controls, Live's
 // value boxes on the row under volume and pan, and its knobs under "Sends" in the Mixer View.
+// With In/Out, Sends and Track Delay hidden, only the 19 px title precedes the volume section.
+void mixerMeterNumbers(MixerStrip &strip) {
+    const auto original = strip.getBounds();
+    const auto matches = [&](int height, std::initializer_list<int> numbers) {
+        strip.setSize(MixerPanel::kStripWidth, 19 + height);
+        juce::Image painted(juce::Image::ARGB, strip.getWidth(), strip.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics actual(painted);
+            strip.paint(actual);
+        }
+        // Read the tick positions from the strip itself, independent of the fader taper.
+        juce::Image expected(painted.createCopy());
+        juce::Graphics labels(expected);
+        labels.setColour(painted.getPixelAt(75, 20));
+        labels.fillRect(77, 19, 16, height);
+        labels.setColour(look::text);
+        labels.setFont(look::font(look::fontBody));
+        auto next = numbers.begin();
+        for (int y = 19; y < strip.getHeight(); ++y)
+            if (painted.getPixelAt(71, y) == look::text) {
+                if (next == numbers.end()) return false;
+                labels.drawText(juce::String(*next++), 77, y - 7, 24, 14, juce::Justification::centredLeft);
+            }
+        for (int y = 19; y < strip.getHeight(); ++y)
+            for (int x = 77; x < 93; ++x)
+                if (painted.getPixelAt(x, y) != expected.getPixelAt(x, y)) return false;
+        return next == numbers.end();
+    };
+    check(matches(61, {0, 24, 48}) && matches(71, {0, 24, 48}), "SC-648: shortest volume sections");
+    check(matches(89, {0, 12, 24, 36, 60}) && matches(107, {0, 12, 24, 36, 48}), "SC-648: 89 and 107 px");
+    check(matches(123, {0, 12, 24, 36, 48, 60}) && matches(125, {0, 6, 12, 18, 24, 36, 48, 60}),
+          "SC-648: default height and first 6 dB divisions");
+    for (int h : {143, 161})
+        check(matches(h, {0, 6, 12, 18, 24, 30, 36, 48, 60}), "SC-648: add 30");
+    for (int h : {179, 197})
+        check(matches(h, {6, 0, 6, 12, 18, 24, 30, 36, 42, 48, 60}), "SC-648: add 6 above zero and 42");
+    for (int h : {215, 650})
+        check(matches(h, {6, 0, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60}), "SC-648: every 6 dB");
+    strip.setBounds(original);
+}
+
 void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
     auto store = Store::createEmpty(dir / "sends.adi", err);
@@ -4165,6 +4255,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
               column->volume.getY() + MixerStrip::kFaderReach == 19 + 6 && mainStrip != nullptr && mainStrip->returnSwitches().size() == 2 &&
               !mainStrip->returnSwitches()[0]->isVisible(),
           "the Mixer View strips lose their Sends section, Main's Pre/Post switches with it");
+    if (column) mixerMeterNumbers(*column);
     render("adi-sends-hidden.png");
     // Live's cueing (manual 18.6; MX-08): Cue Switches turn the Solo buttons into Cue buttons; Main's
     // Cue Volume and Cue Out. Discrete value gestures on Cue Volume are undoable.
@@ -4402,7 +4493,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         if (cueControls && mainStrip) {
             const std::array<std::pair<int, std::string>, 2> outputPairs{{{0, "1/2"}, {2, "3/4"}}};
             root.externalAudioOutputs = [&] { return std::span<const std::pair<int, std::string>>(outputPairs); };
-            root.physicalOutputChannels = [] { return engine::OutputChannelMap{0x1f}; };
+            root.physicalOutputChannels = [] { return engine::OutputChannelMap{0x1f, 0b0101, 0}; };
             int configured = 0;
             root.openAudioSettings = [&] { ++configured; };
             juce::PopupMenu cueMenu;
@@ -5106,6 +5197,21 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                       menuItem("Auto Gain Stage: gated RMS, -18 dBFS") &&
                       menuItem("Auto Gain Stage: integrated loudness, -18 LUFS"),
                   "a popup below the channel name leaves the selection and Auto Gain Stage menu alone");
+            if (auto *mainChannel = rowOf(root.mixerView, 7)) {
+                mainChannel->mouseDown(pressAt(*mainChannel, {20.f, 8.f}, right));
+                juce::StringArray mainItems;
+                for (juce::PopupMenu::MenuItemIterator it(shown); it.next();)
+                    if (!it.getItem().isSeparator)
+                        mainItems.add(it.getItem().text);
+                const auto infoEntry = menuItem("Edit Info Text");
+                const auto mainColours = menuItem("Colour");
+                check(mainItems == juce::StringArray{"Edit Info Text", "Insert Audio Track", "Insert MIDI Track",
+                                                     "Insert Return Track", "Colour"} &&
+                          infoEntry && !infoEntry->isEnabled && infoEntry->shortcutKeyDescription.isNotEmpty() &&
+                          mainColours && mainColours->customComponent,
+                      "SC-623: Main's name offers only disabled Info Text with its reason, track inserts and colours");
+            } else
+                check(false, "SC-623: Main is in the mixer");
             root.mixerView.contextMenuPresenter = {};
             selection = savedSelection;
             root.publishSelection();
@@ -6731,13 +6837,15 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     root.arrangement.geometry.selection.track = 4;
     refresh();
     auto &browser = root.browser;
-    int instruments = -1, audioEffects = -1, pdDevices = -1, plugIns = -1;
+    int instruments = -1, audioEffects = -1, midiEffects = -1, pdDevices = -1, plugIns = -1;
     for (std::size_t i = 0; i < browser.sidebar().size(); ++i) {
         const auto &e = browser.sidebar()[i];
         if (e.name == "Instruments")
             instruments = static_cast<int>(i);
         if (e.name == "Audio Effects")
             audioEffects = static_cast<int>(i);
+        if (e.name == "MIDI Effects")
+            midiEffects = static_cast<int>(i);
         if (e.name == "Pd Devices")
             pdDevices = static_cast<int>(i);
         if (e.name == "Plug-Ins")
@@ -6861,6 +6969,36 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
 #endif
     root.arrangement.geometry.selection.track = 4;
     root.say({});
+    check(midiEffects == audioEffects + 1, "SC-294: MIDI Effects follows Audio Effects");
+    if (midiEffects >= 0) {
+        browser.choose(midiEffects);
+        check(browser.rows().size() == 11 && find("Arpeggiator") == 0 && find("Velocity") == 10 &&
+                  std::ranges::all_of(browser.rows(), [](const auto &row) {
+                      return row.device && row.device->category == "MIDI Effects" && row.device->available;
+                  }), "SC-294: eleven available native MIDI effects, by name");
+        root.arrangement.geometry.selection.track = 2;
+        rows::PluginRef synth;
+        synth.format = "clap";
+        synth.uid = "test.sc294";
+        synth.name = "Synth";
+        synth.subtype = "instrument";
+        check(document->insertPlugin(synth, 2, {}), "SC-294: an existing instrument");
+        refresh();
+        const int pitchRow = find("Pitch");
+        check(pitchRow >= 0 && browser.load(pitchRow) &&
+                  value(document->store(), "SELECT d.name FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                                           "WHERE c.track_id=2 ORDER BY d.ord,d.id LIMIT 1") == "Pitch",
+              "SC-294: double-click inserts Pitch ahead of the instrument");
+        refresh();
+        const auto published = document->parameterFeed().current();
+        const auto pitchData = std::ranges::find(*published, "org.adidaw.builtin.pitch", &DevicePanelData::uid);
+        check(pitchData != published->end() && pitchData->available && !pitchData->parameters().empty(),
+              "SC-294: the plain parameter panel receives Pitch controls");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "SC-294: undo both loads");
+        refresh();
+        root.arrangement.geometry.selection.track = 4;
+        root.say({});
+    }
     // Plug-Ins (DF-W9): outside the app nothing scans, and it says where they list.
     browser.choose(plugIns);
     check(root.error().find("list in the application") != std::string::npos && browser.rows().empty(),
@@ -8596,6 +8734,27 @@ void trimClipStart(AppCommands &commands, const std::filesystem::path &dir) {
     commands.detach(root);
 }
 
+// SC-164: JUCE offers an external file to the first interested component up the parent chain.
+void projectFileDrop(AdiRootComponent &root, juce::Component &over) {
+    const auto project = juce::File::getCurrentWorkingDirectory().getChildFile("Second song.ADI");
+    const juce::StringArray files{project.getFullPathName()};
+    juce::File opened;
+    root.openProjectFile = [&](const juce::File &file) { opened = file; };
+    for (auto *part = &over; part; part = part->getParentComponent()) {
+        auto *target = dynamic_cast<juce::FileDragAndDropTarget *>(part);
+        if (!target || !target->isInterestedInFileDrag(files))
+            continue;
+        check(part == &root, "SC-164: a project reaches the window instead of a sample target");
+        if (part == &root) {
+            check(!target->isInterestedInFileDrag({"beat.wav"}) && !target->isInterestedInFileDrag({files[0], "beat.wav"}),
+                  "SC-164: audio and multi-file drops do not replace the project");
+            target->filesDropped(files, 0, 0);
+        }
+        break;
+    }
+    check(opened == project, "SC-164: the dropped project goes through the application's Open callback");
+    root.openProjectFile = {};
+}
 // D5: Color Cab's Impulse tile (MR 9.8; N28, #414). The tile is drawn on Color Cab's panel
 // beside its controls, with no wrench (a built-in has no plug-in window). A file dropped assigns the
 // slot and Clear empties it, each one undo step, with Pd; with Pd off the drop says the device does
@@ -8675,6 +8834,7 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
               !panels[0]->sample->clear.isVisible() && !panels[0]->wrench.isVisible(),
           "Color Cab's panel draws its Impulse tile, empty, with no Clear and no wrench");
     {
+        projectFileDrop(root, *panels[0]->sample);
         // Built-in devices load only with Pd: without it Color Cab has no controls to keep clear of.
         const auto tile = panels[0]->sample->getBounds();
         const auto tooltip = panels[0]->sample->getTooltip();
@@ -10586,7 +10746,7 @@ void deviceDropInstructions(AppCommands &commands, const std::filesystem::path &
         root.frame();
         auto &strip = root.devices;
         return strip.panels.empty() && !strip.getLocalBounds().isEmpty() &&
-               strip.dropInstructionArea() == strip.getLocalBounds().withTrimmedLeft(10) &&
+               strip.dropInstructionArea() == strip.getLocalBounds().withTrimmedLeft(track > 0 ? 36 : 10) &&
                strip.dropInstruction() == instruction && renderedPixel(strip, {1, 1}) == look::panel;
     };
     check(showsInstruction(2, "Drop a MIDI Effect, Instrument or Sample Here"),
@@ -10596,6 +10756,32 @@ void deviceDropInstructions(AppCommands &commands, const std::filesystem::path &
     check(showsInstruction(4, "Drop Audio Effects Here"), "an empty audio track still points to audio effects");
     check(showsInstruction(0, "Select a Track to Add Devices"),
           "the empty Device View asks for a destination when there is no selected track");
+
+    // SC-296: the Arrangement sheet's 22-point tab reads upwards from the foot of the Device View.
+    auto &strip = root.devices;
+    const auto nameHeight = [&](std::int64_t owner) {
+        root.arrangement.geometry.selection.track = owner;
+        root.frame();
+        const auto rows = root.arrangement.geometry.rows(root.reader());
+        const auto colour = root.arrangement.colourFor(rows.find(owner));
+        const auto image = strip.createComponentSnapshot(strip.getLocalBounds());
+        const int middle = strip.getHeight() / 2;
+        check(image.getPixelAt(8, middle) == colour && image.getPixelAt(29, middle) == colour &&
+                  image.getPixelAt(7, middle) == look::panel && image.getPixelAt(30, middle) == look::panel,
+              "SC-296: the tab follows the selected track's colour and the sheet's width");
+        for (int y = 14; y < strip.getHeight() - 12; ++y)
+            for (int x = 10; x < 28; ++x)
+                if (image.getPixelAt(x, y) != colour && image.getPixelAt(x, y) != look::panel)
+                    return strip.getHeight() - y;
+        return 0;
+    };
+    check(nameHeight(2) > 18, "SC-296: the MIDI track's name is visible");
+    check(root.submitEdit("track.rename", {{"id", 4}, {"name", "I"}}, "Rename Track"), "a short audio track name");
+    const int shortName = nameHeight(4);
+    check(root.submitEdit("track.rename", {{"id", 4}, {"name", "Lead Vocals"}}, "Rename Track"), "a longer name");
+    const int longName = nameHeight(4);
+    check(shortName > 18 && shortName < 36 && longName > shortName + 25,
+          "SC-296: renaming the same track extends its name upwards");
 }
 void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     const auto path = dir / "Scale.mid";
@@ -10848,6 +11034,9 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     const auto bar2 = textproj::kWhole;
     const int x = static_cast<int>(geometry.x(bar2) + 3);
     const int audioY = laneTop(root, 1) + 10, midiY = laneTop(root, 2) + 10;
+    projectFileDrop(root, root);
+    projectFileDrop(root, canvas);
+    projectFileDrop(root, root.arrangement.headers);
     const juce::Point<int> sampleMark{x - 3, audioY};
     const juce::StringArray files{path};
     geometry.selection.insert = textproj::kPPQ + textproj::kPPQ / 2;
@@ -10863,6 +11052,7 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     check(row != strips.end(), "SC-38: an audio mixer strip to accept the file");
     if (row != strips.end()) {
         auto &strip = **row;
+        projectFileDrop(root, strip);
         const juce::Point<int> mixerMark{1, 10};
         strip.fileDragEnter(files, 15, audioY);
         check(renderedPixel(strip, mixerMark) == look::dropTarget, "SC-38: the mixer outlines the receiving strip");
@@ -10925,6 +11115,35 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
               geometry.selection.end == bar2 + drums->clips[0]->lengthTicks,
           "SC-574: with snapping off the selection uses the clip's exact edges");
     geometry.grid = previousGrid;
+    canvas.filesDropped(files, static_cast<int>(geometry.x(2 * bar2) + 3), audioY);
+    root.frame();
+    const auto pair = root.reader().findTrack(1)->clips;
+    check(pair.size() == 2 && pair.front()->posTicks == bar2 && pair.back()->posTicks == 2 * bar2,
+          "SC-178: two one-second WAV clips on one track with a one-second gap");
+    if (pair.size() == 2) {
+        auto &pick = geometry.selection;
+        pick.track = 1;
+        pick.toTrack = 0;
+        pick.start = bar2;
+        pick.end = 2 * bar2 + bar2 / 2;
+        pick.clip = pair[0]->id;
+        pick.pickedClips = {pair[1]->id};
+        const auto joined = [&] {
+            root.frame();
+            const auto &onTrack = root.reader().findTrack(1)->clips;
+            return onTrack.size() == 1 && onTrack.front()->posTicks == bar2 &&
+                   onTrack.front()->lengthTicks == bar2 + bar2 / 2;
+        };
+        check(root.keyPressed(juce::KeyPress('j', juce::ModifierKeys::commandModifier, 0)) &&
+                  joined() && root.command(AppCommands::Undo),
+              "SC-178: Ctrl+J joins selected audio including the gap in one undo step");
+        pick.clip = 0;
+        pick.pickedClips.clear();
+        check(root.command(AppCommands::ConsolidateMidi) && joined() && root.command(AppCommands::Undo),
+              "SC-178: Consolidate joins the same audio time selection");
+    }
+    check(root.command(AppCommands::Undo), "SC-178: remove the second drop");
+    root.frame();
     // SC-567 (ADR-0283 d2, measured in Live 12): dropped on the empty MIDI track, the sample turns it
     // into an audio track holding the clip, with no instrument; one Undo takes both back.
     canvas.filesDropped(juce::StringArray{path}, x, midiY);
@@ -10971,7 +11190,8 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     auto &devices = root.devices;
     check(devices.panels.empty() && devices.isInterestedInFileDrag({path}),
           "an empty MIDI Device View accepts a sample file");
-    const juce::Point<int> instrumentStartMark{3, devices.getHeight() / 2};
+    projectFileDrop(root, devices);
+    const juce::Point<int> instrumentStartMark{30, devices.getHeight() / 2};
     devices.fileDragEnter(files, 10, 10);
     check(renderedPixel(devices, instrumentStartMark) == look::dropTarget,
           "SC-38: hovering over the empty MIDI Device View marks the instrument's insertion point");
@@ -11432,7 +11652,7 @@ void browserRoster(AppCommands &commands, const std::filesystem::path &dir) {
         return labels;
     };
     const juce::StringArray roster{"Collections", "Favorites", "", "Categories", "All", "Sounds", "Drums", "Instruments",
-                                   "Audio Effects", "Pd Devices", "Plug-Ins", "Samples", "", "Places", "User Library",
+                                   "Audio Effects", "MIDI Effects", "Pd Devices", "Plug-Ins", "Samples", "", "Places", "User Library",
                                    "Add Folder..."};
     check(names() == roster, "SC-127: the empty Browser has the ordered roster of built labels");
     const juce::Rectangle<int> first(4, 28, 113, 19);
@@ -11445,7 +11665,7 @@ void browserRoster(AppCommands &commands, const std::filesystem::path &dir) {
     const auto currentLabel = [&] {
         return browser.selected() < 0 ? juce::String{} : browser.sidebar()[static_cast<std::size_t>(browser.selected())].name;
     };
-    for (const auto *hidden : {"Current Project", "MIDI Effects", "Grooves", "AI"}) {
+    for (const auto *hidden : {"Current Project", "Grooves", "AI"}) {
         check(prefs.set("browser.lastLabel", "label:" + std::string(hidden), {}, error),
               "SC-127: an old hidden label can still be read from settings");
         browser.restoreLabel(prefs);
@@ -11653,15 +11873,31 @@ void browserFavorites(const std::filesystem::path &dir) {
     check(!commands.key(one, root) && browser.list.keyPressed(one) && AppCommands::commandFor("browser.toggle-collection-red") ==
               AppCommands::ToggleCollectionRed,
           "SC-133: the list's numeric key toggles a collection, while the Arrangement's key does not");
-    juce::Image image(juce::Image::ARGB, 113, 19, true, juce::SoftwareImageType{});
-    {
+    const auto paintedRow = [&] {
+        juce::Image image(juce::Image::ARGB, 113, 19, true, juce::SoftwareImageType{});
         juce::Graphics g(image);
         browser.list.getListBoxModel()->paintListBoxItem(0, g, 113, 19, false);
-    }
-    check(image.getPixelAt(101, 7) == look::favourite && image.getPixelAt(94, 7) == look::paletteColour(2),
+        return image;
+    };
+    const auto pair = paintedRow();
+    check(pair.getPixelAt(94, 7) == look::favourite && pair.getPixelAt(101, 7) == look::paletteColour(2),
           "SC-133: outlined Favorite and Red marks draw in separate 5 x 5 slots");
     check(root.command(AppCommands::ToggleFavorite) && browser.rows().size() == 1,
           "SC-133: removing Favorite leaves the independently marked collection row visible");
+    check(browser.toggleSelectionMark(3) && browser.toggleSelectionMark(2), "SC-602: add Yellow before Orange");
+    const auto three = paintedRow();
+    check(three.getPixelAt(87, 7) == look::paletteColour(2) && three.getPixelAt(94, 7) == look::paletteColour(4) &&
+              three.getPixelAt(101, 7) == look::paletteColour(5), "SC-602: Red, Orange, Yellow in list order");
+    for (unsigned slot : {7u, 6u, 5u, 4u})
+        check(browser.toggleSelectionMark(slot), "SC-602: add another collection");
+    const auto seven = paintedRow();
+    bool unchanged = true;
+    for (int y = 0; y < three.getHeight(); ++y)
+        for (int x = 0; x < three.getWidth(); ++x)
+            unchanged = unchanged && three.getPixelAt(x, y) == seven.getPixelAt(x, y);
+    check(unchanged, "SC-602: further colours draw no more squares and leave the name its full width");
+    for (unsigned slot : {2u, 3u, 4u, 5u, 6u, 7u})
+        browser.toggleSelectionMark(slot);
 
     const auto command = AppCommands::ToggleCollectionPurple;
     auto *keys = commands.manager.getKeyMappings();
@@ -13740,6 +13976,41 @@ void mixViewDetailSelectors(AppCommands &commands, const std::filesystem::path &
     bar.clipToggle.clicked({});
     check(!root.state().mixView && root.state().clipView,
           "a drag on the Clip View Selector in the docked Mix View still leads back on release");
+
+    // SC-360: the View menu should reveal the requested pane whatever its saved Arrangement state.
+    commands.activate(root);
+    const auto reveal = [&](int id, juce::Component &pane) {
+        for (const bool previouslyShown : {false, true}) {
+            if (pane.isVisible() != previouslyShown)
+                root.command(id);
+            check(root.setMixView(true, false) && !pane.isVisible(), "SC-360: Mix View covers the pane");
+            check(!bar.mixerToggle.getToggleState() && !bar.clipToggle.getToggleState(),
+                  "SC-360: the selectors are unlit while their panes are covered");
+            juce::ApplicationCommandInfo item(id);
+            commands.getCommandInfo(id, item);
+            check((item.flags & juce::ApplicationCommandInfo::isTicked) == 0,
+                  "SC-360: a covered pane is not ticked as visible");
+            check(root.command(id) && root.arrangement.isVisible() && pane.isVisible() &&
+                      !document->views().load("mix-detail").mixView,
+                  "SC-360: one View command returns to the Arrangement with the pane shown");
+            check(root.command(id) && !pane.isVisible(), "SC-360: a second command hides it");
+        }
+    };
+    reveal(AppCommands::ToggleBrowser, root.browser);
+    reveal(AppCommands::ToggleOverview, root.arrangement.overview);
+    reveal(AppCommands::ToggleMixerView, root.mixerView);
+    reveal(AppCommands::ToggleClipView, root.clipView);
+    reveal(AppCommands::ToggleDeviceView, root.devices);
+    check(root.setMixView(true, false), "SC-360: cover the Mixer");
+    bar.mixerToggle.onClick();
+    check(!root.mixerViewArea().isEmpty(), "SC-360: the Mixer corner button shows the Mixer");
+    const bool hadInfo = commands.infoView();
+    check(root.setMixView(true, false), "SC-360: cover the Info View");
+    bar.infoToggle.onClick();
+    check(!root.infoArea().isEmpty(), "SC-360: the Info corner button shows the Browser with Info");
+    if (commands.infoView() != hadInfo)
+        bar.infoToggle.onClick();
+    commands.detach(root);
 }
 // The director's Mac test of 1 December: the Browser closed by its round button could not be opened
 // again. Hidden, it keeps that button on screen, where it stood, and the button, the View menu and
@@ -16346,10 +16617,14 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
           "Z fills the editor with the selected note");
     check(ed.keyPressed(juce::KeyPress('x')) && ed.time.scale == scale && ed.time.left == left, "X goes back to the view before");
 
-    // Draw Mode (B, or the header's switch): a stroke across empty space draws a note at each grid step on
-    // the key it began on, one undo step; steps a note already fills are skipped; a click on a note deletes it.
+    // Draw Mode (B, or the header's switch): with Pitch Lock, a stroke across empty space draws a note at each grid
+    // step on the key it began on, one undo step; steps a note already fills are skipped; a click on a note deletes it.
     check(panel.chooseGrid(15), "use beat-long steps for the Draw, Quantize and Chop gestures below");
     check(!ed.drawMode() && ed.keyPressed(juce::KeyPress('b')) && ed.drawMode() && !panel.drawBox().isEmpty(), "B turns Draw Mode on");
+    std::string pitchLockError;
+    auto &appSettings = commands.writableSettings();
+    check(appSettings.get("editing.drawPitchLock") == false, "SC-234: Draw Mode with Pitch Lock is off by default, as Live 12's");
+    check(appSettings.set("editing.drawPitchLock", true, {}, pitchLockError), "switch Pitch Lock on");
     const auto area = ed.notesArea();
     const auto xAt = [&](std::int64_t tick) { return static_cast<float>(area.getX() + static_cast<int>(ed.time.x(tick))); };
     const auto yOf = [&](int key) { return static_cast<float>(area.getY() + *ed.keys.y(key) + kh / 2); };
@@ -16378,6 +16653,87 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
     const auto beforeDouble = submitter.nextUndo()->txnId;
     ed.mouseDoubleClick(pressAt(ed, {xAt(7 * beat) + 5.f, yOf(62)}));
     check(submitter.nextUndo()->txnId == beforeDouble, "a double-click adds nothing of its own in Draw Mode");
+
+    // SC-234: Pitch Lock off (Live 12's default), a stroke draws a melody freehand across the keys, either way;
+    // drawn back, it takes its steps back; a note it draws on top of is erased. Alt draws the other way.
+    check(appSettings.set("editing.drawPitchLock", false, {}, pitchLockError), "switch Pitch Lock off");
+    {
+        const auto keyCount = [&](int key, std::int64_t start) {
+            int found = 0;
+            for (const auto &n : panel.details()->notes)
+                found += n.key == key && n.startTicks == start ? 1 : 0;
+            return found;
+        };
+        const auto before = panel.details()->notes.size();
+        check(keyCount(67, 5 * beat) == 1 && keyCount(62, 7 * beat) == 0, "a G3 at beat five, nothing on D3 at beat seven");
+        const juce::Point<float> start(xAt(7 * beat) + 5.f, yOf(62));
+        ed.mouseDown(pressAt(ed, start));
+        check(!ed.strokeLocked(), "the stroke is freehand");
+        ed.mouseDrag(dragAt(ed, start, {xAt(6 * beat) + 5.f, yOf(65)}));
+        ed.mouseDrag(dragAt(ed, start, {xAt(5 * beat) + 5.f, yOf(67)}));
+        ed.mouseDrag(dragAt(ed, start, {xAt(4 * beat) + 5.f, yOf(60)}));
+        const auto shown = ed.drawnMelody();
+        check(shown.size() == 4 && shown[0].start == 4 * beat && shown[0].key == 60 && shown[1].key == 67 && shown[2].key == 65 &&
+                  shown[3].start == 7 * beat && shown[3].key == 62 && panel.details()->notes.size() == before,
+              "a stroke drawn leftwards across four steps shows a note on the key it crossed at each, nothing written yet");
+        ed.mouseDrag(dragAt(ed, start, {xAt(5 * beat) + 5.f, yOf(67)}));
+        check(ed.drawnSteps() == std::vector<std::int64_t>({5 * beat, 6 * beat, 7 * beat}),
+              "drawn back towards its first note, the stroke takes its last step back");
+        ed.mouseUp(pressAt(ed, {xAt(5 * beat) + 5.f, yOf(67)}));
+        const bool melodyDrawn = panel.details()->notes.size() == before + 2 && keyCount(67, 5 * beat) == 1 &&
+                                 keyCount(65, 6 * beat) == 1 && keyCount(62, 7 * beat) == 1 && keyCount(60, 4 * beat) == 0;
+        check(melodyDrawn, "let go, three notes on the keys it crossed, the G3 it drew over erased and replaced");
+        check(ed.selected().size() == 3 && undoIs("Draw Notes", 1), "the three selected, one undo step");
+        check(root.command(AppCommands::Undo), "undo the melody");
+        root.frame();
+        const juce::Point<float> held(xAt(7 * beat) + 5.f, yOf(62));
+        ed.mouseDown(pressAt(ed, held, juce::ModifierKeys::altModifier));
+        check(ed.strokeLocked(), "with Alt held, the stroke keeps to its key");
+        ed.mouseDrag(dragAt(ed, held, {xAt(6 * beat) + 5.f, yOf(65)}, juce::ModifierKeys::altModifier));
+        const auto locked = ed.drawnMelody();
+        check(locked.size() == 2 && locked[0].key == 62 && locked[1].key == 62, "Alt: the stroke stays on D3");
+        ed.mouseUp(pressAt(ed, {xAt(6 * beat) + 5.f, yOf(65)}, juce::ModifierKeys::altModifier));
+        check(keyCount(62, 6 * beat) == 1 && keyCount(62, 7 * beat) == 1, "two D3s");
+        check(undoIs("Draw Notes", 1), "one undo step");
+        check(root.command(AppCommands::Undo), "undo the D3s");
+        root.frame();
+        check(panel.details()->notes.size() == before, "back as it was");
+
+        // Taken back to its first step and drawn on at another key, a stroke keeps nothing of the steps it took back.
+        const juce::Point<float> first(xAt(4 * beat) + 5.f, yOf(61));
+        ed.mouseDown(pressAt(ed, first));
+        ed.mouseDrag(dragAt(ed, first, {xAt(5 * beat) + 5.f, yOf(65)}));
+        ed.mouseDrag(dragAt(ed, first, {xAt(6 * beat) + 5.f, yOf(65)}));
+        ed.mouseDrag(dragAt(ed, first, {xAt(4 * beat) + 5.f, yOf(61)}));
+        ed.mouseDrag(dragAt(ed, first, {xAt(6 * beat) + 5.f, yOf(66)}));
+        const auto redrawn = ed.drawnMelody();
+        check(redrawn.size() == 3 && redrawn[0].key == 61 && redrawn[1].key == 66 && redrawn[2].key == 66,
+              "drawn back to its start, then on across a skipped step at another key: the skipped step takes the new key");
+        ed.mouseUp(pressAt(ed, {xAt(6 * beat) + 5.f, yOf(66)}));
+        check(keyCount(61, 4 * beat) == 1 && keyCount(66, 5 * beat) == 1 && keyCount(66, 6 * beat) == 1 && keyCount(65, 5 * beat) == 0,
+              "and so it draws: nothing of the key it took back");
+        check(root.command(AppCommands::Undo), "undo the stroke");
+        root.frame();
+
+        // In 3/4 on a half-note grid the lines fall at 0, 2, 3 and 5 beats: a stroke draws on those, each on its key.
+        const bool threeFour = root.setMeterAtPlay("3/4");
+        root.frame();
+        check(threeFour && panel.chooseGrid(14) && ed.time.snap(4 * beat, false) == 3 * beat && ed.time.snap(5 * beat, false) == 5 * beat,
+              "a song in 3/4 on a half-note grid");
+        const juce::Point<float> down(xAt(0) + 5.f, yOf(61));
+        ed.mouseDown(pressAt(ed, down));
+        ed.mouseDrag(dragAt(ed, down, {xAt(2 * beat) + 5.f, yOf(63)}));
+        ed.mouseDrag(dragAt(ed, down, {xAt(3 * beat) + 5.f, yOf(65)}));
+        ed.mouseDrag(dragAt(ed, down, {xAt(5 * beat) + 5.f, yOf(66)}));
+        check(ed.drawnSteps() == std::vector<std::int64_t>({0, 2 * beat, 3 * beat, 5 * beat}), "the stroke's steps are the grid's lines");
+        ed.mouseUp(pressAt(ed, {xAt(5 * beat) + 5.f, yOf(66)}));
+        check(keyCount(61, 0) == 1 && keyCount(63, 2 * beat) == 1 && keyCount(65, 3 * beat) == 1 && keyCount(66, 5 * beat) == 1,
+              "and each note sits on its line, on the key crossed there, in the second bar as in the first");
+        check(root.command(AppCommands::Undo), "undo the stroke");
+        check(root.setMeterAtPlay("4/4") && panel.chooseGrid(15), "back to 4/4 and the quarter-note grid");
+        root.frame();
+        check(panel.details()->notes.size() == before, "back as it was");
+    }
     panel.mouseDown(pressAt(panel, panel.drawBox().getCentre().toFloat()));
     panel.mouseUp(pressAt(panel, panel.drawBox().getCentre().toFloat()));
     check(!ed.drawMode(), "the header's switch turns it off");
@@ -18207,7 +18563,22 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         check(ed.notesArea().getHeight() == NoteEditor::kKeysFloor, "dragged to the top, the key tracks keep their floor");
         ed.mouseDrag(dragAt(ed, {grip.x, grip.y - 30.f}, {grip.x, grip.y + 2000.f}));
         ed.mouseUp(dragAt(ed, {grip.x, grip.y - 30.f}, {grip.x, grip.y + 2000.f}));
-        check(ed.velocityArea().getHeight() == NoteEditor::kLaneFloor, "dragged to the foot, the lane keeps the height its header needs");
+        // SC-238: as in Live (manual 10.1), the divider dragged to the foot hides the lane and the notes take its room.
+        check(ed.velocityArea().isEmpty() && ed.laneHeight() == 0 && ed.notesArea().getBottom() == ed.getHeight(),
+              "dragged to the foot, the Velocity lane hides and the key tracks reach the editor's foot");
+        panel.keepSettings();
+        check(ViewStateStore(*store).load("clip-view-clip-time").noteLaneHeight == 0, "the hidden lane is kept with the window");
+        const auto foot = ed.laneDivider();
+        check(!foot.isEmpty() && foot.getBottom() == ed.getHeight(), "the hidden lane's divider waits at the foot");
+        const juce::Point<float> low(300.f, static_cast<float>(ed.getHeight() - 1));
+        ed.mouseDown(pressAt(ed, low));
+        ed.mouseDrag(dragAt(ed, low, {low.x, low.y - 60.f}));
+        ed.mouseUp(dragAt(ed, low, {low.x, low.y - 60.f}));
+        check(ed.velocityArea().getHeight() == 60, "dragged up from the foot, the lane shows again");
+        ed.mouseDown(pressAt(ed, {low.x, low.y - 60.f}));
+        ed.mouseDrag(dragAt(ed, {low.x, low.y - 60.f}, {low.x, low.y - 25.f}));
+        ed.mouseUp(dragAt(ed, {low.x, low.y - 60.f}, {low.x, low.y - 25.f}));
+        check(ed.velocityArea().getHeight() == NoteEditor::kLaneFloor, "dragged a little below its floor, the lane keeps the floor");
         ed.setLaneHeight(NoteEditor::kVelocityHeight);
         panel.keepSettings();
         check(ed.velocityArea().getHeight() == 56 && ed.notesArea().getHeight() == keysBefore, "and back at 56");
@@ -21094,14 +21465,14 @@ void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
     root.attachTrackRendering(*document);
     auto audio = menuFor(4);
     check(enabled(audio, "Freeze Track") == true && !enabled(audio, "Unfreeze Track").has_value() &&
-              !enabled(audio, "Flatten Track").has_value() && enabled(audio, "Bounce to New Track") == true &&
+              !enabled(audio, "Flatten Track").has_value() && enabled(audio, "Bounce to New Track") == false &&
               enabled(audio, "Bounce Track in Place") == true,
-          "SC-534: an ordinary audio track offers Freeze and both Bounce actions");
+          "SC-532: a track alone offers Freeze and Bounce in Place, with Bounce to New Track greyed");
     check(enabled(menuFor(2), "Freeze Track") == true, "a MIDI track can be frozen");
-    check(enabled(menuFor(20), "Bounce to New Track") == true &&
+    check(enabled(menuFor(20), "Bounce to New Track") == false &&
               !enabled(menuFor(20), "Bounce Track in Place").has_value() &&
               !enabled(menuFor(20), "Freeze Track").has_value(),
-          "a group can bounce its direct output to a new track");
+          "a group title alone has no selected material to bounce");
     check(!enabled(menuFor(1), "Bounce to New Track").has_value() &&
               !enabled(menuFor(6), "Freeze Track").has_value() &&
               !enabled(root.arrangement.contextMenuItems(false), "Freeze Track").has_value(),
@@ -21148,16 +21519,44 @@ void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
     check(frozenMarks() == std::array{look::value, look::value, look::value} &&
               thawedMarks[0] != look::value && thawedMarks[1] != look::value && thawedMarks[2] != look::value,
           "SC-266: frozen track status is visible on the Arrangement header, inline mixer and Mixer View title");
+    commands.activate(root);
     auto frozen = menuFor(4);
     check(!enabled(frozen, "Freeze Track").has_value() && enabled(frozen, "Unfreeze Track") == true &&
               !enabled(frozen, "Flatten Track").has_value() && enabled(frozen, "Bounce Track in Place") == false,
           "SC-534: a legacy frozen track offers Unfreeze and disables Bounce in Place without cached audio");
+    juce::ApplicationCommandInfo unfreeze(AppCommands::FreezeTrack);
+    commands.getCommandInfo(AppCommands::FreezeTrack, unfreeze);
+    check(unfreeze.shortName == "Unfreeze Track" && unfreeze.defaultKeypresses.contains(juce::KeyPress('f',
+              juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0)),
+          "SC-579: the Edit action becomes Unfreeze with the same shortcut");
     for (juce::PopupMenu::MenuItemIterator item(frozen); item.next();)
         if (item.getItem().text == "Unfreeze Track" && item.getItem().action)
             item.getItem().action();
     check(enabled(menuFor(4), "Freeze Track") == true, "Unfreeze opens the track back up from its title menu");
     root.frame();
     check(frozenMarks() == thawedMarks, "SC-266: unfreezing removes all three frozen state marks");
+    OpRequest midi;
+    midi.opType = "clip.create";
+    midi.payload = {{"id", 91}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    check(document->ops().submit(midi).ok && document->synchronise(), "SC-532: MIDI without an instrument");
+    root.frame();
+    auto &selection = root.arrangement.geometry.selection;
+    check(root.submitEdit("track.setParent", {{"id", 2}, {"parent", 20}}, "Group Tracks") &&
+              document->synchronise(), "SC-532: group the track containing the selection");
+    root.frame();
+    selection = {};
+    selection.track = 20;
+    selection.end = textproj::kWhole;
+    check(enabled(menuFor(20), "Bounce to New Track") == true,
+          "SC-532: a time selection on the group includes its child clips");
+    selection = {};
+    selection.track = 2;
+    selection.clip = 91;
+    const juce::KeyPress bounceKey('b', juce::ModifierKeys::commandModifier, 0);
+    check(enabled(menuFor(2), "Bounce to New Track") == true &&
+              root.keyPressed(bounceKey) && document->trackRenderRunning(),
+          "SC-532: Ctrl+B sends picked material to the document worker for preflight");
+    document->cancelTrackRender();
 }
 void footRows(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
@@ -22285,6 +22684,11 @@ void undoHistoryBudgetChoices() {
     check(removed == std::vector<std::int64_t>{83} && !panel.dropBranchButton.isVisible() &&
               !panel.allowGrowthButton.isVisible(),
           "ADR-0269 d12: removing a snapshot refreshes the budget and hides choices when it is within the cap");
+    timeline.retention.protectedBytes = timeline.retention.maxBytes + 1;
+    panel.refresh();
+    check(panel.allowGrowthButton.isVisible() && panel.retentionSummary().contains("Byte limit exceeded by protected history") &&
+              !panel.retentionSummary().contains("Limits "),
+          "SC-170: the panel explains a protected-only byte overage beside Allow Growth");
     timeline.retention.bytes = timeline.retention.protectedBytes = timeline.retention.maxBytes + 1;
     panel.refresh();
     check(panel.dropBranchButton.isVisible() && panel.allowGrowthButton.getButtonText() == "Allow Growth" &&
@@ -23122,9 +23526,13 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
     const auto located = [&] { return locatorsOf(*document->view().current()); };
     const auto step = [&] { return document->ops().nextUndo() ? document->ops().nextUndo()->txnId : 0; };
     auto click = [&](ArrangementView::TopButton which) {
-        const auto at = arrangement.topButton(which).getCentre();
-        arrangement.mouseDown(pressAt(arrangement, at));
+        const auto box = arrangement.topButton(which);
+        const auto fill = box.getPosition().toInt().translated(3, 3);
+        arrangement.mouseDown(pressAt(arrangement, box.getCentre(), juce::ModifierKeys::leftButtonModifier));
         root.frame();
+        check(renderedPixel(arrangement, fill) == look::buttonPressed, "SC-364: the held locator button shows a press");
+        arrangement.mouseUp(pressAt(arrangement, box.getCentre()));
+        check(renderedPixel(arrangement, fill) == look::buttonRest, "SC-364: the locator button returns to rest");
     };
 
     // Set while stopped (manual 6.4): a locator at the insert marker, one undo step, selected.
@@ -23296,6 +23704,11 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
           "Set over a time selection: at its start, named 2");
 
     // Previous and Next.
+    const auto arrowInk = [&](ArrangementView::TopButton which) {
+        return renderedPixel(arrangement, arrangement.topButton(which).getCentre().toInt());
+    };
+    check(arrowInk(ArrangementView::TopButton::Next) == arrowInk(ArrangementView::TopButton::Previous),
+          "SC-364: Next Locator uses the same active ink as Previous");
     arrangement.selectedLocator = 0;
     sel.insert = sel.start = sel.end = 0;
     click(ArrangementView::TopButton::Next);
@@ -28696,6 +29109,22 @@ void clipWaveforms(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.showClipView(), "open the audio clip's Clip View for Gain");
     root.frame();
     auto &panel = root.clipView;
+    // SC-214: the four bursts occupy only the first half of this eight-beat placement.
+    const auto selector = root.status.clipToggle.getBounds().reduced(5, 4);
+    const auto miniature = root.status.createComponentSnapshot(selector);
+    const auto waveInk = panel.colour().darker(0.45f);
+    const auto inkHeight = [&](int x) {
+        int ink = 0;
+        for (int y = 1; y < miniature.getHeight() - 1; ++y)
+            if (miniature.getPixelAt(x, y) == waveInk)
+                ++ink;
+        return ink;
+    };
+    const int beatWidth = selector.getWidth() / 8;
+    check(panel.audio() && inkHeight(2) > inkHeight(beatWidth - 3) + 2 && inkHeight(beatWidth + 2) > 3,
+          "SC-214: the Status Bar shows the bursts and their decay from the Arrangement peaks");
+    check(inkHeight(6 * beatWidth) == 0 && waves.builds() == 1,
+          "SC-214: the selector leaves the empty tail clear and reuses the worker's one build");
     using Field = ClipViewPanel::Field;
     const auto gain = panel.fieldBox(Field::Gain).getCentre().toFloat();
     check(ClipFieldGesture(panel, gain).open(), "focus Gain and press Enter to type");
@@ -33287,6 +33716,84 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         grantedOutputs.reset();
     });
     check(root.current()->cue.firstOutputChannel == 6, "SC-261: an open Cue Out menu rejects a disconnected endpoint");
+    // SC-624/629: a pair and its two mono outputs share the same physical grant.
+    grantedOutputs = engine::OutputChannelMap{3, 1};
+    const std::array<std::pair<int, std::string>, 1> speakers{{{0, "1/2"}}};
+    configuredPairs = speakers;
+    check(root.setMainOutput(0) && root.setCueOutput(0), "store 1/2 on Main and Cue");
+    root.frame();
+    if (auto *master = row(root.mixerView, mainId)) {
+        const auto list = [&](Chooser which, const juce::String &pick = {}) {
+            juce::StringArray items;
+            master->onRoutingMenu = [&](Chooser actual, juce::PopupMenu menu) {
+                check(actual == which, "SC-624: the requested output chooser opens");
+                for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+                    const auto &item = it.getItem();
+                    items.add(item.isSeparator ? "|" : item.text + (item.isTicked ? "*" : ""));
+                    if (item.text == pick && item.isEnabled && item.action) item.action();
+                }
+            };
+            master->mouseDown(pressAt(*master, {12.f, which == Chooser::CueOut ? 96.f : 125.f},
+                                      juce::ModifierKeys::leftButtonModifier));
+            master->onRoutingMenu = {};
+            return items;
+        };
+        for (auto which : {Chooser::MainOut, Chooser::CueOut})
+            check(list(which) == juce::StringArray{"1/2*", "1", "2", "|", "Configure..."},
+                  "SC-624: Main and Cue both offer 1/2, 1, 2, a separator and Configure");
+        configuredPairs = {};
+        grantedOutputs->trackStereoPairs = 0;
+        for (auto which : {Chooser::MainOut, Chooser::CueOut})
+            check(list(which) == juce::StringArray{"1", "2", "|", "Configure..."},
+                  "SC-629: disabling the pair leaves both monos without retargeting the saved pair");
+        const std::array<std::pair<int, std::string>, 1> offset{{{3, "4/5"}}};
+        grantedOutputs = engine::OutputChannelMap{0b11000, 0b1000, 0b11000};
+        configuredPairs = offset;
+        check(list(Chooser::MainOut) == juce::StringArray{"4/5", "4", "5", "|", "Configure..."},
+              "SC-624: the pair can start on an even physical channel");
+        configuredPairs = speakers;
+        grantedOutputs = engine::OutputChannelMap{3, 1};
+        check(list(Chooser::MainOut)[0] == "1/2*" && list(Chooser::CueOut)[0] == "1/2*",
+              "SC-629: switching the pair back on restores both ticks");
+        grantedOutputs->monoOutputs = 1;
+        check(list(Chooser::MainOut) == juce::StringArray{"1/2*", "1", "|", "Configure..."},
+              "SC-624: a mono switch is independent of the stereo pair");
+        choose(master, {12.f, 96.f}, Chooser::CueOut, "1/2", "1", "2", [&] { grantedOutputs->monoOutputs = 0; });
+        root.frame();
+        check(list(Chooser::CueOut)[0] == "1/2*", "SC-624: an open menu rechecks the mono switch");
+        grantedOutputs->monoOutputs = 3;
+        configuredPairs = {};
+        grantedOutputs->trackStereoPairs = 0;
+        list(Chooser::MainOut, "2");
+        root.frame();
+        list(Chooser::CueOut, "1");
+        root.frame();
+        check(list(Chooser::MainOut)[1] == "2*" && list(Chooser::CueOut)[0] == "1*" &&
+                  root.undoTitle(false) == undo, "SC-629: independent mono selections without an Undo step");
+        const auto separateCue = [&](engine::OutputChannelMap outputs, const char *label) {
+            grantedOutputs = outputs;
+            check(root.setCueMode(true), label);
+            grantedOutputs = engine::OutputChannelMap{15, 5, 0};
+            check(root.setCueMode(true), "save Cue mode with two stereo pairs available");
+            grantedOutputs = outputs;
+            root.frame();
+            check(root.current()->cue.cueMode, "SC-629: separate outputs keep saved Cue mode on refresh");
+            grantedOutputs = engine::OutputChannelMap{15, 5, 0};
+            root.setCueMode(false);
+        };
+        separateCue({3, 0, 3}, "SC-624: mono Main 2 and Cue 1");
+        configuredPairs = speakers;
+        check(root.setMainOutput(0) && root.setCueOutput(2, true), "select Main 1/2 and Cue 3");
+        separateCue({7, 1, 4}, "SC-624: stereo Main and a separate mono Cue");
+        check(root.setMainOutput(0, true), "select mono Main 1");
+        separateCue({7, 0, 5}, "SC-624: mono Main 1 and Cue 3");
+        check(root.setCueOutput(1), "select Cue 2/3");
+        separateCue({7, 2, 1}, "SC-624: a pair at an odd index and a separate mono");
+        grantedOutputs = engine::OutputChannelMap{15, 3, 2};
+        check(!root.setCueMode(true), "SC-625: overlapping configured outputs cannot separate Cue");
+    } else
+        check(false, "SC-624: Main is visible");
+    configuredPairs = pairs;
     grantedOutputs = engine::OutputChannelMap{0b11000011};
     MidiOutputFeed hardwareFeed;
     MidiPortHost::Port hardware;
@@ -34214,7 +34721,7 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
               recordInfo.defaultKeypresses.contains(juce::KeyPress(juce::KeyPress::F9Key)),
           "Arrangement Record is named as Live's and on F9 (manual 21.1) [P:recording#17]");
     auto &record = root.transport.record;
-    check(record.getTitle() == "Arrangement Record" && !record.getToggleState(), "the Record switch, unlit");
+    check(record.getTitle() == "Arrangement Record Button" && !record.getToggleState(), "the Record switch, unlit");
     bool inputGranted = false;
     std::function<void(bool)> afterPermission;
     root.prepareRecordingInput = [&](std::function<void(bool)> complete) {
@@ -45256,8 +45763,10 @@ void deviceOutputGrantPublication() {
     check(processor.rendered.enabled == sparseGrant.enabled && processor.rendered.trackStereoPairs == 0,
           "SC-628: a restarted driver keeps track pairs silent until Output Config is published");
     bridge.setTrackStereoPairs(1u << 6);
+    bridge.setMonoOutputs(0b1100);
     bridge.audioDeviceIOCallbackWithContext(nullptr, 0, nullptr, 4, 1, {});
-    check(processor.rendered == engine::OutputChannelMap{0b11001100, 1u << 6},
+    check(processor.rendered == engine::OutputChannelMap{0b11001100, 1u << 6, 0b1100} &&
+              bridge.configuredOutputs() == processor.rendered,
           "SC-628: Output Config can split 3/4 without disabling either physical channel");
     configure({});
     check(duringPrepare == sparseGrant && bridge.physicalOutputChannels() == engine::OutputChannelMap{0},
@@ -45718,6 +46227,24 @@ void untitledProjects(const std::filesystem::path &dir) {
     check(nested.getParentDirectory().createDirectory().wasOk() && flat.replaceWithText("flat") &&
               nested.replaceWithText("nested") && songProjectFile(flat) == flat && songProjectFile(nested) == nested,
           "Save As keeps the exact existing file selected for replacement in either layout");
+    // SC-173: the run the row asks for. A projects folder that cannot be written (here it cannot even be
+    // made: a file stands where its parent folder should be, which no platform lets a program write
+    // into) gives the launch no new song. The launch then says so plainly and offers what it can do.
+    const auto blocker = dir / "not-a-folder";
+    std::ofstream(blocker).put('x');
+    const auto blocked = blocker / "Projects";
+    check(fresh.set("files.projectsFolder", media::pathUtf8(blocked), {}, why), "SC-173: an unwritable projects folder is chosen");
+    check(nextUntitledProject(fresh) == juce::File{} && !std::filesystem::exists(blocked),
+          "SC-173: no Untitled song can be reserved in a projects folder that cannot be written");
+    const auto words = untitledFolderProblem(projectsFolder(fresh));
+    check(words.find(file(blocked).getFullPathName().toStdString()) != std::string::npos && words.find("could not make") != std::string::npos &&
+              words.find("Open a project you already have") != std::string::npos &&
+              words.find("choose another folder") != std::string::npos,
+          "SC-173: the launch names the folder, says what is wrong and offers to open a project or choose a folder");
+    const auto writable = untitledFolderProblem(file(folder), "The disk is full.");
+    check(writable.find("could not make a new project in") != std::string::npos &&
+              writable.find("The disk is full.") != std::string::npos,
+          "SC-173: a failure in a writable folder passes on the store's own reason");
 }
 void discardUneditedUntitled(const std::filesystem::path &dir) {
     std::string why;
@@ -46032,7 +46559,7 @@ int main(int argc, char **argv) {
     check(a.reader().get() == b.reader().get() && a.generation() == b.generation(),
           "windows initially present same generation");
     check(a.bpm() == 120, "TransportBar reads initial BPM from ProjectView");
-    check(a.transport.play.getTitle() == "Play" && a.transport.stop.getTitle() == "Stop" &&
+    check(a.transport.play.getTitle() == "Play Button" && a.transport.stop.getTitle() == "Stop Button" &&
               a.transport.play.glyph == BarItem::Glyph::Play,
           "the transport's buttons are Live's glyphs, named for the Info View");
     {
@@ -46836,7 +47363,7 @@ int main(int argc, char **argv) {
     a.hover(&a.transport.play);
     check(a.infoText().contains("Play") && a.infoText().contains("Space"),
           "the Info View describes the element under the mouse");
-    check(windowTooltipLabel(a.transport.play) == "Play" && windowTooltipLabel(a.status.infoToggle) == "Info View" &&
+    check(windowTooltipLabel(a.transport.play) == "Play Button" && windowTooltipLabel(a.status.infoToggle) == "Info View" &&
               windowTooltipLabel(a.transport.tempo).isEmpty() && windowTooltipLabel(a.arrangement.canvas).isEmpty(),
           "SC-433: only an explicitly marked icon gets its short name in the tooltip");
     const auto canvasSpace = juce::Point<int>{a.arrangement.canvas.getWidth() - 1, 5};
@@ -47381,7 +47908,9 @@ int main(int argc, char **argv) {
                       C::FocusClipPanels == C::ChaseMidiNotes + 1 &&
                       C::PlaySelection == C::FocusClipPanels + 1 &&
                       C::ShowTakeLanes == C::PlaySelection + 1 && C::InsertTakeLane == C::ShowTakeLanes + 1 &&
-                      C::TogglePerformanceImpact == C::InsertTakeLane + 1 && C::LastId == C::TogglePerformanceImpact,
+                      C::TogglePerformanceImpact == C::InsertTakeLane + 1 &&
+                      C::FreezeTrack == C::TogglePerformanceImpact + 1 && C::BounceToNewTrack == C::FreezeTrack + 1 &&
+                      C::LastId == C::BounceToNewTrack,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -47401,6 +47930,9 @@ int main(int argc, char **argv) {
                 };
                 const auto on = [&](int id, int code, int mods) { return named(id).defaultKeypresses.contains(juce::KeyPress(code, juce::ModifierKeys(mods), 0)); };
                 const int ctrl = juce::ModifierKeys::commandModifier, shifted = juce::ModifierKeys::shiftModifier, alted = juce::ModifierKeys::altModifier;
+                check(named(C::FreezeTrack).shortName == "Freeze Track" && on(C::FreezeTrack, 'f', ctrl | alted | shifted) &&
+                          named(C::BounceToNewTrack).shortName == "Bounce to New Track" && on(C::BounceToNewTrack, 'b', ctrl),
+                      "SC-579: Freeze and Bounce have their Live Edit menu shortcuts");
                 check(named(C::InvertSelection).shortName == "Invert Selection" && on(C::InvertSelection, 'a', ctrl | shifted) &&
                           named(C::Quantize).shortName == "Quantize" && on(C::Quantize, 'u', ctrl) &&
                           named(C::QuantizeSettings).shortName == "Quantize Settings..." && on(C::QuantizeSettings, 'u', ctrl | shifted) &&
@@ -47449,7 +47981,7 @@ int main(int argc, char **argv) {
                                                 C::CutTime, C::CopyTime, C::PasteTime, C::DuplicateTime, C::DeleteTime,
                                                 C::InsertSilence, 0, C::RenameTrack, C::EditInfoText,
                                                 C::SelectAll, C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split,
-                                                C::CropClip, C::ConsolidateMidi, 0,
+                                                C::CropClip, C::ConsolidateMidi, 0, C::FreezeTrack, C::BounceToNewTrack, 0,
                                                 C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0, C::GroupTracks, C::UngroupTracks},
               "the Edit menu: Cut, Copy, Paste and Duplicate, then Delete and Delete Automation, then the …Time commands and Insert Silence "
               "(6.11), before Rename (§18.2), Select All and Invert Selection, then Loop Selection and Select Loop (§6.6), then "

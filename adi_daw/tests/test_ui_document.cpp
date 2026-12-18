@@ -289,6 +289,47 @@ class WindowStateKnobs final : public SilentStateKnobs {
     using Scalar = std::array<std::uint8_t, sizeof(double)>;
 };
 
+// SC-171: an edit never stalls because the history is full. At the cap one edit in two hundred used
+// to compact the history inside itself (1.06 s against 0.16 s, measured at 2000 steps). A document's
+// edit over the cap now commits as it is, and the document compacts the history on its tick once
+// nothing has been written for a moment, under the same rules.
+void historyCompactsBetweenEdits(const std::filesystem::path &path) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(path, true, {}, error);
+    check(document != nullptr, "SC-171: open a project");
+    if (!document)
+        return;
+    constexpr std::int64_t cap = 30;
+    UndoRetentionPolicy policy;
+    policy.maxTransactions = cap;
+    check(History(document->store()).setUndoRetentionPolicy(policy).ok, "SC-171: a cap of thirty steps");
+    const auto steps = [&] {
+        return document->store().db().execAndGet(
+            "SELECT COUNT(DISTINCT txn_id) FROM ops WHERE tags<>'ephemeral' AND op_type<>'history.root'").getInt64();
+    };
+    bool committed = true;
+    for (int i = 0; committed && i < 3 * cap && steps() < cap + 2; ++i) {
+        std::vector<OpRequest> rename(1);
+        rename[0].opType = "project.setName";
+        rename[0].payload = {{"name", "Step " + std::to_string(i)}};
+        committed = document->ops().submit(std::move(rename)).ok && document->synchronise();
+    }
+    check(committed && steps() == cap + 2,
+          "SC-171: edits that take the history over its cap commit without compacting it inside the edit");
+    check(document->store().historyCompactionDue(), "SC-171: the compaction is left due");
+    document->tick(10'000);
+    check(steps() == cap + 2, "SC-171: the history is not compacted before the project has been quiet");
+    document->tick(10'000 + ui::ProjectDocument::kHistoryCompactionQuietMs);
+    check(steps() <= cap * 9 / 10 && !document->store().historyCompactionDue(),
+          "SC-171: a quiet moment compacts the history to its low-water mark, outside any edit");
+    std::vector<OpRequest> later(1);
+    later[0].opType = "project.setName";
+    later[0].payload = {{"name", "After"}};
+    check(document->ops().submit(std::move(later)).ok && document->synchronise() &&
+              document->store().db().execAndGet("SELECT name FROM project WHERE id=1").getString() == "After" &&
+              document->ops().undo().ok,
+          "SC-171: the compacted history still takes edits and undoes them");
+}
 void keptRedoReload(const std::filesystem::path &path) {
     std::string error;
     auto document = ui::ProjectDocument::open(path, true, {}, error);
@@ -1740,6 +1781,13 @@ void dropDeviceOnNewTrack(const std::filesystem::path &dir) {
                   OpJournal(document->store()).headSeq() == beforeHead,
               "SC-84/61: one Undo removes the track and the device");
     }
+    {
+        std::string error;
+        auto document = ui::ProjectDocument::open(dir / "new-track-midi-effect.adi", true, device::withBuiltinDevices(), error);
+        const bool loaded = document && document->insertBuiltin("org.adidaw.builtin.chord", 0, {});
+        const auto *track = loaded ? document->view().current()->findTrack(document->sessionState().selection().track) : nullptr;
+        check(track && track->kind == "midi", "SC-294: dropping Chord below the tracks creates a MIDI track");
+    }
     const auto *builtin = findBuiltin("org.adidaw.builtin.auto-filter");
     if (builtin != nullptr && builtin->available) {
         std::string error;
@@ -2686,7 +2734,8 @@ void builtinDeviceControls(const std::filesystem::path &dir) {
     constexpr std::int64_t audioTrack = 4;
     for (const auto &builtin : builtinCatalog()) {
         const auto message = "SC-454: insert " + std::string(builtin.name);
-        check(document->insertBuiltin(std::string(builtin.uid), builtin.instrument ? 0 : audioTrack, {}), message.c_str());
+        const auto target = builtin.instrument ? 0 : builtin.category == "MIDI Effects" ? 2 : audioTrack;
+        check(document->insertBuiltin(std::string(builtin.uid), target, {}), message.c_str());
     }
     constexpr std::string_view eqUid = "org.adidaw.builtin.eq-eight";
     constexpr std::string_view shaperUid = "org.adidaw.builtin.adi-shaper";
@@ -8043,6 +8092,26 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return hostRequested.load(std::memory_order_acquire);
     };
+    if (doc->consolidateAudio({{2}, {1, 0}, {1, 125000000}})) {
+        const auto joined = finish();
+        check(joined && *joined == "Consolidate complete." && doc->ops().nextUndo() &&
+                  doc->ops().nextUndo()->label == "Consolidate" && doc->ops().undo().ok &&
+                  doc->synchronise() && doc->view().current()->findTrack(2)->clips.front()->id == clip,
+              joined ? joined->c_str() : "SC-178: worker lands Consolidate in one undo step");
+    } else {
+        check(false, doc->error().c_str());
+    }
+    if (doc->bounceSelection({{2}, {1, 25000000}, {1, 100000000}}, {})) {
+        const auto bounced = finish();
+        check(bounced && *bounced == "Bounce to New Track complete." &&
+                  db.execAndGet("SELECT count(*) FROM clips WHERE track_id=2 AND muted=1").getInt() == 1 &&
+                  doc->ops().undo().ok && doc->synchronise() &&
+                  doc->view().current()->findTrack(2)->clips.size() == 1,
+              bounced ? bounced->c_str() : "SC-532: a background range bounce splits and undoes");
+        hostRequested.store(false, std::memory_order_release);
+    } else {
+        check(false, doc->error().c_str());
+    }
     const auto preDragHead = OpJournal(doc->store()).headSeq();
     const gesture::RelativeScalarSelection fader{gesture::ScalarKind::TrackVolume, 2, {}, {-70, 6, -150}};
     const bool dragging = doc->beginMixerDrag(fader, -12, "Change Track Volume");
@@ -11175,6 +11244,7 @@ int main(int argc, char **argv) {
     mixSurfacePublication(temp.path() / "mix-surface.adi");
     capturedPluginState(temp.path());
     keptRedoReload(temp.path() / "kept-redo-reload.adi");
+    historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
     reportedDeviceLatency(temp.path());
     selectedOrArmedInstrumentStaysAwake(temp.path());
     slowProjectOpen(temp.path());

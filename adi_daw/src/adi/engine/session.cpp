@@ -2199,6 +2199,7 @@ bool Session::rebuild() {
     timing->outputSlice.resize(static_cast<std::size_t>(std::max(64, spec_.channels)));
     timing->outputSlice64.resize(timing->outputSlice.size());
     timing->tempo = TempoMap::fromRows(playbackModel_.tempo);
+    timing->scales = scales_;
     const auto loopSample = [&](std::int64_t ticks) { return timing->sampleForTick(ticks); };
     timing->setBraceSamples(loopSample(transportSettings_.loopStartTicks), loopSample(transportSettings_.loopEndTicks));
     // Snapshot has tempo but no meter data. rows::readModel reads this vector
@@ -2471,6 +2472,12 @@ bool Session::readPlayback(const Store &store) {
         if (auto problem = store.essentialExtensionProblem(kPlaybackSchemaUserVersion); !problem.empty())
             throw std::runtime_error(problem);
         model_ = rows::readModel(store);
+        // A key edit reuses the MIDI devices but publishes a new playback clock.
+        scales_.reset();
+        if (std::ranges::any_of(model_.pluginRefs, [](const auto& ref) {
+                return ref.format == "internal" && ref.subtype == "midi_effect";
+            }))
+            scales_ = readScaleTimeline(store).timeline;
         manualTrackArms_ = readManualTrackArms(db);
         transportSettings_ = readTransportSettings(store);
         cueSettings_ = readCueSettings(store);
@@ -4307,6 +4314,7 @@ bool Session::setDelayCompensation(bool on) {
 TransportInfo Session::TimingView::at(const Transport& transport) const noexcept {
     TransportInfo info;
     info.stripLanes = stripLanes.get();
+    info.scales = scales ? &*scales : nullptr;
     info.playing = transport.playing();
     info.transportRevision = transport.revision();
     info.timelineSample = transport.sampleAt(0);

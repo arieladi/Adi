@@ -190,6 +190,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Returns how many woke (the view then re-reads the session).
     std::size_t wakeMissingPlugins();
     void tick(std::int64_t milliseconds);
+    // SC-171: how long the project has to go without a write before the history is compacted.
+    static constexpr std::int64_t kHistoryCompactionQuietMs = 1000;
     // Drain and publish queued plug-in edits before a new surface begins observing touches.
     void pollParameterEdits();
     // Commits every parameter edit still held in the capture, each as the undo step it was going to
@@ -344,6 +346,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool freezeTrack(std::int64_t track);
     bool unfreezeTrack(std::int64_t track);
     bool flattenTrack(std::int64_t track);
+    bool consolidateAudio(const clip_edit::RangeSelection &);
+    bool bounceSelection(const clip_edit::RangeSelection &, std::vector<std::int64_t> picked);
     bool bounceTrackToNewTrack(std::int64_t track);
     bool bounceTrackInPlace(std::int64_t track);
     bool trackRenderRunning() const noexcept { return trackRender_ != nullptr; }
@@ -515,9 +519,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     SampleAssignmentResult assignSampleWithIdentity(std::int64_t device, std::int32_t slot,
                                                     const std::filesystem::path &, std::int64_t nowUtc,
                                                     std::string_view expectedHash);
-    enum class TrackRenderKind { Freeze, BounceToNew, BounceInPlace };
+    enum class TrackRenderKind { Consolidate, Freeze, BounceToNew, BounceInPlace };
     struct TrackRenderWork;
-    bool startTrackRender(TrackRenderKind, std::int64_t track);
+    bool startTrackRender(TrackRenderKind, std::int64_t track, clip_edit::RangeSelection = {},
+                          std::vector<std::int64_t> picked = {});
     void pollTrackRender();
     void stopTrackRender();
     bool refuseDuringExport();
@@ -602,6 +607,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     void persistReportedLatencies();
     void refreshReportedLatenciesForSave();
     void updateDailyHistory(bool closing = false);
+    void compactHistoryWhenQuiet(std::int64_t milliseconds);
+    std::int64_t compactionChanges_ = -1, compactionQuietSince_ = 0;
     bool followSaveAs(const StoreFileResult &, bool keptTake);
     void scheduleUntitledCleanup(std::function<bool()> cleanup, bool delayFirst);
     void pollUntitledCleanup(bool synced);

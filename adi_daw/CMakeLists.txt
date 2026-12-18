@@ -401,6 +401,7 @@ add_library(adi_core STATIC
     src/adi/device_copy.cpp
     src/adi/device_presets.cpp
     src/adi/builtin_catalog.cpp
+    src/adi/dsp/midi_notes.cpp
     src/adi/builtin_insert.cpp
     src/adi/row_capture.cpp
     src/juce/builtin_host.cpp
@@ -1387,6 +1388,10 @@ add_test(NAME adi_device_presets_tests COMMAND adi_device_presets_tests)
 add_executable(adi_sample_slots_tests tests/test_sample_slots.cpp)
 target_link_libraries(adi_sample_slots_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_sample_slots_tests COMMAND adi_sample_slots_tests)
+
+add_executable(adi_midi_effects_tests tests/test_midi_effects.cpp)
+target_link_libraries(adi_midi_effects_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_midi_effects_tests COMMAND adi_midi_effects_tests)
 
 add_executable(adi_builtin_devices_tests tests/test_builtin_devices.cpp)
 target_link_libraries(adi_builtin_devices_tests PRIVATE adi_core adi_warnings)

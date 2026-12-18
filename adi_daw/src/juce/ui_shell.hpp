@@ -230,7 +230,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         ShowTakeLanes,
         InsertTakeLane,
         TogglePerformanceImpact,
-        LastId = TogglePerformanceImpact
+        FreezeTrack,
+        BounceToNewTrack,
+        LastId = BounceToNewTrack
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -454,7 +456,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     juce::TextButton playbackIssues{""};
     bool setPlaybackProblems(const std::vector<std::string> &problems);
     std::function<void(const std::vector<std::string> &)> onPlaybackProblems;
-    void setMissingCueOutput(std::optional<int> firstChannel);
+    void setMissingCueOutput(std::optional<int> firstChannel, bool mono = false);
     void showZoom(float zoom);
     void expireZoom();
     juce::String messageText() const;
@@ -507,6 +509,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     friend class AdiRootComponent;
     juce::String playbackIssueLabel_;
     std::optional<int> missingCueOutput_;
+    bool missingCueMono_ = false;
     juce::String cueOutputProblem_;
     juce::Point<int> selectorLast_;
     bool selectorDragged_ = false;
@@ -545,9 +548,18 @@ class BrowserShowButton final : public juce::Button {
     AdiRootComponent &root_;
 };
 
+// JUCE asks the child first. Leave a single project for the window, even over a sample slot.
+inline bool isProjectFileDrag(const juce::StringArray &files) {
+    return files.size() == 1 && files[0].endsWithIgnoreCase(".adi");
+}
+inline bool isMediaFileDrag(const juce::StringArray &files) {
+    return !files.isEmpty() && !isProjectFileDrag(files);
+}
+
 // The window is JUCE's drag container, so a browser row can be dragged onto the lanes (D1).
 class AdiRootComponent final : public juce::Component,
                                public juce::DragAndDropContainer,
+                               public juce::FileDragAndDropTarget,
                                private juce::FocusChangeListener {
   public:
     AdiRootComponent(engine::ProjectView &, OpSubmitter &, TransportMailbox &, AppCommands &,
@@ -656,6 +668,12 @@ class AdiRootComponent final : public juce::Component,
     bool setCpuOverloadWarning(bool);
     bool needsFirstSave = false;
     std::function<void(const juce::File &)> openProjectFile;
+    bool isInterestedInFileDrag(const juce::StringArray &files) override { return isProjectFileDrag(files); }
+    void filesDropped(const juce::StringArray &files, int, int) override {
+        // As in Open Recent, opening the file can replace this component.
+        if (auto open = openProjectFile; open && isProjectFileDrag(files))
+            open(juce::File(files[0]));
+    }
     std::function<void()> afterEdit;
     // The app stops audio and reloads the document for cross-checkpoint navigation.
     std::function<bool(HistoryRestoreTarget)> restoreStoredHistory;
@@ -746,7 +764,7 @@ class AdiRootComponent final : public juce::Component,
     std::function<std::optional<engine::OutputChannelMap>()> physicalOutputChannels;
     bool cueSwitchesAvailable() const;
     // Physical stereo pairs actually available in the audio device, with their configured names.
-    std::function<std::span<const std::pair<int, std::string>>()> externalAudioOutputs;
+    std::function<std::span<const std::pair<int, std::string>>()> externalAudioOutputs, monoAudioOutputs;
     std::function<void()> configureMidiRouting;
     std::function<std::vector<MidiPortListing>()> midiTrackOutputs;
     std::vector<MidiPortListing> midiInputPorts;
@@ -1035,6 +1053,7 @@ class AdiRootComponent final : public juce::Component,
     bool deleteAutomationRange();
     bool canClipClipboard(ClipCommand) const;
     bool canConsolidateMidi() const;
+    std::optional<clip_edit::RangeSelection> renderSelection(bool bounce) const;
     // Whether Cut, Copy, Paste or Duplicate (an AppCommands id) has something to act on, on a device
     // or in the Arrangement; and whether the device chain takes it first.
     bool canClipboard(int commandId) const;
@@ -1166,8 +1185,8 @@ class AdiRootComponent final : public juce::Component,
     bool setCueMode(bool cue);
     bool cueTrack(std::int64_t track);
     bool setCueVolume(double db, bool undoable = false);
-    bool setMainOutput(int firstChannel);
-    bool setCueOutput(int firstChannel);
+    bool setMainOutput(int firstChannel, bool mono = false);
+    bool setCueOutput(int firstChannel, bool mono = false);
     bool submitCue(TrackEdit edit, const char *needs);
     // A track's Rec-Q or Play-Q ("off" or a grid) and its Keep Monitoring Latency in Recorded Audio
     // (#397, N31; MR V.2 §9; Live 12 manual 18.8), each one undo step. Nothing follows them yet.
@@ -1305,6 +1324,7 @@ class AdiRootComponent final : public juce::Component,
     clip_edit::MidiConsolidation prepareMidiConsolidation() const;
     std::int64_t referenceTrack(const SnapshotReader &) const noexcept;
     bool deleteAutomationLanes(const std::vector<std::int64_t> &, const char *label);
+    friend class AppCommands;
     enum class TrackRenderAction { Freeze, Unfreeze, BounceToNewTrack, BounceInPlace };
     bool canRenderTrack(TrackRenderAction, const engine::TrackNode &) const;
     bool renderTrack(TrackRenderAction, std::int64_t);
@@ -1463,6 +1483,10 @@ juce::File projectsFolder(const settings::AppSettings &settings);
 // Live's New Live Set (manual 5.4.1): a new project is untitled and asks nothing; Save As names and
 // places it. Reserve an exclusive Untitled, Untitled(2), ... directory for launch or New.
 juce::File nextUntitledProject(const settings::AppSettings &settings);
+// SC-173: what the user reads when a launch cannot make its new Untitled song in `folder` (the projects
+// folder): what is wrong, in plain words, and what can be done instead. `detail` is the store's own
+// reason, when it gave one.
+std::string untitledFolderProblem(const juce::File &folder, const std::string &detail = {});
 // After the Store closes, discard an untouched Untitled or keep its file in Open Recent.
 void finishClosingUntitledProject(const std::filesystem::path &, const media::FileIdentity &,
                                   const std::filesystem::path &privateFolder, bool mayDiscard,

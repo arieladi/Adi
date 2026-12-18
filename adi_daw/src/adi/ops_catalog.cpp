@@ -251,6 +251,8 @@ void checkKindChange(const OpContext& c, const Payload& p) {
     if (routed) throw std::runtime_error("clear the track's input and its Audio From or MIDI To before it changes kind");
 }
 
+int renameDevice(SQLite::Database& db, std::int64_t id, SQLite::Statement& update);
+
 template <std::size_t I>
 bool scalarApply(OpContext& c, const Payload& p, std::string& err) {
     constexpr auto& S = kScalars[I];
@@ -274,8 +276,10 @@ bool scalarApply(OpContext& c, const Payload& p, std::string& err) {
         SQLite::Statement st(c.db, std::string("UPDATE ") + S.table + " SET " + S.col +
                                        " = ? WHERE " + S.idCol + " = ?");
         bindValue(st, 1, p.at(S.key), S.type);
-        st.bind(2, p.at("id").get<std::int64_t>());
-        if (st.exec() == 0) { err = std::string("no such row in ") + S.table; return false; }
+        const auto rowId = p.at("id").get<std::int64_t>();
+        st.bind(2, rowId);
+        const int changed = std::string_view(S.op) == "device.rename" ? renameDevice(c.db, rowId, st) : st.exec();
+        if (changed == 0) { err = std::string("no such row in ") + S.table; return false; }
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -1703,7 +1707,8 @@ constexpr Field kFMarkerColor[]={{"id",FieldType::Int,true},{"color",FieldType::
 constexpr Field kFMarkerText[]={{"id",FieldType::Int,true},{"text",FieldType::Text,true}};
 constexpr Field kFMarkerLength[]={{"id",FieldType::Int,true},{"length",FieldType::Int,true}};
 
-constexpr Field kFCueFirst[]={{"first",FieldType::Int,true}};
+constexpr Field kFCueFirst[]={{"first",FieldType::Int,false,"legacy stereo pair"},
+                              {"output_ref",FieldType::Text,false,"ext:stereo:L or ext:mono:N"}};
 constexpr Field kFCueDb[]={{"db",FieldType::Real,true}};
 constexpr Field kFCueTrack[]={{"id",FieldType::Int,true},{"on",FieldType::Bool,true}};
 constexpr Field kFCueReference[]={{"on",FieldType::Bool,true},{"id",FieldType::Int,false}};
@@ -2245,9 +2250,60 @@ Payload capturePanel(OpContext& c, std::int64_t dev) {
 
 // --- device.insert / device.remove -----------------------------------------
 
+// SC-635. Older songs store the automatic name (including the return letters).
+// Compare before the chain edit, then follow its first device in the same
+// transaction. The inverse device edit follows the identical rule.
+struct ReturnDeviceName {
+    std::int64_t track{};
+    std::string prefix;
+
+    static std::string first(SQLite::Database& db, std::int64_t trackId) {
+        SQLite::Statement device(db,
+            "SELECT COALESCE(NULLIF(d.name,''),p.name,'Return') FROM device_chains c "
+            "JOIN devices d ON d.chain_id=c.id LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+            "WHERE c.track_id=? ORDER BY c.ord,c.id,d.ord,d.id LIMIT 1");
+        device.bind(1, trackId);
+        return device.executeStep() ? device.getColumn(0).getString() : "Return";
+    }
+
+    ReturnDeviceName(SQLite::Database& db, std::int64_t chain, std::int64_t device = 0) {
+        SQLite::Statement row(db, "SELECT t.id,t.name,t.parent_id FROM tracks t JOIN device_chains c ON c.track_id=t.id "
+            "WHERE t.kind='return' AND c.id=COALESCE(?,(SELECT chain_id FROM devices WHERE id=?))");
+        if (device != 0) row.bind(1); else row.bind(1, chain);
+        row.bind(2, device);
+        if (!row.executeStep()) return;
+        const auto id = row.getColumn(0).getInt64();
+        const auto name = row.getColumn(1).getString();
+        const auto previous = first(db, id);
+        if (!name.ends_with(previous)) return;
+        prefix = name.substr(0, name.size() - previous.size());
+        const auto upper = [](char ch) { return ch >= 'A' && ch <= 'Z'; };
+        if (prefix.empty() || (prefix.size() == 2 && upper(prefix[0]) && prefix[1] == ' ') ||
+            (!row.getColumn(2).isNull() && prefix.size() == 3 && upper(prefix[0]) && upper(prefix[1]) && prefix[2] == ' '))
+            track = id;
+    }
+
+    void follow(SQLite::Database& db) const {
+        if (track == 0) return;
+        SQLite::Statement update(db, "UPDATE tracks SET name=? WHERE id=? AND name<>?1");
+        update.bind(1, prefix + first(db, track));
+        update.bind(2, track);
+        update.exec();
+    }
+};
+
+int renameDevice(SQLite::Database& db, std::int64_t id, SQLite::Statement& update) {
+    const ReturnDeviceName title(db, 0, id);
+    const int changed = update.exec();
+    if (changed != 0) title.follow(db);
+    return changed;
+}
+
 bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const auto id = deviceInteger(p,"id");
+        const auto chain = deviceInteger(p, "chain");
+        const ReturnDeviceName title(c.db, chain);
         if (p.contains("contents")) {
             detail::restoreDevice(c.db, id, p.at("contents"));
             if (!c.replay) {
@@ -2258,9 +2314,9 @@ bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
                 detail::requireDeviceInsertTrack(c.db,
                     detail::deviceChainOwner(c.db, restored.getColumn(0).getInt64()));
             }
+            title.follow(c.db);
             return true;
         }
-        const auto chain = deviceInteger(p, "chain");
         if (!c.replay) detail::requireDeviceInsertTrack(c.db, detail::deviceChainOwner(c.db, chain));
         SQLite::Statement st(c.db,
             "INSERT INTO devices(id, chain_id, ord, plugin_ref_id, name, enabled, "
@@ -2304,6 +2360,7 @@ bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
             r.bind(2, p.at("route").get<std::string>());
             r.exec();
         }
+        title.follow(c.db);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -2316,7 +2373,13 @@ bool deviceInsertInverse(OpContext&, const Payload& p, Payload& inv, std::string
 }
 
 bool deviceRemoveApply(OpContext& c, const Payload& p, std::string& err) {
-    try {detail::deleteDevice(c.db,p.at("id").get<std::int64_t>());return true;}
+    try {
+        const auto id = p.at("id").get<std::int64_t>();
+        const ReturnDeviceName title(c.db, 0, id);
+        detail::deleteDevice(c.db, id);
+        title.follow(c.db);
+        return true;
+    }
     catch(const std::exception& e){err=e.what();return false;}
 }
 
@@ -2371,12 +2434,16 @@ bool deviceRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::stri
 
 bool deviceMoveApply(OpContext& c, const Payload& p, std::string& err) {
     try {
+        const ReturnDeviceName source(c.db, 0, deviceInteger(p, "id"));
+        const ReturnDeviceName destination(c.db, deviceInteger(p, "chain"));
         SQLite::Statement st(c.db,
             "UPDATE devices SET chain_id = ?, ord = ? WHERE id = ?");
         st.bind(1, p.at("chain").get<std::int64_t>());
         st.bind(2, p.at("ord").get<std::int64_t>());
         st.bind(3, p.at("id").get<std::int64_t>());
         if (st.exec() == 0) { err = "no such device"; return false; }
+        source.follow(c.db);
+        if (source.track != destination.track) destination.follow(c.db);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -2807,7 +2874,7 @@ const OpDescriptor kHandWritten[] = {
 
     {"cue.setMode", "Use solo buttons as Cue", Scope::Transport, EngineImpact::GraphRebuild,
      kFTransportFlag,false,true,cueModeApply,nullptr,""},
-    {"cue.setOutput", "Select the stereo Cue Out pair", Scope::Transport, EngineImpact::Snapshot,
+    {"cue.setOutput", "Select Cue Out", Scope::Transport, EngineImpact::Snapshot,
      kFCueFirst,false,true,cueOutputApply,nullptr,""},
     {"cue.setVolume", "Set Cue Volume", Scope::Transport, EngineImpact::Snapshot,
      kFCueDb,false,true,cueVolumeApply,nullptr,""},
@@ -2817,7 +2884,7 @@ const OpDescriptor kHandWritten[] = {
      kFCueTrack,false,true,cueTrackApply,nullptr,""},
     {"cue.setReference", "Select and audition the exclusive reference", Scope::Transport, EngineImpact::GraphRebuild,
      kFCueReference,false,true,cueReferenceApply,nullptr,""},
-    {"mixer.setMainOutput", "Select the stereo Main Out pair", Scope::Transport, EngineImpact::Snapshot,
+    {"mixer.setMainOutput", "Select Main Out", Scope::Transport, EngineImpact::Snapshot,
      kFCueFirst,false,true,mainOutputApply,nullptr,""},
     {"mixer.setSoloInPlace", "Keep a soloed track's returns audible", Scope::Transport, EngineImpact::GraphRebuild,
      kFTransportFlag,false,true,soloInPlaceApply,nullptr,""},

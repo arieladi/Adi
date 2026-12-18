@@ -219,10 +219,12 @@ void outputModeFollowsTrackLifecycle() {
     const auto route = [&](const char* ref) {
         return OpJournal(*store).commit(op("routing.setTrackAudioOutputMode", {{"id", 1}, {"mode", "ext_out"}, {"ref", ref}}));
     };
-    check(!route("ext:mono:3").ok && !route("ext:stereo:03").ok && !route("ext:stereo:").ok &&
+    check(!route("ext:mono:0").ok && !route("ext:stereo:03").ok && !route("ext:stereo:").ok &&
           !OpJournal(*store).commit(op("routing.setTrackAudioOutputMode",
               {{"id", 1}, {"mode", "sends_only"}, {"ref", "ext:stereo:3"}})).ok,
-          "SC-628: mono, malformed and misplaced output refs are refused");
+          "SC-628: malformed and misplaced output refs are refused");
+    const auto mono = prepareTrackAudioOutputMode(*store, source, rows::TrackAudioOutputMode::ExtOut, "ext:mono:3");
+    check(mono.ok && OpJournal(*store).commit(mono.requests).ok, "SC-615: prepare and commit a mono track output");
     check(route("ext:stereo:4").ok, "SC-628: an even left channel is a valid track output");
     const auto edit = prepareTrackAudioOutputMode(*store, source, rows::TrackAudioOutputMode::ExtOut, "ext:stereo:3");
     const bool saved = edit.ok && OpJournal(*store).commit(edit.requests).ok;

@@ -6,12 +6,14 @@ struct CueSettings {
     bool cueMode=false,soloInPlace=true,referenceOn=false,referenceFromRole=true;
     int firstOutputChannel=0;
     int firstMainOutputChannel=0;
+    bool monoOutput=false,monoMainOutput=false;
     double volumeDb=0;
     std::int64_t referenceTrack=0;
     std::int64_t projectReferenceTrack=0; // derived from tracks.role when that format field exists
     std::vector<std::int64_t> selectedTracks;
     friend bool operator==(const CueSettings&,const CueSettings&)=default;
 };
+std::string monitorOutputRef(int first, bool mono);
 CueSettings readCueSettings(const Store&);
 bool cueModeApply(OpContext&,const Payload&,std::string&);
 bool cueOutputApply(OpContext&,const Payload&,std::string&);

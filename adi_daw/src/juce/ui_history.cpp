@@ -21,10 +21,12 @@ juce::String retentionSummaryFor(const History::Timeline &timeline) {
     auto text = "Undo to " + juce::String(cropped ? "retained boundary" : "project start") + " in " + steps;
     if (cropped && (budget.stepBoundary || budget.byteBoundary))
         text += "\n" + limits(budget.stepBoundary, budget.byteBoundary) + " set this boundary";
-    if (budget.stepLimit() || budget.byteLimit())
-        text += "\n" + limits(budget.stepLimit(), budget.byteLimit()) +
+    const bool overSteps = budget.stepLimit() || budget.protectedTransactions > budget.maxTransactions;
+    const bool overBytes = budget.byteLimit() || budget.protectedBytes > budget.maxBytes;
+    if (overSteps || overBytes)
+        text += "\n" + limits(overSteps, overBytes) +
                 (budget.protectedOverBudget() ? " exceeded by protected history" : " exceeded; edits still allowed");
-    if (!budget.stepBoundary && !budget.byteBoundary && !budget.stepLimit() && !budget.byteLimit())
+    if (!budget.stepBoundary && !budget.byteBoundary && !overSteps && !overBytes)
         text += "\nLimits " + juce::String(budget.maxTransactions) + " steps or " +
                 (budget.maxBytes >= 1000000 ? juce::String(static_cast<double>(budget.maxBytes) / 1000000.0, 0) + " MB"
                                             : juce::String(budget.maxBytes) + " bytes");

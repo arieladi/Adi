@@ -1764,15 +1764,17 @@ void ArrangementView::mouseDown(const juce::MouseEvent &e) {
         elapsedTimeRulerMoved_ = false;
         return;
     }
-    // The window's rule for a control that cannot act yet: a click says what it waits for.
-    using B = TopButton;
-    // Live's locator controls (manual 6.4).
-    if (topButton(B::Set).expanded(1.f).contains(e.position)) {
-        root.setLocator();
-        return;
-    }
-    if (topButton(B::Previous).expanded(1.f).contains(e.position) || topButton(B::Next).expanded(1.f).contains(e.position)) {
-        root.jumpLocator(topButton(B::Next).expanded(1.f).contains(e.position));
+    // Live's locator controls (manual 6.4) act on mouse-down.
+    for (const auto which : {TopButton::Set, TopButton::Previous, TopButton::Next}) {
+        const auto box = topButton(which);
+        if (!box.expanded(1.f).contains(e.position))
+            continue;
+        pressedTopButton_ = which;
+        repaint(box.toNearestInt());
+        if (which == TopButton::Set)
+            root.setLocator();
+        else
+            root.jumpLocator(which == TopButton::Next);
         return;
     }
 }
@@ -1786,6 +1788,8 @@ void ArrangementView::mouseDrag(const juce::MouseEvent &e) {
     }
 }
 void ArrangementView::mouseUp(const juce::MouseEvent &) {
+    if (const auto held = std::exchange(pressedTopButton_, std::nullopt))
+        repaint(topButton(*held).toNearestInt());
     const bool flush = elapsedTimeRulerDragX_.has_value() && std::exchange(elapsedTimeRulerMoved_, false);
     elapsedTimeRulerDragX_.reset();
     if (flush)
@@ -1796,19 +1800,17 @@ void ArrangementView::paint(juce::Graphics &g) {
     // top sit on it.
     g.fillAll(look::band);
     // Under the bar over the headers: Live's locator buttons ("Set", previous, next).
-    // The shared button (language.png part B); none of these tracks the pointer, so each is at rest.
-    const auto set = topButton(TopButton::Set);
-    controls::button(g, set, controls::ButtonState::Rest, root.setLocatorDeletes() ? "Del" : "Set", look::fontLabel);
-    for (int i = 0; i < 2; ++i) {
-        const auto c = topButton(i == 0 ? TopButton::Previous : TopButton::Next);
-        // Live's round locator buttons, in the shared button's colours at rest.
-        g.setColour(look::buttonRest);
-        g.fillEllipse(c);
-        g.setColour(look::buttonEdge);
-        g.drawEllipse(c.reduced(look::hairline / 2), look::hairline);
+    const auto buttonState = [this](TopButton which) {
+        return pressedTopButton_ == which ? controls::ButtonState::Pressed : controls::ButtonState::Rest;
+    };
+    controls::button(g, topButton(TopButton::Set), buttonState(TopButton::Set),
+                     root.setLocatorDeletes() ? "Del" : "Set", look::fontLabel);
+    for (const auto which : {TopButton::Previous, TopButton::Next}) {
+        const auto c = topButton(which);
+        controls::roundButton(g, c, buttonState(which));
         // Live's arrows: back to the previous locator, on to the next.
-        const float dir = i == 0 ? -1.f : 1.f, cy = c.getCentreY(), cx = c.getCentreX();
-        g.setColour(i == 0 ? controls::labelColour(controls::ButtonState::Rest) : look::textDim);
+        const float dir = which == TopButton::Previous ? -1.f : 1.f, cy = c.getCentreY(), cx = c.getCentreX();
+        g.setColour(controls::labelColour(buttonState(which)));
         g.drawLine(cx - 3.f * dir, cy, cx + 3.f * dir, cy, 1.5f);
         g.drawLine(cx + 3.f * dir, cy, cx, cy - 3.f, 1.5f);
         g.drawLine(cx + 3.f * dir, cy, cx, cy + 3.f, 1.5f);
@@ -1856,6 +1858,8 @@ void ArrangementView::frame(bool modelChanged) noexcept {
         if (const auto landed = waveforms->delivered(); landed != waveformsSeen) {
             waveformsSeen = landed;
             canvas.repaint();
+            if (root.clipView.audio())
+                root.status.repaint(root.status.clipToggle.getBounds());
         }
     }
     // Keep the capture visible until the document has finished adding it.
@@ -3977,9 +3981,30 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
     auto &commands = root.commands();
     commands.activate(root);
     juce::PopupMenu menu;
+    const auto track = contextTrack != 0 ? contextTrack : geometry.selection.track;
+    const auto addColours = [&] {
+        menu.addCustomItem(1, std::make_unique<ColourChooser>([safe = SafePointer<ArrangementView>(this)](int colour) {
+            if (safe != nullptr)
+                safe->recolour(colour);
+        }, colourIndex(track)), nullptr, "Colour");
+    };
+    const auto *channel = reader().findTrack(track);
+    const bool mainTrack = channel && channel->kind == "master";
+    if (mainTrack) {
+        juce::PopupMenu::Item info("Edit Info Text");
+        info.isEnabled = false;
+        info.shortcutKeyDescription = "Not available for tracks yet";
+        menu.addItem(std::move(info));
+        menu.addSeparator();
+    }
     menu.addCommandItem(&commands.manager, AppCommands::InsertAudioTrack);
     menu.addCommandItem(&commands.manager, AppCommands::InsertMidiTrack);
-    const auto track = contextTrack != 0 ? contextTrack : geometry.selection.track;
+    if (mainTrack) {
+        menu.addCommandItem(&commands.manager, AppCommands::InsertReturnTrack);
+        menu.addSeparator();
+        addColours();
+        return menu;
+    }
     if (track == 0)
         return menu;
     const auto addTrackAction = [&](int command, const char *name, bool enabled, std::function<void()> action) {
@@ -4126,10 +4151,7 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
                 safe->assignColourToClips(track, false);
         });
     }
-    menu.addCustomItem(1, std::make_unique<ColourChooser>([safe = SafePointer<ArrangementView>(this)](int colour) {
-        if (safe != nullptr)
-            safe->recolour(colour);
-    }, colourIndex(track)), nullptr, "Colour");
+    addColours();
     return menu;
 }
 void ArrangementView::contextMenu(juce::Point<int> where, bool header, const engine::AutomationLaneNode *lane,
@@ -6002,7 +6024,7 @@ void TrackHeaderList::itemDropped(const SourceDetails &details) {
     filesDropped(BrowserPanel::droppedFiles(details.description), details.localPosition.x, details.localPosition.y);
 }
 bool TrackHeaderList::isInterestedInFileDrag(const juce::StringArray &files) {
-    return !files.isEmpty();
+    return isMediaFileDrag(files);
 }
 void TrackHeaderList::fileDragMove(const juce::StringArray &files, int, int y) {
     view.canvas.previewSampleDrop(y, view.geometry.selection.insert, files.size(), true);
@@ -9966,10 +9988,10 @@ void ArrangementCanvas::paintCurveShaping(juce::Graphics &g, const engine::ClipN
 }
 
 void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode &clip, std::int64_t pos, float left,
-                                      float right, float top, float bottom) const {
+                                      float right, float top, float bottom, std::optional<juce::Colour> selectorInk) const {
     // Live's audio clip (manual 6.1, chapter 9): its waveform across the body, each channel in a
     // band of its own, inside the clip's source window only. The colour is ADI's until measured.
-    if (!clip.audio || bottom - top < 4.f)
+    if (!clip.audio || bottom - top < 4.f || right <= left)
         return;
     const auto peaks = view.waveforms != nullptr ? view.waveforms->peaks(*clip.audio) : nullptr;
     const auto *finest = peaks ? &peaks->finest() : nullptr;
@@ -9980,25 +10002,32 @@ void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode 
     if (!(rate > 0.))
         return;
     const auto *snapshot = view.reader().get();
-    const auto &geo = view.geometry;
+    const auto tickAt = [&](double x) {
+        if (!selectorInk)
+            return view.geometry.tick(x);
+        const double fraction = (x - static_cast<double>(left)) / static_cast<double>(right - left);
+        return pos + static_cast<std::int64_t>(fraction * static_cast<double>(clip.lengthTicks));
+    };
     auto moved = clip;
     moved.posTicks = pos; // drawn where a drag would put it
     const ClipSourceMap source(moved, snapshot != nullptr ? snapshot->tempo.get() : nullptr, rate);
-    const auto gain = std::abs(clip.gainDb) <= 120.f ? std::pow(10.f, clip.gainDb / 20.f) * view.waveformZoomScale() : 0.f;
-    const auto waveColour = look::ink.withAlpha(clip.muted ? 0.4f : 0.85f);
+    const float zoom = selectorInk ? 1.f : view.waveformZoomScale();
+    const auto gain = std::abs(clip.gainDb) <= 120.f ? std::pow(10.f, clip.gainDb / 20.f) * zoom : 0.f;
+    const auto waveColour = selectorInk.value_or(look::ink.withAlpha(clip.muted ? 0.4f : 0.85f));
     g.setColour(waveColour);
-    const auto [from, to] = ArrangementGeometry::visibleColumns(left, right, 0, getWidth());
+    const int limit = selectorInk ? static_cast<int>(right) : getWidth();
+    const auto [from, to] = ArrangementGeometry::visibleColumns(left, right, 0, limit);
     const auto curve = volumeCurveOf(clip); // a gesture's points while one is in hand: the sound as it will be
     if (!clip.loopEnabled && curve.empty()) {
         paintPeakColumns(g, *peaks, from, to, top, bottom, finest->channels, {},
-                         [&](int x) { return source.frameAt(geo.tick(x)); }, static_cast<double>(finest->frames), gain);
+                         [&](int x) { return source.frameAt(tickAt(static_cast<double>(x))); }, static_cast<double>(finest->frames), gain);
         return;
     }
     const auto channels = finest ? finest->channels : 0;
     const float band = channels > 0 ? (bottom - top) / static_cast<float>(channels) : 0.f;
     for (int x = from; x < to; ++x) {
         const double rightEdge = std::min(static_cast<double>(x + 1), static_cast<double>(right));
-        const auto column = source.framesAcross(geo.tick(x), geo.tick(rightEdge));
+        const auto column = source.framesAcross(tickAt(static_cast<double>(x)), tickAt(rightEdge));
         // Peak bins summarize samples. Bound their scaled extrema by the envelope across
         // this source interval. Scale each side of a loop wrap before merging its peaks.
         const auto firstGain = clipVolumeGainRange(curve, column.first);
@@ -10019,7 +10048,7 @@ void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode 
                 paintPeakColumn(g, x, ch, top, band, *span, gain);
         }
         // At overview scales several short repeats can share one pixel and one boundary mark.
-        if (column.repeats && x + 1 < to) {
+        if (!selectorInk && column.repeats && x + 1 < to) {
             paintLoopTurn(g, x + 1, top, bottom, clip.muted);
             g.setColour(waveColour);
         }
@@ -12450,7 +12479,7 @@ bool isMidiFileDrop(const juce::String &path) {
 } // namespace
 bool ArrangementCanvas::isInterestedInFileDrag(const juce::StringArray &files) {
     // One file or several, as Live takes them; what each holds is read on the drop.
-    return !files.isEmpty();
+    return isMediaFileDrag(files);
 }
 bool ArrangementCanvas::isInterestedInDragSource(const SourceDetails &details) {
     return view.root.devices.isMovingDevice(details) ||

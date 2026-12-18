@@ -12,6 +12,7 @@ struct TrackBounceOptions {
     std::uint64_t documentGeneration = 0;
     // Post-FX wet audio with the source's live mixer and sends reapplied.
     bool copyMixerSettings = false;
+    std::int64_t priorSiblings = 0; // earlier insertions in the same selection
 };
 struct InPlaceBounceOptions {
     render::Job job; // whole track from sample zero, with explicit tail/end
@@ -33,10 +34,14 @@ class TrackBounce {
     std::string error_;
     friend TrackBounce prepareBounceToNewTrack(Store &, const TrackBounceOptions &, engine::DeviceLoader,
                                                render::Control);
+    friend TrackBounce prepareBounceSelection(Store &, const TrackBounceOptions &, const RangeSelection &,
+                                       std::span<const std::int64_t>, engine::DeviceLoader, render::Control);
     friend TrackBounce prepareBounceInPlace(Store &, const InPlaceBounceOptions &, engine::DeviceLoader,
                                             render::Control);
     friend CommitResult commitTrackBounce(Store &, TrackBounce &, std::uint64_t, Actor);
 };
+[[nodiscard]] TrackBounce prepareBounceSelection(Store &, const TrackBounceOptions &, const RangeSelection &,
+                                       std::span<const std::int64_t>, engine::DeviceLoader = {}, render::Control = {});
 // Wet render placed Warp off on an audio sibling with the source's parent,
 // color and explicit Main destination. copyMixerSettings renders post-FX,
 // pre-fader, including verified frozen wet audio, and copies live mixer and

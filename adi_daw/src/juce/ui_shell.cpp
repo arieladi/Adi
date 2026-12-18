@@ -2,6 +2,7 @@
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
+#include "adi/consolidate.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include "adi/engine/plan.hpp"
 #include "adi/ui/playback_problems.hpp"
@@ -46,11 +47,19 @@
 #include <vector>
 namespace adi::ui {
 namespace {
-bool hasSeparateCueOutput(const engine::OutputChannelMap &outputs) {
-    int pairs = 0;
-    for (int first = 0; first < engine::OutputChannelMap::maximumChannels; first += 2)
-        if (outputs.packedPair(first) >= 0 && ++pairs == 2)
-            return true;
+bool hasSeparateCueOutput(const engine::OutputChannelMap &outputs, const Store &store) {
+    // As in the choosers, older songs can only store conventional stereo pairs.
+    const bool staged = hasTrackAudioOutputStorage(store);
+    bool found = false;
+    for (int first = 0; first < engine::OutputChannelMap::maximumChannels; ++first) {
+        // Prefer the shortest destination and skip both channels of a chosen pair.
+        const bool mono = staged && outputs.packedMono(first) >= 0;
+        if (!mono && ((!staged && first % 2 != 0) || !outputs.pairConfigured(first) || outputs.packedPair(first) < 0))
+            continue;
+        if (found) return true;
+        found = true;
+        if (!mono) ++first;
+    }
     return false;
 }
 bool deviceOrTrackEditCommand(int id) noexcept {
@@ -478,6 +487,8 @@ const StableEntry *stableEntry(int id) noexcept {
         {"arrangement.show-take-lanes", "Arrangement"}, // ShowTakeLanes
         {"create.insert-take-lane", "Create"}, // InsertTakeLane
         {"view.performance-impact", "View"}, // TogglePerformanceImpact
+        {"edit.freeze-track", "Edit"},
+        {"edit.bounce-to-new-track", "Edit"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -779,7 +790,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
                                   "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
-                                  "Performance Impact"};
+                                  "Performance Impact", "Freeze Track", "Bounce to New Track"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -815,9 +826,23 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case PlayStop:
         info.addDefaultKeypress(juce::KeyPress::spaceKey, 0);
         break;
+    case FreezeTrack: {
+        using Action = AdiRootComponent::TrackRenderAction;
+        const auto *track = active_ ? active_->reader().findTrack(active_->arrangement.geometry.selection.track) : nullptr;
+        const auto action = track && track->frozen ? Action::Unfreeze : Action::Freeze;
+        if (action == Action::Unfreeze)
+            info.setInfo("Unfreeze Track", "Unfreeze Track", category(id), 0);
+        info.addDefaultKeypress('f', cmd | alt | shift);
+        info.setActive(track && active_->canRenderTrack(action, *track));
+        break;
+    }
+    case BounceToNewTrack:
+        info.addDefaultKeypress('b', cmd);
+        info.setActive(active_ && active_->renderSelection(true).has_value());
+        break;
     case ConsolidateMidi:
         info.addDefaultKeypress('j', cmd);
-        info.setActive(active_ != nullptr && active_->canConsolidateMidi());
+        info.setActive(active_ != nullptr && (active_->renderSelection(false) || active_->canConsolidateMidi()));
         break;
     case BrowserBack:
         info.addDefaultKeypress('[', cmd);
@@ -859,13 +884,13 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         // Live 12: the View menu's Mixer and the toggle in the window's bottom-right
         // corner open the Mixer View in the Arrangement (manual 6.1, p. 162; §41.1).
         info.addDefaultKeypress('m', cmd | alt);
-        info.setTicked(active_ != nullptr && active_->state().mixerView);
+        info.setTicked(active_ != nullptr && active_->mixerView.isVisible());
         break;
     case ToggleClipView:
         // Live 12: the View menu's Clip View and the Clip View Selector at the window's foot
         // (manual 8; §41.1).
         info.addDefaultKeypress('3', cmd | alt);
-        info.setTicked(active_ != nullptr && active_->state().clipView);
+        info.setTicked(active_ != nullptr && active_->clipView.isVisible());
         break;
     case ToggleDeviceView:
         info.addDefaultKeypress('4', cmd | alt);
@@ -1321,7 +1346,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     case ToggleOverview:
         info.addDefaultKeypress('o', cmd | alt);
-        info.setTicked(active_ != nullptr && active_->state().overview);
+        info.setTicked(active_ != nullptr && active_->arrangement.overview.isVisible());
         break;
     case ToggleInOut:
         info.addDefaultKeypress('i', cmd | alt);
@@ -1650,13 +1675,17 @@ bool StatusBar::setPlaybackProblems(const std::vector<std::string> &problems) {
     repaint();
     return true;
 }
-void StatusBar::setMissingCueOutput(std::optional<int> firstChannel) {
-    if (firstChannel == missingCueOutput_)
+void StatusBar::setMissingCueOutput(std::optional<int> firstChannel, bool mono) {
+    if (firstChannel == missingCueOutput_ && mono == missingCueMono_)
         return;
     missingCueOutput_ = firstChannel;
-    cueOutputProblem_ = firstChannel ? "Cue Out " + juce::String(*firstChannel + 1) + "/" +
-                                           juce::String(*firstChannel + 2) + " unavailable. Metronome and sample preview are silent."
-                                     : juce::String{};
+    missingCueMono_ = mono;
+    cueOutputProblem_.clear();
+    if (firstChannel) {
+        cueOutputProblem_ = "Cue Out " + juce::String(*firstChannel + 1);
+        if (!mono) cueOutputProblem_ += "/" + juce::String(*firstChannel + 2);
+        cueOutputProblem_ += " unavailable. Metronome and sample preview are silent.";
+    }
     setTooltip(cueOutputProblem_);
     repaint();
 }
@@ -1732,19 +1761,14 @@ void StatusBar::DetailButton::clicked(const juce::ModifierKeys &mods) {
     bar_.chooseDetailView(clip_, mods);
 }
 void StatusBar::chooseDetailView(bool clip, const juce::ModifierKeys &mods) {
-    const auto &state = root_.state();
-    if (state.mixView && !state.mixViewDetached) {
-        // The docked Mix View hides the Arrangement and its detail views, so a click here did nothing:
-        // it now leaves for the Arrangement with the view clicked shown, the other as it was.
-        if (!root_.setMixView(false, false))
+    if (mods.isAltDown()) {
+        const auto &state = root_.state();
+        if (state.mixView && !state.mixViewDetached && !root_.setMixView(false, false))
             return;
-        root_.setDetailViews(clip || mods.isAltDown() || state.clipView, !clip || mods.isAltDown() || state.docked);
-        return;
-    }
-    if (mods.isAltDown())
         root_.setDetailViews(true, true);
-    else
+    } else {
         root_.command(clip ? AppCommands::ToggleClipView : AppCommands::ToggleDeviceView);
+    }
 }
 void StatusBar::mouseUp(const juce::MouseEvent &e) {
     if (e.eventComponent == this && std::exchange(devicePressed_, false) && deviceSelector().contains(e.getPosition()) &&
@@ -1848,7 +1872,7 @@ void StatusBar::paint(juce::Graphics &g) {
         g.fillRect(message.reduced(3));
     }
     // The Mixer View Control's arrow, pointing down to its menu.
-    // The Clip View Selector: the shown clip's notes in miniature, in its colour; lit while the
+    // The Clip View Selector: the shown clip in miniature, in its colour; lit while the
     // Clip View is open.
     controls::button(g, second.reduced(2).toFloat(),
                      controls::stateOf(clipToggle.getToggleState(), clipToggle.isOver(), clipToggle.isDown(),
@@ -1857,8 +1881,13 @@ void StatusBar::paint(juce::Graphics &g) {
         const auto inner = second.reduced(5, 4).toFloat();
         const double length = static_cast<double>(*clip->lengthTicks);
         const auto range = keyRange(clip->notes);
-        g.setColour(root_.clipView.colour().darker(0.45f));
-        if (!range)
+        const auto ink = root_.clipView.colour().darker(0.45f);
+        g.setColour(ink);
+        if (root_.clipView.audio()) {
+            if (const auto *node = root_.clipView.node())
+                root_.arrangement.canvas.paintWaveform(g, *node, node->posTicks, inner.getX(), inner.getRight(),
+                                                       inner.getY(), inner.getBottom(), ink);
+        } else if (!range)
             g.fillRect(inner.withSizeKeepingCentre(inner.getWidth(), 2.f));
         else
             for (const auto &note : clip->notes) {
@@ -2349,15 +2378,21 @@ void AdiRootComponent::frame() noexcept {
         }
     }
     const auto outputs = physicalOutputChannels ? physicalOutputChannels() : std::nullopt;
-    if (const auto *snapshot = reader_->get(); snapshot && snapshot->cue.cueMode && outputs && !hasSeparateCueOutput(*outputs)) {
+    if (const auto *snapshot = reader_->get(); snapshot && snapshot->cue.cueMode && outputs &&
+        !hasSeparateCueOutput(*outputs, submitter_.store())) {
         if (submitCue(cueModeEdit(*snapshot, false), "Cue Switches need an open project."))
             reader_.emplace(view_.current());
     }
     std::optional<int> missingCue;
-    if (const auto *snapshot = reader_->get(); snapshot != nullptr && outputs &&
-                                              outputs->packedPair(snapshot->cue.firstOutputChannel) < 0)
-        missingCue = snapshot->cue.firstOutputChannel;
-    status.setMissingCueOutput(missingCue);
+    bool monoCue = false;
+    if (const auto *snapshot = reader_->get(); snapshot != nullptr && outputs) {
+        const int first = snapshot->cue.firstOutputChannel;
+        monoCue = snapshot->cue.monoOutput;
+        if (monoCue ? outputs->packedMono(first) < 0
+                    : !outputs->pairConfigured(first) || outputs->packedPair(first) < 0)
+            missingCue = first;
+    }
+    status.setMissingCueOutput(missingCue, monoCue);
     if (automationMode_)
         refreshAdditionalAutomationLanes();
     const auto generation = view_.generation();
@@ -2654,6 +2689,8 @@ void AdiRootComponent::resized() {
     transport.mix.setToggleState(state_.mixView, juce::dontSendNotification);
     transport.arrangementPage.setToggleState(!state_.mixView, juce::dontSendNotification);
     if (fullMix) {
+        status.mixerToggle.setToggleState(false, juce::dontSendNotification);
+        status.clipToggle.setToggleState(false, juce::dontSendNotification);
         for (auto *child : std::initializer_list<juce::Component*>{
                  &arrangement, &arrangement.overview, &namesBar, &mixer, &browser, &browserResizer,
                  &browserShow, &mixerView, &mixerViewResizer, &clipView, &clipResizer, &devices, &dockResizer, &infoSpectrum})
@@ -3729,6 +3766,57 @@ clip_edit::MidiConsolidation AdiRootComponent::prepareMidiConsolidation() const 
     const edit_plan::Options options{editRate(), edit_plan::capturePolicy(commands_.settings())};
     return clip_edit::prepareMidiConsolidation(submitter_.store(), {std::move(tracks), {0, begin}, {0, end}}, picked, options);
 }
+std::optional<clip_edit::RangeSelection> AdiRootComponent::renderSelection(bool bounce) const {
+    const auto current = view_.current();
+    const auto &geo = arrangement.geometry;
+    const auto &sel = geo.selection;
+    if (!current || !arrangement.isVisible() || arrangement.canvas.hasAutomationSelection() ||
+        noteEditorHasContext() || sel.track == 0 || submitter_.store().readOnly() ||
+        (bounce && !trackRenderDocument_) || (trackRenderDocument_ && trackRenderDocument_->trackRenderRunning()))
+        return {};
+    const bool picked = sel.clip != 0;
+    auto begin = picked ? std::numeric_limits<std::int64_t>::max() : std::min(sel.start, sel.end);
+    auto end = picked ? std::int64_t{} : std::max(sel.start, sel.end);
+    const auto selected = geo.selectedTracks(reader());
+    if (bounce && !picked && begin < end && selected.size() == 1 && arrangement.tree().isGroup(sel.track)) {
+        const auto *group = current->findTrack(sel.track);
+        if (!group || !geo.shown(sel.track) || !canRenderTrack(TrackRenderAction::BounceToNewTrack, *group))
+            return {};
+        const auto members = arrangement.tree().shows(sel.track);
+        for (const auto &member : current->tracks)
+            if (member->kind != "master" && members.contains(member->id))
+                for (const auto &clip : member->clips)
+                    if (!clip->laneId && !clip->muted && clip->posTicks < end && clip->posTicks + clip->lengthTicks > begin)
+                        return clip_edit::RangeSelection{{sel.track}, {0, begin}, {0, end}};
+        return {};
+    }
+    std::vector<std::int64_t> tracks;
+    std::size_t count = 0;
+    for (const auto &track : current->tracks) {
+        if (!picked && std::find(selected.begin(), selected.end(), track->id) == selected.end())
+            continue;
+        bool included = false;
+        for (const auto &clip : track->clips) {
+            const auto last = clip->posTicks + clip->lengthTicks;
+            if (clip->laneId || (picked ? !geo.clipSelected(clip->id) : clip->posTicks >= end || last <= begin))
+                continue;
+            if (!geo.shown(track->id) || (bounce ? !canRenderTrack(TrackRenderAction::BounceToNewTrack, *track)
+                                                 : track->frozen || track->frozenByGroup || track->kind != "audio"))
+                return {};
+            if (picked) {
+                begin = std::min(begin, clip->posTicks);
+                end = std::max(end, last);
+                ++count;
+            }
+            included |= !clip->muted;
+        }
+        if (included)
+            tracks.push_back(track->id);
+    }
+    if (tracks.empty() || begin >= end || (picked && count != geo.selectedClips().size()))
+        return {};
+    return clip_edit::RangeSelection{std::move(tracks), {0, begin}, {0, end}};
+}
 bool AdiRootComponent::canConsolidateMidi() const {
     return prepareMidiConsolidation().edit.ok;
 }
@@ -4627,7 +4715,12 @@ void AdiRootComponent::addTrackRenderItems(juce::PopupMenu &menu, std::int64_t i
         else
             add("Freeze Track", TrackRenderAction::Freeze);
     }
-    add("Bounce to New Track", TrackRenderAction::BounceToNewTrack);
+    const auto range = renderSelection(true);
+    const bool selected = range && std::find(range->tracks.begin(), range->tracks.end(), id) != range->tracks.end();
+    menu.addItem("Bounce to New Track", selected, false, [safe, id] {
+        if (safe)
+            safe->renderTrack(TrackRenderAction::BounceToNewTrack, id);
+    });
     if (regular)
         add("Bounce Track in Place", TrackRenderAction::BounceInPlace);
 }
@@ -4646,10 +4739,14 @@ bool AdiRootComponent::renderTrack(TrackRenderAction action, std::int64_t id) {
     case TrackRenderAction::Unfreeze:
         ok = trackRenderDocument_->unfreezeTrack(id);
         break;
-    case TrackRenderAction::BounceToNewTrack:
-        ok = trackRenderDocument_->bounceTrackToNewTrack(id);
+    case TrackRenderAction::BounceToNewTrack: {
+        const auto range = renderSelection(true);
+        if (!range || std::find(range->tracks.begin(), range->tracks.end(), id) == range->tracks.end())
+            return false;
+        ok = trackRenderDocument_->bounceSelection(*range, arrangement.geometry.selectedClips());
         renderStatus = "Bouncing to a new track...";
         break;
+    }
     case TrackRenderAction::BounceInPlace:
         ok = trackRenderDocument_->bounceTrackInPlace(id);
         if (!track->frozen)
@@ -6905,7 +7002,7 @@ bool AdiRootComponent::submitCue(TrackEdit edit, const char *needs) {
 bool AdiRootComponent::cueSwitchesAvailable() const {
     if (physicalOutputChannels) {
         const auto channels = physicalOutputChannels();
-        return channels && hasSeparateCueOutput(*channels);
+        return channels && hasSeparateCueOutput(*channels, submitter_.store());
     }
     return externalAudioOutputs && externalAudioOutputs().size() >= 2;
 }
@@ -6929,13 +7026,13 @@ bool AdiRootComponent::setCueVolume(double db, bool undoable) {
         edit.ops.front().opType = "cue.changeVolume";
     return submitCue(std::move(edit), "Cue Volume needs an open project.");
 }
-bool AdiRootComponent::setMainOutput(int firstChannel) {
+bool AdiRootComponent::setMainOutput(int firstChannel, bool mono) {
     const auto current = view_.current();
-    return submitCue(current ? mainOutputEdit(*current, firstChannel) : TrackEdit{}, "Main Out needs an open project.");
+    return submitCue(current ? mainOutputEdit(*current, firstChannel, mono) : TrackEdit{}, "Main Out needs an open project.");
 }
-bool AdiRootComponent::setCueOutput(int firstChannel) {
+bool AdiRootComponent::setCueOutput(int firstChannel, bool mono) {
     const auto current = view_.current();
-    return submitCue(current ? cueOutputEdit(*current, firstChannel) : TrackEdit{}, "Cue Out needs an open project.");
+    return submitCue(current ? cueOutputEdit(*current, firstChannel, mono) : TrackEdit{}, "Cue Out needs an open project.");
 }
 bool AdiRootComponent::restoreHistoryHead(std::optional<std::int64_t> head) {
     return restoreHistory([this, head] {
@@ -7777,6 +7874,25 @@ bool AdiRootComponent::command(int id) {
         namesBar.autoZoom.setToggleState(state_.autoZoom, juce::dontSendNotification);
         return done;
     }
+    // The docked Mix View covers the Arrangement. Returning may already reveal the requested
+    // pane, in which case the ordinary toggle below would immediately hide it again.
+    if (state_.mixView && !state_.mixViewDetached) {
+        const juce::Component *pane = nullptr;
+        switch (id) {
+        case AppCommands::ToggleBrowser: pane = &browser; break;
+        case AppCommands::ToggleOverview: pane = &arrangement.overview; break;
+        case AppCommands::ToggleMixerView: pane = &mixerView; break;
+        case AppCommands::ToggleClipView: pane = &clipView; break;
+        case AppCommands::ToggleDeviceView: pane = &devices; break;
+        default: break;
+        }
+        if (pane != nullptr || id == AppCommands::ToggleInfoView) {
+            if (!setMixView(false, false))
+                return false;
+            if (pane != nullptr ? pane->isVisible() : !infoArea_.isEmpty())
+                return true;
+        }
+    }
     // No action carries the presented frame into an edit: OpSubmitter resolves
     // current store/history state on arrival, even when this window is a frame behind.
     bool recordStartRefused = false;
@@ -8203,7 +8319,25 @@ bool AdiRootComponent::command(int id) {
         arrangement.selectedMeter = markerAt(current->meters, pos) != 0 ? pos : -1;
         return arrangement.scrub.beginMeterEdit(pos, true);
     }
+    case AppCommands::FreezeTrack: {
+        const auto *track = reader().findTrack(arrangement.geometry.selection.track);
+        return track && renderTrack(track->frozen ? TrackRenderAction::Unfreeze : TrackRenderAction::Freeze, track->id);
+    }
+    case AppCommands::BounceToNewTrack: {
+        const auto range = renderSelection(true);
+        return range && renderTrack(TrackRenderAction::BounceToNewTrack, range->tracks.front());
+    }
     case AppCommands::ConsolidateMidi: {
+        if (const auto range = renderSelection(false)) {
+            if (trackRenderDocument_)
+                return trackRenderDocument_->consolidateAudio(*range) || fail(trackRenderDocument_->error());
+            // A standalone shell owns its store directly, without a document worker.
+            auto material = clip_edit::prepareAudioConsolidation(submitter_.store(), *range,
+                                                                static_cast<std::uint32_t>(editRate()));
+            return edited(submitter_.commitPrepared(material.edit.requests, [&](Store &target, Actor actor) {
+                return clip_edit::commitMaterial(target, material, actor);
+            }));
+        }
         auto prepared = prepareMidiConsolidation();
         if (!commitEdit(std::move(prepared.edit)))
             return false;
@@ -8420,7 +8554,7 @@ const std::vector<MenuEntries> &menuBar() {
         // Live's menu is to be read on Live.
         {"Edit", {C::Undo, C::Redo, 0, C::Cut, C::Copy, C::Paste, C::Duplicate, C::DeleteTrack, C::DeleteAutomation, 0, C::CutTime, C::CopyTime,
                   C::PasteTime, C::DuplicateTime, C::DeleteTime, C::InsertSilence, 0, C::RenameTrack, C::EditInfoText, C::SelectAll,
-                  C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, C::ConsolidateMidi, 0,
+                  C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, C::ConsolidateMidi, 0, C::FreezeTrack, C::BounceToNewTrack, 0,
                   C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0,
                   C::GroupTracks, C::UngroupTracks}},
         // Add Locator and Delete Locator (manual 6.4) after Insert Time Signature Change, then
@@ -8629,6 +8763,21 @@ juce::File nextUntitledProject(const settings::AppSettings &settings) {
         if (error && error != std::errc::file_exists)
             return {};
     }
+}
+std::string untitledFolderProblem(const juce::File &folder, const std::string &detail) {
+    const auto where = "“" + folder.getFullPathName().toStdString() + "”";
+    std::string why;
+    if (!folder.isDirectory())
+        why = "ADI could not make its projects folder " + where + ".";
+    else if (!folder.hasWriteAccess())
+        why = "ADI cannot write to its projects folder " + where + ".";
+    else if (folder.getBytesFreeOnVolume() < 1024 * 1024)
+        why = "The disk that holds the projects folder " + where + " is full.";
+    else
+        why = "ADI could not make a new project in " + where + ".";
+    if (!detail.empty())
+        why += " " + detail;
+    return why + "\n\nOpen a project you already have, or choose another folder for new projects.";
 }
 void finishClosingUntitledProject(const std::filesystem::path &path, const media::FileIdentity &identity,
                                   const std::filesystem::path &privateFolder, bool mayDiscard,

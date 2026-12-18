@@ -12,6 +12,7 @@
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <sqlite3.h>
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
@@ -250,6 +251,216 @@ std::string blob(Project &p, const std::vector<std::uint8_t> &bytes) {
     insert.bind(3, static_cast<std::int64_t>(bytes.size()));
     insert.exec();
     return hash.hex;
+}
+// SC-170: the project file does not grow for ever. A plug-in state the song no longer holds stays only
+// while an Undo step names it: it counts toward the history's size cap, and it leaves the file with the
+// last step that names it. The row's run at a test's size: a device's state changed sixty times under a
+// cap of ten steps, then thirty times under a byte cap that the states alone exceed.
+void pluginStatesLeaveWithTheirSteps() {
+    const auto device = [](Project &p) {
+        p.store->db().exec(
+            "INSERT INTO tracks(id,kind,name) VALUES(9,'master','Main'),(10,'audio','Device'); INSERT "
+            "INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','history.state','State','effect'); "
+            "INSERT INTO device_chains(id,track_id) VALUES(10,10); INSERT INTO "
+            "devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,10,0,1,'State')");
+    };
+    const auto changePreset = [](Project &p, int preset, std::size_t size) {
+        const std::vector<std::uint8_t> bytes(size, static_cast<std::uint8_t>(preset));
+        p.commit("device.loadState", {{"dev", 1}, {"role", "chunk"}, {"hash", blob(p, bytes)}, {"hint", "preset"}});
+    };
+    const auto songState = [](Project &p) {
+        return p.store->db().execAndGet("SELECT count(*) FROM plugin_state s JOIN state_blobs b "
+                                        "ON b.hash_blake3=s.state_hash").getInt64() == 1;
+    };
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        require(h.setUndoRetentionPolicy(budget(10)).ok, "SC-170: a cap of ten steps");
+        for (int preset = 0; preset < 60; ++preset)
+            changePreset(p, preset, 64);
+        check(rows(*p.store, "state_blobs") <= 12,
+              "SC-170: sixty preset changes under a ten-step cap keep only the states the kept steps name (" +
+                  std::to_string(rows(*p.store, "state_blobs")) + " kept)");
+        bool undone = songState(p);
+        for (int step = 0; undone && step < 8; ++step)
+            undone = h.undo().ok && songState(p);
+        check(undone, "SC-170: every kept step still undoes to a state that is in the file");
+    }
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        UndoRetentionPolicy policy;
+        policy.maxBytes = 100000;
+        require(h.setUndoRetentionPolicy(policy).ok, "SC-170: a byte cap of 100 kB");
+        for (int preset = 0; preset < 30; ++preset)
+            changePreset(p, preset, 10000);
+        const auto stateBytes = p.store->db().execAndGet("SELECT SUM(length(data)) FROM state_blobs").getInt64();
+        check(stateBytes <= 110000,
+              "SC-170: the history's byte cap counts the plug-in states only the history holds (" +
+                  std::to_string(stateBytes) + " bytes of states kept)");
+        const auto status = h.readTimeline().retention;
+        check(status.bytes >= 10000,
+              "SC-170: the history's size names the plug-in states it holds");
+        check(h.undo().ok && songState(p), "SC-170: the newest step still undoes after the states were collected");
+    }
+}
+// SC-170 review, finding 1: a stored state (a baseline, a named snapshot, a kept Redo line) copied the
+// whole plug-in state pool before the compaction collected it, and that copy was charged against the
+// byte cap. (a) A pool as big as SQLite's longest value made the compaction fail and keep everything;
+// (b) one Undo plus edits, or a named snapshot, left a single Undo step; (c) the deferred compaction
+// (SC-171) was off for good after the first compaction of plug-in states.
+void storedStatesHoldOnlyTheirOwnPluginStates() {
+    const auto device = [](Project &p) {
+        p.store->db().exec(
+            "INSERT INTO tracks(id,kind,name) VALUES(9,'master','Main'),(10,'audio','Device'); INSERT "
+            "INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','history.state','State','effect'); "
+            "INSERT INTO device_chains(id,track_id) VALUES(10,10); INSERT INTO "
+            "devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,10,0,1,'State')");
+    };
+    const auto changePreset = [](Project &p, int preset, std::size_t size) {
+        const std::vector<std::uint8_t> bytes(size, static_cast<std::uint8_t>(preset));
+        p.commit("device.loadState", {{"dev", 1}, {"role", "chunk"}, {"hash", blob(p, bytes)}, {"hint", "preset"}});
+    };
+    const auto steps = [](Project &p) {
+        return p.store->db().execAndGet("SELECT COUNT(DISTINCT txn_id) FROM ops WHERE tags<>'ephemeral' "
+                                        "AND op_type<>'history.root'").getInt64();
+    };
+    UndoRetentionPolicy bytesCap;
+    bytesCap.maxBytes = 100000;
+    {
+        // (a) The cap equals SQLite's longest value, as the defaults do (1 GB each), here at 100 kB.
+        Project p;
+        device(p);
+        sqlite3_limit(p.store->db().getHandle(), SQLITE_LIMIT_LENGTH, 100000);
+        History h(*p.store);
+        require(h.setUndoRetentionPolicy(bytesCap).ok, "SC-170 (a): a 100 kB cap");
+        for (int preset = 0; preset < 15; ++preset)
+            changePreset(p, preset, 10000);
+        const auto compacted = h.compactUndo();
+        check(compacted.ok && rows(*p.store, "state_blobs") < 15 && steps(p) < 15,
+              "SC-170 (a): with the cap at SQLite's longest value the compaction runs and collects (" +
+                  compacted.error + ", " + std::to_string(rows(*p.store, "state_blobs")) + " states, " +
+                  std::to_string(steps(p)) + " steps)");
+    }
+    {
+        // (b) One Undo, then five small edits: all five stay undoable.
+        Project p;
+        device(p);
+        History h(*p.store);
+        require(h.setUndoRetentionPolicy(bytesCap).ok, "SC-170 (b): a 100 kB cap");
+        for (int preset = 0; preset < 15; ++preset)
+            changePreset(p, preset, 10000);
+        require(h.undo().ok, "SC-170 (b): one Undo");
+        for (int edit = 0; edit < 5; ++edit)
+            p.name("AfterUndo_" + std::to_string(edit));
+        bool back = true;
+        for (int edit = 4; back && edit > 0; --edit)
+            back = h.undo().ok && p.name() == "AfterUndo_" + std::to_string(edit - 1);
+        check(back, "SC-170 (b): after an Undo, five small edits under a byte cap all stay undoable");
+    }
+    {
+        // (b) A named snapshot at the first step, then 29 more states.
+        Project p;
+        device(p);
+        History h(*p.store);
+        require(h.setUndoRetentionPolicy(bytesCap).ok, "SC-170 (b): a 100 kB cap");
+        changePreset(p, 0, 10000);
+        require(h.takeSnapshot("Intro", 1, 0).ok, "SC-170 (b): the named snapshot");
+        for (int preset = 1; preset < 30; ++preset)
+            changePreset(p, preset, 10000);
+        check(steps(p) >= 5 && rows(*p.store, "state_blobs") <= 12,
+              "SC-170 (b): a named snapshot does not hold every state, and later steps stay undoable (" +
+                  std::to_string(steps(p)) + " steps, " + std::to_string(rows(*p.store, "state_blobs")) +
+                  " states)");
+    }
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        auto policy = bytesCap;
+        policy.maxTransactions = 15;
+        require(h.setUndoRetentionPolicy(policy).ok, "SC-171: cap a large-state history");
+        for (int preset = 0; preset < 3; ++preset)
+            changePreset(p, preset, 55000);
+        require(h.compactUndo().ok && steps(p) == 1, "SC-171: compact to the latest large state");
+        p.store->deferHistoryCompaction(true);
+        check(history_detail::undoDefinitelyWithinBudget(p.store->db(), policy),
+              "SC-171: an unprotected baseline does not count the 55 kB state twice");
+        for (int edit = 0; edit < 15; ++edit)
+            p.name("Small_" + std::to_string(edit));
+        check(steps(p) == 16 && p.store->historyCompactionDue(),
+              "SC-171: the sixteenth step stays until quiet compaction after large states");
+    }
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        auto policy = bytesCap;
+        policy.maxTransactions = 15;
+        require(h.setUndoRetentionPolicy(policy).ok, "SC-171: cap the forked history");
+        for (int preset = 0; preset < 15; ++preset)
+            changePreset(p, preset, 10000);
+        require(h.undo().ok, "SC-171: one Undo before the fork");
+        p.store->deferHistoryCompaction(true);
+        for (int edit = 0; edit < 16 && steps(p) < 16; ++edit)
+            p.name("Fork_" + std::to_string(edit));
+        check(steps(p) == 16 && p.store->historyCompactionDue(),
+              "SC-171: use exact headroom with a protected Redo line");
+    }
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        for (int preset = 0; preset < 15; ++preset)
+            changePreset(p, preset, 10000);
+        require(h.undo().ok, "SC-170: keep the first line of presets");
+        p.name("Second");
+        require(h.undo().ok, "SC-170: keep a second branch");
+        p.name("Third");
+        const auto before = steps(p);
+        const auto cap = h.setUndoRetentionPolicy(bytesCap);
+        require(cap.ok && cap.retention.protectedOverBudget() && !cap.retention.byteLimit() &&
+                    !cap.retention.stepLimit(), "SC-170: only the protected states exceed 100 kB");
+        check(cap.protectedHistory && steps(p) == before,
+              "SC-170: report protected plug-in states without pruning the current line");
+        for (const bool deferred : {false, true}) {
+            p.store->deferHistoryCompaction(deferred);
+            const auto edit = p.commit("project.setName", {{"name", deferred ? "Deferred" : "Immediate"}});
+            check(!edit.retentionWarning.empty() && !p.store->historyCompactionDue(),
+                  "SC-170: the edit warns about protected states without scheduling pruning");
+        }
+        check(steps(p) == before + 2, "SC-170: protected-only byte excess keeps both new steps");
+    }
+    {
+        // (c) After a compaction of plug-in states, edits within the headroom are deferred again.
+        Project p;
+        device(p);
+        p.store->deferHistoryCompaction(true);
+        History h(*p.store);
+        UndoRetentionPolicy policy = bytesCap;
+        policy.maxTransactions = 15;
+        require(h.setUndoRetentionPolicy(policy).ok, "SC-170 (c): a 15-step, 100 kB cap");
+        for (int preset = 0; preset < 11; ++preset)
+            changePreset(p, preset, 10000);
+        require(h.compactUndo().ok, "SC-170 (c): the quiet moment's compaction");
+        const auto afterQuiet = steps(p);
+        // The cause the review measured: the stored rows copied the whole pool (111,670 B here), so the
+        // quick estimate (stored rows plus the states only the history holds) stayed over the headroom.
+        const auto storedRows =
+            p.store->db().execAndGet("SELECT COALESCE(SUM(length(data)),0) FROM history_state_rows").getInt64();
+        check(storedRows < 30000,
+              "SC-170 (c): after a compaction the stored rows hold only their own devices' states (" +
+                  std::to_string(storedRows) + " B)");
+        p.store->setHistoryCompactionDue(false);
+        for (int edit = 0; edit < 20 && steps(p) < 16; ++edit)
+            p.name("Quiet_" + std::to_string(edit));
+        check(steps(p) == 16 && p.store->historyCompactionDue(),
+              "SC-170 (c): after plug-in states were compacted, an edit within the headroom is still deferred (" +
+                  std::to_string(afterQuiet) + " steps after the quiet compaction, " + std::to_string(steps(p)) +
+                  " at the end)");
+    }
 }
 struct ZipReader {
     std::ifstream in;
@@ -651,6 +862,8 @@ int main() {
         forestReplay();
         redoGap();
         runtimeRestore();
+        pluginStatesLeaveWithTheirSteps();
+        storedStatesHoldOnlyTheirOwnPluginStates();
         archivedMedia();
         incompleteAnchor();
         legacyCheckpoint();

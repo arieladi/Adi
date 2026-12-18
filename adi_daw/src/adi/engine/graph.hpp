@@ -55,6 +55,7 @@ class ScopeTap;
 class StripLaneBindings;
 class EventSource;
 class Transport;
+class ScaleTimeline;
 
 /// Fixed-format staging preserves compatible nodes already prepared by a
 /// graph. A mismatch refuses staging; it never re-prepares a live plug-in.
@@ -116,6 +117,7 @@ struct TransportInfo {
     const Transport* deviceClock = nullptr;
     const void* deviceClockContext = nullptr;
     DeviceTransport (*devicePosition)(const void*, std::int64_t) noexcept = nullptr;
+    const ScaleTimeline* scales = nullptr; // borrowed from the pinned transport generation
 };
 
 // SC-316: plug-in offsets are local to a segment. The graph owns the storage and
@@ -495,7 +497,10 @@ public:
 
 protected:
     Node() = default;
-    void enableNoteOutput() noexcept {
+    // A native transform can deliberately emit nothing (a gate or a delayed note).
+    // Hosted instruments with an unused event bus retain SC-316 through behaviour.
+    void enableNoteOutput(bool transform = false) noexcept {
+        transformsNotes_ = transform;
         static std::atomic<std::uint32_t> next{0x40000000u};
         noteOwner_ = next.fetch_add(1, std::memory_order_relaxed);
     }
@@ -512,7 +517,9 @@ private:
     } preparation_;
     HeldNotes held_;
     std::uint32_t noteOwner_ = 0;
-    bool notesPlaying_ = false;
+    bool notesPlaying_ = false, transformsNotes_ = false;
+    std::int64_t expectedNoteSample_ = 0;
+    std::uint64_t noteRevision_ = 0;
     const std::shared_ptr<ScopePorts> scopePorts_ = std::make_shared<ScopePorts>();
     std::atomic<EventSource*> eventSource_{nullptr};
     std::shared_ptr<void> eventSourceOwner_;
@@ -1152,7 +1159,7 @@ public:
     /// False (and clears output) for an invalid node, stale/unprepared graph or
     /// a frame count different from the last successful process call.
     [[nodiscard]] bool copyNodeOutput(NodeId, const AudioIo&) const noexcept;
-    void addOutputPair(NodeId, int packed, const AudioIo&) const noexcept;
+    void addHardwareOutput(NodeId, int packed, bool mono, const AudioIo&) const noexcept;
     /// Cached arrival + node latency, at the same output point. No device call.
     [[nodiscard]] std::optional<std::int64_t> outputLatencyOf(NodeId) const noexcept;
 
