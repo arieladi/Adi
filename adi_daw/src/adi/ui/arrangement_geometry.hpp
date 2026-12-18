@@ -321,27 +321,44 @@ struct ArrangementGeometry {
     // take two thirds of the step. A view setting, kept per window.
     struct Grid {
         bool snap = true, fixed = false, triplet = false;
-        int narrow = 0;              // the adaptive grid's steps narrower (+) or wider (-)
+        int narrow = 1;              // Narrow by default, relative to Medium (0)
         double fixedQuarters = .25;  // the fixed grid's step: a sixteenth
         bool operator==(const Grid &) const = default;
     } grid;
     // The lanes' menu names the widths (§6.10): the fixed grid's from 8 Bars to 1/32, and the
     // adaptive grid's five, widest first, a step apart. Ctrl/Cmd+1 and 2 stay within them.
-    // PROVISIONAL: the names are Live's as the window recalls them, and which of them is the
-    // default (Medium here) is to be measured; the online manual names neither.
     static constexpr double kFinestGrid = 1. / 8, kWidestGrid = 32; // a 1/32 note to 8 bars
     static constexpr std::array<const char *, 5> kAdaptiveNames{"Widest", "Wide", "Medium", "Narrow",
                                                                 "Narrowest"};
     static constexpr int kGridNarrowest = 2;
-    // The step between grid lines, in quarter notes. The default adaptive width
-    // aims for at least 14 pixels between lines until it reaches a thirty-second.
+    // The Clip View editors share these coordinates but have their own grid and ruler.
+    bool clipEditor = false;
+    // SC-578: zooming out suspends adaptive Arrangement triplets without clearing the choice.
+    bool tripletsAvailable() const noexcept {
+        return grid.fixed || clipEditor || plainGridQuarters() < 4.;
+    }
+    bool tripletsActive() const noexcept { return grid.triplet && tripletsAvailable(); }
+    // The step between grid lines, in quarter notes.
     double gridQuarters() const noexcept {
-        return grid.triplet ? plainGridQuarters() * 2 / 3 : plainGridQuarters();
+        return tripletsActive() ? plainGridQuarters() * 2 / 3 : plainGridQuarters();
+    }
+    // In the lanes a whole bar reads 1/1 on the adaptive grid. Fixed choices keep their bar names.
+    std::string gridReadout() const {
+        const double step = gridQuarters();
+        if (!grid.fixed && step >= 4.)
+            return std::to_string(std::llround(step / 4)) + "/1";
+        return gridLabel(step, tripletsActive());
     }
     // The same step before triplets.
     double plainGridQuarters() const noexcept {
-        const double adaptive = std::exp2(std::ceil(std::log2(14. / scale)) - grid.narrow);
-        return std::clamp(grid.fixed ? grid.fixedQuarters : adaptive, kFinestGrid, kWidestGrid);
+        if (grid.fixed)
+            return std::clamp(grid.fixedQuarters, kFinestGrid, kWidestGrid);
+        if (clipEditor)
+            return std::clamp(std::exp2(std::ceil(std::log2(14. / scale)) - grid.narrow), kFinestGrid, kWidestGrid);
+        // SC-577: Narrow picks the power of two nearest 20 px on a logarithmic scale.
+        // The adaptive grid reaches 1/128 even though the fixed menu ends at 1/32.
+        const double step = std::exp2(std::round(std::log2(20. / scale)) + 1 - grid.narrow);
+        return std::clamp(step, 1. / 32, kWidestGrid);
     }
     // The project's meters (#299), for a grid in the meter in force: set by the view for each
     // snapshot. Null, or 4/4 throughout, keeps the grid a plain multiple of its step from the start.
@@ -372,7 +389,7 @@ struct ArrangementGeometry {
             });
             return up ? std::min<std::int64_t>(line, bar.end) : line;
         }
-        const double unit = plain / 4 * (grid.triplet ? 2. / 3 : 1.);
+        const double unit = gridQuarters() / 4;
         const double at = static_cast<double>(bar.index) +
                           static_cast<double>(tick - bar.start) / static_cast<double>(std::max<std::int64_t>(1, bar.end - bar.start));
         return pickLine(tick, at / unit, up,
@@ -405,7 +422,7 @@ struct ArrangementGeometry {
     }
     // Sub-beat grid lines get a short ruler mark. Label the eighths and sixteenths
     // the grid lands on when there is room for a bar.beat.sixteenth label.
-    static constexpr double kRulerLabelSpacing = 56.;
+    static constexpr double kRulerLabelSpacing = 40., kClipRulerLabelSpacing = 56.;
     template <class Visit>
     void forEachRulerSubdivision(std::int64_t from, std::int64_t to,
                                  const std::vector<textproj::Meter> &songMeters, Visit &&visit) const {
@@ -413,8 +430,8 @@ struct ArrangementGeometry {
         if (step >= 1. || step * scale < 4.)
             return;
         constexpr auto sixteenth = textproj::kWhole / 16;
-        const auto labelStep = scale / 4 >= kRulerLabelSpacing ? sixteenth :
-                               scale / 2 >= kRulerLabelSpacing ? 2 * sixteenth : 0;
+        const double spacing = clipEditor ? kClipRulerLabelSpacing : 80.;
+        const auto labelStep = scale / 4 >= spacing ? sixteenth : scale / 2 >= spacing ? 2 * sixteenth : 0;
         forEachBar(from - meterAt(from, songMeters).barTicks(), to, songMeters,
                    [&](std::int64_t start, std::int64_t bar) {
             const auto &meter = meterAt(start, songMeters);
@@ -430,7 +447,7 @@ struct ArrangementGeometry {
                     return;
                 std::optional<BarPosition> label;
                 if (labelStep != 0 && intoBeat % labelStep == 0 &&
-                    x(std::min(end, line + beat - intoBeat)) - x(line) >= kRulerLabelSpacing)
+                    x(std::min(end, line + beat - intoBeat)) - x(line) >= spacing)
                     label = BarPosition{bar, intoBar / beat + 1, intoBeat / sixteenth + 1};
                 visit(line, label);
             });
