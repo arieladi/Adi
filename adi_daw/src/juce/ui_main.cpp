@@ -4256,7 +4256,7 @@ class AdiApplication final : public juce::JUCEApplication,
             for (auto &copied : deviceClipboard_)
                 if (copied.sourceFile == projectSave_->sourceIdentity)
                     copied.sourceFile = after;
-            commands_->clipClipboard().rebase(projectSave_->sourceIdentity, after);
+            commands_->clipClipboard().rebase(projectSave_->sourceIdentity, after, document_->store());
             untitledIdentity_.reset();
             untitledFolder_.clear();
             root_->needsFirstSave = false;

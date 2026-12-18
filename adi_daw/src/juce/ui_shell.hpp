@@ -354,10 +354,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
             return file != nullptr ? *file : std::string{};
         }
         // After Save As, a copy held from the project names the new file, as the device copy does.
-        void rebase(const std::string &from, const std::string &to) {
-            if (auto *file = std::visit([](auto &copy) { return fileOf(copy); }, held); file != nullptr && *file == from)
-                *file = to;
-        }
+        void rebase(const std::string &from, const std::string &to, Store &saved);
     };
     ClipClipboard &clipClipboard() noexcept { return clipClipboard_; }
     // Only the most recent successful copy or cut can publish clipboard data.
