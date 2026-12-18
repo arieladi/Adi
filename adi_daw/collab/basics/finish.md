@@ -855,3 +855,7 @@ SC-656: already on main, test deviceAutomationMarks, mixerShowsAutomation. Plann
 SC-663: already on main, test mixerShowsAutomation. Planned 0, final 0.
 
 CLAIMED SC-545, Codex work seat, 18 December 2026
+
+## Notes, MIDI and plug-in hosting · Codex Pro inspector · 18 December 2026
+
+CLAIMED SC-323, inspector, 2026-12-18
