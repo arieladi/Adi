@@ -845,6 +845,8 @@ SC-143 · `libraryClipTransfer`, `browserClipDrop` · planned about 700 source a
 
 SC-140 · reading received, resuming after SC-143. `browserTagLabels` · planned about 550 source and 150 test lines. Save the result set, combine tags by intersection, retain label-specific filters. Later matching additions remain an open point.
 
+SC-143 · `libraryClipTransfer`, `browserClipDrop` · planned about 700 source and 200 test lines, final +631/−11 source and build, +242/−1 tests. `37de441b8` on `codex/library-transfer`. 93 track checks and eight focused Browser checks passed. The same two small runtime allocations were reported before and after the UI change.
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
