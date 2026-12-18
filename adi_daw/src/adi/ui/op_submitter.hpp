@@ -172,12 +172,13 @@ public:
         if (store_.exportInProgress()) return exportRefusal<History::Result>();
         History::Result refused;
         if (prepareUndo_ && !prepareUndo_(refused.error)) return refused;
-        if (atRoot()) {
+        const auto step = nextUndo();
+        if (!step) {
             History::Result none;
             none.error = "Nothing to undo";
             return none;
         }
-        auto r = History(store_).undo();
+        auto r = History(store_).undo(History::StoredRestore::Refuse, step->lastSeq);
         if (r.ok) view_.refresh(store_, overrides());
         return r;
     }
@@ -304,7 +305,8 @@ public:
     [[nodiscard]] bool canRedo() const { return !store_.exportInProgress() && History(store_).canRedo(); }
     [[nodiscard]] std::optional<History::Step> nextUndo() const {
         auto step = History(store_).nextUndo();
-        return step && isRoot(*step) ? std::nullopt : step;
+        if (step && (isRoot(*step) || (allowUndo_ && !allowUndo_(step->lastSeq)))) return std::nullopt;
+        return step;
     }
 
     /// Live's rule (manual 5.4.2): creating a project is the first entry in its
@@ -312,6 +314,8 @@ public:
     /// treats the log's first transaction under it as the floor: undo stops
     /// there and says there is nothing to undo. Empty, nothing is protected.
     void protectRoot(std::string label) { root_ = std::move(label); }
+    // Only ordinary Undo is constrained. Explicit history navigation still sees all writers.
+    void limitWindowUndo(std::function<bool(std::int64_t)> allow) { allowUndo_ = std::move(allow); }
     [[nodiscard]] std::optional<History::Step> nextRedo() const { return History(store_).nextRedo(); }
 
     /// Several ops as ONE undo step. Empty is a no-op that reports success
@@ -469,6 +473,7 @@ private:
     std::string actorDetail_;
     std::string root_;
     std::function<bool(std::string&)> prepareUndo_;
+    std::function<bool(std::int64_t)> allowUndo_;
     const std::set<std::int64_t>* overridden_ = nullptr;
 };
 

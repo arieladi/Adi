@@ -625,6 +625,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     DailyHistoryClock dailyHistoryClock_;
     engine::ProjectView view_;
     OpSubmitter ops_;
+    struct WindowHistory;
+    std::shared_ptr<WindowHistory> windowHistory_;
+    void watchProjectWrites();
+    void pollProjectWrites();
     ViewStateStore views_;
     SessionState sessionState_;
     engine::Session session_;

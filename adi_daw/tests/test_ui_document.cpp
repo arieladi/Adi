@@ -9836,6 +9836,69 @@ void writeProtectedProject(const std::filesystem::path &dir) {
     check(doc->saveAs(saved) && !doc->store().readOnly() && doc->ops().submit(rename).ok && doc->synchronise(),
           "write-protected: Save As gives an editable project");
 }
+void outsideProjectEdits(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    StoreError issue{};
+    auto other = Store::open(path, issue);
+    check(doc && other, "SC-166: open the same project on two connections");
+    if (!doc || !other)
+        return;
+    const auto rename = [](const char *name) {
+        OpRequest request;
+        request.opType = "track.rename";
+        request.payload = {{"id", 4}, {"name", name}};
+        return request;
+    };
+    const auto shown = [&](std::string_view name) {
+        for (const auto &track : doc->view().current()->tracks)
+            if (track->id == 4)
+                return track->name == name;
+        return false;
+    };
+    auto &ops = doc->ops();
+    check(ops.submit(rename("Local")).ok && doc->synchronise(), "SC-166: establish a local edit");
+    doc->tick(0);
+    other->db().exec("UPDATE tracks SET name='From another program' WHERE id=4");
+    doc->tick(500);
+    check(shown("From another program"), "SC-166: a commit without a local journal callback reaches the view");
+    check(OpJournal(*other).commit(rename("Outside")).ok, "SC-166: commit from a different connection");
+    const auto head = History(*other).head();
+    doc->tick(1000);
+    const auto &tracks = doc->session().model().tracks;
+    check(std::any_of(tracks.begin(), tracks.end(), [](const auto &track) {
+              return track.id == 4 && track.name == "Outside";
+          }), "SC-166: playback follows the same project as the window");
+    check(shown("Outside") && doc->view().storeCurrent(doc->store()),
+          "SC-166: the next frame shows the outside change without a local edit");
+    const auto generation = doc->view().generation();
+    doc->tick(2000);
+    check(generation == doc->view().generation(), "SC-166: an idle frame does not reload the project");
+    check(!ops.canUndo() && !ops.nextUndo(), "SC-166: the outside step is not the window's Undo");
+    check(ops.submit(rename("Later")).ok && ops.undo().ok && shown("Outside") && ops.canRedo(),
+          "SC-166: Undo of a later local edit restores the outside change");
+    check(!ops.undo().ok && History(*other).head() == head, "SC-166: Undo stops at the other writer's step");
+    check(OpJournal(*other).commit(rename("Between frames")).ok && !ops.undo().ok,
+          "SC-166: Undo cannot take an unseen step between frames");
+    doc->tick(3000);
+    other->db().exec("BEGIN IMMEDIATE");
+    const auto start = std::chrono::steady_clock::now();
+    const auto busy = ops.submit(rename("Blocked"));
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    other->db().exec("ROLLBACK");
+    check(!busy.ok && !busy.error.empty() && elapsed < std::chrono::seconds(1) && shown("Between frames"),
+          "SC-166: a writer lock refuses the edit promptly without changing the view");
+    check(ops.submit(rename("After release")).ok && shown("After release"),
+          "SC-166: editing resumes after release");
+    auto agent = rename("Agent");
+    agent.actor = Actor::Agent;
+    check(OpJournal(*other).commit(agent).ok && ops.submit(rename("Before the next frame")).ok,
+          "SC-166: an agent edit arrives immediately before a local edit");
+    doc->tick(4000);
+    check(ops.undo().ok && shown("Agent") && !ops.canUndo() && !ops.undo().ok,
+          "SC-166: an intervening local commit does not hide the outside Undo boundary");
+    check(ops.redo().ok && shown("Before the next frame"), "SC-166: the local step can still be redone");
+}
 void automaticDailyVersions(const std::filesystem::path &path) {
     constexpr std::int64_t noon = 1'761'566'400'000'000; // 27 October 2025, noon UTC
     constexpr std::int64_t day = 86'400'000'000;
@@ -9920,6 +9983,12 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--outside-edits-only") {
+        test::TempDirectory dir("ui_document", "outside-edits");
+        outsideProjectEdits(dir.path() / "outside.adi");
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--refused-block-only") {
         test::TempDirectory dir("ui_document", "refused-block");
         refusedDeviceBlockKeepsTakeTime(dir.path());
@@ -10263,6 +10332,7 @@ int main(int argc, char **argv) {
     {
         test::TempDirectory daily("ui_document", "daily-versions");
         automaticDailyVersions(daily.path() / "versions.adi");
+        outsideProjectEdits(daily.path() / "outside.adi");
     }
     auto invalid = ui::ProjectDocument::open(temp.path() / "missing.adi", false, {}, error);
     check(!invalid && doc->session().loaded(), "failed Open leaves current document intact");
