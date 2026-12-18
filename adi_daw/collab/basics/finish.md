@@ -800,6 +800,9 @@ CLAIMED SC-217, recorder, 2026-12-18
 SC-217 · `audioClipModulation`, `clipEnvelopeControls` · 740 lines planned. Minor 1.35. The Warp-off reading covers storage, visibility and bypass.
 QUESTION FOR WIN: SC-228 and SC-240: ADR-0277 d4 leaves the source of ADI's own grooves open. May I generate a swing pattern from the existing Quantize swing rule for the Browser, or should it list only grooves extracted or imported by the user?
 NEEDS A LIVE READING: SC-240: MI-05 A6M-078. Save an original two-bar MIDI groove in Live 12 with a known late offbeat and velocity, Base, Quantize, Timing, Random and Velocity values. Which .agr fields and units carry the pattern, length and settings on reimport?
+SC-217 · `audioClipModulation`, `audioClipEnvelopeHistory`, `clipEnvelopeControls` · 740 lines planned, +884/−47 at `c226c8557`. 22 focused checks pass, shell run in progress.
+CLAIMED SC-228, recorder, 2026-12-19
+SC-228 · `groovePlayback`, `groovePicker` · 740 lines planned. Pool, assignment, live MIDI timing and velocity, Browser and Clip View. Minor 1.36 shared with SC-240.
 QUESTION FOR WIN: reserve a schema minor for SC-219: audio_clips.ram_mode, a per-clip boolean shared with Session's existing launch flag. The initial push used 1.31 under the old instruction and will be corrected.
 QUESTION FOR WIN: reserve a schema minor for SC-217: relative audio clip Gain, Transpose and Sample Offset envelopes with their clip timing. Which timing and warp-marker rules should be stored for these streams (AU-06, DF-E98)?
 QUESTION FOR WIN: reserve a schema minor for SC-228 and SC-240: the song's groove pool, editable groove notes and groove parameters, per-clip assignment and global amount. Can the two rows use the same minor for this feature?
