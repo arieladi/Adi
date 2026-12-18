@@ -961,6 +961,8 @@ SC-56: `clipPrograms`, `testClipProgram`, `clipViewTools`. Planned 450 lines, fi
 
 For win: codex/editor-keys-midi at d3adfea42 is ready. SC-323 includes the frame and text-field checks from R67. SC-56 is staged at 1.33. Main through c758af516 is included.
 
+SC-242: `liveTuning`, `controllerLayouts`, `routingChooserMenus`. Planned 400 lines, final +338/−21. `codex/midi-tuning-tools` at `4b67e5721`. Three red pitch checks first, then 29/29 focused, five suites and 424/424 routing checks passed. Four fixed layouts staged at 1.37. Custom Controller Layout awaits the dialog reading. GUI run in progress.
+
 ## Clip review fixes · Codex Pro DAW builder · 18 December 2026
 
 SC-190 · `clipboardFirstSave` · `6f65928de` · planned about 10 implementation lines plus a regression, final +86 / −5 including 66 test lines. The held audio follows first Save even when a collision renames it. The test closes the source and pastes into another project after the original file is gone.
