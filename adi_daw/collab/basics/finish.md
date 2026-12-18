@@ -833,6 +833,8 @@ SC-141 · `browserLabelEditing` · planned about 200 source and 75 test lines, f
 
 CLAIMED SC-143, windows, 2026-12-18
 
+QUESTION FOR WIN: reserve a schema minor for SC-143: a reusable library clip, with its clip settings, envelopes, track devices and media. The prior review calls for a minor or a format ADR. Can this use a one-clip native project named <name>.clip.adi, requiring no new project field, or do you want a distinct format or marker? Working on the common transfer path meanwhile.
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
