@@ -153,6 +153,11 @@ struct FloatingHost::Entry {
             }
             const auto id = h.commands_.manager.getKeyMappings()->findCommandForKeyPress(k);
             if (e.ownedKind && !e.scaled) {
+                // SC-323: a preset field may receive a key before its text is committed.
+                auto *focused = juce::Component::getCurrentlyFocusedComponent();
+                if (const auto *text = dynamic_cast<const juce::TextInputTarget *>(focused);
+                    text && isParentOf(focused) && text->isTextInputActive())
+                    return true;
                 // The editor's focused content sees this key first. When it reaches the host
                 // frame, keep both native Undo and the project's remapped Undo/Redo local.
                 const auto modifiers = k.getModifiers();

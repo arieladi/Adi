@@ -31700,6 +31700,39 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     auto *editorWindow = host.window(key3);
     auto *editorKeys = dynamic_cast<juce::KeyListener *>(editorWindow);
     const juce::KeyPress undo('z', juce::ModifierKeys::commandModifier, 0);
+    if (editorKeys && host.content(key3)) {
+        // SC-323: send keys through a focused child, including a key-down with no committed text yet.
+        UiPeerRoot peer;
+        peer.setSize(480, 320);
+        peer.addAndMakeVisible(editorWindow);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        auto *body = host.content(key3);
+        body->setWantsKeyboardFocus(true);
+        body->grabKeyboardFocus();
+        const auto press = [&](const juce::KeyPress &key) { return peer.getPeer()->handleKeyPress(key); };
+        const juce::KeyPress space(juce::KeyPress::spaceKey);
+        auto &mailbox = document->mailbox();
+        check(body->hasKeyboardFocus(false) && press(space) && mailbox.desiredPlaying(),
+              "SC-323: unhandled Space in a plug-in window starts playback");
+        check(press(space) && !mailbox.desiredPlaying(), "SC-323: Space also stops playback");
+        juce::TextEditor preset;
+        body->addAndMakeVisible(preset);
+        preset.setBounds(0, 0, 180, 24);
+        preset.grabKeyboardFocus();
+        check(preset.hasKeyboardFocus(false), "SC-323: the preset name has focus");
+        press(space);
+        check(!mailbox.desiredPlaying(), "SC-323: Space without a text character in a preset field stays local");
+        for (const char c : std::string("Bass Pad"))
+            press(juce::KeyPress(c, 0, static_cast<juce::juce_wchar>(c)));
+        preset.setCaretPosition(0);
+        press(juce::KeyPress(juce::KeyPress::deleteKey));
+        const auto afterPreset = document->ops().nextUndo();
+        check(preset.getText() == "ass Pad" && !mailbox.desiredPlaying() && undoStep && afterPreset &&
+                  afterPreset->txnId == undoStep->txnId,
+              "SC-323: typing and deleting in a preset name leave playback and project history alone");
+        peer.removeChildComponent(editorWindow);
+    }
     const bool editorConsumedUndo = editorKeys != nullptr && editorKeys->keyPressed(undo, editorWindow);
     const auto afterEditorKey = document->ops().nextUndo();
     check(editorConsumedUndo && undoStep && afterEditorKey && undoStep->txnId == afterEditorKey->txnId,
