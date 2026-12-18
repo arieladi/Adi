@@ -712,7 +712,9 @@ For win: `codex/control-bar-titles` is ready at `3eaa72ffd` from `dfc55048a`. Al
 
 GCC Debug with ADI_WERROR built the app. All 9,863 offscreen UI shell checks, 33 appearance checks and six validators passed. Clang 19 syntax checks passed with CI flags. Extra -Wshadow checks found two existing captures in ui_shell.cpp and ui_devices.cpp, unchanged from main. MSVC was unavailable here.
 
-For win: `codex-work/small-basics-3` is ready at `d028e1416` from `dfc55048a` for the full Windows and Clang check.
+18 December 2026 · Merged `origin/main` at `674b26a83` into `d028e1416` as `15c376695`. Kept the project-file drop check and the insertion marker at x=30 in `audioDrop`. Regenerated `devices.png` and `live-parity.png` from the merged shell. GCC Debug with ADI_WERROR passed, along with 10,041 offscreen UI shell checks and 33 appearance checks.
+
+For win: `codex-work/small-basics-3` is ready at `15c376695` with both landing groups (#937 and #938) included.
 
 ## SC-331 · Separate plug-in outputs · Codex Pro · 17 December 2026
 
