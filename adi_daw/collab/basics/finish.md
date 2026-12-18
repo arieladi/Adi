@@ -871,6 +871,8 @@ SC-140 · refreshed nine window references after checking that the only differen
 
 For win: codex/project-refresh at 8a9ae5002 is ready. SC-166, SC-141, SC-140. Open SC-140: saved labels hold the matching results. Whether later matching additions join them was not observed.
 
+SC-403 · `browserProjectTrackDrop`, `libraryTrackImport` · planned about 240 source and 150 test lines, final +280/−83 source and +103 tests. `5b797f8a3` on `codex/library-transfer`. Both missing Browser gestures failed first. All 100 track checks and 22 focused Browser checks passed. Drag one track or the project, excluding Main and returns. One Undo removes the import. The separate desktop Open gesture remains. Full checks running.
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
