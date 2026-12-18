@@ -850,6 +850,10 @@ SC-143 · `libraryClipTransfer`, `browserClipDrop` · planned about 700 source a
 
 SC-140 · `browserTagLabels`, `annotations` · planned about 550 source and 150 test lines, final +554/−11 source and build, +171 tests. `4db05deaa` on `codex/project-refresh`. All 18 focused checks and both library suites passed. The focused debug run reports the same allocation count as before implementation. Full checks running.
 
+CLAIMED SC-144, windows, 2026-12-18
+
+SC-144 · `browserTrackSave`, `libraryTrackSave` · planned about 95 source and 140 test lines. Save a dragged track with its clips, devices and media as a standalone project in a Browser folder.
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
