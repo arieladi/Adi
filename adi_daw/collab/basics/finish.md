@@ -931,6 +931,12 @@ QUESTION FOR WIN: reserve a schema minor for SC-242: per MIDI track, the chosen 
 
 SC-56: `clipPrograms`, `testClipProgram`, `clipViewTools`. Planned 450 lines, final +428/−34. `codex/editor-keys-midi` at `0b8a58ab2`. Six failures before the change, 17 focused checks green, 27 GUI suites passed. Bank, Sub-Bank and Program are staged at 1.33. Branch checks continue with the R67 follow-up.
 
+SC-323: R67 resolved by the 18 December reading. `pluginWindows`, planned +15 for the follow-up, final +15 (+53 total). `0571e5696` passed 964 focused checks and 17 in both local editors combined. Frame Delete and Backspace leave project history alone. Frame Space still plays and stops.
+
+CLAIMED SC-243, inspector, 2026-12-18
+
+QUESTION FOR WIN: reserve a schema minor for SC-243: MIDI Tool parameters saved with the song, including Velocity Shaper breakpoints and range, Euclidean voices and pattern settings, seed and chosen chord bank (MI-07). Should these be per project or per clip, and what should be retained for user tools and a missing bank? Live 12 ch. 11 installs user tools as AMXD files and loads .stacks JSON from Places. ADR-0203 d8 gives ADI an embedded Pd tier and a translator, but I found no contract for an installable MIDI Tool. Which format should ADI accept for a user tool?
+
 ## Clip review fixes · Codex Pro DAW builder · 18 December 2026
 
 SC-190 · `clipboardFirstSave` · `6f65928de` · planned about 10 implementation lines plus a regression, final +86 / −5 including 66 test lines. The held audio follows first Save even when a collision renames it. The test closes the source and pastes into another project after the original file is gone.
