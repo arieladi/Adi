@@ -230,7 +230,9 @@ void AppCommands::reload() {
         const auto v = settings_.get(key);
         return v.is_string() ? v.get<std::string>() : std::string{};
     };
-    if (look::apply(themeFromSetting(word("lookfeel.theme")), densityFromSetting(word("lookfeel.density"))))
+    const auto contrast = settings_.get("lookfeel.contrast");
+    if (look::apply(themeFromSetting(word("lookfeel.theme")), densityFromSetting(word("lookfeel.density")),
+                    contrast.is_number_integer() ? contrast.get<int>() : 0))
         for (int i = 0; i < juce::Desktop::getInstance().getNumComponents(); ++i)
             if (auto *c = juce::Desktop::getInstance().getComponent(i))
                 c->repaint();

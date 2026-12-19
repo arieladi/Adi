@@ -44924,7 +44924,84 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
         root.command(AppCommands::ToggleMixView);
     }
 }
+// SC-370: exercise the setting through its existing value box, with a panel already open.
+void highContrastAppearance(settings::AppSettings &settings, AppCommands &commands) {
+    constexpr auto key = "lookfeel.contrast";
+    const auto originalTheme = settings.get("lookfeel.theme");
+    const auto originalContrast = settings.get(key);
+    commands.reload();
+    const auto density = look::densityId();
+    SettingsPanel panel(settings);
+    panel.setSize(560, 680);
+    panel.onChange = [&] { commands.reload(); };
+    panel.showPage("Theme & Colors");
+    juce::Slider *amount = nullptr;
+    juce::ComboBox *theme = nullptr;
+    for (const auto &row : panel.rows()) {
+        if (row->setting.key == key) amount = dynamic_cast<juce::Slider *>(row->control.get());
+        if (row->setting.key == "lookfeel.theme") theme = dynamic_cast<juce::ComboBox *>(row->control.get());
+    }
+    check(settingAvailable(key) && amount && amount->isEnabled() && amount->getMinimum() == 0 &&
+              amount->getMaximum() == 100, "SC-370: Theme & Colors offers Contrast, from 0 to 100");
+    if (!amount || !theme) return;
+    const auto luminance = [](juce::Colour colour) {
+        const auto linear = [](int channel) {
+            const double s = channel / 255.0;
+            return s <= 0.04045 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * linear(colour.getRed()) + 0.7152 * linear(colour.getGreen()) + 0.0722 * linear(colour.getBlue());
+    };
+    const auto ratio = [&](juce::Colour a, juce::Colour b) {
+        const double x = luminance(a), y = luminance(b);
+        return (std::max(x, y) + 0.05) / (std::min(x, y) + 0.05);
+    };
+    for (std::size_t i = 0; i < kThemes.size(); ++i) {
+        const auto id = kThemes[i];
+        const auto &base = themeFor(id);
+        theme->setSelectedItemIndex(static_cast<int>(i), juce::sendNotificationSync);
+        amount->setValue(50, juce::sendNotificationSync);
+        const auto halfway = look::textDim;
+        amount->setValue(100, juce::sendNotificationSync);
+        check(settings.get(key) == 100 && look::themeId() == id && look::densityId() == density,
+              "SC-370: raising Contrast keeps the chosen theme and density");
+        check(halfway != juce::Colour(base.textDim) && halfway != look::textDim &&
+                  ratio(look::textDim, look::panel) > ratio(halfway, look::panel),
+              "SC-370: an intermediate value changes contrast gradually");
+        check(ratio(look::text, look::panel) >= 7 && ratio(look::textDim, look::field) >= 7 &&
+                  ratio(look::textFaint, look::inputBack) >= 4.5 && ratio(look::textOnBand, look::band) >= 7 &&
+                  ratio(look::text, look::selection) >= 7 && ratio(look::text, look::laneSelected) >= 7,
+              "SC-370: labels, fields, hints, rulers and selected rows remain legible");
+        check(ratio(look::ink, look::accent) >= 7 && ratio(look::menuText, look::menuRowHover) >= 7 &&
+                  ratio(look::menuTextCurrent, look::menuRowCurrent) >= 7 &&
+                  ratio(look::focus, look::panel) >= 3 && ratio(look::buttonEdge, look::buttonRest) >= 3 &&
+                  ratio(look::outline, look::chooser) >= 3 && look::buttonRest != look::buttonHover,
+              "SC-370: coloured switches, menu states, focus and control boundaries stand out");
+        check(look::liveLook().findColour(juce::ComboBox::textColourId) == look::text &&
+                  look::liveLook().findColour(juce::TextEditor::backgroundColourId) == look::panel &&
+                  amount->findColour(juce::Slider::textBoxTextColourId) == look::text,
+              "SC-370: existing controls follow the high contrast colours");
+        commands.reload();
+        amount->setValue(50, juce::sendNotificationSync);
+        check(look::textDim == halfway, "SC-370: repeated changes always start from the original palette");
+        amount->setValue(0, juce::sendNotificationSync);
+        bool restored = true;
+#define ADI_CHECK_ORIGINAL(name) restored = restored && look::name == juce::Colour(base.name);
+        ADI_THEME_ROLES(ADI_CHECK_ORIGINAL)
+#undef ADI_CHECK_ORIGINAL
+        check(restored, "SC-370: zero restores every colour in the chosen theme");
+    }
+    amount->setValue(100, juce::sendNotificationSync);
+    theme->setSelectedItemIndex(2, juce::sendNotificationSync);
+    check(look::themeId() == ThemeId::Light && ratio(look::textDim, look::panel) >= 7,
+          "SC-370: changing theme retains high contrast");
+    std::string why;
+    settings.set("lookfeel.theme", originalTheme, {}, why);
+    settings.set(key, originalContrast, {}, why);
+    settings.save(why);
+    commands.reload();
+}
 void appearanceSettingsView(settings::AppSettings &settings, AppCommands &commands, const std::filesystem::path &dir) {
+    highContrastAppearance(settings, commands);
     researchRestoreWarnings(dir);
     const auto oldTheme = settings.get("lookfeel.theme");
     const auto oldDensity = settings.get("lookfeel.density");
@@ -44967,6 +45044,23 @@ void appearanceSettingsView(settings::AppSettings &settings, AppCommands &comman
                       root.status.getHeight() == open.statusBarHeight,
                   "an open Arrangement adopts the Open density without a window resize");
             check(root.setMixView(true, false), "open the docked Mix View Stack");
+            root.frame();
+            auto &mix = root.mixViewPanel;
+            const auto oldFrame = look::frame;
+            check(settings.set("lookfeel.contrast", 100, {}, error), "SC-370: set contrast with Mix View open");
+            commands.reload();
+            root.frame();
+            juce::Image sample(juce::Image::RGB, 1, 1, true, juce::SoftwareImageType{});
+            {
+                juce::Graphics graphics(sample);
+                mix.song.paint(graphics);
+            }
+            check(look::frame != oldFrame && sample.getPixelAt(0, 0) == look::frame &&
+                      mix.tabs.front()->findColour(juce::TextButton::textColourOffId) == look::text &&
+                      mix.channels.list.findColour(juce::ListBox::backgroundColourId) == look::panel,
+                  "SC-370: refresh the cached song strip, tabs and list when only Contrast changes");
+            settings.set("lookfeel.contrast", 0, {}, error);
+            commands.reload();
             root.frame();
             auto &stackPanel = root.mixViewPanel.stack;
             const auto openGeometry = stack::mixChannelGeometry(DensityId::Open);

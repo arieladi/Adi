@@ -53,6 +53,7 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "library.backgroundIndexing",
         "library.contentFolders",
         "library.userLibrary",
+        "lookfeel.contrast",
         "lookfeel.density",
         "lookfeel.followMode",
         "lookfeel.knobMode",
