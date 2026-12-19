@@ -309,7 +309,7 @@ struct Session::RackNodes {
     struct Branch {
         std::shared_ptr<RackActivity> activity = std::make_shared<RackActivity>();
         RackGate gate{*activity};
-        StripNode strip{EventFlow::Stop, activity.get()};
+        StripNode strip{EventFlow::Stop, activity.get(), &gate.choke};
     };
     // Instrument chains receive the note stream, without a hybrid track's clip audio.
     struct NotesOnly final : Node {
@@ -814,6 +814,14 @@ std::vector<RackControl> Session::rackControls(const rows::Model& model) {
                 settings.zones = {};
                 settings.drum = chain->drum;
                 settings.enabled = row.enabled && chain->drum && !chain->drum->isReturn;
+                if (settings.enabled && chain->drum->choke) {
+                    for (const auto* other : chains) {
+                        if (!other->drum || !other->drum->receive || other->drum->choke != chain->drum->choke ||
+                            other->drum->receive == chain->drum->receive) continue;
+                        const auto key = *other->drum->receive;
+                        if (key >= 0 && key < 128) settings.chokeKeys[static_cast<std::size_t>(key)] = true;
+                    }
+                }
             }
             StripControlImage image;
             image.audible = row.enabled && !chain->muted && (!solo || chain->soloed);

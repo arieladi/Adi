@@ -2,6 +2,7 @@
 #pragma once
 
 #include "adi/engine/mixer.hpp"
+#include "adi/engine/rack_choke.hpp"
 #include "adi/engine/realize.hpp"
 #include "adi/rack_zones.hpp"
 
@@ -21,6 +22,7 @@ struct RackGateSettings {
     bool enabled = true;
     bool audible = true;
     std::optional<rack::DrumMapping> drum{};
+    std::array<bool,128> chokeKeys{};
 };
 
 // DEV-02. A gate belongs to its chain across graph generations. Route releases
@@ -31,7 +33,9 @@ public:
 
     // prepare() also runs when rebuilding a playing graph. The driver still
     // owns its admitted notes then, including releases due in later blocks.
-    void release() override { count_ = 0; }
+    RackChoke choke;
+    void prepare(double, std::int32_t maxFrames) override { choke.prepare(maxFrames); }
+    void release() override { count_ = 0; choke.reset(); }
     bool canProcessOnWorker() const noexcept override { return true; }
     bool processesDouble() const noexcept override { return true; }
     std::int64_t tailSamples() const noexcept override { return 0; }
@@ -39,6 +43,7 @@ public:
 
     void apply(const RackGateSettings& settings) noexcept {
         settings_ = settings;
+        if (!settings_.drum || !settings_.drum->choke) choke.reset();
         open_ = settings.enabled && rack::zoneWeight(settings.zones.selector, settings.selector, settings.law).has_value();
     }
 
@@ -49,9 +54,36 @@ public:
             audio.in64 = nullptr;
         }
         copy_.process(audio);
+        choke.begin(io);
         if (!io.noteOutput) return;
         bool attack = false;
-        for (auto event : io.events) {
+        const bool grouped = open_ && settings_.drum && settings_.drum->choke;
+        std::int32_t lastFrame = -1;
+        for (auto it = io.events.begin(); it != io.events.end(); ++it) {
+            auto event = *it;
+            if (grouped && event.frame != lastFrame) {
+                // For simultaneous hits choke the preceding voices first. All new
+                // attacks then play, independent of key, chain or input ordering.
+                lastFrame = event.frame;
+                for (auto hit = it; hit != io.events.end() && hit->frame == event.frame; ++hit) {
+                    if (hit->type != EventType::NoteOn || hit->value <= 0.0 ||
+                        hit->dim >= settings_.chokeKeys.size() || !settings_.chokeKeys[hit->dim]) continue;
+                    choke.tag(event.frame, RackChoke::Tag::Choke);
+                    while (count_ > 0) {
+                        const auto& voice = admitted_[count_ - 1];
+                        Event off{};
+                        off.type = EventType::NoteOff;
+                        off.frame = event.frame;
+                        off.channel = voice.channel;
+                        off.dim = voice.playedKey;
+                        off.noteId = voice.id;
+                        off.paramId = io.noteOutput->owner;
+                        if (!io.noteOutput->events.push(off)) break;
+                        --count_;
+                    }
+                    break;
+                }
+            }
             if (!isNoteStream(event.type)) continue;
             if (event.type == EventType::NoteOn) {
                 if (!open_ || count_ == admitted_.size()) continue;
@@ -69,6 +101,7 @@ public:
                 event.paramId = io.noteOutput->owner;
                 if (io.noteOutput->events.push(event)) {
                     admitted_[count_++] = {event.noteId, sourceKey, event.dim, event.channel};
+                    if (grouped) choke.tag(event.frame, RackChoke::Tag::Attack);
                     attack = true;
                 }
             } else if (event.type == EventType::NoteOff || event.type == EventType::NoteExpression) {
