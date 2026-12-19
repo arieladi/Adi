@@ -99,8 +99,6 @@ struct TrackDeviceSpec {
     bool enabled;
     std::string route{}, presetName{};
 };
-std::vector<std::int64_t> appendDefaultChain(Store &, std::vector<OpRequest> &,
-                                              std::span<const TrackDeviceSpec>, std::int64_t retainedDeviceId);
 enum class DeviceRole { MidiEffect, Instrument, AudioEffect };
 struct ChainDevice {
     std::int64_t id, ord;

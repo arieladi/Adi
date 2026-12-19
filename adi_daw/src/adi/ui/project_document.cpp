@@ -2838,6 +2838,18 @@ bool ProjectDocument::saveDevicePreset(const DevicePanelData &target, const std:
     }
 }
 
+preset::Preset ProjectDocument::captureRackPreset(std::int64_t rack, std::optional<std::int64_t> chain) {
+    return preset::captureChain(*store_, session_.model(), rack, chain,
+        [this](std::int64_t id, preset::Preset &child) {
+            if (!parameterOps_.isAttached(id)) return false;
+            auto live = parameterOps_.readDevicePresetState(id, error_);
+            if (!live) throw std::runtime_error(error_);
+            child.parameters = std::move(live->parameters);
+            child.state = std::move(live->state);
+            return true;
+        });
+}
+
 bool ProjectDocument::saveChainPreset(const DevicePanelData &rack, std::int64_t chain,
                                       const std::filesystem::path &library, const std::string &name,
                                       std::filesystem::path &saved) {
@@ -2845,15 +2857,7 @@ bool ProjectDocument::saveChainPreset(const DevicePanelData &rack, std::int64_t 
     try {
         if (!deviceTargetCurrent(rack.id, rack.runtime, rack.instance))
             throw std::runtime_error("The rack changed. Open its menu again.");
-        auto values = preset::captureChain(*store_, session_.model(), rack.id, chain,
-            [this](std::int64_t id, preset::Preset &child) {
-                if (!parameterOps_.isAttached(id)) return false;
-                auto live = parameterOps_.readDevicePresetState(id, error_);
-                if (!live) throw std::runtime_error(error_);
-                child.parameters = std::move(live->parameters);
-                child.state = std::move(live->state);
-                return true;
-            });
+        auto values = captureRackPreset(rack.id, chain);
         values.name = name;
         saved = preset::write(library, values);
         error_.clear();
@@ -3176,7 +3180,7 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
 }
 
 bool ProjectDocument::saveTrackDefault(std::int64_t track) {
-    if (refuseDuringExport() || !synchronise()) return false;
+    if (!settleParameters() || !synchronise()) return false;
     error_.clear();
     try {
         auto &db = store_->db();
@@ -3192,7 +3196,7 @@ bool ProjectDocument::saveTrackDefault(std::int64_t track) {
         const auto sequence = source.sequence();
         const auto publication = feed_.current();
         preset::TrackDefault chain;
-        SQLite::Statement devices(db, "SELECT d.id,d.name,d.enabled FROM device_chains c JOIN devices d ON d.chain_id=c.id "
+        SQLite::Statement devices(db, "SELECT d.id,d.name,d.enabled,d.is_rack FROM device_chains c JOIN devices d ON d.chain_id=c.id "
                                       "WHERE c.track_id=? AND c.parent_device_id IS NULL ORDER BY c.ord,c.id,d.ord,d.id");
         devices.bind(1, track);
         while (devices.executeStep()) {
@@ -3201,6 +3205,10 @@ bool ProjectDocument::saveTrackDefault(std::int64_t track) {
                                             [id](const auto &row) { return row.id == id; });
             if (panel == publication->end())
                 throw std::runtime_error("A device on this track is unavailable.");
+            if (devices.getColumn(3).getInt() != 0) {
+                chain.push_back({captureRackPreset(id, std::nullopt), devices.getColumn(2).getInt() != 0});
+                continue;
+            }
             auto captured = captureDevicePreset(*panel);
             if (!captured) return false;
             captured->name = devices.getColumn(1).getString();
@@ -3229,30 +3237,12 @@ SubmitResult ProjectDocument::submitNewTrack(std::vector<OpRequest> requests) {
 
         const auto source = appliedSource(*store_);
         const auto label = requests.front().label;
-        PreparedBuiltinInsert prepared;
-        prepared.options.expectHead.emplace(OpJournal(*store_).headSeq());
-        prepared.requests = std::move(requests);
-        std::vector<adi::detail::TrackDeviceSpec> specs;
-        for (const auto &item : *chain) {
-            const auto &identity = item.preset.device;
-            rows::PluginRef ref;
-            if (identity.format == "internal") {
-                ref.format = identity.format;
-                ref.uid = identity.uid;
-                ref.shellId = identity.shellId;
-            } else {
-                const auto installed = resolvePresetPlugin ? resolvePresetPlugin(identity, midi) : std::nullopt;
-                if (!installed || preset::Identity{installed->format, installed->uid, installed->shellId} != identity)
-                    throw std::runtime_error("A plug-in in the track default is unavailable: " + item.preset.deviceName);
-                ref = *installed;
-            }
-            specs.push_back({std::move(ref), item.preset.name, item.enabled});
-        }
-        const auto ids = adi::detail::appendDefaultChain(*store_, prepared.requests, specs, retainedDeviceId());
+        auto load = preset::prepareTrackDefault(*store_, std::move(requests), *chain, retainedDeviceId(), resolvePresetPlugin);
+        auto &prepared = load.insert;
         OpTransactionInputs inputs;
-        for (std::size_t i = 0; i < ids.size(); ++i) {
-            prepared.deviceId = ids[i];
-            appendDevicePreset(prepared, (*chain)[i].preset, false, inputs);
+        for (auto &[id, values] : load.settings) {
+            prepared.deviceId = id;
+            appendDevicePreset(prepared, values, false, inputs);
         }
         for (auto &request : prepared.requests) request.label = label;
         return ops_.commitPrepared(prepared.requests, [&](Store &store, Actor) {

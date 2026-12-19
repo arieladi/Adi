@@ -339,7 +339,7 @@ fs::path defaultPath(const fs::path &library, const std::string &key) {
 }
 } // namespace
 
-Preset captureChain(const Store &store, const rows::Model &model, std::int64_t rack, std::int64_t chain,
+Preset captureChain(const Store &store, const rows::Model &model, std::int64_t rack, std::optional<std::int64_t> chain,
                     const ReadChild &readChild) {
     const auto capture = [&](const auto &self, const rows::Device &device, unsigned depth) -> Preset {
         if (depth > 32) throw std::runtime_error("Too many nested racks to save a preset.");
@@ -379,7 +379,7 @@ Preset captureChain(const Store &store, const rows::Model &model, std::int64_t r
             result.device = {"internal", std::string(info->uid), {}};
             result.deviceName = info->name;
             for (const auto &row : model.deviceChains) {
-                if (row.parentDeviceId != device.id || (depth == 0 && row.id != chain)) continue;
+                if (row.parentDeviceId != device.id || (depth == 0 && chain && row.id != *chain)) continue;
                 auto &saved = result.chains.emplace_back();
                 saved.name = row.name;
                 saved.color = row.color;
@@ -418,7 +418,7 @@ Preset captureChain(const Store &store, const rows::Model &model, std::int64_t r
     const auto owner = std::ranges::find(model.devices, rack, &rows::Device::id);
     if (owner == model.devices.end() || !owner->isRack) throw std::runtime_error("Select a rack.");
     auto preset = capture(capture, *owner, 0);
-    if (preset.chains.size() != 1) throw std::runtime_error("That chain no longer belongs to this rack.");
+    if (chain && preset.chains.size() != 1) throw std::runtime_error("That chain no longer belongs to this rack.");
     return preset;
 }
 

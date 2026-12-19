@@ -3155,6 +3155,77 @@ void rackChainPresets(const std::filesystem::path &dir) {
           "SC-308: load into the selected matching rack as a second chain with fresh IDs");
 }
 
+void trackRackDefaults(const std::filesystem::path &dir) {
+    const auto library = dir / "rack-track-library";
+    const auto file = dir / "rack-track-source.adi";
+    std::string error;
+    auto source = ui::ProjectDocument::open(file, true, {}, error);
+    if (!source) { check(false, "SC-281: open a rack track"); return; }
+    source->store().db().exec(
+        "INSERT INTO device_chains(id,track_id) VALUES(70,4),(71,2);"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind,enabled) VALUES"
+        "(80,70,0,'Parallel',1,'audio_effect',0),(81,71,0,'Notes',1,'midi_effect',1),"
+        "(82,71,1,'Layered',1,'instrument',1);"
+        "INSERT INTO device_chains(id,parent_device_id,ord,name,muted,key_zone) VALUES"
+        "(72,80,1,'Wet',1,NULL),(73,80,0,'Dry',0,NULL),(74,82,0,'Keys',0,X'107F107F');"
+        "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES"
+        "(83,74,'Kit',1,'drum'),(84,72,'Inner',1,'audio_effect');"
+        "INSERT INTO device_chains(id,parent_device_id,name) VALUES(75,84,'Room');"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(90,'clap','test.fx','Gain','effect');"
+        "INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(85,75,90,'Room Gain'),(86,73,90,'Dry Gain');"
+        "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(85,'gain',0.625),(86,'gain',0.25);");
+    source.reset();
+    source = ui::ProjectDocument::open(file, false, {}, error);
+    if (!source) { check(false, "SC-281: reopen source racks"); return; }
+    source->devicePresetLibrary = [library] { return library; };
+    source->tick(0);
+    const bool audio = source->saveTrackDefault(4);
+    check(audio, ("SC-281: save all parallel chains in an audio track default. " + source->error()).c_str());
+    const bool midi = source->saveTrackDefault(2);
+    check(midi, ("SC-307: save MIDI Effect, Instrument and Drum racks. " + source->error()).c_str());
+    if (!audio || !midi) return;
+    source.reset();
+    auto target = ui::ProjectDocument::open(dir / "rack-track-target.adi", true, {}, error);
+    if (!target) { check(false, "SC-281: open a destination for rack tracks"); return; }
+    target->devicePresetLibrary = [library] { return library; };
+    auto &db = target->store().db();
+    const auto insert = [&](std::int64_t id, bool isMidi) {
+        auto edit = ui::insertTrack(target->view().current()->tracks, 4, isMidi, nullptr, id);
+        const auto result = target->submitNewTrack(std::move(edit.ops));
+        if (!result && id!=40) std::printf("SC-281: %s\n", result.error.c_str());
+        return result.ok && target->synchronise();
+    };
+    check(!insert(40,false) && !target->view().current()->findTrack(40) &&
+              db.execAndGet("SELECT count(*) FROM devices").getInt()==0,
+          "SC-281: a missing plug-in inside a rack refuses the complete track");
+    target->resolvePresetPlugin = [](const preset::Identity &key, bool) -> std::optional<rows::PluginRef> {
+        if (key.format!="clap" || key.uid!="test.fx") return {};
+        rows::PluginRef ref;
+        ref.format=key.format; ref.uid=key.uid; ref.name="Gain"; ref.subtype="effect";
+        return ref;
+    };
+    const auto intact = [&] {
+        return db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains c ON d.chain_id=c.id "
+                             "JOIN devices parent ON c.parent_device_id=parent.id JOIN plugin_params p ON p.device_id=d.id "
+                             "WHERE (parent.name='Parallel' AND parent.enabled=0 AND c.ord=0 AND c.name='Dry' AND p.normalized_value=0.25) "
+                             "OR (parent.name='Inner' AND c.name='Room' AND p.normalized_value=0.625)").getInt()==2 &&
+               db.execAndGet("SELECT count(*) FROM device_chains WHERE name='Wet' AND muted=1 AND ord=1").getInt()==1 &&
+               db.execAndGet("SELECT count(*) FROM plugin_refs WHERE uid='test.fx'").getInt()==1;
+    };
+    check(insert(41,false) && intact(), "SC-281: restore parallel order, mute, nested settings and a shared plug-in reference");
+    check(target->ops().undo().ok && target->synchronise() && !target->view().current()->findTrack(41) &&
+              db.execAndGet("SELECT count(*) FROM devices").getInt()==0 &&
+              target->ops().redo().ok && target->synchronise() && intact(),
+          "SC-281: one Undo and Redo includes the whole rack and its devices");
+    check(insert(42,true) &&
+              db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains c ON d.chain_id=c.id "
+                            "WHERE c.track_id=42 AND ((d.rack_kind='midi_effect' AND d.ord=0) "
+                            "OR (d.rack_kind='instrument' AND d.ord=1))").getInt()==2 &&
+              db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains c ON d.chain_id=c.id "
+                            "WHERE d.rack_kind='drum' AND c.name='Keys' AND c.key_zone=X'107F107F'").getInt()==1,
+          "SC-307: a new MIDI track restores the empty racks, nested kit and key zone");
+}
+
 void trackDefaults(const std::filesystem::path &dir) {
     constexpr auto utility = "org.adidaw.builtin.utility";
     if (const auto *info = findBuiltin(utility); !info || !info->available) return;
@@ -10132,6 +10203,7 @@ int main(int argc, char **argv) {
         chainUtilityChannels(dir.path());
         rackChainPresets(dir.path());
         trackDefaults(dir.path());
+        trackRackDefaults(dir.path());
         std::printf("%d checks, %d failures (rack defaults)\n", checks, failures);
         return failures != 0;
     }
@@ -11455,6 +11527,7 @@ int main(int argc, char **argv) {
     builtinEqPairedGesture(temp.path());
     builtinEqNameOnReopen(temp.path());
     trackDefaults(temp.path());
+    trackRackDefaults(temp.path());
     rackChainPresets(temp.path());
     chainUtilityChannels(temp.path());
     deviceDefaultPresets(temp.path());

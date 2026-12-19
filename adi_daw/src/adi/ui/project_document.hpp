@@ -535,6 +535,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::vector<std::filesystem::path> defaultRoots() const;
     enum class PresetLoad { Insert, InPlace, Default, Chain };
     std::optional<preset::Preset> captureDevicePreset(const DevicePanelData &, bool asDefault = false);
+    preset::Preset captureRackPreset(std::int64_t rack, std::optional<std::int64_t> chain);
     void appendDevicePreset(PreparedBuiltinInsert &, preset::Preset &, bool inPlace, OpTransactionInputs &);
     bool finishInsert(PreparedBuiltinInsert, const preset::Identity &);
     std::int64_t finishDevicePreset(PreparedBuiltinInsert, preset::Preset, PresetLoad = PresetLoad::Insert,
