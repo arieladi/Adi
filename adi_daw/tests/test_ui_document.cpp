@@ -2609,6 +2609,12 @@ void devicePresetRoundTrip(const std::filesystem::path &dir) {
               source->parameterGesture(deviceId, volume, ParamEventKind::End, setting) &&
               instance->getParam(volume).normalized == setting,
           "the source OneShot's volume was changed through its authored parameter gesture");
+    std::ifstream infoSchema(std::filesystem::path(__FILE__).parent_path().parent_path() / "docs/format/pending/info-text-1.41.sql");
+    source->store().db().exec(std::string{std::istreambuf_iterator<char>(infoSchema), std::istreambuf_iterator<char>()});
+    OpRequest info;
+    info.opType = "info.setText";
+    info.payload = {{"kind", "device"}, {"id", deviceId}, {"text", "Intro"}};
+    check(source->ops().submit(info).ok && source->synchronise(), "SC-367: document the preset source");
     source->setParameterDemand(source.get(), {deviceId});
     source->tick(0);
     const auto feed = source->parameterFeed().current();
@@ -2648,7 +2654,10 @@ void devicePresetRoundTrip(const std::filesystem::path &dir) {
     if (!targetReady)
         return;
     const auto before = OpJournal(target->store()).headSeq();
+    check(values.infoText == "Intro" && !target->store().db().tableExists("object_info"),
+          "SC-367: the saved preset has Info Text and the receiving Set predates it");
     const auto loaded = target->loadDevicePreset(values, track, {});
+    check(loaded != 0, "SC-367: an annotated preset loads even without Info Text support");
     if (loaded == 0) {
         check(false, ("load the saved OneShot preset: " + target->error()).c_str());
         return;

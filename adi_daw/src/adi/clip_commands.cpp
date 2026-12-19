@@ -767,7 +767,14 @@ PreparedEdit preparePaste(Store& store,const ClipCopy& copy,std::int64_t newId,s
         Read read(store.db());
         const bool foreign=filename(store)!=copy.sourceFile;
         if(!foreign)verifyMediaKeys(store,copy.image);
-        CopyIds ids(store.db());auto image=cloneImage(copy.image,newId,ids);edit::TimeMap time(store.db());
+        Payload compatible;
+        if(copy.image.at("children").contains("object_info") && !tablePresent(store.db(),"object_info")) {
+            compatible=copy.image;
+            compatible.at("children").erase("object_info");
+        }
+        CopyIds ids(store.db());
+        auto image=cloneImage(compatible.is_null()?copy.image:compatible,newId,ids);
+        edit::TimeMap time(store.db());
         relocate(image["row"],track,point,time);
         image["row"]["lane_id"]=nullptr;
         auto envelopes=copy.envelopes;

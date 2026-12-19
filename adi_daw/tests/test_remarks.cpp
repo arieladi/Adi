@@ -11,6 +11,7 @@
 #include "temp_directory.hpp"
 
 #include "adi/clip_commands.hpp"
+#include "adi/clip_image.hpp"
 #include "adi/device_copy.hpp"
 #include "adi/track_image.hpp"
 #include "adi/digest.hpp"
@@ -317,7 +318,48 @@ void testInfoText() {
               row(*f.store, 1) == remark, "SC-367: reopening retains the chain note and the original track remark");
 }
 
+void testInfoClipOperations() {
+    Fixture source("info-clip"), plain("info-paste");
+    auto& db = source.db();
+    std::ifstream sql(fs::path(__FILE__).parent_path().parent_path() / "docs/format/pending/info-text-1.41.sql");
+    db.exec(std::string(std::istreambuf_iterator<char>(sql), {}));
+    const Payload track = {{"id", 2}, {"kind", "midi"}, {"name", "Keys"}};
+    if (!run(*source.store, "track.create", track).ok || !run(*plain.store, "track.create", track).ok ||
+        !run(*source.store, "clip.create", {{"id", 1}, {"track", 2}, {"kind", "midi"},
+                                           {"pos", 0}, {"length", 5765760}}).ok ||
+        !run(*source.store, "info.setText", {{"kind", "clip"}, {"id", 1}, {"text", "Intro"}}).ok) {
+        check(false, "SC-367: create an annotated MIDI clip");
+        return;
+    }
+    const auto notes = [&] {
+        return db.execAndGet("SELECT count(*) FROM object_info WHERE clip_id IN (1,2) AND text='Intro'").getInt();
+    };
+    History history(*source.store);
+    const auto split = clip_edit::prepareSplit(*source.store, 1, 2, {0, 2882880}, 48000);
+    check(split.ok && clip_edit::commitPrepared(*source.store, split).ok && notes() == 2 &&
+              history.undo().ok && notes() == 1 && history.redo().ok && notes() == 2 && history.undo().ok,
+          "SC-367: Split, Undo and Redo keep the text with each piece");
+    const auto copy = clip_edit::copyClip(*source.store, 1, 48000);
+    check(copy.ok, "SC-367: copy an annotated MIDI clip");
+    if (!copy.ok)
+        return;
+    clip_edit::CopyIds ids(db);
+    auto clone = clip_edit::cloneImage(copy.image, 3, ids);
+    clone["row"]["pos_ticks"] = 5765760;
+    edit::RowEdits rows(db);
+    clip_edit::createImage(rows, clone);
+    check(run(*source.store, "clip.duplicate", {{"id", 3}, {"changes", rows.changes()}}).ok &&
+              db.execAndGet("SELECT count(*) FROM object_info WHERE clip_id=3 AND text='Intro'").getInt() == 1,
+          "SC-367: clip.duplicate accepts the cloned Info Text row");
+    const auto paste = clip_edit::preparePaste(*plain.store, copy, 4, 2, {0, 0}, 48000);
+    check(paste.ok && clip_edit::commitPrepared(*plain.store, paste).ok && !plain.db().tableExists("object_info") &&
+              plain.db().execAndGet("SELECT count(*) FROM clips WHERE id=4 AND track_id=2 AND length_ticks=5765760").getInt() == 1 &&
+              notes() == 1,
+          "SC-367: paste into an older Set omits only the unsupported note. " + paste.error);
+}
+
 int runAll() {
+    testInfoClipOperations();
     testInfoText();
     std::printf("adi_remarks_tests -- ADR-0131, SPEC 6.8, OPS.md 9.12\n\n");
     testRegistered();

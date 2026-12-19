@@ -3333,7 +3333,7 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
             addState(role, std::move(bytes));
         for (const auto &[param, normalized] : presetValue.parameters)
             addParam(param, normalized);
-        if (presetValue.infoText)
+        if (presetValue.infoText && store_->db().tableExists("object_info"))
             add("info.setText", {{"kind", "device"}, {"id", device}, {"text", *presetValue.infoText}});
         if (presetValue.panel)
             add("device.setPanel", {{"dev", device}, {"params", *presetValue.panel}});
