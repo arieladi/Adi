@@ -254,11 +254,18 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
         root.loadDrumSamples(track,rack,key,paths,paths.size()>1 && layering(juce::ModifierKeys::getCurrentModifiers()));
     }
     bool isInterestedInDragSource(const SourceDetails &details) override {
-        return isInterestedInFileDrag(BrowserPanel::droppedFiles(details.description));
+        return (current() && root.loadDrumDevice && root.browser.acceptsDeviceDrop(details)) ||
+               isInterestedInFileDrag(BrowserPanel::droppedFiles(details.description));
     }
     void itemDragMove(const SourceDetails &details) override { highlight(keyAt(details.localPosition)); }
     void itemDragExit(const SourceDetails &) override { highlight(-1); }
     void itemDropped(const SourceDetails &details) override {
+        if (root.browser.acceptsDeviceDrop(details)) {
+            highlight(-1);
+            const auto key = keyAt(details.localPosition);
+            if (key>=0 && current()) root.browser.dropOnDrum(details,{track,rack,key});
+            return;
+        }
         filesDropped(BrowserPanel::droppedFiles(details.description),details.localPosition.x,details.localPosition.y);
     }
 };

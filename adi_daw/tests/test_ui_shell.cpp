@@ -14,6 +14,7 @@
 #include "../src/juce/ui_builtin_cards.hpp"
 #include "../src/juce/builtin_cards/vocoder.hpp"
 #include "adi/dsp/multiband_dynamics.hpp"
+#include "adi/drum_pad.hpp"
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
@@ -6697,6 +6698,28 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     refresh();
     check(add() && add()->isEnabled() && !control("Send F") && control("Send E"),
           "SC-295: Undo removes the corresponding send and re-enables creation");
+
+    DrumTarget destination{};
+    std::string dropped;
+    root.loadDrumDevice = [&](const DrumTarget &target, const rows::PluginRef &ref) {
+        destination = target;
+        dropped = ref.uid;
+        return true;
+    };
+    const auto dropEffect = [](juce::Component *area, juce::Point<int> point) {
+        auto *drop = dynamic_cast<juce::DragAndDropTarget *>(area);
+        const juce::DragAndDropTarget::SourceDetails details("adi-device:org.adidaw.builtin.utility", nullptr, point);
+        if (drop && drop->isInterestedInDragSource(details)) drop->itemDropped(details);
+    };
+    dropEffect(pads,kick->getBounds().getCentre());
+    check(destination.track==2 && destination.rack==71 && destination.key==36 &&
+              !destination.returnChain && dropped=="org.adidaw.builtin.utility",
+          "SC-309: dropping an effect on the kick targets its note inside the rack");
+    dropped.clear();
+    dropEffect(section->getComponentForRowNumber(0),{10,10});
+    check(destination.track==2 && destination.rack==71 && destination.returnChain==75 &&
+              dropped=="org.adidaw.builtin.utility", "SC-309: the return strip accepts an effect on its own chain");
+    root.loadDrumDevice = {};
 }
 
 void rackMixer(AppCommands &commands, const std::filesystem::path &dir) {

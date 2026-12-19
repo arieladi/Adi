@@ -1589,6 +1589,20 @@ const PluginEntry *BrowserPanel::draggedPlugin(const juce::DragAndDropTarget::So
 bool BrowserPanel::acceptsDeviceDrop(const juce::DragAndDropTarget::SourceDetails &details) const {
     return !droppedDevice(details.description).empty() || (root_.loadPlugin && draggedPlugin(details) != nullptr);
 }
+bool BrowserPanel::dropOnDrum(const juce::DragAndDropTarget::SourceDetails &details, const DrumTarget &target) {
+    if (!root_.loadDrumDevice) return false;
+    rows::PluginRef ref;
+    if (const auto *builtin = findBuiltin(droppedDevice(details.description))) {
+        ref.format = "internal";
+        ref.uid = builtin->uid;
+        ref.name = builtin->name;
+    } else if (const auto *plugin = draggedPlugin(details)) {
+        ref = pluginReference(*plugin, !target.returnChain);
+    } else {
+        return false;
+    }
+    return root_.loadDeviceWithStatus(ref.name, [&] { return root_.loadDrumDevice(target,ref); });
+}
 bool BrowserPanel::loadDroppedDevice(const juce::DragAndDropTarget::SourceDetails &details, std::int64_t track,
                                     std::optional<std::int64_t> before) {
     if (const auto uid = droppedDevice(details.description); !uid.empty())

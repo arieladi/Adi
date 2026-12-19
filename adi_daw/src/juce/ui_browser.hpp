@@ -18,6 +18,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+namespace adi { struct DrumTarget; }
 namespace adi::settings { class AppSettings; }
 namespace adi::ui {
 class AdiRootComponent;
@@ -254,6 +255,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     static juce::String deviceDescription(const BuiltinInfo &);
     static std::string droppedDevice(const juce::var &description);
     bool acceptsDeviceDrop(const juce::DragAndDropTarget::SourceDetails &) const;
+    bool dropOnDrum(const juce::DragAndDropTarget::SourceDetails &, const DrumTarget &);
     bool loadDroppedDevice(const juce::DragAndDropTarget::SourceDetails &, std::int64_t track,
                            std::optional<std::int64_t> before = {});
     // The drag's description of these files: what the lanes accept as a drop (`dropDescription`).

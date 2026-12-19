@@ -38,6 +38,7 @@
 #include <string_view>
 #include <span>
 #include <utility>
+namespace adi { struct DrumTarget; }
 namespace adi::recording { struct RecordingEdit; }
 namespace adi::engine::recording_recovery { struct LaunchTake; }
 namespace adi::ui {
@@ -440,6 +441,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // engine's refusals (a device this build cannot run, an undeclared slot, a file that is not
     // audio) come back in `error()`. Preparation decodes on the calling thread.
     // Drop a sample on a MIDI track: OneShot and its filled sample slot are one Undo step.
+    bool insertDrumDevice(const DrumTarget&, const rows::PluginRef&);
     bool loadDrumSamples(std::int64_t track, std::int64_t rack, int key,
                          std::span<const std::filesystem::path> files, std::int64_t nowUtc, bool layer = false);
     bool swapDrumPads(std::int64_t track, std::int64_t rack, int from, int to);

@@ -387,10 +387,12 @@ class MixerStrip final : public juce::Component,
     double lastFrame_ = -1;
 };
 // A rack branch has no track, input, arm or clip slots. The Chain List uses the same controls.
-class RackMixerStrip final : public juce::Component {
+class RackMixerStrip final : public juce::Component, public juce::DragAndDropTarget {
   public:
     explicit RackMixerStrip(MixerPanel &, bool compact = false);
     ~RackMixerStrip() override;
+    bool isInterestedInDragSource(const SourceDetails &) override;
+    void itemDropped(const SourceDetails &) override;
     static constexpr int kDrumIOWidth = 252, kSendWidth = 46, kOutputWidth = 110;
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;

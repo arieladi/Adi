@@ -3783,6 +3783,14 @@ bool ProjectDocument::swapDrumPads(std::int64_t track, std::int64_t rack, int fr
     }
 }
 
+bool ProjectDocument::insertDrumDevice(const DrumTarget& target, const rows::PluginRef& ref) {
+    if (refuseDuringExport()) return false;
+    PluginInsertOptions options;
+    if (ref.format!="internal" && pluginRouteDefault)
+        options.expressionRoute = pluginRouteDefault(ref.format, ref.uid);
+    return finishInsert(prepareDrumDevice(*store_, target, ref, retainedDeviceId(), options),
+                        {ref.format, ref.uid, ref.shellId});
+}
 bool ProjectDocument::loadDrumSamples(std::int64_t track, std::int64_t rack, int key,
                                       std::span<const std::filesystem::path> files, std::int64_t nowUtc, bool layer) {
     if (refuseDuringExport()) return false;

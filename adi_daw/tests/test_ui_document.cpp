@@ -2077,6 +2077,19 @@ void playDrumKit(const std::filesystem::path &dir) {
     check(stack && document->ops().undo().ok && document->synchronise() && std::abs(play()-one)<.001f &&
               document->ops().redo().ok && document->synchronise() && doubled(),
           "SC-309: one Undo and Redo switch between the single hit and both layers");
+    rows::PluginRef fx;
+    fx.format = "internal";
+    fx.uid = "org.adidaw.builtin.utility";
+    const auto placed = [&] {
+        return db.execAndGet("SELECT count(*) FROM devices d JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                             "JOIN rack_drum_chains m ON m.chain_id=d.chain_id JOIN devices r ON r.chain_id=d.chain_id "
+                             "WHERE m.receive_note=60 AND p.uid='org.adidaw.builtin.utility' AND d.ord>r.ord "
+                             "AND r.rack_kind='instrument'").getInt()==1;
+    };
+    const bool joined = document->insertDrumDevice({midiTrack,rack,60},fx);
+    check(joined && placed() && doubled(), "SC-309: Utility follows the nested rack on its own pad and passes both sounds");
+    check(joined && document->ops().undo().ok && document->synchronise() && !placed() && doubled(),
+          "SC-309: Undo removes only the effect from the layered pad");
     check(document->insertBuiltin(kDrumRackUid,0,{}) &&
               db.execAndGet("SELECT count(*) FROM devices WHERE rack_kind='drum'").getInt()==2,
           "SC-295: dropping the kit into empty space creates a MIDI track");

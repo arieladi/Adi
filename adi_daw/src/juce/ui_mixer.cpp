@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/row_ids.hpp"
+#include "adi/drum_pad.hpp"
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_mpe_menu.hpp"
@@ -2952,6 +2953,14 @@ struct RackMixerStrip::DrumRoutes {
             (*i)->level.setBounds(line.removeFromRight(kSendWidth).reduced(1,0));
     }
 };
+bool RackMixerStrip::isInterestedInDragSource(const SourceDetails &details) {
+    return drumRoutes_ && drumRoutes_->output.isVisible() && drumRoutes_->output.isEnabled() &&
+           drumRoutes_->generation==panel_.root.projectViewGeneration() && panel_.root.loadDrumDevice &&
+           panel_.root.browser.acceptsDeviceDrop(details);
+}
+void RackMixerStrip::itemDropped(const SourceDetails &details) {
+    if (isInterestedInDragSource(details)) panel_.root.browser.dropOnDrum(details,{track_,rack_,-1,chain_});
+}
 RackMixerStrip::~RackMixerStrip() = default;
 RackMixerStrip::RackMixerStrip(MixerPanel &panel, bool compact) : panel_(panel), compact_(compact) {
     setInterceptsMouseClicks(!compact_, true);
