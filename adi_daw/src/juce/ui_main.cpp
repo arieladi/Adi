@@ -2920,7 +2920,8 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->devices.duplicate = [this](std::int64_t id, std::int64_t track, std::optional<std::int64_t> before) {
             adi::DeviceCopy copy;
-            const bool ok = document_->copyDevice(id, copy) && document_->pasteDevice(copy, track, before);
+            const bool ok = document_->copyDevice(id, copy) &&
+                document_->pasteDevices(std::span(&copy, 1), track, before, ProjectDocument::DevicePaste::Duplicate);
             if (root_)
                 root_->say(ok ? std::string{} : document_->error());
             return ok;
@@ -2928,7 +2929,8 @@ class AdiApplication final : public juce::JUCEApplication,
         root->devices.duplicateSelection = [this](std::span<const DevicePanelData> selection, std::int64_t track,
                                                   std::optional<std::int64_t> before) {
             std::vector<adi::DeviceCopy> copy;
-            const bool ok = document_->copyDevices(selection, copy) && document_->pasteDevices(copy, track, before);
+            const bool ok = document_->copyDevices(selection, copy) &&
+                document_->pasteDevices(copy, track, before, ProjectDocument::DevicePaste::Duplicate);
             if (root_) root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
@@ -3005,6 +3007,11 @@ class AdiApplication final : public juce::JUCEApplication,
             });
         };
         root->retainedDeviceId = [this] { return document_->retainedDeviceId(); };
+        root->devices.compareDevice = [this](const DevicePanelData &target, DeviceCompare action) {
+            const bool ok = document_->compareDevice(target, action);
+            if (root_) root_->say(ok ? std::string{} : document_->error());
+            return ok;
+        };
         root->devices.savePreset = [this](const DevicePanelData &target) { promptDevicePreset(target); };
         root->devices.saveDefaultPreset = [this](const DevicePanelData &target) { saveDefaultPreset(target); };
         root->devices.hotSwap = [this](const DevicePanelData &target, std::optional<std::int32_t> slot) {

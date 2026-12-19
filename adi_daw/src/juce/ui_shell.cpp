@@ -489,6 +489,8 @@ const StableEntry *stableEntry(int id) noexcept {
         {"view.performance-impact", "View"}, // TogglePerformanceImpact
         {"edit.freeze-track", "Edit"},
         {"edit.bounce-to-new-track", "Edit"},
+        {"edit.compare-switch", "Edit"},
+        {"edit.compare-copy", "Edit"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -790,7 +792,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
                                   "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
-                                  "Performance Impact", "Freeze Track", "Bounce to New Track"};
+                                  "Performance Impact", "Freeze Track", "Bounce to New Track",
+                                  "Compare: Switch Device State", "Compare: Copy Device State"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1287,6 +1290,16 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.addDefaultKeypress(juce::KeyPress::rightKey, 0);
         info.setActive(active_ && active_->browser.selectedSample() && active_->playSamplePreview);
         break;
+    case CompareSwitch:
+    case CompareCopy: {
+        const auto *target = active_ ? active_->devices.comparisonTarget() : nullptr;
+        const auto action = id == CompareSwitch ? DeviceCompare::Switch : DeviceCompare::Copy;
+        const auto *label = DeviceChainStrip::compareLabel(target && target->bankB, action);
+        info.setInfo(label, names[id - PlayStop], category(id), 0);
+        if (id == CompareSwitch) info.addDefaultKeypress('p', 0);
+        info.setActive(target != nullptr);
+        break;
+    }
     case HotSwap:
         info.addDefaultKeypress('q', 0);
         info.setActive(active_ && active_->devices.hasHotSwapContext());
@@ -1523,6 +1536,9 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         if (!root.noteEditorHasContext() && !root.canQuantizeArrangement())
             return root.command(id);
     }
+    if ((id == CompareSwitch || id == CompareCopy) &&
+        (!root.devices.comparisonTarget() || (root.transport.keyboard.getToggleState() && key == juce::KeyPress('p'))))
+        return false;
     if (id == HotSwap && (!root.devices.hasHotSwapContext() ||
                          (root.transport.keyboard.getToggleState() && key == juce::KeyPress('q'))))
         return false;
@@ -1779,7 +1795,16 @@ void StatusBar::mouseUp(const juce::MouseEvent &e) {
 }
 void StatusBar::mouseDown(const juce::MouseEvent &e) {
     if (e.eventComponent == this) {
-        devicePressed_ = deviceSelector().contains(e.getPosition()) && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+        const bool overSelector = deviceSelector().contains(e.getPosition());
+        devicePressed_ = overSelector && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+        if (overSelector && e.mods.isPopupMenu()) {
+            auto menu = root_.devices.deviceMenu();
+            if (menu.getNumItems() == 0) return;
+            if (onDeviceMenu)
+                onDeviceMenu(std::move(menu));
+            else
+                menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetScreenArea(localAreaToGlobal(deviceSelector())));
+        }
         return;
     }
     if (e.eventComponent != &clipToggle)
@@ -8230,6 +8255,9 @@ bool AdiRootComponent::command(int id) {
     }
     case AppCommands::PreviewSelected:
         return browser.previewSelected();
+    case AppCommands::CompareSwitch:
+    case AppCommands::CompareCopy:
+        return devices.compareFocused(id == AppCommands::CompareSwitch ? DeviceCompare::Switch : DeviceCompare::Copy);
     case AppCommands::HotSwap:
         return devices.hotSwapFocused();
     case AppCommands::BrowserBack:
@@ -8584,7 +8612,7 @@ const std::vector<MenuEntries> &menuBar() {
                   C::PasteTime, C::DuplicateTime, C::DeleteTime, C::InsertSilence, 0, C::RenameTrack, C::EditInfoText, C::SelectAll,
                   C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, C::ConsolidateMidi, 0, C::FreezeTrack, C::BounceToNewTrack, 0,
                   C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0,
-                  C::GroupTracks, C::UngroupTracks}},
+                  C::GroupTracks, C::UngroupTracks, 0, C::CompareSwitch, C::CompareCopy}},
         // Add Locator and Delete Locator (manual 6.4) after Insert Time Signature Change, then
         // Create Fade In/Out and Delete Fades/Crossfades (6.8); their place in Live 12's Create
         // menu is to be read on Live.
