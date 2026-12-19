@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/sample_slots.hpp"
+#include "adi/builtin_catalog.hpp"
 #include <span>
 
 namespace adi {
-struct PreparedBuiltinInsert;
+inline constexpr char kDrumRackUid[] = "org.adidaw.builtin.drum-rack";
+// A structural instrument. It has a Browser identity but no plug-in reference.
+inline constexpr BuiltinInfo kDrumRackInfo{kDrumRackUid, "Drum Rack", "Instruments", "Instruments", 0, true, true, true};
 namespace detail {
 // Only for a chain that the same transaction creates or whose owner the caller verified.
 [[nodiscard]] PreparedBuiltinInsert preparePadBuiltin(Store&, std::string_view uid, std::int64_t track,

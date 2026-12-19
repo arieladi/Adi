@@ -5,6 +5,7 @@
 #include "adi/bounce_commands.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/controller_data.hpp"
+#include "adi/drum_pad.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
@@ -2756,7 +2757,7 @@ bool ProjectDocument::insertBuiltin(const std::string &uid, std::int64_t track, 
     if (track != 0)
         return finishInsert(prepareBuiltinInsert(*store_, uid, track, before, retainedDeviceId(), {}, exclusiveArm),
                             identity);
-    const auto *info = findBuiltin(uid);
+    const auto *info = uid == kDrumRackUid ? &kDrumRackInfo : findBuiltin(uid);
     const bool midi = info && (info->instrument || info->category == "MIDI Effects");
     return finishInsert(prepareDeviceDrop(*store_, midi, defaults,
         [&](std::int64_t id, std::span<const OpRequest> newTrack) {
@@ -3512,10 +3513,71 @@ std::vector<Payload> loadStates(const PreparedSampleAssignment &prepared) {
     return out;
 }
 } // namespace
+bool ProjectDocument::swapDrumPads(std::int64_t track, std::int64_t rack, int from, int to) {
+    if (refuseDuringExport()) return false;
+    try {
+        if (from < 0 || from > 127 || to < 0 || to > 127 || from == to)
+            throw std::runtime_error("Choose two different drum pads.");
+        const auto source = appliedSource(*store_);
+        std::vector<OpRequest> requests;
+        OpTransactionInputs inputs;
+        CommitOptions options;
+        {
+            auto &db = store_->db();
+            SQLite::Transaction read(db, SQLite::TransactionBehavior::DEFERRED);
+            options.expectHead.emplace(OpJournal(*store_).headSeq());
+            requireEditableDeviceTrack(db, track);
+            const auto owner = adi::detail::captureRow(db, "devices", "id", rack);
+            if (!owner || owner->at("is_rack") != 1 || owner->at("rack_kind") != "drum" ||
+                adi::detail::deviceChainOwner(db, adi::detail::signedInteger(owner->at("chain_id"))) != track)
+                throw std::runtime_error("The selected Drum Rack changed.");
+            inputs.rowGuards.push_back({"devices", {{"id",rack}}, owner});
+            SQLite::Statement rows(db, "SELECT m.chain_id,m.receive_note,m.play_note,m.choke_group "
+                                        "FROM rack_drum_chains m JOIN device_chains c ON c.id=m.chain_id "
+                                        "WHERE c.parent_device_id=? AND m.receive_note IN (?,?) AND m.is_return=0 "
+                                        "ORDER BY c.ord,c.id");
+            rows.bind(1, rack);
+            rows.bind(2, from);
+            rows.bind(3, to);
+            bool hasSource = false;
+            while (rows.executeStep()) {
+                const auto id = rows.getColumn(0).getInt64();
+                const bool picked = rows.getColumn(1).getInt() == from;
+                hasSource = hasSource || picked;
+                Payload mapping{{"id", id}, {"receive", picked ? to : from}};
+                if (!rows.getColumn(2).isNull()) mapping["play"] = rows.getColumn(2).getInt();
+                if (!rows.getColumn(3).isNull()) mapping["choke"] = rows.getColumn(3).getInt();
+                requests.push_back(track_edits_detail::op("chain.setDrum", std::move(mapping), "Swap Drum Pads"));
+                inputs.rowGuards.push_back({"rack_drum_chains", {{"chain_id",id}},
+                    adi::detail::captureRow(db, "rack_drum_chains", "chain_id", id)});
+            }
+            if (!hasSource) throw std::runtime_error("The dragged pad is empty.");
+        }
+        const auto result = ops_.commitPrepared(requests, [&](Store &store, Actor) {
+            return OpJournal(store).commitCaptured(requests, source, options, inputs);
+        });
+        error_ = result.error;
+        if (!result.ok || !synchronise()) return false;
+        feed_.publish(session_, realisedGeneration_);
+        return true;
+    } catch (const std::exception &e) {
+        error_ = e.what();
+        return false;
+    }
+}
+
+bool ProjectDocument::loadDrumSamples(std::int64_t track, std::int64_t rack, int key,
+                                      std::span<const std::filesystem::path> files, std::int64_t nowUtc) {
+    if (refuseDuringExport()) return false;
+    return finishSampleInstrument(prepareDrumSamples(*store_, track, rack, key, files, engineRate_, nowUtc,
+                                                     &audio::defaultDecodeCache(), retainedDeviceId()));
+}
 bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesystem::path &file,
                                            std::int64_t nowUtc) {
-    auto prepared = prepareSampleInstrument(*store_, track, file, engineRate_, nowUtc, &audio::defaultDecodeCache(),
-                                            retainedDeviceId());
+    return finishSampleInstrument(prepareSampleInstrument(*store_, track, file, engineRate_, nowUtc,
+                                                          &audio::defaultDecodeCache(), retainedDeviceId()));
+}
+bool ProjectDocument::finishSampleInstrument(PreparedSampleAssignment prepared) {
     if (!prepared.ok) {
         error_ = prepared.error.empty() ? "The sample instrument could not be loaded." : prepared.error;
         return false;
