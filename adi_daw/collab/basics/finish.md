@@ -1109,6 +1109,8 @@ For win: codex/mixer-keyboard at 6ea9ccc2e is ready. SC-630, SC-610, SC-368. Mer
 
 For win: codex/mixer-keyboard at 7369d5cb1 is ready. Merge only — #945 into the reviewed 6ea9ccc2e. Preserved the Compare commands, shortcuts and checks, with Tap Tempo at 29098, unassigned by default. Regenerated all three PC keymaps from the merged code and checked that only Tap Tempo was added to #945. Warnings as errors. 26 of 27 GUI, all four export and all three related suites passed first try. The document test missed a device-loss landing check once. Both unchanged reruns passed, 1,687 checks directly and again under CTest.
 
+For win: codex/mixer-keyboard at 009434bed is ready. Merge only — #946 on top of the #945 merge (7369d5cb1) and reviewed 6ea9ccc2e. Retained the Send arrow and newer project tests. The command list and all three PC keymaps are unchanged from the #945 merge. Windows application built with warnings as errors, all 27 GUI, four export and three related suites passed on the first run.
+
 ## Register checks · Codex Pro windows · 19 December 2026
 
 SC-109 · skipped, needs the high-DPI and second-display walk.
