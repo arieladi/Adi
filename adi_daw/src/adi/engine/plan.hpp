@@ -130,6 +130,7 @@ public:
     [[nodiscard]] std::span<const rows::Device* const> devices(std::int64_t chain) const noexcept;
 
 private:
+    bool drumRackStorage_ = false;
     std::unordered_map<std::int64_t, const rows::Device*> byDevice_;
     std::unordered_map<std::int64_t, const rows::DeviceChain*> byChain_;
     std::unordered_map<std::int64_t, std::vector<const rows::DeviceChain*>> trackChains_, rackChains_;

@@ -45,7 +45,7 @@ std::optional<std::size_t> GraphPlan::indexOf(std::int64_t trackId) const {
     return std::nullopt;
 }
 
-DeviceLayout::DeviceLayout(const rows::Model& model) {
+DeviceLayout::DeviceLayout(const rows::Model& model) : drumRackStorage_(model.drumRackStorage) {
     for (const auto& device : model.devices) {
         byDevice_.emplace(device.id, &device);
         devices_[device.chainId].push_back(&device);
@@ -89,7 +89,8 @@ std::optional<std::int64_t> DeviceLayout::trackOf(std::int64_t id) const noexcep
 const rows::Device* DeviceLayout::unsupportedRack(std::int64_t id) const noexcept {
     const auto* row = device(id);
     for (std::size_t depth = 0; row && depth < byDevice_.size(); ++depth) {
-        if (row->isRack && row->rackKind && *row->rackKind != "audio_effect" && *row->rackKind != "instrument")
+        if (row->isRack && row->rackKind && *row->rackKind != "audio_effect" && *row->rackKind != "instrument" &&
+            !(drumRackStorage_ && *row->rackKind == "drum"))
             return row;
         const auto chain = byChain_.find(row->chainId);
         if (chain == byChain_.end() || !chain->second->parentDeviceId) break;

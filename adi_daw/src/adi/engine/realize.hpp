@@ -87,6 +87,9 @@ struct RackBranch {
     Node* gate = nullptr;
     std::vector<Node*> devices;
     Node* strip = nullptr;
+    std::int64_t chain = 0;
+    bool drumReturn = false;
+    std::span<const rows::DrumSend> sends{};
 };
 
 /// `devicesFor` supplies a rack's sum as a serial stage. Its placement expands
@@ -176,6 +179,10 @@ struct RealizeOptions {
 
     /// Unset means no send can be made, and each is named.
     SendFn sendFor;
+
+    /// Controlled SendNode for a Drum Return -> Song Return route, by
+    /// rack_chain_sends.id. Unset falls back to a static gain node.
+    SendFn drumSendFor;
 
     /// What a send passes through after its own node, by its routing row:
     /// a channel half of its own when it enters a summing group (ADR-0174),
@@ -309,6 +316,8 @@ public:
             Send,   ///< from a tap into a send's node, named by its routing row
             Branch, ///< rack router into one stable branch gate
             Join,   ///< a rack branch returning to its sum
+            DrumSend, ///< from a drum strip into a send gain
+            DrumReturn, ///< from the send gain to a rack or song return
         };
         std::int64_t track = 0;
         Leg leg = Leg::Next;

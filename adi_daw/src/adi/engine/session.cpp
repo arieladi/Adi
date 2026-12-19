@@ -309,7 +309,7 @@ struct Session::RackNodes {
     struct Branch {
         std::shared_ptr<RackActivity> activity = std::make_shared<RackActivity>();
         RackGate gate{*activity};
-        StripNode strip{EventFlow::Stop, activity.get()};
+        StripNode strip{EventFlow::Stop, activity.get(), &gate.choke};
     };
     // Instrument chains receive the note stream, without a hybrid track's clip audio.
     struct NotesOnly final : Node {
@@ -726,7 +726,8 @@ Node* Session::deviceStage(const rows::Device& row, const DeviceLayout& layout) 
         rackIds_.emplace(&rack->instrumentSum, row.id);
     }
     // Each graph generation keeps its own immutable choice of audio boundary.
-    if (row.rackKind) return *row.rackKind == "instrument" ? &rack->instrumentSum : &rack->sum;
+    if (row.rackKind)
+        return *row.rackKind == "instrument" || *row.rackKind == "drum" ? &rack->instrumentSum : &rack->sum;
     for (const auto* branch : layout.rackChains(row.id)) {
         for (const auto* child : layout.devices(branch->id)) {
             const auto* stage = deviceStage(*child, layout);
@@ -753,6 +754,11 @@ std::optional<RackPlacement> Session::rackPlacement(const Node& stage, const Dev
         auto& branch = result.branches.emplace_back();
         branch.gate = &nodes.gate;
         branch.strip = &nodes.strip;
+        if (row->rackKind == "drum" && chain->drum) {
+            branch.chain = chain->id;
+            branch.drumReturn = chain->drum->isReturn;
+            branch.sends = chain->drumSends;
+        }
         for (const auto* device : layout.devices(chain->id)) {
             if (auto* node = deviceStage(*device, layout)) branch.devices.push_back(node);
             if (!device->isRack) {
@@ -794,8 +800,8 @@ std::vector<RackControl> Session::rackControls(const rows::Model& model) {
         const auto* stage = deviceStage(row, layout);
         if (!stage) continue;
         auto& rack = *racks_.at(row.id);
-        const auto kind = stage->eventFlow() == EventFlow::Consume ? rack::RackKind::Instrument
-                                                                   : rack::RackKind::AudioEffect;
+        const auto kind = row.rackKind == "drum" ? rack::RackKind::Drum
+            : stage->eventFlow() == EventFlow::Consume ? rack::RackKind::Instrument : rack::RackKind::AudioEffect;
         int selector = 0;
         for (const auto& param : model.pluginParams) {
             if (param.deviceId == row.id && param.paramId == "chain_selector" && std::isfinite(param.normalized)) {
@@ -804,17 +810,36 @@ std::vector<RackControl> Session::rackControls(const rows::Model& model) {
             }
         }
         const auto chains = layout.rackChains(row.id);
-        const bool solo = std::ranges::any_of(chains, [](const auto* chain) { return chain->soloed; });
+        const auto isReturn = [kind](const auto* chain) {
+            return kind == rack::RackKind::Drum && chain->drum && chain->drum->isReturn;
+        };
+        const bool solo = std::ranges::any_of(chains, [&](const auto* chain) { return !isReturn(chain) && chain->soloed; });
+        const bool soloReturn = std::ranges::any_of(chains, [&](const auto* chain) { return isReturn(chain) && chain->soloed; });
         for (const auto* chain : chains) {
             auto& branch = rack.branches[chain->id];
             RackGateSettings settings{chain->zones, kind, rack::FadeLaw::Gain, selector, row.enabled};
+            if (kind == rack::RackKind::Drum) {
+                // A drum branch listens to its Receive key, never the zone editor.
+                settings.zones = {};
+                settings.drum = chain->drum;
+                settings.enabled = row.enabled && chain->drum.has_value();
+                if (settings.enabled && chain->drum->choke) {
+                    for (const auto* other : chains) {
+                        if (!other->drum || !other->drum->receive || other->drum->choke != chain->drum->choke ||
+                            other->drum->receive == chain->drum->receive) continue;
+                        const auto key = *other->drum->receive;
+                        if (key >= 0 && key < 128) settings.chokeKeys[static_cast<std::size_t>(key)] = true;
+                    }
+                }
+            }
             StripControlImage image;
-            image.audible = row.enabled && !chain->muted && (!solo || chain->soloed);
+            const bool groupSolo = isReturn(chain) ? soloReturn : solo;
+            image.audible = settings.enabled && !chain->muted && (!groupSolo || chain->soloed);
             image.config.volumeDb = chain->volumeDb;
             image.config.pan = chain->pan;
             // A hard selector edge lets a delay or reverb decay. A fade edge
             // attenuates that chain's output all the way to silence.
-            const auto& zone = chain->zones.selector;
+            const auto& zone = settings.zones.selector;
             if (const auto gain = rack::zoneWeight(zone, selector, settings.law)) {
                 if (*gain > 0.0) image.config.volumeDb += 20.0 * std::log10(*gain);
                 else image.audible = false;
@@ -1386,6 +1411,7 @@ void Session::attach(std::shared_ptr<const TimingView> timing) {
         return tapFor(trackId, tap == Tap::PostFader ? Tap::PostFx : tap);
     };
     rs.sendFor = [this](std::int64_t routingId) -> Node* { return strips_.sendFor(routingId); };
+    rs.drumSendFor = [this](std::int64_t sendId) -> Node* { return strips_.drumSendFor(sendId); };
     rs.sendTailFor = [this](std::int64_t routingId) { return summing_.sendTailFor(routingId); };
     // A return's send into itself ends in its loop's writer, and the loop's
     // reader feeds the return a block later (Live's feedback loop).

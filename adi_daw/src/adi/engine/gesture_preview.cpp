@@ -693,6 +693,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         };
         options.tapFor=[owner, layout](std::int64_t id,Tap tap){return owner->tapFor(id,tap==Tap::PostFader?Tap::PostFx:tap,layout->devices);};
         options.sendFor=[owner](std::int64_t id)->Node*{return owner->strips_.sendFor(id);};
+        options.drumSendFor=[owner](std::int64_t id)->Node*{return owner->strips_.drumSendFor(id);};
         options.sendTailFor=[owner](std::int64_t id){return owner->summing_.sendTailFor(id);};
         options.feedbackFor=[owner](std::int64_t id){auto* loop=owner->strips_.loopFor(id);return loop?FeedbackNodes{&loop->writer(),&loop->reader()}:FeedbackNodes{};};
         options.trackInputMonitorFor=[timing](std::int64_t id){return timing->inputMonitorSource(id, false);};
@@ -730,7 +731,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         out->rebuild.trackInputMonitorFor=options.trackInputMonitorFor;
         out->rebuild.rackFor=options.rackFor;
         out->rebuild.keyTapFor=options.keyTapFor;out->rebuild.keyDeviceFor=options.keyDeviceFor;
-        out->rebuild.tapFor=options.tapFor;out->rebuild.sendFor=options.sendFor;out->rebuild.sendTailFor=options.sendTailFor;
+        out->rebuild.tapFor=options.tapFor;out->rebuild.sendFor=options.sendFor;out->rebuild.drumSendFor=options.drumSendFor;out->rebuild.sendTailFor=options.sendTailFor;
         out->rebuild.feedbackFor=options.feedbackFor;out->rebuild.eventSourceFor=options.eventSourceFor;
         out->rebuild.fixedLatencyFor=options.fixedLatencyFor;
         out->rebuild.monitors=options.monitors;out->rebuild.transportState=timing;

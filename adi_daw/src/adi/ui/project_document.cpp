@@ -7,6 +7,7 @@
 #include "adi/controller_data.hpp"
 #include "adi/applied_batches.hpp"
 #include "adi/builtin_catalog.hpp"
+#include "adi/drum_pad.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
@@ -3038,7 +3039,7 @@ bool ProjectDocument::insertBuiltin(const std::string &uid, std::int64_t track, 
     if (track != 0)
         return finishInsert(prepareBuiltinInsert(*store_, uid, track, before, retainedDeviceId(), {}, exclusiveArm),
                             identity);
-    const auto *info = findBrowserDevice(uid);
+    const auto *info = uid == kDrumRackUid ? &kDrumRackInfo : findBrowserDevice(uid);
     const bool midi = info && (info->instrument || info->category == "MIDI Effects");
     return finishInsert(prepareDeviceDrop(*store_, midi, defaults,
         [&](std::int64_t id, std::span<const OpRequest> newTrack) {
@@ -3922,7 +3923,128 @@ std::vector<Payload> loadStates(const PreparedSampleAssignment &prepared) {
             out.push_back(r.payload);
     return out;
 }
+// Keep the destination chain as the single pad facing the Drum Rack. Move the
+// devices themselves so a layer keeps its instrument, effects and live state.
+void layerDrumPads(Store &store, std::int64_t track, std::int64_t rack, int from, int to,
+                   std::int64_t retained, std::vector<OpRequest> &requests, OpTransactionInputs &inputs) {
+    const auto snapshot = engine::SnapshotBuilder::fromStore(store, {}, false);
+    const auto *owner = snapshot->findTrack(track);
+    if (!owner) throw std::runtime_error("The drum track disappeared.");
+    std::vector<const engine::RackChainNode *> layers;
+    const engine::RackChainNode *source = nullptr, *destination = nullptr;
+    for (const auto &node : owner->rackChains) {
+        if (node.rack!=rack || !node.drum || node.drum->isReturn) continue;
+        if (node.drum->receive==from) {
+            if (!source && node.hasDevices) source = &node;
+        } else if (node.drum->receive==to) {
+            if (!destination) destination = &node;
+        } else continue;
+        layers.push_back(&node);
+    }
+    if (!source) throw std::runtime_error("The dragged pad is empty.");
+    auto &db = store.db();
+    RowIds ids(db);
+    ids.reserve("devices",retained);
+    const auto nested = ids.next("devices");
+    const auto append = [&](const char *type, Payload payload) {
+        requests.push_back(track_edits_detail::op(type, std::move(payload), "Layer Drum Pads"));
+    };
+    if (!destination) {
+        destination = source;
+        Payload mapping{{"id",source->id},{"receive",to}};
+        if (source->drum->play) mapping["play"] = *source->drum->play;
+        if (source->drum->choke) mapping["choke"] = *source->drum->choke;
+        append("chain.setDrum",std::move(mapping));
+    }
+    append("device.insert",{{"id",nested},{"chain",destination->id},{"ord",0},
+                            {"name","Instrument Rack"},{"rack",true},{"rackKind","instrument"}});
+    std::int64_t order = 0;
+    for (const auto *node : layers) {
+        const auto id = node->id;
+        inputs.rowGuards.push_back({"device_chains", {{"id",id}}, adi::detail::captureRow(db,"device_chains","id",id)});
+        inputs.rowGuards.push_back({"rack_drum_chains", {{"chain_id",id}},
+                                    adi::detail::captureRow(db,"rack_drum_chains","chain_id",id)});
+        if (node->mixAvailable)
+            inputs.rowGuards.push_back({"rack_chain_mix", {{"chain_id",id}},
+                                        adi::detail::captureRow(db,"rack_chain_mix","chain_id",id)});
+        const Payload selector{{"chain_id",id}};
+        inputs.rowSetGuards.push_back({"devices",selector,adi::detail::captureGuardRows(store,"devices",selector)});
+        const auto branch = ids.next("device_chains");
+        append("chain.create",{{"id",branch},{"device",nested},{"ord",order++},{"name",node->name},
+                               {"muted",node->muted},{"soloed",node->soloed}});
+        if (node->volumeDb!=0.) append("chain.setVolume",{{"id",branch},{"db",node->volumeDb}});
+        if (node->pan!=0.) append("chain.setPan",{{"id",branch},{"pan",node->pan}});
+        for (const auto &device : adi::detail::deviceChainOrder(db,id))
+            append("device.move",{{"id",device.id},{"chain",branch},{"ord",device.ord}});
+        if (node!=destination) {
+            append("chain.delete",{{"id",id}});
+            continue;
+        }
+        // Apply the individual mix once, inside the Instrument Rack.
+        if (node->muted) append("chain.setMute",{{"id",id},{"muted",false}});
+        if (node->soloed) append("chain.setSolo",{{"id",id},{"soloed",false}});
+        if (node->volumeDb!=0.) append("chain.setVolume",{{"id",id},{"db",0.}});
+        if (node->pan!=0.) append("chain.setPan",{{"id",id},{"pan",0.}});
+    }
+}
 } // namespace
+bool ProjectDocument::swapDrumPads(std::int64_t track, std::int64_t rack, int from, int to, bool layer) {
+    if (refuseDuringExport()) return false;
+    try {
+        if (from < 0 || from > 127 || to < 0 || to > 127 || from == to)
+            throw std::runtime_error("Choose two different drum pads.");
+        const auto source = appliedSource(*store_);
+        std::vector<OpRequest> requests;
+        OpTransactionInputs inputs;
+        CommitOptions options;
+        {
+            auto &db = store_->db();
+            SQLite::Transaction read(db, SQLite::TransactionBehavior::DEFERRED);
+            options.expectHead.emplace(OpJournal(*store_).headSeq());
+            requireEditableDeviceTrack(db, track);
+            const auto owner = adi::detail::captureRow(db, "devices", "id", rack);
+            if (!owner || owner->at("is_rack") != 1 || owner->at("rack_kind") != "drum" ||
+                adi::detail::deviceChainOwner(db, adi::detail::signedInteger(owner->at("chain_id"))) != track)
+                throw std::runtime_error("The selected Drum Rack changed.");
+            inputs.rowGuards.push_back({"devices", {{"id",rack}}, owner});
+            if (layer) {
+                layerDrumPads(*store_,track,rack,from,to,retainedDeviceId(),requests,inputs);
+            } else {
+                SQLite::Statement rows(db, "SELECT m.chain_id,m.receive_note,m.play_note,m.choke_group "
+                                            "FROM rack_drum_chains m JOIN device_chains c ON c.id=m.chain_id "
+                                            "WHERE c.parent_device_id=? AND m.receive_note IN (?,?) AND m.is_return=0 "
+                                            "ORDER BY c.ord,c.id");
+                rows.bind(1, rack);
+                rows.bind(2, from);
+                rows.bind(3, to);
+                bool hasSource = false;
+                while (rows.executeStep()) {
+                    const auto id = rows.getColumn(0).getInt64();
+                    const bool picked = rows.getColumn(1).getInt() == from;
+                    hasSource = hasSource || picked;
+                    Payload mapping{{"id", id}, {"receive", picked ? to : from}};
+                    if (!rows.getColumn(2).isNull()) mapping["play"] = rows.getColumn(2).getInt();
+                    if (!rows.getColumn(3).isNull()) mapping["choke"] = rows.getColumn(3).getInt();
+                    requests.push_back(track_edits_detail::op("chain.setDrum", std::move(mapping), "Swap Drum Pads"));
+                    inputs.rowGuards.push_back({"rack_drum_chains", {{"chain_id",id}},
+                        adi::detail::captureRow(db, "rack_drum_chains", "chain_id", id)});
+                }
+                if (!hasSource) throw std::runtime_error("The dragged pad is empty.");
+            }
+        }
+        const auto result = ops_.commitPrepared(requests, [&](Store &store, Actor) {
+            return OpJournal(store).commitCaptured(requests, source, options, inputs);
+        });
+        error_ = result.error;
+        if (!result.ok || !synchronise()) return false;
+        feed_.publish(session_, realisedGeneration_);
+        return true;
+    } catch (const std::exception &e) {
+        error_ = e.what();
+        return false;
+    }
+}
+
 bool ProjectDocument::saveSampleDropDefault(const DevicePanelData &target, bool drumRack) {
     auto values = captureDevicePreset(target);
     if (!values) return false;
@@ -3944,6 +4066,20 @@ bool ProjectDocument::saveSampleDropDefault(const DevicePanelData &target, bool 
     }
 }
 
+bool ProjectDocument::insertDrumDevice(const DrumTarget& target, const rows::PluginRef& ref) {
+    if (refuseDuringExport()) return false;
+    PluginInsertOptions options;
+    if (ref.format!="internal" && pluginRouteDefault)
+        options.expressionRoute = pluginRouteDefault(ref.format, ref.uid);
+    return finishInsert(prepareDrumDevice(*store_, target, ref, retainedDeviceId(), options),
+                        {ref.format, ref.uid, ref.shellId});
+}
+bool ProjectDocument::loadDrumSamples(std::int64_t track, std::int64_t rack, int key,
+                                      std::span<const std::filesystem::path> files, std::int64_t nowUtc, bool layer) {
+    if (refuseDuringExport()) return false;
+    return finishSampleInstrument(prepareDrumSamples(*store_, track, rack, key, files, engineRate_, nowUtc,
+                                                     &audio::defaultDecodeCache(), retainedDeviceId(), layer));
+}
 bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesystem::path &file,
                                            std::int64_t nowUtc) {
     std::optional<preset::Preset> drop;
@@ -3970,6 +4106,13 @@ bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesy
             op.payload = {{"dev", prepared.deviceId}, {"param", id}, {"norm", value}};
             prepared.requests.push_back(std::move(op));
         }
+    }
+    return finishSampleInstrument(std::move(prepared));
+}
+bool ProjectDocument::finishSampleInstrument(PreparedSampleAssignment prepared) {
+    if (!prepared.ok) {
+        error_ = prepared.error.empty() ? "The sample instrument could not be loaded." : prepared.error;
+        return false;
     }
     const auto result = ops_.commitPrepared(std::move(prepared), [](Store &store, PreparedSampleAssignment &sample, Actor actor) {
         return commitSampleAssignment(store, sample, actor);
@@ -4470,10 +4613,8 @@ bool ProjectDocument::deviceTargetCurrent(std::int64_t id, const engine::DeviceR
     if (!synchronise()) return false;
     if (pending) feed_.publish(session_, realisedGeneration_);
     const auto publication = feed_.current();
-    const auto shown = std::find_if(publication->begin(), publication->end(), [&](const auto &d) {
-        return d.id == id && d.instance == stamp;
-    });
-    if (shown == publication->end()) return false;
+    const auto *shown = publishedDevice(*publication, id, stamp);
+    if (!shown) return false;
     if (expected.claimIdentity().expired()) return shown->runtime.claimIdentity().expired();
     const auto current = session_.deviceRuntimeToken(id);
     return expected.sameInstance(current) && session_.resolveDevice(expected);
@@ -4484,9 +4625,8 @@ bool ProjectDocument::parameterGestureExpected(std::int64_t id, const std::strin
     if (refuseDuringExport()) return false;
     const bool current = deviceTargetCurrent(id, expected, stamp);
     const auto publication = feed_.current();
-    const bool available = std::any_of(publication->begin(), publication->end(), [&](const auto &d) {
-        return d.id == id && d.instance == stamp && d.available;
-    });
+    const auto *shown = publishedDevice(*publication, id, stamp);
+    const bool available = shown && shown->available;
     if (!current || !available || !session_.resolveDevice(expected)) {
         const auto held = surfaceGestures_.find({id, param});
         if (held != surfaceGestures_.end() && held->second.instance == stamp) {
@@ -4642,9 +4782,8 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
         return cancelled;
     }
     const auto published = feed_.current();
-    const bool available = std::any_of(published->begin(), published->end(), [&](const auto &device) {
-        return device.id == id && device.instance == stamp && device.available;
-    });
+    const auto *shown = publishedDevice(*published, id, stamp);
+    const bool available = shown && shown->available;
     if (!available || !deviceTargetCurrent(id, expected, stamp) || !session_.resolveDevice(expected)) {
         (void)cancel();
         error_ = "That device changed while it was being edited. Start a new edit.";

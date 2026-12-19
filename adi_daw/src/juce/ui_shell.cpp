@@ -2,6 +2,7 @@
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
+#include "adi/drum_pad.hpp"
 #include "adi/mix_functions.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/engine/midi_input_route.hpp"
@@ -2213,6 +2214,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
                                  state_.gridFixedQuarters};
     clipView.applyState(state_);
     reader_.emplace(view_.current());
+    browser.setDrumRackAvailable(submitter_.store().db().tableExists("rack_drum_chains"));
     setSize(1200, 720);
     refreshHistoryControls();
     frame();
@@ -2314,7 +2316,7 @@ AdiRootComponent::RackMenu AdiRootComponent::rackMenu(std::int64_t device) const
     return menu;
 }
 bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
-    const auto *info = findBrowserDevice(uid);
+    const auto *info = uid == kDrumRackUid ? &kDrumRackInfo : findBrowserDevice(uid);
     const std::string name = info != nullptr ? std::string(info->name) : std::string("the device");
     if (!loadBuiltin)
         return fail("Devices load in the application.");

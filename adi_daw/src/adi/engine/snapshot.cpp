@@ -580,6 +580,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     if (db.execAndGet("SELECT EXISTS(SELECT 1 FROM devices WHERE is_rack=1)").getInt() != 0) {
         // Follow ownership down and inferred instruments up. UNION also bounds a malformed cycle.
         const bool mix = db.tableExists("rack_chain_mix");
+        const bool drums = db.tableExists("rack_drum_chains");
         SQLite::Statement chains(db,
             "WITH RECURSIVE owners(id,track) AS ("
             " SELECT id,track_id FROM device_chains WHERE track_id IS NOT NULL UNION "
@@ -595,16 +596,28 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             "SELECT o.track,d.id,c.id,CASE WHEN p.track_id IS NULL THEN p.id ELSE 0 END,c.name,c.muted,c.soloed,"
             " i.id IS NOT NULL AND a.id IS NOT NULL," +
             std::string(mix ? "coalesce(m.volume_db,0),coalesce(m.pan,0)" : "0,0") +
+            std::string(drums ? ",r.receive_note,r.play_note,r.choke_group,r.is_return,"
+                                "EXISTS(SELECT 1 FROM devices x WHERE x.chain_id=c.id)" : "") +
             " FROM owners o JOIN device_chains c ON c.id=o.id JOIN devices d ON d.id=c.parent_device_id "
             " JOIN device_chains p ON p.id=d.chain_id LEFT JOIN instruments i ON i.id=d.id "
             " LEFT JOIN parallel a ON a.id=d.id " +
             std::string(mix ? "LEFT JOIN rack_chain_mix m ON m.chain_id=c.id " : "") +
+            std::string(drums ? "LEFT JOIN rack_drum_chains r ON r.chain_id=c.id AND d.rack_kind='drum' " : "") +
             "ORDER BY p.ord,p.id,d.ord,d.id,c.ord,c.id");
         while (chains.executeStep()) {
-            rackChains[chains.getColumn(0).getInt64()].push_back({
+            auto& list = rackChains[chains.getColumn(0).getInt64()];
+            list.push_back({
                 chains.getColumn(1).getInt64(), chains.getColumn(2).getInt64(), chains.getColumn(3).getInt64(),
                 chains.getColumn(4).getString(), chains.getColumn(5).getInt()!=0, chains.getColumn(6).getInt()!=0,
                 mix, chains.getColumn(7).getInt()!=0, chains.getColumn(8).getDouble(), chains.getColumn(9).getDouble()});
+            if (drums && !chains.getColumn(13).isNull()) {
+                auto& mapping = list.back().drum.emplace();
+                if (!chains.getColumn(10).isNull()) mapping.receive = chains.getColumn(10).getInt64();
+                if (!chains.getColumn(11).isNull()) mapping.play = chains.getColumn(11).getInt64();
+                if (!chains.getColumn(12).isNull()) mapping.choke = chains.getColumn(12).getInt64();
+                mapping.isReturn = chains.getColumn(13).getInt()!=0;
+                list.back().hasDevices = chains.getColumn(14).getInt()!=0;
+            }
         }
     }
 
