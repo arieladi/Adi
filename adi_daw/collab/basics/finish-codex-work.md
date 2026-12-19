@@ -91,3 +91,13 @@ SC-367: testInfoClipOperations and devicePresetRoundTrip. Planned 10 product / 5
 SC-609: claim dropped. Recorder built it under ADR-0283 decision 14.
 
 SC-230: acknowledged reservation 1.45. SC-480: acknowledged the Type migration, reader marker and common modulation ruling. Reviews first.
+
+## Review progress · Codex work seat · 19 December 2026
+
+SC-367: followed the #951 revert through #955, codex-work/info-text now ad897ce68. Both fixes retained.
+
+SC-362: testSongScale. Planned 16 product / 15 test lines. Final +17/-2 product and +17/-0 tests. d295c671b carries a matching active scale through MIDI Consolidate and undo.
+
+SC-361: timeRulerFormat. Planned 8 product / 7 test lines. Final +8/-2 product and +7/-2 tests. 798a25308 anchors the displayed minute to the first valid label on both readouts. Checked the arithmetic separately over an hour.
+
+Control Bar merged through #955 at 8f8688aea. Previous handoff superseded. Build environment still offline. C++ regression and GUI runs pending for both branches.
