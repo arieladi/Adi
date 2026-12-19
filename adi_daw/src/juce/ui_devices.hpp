@@ -6,6 +6,7 @@
 #include "adi/mix/limiter/ReductionMailbox.h"
 #include "adi/mix_functions.hpp"
 #include "adi/ui/parameter_feed.hpp"
+#include "adi/store_rows.hpp"
 #include "ui_arrangement.hpp"
 #include "ui_controls.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -536,6 +537,7 @@ class DeviceChainStrip final : public juce::Component,
     std::function<bool(const std::string &, Payload)> submit;
     // The application names and saves a preset for this exact loaded device.
     std::function<void(const DevicePanelData &)> savePreset;
+    std::function<void(const DevicePanelData &, const rows::DeviceChain &)> saveChainPreset;
     std::function<void(const DevicePanelData &)> saveDefaultPreset;
     // A slot is present when the Browser should offer samples for this device slot.
     std::function<void(const DevicePanelData &, std::optional<std::int32_t> slot)> hotSwap;

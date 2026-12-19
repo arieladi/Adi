@@ -581,6 +581,8 @@ const std::vector<MigrationStep>& migrationSteps() {
                 {"track_inputs", "track_inputs_source", "track_outputs"}});
         if constexpr (kUserVersion >= kRecordQuantizeSchemaUserVersion)
             released.push_back({kRecordQuantizeSchemaUserVersion % 1000, {"track_record_quantize_triplets"}});
+        if constexpr (kUserVersion >= kChainColorSchemaUserVersion)
+            released.push_back({kChainColorSchemaUserVersion % 1000, {"device_chain_colors"}});
         return released;
     }();
     return steps;

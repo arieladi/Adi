@@ -147,6 +147,9 @@ class ColourChooser final : public juce::PopupMenu::CustomComponent {
     int hover_ = -1;
 };
 } // namespace
+void addPalette(juce::PopupMenu &menu, std::int64_t current, std::function<void(int)> pick) {
+    menu.addCustomItem(1, std::make_unique<ColourChooser>(std::move(pick), current));
+}
 void paintPlaybackProblemMark(juce::Graphics &g, juce::Rectangle<float> bounds) {
     g.setColour(look::error);
     g.fillRect(bounds);

@@ -34,7 +34,7 @@ const std::set<std::string> materialTables{
     "tempo_map","time_signature_map","tuning_systems","tuning_degrees","key_map","key_map_tunings","key_map_degrees",
     "lanes","clips","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_fade_shapes","clip_volume_envelopes","audio_clips","warp_markers",
     "event_streams","note_expression","automation_lanes","automation_data","automation_segment_ranges",
-    "media_files","routing","plugin_refs","device_chains","devices","plugin_params","plugin_state",
+    "media_files","routing","plugin_refs","device_chains","device_chain_colors","devices","plugin_params","plugin_state",
     "device_panels","device_panel_params","device_expression_routes","markers","marker_details","remarks",
     "frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps","extensions","state_blobs",
     "auto_fade_settings"};
@@ -125,7 +125,7 @@ Tables topology(Tables value, const std::set<std::int64_t>& trackDelayTargets = 
         {"mixer_pan_settings",{"track_id","mode"}},
         {"group_summing",{"track_id","enabled","flavor"}},
         {"routing",{"id","src_kind","src_id","dst_kind","dst_id","kind","ord","pre_fader","enabled","origin","channel_map"}}};
-    const std::set<std::string> whole{"plugin_refs","device_chains","devices","plugin_params","plugin_state",
+    const std::set<std::string> whole{"plugin_refs","device_chains","device_chain_colors","devices","plugin_params","plugin_state",
         "device_expression_routes","track_inputs","track_outputs","track_recording_options","track_record_quantize_triplets","frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps"};
     for(auto it=value.begin();it!=value.end();) {
         const auto fields=retained.find(it->first);

@@ -37,6 +37,7 @@ Main is at 1.24. PLAN PD-10's register of pending minors is this table. Minors l
 | 1.35 | assigned by the lead | SC-217: the relative clip envelopes on an audio clip (Gain, Transpose, Sample Offset) as plan row AU-06 and ADR-0230 d4 rule them, breakpoints in the clip's beat time; the case of Warp switched off waits for a reading of Live | none yet | reserved 18 December |
 | 1.36 | assigned by the lead | SC-228 and SC-240 together: the groove pool (plan row MI-05) | none yet | reserved 18 December |
 | 1.37 | — | the next minor, by reservation here | — | free |
+| 1.42 | Codex Pro DAW builder | SC-308: a rack chain’s colour, one optional palette index in `device_chain_colors` keyed to `device_chains` | none | reserved by the lead 18 December |
 
 **Changed on 29 November (ADR-0272 d8).** By the director's word Session View takes the next step and does not wait for racks: its minor became 1.24, the rack macro tables moved to 1.25 and the modulation routes to 1.26. Nothing was on main under any of the three numbers, so nothing is burned. The next note moved two of the three again.
 

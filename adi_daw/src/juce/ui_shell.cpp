@@ -2184,6 +2184,17 @@ bool AdiRootComponent::loadDeviceWithStatus(std::string factoryName, const std::
     say(std::move(message));
     return true;
 }
+AdiRootComponent::RackMenu AdiRootComponent::rackMenu(std::int64_t device) const {
+    RackMenu menu;
+    if (!trackRenderDocument_) return menu;
+    for (const auto &row : trackRenderDocument_->session().model().deviceChains)
+        if (row.parentDeviceId == device) menu.chains.push_back(row);
+    if (!menu.chains.empty()) {
+        auto &store = trackRenderDocument_->store();
+        menu.colors = !store.readOnly() && store.db().tableExists("device_chain_colors");
+    }
+    return menu;
+}
 bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
     const auto *info = findBrowserDevice(uid);
     const std::string name = info != nullptr ? std::string(info->name) : std::string("the device");

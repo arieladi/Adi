@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-#include "adi/builtin_catalog.hpp"
+#include "adi/rack_presets.hpp"
+#include <limits>
 #include "adi/engine/mpe_output.hpp"
 #include "adi/mix_functions.hpp"
 #include "adi/op_transaction_resources.hpp"
@@ -342,6 +343,72 @@ static rows::PluginRef builtinReference(const BuiltinInfo &info) {
     return ref;
 }
 
+using PresetReferences = std::map<std::tuple<std::string, std::string, std::optional<std::int64_t>>, std::int64_t>;
+static std::vector<std::int64_t> appendPresetDevices(SQLite::Database &db, RowIds &ids, PresetReferences &references,
+        std::vector<OpRequest> &requests, std::int64_t chain, std::span<const detail::TrackDeviceSpec> devices,
+        std::string_view kind) {
+    using detail::ChainDevice;
+    using detail::DeviceRole;
+    using detail::deviceRole;
+    using detail::deviceInsertPosition;
+    const auto append = [&](const char *type, Payload payload, const char *target, std::int64_t id) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        request.targetKind = target;
+        request.targetId = id;
+        requests.push_back(std::move(request));
+    };
+    std::vector<std::int64_t> added;
+    std::vector<ChainDevice> order;
+    bool instrument = false;
+    for (const auto &device : devices) {
+        std::string_view rackKind;
+        auto ref = device.ref;
+        if (ref.format == "internal") {
+            const auto *info = findBrowserDevice(ref.uid);
+            if (!info || !info->available || ref.shellId)
+                throw std::runtime_error("A built-in device in the preset is unavailable.");
+            rackKind = info->rackKind;
+            ref = builtinReference(*info);
+        } else if ((ref.format != "clap" && ref.format != "vst3") || ref.uid.empty() || ref.name.empty()) {
+            throw std::runtime_error("Invalid plug-in in the preset.");
+        }
+        auto &reference = references[{ref.format, ref.uid, ref.shellId}];
+        if (rackKind.empty() && !reference) {
+            SQLite::Statement existing(db, "SELECT id FROM plugin_refs WHERE format=? AND uid=? AND shell_id IS ?");
+            existing.bind(1, ref.format);
+            existing.bind(2, ref.uid);
+            if (ref.shellId) existing.bind(3, *ref.shellId); else existing.bind(3);
+            if (existing.executeStep()) reference = existing.getColumn(0).getInt64();
+            else {
+                reference = ids.next("plugin_refs");
+                append("pluginRef.register", {{"id", reference}, {"row", registrationRow(db, reference, ref)}},
+                       "plugin", reference);
+            }
+        }
+        const auto role = deviceRole(ref.subtype);
+        if ((kind == "audio_effect" && role != DeviceRole::AudioEffect) ||
+            (kind == "midi_effect" && role != DeviceRole::MidiEffect) ||
+            (role == DeviceRole::Instrument && instrument) ||
+            deviceInsertPosition(order, role, order.size()) != order.size())
+            throw std::runtime_error("Invalid device order in the preset.");
+        if (role == DeviceRole::Instrument) instrument = true;
+        const auto id = ids.next("devices");
+        const auto index = static_cast<std::int64_t>(order.size());
+        Payload insert{{"id", id}, {"chain", chain}, {"ord", index}, {"name", device.name},
+                       {"enabled", device.enabled}, {"rack", !rackKind.empty()}};
+        if (rackKind.empty()) insert["ref"] = reference;
+        else insert["rackKind"] = std::string(rackKind);
+        if (!device.route.empty()) insert["route"] = device.route;
+        if (!device.presetName.empty()) insert["preset"] = device.presetName;
+        append("device.insert", std::move(insert), "device", id);
+        order.push_back({id, index, role, !rackKind.empty()});
+        added.push_back(id);
+    }
+    return added;
+}
+
 std::vector<std::int64_t> detail::appendDefaultChain(Store &store, std::vector<OpRequest> &requests,
         std::span<const TrackDeviceSpec> devices, std::int64_t retainedDeviceId) {
     if (devices.empty()) return {};
@@ -362,46 +429,103 @@ std::vector<std::int64_t> detail::appendDefaultChain(Store &store, std::vector<O
         requests.push_back(std::move(request));
     };
     append("chain.create", {{"id", chain}, {"track", track}, {"ord", 0}, {"name", "Devices"}}, "chain", chain);
-    std::vector<std::int64_t> added;
-    std::vector<ChainDevice> order;
-    std::map<std::tuple<std::string, std::string, std::optional<std::int64_t>>, std::int64_t> references;
-    bool instrument = false;
-    for (const auto &device : devices) {
-        auto ref = device.ref;
-        if (ref.format == "internal") {
-            const auto *info = findBuiltin(ref.uid);
-            if (!info || !info->available || ref.shellId)
-                throw std::runtime_error("A built-in device in the track default is unavailable.");
-            ref = builtinReference(*info);
-        } else if ((ref.format != "clap" && ref.format != "vst3") || ref.uid.empty() || ref.name.empty()) {
-            throw std::runtime_error("Invalid plug-in in the track default.");
+    PresetReferences references;
+    return appendPresetDevices(db, ids, references, requests, chain, devices, midi ? "instrument" : "audio_effect");
+}
+
+preset::RackLoad preset::prepareChain(Store &store, Preset &preset, std::int64_t track,
+                                      std::optional<std::int64_t> selected, std::int64_t retainedDeviceId,
+                                      const ResolvePlugin &resolve) {
+    auto &db = store.db();
+    if (store.readOnly()) throw std::runtime_error("The project is read-only.");
+    const auto *root = findBrowserDevice(preset.device.uid);
+    if (!root || root->rackKind.empty() || preset.device.format != "internal" || preset.device.shellId ||
+        preset.chains.size() != 1)
+        throw std::runtime_error("Choose a single rack chain preset.");
+    (void)editableTrackKind(db, track, "loaded");
+    RackLoad result;
+    auto &prepared = result.insert;
+    std::int64_t first = 0;
+    if (selected) {
+        SQLite::Statement existing(db, "SELECT chain_id FROM devices WHERE id=? AND is_rack=1 AND rack_kind=?");
+        existing.bind(1, *selected);
+        existing.bind(2, std::string(root->rackKind));
+        if (existing.executeStep()) {
+            prepared.chainId = existing.getColumn(0).getInt64();
+            if (detail::deviceChainOwner(db, prepared.chainId) != track)
+                throw std::runtime_error("The selected rack changed tracks.");
+            prepared.sourceFile = identity(db);
+            prepared.options.expectHead.emplace(OpJournal(store).headSeq());
+            prepared.deviceId = *selected;
+            SQLite::Statement tail(db, "SELECT max(ord) FROM device_chains WHERE parent_device_id=?");
+            tail.bind(1, *selected);
+            if (tail.executeStep() && !tail.getColumn(0).isNull()) {
+                const auto last = tail.getColumn(0).getInt64();
+                if (last == std::numeric_limits<std::int64_t>::max()) throw std::runtime_error("No room for a chain.");
+                first = last + 1;
+            }
+            prepared.ok = true;
         }
-        auto &reference = references[{ref.format, ref.uid, ref.shellId}];
-        if (!reference) {
-            SQLite::Statement existing(db, "SELECT id FROM plugin_refs WHERE format=? AND uid=? AND shell_id IS ?");
-            existing.bind(1, ref.format);
-            existing.bind(2, ref.uid);
-            if (ref.shellId) existing.bind(3, *ref.shellId); else existing.bind(3);
-            if (existing.executeStep()) reference = existing.getColumn(0).getInt64();
-            else {
-                reference = ids.next("plugin_refs");
-                append("pluginRef.register", {{"id", reference}, {"row", registrationRow(db, reference, ref)}},
-                       "plugin", reference);
+    }
+    if (!prepared.ok) {
+        prepared = prepareBuiltinInsert(store, root->uid, track, selected, retainedDeviceId);
+        if (!prepared.ok) throw std::runtime_error(prepared.error);
+    }
+    RowIds ids(db);
+    ids.reserve("devices", retainedDeviceId);
+    ids.reserve("devices", prepared.deviceId);
+    ids.reserve("device_chains", prepared.chainId);
+    PresetReferences references;
+    const auto append = [&](const auto &self, Preset &rack, std::int64_t parent, std::int64_t ordinal, unsigned depth) -> void {
+        const auto *info = findBrowserDevice(rack.device.uid);
+        if (depth > 32 || !info || info->rackKind.empty() || rack.device.format != "internal" || rack.device.shellId)
+            throw std::runtime_error("Invalid nested rack in chain preset.");
+        const bool midi = info->rackKind != "audio_effect";
+        for (auto &row : rack.chains) {
+            const auto chain = ids.next("device_chains");
+            OpRequest request;
+            request.opType = "chain.create";
+            request.targetKind = "chain";
+            request.targetId = chain;
+            request.payload = {{"id", chain}, {"device", parent}, {"ord", ordinal}, {"name", row.name},
+                               {"muted", row.muted}, {"soloed", row.soloed}};
+            if (ordinal < std::numeric_limits<std::int64_t>::max()) ++ordinal;
+            if (row.color && db.tableExists("device_chain_colors")) request.payload["color"] = *row.color;
+            if (row.keyZone) request.payload["keyZone"] = *row.keyZone;
+            if (row.velZone) request.payload["velZone"] = *row.velZone;
+            if (row.chainZone) request.payload["chainZone"] = *row.chainZone;
+            prepared.requests.push_back(std::move(request));
+            std::vector<detail::TrackDeviceSpec> specs;
+            for (const auto &item : row.devices) {
+                const auto &key = item.preset.device;
+                rows::PluginRef ref;
+                if (key.format == "internal") {
+                    ref.format = key.format;
+                    ref.uid = key.uid;
+                    ref.shellId = key.shellId;
+                } else {
+                    const auto installed = resolve ? resolve(key, midi) : std::nullopt;
+                    if (!installed || Identity{installed->format, installed->uid, installed->shellId} != key)
+                        throw std::runtime_error("A plug-in in the rack chain is unavailable: " + item.preset.deviceName);
+                    ref = *installed;
+                }
+                specs.push_back({std::move(ref), item.name, item.enabled, item.route, item.presetName});
+            }
+            const auto added = appendPresetDevices(db, ids, references, prepared.requests, chain, specs, info->rackKind);
+            for (std::size_t i = 0; i < added.size(); ++i) {
+                auto &item = row.devices[i];
+                const auto *builtin = item.preset.device.format == "internal" ? findBrowserDevice(item.preset.device.uid) : nullptr;
+                if (builtin && !builtin->rackKind.empty()) {
+                    self(self, item.preset, added[i], 0, depth + 1);
+                } else {
+                    item.preset.name = item.presetName;
+                    result.settings.emplace_back(added[i], std::move(item.preset));
+                }
             }
         }
-        const auto role = deviceRole(ref.subtype);
-        if ((!midi && role != DeviceRole::AudioEffect) || (role == DeviceRole::Instrument && instrument) ||
-            deviceInsertPosition(order, role, order.size()) != order.size())
-            throw std::runtime_error("Invalid device order in the track default.");
-        if (role == DeviceRole::Instrument) instrument = true;
-        const auto id = ids.next("devices");
-        const auto index = static_cast<std::int64_t>(order.size());
-        append("device.insert", {{"id", id}, {"chain", chain}, {"ord", index}, {"ref", reference},
-            {"name", device.name}, {"enabled", device.enabled}, {"rack", false}}, "device", id);
-        order.push_back({id, index, role, false});
-        added.push_back(id);
-    }
-    return added;
+    };
+    append(append, preset, prepared.deviceId, first, 0);
+    return result;
 }
 
 static PreparedBuiltinInsert prepareBuiltin(Store& store,std::string_view uid,std::int64_t track,std::optional<std::int64_t> before,

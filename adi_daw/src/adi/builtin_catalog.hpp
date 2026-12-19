@@ -97,6 +97,7 @@ struct TrackDeviceSpec {
     rows::PluginRef ref;
     std::string name;
     bool enabled;
+    std::string route{}, presetName{};
 };
 std::vector<std::int64_t> appendDefaultChain(Store &, std::vector<OpRequest> &,
                                               std::span<const TrackDeviceSpec>, std::int64_t retainedDeviceId);

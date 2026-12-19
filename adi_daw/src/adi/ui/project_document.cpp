@@ -19,6 +19,7 @@
 #include "adi/plugin_editor_save.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
+#include "adi/rack_presets.hpp"
 #include "adi/device_key_routes.hpp"
 #include "adi/recording_commands.hpp"
 #include "adi/render/background_budget.hpp"
@@ -2837,6 +2838,24 @@ bool ProjectDocument::saveDevicePreset(const DevicePanelData &target, const std:
     }
 }
 
+bool ProjectDocument::saveChainPreset(const DevicePanelData &rack, std::int64_t chain,
+                                      const std::filesystem::path &library, const std::string &name,
+                                      std::filesystem::path &saved) {
+    if (refuseDuringExport() || !settleParameters()) return false;
+    try {
+        if (!deviceTargetCurrent(rack.id, rack.runtime, rack.instance))
+            throw std::runtime_error("The rack changed. Open its menu again.");
+        auto values = preset::captureChain(*store_, session_.model(), rack.id, chain);
+        values.name = name;
+        saved = preset::write(library, values);
+        error_.clear();
+        return true;
+    } catch (const std::exception &e) {
+        error_ = e.what();
+        return false;
+    }
+}
+
 bool ProjectDocument::saveDefaultDevicePreset(const DevicePanelData &target, const std::filesystem::path &library) {
     auto values = captureDevicePreset(target, true);
     if (!values)
@@ -2858,6 +2877,11 @@ std::int64_t ProjectDocument::loadDevicePreset(preset::Preset presetValue, std::
     try {
         PreparedBuiltinInsert prepared;
         if (presetValue.device.format == "internal") {
+            if (const auto *info = findBrowserDevice(presetValue.device.uid); info && !info->rackKind.empty()) {
+                if (refuseDuringExport() || !settleParameters()) return 0;
+                auto rack = preset::prepareChain(*store_, presetValue, track, before, retainedDeviceId(), resolvePresetPlugin);
+                return finishDevicePreset(std::move(rack.insert), {}, PresetLoad::Chain, std::move(rack.settings));
+            }
             if (presetValue.device.shellId)
                 throw std::runtime_error("This built-in preset has a plug-in shell ID.");
             prepared = prepareBuiltinInsert(*store_, presetValue.device.uid, track, before, retainedDeviceId());
@@ -3093,7 +3117,8 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
 }
 
 std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared, preset::Preset presetValue,
-                                                 PresetLoad load) {
+                                                 PresetLoad load,
+                                                 std::vector<std::pair<std::int64_t, preset::Preset>> children) {
     try {
         if (!prepared.ok)
             throw std::runtime_error(prepared.error);
@@ -3101,6 +3126,7 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
         if (!inPlace && prepared.sourceFile != deviceCopyIdentity())
             throw std::runtime_error("The project changed while preparing the device preset.");
         const std::string label = load == PresetLoad::Default ? prepared.requests.front().label
+                                  : load == PresetLoad::Chain ? "Load Chain Preset"
                                   : inPlace ? "Hot-Swap Device Preset" : "Load Device Preset";
         if (prepared.newTrack)
             prepared.requests.front().selBefore = sessionState_.advisory();
@@ -3108,7 +3134,15 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
         const auto device = prepared.deviceId;
         const auto source = appliedSource(*store_);
         OpTransactionInputs inputs;
-        appendDevicePreset(prepared, presetValue, inPlace, inputs);
+        if (load == PresetLoad::Chain) {
+            for (auto &[id, values] : children) {
+                prepared.deviceId = id;
+                appendDevicePreset(prepared, values, false, inputs);
+            }
+            prepared.deviceId = device;
+        } else {
+            appendDevicePreset(prepared, presetValue, inPlace, inputs);
+        }
         for (auto &request : prepared.requests)
             request.label = label;
 

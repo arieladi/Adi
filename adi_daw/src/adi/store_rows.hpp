@@ -331,6 +331,7 @@ struct DeviceChain {
     std::string name;
     bool muted = false;
     bool soloed = false;
+    std::optional<std::int64_t> color;
 };
 
 /// `devices`: one row per device in a chain, in `ord` order. Read in

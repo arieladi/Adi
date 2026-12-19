@@ -33,6 +33,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -478,6 +479,59 @@ void testMoveAndScalars() {
     check(row.getColumn(2).getInt64() == 2048, "latency recorded");
 }
 
+void testRackChainColor() {
+    section("SC-308: a chain's optional palette colour follows its owning rack");
+    Scratch sc("chain-color");
+    auto s = project(sc / "p.adi");
+    if (!s || !seedChainAndDevice(*s)) {
+        check(false, "seed rack colour project");
+        return;
+    }
+    auto& db = s->db();
+    db.exec("UPDATE devices SET is_rack=1, rack_kind='audio_effect', plugin_ref_id=NULL WHERE id=9;"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(6,9,0,'High'),(7,9,1,'Low')");
+    const auto set = [&](Payload color) { return run(*s, "chain.setColor", {{"id",6},{"color",color}}); };
+    const auto head = OpJournal(*s).headSeq();
+    if (!db.tableExists("device_chain_colors")) {
+        check(!set(0) && OpJournal(*s).headSeq() == head && !db.tableExists("device_chain_colors"),
+              "SC-308: no schema change or edit in a song without the staged step");
+        std::ifstream ddl(ADI_CHAIN_COLOR_SCHEMA, std::ios::binary);
+        check(static_cast<bool>(ddl), "open the staged chain colour step");
+        if (!ddl) return;
+        db.exec(std::string{std::istreambuf_iterator<char>(ddl), std::istreambuf_iterator<char>()});
+    }
+    const auto color = [&] {
+        return db.execAndGet("SELECT coalesce((SELECT color FROM device_chain_colors WHERE chain_id=6),-1)").getInt();
+    };
+    const bool first = set(0);
+    check(first && color() == 0, "SC-308: palette entry zero is a colour, distinct from no colour");
+    if (!first) return;
+    History history(*s);
+    check(history.undo().ok && color() == -1 && history.redo().ok && color() == 0,
+          "SC-308: first colour edit undoes to absence and redoes to zero");
+    check(set(69) && set(nullptr) && color() == -1 && history.undo().ok && color() == 69,
+          "SC-308: clearing a colour undoes to the chosen swatch");
+    const auto stable = OpJournal(*s).headSeq();
+    check(!set(-1) && !set(70) && !set(1.5) && !run(*s, "chain.setColor", {{"id",5},{"color",1}}) &&
+              !run(*s, "chain.setColor", {{"id",99},{"color",1}}) && OpJournal(*s).headSeq() == stable &&
+              db.execAndGet("SELECT count(*) FROM device_chain_colors").getInt() == 1,
+          "SC-308: only rack chains accept valid palette indices");
+    check(run(*s, "chain.delete", {{"id",6}}) && color() == -1 && history.undo().ok && color() == 69,
+          "SC-308: deleting a chain and undoing restores its colour");
+    check(run(*s, "device.remove", {{"id",9}}) && color() == -1 && history.undo().ok && color() == 69,
+          "SC-308: deleting the enclosing rack and undoing restores its chain colour");
+    const auto intact = [&] {
+        return db.execAndGet("SELECT count(*) FROM device_chains WHERE id=8 AND muted=1 AND soloed=0 "
+                             "AND key_zone=X'003C0002' AND vel_zone IS NULL AND chain_zone=X'017F027E'").getInt() == 1;
+    };
+    const bool recalled = run(*s, "chain.create", {{"id",8},{"device",9},{"name","Recalled"},{"muted",true},
+                                                 {"keyZone",{0,60,0,2}},{"chainZone",{1,127,2,126}}});
+    check(recalled && intact() && run(*s, "chain.delete", {{"id",8}}) && history.undo().ok && intact(),
+          "SC-308: preset recall and Undo preserve chain zones and switches");
+    check(!run(*s, "chain.create", {{"id",10},{"device",9},{"keyZone",{0,60}}}),
+          "SC-308: refuse a partial zone");
+}
+
 void testChainPair() {
     section("chain.create / chain.delete, and the exactly-one-owner rule");
     Scratch sc("chain");
@@ -663,6 +717,7 @@ int main() {
     testMissingPluginSurvivesTheRoundTrip();
     testMoveAndScalars();
     testChainPair();
+    testRackChainColor();
     testTheExpressionRoute();
     testThePanel();
     testInsertRejectsVca();

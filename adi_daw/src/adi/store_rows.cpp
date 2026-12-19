@@ -569,8 +569,12 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
           });
 
     query(m, db, "device_chains",
-          "SELECT id, parent_device_id, track_id, ord, name, muted, soloed "
-          "FROM device_chains ORDER BY track_id, parent_device_id, ord, id",
+          db.tableExists("device_chain_colors")
+              ? "SELECT id, parent_device_id, track_id, ord, name, muted, soloed, color "
+                "FROM device_chains LEFT JOIN device_chain_colors ON chain_id=id "
+                "ORDER BY track_id, parent_device_id, ord, id"
+              : "SELECT id, parent_device_id, track_id, ord, name, muted, soloed, NULL "
+                "FROM device_chains ORDER BY track_id, parent_device_id, ord, id",
           [&](const SQLite::Statement& st) {
               DeviceChain c;
               c.id = st.getColumn(0).getInt64();
@@ -580,6 +584,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               c.name = st.getColumn(4).getString();
               c.muted = flag(st, 5);
               c.soloed = flag(st, 6);
+              c.color = optInt(st, 7);
               m.deviceChains.push_back(std::move(c));
           });
 

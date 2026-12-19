@@ -595,6 +595,11 @@ class AdiRootComponent final : public juce::Component,
     std::function<SubmitResult(std::vector<OpRequest>)> submitNewTrack;
     bool insertReturnTrack(std::int64_t group = 0);
     void attachTrackRendering(ProjectDocument &document) noexcept { trackRenderDocument_ = &document; }
+    struct RackMenu {
+        std::vector<rows::DeviceChain> chains;
+        bool colors = false;
+    };
+    RackMenu rackMenu(std::int64_t device) const;
     void addTrackRenderItems(juce::PopupMenu &, std::int64_t track);
     void mark(unsigned bits) noexcept { dirty_.mark(bits); }
     const SnapshotReader &reader() const noexcept { return *reader_; }

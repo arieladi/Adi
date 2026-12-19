@@ -3025,6 +3025,75 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     }
 }
 
+void rackChainPresets(const std::filesystem::path &dir) {
+    using ui::ProjectDocument;
+    const auto path = dir / "rack-source.adi";
+    const auto library = dir / "Chain Library";
+    std::string error;
+    auto source = ProjectDocument::open(path, true, {}, error);
+    if (!source) { check(false, "SC-308: open the source project"); return; }
+    source->store().db().exec(
+        "INSERT INTO device_chains(id,track_id) VALUES(70,4);"
+        "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(80,70,'FX',1,'audio_effect');"
+        "INSERT INTO device_chains(id,parent_device_id,name,vel_zone,soloed) VALUES(71,80,'Return',X'0C701040',1);"
+        "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(81,71,'Parallel',1,'audio_effect');"
+        "INSERT INTO device_chains(id,parent_device_id,name) VALUES(72,81,'Inner');"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(90,'clap','test.chain','Gain','effect');"
+        "INSERT INTO devices(id,chain_id,plugin_ref_id,ord,name,enabled) VALUES"
+        "(82,72,90,0,'Inside',0),(83,71,90,1,'After',1);"
+        "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(82,'gain',0.625);"
+        "INSERT INTO device_panels(device_id) VALUES(82);"
+        "INSERT INTO device_panel_params(device_id,ord,param_id) VALUES(82,0,'gain');"
+        "INSERT INTO device_expression_routes(device_id,route) VALUES(82,'plain');");
+    source.reset();
+    source = ProjectDocument::open(path, false, {}, error);
+    if (!source) { check(false, "SC-308: reopen a nested rack"); return; }
+    source->tick(0);
+    const auto feed = source->parameterFeed().current();
+    const auto rack = std::ranges::find(*feed, 80, &ui::DevicePanelData::id);
+    std::filesystem::path saved;
+    const auto head = OpJournal(source->store()).headSeq();
+    const bool wrote = rack != feed->end() && !source->saveChainPreset(*rack, 72, library, "Wrong", saved) &&
+                       source->saveChainPreset(*rack, 71, library, "Wet", saved);
+    check(wrote && preset::list(library).size() == 1 && OpJournal(source->store()).headSeq() == head,
+          "SC-308: only the rack's own chain can be saved, with no edit to the song");
+    if (!wrote) return;
+    source.reset();
+    auto target = ProjectDocument::open(dir / "rack-destination.adi", true, {}, error);
+    if (!target) { check(false, "SC-308: open the destination project"); return; }
+    auto &db = target->store().db();
+    const auto before = OpJournal(target->store()).headSeq();
+    const auto values = preset::read(saved);
+    check(!target->loadDevicePreset(values, 4, {}) && OpJournal(target->store()).headSeq() == before &&
+              db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
+          "SC-308: a missing nested plug-in refuses the whole load without creating an empty rack");
+    target->resolvePresetPlugin = [](const preset::Identity &identity, bool) -> std::optional<rows::PluginRef> {
+        if (identity.format != "clap" || identity.uid != "test.chain") return {};
+        rows::PluginRef ref;
+        ref.format = identity.format; ref.uid = identity.uid; ref.name = "Gain"; ref.subtype = "effect";
+        return ref;
+    };
+    const auto other = target->loadDevicePreset(values, 4, {});
+    const auto intact = [&] {
+        return db.execAndGet("SELECT count(*) FROM device_chains c JOIN devices r ON c.id=r.chain_id "
+            "JOIN device_chains inner_c ON inner_c.parent_device_id=r.id JOIN devices d ON d.chain_id=inner_c.id "
+            "JOIN plugin_params p ON p.device_id=d.id JOIN device_panel_params panel ON panel.device_id=d.id "
+            "JOIN device_expression_routes e ON e.device_id=d.id JOIN devices tail ON tail.chain_id=c.id "
+            "WHERE c.name='Return' AND c.soloed=1 AND c.vel_zone=X'0C701040' AND r.name='Parallel' AND r.is_rack=1 "
+            "AND d.name='Inside' AND d.enabled=0 AND p.normalized_value=0.625 AND panel.param_id='gain' "
+            "AND e.route='plain' AND tail.name='After' AND tail.ord>r.ord AND tail.plugin_ref_id=d.plugin_ref_id").getInt();
+    };
+    check(other && other != 80 && intact() == 1, "SC-308: another song recalls nested chains and their ordered devices");
+    if (!other) return;
+    check(target->ops().undo().ok && target->synchronise() && OpJournal(target->store()).headSeq() == before &&
+              db.execAndGet("SELECT count(*) FROM plugin_refs WHERE uid='test.chain'").getInt() == 0 &&
+              target->ops().redo().ok && target->synchronise() && intact() == 1,
+          "SC-308: the rack, chain, referenced devices and settings undo and redo in one step");
+    check(target->loadDevicePreset(values, 4, other) == other && intact() == 2 &&
+              target->ops().undo().ok && target->synchronise() && intact() == 1,
+          "SC-308: load into the selected matching rack as a second chain with fresh IDs");
+}
+
 void trackDefaults(const std::filesystem::path &dir) {
     constexpr auto utility = "org.adidaw.builtin.utility";
     if (const auto *info = findBuiltin(utility); !info || !info->available) return;
@@ -11317,6 +11386,7 @@ int main(int argc, char **argv) {
     builtinEqPairedGesture(temp.path());
     builtinEqNameOnReopen(temp.path());
     trackDefaults(temp.path());
+    rackChainPresets(temp.path());
     deviceDefaultPresets(temp.path());
     songFolderDevicePresets(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");

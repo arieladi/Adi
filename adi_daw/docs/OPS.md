@@ -1766,6 +1766,7 @@ UI/host producer wiring is introduced.
 | `chain.delete` | e | G | cap | P1 |
 | `chain.reorder` | e | G | sym | P1 |
 | `chain.rename` | e | N | sym | P1 |
+| `chain.setColor` | e | N | sym | P1 |
 | `chain.setZones` | e | S | sym | P2 |
 | `chain.setMute` | e | S | sym | P1 |
 | `chain.setSolo` | e | S | sym | P1 |
@@ -1774,6 +1775,20 @@ UI/host producer wiring is introduced.
 | `macro.map` | e | S | pair `macro.unmap` | P1 |
 | `macro.unmap` | e | S | cap | P1 |
 | `macro.setRange` | e | S | sym | P1 |
+
+SC-308 adds `chain.setColor` for a rack's child chain. Its `id` names the
+chain. `color` is a palette index from 0 through 69, or null to clear it.
+The inverse restores the previous swatch or absence. The optional row in
+`device_chain_colors` requires the staged 1.42 step. A song without the
+table still loads the chain and its sound.
+
+A named chain preset in the User Library belongs to its rack type. Recall
+appends a chain to a selected rack of that type or inserts a rack to hold
+it. One transaction creates the chain and its nested devices with fresh
+IDs. The optional `chain.create` fields `muted`, `soloed`, `color`, `keyZone`,
+`velZone` and `chainZone` also travel in the inverse of `chain.delete`.
+A zone is an array of four bytes in the order in DEV-02. A missing zone
+has full range.
 
 N7's `ParamOps::uiEvent` emits the existing `device.setParam` requests with
 the same first-touch opener and normalization as a plug-in's own edit capture.

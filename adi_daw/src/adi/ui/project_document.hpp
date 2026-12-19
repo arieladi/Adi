@@ -386,6 +386,8 @@ class ProjectDocument final : public engine::BlockProcessor {
                     const RecordingDefaults *defaults = nullptr, bool exclusiveArm = false);
     bool saveDevicePreset(const DevicePanelData &, const std::filesystem::path &library,
                           const std::string &name, std::filesystem::path &saved);
+    bool saveChainPreset(const DevicePanelData &rack, std::int64_t chain, const std::filesystem::path &library,
+                         const std::string &name, std::filesystem::path &saved);
     bool saveDefaultDevicePreset(const DevicePanelData &, const std::filesystem::path &library);
     bool saveSampleDropDefault(const DevicePanelData &, bool drumRack);
     bool saveTrackDefault(std::int64_t track);
@@ -531,11 +533,12 @@ class ProjectDocument final : public engine::BlockProcessor {
     void stopTrackRender();
     bool refuseDuringExport();
     std::vector<std::filesystem::path> defaultRoots() const;
-    enum class PresetLoad { Insert, InPlace, Default };
+    enum class PresetLoad { Insert, InPlace, Default, Chain };
     std::optional<preset::Preset> captureDevicePreset(const DevicePanelData &, bool asDefault = false);
     void appendDevicePreset(PreparedBuiltinInsert &, preset::Preset &, bool inPlace, OpTransactionInputs &);
     bool finishInsert(PreparedBuiltinInsert, const preset::Identity &);
-    std::int64_t finishDevicePreset(PreparedBuiltinInsert, preset::Preset, PresetLoad = PresetLoad::Insert);
+    std::int64_t finishDevicePreset(PreparedBuiltinInsert, preset::Preset, PresetLoad = PresetLoad::Insert,
+                                    std::vector<std::pair<std::int64_t, preset::Preset>> children = {});
     void publishDeviceEdit(std::optional<std::int64_t> newTrack);
     std::optional<HotSwapTargetInfo> hotSwapTargetAfterCapture(const DevicePanelData &);
     std::vector<DeviceMoveSource> deviceRange(std::span<const DevicePanelData>, bool mutation);

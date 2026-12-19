@@ -6961,6 +6961,78 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
         };
         check(loaded && count() == 1 && value(document->store(), "SELECT count(*) FROM plugin_refs") == refs,
               (std::string("SC-307: drag an empty ") + name + " onto a track without registering a plug-in").c_str());
+        if (loaded && listed.rackKind == "audio_effect") {
+            // The title menu exposes each chain even while the rack is folded.
+            const auto id = document->store().db().execAndGet("SELECT id FROM devices WHERE rack_kind='audio_effect'").getInt64();
+            check(document->deviceAction("chain.create", {{"id", 909}, {"device", id}, {"name", "Bright"}}),
+                  "SC-308: a named rack chain");
+            refresh();
+            const auto chainMenu = [&] {
+                for (const auto &panel : root.devices.panels) {
+                    if (panel->id != id) continue;
+                    auto menu = panel->commands();
+                    for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                        if (it.getItem().text == "Bright" && it.getItem().subMenu)
+                            return *it.getItem().subMenu;
+                }
+                return juce::PopupMenu{};
+            };
+            const auto library = dir / "Rack Library";
+            std::filesystem::path saved;
+            root.devices.saveChainPreset = [&](const DevicePanelData &target, const rows::DeviceChain &chain) {
+                if (target.id == id && chain.id == 909)
+                    (void)document->saveChainPreset(target, chain.id, library, "Bright chain", saved);
+            };
+            root.devices.submit = [&](const std::string &op, Payload payload) {
+                return document->deviceAction(op, std::move(payload));
+            };
+            const auto own = chainMenu();
+            bool hasSave = false, hasPalette = false;
+            for (juce::PopupMenu::MenuItemIterator it(own); it.next();) {
+                if (it.getItem().text.startsWith("Save Preset")) hasSave = it.getItem().isEnabled;
+                if (it.getItem().customComponent) hasPalette = true;
+            }
+            auto &db = document->store().db();
+            if (!db.tableExists("device_chain_colors")) {
+                check(hasSave && !hasPalette, "SC-308: chain presets work before the colour step is enabled");
+                std::ifstream staged(ADI_CHAIN_COLOR_SCHEMA);
+                check(static_cast<bool>(staged), "SC-308: read the staged chain colour step");
+                db.exec(std::string{std::istreambuf_iterator<char>(staged), std::istreambuf_iterator<char>()});
+            }
+            const auto colored = chainMenu();
+            for (juce::PopupMenu::MenuItemIterator it(colored); it.next();)
+                if (auto *chooser = it.getItem().customComponent.get()) {
+                    chooser->mouseUp(pressAt(*chooser, {7.f, 7.f}));
+                    break;
+                }
+            refresh();
+            const auto picked = [&] { return db.execAndGet(
+                "SELECT count(*) FROM device_chain_colors WHERE chain_id=909 AND color=0").getInt() == 1; };
+            check(picked(), "SC-308: the rack chain menu assigns the first palette colour");
+            const auto toSave = chainMenu();
+            for (juce::PopupMenu::MenuItemIterator it(toSave); it.next();)
+                if (it.getItem().text.startsWith("Save Preset") && it.getItem().action) it.getItem().action();
+            browser.setDevicePresets(preset::list(library));
+            const auto entry = std::ranges::find_if(browser.rows(), [&](const auto &row) {
+                return row.savedPreset && row.savedPreset->path == saved;
+            });
+            const bool listedPreset = entry != browser.rows().end();
+            browser.loadDevicePreset = [&](const std::filesystem::path &file) {
+                return document->loadDevicePreset(preset::read(file), track, id) == id;
+            };
+            const bool recalled = listedPreset && browser.load(static_cast<int>(entry - browser.rows().begin()));
+            refresh();
+            check(recalled && db.execAndGet("SELECT count(*) FROM device_chain_colors WHERE color=0").getInt() == 2,
+                  "SC-308: save a coloured chain and recall it from the Browser under Audio Effect Rack");
+            if (recalled) check(root.command(AppCommands::Undo) && picked(), "SC-308: Undo only the recalled chain");
+            browser.setDevicePresets({});
+            browser.loadDevicePreset = {};
+            root.devices.submit = {};
+            root.devices.saveChainPreset = {};
+            if (picked()) check(root.command(AppCommands::Undo) && !picked(), "SC-308: Undo only the chain colour");
+            check(root.command(AppCommands::Undo), "SC-308: remove the menu fixture chain");
+            refresh();
+        }
         if (loaded) {
             check(root.command(AppCommands::Undo) && count() == 0 && root.command(AppCommands::Redo) && count() == 1 &&
                       root.command(AppCommands::Undo) && count() == 0, "SC-307: rack insertion is one reversible edit");
