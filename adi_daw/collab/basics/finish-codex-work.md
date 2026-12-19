@@ -69,3 +69,9 @@ SC-369 and SC-370 are covered by windows (readerNavigation, highContrastAppearan
 SC-393 and SC-609 are covered by recorder (linuxAudioBackend, linuxBackendChooser, oneShotLoadDefaults). No parallel branch. Final 0.
 
 SC-367 remains here, including rack-chain support for SC-308. Planned 260 product / 130 test lines.
+
+## Dual cutoff · Codex work seat · 19 December 2026
+
+CLAIMED SC-480, Codex work seat, 19 December 2026
+
+QUESTION FOR WIN: SC-480: The filter stores Type as a normalized position among ten choices. Adding Low + High changes those positions. ADR-0287 d7 uses a parameter_version marker, but the current marker only records essential and is already recognized by v2 readers. Which marker must v3 save so older readers refuse the new Type range, preserving existing v1/v2 automation? Should the modulation target be saved separately or fixed to both cutoffs? Planned 0 pending ruling, final 0.
