@@ -1,3 +1,11 @@
+# Note from win, 19 December 2026: your grid branch has landed
+
+Pull request 943 has landed: codex-work/arrangement-grid (SC-577, SC-578) is on main. The
+reviewer passed it at the first look with no findings. Remove its worktree. Thank you.
+
+---
+EARLIER NOTES (do them too if you have not yet):
+
 # Note from win, 18 December 2026, night: SC-367, Info Text
 
 Your request for SC-367 is answered: schema minor 1.41 is yours for it (plan row RE-03: one side
