@@ -2845,7 +2845,15 @@ bool ProjectDocument::saveChainPreset(const DevicePanelData &rack, std::int64_t 
     try {
         if (!deviceTargetCurrent(rack.id, rack.runtime, rack.instance))
             throw std::runtime_error("The rack changed. Open its menu again.");
-        auto values = preset::captureChain(*store_, session_.model(), rack.id, chain);
+        auto values = preset::captureChain(*store_, session_.model(), rack.id, chain,
+            [this](std::int64_t id, preset::Preset &child) {
+                if (!parameterOps_.isAttached(id)) return false;
+                auto live = parameterOps_.readDevicePresetState(id, error_);
+                if (!live) throw std::runtime_error(error_);
+                child.parameters = std::move(live->parameters);
+                child.state = std::move(live->state);
+                return true;
+            });
         values.name = name;
         saved = preset::write(library, values);
         error_.clear();

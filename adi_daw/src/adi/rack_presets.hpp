@@ -5,9 +5,11 @@
 #include <functional>
 
 namespace adi::preset {
-// SC-308. A rack's children can be dormant. Read their committed settings
-// directly and keep the resources in the User Library, outside the song.
-Preset captureChain(const Store &, const rows::Model &, std::int64_t rack, std::int64_t chain);
+// SC-308. Attached children supply their current parameters and state. A
+// false return means dormant, not a failed live capture (which must throw).
+using ReadChild = std::function<bool(std::int64_t, Preset &)>;
+Preset captureChain(const Store &, const rows::Model &, std::int64_t rack, std::int64_t chain,
+                    const ReadChild &readChild = {});
 using ResolvePlugin = std::function<std::optional<rows::PluginRef>(const Identity &, bool midi)>;
 struct RackLoad {
     PreparedBuiltinInsert insert;

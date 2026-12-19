@@ -6,6 +6,7 @@
 #include "adi/digest.hpp"
 #include "adi/blob.hpp"
 #include "adi/builtin_catalog.hpp"
+#include "adi/rack_presets.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/engine/clip_details.hpp"
@@ -3025,6 +3026,49 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     }
 }
 
+void chainUtilityChannels(const std::filesystem::path &dir) {
+    constexpr auto uid = "org.adidaw.builtin.utility";
+    if (const auto *info = findBuiltin(uid); !info || !info->available) return;
+    const auto file = dir / "rack-utility.adi";
+    const auto library = dir / "Utility Chains";
+    std::string error;
+    auto source = ui::ProjectDocument::open(file, true, device::withBuiltinDevices(), error);
+    if (!source) { check(false, "SC-308: open a rack with Utility"); return; }
+    source->store().db().exec(
+        "INSERT INTO device_chains(id,track_id) VALUES(70,4);"
+        "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(80,70,'FX',1,'audio_effect');"
+        "INSERT INTO device_chains(id,parent_device_id,name) VALUES(71,80,'Modes');"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype,version) VALUES"
+        "(90,'internal','org.adidaw.builtin.utility','Utility','effect','2');"
+        "INSERT INTO devices(id,chain_id,plugin_ref_id,ord,name) VALUES"
+        "(81,71,90,0,'Left'),(82,71,90,1,'Stereo'),(83,71,90,2,'Right'),(84,71,90,3,'Swap');"
+        "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES"
+        "(81,'3',0),(82,'3',1./3),(83,'3',2./3),(84,'3',1);");
+    source.reset();
+    source = ui::ProjectDocument::open(file, false, device::withBuiltinDevices(), error);
+    if (!source) { check(false, "SC-308: reopen Utility modes"); return; }
+    source->tick(0);
+    const auto panels = source->parameterFeed().current();
+    const auto rack = std::ranges::find(*panels, 80, &ui::DevicePanelData::id);
+    std::filesystem::path saved;
+    const bool wrote = rack!=panels->end() && source->saveChainPreset(*rack,71,library,"Modes",saved);
+    check(wrote, ("SC-308: save the four Utility modes. " + source->error()).c_str());
+    if (!wrote) return;
+    const auto values = preset::read(saved);
+    auto target = ui::ProjectDocument::open(dir / "utility-recall.adi", true, device::withBuiltinDevices(), error);
+    if (!target) { check(false, "SC-308: open the preset destination"); return; }
+    const auto loaded = target->loadDevicePreset(values, 4, {});
+    check(loaded!=0, ("SC-308: load Utility chain. " + target->error()).c_str());
+    if (!loaded) return;
+    SQLite::Statement modes(target->store().db(),
+        "SELECT p.normalized_value FROM devices d JOIN plugin_params p ON d.id=p.device_id "
+        "JOIN device_chains c ON c.id=d.chain_id WHERE c.parent_device_id=? AND p.param_id='3' ORDER BY d.ord,d.id");
+    modes.bind(1, loaded);
+    for (int mode = 0; mode < 4; ++mode)
+        check(modes.executeStep() && std::abs(modes.getColumn(0).getDouble()-static_cast<double>(mode)/3.) < 1.e-6,
+              ("SC-308: Utility v2 preserves Channel mode " + std::to_string(mode)).c_str());
+}
+
 void rackChainPresets(const std::filesystem::path &dir) {
     using ui::ProjectDocument;
     const auto path = dir / "rack-source.adi";
@@ -3053,6 +3097,23 @@ void rackChainPresets(const std::filesystem::path &dir) {
     const auto rack = std::ranges::find(*feed, 80, &ui::DevicePanelData::id);
     std::filesystem::path saved;
     const auto head = OpJournal(source->store()).headSeq();
+    // This build may leave all children dormant. Exercise a live child inside
+    // the nested rack and a dormant sibling in the very same capture.
+    SilentStateKnobs live;
+    live.patch = 93;
+    const auto snapshot = preset::captureChain(source->store(), source->session().model(), 80, 71,
+        [&](std::int64_t id, preset::Preset &child) {
+            if (id!=82) return false;
+            const auto patch = live.saveState("chunk");
+            child.state["chunk"] = {static_cast<std::byte>(patch.at(0))};
+            child.parameters["gain"] = .875;
+            return true;
+        });
+    const auto &inside = snapshot.chains.at(0).devices.at(0).preset.chains.at(0).devices.at(0).preset;
+    check(inside.state.contains("chunk") && inside.state.at("chunk")==std::vector{std::byte{93}} &&
+              inside.parameters.at("gain")==.875 && inside.panel && inside.panel->at(0)=="gain" &&
+              snapshot.chains.at(0).devices.at(1).preset.state.empty(),
+          "SC-308: a live child supplies its current patch and controls without changing its sibling or panel");
     const bool wrote = rack != feed->end() && !source->saveChainPreset(*rack, 72, library, "Wrong", saved) &&
                        source->saveChainPreset(*rack, 71, library, "Wet", saved);
     check(wrote && preset::list(library).size() == 1 && OpJournal(source->store()).headSeq() == head,
@@ -10066,6 +10127,14 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--rack-defaults-only") {
+        test::TempDirectory dir("ui_document", "rack-defaults");
+        chainUtilityChannels(dir.path());
+        rackChainPresets(dir.path());
+        trackDefaults(dir.path());
+        std::printf("%d checks, %d failures (rack defaults)\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--refused-block-only") {
         test::TempDirectory dir("ui_document", "refused-block");
         refusedDeviceBlockKeepsTakeTime(dir.path());
@@ -11387,6 +11456,7 @@ int main(int argc, char **argv) {
     builtinEqNameOnReopen(temp.path());
     trackDefaults(temp.path());
     rackChainPresets(temp.path());
+    chainUtilityChannels(temp.path());
     deviceDefaultPresets(temp.path());
     songFolderDevicePresets(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");

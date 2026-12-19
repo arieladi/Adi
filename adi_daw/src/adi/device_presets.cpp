@@ -339,7 +339,8 @@ fs::path defaultPath(const fs::path &library, const std::string &key) {
 }
 } // namespace
 
-Preset captureChain(const Store &store, const rows::Model &model, std::int64_t rack, std::int64_t chain) {
+Preset captureChain(const Store &store, const rows::Model &model, std::int64_t rack, std::int64_t chain,
+                    const ReadChild &readChild) {
     const auto capture = [&](const auto &self, const rows::Device &device, unsigned depth) -> Preset {
         if (depth > 32) throw std::runtime_error("Too many nested racks to save a preset.");
         Preset result;
@@ -348,14 +349,25 @@ Preset captureChain(const Store &store, const rows::Model &model, std::int64_t r
             if (ref == model.pluginRefs.end()) throw std::runtime_error("A chain device has no plug-in reference.");
             result.device = {ref->format, ref->uid, ref->shellId};
             result.deviceName = ref->name;
-            for (const auto &param : model.pluginParams)
-                if (param.deviceId == device.id) result.parameters.emplace(param.paramId, param.normalized);
-            for (const auto &stream : model.pluginState) {
-                if (stream.deviceId != device.id) continue;
-                auto bytes = store.getStateBlob(stream.hash);
-                if (!bytes || stateDigest(*bytes) != stream.hash)
-                    throw std::runtime_error("A chain device's state is missing or damaged.");
-                result.state.emplace(stream.role, std::move(*bytes));
+            if (!readChild || !readChild(device.id, result)) {
+                for (const auto &param : model.pluginParams)
+                    if (param.deviceId == device.id) result.parameters.emplace(param.paramId, param.normalized);
+                for (const auto &stream : model.pluginState) {
+                    if (stream.deviceId != device.id) continue;
+                    auto bytes = store.getStateBlob(stream.hash);
+                    if (!bytes || stateDigest(*bytes) != stream.hash)
+                        throw std::runtime_error("A chain device's state is missing or damaged.");
+                    result.state.emplace(stream.role, std::move(*bytes));
+                }
+                // A parameter-only Utility otherwise looks like v1 to the
+                // Channel migrator. Preserve an existing state byte for byte.
+                if (ref->format == "internal" && ref->uid == "org.adidaw.builtin.utility" &&
+                    !ref->version.empty() && ref->version != "1" && !result.state.contains("state")) {
+                    const auto data = Json::to_cbor(Json{{"uid", ref->uid}, {"version", 1},
+                                                         {"parameterVersion", 2}, {"params", Json::object()}});
+                    const auto bytes = std::as_bytes(std::span(data));
+                    result.state["state"].assign(bytes.begin(), bytes.end());
+                }
             }
             for (const auto &panel : model.devicePanels)
                 if (panel.deviceId == device.id) result.panel = panel.params;
