@@ -77,6 +77,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     void mouseMove(const juce::MouseEvent &) override;
+    void mouseExit(const juce::MouseEvent &) override;
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     bool isInterestedInFileDrag(const juce::StringArray &) override;
     void filesDropped(const juce::StringArray &, int, int) override;
@@ -96,6 +97,11 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
         bool samples = false; // the Samples label
         std::string place;    // a Place's volume id, matched by identity: two folders may share a name
         bool missing = false; // SC-142: a Place whose folder could not be read, drawn dim
+        int section = -1; // SC-141: index of an editable heading, including the heading itself
+        juce::String factoryName;
+        std::string userLabel;
+        std::set<std::string> members{};
+        bool hidden = false;
         bool scanning = false;
     };
     const std::vector<Entry> &sidebar() const noexcept { return sidebar_; }
@@ -177,6 +183,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     // SC-142: asks for the folder a Place that has gone now lives in; the app replaces its path.
     std::function<void(const std::filesystem::path &)> locateFolder;
     std::function<void()> requestLibraryRescan;
+    std::function<void(const LibraryFile &, std::string, bool)> editFileTag;
     // The app's file-manager action and the popup can be captured without a native peer.
     std::function<void(const std::filesystem::path &)> revealInFileManager;
     std::function<void(juce::PopupMenu, juce::Point<int>)> onContextMenu;
@@ -386,6 +393,26 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::vector<std::unique_ptr<SidebarItem>> labels_;
     void layoutLabels();
     void announceLabel();
+    struct TagView;
+    std::shared_ptr<TagView> tags_;
+    void initialiseTags();
+    void updateTags();
+    void filterRows();
+    int filterHeight(int width, int height);
+    bool hasTagFilters() const;
+    static std::string memberKey(const Row &);
+    int insertUserLabel(std::string key, juce::String title, std::set<std::string> members);
+    void addUserLabel();
+    void removeUserLabel(const std::string &key);
+    int editingSection_ = -1, hoverHeading_ = -1, renaming_ = -1;
+    juce::TextEditor labelEditor_;
+    bool collapsed(int index) const noexcept;
+    int visibleBefore(int index) const noexcept;
+    int sidebarRowAt(juce::Point<int>) const noexcept;
+    void saveLabel(int index);
+    void beginLabelRename(int index);
+    void endLabelRename(bool accept);
+    void editSection(int index);
     int selected_ = -1;
     settings::AppSettings *labelSettings_ = nullptr;
     std::string pendingLabel_;

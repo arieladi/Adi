@@ -215,6 +215,16 @@ enum class EventFlow : std::uint8_t {
     Stop,
 };
 
+struct LatencyReport {
+    std::int32_t samples = 0;
+    bool known = true;
+};
+
+struct PathLatency {
+    std::int64_t samples = 0;
+    bool known = true;
+};
+
 /// Addressed events generated FOR a node, once per block (ADR-0165): the
 /// automation of a plug-in's parameters. Bound to a graph slot by the owner,
 /// called on the audio thread before forwarding and splitting, so each
@@ -382,6 +392,7 @@ public:
     /// copy. CLAP's `latency.get` is main-thread only, and a node may be a
     /// plugin.
     [[nodiscard]] virtual std::int32_t latencySamples() const noexcept { return 0; }
+    [[nodiscard]] virtual LatencyReport latencyReport() const noexcept { return {latencySamples(), true}; }
 
     /// One end of a feedback loop (ADR-0203 d3): the writer a return's send
     /// into itself ends in, a sink, or the reader that plays it back into the
@@ -1036,7 +1047,7 @@ public:
     /// the graph, because ADR-0042's decision 5 says a device change must not
     /// disturb the project and the project is where nodes come from.
     NodeId addNode(Node& node, std::optional<std::int32_t> fixedLatency = std::nullopt,
-                   std::optional<std::int64_t> track = {});
+                   std::optional<std::int64_t> track = {}, bool rackOff = false);
     using ProcessingClock = std::uint64_t (*)() noexcept;
     // One physical callback may render several slices. Only the driver publishes, after workers finish.
     void beginTrackTiming(std::uint64_t block, ProcessingClock = nullptr) noexcept;
@@ -1162,6 +1173,12 @@ public:
     void addHardwareOutput(NodeId, int packed, bool mono, const AudioIo&) const noexcept;
     /// Cached arrival + node latency, at the same output point. No device call.
     [[nodiscard]] std::optional<std::int64_t> outputLatencyOf(NodeId) const noexcept;
+    /// Difference between two output points in one applied PDC generation.
+    /// An incomplete retap publication gives no reading for this query.
+    /// When supplied, `last` bounds the range of nodes whose declarations
+    /// must be known, starting at `from` and including `last`.
+    [[nodiscard]] std::optional<PathLatency> pathLatencyBetween(NodeId from, NodeId to,
+                                                                NodeId last = kInvalidNode) const noexcept;
 
     // --- what happened -----------------------------------------------------
 
@@ -1373,14 +1390,15 @@ private:
         std::size_t timingTrack = 0, timingDevice = 0;
         std::uint64_t processingNs = 0;
         std::optional<std::int32_t> fixedLatency;
-        [[nodiscard]] std::int32_t latency() const noexcept {
-            if (fixedLatency) return *fixedLatency;
-            return node ? node->latencySamples() : 0;
+        [[nodiscard]] LatencyReport latencyReport() const noexcept {
+            if (fixedLatency) return {*fixedLatency, true};
+            return node ? node->latencyReport() : LatencyReport{};
         }
         PluginOutput* pluginOutputs = nullptr;
         EventSourceBinding eventSource;
         bool explicitEventSource = false;
         std::uint64_t preparationRevision = 0;
+        bool rackOff = false;
         bool hasBypass = false;
         bool bypassForBlock = false;
         EventFlow eventFlowForBlock = EventFlow::Through;
@@ -1540,8 +1558,10 @@ private:
     std::vector<std::atomic<std::int32_t>> slotLatency_;
     /// Each slot's applied arrival, likewise.
     std::vector<std::atomic<std::int32_t>> slotArrival_;
+    std::vector<std::atomic<bool>> slotLatencyKnown_;
+    std::atomic<std::uint64_t> appliedLatencySequence_{0};
     // One owner writer publishes atomic scalar cells under an even/odd sequence.
-    // Layout: node latencies, arrivals, every main/side/dry target, graph latency.
+    // Layout: node latencies, arrivals, every main/side/dry target, declaration flags, graph latency.
     std::vector<std::atomic<std::int32_t>> pdcPending_;
     std::vector<std::int32_t> pdcOwner_,pdcCandidate_,pdcScratch_,pdcActiveLatency_,pdcActiveArrival_;
     std::vector<DelayLine*> pdcLines_;
@@ -1607,7 +1627,11 @@ private:
 /// ADR-0043's suspension propagates up a group tree with nothing written for
 /// groups specifically.
 class SumNode final : public Node {
+    EventFlow eventFlow_ = EventFlow::Through;
 public:
+    SumNode() = default;
+    explicit SumNode(EventFlow flow) noexcept : eventFlow_(flow) {}
+    [[nodiscard]] EventFlow eventFlow() const noexcept override { return eventFlow_; }
     void process(const NodeIo& io) noexcept override;
     [[nodiscard]] bool canProcessOnWorker() const noexcept override { return true; }
     [[nodiscard]] bool processesDouble() const noexcept override { return true; }

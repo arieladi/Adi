@@ -87,6 +87,7 @@ class Store;
 
 namespace adi::audio { class ProgressiveDecoder; }
 namespace adi::engine {
+struct RackControl;
 
 class AudioInputRecorder;
 class LaunchAudioClip;
@@ -209,7 +210,7 @@ public:
     struct Stats {
         std::int64_t loaded = 0;         ///< instances the loader produced
         std::int64_t placeholders = 0;   ///< rows kept as `MissingDevice`
-        std::int64_t skipped = 0;        ///< racks and their nested chains (ADR-0060)
+        std::int64_t skipped = 0;        ///< invalid owners and unsupported rack subtrees (ADR-0253)
         std::int64_t retired = 0;        ///< rows that left the project after `load`
         std::int64_t statesLoaded = 0;   ///< `loadState` calls that succeeded
         std::int64_t paramsApplied = 0;  ///< `setParam` calls made from `plugin_params`
@@ -672,8 +673,12 @@ public:
 
     /// A track's chain as the rows order it: every chain on the track by
     /// `ord`, every device in it by `ord`, skipping what was not resolved.
-    /// This is what `RealizeOptions::devicesFor` answers with.
+    /// The directly placed plug-in leaves, for flat callers.
     [[nodiscard]] std::vector<device::DeviceNode*> chainFor(std::int64_t trackId);
+
+    /// Owner thread. A view may retain the counter after this graph retires.
+    [[nodiscard]] const StripMeter* rackMeter(std::int64_t rack, std::int64_t chain) const;
+    [[nodiscard]] std::shared_ptr<const RackActivity> rackActivity(std::int64_t rack, std::int64_t chain) const;
     /// Every node of a track's chain as the graph is given it: the buss half,
     /// the devices with the input gain after the instrument, the strip, the
     /// channel half (ADR-0122, ADR-0163, ADR-0174).
@@ -712,11 +717,18 @@ private:
     [[nodiscard]] const std::vector<rows::TimeSignature>& playbackSignatures(const rows::Model&) const noexcept;
     // Every node a track's events reach, which is MIDI's controller route identity.
     [[nodiscard]] DeviceChainFn eventPathFor(const rows::Model&, const TimingView&);
-    [[nodiscard]] std::vector<Node*> graphTrackChain(std::int64_t, const TimingView&);
+    [[nodiscard]] std::vector<Node*> graphTrackChain(std::int64_t, const TimingView&, const DeviceLayout&);
     [[nodiscard]] const device::DeviceInstance* resolvedAutomationDevice(
         std::int64_t id, const rows::Model&, bool requireAudioEffect = false) const noexcept;
     [[nodiscard]] std::shared_ptr<DeviceAutomationBinding> bindResolvedDeviceAutomation(
         std::shared_ptr<const AutomationProgram>, const std::set<std::int64_t>& suspended, const rows::Model&);
+    [[nodiscard]] std::vector<Node*> trackChain(std::int64_t, const DeviceLayout&);
+    [[nodiscard]] Node* tapFor(std::int64_t, Tap, const DeviceLayout&);
+    [[nodiscard]] Node* deviceStage(const rows::Device&, const DeviceLayout&);
+    [[nodiscard]] std::optional<RackPlacement> rackPlacement(const Node&, const DeviceLayout&);
+    [[nodiscard]] std::vector<const rows::Device*> trackDevices(std::int64_t, const DeviceLayout&) const;
+    [[nodiscard]] std::pair<std::vector<Node*>, bool> trackEventPath(std::int64_t, const DeviceLayout&, bool hardware = false);
+    [[nodiscard]] std::vector<RackControl> rackControls(const rows::Model&);
     bool parkedDevice(const rows::Device &) const;
     void resolveNewRows(const Store& store);
     void resolveOne(const Store& store, const rows::Device& row,
@@ -726,7 +738,6 @@ private:
     void syncInstrumentAwake(std::int64_t track) noexcept;
     void syncRoute(Entry& e, device::DeviceInstance& inst);
     [[nodiscard]] const rows::PluginRef* refFor(const rows::Device& row) const noexcept;
-    [[nodiscard]] const rows::DeviceChain* chainOf(std::int64_t chainId) const noexcept;
     [[nodiscard]] std::unique_ptr<device::DeviceInstance> makePlaceholder(
         const Store& store, const rows::Device& row, const rows::PluginRef* ref);
     void restoreState(const Store& store, const rows::Device& row,
@@ -786,8 +797,9 @@ private:
         std::map<std::int64_t, std::shared_ptr<MidiHardwareNode>> midiHardware;
         std::uint64_t midiHardwareRouting = 0;
         std::optional<WarpArrangementClock> playQuantizeClock;
-        std::vector<std::shared_ptr<LiveMidiInput::History>> midiHistories;
+        std::vector<LiveMidiInput::HistoryRoute> midiHistories;
         std::vector<LiveMidiInput::PreviewRoute> midiPreviewRoutes;
+        std::map<std::int64_t, std::vector<const Node*>> rackInstruments;
         std::shared_ptr<const StripLaneBindings> stripLanes;
         ClipPlayback::Readiness sourceReadiness;
         ClipPlayback::Readiness delayedSourceReadiness;
@@ -927,6 +939,11 @@ private:
     // ADR-0163: one strip per track, for the whole session. Declared before
     // the graphs so it outlives every graph that names one of its strips.
     MixerStrips strips_;
+    struct RackNodes;
+    std::map<std::int64_t, std::unique_ptr<RackNodes>> racks_;
+    std::map<const Node*, std::int64_t> rackIds_;
+    std::optional<DeviceLayout> deviceLayout_;
+    std::vector<std::uint8_t> rackControlBasis_;
     std::map<std::int64_t, std::unique_ptr<InputGainNode>> inputGains_;
     GroupSumming summing_;   ///< ADR-0174: native analog group summing
     struct ScopeRuntime;
@@ -959,7 +976,8 @@ private:
     GraphHost graph_;
     rows::Model model_;
     AppliedSource appliedSource_;
-    void observeKeyRoutes();
+    void observeEngineEdits();
+    [[nodiscard]] bool refreshRackControls(const Store&);
     void refreshProblems();
     [[nodiscard]] std::vector<std::string> collectProblems(bool includeUnavailable);
     std::uint64_t appliedSequence_ = 0;

@@ -5,6 +5,7 @@
 #include "adi/mix_functions.hpp"
 #include "adi/op_transaction_resources_detail.hpp"
 #include "adi/row_capture.hpp"
+#include "adi/track_image.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -62,15 +63,8 @@ DeviceCopy readDeviceCopy(Store& store,std::int64_t id) {
     try {
         if(audio::onAudioThread)throw std::runtime_error("device copy belongs off the audio callback");
         Read read(store.db());result.sourceFile=identity(store);
-        const auto* descriptor=OpRegistry::instance().find("device.remove");
         OpContext context{store,store.db()};
-        if(!descriptor || !descriptor->buildInverse ||
-           !descriptor->buildInverse(context,{{"id",id}},result.insert,result.error))return result;
-        // A removal undo restores the same identity and causal dependants.
-        // A clipboard clone has a NEW identity and copies only the authored
-        // device controls/state/panel/expression route below, never old keys,
-        // automation or the identity-bound removal image.
-        result.insert.erase("contents");
+        if (!detail::captureDeviceForCopy(context, id, result.insert, result.error)) return result;
         if(!result.insert.at("ref").is_null()) {
             SQLite::Statement reference(store.db(),"SELECT id,format,uid,vendor,name,version,subtype,path_hint,is_shell,shell_id FROM plugin_refs WHERE id=?");
             reference.bind(1,result.insert.at("ref").get<std::int64_t>());

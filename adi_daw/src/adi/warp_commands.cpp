@@ -388,7 +388,7 @@ void promoteTransients(std::vector<WarpMarker>& markers,const Payload& source,
 }
 template<class Transform>
 PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenceRate,const char* label,
-                                Transform transform) {
+                                Transform transform,bool writeMap=true) {
     PreparedEdit result;
     try {
         if(store.readOnly())throw std::runtime_error("project is read-only");
@@ -416,7 +416,7 @@ PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenc
         if(!map || map.futureLayout)throw std::runtime_error("Warp map is unreadable or in a newer format");
         edit::RowEdits plan(store.db());
         transform(map.markers,source,image,plan);
-        source["warp_markers"]=capturedWarpMap(map.markers,static_cast<std::uint64_t>(frames));
+        if(writeMap)source["warp_markers"]=capturedWarpMap(map.markers,static_cast<std::uint64_t>(frames));
         engine::TempoMap tempo;
         SQLite::Statement points(store.db(),"SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
         while(points.executeStep())
@@ -462,15 +462,35 @@ PreparedEdit prepareWarpMarkerEdit(Store& store,std::int64_t clipId,WarpMarkerCh
         }
     });
 }
+PreparedEdit prepareBeatOrigin(Store& store,std::int64_t clipId,std::int64_t sourceTick,double referenceRate) {
+    return prepareWarpMapEdit(store,clipId,referenceRate,"Set 1.1.1 Here",
+        [&](const auto& markers,const Payload&,Payload&,edit::RowEdits& plan) {
+            if(!tablePresent(store.db(),"clip_beat_origins"))
+                throw std::runtime_error("This project format cannot save a beat origin.");
+            if(sourceTick<0 || sourceTick>=markers.back().tick)
+                throw std::runtime_error("Choose a point before the end of the sample.");
+            if(sourceTick==0) {
+                plan.set("clip_beat_origins",clipId,std::nullopt);
+                return;
+            }
+            auto row=plan.current("clip_beat_origins",clipId);
+            if(!row)row=edit::defaultRow(store.db(),"clip_beat_origins",{{"clip_id",clipId},{"origin_ticks",sourceTick}});
+            (*row)["origin_ticks"]=sourceTick;
+            plan.set("clip_beat_origins",clipId,std::move(row));
+        },false);
+}
 PreparedEdit prepareQuantizeWarpMarkers(Store& store,std::int64_t clipId,std::int64_t gridTicks,double referenceRate,
                                         std::span<const std::uint64_t> fileFrames) {
-    return prepareWarpMapEdit(store,clipId,referenceRate,"Quantize Audio",[&](auto& markers,const Payload& source,Payload&,edit::RowEdits&) {
+    return prepareWarpMapEdit(store,clipId,referenceRate,"Quantize Audio",[&](auto& markers,const Payload& source,Payload& image,edit::RowEdits&) {
         if(gridTicks<=0 || gridTicks>(std::int64_t{1}<<50))
             throw std::runtime_error("The audio quantize grid is out of range.");
         if(!fileFrames.empty())promoteTransients(markers,source,fileFrames);
+        const auto& children=image.at("children");
+        const auto origin=children.contains("clip_beat_origins")?
+            integer(children.at("clip_beat_origins").front(),"origin_ticks"):0;
         for(std::size_t i=1;i+1<markers.size();++i) {
             const auto tick=markers[i].tick;
-            const auto within=tick%gridTicks;
+            const auto within=((tick-origin)%gridTicks+gridTicks)%gridTicks;
             const auto snapped=tick-within+(within>=(gridTicks+1)/2?gridTicks:0);
             // Keep clips valid when close markers would otherwise land on the same grid point.
             markers[i].tick=std::clamp(snapped,markers[i-1].tick+1,markers[i+1].tick-1);

@@ -734,6 +734,25 @@ Readers stride by rec_size, retaining future record tails and stream trailer
 bytes in the original BLOB; a producer that needs to rewrite unknown fields
 must refuse rather than discard them.
 
+**Clip Warp controls (SC-211, reserved 1.30).** `clip_warp_settings` has
+at most one row per `audio_clips.clip_id`. An absent row or a NULL field
+uses the default. Beats defaults to Preserve Transients, Back-and-Forth
+and Envelope 100. Tones uses 30 ms grains. Texture starts at 65 ms, 25%
+fluctuation and seed zero. Complex Pro defaults to Formants 100% and
+Envelope 128. Envelope is retained for interchange without a rendering
+counterpart in R3. Switching modes leaves all saved values intact. The
+essential project marker `org.adidaw.clip-warp/settings` requires a reader
+at 1030 or later which understands the settings table.
+
+**Clip RAM mode (SC-219, reserved 1.34).** An optional `clip_ram` row keyed
+to `audio_clips.clip_id` requests resident playback. No row means streaming.
+Delete, Undo, duplicate and split carry that row with the source. The migration
+seeds the table from existing audio clips whose `clip_launch.ram_mode` is on.
+Assigning an Arrangement clip to a slot copies its choice to the launch flag.
+For a slotted clip, the Session launch flag controls playback. Changing it
+also adds or removes the audio clip's RAM row in the same undo step, so a
+copy back to Arrangement keeps that choice. No sample data is stored here.
+
 ### 6.5 Session scenes, slots and clip launch settings (reserved schema 1.25)
 
 Through schema 1.24, clips are placed on the Arrangement timeline. ADR-0101 and
@@ -771,6 +790,11 @@ A track's signal path is an ordered list of `devices`. A device MAY own nested
 `device_chains` (Ableton Instrument/Audio-Effect/Drum Racks), each with key,
 velocity and chain-select zones. `macros` and `macro_mappings` give the 8/16-macro
 model with per-target range and curve.
+
+A rack's `rack_kind` is `audio_effect`, `instrument`, `midi_effect` or `drum`.
+When it is NULL, infer the kind from the contents. An instrument inside a
+nested chain makes the enclosing rack an Instrument Rack. A reader skips
+an unfamiliar kind and its children and names the rack (ADR-0253).
 
 Modelling racks natively — rather than as "a plugin that happens to contain
 plugins" — is what lets the AI agent reason about and build them.

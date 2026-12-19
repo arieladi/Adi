@@ -213,6 +213,12 @@ Where an inverse would still exceed a threshold (proposed: 4 MB), the op is
 marked `lossy_undo` and the user is told **before** it commits. Silently dropping
 undo is not acceptable; neither is a 2 GB op log.
 
+For a new rack `device.remove` or `chain.delete`, the journal accepts
+an encoded inverse of up to 4 MiB. A larger inverse returns `lossy_undo`
+and rolls back the entire transaction, including any earlier operations.
+Existing history replays at its recorded size. Shared state blobs remain
+in the pool. Only the captured references count toward the limit.
+
 ### 6.4 Gestures: preview, then one committed action
 
 ADR-0216 supersedes the proposed 300 ms journal merge. `GestureSession`
@@ -751,9 +757,34 @@ supported commands and explicit refusals.
 | `audioClip.removeWarpMarker` | e | S | cap | P1 |
 | `audioClip.setWarpMarkers` | e | S | cap | P1 |
 | `audioClip.setTranspose` | e | S | sym | P1 |
+| `audioClip.setRam` | e | G | sym | P1 |
+| `audioClip.setWarpSettings` | e | G | sym | P1 |
 | `audioClip.setFormant` | e | S | sym | P2 |
 | `audioClip.setReverse` | e | S | sym | P1 |
 | `audioClip.setChannelMode` | e | S | sym | P2 |
+
+**Warp controls (SC-211, staged for 1.30).** `audioClip.setWarpSettings {id,settings}` patches
+the named numeric fields in `clip_warp_settings`. Null restores a measured
+default and an empty object removes the row. Undo restores the prior values
+or removes a first edit. The controls survive switching modes and Warp off.
+
+- Beats uses `preserve` (0 for transients, 1 for a bar, otherwise the note
+  denominator), `loop_mode` (0 off, 1 forward, 2 back-and-forth) and
+  `transient_envelope` (percent). The grid follows the clip's Warp markers.
+- `tones_grain` and `texture_grain` are milliseconds. Tones selects the R3
+  window at 50 ms. Texture takes `fluctuation` in percent and a stable `seed`.
+- Complex Pro applies `formants` in percent when transposed. The stored
+  `envelope` value defaults to 128. R3 has no equivalent control, so Clip
+  View leaves that field out (ADR-0188 d2).
+
+**RAM mode (SC-219).** `audioClip.setRam {id,ram}` adds or removes the
+Arrangement audio clip's `clip_ram` row. The pending 1.34 migration defaults to disk playback
+and carries forward the RAM setting of existing Session clips. Assigning a
+clip to a slot copies its RAM choice into the launch settings. For a slotted
+clip, `session.setLaunchSettings` updates both rows in one undo step.
+Real-time playback prepares resident pages off the audio thread. If their
+total would exceed the resident audio budget, the player reports the affected
+clip and streams it. Offline rendering keeps its existing paged reader.
 
 **Warp material edits (N17).** The captured clip/range/Time producers also
 accept attached Warp audio. They preserve AWRP/source windows and capture
@@ -1775,11 +1806,37 @@ UI/host producer wiring is introduced.
 | `chain.setZones` | e | S | sym | P2 |
 | `chain.setMute` | e | S | sym | P1 |
 | `chain.setSolo` | e | S | sym | P1 |
+| `chain.setVolume` | e | S | cap `chain.restoreMix` | P1 |
+| `chain.setPan` | e | S | cap `chain.restoreMix` | P1 |
+| `chain.restoreMix` | e | S | cap | P1 |
 | `macro.setValue` | e | S | sym, coalescable | P1 |
 | `macro.rename` | e | N | sym | P1 |
 | `macro.map` | e | S | pair `macro.unmap` | P1 |
 | `macro.unmap` | e | S | cap | P1 |
 | `macro.setRange` | e | S | sym | P1 |
+
+SC-304 and DEV-04 add the optional `drum` object to `chain.create`.
+The owner must be a Drum Rack with [1.44 storage](format/pending/rack-drums-1.44.md).
+The keys are `receive`, `play`, `choke` and `return`. Omitted note fields mean
+All Notes, unchanged pitch and no choke. A return has no note fields.
+One Drum Rack can have up to six returns.
+
+SC-303 adds `chain.setVolume {id,db}` and `chain.setPan {id,pan}` for
+rack-owned chains in the staged [1.43 format](format/pending/rack-chain-mix-1.43.md).
+The first edit creates a mix row. Each inverse `chain.restoreMix {id,row?}`
+restores the previous pair, removing the row if it was absent. Undo of
+`chain.delete` restores the chain mix and switches with its other contents.
+`chain.setMute` and `chain.setSolo` keep the original chain flags. Unfolded
+tracks and chains belong to the window and have no journal entries.
+
+DEV-03 (SC-304) captures the chain and all affected rows in `contents`
+when deleting a chain. Undo passes this image to `chain.create` in the
+same transaction. It includes nested devices, their parameters and state
+references, zones, routing, mappings and links cleared on surviving rows.
+Undo refuses a changed survivor. Redo checks the captured subtree before
+removing it again. Older chain operations retain their recorded behaviour.
+New child chains require a rack parent. A `device.move` destination must
+lead to a track without passing through the moving device.
 
 N7's `ParamOps::uiEvent` emits the existing `device.setParam` requests with
 the same first-touch opener and normalization as a plug-in's own edit capture.

@@ -30,7 +30,7 @@ void MidiMemory::setListening(bool armed,bool monitored) noexcept {
 bool MidiMemory::invalid() noexcept {
     invalid_.store(invalid_.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);reset(0);publish();return false;
 }
-bool MidiMemory::push(const Event& event,std::int64_t sample) noexcept {
+bool MidiMemory::push(const Event& event,std::int64_t sample,float tuningCents) noexcept {
     if(!listening_.load(std::memory_order_relaxed) || event.type==EventType::ParamValue || event.type==EventType::ParamMod) {
         ignored_.store(ignored_.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);return false;
     }
@@ -49,7 +49,7 @@ bool MidiMemory::push(const Event& event,std::int64_t sample) noexcept {
     bool owned=slot.state.compare_exchange_strong(expected,Writing,std::memory_order_acq_rel);
     if(!owned && expected==Vacant)owned=slot.state.compare_exchange_strong(expected,Writing,std::memory_order_acq_rel);
     if(owned) {
-        slot.epoch=epoch_;slot.value={sample,next_,event};slot.state.store(Ready,std::memory_order_release);
+        slot.epoch=epoch_;slot.value={sample,next_,event,tuningCents};slot.state.store(Ready,std::memory_order_release);
         ++next_;lastEvent_=sample;end_=std::max(end_,sample+1);
         copied_.store(copied_.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
     } else {

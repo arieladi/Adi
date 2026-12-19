@@ -42,6 +42,8 @@ struct LibraryFile {
     // SC-138: what the list's Size and Date Modified columns show. Unknown is 0 and shows nothing.
     std::uintmax_t size = 0;
     std::int64_t modifiedNs = 0; // since the Unix epoch, as the library index keeps it
+    std::vector<std::string> tags{};
+    std::string indexedPath{}; // the index's portable spelling within volumeId
     bool isSample() const noexcept { return kind == Kind::Audio; }
 };
 // The standard lets file_clock convert through either the system clock or UTC: MSVC has to_utc,
@@ -248,7 +250,7 @@ inline LibraryListing scanLibrary(library::Index &index, const std::vector<Libra
             if (!kind || !seen.insert(path).second)
                 continue;
             out.files.push_back({media::pathUtf8(path.filename()), std::move(path), where.volumeId, *kind, entry.size,
-                                 entry.modifiedNs});
+                                 entry.modifiedNs, entry.tags, entry.relativePath});
         }
     } catch (const std::exception &e) {
         out.error = std::string("The library index could not be read: ") + e.what();
