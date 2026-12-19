@@ -106,6 +106,59 @@ void drumPadSample() {
           "SC-295: replacing a drum keeps its chain, effects and mapping");
 }
 
+void drumKitSamples() {
+    test::TempDirectory directory{"sample_slots","kit"};
+    StoreError error{};
+    auto store = Store::create(directory.path()/"kit.adi",error);
+    if (!store || !test::installDrumChains(*store)) throw std::runtime_error("create drum kit project");
+    auto& db = store->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(1,'midi','Kit'),(9,'master','Main');"
+            "INSERT INTO device_chains(id,track_id) VALUES(5,1);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(6,5,'Kit',1,'drum');");
+    const auto kick = directory.path()/"kick.wav";
+    const auto snare = directory.path()/"snare.wav";
+    writeSample(kick);
+    {
+        std::vector<float> hit(256,0.25f);
+        audio::WavWriter writer(snare,48000,1,audio::WavFormat::Float32);
+        writer.write(hit.data(),256);
+        writer.close();
+    }
+    const auto drop = [&](int key, const auto& files) {
+        return prepareDrumSamples(*store,1,6,key,files,48000,17);
+    };
+    const auto empty = [&] {
+        return db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt()==0 &&
+               db.execAndGet("SELECT count(*) FROM media_files").getInt()==0 &&
+               db.execAndGet("SELECT count(*) FROM plugin_refs").getInt()==0 &&
+               db.execAndGet("SELECT count(*) FROM devices").getInt()==1;
+    };
+    const auto files = std::array{kick,snare,kick};
+    const auto bad = std::array{kick,directory.path()/"missing.wav",snare};
+    const auto head = OpJournal(*store).headSeq();
+    check(!drop(126,files).ok && !drop(36,bad).ok && empty() && OpJournal(*store).headSeq()==head,
+          "SC-309: a missing middle file or pad overflow cannot partially change the kit");
+    const auto prepared = drop(125,files);
+    check(prepared.ok && empty(), "SC-309: prepare the last three pads as one batch without writes");
+    if (!prepared.ok) { std::printf("prepare kit: %s\n",prepared.error.c_str()); return; }
+    const auto loaded = [&] {
+        return db.execAndGet("SELECT group_concat(v,',') FROM (SELECT m.receive_note||':'||c.name AS v "
+                             "FROM rack_drum_chains m JOIN device_chains c ON c.id=m.chain_id "
+                             "JOIN devices d ON d.chain_id=c.id JOIN plugin_state s ON s.device_id=d.id "
+                             "WHERE s.stream_role='sample:1' ORDER BY m.receive_note)").getString()=="125:kick,126:snare,127:kick" &&
+               db.execAndGet("SELECT count(*) FROM plugin_refs").getInt()==1 &&
+               db.execAndGet("SELECT count(*) FROM media_files").getInt()==2 &&
+               db.execAndGet("SELECT count(DISTINCT state_hash) FROM plugin_state WHERE stream_role='sample:1'").getInt()==2;
+    };
+    const auto applied = commitSampleAssignment(*store,prepared);
+    if (!applied.ok) std::printf("commit kit: %s\n",applied.error.c_str());
+    check(applied.ok && loaded(), "SC-309: consecutive pads keep file order with shared content and distinct instruments");
+    if (!applied.ok) return;
+    History history(*store);
+    check(history.undo().ok && empty() && OpJournal(*store).headSeq()==head && history.redo().ok && loaded(),
+          "SC-309: Undo and Redo cover the entire sample batch");
+}
+
 void assignmentAndPlayback() {
     test::TempDirectory directory{"sample_slots","project"};StoreError error{};auto store=Store::create(directory.path()/"song.adi",error);
     if(!store)throw std::runtime_error(toString(error));
@@ -205,6 +258,7 @@ void callbackRefusal() {
 int main(){try{
 #if ADI_WITH_PD
 drumPadSample();
+drumKitSamples();
 assignmentAndPlayback();
 #endif
 callbackRefusal();}catch(const std::exception& exception){countAllocations=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
