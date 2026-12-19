@@ -284,9 +284,18 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
                 bool routed = false;
                 if (!rackOff && rack->enabled) {
                     for (const auto& send : branch.sends) {
-                        auto gain = std::make_unique<KeyGain>(send.gainDb, 0.0, EventFlow::Stop);
-                        const auto id = add(*gain, pn.trackId, 0);
-                        r->owned_.push_back(std::move(gain));
+                        NodeId id = kInvalidNode;
+                        if (branch.drumReturn && send.returnTrack) {
+                            if (auto* controlled = opts.drumSendFor ? opts.drumSendFor(send.id) : nullptr) {
+                                if (!placeOnce(controlled, trackRef(pn.trackId), "a drum return send")) continue;
+                                id = add(*controlled, pn.trackId, 0);
+                            }
+                        }
+                        if (id == kInvalidNode) {
+                            auto gain = std::make_unique<KeyGain>(send.gainDb, 0.0, EventFlow::Stop);
+                            id = add(*gain, pn.trackId, 0);
+                            r->owned_.push_back(std::move(gain));
+                        }
                         if (!r->graph_.connect(branchTail.id, id)) continue;
                         r->chainEdges_.push_back({{pn.trackId, Leg::DrumSend, branchTail.node,
                             static_cast<std::uint64_t>(send.id)}, branchTail.id, id, Bus::Main});

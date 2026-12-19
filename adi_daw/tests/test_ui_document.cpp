@@ -2113,6 +2113,153 @@ void playDrumKit(const std::filesystem::path &dir) {
           "SC-295: dropping the kit into empty space creates a MIDI track");
 }
 
+void drumReturnMixerGating(const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(dir / "drum-return-gating.adi", true, device::withBuiltinDevices(), error);
+    check(document != nullptr, "SC-295: a project for Drum Return to Song Return mixer gating");
+    if (!document) return;
+    auto &store = document->store();
+    if (!test::installDrumChains(store)) return;
+    auto &db = store.db();
+    const auto midiTrack = db.execAndGet("SELECT id FROM tracks WHERE kind='midi' ORDER BY id LIMIT 1").getInt64();
+    const auto otherTrack = db.execAndGet("SELECT id FROM tracks WHERE kind='audio' ORDER BY id LIMIT 1").getInt64();
+    {
+        std::vector<OpRequest> ops(3);
+        ops[0].opType = "track.create";
+        ops[0].payload = {{"id", 41}, {"kind", "return"}, {"name", "Hall"}};
+        ops[1].opType = "routing.connect";
+        ops[1].payload = {{"id", 500}, {"srcKind", "track"}, {"src", otherTrack},
+                          {"dstKind", "track"}, {"dst", 41}, {"kind", "send"}};
+        ops[2].opType = "routing.setGain";
+        ops[2].payload = {{"id", 500}, {"db", 0.0}};
+        check(document->ops().submit(std::move(ops)).ok, "SC-295: create Hall return and send from Audio");
+    }
+    const bool made = document->insertBuiltin(kDrumRackUid, midiTrack, {});
+    check(made, "SC-295: insert Drum Rack for return routing check");
+    if (!made) return;
+    const auto rack = db.execAndGet("SELECT id FROM devices WHERE rack_kind='drum' LIMIT 1").getInt64();
+    const auto *oneShot = findBuiltin("org.adidaw.builtin.oneshot");
+    if (!oneShot || !oneShot->available) return;
+    const auto wav = dir / "drum-return-hit.wav";
+    {
+        std::array<float, 1024> samples{};
+        for (std::size_t sample = 0; sample < samples.size(); ++sample)
+            samples[sample] = static_cast<float>(0.5 * std::sin(static_cast<double>(sample) * 0.13));
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    document->session().graph().setFadeFrames(0);
+    document->prepare(48000, 64);
+    {
+        std::vector<OpRequest> ops(2);
+        ops[0].opType = "clip.create";
+        ops[0].payload = {{"id", 101}, {"track", midiTrack}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+        ops[1].opType = "note.insert";
+        ops[1].payload = {{"clip", 101}, {"note", 1}, {"start", 0}, {"dur", textproj::kPPQ}, {"key", 60}, {"vel", 127}};
+        check(document->ops().submit(std::move(ops)).ok && document->synchronise(), "SC-295: add MIDI note for return gating");
+    }
+    const std::array files{wav};
+    check(document->loadDrumSamples(midiTrack, rack, 60, files, 10), "SC-295: load pad sample for return gating");
+    const auto padChain = db.execAndGet("SELECT chain_id FROM rack_drum_chains WHERE receive_note=60").getInt64();
+    {
+        std::vector<OpRequest> ops(3);
+        ops[0].opType = "chain.create";
+        ops[0].payload = {{"id", 800}, {"device", rack}, {"ord", 10}, {"name", "Room"}, {"drum", {{"return", true}}}};
+        ops[1].opType = "chain.setDrumSend";
+        ops[1].payload = {{"id", 901}, {"chain", padChain}, {"returnChain", 800}, {"db", 0.0}};
+        ops[2].opType = "chain.setDrumSend";
+        ops[2].payload = {{"id", 902}, {"chain", 800}, {"returnTrack", 41}, {"db", 0.0}};
+        check(document->ops().submit(std::move(ops)).ok && document->synchronise(),
+              "SC-295: route Drum Return Room to Song Return Hall");
+    }
+    std::int64_t stream = 0;
+    const auto play = [&] {
+        std::array<float, 64> left{}, right{};
+        float *out[]{left.data(), right.data()};
+        engine::AudioIo io;
+        io.out = out;
+        io.numOut = 2;
+        io.frames = 64;
+        for (int block = 0; block < 32; ++block) {
+            io.streamTimeSamples = stream;
+            document->process(io);
+            stream += io.frames;
+        }
+        document->mailbox().post(ui::TransportMailbox::Command::Locate, 0);
+        document->mailbox().post(ui::TransportMailbox::Command::Play);
+        float peak = 0.f;
+        for (int block = 0; block < 16; ++block) {
+            left.fill(0.f);
+            right.fill(0.f);
+            io.streamTimeSamples = stream;
+            document->process(io);
+            stream += io.frames;
+            for (const float value : left) peak = std::max(peak, std::abs(value));
+            for (const float value : right) peak = std::max(peak, std::abs(value));
+        }
+        document->mailbox().post(ui::TransportMailbox::Command::Stop);
+        for (int block = 0; block < 64; ++block) {
+            io.streamTimeSamples = stream;
+            document->process(io);
+            stream += io.frames;
+        }
+        return peak;
+    };
+    const auto submitOne = [&](const char *type, Payload payload) {
+        OpRequest op;
+        op.opType = type;
+        op.payload = std::move(payload);
+        return document->ops().submit(std::move(op)).ok && document->synchronise();
+    };
+
+    // Silence dry output (-150 dB) so only Room -> Hall -> Main can reach Main.
+    check(submitOne("mixer.setVolume", {{"id", midiTrack}, {"db", -150.0}}), "SC-295: silence dry drum track");
+    check(play() > 0.01f, "SC-295: Drum Return routed to Song Return plays wet audio");
+    check(submitOne("track.setSolo", {{"id", midiTrack}, {"soloed", true}}) && play() > 0.01f,
+          "SC-295: soloing the drum track keeps its Song Return audible under Solo in Place");
+    {
+        std::vector<OpRequest> ops(3);
+        ops[0].opType = "track.setSolo"; ops[0].payload = {{"id", midiTrack}, {"soloed", false}};
+        ops[1].opType = "mixer.setVolume"; ops[1].payload = {{"id", midiTrack}, {"db", 0.0}};
+        ops[2].opType = "track.setMute"; ops[2].payload = {{"id", midiTrack}, {"muted", true}};
+        check(document->ops().submit(std::move(ops)).ok && document->synchronise() && play() < 1e-4f,
+              "SC-295: muting the drum track silences its Drum Return -> Song Return route");
+    }
+    {
+        std::vector<OpRequest> ops(3);
+        ops[0].opType = "track.setMute"; ops[0].payload = {{"id", midiTrack}, {"muted", false}};
+        ops[1].opType = "mixer.setVolume"; ops[1].payload = {{"id", midiTrack}, {"db", -150.0}};
+        ops[2].opType = "track.setSolo"; ops[2].payload = {{"id", otherTrack}, {"soloed", true}};
+        check(document->ops().submit(std::move(ops)).ok && document->synchronise() && play() < 1e-4f,
+              "SC-295: soloing another track feeding the same Song Return does not leak the un-soloed drum track");
+    }
+    {
+        std::vector<OpRequest> ops(2);
+        ops[0].opType = "track.setSolo"; ops[0].payload = {{"id", otherTrack}, {"soloed", false}};
+        ops[1].opType = "track.setSolo"; ops[1].payload = {{"id", 41}, {"soloed", true}};
+        check(document->ops().submit(std::move(ops)).ok && document->synchronise() && play() > 0.01f,
+              "SC-295: soloing the Song Return hears the Drum Return feeding it");
+    }
+    {
+        std::vector<OpRequest> ops(3);
+        ops[0].opType = "track.setSolo"; ops[0].payload = {{"id", 41}, {"soloed", false}};
+        ops[1].opType = "track.create"; ops[1].payload = {{"id", 42}, {"kind", "group"}, {"name", "Band"}};
+        ops[2].opType = "track.setParent"; ops[2].payload = {{"id", midiTrack}, {"parent", 42}};
+        check(document->ops().submit(std::move(ops)).ok && document->synchronise(),
+              "SC-295: move the drum track inside a Group track");
+    }
+    check(submitOne("track.setSolo", {{"id", 42}, {"soloed", true}}) && play() > 0.01f,
+          "SC-295: soloing the enclosing Group keeps the Drum Return's Song Return audible");
+    {
+        std::vector<OpRequest> ops(2);
+        ops[0].opType = "track.setSolo"; ops[0].payload = {{"id", 42}, {"soloed", false}};
+        ops[1].opType = "track.setMute"; ops[1].payload = {{"id", 42}, {"muted", true}};
+        check(document->ops().submit(std::move(ops)).ok && document->synchronise() && play() < 1e-4f,
+              "SC-295: muting the enclosing Group silences the Drum Return -> Song Return route");
+    }
+}
+
 void dropSampleInstrument(const std::filesystem::path &dir) {
     std::string error;
     auto document = ui::ProjectDocument::open(dir / "sample-instrument.adi", true, device::withBuiltinDevices(), error);
@@ -10937,6 +11084,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--drum-kit-only") {
         test::TempDirectory dir("ui_document", "kit");
         playDrumKit(dir.path());
+        drumReturnMixerGating(dir.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -12280,6 +12428,7 @@ int main(int argc, char **argv) {
     extractDrumChain(temp.path());
     dropDeviceOnNewTrack(temp.path());
     playDrumKit(temp.path());
+    drumReturnMixerGating(temp.path());
     dropSampleInstrument(temp.path());
     colorDeviceUndo(temp.path());
     devicePresetRoundTrip(temp.path());

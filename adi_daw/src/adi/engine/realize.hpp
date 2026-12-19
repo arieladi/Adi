@@ -180,6 +180,10 @@ struct RealizeOptions {
     /// Unset means no send can be made, and each is named.
     SendFn sendFor;
 
+    /// Controlled SendNode for a Drum Return -> Song Return route, by
+    /// rack_chain_sends.id. Unset falls back to a static gain node.
+    SendFn drumSendFor;
+
     /// What a send passes through after its own node, by its routing row:
     /// a channel half of its own when it enters a summing group (ADR-0174),
     /// else null. Unset, nothing.

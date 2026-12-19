@@ -1411,6 +1411,7 @@ void Session::attach(std::shared_ptr<const TimingView> timing) {
         return tapFor(trackId, tap == Tap::PostFader ? Tap::PostFx : tap);
     };
     rs.sendFor = [this](std::int64_t routingId) -> Node* { return strips_.sendFor(routingId); };
+    rs.drumSendFor = [this](std::int64_t sendId) -> Node* { return strips_.drumSendFor(sendId); };
     rs.sendTailFor = [this](std::int64_t routingId) { return summing_.sendTailFor(routingId); };
     // A return's send into itself ends in its loop's writer, and the loop's
     // reader feeds the return a block later (Live's feedback loop).
