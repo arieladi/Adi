@@ -6402,7 +6402,9 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
             "INSERT INTO rack_drum_chains(chain_id,receive_note,is_return) VALUES"
             "(72,36,0),(73,42,0),(74,37,0),(75,NULL,1);");
     document->view().refresh(store);
-    std::vector<OpRequest> setup(2);
+    std::vector<OpRequest> setup(3);
+    setup[2].opType = "track.create";
+    setup[2].payload = {{"id",41},{"kind","return"},{"name","Hall"}};
     setup[0].opType = "clip.create";
     setup[0].payload = {{"id",11},{"track",2},{"kind","midi"},{"pos",0},{"length",textproj::kWhole}};
     setup[1].opType = "note.insert";
@@ -6434,9 +6436,7 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     check(ed.keys.rowOf(36)==1 && !ed.keys.rowOf(38) && ed.named(36)=="Kick",
           "SC-295: the open editor follows Undo without reselecting the clip");
 
-    ParameterFeed feed;
-    feed.publish(document->session(), document->view().generation());
-    root.devices.publication = [&] { return feed.current(); };
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
     root.arrangement.geometry.selection.track = 2;
     root.setDetailViews(false, true);
     refresh();
@@ -6593,6 +6593,61 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     refresh();
     check(play()->isEnabled() && choke()->isEnabled() && play()->getValue()==60. && choke()->getSelectedId()==17,
           "SC-295: the chain controls follow Undo");
+
+    const auto panelChild = [&](const char *title) { return child(*root.devices.panels.front(), title); };
+    auto *sends = dynamic_cast<juce::Button *>(panelChild("Sends"));
+    auto *returns = dynamic_cast<juce::Button *>(panelChild("Returns"));
+    check(sends && returns && list->getListBoxModel()->getNumRows()==3 && !control("Send A"),
+          "SC-295: a return lives outside the three regular chains, with Sends and Returns initially hidden");
+    if (!sends || !returns) return;
+    for (auto *button : {sends, returns}) {
+        button->setToggleState(true, juce::dontSendNotification);
+        if (button->onClick) button->onClick();
+        refresh();
+    }
+    const auto send = [&] { return dynamic_cast<juce::Slider *>(control("Send A")); };
+    auto *section = dynamic_cast<juce::ListBox *>(panelChild("Return Chains"));
+    const auto output = [&] {
+        auto *line = section ? section->getComponentForRowNumber(0) : nullptr;
+        return line ? dynamic_cast<juce::ComboBox *>(child(*line,"Audio To")) : nullptr;
+    };
+    check(section && section->isVisible() && section->getY()>=list->getBottom() && section->getListBoxModel()->getNumRows()==1 &&
+              output() && output()->getText()=="Rack Output" && !output()->getBounds().isEmpty() &&
+              send() && send()->getValue()==-150. && !send()->getBounds().isEmpty(),
+          "SC-295: send A starts off and the return below the chains feeds the rack");
+    if (!send() || !output()) return;
+    send()->setValue(-9., juce::sendNotificationSync);
+    refresh();
+    check(db.execAndGet("SELECT count(*) FROM rack_chain_sends WHERE chain_id=72 AND return_chain_id=75 "
+                        "AND gain_db=-9").getInt()==1, "SC-295: set the kick send to the Room return");
+    for (int i = 0; i < output()->getNumItems(); ++i)
+        if (output()->getItemText(i).contains("Hall")) {
+            output()->setSelectedItemIndex(i, juce::sendNotificationSync);
+            break;
+        }
+    refresh();
+    check(db.execAndGet("SELECT count(*) FROM rack_chain_sends WHERE chain_id=75 AND return_track_id=41 "
+                        "AND gain_db=0").getInt()==1, "SC-295: route Room to the song's Hall return");
+    output()->setSelectedItemIndex(0,juce::sendNotificationSync);
+    refresh();
+    check(db.execAndGet("SELECT count(*) FROM rack_chain_sends").getInt()==1 && document->ops().undo().ok,
+          "SC-295: returning to Rack Output clears just the song send");
+    refresh();
+    check(output()->getText().contains("Hall") && send()->getValue()==-9., "SC-295: Undo restores the destination");
+    const auto add = [&] { return dynamic_cast<juce::Button *>(panelChild("Create Return Chain")); };
+    for (int i = 1; i < 6; ++i) {
+        if (add() && add()->isEnabled() && add()->onClick) add()->onClick();
+        refresh();
+        refresh();
+    }
+    check(add() && add()->isVisible() && !add()->isEnabled() && section->getListBoxModel()->getNumRows()==6 &&
+              list->getListBoxModel()->getNumRows()==3 && control("Send F") && !control("Send G"),
+          "SC-295: six returns provide six send controls and disable creation of a seventh");
+    check(document->ops().undo().ok, "SC-295: undo adding a return");
+    refresh();
+    refresh();
+    check(add() && add()->isEnabled() && !control("Send F") && control("Send E"),
+          "SC-295: Undo removes the corresponding send and re-enables creation");
 }
 
 void rackMixer(AppCommands &commands, const std::filesystem::path &dir) {

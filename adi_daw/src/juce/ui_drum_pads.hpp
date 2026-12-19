@@ -150,6 +150,7 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
         juce::SparseSet<int> picked;
         int i = 0;
         for (const auto &chain : panel.data->rackChains) {
+            if (chain.isReturn) continue;
             if (std::ranges::find(entries, chain.id, &Entry::id) != entries.end()) picked.addRange({i,i+1});
             ++i;
         }

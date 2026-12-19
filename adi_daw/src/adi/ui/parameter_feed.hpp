@@ -47,6 +47,8 @@ struct DevicePanelData {
         std::string name;
         std::vector<DevicePanelData> devices;
         std::shared_ptr<const engine::RackActivity> activity{};
+        bool isReturn = false;
+        std::vector<rows::DrumSend> sends{};
     };
     std::vector<RackChain> rackChains;
     std::int64_t id = 0, track = 0;

@@ -2855,6 +2855,102 @@ struct RackMixerStrip::DrumIO {
         receive.setBounds(line.reduced(1,0));
     }
 };
+struct RackMixerStrip::DrumRoutes {
+    RackMixerStrip &owner;
+    struct Send {
+        juce::Slider level{juce::Slider::LinearBar, juce::Slider::TextBoxLeft};
+        std::int64_t id = 0, target = 0;
+    };
+    std::vector<std::unique_ptr<Send>> controls;
+    juce::ComboBox output;
+    std::vector<std::int64_t> destinations;
+    std::int64_t route = 0;
+    std::uint64_t generation = 0;
+    bool updating = false;
+
+    explicit DrumRoutes(RackMixerStrip &strip) : owner(strip) {
+        output.setTitle("Audio To");
+        output.setTooltip("Route this chain to the rack output or a return track.");
+        output.onChange = [this] {
+            const int i = output.getSelectedItemIndex();
+            if (!updating && output.isEnabled() && i>=0 && i<static_cast<int>(destinations.size()))
+                write(route, destinations[static_cast<std::size_t>(i)], 0., true);
+        };
+        owner.addChildComponent(output);
+    }
+    void write(std::int64_t id, std::int64_t target, double db, bool song) {
+        auto &root = owner.panel_.root;
+        if (updating || generation!=root.projectViewGeneration() || (!target && !id)) return;
+        Payload p{{"id",id ? id : RowIds(root.editStore().db()).next("rack_chain_sends")}};
+        if (target) {
+            p["chain"] = owner.chain_;
+            p[song ? "returnTrack" : "returnChain"] = target;
+            p["db"] = db;
+        }
+        owner.panel_.submit("chain.setDrumSend", std::move(p), song ? "Route Drum Return" : "Change Drum Send");
+    }
+    void show(const DevicePanelData &rackData, bool editable) {
+        const juce::ScopedValueSetter<bool> binding(updating, true);
+        const auto &root = owner.panel_.root;
+        generation = root.projectViewGeneration();
+        const auto &chains = rackData.rackChains;
+        const auto source = std::ranges::find(chains, owner.chain_, &DevicePanelData::RackChain::id);
+        output.setVisible(source!=chains.end() && source->isReturn);
+        if (source==chains.end()) { controls.clear(); return; }
+        if (source->isReturn) {
+            controls.clear();
+            output.clear(juce::dontSendNotification);
+            output.addItem("Rack Output",1);
+            destinations = {0};
+            for (const auto &track : root.reader().tracks()) {
+                if (!track || track->kind!="return") continue;
+                destinations.push_back(track->id);
+                output.addItem(track->name.empty() ? juce::String("Return") : juce::String(track->name),
+                               static_cast<int>(destinations.size()));
+            }
+            route = source->sends.empty() ? 0 : source->sends.front().id;
+            const auto target = route ? source->sends.front().returnTrack.value_or(0) : 0;
+            const auto selected = std::ranges::find(destinations, target);
+            output.setSelectedItemIndex(static_cast<int>(selected-destinations.begin()), juce::dontSendNotification);
+            output.setEnabled(editable);
+            return;
+        }
+        std::size_t i = 0;
+        for (const auto &dest : chains) {
+            if (!dest.isReturn || i>=6) continue;
+            if (i==controls.size()) {
+                auto &send = *controls.emplace_back(std::make_unique<Send>());
+                send.level.setTitle("Send " + juce::String::charToString(static_cast<juce::juce_wchar>('A'+i)));
+                send.level.setRange(-150.,6.,.1);
+                send.level.setTextBoxStyle(juce::Slider::TextBoxLeft, true, kSendWidth-2, 16);
+                send.level.textFromValueFunction = [](double v) {
+                    return v<=-150. ? juce::String("-inf") : juce::String(v,1);
+                };
+                send.level.setChangeNotificationOnlyOnRelease(true);
+                send.level.onValueChange = [this, &send] {
+                    if (!send.level.isEnabled()) return;
+                    const double db = send.level.getValue();
+                    write(send.id, db<=-150. ? 0 : send.target, db, false);
+                };
+                owner.addAndMakeVisible(send.level);
+            }
+            auto &send = *controls[i++];
+            const auto saved = std::ranges::find_if(source->sends, [&](const auto &s) { return s.returnChain==dest.id; });
+            send.id = saved==source->sends.end() ? 0 : saved->id;
+            send.target = dest.id;
+            send.level.setEnabled(editable);
+            send.level.setTooltip(send.level.getTitle() + "  " + juce::String(dest.name) + " (dB)");
+            if (!send.level.isMouseButtonDown())
+                send.level.setValue(send.id ? saved->gainDb : -150., juce::dontSendNotification);
+        }
+        controls.resize(i);
+    }
+    void layout(juce::Rectangle<int> &line) {
+        if (output.isVisible()) output.setBounds(line.removeFromRight(kOutputWidth).reduced(1,0));
+        for (auto i = controls.rbegin(); i!=controls.rend(); ++i)
+            (*i)->level.setBounds(line.removeFromRight(kSendWidth).reduced(1,0));
+    }
+};
 RackMixerStrip::~RackMixerStrip() = default;
 RackMixerStrip::RackMixerStrip(MixerPanel &panel, bool compact) : panel_(panel), compact_(compact) {
     setInterceptsMouseClicks(!compact_, true);
@@ -2956,7 +3052,7 @@ bool RackMixerStrip::keyPressed(const juce::KeyPress &key) {
     return true;
 }
 void RackMixerStrip::bind(std::int64_t track, const engine::RackChainNode &node, int number, bool foldable,
-                          bool showDrumIO) {
+                          bool showDrumIO, const DevicePanelData *routing) {
     if (chain_ != node.id && dragging_) return;
     if (chain_ != node.id || rack_ != node.rack) {
         levels_ = {};
@@ -2973,6 +3069,12 @@ void RackMixerStrip::bind(std::int64_t track, const engine::RackChainNode &node,
         drumIO_->show(*node.drum, editable);
     } else {
         drumIO_.reset();
+    }
+    if (compact_ && routing && node.drum) {
+        if (!drumRoutes_) drumRoutes_ = std::make_unique<DrumRoutes>(*this);
+        drumRoutes_->show(*routing, editable);
+    } else {
+        drumRoutes_.reset();
     }
     active.setEnabled(editable);
     solo.setEnabled(editable);
@@ -3006,6 +3108,7 @@ void RackMixerStrip::resized() {
         active.setBounds(line.removeFromRight(22).reduced(1, 0));
         pan.setBounds(line.removeFromRight(32).reduced(1, 0));
         volume.setBounds(line.removeFromRight(42).reduced(1, 0));
+        if (drumRoutes_) drumRoutes_->layout(line);
         if (drumIO_) drumIO_->layout(line.removeFromRight(kDrumIOWidth));
         return;
     }

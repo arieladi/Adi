@@ -9,6 +9,7 @@
 #include "adi/ui/automation_override.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/builtin_catalog.hpp"
+#include "adi/row_ids.hpp"
 #include "adi/media/media_ops.hpp"
 #include "juce/builtin_samples.hpp"
 #include "juce/pd_declarations.hpp"
@@ -1438,14 +1439,22 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         std::shared_ptr<const engine::RackActivity> activity;
     };
     DevicePanelView &owner;
-    juce::TextButton follow{"Auto Select"}, io{"I/O"};
+    juce::TextButton follow{"Auto Select"}, io{"I/O"}, sends{"S"}, returns{"R"}, create{"+"};
+    const bool returnList;
+    std::unique_ptr<RackView> bottom;
     std::vector<Chain> rows;
     std::vector<std::uint64_t> observed;
     juce::ListBox list{"Rack Chains", this};
     std::unique_ptr<DrumPads> pads;
     std::uint64_t mixGeneration = 0;
 
-    explicit RackView(DevicePanelView &panel) : owner(panel) {
+    explicit RackView(DevicePanelView &panel, bool isBottom = false) : owner(panel), returnList(isBottom) {
+        list.setTitle(returnList ? "Return Chains" : "Rack Chains");
+        list.setColour(juce::ListBox::backgroundColourId, look::field);
+        list.setRowHeight(20);
+        list.setMultipleSelectionEnabled(true);
+        owner.addChildComponent(list);
+        if (returnList) return;
         follow.setTitle("Auto Select");
         follow.setTooltip("Select all chains receiving a signal in this rack.");
         follow.setClickingTogglesState(true);
@@ -1460,23 +1469,43 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
             snapshot();
             root.persist();
         };
-        list.setTitle("Rack Chains");
-        list.setColour(juce::ListBox::backgroundColourId, look::field);
-        list.setRowHeight(20);
-        list.setMultipleSelectionEnabled(true);
         owner.addAndMakeVisible(follow);
-        owner.addAndMakeVisible(list);
         if (owner.data && owner.data->uid == kDrumRackUid) {
+            bottom = std::make_unique<RackView>(panel, true);
             io.setTitle("Input/Output");
             io.setTooltip("Show the Receive, Play and Choke controls.");
-            io.getProperties().set("live.small", true);
-            io.setClickingTogglesState(true);
-            io.onClick = [this] {
-                owner.strip.resized();
-                list.updateContent();
-                list.repaint();
+            sends.setTitle("Sends");
+            sends.setTooltip("Show the post-fader sends to this rack's return chains.");
+            returns.setTitle("Returns");
+            returns.setTooltip("Show the rack's return chains.");
+            for (auto *toggle : {&io, &sends, &returns}) {
+                toggle->getProperties().set("live.small", true);
+                toggle->setClickingTogglesState(true);
+                toggle->onClick = [this] {
+                    owner.strip.resized();
+                    owner.resized();
+                    list.updateContent();
+                    list.repaint();
+                };
+                owner.addAndMakeVisible(*toggle);
+            }
+            create.setTitle("Create Return Chain");
+            create.setTooltip("Create a return chain for audio effects.");
+            create.getProperties().set("live.small", true);
+            create.onClick = [this] {
+                if (!owner.validTarget() || !create.isEnabled() || !pads || !pads->current()) return;
+                auto &root = owner.strip.root;
+                auto &db = root.editStore().db();
+                SQLite::Statement last(db, "SELECT coalesce(max(ord),-1)+1 FROM device_chains WHERE parent_device_id=?");
+                last.bind(1,owner.id);
+                if (!last.executeStep()) return;
+                const auto ord = last.getColumn(0).getInt64();
+                last.reset();
+                root.mixerView.submit("chain.create", {{"id",RowIds(db).next("device_chains")},{"device",owner.id},
+                    {"ord",ord},{"name","Return " + std::string(1,static_cast<char>('A'+bottom->getNumRows()))},
+                    {"drum",{{"return",true}}}}, "Create Return Chain");
             };
-            owner.addAndMakeVisible(io);
+            owner.addChildComponent(create);
             pads = std::make_unique<DrumPads>(owner, list);
             owner.addAndMakeVisible(*pads);
         }
@@ -1484,6 +1513,14 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
     ~RackView() override { list.setModel(nullptr); }
 
     int getNumRows() override { return static_cast<int>(rows.size()); }
+    int extraWidth() const {
+        if (returnList) return RackMixerStrip::kOutputWidth;
+        const int count = bottom && sends.getToggleState() ? std::min(6,bottom->getNumRows()) : 0;
+        return (io.getToggleState() ? RackMixerStrip::kDrumIOWidth : 0) + count*RackMixerStrip::kSendWidth;
+    }
+    int sectionWidth() const {
+        return std::max(extraWidth(), returns.getToggleState() ? RackMixerStrip::kOutputWidth : 0);
+    }
     juce::var getDragSourceDescription(const juce::SparseSet<int> &picked) override {
         if (picked.size() != 1) return {};
         if (auto *row = dynamic_cast<RackMixerStrip *>(list.getComponentForRowNumber(picked[0])))
@@ -1501,7 +1538,7 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         g.fillRect(1, 1, width - 2, height - 1);
         g.setFont(look::font(11.5f));
         g.setColour(look::text);
-        const int controlsWidth = 124 + (io.getToggleState() ? RackMixerStrip::kDrumIOWidth : 0);
+        const int controlsWidth = 124 + extraWidth();
         g.drawText(getNameForRow(index), 6, 0, std::max(0, width - controlsWidth), height, juce::Justification::centredLeft);
     }
     juce::Component *refreshComponentForRow(int index, bool, juce::Component *existing) override {
@@ -1514,7 +1551,8 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         for (const auto &node : track->rackChains) {
             if (node.rack != owner.id || node.id != chainId) continue;
             if (!chainRowComponent) chainRowComponent = std::make_unique<RackMixerStrip>(root.mixerView, true);
-            chainRowComponent->bind(track->id, node, index + 1, false, io.getToggleState());
+            chainRowComponent->bind(track->id, node, index + 1, false, io.getToggleState(),
+                                    returnList || sends.getToggleState() ? owner.data : nullptr);
             return chainRowComponent.release();
         }
         return nullptr;
@@ -1524,6 +1562,11 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         list.setVisible(!folded);
         if (pads) pads->setVisible(!folded);
         io.setVisible(pads && !folded);
+        sends.setVisible(pads && !folded);
+        returns.setVisible(pads && !folded);
+        const bool showReturns = bottom && returns.getToggleState() && !folded;
+        create.setVisible(showReturns);
+        if (bottom) bottom->list.setVisible(showReturns);
         if (folded) return;
         if (pads) {
             pads->setBounds(area.removeFromLeft(DrumPads::width));
@@ -1531,8 +1574,18 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         }
         auto top = area.removeFromTop(18);
         follow.setBounds(top.removeFromRight(82));
-        if (pads) io.setBounds(top.removeFromLeft(32));
+        if (pads) {
+            io.setBounds(top.removeFromLeft(32));
+            sends.setBounds(top.removeFromLeft(20));
+            returns.setBounds(top.removeFromLeft(20));
+            create.setBounds(top.removeFromLeft(20));
+        }
         area.removeFromTop(3);
+        if (showReturns) {
+            auto section = area.removeFromBottom(std::min(area.getHeight()/2, 20*std::max(1,bottom->getNumRows())));
+            bottom->list.setBounds(section);
+            area.removeFromBottom(3);
+        }
         list.setBounds(area);
     }
     void snapshot() {
@@ -1540,14 +1593,23 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         for (const auto &row : rows) observed.push_back(row.activity ? row.activity->read() : 0);
     }
     void present(const std::vector<DevicePanelData::RackChain> &next) {
-        if (std::equal(rows.begin(), rows.end(), next.begin(), next.end(), [](const auto &a, const auto &b) {
+        if (bottom) {
+            bottom->present(next);
+            updateCreation();
+        }
+        std::vector<Chain> kept;
+        for (const auto &chain : next)
+            if (chain.isReturn==returnList) kept.push_back({chain.id, chain.name, chain.activity});
+        if (std::equal(rows.begin(), rows.end(), kept.begin(), kept.end(), [](const auto &a, const auto &b) {
             return a.id==b.id && a.name==b.name && a.activity==b.activity;
-        })) return;
+        })) {
+            if (pads || returnList) list.updateContent();
+            return;
+        }
         std::set<std::int64_t> selected;
         for (int i = 0; i < getNumRows(); ++i)
             if (list.isRowSelected(i)) selected.insert(rows[static_cast<std::size_t>(i)].id);
-        rows.clear();
-        for (const auto &chain : next) rows.push_back({chain.id, chain.name, chain.activity});
+        rows = std::move(kept);
         snapshot();
         list.updateContent();
         juce::SparseSet<int> keep;
@@ -1556,12 +1618,21 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         list.setSelectedRows(keep, juce::dontSendNotification);
         list.repaint();
     }
+    void updateCreation() {
+        const auto *track = owner.data ? owner.strip.root.reader().findTrack(owner.data->track) : nullptr;
+        create.setEnabled(track && !track->frozen && !track->frozenByGroup && bottom->getNumRows()<6);
+        sends.setEnabled(bottom->getNumRows()>0);
+    }
     void frame() {
         const auto generation = owner.strip.root.projectViewGeneration();
         if (mixGeneration != generation) {
             mixGeneration = generation;
             list.updateContent();
-            if (pads) pads->refresh();
+            if (pads) {
+                pads->refresh();
+                bottom->list.updateContent();
+                updateCreation();
+            }
         }
         if (!follow.getToggleState()) return;
         juce::SparseSet<int> active;
@@ -2257,7 +2328,7 @@ int DevicePanelView::widthFor(int height) const noexcept {
     if (strip.folded(id))
         return kFoldedWidth;
     if (rack_) return 208 + (rack_->pads ? DrumPads::width + 4 : 0)
-                          + (rack_->io.getToggleState() ? RackMixerStrip::kDrumIOWidth : 0);
+                          + rack_->sectionWidth();
     if (const auto cardWidth = builtinCardWidth(height); cardWidth > 0)
         return cardWidth;
     const int top = kTitleHeight + (configuring ? 26 : 2) + (parameterPages.empty() ? 0 : kPageHeight) +

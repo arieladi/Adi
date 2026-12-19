@@ -30,6 +30,11 @@ bool samePanel(const DevicePanelData &a, const DevicePanelData &b) {
            std::equal(a.rackChains.begin(), a.rackChains.end(), b.rackChains.begin(), b.rackChains.end(),
                       [](const auto &x, const auto &y) {
                           return x.id == y.id && x.name == y.name && x.activity == y.activity &&
+                                 x.isReturn == y.isReturn &&
+                                 std::ranges::equal(x.sends, y.sends, [](const auto &l, const auto &r) {
+                                     return std::tie(l.id,l.returnChain,l.returnTrack,l.gainDb) ==
+                                            std::tie(r.id,r.returnChain,r.returnTrack,r.gainDb);
+                                 }) &&
                                  std::equal(x.devices.begin(), x.devices.end(), y.devices.begin(), y.devices.end(), samePanel);
                       }) &&
            std::equal(a.resolved.entries.begin(), a.resolved.entries.end(),
@@ -153,7 +158,8 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                 for (const auto &child : model.deviceChains)
                     if (child.parentDeviceId == row.id) {
                         auto &nested = data.rackChains.emplace_back(DevicePanelData::RackChain{
-                            child.id, child.name, {}, session.rackActivity(row.id, child.id)});
+                            child.id, child.name, {}, session.rackActivity(row.id, child.id),
+                            child.drum && child.drum->isReturn, child.drumSends});
                         self(self, child, track, nested.devices);
                     }
             data.name = row.name; data.enabled = row.enabled;

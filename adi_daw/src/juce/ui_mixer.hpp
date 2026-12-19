@@ -391,12 +391,13 @@ class RackMixerStrip final : public juce::Component {
   public:
     explicit RackMixerStrip(MixerPanel &, bool compact = false);
     ~RackMixerStrip() override;
-    static constexpr int kDrumIOWidth = 252;
+    static constexpr int kDrumIOWidth = 252, kSendWidth = 46, kOutputWidth = 110;
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     juce::var dragDescription() const;
     bool keyPressed(const juce::KeyPress &) override;
-    void bind(std::int64_t track, const engine::RackChainNode &, int number, bool foldable, bool showDrumIO = false);
+    void bind(std::int64_t track, const engine::RackChainNode &, int number, bool foldable, bool showDrumIO = false,
+              const DevicePanelData *routing = nullptr);
     void frame();
     void resized() override;
     void paint(juce::Graphics &) override;
@@ -412,6 +413,8 @@ class RackMixerStrip final : public juce::Component {
     std::int64_t track_ = 0, rack_ = 0, chain_ = 0;
     struct DrumIO;
     std::unique_ptr<DrumIO> drumIO_;
+    struct DrumRoutes;
+    std::unique_ptr<DrumRoutes> drumRoutes_;
     juce::String name_;
     juce::TextButton fold_;
     juce::var titleDrag_;
