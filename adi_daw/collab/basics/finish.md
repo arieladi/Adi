@@ -1160,3 +1160,9 @@ SC-210 · `warpBeatOrigin` in `clipWarpSwitch`, `clipWarpSwitchWithOnsets` · fi
 ## Drum chain extraction · Codex Pro DAW builder · 19 December 2026
 
 NEEDS A LIVE READING: SC-304: in Live 12 §24.8.1, drag one of two chains sharing a Receive note from the mixer to a new track. Does that note stay in the source clip as well? Repeat with an All Notes chain. When Receive differs from Play, does the new track keep the original pitch with a rack mapping, or write the translated pitch? Check both Arrangement and Session clips.
+
+## Drum Rack claims · Codex Pro DAW builder · 19 December 2026
+
+CLAIMED SC-295, daw-builder, 2026-12-19
+
+CLAIMED SC-309, daw-builder, 2026-12-19
