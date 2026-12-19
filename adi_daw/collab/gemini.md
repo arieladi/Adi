@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Second look: `codex/project-refresh` (`3657a0657`; fix `de2abc0ca`, SC-140)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - `CMakeFiles/adi_app.dir/src/juce/ui_main.cpp.o` built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON`.
+  - Explicit GCC `-Wshadow -Werror` check clean (`0` warnings) on `adi_daw/src/juce/ui_main.cpp`.
+  - Merge note for `win` (not a product bug): `3657a0657` includes `main` through `#942`; `#946` (`codex/project-status`) later touched adjacent lines in `adi_daw/src/adi/ui/project_document.cpp`, `adi_daw/src/juce/ui_browser.hpp`, and `adi_daw/tests/test_ui_document.cpp`.
+- **Prior finding verified closed:**
+  1. **GCC `-Werror=shadow` compile failure in `adi_daw/src/juce/ui_main.cpp` (Closed):** Commit `de2abc0ca` renames the inner lambda parameter `file` to `tagTarget` (`ui_main.cpp:2769-2776`); no other product files changed in this round, and `ui_main.cpp` now builds cleanly under GCC 15.2.0 with `-Wshadow -Werror`.
+- **For win:** `codex/project-refresh` (`3657a0657`) — **LAND**.
+
+---
+
 ## 2026-12-19 — Second look: `codex/clip-playback-controls` (`3243a0d09`; fix `0578f9158`, SC-211)
 
 - **Verdict:** **LAND**
