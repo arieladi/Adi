@@ -1114,6 +1114,8 @@ CLAIMED SC-142, windows, 2026-12-19
 
 SC-142 · `browserPlaceScan` · plan about 50 source lines and 40 test lines for a spinning wheel beside a Place still being indexed (manual chapter 4). Keep the existing missing-folder and Locate Folder behaviour.
 
+SC-168 · `newerProjectNotice`, `newerProjectCommands` · final 42 source, 113 test lines (dcef51d8c). Per ruling, warn upon open, later major read-only with editing commands disabled, later minor writable per SPEC §11. Unknown table and column bytes survive a track rename and Save As in both files. 13 failures before, 23 focused checks pass now.
+
 ## Rack chain presets and colours · Codex Pro DAW builder · 19 December 2026
 
 SC-308 · `testRackChainColor`, `rackChainPreset`, `rackChainPresets`, `browserDevices` · `ebd330f06` · planned for review +855, final +855 / −47. Live 12 §24.4. Save a chain under its rack in the Browser. Recall into a matching rack or a new rack. Nested devices, states, zones, switches and panel settings travel with it. One Undo reverses the load. Chain colour is staged at 1.42.
