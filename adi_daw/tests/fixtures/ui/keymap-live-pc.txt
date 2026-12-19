@@ -166,3 +166,5 @@
 29093 Performance Impact: 
 29094 Freeze Track: Cmd+Alt+Shift+F
 29095 Bounce to New Track: Cmd+B
+29096 Groove Pool: Cmd+Alt+6
+29097 Extract Groove: 
