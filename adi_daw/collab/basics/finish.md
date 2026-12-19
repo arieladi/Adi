@@ -813,6 +813,8 @@ NEEDS A LIVE READING: SC-240: at Base 1/16 with only Random at 100%, how far can
 SC-211 review · `0578f9158` (+93/−14). `clipWarpSettings` covers Complex Pro at +48 st and 0% Formants. `beatsPreserveBarFadeRender` and `beatsPreserveBarPaged` cover inherited 3/4. Both findings reproduced before the fixes.
 Main #943 merged. WERROR and 20 shadow checks clean. 60/61 suites passed first time, including all 27 GUI targets. In `adi_changeset_tests`, preview took 60.638 s against 60 s. Both unchanged repeats passed all 110 checks (48.666 and 37.442 s).
 For win: codex/clip-playback-controls at 3243a0d09 is ready
+SC-240 · `keymapGolden` · six shortcut snapshot lines in `29a78800d`, final +785/−19. Main #942 merged. Schema and ops validators, WERROR and 26 shadow checks passed. All 84 suites passed in one run, including the Session warp test, all 27 GUI targets and 10,201 shell checks.
+For win: codex/clip-envelopes-grooves at 148b9e06d is ready
 QUESTION FOR WIN: reserve a schema minor for SC-219: audio_clips.ram_mode, a per-clip boolean shared with Session's existing launch flag. The initial push used 1.31 under the old instruction and will be corrected.
 QUESTION FOR WIN: reserve a schema minor for SC-217: relative audio clip Gain, Transpose and Sample Offset envelopes with their clip timing. Which timing and warp-marker rules should be stored for these streams (AU-06, DF-E98)?
 QUESTION FOR WIN: reserve a schema minor for SC-228 and SC-240: the song's groove pool, editable groove notes and groove parameters, per-clip assignment and global amount. Can the two rows use the same minor for this feature?
