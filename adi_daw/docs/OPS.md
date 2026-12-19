@@ -757,9 +757,34 @@ supported commands and explicit refusals.
 | `audioClip.removeWarpMarker` | e | S | cap | P1 |
 | `audioClip.setWarpMarkers` | e | S | cap | P1 |
 | `audioClip.setTranspose` | e | S | sym | P1 |
+| `audioClip.setRam` | e | G | sym | P1 |
+| `audioClip.setWarpSettings` | e | G | sym | P1 |
 | `audioClip.setFormant` | e | S | sym | P2 |
 | `audioClip.setReverse` | e | S | sym | P1 |
 | `audioClip.setChannelMode` | e | S | sym | P2 |
+
+**Warp controls (SC-211, staged for 1.30).** `audioClip.setWarpSettings {id,settings}` patches
+the named numeric fields in `clip_warp_settings`. Null restores a measured
+default and an empty object removes the row. Undo restores the prior values
+or removes a first edit. The controls survive switching modes and Warp off.
+
+- Beats uses `preserve` (0 for transients, 1 for a bar, otherwise the note
+  denominator), `loop_mode` (0 off, 1 forward, 2 back-and-forth) and
+  `transient_envelope` (percent). The grid follows the clip's Warp markers.
+- `tones_grain` and `texture_grain` are milliseconds. Tones selects the R3
+  window at 50 ms. Texture takes `fluctuation` in percent and a stable `seed`.
+- Complex Pro applies `formants` in percent when transposed. The stored
+  `envelope` value defaults to 128. R3 has no equivalent control, so Clip
+  View leaves that field out (ADR-0188 d2).
+
+**RAM mode (SC-219).** `audioClip.setRam {id,ram}` adds or removes the
+Arrangement audio clip's `clip_ram` row. The pending 1.34 migration defaults to disk playback
+and carries forward the RAM setting of existing Session clips. Assigning a
+clip to a slot copies its RAM choice into the launch settings. For a slotted
+clip, `session.setLaunchSettings` updates both rows in one undo step.
+Real-time playback prepares resident pages off the audio thread. If their
+total would exceed the resident audio budget, the player reports the affected
+clip and streams it. Offline rendering keeps its existing paged reader.
 
 **Warp material edits (N17).** The captured clip/range/Time producers also
 accept attached Warp audio. They preserve AWRP/source windows and capture

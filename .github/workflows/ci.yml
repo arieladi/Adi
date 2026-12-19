@@ -720,11 +720,21 @@ jobs:
           set -euo pipefail
           "$CXX" --version | head -1
 
+          # -g1 on a hosted Linux runner, as in the build job and for the same reason: with
+          # full debug information this job's test programs leave the drive nearly full, and
+          # the media-cache suites then fail together (19 December, on pull request 948:
+          # adi_analysis_cache_tests and adi_warp_playback_tests). The warnings and the
+          # hardened library are untouched.
+          small=()
+          if [ "${RUNNER_OS:-}" = "Linux" ] && [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+            small=('-DCMAKE_C_FLAGS_DEBUG=-g1' '-DCMAKE_CXX_FLAGS_DEBUG=-g1')
+          fi
+          df -h . 2>/dev/null || true
           cmake -S adi_daw -B build-strict \
                 -DCMAKE_BUILD_TYPE=Debug \
                 -DCMAKE_CXX_COMPILER="$CXX" \
                 -DCMAKE_CXX_FLAGS="$HARDEN" \
-                -DADI_WERROR=ON
+                -DADI_WERROR=ON ${small[@]+"${small[@]}"}
           # Counted, as the Build step above says why.
           cmake --build build-strict --parallel "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
 

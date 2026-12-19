@@ -13,6 +13,7 @@
 
 #include "adi/controller_lanes.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/media/media_ops.hpp"
 #include "juce/builtin_samples.hpp"
 #include "juce/pd_declarations.hpp"
@@ -146,7 +147,7 @@ void projectFadeHandles(ClipNode& clip,const TempoMap& tempo,std::int64_t offset
 
 bool same(const TrackNode& a, const TrackNode& b) {
     if (a.id != b.id || a.name != b.name || a.parent != b.parent || a.indexInParent != b.indexInParent ||
-        a.kind != b.kind || a.role != b.role || a.recording != b.recording || a.returnSendTap != b.returnSendTap || a.color != b.color || a.muted != b.muted || a.soloed != b.soloed ||
+        a.kind != b.kind || a.role != b.role || a.recording != b.recording || a.controllerLayout != b.controllerLayout || a.returnSendTap != b.returnSendTap || a.color != b.color || a.muted != b.muted || a.soloed != b.soloed ||
         a.recordArmed != b.recordArmed || a.monitorMode != b.monitorMode || a.inputRef != b.inputRef || a.audioOutput != b.audioOutput ||
         a.midiOutput != b.midiOutput || a.audioInput != b.audioInput || a.audioOutputMode != b.audioOutputMode || a.outputRef != b.outputRef ||
         a.volumeDb != b.volumeDb || a.pan != b.pan || a.panMode != b.panMode ||
@@ -356,10 +357,13 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         SQLite::Statement query(db,"SELECT a.clip_id,a.media_id,a.src_start_frames,a.src_len_frames,a.warp_enabled,"
                                   "a.warp_mode,a.warp_markers,a.transpose_semis,a.formant_shift,a.reverse,a.channel_mode,"
                                   "m.id,m.hash_blake3,m.sample_rate,m.channels,m.frames,m.missing,m.orig_name,m.bit_depth,c.track_id,c.name "
+                                  + std::string(rows::clipRamAvailable(store) ? ",EXISTS(SELECT 1 FROM clip_ram r WHERE r.clip_id=a.clip_id) " : ",NULL ") +
                                   "FROM audio_clips a LEFT JOIN media_files m ON m.id=a.media_id "
                                   "LEFT JOIN clips c ON c.id=a.clip_id AND c.kind='audio' AND c.lane_id IS NULL ORDER BY a.clip_id");
         while(query.executeStep()) {
-            AudioClipSource source;source.mediaId=query.getColumn(1).getInt64();source.sourceStartFrames=query.getColumn(2).getInt64();source.sourceLengthFrames=query.getColumn(3).getInt64();source.warpEnabled=query.getColumn(4).getInt()!=0;source.warpMode=query.getColumn(5).getString();
+            AudioClipSource source;
+            if (!query.isColumnNull(21)) source.ramMode = query.getColumn(21).getInt() != 0;
+            source.mediaId=query.getColumn(1).getInt64();source.sourceStartFrames=query.getColumn(2).getInt64();source.sourceLengthFrames=query.getColumn(3).getInt64();source.warpEnabled=query.getColumn(4).getInt()!=0;source.warpMode=query.getColumn(5).getString();
             if(!query.getColumn(6).isNull()) {
                 const auto blob=query.getColumn(6);source.warpMarkers.emplace(static_cast<std::size_t>(blob.getBytes()));
                 if(blob.getBytes()>0)std::copy_n(static_cast<const std::byte*>(blob.getBlob()),source.warpMarkers->size(),source.warpMarkers->data());
@@ -504,6 +508,9 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     }
 
     const auto recording=readTrackRecordingOptions(store);
+    const bool showLayouts = db.tableExists("track_controller_layouts") &&
+        db.execAndGet("SELECT EXISTS(SELECT 1 FROM key_map_tunings)").getInt() != 0;
+    const auto layouts = rows::readControllerLayouts(store);
     // Native role format/migration belongs to win (N38); older projects have
     // no assignment. Read the column in the same statement as each track.
     bool hasRole=false;
@@ -624,6 +631,10 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             t.parent = st.getColumn(6).getInt64();
             t.indexInParent = st.getColumn(7).getInt64();
             t.kind = st.getColumn(8).getString();
+            if (showLayouts && (t.kind == "midi" || t.kind == "instrument")) {
+                const auto layout = layouts.find(t.id);
+                t.controllerLayout = layout != layouts.end() ? layout->second : ControllerLayout::All;
+            }
             if (t.kind == "return") {
                 t.name = returnTitle(returnPlaces[t.parent]++, t.parent != 0, st.getColumn(18).getString(), t.name);
             } else if ((t.kind == "midi" || t.kind == "instrument") && t.name == "# MIDI") {

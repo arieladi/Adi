@@ -510,6 +510,7 @@ const StableEntry *stableEntry(int id) noexcept {
         {"edit.bounce-to-new-track", "Edit"},
         {"edit.compare-switch", "Edit"},
         {"edit.compare-copy", "Edit"},
+        {"transport.tap-tempo", "Transport"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -812,7 +813,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Browser Back", "Browser Forward",
                                   "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
                                   "Performance Impact", "Freeze Track", "Bounce to New Track",
-                                  "Compare: Switch Device State", "Compare: Copy Device State"};
+                                  "Compare: Switch Device State", "Compare: Copy Device State", "Tap Tempo"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1548,6 +1549,12 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         id = ComputerMidiKeyboard;
     if (id == ComputerMidiKeyboard)
         return allowComputerMidi && root.pressComputerMidiToggle(physical);
+    // SC-368: a user-assigned key taps once per press, even if the keyboard repeats.
+    if (id == TapTempo) {
+        if (root.tapKey_ == key.getKeyCode() && root.input.down(key.getKeyCode()))
+            return true;
+        root.tapKey_ = key.getKeyCode();
+    }
     if (id == PreviewSelected)
         return root.browser.list.hasKeyboardFocus(true) && root.browser.previewKey(key);
     if (id == Quantize || id == QuantizeSettings) {
@@ -3173,6 +3180,7 @@ void AdiRootComponent::globalFocusChanged(juce::Component *focused) {
         return;
     releaseComputerMidiKeys();
     computerMidiToggleKey_.reset();
+    tapKey_.reset();
 }
 void AdiRootComponent::resizeMixerView(int height) {
     const int body = getHeight() - look::controlBarHeight - look::statusBarHeight - deviceArea_.getHeight();
@@ -3302,6 +3310,8 @@ std::int64_t AdiRootComponent::referenceTrack(const SnapshotReader &snapshot) co
 }
 bool AdiRootComponent::keyStateChanged(bool isKeyDown) {
     const auto now = input.ms();
+    if (tapKey_ && !input.down(*tapKey_))
+        tapKey_.reset();
     if (computerMidiToggleKey_ && !computerMidiKeyDown(input, *computerMidiToggleKey_))
         computerMidiToggleKey_.reset();
     const bool releasedMidi = computerMidiEnabled_ && computerMidi_.releaseUp(
@@ -3646,6 +3656,12 @@ bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip
     } catch (const std::exception &e) {
         return fail(e.what());
     }
+}
+bool AdiRootComponent::commitNoteDiff(notes::PreparedDiff prepared) {
+    if (!prepared.ok) return fail(prepared.error);
+    if (prepared.requests.empty()) return true;
+    prepared.requests.front().selBefore = session_.advisory();
+    return edited(submitter_.commitPrepared(std::move(prepared), notes::commitDiff));
 }
 bool AdiRootComponent::commitEdit(clip_edit::PreparedEdit prepared, std::optional<OpRequest> appended) {
     if (!prepared.ok)
@@ -4878,7 +4894,7 @@ std::pair<std::string, bool> AdiRootComponent::historyCommandInfo(bool redo) con
     if (recordingHoldsHistory())
         return {verb, false};
     // A held knob edit is the step Undo takes back: its own label once committed, the verb meanwhile.
-    if (editsHeld && editsHeld())
+    if (clipView.hasToolPreview() || (editsHeld && editsHeld()))
         return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb, true};
     const auto step = redo ? submitter_.nextRedo() : submitter_.nextUndo();
     if (!canUndo(redo))
@@ -7840,9 +7856,21 @@ bool AdiRootComponent::command(int id) {
     if ((mixViewPanel.stack.hasToolbarFocus() || mixViewPanel.hasAnalyzerControlFocus() ||
          mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         return false;
+    // Publish the same note edit the editor shows before playback or a file operation reads it.
+    const bool starting = id == AppCommands::PlaySelection ||
+                          ((id == AppCommands::PlayStop || id == AppCommands::ContinuePlay) && !mailbox_.desiredPlaying());
+    const bool saving = id == AppCommands::TakeSnapshot || id == AppCommands::SaveAs ||
+                        id == AppCommands::SaveCopy || id == AppCommands::CollectAllAndSave || id == AppCommands::CollectAndExport;
+    if ((starting || saving) && !clipView.finishTool())
+        return false;
     if (id == AppCommands::Undo || id == AppCommands::Redo) {
         if (recordingHoldsHistory())
             return fail(kRecordingHistoryMessage);
+        if (clipView.hasToolPreview()) {
+            if (id == AppCommands::Redo) return false;
+            clipView.cancelTool();
+            return true;
+        }
         mixViewPanel.stack.cancelInteractions();
         devices.cancelFunctionInteractions();
     }
@@ -8507,6 +8535,8 @@ bool AdiRootComponent::command(int id) {
         else
             showUndoHistory();
         return true;
+    case AppCommands::TapTempo:
+        return tapTempo(input.ms());
     // The metronome and the loop are complete on their own too (submitTransport).
     case AppCommands::Metronome:
         return toggleMetronome();
