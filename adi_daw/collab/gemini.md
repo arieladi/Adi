@@ -4,6 +4,34 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-20 — Second look: `codex-work/info-text` (`ad897ce68`; fix `d565b444f`, SC-367, staged 1.41)
+
+- **Verdict:** **LAND** (both Round 1 high findings closed; **needs join with `origin/land/drum-kit-20-December-2026` beyond "keep both sides"** — details below).
+- **Fix verification (`d565b444f`, retained intact through merges `869a4badb` and `ad897ce68`):**
+  1. **Round 1 Finding 1 (`clip.split` / `clip.duplicate` on annotated clips):** `adi_daw/src/adi/clip_edit_ops.cpp` adds `"object_info"` to `clipTables`. Regression test `testInfoClipOperations` (`adi_daw/tests/test_remarks.cpp`) verifies `prepareSplit` + `commitPrepared` + Undo/Redo/Undo and `clip.duplicate` on an annotated clip. Closed.
+  2. **Round 1 Finding 2 (cross-project clip paste and `.adipreset` load into plain 1.24 projects):** `adi_daw/src/adi/clip_commands.cpp` omits `"object_info"` before `cloneImage` when the destination database lacks `object_info` (tested in `testInfoClipOperations`), and `adi_daw/src/adi/ui/project_document.cpp` guards `info.setText` with `store_->db().tableExists("object_info")` (tested in `devicePresetRoundTrip` in `test_ui_document.cpp`). Closed.
+- **Build & tests on `ad897ce68` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - `git diff --stat origin/main..ad897ce68` touches only `codex-work/info-text`'s 26 files (`+491/-13`).
+  - Explicit GCC `-Wshadow -Werror` clean (`0` warnings) on all `4/4` fix files (`clip_edit_ops.cpp`, `clip_commands.cpp`, `project_document.cpp`, `test_remarks.cpp`).
+  - `7/7` affected Linux `ctest` suites PASS under Xvfb:
+    - `adi_remarks_tests` (`2.47 s`, including `testInfoClipOperations` and `testInfoText`)
+    - `adi_device_presets_tests` (`1.64 s`)
+    - `adi_edit_plan_tests` (`12.51 s`)
+    - `adi_material_commands_tests` (`10.13 s`)
+    - `adi_clip_edit_tests` (`12.67 s`)
+    - `adi_ui_document_tests` (`96.23 s`, including `devicePresetRoundTrip`)
+    - `adi_ui_shell_tests` (`191.24 s`, including `objectInfoText`)
+- **Landing-line join status (against `origin/land/drum-kit-20-December-2026` `439f98132`):**
+  - `ad897ce68` is based on `origin/main` (`7ce8acf56`) and is **not yet joined** with `origin/land/drum-kit-20-December-2026`.
+  - Did **not** join it here because `git merge-tree` hits 9 conflicting files (`RESERVATIONS.md`, `clip_commands.cpp`, `clip_edit_ops.cpp`, `clip_image.cpp`, `device_copy.cpp`, `device_presets.hpp`, `ops_catalog.cpp`, `store.cpp`, `project_document.cpp`) and requires real join adaptations beyond "keep both sides":
+    1. `ops_catalog.cpp` + `track_image.cpp`: the landing line rewrote `chainDeleteInverse` / `chainCreateApply` to `detail::captureChain`/`restoreChain`, so chain `object_info` capture/restore for `chain.delete` Undo must move into `captureChain`/`restoreChain`.
+    2. `project_document.cpp`: the landing line factored `finishDevicePreset` into `appendDevicePreset`, so the `presetValue.infoText && store_->db().tableExists("object_info")` guard must move into `appendDevicePreset`.
+    3. `device_copy.cpp` (`detail::captureDeviceForCopy`), `device_presets.hpp` (`infoText` alongside `std::vector<RackChain> chains`, plus positional `Preset` aggregate initializers such as `browserRoster` in `test_ui_shell.cpp`), and `clip_commands.cpp` (superseded by the landing line's general absent-child-table stripping in `preparePaste`, which already omits `object_info`).
+- **For win:** `codex-work/info-text` (`ad897ce68`) — **LAND** (both Round 1 high findings verified closed across `7/7` suites; needs a join with `origin/land/drum-kit-20-December-2026` that goes beyond "keep both sides" in `ops_catalog.cpp`/`track_image.cpp` `captureChain`, `project_document.cpp` `appendDevicePreset`, and `device_presets.hpp`/`device_copy.cpp`).
+
+---
+
 ## 2026-12-20 — Job 4 join & fixes: `codex/drum-kit` (`2417b1bfa`; merge `953094832` of `origin/codex/reader-navigation` `ec67790b1`, Fix 1 `4c5e77f29`, Fix 2 `2417b1bfa`)
 
 - **Status:** **MERGED, FIXED, AND PUSHED** (`origin/codex/drum-kit` fast-forwarded `8e49405a2..2417b1bfa`; ready for `win`'s own review).
