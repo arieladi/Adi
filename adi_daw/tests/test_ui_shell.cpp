@@ -40975,10 +40975,15 @@ void timeRulerMenu(const std::filesystem::path &dir) {
         if (!barMenu)
             return false;
         const auto options = barMenu->getMenuForIndex(barMenu->getMenuBarNames().indexOf("Options"), "Options");
+        int previous = 0;
         for (juce::PopupMenu::MenuItemIterator it(options); it.next();) {
             const auto &menu = it.getItem();
-            if (menu.text != "Time Ruler Format" || !menu.subMenu)
+            if (menu.text != "Time Ruler Format" || !menu.subMenu) {
+                previous = menu.itemID;
                 continue;
+            }
+            if (previous != AppCommands::FixedGrid || menu.isEnabled != enabled)
+                return false;
             const juce::StringArray names{"Time", "24 fps (Film)", "25 fps (PAL)", "30 fps",
                                           "29.97 fps (Drop Frame / NTSC-TV)", "29.97 fps (Non-Drop / NTSC)"};
             int i = 0;
@@ -48412,9 +48417,9 @@ int main(int argc, char **argv) {
               "the Mac's menu bar: File, Edit, Create, View, Options, Navigate, Help");
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
-                                                   C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
+                                                   C::SnapToGrid, C::FixedGrid, 0, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
                                                    C::CueSwitches, C::SoloInPlace},
-              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, then "
+              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Time Ruler Format, Delay Compensation, Chase MIDI Notes, then "
               "Solo in Place (§18.6)");
         check(items("File") == std::vector<int>{C::NewProject, C::OpenProject, C::OpenBackup, 0, 0, C::TakeSnapshot, C::SaveAs,
                                                 C::SaveCopy, C::CollectAllAndSave, C::CollectAndExport, C::ManageProjectFiles, 0, C::ExportAudio,
@@ -48431,10 +48436,10 @@ int main(int argc, char **argv) {
               "Collect and Export after them, then audio/video and MIDI clip export. It ends with Quit [P:export#1]");
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
-                                                   C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
+                                                   C::SnapToGrid, C::FixedGrid, 0, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
                                                    C::CueSwitches, C::SoloInPlace, 0,
                                                    C::Settings},
-              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, Solo in "
+              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Time Ruler Format, Delay Compensation, Chase MIDI Notes, Solo in "
               "Place (§18.6), then Settings off the Mac "
               "(§2.3)");
 #endif
