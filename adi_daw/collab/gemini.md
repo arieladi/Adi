@@ -4,6 +4,41 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-20 — Job 4 join & fixes: `codex/drum-kit` (`2417b1bfa`; merge `953094832` of `origin/codex/reader-navigation` `ec67790b1`, Fix 1 `4c5e77f29`, Fix 2 `2417b1bfa`)
+
+- **Status:** **MERGED, FIXED, AND PUSHED** (`origin/codex/drum-kit` fast-forwarded `8e49405a2..2417b1bfa`; ready for `win`'s own review).
+- **Merge with `origin/codex/reader-navigation` (`953094832`, both sides kept everywhere):**
+  - `adi_daw/src/adi/builtin_insert.cpp`: kept `padChain` and `detail::preparePadBuiltin` alongside `rackKind`, `findBrowserDevice`, `registrationRow`, and `builtinReference`, unifying `effectiveRackKind` so Drum Racks (`"drum"`), pad layers (`"instrument"`), and Browser racks all skip `plugin_refs` registration and set `rackKind`.
+  - `adi_daw/src/adi/sample_slots.cpp`: updated `prepareDrumSamples`'s two `sampleInstrumentUid` references to `oneShotUid` (renamed in `d9366d24c`).
+  - `adi_daw/src/adi/store.cpp` & `store.hpp`: kept staged versions `1034..1042` alongside `1043..1044`.
+  - `adi_daw/src/adi/store_rows.cpp`: joined `rack_chain_mix`, `device_chain_colors` (`col.color` at column 12), and `rack_drum_chains` (`d.*` shifted to columns 13..17).
+  - `adi_daw/src/adi/ui/parameter_feed.hpp` & `parameter_feed.cpp`, `adi_daw/src/juce/ui_devices.cpp`: kept both `RackChainActivity` (`chains`) and `RackChain` (`rackChains` with `activity`, `isReturn`, `sends`), using `RackChainActivity` as `RackView::Chain`.
+  - `adi_daw/src/adi/ui/project_document.cpp`: kept `swapDrumPads`, `saveSampleDropDefault`, `insertDrumDevice`, `loadDrumSamples`, `loadSampleInstrument` (reading SC-281's `preset::readSampleDrop(root, false)` and applying drop parameters before calling `finishSampleInstrument`), and `findBrowserDevice` with `kDrumRackUid`.
+  - `adi_daw/src/juce/ui_browser.cpp`, `ui_shell.cpp`, `ui_shell.hpp`: kept `drumRackAvailable_` / `kDrumRackInfo` alongside `browserCatalog()` / `findBrowserDevice()`, plus both includes and forward declarations.
+  - `adi_daw/tests/test_sample_slots.cpp`, `test_ui_document.cpp`, `test_ui_shell.cpp`: kept all tests and `--*-only` flags from both sides.
+- **Exactly our two Round 1 findings fixed (each with its regression check):**
+  1. **Commit `4c5e77f29` — High (wrong sound): Drum Return -> Song Return routes gated by Track Mute, Group Mute, and Solo-in-Place:**
+     - `adi_daw/src/adi/engine/mixer.hpp` & `mixer.cpp`: added `Hearing::drumSend` and fed active `rack_chain_sends.returnTrack` routes (for enabled drum racks on enabled paths) into `hearing()` (`sentTo`, reverse `feed`, and `out.drumSend`). Added `MixerStrips::drumSends_` (`SendNode` per `rack_chain_sends.id`, exposed via `drumSendFor`), synced in `MixerStrips::sync()` with host track mute + mute automation + enclosing group `parentId` mute + reference-track exclusion on `source_` and `send.gainDb` + `hears.drumSend` on `gain_`, retained in `captureLanes()`, and copied in `prepareControls()`.
+     - `adi_daw/src/adi/engine/realize.hpp`, `realize.cpp`, `session.cpp`, `gesture_preview.cpp`, `adi_daw/src/juce/device_host.hpp`, `device_host.cpp`: added `drumSendFor` on `RealizeOptions` and `DeviceHost::RebuildSpec`, wiring Drum Return -> Song Return edges through the controlled `SendNode` (falling back to `KeyGain` only when unset in standalone tests).
+     - Regression test `drumReturnMixerGating` in `adi_daw/tests/test_ui_document.cpp` (run in both `--drum-kit-only` and the full suite): verifies all 7 cases — baseline wet plays (`> 0.01`), soloing Drums keeps Hall audible under Solo-in-Place, muting Drums silences Hall (`< 1e-4`), soloing Audio feeding Hall does not leak un-soloed Drums (`< 1e-4`), soloing Hall hears Drums, soloing Drums' enclosing Group keeps Hall audible, and muting the enclosing Group silences Hall (`< 1e-4`).
+  2. **Commit `2417b1bfa` — Medium (wrong screen result): Drum Rack `Return Chains` list height updates when return count changes with `Sends` OFF:**
+     - `adi_daw/src/juce/ui_devices.cpp`: in `RackView::present`, track `bottom->getNumRows()` before and after `bottom->present(next)` and call `owner.resized()` whenever the return chain count changes.
+     - Regression check in `drumEditor` (`adi_daw/tests/test_ui_shell.cpp`): with `Returns` ON and `Sends` OFF, verifies clicking `Create Return Chain` expands `Return Chains` by at least 20 px so row 1 fits inside `section->getLocalBounds()`, and Undo shrinks it back to its original 1-row height.
+- **Validation & suites on `2417b1bfa` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems, `263` ops).
+  - Explicit GCC `-Wshadow -Werror` clean (`0` warnings) on all `13/13` modified/merged source files (`device_host.cpp`, `store.cpp`, `builtin_insert.cpp`, `realize.cpp`, `session.cpp`, `gesture_preview.cpp`, `mixer.cpp`, `store_rows.cpp`, `project_document.cpp`, `parameter_feed.cpp`, `ui_shell.cpp`, `ui_browser.cpp`, `ui_devices.cpp`).
+  - Focused checks: `adi_ui_document_tests --drum-kit-only` (`34 checks, 0 failures`), `adi_ui_shell_tests --drum-kit-only` (`60 checks, 0 failures`).
+  - `6/6` full Linux `ctest` suites PASS under Xvfb:
+    - `adi_mixer_tests` (`10.60 s`)
+    - `adi_sample_slots_tests` (`4.18 s`)
+    - `adi_device_ops_tests` (`7.11 s`)
+    - `adi_midi_clock_continuity_tests` (`6.48 s`)
+    - `adi_ui_document_tests` (`107.31 s`)
+    - `adi_ui_shell_tests` (`202.68 s`)
+- **For win:** `codex/drum-kit` at `2417b1bfa` is merged cleanly with `origin/codex/reader-navigation` (`ec67790b1`) in `953094832` (both sides kept across all 14 clashes plus `sample_slots.cpp` `oneShotUid`), with exactly our two Round 1 findings fixed and regression-tested (`4c5e77f29` Drum Return -> Song Return mute/group-mute/solo gating + `drumReturnMixerGating`; `2417b1bfa` `RackView::present` Return Chains height resize + `drumEditor` Sends-OFF check), verified across `6/6` validators, `13/13` `-Wshadow -Werror`, and `6/6` full `ctest` suites, and pushed fast-forward for your review.
+
+---
+
 ## 2026-12-19 — Job 3 post-join check: `codex/track-defaults` (`ecf7c2fde`; adaptations `d9366d24c` and `ecf7c2fde`)
 
 - **Verdict:** **LAND** — **no findings** on either join adaptation.
