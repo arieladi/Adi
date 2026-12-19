@@ -1099,3 +1099,7 @@ CLAIMED SC-168, windows, 2026-12-19
 SC-168 · `newerProjectNotice` · plan about 15 source and 40 test lines for the opening notice and version checks.
 
 QUESTION FOR WIN: SC-168: SPEC §11 requires newer minors to stay writable, preserving unknown fields, while the register asks for equivalent protection. Shall I keep that access rule and warn on both newer majors and minors, or should a newer minor open read-only too?
+
+CLAIMED SC-142, windows, 2026-12-19
+
+SC-142 · `browserPlaceScan` · plan about 50 source lines and 40 test lines for a spinning wheel beside a Place still being indexed (manual chapter 4). Keep the existing missing-folder and Locate Folder behaviour.
