@@ -1085,6 +1085,10 @@ SC-610 · `mixerMonitorControls` · check only per 14 December ruling, planned 1
 SC-610 · `mixerMonitorControls` · final 14 temporary probe lines, zero retained per check-only ruling. Keep Latency stays on and is enabled and drawn identically (FFFFAD3B) for Monitor Off and In. Both display checks failed. Defaults unchanged.
 QUESTION FOR WIN: SC-610: may I now grey Keep Latency on Monitor Off using its disabled state, preserving the stored choice and defaults?
 
+NEEDS A LIVE READING: SC-52: In clean Live 12 settings, when a previously unseen MIDI input appears without a control surface, is its Track switch on or off by default (R17)? Keep saved choices unchanged.
+
+NEEDS A LIVE READING: SC-245: With Monitor Off on an armed audio track, record across an existing Arrangement clip. Is the old clip audible before, within and after the punched range (R45)? Auto is covered on main.
+
 ## Rack playback and chains · Codex Pro DAW builder · 19 December 2026
 
 CLAIMED SC-305, daw-builder, 2026-12-19
