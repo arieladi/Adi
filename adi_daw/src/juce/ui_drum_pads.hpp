@@ -233,6 +233,13 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
             repaint();
         }
     }
+    static bool layering(juce::ModifierKeys mods) {
+#if JUCE_MAC
+        return mods.isCommandDown();
+#else
+        return mods.isAltDown();
+#endif
+    }
     bool isInterestedInFileDrag(const juce::StringArray &files) override {
         return current() && root.loadDrumSamples && isMediaFileDrag(files);
     }
@@ -244,7 +251,7 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
         if (key<0 || !isInterestedInFileDrag(files)) return;
         std::vector<std::filesystem::path> paths;
         for (const auto &file : files) paths.push_back(media::pathFromUtf8(file.toStdString()));
-        root.loadDrumSamples(track,rack,key,paths);
+        root.loadDrumSamples(track,rack,key,paths,paths.size()>1 && layering(juce::ModifierKeys::getCurrentModifiers()));
     }
     bool isInterestedInDragSource(const SourceDetails &details) override {
         return isInterestedInFileDrag(BrowserPanel::droppedFiles(details.description));

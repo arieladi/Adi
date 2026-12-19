@@ -3784,10 +3784,10 @@ bool ProjectDocument::swapDrumPads(std::int64_t track, std::int64_t rack, int fr
 }
 
 bool ProjectDocument::loadDrumSamples(std::int64_t track, std::int64_t rack, int key,
-                                      std::span<const std::filesystem::path> files, std::int64_t nowUtc) {
+                                      std::span<const std::filesystem::path> files, std::int64_t nowUtc, bool layer) {
     if (refuseDuringExport()) return false;
     return finishSampleInstrument(prepareDrumSamples(*store_, track, rack, key, files, engineRate_, nowUtc,
-                                                     &audio::defaultDecodeCache(), retainedDeviceId()));
+                                                     &audio::defaultDecodeCache(), retainedDeviceId(), layer));
 }
 bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesystem::path &file,
                                            std::int64_t nowUtc) {

@@ -3060,8 +3060,8 @@ class AdiApplication final : public juce::JUCEApplication,
             return colorCabEdit_ && colorCabEdit_->device == device && colorCabEditCurrent(*colorCabEdit_);
         };
         root->loadDrumSamples = [this](std::int64_t track, std::int64_t rack, int key,
-                                       std::span<const std::filesystem::path> paths) {
-            if (document_->loadDrumSamples(track, rack, key, paths, juce::Time::currentTimeMillis()*1000)) return true;
+                                       std::span<const std::filesystem::path> paths, bool layer) {
+            if (document_->loadDrumSamples(track, rack, key, paths, juce::Time::currentTimeMillis()*1000, layer)) return true;
             if (root_) root_->say(document_->error());
             return false;
         };

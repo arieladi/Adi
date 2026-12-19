@@ -2065,6 +2065,18 @@ void playDrumKit(const std::filesystem::path &dir) {
               document->ops().undo().ok && document->synchronise() &&
               db.execAndGet("SELECT chain_id FROM rack_drum_chains WHERE receive_note=36").getInt64()==first,
           "SC-295: occupied pads swap in one step");
+    const auto one = play();
+    const std::array pair{file, file};
+    const bool stack = document->loadDrumSamples(midiTrack, rack, 60, pair, 9, true);
+    const auto doubled = [&] {
+        return db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt()==2 &&
+               db.execAndGet("SELECT count(*) FROM devices WHERE rack_kind='instrument'").getInt()==1 &&
+               notes::captureNotes(store,1).from()==notesBefore && one>.01f && play()>1.8f*one;
+    };
+    check(stack && doubled(), "SC-309: Alt-drop on an occupied pad plays both layers together from its original note");
+    check(stack && document->ops().undo().ok && document->synchronise() && std::abs(play()-one)<.001f &&
+              document->ops().redo().ok && document->synchronise() && doubled(),
+          "SC-309: one Undo and Redo switch between the single hit and both layers");
     check(document->insertBuiltin(kDrumRackUid,0,{}) &&
               db.execAndGet("SELECT count(*) FROM devices WHERE rack_kind='drum'").getInt()==2,
           "SC-295: dropping the kit into empty space creates a MIDI track");

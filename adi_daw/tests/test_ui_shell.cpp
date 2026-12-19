@@ -6531,8 +6531,10 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-295: dragging between two pads swaps their Receive notes and names");
     int first = -1;
     std::vector<std::filesystem::path> samples;
+    bool stacked = false;
     root.loadDrumSamples = [&](std::int64_t track, std::int64_t rack, int start,
-                               std::span<const std::filesystem::path> paths) {
+                               std::span<const std::filesystem::path> paths, bool stack) {
+        stacked = stack;
         if (track!=2 || rack!=71) return false;
         first = start;
         samples.assign(paths.begin(), paths.end());
@@ -6543,6 +6545,21 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
         drop->filesDropped(files,empty->getBounds().getCentreX(),empty->getBounds().getCentreY());
     check(first==37 && samples==std::vector<std::filesystem::path>{"hat.wav","kick.wav"},
           "SC-309: a file drop delivers all samples in order starting at the pointed key");
+    check(!stacked, "SC-309: an ordinary drop fills successive pads");
+    {
+#if JUCE_MAC
+        const int modifier = juce::ModifierKeys::commandModifier;
+#else
+        const int modifier = juce::ModifierKeys::altModifier;
+#endif
+        const juce::ScopedValueSetter<juce::ModifierKeys> held(juce::ModifierKeys::currentModifiers,
+                                                             juce::ModifierKeys(modifier));
+        auto *drop = dynamic_cast<juce::DragAndDropTarget *>(pads);
+        const juce::DragAndDropTarget::SourceDetails details("adi-sample:hat.wav\nkick.wav", nullptr,
+                                                             hat->getBounds().getCentre());
+        if (drop && drop->isInterestedInDragSource(details)) drop->itemDropped(details);
+        check(stacked && first==42 && samples.size()==2, "SC-309: Alt-drag from the Browser layers both files on F#1");
+    }
 
     OpRequest layer;
     layer.opType = "chain.setDrum";

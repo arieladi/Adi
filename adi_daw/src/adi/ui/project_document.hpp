@@ -441,7 +441,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // audio) come back in `error()`. Preparation decodes on the calling thread.
     // Drop a sample on a MIDI track: OneShot and its filled sample slot are one Undo step.
     bool loadDrumSamples(std::int64_t track, std::int64_t rack, int key,
-                         std::span<const std::filesystem::path> files, std::int64_t nowUtc);
+                         std::span<const std::filesystem::path> files, std::int64_t nowUtc, bool layer = false);
     bool swapDrumPads(std::int64_t track, std::int64_t rack, int from, int to);
     bool loadSampleInstrument(std::int64_t track, const std::filesystem::path &file, std::int64_t nowUtc);
     bool assignSample(std::int64_t device, std::int32_t slot, const std::filesystem::path &file, std::int64_t nowUtc);
