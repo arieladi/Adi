@@ -1,3 +1,29 @@
+# Note from win, 19 December 2026: the review of codex-work/time-envelopes (63bda6783)
+
+Verdict: LAND AFTER FIXES. Two findings on SC-547 (Song Tempo as an envelope on Main). Fix
+exactly these on codex-work/time-envelopes, each with its regression check, then merge
+origin/main and add a new "For win:" line in your own log file. Order of your owed fixes:
+codex-work/info-text (2), codex-work/control-bar (2), then these. The reviewer's text follows
+in full.
+
+- **Findings (reproduced live against `AdiRootComponent` / `ArrangementCanvas`):**
+  1. **High — SC-547: Range-selection and envelope-menu edits offered on Main's Song Tempo lane all fail because synthetic lane id `-1` is sent straight to `automation_lanes` SQL helpers, and curved `Insert Shape` ramps are rejected by `editSongTempo`:**
+     - **Repro:** Open a project, switch to Automation Mode, choose `Mixer -> Song Tempo` on Main, add breakpoints at beat 1 (100 BPM) and beat 3 (160 BPM), and drag-select `[0, 4 beats)` on Main's Song Tempo lane (`ArrangementCanvas::hasAutomationSelection() == true`, `automationRangeLanes()` yields `{id: -1, ownerKind: "track", ownerId: 1, paramRef: "songTempo"}`):
+       - **Delete / Cut / Copy / Paste / Duplicate** on the selected Song Tempo span (keyboard shortcuts or the right-click context menu): all fail with `"the selected automation lane changed"` (`adi_daw/src/juce/ui_arrangement.cpp:7744`, `adi_daw/src/juce/ui_shell.cpp:3954-4015`).
+       - **Transform handles (Stretch / Skew):** all 8 transform handles are shown and draggable on a Song Tempo selection (`ui_arrangement.cpp:7414`), and releasing any handle fails with `"automation transform needs a musical Arrangement lane"` (`ui_shell.cpp:6879`).
+       - **Simplify Envelope:** offered in the right-click context menu on a Song Tempo selection with >= 3 points (`ui_arrangement.cpp:7050-7083, 7251`), and clicking it fails with `"automation lane is missing"` (`ui_shell.cpp:6871`).
+       - **Insert Shape -> Exponential Rise / Exponential Fall / Logarithmic Rise / Logarithmic Fall:** offered in the right-click `Insert Shape` submenu (`ui_arrangement.cpp:7069-7078`), generate `CurveShape` 2 or 3 (`adi_daw/src/adi/automation_shapes.cpp:81`), and fail in `editSongTempo` (`ui_shell.cpp:6648-6649`) with `"Song Tempo supports steps, straight ramps and bends."`.
+     - **Cause:** `AdiRootComponent::replaceAutomationRange` (`ui_shell.cpp:6809`) branches on `lane == current->songTempo->id` (`-1`), whereas `deleteAutomationRange`, `automationClipboard`, `simplifyAutomationRange`, and `transformAutomationRange` pass `-1` to `automation_lanes`-backed helpers; and `insertAutomationShape` forwards Exponential/Logarithmic curve codes that `tempo_map` rejects.
+     - **Fix size:** Medium (~120–200 lines): handle Song Tempo in range Delete / Copy / Cut / Paste / Duplicate, Simplify Envelope, and Transform via `editSongTempo` (and either convert/fit Exponential and Logarithmic shapes to Bezier curves for Song Tempo or hide shapes `tempo_map` cannot store).
+  2. **Medium — SC-547: Dragging a Song Tempo breakpoint leftward onto or across tick 0 fails with `"Song Tempo changed during the edit."` once the tick-0 tempo row is removed:**
+     - **Repro:** On Main's Song Tempo lane with breakpoints at tick 0 (120 BPM), beat 1 (100 BPM), and beat 3 (160 BPM), delete the tick-0 breakpoint (`tempo_map` now has rows at beat 1 and beat 3; `snapshot.cpp:253-254` synthesizes the implicit start point `{id: 0, time: 0, value: 120.0}`), then drag the beat-1 breakpoint leftward onto tick 0 in `ArrangementCanvas`. The drag fails with `"Song Tempo changed during the edit."` and the breakpoint snaps back unchanged.
+     - **Cause:** `ArrangementCanvas::updateAutomationDrag` (`ui_arrangement.cpp:7942`) sweeps over the implicit tick-0 point and pushes `0` into `lane.overwritten`. `AdiRootComponent::editSongTempo` (`ui_shell.cpp:6620-6644`) inserts `0` into `std::set<std::uint64_t> erase`, skips `if (!old.id) continue;` without erasing `0`, and rejects the edit at `if (!erase.empty())`.
+     - **Fix size:** Tiny (1 line: `erase.erase(0);` in `editSongTempo`, or skip `point->id == 0` when populating `lane.overwritten` — doing `erase.erase(0);` in `editSongTempo` protects every caller).
+- **For win:** `codex-work/time-envelopes` (`63bda6783`) — **LAND AFTER FIXES** (fix Song Tempo range Delete/Clipboard/Simplify/Transform and curved `Insert Shape` handling, ignore synthetic `id == 0` in `editSongTempo`'s `erase` set, and merge current `origin/main`).
+
+---
+EARLIER NOTES (do them too if you have not yet):
+
 # Note from win, 19 December 2026: the review of codex-work/control-bar (dc42a92f6)
 
 Verdict: LAND AFTER FIXES. Two findings, both high. Fix exactly these on codex-work/control-bar,
