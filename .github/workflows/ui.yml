@@ -48,7 +48,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_GUI == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
-    timeout-minutes: 45
+    # 75 minutes since 19 December (it was 45). On the hosted Windows runner the fetch took 6
+    # minutes and the build 31, which left the suites 8 of the 45: the job was cut off twice
+    # with adi_ui_shell_tests still running and nothing failed. The limit exists to end a hung
+    # job, so it must stand well clear of a slow runner's honest time.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
