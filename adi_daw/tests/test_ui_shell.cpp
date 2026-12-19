@@ -1602,6 +1602,47 @@ void anchoredTrackResize(AppCommands &commands, const std::filesystem::path &dir
     controls.mouseUp(dragAt(controls, corner, raised));
     root->frame();
 }
+void newerProjectCommands(AppCommands &commands, const std::filesystem::path &dir) {
+    const auto path = dir / "newer-commands.adi";
+    std::string error;
+    {
+        auto made = ProjectDocument::open(path, true, {}, error);
+        if (!made)
+            return check(false, "SC-168: create a project for command availability");
+        made->store().db().exec("PRAGMA user_version = " + std::to_string((kSchemaMajor + 1) * 1000));
+    }
+    auto doc = ProjectDocument::open(path, false, {}, error);
+    if (!doc)
+        return check(false, "SC-168: open a newer major for reading");
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(),
+                          doc->sessionState(), "newer-commands");
+    commands.activate(root);
+    root.setSize(1440, 900);
+    root.frame();
+    using C = AppCommands;
+    const auto info = [&](int id) {
+        juce::ApplicationCommandInfo item(id);
+        commands.getCommandInfo(id, item);
+        return item;
+    };
+    for (const auto id : {C::InsertAudioTrack, C::Undo, C::Paste, C::ActivateTrack1, C::ArrangementRecord,
+                          C::AddLocator, C::ImportAudioFile, C::FreezeTrack}) {
+        const auto item = info(id);
+        check((item.flags & juce::ApplicationCommandInfo::isDisabled) != 0 && item.description.contains("newer") &&
+                  item.description.contains("read-only"),
+              "SC-168: editing commands explain why this newer major is read-only");
+    }
+    check((info(C::ToggleBrowser).flags & juce::ApplicationCommandInfo::isDisabled) == 0 &&
+              (info(C::PlayStop).flags & juce::ApplicationCommandInfo::isDisabled) == 0 &&
+              root.command(C::ToggleBrowser),
+          "SC-168: reading and navigating the song remain available");
+    const auto count = root.reader().tracks().size();
+    check(!root.command(C::InsertAudioTrack) && root.error().find("newer") != std::string::npos &&
+              root.reader().tracks().size() == count,
+          "SC-168: direct edit dispatch gives the same reason before submitting a change");
+    commands.detach(root);
+    doc->release();
+}
 void tapTempoPlayback(const std::filesystem::path &dir) {
     settings::AppSettings settings(appdata::App::Daw, dir / "tap-playback-settings.json");
     AppCommands commands(settings);
@@ -12854,6 +12895,54 @@ void browserSampleFolders(AppCommands &commands, const std::filesystem::path &di
     check(choose("drums") && browser.rows().size() == 1 && folder(0, "Acoustic", 0) &&
               browser.load(0) && file(1, drums, 1),
           "an overlapping Place has its own folder tree and browses the shared sample");
+}
+void browserPlaceScan(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ProjectDocument::open(dir / "scanning.adi", true, {}, error);
+    if (!doc)
+        return check(false, "SC-142: open a project to watch the Places scan");
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(), "scan");
+    root.setSize(1200, 1000);
+    auto &browser = root.browser;
+    LibraryListing listing;
+    listing.places.push_back({"Kit", dir / "Kit", "one"});
+    const auto snapshot = std::make_shared<const BrowserLibrarySnapshot>(std::move(listing));
+    browser.setLibrarySnapshot(snapshot);
+    const auto row = [&](const char *name) {
+        const auto &labels = browser.sidebar();
+        const auto entry = std::ranges::find(labels, juce::String(name), &BrowserPanel::Entry::name);
+        return entry == labels.end() ? -1 : static_cast<int>(entry - labels.begin());
+    };
+    const auto pixels = [&](int index) {
+        juce::Image image(juce::Image::ARGB, browser.getWidth(), browser.getHeight(), true, juce::SoftwareImageType());
+        {
+            juce::Graphics g(image);
+            browser.paintEntireComponent(g, false);
+        }
+        auto bounds = browser.sidebarRowBounds(index).getIntersection(browser.sidebarArea()).removeFromRight(18);
+        std::vector<juce::Colour> values;
+        for (int y = bounds.getY(); y < bounds.getBottom(); ++y)
+            for (int x = bounds.getX(); x < bounds.getRight(); ++x)
+                values.push_back(image.getPixelAt(x, y));
+        return values;
+    };
+    const int kit = row("Kit"), samples = row("Samples");
+    if (kit < 0 || samples < 0)
+        return check(false, "SC-142: both the Place and Samples have labels");
+    browser.choose(kit);
+    const auto idle = pixels(kit), ordinary = pixels(samples);
+    browser.setLibrarySnapshot(snapshot, false);
+    check(!idle.empty() && pixels(kit) != idle && pixels(samples) == ordinary,
+          "SC-142: the wheel appears beside the indexing Place only, even on the same snapshot");
+    browser.setLibrarySnapshot(snapshot, true);
+    check(pixels(kit) == idle && browser.selected() == kit, "SC-142: finishing clears the wheel and keeps the Place");
+    const std::array pending{LibraryFolder{"New", dir / "New"}};
+    browser.setLibrarySnapshot(snapshot, false, pending);
+    const auto added = row("New");
+    check(added >= 0 && browser.sidebar()[static_cast<std::size_t>(added)].scanning && pixels(kit) == idle,
+          "SC-142: a new folder appears while waiting for its first index, leaving other Places alone");
+    browser.setLibrarySnapshot(snapshot, true);
+    check(row("New") < 0 && browser.selected() == kit, "SC-142: no temporary row survives a cancelled scan");
 }
 void browserMissingPlace(AppCommands &commands, const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
@@ -47245,6 +47334,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--newer-project-only") {
+        newerProjectCommands(commands, temp.path());
+        std::printf("%d checks, %d failures (newer project commands)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mixer-monitor-only") {
         trace("mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });
         std::printf("%d checks, %d failures (Mixer monitoring)\n", checks, failures);
@@ -47253,6 +47347,13 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--note-selection-speed-only") {
         noteSelectionSpeed(commands, temp.path());
         std::printf("%d checks, %d failures (Note Editor selection)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--place-scan-only") {
+        browserPlaceScan(commands, temp.path());
+        browserLibraryRescan(commands, temp.path());
+        browserMissingPlace(commands, temp.path());
+        std::printf("%d checks, %d failures (Places scan)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--browser-search-speed-only") {
@@ -51637,6 +51738,7 @@ int main(int argc, char **argv) {
     trace("controlBarFeedback", [&] { controlBarFeedback(temp.path()); });
     trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
     trace("anchoredTrackResize", [&] { anchoredTrackResize(commands, temp.path()); });
+    trace("newerProjectCommands", [&] { newerProjectCommands(commands, temp.path()); });
     trace("tapTempoPlayback", [&] { tapTempoPlayback(temp.path()); });
     trace("groupTracks", [&] { groupTracks(commands, temp.path()); });
     trace("groupCommandContext", [&] { groupCommandContext(commands, temp.path()); });
@@ -51736,6 +51838,7 @@ int main(int argc, char **argv) {
     trace("browserPlaces", [&] { browserPlaces(commands, temp.path()); });
     trace("browserLibraryRescan", [&] { browserLibraryRescan(commands, temp.path()); });
     trace("browserSampleFolders", [&] { browserSampleFolders(commands, temp.path()); });
+    trace("browserPlaceScan", [&] { browserPlaceScan(commands, temp.path()); });
     trace("browserMissingPlace", [&] { browserMissingPlace(commands, temp.path()); });
     trace("browserNameAndHide", [&] { browserNameAndHide(commands, temp.path()); });
     trace("browserColumns", [&] { browserColumns(temp.path()); });
