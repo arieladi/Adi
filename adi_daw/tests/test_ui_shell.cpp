@@ -43036,6 +43036,104 @@ void mixStackViewReopen(AppCommands &commands, const std::filesystem::path &dir)
     }
 }
 
+// SC-466: use the real per-song window host without adding native peers.
+void independentAnalysers(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ProjectDocument::open(dir / "independent-analysers.adi", true, {}, error);
+    check(doc != nullptr, "SC-466: open a project for the Info analyser");
+    if (!doc) return;
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(),
+                          "independent-analysers");
+    root.setSize(1400, 900);
+    root.frame();
+    FloatingHost host(root, commands, doc->views(), doc->view(), [](std::int64_t id) { return id == 0; }, false);
+    root.pluginHost = &host;
+    constexpr auto key = "Analysers";
+    const auto open = [&] {
+        const auto now = juce::Time::getCurrentTime();
+        const auto point = root.infoArea().getCentre().toFloat();
+        const juce::MouseEvent event{juce::Desktop::getInstance().getMainMouseSource(), point,
+                                     juce::ModifierKeys::leftButtonModifier, 1.f, 0.f, 0.f, 0.f, 0.f,
+                                     &root, &root, now, point, now, 2, false};
+        root.mouseDoubleClick(event);
+    };
+    root.sharedAnalysis = doc->analysis();
+    root.mixViewPanel.analysis.followSelection(true);
+    auto &preview = root.infoSpectrum;
+    preview.setMode(SharedSpectrumView::Mode::Spectrogram);
+    preview.freeze(true);
+    const auto originalTab = root.mixViewPanel.tab();
+    check(!root.state().mixView && !root.infoArea().isEmpty(), "SC-466: start in Arrangement with Info");
+    open();
+    auto *panels = dynamic_cast<MixAnalysers *>(host.content(key));
+    auto *window = host.window(key);
+    check(panels && window && host.shown(key) && host.count() == 1 && !host.owned(key),
+          "SC-466: double-click opens a separate normal window");
+    check(!root.state().mixView && root.mixViewPanel.tab() == originalTab && preview.frozen(),
+          "SC-466: keep the Mix View closed and leave the preview frozen");
+    if (panels && window) {
+        using Page = MixAnalysers::Page;
+        check(window->getName() == "Analysers" && host.taskbarButton(key) && !panels->detail.expandButton.isVisible(),
+              "SC-466: a named taskbar window without another detach button");
+        check(panels->target(root.reader(), 7, 8) == 8, "SC-466: open on the source shown in Info");
+        panels->followSelection(false);
+        check(panels->target(root.reader(), 7, 8) == 7 && root.mixViewPanel.analysis.target(root.reader(), 7, 8) == 8,
+              "SC-466: changing the analyser source leaves the preview source alone");
+        check(panels->page() == Page::Spectrogram && panels->detail.isVisible(),
+              "SC-466: the large view opens on the Info renderer");
+        panels->pageBox.setSelectedId(static_cast<int>(Page::All) + 1, juce::sendNotificationSync);
+        check(panels->page() == Page::All && !panels->detail.isVisible() && preview.frozen(),
+              "SC-466: All shows several analysers without touching Info");
+        window->setBounds(140, 160, 840, 480);
+        host.flushPlaces();
+        const auto kept = doc->views().loadFloating(key);
+        check(kept.open && kept.width == 840 && kept.height == 480 && kept.x == 140 && kept.y == 160,
+              "SC-466: the independent window remembers its own position and size");
+        host.ownerMinimised(true);
+        check(!host.withOwner(key), "SC-466: the separate analyser can stay on another display");
+        host.ownerMinimised(false);
+        host.show(key, false);
+        open();
+        check(host.content(key) == panels && host.shown(key) && host.count() == 1 &&
+                  panels->page() == Page::All && window->getBounds() == juce::Rectangle<int>(140, 160, 840, 480),
+              "SC-466: reopen the same view, keeping All and its place");
+        const auto frames = host.drains(key);
+        host.frame(key);
+        check(host.drains(key) == frames + 1, "SC-466: the analyser runs on its own clock");
+        check(detachMixView(host, root, true) && host.shown("Mix View") && host.count() == 2 &&
+                  host.content("Mix View") == &root.mixViewPanel && host.content(key) != &root.mixViewPanel.analysis,
+              "SC-466: the detached mixer and analysers can coexist");
+        panels->setPage(Page::Phase);
+        host.requestClose(key);
+        open();
+        host.collect();
+        check(host.shown(key) && host.content(key) == panels && panels->page() == Page::Phase,
+              "SC-466: reopening during deferred close keeps the same view");
+        host.requestClose(key);
+        check(!host.shown(key), "SC-466: close takes the analyser off screen immediately");
+        host.collect();
+        check(!host.contains(key) && !doc->views().loadFloating(key).open && host.shown("Mix View") &&
+                  root.mixViewPanel.tab() == originalTab, "SC-466: closing the analyser leaves the mixer alone");
+        host.close("Mix View");
+        root.setMixView(false, false);
+        root.frame();
+        using Mode = SharedSpectrumView::Mode;
+        for (const auto mode : {Mode::Spectrum, Mode::FilledSpectrum, Mode::ClassicScope}) {
+            preview.setMode(mode);
+            open();
+            auto *next = dynamic_cast<MixAnalysers *>(host.content(key));
+            check(next && next->detail.mode() == mode && next->detail.isVisible() &&
+                      next->spectrumTraceBox.isVisible() == (mode == Mode::FilledSpectrum) && !root.state().mixView,
+                  "SC-466: reopen on the matching line, filled or scope display");
+            check(host.shown(key) && host.window(key) && (kept.monitor.empty() ||
+                      host.window(key)->getBounds() == restoreFloating(kept, currentMonitors())),
+                  "SC-466: reuse the saved monitor and position after collection");
+            host.close(key);
+        }
+    }
+    host.closeAll(false);
+    root.pluginHost = nullptr;
+}
 void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool headlessOnly = false) {
     std::fputs("[shell] mix fixture entered\n", stderr);
     StoreError err{};
@@ -47073,6 +47171,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (routing choosers)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--independent-analysers-only") {
+        independentAnalysers(commands, temp.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mixview-only") {
         // Deliberately before every UiPeerRoot/addToDesktop/reference() branch below.
         // Fake plug-ins and UiFakePeer only; no native window, desktop input/capture or audio device.
@@ -47778,6 +47881,8 @@ int main(int argc, char **argv) {
         using Mode = SharedSpectrumView::Mode;
         using Scale = SharedSpectrumView::SpectrumScale;
         using Choice = InfoAnalyserMode;
+        FloatingHost infoHost(a, commands, persistence, view, [](std::int64_t id) { return id == 0; }, false);
+        a.pluginHost = &infoHost;
         auto &infoView = a.infoSpectrum;
         juce::Image empty(juce::Image::RGB, infoView.getWidth(), infoView.getHeight(), true,
                           juce::SoftwareImageType{});
@@ -47862,7 +47967,8 @@ int main(int argc, char **argv) {
         a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
         a.mouseDrag(dragAt(a, centre, centre.translated(4.f, 0.f), juce::ModifierKeys::leftButtonModifier));
         a.mouseUp(dragAt(a, centre, centre));
-        check(!a.state().mixView, "an Info box drag returning to its press leaves Analysers closed");
+        check(!a.state().mixView && infoHost.count() == 0,
+              "an Info box drag returning to its press leaves Analysers closed");
         // A press on the Info box `clicks` deep, pressed `heldMs` before now.
         const auto infoClick = [&](juce::ModifierKeys mods, int clicks, int heldMs) {
             const auto now = juce::Time::getCurrentTime();
@@ -47880,8 +47986,8 @@ int main(int argc, char **argv) {
         check(!a.state().mixView && !infoView.frozen() && infoView.mode() == Mode::Spectrogram && infoView.isVisible() &&
                   infoView.snapshot() == nullptr && infoView.status() != SharedSpectrumView::Status::Ready,
               "a left click on the Info box starts its picture again, its renderer kept, and opens nothing");
-        // The review of PR #870: a double-click only opens the Analysis tab; its first click resets
-        // nothing.
+        check(infoHost.count() == 0, "SC-466: single click never opens an analyser window");
+        // The first half of a double-click resets nothing (ADR-0285 d3).
         infoView.freeze(true);
         a.mouseDown(infoClick(leftDown, 1, 0));
         a.mouseUp(infoClick(leftDown, 1, 0));
@@ -47890,8 +47996,8 @@ int main(int argc, char **argv) {
         a.mouseUp(infoClick(leftDown, 2, 0));
         a.mouseDoubleClick(infoClick(leftDown, 2, 0));
         a.frame();
-        check(a.state().mixView && a.mixViewPanel.tab() == MixViewPanel::Tab::Analysis && !infoView.isVisible(),
-              "a double-click on the moved Info dock opens the Analysers page");
+        check(!a.state().mixView && infoHost.shown("Analysers") && infoView.isVisible(),
+              "SC-466: a double-click on the moved Info dock opens the separate Analysers window");
         check(infoView.frozen(), "the double-click leaves the Info box's picture as it was");
         infoView.freeze(false);
         check(a.setMixView(false, false) && a.command(AppCommands::SwapPanels),
@@ -51567,6 +51673,7 @@ int main(int argc, char **argv) {
     trace("clipViewTime", [&] { clipViewTime(commands, temp.path()); });
     trace("clipViewClipTime", [&] { clipViewClipTime(commands, temp.path()); });
     trace("clipViewMulti", [&] { clipViewMulti(commands, temp.path()); });
+    trace("independentAnalysers", [&] { independentAnalysers(commands, temp.path()); });
     trace("mixViewShell", [&] { mixViewShell(commands, temp.path()); });
     trace("mixSeekChecks", [&] { adi::uitest::mixSeekChecks(commands, temp.path(), check); });
     trace("recordingOptions", [&] { recordingOptions(commands, settings, temp.path()); });

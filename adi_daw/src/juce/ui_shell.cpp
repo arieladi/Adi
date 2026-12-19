@@ -3036,9 +3036,10 @@ void AdiRootComponent::mouseUp(const juce::MouseEvent &e) {
 void AdiRootComponent::mouseDoubleClick(const juce::MouseEvent &e) {
     if (!infoArea_.contains(e.getPosition()) || e.mods.isPopupMenu())
         return;
-    infoResetDue_.reset(); // a double-click only opens the Analysis tab
-    if (state_.mixView || setMixView(true, state_.mixViewDetached))
-        chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Analysis));
+    infoResetDue_.reset();
+    const juce::Component::SafePointer<AdiRootComponent> owner(this);
+    if ((!pluginHost || !pluginHost->openAnalysers()) && owner)
+        owner->say("The Analysers window could not be opened.");
 }
 void AdiRootComponent::resetInfoAnalyser() {
     infoSpectrum.freeze(false);

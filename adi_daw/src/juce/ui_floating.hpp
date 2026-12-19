@@ -68,6 +68,8 @@ class FloatingHost {
                   std::function<void(bool opened)> onClose = {});
     // Closed at the next collect(), hidden at once: safe from inside the window's own frame.
     void requestClose(const std::string &key);
+    // SC-466: the Info box's independent, multi-page analyser (ADR-0285 d3).
+    bool openAnalysers();
     bool contains(const std::string &key) const { return entries_.contains(key); }
     // Shown or hidden without closing (Live's Show/Hide Plug-In Windows, Auto-Hide): a hidden
     // window keeps its content and its place.
