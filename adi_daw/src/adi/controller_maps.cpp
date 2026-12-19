@@ -37,7 +37,7 @@ bool validSource(const ControllerCc& cc) {
     return !cc.port.empty() && cc.channel>=1 && cc.channel<=16 && cc.number>=0 && cc.number<=127;
 }
 bool matches(const Payload& b,const ControllerCc& cc) {
-    return b.value("protocol",std::string{})=="midi" && b.value("msg_type",std::string{})=="cc" &&
+    return b.value("protocol",std::string{})=="midi" && b.value("msg_type",std::string{})==(cc.note ? "note" : "cc") &&
         b.value("device_name",std::string{})==cc.port && b.at("channel")==cc.channel && b.at("msg_num")==cc.number;
 }
 bool validateBinding(OpContext& c,const Payload& b,std::string& error) {
@@ -62,7 +62,9 @@ bool validateBinding(OpContext& c,const Payload& b,std::string& error) {
        !within("channel",1,16,type=="cc" || type=="note" || type=="pb" || type=="nrpn") ||
        !within("msg_num",0,type=="nrpn"?16383:127,type=="cc" || type=="note" || type=="nrpn") ||
        !within("mode",0,2,true) || !within("takeover",0,2,true) ||
-       b.at("range_min").get<double>()>b.at("range_max").get<double>()) {
+       (b.at("range_min").get<double>()>b.at("range_max").get<double>() &&
+        !(protocol=="midi" && (type=="cc" || type=="note") &&
+          b.at("range_min").get<double>()<=1.0 && b.at("range_max").get<double>()>=0.0))) {
         error="invalid controller source, mode, takeover or range"; return false;
     }
     if((protocol=="osc") != (type=="osc_path") ||
@@ -109,9 +111,9 @@ std::optional<OpRequest> learnControllerTarget(std::int64_t id,const std::string
     if(policy.takeover!=ControllerTakeover::Jump && policy.takeover!=ControllerTakeover::Pickup && policy.takeover!=ControllerTakeover::Scale) {
         error="invalid controller takeover policy";return std::nullopt;
     }
-    const auto mode=detectControllerMode(values);
+    const auto mode=source.note ? ControllerMode::Toggle : detectControllerMode(values);
     Payload binding={{"device_name",source.port},{"protocol","midi"},{"channel",source.channel},
-        {"msg_type","cc"},{"msg_num",source.number},{"osc_path",nullptr},
+        {"msg_type",source.note ? "note" : "cc"},{"msg_num",source.number},{"osc_path",nullptr},
         {"target_kind",kind},{"target_id",targetId},{"target_param",param},
         {"mode",static_cast<int>(mode)},
         {"takeover",static_cast<int>(mode==ControllerMode::Absolute?policy.takeover:ControllerTakeover::Jump)},

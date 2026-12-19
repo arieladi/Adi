@@ -12,6 +12,7 @@ struct ControllerCc {
     std::string port;
     int channel = 1; // Settings/learn use 1..16, never the wire's zero-based nibble.
     int number = 0;
+    bool note = false; // A Note On addresses a separate source from the same numbered CC.
     friend bool operator==(const ControllerCc&, const ControllerCc&) = default;
 };
 enum class ControllerMode : int { Absolute = 0, Relative = 1, Toggle = 2 };

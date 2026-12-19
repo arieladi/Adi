@@ -3737,7 +3737,7 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
 
     BarItem *const unavailable[] = {&bar.link, &bar.nudgeDown, &bar.nudgeUp, &bar.quantize,
                                     &bar.sessionRecord,
-                                    &bar.key, &bar.midi};
+                                    &bar.key};
     for (auto *item : unavailable)
         check(!item->isEnabled() && item->getAlpha() < 1.f && !item->onClick && !item->onDropdown &&
                   item->getTooltip().startsWith(item->getTitle() + ". Unavailable until "),
@@ -13354,6 +13354,224 @@ void browserColumns(const std::filesystem::path &dir) {
     check(third->browser.columnShown(Column::Kind) && !third->browser.columnShown(Column::Size),
           "SC-138: an unknown column word is passed over");
 }
+#if ADI_WITH_PD
+void midiDeviceLearn(const std::filesystem::path &dir) {
+    std::string error;
+    settings::AppSettings prefs(appdata::App::Daw, dir / "midi-device.json");
+    check(prefs.set("midi.takeoverMode", "none", {}, error), "SC-59: jump to a device value");
+    AppCommands commands(prefs);
+    auto doc = ProjectDocument::open(dir / "midi-device.adi", true, device::withBuiltinDevices(), error);
+    check(doc && doc->insertBuiltin("org.adidaw.builtin.echo", 4, {}), "SC-59: load a real effect");
+    if (!doc || doc->parameterFeed().current()->empty()) return;
+    const auto id = doc->parameterFeed().current()->front().id;
+    const void *probe = &id;
+    doc->setParameterDemand(probe, {id});
+    const auto published = doc->parameterFeed().current();
+    std::optional<AutomationTarget> chosen;
+    for (const auto &parameter : published->front().declarations()) {
+        auto candidate = deviceTarget(published->front(), parameter);
+        if (candidate && !candidate->stepped && parameter.modifiable) {
+            chosen = std::move(candidate);
+            break;
+        }
+    }
+    check(chosen.has_value(), "SC-59: the effect publishes an assignable continuous control");
+    if (!chosen) return;
+    int begins = 0, ends = 0;
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(), "midi-device");
+    root.devices.parameterDemand = [&](const void *consumer, const std::vector<std::int64_t> &ids) {
+        doc->setParameterDemand(consumer, ids);
+    };
+    root.devices.publication = [&] { return doc->parameterFeed().current(); };
+    root.devices.gesture = [&](std::int64_t deviceId, const std::string &parameter, engine::ParamEventKind kind, double value) {
+        if (deviceId != id || parameter != chosen->nativeParamId) return false;
+        const bool ok = doc->parameterGesture(deviceId, parameter, kind, value);
+        if (kind == engine::ParamEventKind::Begin && ok) ++begins;
+        if (kind == engine::ParamEventKind::End && ok) ++ends;
+        return ok;
+    };
+    const auto input = [&](int raw) {
+        root.remoteMidi("Keys", 1, 42, raw, false, juce::Time::getMillisecondCounterHiRes());
+    };
+    check(root.armMidiMap(*chosen), "SC-59: arm a device parameter");
+    input(50);
+    root.toggleMidiMap();
+    doc->setParameterDemand(probe, {});
+    const auto head = History(doc->store()).head();
+    const double original = root.automationCurrent(*chosen);
+    const int raw = original < .5 ? 110 : 12;
+    input(64);
+    input(raw);
+    root.settleRemoteMidi();
+    doc->tick(1000);
+    check(begins == 1 && ends == 1 && std::abs(root.automationCurrent(*chosen) - raw / 127.) < .001 &&
+              History(doc->store()).head() != head && doc->ops().undo().ok && History(doc->store()).head() == head,
+          "SC-59: with its view closed a device still receives one turn on the correct native parameter");
+}
+#endif
+void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    midiDeviceLearn(dir);
+#endif
+    std::string error;
+    settings::AppSettings prefs(appdata::App::Daw, dir / "midi-map-settings.json");
+    check(prefs.set("midi.takeoverMode", "none", {}, error) && prefs.set("midi.focusDialPort", "Keys", {}, error) &&
+              prefs.set("midi.focusDialChannel", 2, {}, error) && prefs.set("midi.focusDialCc", 7, {}, error),
+          "SC-59: set a reserved Focus Dial and jump takeover");
+    AppCommands commands(prefs);
+    auto document = ProjectDocument::open(dir / "midi-map.adi", true, {}, error);
+    check(document != nullptr, "SC-59: open the project for controller learning");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "midi-map");
+    commands.activate(root);
+    root.setSize(1480, 920);
+    root.frame();
+    check(root.submitEdit("track.create", {{"id", 40}, {"kind", "audio"}, {"name", "Lead"}}, "Create Track"),
+          "SC-59: add an audio track with no automation");
+    root.frame();
+    auto &store = document->store();
+    const auto count = [&] { return store.db().execAndGet("SELECT COUNT(*) FROM controller_maps").getInt(); };
+    const auto pan = [&] { return root.current()->findTrack(40)->pan; };
+    const auto input = [&](int cc, int raw, bool note = false) {
+        root.remoteMidi("Keys", 2, cc, raw, note, juce::Time::getMillisecondCounterHiRes());
+    };
+    auto &button = root.transport.midi;
+    check(button.isEnabled() && button.onClick && button.getAlpha() == 1.f &&
+              !button.getTooltip().contains("Unavailable"), "SC-59: MIDI Map Mode is available in the Control Bar");
+    const int command = AppCommands::commandFor("options.midi-map");
+    check(command != 0, "SC-59: MIDI Map Mode has a command");
+    if (button.onClick)
+        button.onClick();
+    root.frame();
+    check(button.getToggleState(), "SC-59: the MIDI switch stays on while mapping");
+    const auto start = History(store).head();
+    auto *surface = [&]() -> juce::Component * {
+        for (auto *child : root.getChildren())
+            if (child->getTitle() == "MIDI Map Mode" && child->isVisible()) return child;
+        return nullptr;
+    }();
+    auto *list = [&]() -> juce::ListBox * {
+        if (surface)
+            for (auto *child : surface->getChildren())
+                if (auto *box = dynamic_cast<juce::ListBox *>(child)) return box;
+        return nullptr;
+    }();
+    check(surface && list && list->getTitle() == "MIDI Mappings" && list->getListBoxModel()->getNumRows() == 0,
+          "SC-59: Map Mode replaces the Browser content with the manual mapping list");
+    if (!surface || !list) return;
+    const auto &strips = root.mixer.strips();
+    const auto found = std::ranges::find_if(strips, [](const auto &s) { return s->track() == 40; });
+    check(found != strips.end(), "SC-59: the track has a mixer row");
+    if (found == strips.end()) return;
+    const auto &knob = (*found)->pan;
+    const auto point = surface->getLocalArea(&knob, knob.getLocalBounds()).getCentre();
+    check(surface->hitTest(point.x, point.y), "SC-59: the pan control is highlighted for Learn");
+    surface->mouseDown(pressAt(*surface, point.toFloat(), juce::ModifierKeys::leftButtonModifier));
+    input(7, 80);
+    check(count() == 0 && History(store).head() == start, "SC-59: Learn ignores the reserved Focus Dial and stays armed");
+    root.remoteMidi("Keys", 2, 13, 20, false, juce::Time::getMillisecondCounterHiRes() - 4000.);
+    check(count() == 0, "SC-59: a pending CC from before the click cannot bind");
+    input(16, 54);
+    root.frame();
+    check(count() == 1 && list->getListBoxModel()->getNumRows() == 1 && list->getListBoxModel()->getNameForRow(0).contains("Lead") &&
+              list->getListBoxModel()->getNameForRow(0).contains("Pan") &&
+              store.db().execAndGet("SELECT count(*) FROM controller_maps WHERE msg_num=16 AND channel=2 AND "
+                                    "target_kind='track' AND target_id=40 AND target_param='pan'").getInt() == 1 &&
+              pan() == 0., "SC-59: one CC binds the exact clicked target, displays the path and leaves its value alone");
+    if (count() != 1) return;
+    check(document->ops().undo().ok && count() == 0 && History(store).head() == start &&
+              document->ops().redo().ok && count() == 1, "SC-59: Learn is one reversible edit");
+    root.frame();
+    const auto line = list->getRowPosition(0, true);
+    list->getListBoxModel()->listBoxItemDoubleClicked(
+        0, pressAt(*list, {static_cast<float>(line.getRight() - 16), static_cast<float>(line.getCentreY())}));
+    auto *entry = [&]() -> juce::TextEditor * {
+        for (auto *child : surface->getChildren())
+            if (auto *box = dynamic_cast<juce::TextEditor *>(child); box && box->isVisible()) return box;
+        return nullptr;
+    }();
+    check(entry && entry->getTitle() == "Max", "SC-59: double-click the mapping maximum to type a value");
+    if (entry && entry->onReturnKey) {
+        const auto prior = History(store).head();
+        entry->setText("101");
+        entry->onReturnKey();
+        check(History(store).head() == prior && entry->isVisible(), "SC-59: reject an invalid range without editing");
+        entry->setText("75%");
+        entry->onReturnKey();
+        check(store.db().execAndGet("SELECT range_max FROM controller_maps").getDouble() == .75 &&
+                  document->ops().undo().ok && History(store).head() == prior,
+              "SC-59: the mapping endpoint is editable and reversible");
+        root.frame();
+    }
+    check(root.armMidiMap(volumeTarget(40)) && root.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+          "SC-59: Escape cancels the armed control");
+    input(17, 45);
+    check(count() == 1 && root.midiMapMode(), "SC-59: disarming keeps the mapping list open");
+    list->getListBoxModel()->deleteKeyPressed(0);
+    check(count() == 0 && document->ops().undo().ok && count() == 1, "SC-59: removing a mapping can be undone");
+    root.frame();
+    if (command != 0)
+        root.command(command);
+    root.frame();
+    check(!button.getToggleState(), "SC-59: leave MIDI Map Mode from its command");
+    check(!surface->isVisible() && commands.manager.getKeyMappings()->findCommandForKeyPress(
+              juce::KeyPress('m', juce::ModifierKeys::commandModifier, 0)) == command,
+          "SC-59: Ctrl/Cmd+M is the default and leaving hides the mapping list");
+    const auto bound = History(store).head();
+    root.remoteMidi("Other", 2, 16, 127, false, juce::Time::getMillisecondCounterHiRes());
+    input(16, 127, true);
+    check(History(store).head() == bound && pan() == 0., "SC-59: the port and message type both belong to the address");
+    input(16, 127);
+    check(pan() == 1. && document->ops().undo().ok && pan() == 0. && History(store).head() == bound,
+          "SC-59: Remote changes track pan through the real project operation, with Undo");
+    // The running application supplies the live gesture coordinator. A burst
+    // should preview immediately but commit once, even as the view refreshes.
+    check(document->synchronise(), "SC-59: synchronize the test song for a live gesture");
+    document->prepare(48000, 64);
+    int begins = 0, ends = 0;
+    root.beginMixerDrag = [&](const gesture::RelativeScalarSelection &selection, std::optional<double> value,
+                              const std::string &label) {
+        ++begins;
+        return document->beginMixerDrag(selection, value, label);
+    };
+    root.mixerDrag = [&](double value) { return document->mixerDrag(value); };
+    root.endMixerDrag = [&] { ++ends; return document->endMixerDrag(); };
+    root.cancelMixerDrag = [&] { document->cancelMixerDrag(); };
+    input(16, 80);
+    input(16, 100);
+    input(16, 127);
+    check(begins == 1 && ends == 0 && pan() == 1. && History(store).head() == bound,
+          "SC-59: one live parameter gesture previews three moves before settling");
+    root.settleRemoteMidi();
+    check(ends == 1 && pan() == 1. && document->ops().undo().ok && History(store).head() == bound && pan() == 0.,
+          "SC-59: a complete turn of the controller is one Undo step");
+    root.beginMixerDrag = {};
+    root.mixerDrag = {};
+    root.endMixerDrag = {};
+    root.cancelMixerDrag = {};
+    document->release();
+    check(prefs.set("midi.focusDialCc", 16, {}, error), "SC-59: reserve an already bound CC");
+    input(16, 127);
+    check(pan() == 0., "SC-59: a live Focus Dial collision shadows an existing assignment");
+    check(root.armMidiMap(panTarget(40)), "SC-59: arm a previously mapped control again");
+    input(16, 110, true);
+    check(count() == 1 && store.db().execAndGet("SELECT msg_type FROM controller_maps").getString() == "note",
+          "SC-59: a Note On can replace a CC without duplicating the mapping");
+    root.toggleMidiMap();
+    input(16, 0, true);
+    check(pan() == 0., "SC-59: a Note On of zero velocity is a release");
+    input(16, 89, true);
+    input(16, 89, true);
+    check(pan() == 1., "SC-59: the note toggles between the mapped endpoints");
+    check(root.armMidiMap(volumeTarget(40)) &&
+              root.submitEdit("mixer.setVolume", {{"id", 40}, {"db", -12.}}, "Change Volume"),
+          "SC-59: a project edit can intervene during Learn");
+    input(18, 42);
+    check(count() == 1, "SC-59: an arm from an older project generation cannot bind");
+}
+
 void browserTunings(AppCommands &commands, const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
     const auto base = dir / "browser-tunings", place = base / "Scales";
@@ -47257,6 +47475,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Note Editor selection)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--midi-map-only") {
+        midiMapMode(commands, temp.path());
+        std::printf("%d checks, %d failures (MIDI Map Mode)\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--browser-tunings-only") {
         browserTunings(commands, temp.path());
         std::printf("%d checks, %d failures (Browser tunings)\n", checks, failures);
@@ -48526,7 +48749,7 @@ int main(int argc, char **argv) {
 #if JUCE_MAC
         check(names == juce::StringArray{"File", "Edit", "Create", "View", "Options", "Navigate", "Help"},
               "the Mac's menu bar: File, Edit, Create, View, Options, Navigate, Help");
-        check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
+        check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::MidiMap, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
                                                    C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
                                                    C::CueSwitches, C::SoloInPlace},
@@ -48545,7 +48768,7 @@ int main(int argc, char **argv) {
                                                 C::Quit},
               "the File menu: Save As, then Save a Copy and Collect All and Save (5.4.1, 5.7), ADI's "
               "Collect and Export after them, then audio/video and MIDI clip export. It ends with Quit [P:export#1]");
-        check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
+        check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::MidiMap, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
                                                    C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
                                                    C::CueSwitches, C::SoloInPlace, 0,
@@ -48667,7 +48890,7 @@ int main(int argc, char **argv) {
                       C::TogglePerformanceImpact == C::InsertTakeLane + 1 &&
                       C::FreezeTrack == C::TogglePerformanceImpact + 1 && C::BounceToNewTrack == C::FreezeTrack + 1 &&
                       C::CompareSwitch == C::BounceToNewTrack + 1 && C::CompareCopy == C::CompareSwitch + 1 &&
-                      C::TapTempo == C::CompareCopy + 1 && C::LastId == C::TapTempo,
+                      C::TapTempo == C::CompareCopy + 1 && C::MidiMap == C::TapTempo + 1 && C::LastId == C::MidiMap,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -48678,7 +48901,7 @@ int main(int argc, char **argv) {
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
                   "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, Clip Volume Curve visibility, "
                   "Previous and Next Locator, Chase MIDI Notes, Clip Panels, Play Selection, the take lane commands, Performance Impact, "
-                  "Freeze, Bounce, Compare and Tap Tempo");
+                  "Freeze, Bounce, Compare, Tap Tempo and MIDI Map Mode");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -51724,6 +51947,7 @@ int main(int argc, char **argv) {
     trace("browserMissingPlace", [&] { browserMissingPlace(commands, temp.path()); });
     trace("browserNameAndHide", [&] { browserNameAndHide(commands, temp.path()); });
     trace("browserColumns", [&] { browserColumns(temp.path()); });
+    trace("midiMapMode", [&] { midiMapMode(commands, temp.path()); });
     trace("browserTunings", [&] { browserTunings(commands, temp.path()); });
     trace("browserProjectAndMidiFiles", [&] { browserProjectAndMidiFiles(commands, temp.path()); });
     trace("browserPreview", [&] { browserPreview(temp.path()); });

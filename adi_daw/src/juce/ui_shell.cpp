@@ -510,6 +510,7 @@ const StableEntry *stableEntry(int id) noexcept {
         {"edit.compare-switch", "Edit"},
         {"edit.compare-copy", "Edit"},
         {"transport.tap-tempo", "Transport"},
+        {"options.midi-map", "Options"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -812,7 +813,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Browser Back", "Browser Forward",
                                   "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
                                   "Performance Impact", "Freeze Track", "Bounce to New Track",
-                                  "Compare: Switch Device State", "Compare: Copy Device State", "Tap Tempo"};
+                                  "Compare: Switch Device State", "Compare: Copy Device State", "Tap Tempo",
+                                  "Edit MIDI Map"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1437,6 +1439,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     case DelayCompensation: // manual 18.7: the Options menu's switch, ticked from the setting (MX-04)
         info.setTicked(delayCompensation_);
+        break;
+    case MidiMap:
+        info.setTicked(active_ && active_->midiMapMode());
+        info.setActive(active_ != nullptr);
+        info.addDefaultKeypress('m', cmd);
         break;
     case ChaseMidiNotes: // SC-232: the Options menu's switch, ticked from `midi.chaseNotes`
         info.setTicked(chaseMidiNotes_);
@@ -2154,6 +2161,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     addMouseListener(&focusMarkClicks_, true);
 }
 AdiRootComponent::~AdiRootComponent() {
+    midiMap_.reset();
     arrangement.dismissPopups();
     clipView.dismissPopups();
     juce::PopupMenu::dismissAllActiveMenus();
@@ -2420,6 +2428,7 @@ void AdiRootComponent::vblankFrame() noexcept {
 void AdiRootComponent::frame() noexcept {
     browser.syncPreviewToggle();
     browser.syncTuning();
+    syncMidiMap();
     status.expireZoom();
     // Root owns exactly one reader for the presented frame; descendants borrow it.
     // JUCE may paint after this callback, so it remains alive until the next frame.
@@ -2853,6 +2862,8 @@ void AdiRootComponent::resized() {
     mixer.setBounds(mixerArea_);
     browser.setVisible(!browserArea_.isEmpty());
     browser.setBounds(browserArea_);
+    if (midiMapMode())
+        syncMidiMap();
     const int browserEdge = browserLeft ? browserArea_.getRight() : browserArea_.getX();
     browserResizer.setBounds(browserEdge - gap / 2, top, gap, body);
     browserResizer.setVisible(!browserArea_.isEmpty());
@@ -3087,6 +3098,8 @@ void AdiRootComponent::paintOverChildren(juce::Graphics &g) {
 }
 bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
     if (!isEnabled())
+        return true;
+    if (midiMapMode() && midiMapKey(key))
         return true;
     // SC-377: Esc stops a drop whose files are still being read.
     if (capturing_ && key == juce::KeyPress(juce::KeyPress::escapeKey) && cancelCapture) {
@@ -8326,6 +8339,8 @@ bool AdiRootComponent::command(int id) {
             return fail(why.empty() ? "Delay Compensation could not be changed." : why);
         break;
     }
+    case AppCommands::MidiMap:
+        return toggleMidiMap();
     case AppCommands::ChaseMidiNotes: {
         // SC-232: Live's switch: the setting, then the session; no undo step.
         std::string why;
@@ -8675,12 +8690,12 @@ const std::vector<MenuEntries> &menuBar() {
         // its group, its place among Live's entries to be read too (PROVISIONAL).
 #if JUCE_MAC
         {"Options",
-         {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
+         {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::MidiMap, C::LockEnvelopes, 0,
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
           C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace}},
 #else
         {"Options",
-         {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
+         {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::MidiMap, C::LockEnvelopes, 0,
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
           C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, C::Settings}},
 #endif

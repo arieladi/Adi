@@ -169,3 +169,4 @@
 29096 Compare: Switch to B: P
 29097 Compare: Copy A to B: 
 29098 Tap Tempo: 
+29099 Edit MIDI Map: Cmd+M

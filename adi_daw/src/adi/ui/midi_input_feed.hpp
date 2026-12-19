@@ -8,7 +8,8 @@
 // order to `Session::enqueueMidiInput`, the session's one serialized MIDI producer.
 //
 // - Only a port whose Track switch is on reaches the tracks (Live 12 manual 30.2.1). A port opened for
-//   Remote only is drained and its events go to nothing until a control surface consumes them.
+//   SC-59: the Remote role forwards CC and Note On to a separate message-thread queue. Only Track
+//   enters the parser and Session, including when Track and Remote share an input.
 // - Time. A port stamps an event with the high-resolution clock in ms. At each block the feed anchors
 //   that clock to the block's first stream sample and plays what arrived during the last block's span
 //   one block later at the same offset within the block, so the gaps between notes are kept. An event
@@ -53,6 +54,29 @@ class MidiInputFeed {
     static constexpr std::size_t kMaxSources = 64;
     // Events taken from the rings in one block; the rest wait in their rings for the next.
     static constexpr std::size_t kMaxPerBlock = 512;
+
+    struct RemoteMessage {
+        double timeMs = 0;
+        std::uint64_t portKey = 0, serial = 0;
+        std::uint32_t port = 0;
+        int channel = 0, number = 0, value = 0;
+        bool note = false;
+    };
+    // Only the publishing (message) thread consumes Remote. Never pass a ring or port object across
+    // the queue. An old message cannot address the next opening of the same physical port.
+    bool popRemote(RemoteMessage &message) noexcept {
+        const auto &current = lists_[static_cast<std::size_t>(active_.load(std::memory_order_acquire))];
+        for (std::size_t n = 0; n < 1024 && remote_->pop(message); ++n)
+            for (std::size_t i = 0; i < current.count; ++i) {
+                const auto &source = current.items[i];
+                if (source.port == message.port && source.serial == message.serial &&
+                    source.portKey == message.portKey && source.remote)
+                    return true;
+            }
+        return false;
+    }
+    std::uint64_t remoteDropped() const noexcept { return remote_->dropped(); }
+    void discardRemote() noexcept { remote_->discardPending(); }
 
     // The message thread supplies typed notes with unique computer-keyboard identities.
     // They share the port clock and the audio callback's single Session producer.
@@ -155,10 +179,13 @@ class MidiInputFeed {
             const std::size_t share = (kMaxPerBlock - pending_) / (n - j);
             MidiPortEvent e;
             for (std::size_t popped = 0; popped < share && s.ring->pop(e); ++popped) {
-                if (!s.track)
-                    continue; // Remote only: no track hears it
+                const auto status = e.bytes[0] & 0xf0;
+                const bool remote = s.remote && e.size == 3 && e.bytes[1] < 128 && e.bytes[2] < 128 &&
+                                    (status == 0xb0 || (status == 0x90 && e.bytes[2] != 0));
+                if (!s.track && !remote)
+                    continue;
                 e.port = s.port;
-                buffer_[pending_++] = {e, nullptr, s.portKey};
+                buffer_[pending_++] = {e, nullptr, s.portKey, remote ? s.serial : 0, s.track};
             }
         }
         start_ = n > 0 ? (start_ + 1) % n : 0;
@@ -174,6 +201,12 @@ class MidiInputFeed {
         const std::int64_t first = blockStart, lastSample = blockStart + std::max<std::int32_t>(frames, 1) - 1;
         for (std::size_t i = 0; i < pending_; ++i) {
             const auto &e = buffer_[i].wire;
+            const auto &input = buffer_[i];
+            if (input.remoteSerial != 0)
+                remote_->push({e.timeMs, input.portKey, input.remoteSerial, e.port, (e.bytes[0] & 15) + 1,
+                               e.bytes[1], e.bytes[2], (e.bytes[0] & 0xf0) == 0x90});
+            if (!input.track)
+                continue;
             const auto *computerEvent = buffer_[i].computer;
             auto inputSample = first;
             auto sample = first;
@@ -236,7 +269,8 @@ class MidiInputFeed {
     struct PendingInput {
         MidiPortEvent wire;
         const engine::Event *computer = nullptr;
-        std::uint64_t portKey = 0;
+        std::uint64_t portKey = 0, remoteSerial = 0;
+        bool track = true;
     };
     struct List {
         std::array<Source, kMaxSources> items{};
@@ -259,6 +293,8 @@ class MidiInputFeed {
     std::atomic<int> reading_{-1};
     std::atomic<bool> restart_{false};
     MidiEventRing<1024, ComputerMidi> computerMidi_;
+    using RemoteQueue = MidiEventRing<1024, RemoteMessage>;
+    std::unique_ptr<RemoteQueue> remote_ = std::make_unique<RemoteQueue>();
     std::atomic<bool> computerOverflow_{false};
     std::atomic<std::uint64_t> refused_{0};
     // Audio thread only.

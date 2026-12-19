@@ -235,7 +235,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         CompareSwitch,
         CompareCopy,
         TapTempo,
-        LastId = TapTempo
+        MidiMap,
+        LastId = MidiMap
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -1075,6 +1076,13 @@ class AdiRootComponent final : public juce::Component,
     // The store an engine edit is prepared against, and the settings its policy is captured from.
     Store &editStore() noexcept { return submitter_.store(); }
     bool loadBrowserTuning(std::filesystem::path);
+    // SC-59. Learn and dispatch run on the message thread. No controller opens a project transaction
+    // on a MIDI or audio callback.
+    bool midiMapMode() const noexcept;
+    bool toggleMidiMap();
+    bool armMidiMap(const AutomationTarget &);
+    void remoteMidi(const std::string &port, int channel, int number, int value, bool note, double timeMs);
+    void settleRemoteMidi();
     bool writeControllerPoint(const controllers::Address &, const controllers::Point &,
                               const std::optional<std::int64_t> &expectedHead);
     bool deleteControllerPoints(const controllers::Lane &, std::span<const std::uint64_t>);
@@ -1439,6 +1447,10 @@ class AdiRootComponent final : public juce::Component,
     void refreshPlaybackProblemList();
     void showPlaybackProblems();
     friend class StatusBar;
+    friend class MidiMapPanel;
+    std::shared_ptr<class MidiMapPanel> midiMap_;
+    void syncMidiMap();
+    bool midiMapKey(const juce::KeyPress &);
     // E5: the prompt while open and the optional warning for the drop in progress.
     std::unique_ptr<ImportPrompt> importPrompt_;
     std::optional<std::string> importing_;

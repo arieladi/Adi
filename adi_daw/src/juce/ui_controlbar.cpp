@@ -650,7 +650,7 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         {&draw, "Draw Mode", "Draws notes and automation with the mouse. B."},
         {&keyboard, "Computer MIDI Keyboard", "Plays MIDI notes from the computer keyboard (M). Z and X change the octave. C and V change velocity."},
         {&key, "Key Map Mode", "Unavailable until controls can be mapped to computer keys.", false},
-        {&midi, "MIDI Map Mode", "Unavailable until the app can act on MIDI controller mappings.", false},
+        {&midi, "MIDI Map Mode", "Select a highlighted control, then move a controller on a Remote input."},
         {&cpu, "CPU Meter", "How much of the audio thread's time is used."},
         {&indicators, "MIDI In", "Lights when MIDI arrives from a port."},
         {&midiOutIndicator, "MIDI Out", "Lights when MIDI is sent to a port."},
@@ -793,6 +793,7 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         if (root_.captureRecentMidi) root_.captureRecentMidi(tick, playing);
     };
     keyboard.onClick = [this] { root_.command(AppCommands::ComputerMidiKeyboard); };
+    midi.onClick = [this] { root_.command(AppCommands::MidiMap); };
     // Manual 21.2: MIDI Arrangement Overdub, the window's own switch; it decides what a MIDI recording
     // does to the notes already there.
     overdub.onClick = [this] {
@@ -1012,6 +1013,7 @@ void TransportBar::refresh() {
     record.setToggleState(root_.arrangementRecordEnabled(), juce::dontSendNotification);
     overdub.setToggleState(root_.midiOverdub(), juce::dontSendNotification);
     keyboard.setToggleState(root_.computerMidiEnabled(), juce::dontSendNotification);
+    midi.setToggleState(root_.midiMapMode(), juce::dontSendNotification);
     const bool canArmAutomation = root_.automationArmed && root_.armAutomation;
     automationArm.setEnabled(canArmAutomation);
     automationArm.setAlpha(canArmAutomation ? 1.f : .45f);
