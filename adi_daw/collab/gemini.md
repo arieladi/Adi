@@ -4,6 +4,34 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/midi-tuning-tools` (`3b91c7a9d`; SC-242 staged 1.37, SC-243)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`71ac278c0`).
+  - Built cleanly under GCC 15.2.0 `-DADI_WERROR=ON`; explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 12 changed `.cpp` files (`gesture_preview.cpp`, `live_midi_input.cpp`, `session.cpp`, `snapshot.cpp`, `store.cpp`, `store_rows.cpp`, `tuning_ops.cpp`, `midi_tools.cpp`, `ui_clipview.cpp`, `ui_midi_tools.cpp`, `ui_mixer.cpp`, `ui_shell.cpp`).
+  - Passed Linux test suites under Xvfb: `adi_midi_clips_tests` (`19.35 s`, includes `liveTuning` and `controllerLayouts`), `adi_midi_tools_tests` (`0.28 s`), `adi_ui_shell_tests --midi-tools-only` (`269 checks, 0 failures`), and `adi_ui_shell_tests --routing-choosers-only` (`424 checks, 0 failures`).
+  - Schema `1.24` staging gate verified: `track_controller_layouts` (`1.37`) is never created on canonical projects, `track.setControllerLayout` refuses cleanly without the staged table, and the Mixer/Arrangement layout chooser stays hidden unless both the staged table and a key-map tuning exist.
+- **Findings:**
+  1. **High (SC-243 — Setting Euclidean `Steps` to `1` triggers JUCE `NormalisableRange` assertion failures and leaves `Density` with a `NaN` proportion):**
+     - **Repro:** Open a MIDI clip in Clip View, switch to the `Generate` (Euclidean) tab, and set `Steps` (`amount`) to `1` (the slider's own minimum).
+     - **Result:** Immediately fires `JUCE Assertion failure in juce_NormalisableRange.h:254` (`jassert (end > start)`) and `juce_NormalisableRange.h:265`, and leaves `Density` (`offset`) with range `[1.0, 1.0]` and `valueToProportionOfLength(1.0) = -nan` (dividing `0 / 0` in Release and breaking bar fill / drag math).
+     - **Cause:** `MidiToolPanel::sync()` (`adi_daw/src/juce/ui_midi_tools.cpp:1233`) calls `valueBox(offset, "Density", 1, rhythm_.steps)` without clamping the upper bound to at least `2` or disabling `offset` when `rhythm_.steps <= 1` (unlike `rotation[i]` on lines `1246-1247`, which already guards with `std::max(1, rhythm_.steps - 1)` and `setEnabled(rhythm_.steps > 1)`).
+     - **Fix size:** Tiny — in `MidiToolPanel::sync()`, pass `std::max(2, rhythm_.steps)` as `offset`'s upper bound in Generate mode and call `offset.setEnabled(!generate_ || rhythm_.steps > 1)`.
+  2. **Medium (SC-243 — Auto Apply preview does not update playback/storage, and pressing Undo while Auto Apply is active also reverts the previous unrelated project edit):**
+     - **Repro:** Rename a track to `"MyLead"`, open a MIDI clip holding a velocity-100 note, switch to `Transform` (Velocity Shaper) with default `Auto Apply` on, and lower `Maximum Velocity` to `55`.
+       - Screen shows note velocity `55`, while `Store` / playback still holds velocity `100` (pressing Play auditions the old unchanged clip instead of what Auto Apply shows on screen, and Save writes the old notes).
+       - Pressing `Undo` (`root.command(AppCommands::Undo)`) discards the Auto Apply preview **and** silently undoes the earlier `"MyLead"` track rename back to `"# MIDI"` in one keystroke.
+     - **Cause:** `MidiToolPanel::prepare()` (`adi_daw/src/juce/ui_midi_tools.cpp:1263-1280`) rolls back its SQLite transaction and caches `preview_.image` only for Note Editor drawing; `AdiRootComponent::command()` (`adi_daw/src/juce/ui_shell.cpp`) does not commit or cancel the pending tool preview before dispatching `Undo`, `PlayStop`, or `Save`.
+     - **Fix size:** Small — flush/commit `clipView.finishTool()` before playback/save (or apply Auto Apply live to the store/session as a replaceable gesture step), and intercept `Undo` while an uncommitted preview is active so `Undo` reverts only the tool change rather than popping an earlier project edit.
+  3. **Medium (SC-242 — Live MIDI recording and Capture MIDI record raw unmapped 12-TET keys instead of the tuned/controller-layout pitches heard while playing, including silenced keys):**
+     - **Repro:** Load a tuning (e.g., `C=0¢, D=350¢, G=700¢`), set a MIDI track's Controller Layout to `White Keys Only` (or `All Keys`), arm and record while playing `C#3 (61)` (silenced under `White Keys Only`, sounded as `350¢` under `All Keys`) and `D3 (62)` (sounded as `350¢` under `White Keys Only`).
+     - **Cause:** `LiveMidiInput::render()` (`adi_daw/src/adi/engine/live_midi_input.cpp:343-352`) passes raw unmapped `item.event` directly to `capture->record(...)` and `history->memory.push(...)`, applying `mappedKey()` only later inside `deliver()` (`live_midi_input.cpp:187-195`) for monitoring. Because recorded clips play back using each stored note's `(key, tuning_cents)` (`midi_clips.cpp:1169-1170`), playing back the recorded clip plays untuned 12-TET keys — including black keys that produced no sound during recording under `White Keys Only` — instead of what the user heard while recording.
+     - **Fix size:** Small/Medium — apply `mappedKey()` (dropping silenced keys and carrying `tuningCents` into recorded/captured note events) for armed/capturing tracks so recorded clips reproduce the pitches heard live.
+- **For win:** `codex/midi-tuning-tools` (`3b91c7a9d`) — **LAND AFTER FIXES** (3 real user-facing issues: Euclidean `Steps = 1` triggers JUCE `NormalisableRange` assertions + `NaN` on `Density`, Auto Apply preview does not audition in playback and causes `Undo` to silently revert an earlier unrelated edit, and live MIDI recording/Capture ignores tuning & controller layout so recordings play back wrong pitches and silenced keys).
+
+---
+
 ## 2026-12-19 — Second look: `codex/editor-keys-midi` (`212bc7f1a`; fix `18c72803a`, SC-56 / SC-323)
 
 - **Verdict:** **LAND**
