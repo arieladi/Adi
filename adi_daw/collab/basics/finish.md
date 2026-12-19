@@ -1089,3 +1089,13 @@ QUESTION FOR WIN: reserve a schema minor for SC-295 and SC-309: Drum Rack Receiv
 NEEDS A LIVE READING: SC-305: for an Audio Effect Rack with no chains, does its input pass dry or mute (DF-E75)?
 
 NEEDS A LIVE READING: SC-303: the levels at left, centre and right and intermediate positions for a chain pan control, with a fixed mono and a fixed stereo signal (DF-E73).
+
+## Project and library status · Codex Pro windows · 19 December 2026
+
+SC-152: already on main, tests `deferredUntitledCleanupRunsOffUiThread` and `closingAfterDeferredUntitledCleanupRemovesUnnamedCopy` (including exhausted retries).
+
+CLAIMED SC-168, windows, 2026-12-19
+
+SC-168 · `newerProjectNotice` · plan about 15 source and 40 test lines for the opening notice and version checks.
+
+QUESTION FOR WIN: SC-168: SPEC §11 requires newer minors to stay writable, preserving unknown fields, while the register asks for equivalent protection. Shall I keep that access rule and warn on both newer majors and minors, or should a newer minor open read-only too?
