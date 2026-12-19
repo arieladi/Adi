@@ -1230,6 +1230,8 @@ SC-09 · `unannouncedDeviceEdits` · planned 100 test and up to 85 source lines,
 
 SC-254 · `writerFailurePrefix` · planned 140 test and 150 source lines, final +110/−5 tests and +111/−8 source. `745ba2eb0` on `codex/project-recovery-checks`, merged main through #944 at `06e335f87`. Five failures before the fix, 291/291 recording checks passed after adding the short-file publication case. A writer error stops the take. Attach only the verified common prefix, trim passes and gaps, and say its duration. Equal closed files need no extra copy. Repair unequal files privately without touching originals. If the drive is unavailable or a repair cannot be completed, report the interruption and retain the original capture for recovery.
 
+For win: codex/project-recovery-checks at 06e335f87 is ready. SC-09 and SC-254, merged through #944. Windows warnings as errors, application built, 27/27 GUI suites, 4/4 export probes and 15/15 related suites passed. The injected write faults cover a clean close, unequal track lengths with a failed close, a shorter physical payload committed and undone, and a missing payload refused. An inaccessible recording drive still needs to be available again for recovery.
+
 ## Rack Auto Select, chain mixer and extraction · Codex Pro DAW builder · 19 December 2026
 
 SC-305 · `rackAutoSelect`, `rackAdmission`, `testRackBoundaries` · `8dc7ddca6` · planned for review +277, final +277 / −7. Sounding chains drive Auto Select in this window. DEV-01 in `30e87b1ba` (+1291 / −214) and DEV-02 in `71a981265` (+373 / −25) supply rack playback and zone admission.
