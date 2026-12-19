@@ -3879,7 +3879,14 @@ bool ProjectDocument::commitSampleEdit(PreparedSampleAssignment prepared) {
         error_.clear();
         return true;
     }
-    const auto states = loadStates(prepared);
+    // A freshly inserted or restored instrument needs its receipt acknowledged
+    // while it is still the current generation. A replacement can now carry
+    // both the sample and its Mode, Loop and Gate in the same batch.
+    const bool changesControls = std::any_of(prepared.requests.begin(), prepared.requests.end(),
+                                             [](const auto &op) { return op.opType == "device.setParam"; });
+    if (changesControls)
+        (void)parameterOps_.retryApplied(captureNowMs());
+    const auto states = changesControls ? std::vector<Payload>{} : loadStates(prepared);
     const auto result = ops_.commitPrepared(std::move(prepared), [](Store &s, PreparedSampleAssignment &p, Actor actor) {
         return commitSampleAssignment(s, p, actor);
     });
@@ -3890,6 +3897,13 @@ bool ProjectDocument::commitSampleEdit(PreparedSampleAssignment prepared) {
         parameterOps_.appliedState(*store_, state, captureNowMs());
     if (!synchronise())
         return false;
+    if (changesControls) {
+        const auto applied = parameterOps_.retryApplied(captureNowMs());
+        if (applied.state == engine::AppliedDeliveryState::Refused || applied.state == engine::AppliedDeliveryState::Invalidated) {
+            error_ = "The sample was recorded, but could not be delivered to the device. " + applied.error;
+            return false;
+        }
+    }
     feed_.publish(session_, realisedGeneration_);
     return true;
 }

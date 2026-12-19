@@ -2074,6 +2074,33 @@ void dropSampleInstrument(const std::filesystem::path &dir) {
           "SC-283: one Undo restores the previous instrument and removes the sample import");
     check(document->ops().redo().ok && document->synchronise() && deviceOnTrack() == instrument && hasSample() && play() > .05f,
           "SC-283: Redo restores the same loaded instrument and its sound");
+    const auto playsOnce = [&] {
+        auto *instance = document->session().instanceFor(instrument);
+        return instance && instance->getParam("1").normalized == .5 && instance->getParam("5").normalized == 0. &&
+               instance->getParam("11").normalized == 0.;
+    };
+    check(playsOnce(), "SC-609: the running OneShot has 1-Shot, Loop off and Trigger after a drop");
+    const auto longer = dir / "long-loop.wav";
+    {
+        std::vector<float> samples(65 * 8000, .125f);
+        audio::WavWriter writer(longer, 8000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    const auto loops = [&] {
+        auto *instance = document->session().instanceFor(instrument);
+        return instance && instance->getParam("1").normalized == 0. && instance->getParam("5").normalized == 1.;
+    };
+    check(document->assignSample(instrument, 1, longer, 8) && loops(),
+          "SC-609: a long replacement changes the running device to Classic with Loop on");
+    const auto navigateSample = [&](bool undo) {
+        const auto result = undo ? document->ops().undo() : document->ops().redo();
+        if (!result.ok || !document->synchronise()) return false;
+        document->tick(static_cast<std::int64_t>(checks));
+        return true;
+    };
+    check(navigateSample(true) && playsOnce() && navigateSample(false) && loops(),
+          "SC-609: Undo and Redo restore both live playback modes");
     document->release();
 }
 
