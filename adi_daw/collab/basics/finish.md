@@ -844,6 +844,8 @@ SC-08 · `releaseBackgroundAudio` · 100 lines planned for the remaining Audio s
 SC-473 · located in PLAN PD-15, ADR-0068 d1–5 and ADR-0111. The project tabs and cross-project paste milestone follows the basics.
 SC-477 · the Note Editor inventory is assigned to win in the 28 November second-test queue, before implementation.
 QUESTION FOR WIN: SC-609: ADR-0283 d14 and DECIDED say a long sample loads into OneShot with Loop on and Warp off. The revised register says Loop off always and Warp on above 24 bars or 64 s, whichever comes first. Which rule governs a new assignment? I recommend following the director’s unwarped-load decision unless amended.
+CLAIMED SC-609, recorder, 2026-12-19
+SC-609 · `oneShotLoadDefaults` · 180 lines planned. ADR-0283 d14 governs, confirmed by win. Short samples play once, long samples loop, neither warps on load.
 QUESTION FOR WIN: reserve a schema minor for SC-219: audio_clips.ram_mode, a per-clip boolean shared with Session's existing launch flag. The initial push used 1.31 under the old instruction and will be corrected.
 QUESTION FOR WIN: reserve a schema minor for SC-217: relative audio clip Gain, Transpose and Sample Offset envelopes with their clip timing. Which timing and warp-marker rules should be stored for these streams (AU-06, DF-E98)?
 QUESTION FOR WIN: reserve a schema minor for SC-228 and SC-240: the song's groove pool, editable groove notes and groove parameters, per-clip assignment and global amount. Can the two rows use the same minor for this feature?
