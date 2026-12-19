@@ -858,6 +858,14 @@ SC-228 / SC-190 review · `pasteGrooveAndModulation` · +130/−9. Single, range
 SC-217 review · `audioClipModulation`, `clipWarpSwitch`, `sessionClipVolumeEnvelope` · +222/−24. Octave steps now sound on reversed Tones, Complex and Complex Pro, at +14 st and at triple stretch. Re-Pitch locks the pitch lane. Session checks cover Gain, Transposition and Sample Offset on disk and in RAM at steady tempo and with a scene tempo.
 Schema review · `clip_migration_order` · +16. The merge puts 1.35 before 1.36. The validator rejects the reviewed order. Main through #947 merged, keeping Tap Tempo at 29098 and moving Groove Pool and Extract Groove to 29099 and 29100. Schema and operation validators, WERROR, 30 shadow checks, 88/88 suites including all GUI targets (10,269 shell checks) and four exports passed.
 For win: codex/clip-envelopes-grooves at 4cdc749dc is ready for re-review of all three fixes.
+SC-88 · stock dynamics devices are deferred to DEV-22.
+SC-293 · the sidechain display awaits the stock compressor and MX-24.
+SC-302 · the gain, mix, filter and listen controls await the sidechain device work in DEV-05.
+SC-230 · skipped pending the director’s decision in DF-E142.
+SC-358 · skipped pending the phase-nudge ruling on transport, recording and clock consumers.
+CLAIMED SC-326, recorder, 2026-12-19
+SC-326 · `hostedPanelXY`, `hostedPairGesture` · 950 lines planned for the remaining X-Y field, choosers, temporary promotion and one Undo step per paired drag. Reorder and the warning before removal are already on main.
+QUESTION FOR WIN: reserve a schema minor for SC-326: the two selected parameter IDs per hosted device for the X-Y field. ADR-0150 d2 and ADR-0154 put the configured panel in the project. I propose a separate optional device_panel_axes row so the default panel stays distinct from an authored list.
 QUESTION FOR WIN: reserve a schema minor for SC-219: audio_clips.ram_mode, a per-clip boolean shared with Session's existing launch flag. The initial push used 1.31 under the old instruction and will be corrected.
 QUESTION FOR WIN: reserve a schema minor for SC-217: relative audio clip Gain, Transpose and Sample Offset envelopes with their clip timing. Which timing and warp-marker rules should be stored for these streams (AU-06, DF-E98)?
 QUESTION FOR WIN: reserve a schema minor for SC-228 and SC-240: the song's groove pool, editable groove notes and groove parameters, per-clip assignment and global amount. Can the two rows use the same minor for this feature?
