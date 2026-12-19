@@ -10191,6 +10191,64 @@ void saveWhileTheWindowIsUsed(const std::filesystem::path &dir) {
         check(clean, "save in use: a repeated save leaves no staging folder");
     }
 }
+void newerProjectNotice(const std::filesystem::path &dir) {
+    std::string error;
+    const auto format = [](int version) {
+        return std::to_string(version / 1000) + "." + std::to_string(version % 1000);
+    };
+    for (const bool major : {true, false}) {
+        const auto path = dir / (major ? "NewerMajor.adi" : "NewerMinor.adi");
+        const int version = major ? (kSchemaMajor + 1) * 1000 : kSchemaMajor * 1000 + 999;
+        {
+            auto made = ui::ProjectDocument::open(path, true, {}, error);
+            check(made != nullptr, "SC-168: create a project to advance");
+            if (!made)
+                continue;
+            if (!major) {
+                made->store().db().exec("CREATE TABLE future_data(payload BLOB);"
+                                        "INSERT INTO future_data VALUES(X'00FF4100FE');"
+                                        "ALTER TABLE tracks ADD COLUMN future_field BLOB;"
+                                        "UPDATE tracks SET future_field=X'8000FF7F00' WHERE id=4;");
+            }
+            made->store().db().exec("PRAGMA user_version = " + std::to_string(version));
+        }
+        auto doc = ui::ProjectDocument::open(path, false, {}, error);
+        check(doc != nullptr, "SC-168: a project in a newer format still opens");
+        if (!doc)
+            continue;
+        const auto &notice = doc->warning();
+        check(notice.find("newer") != std::string::npos && notice.find(format(version)) != std::string::npos &&
+                  notice.find(format(kUserVersion)) != std::string::npos,
+              "SC-168: opening a newer project names both the found and supported formats");
+        if (major)
+            check(doc->store().readOnly() && notice.find("read-only") != std::string::npos &&
+                      notice.find("write-protected") == std::string::npos,
+                  "SC-168: a newer major explains its read-only state without blaming file permissions");
+        if (major)
+            continue;
+        check(!doc->store().readOnly() && notice.find("cannot show") != std::string::npos &&
+                  notice.find("kept") != std::string::npos && notice.find("read-only") == std::string::npos,
+              "SC-168: a newer minor explains that unseen details are kept, and remains editable");
+        OpRequest rename;
+        rename.opType = "track.rename";
+        rename.payload = {{"id", 4}, {"name", "New name"}};
+        check(doc->ops().submit(rename).ok && doc->synchronise(), "SC-168: edit a row with an unknown column");
+        const auto saved = dir / "Variation.adi";
+        const bool copied = doc->saveAs(saved);
+        check(copied, "SC-168: Save As a variation of a newer minor");
+        if (!copied)
+            continue;
+        doc.reset();
+        for (const auto &file : {path, saved}) {
+            SQLite::Database db(media::pathUtf8(file), SQLite::OPEN_READONLY);
+            check(db.execAndGet("PRAGMA user_version").getInt() == version &&
+                      db.execAndGet("SELECT hex(payload) FROM future_data").getString() == "00FF4100FE" &&
+                      db.execAndGet("SELECT hex(future_field) FROM tracks WHERE id=4 AND name='New name'").getString() ==
+                          "8000FF7F00",
+                  "SC-168: both the edited file and its copy keep the newer format and unknown bytes");
+        }
+    }
+}
 // A project file the system protects from writing opens read-only and says so; Save As keeps the work.
 void writeProtectedProject(const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
@@ -10319,6 +10377,12 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--drum-kit-only") {
         test::TempDirectory dir("ui_document", "kit");
         playDrumKit(dir.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--newer-project-only") {
+        test::TempDirectory dir("ui_document", "newer-project");
+        newerProjectNotice(dir.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -10556,6 +10620,8 @@ int main(int argc, char **argv) {
         saveWhileTheWindowIsUsed(saveInUseDir.path());
         test::TempDirectory cancelledRepeatDir("ui_document", "cancelled-repeat");
         cancelledRepeatOfAFirstSave(cancelledRepeatDir.path());
+        test::TempDirectory newerDir("ui_document", "newer-project");
+        newerProjectNotice(newerDir.path());
         test::TempDirectory protectedDir("ui_document", "write-protected");
         writeProtectedProject(protectedDir.path());
         test::TempDirectory refusedDir("ui_document", "refused");

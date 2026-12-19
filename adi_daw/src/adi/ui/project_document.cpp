@@ -1093,9 +1093,21 @@ void ProjectDocument::OpenJob::advance() {
         doc.feed_.publish(doc.session_, doc.realisedGeneration_);
         doc.persistReportedLatencies();
         appendSharedStorageWarning(*doc.store_, doc.warning_);
-        // The document always asks to write. A supported project that opened read-only all the same
-        // is a file the system protects from writing: say so once, with the way to keep working.
-        if (doc.store_->readOnly() && doc.store_->schemaMajor() == kSchemaMajor) {
+        // SC-168, SPEC 11: a later minor preserves extensions on edit. Only a later major
+        // requires read-only access by version alone. Keep the other opening notices too.
+        const int major = doc.store_->schemaMajor(), minor = doc.store_->schemaMinor();
+        if (major > kSchemaMajor || (major == kSchemaMajor && minor > kSchemaMinor)) {
+            if (!doc.warning_.empty())
+                doc.warning_ += ' ';
+            doc.warning_ += "This project was made by a newer ADI (format " + std::to_string(major) + "." +
+                            std::to_string(minor) + ", this build supports " + std::to_string(kSchemaMajor) + "." +
+                            std::to_string(kSchemaMinor) + "). ";
+            if (major > kSchemaMajor)
+                doc.warning_ += "It opened read-only. Use a newer ADI to edit it.";
+            else
+                doc.warning_ += "This build cannot show everything in the project. Unseen data is kept as it is.";
+        }
+        if (doc.store_->readOnly() && major == kSchemaMajor) {
             if (!doc.warning_.empty())
                 doc.warning_ += ' ';
             doc.warning_ += "This project's file is write-protected, so it opened read-only. "
