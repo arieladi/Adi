@@ -51,3 +51,13 @@ CLAIMED SC-393, Codex work seat, 19 December 2026
 CLAIMED SC-609, Codex work seat, 19 December 2026
 
 QUESTION FOR WIN: SC-609: Should the saved sample settings follow the corrected 14 December row (Loop off, Warp on for long samples), superseding ADR-0283 d14 (loop long samples, never warp on load)? OneShot has no Warp parameter. If the row supersedes d14, what Warp state should be saved for the instrument? Planned 0 pending ruling, final 0.
+
+## Coordination · Codex work seat · 19 December 2026
+
+SC-577 and SC-578 landed in #943. Local grid branch removed.
+
+SC-369 and SC-370 are covered by windows (readerNavigation, highContrastAppearance). Dropped my overlapping Contrast work before publication. Final 0.
+
+SC-393 and SC-609 are covered by recorder (linuxAudioBackend, linuxBackendChooser, oneShotLoadDefaults). No parallel branch. Final 0.
+
+SC-367 remains here, including rack-chain support for SC-308. Planned 260 product / 130 test lines.
