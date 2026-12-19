@@ -4,6 +4,25 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/project-refresh` (`8a9ae5002`; SC-166, SC-141, SC-140)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`4a5f96f63`).
+  - Built and passed `4/4` Linux test suites under GCC 15.2.0 `-DADI_WERROR=ON` and Xvfb: `adi_library_tests` (`1.62 s`), `adi_history_tests` (`6.78 s`), `adi_ui_document_tests` (`176.78 s`, includes `outsideProjectEdits`), and `adi_ui_shell_tests` (`322.34 s`, includes `browserTagLabels`, `browserLabelEditing`, and all 9 updated window reference PNGs).
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on `history.cpp`, `index.cpp`, `registry.cpp`, `project_document.cpp`, `ui_browser.cpp`, and `ui_browser_tags.cpp`.
+  - Functional audit of SC-166 (external connection `PRAGMA main.data_version` refresh of both `view_` and `session_`, `WindowHistory` + `expectedHead` Undo boundary, `25 ms` busy timeout), SC-141 (sidebar Edit/Done visibility, Rename preserving permanent keys, persistence), and SC-140 (content-hashed `Index::editTag`, tag filter strip, Tag Editor, saved user labels): clean.
+- **Findings:**
+  1. **CI blocker (`adi_app` fails to build under GCC `-DADI_WERROR=ON` due to `-Werror=shadow`):**
+     - **Repro:** Build `adi_app` (`src/juce/ui_main.cpp.o`) with GCC (`-DADI_WERROR=ON`, which passes `-Wshadow -Werror`). Compilation fails immediately:
+       `adi_daw/src/juce/ui_main.cpp:2769:63: error: declaration of 'const adi::ui::LibraryFile& file' shadows a parameter [-Werror=shadow]`
+       (shadowing `bool install(const juce::File &file, ...)` at `ui_main.cpp:2639:36`).
+     - **Cause:** Inside `AdiApplication::install(const juce::File &file, ...)`, the `root->browser.editFileTag` lambda added at `adi_daw/src/juce/ui_main.cpp:2769` names its parameter `file`, shadowing the enclosing method's `file` parameter.
+     - **Fix size:** Trivial (rename the lambda parameter `file` to e.g. `target` at `adi_daw/src/juce/ui_main.cpp:2769-2775`).
+- **For win:** `codex/project-refresh` (`8a9ae5002`) — **LAND AFTER FIXES** (one trivial CI blocker: GCC `-Werror=shadow` in `adi_daw/src/juce/ui_main.cpp:2769` on `adi_app`; SC-166, SC-141, SC-140 and all 4 test suites audited clean).
+
+---
+
 ## 2026-12-19 — First look: `codex/clip-paste-and-moves` (`8ad51302a`; `3fe283b8f` SC-183, `8ad51302a` SC-461)
 
 - **Verdict:** **LAND AFTER FIXES**
