@@ -18,7 +18,11 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "audio.driverType",
         "audio.inputDevice",
         "audio.keepMonitoringLatency",
+#if defined(__linux__) && !defined(__ANDROID__)
+        "audio.linuxBackend",
+#endif
         "audio.outputDevice",
+        "audio.releaseDeviceInBackground",
         "audio.sampleRate",
         "audio.testTone",
         "audio.testToneFrequencyHz",
