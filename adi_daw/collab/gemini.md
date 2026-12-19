@@ -4,6 +4,24 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/linux-audio-backend` (`a8a9477cd`; SC-393, SC-08)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Clean `git merge-tree` against `origin/main` (`84b67004b`, zero conflicts).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_settings_tests`, `adi_ui_shell_tests`, and `CMakeFiles/adi_app.dir/src/juce/ui_main.cpp.o` (including minimal Linux fallback without JACK headers; `.github/workflows/ui.yml` installs `libjack-jackd2-dev`).
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 5 changed `.cpp` source files (`device_grant.cpp`, `app_audio_page.cpp`, `ui_settings.cpp`, `ui_shell.cpp`, `ui_main.cpp`).
+  - `2/2` affected Linux suites PASS under Xvfb:
+    - `adi_settings_tests` (`0.57 s`, including `linuxAudioBackend`)
+    - `adi_ui_shell_tests` (`186.88 s`, including `releaseBackgroundAudio`, `linuxBackendChooser`, and `firstRunAudioInput`)
+- **Audit notes:**
+  - SC-393: Verified `selectAudioDriver` and `audioStartupDriver` against JUCE `AudioDeviceManager` (`numInputChansNeeded = 0, numOutputChansNeeded = 2`), confirming fresh Linux launch prefers PipeWire/JACK without opening a microphone, falls back to ALSA when no JACK server is present or outputs fail, preserves legacy `audio.driverType` settings, rescans JACK on selection, and clears both settings together on Restore Defaults.
+  - SC-08: Verified `BackgroundAudio::update` and `pollBackgroundAudio` keep background release opt-in (`never` default), release when stopped or always according to setting while acknowledging the intentional stop so no false device-loss warning fires, reopen the exact prior device setup on focus return or playback start, and report disconnect errors once without retry loops.
+- **For win:** `codex/linux-audio-backend` (`a8a9477cd`) — **LAND**.
+
+---
+
 ## 2026-12-19 — First look: `codex/sample-beats` (`ff72e752f`; SC-391, SC-210, staged 1.30)
 
 - **Verdict:** **LAND AFTER FIXES**
