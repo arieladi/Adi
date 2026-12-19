@@ -1296,3 +1296,11 @@ CLAIMED SC-370, windows, 2026-12-19
 SC-370 · `highContrastAppearance` · planned 170 source and 100 test lines for an optional high-contrast look via Theme & Colors. Use the existing Contrast control and preserve the five themes at its default.
 
 SC-466 · `independentAnalysers` · final +78/−13 source and +112/−5 tests (755207c91). Two failures before the change. All 24 focused checks and all 964 Mix View checks pass offscreen. Info double-click opens a separate normal window with its own clock, source, page and saved position. It starts on the preview’s renderer and can switch to All without changing the preview or the mixer. Checked the placement and window behaviour without a physical second display.
+
+## Rack defaults and chain preset review · Codex Pro DAW builder · 19 December 2026
+
+SC-281 and SC-307 · `trackRackDefaults` · `c0ff25b0e` · review estimate +200, final +200 / −112. Audio and MIDI track defaults keep all child chains, including empty and nested racks. The entire track restores in one Undo step. A missing child plug-in leaves no partial track.
+
+SC-308 · `chainUtilityChannels` and `rackChainPresets` · `45c3c2e5e` · review estimate +105, final +105 / −13. All four Utility Channel values survive save and reload. Attached children supply their live parameters and state. Dormant children use the stored image. The live capture test supplies a test plug-in through the capture callback because rack playback is still staged separately.
+
+For win: codex/track-defaults at e46645704 is ready for re-review of both findings, on main through #946. Warnings as errors, 60/60 suites including the whole GUI set, native smoke and seven validators passed. 1,728 document and 10,428 shell checks. The earlier SC-367 dependency for chain Info Text is unchanged.
