@@ -25,6 +25,8 @@
 // into node indices. They stop here.
 
 #pragma once
+
+#include "adi/midi_program.hpp"
 #include <array>
 
 #include "adi/track_recording.hpp"
@@ -116,6 +118,8 @@ inline bool validOutputRef(std::string_view ref) {
 struct TrackAudioInput {
     std::int64_t sourceTrack = 0;
     engine::Tap tap{};
+    std::int64_t sourceDevice = 0;
+    std::uint32_t outputIndex = 0;
     bool operator==(const TrackAudioInput&) const = default;
 };
 
@@ -212,6 +216,7 @@ struct Clip {
     std::optional<std::int64_t> scaleRoot = {}, scaleMask = {};
     std::optional<std::string> scaleId = {};
     std::optional<engine::FadeShapes> manualFadeShapes{};
+    MidiProgram midiProgram{};
     bool operator==(const Clip&) const = default;
 };
 

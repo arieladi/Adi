@@ -1191,7 +1191,7 @@ void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
     }
     const bool resampling = audioInputIsResampling();
     const auto trackInput = trackAudioInput();
-    const auto inputChannelLabel = trackInput ? trackAudioTapLabel(trackInput->tap) :
+    const auto inputChannelLabel = trackInput ? inputTapLabel(*trackInput) :
         resampling ? "Stereo" : audioInputLabel();
     const bool audioChannelEnabled = trackInput.has_value() ||
         (!resampling && static_cast<bool>(panel_.root.externalAudioInputs));
@@ -1219,6 +1219,13 @@ std::optional<rows::TrackAudioInput> MixerStrip::trackAudioInput() const {
     const auto *track = panel_.root.reader().findTrack(track_);
     return track ? track->audioInput : std::nullopt;
 }
+juce::String MixerStrip::inputTapLabel(const rows::TrackAudioInput& input) const {
+    if (input.tap == engine::Tap::PluginOutput && panel_.root.instrumentOutputs)
+        for (const auto& [route, port] : panel_.root.instrumentOutputs(input.sourceTrack))
+            if (route == input) return juce::String::fromUTF8(port.c_str());
+    return trackAudioTapLabel(input.tap);
+}
+
 juce::String MixerStrip::audioInputSourceLabel() const {
     if (const auto input = trackAudioInput())
         if (const auto *track = panel_.root.reader().findTrack(input->sourceTrack))
@@ -1248,13 +1255,16 @@ juce::PopupMenu MixerStrip::audioInputMenu(bool tapOnly) {
     const auto safe = SafePointer<MixerStrip>(this);
     const auto taps = [&](std::int64_t source) {
         juce::PopupMenu choices;
-        for (const auto mode : {engine::Tap::PreFx, engine::Tap::PostFx, engine::Tap::PostMixer}) {
-            const rows::TrackAudioInput input{source, mode};
-            choices.addItem(trackAudioTapLabel(mode), true, track->audioInput == input,
-                [safe, id = track_, input] {
-                    if (safe && safe->track_ == id) safe->panel_.root.setTrackAudioInput(id, input);
-                });
-        }
+        const auto addInput = [&](rows::TrackAudioInput input, const juce::String& label) {
+            choices.addItem(label, true, track->audioInput == input, [safe, id = track_, input] {
+                if (safe && safe->track_ == id) safe->panel_.root.setTrackAudioInput(id, input);
+            });
+        };
+        for (const auto mode : {engine::Tap::PreFx, engine::Tap::PostFx, engine::Tap::PostMixer})
+            addInput({source, mode}, trackAudioTapLabel(mode));
+        if (panel_.root.instrumentOutputs)
+            for (const auto& [input, port] : panel_.root.instrumentOutputs(source))
+                addInput(input, juce::String::fromUTF8(port.c_str()));
         return choices;
     };
     if (tapOnly) return track->audioInput ? taps(track->audioInput->sourceTrack) : menu;
@@ -1784,7 +1794,7 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     label(2, midi_ ? "MIDI From" : "Audio From");
     const bool resampling = audioInputIsResampling();
     const auto trackInput = trackAudioInput();
-    const auto inputChannelLabel = trackInput ? trackAudioTapLabel(trackInput->tap) :
+    const auto inputChannelLabel = trackInput ? inputTapLabel(*trackInput) :
         resampling ? "Stereo" : audioInputLabel();
     const bool audioChannelEnabled = trackInput.has_value() ||
         (!resampling && static_cast<bool>(panel_.root.externalAudioInputs));

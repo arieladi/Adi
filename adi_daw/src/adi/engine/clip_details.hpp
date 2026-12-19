@@ -3,6 +3,7 @@
 
 #include "adi/blob.hpp"
 #include "adi/clip_warp_settings.hpp"
+#include "adi/midi_program.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -70,6 +71,7 @@ struct ClipDetails {
     bool endMarkerLocal = false;
     ClipSignature signature;
     ClipScale scale;
+    std::optional<MidiProgram> midiProgram; // available with the staged 1.33 table
     std::optional<ClipScale> rememberedScale; // Last authored 12-TET scale while the clip inherits.
     std::vector<ClipNote> notes;
     std::string notesProblem, propertiesProblem;

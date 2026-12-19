@@ -22,6 +22,8 @@ struct PreparedEdit {
     CommitOptions options;
     /// Immutable preview facts, bound to the captured arrangement requests.
     std::shared_ptr<const edit_plan::CapturedDescription> description;
+    std::shared_ptr<struct MaterialFiles> importedFile{};
+    std::string notice{};
 };
 [[nodiscard]] PreparedEdit prepareSetSource(Store&,std::int64_t clipId,std::int64_t mediaId,
                                             std::int64_t frames,std::int64_t sampleRate,OpRequest capturedMedia={});

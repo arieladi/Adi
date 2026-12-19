@@ -243,6 +243,15 @@ void wire() {
     output.clear();
     router.route(&event, 1, 16, output);
     check(output.size() == 0, "addresses above channel pressure and pitch bend are refused");
+    // SC-56. Program Change has no controller-lane address.
+    const Event program{19, EventType::ProgramChange, 3, 0, 0, 0, 42.0 / 127.0};
+    check(list.add(program, 16, 32), "CLAP accepts a playback program change");
+    const auto* change = list.at(1);
+    const auto* selection = change && change->type == CLAP_EVENT_MIDI
+                                ? reinterpret_cast<const clap_event_midi_t*>(change) : nullptr;
+    check(selection && selection->header.time == 3 && selection->data[0] == 0xc3 &&
+              selection->data[1] == 42 && selection->data[2] == 0,
+          "a two-byte program message reaches the instrument at the correct frame");
 }
 struct Silence : Node {
     int delay = 0;

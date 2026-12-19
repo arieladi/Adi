@@ -25,6 +25,10 @@ namespace {
 constexpr double kClipGainLimitDb = 120.;
 constexpr int kPitchLimitCents = 4800;
 constexpr int kLoopWidth = 42, kScaleModeWidth = 38, kScaleRootWidth = 53, kScaleControlGap = 4;
+constexpr std::array kProgramFields{&MidiProgram::bank, &MidiProgram::subBank, &MidiProgram::program};
+juce::String programText(int value) {
+    return value == 0 ? juce::String::charToString(0x2014) : juce::String(value);
+}
 const char *scaleRootName(int key) {
     static constexpr std::array names{"C", "C#/Db", "D", "D#/Eb", "E", "F",
                                       "F#/Gb", "G", "G#/Ab", "A", "A#/Bb", "B"};
@@ -2217,6 +2221,13 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
     }
     if (scrubArea().contains(from_))
         return;
+    if (picked_ != RulerPart::None && area.contains(from_) && e.mods.isCommandDown() && !e.mods.isAltDown()) {
+        // The command key moves the selected region's markers here, including on macOS.
+        const auto songTick = time.grid.snap ? time.snap(dragStartTick_, false) : dragStartTick_;
+        panel.setField(e.mods.isShiftDown() ? ClipViewPanel::Field::End : ClipViewPanel::Field::Start,
+                       ClipWindow::of(*clip).toSource(songTick));
+        return;
+    }
     if (std::uint64_t picked = 0; noteAt(from_) == nullptr) {
         if (const auto other = otherClipAt(from_, &picked); other != 0 && picked != 0 && e.mods.isShiftDown() && !panel.focus()) {
             auto &selection = otherSelection(other);
@@ -3037,6 +3048,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     return false;
 }
 void NoteEditor::showClip() {
+    picked_ = RulerPart::None;
     releasePianoPreview();
     fitPending_ = true;
     resized();
@@ -4462,7 +4474,7 @@ juce::Rectangle<int> ClipViewPanel::mainArea() const noexcept {
     if (panelsFolded_)
         return {};
     if (panelsVertical())
-        return {0, kTitleHeight - columnScroll(), kToolsWidth, kMainHeight};
+        return {0, kTitleHeight - columnScroll(), kToolsWidth, kMainHeight + programHeight()};
     return {0, kTitleHeight, kPanelWidth, std::max(0, getHeight() - kTitleHeight)};
 }
 juce::Rectangle<int> ClipViewPanel::headerArea() const noexcept {
@@ -5464,7 +5476,7 @@ juce::Rectangle<int> ClipViewPanel::toolsArea() const noexcept {
     // Stacked, under the Main panel and a line; side by side, beside it.
     if (panelsVertical()) {
         // As high as its tab, or to the view's foot; moved with the column.
-        const int scrolled = columnScroll(), top = kTitleHeight + kMainHeight + 1 - scrolled;
+        const int scrolled = columnScroll(), top = kTitleHeight + kMainHeight + programHeight() + 1 - scrolled;
         return {0, top, kToolsWidth, std::max(0, std::max(getHeight(), columnHeight() - scrolled) - top)};
     }
     return {kPanelWidth + 1, 0, kToolsWidth - 1, getHeight()};
@@ -5476,7 +5488,7 @@ juce::Rectangle<int> ClipViewPanel::columnArea() const noexcept {
 int ClipViewPanel::columnHeight() const noexcept {
     // The rows under each tab's title, by the lowest thing on it: Legato, the Quantize amounts, the overlaps.
     static constexpr int kRows[kToolTabs] = {6, 10, 5};
-    return kTitleHeight + kMainHeight + 1 + kTitleHeight + 5 + kRows[toolsTab_] * 22 + kFieldBox + 5;
+    return kTitleHeight + kMainHeight + programHeight() + 1 + kTitleHeight + 5 + kRows[toolsTab_] * 22 + kFieldBox + 5;
 }
 int ClipViewPanel::columnScrollLimit() const noexcept { return panelsVertical() ? std::max(0, columnHeight() - getHeight()) : 0; }
 bool ClipViewPanel::scrollColumn(int to) {
@@ -5855,6 +5867,42 @@ bool ClipViewPanel::runTool(Tool tool) {
 }
 bool ClipViewPanel::transpose(int semitones) {
     return details_ && midi() && notes.apply(transposeNotes(*details_, notes.selected(), semitones));
+}
+juce::Rectangle<int> ClipViewPanel::programBox(int index) const noexcept {
+    if (panelsFolded_ || !programHeight() || index < 0 || index >= 3)
+        return {};
+    const auto area = mainArea().reduced(6, 0);
+    const int width = (area.getWidth() - 6) / 3;
+    return {area.getX() + index * (width + 3), area.getY() + kMainHeight + kFieldLabel, width, kFieldBox};
+}
+int ClipViewPanel::programValue(int index) const noexcept {
+    if (!programHeight() || index < 0 || index >= 3)
+        return -1;
+    const auto member = kProgramFields[static_cast<std::size_t>(index)];
+    const int selected = (*details_->midiProgram).*member;
+    const bool same = std::ranges::all_of(others_, [=](const ClipLayer &layer) {
+        return layer.details.midiProgram && (*layer.details.midiProgram).*member == selected;
+    });
+    return same ? selected : -1;
+}
+bool ClipViewPanel::chooseProgram(int index, int value) {
+    if (!programHeight() || index < 0 || index >= 3 || value < 0 || value > 128)
+        return false;
+    return commitForAll([=](const engine::ClipDetails &clip) {
+        TrackEdit edit;
+        if (!clip.midiProgram)
+            return edit;
+        auto next = *clip.midiProgram;
+        next.*kProgramFields[static_cast<std::size_t>(index)] = value;
+        if (next != *clip.midiProgram) {
+            Payload fields{{"id", clip.id}};
+            if (next.bank) fields["bank"] = next.bank;
+            if (next.subBank) fields["subBank"] = next.subBank;
+            if (next.program) fields["program"] = next.program;
+            edit.ops.push_back(track_edits_detail::op("clip.setProgram", std::move(fields), "Change Clip Program"));
+        }
+        return edit;
+    });
 }
 juce::PopupMenu ClipViewPanel::scaleMenu(bool roots) const {
     // Live's two choosers (manual 8.2.5): the root note, and the scale's name. Item ids are from 1.
@@ -6790,6 +6838,22 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
         toggleScaleMode();
         return;
     }
+    for (int index = 0; index < 3; ++index) {
+        const auto box = programBox(index);
+        if (!box.contains(at))
+            continue;
+        const int selected = programValue(index);
+        juce::PopupMenu menu;
+        for (int value = 0; value <= 128; ++value)
+            menu.addItem(value + 1, programText(value), true, selected == value);
+        juce::Component::SafePointer<ClipViewPanel> safe(this);
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withTargetScreenArea(localAreaToGlobal(box)),
+                           [safe, index, clip = clip_](int item) {
+                               if (safe != nullptr && item > 0 && safe->clip() == clip)
+                                   safe->chooseProgram(index, item - 1);
+                           });
+        return;
+    }
     if (scaleRootBox().contains(at) || scaleNameBox().contains(at)) {
         showScaleMenu(scaleRootBox().contains(at));
         return;
@@ -6994,7 +7058,7 @@ void ClipViewPanel::paint(juce::Graphics &g) {
     g.fillRect(header);
     g.setColour(look::band);
     if (panelsVertical())
-        g.fillRect(0, kTitleHeight + kMainHeight - columnScroll(), kToolsWidth, 1);
+        g.fillRect(0, kTitleHeight + kMainHeight + programHeight() - columnScroll(), kToolsWidth, 1);
     else if (!panelsFolded_)
         g.fillRect(kPanelWidth, 0, 1, getHeight());
     if (midi() || panelsFolded_)
@@ -7132,6 +7196,19 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         labels_.push_back(mode);
         labels_.push_back(scaleRoot);
         labels_.push_back(scaleName);
+    }
+
+    if (d.midiProgram && !panelsFolded_) {
+        constexpr std::array names{"Bank", "Sub-Bank", "Program"};
+        for (int index = 0; index < 3; ++index) {
+            const auto box = programBox(index);
+            const auto i = static_cast<std::size_t>(index);
+            const int selected = programValue(index);
+            text(names[i], box.translated(0, -kFieldLabel).withHeight(kFieldLabel),
+                 juce::Justification::centredLeft, look::text, look::fontCaption);
+            controls::chooser(g, box.toFloat(), selected >= 0 ? programText(selected) : juce::String("*"), look::fontSmall);
+            labels_.push_back(box);
+        }
     }
 
     if (const auto tools = toolsArea(); !tools.isEmpty()) {

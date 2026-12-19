@@ -151,8 +151,18 @@ struct FloatingHost::Entry {
                 closeButtonPressed();
                 return true;
             }
+            // SC-323 (R67). The editor has had first refusal. Neither key may
+            // fall through to the song's selection when the frame gets it.
+            if (e.key.starts_with(kPluginWindowPrefix) &&
+                (k.isKeyCode(juce::KeyPress::deleteKey) || k.isKeyCode(juce::KeyPress::backspaceKey)))
+                return true;
             const auto id = h.commands_.manager.getKeyMappings()->findCommandForKeyPress(k);
             if (e.ownedKind && !e.scaled) {
+                // SC-323: a preset field may receive a key before its text is committed.
+                auto *focused = juce::Component::getCurrentlyFocusedComponent();
+                if (const auto *text = dynamic_cast<const juce::TextInputTarget *>(focused);
+                    text && isParentOf(focused) && text->isTextInputActive())
+                    return true;
                 // The editor's focused content sees this key first. When it reaches the host
                 // frame, keep both native Undo and the project's remapped Undo/Redo local.
                 const auto modifiers = k.getModifiers();

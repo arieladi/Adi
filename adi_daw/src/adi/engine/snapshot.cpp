@@ -529,11 +529,16 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     std::map<std::int64_t, rows::TrackAudioInput> audioInputs;
     std::map<std::int64_t, std::string> audioOutputRefs;
     if (db.tableExists("track_inputs")) {
-        SQLite::Statement inputs(db, "SELECT track_id,source_track_id,tap FROM track_inputs");
+        SQLite::Statement inputs(db, "SELECT * FROM track_inputs");
         while (inputs.executeStep())
-            if (const auto tap = trackAudioTapFromKey(inputs.getColumn(2).getString()))
-                audioInputs.emplace(inputs.getColumn(0).getInt64(),
-                                    rows::TrackAudioInput{inputs.getColumn(1).getInt64(), *tap});
+            if (const auto tap = trackAudioTapFromKey(inputs.getColumn(2).getString())) {
+                rows::TrackAudioInput input{inputs.getColumn(1).getInt64(), *tap};
+                if (*tap == Tap::PluginOutput) {
+                    input.sourceDevice = inputs.getColumn("source_device_id").getInt64();
+                    input.outputIndex = static_cast<std::uint32_t>(inputs.getColumn("output_index").getInt64());
+                }
+                audioInputs.emplace(inputs.getColumn(0).getInt64(), input);
+            }
     }
     if (db.tableExists("track_outputs")) {
         SQLite::Statement outputs(db, "SELECT track_id,mode,output_ref FROM track_outputs");
