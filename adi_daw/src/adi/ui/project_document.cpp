@@ -20,6 +20,7 @@
 #include "adi/mix_function_edit.hpp"
 #include "adi/plugin_editor_save.hpp"
 #include "adi/row_capture.hpp"
+#include "adi/op_transaction_resources_detail.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/device_key_routes.hpp"
 #include "adi/recording_commands.hpp"
@@ -29,6 +30,8 @@
 #include "adi/automation_splice_store.hpp"
 #include "adi/automation_lanes.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/note_stream_detail.hpp"
+#include "adi/session_launch_copy.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/device_param_ref.hpp"
 #include "adi/gesture_presentation.hpp"
@@ -2834,6 +2837,19 @@ bool ProjectDocument::copyDevice(std::int64_t id, DeviceCopy &out) {
     }
 }
 
+namespace {
+void requireEditableDeviceTrack(SQLite::Database &db, std::int64_t track) {
+    SQLite::Statement editable(db,
+        "WITH RECURSIVE enclosing(id,parent_id,frozen,locked) AS ("
+        " SELECT id,parent_id,frozen,locked FROM tracks WHERE id=?"
+        " UNION SELECT t.id,t.parent_id,t.frozen,t.locked FROM tracks t JOIN enclosing e ON t.id=e.parent_id)"
+        " SELECT 1 FROM enclosing WHERE frozen<>0 OR locked<>0 LIMIT 1");
+    editable.bind(1, track);
+    if (editable.executeStep())
+        throw std::runtime_error("Devices cannot be edited on a frozen or locked track.");
+}
+} // namespace
+
 std::vector<DeviceMoveSource> ProjectDocument::deviceRange(std::span<const DevicePanelData> selected, bool mutation) {
     if (selected.empty())
         throw std::runtime_error("Select one or more devices first.");
@@ -2846,14 +2862,22 @@ std::vector<DeviceMoveSource> ProjectDocument::deviceRange(std::span<const Devic
         if (device.chain != chain || device.track != track || !ids.insert(device.id).second)
             throw std::runtime_error("Select distinct devices from one chain.");
         // A rack child can have a displayed identity but no playback runtime
-        // yet. Require that exact nested publication before copying its rows.
-        if (!mutation && device.runtime.claimIdentity().expired()) {
+        // yet, or a runtime of its own now that racks play their chains.
+        // Require that exact nested publication before copying its rows.
+        const bool live = !device.runtime.claimIdentity().expired();
+        if (!mutation) {
+            const auto sameRuntime = [&](const DevicePanelData &item) {
+                if (!live) return item.runtime.claimIdentity().expired();
+                return !item.runtime.claimIdentity().expired() &&
+                       device.runtime.sameInstance(session_.deviceRuntimeToken(device.id)) &&
+                       session_.resolveDevice(device.runtime) != nullptr;
+            };
             const auto matches = [&](const auto &self, const ParameterPublication &list) -> bool {
                 for (const auto &parent : list)
                     for (const auto &nested : parent.rackChains) {
                         for (const auto &item : nested.devices)
                             if (item.id == device.id && item.chain == chain && item.track == track &&
-                                item.instance == device.instance && item.runtime.claimIdentity().expired())
+                                item.instance == device.instance && sameRuntime(item))
                                 return true;
                         if (self(self, nested.devices)) return true;
                     }
@@ -2868,16 +2892,7 @@ std::vector<DeviceMoveSource> ProjectDocument::deviceRange(std::span<const Devic
     auto &db = store_->db();
     if (track <= 0 || adi::detail::deviceChainOwner(db, chain) != track)
         throw std::runtime_error("The selected device chain changed tracks.");
-    if (mutation) {
-        SQLite::Statement editable(db,
-            "WITH RECURSIVE enclosing(id,parent_id,frozen,locked) AS ("
-            " SELECT id,parent_id,frozen,locked FROM tracks WHERE id=?"
-            " UNION SELECT t.id,t.parent_id,t.frozen,t.locked FROM tracks t JOIN enclosing e ON t.id=e.parent_id)"
-            " SELECT 1 FROM enclosing WHERE frozen<>0 OR locked<>0 LIMIT 1");
-        editable.bind(1, track);
-        if (editable.executeStep())
-            throw std::runtime_error("Devices cannot be edited on a frozen or locked track.");
-    }
+    if (mutation) requireEditableDeviceTrack(db, track);
     std::vector<DeviceMoveSource> ordered;
     ordered.reserve(selected.size());
     for (const auto &device : adi::detail::deviceChainOrder(db, chain))
@@ -3539,6 +3554,194 @@ bool ProjectDocument::moveMixFunction(const DevicePanelData &expected, std::int6
     if (!result.ok || !synchronise()) return false;
     feed_.publish(session_, realisedGeneration_); return true;
 }
+namespace {
+// SC-304. Keep the source key in the new clip. The extracted chain still translates
+// Receive to Play, including any later edits to the notes. A layered sibling must
+// retain its hits even when both branches listen to the same key.
+template<class Append>
+void transferDrumNotes(Store &store, std::int64_t track, std::int64_t rack, std::int64_t chain,
+                       std::int64_t destination, const Payload &mapping, Append &&append) {
+    auto &db = store.db();
+    std::array<bool, 128> shared{};
+    SQLite::Statement siblings(db, "SELECT m.receive_note FROM device_chains c LEFT JOIN rack_drum_chains m "
+                                   "ON c.id=m.chain_id WHERE c.parent_device_id=? AND c.id<>? AND coalesce(m.is_return,0)=0");
+    siblings.bind(1, rack);
+    siblings.bind(2, chain);
+    while (siblings.executeStep()) {
+        if (siblings.getColumn(0).isNull()) shared.fill(true);
+        else shared.at(static_cast<std::size_t>(siblings.getColumn(0).getInt())) = true;
+    }
+    OpContext context{store, db};
+    clip_edit::CopyIds ids(db);
+    SQLite::Statement clips(db, "SELECT id FROM clips WHERE track_id=? AND kind='midi' AND lane_id IS NULL ORDER BY id");
+    clips.bind(1, track);
+    const auto &receive = mapping.at("receive_note");
+    while (clips.executeStep()) {
+        const auto clip = clips.getColumn(0).getInt64();
+        const auto snapshot = notes::captureNotes(store, clip);
+        if (!snapshot.ok) throw std::runtime_error(snapshot.error);
+        if (!snapshot.hasStream()) continue;
+        std::set<std::uint64_t> moved;
+        const auto &baseline = notes::detail::SnapshotAccess::get(snapshot)->baseline;
+        notes::detail::Stream selected{baseline.header, {}, baseline.trailer};
+        notes::Diff diff;
+        std::string error;
+        for (const auto &record : snapshot.records()) {
+            const auto value = notes::values(record, error);
+            if (!value) throw std::runtime_error(error);
+            if (!receive.is_null() && receive != value->key) continue;
+            moved.insert(value->id);
+            selected.records.push_back(record);
+            if (!shared.at(static_cast<std::size_t>(value->key))) diff.removed.push_back(record);
+        }
+        if (moved.empty()) continue;
+        auto image = clip_edit::captureImage(context, clip);
+        auto &children = image.at("children");
+        // Envelopes targeting the old track or its devices do not belong to the new clip.
+        for (const auto *table : {"automation_data", "automation_segment_ranges"})
+            if (children.contains(table)) children[table].clear();
+        bool found = false;
+        for (auto &row : children.at("event_streams")) {
+            if (row.at("id") != *snapshot.streamId()) continue;
+            const auto encoded = notes::detail::encodeNotes(selected, error);
+            if (!encoded) throw std::runtime_error(error);
+            const auto *first = reinterpret_cast<const std::uint8_t *>(encoded->data());
+            row["data"] = Payload::binary(std::vector<std::uint8_t>(first, first + encoded->size()));
+            found = true;
+        }
+        if (!found) throw std::runtime_error("The drum notes changed during extraction.");
+        if (children.contains("note_expression")) {
+            auto &curves = children.at("note_expression");
+            curves.erase(std::remove_if(curves.begin(), curves.end(), [&](const auto &row) {
+                return !moved.contains(notes::detail::expressionNoteId(adi::detail::signedInteger(row.at("note_id"))));
+            }), curves.end());
+        }
+        const auto next = ids.next("clips");
+        auto copy = clip_edit::cloneImage(image, next, ids);
+        copy["row"]["track_id"] = destination;
+        copy["row"]["alias_of"] = nullptr;
+        edit::RowEdits plan(db);
+        clip_edit::createImage(plan, copy);
+        append("clip.duplicate", {{"id", next}, {"changes", plan.changes()}});
+        if (db.tableExists("clip_slots")) {
+            SQLite::Statement slot(db, "SELECT scene_id,has_stop FROM clip_slots WHERE track_id=? AND clip_id=?");
+            slot.bind(1, track);
+            slot.bind(2, clip);
+            if (slot.executeStep()) {
+                const auto scene = slot.getColumn(0).getInt64();
+                append("session.setSlotClip", {{"track", destination}, {"scene", scene}, {"clip", next}});
+                if (slot.getColumn(1).getInt() == 0)
+                    append("session.setStopButton", {{"track", destination}, {"scene", scene}, {"on", false}});
+                if (const auto launch = adi::detail::captureRow(db, "clip_launch", "clip_id", clip))
+                    session_copy::appendLaunchSettings(*launch, next, append);
+            }
+        }
+        if (!diff.removed.empty()) {
+            auto edit = notes::prepareDiff(snapshot, diff);
+            if (!edit.ok) throw std::runtime_error(edit.error);
+            for (auto &request : edit.requests) append(request.opType.c_str(), std::move(request.payload));
+        }
+    }
+}
+} // namespace
+
+std::int64_t ProjectDocument::extractRackChain(std::int64_t track, std::int64_t rack, std::int64_t chain,
+                                                bool fromMixer, const RecordingDefaults *defaults) {
+    if (refuseDuringExport()) return 0;
+    try {
+        if (store_->readOnly()) throw std::runtime_error("The project is read-only.");
+        const auto source = appliedSource(*store_);
+        std::vector<OpRequest> requests;
+        OpTransactionInputs inputs;
+        CommitOptions options;
+        std::int64_t destination = 0;
+        {
+            auto &db = store_->db();
+            SQLite::Transaction read(db, SQLite::TransactionBehavior::DEFERRED);
+            options.expectHead.emplace(OpJournal(*store_).headSeq());
+            const auto snapshot = engine::SnapshotBuilder::fromStore(*store_, {}, false);
+            const auto *owner = snapshot->findTrack(track);
+            if (!owner || adi::detail::deviceChainOwner(db, chain) != track)
+                throw std::runtime_error("The dragged chain changed tracks.");
+            requireEditableDeviceTrack(db, track);
+            const auto branch = std::find_if(owner->rackChains.begin(), owner->rackChains.end(), [&](const auto &node) {
+                return node.rack == rack && node.id == chain;
+            });
+            if (branch == owner->rackChains.end() || (fromMixer && !branch->inMixer))
+                throw std::runtime_error("The dragged rack chain is no longer available.");
+            const auto rackRow = adi::detail::captureRow(db, "devices", "id", rack);
+            if (!rackRow) throw std::runtime_error("The dragged rack disappeared.");
+            const auto &kind = rackRow->at("rack_kind");
+            std::optional<Payload> mapping;
+            if (kind == "drum") {
+                if (db.tableExists("rack_drum_chains"))
+                    mapping = adi::detail::captureRow(db, "rack_drum_chains", "chain_id", chain);
+                if (!mapping) throw std::runtime_error("This drum chain has no Receive mapping.");
+                inputs.rowGuards.push_back({"rack_drum_chains", {{"chain_id", chain}}, mapping});
+            }
+            const bool isReturn = mapping && mapping->at("is_return") == 1;
+            const auto devices = adi::detail::deviceChainOrder(db, chain);
+            const bool midi = kind == "instrument" || kind == "midi_effect" || kind == "drum" ||
+                              (kind.is_null() && (branch->inMixer || std::any_of(devices.begin(), devices.end(),
+                                  [](const auto &d) { return d.role != adi::detail::DeviceRole::AudioEffect; })));
+            RowIds ids(db);
+            destination = ids.next("tracks");
+            auto target = ids.next("device_chains");
+            std::optional<RecordingDefaults> forSong;
+            if (defaults) forSong = recordingDefaultsFor(*store_, *defaults);
+            auto insertion = isReturn ? insertReturnTrack(snapshot->tracks, 0, destination)
+                                      : insertTrack(snapshot->tracks, 0, midi, forSong ? &*forSong : nullptr, destination);
+            if (insertion.ops.empty()) throw std::runtime_error(insertion.refusal);
+            requests = std::move(insertion.ops);
+            constexpr auto label = "Extract Chain";
+            for (auto &op : requests) op.label = label;
+            requests.front().selBefore = sessionState_.advisory();
+            if (!branch->name.empty()) requests.front().payload["name"] = branch->name;
+            const auto append = [&](const char *type, Payload payload) {
+                requests.push_back(track_edits_detail::op(type, std::move(payload), label));
+            };
+            append("chain.create", {{"id", target}, {"track", destination}, {"name", "Devices"}});
+            if (mapping && !isReturn) {
+                const auto kit = ids.next("devices");
+                append("device.insert", {{"id", kit}, {"chain", target}, {"name", rackRow->at("name")},
+                                         {"rack", true}, {"rackKind", "drum"}});
+                target = ids.next("device_chains");
+                append("chain.create", {{"id", target}, {"device", kit}, {"name", branch->name},
+                                        {"drum", {{"receive", mapping->at("receive_note")}, {"play", mapping->at("play_note")},
+                                                  {"choke", mapping->at("choke_group")}}}});
+                if (fromMixer) transferDrumNotes(*store_, track, rack, chain, destination, *mapping, append);
+            }
+            // Keep the device IDs, their live instances, state and any nested racks. The inverse
+            // recreates the empty source branch before moving the original devices back.
+            for (const auto &device : devices)
+                append("device.move", {{"id", device.id}, {"chain", target}, {"ord", device.ord}});
+            if (branch->muted) append("track.setMute", {{"id", destination}, {"muted", true}});
+            if (branch->soloed) append("track.setSolo", {{"id", destination}, {"soloed", true}});
+            if (branch->volumeDb != 0.) append("mixer.setVolume", {{"id", destination}, {"db", branch->volumeDb}});
+            if (branch->pan != 0.) append("mixer.setPan", {{"id", destination}, {"pan", branch->pan}});
+            append("chain.delete", {{"id", chain}});
+            inputs.rowGuards.push_back({"devices", {{"id", rack}}, rackRow});
+            inputs.rowGuards.push_back({"device_chains", {{"id", chain}},
+                                        adi::detail::captureRow(db, "device_chains", "id", chain)});
+            if (branch->mixAvailable)
+                inputs.rowGuards.push_back({"rack_chain_mix", {{"chain_id", chain}},
+                                            adi::detail::captureRow(db, "rack_chain_mix", "chain_id", chain)});
+            const Payload selector{{"chain_id", chain}};
+            inputs.rowSetGuards.push_back({"devices", selector,
+                                           adi::detail::captureGuardRows(*store_, "devices", selector)});
+        }
+        const auto result = ops_.commitPrepared(requests, [&](Store &store, Actor) {
+            return OpJournal(store).commitCaptured(requests, source, options, inputs);
+        });
+        error_ = result.error;
+        if (!result.ok || !synchronise()) return 0;
+        feed_.publish(session_, realisedGeneration_);
+        return destination;
+    } catch (const std::exception &e) {
+        error_ = e.what();
+        return 0;
+    }
+}
 bool ProjectDocument::moveDevice(const DevicePanelData &expected, std::int64_t track,
                                  std::optional<std::int64_t> before) {
     return moveDevices(std::span<const DevicePanelData>(&expected, 1), track, before);
@@ -3676,7 +3879,14 @@ bool ProjectDocument::commitSampleEdit(PreparedSampleAssignment prepared) {
         error_.clear();
         return true;
     }
-    const auto states = loadStates(prepared);
+    // A freshly inserted or restored instrument needs its receipt acknowledged
+    // while it is still the current generation. A replacement can now carry
+    // both the sample and its Mode, Loop and Gate in the same batch.
+    const bool changesControls = std::any_of(prepared.requests.begin(), prepared.requests.end(),
+                                             [](const auto &op) { return op.opType == "device.setParam"; });
+    if (changesControls)
+        (void)parameterOps_.retryApplied(captureNowMs());
+    const auto states = changesControls ? std::vector<Payload>{} : loadStates(prepared);
     const auto result = ops_.commitPrepared(std::move(prepared), [](Store &s, PreparedSampleAssignment &p, Actor actor) {
         return commitSampleAssignment(s, p, actor);
     });
@@ -3687,6 +3897,13 @@ bool ProjectDocument::commitSampleEdit(PreparedSampleAssignment prepared) {
         parameterOps_.appliedState(*store_, state, captureNowMs());
     if (!synchronise())
         return false;
+    if (changesControls) {
+        const auto applied = parameterOps_.retryApplied(captureNowMs());
+        if (applied.state == engine::AppliedDeliveryState::Refused || applied.state == engine::AppliedDeliveryState::Invalidated) {
+            error_ = "The sample was recorded, but could not be delivered to the device. " + applied.error;
+            return false;
+        }
+    }
     feed_.publish(session_, realisedGeneration_);
     return true;
 }
@@ -5123,7 +5340,10 @@ std::string recordingFailure(const engine::AudioRecordingResult &r) {
     case F::BlockSize: return "the audio device changed its block size while recording";
     case F::Discontinuity: return "the audio stream jumped while recording (a locate, a loop or a device change)";
     case F::Cancelled: return "the recording was cancelled";
-    case F::Io: return "the take could not be written to disk" + (r.error.empty() ? std::string() : " (" + r.error + ")");
+    case F::Io:
+        if (r.hasAttachableAudio())
+            return "writing to disk failed after " + recordedLength(r.frames, r.sampleRate);
+        return "the take could not be written to disk" + (r.error.empty() ? std::string() : " (" + r.error + ")");
     case F::NoFrames: return "nothing was recorded";
     case F::InvalidCapture: return "the capture was not valid" + (r.error.empty() ? std::string() : " (" + r.error + ")");
     case F::PassLimit: return "the loop recorded more passes than a take can hold";

@@ -412,6 +412,7 @@ add_library(adi_core STATIC
     src/adi/row_capture.cpp
     src/adi/row_capture.cpp
     src/adi/track_image.cpp
+    src/adi/library_transfer.cpp
     src/adi/row_capture.cpp
     src/adi/return_send_tap.cpp
     src/adi/note_transforms.cpp
@@ -519,6 +520,10 @@ add_library(adi_core STATIC
     "${ADI_SCHEMA_HPP}"
     "${ADI_SESSION_SCHEMA_HPP}"
 )
+if(MSVC)
+    # The session's Debug template instantiations exceed the COFF section limit.
+    set_property(SOURCE src/adi/engine/session.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj)
+endif()
 target_sources(adi_core PRIVATE src/adi/split_pan_ops.cpp src/adi/device_key_routes.cpp src/adi/device_key_edit.cpp)
 include(cmake/mix_cores.cmake)
 add_executable(adi_device_key_routes_tests tests/test_device_key_routes.cpp)

@@ -12,7 +12,7 @@ namespace adi::gesture {
 /// the same evaluator/admission/inverse path, not test-only virtual producers.
 enum class ScalarKind {
     TrackVolume, TrackPan, TrackPanLeft, TrackPanRight, TrackInputGain,
-    RoutingGain, RoutingPan, GroupSummingDrive, TrackDelay
+    RoutingGain, RoutingPan, GroupSummingDrive, TrackDelay, ChainVolume, ChainPan
 };
 struct ScalarTarget { ScalarKind kind; std::int64_t id; };
 class ScalarInput final : public Input {
@@ -21,7 +21,8 @@ public:
     const double value;
 };
 /// Maps respectively to mixer.setVolume/Pan/PanLeft/PanRight/InputGain,
-/// routing.setGain/Pan, group.setSummingDrive. Capture exact typed row/presence
+/// routing.setGain/Pan, group.setSummingDrive, mixer.setDelay and
+/// chain.setVolume/Pan. Capture exact typed row/presence
 /// and target definition; validate finite/range rules and unchanged topology.
 /// No plug-in parameter path here: ParamOps owns that capture/runtime protocol.
 /// Existing mixer.setWidth has no playback consumer and is UnsupportedPreview;

@@ -104,9 +104,11 @@ void MixSongStrip::drawSong(juce::Graphics& g, const SnapshotReader& reader) {
 }
 void MixSongStrip::frame(const SnapshotReader& reader, std::int64_t tick) {
     if (getWidth() <= 0 || getHeight() <= 0) return;
-    if (theme_ != look::themeId() || density_ != look::densityId() || generation_ != root_.generation() ||
+    if (theme_ != look::themeId() || contrast_ != look::contrast() || density_ != look::densityId() ||
+        generation_ != root_.generation() ||
         snapshot_ != reader.get() || map_.getWidth() != getWidth() || map_.getHeight() != getHeight()) {
         theme_ = look::themeId();
+        contrast_ = look::contrast();
         density_ = look::densityId();
         generation_ = root_.generation();
         snapshot_ = reader.get();
@@ -303,7 +305,8 @@ juce::String MixViewPanel::referenceText() const {
 }
 void MixViewPanel::refreshTheme() {
     const auto theme = look::themeId();
-    if (appliedTheme_ == theme) return;
+    if (appliedTheme_ == theme && appliedContrast_ == look::contrast()) return;
+    appliedContrast_ = look::contrast();
     appliedTheme_ = theme;
     for (auto &button : tabs) {
         button->setColour(juce::TextButton::buttonColourId, look::button);

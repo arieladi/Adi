@@ -53,6 +53,7 @@ class MixSongStrip final : public juce::Component {
     juce::Image map_;
     const void* snapshot_ = nullptr;
     ThemeId theme_ = ThemeId::Dark;
+    int contrast_ = 0;
     DensityId density_ = DensityId::Compact;
     std::uint64_t generation_{};
     std::int64_t span_{1}, previewTick_{};
@@ -125,6 +126,7 @@ class MixViewPanel final : public juce::Component {
     bool layoutPending_ = false, appliedDock_ = false, ownerReady_ = false, referenceAssigned_ = false;
     int appliedWidth_ = 300;
     std::optional<ThemeId> appliedTheme_;
+    int appliedContrast_ = 0;
     DensityId appliedDensity_ = DensityId::Compact;
     juce::Rectangle<int> appliedBody_, appliedStrip_;
     void refreshTheme();

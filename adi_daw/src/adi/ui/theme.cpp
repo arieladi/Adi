@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/ui/theme.hpp"
+#include <algorithm>
 namespace adi::ui {
 namespace {
 // The roles in Theme's order. Dark from the sheets (lib.js's C: win, panel, head, ctl, lane, lane2,
@@ -416,6 +417,71 @@ constexpr Theme kMixView{
     .noteOutOfScale = 0xff4f4f58,
 };
 } // namespace
+Theme contrastedTheme(ThemeId id, int percent) {
+    auto t = themeFor(id);
+    if (percent <= 0) return t;
+    const auto amount = static_cast<std::uint32_t>(std::min(percent, 100));
+    // Interpolate each role from its original swatch. Preserve the alpha channel
+    // and the theme's polarity, including Mid Grey's dark ruler and light panels.
+    const auto toward = [amount](std::uint32_t &colour, std::uint32_t end) {
+        auto result = colour & 0xff000000u;
+        for (unsigned shift = 0; shift < 24; shift += 8) {
+            const auto from = (colour >> shift) & 255u, to = (end >> shift) & 255u;
+            result |= ((from * (100u - amount) + to * amount + 50u) / 100u) << shift;
+        }
+        colour = result;
+    };
+    const bool light = id == ThemeId::Light || id == ThemeId::MidGrey;
+    const bool lightRuler = id == ThemeId::Light;
+    const auto paper = light ? 0xffffffu : 0x000000u;
+    const auto letters = light ? 0x000000u : 0xffffffu;
+    const auto control = light ? 0xf0f0f0u : 0x181818u;
+    const auto edge = light ? 0x454545u : 0xb8b8b8u;
+    for (auto *role : {&t.frame, &t.panel, &t.windowBack, &t.inputBack, &t.tabsBack, &t.boxFill, &t.tooltip})
+        toward(*role, paper);
+    for (auto *role : {&t.field, &t.chooser, &t.columnHead, &t.button, &t.buttonRest, &t.group,
+                       &t.buttonDisabled, &t.switchOff, &t.selectorOff, &t.tabOn})
+        toward(*role, control);
+    for (auto *role : {&t.outline, &t.separator, &t.browserEdge, &t.selectorEdge, &t.buttonEdge,
+                       &t.buttonPressedEdge, &t.groupEdge, &t.groupSeparator, &t.boxEdge, &t.tabOnEdge,
+                       &t.knobTrack, &t.knobRim, &t.overviewFrame})
+        toward(*role, edge);
+    toward(t.buttonHover, light ? 0xccccccu : 0x383838u);
+    toward(t.buttonHoverEdge, letters);
+    toward(t.buttonPressed, paper);
+    toward(t.buttonDisabledEdge, light ? 0x909090u : 0x686868u);
+    toward(t.text, letters);
+    toward(t.textDim, light ? 0x202020u : 0xe0e0e0u);
+    toward(t.textFaint, light ? 0x404040u : 0xc0c0c0u);
+    toward(t.ink, 0x000000u);
+    toward(t.focus, light ? 0x004ca2u : 0x5ffaffu);
+    toward(t.selection, light ? 0x8fdbffu : 0x004675u);
+    toward(t.error, light ? 0x9d0010u : 0xff928bu);
+
+    toward(t.lane, paper);
+    toward(t.laneAlt, control);
+    toward(t.laneSelected, light ? 0xabe3ffu : 0x003f62u);
+    toward(t.laneSelectedAlt, light ? 0x93d6ffu : 0x002f4du);
+    toward(t.gridLine, light ? 0x777777u : 0x888888u);
+    toward(t.noteWhiteRow, paper);
+    toward(t.noteBlackRow, control);
+    toward(t.noteOctaveLine, edge);
+    toward(t.band, lightRuler ? 0xffffffu : 0x000000u);
+    for (auto *role : {&t.textOnBand, &t.rulerLabel, &t.textBright})
+        toward(*role, lightRuler ? 0x000000u : 0xffffffu);
+    toward(t.marker, lightRuler ? 0xddddddu : 0x303030u);
+    toward(t.markerText, lightRuler ? 0x000000u : 0xffffffu);
+
+    // The menu has its own dark palette in all four themes.
+    toward(t.menuBack, 0x000000u);
+    toward(t.menuEdge, 0xffffffu);
+    toward(t.menuRowHover, 0x004675u);
+    toward(t.menuText, 0xffffffu);
+    toward(t.menuRowCurrent, 0xffffffu);
+    toward(t.menuTextCurrent, 0x000000u);
+    return t;
+}
+
 const Theme &themeFor(ThemeId id) {
     switch (id) {
     case ThemeId::MidGrey:

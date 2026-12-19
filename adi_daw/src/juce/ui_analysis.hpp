@@ -78,6 +78,7 @@ class SharedSpectrumView final : public juce::Component,
     // Weak owner token: closing/replacing the document revokes future reads.
     // Main-only eligibility is checked before invoking the callback.
     void setMainMeterSource(const std::shared_ptr<const MainMeterSource> &);
+    std::shared_ptr<const MainMeterSource> mainMeterSource() const { return mainMeterSource_.lock(); }
     std::optional<MainMeterSnapshot> mainMeterSnapshot() const noexcept { return mainMeter_; }
     juce::String mainMeterText() const;
     void setClassicControls(const ClassicScopeControls &);

@@ -57,6 +57,7 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "library.backgroundIndexing",
         "library.contentFolders",
         "library.userLibrary",
+        "lookfeel.contrast",
         "lookfeel.density",
         "lookfeel.followMode",
         "lookfeel.knobMode",
@@ -98,6 +99,10 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "shortcuts.overrides",
         "shortcuts.preset",
         "transport.loopSwitchTakesSelection",
+        "window.allowMultipleInstances",
+#if defined(_WIN32) || defined(__APPLE__)
+        "window.gpuRenderer",
+#endif
         "window.places",
         "window.zoom",
     };
