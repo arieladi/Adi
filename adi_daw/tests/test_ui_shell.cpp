@@ -1696,6 +1696,38 @@ void tapTempoPlayback(const std::filesystem::path &dir) {
     root.command(AppCommands::Stop);
     frameAt(11800);
     check(!document->mailbox().desiredPlaying(), "SC-586: stopping during the last beat cancels the tap start");
+    const int tapId = AppCommands::commandFor("transport.tap-tempo");
+    check(tapId != 0, "SC-368: Tap Tempo is available in Shortcuts");
+    if (tapId != 0) {
+        const juce::KeyPress key(juce::KeyPress::F7Key);
+        auto *keys = commands.manager.getKeyMappings();
+        check(keys->getKeyPressesAssignedToCommand(tapId).isEmpty(), "SC-368: Tap Tempo starts unassigned");
+        keys->addKeyPress(tapId, key);
+        check(commands.storeUserKeys(error), "SC-368: save the user's Tap Tempo key");
+        commands.reload();
+        check(root.setMeterAtPlay("4/4"), "SC-368: set a four-beat bar");
+        bool held = false;
+        root.input.keyDown = [&](int code) { return held && code == key.getKeyCode(); };
+        for (int beat = 0; beat < 4; ++beat) {
+            tapTime = 14000 + beat * 500;
+            held = true;
+            check(root.keyPressed(key), "SC-368: the saved key taps the tempo");
+            if (beat == 0) {
+                tapTime += 300;
+                check(root.keyPressed(key) && root.taps().taps() == 1, "SC-368: holding the key is still one tap");
+            }
+            held = false;
+            root.keyStateChanged(false);
+            root.frame();
+        }
+        root.input.keyDown = {};
+        frameAt(15999);
+        check(!document->mailbox().desiredPlaying() && std::abs(root.bpm() - 120.) < 1e-9,
+              "SC-368: four key taps set 120 BPM and wait for the downbeat");
+        frameAt(16000);
+        document->process(io);
+        check(document->mailbox().playing(), "SC-368: playback starts on the beat after the fourth tap");
+    }
     root.input.now = {};
     document->release();
 }
@@ -35046,6 +35078,7 @@ void mixerMonitorControls(AppCommands &commands, const std::filesystem::path &di
     root.setSize(1440, 1300);
     root.afterEdit = [&] { document->synchronise(); };
     root.readRecordStates = [&] { return document->recordStates(); };
+    root.state().mixerTrackOptions = true;
     root.state().mixerInOut = true;
     root.state().inOut = false;
     if (!root.mixer.isVisible())
@@ -35083,6 +35116,10 @@ void mixerMonitorControls(AppCommands &commands, const std::filesystem::path &di
         }
         return image.getPixelAt(image.getWidth() / 2, image.getHeight() / 2);
     };
+    const auto beforeMonitor = drawActivator(strip->keepLatency);
+    check(root.recordState(audio).monitor == Monitor::Off && strip->keepLatency.isVisible() &&
+              !strip->keepLatency.isEnabled() && strip->keepLatency.getToggleState(),
+          "SC-610: disabled but still on with Monitor Off");
     auto &selection = root.arrangement.geometry.selection;
     selection.track = midi;
     selection.toTrack = audio;
@@ -35097,6 +35134,9 @@ void mixerMonitorControls(AppCommands &commands, const std::filesystem::path &di
     check(root.recordState(audio).monitor == Monitor::In && root.recordState(midi).monitor == Monitor::In &&
               root.recordState(other).monitor == Monitor::Off,
           "Monitor In acts on the selected audio and MIDI tracks");
+    const auto afterMonitor = drawActivator(strip->keepLatency);
+    check(strip->keepLatency.isEnabled() && strip->keepLatency.getToggleState() && beforeMonitor != afterMonitor,
+          "SC-610: Keep Latency lights on Monitor In without a toggle");
     check(drawActivator(strip->active) == look::value && drawActivator(row->active) == look::value && !row->showsInOut() &&
               strip->active.getToggleState() && row->active.getToggleState(),
           "Monitor In paints both Track Activators blue, including where In/Out is hidden");
@@ -37172,6 +37212,45 @@ void exportPreferences(const std::filesystem::path &dir) {
               changed.normalization.mode == render::NormalizeMode::Peak &&
               changed.bitDepth == 24 && changed.dither == "No Dither" && preferences.folder(settings, dir) == dir,
           "later Settings changes override their choices and a new project starts with Main");
+}
+void sendArrowKeys(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = openProjectWithReturns(dir / "send-keys.adi", error);
+    if (!document)
+        return check(false, "SC-630: a song with returns");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "send-keys");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.frame();
+    root.frame();
+    for (const auto &strip : root.mixer.strips()) {
+        if (strip->track() != 4 || strip->sendKnobs().empty())
+            continue;
+        auto &send = *strip->sendKnobs().front();
+        const auto at = [&](double db) {
+            const auto song = root.current();
+            const auto *row = findSend(song->sends, 4, strip->sendsTo(0));
+            return std::abs(send.getValue() - db) < .001 && std::abs(sendLevel(row) - db) < .001;
+        };
+        const auto press = [&](int code, int modifiers = 0) {
+            return static_cast<juce::Component &>(send).keyPressed(juce::KeyPress(code, modifiers, 0));
+        };
+        const int up = juce::KeyPress::upKey, down = juce::KeyPress::downKey;
+        check(send.getValue() == kSendFloorDb && press(up) && at(-69.), "SC-630: first Up from silence gives -69 dB");
+        for (int n = 2; n <= 70; ++n) {
+            press(up);
+            if (n == 20 || n == 50 || n == 60 || n == 70)
+                check(at(n - 70.), "SC-630: each arrow moves the stored level by 1 dB along the non-linear send");
+        }
+        press(up);
+        check(at(0.) && press(down) && at(-1.), "SC-630: unity is the ceiling and Down subtracts 1 dB");
+        check(press(up, juce::ModifierKeys::shiftModifier) && at(-.9) &&
+                  press(down, juce::ModifierKeys::shiftModifier) && at(-1.),
+              "SC-630: Shift with either arrow moves a tenth of a dB");
+        return;
+    }
+    check(false, "SC-630: Send A is available on the audio track");
 }
 // MX-23 and SRF-02 from the strip: the fader's own drag is the document's live gesture, one undo step at
 // the release, the selected tracks moving together by the same move, Esc putting them back.
@@ -47081,6 +47160,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (newer project commands)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--send-arrows-only") {
+        sendArrowKeys(commands, temp.path());
+        std::printf("%d checks, %d failures (send arrows)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mixer-monitor-only") {
         trace("mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });
         std::printf("%d checks, %d failures (Mixer monitoring)\n", checks, failures);
@@ -48496,7 +48580,7 @@ int main(int argc, char **argv) {
                       C::TogglePerformanceImpact == C::InsertTakeLane + 1 &&
                       C::FreezeTrack == C::TogglePerformanceImpact + 1 && C::BounceToNewTrack == C::FreezeTrack + 1 &&
                       C::CompareSwitch == C::BounceToNewTrack + 1 && C::CompareCopy == C::CompareSwitch + 1 &&
-                      C::LastId == C::CompareCopy,
+                      C::TapTempo == C::CompareCopy + 1 && C::LastId == C::TapTempo,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -48507,7 +48591,7 @@ int main(int argc, char **argv) {
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
                   "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, Clip Volume Curve visibility, "
                   "Previous and Next Locator, Chase MIDI Notes, Clip Panels, Play Selection, the take lane commands, Performance Impact, "
-                  "Freeze, Bounce and Compare");
+                  "Freeze, Bounce, Compare and Tap Tempo");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -51527,6 +51611,7 @@ int main(int argc, char **argv) {
     trace("reenableArrangementEnvelope", [&] { reenableArrangementEnvelope(commands, temp.path()); });
     trace("overriddenEnvelopeDashed", [&] { overriddenEnvelopeDashed(commands, temp.path()); });
     trace("lockEnvelopes", [&] { lockEnvelopes(temp.path()); });
+    trace("sendArrowKeys", [&] { sendArrowKeys(commands, temp.path()); });
     trace("sendKnobs", [&] { sendKnobs(commands, temp.path()); });
     trace("mixerSendOverflow", [&] { mixerSendOverflow(commands, temp.path()); });
     trace("audioDrop", [&] { audioDrop(commands, temp.path()); });
