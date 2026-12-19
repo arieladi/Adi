@@ -1184,3 +1184,13 @@ SC-09 · `unannouncedDeviceEdits` · planned 100 test and up to 85 source lines.
 CLAIMED SC-254, windows, 2026-12-19
 
 SC-254 · `writerFailurePrefix` · planned 140 test and 150 source lines. Inject a write failure after complete audio and keep only a verified, finalized common prefix. A take without any safely written audio stays unattached.
+
+SC-22 · already on main, tests `recordWithDeviceLatency` and `loopRecordWithDeviceLatency` cover the start of the song and the individual loop passes.
+
+SC-313 · already on main, test `pluginWindows` checks native ownership and desktop topmost state.
+
+NEEDS A LIVE READING: SC-460: for Volume, Pan and a Send, record every menu entry, order, enabled state and shortcut with no automation, with an envelope and with Automation Mode on (SC-478 M1 to M3). `mixerAutomationMenus` already covers Show and Delete.
+
+SC-464 · skipped, needs the steady-tone visual comparison of sweep speed.
+
+SC-470 · already on main, test `exportPage`, with the default Show in Browser action calling `root_.showInBrowser` from the Status Bar.
