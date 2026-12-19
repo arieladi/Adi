@@ -773,6 +773,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                        path});
                 }
         if (file.empty() || smokeOutput_ != juce::File{} || (folders.empty() && !libraryOwner_)) {
+            pendingPlaces_.clear();
             libraryReady_ = true;
             if (root_) {
                 root_->browser.setLibrarySnapshot(library_, true);
@@ -785,8 +786,9 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!libraryOwner_)
             startLibraryWorker(file);
         libraryReady_ = false;
+        pendingPlaces_ = folders;
         if (root_) {
-            root_->browser.setLibrarySnapshot(library_, false);
+            root_->browser.setLibrarySnapshot(library_, false, pendingPlaces_);
             if (rescan) root_->say(kLibraryRescanStatus);
         }
         {
@@ -858,6 +860,7 @@ class AdiApplication final : public juce::JUCEApplication,
                         if (stop.stop_requested() || juce::JUCEApplicationBase::getInstance() != this)
                             return;
                         if (found) library_ = found;
+                        pendingPlaces_.clear();
                         libraryReady_ = true;
                         if (root_) {
                             root_->browser.setLibrarySnapshot(library_, true);
@@ -2763,7 +2766,7 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->browser.setCurrentProjectSnapshot(projectLibrary_.update(document_->store()));
         root->browser.restoreLabel(*settings_);
-        root->browser.setLibrarySnapshot(library_, libraryReady_);
+        root->browser.setLibrarySnapshot(library_, libraryReady_, pendingPlaces_);
         root->browser.requestLibraryRescan = [this] { startLibrary(true); };
         root->browser.requestAddFolder = [this] { chooseBrowserFolder(); };
         root->browser.addFolders = [this](std::span<const std::filesystem::path> folders) {
@@ -5813,6 +5816,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::shared_ptr<const BrowserLibrarySnapshot> library_;
     ProjectLibrary projectLibrary_;
     bool libraryReady_ = false;
+    std::vector<LibraryFolder> pendingPlaces_;
     // Collect and Export's worker. Completion becomes visible at thread exit.
     std::thread export_;
     std::future<StoreFileResult> exportResult_;
