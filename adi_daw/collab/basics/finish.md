@@ -1037,6 +1037,10 @@ SC-630 · `sendArrowKeys` · final 1 source line, 45 test lines (5ddc1704e). The
 
 SC-610 · `mixerMonitorControls` · display fix approved. Plan 1 source line, 8 test lines keeping the two display checks.
 
+SC-610 · `mixerMonitorControls` · final 1 source line, 8 test lines (11385f7ab). The disabled and relit states now pass all 13 checks. Defaults and storage unchanged.
+
+SC-368 · `tapTempoPlayback` · final 16 source, 33 test and 3 key map lines (6ea9ccc2e). The missing command was the sole failure before. 873 arrangement checks pass, including a shortcut reload, a held key and playback on the beat after the fourth tap. Shortcuts only, WIN-07 remains separate.
+
 ## Register checks · Codex Pro windows · 19 December 2026
 
 SC-109 · skipped, needs the high-DPI and second-display walk.
