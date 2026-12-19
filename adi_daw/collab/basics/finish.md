@@ -841,6 +841,9 @@ SC-661 · awaiting the author’s description of the edit.
 SC-393 · `linuxAudioBackend`, `linuxBackendChooser` · 145 planned, +148/−24 at `1c1c0cda9`. Main #944. All 34 suites passed, including the 27 GUI targets, 10,197 shell checks and four Export probes. Native Linux compile and no-server probes passed with and without the JACK runtime. No hardware walk.
 CLAIMED SC-08, recorder, 2026-12-19
 SC-08 · `releaseBackgroundAudio` · 100 lines planned for the remaining Audio setting `audio.releaseDeviceInBackground` only. ADR-0203 keeps Never as the default. Other Settings rows remain separate.
+SC-08 · `releaseBackgroundAudio` · 100 planned, +84/−0 at `03b5b7436`. The background release choice is active. Never remains the default. Reopening a missing device reports the error once.
+Main #945 merged. WERROR, all six MSVC shadow checks and the changed native Linux units passed. 34/34 Windows suites passed together, including the 27 GUI targets, 10,222 shell checks and four Export probes.
+For win: codex/linux-audio-backend at 03b5b7436 is ready
 SC-473 · located in PLAN PD-15, ADR-0068 d1–5 and ADR-0111. The project tabs and cross-project paste milestone follows the basics.
 SC-477 · the Note Editor inventory is assigned to win in the 28 November second-test queue, before implementation.
 QUESTION FOR WIN: SC-609: ADR-0283 d14 and DECIDED say a long sample loads into OneShot with Loop on and Warp off. The revised register says Loop off always and Warp on above 24 bars or 64 s, whichever comes first. Which rule governs a new assignment? I recommend following the director’s unwarped-load decision unless amended.
