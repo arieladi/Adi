@@ -60,6 +60,8 @@
 #include "ui_picture_compare.hpp"
 #include "ui_test_hygiene.hpp"
 #include "temp_directory.hpp"
+#include "clip_ram_fixture.hpp"
+#include "warp_settings_fixture.hpp"
 #include "return_project_fixture.hpp"
 #include "ui_fake_peer.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -9617,6 +9619,53 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
               shortcut('v') && selectedCopy() && arrangement.geometry.selection.track != cut,
           "SC-80: cut removes a track and paste restores its content under new identities");
     check(captures == 6, "SC-80: each source operation captures once and Paste uses the held state");
+    commands.clipClipboard().held = std::monostate{};
+}
+// SC-183. Live 12.4 keeps the pasted range selected. A second paste replaces it.
+void pasteAudioTwice(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "paste-twice.adi", true, {}, error);
+    check(document != nullptr, "SC-183: Arrangement clipboard project");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "paste-twice");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    commands.activate(root);
+    commands.clipClipboard().held = std::monostate{};
+    constexpr auto bar = textproj::kWhole;
+    check(root.submitEdit("clip.create", {{"id", 50}, {"track", 4}, {"kind", "audio"}, {"pos", 0}, {"length", 2 * bar}},
+                          "Audio Clip"), "SC-183: two bars on the first audio track");
+    root.frame();
+    auto &sel = root.arrangement.geometry.selection;
+    sel = {};
+    sel.track = 4;
+    sel.clip = 50;
+    sel.end = 2 * bar;
+    sel.marked = true;
+    check(root.keyPressed(juce::KeyPress('c', juce::ModifierKeys::commandModifier, 0)), "SC-183: copy the audio clip");
+    sel = {};
+    sel.track = 4;
+    sel.start = sel.end = sel.insert = 10 * bar;
+    sel.marked = true;
+    const auto paired = [&](std::int64_t copy) {
+        const auto &clips = root.reader().findTrack(4)->clips;
+        return clips.size() == 2 && clips[0]->id == 50 && clips[0]->posTicks == 0 && clips[0]->lengthTicks == 2 * bar &&
+               clips[1]->id == copy && clips[1]->posTicks == 10 * bar && clips[1]->lengthTicks == 2 * bar;
+    };
+    const auto paste = [&] {
+        check(root.keyPressed(juce::KeyPress('v', juce::ModifierKeys::commandModifier, 0)), "SC-183: paste");
+        root.frame();
+        check(sel.track == 4 && sel.clip != 0 && sel.start == 10 * bar && sel.end == 12 * bar && paired(sel.clip),
+              "SC-183: only the original and one selected copy, with a time selection instead of a separate marker");
+        return sel.clip;
+    };
+    const auto first = paste();
+    const auto second = paste();
+    check(first != second && root.command(AppCommands::Undo), "SC-183: undo the replacement");
+    root.frame();
+    check(paired(first), "SC-183: one undo leaves the first copy in place");
     commands.clipClipboard().held = std::monostate{};
 }
 void clipboardFirstSave(const std::filesystem::path &dir) {
@@ -25697,6 +25746,8 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     check(document != nullptr, "a project for the Clip View Warp switch");
     if (!document)
         return;
+    test::applyWarpSettings(document->store().db());
+    test::applyClipRamSchema(document->store());
     const auto wav = dir / "clip-warp.wav";
     {
         std::vector<float> frames(96000, .3f);
@@ -25776,11 +25827,37 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         }
         check(!panel.warpModeBox().isEmpty() && choices == 6 && beats && texture > 0,
               "a placed warped clip offers the same six modes as import and shows its current mode");
+        const auto warpModeControls = [&] {
+            using F = ClipViewPanel::Field;
+            const auto preserve = panel.beatsBox(false), loop = panel.beatsBox(true), env = panel.fieldBox(F::WarpValue);
+            check(!preserve.isEmpty() && !loop.isEmpty() && !env.isEmpty() &&
+                      !preserve.intersects(panel.ramBox()) && !loop.intersects(preserve) && !env.intersects(loop) &&
+                      panel.fieldBox(F::WarpFlux).isEmpty(), "SC-211: separate Beats controls beside RAM");
+            check(panel.chooseBeats(false, 6) && panel.chooseBeats(true, 2) && panel.typeField(F::WarpValue, "45"),
+                  "SC-211: set Preserve to 1/16, loop Forward and type the transient envelope");
+            root.frame();
+            const auto saved = panel.details()->warpSettings;
+            check(saved && saved->preserve == 16 && saved->loopMode == 1 && saved->transientEnvelope == 45 &&
+                      !panel.typeField(F::WarpValue, "101"), "SC-211: read the three controls and reject an invalid level");
+        };
+        warpModeControls();
         check(panel.chooseWarpMode(texture), "choose Texture for the already-placed clip");
         root.frame();
         check(warped() && panel.node()->audio->warpMode == "texture" && root.undoTitle(false) == "Undo Change Warp Mode" &&
                   std::abs(panel.sample.sourceBpm() - 120.) < .01,
               "mode choice changes the placed clip in one edit without changing its source BPM");
+        const auto grain = ClipViewPanel::Field::WarpValue, flux = ClipViewPanel::Field::WarpFlux;
+        check(panel.beatsBox(true).isEmpty() && !panel.fieldBox(grain).isEmpty() && !panel.fieldBox(flux).isEmpty() &&
+                  !panel.fieldBox(grain).intersects(panel.fieldBox(flux)) &&
+                  panel.typeField(grain, "32.5") && panel.typeField(flux, "70"),
+              "SC-211: Texture replaces the Beats controls with editable Grain Size and Flux");
+        root.frame();
+        const auto textureValues = panel.details()->warpSettings;
+        check(textureValues && textureValues->textureGrain == 32.5 && textureValues->fluctuation == 70 &&
+                  textureValues->transientEnvelope == 45, "SC-211: switching modes retains independent controls");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
+              "SC-211: Undo Texture flux and grain separately");
+        root.frame();
         check(root.command(AppCommands::Undo), "undo the Warp mode choice");
         root.frame();
         check(warped() && panel.node()->audio->warpMode == "beats", "the chooser follows the restored mode");
@@ -26273,6 +26350,8 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     check(document != nullptr, "a project to exercise the Sample Editor");
     if (!document)
         return;
+    auto &ramDb = document->store().db();
+    test::applyClipRamSchema(document->store());
     const auto wav = dir / "sample-gestures.wav";
     {
         std::vector<float> frames(192000, .3f);
@@ -26341,6 +26420,18 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
         root.frame();
         check(panel.details() && panel.details()->scale.local && panel.details()->scale.root == 2 && panel.details()->scale.id == "minor-blues",
               "undo restores the audio clip's authored scale");
+    }
+    const auto ram = panel.ramBox();
+    check(!ram.isEmpty() && !ram.intersects(panel.warpModeBox()) && !ram.intersects(panel.sampleEditBox()),
+          "SC-219: RAM has its own hit target beside the sample controls");
+    if (!ram.isEmpty()) {
+        const auto loaded = [&] { return ramDb.execAndGet("SELECT count(*) FROM clip_ram").getInt() != 0; };
+        check(!loaded(), "SC-219: an imported clip streams by default");
+        panel.mouseDown(pressAt(panel, ram.getCentre().toFloat(), juce::ModifierKeys::leftButtonModifier));
+        root.frame();
+        check(loaded() && root.undoTitle(false) == "Undo Set RAM Mode", "SC-219: click RAM to load this clip");
+        check(root.command(AppCommands::Undo) && !loaded(), "SC-219: Undo returns to disk playback");
+        root.frame();
     }
     check(root.commandSettings().get("files.sampleEditorOpens") == "inPlace",
           "the external editor opens the project sample in place by default");
@@ -51604,6 +51695,7 @@ int main(int argc, char **argv) {
     trace("deleteArrangementSelection", [&] { deleteArrangementSelection(commands, temp.path()); });
     trace("arrangementClipSelectionPaint", [&] { arrangementClipSelectionPaint(commands, temp.path()); });
     trace("trimClipStart", [&] { trimClipStart(commands, temp.path()); });
+    trace("pasteAudioTwice", [&] { pasteAudioTwice(commands, temp.path()); });
     trace("clipClipboard", [&] { clipClipboard(commands, temp.path()); });
     trace("clipboardFirstSave", [&] { clipboardFirstSave(temp.path()); });
     trace("trackClipboard", [&] { trackClipboard(commands, temp.path()); });

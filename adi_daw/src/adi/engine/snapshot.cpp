@@ -13,6 +13,7 @@
 
 #include "adi/controller_lanes.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/media/media_ops.hpp"
 #include "juce/builtin_samples.hpp"
 #include "juce/pd_declarations.hpp"
@@ -345,10 +346,13 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         SQLite::Statement query(db,"SELECT a.clip_id,a.media_id,a.src_start_frames,a.src_len_frames,a.warp_enabled,"
                                   "a.warp_mode,a.warp_markers,a.transpose_semis,a.formant_shift,a.reverse,a.channel_mode,"
                                   "m.id,m.hash_blake3,m.sample_rate,m.channels,m.frames,m.missing,m.orig_name,m.bit_depth,c.track_id,c.name "
+                                  + std::string(rows::clipRamAvailable(store) ? ",EXISTS(SELECT 1 FROM clip_ram r WHERE r.clip_id=a.clip_id) " : ",NULL ") +
                                   "FROM audio_clips a LEFT JOIN media_files m ON m.id=a.media_id "
                                   "LEFT JOIN clips c ON c.id=a.clip_id AND c.kind='audio' AND c.lane_id IS NULL ORDER BY a.clip_id");
         while(query.executeStep()) {
-            AudioClipSource source;source.mediaId=query.getColumn(1).getInt64();source.sourceStartFrames=query.getColumn(2).getInt64();source.sourceLengthFrames=query.getColumn(3).getInt64();source.warpEnabled=query.getColumn(4).getInt()!=0;source.warpMode=query.getColumn(5).getString();
+            AudioClipSource source;
+            if (!query.isColumnNull(21)) source.ramMode = query.getColumn(21).getInt() != 0;
+            source.mediaId=query.getColumn(1).getInt64();source.sourceStartFrames=query.getColumn(2).getInt64();source.sourceLengthFrames=query.getColumn(3).getInt64();source.warpEnabled=query.getColumn(4).getInt()!=0;source.warpMode=query.getColumn(5).getString();
             if(!query.getColumn(6).isNull()) {
                 const auto blob=query.getColumn(6);source.warpMarkers.emplace(static_cast<std::size_t>(blob.getBytes()));
                 if(blob.getBytes()>0)std::copy_n(static_cast<const std::byte*>(blob.getBlob()),source.warpMarkers->size(),source.warpMarkers->data());

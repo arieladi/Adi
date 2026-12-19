@@ -223,7 +223,7 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
     } catch(const std::exception& exception){error=exception.what();return false;}
 }
 constexpr char pitchExtractions[]="clip_pitch_extractions";
-const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","automation_data","automation_segment_ranges","clip_properties","midi_clip_programs","clip_playback_details","clip_warp_fade_domains","clip_pitch_edits",pitchExtractions,clip_volume::kTable,clip_fade_shapes::kTable,"extensions"};
+const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","automation_data","automation_segment_ranges","clip_properties","midi_clip_programs","clip_playback_details","clip_warp_fade_domains","clip_ram","clip_warp_settings","clip_pitch_edits",pitchExtractions,clip_volume::kTable,clip_fade_shapes::kTable,"extensions"};
 void validDuplicate(const Payload& payload) {
     const auto id=detail::signedInteger(payload.at("id"));std::size_t roots=0;
     bool midi=false,audio=false,extraction=false,program=false,fadeOrVolume=false;
@@ -443,10 +443,77 @@ bool sourceReplacementInverse(OpContext& context,const Payload& payload,Payload&
     try{validSourceReplacement(payload);return edit::inverseRows(context,payload,inverse,error);}
     catch(const std::exception& exception){error=exception.what();return false;}
 }
+constexpr char warpTable[]="clip_warp_settings";
+constexpr std::array warpKeys{"preserve","loop_mode","transient_envelope","tones_grain","texture_grain",
+                              "fluctuation","formants","envelope","seed"};
+bool warpSettingsInverse(OpContext& context,const Payload& payload,Payload& inverse,std::string& error) {
+    try {
+        const auto id=detail::signedInteger(payload.at("id"));
+        auto row=detail::captureRow(context.db,warpTable,"clip_id",id);
+        auto values=Payload::object();
+        if (row) for (const auto* key:warpKeys) values[key]=row->at(key);
+        inverse={{"id",id},{"settings",std::move(values)}};
+        return true;
+    } catch (const std::exception& e) { error=e.what(); return false; }
+}
+bool warpSettingsApply(OpContext& context,const Payload& payload,std::string& error) {
+    try {
+        const auto id=detail::signedInteger(payload.at("id"));
+        const auto& patch=payload.at("settings");
+        SQLite::Statement owner(context.db,"SELECT 1 FROM audio_clips WHERE clip_id=?");
+        owner.bind(1,id);
+        if (!owner.executeStep()) throw std::runtime_error("Warp settings require an audio clip");
+        if (patch.empty()) {
+            detail::eraseRowKey(context.db,warpTable,{{"clip_id",id}});
+            return true;
+        }
+        auto row=detail::captureRow(context.db,warpTable,"clip_id",id);
+        const bool exists=row.has_value();
+        if (!row) row=edit::defaultRow(context.db,warpTable,{{"clip_id",id}});
+        for (const auto& [key,value]:patch.items()) {
+            if (std::find(warpKeys.begin(),warpKeys.end(),key)==warpKeys.end() ||
+                !(value.is_null() || (value.is_number() && std::isfinite(value.get<double>()))))
+                throw std::runtime_error("invalid Warp setting");
+            (*row)[key]=value;
+        }
+        detail::restoreRow(context.db,warpTable,*row,exists?"clip_id":"");
+        return true;
+    } catch (const std::exception& e) { error=e.what(); return false; }
+}
+constexpr std::array<Field,2> warpFields={{{"id",FieldType::Int},{"settings",FieldType::Object}}};
+bool ramInverse(OpContext& context,const Payload& payload,Payload& inverse,std::string& error) {
+    try {
+        if (!context.db.tableExists("clip_ram")) throw std::runtime_error("clip RAM mode is unavailable in this format");
+        const auto id=detail::signedInteger(payload.at("id"));
+        inverse={{"id",id},{"ram",detail::captureRow(context.db,"clip_ram","clip_id",id).has_value()}};
+        return true;
+    } catch (const std::exception& e) { error=e.what(); return false; }
+}
+bool ramApply(OpContext& context,const Payload& payload,std::string& error) {
+    try {
+        const auto id=detail::signedInteger(payload.at("id"));
+        SQLite::Statement owner(context.db,"SELECT 1 FROM audio_clips WHERE clip_id=?");
+        owner.bind(1,id);
+        if (!owner.executeStep()) throw std::runtime_error("RAM mode requires an audio clip");
+        if (context.db.tableExists("clip_slots")) {
+            SQLite::Statement slot(context.db,"SELECT 1 FROM clip_slots WHERE clip_id=?");
+            slot.bind(1,id);
+            if (slot.executeStep()) throw std::runtime_error("use the Session clip's launch settings for RAM mode");
+        }
+        const Payload key{{"clip_id",id}};
+        if (!payload.at("ram").get<bool>()) detail::eraseRowKey(context.db,"clip_ram",key);
+        else if (!detail::captureRow(context.db,"clip_ram","clip_id",id))
+            detail::restoreRow(context.db,"clip_ram",key);
+        return true;
+    } catch (const std::exception& e) { error=e.what(); return false; }
+}
+constexpr std::array<Field,2> ramFields={{{"id",FieldType::Int},{"ram",FieldType::Bool}}};
 constexpr std::array<Field,4> fields={{{"id",FieldType::Int},{"in",FieldType::Object,false},{"out",FieldType::Object,false},{"_restore",FieldType::Object,false}}};
 constexpr std::array<Field,2> changeFields={{{"id",FieldType::Int},{"changes",FieldType::Array}}};
 constexpr std::array<Field,3> arrangerFields={{{"id",FieldType::Int},{"changes",FieldType::Array},{"loop",FieldType::Object,false}}};
-const std::array<OpDescriptor,6> descriptors={{
+const std::array<OpDescriptor,8> descriptors={{
+    {"audioClip.setRam","Set clip RAM mode",Scope::Edit,EngineImpact::GraphRebuild,ramFields,false,false,ramApply,ramInverse,""},
+    {"audioClip.setWarpSettings","Set clip Warp controls",Scope::Edit,EngineImpact::GraphRebuild,warpFields,false,false,warpSettingsApply,warpSettingsInverse,""},
     {"arranger.splice","Apply a captured arrangement edit",Scope::Edit,EngineImpact::GraphRebuild,arrangerFields,false,false,arrangerApply,arrangerInverse,""},
     {"clip.split","Split a clip with captured source clocks",Scope::Edit,EngineImpact::GraphRebuild,changeFields,false,false,splitApply<false>,splitInverse<false>,"clip.join"},
     {"clip.join","Restore the pieces of a captured split",Scope::Edit,EngineImpact::GraphRebuild,changeFields,false,false,splitApply<true>,splitInverse<true>,"clip.split"},
