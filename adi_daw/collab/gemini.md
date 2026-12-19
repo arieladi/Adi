@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Second look: `codex/clip-playback-controls` (`3243a0d09`; fix `0578f9158`, SC-211)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` (`adi_warp_tests`, `adi_warp_playback_tests`, `adi_session_warp_integration_tests`).
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 4 changed source files (`realtime_warp_r3.cpp`, `warp.cpp`, `clip_playback.cpp`, `warp_r3_pages.cpp`).
+  - `3/3` affected Linux test suites PASS under Xvfb: `adi_session_warp_integration_tests` (`193.92 s`), `adi_warp_playback_tests` (`66.68 s`), and `adi_warp_tests` (`25.88 s`).
+  - Merge note for `win` (not a product bug): `3243a0d09` includes `main` through `#943`; `#944` (`codex/editor-keys-midi`) later added adjacent staged-table entries in `clip_edit_ops.cpp`, `clip_image.cpp`, `edit_rows.cpp`, `clip_details.hpp`, `gesture_preview.cpp`, and `store.cpp`.
+- **Prior findings verified closed:**
+  1. **Complex Pro above `+36` semitones with low Formants (Closed):** `WarpRenderPlan` now separates `formantPreservation` (`validFormants()`, `compensatedFormants()`) from the raw `formantScale` ratio across `warp.hpp`, `warp.cpp`, `realtime_warp_r3.cpp`, `warp_r3_pages.cpp`, and `clip_playback.cpp`. Audited every `formantScale` site across `adi_daw/src/`; no missed copies, and the new `+48 st, formants = 0` regression test in `test_warp_playback.cpp` passes.
+  2. **Beats `Preserve = 1 Bar` song time signature in fade flattening & paged Session playback (Closed):** `renderClipFadesIntoAudio` now copies `model.signatures` into `projection->rows.signatures` and `prepareStoredLaunchBank` copies `original.rows.signatures` into both `pagedProject->rows.signatures` and `warpPageProject->rows.signatures`. Both new regression tests (`beatsPreserveBarFadeRender` in `test_warp_playback.cpp` and `beatsPreserveBarPaged` in `test_session_warp_integration.cpp`) pass.
+- **For win:** `codex/clip-playback-controls` (`3243a0d09`) — **LAND**.
+
+---
+
 ## 2026-12-19 — First look: `codex/track-defaults` (`ebd330f06`; SC-281, SC-307, SC-308 staged 1.42)
 
 - **Verdict:** **LAND AFTER FIXES**
