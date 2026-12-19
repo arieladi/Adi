@@ -4,6 +4,27 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Second look: `codex/midi-tuning-tools` (`f6fbb6ab9`; fixes `81b0bd6d9`, `7e85f77d8`; SC-242, SC-243, staged 1.37)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - `git merge-tree` against `origin/main` (`62673321e`) shows only 1 adjacent-line conflict (`adi_daw/src/adi/store.cpp`, staged schema constants).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_midi_memory_tests`, `adi_midi_capture_tests`, `adi_ui_document_tests`, and `adi_ui_shell_tests`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 9 changed `.cpp` source files (`live_midi_input.cpp`, `midi_input_capture.cpp`, `midi_memory.cpp`, `session.cpp`, `midi_capture.cpp`, `project_document.cpp`, `ui_clipview.cpp`, `ui_midi_tools.cpp`, `ui_shell.cpp`).
+  - `4/4` affected Linux test runs PASS under Xvfb:
+    - `adi_midi_memory_tests` (`0.92 s`)
+    - `adi_midi_capture_tests` (`2.71 s`)
+    - `adi_ui_document_tests --midi-held-note-only` (`34 checks, 0 failures`)
+    - `adi_ui_shell_tests --midi-tools-only` (`282 checks, 0 failures`)
+- **All 3 Round 1 findings verified closed:**
+  1. **Euclidean 1-step Density degenerate slider range (Closed, `81b0bd6d9`):** `MidiToolPanel::sync()` clamps the Density maximum to `std::max(2, rhythm_.steps)` and disables the Density box when `rhythm_.steps == 1`, keeping `valueToProportionOfLength` finite (covered in `clipViewTools`).
+  2. **Auto Apply preview unsaved/unplayed before Play/Save and skipped by Undo (Closed, `81b0bd6d9`):** `AdiRootComponent::command()` calls `clipView.finishTool()` before starting playback (`PlaySelection`, `PlayStop`, `ContinuePlay`) and before save/export operations (`TakeSnapshot`, `SaveAs`, `SaveCopy`, `CollectAllAndSave`, `CollectAndExport`), while `Undo` cancels only the active Auto Apply preview (`clipView.cancelTool()`) without reverting the previous committed edit (`canUndo` and `historyCommandInfo` updated accordingly; covered in `clipViewTools`).
+  3. **Record and Capture MIDI ignoring track Controller Layout (Closed, `7e85f77d8`):** `LiveMidiInput::render` resolves attack pitch and `tuningCents` across all four controller layouts at attack (including keys held at punch-in), drops silent keys (`key < 0`) cleanly on NoteOn/NoteOff/NoteExpression, builds `playQuantizeClock` whenever `!model.keyTunings.empty()` even with Monitor Off, and both `ProjectDocument::MidiRecording` and `LiveMidiInput::History` + `midi_capture.cpp` store the mapped key and `tuningCents` (covered by `recordedControllerLayouts` for both Record and Capture MIDI).
+- **For win:** `codex/midi-tuning-tools` (`f6fbb6ab9`) — **LAND**.
+
+---
+
 ## 2026-12-19 — First look: `codex-work/info-text` (`aacadf8d6`; SC-367, staged 1.41)
 
 - **Verdict:** **LAND AFTER FIXES**
