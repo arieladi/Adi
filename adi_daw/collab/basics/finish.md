@@ -1263,3 +1263,5 @@ NEEDS A LIVE READING: SC-590: the 14 December reading covers audio and MIDI trac
 CLAIMED SC-369, windows, 2026-12-19
 
 SC-369 · `readerNavigation` · planned 200 test and 400 source lines. Check spoken note details, Browser labels and devices as focus moves, and the Accessibility choices documented in manual chapter 40.
+
+SC-590 · `arrangementTabOrder` · final +156/−13 source, +145 tests (988b25a18). Five failures first, including Tab from the lanes skipping straight to the headers. All 19 focused checks now pass, including forward and reverse traversal on audio and MIDI tracks, hidden and short routing rows, both wrap limits, Set and Delete, and leaving the pointer hit unchanged. Return and Main retain their prior order pending a reading.
