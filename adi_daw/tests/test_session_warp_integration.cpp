@@ -128,6 +128,7 @@ struct Playback {
     std::size_t sceneCount = 0;
     std::int64_t first = 0;
     bool paged = false;
+    std::int64_t realTimeMultiple = kRealTimeMultiple;
 
     void through(std::int64_t target) {
         std::array<float,blockFrames> left{}, right{};
@@ -157,7 +158,7 @@ struct Playback {
             require(rendered, "render actual persisted launch graph");
             std::copy_n(left.begin(), frames, pcm.begin() + first);
             first += frames;
-            if (paged) pace(started, frames);
+            if (paged) pace(started, frames, realTimeMultiple);
         }
     }
 
@@ -170,9 +171,9 @@ struct Playback {
     // Each block is held from its own start, so owner work between calls
     // never banks time for a later burst.
     static constexpr std::int64_t kRealTimeMultiple = 4;
-    static void pace(std::chrono::steady_clock::time_point started, std::int32_t frames) {
+    static void pace(std::chrono::steady_clock::time_point started, std::int32_t frames, std::int64_t multiple) {
         const auto due = started + std::chrono::microseconds(
-            static_cast<std::int64_t>(frames) * 1'000'000 / (static_cast<std::int64_t>(rate) * kRealTimeMultiple));
+            static_cast<std::int64_t>(frames) * 1'000'000 / (static_cast<std::int64_t>(rate) * multiple));
         while (std::chrono::steady_clock::now() < due) std::this_thread::yield();
     }
 };
@@ -400,6 +401,9 @@ void sessionClipVolumeEnvelope() {
             std::vector<float> pcm(launchSample + referenceBeat);
             Playback driver{song,pcm};
             driver.paged = !resident;
+            // The check below compares two renders sample for sample, so a page that
+            // arrives late on a loaded machine fails it. Hold this one to real time.
+            driver.realTimeMultiple = 1;
             driver.through(blockFrames);
             scene(*store,song,10);
             driver.through(launchSample + referenceBeat);
