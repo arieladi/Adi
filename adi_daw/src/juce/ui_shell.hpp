@@ -239,7 +239,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         TapTempo,
         ToggleGroovePool,
         ExtractGroove,
-        LastId = ExtractGroove
+        SaveDefaultSet,
+        SaveTemplate,
+        LastId = SaveTemplate
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -1500,6 +1502,11 @@ juce::File defaultProjectsFolder(const settings::AppSettings &settings, const ju
 juce::File projectsFolder(const settings::AppSettings &settings);
 // Live's New Live Set (manual 5.4.1): a new project is untitled and asks nothing; Save As names and
 // places it. Reserve an exclusive Untitled, Untitled(2), ... directory for launch or New.
+struct StartupSong {
+    std::filesystem::path source;
+    bool create = true;
+};
+StartupSong startupSong(const settings::AppSettings &, const juce::File &lastProject);
 juce::File nextUntitledProject(const settings::AppSettings &settings);
 // SC-173: what the user reads when a launch cannot make its new Untitled song in `folder` (the projects
 // folder): what is wrong, in plain words, and what can be done instead. `detail` is the store's own

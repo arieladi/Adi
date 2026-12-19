@@ -132,7 +132,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Live's Save a Copy (manual 5.4.1): the project as it stands into a new `.adi`, the open one
     // left as it is (`Store::saveCopy`, #380, N30). An existing file is refused.
     bool saveCopy(const std::filesystem::path &, bool keepUndoHistory = false);
-    enum class SaveKind { as, copy, firstSave };
+    enum class SaveKind { as, copy, firstSave, projectTemplate };
+    static bool savesCopy(SaveKind kind) { return kind == SaveKind::copy || kind == SaveKind::projectTemplate; }
     struct SaveProgress {
         enum class Phase { waitingForRecording, copying, relocating, finishing, succeeded, cancelled, failed };
         Phase phase;

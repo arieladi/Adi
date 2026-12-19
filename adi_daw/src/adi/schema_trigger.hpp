@@ -5,6 +5,10 @@
 
 #include <string_view>
 
+namespace SQLite {
+class Database;
+}
+
 namespace adi::detail {
 
 /// True when `sql` is, byte for byte, the CREATE TRIGGER statement that the
@@ -29,5 +33,7 @@ namespace adi::detail {
     }
     return false;
 }
+
+[[nodiscard]] bool hasUntrustedViewsOrTriggers(SQLite::Database& db);
 
 } // namespace adi::detail

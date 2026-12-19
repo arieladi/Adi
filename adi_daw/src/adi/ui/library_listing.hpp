@@ -44,6 +44,7 @@ struct LibraryFile {
     std::int64_t modifiedNs = 0; // since the Unix epoch, as the library index keeps it
     std::vector<std::string> tags{};
     std::string indexedPath{}; // the index's portable spelling within volumeId
+    bool projectTemplate = false;
     bool isSample() const noexcept { return kind == Kind::Audio; }
 };
 // The standard lets file_clock convert through either the system clock or UTC: MSVC has to_utc,

@@ -48,6 +48,7 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "export.normalize",
         "export.truePeakCeilingDb",
         "files.copyImportedMedia",
+        "files.openOnStart",
         "files.projectsFolder",
         "files.recordFolder",
         "files.renderFolder",

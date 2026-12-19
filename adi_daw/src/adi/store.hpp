@@ -121,7 +121,7 @@ StoreFileResult recover(const std::filesystem::path&, const std::filesystem::pat
 
 enum class StoreSaveKind { copy, saveAs, firstSave, sessionCopy, templateInstance };
 /// Backups and relocation preserve identity. Shared copies always remove private audit data.
-enum class StoreCopyPolicy { share, shareWithUndo, preserve };
+enum class StoreCopyPolicy { share, shareWithUndo, preserve, projectTemplate };
 enum class StoreSavePhase { copying, relocating, publishing };
 struct StoreSaveProgress {
     StoreSavePhase phase = StoreSavePhase::copying;
