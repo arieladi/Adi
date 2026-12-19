@@ -17,6 +17,8 @@
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
+#include "../src/juce/ui_midi_tools.hpp"
+#include "adi/history.hpp"
 #include "../src/juce/ui_project_media.hpp"
 #include "../src/juce/window_release.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -16968,6 +16970,98 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
               panel.sample.getX() == ClipViewPanel::kPanelWidth + 1 && !panel.scaleNameBox().isEmpty(),
           "an audio clip has Scale controls in Main and the Sample Editor beside them");
     open(1);
+    // SC-243. Preview from the same three notes on each change. Auto Apply
+    // off cancels a pending image, and a new selection commits it once.
+    {
+        const auto head = [&] { return History(*store).head(); };
+        const auto before = head();
+        click(panel.tabBox(3));
+        auto *tools = panel.midiTools();
+        check(tools && tools->automatic.getToggleState() && !tools->reset.isEnabled(), "Velocity Shaper defaults");
+        if (!tools) return;
+        ed.select({1});
+        check(root.submitEdit("track.rename", {{"id", 1}, {"name", "MyLead"}}, "Rename Track"), "edit before Auto Apply");
+        root.frame();
+        const auto renamed = head();
+        tools->high.setValue(55, juce::sendNotificationSync);
+        check(tools->image() && note(1).velocity == 55 && root.undoTitle(false) == "Undo" &&
+              root.command(AppCommands::Undo) &&
+              !tools->image() && head() == renamed && undoIs("Rename Track", 1),
+              "Undo cancels only the pending Auto Apply change, keeping the rename");
+        if (head() == renamed) root.command(AppCommands::Undo);
+        root.frame();
+        ed.select({1});
+        const auto storedVelocity = [&] { return engine::readClipDetails(*store, 11).clip->notes.front().velocity; };
+        tools->high.setValue(56, juce::sendNotificationSync);
+        check(root.command(AppCommands::PlayStop) && mailbox.desiredPlaying() && !tools->image() &&
+              storedVelocity() == 56 && undoIs("Velocity Shaper", 1), "Play uses the Auto Apply notes");
+        root.command(AppCommands::Stop);
+        if (head() != before) root.command(AppCommands::Undo);
+        root.frame();
+        ed.select({1});
+        tools->high.setValue(57, juce::sendNotificationSync);
+        root.applicationCommand = [&](int id) { return id == AppCommands::TakeSnapshot && storedVelocity() == 57; };
+        check(root.command(AppCommands::TakeSnapshot) && !tools->image() && undoIs("Velocity Shaper", 1),
+              "Save sees the Auto Apply change before the document is written");
+        root.applicationCommand = nullptr;
+        if (head() != before) root.command(AppCommands::Undo);
+        root.frame();
+        ed.select({1});
+        tools->high.setValue(68, juce::sendNotificationSync);
+        check(head() == before && note(1).velocity == 68 && note(2).velocity == 100 &&
+              engine::readClipDetails(*store, 11).clip->notes.front().velocity == 100,
+              "a selected note previews immediately without changing the song");
+        tools->high.setValue(59, juce::sendNotificationSync);
+        tools->automatic.onClick();
+        check(!tools->image() && note(1).velocity == 100 && head() == before, "Auto Apply off restores the original");
+        tools->high.setValue(70, juce::sendNotificationSync);
+        check(!tools->image() && ed.keyPressed(juce::KeyPress(juce::KeyPress::returnKey, juce::ModifierKeys::commandModifier, 0)) &&
+              undoIs("Velocity Shaper", 1) && note(1).velocity == 70, "Ctrl or Cmd Enter applies the tool once");
+        check(root.command(AppCommands::Undo) && tools->high.getValue() == 70., "Undo leaves the tool settings alone");
+        root.frame();
+        tools->automatic.onClick();
+        ed.select({2});
+        check(undoIs("Velocity Shaper", 1) && note(1).velocity == 70 && !tools->image(),
+              "selection change commits the pending image");
+        const auto afterSelection = head();
+        tools->reset.onClick();
+        check(!tools->reset.isEnabled() && head() == afterSelection && note(1).velocity == 70,
+              "Reset restores only the controls");
+        check(root.command(AppCommands::Undo), "undo the selected-note preview");
+        root.frame();
+        ed.select({});
+        const auto centre = tools->graph().getCentre().toFloat();
+        tools->mouseDown(pressAt(*tools, centre));
+        tools->mouseDrag(pressAt(*tools, centre.translated(12.f, -15.f)));
+        tools->mouseUp(pressAt(*tools, centre));
+        check(tools->reset.isEnabled() && tools->image() && head() == before, "the envelope can be edited in place");
+        tools->automatic.onClick();
+        click(panel.tabBox(4));
+        check(tools->automatic.getToggleState() && tools->amount.getValue() == 16. && tools->offset.getValue() == 8.,
+              "Euclidean has independent Auto Apply and Pattern settings");
+        tools->amount.setValue(1, juce::sendNotificationSync);
+        check(!tools->offset.isEnabled() && tools->offset.getValue() == 1. &&
+              std::isfinite(tools->offset.valueToProportionOfLength(1.)), "one step has a finite, fixed Density");
+        tools->amount.setValue(16, juce::sendNotificationSync);
+        check(tools->offset.isEnabled(), "Density is editable again with more than one step");
+        tools->offset.setValue(8, juce::sendNotificationSync);
+        tools->voices.onClick();
+        for (std::size_t i = 1; i < 4; ++i) tools->enabled[i].onClick();
+        tools->up.onClick();
+        tools->velocity[0].setValue(86, juce::sendNotificationSync);
+        check(tools->pitch[0].getValue() == 61. && tools->pitch[3].getValue() == 68.,
+              "the voice arrows transpose all four pitches");
+        tools->pattern.onClick();
+        tools->rotation[0].setValue(1, juce::sendNotificationSync);
+        check(head() == before && tools->image() && panel.details()->notes.size() > 3,
+              "the pattern tab previews new notes and preserves other pitches");
+        tools->accept.onClick();
+        check(undoIs("Euclidean", 1) && !tools->image() && root.command(AppCommands::Undo),
+              "one Euclidean Apply is one undo step");
+        root.frame();
+        check(head() == before && panel.details()->notes.size() == 3, "restore the three input notes");
+        panel.setToolsTab(0);
+    }
     const int both = ClipViewPanel::kToolsWidth;
     check(panel.midi() && !panel.toolsArea().isEmpty() && panel.panelWidth() == both && ed.getX() == both + 1 &&
               panel.toolsArea().getY() == panel.mainArea().getBottom() + 1 &&
@@ -19112,8 +19206,14 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         };
         check(undo() && details().notes.size() == 5, "the duplicate taken back: five notes");
         panel.setToolsTab(0);
-        check(apart({panel.tabBox(0), panel.tabBox(1), panel.tabBox(2)}) && panel.tabBox(3).isEmpty() && panel.toolsTab() == 0,
-              "the tools panel has three tabs: Pitch and Time, Functions and Chords");
+        check(apart({panel.tabBox(0), panel.tabBox(1), panel.tabBox(2), panel.tabBox(3), panel.tabBox(4)}) &&
+              panel.tabBox(5).isEmpty() && panel.toolsTab() == 0, "SC-243 Transform and Generate sit beside the existing tools");
+        for (int tab : {3, 4}) {
+            panel.setToolsTab(tab);
+            check(panel.toolsTab() == tab && panel.toolBox(Tool::Chord).isEmpty() && panel.rangeBox().isEmpty(),
+                  "SC-243 each MIDI Tool has its own panel");
+        }
+        panel.setToolsTab(0);
         check(apart({panel.rangeBox(), panel.fieldBox(Field::Transpose), panel.toolBox(Tool::FitToScale), panel.toolBox(Tool::Invert),
                      panel.toolBox(Tool::Reverse), panel.fieldBox(Field::Interval), panel.toolBox(Tool::AddInterval), panel.fieldBox(Field::Stretch),
                      panel.toolBox(Tool::Double), panel.toolBox(Tool::Halve), panel.durationBox(), panel.toolBox(Tool::FixedLength),
@@ -19690,6 +19790,7 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
             for (int tab = 0; tab < ClipViewPanel::kToolTabs; ++tab) {
                 panel.setToolsTab(tab);
                 int lowest = tab == 1 ? panel.fieldBox(Field::QuantizeAmount).getBottom() : 0;
+                if (tab >= 3) lowest = panel.midiToolBox().getBottom();
                 for (const auto tool : ClipViewPanel::kTools)
                     lowest = std::max(lowest, panel.toolBox(tool).getBottom());
                 fitted = fitted && lowest + 5 == panel.columnHeight();
@@ -34593,6 +34694,34 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     choose(row(root.mixer, midiId), {12.f, 8.f}, Chooser::MidiFrom, "All Ins", "Configure...");
     choose(row(root.mixerView, midiId), {12.f, 54.f}, Chooser::MidiChannel, "All Channels", "Configure...");
     choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "No Output", "Configure...");
+    {
+        auto &db = document->store().db();
+        check(!root.current()->findTrack(midiId)->controllerLayout, "SC-242 no layout on an untuned track");
+        std::ifstream ddl(ADI_CONTROLLER_LAYOUT_SCHEMA);
+        check(static_cast<bool>(ddl), "read the staged controller layout schema");
+        db.exec(std::string{std::istreambuf_iterator<char>(ddl), std::istreambuf_iterator<char>()});
+        db.exec("INSERT INTO tuning_systems(id,name,source,period_cents,description) VALUES(47,'Four','edo',1200,'');"
+                "INSERT INTO tuning_degrees(tuning_id,degree,cents,name) VALUES(47,0,0,''),(47,1,300,''),(47,2,600,''),(47,3,900,'')");
+        const Payload scale = {{"root", 0}, {"scale", "four"}, {"mask", 4095}, {"tuning", 47}, {"degrees", {0, 1, 2, 3}}};
+        check(root.submitEdit("project.insertKeyEvent", {{"id", 74}, {"pos", 1}, {"scale", scale}}, "Load Tuning"),
+              "SC-242 load a tuning on the key map");
+        root.arrangement.geometry.resizeTrack(midiId, 108);
+        root.mark(DirtySet::Layout);
+        root.frame();
+        check(root.current()->findTrack(midiId)->controllerLayout == ControllerLayout::All &&
+              !root.current()->findTrack(audioId)->controllerLayout, "only MIDI tracks gain a layout chooser");
+        choose(row(root.mixerView, midiId), {12.f, 69.f}, Chooser::MidiLayout, "All Keys", "Black Keys Only", "Custom Controller Layout");
+        root.frame();
+        choose(row(root.mixer, midiId), {12.f, 42.f}, Chooser::MidiLayout, "Black Keys Only", "White Keys Only");
+        root.frame();
+        choose(row(root.mixerView, midiId), {12.f, 69.f}, Chooser::MidiLayout, "White Keys Only", "Closest in Pitch to Keyboard");
+        check(root.current()->findTrack(midiId)->controllerLayout == ControllerLayout::Closest &&
+              root.command(AppCommands::Undo) && root.current()->findTrack(midiId)->controllerLayout == ControllerLayout::White,
+              "SC-242 both strips use the same undoable MIDI layout");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+              !root.current()->findTrack(midiId)->controllerLayout, "removing the tuning hides the selector");
+        root.frame();
+    }
     check(configureMidi == 3, "SC-261: each MIDI chooser can open MIDI Settings");
     root.midiInputPorts = {{"in:keys", "Keyboard"}, {"in:pads", "Drum Pads"}};
     choose(row(root.mixer, midiId), {12.f, 8.f}, Chooser::MidiFrom, "All Ins", "Keyboard");
@@ -47521,6 +47650,12 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--arrangement-take-lanes-only") {
         arrangementTakeLanes(commands, temp.path());
         std::printf("%d checks, %d failures (Arrangement take lanes)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--midi-tools-only") {
+        clipViewTools(commands, temp.path());
+        clipViewClipTime(commands, temp.path());
+        std::printf("%d checks, %d failures (MIDI tools)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--routing-choosers-only") {

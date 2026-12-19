@@ -36,6 +36,7 @@
 #include "adi/textproj.hpp"
 #include "adi/tempo_ramp.hpp"
 #include "adi/transport_settings.hpp"
+#include "adi/controller_layout.hpp"
 #include "adi/track_recording.hpp"
 #include "adi/cue_settings.hpp"
 
@@ -169,6 +170,7 @@ struct TrackNode {
     std::int64_t indexInParent = 0;
     std::string kind;
     TrackRecordingOptions recording;
+    std::optional<ControllerLayout> controllerLayout; // selector available for tuned MIDI tracks
     std::optional<std::string> role; // nullable native tracks.role; absent on older schemas
     std::optional<std::int64_t> color; // absent is distinct from explicit zero
     std::string name;            // owned; the audio thread only reads it

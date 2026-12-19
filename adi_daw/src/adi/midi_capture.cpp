@@ -71,7 +71,7 @@ struct Clock {
         return tick-originTick;
     }
 };
-struct Note {std::uint64_t id=0;std::int64_t start=0,end=0;int key=0,channel=0,on=0,off=0;};
+struct Note {std::uint64_t id=0;std::int64_t start=0,end=0;int key=0,channel=0,on=0,off=0;float tuningCents=0;};
 int channel(const engine::Event& e,engine::NoteChannelBase base) {
     const int result=static_cast<int>(e.channel)-(base==engine::NoteChannelBase::One?1:0);
     if(result<0 || result>15)throw std::runtime_error("captured note channel disagrees with its declared convention");
@@ -304,7 +304,7 @@ std::optional<PreparedMidi> prepareMidi(Store& store,const engine::MidiMemorySna
             const auto chan=channel(e,source.noteChannels);const auto vel=velocity(e.value,e.type==engine::EventType::NoteOn);
             if(e.type==engine::EventType::NoteOn) {
                 if(!seen.insert(e.noteId).second)throw std::runtime_error("MIDI Capture note identity was reused");
-                active[e.noteId]=notes.size();notes.push_back({e.noteId,time,0,e.dim,chan,vel,0});
+                active[e.noteId]=notes.size();notes.push_back({e.noteId,time,0,e.dim,chan,vel,0,remembered.tuningCents});
             } else {
                 const auto found=active.find(e.noteId);
                 if(found==active.end() && spec.liveHistory && !seen.contains(e.noteId))continue;
@@ -329,6 +329,7 @@ std::optional<PreparedMidi> prepareMidi(Store& store,const engine::MidiMemorySna
             if(note.end<=note.start)throw std::runtime_error("captured note has no representable duration");
             NoteRecord record{};record.note_id=note.id;record.start_ticks=note.start;record.dur_ticks=note.end-note.start;
             record.key=static_cast<std::uint8_t>(note.key);record.channel=static_cast<std::uint8_t>(note.channel);record.vel_on=static_cast<std::uint8_t>(note.on);record.vel_off=static_cast<std::uint8_t>(note.off);record.probability=10000;
+            record.tuning_cents=note.tuningCents;
             records.push_back(record);
         }
         if(!records.empty()) {

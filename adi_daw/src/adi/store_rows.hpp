@@ -29,6 +29,7 @@
 #include "adi/midi_program.hpp"
 #include <array>
 
+#include "adi/controller_layout.hpp"
 #include "adi/track_recording.hpp"
 #include "adi/tempo_ramp.hpp"
 #include "adi/clip_warp_settings.hpp"
@@ -142,6 +143,7 @@ struct Track {
     std::int64_t automationMode = 0;
     std::optional<std::int64_t> freezeMediaId;
     TrackRecordingOptions recording;
+    ControllerLayout layout = ControllerLayout::All;
     std::optional<ReturnSendTap> returnSendTap{};
     TrackAudioOutputMode audioOutputMode = TrackAudioOutputMode::Normal;
     std::optional<TrackAudioInput> audioInput{};
@@ -505,6 +507,7 @@ void readClipNotes(Model&, const Store&, std::int64_t clipId);
 /// Never throws: SQLiteCpp does, and a caller of the projection did not choose
 /// that vocabulary. A table that cannot be read leaves its vector empty and
 /// appends to `problems`.
+[[nodiscard]] std::map<std::int64_t, ControllerLayout> readControllerLayouts(const Store&);
 [[nodiscard]] Model readModel(const Store&);
 
 struct PitchExtractionRows {

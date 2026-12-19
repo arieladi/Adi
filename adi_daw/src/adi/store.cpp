@@ -593,6 +593,8 @@ const std::vector<MigrationStep>& migrationSteps() {
             released.push_back({kClipProgramSchemaUserVersion % 1000, {"midi_clip_programs"}});
         if constexpr (kUserVersion >= 1034)
             released.push_back({34, {"clip_ram"}});
+        if constexpr (kUserVersion >= kControllerLayoutSchemaUserVersion)
+            released.push_back({kControllerLayoutSchemaUserVersion % 1000, {"track_controller_layouts"}});
         return released;
     }();
     return steps;

@@ -35,6 +35,7 @@
 namespace adi::ui {
 class AdiRootComponent;
 class ClipViewPanel;
+class MidiToolPanel;
 
 // Another selected clip of the same kind as the clip being edited (manual 8.13, 10.8).
 struct ClipLayer {
@@ -605,12 +606,17 @@ class ClipViewPanel final : public juce::Component,
                                       Tool::InvertUp,   Tool::InvertDown,   Tool::Drop2,        Tool::Drop3,
                                       Tool::VelocityAdd, Tool::VelocityScale, Tool::VelocityLimit, Tool::DeleteDoubles,
                                       Tool::RestrictPolyphony, Tool::Quantize, Tool::AddInterval};
-    // The tools panel's three tabs. Pitch and Time is Live's panel (manual 10.5.9): the range,
+    // The tools panel's first three tabs. Pitch and Time is Live's panel (manual 10.5.9): the range,
     // Transpose, Fit to Scale, Invert, Reverse, the Interval size with Add Interval, the Stretch
     // control with x2 and /2, the Duration chooser with Set Length, and Legato. Functions and
     // Chords hold ADI's additions: the velocity and note functions with the Quantize settings, and
     // the chord and overlap tools.
-    static constexpr int kToolTabs = 3;
+    static constexpr int kToolTabs = 5, kToolRow = 20;
+    juce::Rectangle<int> midiToolBox() const noexcept;
+    MidiToolPanel* midiTools() const noexcept { return midiTools_.get(); }
+    bool hasToolPreview() const noexcept;
+    void cancelTool();
+    bool finishTool();
     // Add Interval: the size, in semitones, or in the scale's degrees while the clip's Scale Mode is on.
     int intervalSize = 7;
     // The Stretch control (manual 10.5.9.5): a factor in per cent, typed or dragged; it stretches the
@@ -798,7 +804,7 @@ class ClipViewPanel final : public juce::Component,
     juce::TextEditor &fieldEditor() noexcept { return editor_; }
     // The clip shown: 0 for none. It stays while nothing else is selected, as Live's does.
     std::int64_t clip() const noexcept { return clip_; }
-    const engine::ClipDetails *details() const noexcept { return details_ ? &*details_ : nullptr; }
+    const engine::ClipDetails *details() const noexcept;
     // Why the clip, or its notes, cannot be shown; empty when they can.
     const std::string &problem() const noexcept { return problem_; }
     bool midi() const noexcept { return details_ && details_->kind == "midi"; }
@@ -969,6 +975,8 @@ class ClipViewPanel final : public juce::Component,
     double dragAmount_ = 0.;
     std::size_t chord_ = 0, quantizeValue_ = 0, duration_ = 1; // Grid
     int toolsTab_ = 0;
+    std::unique_ptr<MidiToolPanel> midiTools_;
+    std::unique_ptr<juce::Viewport> toolViewport_;
     juce::String editorReading_;
     juce::Component::SafePointer<juce::DialogWindow> quantizeDialog_;
     class FieldEditor final : public juce::TextEditor {
