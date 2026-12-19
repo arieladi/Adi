@@ -103,6 +103,7 @@ enum class RouteChoice : std::uint8_t {
 /// `ivstmidicontrollers.h`. Asserted against the SDK in `vst3_events.hpp`.
 inline constexpr std::uint16_t kCtrlAfterTouch = controllers::kChannelPressure;
 inline constexpr std::uint16_t kCtrlPitchBend  = controllers::kPitchBend;
+inline constexpr std::uint16_t kCtrlProgramChange = 130; // playback only, outside controller lanes
 
 /// MPE's timbre (Y) controller. The same number as the input parser's
 /// `kTimbreCcMsb`; repeated so this header does not pull the parser in.
@@ -158,6 +159,7 @@ struct ExpressionCaps {
     /// `IMidiMapping`, per channel: the parameter each MPE message lands on.
     std::array<std::uint32_t, 16> bendParam{};
     std::array<std::uint32_t, 16> pressureParam{};
+    std::array<std::uint32_t, 16> programParam{};
     std::array<std::uint32_t, 16> timbreParam{};
 
     std::array<std::array<std::uint32_t, 128>, 16> controllerParam{};
@@ -171,6 +173,7 @@ struct ExpressionCaps {
             channel.fill(kNoParam);
         bendParam.fill(kNoParam);
         pressureParam.fill(kNoParam);
+        programParam.fill(kNoParam);
         timbreParam.fill(kNoParam);
         rpnParam.fill(kNoParam);
     }

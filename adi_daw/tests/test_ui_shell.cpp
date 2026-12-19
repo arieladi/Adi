@@ -16624,6 +16624,26 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         if (auto stream = file.createOutputStream())
             juce::PNGImageFormat{}.writeImageToStream(picture, *stream);
     }
+
+    // SC-56, Live 12 section 8.3.2. Only MIDI clips with the staged table have these choosers.
+    check(panel.programBox(0).isEmpty() && !panel.chooseProgram(0, 1), "current format hides Bank");
+    store->db().exec("CREATE TABLE midi_clip_programs(clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,"
+                     "bank INTEGER,sub_bank INTEGER,program INTEGER) STRICT");
+    open(2);
+    check(panel.audio() && panel.programBox(2).isEmpty(), "audio clips have no Program chooser");
+    open(1);
+    check(panel.midi() && !panel.programBox(0).isEmpty() && panel.programBox(0).getRight() < panel.programBox(1).getX() &&
+              panel.programBox(1).getRight() < panel.programBox(2).getX() &&
+              panel.programBox(2).getBottom() < panel.toolsArea().getY(),
+          "Bank, Sub-Bank and Program fit under the MIDI clip properties");
+    check(panel.chooseProgram(0, 1) && panel.chooseProgram(1, 63) && panel.chooseProgram(2, 128) &&
+              panel.details()->midiProgram == MidiProgram{1, 63, 128} && undoIs("Change Clip Program", 1),
+          "SC-56 each chooser edits only its selector");
+    check(!panel.chooseProgram(1, 129) && panel.chooseProgram(1, 0) && panel.details()->midiProgram == MidiProgram{1, 0, 128},
+          "unset leaves the other two selectors intact");
+    check(root.command(AppCommands::Undo), "undo clearing the sub-bank");
+    root.frame();
+    check(panel.details()->midiProgram == MidiProgram{1, 63, 128}, "the sub-bank returns on undo");
 }
 // The Note Editor's Fold, copies and zoom, and the playhead (DF-W2; manual 10.2, 10.5.3, 10.5.4): Fold to
 // Notes shows only the key tracks in use and follows the notes; Ctrl (Alt/Option on the Mac) and a drag
@@ -31985,6 +32005,49 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     auto *editorWindow = host.window(key3);
     auto *editorKeys = dynamic_cast<juce::KeyListener *>(editorWindow);
     const juce::KeyPress undo('z', juce::ModifierKeys::commandModifier, 0);
+    if (editorKeys && host.content(key3)) {
+        // SC-323: send keys through a focused child, including a key-down with no committed text yet.
+        UiPeerRoot peer;
+        peer.setSize(480, 320);
+        peer.addAndMakeVisible(editorWindow);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        auto *body = host.content(key3);
+        body->setWantsKeyboardFocus(true);
+        body->grabKeyboardFocus();
+        const auto press = [&](const juce::KeyPress &key) { return peer.getPeer()->handleKeyPress(key); };
+        const juce::KeyPress space(juce::KeyPress::spaceKey);
+        auto &mailbox = document->mailbox();
+        check(body->hasKeyboardFocus(false) && press(space) && mailbox.desiredPlaying(),
+              "SC-323: unhandled Space in a plug-in window starts playback");
+        check(press(space) && !mailbox.desiredPlaying(), "SC-323: Space also stops playback");
+        // R67. An unhandled destructive key on the frame must stop at the editor.
+        root.arrangement.geometry.selection.track = 2;
+        for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey}) {
+            const bool consumed = press(juce::KeyPress(code));
+            const auto step = document->ops().nextUndo();
+            check(consumed && undoStep && step && step->txnId == undoStep->txnId && document->view().current()->findTrack(2),
+                  "SC-323: frame Delete and Backspace leave the selected track and project history intact");
+            if (undoStep && step && step->txnId != undoStep->txnId)
+                root.command(AppCommands::Undo);
+        }
+        juce::TextEditor preset;
+        body->addAndMakeVisible(preset);
+        preset.setBounds(0, 0, 180, 24);
+        preset.grabKeyboardFocus();
+        check(preset.hasKeyboardFocus(false), "SC-323: the preset name has focus");
+        press(space);
+        check(!mailbox.desiredPlaying(), "SC-323: Space without a text character in a preset field stays local");
+        for (const char c : std::string("Bass Pad"))
+            press(juce::KeyPress(c, 0, static_cast<juce::juce_wchar>(c)));
+        preset.setCaretPosition(0);
+        press(juce::KeyPress(juce::KeyPress::deleteKey));
+        const auto afterPreset = document->ops().nextUndo();
+        check(preset.getText() == "ass Pad" && !mailbox.desiredPlaying() && undoStep && afterPreset &&
+                  afterPreset->txnId == undoStep->txnId,
+              "SC-323: typing and deleting in a preset name leave playback and project history alone");
+        peer.removeChildComponent(editorWindow);
+    }
     const bool editorConsumedUndo = editorKeys != nullptr && editorKeys->keyPressed(undo, editorWindow);
     const auto afterEditorKey = document->ops().nextUndo();
     check(editorConsumedUndo && undoStep && afterEditorKey && undoStep->txnId == afterEditorKey->txnId,
