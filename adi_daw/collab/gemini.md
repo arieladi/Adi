@@ -4,6 +4,31 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/track-defaults` (`ebd330f06`; SC-281, SC-307, SC-308 staged 1.42)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems, including staged 1.42 `device_chain_colors` in `validate_schema.py` §9g).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON`, including `adi_app`'s `src/juce/ui_main.cpp.o`, `adi_device_presets_tests`, `adi_device_ops_tests`, `adi_ui_document_tests`, and `adi_ui_shell_tests`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 13 changed `.cpp` files (`builtin_catalog.cpp`, `builtin_insert.cpp`, `device_presets.cpp`, `gesture_preview.cpp`, `ops_catalog.cpp`, `sample_slots.cpp`, `store.cpp`, `store_rows.cpp`, `project_document.cpp`, `ui_browser.cpp`, `ui_devices.cpp`, `ui_shell.cpp`, `ui_main.cpp`).
+  - `4/4` Linux test suites PASS under Xvfb: `adi_device_presets_tests` (`0.21 s`), `adi_device_ops_tests` (`1.75 s`), `adi_ui_document_tests` (`103.73 s`), and full `adi_ui_shell_tests` (`321.07 s`, including all 6 updated window reference PNGs).
+  - Merge note for `win` (not a product bug): `git merge-tree` against `origin/main` (`4ac27ef77`) has a trivial adjacent-line conflict in `adi_daw/src/adi/store.cpp` and `adi_daw/src/adi/store.hpp` where `1.33` landed beside staged `1.42`.
+- **Findings (reproduced live):**
+  1. **High (SC-281 + SC-307): Saving a track that contains any Rack as Default Audio Track or Default MIDI Track fails (`"This device has no portable preset identity."`), and new-track default loading cannot restore racks.**
+     - *Repro:* Insert an `Audio Effect Rack` (`org.adidaw.rack.audio-effect`) on an audio track — or an `Instrument Rack` (`org.adidaw.rack.instrument`), `Drum Rack`, or `MIDI Effect Rack` on a MIDI track — and choose `Save as Default Audio Track` / `Save as Default MIDI Track` (`ProjectDocument::saveTrackDefault`). Confirmed live: both fail with `false` and `"This device has no portable preset identity."`, writing no track default.
+     - *Cause:* `ProjectDocument::saveTrackDefault` (`adi_daw/src/adi/ui/project_document.cpp:3187-3201`) iterates every top-level device in `device_chains` (including racks, which have `is_rack = 1` and `plugin_ref_id IS NULL`) and passes each to `captureDevicePreset(*panel)`, which requires `d.is_rack = 0` (`project_document.cpp:2795-2800`). On recall, `ProjectDocument::submitNewTrack` (`project_document.cpp:3227-3248`) only calls `appendDefaultChain` + `appendDevicePreset` and has no path to restore nested rack chains.
+     - *Fix size:* Medium — capture full racks (all child chains) in `saveTrackDefault` reusing `device_presets.cpp`'s recursive rack capture, and restore nested rack chains in `submitNewTrack` reusing `builtin_insert.cpp`'s recursive rack insertion.
+  2. **High (SC-308): Saving and loading a Rack Chain Preset containing a current-version built-in `Utility` silently corrupts its `Channel` mode (`Stereo` → `Right`, `Right` → `Swap`, `Swap` → `Stereo`), and `saveChainPreset` never captures live plug-in state.**
+     - *Repro:* Place a current-version (`version = "2"`) built-in `Utility` (`org.adidaw.builtin.utility`) in an Audio Effect Rack chain, set `Channel` (`param "3"`) to `Stereo` (`1/3`), `Right` (`2/3`), or `Swap` (`1.0`), save the chain via `ProjectDocument::saveChainPreset`, and load the preset via `ProjectDocument::loadDevicePreset` into a current-version project. Confirmed live: `Stereo` (`0.333333`) recalls as `Right` (`0.666667`), `Right` (`0.666667`) recalls as `Swap` (`1.0`), and `Swap` (`1.0`) recalls as `Stereo` (`0.333333`); only `Left` (`0.0`) survives.
+     - *Cause:* `preset::captureChain` (`adi_daw/src/adi/device_presets.cpp:351-361`) reads `model.pluginParams` and `model.pluginState` directly from SQLite. A built-in `Utility` inside a rack chain has `plugin_refs.version = '2'` and no `"state"` blob in `plugin_state` (whereas `captureDevicePreset` reads the live runtime's `"state"` CBOR carrying `{"parameterVersion": 2}`). On load, `ProjectDocument::appendDevicePreset` (`project_document.cpp:3095-3109`) defaults `fromLegacy = true` whenever `"state"` is absent, while the destination song's v2 `plugin_refs` row sets `toLegacy = false`, applying `convertUtilityChannel(v, false)` to an already-v2 normalized value. In addition, `ProjectDocument::saveChainPreset` (`project_document.cpp:2841-2857`) calls only `settleParameters()` and never reads live runtime state (`readDevicePresetState` / `capturePluginState`), so active devices inside a rack chain (including hosted VST3/CLAP plug-ins whose patch changed in their window before a project save) will miss live state once rack playback activates them.
+     - *Fix size:* Small — read live state via `readDevicePresetState` for any attached child instance in `saveChainPreset`, and for dormant built-in `Utility` rows whose `plugin_refs.version` is not legacy (`''`/`'1'`) and have no `"state"` blob, include the v2 `{"parameterVersion": 2}` CBOR `"state"` stream so `appendDevicePreset` never misclassifies a v2 chain preset as legacy v1.
+- **Verified working (no finding):**
+  - `saveSampleDropDefault` + `loadSampleInstrument` verified live with both `OneShot` and `Sampler` (correct instrument UID, saved parameter restored, dropped WAV loaded on slot 1).
+  - Instrument Rack chain preset with a loaded `OneShot` sample saves and reloads cleanly into a fresh project.
+- **For win:** `codex/track-defaults` (`ebd330f06`) — **LAND AFTER FIXES** (fix both findings above; after fixes, re-review checks only those fixes and regressions next to them).
+
+---
+
 ## 2026-12-19 — First look: `codex/project-status` (`26e4f0802`; SC-168, SC-142)
 
 - **Verdict:** **LAND**
