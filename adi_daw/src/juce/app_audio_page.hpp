@@ -38,6 +38,9 @@ bool keepChannelConfig(settings::AppSettings &, const std::string &device, bool 
 // for the inputs, the output device's for the outputs, Live's default where none is kept. The
 // device manager's error, empty when it opened or nothing changed.
 juce::String useChannelConfig(juce::AudioDeviceManager &, const settings::AppSettings &);
+// SC-393: an empty request permits another driver if the system default fails.
+std::string audioStartupDriver(const settings::AppSettings &);
+bool selectAudioDriver(juce::AudioDeviceManager &, const std::string &choice);
 // The settings' requested startup devices and buffer. An unset rate follows the output's own rate.
 juce::AudioDeviceManager::AudioDeviceSetup audioStartupSetup(const settings::AppSettings &);
 enum class AudioInputPermission { granted, notDetermined, denied };

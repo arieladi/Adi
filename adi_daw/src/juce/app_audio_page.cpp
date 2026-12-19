@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "app_audio_page.hpp"
+#include "adi/settings/device_grant.hpp"
 #include "ui_look.hpp"
 #include <algorithm>
 #include <cmath>
@@ -198,6 +199,31 @@ juce::String useChannelConfig(juce::AudioDeviceManager &manager, const settings:
         return {};
     return manager.setAudioDeviceSetup(setup, true);
 }
+std::string audioStartupDriver(const settings::AppSettings &store) {
+#if JUCE_LINUX
+    // Existing ALSA configurations predate the Linux backend setting.
+    if (store.stored().contains("audio.linuxBackend"))
+        return store.get("audio.linuxBackend").get<std::string>();
+#endif
+    return store.get("audio.driverType").get<std::string>();
+}
+bool selectAudioDriver(juce::AudioDeviceManager &manager, const std::string &choice) {
+    for (auto *type : manager.getAvailableDeviceTypes()) {
+        const auto name = type->getTypeName();
+        if (!settings::driverSettingNames(choice, name.toStdString()))
+            continue;
+        if (name == "JACK")
+            type->scanForDevices(); // the server may have started since the last scan
+        // JUCE lists JACK even without a server. initialise() would silently pick a
+        // different type if this one had no devices and save that over the choice.
+        if ((name == "JACK" || name == "ALSA") && type->getDeviceNames(false).isEmpty() &&
+            type->getDeviceNames(true).isEmpty())
+            return false;
+        manager.setCurrentAudioDeviceType(name, true);
+        return true;
+    }
+    return false;
+}
 juce::AudioDeviceManager::AudioDeviceSetup audioStartupSetup(const settings::AppSettings &store) {
     juce::AudioDeviceManager::AudioDeviceSetup setup;
     setup.inputDeviceName = store.get("audio.inputDevice").get<std::string>();
@@ -338,7 +364,7 @@ juce::String openAudioDevice(juce::AudioDeviceManager &manager, const juce::Audi
             return {};
         // The user has no driver preference. Try the remaining drivers without letting JUCE
         // auto-open a device during the type switch. Each attempt below opens output only.
-        if (store.get("audio.driverType").get<std::string>().empty() && requested.inputDeviceName.isEmpty()) {
+        if (audioStartupDriver(store).empty() && requested.inputDeviceName.isEmpty()) {
             const juce::AudioDeviceManager::AudioDeviceSetup empty;
             for (auto *driver : manager.getAvailableDeviceTypes()) {
                 if (driver == initialDriver || driver->getDeviceNames(false).isEmpty())
@@ -485,8 +511,13 @@ AudioDevicePage::AudioDevicePage(juce::AudioDeviceManager &manager, settings::Ap
     };
     channels.output.onClick = [this] { openConfig(false); };
     driver_.onChange = [this] {
-        manager_.setCurrentAudioDeviceType(driver_.getText(), true);
-        error_ = useChannelConfig(manager_, settings_);
+        if (!selectAudioDriver(manager_, driver_.getText().toStdString())) {
+            error_ = driver_.getText() + " is not available.";
+            refresh();
+            return;
+        }
+        error_ = manager_.getCurrentAudioDevice() == nullptr ? driver_.getText() + " could not open a device."
+                                                             : useChannelConfig(manager_, settings_);
         finishSetupChange();
     };
     input_.onChange = [this] {
@@ -698,9 +729,13 @@ void AudioDevicePage::refresh() {
         resized();
     driver_.clear(juce::dontSendNotification);
     int id = 1;
-    for (auto *type : manager_.getAvailableDeviceTypes())
-        driver_.addItem(type->getTypeName(), id++);
-    driver_.setText(manager_.getCurrentAudioDeviceType(), juce::dontSendNotification);
+    for (auto *type : manager_.getAvailableDeviceTypes()) {
+        const auto name = type->getTypeName();
+        driver_.addItem(name == "JACK" ? juce::String("PipeWire/JACK") : name, id);
+        if (name == manager_.getCurrentAudioDeviceType())
+            driver_.setSelectedId(id, juce::dontSendNotification);
+        ++id;
+    }
     const auto setup = manager_.getAudioDeviceSetup();
     const juce::String keptInput(settings_.get("audio.inputDevice").get<std::string>());
     auto devices = [&setup, &keptInput](juce::ComboBox &box, juce::AudioIODeviceType *type, bool inputs) {

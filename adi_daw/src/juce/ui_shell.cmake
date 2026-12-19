@@ -125,6 +125,17 @@ if(ADI_WITH_JUCE)
     # every target that compiles juce_audio_devices through the shell agrees on the backend.
     target_compile_definitions(adi_ui_shell PUBLIC JUCE_STANDALONE_APPLICATION=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0
                                                   JUCE_USE_WINDOWS_MIDI_SERVICES=0 JUCE_USE_WINRT_MIDI=0)
+    # SC-393: JUCE loads libjack at run time (including PipeWire's JACK interface).
+    # Only the headers are needed here. Keep ALSA available on minimal build hosts.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_path(ADI_JACK_INCLUDE_DIR jack/jack.h)
+        if(ADI_JACK_INCLUDE_DIR)
+            target_include_directories(adi_ui_shell SYSTEM PUBLIC "${ADI_JACK_INCLUDE_DIR}")
+            target_compile_definitions(adi_ui_shell PUBLIC JUCE_JACK=1 JUCE_JACK_CLIENT_NAME="ADI")
+        else()
+            message(STATUS "Audio: ALSA only. Install JACK development headers for PipeWire/JACK.")
+        endif()
+    endif()
     juce_add_console_app(adi_ui_shell_tests PRODUCT_NAME "adi_ui_shell_tests")
     # The Settings window's Audio page drives a device manager; the tests build it over an unopened one.
     target_sources(adi_ui_shell_tests PRIVATE tests/test_ui_shell.cpp src/juce/app_audio_page.cpp src/juce/app_midi_ports.cpp)

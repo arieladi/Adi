@@ -3745,7 +3745,7 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void attachAudio() {
         const auto setup = audioStartupSetup(*settings_);
-        const auto requested = settings_->get("audio.driverType").get<std::string>();
+        const auto requested = audioStartupDriver(*settings_);
         std::function<void(const std::string &)> openingDevice;
         if (projectPlugins_.guard->starting() && startupScanJob_ == 0) {
             auto devices = requested.empty() ? std::string("system driver") : requested;
@@ -3765,16 +3765,13 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->status.setAudioDeviceProblem(juce::String::fromUTF8(message.c_str()));
             root_->say(std::move(message));
         };
-        bool matched = requested.empty();
-        if (!requested.empty())
-            for (auto *type : manager_.getAvailableDeviceTypes()) {
-                const auto name = type->getTypeName();
-                if (settings::driverSettingNames(requested, name.toStdString())) { // SC-379: the mode too
-                    matched = true;
-                    manager_.setCurrentAudioDeviceType(name, true);
-                    break;
-                }
-            }
+        const bool matched = requested.empty() || selectAudioDriver(manager_, requested);
+#if JUCE_LINUX
+        // Prefer PipeWire/JACK on a fresh installation, with ALSA still available
+        // when the server is absent or its outputs will not open.
+        if (requested.empty())
+            (void)selectAudioDriver(manager_, settings_->get("audio.linuxBackend").get<std::string>());
+#endif
         // SC-375: a driver or device that will not open is said, and the rest goes on: the callback below
         // is attached whatever opened, so a device chosen afterwards in Settings plays at once. Returning
         // here left it unattached, and a device chosen later opened, showed its latency and stayed
