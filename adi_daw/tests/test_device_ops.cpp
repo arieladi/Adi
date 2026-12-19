@@ -981,6 +981,66 @@ void testRackChainMix() {
               history.undo().ok && mix(-9,.25), "a removed rack brings its chain's mix back on Undo");
 }
 
+void testDrumChainStorage() {
+    section("SC-295 / SC-304 -- staged Drum Rack mapping and send ownership");
+    Scratch scratch("drum-rows");
+    auto store = project(scratch / "kit.adi");
+    if (!store || !seedChainAndDevice(*store)) {
+        check(false, "seed the drum rack");
+        return;
+    }
+    auto& db = store->db();
+    check(!db.tableExists("rack_drum_chains") && !db.tableExists("rack_chain_sends"),
+          "opening an older song does not install staged Drum Rack storage");
+    const bool installed = test::installDrumChains(*store);
+    check(installed, "SC-295: the staged migration provides Drum Rack mapping and send tables");
+    if (!installed) return;
+    db.exec("UPDATE devices SET is_rack=1,rack_kind='drum' WHERE id=9;"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES"
+            "(6,9,0,'Hat'),(7,9,1,'Space'),(8,9,2,'All');"
+            "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,choke_group,is_return) VALUES"
+            "(6,42,60,16,0),(7,NULL,NULL,NULL,1),(8,NULL,NULL,NULL,0);"
+            "INSERT INTO rack_chain_sends(id,chain_id,return_chain_id,gain_db) VALUES(10,6,7,-6.0);");
+    const auto refuses = [&](const char* sql) {
+        try { db.exec(sql); } catch (const SQLite::Exception&) { return true; }
+        return false;
+    };
+    check(refuses("UPDATE rack_drum_chains SET receive_note=128 WHERE chain_id=6") &&
+              refuses("UPDATE rack_drum_chains SET play_note=-1 WHERE chain_id=6") &&
+              refuses("UPDATE rack_drum_chains SET choke_group=0 WHERE chain_id=6") &&
+              refuses("UPDATE rack_drum_chains SET choke_group=17 WHERE chain_id=6") &&
+              refuses("UPDATE rack_drum_chains SET receive_note=42 WHERE chain_id=7") &&
+              refuses("UPDATE rack_drum_chains SET play_note=60 WHERE chain_id=8") &&
+              refuses("UPDATE rack_chain_sends SET return_chain_id=NULL WHERE id=10") &&
+              refuses("UPDATE rack_chain_sends SET return_track_id=1 WHERE id=10") &&
+              refuses("INSERT INTO rack_chain_sends(id,chain_id,return_chain_id) VALUES(11,6,7)"),
+          "invalid notes, choke groups, return mappings and ambiguous or duplicate sends are refused");
+    const auto connected = [&] {
+        return db.execAndGet("SELECT count(*) FROM rack_chain_sends s JOIN rack_drum_chains d "
+                             "ON d.chain_id=s.chain_id JOIN rack_drum_chains r ON r.chain_id=s.return_chain_id "
+                             "WHERE s.id=10 AND d.receive_note=42 AND d.play_note=60 AND d.choke_group=16 "
+                             "AND r.is_return=1 AND s.gain_db=-6").getInt() == 1;
+    };
+    History history(*store);
+    check(!run(*store, "chain.create", {{"id",12},{"track",1},{"drum",Payload::object()}}) &&
+              !run(*store, "chain.create", {{"id",12},{"device",9},{"drum",{{"receive",36},{"play",128}}}}) &&
+              !run(*store, "chain.create", {{"id",12},{"device",9},{"drum",{{"return",true},{"receive",60}}}}) &&
+              !run(*store, "chain.create", {{"id",12},{"device",9},{"drum",{{"extra",0}}}}) &&
+              db.execAndGet("SELECT count(*) FROM device_chains WHERE id=12").getInt() == 0,
+          "a mapping requires a Drum Rack, recognized fields and valid note values");
+    check(run(*store, "chain.create", {{"id",12},{"device",9},{"drum",{{"receive",36},{"play",60},{"choke",1}}}}) &&
+              db.execAndGet("SELECT receive_note=36 AND play_note=60 AND choke_group=1 "
+                            "FROM rack_drum_chains WHERE chain_id=12").getInt() == 1 &&
+              history.undo().ok && db.execAndGet("SELECT count(*) FROM rack_drum_chains WHERE chain_id=12").getInt() == 0,
+          "SC-304: extracting a mapped drum can recreate its Receive, Play and choke settings atomically");
+    check(connected() && run(*store, "chain.delete", {{"id",7}}) &&
+              db.execAndGet("SELECT count(*) FROM rack_chain_sends").getInt() == 0 &&
+              history.undo().ok && connected(), "Undo restores a drum return and its incoming post-fader send");
+    check(run(*store, "device.remove", {{"id",9}}) &&
+              db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt() == 0 &&
+              history.undo().ok && connected(), "Undo restores the whole kit including mappings and sends");
+}
+
 void testChainZones() {
     section("DEV-02 -- exact chain zone bytes and admission");
     using namespace adi::rack;
@@ -1118,6 +1178,7 @@ int main() {
     testDeviceMoveAncestry();
     testLegacyDeviceMoveReplay();
     testRackChainMix();
+    testDrumChainStorage();
     testChainZones();
     testInsertRejectsVca();
     std::printf("\n%s -- %d checks, %d failure(s)\n",

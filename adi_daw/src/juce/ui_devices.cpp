@@ -1464,6 +1464,12 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
     ~RackView() override { list.setModel(nullptr); }
 
     int getNumRows() override { return static_cast<int>(rows.size()); }
+    juce::var getDragSourceDescription(const juce::SparseSet<int> &picked) override {
+        if (picked.size() != 1) return {};
+        if (auto *row = dynamic_cast<RackMixerStrip *>(list.getComponentForRowNumber(picked[0])))
+            return row->dragDescription();
+        return {};
+    }
     juce::String getNameForRow(int index) override {
         if (index < 0 || index >= getNumRows()) return {};
         const auto &name = rows[static_cast<std::size_t>(index)].name;

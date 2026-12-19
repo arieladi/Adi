@@ -6447,6 +6447,51 @@ void rackMixer(AppCommands &commands, const std::filesystem::path &dir) {
     refresh();
     check(chain(75) && chain(72) && !chain(72)->active.getToggleState() && chain(72)->solo.getToggleState(),
           "SC-303: reopening restores the nested fold and edited controls");
+
+    juce::ListBox *list = nullptr;
+    for (auto &panel : root.devices.panels)
+        for (auto *child : panel->getChildren())
+            if (child->getTitle() == "Rack Chains") list = dynamic_cast<juce::ListBox *>(child);
+    juce::SparseSet<int> picked;
+    picked.addRange({0, 1});
+    const auto description = list ? list->getListBoxModel()->getDragSourceDescription(picked) : juce::var{};
+    int calls = 0;
+    bool mixerOrigin = false;
+    std::int64_t extracted = 0;
+    root.mixerView.extractChain = [&](std::int64_t sourceTrack, std::int64_t rackId, std::int64_t chainId, bool mixer) {
+        ++calls;
+        mixerOrigin = mixer;
+        extracted = document->extractRackChain(sourceTrack, rackId, chainId, mixer);
+        return extracted;
+    };
+    auto *landing = &root.mixerView;
+    const juce::DragAndDropTarget::SourceDetails drop(description, list, {root.mixerView.getWidth() - 2, 10});
+    check(list && !description.isVoid() && landing->isInterestedInDragSource(drop),
+          "SC-304: a Chain List row can be dragged to the mixer drop area");
+    if (!list || !chain(72)) return;
+    const juce::DragAndDropTarget::SourceDetails title(chain(72)->dragDescription(), chain(72), drop.localPosition);
+    check(landing->isInterestedInDragSource(title) && !root.mixer.isInterestedInDragSource(title),
+          "SC-304: a chain title is a mixer source, the horizontal track controls are not an extraction area");
+    landing->itemDropped({description, list, {5, 10}});
+    check(calls == 0, "SC-304: dropping over a strip does not create a track");
+    landing->itemDropped(drop);
+    refresh();
+    check(calls == 1 && !mixerOrigin && extracted > 0 && root.arrangement.geometry.selection.track == extracted &&
+              !landing->isInterestedInDragSource(title),
+          "SC-304: a list drop selects the new track and invalidates earlier drags");
+    if (!extracted || !root.command(AppCommands::Undo)) {
+        check(false, "SC-304: undo the list drop");
+        return;
+    }
+    refresh();
+    if (!chain(72)) {
+        check(false, "SC-304: Undo brings the mixer source back");
+        return;
+    }
+    landing->itemDropped({chain(72)->dragDescription(), chain(72), drop.localPosition});
+    refresh();
+    check(calls == 2 && mixerOrigin && extracted > 0 && root.arrangement.geometry.selection.track == extracted,
+          "SC-304: the title drop identifies its mixer origin for drum note extraction");
 }
 
 void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {

@@ -1784,6 +1784,12 @@ UI/host producer wiring is introduced.
 | `macro.unmap` | e | S | cap | P1 |
 | `macro.setRange` | e | S | sym | P1 |
 
+SC-304 and DEV-04 add the optional `drum` object to `chain.create`.
+The owner must be a Drum Rack with [1.44 storage](format/pending/rack-drums-1.44.md).
+The keys are `receive`, `play`, `choke` and `return`. Omitted note fields mean
+All Notes, unchanged pitch and no choke. A return has no note fields.
+One Drum Rack can have up to six returns.
+
 SC-303 adds `chain.setVolume {id,db}` and `chain.setPan {id,pan}` for
 rack-owned chains in the staged [1.43 format](format/pending/rack-chain-mix-1.43.md).
 The first edit creates a mix row. Each inverse `chain.restoreMix {id,row?}`

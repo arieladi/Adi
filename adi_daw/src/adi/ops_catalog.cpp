@@ -1602,6 +1602,7 @@ constexpr Field kFChainCreate[] = {{"id", FieldType::Int, true},
                                    {"name", FieldType::Text, false},
                                    {"muted", FieldType::Bool, false},
                                    {"soloed", FieldType::Bool, false},
+                                   {"drum", FieldType::Object, false, "Drum Rack note mapping or return"},
                                    {"mix", FieldType::Object, false, "legacy chain mix for Undo"},
                                    {"contents", FieldType::Object, false, "captured chain subtree for Undo"}};
 constexpr Field kFChainVolume[] = {{"id", FieldType::Int, true}, {"db", FieldType::Real, true}};
@@ -2225,6 +2226,42 @@ bool chainMixApply(OpContext& c, const Payload& p, std::string& err) {
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
 
+void createDrumMapping(SQLite::Database& db, std::int64_t id, const Payload& mapping) {
+    if (!db.tableExists("rack_drum_chains"))
+        throw std::runtime_error("Drum Rack mappings require song format 1.44.");
+    SQLite::Statement parent(db, "SELECT d.id FROM device_chains c JOIN devices d ON d.id=c.parent_device_id "
+                                 "WHERE c.id=? AND d.is_rack=1 AND d.rack_kind='drum'");
+    parent.bind(1, id);
+    if (!parent.executeStep()) throw std::runtime_error("A drum mapping needs a Drum Rack.");
+    if (!mapping.is_object()) throw std::runtime_error("Invalid drum mapping.");
+    for (const auto& [key, value] : mapping.items()) {
+        if (key == "return" && value.is_boolean()) continue;
+        if (key != "receive" && key != "play" && key != "choke")
+            throw std::runtime_error("Invalid drum mapping field.");
+    }
+    const bool isReturn = mapping.value("return", false);
+    if (isReturn) {
+        SQLite::Statement count(db, "SELECT count(*) FROM rack_drum_chains m JOIN device_chains c ON c.id=m.chain_id "
+                                    "WHERE c.parent_device_id=? AND m.is_return=1");
+        count.bind(1, parent.getColumn(0).getInt64());
+        if (count.executeStep() && count.getColumn(0).getInt() >= 6)
+            throw std::runtime_error("A Drum Rack has at most six returns.");
+    }
+    SQLite::Statement add(db, "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,choke_group,is_return) "
+                              "VALUES(?,?,?,?,?)");
+    add.bind(1, id);
+    const auto bind = [&](int index, const char* field) {
+        if (mapping.contains(field) && !mapping.at(field).is_null())
+            add.bind(index, detail::signedInteger(mapping.at(field)));
+        else add.bind(index);
+    };
+    bind(2, "receive");
+    bind(3, "play");
+    bind(4, "choke");
+    add.bind(5, isReturn ? 1 : 0);
+    add.exec();
+}
+
 bool chainCreateApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const auto id = p.at("id").get<std::int64_t>();
@@ -2257,6 +2294,7 @@ bool chainCreateApply(OpContext& c, const Payload& p, std::string& err) {
         st.bind(6, p.value("muted", false) ? 1 : 0);
         st.bind(7, p.value("soloed", false) ? 1 : 0);
         st.exec();
+        if (p.contains("drum")) createDrumMapping(c.db, id, p.at("drum"));
         if (p.contains("mix"))
             return chainMixRestore(c, {{"id", p.at("id")}, {"row", p.at("mix")}}, err);
         return true;

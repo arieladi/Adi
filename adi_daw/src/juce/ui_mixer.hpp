@@ -389,6 +389,9 @@ class MixerStrip final : public juce::Component,
 class RackMixerStrip final : public juce::Component {
   public:
     explicit RackMixerStrip(MixerPanel &, bool compact = false);
+    void mouseDown(const juce::MouseEvent &) override;
+    void mouseDrag(const juce::MouseEvent &) override;
+    juce::var dragDescription() const;
     bool keyPressed(const juce::KeyPress &) override;
     void bind(std::int64_t track, const engine::RackChainNode &, int number, bool foldable);
     void frame();
@@ -406,6 +409,7 @@ class RackMixerStrip final : public juce::Component {
     std::int64_t track_ = 0, rack_ = 0, chain_ = 0;
     juce::String name_;
     juce::TextButton fold_;
+    juce::var titleDrag_;
     juce::Rectangle<int> meterArea_;
     int meterHeight_ = 0;
     MixerStrip::Levels levels_{};
@@ -414,9 +418,14 @@ class RackMixerStrip final : public juce::Component {
 };
 // Two shapes over one strip: rows level with the arrangement's lanes (the track
 // controls), or Live's Mixer View, vertical strips left to right (manual 18.1).
-class MixerPanel final : public juce::Component {
+class MixerPanel final : public juce::Component, public juce::DragAndDropTarget {
   public:
     explicit MixerPanel(AdiRootComponent &, bool vertical = false);
+    std::function<std::int64_t(std::int64_t, std::int64_t, std::int64_t, bool)> extractChain;
+    bool isInterestedInDragSource(const SourceDetails &) override;
+    void itemDragMove(const SourceDetails &) override;
+    void itemDragExit(const SourceDetails &) override;
+    void itemDropped(const SourceDetails &) override;
     bool vertical() const noexcept { return vertical_; }
     // A vertical strip's width, Live 11's 93 and its rule, and the height from which it
     // shows ticks every 6 dB and a numeric volume field (Live: drag the mixer's top edge
@@ -492,6 +501,7 @@ class MixerPanel final : public juce::Component {
         int x;
         bool intoGroup = false;
     };
+    std::optional<TitleDrop> chainDropAt(juce::Point<int>) const;
     TitleDrop trackDropAt(int x, bool movingReturn) const;
     void previewTrackDrop(std::optional<TitleDrop> drop);
     void place();

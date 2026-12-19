@@ -2816,6 +2816,33 @@ RackMixerStrip::RackMixerStrip(MixerPanel &panel, bool compact) : panel_(panel),
     addChildComponent(fold_);
     fold_.onClick = [this] { panel_.toggleRack(track_, chain_); };
 }
+namespace {
+// A drag carries identities rather than a reference to a recycled row or mixer column.
+struct RackChainDrag final : juce::ReferenceCountedObject {
+    juce::Component::SafePointer<MixerPanel> mixer;
+    std::uint64_t generation;
+    std::int64_t track, rack, chain;
+    bool fromMixer;
+    RackChainDrag(MixerPanel &panel, std::int64_t t, std::int64_t r, std::int64_t c, bool source)
+        : mixer(&panel), generation(panel.root.projectViewGeneration()), track(t), rack(r), chain(c),
+          fromMixer(source) {}
+};
+} // namespace
+juce::var RackMixerStrip::dragDescription() const {
+    if (!chain_ || !active.isEnabled()) return {};
+    return juce::var(new RackChainDrag(panel_, track_, rack_, chain_, !compact_));
+}
+void RackMixerStrip::mouseDown(const juce::MouseEvent &e) {
+    titleDrag_ = juce::var{};
+    if (!compact_ && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu() && e.y < MixerStrip::kTitleHeight)
+        titleDrag_ = dragDescription();
+}
+void RackMixerStrip::mouseDrag(const juce::MouseEvent &e) {
+    if (titleDrag_.isVoid() || !e.mods.isLeftButtonDown() || e.getDistanceFromDragStart() < 4) return;
+    if (auto *container = juce::DragAndDropContainer::findParentDragContainerFor(this))
+        container->startDragging(std::exchange(titleDrag_, juce::var{}), this, juce::ScaledImage{}, false, nullptr,
+                                 &e.source);
+}
 bool RackMixerStrip::keyPressed(const juce::KeyPress &key) {
     if (key != juce::KeyPress::escapeKey || !live_ || !panel_.root.cancelMixerDrag) return false;
     live_ = false;
@@ -2901,6 +2928,42 @@ void RackMixerStrip::paint(juce::Graphics &g) {
     g.setFont(look::font(look::fontBody, true));
     g.drawText(name_, inset, 0, getWidth() - inset - 4, MixerStrip::kTitleHeight, juce::Justification::centredLeft);
     MixerStrip::paintLevels(g, meterArea_, levels_, meter_, true, false, meterHeight_);
+}
+bool MixerPanel::isInterestedInDragSource(const SourceDetails &details) {
+    const auto *source = dynamic_cast<RackChainDrag *>(details.description.getObject());
+    return vertical_ && extractChain && source && source->mixer.getComponent() == this &&
+           source->generation == root.projectViewGeneration();
+}
+std::optional<MixerPanel::TitleDrop> MixerPanel::chainDropAt(juce::Point<int> at) const {
+    if (!getLocalBounds().contains(at)) return {};
+    int right = 0;
+    for (const auto &strip : strips_)
+        if (strip->isVisible()) right = std::max(right, strip->getRight());
+    for (const auto &strip : chains_)
+        if (strip->isVisible()) right = std::max(right, strip->getRight());
+    // Leave a reachable edge when the mixer fills the viewport.
+    const int edge = std::min(right, getWidth() - 8);
+    if (at.x < edge) return {};
+    return TitleDrop{{0, 0}, edge};
+}
+void MixerPanel::itemDragMove(const SourceDetails &details) {
+    if (isInterestedInDragSource(details)) previewTrackDrop(chainDropAt(details.localPosition));
+}
+void MixerPanel::itemDragExit(const SourceDetails &) { previewTrackDrop({}); }
+void MixerPanel::itemDropped(const SourceDetails &details) {
+    previewTrackDrop({});
+    if (!isInterestedInDragSource(details) || !chainDropAt(details.localPosition)) return;
+    const auto &source = *static_cast<RackChainDrag *>(details.description.getObject());
+    const auto track = extractChain(source.track, source.rack, source.chain, source.fromMixer);
+    if (track <= 0) return;
+    auto &selection = root.arrangement.geometry.selection;
+    selection.clearMaterial();
+    selection.picked.clear();
+    selection.toTrack = 0;
+    selection.track = track;
+    root.arrangement.revealTrack = track;
+    root.publishSelection(AdiRootComponent::SelectionOrigin::Arrangement);
+    root.arrangement.changed();
 }
 void MixerPanel::toggleRack(std::int64_t track, std::int64_t chain) {
     auto &open = chain ? root.state().rackMixerChains : root.state().rackMixerTracks;
