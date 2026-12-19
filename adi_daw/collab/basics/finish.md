@@ -937,6 +937,8 @@ For win: codex/project-refresh at 3657a0657 is ready after review. SC-140, de2ab
 
 For win: codex/library-transfer at 4b61e30de is ready after review. SC-143, SC-144, SC-403, six fixes in 2cd9878c0 (+314/−28 including 171 new test lines), merged main through #942. Shared or colliding audio, referenced automation lanes and Pan binding, overlap trimming and splitting with Undo, cleared and portable samples, Browser double-click and Enter, and immediate Return and Main refusal are covered. Focused checks went from 8 data and 4 Browser failures to 116/116 and 32/32 passing. Windows warnings as errors, application built, all 27 GUI, 4 export and 14 related suites passed.
 
+For win: codex/project-refresh at e25164f98 is ready. Merge only — main through #946 into reviewed 3657a0657. Retained both document observers, the scanning flag alongside label fields and both focused document test commands. Compared both parents’ changes line by line, with no additions or omissions in the merge. Windows application built with warnings as errors, all 27 GUI, four export and eight related suites passed. Later additions to a saved label remain unmeasured.
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
