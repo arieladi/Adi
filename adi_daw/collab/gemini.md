@@ -4,6 +4,25 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Second look: `codex/track-defaults` (`e46645704`; fixes `c0ff25b0e`, `45c3c2e5e`; SC-281, SC-307, SC-308 staged 1.42)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems, including `[9g]` staged 1.42 `device_chain_colors`).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_device_presets_tests`, `adi_device_ops_tests`, and `adi_ui_document_tests`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 3 changed fix `.cpp` files (`builtin_insert.cpp`, `device_presets.cpp`, `project_document.cpp`).
+  - `3/3` affected Linux suites PASS under Xvfb:
+    - `adi_device_presets_tests` (`0.06 s`)
+    - `adi_device_ops_tests` (`1.44 s`)
+    - `adi_ui_document_tests` (`94.13 s`, including `trackRackDefaults`, `chainUtilityChannels`, `rackChainPresets`, and `trackDefaults`)
+  - Merge note for `win` (not a product bug): `e46645704` merged `#946`; against current `origin/main` (`3ab95b84f`), `git merge-tree` has standard landing conflicts in `RESERVATIONS.md`, `gesture_preview.cpp`, `store.cpp/.hpp`, `test_ui_document.cpp`, and the 6 UI reference PNGs.
+- **Round 1 findings verified closed:**
+  1. **Saving and restoring racks in Track Defaults (`c0ff25b0e`):** `saveTrackDefault` captures full racks recursively via `captureRackPreset(id, std::nullopt)` and `submitNewTrack` restores them atomically via `preset::prepareTrackDefault` + shared `RackInserter` (single `RowIds` allocator and `PresetReferences` table across nested racks, full refusal on missing plug-ins, single Undo/Redo step). Verified by `trackRackDefaults`.
+  2. **Utility v2 Channel migration and live attached child state in chain presets (`45c3c2e5e`):** `preset::captureChain` accepts `ReadChild` so attached children supply live state via `parameterOps_.readDevicePresetState`, and dormant parameter-only `org.adidaw.builtin.utility` (`version != "1"`) writes a v2 `{"parameterVersion": 2}` CBOR `"state"` stream so `appendDevicePreset` never misclassifies it as legacy v1. Verified across all four Utility Channel modes and a live nested child in `chainUtilityChannels` and `rackChainPresets`.
+- **For win:** `codex/track-defaults` (`e46645704`) — **LAND**.
+
+---
+
 ## 2026-12-19 — First look: `codex/window-visibility` (`19a28b0c0`; SC-466, SC-370)
 
 - **Verdict:** **LAND**
