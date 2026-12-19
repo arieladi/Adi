@@ -31,6 +31,8 @@
 #include "plugin_window_undo_fixture.hpp"
 #include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
+#include "chain_mix_fixture.hpp"
+#include "adi/note_diff.hpp"
 #include "return_project_fixture.hpp"
 #include "scoped_environment.hpp"
 #include "track_render_wait.hpp"
@@ -1710,6 +1712,173 @@ void deviceRangeEdits(const std::filesystem::path &file) {
               order(source) == std::vector<std::int64_t>{sourceOrder[2]} && undo() && order(source) == sourceOrder,
           "SC-288: one Delete removes the range and one Undo restores it");
 }
+void extractRackChain(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "chain-drop.adi", true, {}, error);
+    check(doc != nullptr, "SC-304: open a track for extracting chains");
+    if (!doc) return;
+    auto &store = doc->store();
+    test::installChainMix(store);
+    auto &db = store.db();
+    db.exec("INSERT INTO device_chains(id,track_id) VALUES(70,2);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(71,70,'Layers',1,'instrument');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name,muted,key_zone) VALUES"
+            "(72,71,0,'Keys',1,X'007F007F'),(73,71,1,'Bass',0,NULL);"
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES"
+            "(74,72,3,'Voice',1,'instrument'),(75,72,8,'Echo',1,'audio_effect'),(76,73,0,'Low',1,'instrument');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(77,74,0,'Bright'),(78,75,0,'Wet');"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(79,78,'Room',1,'audio_effect');"
+            "INSERT INTO rack_chain_mix(chain_id,volume_db,pan) VALUES(72,-7.5,0.25),(77,-12,0);");
+    doc->view().refresh(store);
+    check(doc->synchronise(), "SC-304: realise the nested rack");
+    const auto before = digestProject(store).text;
+    const auto head = History(store).head();
+    check(!doc->extractRackChain(3, 71, 72, true) && !doc->extractRackChain(2, 74, 72, true) &&
+              !doc->extractRackChain(2, 71, 70, false) && digestProject(store).text == before && History(store).head() == head,
+          "SC-304: stale track, rack or chain refuses without creating a destination");
+    const auto track = doc->extractRackChain(2, 71, 72, true);
+    check(track > 0, "SC-304: drag an instrument chain to its own track");
+    if (track <= 0) return;
+    const auto landed = [&] {
+        SQLite::Statement moved(db, "SELECT t.name,t.kind,t.muted,m.volume_db,m.pan,d.id FROM tracks t "
+                                    "JOIN mixer_strip m ON m.track_id=t.id JOIN device_chains c ON c.track_id=t.id "
+                                    "JOIN devices d ON d.chain_id=c.id WHERE t.id=? ORDER BY d.ord,d.id");
+        moved.bind(1, track);
+        return moved.executeStep() && moved.getColumn(0).getString() == "Keys" &&
+               moved.getColumn(1).getString() == "midi" && moved.getColumn(2).getInt() == 1 &&
+               moved.getColumn(3).getDouble() == -7.5 && moved.getColumn(4).getDouble() == .25 &&
+               moved.getColumn(5).getInt() == 74 && moved.executeStep() && moved.getColumn(5).getInt() == 75 &&
+               !moved.executeStep() && db.execAndGet("SELECT count(*) FROM device_chains WHERE id=72").getInt() == 0 &&
+               db.execAndGet("SELECT chain_id FROM devices WHERE id=76").getInt() == 73 &&
+               db.execAndGet("SELECT volume_db FROM rack_chain_mix WHERE chain_id=77").getDouble() == -12.;
+    };
+    check(landed(), "SC-304: the branch takes its name, mixer and ordered devices, leaving its sibling in place");
+    check(doc->ops().undo().ok && doc->synchronise() && History(store).head() == head &&
+              digestProject(store).text == before && db.execAndGet("SELECT volume_db FROM rack_chain_mix WHERE chain_id=72").getDouble() == -7.5,
+          "SC-304: one Undo restores the branch, zones and mixer at their old identities");
+    check(doc->ops().redo().ok && doc->synchronise() && landed(), "SC-304: one Redo repeats the extraction");
+    check(doc->ops().undo().ok && doc->synchronise(), "SC-304: return to the original rack");
+    const auto audio = doc->extractRackChain(2, 75, 78, false);
+    SQLite::Statement effects(db, "SELECT t.kind,t.name FROM tracks t JOIN device_chains c ON c.track_id=t.id "
+                                  "JOIN devices d ON d.chain_id=c.id WHERE t.id=? AND d.id=79");
+    effects.bind(1, audio);
+    check(audio > 0 && effects.executeStep() && effects.getColumn(0).getString() == "audio" &&
+              effects.getColumn(1).getString() == "Wet", "SC-304: a nested effect dragged from the list makes an audio track");
+}
+
+void extractDrumChain(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "drum-drop.adi", true, {}, error);
+    check(doc != nullptr, "SC-304: open a drum project");
+    if (!doc) return;
+    auto &store = doc->store();
+    auto &db = store.db();
+    test::applySessionSchema(db);
+    if (!test::installDrumChains(store)) {
+        check(false, "SC-304: install drum chain storage");
+        return;
+    }
+    db.exec("INSERT INTO device_chains(id,track_id) VALUES(70,2);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(71,70,'Kit',1,'drum');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES"
+            "(72,71,0,'Kick'),(73,71,1,'Snare'),(74,71,2,'Room');"
+            "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,is_return) VALUES"
+            "(72,36,60,0),(73,38,60,0),(74,NULL,NULL,1);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES"
+            "(75,72,'Voice',1,'instrument'),(76,73,'Body',1,'instrument'),(77,74,'Space',1,'audio_effect');"
+            "INSERT INTO scenes(id,ord,name) VALUES(10,0,'Launch');");
+    doc->view().refresh(store);
+    std::vector<OpRequest> setup;
+    for (int clip : {101, 102}) {
+        OpRequest create;
+        create.opType = "clip.create";
+        create.payload = {{"id", clip}, {"track", 2}, {"kind", "midi"},
+                          {"pos", clip == 101 ? 480 : 0}, {"length", textproj::kWhole}};
+        setup.push_back(std::move(create));
+        for (int key : {36, 38}) {
+            OpRequest insert;
+            insert.opType = "note.insert";
+            insert.payload = {{"clip", clip}, {"note", key}, {"start", key * 2}, {"dur", 240},
+                              {"key", key}, {"vel", 100}};
+            setup.push_back(std::move(insert));
+        }
+    }
+    const bool seeded = doc->ops().submit(std::move(setup)).ok;
+    check(seeded, "SC-304: create two drums in each performance");
+    if (!seeded) return;
+    db.exec("INSERT INTO note_expression(id,clip_id,note_id,dimension,data) VALUES"
+            "(1,101,36,64,X'123456'),(2,101,38,64,X'6789');"
+            "INSERT INTO clip_slots(track_id,scene_id,clip_id,has_stop) VALUES(2,10,102,0);"
+            "INSERT INTO clip_launch(clip_id,launch_quant) VALUES(102,1);");
+    doc->view().refresh(store);
+    check(doc->synchronise(), "SC-304: realise the drum project");
+    const auto before = digestProject(store).text;
+    const auto head = History(store).head();
+    const auto kick = doc->extractRackChain(2, 71, 72, true);
+    check(kick > 0, ("SC-304: extract the kick from the mixer. " + doc->error()).c_str());
+    if (kick <= 0) return;
+    const auto only = [&](std::int64_t clip, int key) {
+        const auto notesForClip = notes::captureNotes(store, clip);
+        if (!notesForClip.ok || notesForClip.records().size() != 1) return false;
+        const auto value = notes::values(notesForClip.records().front(), error);
+        return value && value->key == key && value->velocity == 100 && value->start == key * 2 && value->duration == 240;
+    };
+    const auto moved = [&] {
+        SQLite::Statement landed(db, "SELECT c.id,c.pos_ticks,s.scene_id,s.has_stop,l.launch_quant FROM clips c "
+                                     "LEFT JOIN clip_slots s ON s.clip_id=c.id LEFT JOIN clip_launch l ON l.clip_id=c.id "
+                                     "WHERE c.track_id=? ORDER BY c.pos_ticks DESC");
+        landed.bind(1, kick);
+        if (!landed.executeStep() || landed.getColumn(1).getInt() != 480 || !landed.getColumn(2).isNull()) return false;
+        const auto arrangement = landed.getColumn(0).getInt64();
+        SQLite::Statement expression(db, "SELECT count(*) FROM note_expression WHERE "
+                                         "(clip_id=? AND note_id=36 AND data=X'123456') OR "
+                                         "(clip_id=101 AND note_id=38 AND data=X'6789')");
+        expression.bind(1, arrangement);
+        return only(101, 38) && only(102, 38) && only(arrangement, 36) && landed.executeStep() &&
+               only(landed.getColumn(0).getInt64(), 36) && landed.getColumn(2).getInt() == 10 &&
+               landed.getColumn(3).getInt() == 0 && landed.getColumn(4).getInt() == 1 && !landed.executeStep() &&
+               expression.executeStep() && expression.getColumn(0).getInt() == 2 &&
+               db.execAndGet("SELECT count(*) FROM note_expression").getInt() == 2 &&
+               db.execAndGet("SELECT count(*) FROM devices d JOIN rack_drum_chains r ON d.chain_id=r.chain_id "
+                             "WHERE d.id=75 AND r.receive_note=36 AND r.play_note=60").getInt() == 1;
+    };
+    check(moved(), "SC-304: mixer extraction moves only matching notes with their expression, mapping and Session slot");
+    check(doc->ops().undo().ok && doc->synchronise() && History(store).head() == head &&
+              digestProject(store).text == before && doc->ops().redo().ok && doc->synchronise() && moved(),
+          "SC-304: the entire drum extraction undoes and redoes in one step");
+    if (!doc->ops().undo().ok || !doc->synchronise()) {
+        check(false, "SC-304: restore the kit");
+        return;
+    }
+    db.exec("INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(80,71,3,'Layer');"
+            "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note) VALUES(80,36,48);");
+    doc->view().refresh(store);
+    const auto layer = doc->extractRackChain(2, 71, 72, true);
+    const auto layered = [&] {
+        SQLite::Statement duplicate(db, "SELECT id FROM clips WHERE track_id=? ORDER BY id");
+        duplicate.bind(1, layer);
+        return duplicate.executeStep() && only(duplicate.getColumn(0).getInt64(), 36) &&
+               duplicate.executeStep() && only(duplicate.getColumn(0).getInt64(), 36) && !duplicate.executeStep();
+    };
+    check(layer > 0 && layered() && notes::captureNotes(store, 101).records().size() == 2 &&
+              notes::captureNotes(store, 102).records().size() == 2 && db.execAndGet("SELECT count(*) FROM note_expression").getInt() == 3,
+          "SC-304: a layered sibling keeps the shared hits and their expression");
+    if (layer <= 0 || !doc->ops().undo().ok || !doc->synchronise()) {
+        check(false, "SC-304: restore layered kit");
+        return;
+    }
+    const auto snare = doc->extractRackChain(2, 71, 73, false);
+    check(snare > 0 && db.execAndGet("SELECT count(*) FROM clips").getInt() == 2 &&
+              notes::captureNotes(store, 101).records().size() == 2 && notes::captureNotes(store, 102).records().size() == 2,
+          "SC-304: the Chain List takes the devices without taking MIDI data");
+    const auto room = doc->extractRackChain(2, 71, 74, false);
+    SQLite::Statement output(db, "SELECT t.kind FROM tracks t JOIN device_chains c ON c.track_id=t.id "
+                                 "JOIN devices d ON d.chain_id=c.id WHERE t.id=? AND d.id=77");
+    output.bind(1, room);
+    check(room > 0 && output.executeStep() && output.getColumn(0).getString() == "return",
+          ("SC-304: extracting a drum return makes a return track. " + doc->error()).c_str());
+}
+
 void dropDeviceOnNewTrack(const std::filesystem::path &dir) {
     constexpr std::int64_t existingTrack = 4;
     for (const auto *subtype : {"instrument", "midi_effect", "effect"}) {
@@ -1927,6 +2096,33 @@ void dropSampleInstrument(const std::filesystem::path &dir) {
     const auto *restored = document->session().instanceFor(instrument);
     check(restored && restored->getParam("18").normalized == .625,
           "SC-281: one Redo restores the sample and the settings from the drop");
+    const auto playsOnce = [&] {
+        auto *instance = document->session().instanceFor(instrument);
+        return instance && instance->getParam("1").normalized == .5 && instance->getParam("5").normalized == 0. &&
+               instance->getParam("11").normalized == 0.;
+    };
+    check(playsOnce(), "SC-609: the running OneShot has 1-Shot, Loop off and Trigger after a drop");
+    const auto longer = dir / "long-loop.wav";
+    {
+        std::vector<float> samples(65 * 8000, .125f);
+        audio::WavWriter writer(longer, 8000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    const auto loops = [&] {
+        auto *instance = document->session().instanceFor(instrument);
+        return instance && instance->getParam("1").normalized == 0. && instance->getParam("5").normalized == 1.;
+    };
+    check(document->assignSample(instrument, 1, longer, 8) && loops(),
+          "SC-609: a long replacement changes the running device to Classic with Loop on");
+    const auto navigateSample = [&](bool undo) {
+        const auto result = undo ? document->ops().undo() : document->ops().redo();
+        if (!result.ok || !document->synchronise()) return false;
+        document->tick(static_cast<std::int64_t>(checks));
+        return true;
+    };
+    check(navigateSample(true) && playsOnce() && navigateSample(false) && loops(),
+          "SC-609: Undo and Redo restore both live playback modes");
     document->release();
 }
 
@@ -6848,6 +7044,69 @@ void longTakeStopResponse(const std::filesystem::path &dir) {
           "long take: one Undo removes all four clips");
     doc->release();
 }
+
+void recordedControllerLayouts(const std::filesystem::path &path, bool record) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "SC-242 project for two keyboard layouts");
+    if (!doc) return;
+    auto &db = doc->store().db();
+    std::ifstream ddl(ADI_CONTROLLER_LAYOUT_SCHEMA);
+    db.exec(std::string{std::istreambuf_iterator<char>(ddl), std::istreambuf_iterator<char>()});
+    db.exec("INSERT INTO tuning_systems(id,name,source,period_cents,description) VALUES(47,'Three','scala',1200,'');"
+            "INSERT INTO tuning_degrees(tuning_id,degree,cents,name) VALUES(47,0,0,'C'),(47,1,350,'D'),(47,2,700,'G');"
+            "INSERT INTO key_map(id,pos_ticks,root,scale_id,scale_mask) VALUES(74,0,0,'three',4095);"
+            "INSERT INTO key_map_tunings VALUES(74,47);"
+            "INSERT INTO key_map_degrees VALUES(74,0),(74,1),(74,2);"
+            "INSERT INTO track_controller_layouts VALUES(2,'white')");
+    for (const int track : {2, 3}) {
+        OpRequest arm;
+        arm.opType = "track.setArm";
+        arm.payload = {{"id", track}, {"armed", true}};
+        check(doc->ops().submit(arm).ok, "arm both MIDI tracks");
+    }
+    check(doc->synchronise(), "publish the two layouts");
+    doc->prepare(48000, 64);
+    if (record && !doc->startRecording(0, 0, false)) {
+        check(false, "start recording both tuned tracks");
+        return;
+    }
+    using engine::EventType;
+    auto &session = doc->session();
+    check(session.enqueueMidiInput(8, {0, EventType::NoteOn, 1, 61, 17, 0, 76 / 127.0}) &&
+          session.enqueueMidiInput(40, {0, EventType::NoteOff, 1, 61, 17, 0, 38 / 127.0}) &&
+          session.enqueueMidiInput(50, {0, EventType::NoteOn, 1, 62, 18, 0, 102 / 127.0}) &&
+          session.enqueueMidiInput(86, {0, EventType::NoteOff, 1, 62, 18, 0, 64 / 127.0}), "play C sharp and D");
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    for (int start = 0; start < 256; start += 64) doc->process({outputs, nullptr, 2, 0, 64, start});
+    ui::ProjectDocument::TakeLanded take;
+    if (record) {
+        doc->stopRecording();
+        doc->process({outputs, nullptr, 2, 0, 64, 256});
+        doc->release();
+        check(doc->settleRecording(), "settle the two tuned takes");
+        if (const auto landed = doc->takeLanded()) take = *landed;
+    } else {
+        take = doc->captureRecentMidi(0, false);
+    }
+    if (!take.ok || take.clips.size() != 2) std::printf("SC-242 %s: %s\n", record ? "Record" : "Capture", take.message.c_str());
+    check(take.ok && take.clips.size() == 2, "both layout clips land");
+    for (const auto clip : take.clips) {
+        const auto read = engine::readClipDetails(doc->store(), clip);
+        check(read.clip.has_value(), "read the stored notes");
+        if (!read.clip) continue;
+        const auto &notes = read.clip->notes;
+        const auto cents = [](const auto &n) { return n.key * 100. + n.tuningCents; };
+        if (read.clip->trackId == 2)
+            check(notes.size() == 1 && cents(notes[0]) == 6350. && notes[0].velocity == 102,
+                  record ? "Record omits silent C sharp and stores D at 350 cents" : "Capture omits silent C sharp and stores D at 350 cents");
+        else
+            check(notes.size() == 2 && cents(notes[0]) == 6350. && cents(notes[1]) == 6700.,
+                  record ? "Record uses All Keys pitches" : "Capture uses All Keys pitches");
+    }
+}
+
 void arrangementMidiRecord(const std::filesystem::path &path, bool mixed, bool quantize = false, bool filtered = false) {
     std::string error;
     constexpr std::int32_t upstreamLatency = 16;
@@ -10297,6 +10556,69 @@ void writeProtectedProject(const std::filesystem::path &dir) {
     check(doc->saveAs(saved) && !doc->store().readOnly() && doc->ops().submit(rename).ok && doc->synchronise(),
           "write-protected: Save As gives an editable project");
 }
+void outsideProjectEdits(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    StoreError issue{};
+    auto other = Store::open(path, issue);
+    check(doc && other, "SC-166: open the same project on two connections");
+    if (!doc || !other)
+        return;
+    const auto rename = [](const char *name) {
+        OpRequest request;
+        request.opType = "track.rename";
+        request.payload = {{"id", 4}, {"name", name}};
+        return request;
+    };
+    const auto shown = [&](std::string_view name) {
+        for (const auto &track : doc->view().current()->tracks)
+            if (track->id == 4)
+                return track->name == name;
+        return false;
+    };
+    auto &ops = doc->ops();
+    check(ops.submit(rename("Local")).ok && doc->synchronise(), "SC-166: establish a local edit");
+    doc->tick(0);
+    other->db().exec("UPDATE tracks SET name='From another program' WHERE id=4");
+    doc->tick(500);
+    check(shown("From another program"), "SC-166: a commit without a local journal callback reaches the view");
+    check(OpJournal(*other).commit(rename("Outside")).ok, "SC-166: commit from a different connection");
+    const auto head = History(*other).head();
+    doc->tick(1000);
+    const auto &tracks = doc->session().model().tracks;
+    check(std::any_of(tracks.begin(), tracks.end(), [](const auto &track) {
+              return track.id == 4 && track.name == "Outside";
+          }), "SC-166: playback follows the same project as the window");
+    check(shown("Outside") && doc->view().storeCurrent(doc->store()),
+          "SC-166: the next frame shows the outside change without a local edit");
+    const auto generation = doc->view().generation();
+    doc->tick(2000);
+    check(generation == doc->view().generation(), "SC-166: an idle frame does not reload the project");
+    check(!ops.canUndo() && !ops.nextUndo(), "SC-166: the outside step is not the window's Undo");
+    check(ops.submit(rename("Later")).ok && ops.undo().ok && shown("Outside") && ops.canRedo(),
+          "SC-166: Undo of a later local edit restores the outside change");
+    check(!ops.undo().ok && History(*other).head() == head, "SC-166: Undo stops at the other writer's step");
+    check(OpJournal(*other).commit(rename("Between frames")).ok && !ops.undo().ok,
+          "SC-166: Undo cannot take an unseen step between frames");
+    doc->tick(3000);
+    other->db().exec("BEGIN IMMEDIATE");
+    const auto start = std::chrono::steady_clock::now();
+    const auto busy = ops.submit(rename("Blocked"));
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    other->db().exec("ROLLBACK");
+    check(!busy.ok && !busy.error.empty() && elapsed < std::chrono::seconds(1) && shown("Between frames"),
+          "SC-166: a writer lock refuses the edit promptly without changing the view");
+    check(ops.submit(rename("After release")).ok && shown("After release"),
+          "SC-166: editing resumes after release");
+    auto agent = rename("Agent");
+    agent.actor = Actor::Agent;
+    check(OpJournal(*other).commit(agent).ok && ops.submit(rename("Before the next frame")).ok,
+          "SC-166: an agent edit arrives immediately before a local edit");
+    doc->tick(4000);
+    check(ops.undo().ok && shown("Agent") && !ops.canUndo() && !ops.undo().ok,
+          "SC-166: an intervening local commit does not hide the outside Undo boundary");
+    check(ops.redo().ok && shown("Before the next frame"), "SC-166: the local step can still be redone");
+}
 void automaticDailyVersions(const std::filesystem::path &path) {
     constexpr std::int64_t noon = 1'761'566'400'000'000; // 27 October 2025, noon UTC
     constexpr std::int64_t day = 86'400'000'000;
@@ -10390,6 +10712,12 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (rack defaults)\n", checks, failures);
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--outside-edits-only") {
+        test::TempDirectory dir("ui_document", "outside-edits");
+        outsideProjectEdits(dir.path() / "outside.adi");
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--newer-project-only") {
         test::TempDirectory dir("ui_document", "newer-project");
         newerProjectNotice(dir.path());
@@ -10418,6 +10746,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--midi-held-note-only") {
         test::TempDirectory directory("ui_document", "record-midi-held");
         arrangementMidiRecordHeldNote(directory.path() / "held.adi");
+        recordedControllerLayouts(directory.path() / "tuned-record.adi", true);
+        recordedControllerLayouts(directory.path() / "tuned-capture.adi", false);
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -10551,6 +10881,8 @@ int main(int argc, char **argv) {
         test::TempDirectory midiRecordingDir("ui_document", "record-midi");
         arrangementMidiRecord(midiRecordingDir.path() / "midi.adi", false);
         arrangementMidiRecordHeldNote(midiRecordingDir.path() / "held.adi");
+        recordedControllerLayouts(midiRecordingDir.path() / "tuned-record.adi", true);
+        recordedControllerLayouts(midiRecordingDir.path() / "tuned-capture.adi", false);
         adi::test::TempDirectory midiFilterDir("ui_document", "midi-input-filter");
         arrangementMidiRecord(midiFilterDir.path() / "midi.adi", false, false, true);
         test::TempDirectory mixedRecordingDir("ui_document", "record-mixed");
@@ -10741,6 +11073,7 @@ int main(int argc, char **argv) {
     {
         test::TempDirectory daily("ui_document", "daily-versions");
         automaticDailyVersions(daily.path() / "versions.adi");
+        outsideProjectEdits(daily.path() / "outside.adi");
     }
     auto invalid = ui::ProjectDocument::open(temp.path() / "missing.adi", false, {}, error);
     check(!invalid && doc->session().loaded(), "failed Open leaves current document intact");
@@ -11354,15 +11687,20 @@ int main(int argc, char **argv) {
                   "a missing destination track is refused, with the reason");
             // A rack with a chain inside it: the engine cannot paste it yet, so Copy (and Cut) refuse.
             {
-                const auto rack = chainOrder()[0];
-                OpRequest nested;
-                nested.opType = "chain.create";
-                nested.payload = {{"id", 60}, {"device", rack}, {"ord", 0}, {"name", "Nested"}};
+                // A plain effect cannot own a child chain. Insert the rack and its branch together.
+                std::vector<OpRequest> nested(2);
+                nested[0].opType = "device.insert";
+                nested[0].payload = {{"id", 59}, {"chain", 3}, {"ord", 1}, {"rack", true},
+                                     {"rackKind", "audio_effect"}, {"name", "Effects"}};
+                nested[1].opType = "chain.create";
+                nested[1].payload = {{"id", 60}, {"device", 59}, {"ord", 0}, {"name", "Nested"}};
+                const bool inserted = clip->ops().submit(std::move(nested)).ok;
                 DeviceCopy refused;
-                check(clip->ops().submit(nested).ok && clip->synchronise() && !clip->copyDevice(rack, refused) &&
+                check(inserted && clip->synchronise() && !clip->copyDevice(59, refused) &&
                           clip->error().find("nested chain") != std::string::npos,
                       "a rack with chains inside it is refused at Copy, with the engine's reason");
-                check(clip->ops().undo().ok && clip->synchronise(), "the nested chain undone");
+                check(inserted && clip->ops().undo().ok && clip->synchronise() && chainOrder().size() == 1,
+                      "the nested chain and rack undone together");
             }
             // Save As: the same project under a new file; the app moves a held copy over to it.
             {
@@ -11701,6 +12039,8 @@ int main(int argc, char **argv) {
     pluginTouchPublication(temp.path() / "plugin-touch.adi");
     moveOrdinaryDevice(temp.path() / "move-device.adi");
     deviceRangeEdits(temp.path() / "device-range.adi");
+    extractRackChain(temp.path());
+    extractDrumChain(temp.path());
     dropDeviceOnNewTrack(temp.path());
     dropSampleInstrument(temp.path());
     colorDeviceUndo(temp.path());

@@ -148,7 +148,7 @@ inline std::optional<std::int64_t> tickOf(const BarPosition &at, const std::vect
 }
 // A position typed in Live's Arrangement Position fields (manual 6.1): bar, beat and sixteenth, the
 // later ones 1 when left out, separated by a point, a comma, a colon or spaces.
-inline std::optional<BarPosition> parsePosition(std::string_view text) {
+inline std::optional<BarPosition> parsePosition(std::string_view text, bool allowPickup = false) {
     BarPosition out;
     std::int64_t *parts[] = {&out.bar, &out.beat, &out.sixteenth};
     std::size_t i = 0, n = 0;
@@ -158,13 +158,17 @@ inline std::optional<BarPosition> parsePosition(std::string_view text) {
     while (i < text.size()) {
         if (n == 3)
             return std::nullopt;
+        const bool signedBar = allowPickup && n == 0;
+        const bool negative = signedBar && text[i] == '-';
+        if (negative)
+            ++i;
         std::int64_t value = 0;
         const auto from = i;
         while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i])) && i - from < 5)
             value = value * 10 + (text[i++] - '0');
-        if (i == from || value < 1 || (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))))
+        if (i == from || (!signedBar && value < 1) || (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))))
             return std::nullopt;
-        *parts[n++] = value;
+        *parts[n++] = negative ? -value : value;
         const auto beforeGap = i;
         while (space())
             ++i;

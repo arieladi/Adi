@@ -108,6 +108,12 @@ struct FloatingHost::Entry {
     std::unique_ptr<Zoomed> zoomed; // an ADI view's, in openView's windows
     std::function<void(const SnapshotReader &)> onFrame;
     std::function<void(bool opened)> onClose;
+    void suspendAnalysers(bool suspend) {
+        if (auto *pane = dynamic_cast<AnalysisPane *>(component.getComponent()))
+            pane->suspend(suspend);
+        if (auto *panels = dynamic_cast<MixAnalysers *>(component.getComponent()))
+            panels->suspend(suspend);
+    }
     struct Window final : juce::DocumentWindow, juce::KeyListener {
         Window(FloatingHost &host, Entry &entry)
             : DocumentWindow(entry.title.empty() ? entry.key : entry.title, look::ink, buttonsFor(entry), false),
@@ -213,7 +219,7 @@ struct FloatingHost::Entry {
                 h.root_.mixViewPanel.stack.suspendParameters(minimised || e.hidden || e.closing);
                 if (minimised) h.root_.mixViewPanel.stack.cancelInteractions();
             }
-            if (auto *analysis = dynamic_cast<AnalysisPane *>(e.component.getComponent())) analysis->suspend(minimised || e.hidden || e.closing);
+            e.suspendAnalysers(minimised || e.hidden || e.closing);
         }
         void visibilityChanged() override {
             // TopLevelWindow would activate each restored editor, taking focus from the project.
@@ -391,8 +397,7 @@ void FloatingHost::show(const std::string &key, bool on) {
         return;
     auto &e = *it->second;
     e.hidden = !on;
-    if (auto *analysis = dynamic_cast<AnalysisPane *>(e.component.getComponent()))
-        analysis->suspend(!on || e.closing || (e.window && e.window->isMinimised()));
+    e.suspendAnalysers(!on || e.closing || (e.window && e.window->isMinimised()));
     if (e.component.getComponent() == &root_.mixViewPanel)
         root_.mixViewPanel.stack.suspendParameters(!on || e.closing || (e.window && e.window->isMinimised()));
     updateVisibility(e);
@@ -622,8 +627,7 @@ void FloatingHost::requestClose(const std::string &key) {
     if (it == entries_.end() || it->second->closing)
         return;
     it->second->closing = true;
-    if (auto *analysis = dynamic_cast<AnalysisPane *>(it->second->component.getComponent()))
-        analysis->suspend(true);
+    it->second->suspendAnalysers(true);
     if (it->second->component.getComponent() == &root_.mixViewPanel)
         root_.mixViewPanel.stack.suspendParameters(true);
     if (it->second->window)
@@ -689,6 +693,35 @@ void syncMixView(FloatingHost &host, AdiRootComponent &root, bool restore) {
     else
         root.setMixView(false, true); // its window was closed by its own button
 }
+bool FloatingHost::openAnalysers() {
+    // This window has a place of its own, like Mix View. The single-channel
+    // detach button keeps its existing "Analysis" window and key.
+    constexpr auto key = "Analysers";
+    if (const auto existing = entries_.find(key); existing != entries_.end()) {
+        auto &entry = *existing->second;
+        if (entry.installing || entry.finalizing || !entry.window) return false;
+        entry.closing = false; // a second open before collect processes a close
+        const bool native = native_;
+        const juce::Component::SafePointer<Entry::Window> safe(entry.window.get());
+        show(key, true);
+        if (native && safe) safe->setMinimised(false);
+        if (native && safe) safe->toFront(true);
+        return safe != nullptr;
+    }
+    auto panels = std::make_unique<MixAnalysers>();
+    panels->detail.view.applyInputSettings(root_.commandSettings());
+    panels->startFromInfo(root_.mixViewPanel.analysis, root_.infoSpectrum, root_.sharedAnalysis);
+    auto entry = std::make_unique<Entry>();
+    entry->key = key;
+    entry->component = panels.get();
+    entry->onFrame = [this, view = panels.get()](const SnapshotReader &reader) {
+        view->frame(root_.sharedAnalysis, reader, root_.analysisTrack(reader), root_.analysisTrack(reader, true),
+                    root_.projectViewGeneration());
+    };
+    entry->owned = std::move(panels);
+    return install(std::move(entry));
+}
+
 bool showAnalyzerWindow(FloatingHost &host, AdiRootComponent &root, std::int64_t track) {
     constexpr const char *key = "Analysis";
     if (track <= 0) track = root.analysisTrack();

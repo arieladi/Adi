@@ -36,6 +36,7 @@
 #include "adi/textproj.hpp"
 #include "adi/tempo_ramp.hpp"
 #include "adi/transport_settings.hpp"
+#include "adi/controller_layout.hpp"
 #include "adi/track_recording.hpp"
 #include "adi/cue_settings.hpp"
 
@@ -102,6 +103,7 @@ struct AudioClipSource {
     std::optional<std::vector<std::byte>> warpMarkers; // NULL differs from empty
     double transposeSemis=0,formantShift=0;
     std::optional<AudioMediaIdentity> mediaInfo; // absent if pool row is missing
+    std::optional<bool> ramMode; // absent before the staged SC-219 table
     friend bool operator==(const AudioClipSource&,const AudioClipSource&)=default;
 };
 
@@ -162,12 +164,22 @@ struct TakeLaneNode {
     friend bool operator==(const TakeLaneNode&, const TakeLaneNode&) = default;
 };
 
+// Flat, in rack and sibling order. A chain is never a new arrangement row.
+struct RackChainNode {
+    std::int64_t rack = 0, id = 0, parentChain = 0;
+    std::string name;
+    bool muted = false, soloed = false, mixAvailable = false, inMixer = false;
+    double volumeDb = 0, pan = 0;
+    friend bool operator==(const RackChainNode&, const RackChainNode&) = default;
+};
+
 struct TrackNode {
     std::int64_t id = 0;
     std::int64_t parent = 0;      // 0 at the top of the tree
     std::int64_t indexInParent = 0;
     std::string kind;
     TrackRecordingOptions recording;
+    std::optional<ControllerLayout> controllerLayout; // selector available for tuned MIDI tracks
     std::optional<std::string> role; // nullable native tracks.role; absent on older schemas
     std::optional<std::int64_t> color; // absent is distinct from explicit zero
     std::string name;            // owned; the audio thread only reads it
@@ -195,6 +207,7 @@ struct TrackNode {
     std::optional<rows::MidiOutput> midiOutput;
     std::optional<std::string> inputRef;
     std::vector<std::shared_ptr<const ClipNode>> takeClips; // same ordering; each node names its lane
+    std::vector<RackChainNode> rackChains{};
     std::vector<TakeLaneNode> takeLanes; // visible order, including empty lanes
 };
 

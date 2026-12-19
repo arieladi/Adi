@@ -437,6 +437,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool moveDevice(const DevicePanelData &expected, std::int64_t track,
                     std::optional<std::int64_t> before);
     bool moveDevices(std::span<const DevicePanelData>, std::int64_t track, std::optional<std::int64_t> before);
+    // Live 12 section 24.8.1. Return the new track, or zero when the drag was refused.
+    std::int64_t extractRackChain(std::int64_t track, std::int64_t rack, std::int64_t chain, bool fromMixer,
+                                  const RecordingDefaults *defaults = nullptr);
     // A built-in device's sample slot (D5; N28, #414; ENGINE-SAMPLE-SLOTS.md): `file` imported by its
     // content and prepared for the engine's rate, then the slot replaced, in one undo step; Clear
     // empties it. The live device takes the new state at once (`ParamOps::appliedState`). The
@@ -639,6 +642,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     DailyHistoryClock dailyHistoryClock_;
     engine::ProjectView view_;
     OpSubmitter ops_;
+    struct WindowHistory;
+    std::shared_ptr<WindowHistory> windowHistory_;
+    void watchProjectWrites();
+    void pollProjectWrites();
     ViewStateStore views_;
     SessionState sessionState_;
     engine::Session session_;

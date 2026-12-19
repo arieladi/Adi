@@ -41,7 +41,8 @@ target_link_libraries(adi_ui_shared_analysis_tests PRIVATE adi_core adi_warnings
 add_test(NAME adi_ui_shared_analysis_tests COMMAND adi_ui_shared_analysis_tests)
 add_executable(adi_ui_document_tests tests/test_ui_document.cpp)
 target_link_libraries(adi_ui_document_tests PRIVATE adi_settings adi_warnings)
-target_compile_definitions(adi_ui_document_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql"
+target_compile_definitions(adi_ui_document_tests PRIVATE ADI_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-controller-layouts-1.37.sql"
+    ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql"
     ADI_RECORD_QUANTIZE_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-record-quantize-1.32.sql")
 add_test(NAME adi_ui_document_tests COMMAND adi_ui_document_tests)
 add_executable(adi_ui_window_state_tests tests/test_ui_window_state.cpp)
@@ -80,7 +81,8 @@ if(ADI_WITH_JUCE)
             message(FATAL_ERROR "Step 7 JUCE build needs a short Windows build path (under 100 characters).")
         endif()
     endif()
-    add_library(adi_ui_shell STATIC src/juce/ui_shell.cpp src/juce/ui_arrangement.cpp src/juce/ui_browser.cpp src/juce/ui_controlbar.cpp src/juce/ui_devices.cpp src/juce/ui_floating.cpp src/juce/ui_look.cpp src/juce/ui_controls.cpp src/juce/ui_mixer.cpp src/juce/ui_mixview.cpp src/juce/ui_mix_channels.cpp src/juce/ui_mix_meter.cpp src/juce/ui_mix_analysers.cpp src/juce/ui_mix_focus.cpp src/juce/ui_settings.cpp src/juce/ui_stack.cpp src/juce/ui_analysis.cpp src/juce/ui_channel_config.cpp src/juce/ui_history.cpp src/juce/ui_clipview.cpp src/juce/ui_clip_controller.cpp src/juce/ui_export.cpp src/juce/ui_export_advanced.cpp)
+    add_library(adi_ui_shell STATIC src/juce/ui_shell.cpp src/juce/ui_arrangement.cpp src/juce/ui_browser.cpp src/juce/ui_browser_tags.cpp src/juce/ui_controlbar.cpp src/juce/ui_devices.cpp src/juce/ui_floating.cpp src/juce/ui_look.cpp src/juce/ui_controls.cpp src/juce/ui_mixer.cpp src/juce/ui_mixview.cpp src/juce/ui_mix_channels.cpp src/juce/ui_mix_meter.cpp src/juce/ui_mix_analysers.cpp src/juce/ui_mix_focus.cpp src/juce/ui_settings.cpp src/juce/ui_stack.cpp src/juce/ui_analysis.cpp src/juce/ui_channel_config.cpp src/juce/ui_history.cpp src/juce/ui_clipview.cpp src/juce/ui_clip_controller.cpp src/juce/ui_export.cpp src/juce/ui_export_advanced.cpp)
+    target_sources(adi_ui_shell PRIVATE src/juce/ui_midi_tools.cpp)
     if(APPLE)
         target_sources(adi_ui_shell PRIVATE src/juce/audio_input_permission_mac.mm)
         set_target_properties(adi_ui_shell PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
@@ -125,6 +127,17 @@ if(ADI_WITH_JUCE)
     # every target that compiles juce_audio_devices through the shell agrees on the backend.
     target_compile_definitions(adi_ui_shell PUBLIC JUCE_STANDALONE_APPLICATION=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0
                                                   JUCE_USE_WINDOWS_MIDI_SERVICES=0 JUCE_USE_WINRT_MIDI=0)
+    # SC-393: JUCE loads libjack at run time (including PipeWire's JACK interface).
+    # Only the headers are needed here. Keep ALSA available on minimal build hosts.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_path(ADI_JACK_INCLUDE_DIR jack/jack.h)
+        if(ADI_JACK_INCLUDE_DIR)
+            target_include_directories(adi_ui_shell SYSTEM PUBLIC "${ADI_JACK_INCLUDE_DIR}")
+            target_compile_definitions(adi_ui_shell PUBLIC JUCE_JACK=1 JUCE_JACK_CLIENT_NAME="ADI")
+        else()
+            message(STATUS "Audio: ALSA only. Install JACK development headers for PipeWire/JACK.")
+        endif()
+    endif()
     juce_add_console_app(adi_ui_shell_tests PRODUCT_NAME "adi_ui_shell_tests")
     # The Settings window's Audio page drives a device manager; the tests build it over an unopened one.
     target_sources(adi_ui_shell_tests PRIVATE tests/test_ui_shell.cpp src/juce/app_audio_page.cpp src/juce/app_midi_ports.cpp)
@@ -137,7 +150,9 @@ if(ADI_WITH_JUCE)
     endif()
     target_compile_definitions(adi_ui_shell_tests PRIVATE ADI_UI_REFERENCES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ui"
         ADI_CHAIN_COLOR_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/device-chain-color-1.42.sql"
+        ADI_CLIP_BEAT_ORIGIN_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/clip-beat-origin-1.30.sql"
         ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql"
+        ADI_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-controller-layouts-1.37.sql"
         ADI_RECORD_QUANTIZE_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-record-quantize-1.32.sql")
     # The suite's fixtures keep whole root windows on the stack. Windows gives a program 1 MB of stack
     # where Linux and macOS give 8 MB, and a Debug build's frames are large: on 27 November the root grew
@@ -148,7 +163,7 @@ if(ADI_WITH_JUCE)
         target_link_options(adi_ui_shell_tests PRIVATE /STACK:8388608)
     endif()
     # Apply our warning policy to our code, not JUCE's module translation units.
-    set_source_files_properties(src/juce/ui_shell.cpp src/juce/ui_arrangement.cpp src/juce/ui_browser.cpp src/juce/ui_controlbar.cpp src/juce/ui_devices.cpp src/juce/ui_floating.cpp src/juce/ui_look.cpp src/juce/ui_controls.cpp src/juce/ui_mixer.cpp src/juce/ui_mixview.cpp src/juce/ui_mix_channels.cpp src/juce/ui_mix_meter.cpp src/juce/ui_mix_analysers.cpp src/juce/ui_mix_focus.cpp src/juce/ui_settings.cpp src/juce/ui_stack.cpp src/juce/ui_analysis.cpp src/juce/ui_channel_config.cpp src/juce/ui_history.cpp src/juce/ui_clipview.cpp src/juce/ui_clip_controller.cpp src/juce/ui_export.cpp src/juce/ui_export_advanced.cpp src/juce/app_audio_page.cpp src/juce/app_midi_ports.cpp tests/test_ui_shell.cpp PROPERTIES
+    set_source_files_properties(src/juce/ui_shell.cpp src/juce/ui_arrangement.cpp src/juce/ui_browser.cpp src/juce/ui_browser_tags.cpp src/juce/ui_controlbar.cpp src/juce/ui_devices.cpp src/juce/ui_floating.cpp src/juce/ui_look.cpp src/juce/ui_controls.cpp src/juce/ui_mixer.cpp src/juce/ui_mixview.cpp src/juce/ui_mix_channels.cpp src/juce/ui_mix_meter.cpp src/juce/ui_mix_analysers.cpp src/juce/ui_mix_focus.cpp src/juce/ui_settings.cpp src/juce/ui_stack.cpp src/juce/ui_analysis.cpp src/juce/ui_channel_config.cpp src/juce/ui_history.cpp src/juce/ui_clipview.cpp src/juce/ui_clip_controller.cpp src/juce/ui_export.cpp src/juce/ui_export_advanced.cpp src/juce/app_audio_page.cpp src/juce/app_midi_ports.cpp tests/test_ui_shell.cpp PROPERTIES
         COMPILE_OPTIONS "$<TARGET_PROPERTY:adi_warnings,INTERFACE_COMPILE_OPTIONS>")
     add_test(NAME adi_ui_shell_tests COMMAND adi_ui_shell_tests)
     add_test(NAME adi_ui_appearance_settings_tests COMMAND adi_ui_shell_tests --appearance-settings-only)

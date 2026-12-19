@@ -136,7 +136,6 @@ SettingRow::SettingRow(SettingsPanel &panel, const settings::Setting &s)
             box->setWantsKeyboardFocus(true);
             box->setMouseClickGrabsKeyboardFocus(true);
             box->setNumDecimalPlacesToDisplay(s.type == Type::Int ? 0 : 2);
-            box->setColour(juce::Slider::textBoxTextColourId, look::text);
             auto *raw = box.get();
             auto send = [this, raw] {
                 if (setting.type == Type::Int)
@@ -225,6 +224,7 @@ void SettingRow::refresh() {
                 if (auto *shown = dynamic_cast<juce::Label *>(child))
                     shown->setText(chooser->getItemText(chooser->indexOfItemId(id)), juce::dontSendNotification);
     } else if (auto *box = dynamic_cast<juce::Slider *>(control.get())) {
+        box->setColour(juce::Slider::textBoxTextColourId, look::text);
         if (value.is_number())
             box->setValue(value.get<double>(), juce::dontSendNotification);
     } else if (auto *editor = dynamic_cast<juce::TextEditor *>(control.get())) {
@@ -598,9 +598,9 @@ void SettingsPanel::showPage(const std::string &name) {
                 if (shortcuts_ && name == "Shortcuts" && s->key == "shortcuts.overrides")
                     continue;
                 if (audio_ && name == "Audio" &&
-                    (s->key == "audio.driverType" || s->key == "audio.inputDevice" ||
-                     s->key == "audio.outputDevice" || s->key == "audio.sampleRate" ||
-                     s->key == "audio.bufferSize"))
+                    (s->key == "audio.driverType" || s->key == "audio.linuxBackend" ||
+                     s->key == "audio.inputDevice" || s->key == "audio.outputDevice" ||
+                     s->key == "audio.sampleRate" || s->key == "audio.bufferSize"))
                     continue;
                 rows_.push_back(std::make_unique<SettingRow>(*this, *s));
                 // A row the page's head holds stands among the head's own controls, not in the list.
@@ -806,6 +806,11 @@ bool SettingsPanel::change(const settings::Setting &s, const settings::Value &v)
     // The value is in force from here, written or not.
     if (onChange)
         onChange();
+    if (s.key == "lookfeel.theme" || s.key == "lookfeel.contrast") {
+        search.setTextToShowWhenEmpty("Find a setting", look::textFaint);
+        refreshValues();
+        repaint();
+    }
     if (!store.save(why)) {
         setHelp("Not saved: " + juce::String::fromUTF8(why.c_str()));
         return false;

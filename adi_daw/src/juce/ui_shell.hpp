@@ -234,7 +234,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         BounceToNewTrack,
         CompareSwitch,
         CompareCopy,
-        LastId = CompareCopy
+        TapTempo,
+        LastId = TapTempo
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -573,7 +574,7 @@ class AdiRootComponent final : public juce::Component,
     void enablementChanged() override;
     void mouseDown(const juce::MouseEvent &) override;
     // On the Info box (the director's Mac test of 4 December): a click starts its picture again
-    // (resetInfoAnalyser), a double-click opens the Mix View's Analysis tab.
+    // (resetInfoAnalyser), a double-click opens the independent Analysers window.
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
@@ -660,7 +661,7 @@ class AdiRootComponent final : public juce::Component,
     bool canUndo(bool redo) const {
         if (recordingHoldsHistory())
             return false;
-        const bool held = editsHeld && editsHeld();
+        const bool held = clipView.hasToolPreview() || (editsHeld && editsHeld());
         return redo ? submitter_.canRedo() && !held
                     : submitter_.canUndo() || held || (pluginEditorStateHeld && pluginEditorStateHeld());
     }
@@ -1029,6 +1030,7 @@ class AdiRootComponent final : public juce::Component,
     // Several ops as one undo step (a batch lands whole or not at all); a refusal goes to the
     // Status Bar.
     bool submitEdits(std::vector<OpRequest> ops);
+    bool commitNoteDiff(notes::PreparedDiff);
     // An engine edit prepared against the store (`clip_edit::prepareSplit`, `prepareDeleteRange`;
     // N17, #393) committed as one batch, with at most one op of the window's on its end: one undo
     // step. The engine's refusal goes to the Status Bar.
@@ -1462,6 +1464,7 @@ class AdiRootComponent final : public juce::Component,
     bool drawBeforeLatch_ = false, trimBeforeDrawLatch_ = false;
     bool automationBeforeLatch_ = false;
     TapTempo tap_;
+    std::optional<int> tapKey_;
     std::uint16_t tapsToPlay_ = 0;
     std::optional<std::int64_t> tapPlayAtMs_;
     std::int64_t tapStep_ = 0; // the undo step the tap run made
@@ -1481,6 +1484,8 @@ juce::StringArray launchArguments(const juce::String &commandLine);
 // WTS-01: a test launch (--smoke-output, --control-test): an instance of its own, never the running
 // copy's, which keeps its window out of the foreground and reports to stderr.
 bool isTestLaunch(const juce::String &commandLine);
+// SC-664: JUCE's native window backends. A headless peer may offer none.
+int windowRenderer(const juce::StringArray &engines, bool accelerated);
 // SC-100, ADR-0258 d7: with files.projectsFolder unset, projects live where the user can see them,
 // <documents>/ADI/Projects, beside the User Library (Windows). With no documents folder (an ADI_HOME
 // launch passes none), <config>/projects. Not made here.

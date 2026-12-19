@@ -377,6 +377,29 @@ MixAnalysers::MixAnalysers() {
 }
 MixAnalysers::~MixAnalysers() { compare_.reset(); table_.reset(); }
 
+void MixAnalysers::startFromInfo(const MixAnalysers &mix, const SharedSpectrumView &info,
+                                 const std::shared_ptr<SharedAnalysis> &broker) {
+    owner_ = broker;
+    followsSelection_ = mix.followsSelection_;
+    fixedTrack_ = mix.fixedTrack_;
+    refreshSourceControl();
+    setMainMeterSource(info.mainMeterSource());
+    detail.expandButton.setVisible(false);
+    detail.view.setClassicControls(info.classicControls());
+    detail.setPoint(info.point());
+    detail.view.setChannel(info.channel());
+    detail.channelBox.setSelectedId(static_cast<int>(info.channel()) + 1, juce::dontSendNotification);
+    detail.setPalette(info.palette(), info.paletteReversed());
+    detail.setSpectrumSlope(info.spectrumSlope());
+    detail.setSpectrumScale(info.spectrumScale());
+    detail.setHistoryMotion(info.historyMotion());
+    detail.spectrogramScaleBox.setSelectedId(static_cast<int>(info.spectrogramScale()) + 1, juce::dontSendNotification);
+    detail.view.setSpectrogramScale(info.spectrogramScale());
+    spectrumTraceBox.setSelectedId(traceId(info.filledSpectrumCurve()), juce::dontSendNotification);
+    lineSpectrum_ = info.mode() == Mode::Spectrum;
+    setMode(info.mode());
+}
+
 void MixAnalysers::setPage(Page page) {
     const auto index = static_cast<std::size_t>(page);
     if (index > static_cast<std::size_t>(Page::ColourWaveform)) return;
@@ -386,16 +409,17 @@ void MixAnalysers::setPage(Page page) {
     const bool showTable = all || page == Page::Analysis;
     const bool comparing = page == Page::Compare;
     sourceBox.setVisible(page != Page::Analysis && !comparing);
-    spectrumTraceBox.setVisible(page == Page::Spectrum);
+    spectrumTraceBox.setVisible(page == Page::Spectrum && !lineSpectrum_);
     for (auto &tile : tiles_) tile.setVisible(all);
     table_->setVisible(showTable);
     if (!showTable && !comparing) {
-        if (page == Page::Scope) detail.setMode(Mode::ClassicScope);
+        if (page == Page::Spectrum && lineSpectrum_) detail.setMode(Mode::Spectrum);
+        else if (page == Page::Scope) detail.setMode(Mode::ClassicScope);
         else if (page == Page::Average) detail.setMode(Mode::SpectrumAverage);
         else if (page == Page::ThirdOctaveBands) detail.setMode(Mode::ThirdOctaveBands);
         else if (page == Page::ColourWaveform) detail.setMode(Mode::ColourWaveform);
         else detail.setMode(modes[index - 1]);
-        if (page == Page::Spectrum) spectrumTraceBox.onChange();
+        if (spectrumTraceBox.isVisible()) spectrumTraceBox.onChange();
     }
     detail.setVisible(!showTable && !comparing);
     compare_->setVisible(comparing);
@@ -551,7 +575,7 @@ void MixAnalysers::suspend(bool value) {
 void MixAnalysers::resized() {
     auto area = getLocalBounds().reduced(look::border);
     auto header = area.removeFromTop(look::fieldHeight);
-    const bool showsTrace = page_ == Page::Spectrum;
+    const bool showsTrace = spectrumTraceBox.isVisible();
     pageBox.setBounds(header.removeFromLeft(std::min(look::mixPageWidth, header.getWidth() / (showsTrace ? 3 : 2))));
     header.removeFromLeft(look::gap);
     if (showsTrace) {

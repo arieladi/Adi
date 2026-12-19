@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/tuning_ops.hpp"
+#include "adi/controller_layout.hpp"
 #include "adi/audio/io_audit.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <cmath>
@@ -143,11 +144,39 @@ bool setScale(OpContext& context,const Payload& p,std::string& error) {
 bool inverseSetScale(OpContext& context,const Payload& p,Payload& inverse,std::string& error) {
     return guarded(error,[&]{const auto id=identity(p.at("id"));inverse={{"id",id},{"scale",readScale(context.db,id)}};});
 }
+bool setLayout(OpContext& context, const Payload& p, std::string& error) {
+    return guarded(error, [&] {
+        const auto id = identity(p.at("id"));
+        const auto key = text(p.at("layout"));
+        const auto layout = controllerLayout(key);
+        require(layout.has_value(), "unknown MIDI controller layout");
+        SQLite::Statement track(context.db, "SELECT 1 FROM tracks WHERE id=? AND kind IN ('midi','instrument')");
+        track.bind(1, id);
+        require(track.executeStep(), "a controller layout needs a MIDI track");
+        const bool clear = *layout == ControllerLayout::All;
+        SQLite::Statement write(context.db, clear ? "DELETE FROM track_controller_layouts WHERE track_id=?" :
+            "INSERT OR REPLACE INTO track_controller_layouts(track_id,layout) VALUES(?,?)");
+        write.bind(1, id);
+        if (!clear) write.bind(2, key);
+        write.exec();
+    });
+}
+bool inverseLayout(OpContext& context, const Payload& p, Payload& inverse, std::string& error) {
+    return guarded(error, [&] {
+        require(context.db.tableExists("track_controller_layouts"), "controller layouts require project format 1.37");
+        const auto id = identity(p.at("id"));
+        SQLite::Statement row(context.db, "SELECT layout FROM track_controller_layouts WHERE track_id=?");
+        row.bind(1, id);
+        inverse = {{"id", id}, {"layout", row.executeStep() ? row.getColumn(0).getString() : "all"}};
+    });
+}
+constexpr Field fLayout[]={{"id",FieldType::Int},{"layout",FieldType::Text}};
 constexpr Field fId[]={{"id",FieldType::Int}};
 constexpr Field fDefinition[]={{"id",FieldType::Int},{"definition",FieldType::Object}};
 constexpr Field fKey[]={{"id",FieldType::Int},{"pos",FieldType::Int},{"scale",FieldType::Object}};
 constexpr Field fScale[]={{"id",FieldType::Int},{"scale",FieldType::Object}};
 const OpDescriptor descriptors[]={
+    {"track.setControllerLayout","Choose the tuning layout for live MIDI input",Scope::Edit,EngineImpact::Snapshot,fLayout,false,false,setLayout,inverseLayout,""},
     {"tuning.create","Create an explicit tuning definition",Scope::Edit,EngineImpact::Snapshot,fDefinition,false,false,create,inverseCreate,"tuning.delete"},
     {"tuning.delete","Delete an unreferenced tuning",Scope::Edit,EngineImpact::Snapshot,fId,false,false,erase,inverseErase,"tuning.create"},
     {"tuning.replace","Replace a tuning without invalidating key memberships",Scope::Edit,EngineImpact::Snapshot,fDefinition,false,false,replace,inverseErase,""},

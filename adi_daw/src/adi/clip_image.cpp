@@ -13,9 +13,10 @@
 namespace adi::clip_edit {
 namespace {
 constexpr char pitchExtractions[]="clip_pitch_extractions";
-constexpr std::array<ChildTable,14> children={{
+constexpr std::array<ChildTable,17> children={{
     {"event_streams","id"},{"note_expression","id"},{"audio_clips","clip_id"},
-    {"automation_data","id"},{"automation_segment_ranges","id"},{"clip_properties","clip_id"},{"midi_clip_programs","clip_id"},{"clip_playback_details","clip_id"},{"clip_warp_fade_domains","clip_id"},
+    {"automation_data","id"},{"automation_segment_ranges","id"},{"clip_properties","clip_id"},{"midi_clip_programs","clip_id"},{"clip_playback_details","clip_id"},{"clip_warp_fade_domains","clip_id"},{"clip_ram","clip_id"},
+    {"clip_warp_settings","clip_id"},{"clip_beat_origins","clip_id"},
     {"clip_pitch_edits","clip_id"},{pitchExtractions,"clip_id"},{clip_volume::kTable,"clip_id"},
     {clip_fade_shapes::kTable,"clip_id"},{"extensions","id","scope_id"}
 }};
@@ -137,7 +138,7 @@ Payload captureImage(OpContext& context,std::int64_t id) {
                     result["children"][child.table]=Payload::array({*scale});
             continue;
         }
-        if(table==clip_volume::kTable || table==clip_fade_shapes::kTable || table=="midi_clip_programs") {
+        if(table=="clip_ram" || table==clip_volume::kTable || table==clip_fade_shapes::kTable || table=="clip_warp_settings" || table=="clip_beat_origins" || table=="midi_clip_programs") {
             if(present)
                 if(const auto shape=detail::captureRow(context.db,child.table,child.key,id))
                     result["children"][child.table]=Payload::array({*shape});
