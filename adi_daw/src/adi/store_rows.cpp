@@ -627,12 +627,19 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               m.pluginRefs.push_back(std::move(r));
           });
 
-    query(m, db, "device_chains", db.tableExists("rack_chain_mix")
-          ? "SELECT c.id, parent_device_id, track_id, ord, name, muted, soloed, key_zone, vel_zone, chain_zone, "
-            "       coalesce(m.volume_db,0), coalesce(m.pan,0) FROM device_chains c "
-            "LEFT JOIN rack_chain_mix m ON m.chain_id=c.id ORDER BY track_id, parent_device_id, ord, c.id"
-          : "SELECT id, parent_device_id, track_id, ord, name, muted, soloed, key_zone, vel_zone, chain_zone, 0, 0 "
-            "FROM device_chains ORDER BY track_id, parent_device_id, ord, id",
+    // Both staged tables are optional: the chain mix (1.43) and the chain
+    // colour (1.42). A missing one reads as no row.
+    const bool hasChainMix = db.tableExists("rack_chain_mix");
+    const bool hasChainColor = db.tableExists("device_chain_colors");
+    const std::string chainSql =
+        std::string("SELECT c.id, parent_device_id, track_id, ord, name, muted, soloed, key_zone, vel_zone, chain_zone, ") +
+        (hasChainMix ? "coalesce(m.volume_db,0), coalesce(m.pan,0), " : "0, 0, ") +
+        (hasChainColor ? "col.color " : "NULL ") +
+        "FROM device_chains c " +
+        (hasChainMix ? "LEFT JOIN rack_chain_mix m ON m.chain_id=c.id " : "") +
+        (hasChainColor ? "LEFT JOIN device_chain_colors col ON col.chain_id=c.id " : "") +
+        "ORDER BY track_id, parent_device_id, ord, c.id";
+    query(m, db, "device_chains", chainSql.c_str(),
           [&](const SQLite::Statement& st) {
               DeviceChain c;
               c.id = st.getColumn(0).getInt64();
@@ -660,6 +667,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               c.zones.selector = readZone(9, "chain_zone");
               c.volumeDb = st.getColumn(10).getDouble();
               c.pan = st.getColumn(11).getDouble();
+              c.color = optInt(st, 12);
               m.deviceChains.push_back(std::move(c));
           });
 

@@ -185,6 +185,8 @@ ClipDetailsRead readClipDetails(const Store& store,std::int64_t clipId,bool incl
         clip.fadeInCurve = query.getColumn(19).getInt64(); clip.fadeOutCurve = query.getColumn(20).getInt64();
         clip.aliasOf = integer(query, 21); clip.startMarkerTicks = clip.contentOffsetTicks;
         if (!query.getColumn(22).isNull()) {
+            if (query.getColumn(23).getInt() != 0 && db.tableExists("clip_modulation"))
+                clip.modulation = clip_mod::read(db, clipId)[clipId];
             if (query.getColumn(23).getInt() != 0 && db.tableExists("clip_beat_origins")) {
                 SQLite::Statement beat(db, "SELECT origin_ticks FROM clip_beat_origins WHERE clip_id=?");
                 beat.bind(1, clipId);

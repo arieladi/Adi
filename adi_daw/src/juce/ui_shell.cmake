@@ -81,7 +81,7 @@ if(ADI_WITH_JUCE)
             message(FATAL_ERROR "Step 7 JUCE build needs a short Windows build path (under 100 characters).")
         endif()
     endif()
-    add_library(adi_ui_shell STATIC src/juce/ui_shell.cpp src/juce/ui_arrangement.cpp src/juce/ui_browser.cpp src/juce/ui_browser_tags.cpp src/juce/ui_controlbar.cpp src/juce/ui_devices.cpp src/juce/ui_floating.cpp src/juce/ui_look.cpp src/juce/ui_controls.cpp src/juce/ui_mixer.cpp src/juce/ui_mixview.cpp src/juce/ui_mix_channels.cpp src/juce/ui_mix_meter.cpp src/juce/ui_mix_analysers.cpp src/juce/ui_mix_focus.cpp src/juce/ui_settings.cpp src/juce/ui_stack.cpp src/juce/ui_analysis.cpp src/juce/ui_channel_config.cpp src/juce/ui_history.cpp src/juce/ui_clipview.cpp src/juce/ui_clip_controller.cpp src/juce/ui_export.cpp src/juce/ui_export_advanced.cpp)
+    add_library(adi_ui_shell STATIC src/juce/ui_shell.cpp src/juce/ui_arrangement.cpp src/juce/ui_browser.cpp src/juce/ui_browser_tags.cpp src/juce/ui_grooves.cpp src/juce/ui_controlbar.cpp src/juce/ui_devices.cpp src/juce/ui_floating.cpp src/juce/ui_look.cpp src/juce/ui_controls.cpp src/juce/ui_mixer.cpp src/juce/ui_mixview.cpp src/juce/ui_mix_channels.cpp src/juce/ui_mix_meter.cpp src/juce/ui_mix_analysers.cpp src/juce/ui_mix_focus.cpp src/juce/ui_settings.cpp src/juce/ui_stack.cpp src/juce/ui_analysis.cpp src/juce/ui_channel_config.cpp src/juce/ui_history.cpp src/juce/ui_clipview.cpp src/juce/ui_clip_controller.cpp src/juce/ui_export.cpp src/juce/ui_export_advanced.cpp)
     target_sources(adi_ui_shell PRIVATE src/juce/ui_midi_tools.cpp)
     if(APPLE)
         target_sources(adi_ui_shell PRIVATE src/juce/audio_input_permission_mac.mm)
@@ -149,6 +149,7 @@ if(ADI_WITH_JUCE)
         target_link_libraries(adi_ui_shell_tests PRIVATE ole32 shell32)
     endif()
     target_compile_definitions(adi_ui_shell_tests PRIVATE ADI_UI_REFERENCES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ui"
+        ADI_CHAIN_COLOR_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/device-chain-color-1.42.sql"
         ADI_CLIP_BEAT_ORIGIN_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/clip-beat-origin-1.30.sql"
         ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql"
         ADI_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-controller-layouts-1.37.sql"
@@ -162,7 +163,7 @@ if(ADI_WITH_JUCE)
         target_link_options(adi_ui_shell_tests PRIVATE /STACK:8388608)
     endif()
     # Apply our warning policy to our code, not JUCE's module translation units.
-    set_source_files_properties(src/juce/ui_shell.cpp src/juce/ui_arrangement.cpp src/juce/ui_browser.cpp src/juce/ui_browser_tags.cpp src/juce/ui_controlbar.cpp src/juce/ui_devices.cpp src/juce/ui_floating.cpp src/juce/ui_look.cpp src/juce/ui_controls.cpp src/juce/ui_mixer.cpp src/juce/ui_mixview.cpp src/juce/ui_mix_channels.cpp src/juce/ui_mix_meter.cpp src/juce/ui_mix_analysers.cpp src/juce/ui_mix_focus.cpp src/juce/ui_settings.cpp src/juce/ui_stack.cpp src/juce/ui_analysis.cpp src/juce/ui_channel_config.cpp src/juce/ui_history.cpp src/juce/ui_clipview.cpp src/juce/ui_clip_controller.cpp src/juce/ui_export.cpp src/juce/ui_export_advanced.cpp src/juce/app_audio_page.cpp src/juce/app_midi_ports.cpp tests/test_ui_shell.cpp PROPERTIES
+    set_source_files_properties(src/juce/ui_shell.cpp src/juce/ui_arrangement.cpp src/juce/ui_browser.cpp src/juce/ui_browser_tags.cpp src/juce/ui_grooves.cpp src/juce/ui_controlbar.cpp src/juce/ui_devices.cpp src/juce/ui_floating.cpp src/juce/ui_look.cpp src/juce/ui_controls.cpp src/juce/ui_mixer.cpp src/juce/ui_mixview.cpp src/juce/ui_mix_channels.cpp src/juce/ui_mix_meter.cpp src/juce/ui_mix_analysers.cpp src/juce/ui_mix_focus.cpp src/juce/ui_settings.cpp src/juce/ui_stack.cpp src/juce/ui_analysis.cpp src/juce/ui_channel_config.cpp src/juce/ui_history.cpp src/juce/ui_clipview.cpp src/juce/ui_clip_controller.cpp src/juce/ui_export.cpp src/juce/ui_export_advanced.cpp src/juce/app_audio_page.cpp src/juce/app_midi_ports.cpp tests/test_ui_shell.cpp PROPERTIES
         COMPILE_OPTIONS "$<TARGET_PROPERTY:adi_warnings,INTERFACE_COMPILE_OPTIONS>")
     add_test(NAME adi_ui_shell_tests COMMAND adi_ui_shell_tests)
     add_test(NAME adi_ui_appearance_settings_tests COMMAND adi_ui_shell_tests --appearance-settings-only)

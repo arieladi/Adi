@@ -25,6 +25,7 @@
 #include "ui_arrangement.hpp"
 #include "ui_history.hpp"
 #include "ui_browser.hpp"
+#include "ui_grooves.hpp"
 #include "ui_controlbar.hpp"
 #include "ui_look.hpp"
 #include "ui_place.hpp"
@@ -46,6 +47,7 @@
 #include <span>
 #include <type_traits>
 #include <variant>
+namespace adi::library { struct Item; }
 namespace adi::automation {
 struct NativeSpliceKnot;
 }
@@ -235,6 +237,10 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         CompareSwitch,
         CompareCopy,
         TapTempo,
+        ToggleGroovePool,
+        ExtractGroove,
+        SaveDefaultSet,
+        SaveTemplate,
         SpeakCommands,
         SpeakLimits,
         SpeakSeconds,
@@ -597,8 +603,15 @@ class AdiRootComponent final : public juce::Component,
     // letter, selected; the returns shown again if they were hidden. With `group`, Insert Return Track
     // in Group (ADR-0247 d2): inside it, after what it holds, lettered with its initial ("DA").
     bool insertTrack(bool midi, std::optional<std::int64_t> after = std::nullopt);
+    std::function<void(std::int64_t)> saveTrackDefault;
+    std::function<SubmitResult(std::vector<OpRequest>)> submitNewTrack;
     bool insertReturnTrack(std::int64_t group = 0);
     void attachTrackRendering(ProjectDocument &document) noexcept { trackRenderDocument_ = &document; }
+    struct RackMenu {
+        std::vector<rows::DeviceChain> chains;
+        bool colors = false;
+    };
+    RackMenu rackMenu(std::int64_t device) const;
     void addTrackRenderItems(juce::PopupMenu &, std::int64_t track);
     void mark(unsigned bits) noexcept { dirty_.mark(bits); }
     const SnapshotReader &reader() const noexcept { return *reader_; }
@@ -898,6 +911,7 @@ class AdiRootComponent final : public juce::Component,
     TransportBar transport;
     StatusBar status;
     BrowserPanel browser{*this};
+    GroovePoolView grooves{*this};
     std::function<void(std::filesystem::path)> selectSamplePreview;
     std::function<void(std::filesystem::path, double fraction)> playSamplePreview;
     std::function<void()> stopSamplePreview;
@@ -1083,6 +1097,7 @@ class AdiRootComponent final : public juce::Component,
     double editRate() const noexcept;
     // The store an engine edit is prepared against, and the settings its policy is captured from.
     Store &editStore() noexcept { return submitter_.store(); }
+    bool placeLibraryItem(const library::Item &, std::int64_t track, std::int64_t tick);
     bool writeControllerPoint(const controllers::Address &, const controllers::Point &,
                               const std::optional<std::int64_t> &expectedHead);
     bool deleteControllerPoints(const controllers::Lane &, std::span<const std::uint64_t>);
@@ -1495,6 +1510,11 @@ juce::File defaultProjectsFolder(const settings::AppSettings &settings, const ju
 juce::File projectsFolder(const settings::AppSettings &settings);
 // Live's New Live Set (manual 5.4.1): a new project is untitled and asks nothing; Save As names and
 // places it. Reserve an exclusive Untitled, Untitled(2), ... directory for launch or New.
+struct StartupSong {
+    std::filesystem::path source;
+    bool create = true;
+};
+StartupSong startupSong(const settings::AppSettings &, const juce::File &lastProject);
 juce::File nextUntitledProject(const settings::AppSettings &settings);
 // SC-173: what the user reads when a launch cannot make its new Untitled song in `folder` (the projects
 // folder): what is wrong, in plain words, and what can be done instead. `detail` is the store's own

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "adi/clip_modulation.hpp"
 
 #include "adi/blob.hpp"
 #include "adi/clip_warp_settings.hpp"
@@ -62,6 +63,7 @@ struct ClipDetails {
     double gainDb = 0.0;
     std::optional<double> transposeSemis;
     bool pitchEnabled = false;
+    std::optional<clip_mod::Lanes> modulation;
     std::optional<ClipWarpSettings> warpSettings;
     std::int64_t contentOffsetTicks = 0, loopStartTicks = 0;
     std::optional<std::int64_t> loopLengthTicks;

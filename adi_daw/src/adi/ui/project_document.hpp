@@ -132,7 +132,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Live's Save a Copy (manual 5.4.1): the project as it stands into a new `.adi`, the open one
     // left as it is (`Store::saveCopy`, #380, N30). An existing file is refused.
     bool saveCopy(const std::filesystem::path &, bool keepUndoHistory = false);
-    enum class SaveKind { as, copy, firstSave };
+    enum class SaveKind { as, copy, firstSave, projectTemplate };
+    static bool savesCopy(SaveKind kind) { return kind == SaveKind::copy || kind == SaveKind::projectTemplate; }
     struct SaveProgress {
         enum class Phase { waitingForRecording, copying, relocating, finishing, succeeded, cancelled, failed };
         Phase phase;
@@ -390,7 +391,13 @@ class ProjectDocument final : public engine::BlockProcessor {
                     const RecordingDefaults *defaults = nullptr, bool exclusiveArm = false);
     bool saveDevicePreset(const DevicePanelData &, const std::filesystem::path &library,
                           const std::string &name, std::filesystem::path &saved);
+    bool saveChainPreset(const DevicePanelData &rack, std::int64_t chain, const std::filesystem::path &library,
+                         const std::string &name, std::filesystem::path &saved);
     bool saveDefaultDevicePreset(const DevicePanelData &, const std::filesystem::path &library);
+    bool saveSampleDropDefault(const DevicePanelData &, bool drumRack);
+    bool saveTrackDefault(std::int64_t track);
+    SubmitResult submitNewTrack(std::vector<OpRequest> requests);
+    std::function<std::optional<rows::PluginRef>(const preset::Identity &, bool midi)> resolvePresetPlugin;
     // The current User Library, read when a new device is loaded. An empty path has no defaults.
     std::function<std::filesystem::path()> devicePresetLibrary;
     // The audio device's dropout count (its driver's own under- and overruns only), read on this thread
@@ -533,10 +540,14 @@ class ProjectDocument final : public engine::BlockProcessor {
     void pollTrackRender();
     void stopTrackRender();
     bool refuseDuringExport();
-    enum class PresetLoad { Insert, InPlace, Default };
+    std::vector<std::filesystem::path> defaultRoots() const;
+    enum class PresetLoad { Insert, InPlace, Default, Chain };
     std::optional<preset::Preset> captureDevicePreset(const DevicePanelData &, bool asDefault = false);
+    preset::Preset captureRackPreset(std::int64_t rack, std::optional<std::int64_t> chain);
+    void appendDevicePreset(PreparedBuiltinInsert &, preset::Preset &, bool inPlace, OpTransactionInputs &);
     bool finishInsert(PreparedBuiltinInsert, const preset::Identity &);
-    std::int64_t finishDevicePreset(PreparedBuiltinInsert, preset::Preset, PresetLoad = PresetLoad::Insert);
+    std::int64_t finishDevicePreset(PreparedBuiltinInsert, preset::Preset, PresetLoad = PresetLoad::Insert,
+                                    std::vector<std::pair<std::int64_t, preset::Preset>> children = {});
     void publishDeviceEdit(std::optional<std::int64_t> newTrack);
     std::optional<HotSwapTargetInfo> hotSwapTargetAfterCapture(const DevicePanelData &);
     std::vector<DeviceMoveSource> deviceRange(std::span<const DevicePanelData>, bool mutation);

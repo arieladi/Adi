@@ -6,6 +6,7 @@
 #include "adi/mix/limiter/ReductionMailbox.h"
 #include "adi/mix_functions.hpp"
 #include "adi/ui/parameter_feed.hpp"
+#include "adi/store_rows.hpp"
 #include "ui_arrangement.hpp"
 #include "ui_controls.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -512,6 +513,8 @@ class DeviceChainStrip final : public juce::Component,
     void itemDragExit(const SourceDetails &) override;
     void itemDropped(const SourceDetails &) override;
     bool isMovingDevice(const SourceDetails &) const;
+    void saveSampleDrop(const SourceDetails &, bool drumRack);
+    std::function<void(const DevicePanelData &, bool)> saveSampleDropDefault;
     bool moveDroppedDevice(const SourceDetails &, std::int64_t track, std::optional<std::int64_t> before = {});
     bool isInterestedInFileDrag(const juce::StringArray &) override;
     void fileDragEnter(const juce::StringArray &, int, int) override;
@@ -542,6 +545,7 @@ class DeviceChainStrip final : public juce::Component,
     std::function<bool(const std::string &, Payload)> submit;
     // The application names and saves a preset for this exact loaded device.
     std::function<void(const DevicePanelData &)> savePreset;
+    std::function<void(const DevicePanelData &, const rows::DeviceChain &)> saveChainPreset;
     std::function<void(const DevicePanelData &)> saveDefaultPreset;
     std::function<bool(const DevicePanelData &, DeviceCompare)> compareDevice;
     // A slot is present when the Browser should offer samples for this device slot.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_clipview.hpp"
+#include "adi/groove.hpp"
 #include "ui_midi_tools.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/warp_commands.hpp"
@@ -4422,7 +4423,7 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
     int pendingTenths_ = 0;
 };
 
-ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sample(*this), envelopes(*this) {
+ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sample(*this), envelopes(*this), audioEnvelopes(*this) {
     setTitle("Clip View");
     setMouseClickGrabsKeyboardFocus(false);
     setOpaque(true);
@@ -4430,9 +4431,23 @@ ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sampl
     addChildComponent(notes);
     addChildComponent(sample);
     addChildComponent(envelopes);
+    addChildComponent(audioEnvelopes);
+    addChildComponent(grooveSwap_);
+    addChildComponent(grooveCommit_);
+    grooveSwap_.setTooltip("Hot-Swap Groove");
+    grooveSwap_.onClick = [this] { root.grooves.swap(0,clip_); };
+    grooveCommit_.setTooltip("Commit Groove");
+    grooveCommit_.onClick = [this] { root.grooves.commit(clip_); };
+    addChildComponent(grooveChooser_);
+    grooveChooser_.setTitle("Clip Groove");
+    grooveChooser_.setTooltip("Choose a groove from the Groove Pool.");
+    grooveChooser_.onChange = [this] {
+        const auto index = static_cast<std::size_t>(grooveChooser_.getSelectedItemIndex());
+        if (index < grooveIds_.size() && !pickGroove(clip_, grooveIds_[index])) refreshGrooveChooser();
+    };
     addChildComponent(envelopesTab_);
     envelopesTab_.setTitle("Clip Envelopes");
-    envelopesTab_.setTooltip("Switch between the Note Editor and its MIDI controller envelopes.");
+    envelopesTab_.setTooltip("Switch between the clip and its envelopes.");
     envelopesTab_.onClick = [this] { showEnvelopes(!envelopesShown()); };
     for (std::size_t i = 1; i < valueFields_.size(); ++i) {
         const auto field = static_cast<Field>(i);
@@ -5063,7 +5078,7 @@ void ClipViewPanel::visibilityChanged() {
     }
 }
 void ClipViewPanel::showEnvelopes(bool show) {
-    if ((show && !midi()) || envelopesShown_ == show)
+    if ((show && !midi() && !audioLanes()) || envelopesShown_ == show)
         return;
     envelopesShown_ = show;
     if (show)
@@ -5072,7 +5087,10 @@ void ClipViewPanel::showEnvelopes(bool show) {
         envelopes.cancelGesture();
     resized();
     repaint();
-    if (show)
+    if (audio()) {
+        if (show) focusIfShowing(audioEnvelopes);
+        else focusIfShowing(sample);
+    } else if (show)
         focusIfShowing(envelopes);
     else
         focusIfShowing(notes);
@@ -5089,17 +5107,34 @@ void ClipViewPanel::resized() {
     sample.setBounds(editorArea());
     const auto header = headerArea();
     const int width = std::clamp(header.getWidth() - 8, 0, 86);
-    const int left = std::max(header.getX() + 4,
+    const int left = audioLanes() ? sampleToolsRight() + 4 : std::max(header.getX() + 4,
         std::min(coloursBox().getRight() + 8, gridBox().getX() - width - 4));
     envelopesTab_.setBounds(left, header.getY() + 1, width, std::max(0, header.getHeight() - 2));
-    envelopesTab_.setVisible(midi());
+    envelopesTab_.setVisible(midi() || (audioLanes() && left + width + 84 <= header.getRight()));
     envelopesTab_.setToggleState(envelopesShown(), juce::dontSendNotification);
+    const int grooveLeft = envelopesTab_.isVisible() ? envelopesTab_.getRight() + 4 : sampleToolsRight() + 4;
+    const int room = (midi() ? gridBox().getX() : header.getRight() - 84) - grooveLeft - 4;
+    const bool grooveVisible = !grooveIds_.empty() && room >= 60;
+    const int grooveTools = room >= 168 ? 104 : 0;
+    const int toolHeight = std::max(0,header.getHeight()-2);
+    grooveSwap_.setBounds(grooveLeft,header.getY()+1,42,toolHeight);
+    grooveCommit_.setBounds(grooveLeft+44,header.getY()+1,58,toolHeight);
+    grooveSwap_.setVisible(grooveVisible && grooveTools>0);
+    grooveCommit_.setVisible(grooveVisible && grooveTools>0);
+    grooveCommit_.setEnabled(grooveChooser_.getSelectedId()>1);
+    grooveChooser_.setBounds(grooveLeft+grooveTools,header.getY()+1,std::clamp(room-grooveTools,0,124),toolHeight);
+    grooveChooser_.setVisible(grooveVisible);
     notes.setVisible(midi() && !envelopesShown());
     envelopes.setBounds(editorArea());
-    envelopes.setVisible(envelopesShown());
+    envelopes.setVisible(midi() && envelopesShown());
+    audioEnvelopes.setBounds(editorArea());
+    audioEnvelopes.setVisible(audioLanes() && envelopesShown());
+    if (audioEnvelopes.isVisible()) audioEnvelopes.sync();
+    sample.setVisible(audio() && !envelopesShown());
     layoutValueFields();
 }
 void ClipViewPanel::read(const SnapshotReader &reader) {
+    grooveIds_.clear();
     if (midiTools_) midiTools_->cancel();
     details_.reset();
     node_ = nullptr;
@@ -5156,6 +5191,7 @@ void ClipViewPanel::read(const SnapshotReader &reader) {
                     }
         others_.push_back(std::move(layer));
     }
+    refreshGrooveChooser();
 }
 bool ClipViewPanel::activate(std::int64_t clip) {
     if (!finishTool()) return false;
@@ -5247,10 +5283,80 @@ void ClipViewPanel::filesDropped(const juce::StringArray &files, int, int) {
                                                     source.sampleRate, std::move(source.media))))
         reread();
 }
+void ClipViewPanel::refreshGrooveChooser() {
+    grooveIds_.clear();
+    grooveChooser_.clear(juce::dontSendNotification);
+    if (!details_ || details_->aliasOf || !(midi() || (node_ && node_->audio && node_->audio->warpEnabled))) return;
+    try {
+        const auto pool = groove::read(root.editStore().db());
+        if (!pool.available) return;
+        grooveIds_.push_back(0);
+        grooveChooser_.addItem("None", 1);
+        int selection = 1;
+        for (const auto& [key, pattern] : pool.patterns) {
+            grooveIds_.push_back(key);
+            const int item = static_cast<int>(grooveIds_.size());
+            grooveChooser_.addItem(juce::String::fromUTF8(pattern.name.c_str()), item);
+            if (pool.assignments.contains(clip_) && pool.assignments.at(clip_) == key) selection = item;
+        }
+        grooveChooser_.setSelectedId(selection, juce::dontSendNotification);
+    } catch (const std::exception& ex) { root.say(ex.what()); }
+}
+bool ClipViewPanel::pickGroove(std::int64_t target, std::int64_t key) {
+    try {
+        const auto pool = groove::read(root.editStore().db());
+        if (!pool.available) return false;
+        std::vector<OpRequest> edits;
+        if (key < 0) {
+            const auto& swings = groove::swings();
+            if (!swings.contains(key)) return false;
+            const auto& chosen = swings.at(key);
+            const auto existing = std::ranges::find_if(pool.patterns, [&](const auto& pair) {
+                const auto& p = pair.second;
+                return p.name == chosen.name && p.length == chosen.length && p.notes.size() == 2 &&
+                       p.notes.front().start_ticks == 0 && p.notes.back().start_ticks == chosen.notes.back().start_ticks;
+            });
+            if (existing == pool.patterns.end()) {
+                key = pool.nextId();
+                auto& op = edits.emplace_back();
+                op.opType = "groove.set";
+                op.label = target ? "Set Clip Groove" : "Add Groove";
+                op.payload = groove::edit(key, chosen);
+            } else key = existing->first;
+        } else if (key && !pool.patterns.contains(key)) return false;
+        if (target) {
+            const auto source = engine::readClipDetails(root.editStore(), target);
+            if (!source.clip || source.clip->aliasOf) return false;
+            if (source.clip->kind == "audio") {
+                const auto* track = root.reader().findTrack(source.clip->trackId);
+                if (!track || !std::ranges::any_of(track->clips, [target](const auto& node) {
+                    return node->id == target && node->audio && node->audio->warpEnabled;
+                })) {
+                    root.say("Turn on Warp to apply a groove to this audio clip.");
+                    return false;
+                }
+            }
+            auto& op = edits.emplace_back();
+            op.opType = "clip.setGroove";
+            op.label = "Set Clip Groove";
+            op.payload = {{"id",target},{"groove",key}};
+        }
+        if (!root.submitEdits(std::move(edits))) return false;
+        if (!root.grooves.swapping()) root.browser.refreshGrooves();
+        reread();
+        resized();
+        return true;
+    } catch (const std::exception& ex) { root.say(ex.what()); return false; }
+}
 bool ClipViewPanel::isInterestedInDragSource(const SourceDetails &details) {
+    if (BrowserPanel::droppedGroove(details.description)) return !grooveIds_.empty();
     return isInterestedInFileDrag(BrowserPanel::droppedFiles(details.description));
 }
 void ClipViewPanel::itemDropped(const SourceDetails &details) {
+    if (const auto key = BrowserPanel::droppedGroove(details.description)) {
+        if (clip_) pickGroove(clip_, key);
+        return;
+    }
     filesDropped(BrowserPanel::droppedFiles(details.description), details.localPosition.x, details.localPosition.y);
 }
 void ClipViewPanel::frame(const SnapshotReader &reader) {
@@ -5296,7 +5402,7 @@ void ClipViewPanel::frame(const SnapshotReader &reader) {
         generation_ = generation;
         read_ = true;
         read(reader);
-        sample.setVisible(audio());
+        if (audio() && !audioLanes()) envelopesShown_ = false;
         notes.prune();
         resized();
         if (other) {
@@ -5311,7 +5417,7 @@ void ClipViewPanel::frame(const SnapshotReader &reader) {
     }
     if (midi())
         notes.frame();
-    if (envelopesShown()) {
+    if (midi() && envelopesShown()) {
         std::shared_ptr<const engine::ClipNode> selectedNode;
         if (details_) {
             if (const auto* track = reader.findTrack(details_->trackId)) {
@@ -6187,12 +6293,16 @@ juce::Rectangle<int> ClipViewPanel::sampleEditBox() const noexcept {
         return {};
     auto area = headerArea().withTrimmedRight(84);
     const auto edit = area.removeFromRight(36).reduced(0, 2);
-    return edit.getX() >= sampleToolsRight() + 4 ? edit : juce::Rectangle<int>{};
+    const int right = grooveChooser_.isVisible() ? grooveChooser_.getRight() :
+        audioLanes() && envelopesTab_.isVisible() ? envelopesTab_.getRight() : sampleToolsRight();
+    return edit.getX() >= right + 4 ? edit : juce::Rectangle<int>{};
 }
 juce::Rectangle<int> ClipViewPanel::sampleMetadataArea() const noexcept {
     const auto header = headerArea();
     const int trimRight = sampleEditBox().isEmpty() ? 84 : 124;
-    return header.withTrimmedLeft(sampleToolsRight() + 4 - header.getX()).withTrimmedRight(trimRight);
+    const int right = grooveChooser_.isVisible() ? grooveChooser_.getRight() :
+        audioLanes() && envelopesTab_.isVisible() ? envelopesTab_.getRight() : sampleToolsRight();
+    return header.withTrimmedLeft(right + 4 - header.getX()).withTrimmedRight(trimRight);
 }
 void ClipViewPanel::editSample() {
     if (!node_ || !node_->audio)
@@ -6569,6 +6679,7 @@ bool ClipViewPanel::commitForAll(const std::function<TrackEdit(const engine::Cli
 juce::PopupMenu ClipViewPanel::titleMenu() const {
     juce::PopupMenu menu, colours;
     menu.addItem(1, "Rename");
+    if (root.grooves.available) menu.addItem(AppCommands::ExtractGroove,"Extract Groove");
     for (int i = 0; i < kTitleColours; ++i) {
         juce::PopupMenu::Item item("Color " + juce::String(i + 1));
         item.itemID = 100 + i;
@@ -6590,6 +6701,7 @@ juce::PopupMenu ClipViewPanel::titleMenu() const {
     return menu;
 }
 bool ClipViewPanel::chooseTitleItem(int item) {
+    if (item == AppCommands::ExtractGroove) return root.grooves.extract(clip_);
     if (!details_)
         return false;
     if (item == 1) {
@@ -6876,7 +6988,7 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
                                  });
         return;
     }
-    if (envelopesShown() && headerArea().contains(at))
+    if (midi() && envelopesShown() && headerArea().contains(at))
         return;
     if (coloursBox().contains(at)) {
         juce::Component::SafePointer<ClipViewPanel> safe(this);
@@ -7165,6 +7277,7 @@ std::vector<juce::Rectangle<int>> ClipViewPanel::textAreas() const {
             out.push_back(r + notes.getPosition());
     if (envelopesTab_.isVisible())
         out.push_back(envelopesTab_.getBounds().reduced(2, 0));
+    if (grooveChooser_.isVisible()) out.push_back(grooveChooser_.getBounds().reduced(2, 0));
     if (sample.isVisible())
         out.push_back(juce::Rectangle<int>(0, 0, sample.getWidth(), SampleEditor::kRulerHeight) + sample.getPosition());
     return out;

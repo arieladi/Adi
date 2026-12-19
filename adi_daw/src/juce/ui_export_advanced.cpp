@@ -627,8 +627,9 @@ void ExportAdvanced::edit(int card) {
         cardPeak.setText(juce::String(f.normalization.truePeakCeilingDb, 1) + " dBTP", false);
         cardShownPeak_ = cardPeak.getText();
         cardPeak.applyFontToAllText(look::font(look::fontLabel));
-        cardDither.setEnabled(f.bitDepth != 32);
-        cardPeak.setEnabled(f.normalize && f.normalization.mode == render::NormalizeMode::Loudness);
+        setExportEncodingChoices(cardDepth, cardRate, cardDither, cardLoudness, f.container == "MP3",
+                                 f.container == "FLAC", f.bitDepth, batch_->projectRate, true);
+        cardPeak.setEnabled(f.container != "MP3" && f.normalize && f.normalization.mode == render::NormalizeMode::Loudness);
     } else
         fillFormats();
     resized();
@@ -660,8 +661,9 @@ void ExportAdvanced::readCard() {
     const auto typed = cardPeak.getText().trim();
     if (cardPeak.getText() != cardShownPeak_)
         f.normalization.truePeakCeilingDb = typed.containsAnyOf("0123456789") ? typed.getDoubleValue() : kNoCeiling;
-    cardDither.setEnabled(f.bitDepth != 32);
-    cardPeak.setEnabled(f.normalize && f.normalization.mode == render::NormalizeMode::Loudness);
+    setExportEncodingChoices(cardDepth, cardRate, cardDither, cardLoudness, f.container == "MP3",
+                                 f.container == "FLAC", f.bitDepth, batch_->projectRate, true);
+    cardPeak.setEnabled(f.container != "MP3" && f.normalize && f.normalization.mode == render::NormalizeMode::Loudness);
 }
 void ExportAdvanced::changed() {
     if (onChange)

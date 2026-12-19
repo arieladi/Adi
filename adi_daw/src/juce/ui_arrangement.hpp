@@ -29,6 +29,7 @@ class ArrangementView;
 struct LiveMidiTake;
 inline constexpr float kPlaybackProblemMarkSize = 9.f;
 void paintPlaybackProblemMark(juce::Graphics &, juce::Rectangle<float>);
+void addPalette(juce::PopupMenu &, std::int64_t current, std::function<void(int)> pick);
 // The Overview (Live 12 manual 6.1, ADR-0129): the whole arrangement in miniature,
 // an outline around the part on screen. Drag sideways to scroll, vertically to zoom;
 // a double-click zooms out to the whole arrangement.

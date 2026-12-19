@@ -16,6 +16,7 @@ namespace adi::engine {
 class LaunchPagedAudio;
 class LaunchWarpSource;
 class WarpArrangementClock;
+class ClipModulation;
 
 struct LaunchWarpPosition {
     std::int64_t frame = 0;
@@ -33,6 +34,7 @@ struct LaunchWarpMedia {
     float gain = 1;
     std::int64_t endTick = 0;
     clip_volume::Envelope volumeEnvelope{};
+    std::shared_ptr<const ClipModulation> modulation{};
 };
 
 /// Prepared audio in the driver's sample rate. Its zero frame is associated

@@ -177,6 +177,14 @@ void AppCommands::saveRecentProjects() {
         paths.add(recentProjects_.getFile(i).getFullPathName());
     (void)recentProjectsFile_.replaceWithText(juce::JSON::toString(juce::var(std::move(paths))));
 }
+StartupSong startupSong(const settings::AppSettings &settings, const juce::File &lastProject) {
+    const auto mode = settings.get("files.openOnStart");
+    if (mode == "lastProject" && lastProject.existsAsFile())
+        return {media::pathFromUtf8(lastProject.getFullPathName().toStdString()), false};
+    if (mode == "template")
+        return {media::pathFromUtf8(settings.get("files.startTemplate").get<std::string>()), true};
+    return {};
+}
 void AppCommands::rememberProject(const juce::File &file) {
     if (recentProjects_.getFile(0) == file)
         return;
@@ -513,6 +521,10 @@ const StableEntry *stableEntry(int id) noexcept {
         {"edit.compare-switch", "Edit"},
         {"edit.compare-copy", "Edit"},
         {"transport.tap-tempo", "Transport"},
+        {"view.groove-pool", "View"},
+        {"edit.extract-groove", "Edit"},
+        {"file.save-default-set", "File"},
+        {"file.save-template", "File"},
         {"options.speak-menu-commands", "Options"},
         {"options.speak-slider-limits", "Options"},
         {"options.speak-time-in-seconds", "Options"},
@@ -840,6 +852,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
                                   "Performance Impact", "Freeze Track", "Bounce to New Track",
                                   "Compare: Switch Device State", "Compare: Copy Device State", "Tap Tempo",
+                                  "Groove Pool", "Extract Groove",
+                                  "Save Live Set As Default Set...", "Save Live Set As Template...",
                                   "Speak Menu Commands", "Speak Minimum and Maximum Slider Values",
                                   "Speak Time in Seconds"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
@@ -885,6 +899,14 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.setActive(track && active_->canRenderTrack(action, *track));
         break;
     }
+    case ToggleGroovePool:
+        info.addDefaultKeypress('6', cmd | alt);
+        info.setActive(active_ && active_->grooves.available);
+        info.setTicked(active_ && active_->grooves.isVisible());
+        break;
+    case ExtractGroove:
+        info.setActive(active_ && active_->grooves.available && active_->arrangement.geometry.selection.clip != 0);
+        break;
     case BounceToNewTrack:
         info.addDefaultKeypress('b', cmd);
         info.setActive(active_ && active_->renderSelection(true).has_value());
@@ -2089,6 +2111,11 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     browser.syncPreviewToggle();
     undoHistory.setLookAndFeel(&look::liveLook());
     auto& store = submitter_.store();
+    if (store.db().tableExists("groove_pool")) {
+        browser.enableGrooves();
+        grooves.enable();
+        addChildComponent(grooves);
+    }
     const auto opening = store.openingHistory();
     undoHistory.openingHead = opening ? opening->seq : OpJournal(store).headSeq();
     if (!opening && !store.readOnly())
@@ -2275,8 +2302,19 @@ bool AdiRootComponent::loadDeviceWithStatus(std::string factoryName, const std::
     say(std::move(message));
     return true;
 }
+AdiRootComponent::RackMenu AdiRootComponent::rackMenu(std::int64_t device) const {
+    RackMenu menu;
+    if (!trackRenderDocument_) return menu;
+    for (const auto &row : trackRenderDocument_->session().model().deviceChains)
+        if (row.parentDeviceId == device) menu.chains.push_back(row);
+    if (!menu.chains.empty()) {
+        auto &store = trackRenderDocument_->store();
+        menu.colors = !store.readOnly() && store.db().tableExists("device_chain_colors");
+    }
+    return menu;
+}
 bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
-    const auto *info = findBuiltin(uid);
+    const auto *info = findBrowserDevice(uid);
     const std::string name = info != nullptr ? std::string(info->name) : std::string("the device");
     if (!loadBuiltin)
         return fail("Devices load in the application.");
@@ -2457,6 +2495,7 @@ void AdiRootComponent::vblankFrame() noexcept {
     vblankFrame_ = false;
 }
 void AdiRootComponent::frame() noexcept {
+    browser.pollLibraryTransfer();
     browser.syncPreviewToggle();
     status.expireZoom();
     // Root owns exactly one reader for the presented frame; descendants borrow it.
@@ -2593,6 +2632,7 @@ void AdiRootComponent::frame() noexcept {
     {
         const auto shown = clipView.clip();
         clipView.frame(reader());
+        grooves.frame();
         if (shown != clipView.clip() || (lastDrain_ & DirtySet::Content) != 0)
             status.repaint();
     }
@@ -2890,7 +2930,12 @@ void AdiRootComponent::resized() {
     mixer.setVisible(!mixerArea_.isEmpty());
     mixer.setBounds(mixerArea_);
     browser.setVisible(!browserArea_.isEmpty());
-    browser.setBounds(browserArea_);
+    auto browserBounds = browserArea_;
+    const bool poolShown = grooves.open && !browserBounds.isEmpty();
+    grooves.setVisible(poolShown);
+    if (poolShown)
+        grooves.setBounds(browserBounds.removeFromBottom(std::min(186,browserBounds.getHeight()/2)));
+    browser.setBounds(browserBounds);
     const int browserEdge = browserLeft ? browserArea_.getRight() : browserArea_.getX();
     browserResizer.setBounds(browserEdge - gap / 2, top, gap, body);
     browserResizer.setVisible(!browserArea_.isEmpty());
@@ -4983,7 +5028,7 @@ bool AdiRootComponent::insertTrack(bool midi, std::optional<std::int64_t> after)
     // Its own colour in the same step (ADR-0211 d2): the others keep theirs.
     colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     edit.ops.front().selBefore = session_.advisory();
-    const auto result = submitter_.submit(std::move(edit.ops));
+    const auto result = submitNewTrack ? submitNewTrack(std::move(edit.ops)) : submitter_.submit(std::move(edit.ops));
     if (!result)
         return fail(result.error);
     arrangement.followPaused = true;
@@ -7824,6 +7869,8 @@ bool AdiRootComponent::focusView(int id) {
         else if (clipView.midi())
             focusIfShowing(clipView.envelopesShown() ? static_cast<juce::Component &>(clipView.envelopes)
                                                      : static_cast<juce::Component &>(clipView.notes));
+        else if (clipView.envelopesShown())
+            focusIfShowing(clipView.audioEnvelopes);
         else
             focusIfShowing(clipView.sample);
         return true;
@@ -8011,6 +8058,7 @@ bool AdiRootComponent::command(int id) {
         return applicationCommand && applicationCommand(id);
     if ((id >= AppCommands::NewProject && id <= AppCommands::Settings) || id == AppCommands::Quit ||
         (id >= AppCommands::SaveCopy && id <= AppCommands::CollectAndExport) || id == AppCommands::About ||
+        id == AppCommands::SaveDefaultSet || id == AppCommands::SaveTemplate ||
         id == AppCommands::AudioEngine || id == AppCommands::ManageProjectFiles || id == AppCommands::OpenBackup)
         return applicationCommand && applicationCommand(id);
     if ((id >= AppCommands::TimeZoomIn && id <= AppCommands::GoStart) ||
@@ -8224,6 +8272,16 @@ bool AdiRootComponent::command(int id) {
         }
         break;
     }
+    case AppCommands::ExtractGroove:
+        return grooves.extract(arrangement.geometry.selection.clip);
+    case AppCommands::ToggleGroovePool:
+        if (!grooves.available) return false;
+        if (browserArea_.isEmpty()) {
+            if (!toggle(Panel::Browser)) return false;
+            grooves.open = true;
+        } else grooves.open = !grooves.open;
+        resized();
+        break;
     case AppCommands::ToggleBrowser:
     case AppCommands::ToggleMixer:
         if (!toggle(id == AppCommands::ToggleBrowser ? Panel::Browser : Panel::Mixer))
@@ -8725,10 +8783,10 @@ const std::vector<MenuEntries> &menuBar() {
     static const std::vector<MenuEntries> bar{
 #if JUCE_MAC
         {"File", {C::NewProject, C::OpenProject, C::OpenBackup, kOpenRecentMenu, 0, C::TakeSnapshot, C::SaveAs, C::SaveCopy, C::CollectAllAndSave,
-                  C::CollectAndExport, C::ManageProjectFiles, 0, C::ExportAudio, C::ExportMidiClip}},
+                  C::CollectAndExport, C::ManageProjectFiles, C::SaveDefaultSet, C::SaveTemplate, 0, C::ExportAudio, C::ExportMidiClip}},
 #else
         {"File", {C::NewProject, C::OpenProject, C::OpenBackup, kOpenRecentMenu, 0, C::TakeSnapshot, C::SaveAs, C::SaveCopy, C::CollectAllAndSave,
-                  C::CollectAndExport, C::ManageProjectFiles, 0, C::ExportAudio, C::ExportMidiClip, 0, C::Quit}},
+                  C::CollectAndExport, C::ManageProjectFiles, C::SaveDefaultSet, C::SaveTemplate, 0, C::ExportAudio, C::ExportMidiClip, 0, C::Quit}},
 #endif
         // Live's Cut, Copy, Paste and Duplicate, then Delete (§18.2, 41.5); the four act on devices.
         // Loop Selection and Select Loop (manual 6.6, §42.8) after Select All; their place in Live 12's
@@ -8752,7 +8810,7 @@ const std::vector<MenuEntries> &menuBar() {
         // The show and hide toggles in §42.1's order, ADI's Channel EQ after the Mixer. Automation Mode
         // (manual 25.2) after them; its place in Live 12's menu is to be read on Live (PROVISIONAL).
         {"View",
-         {C::FullScreen, 0, C::ToggleBrowser, C::ToggleOverview, kTrackControlsMenu, kMixerControlsMenu,
+         {C::FullScreen, 0, C::ToggleBrowser, C::ToggleGroovePool, C::ToggleOverview, kTrackControlsMenu, kMixerControlsMenu,
           C::ToggleMixerView, C::ShowChannelEq, C::ToggleMixView, C::DetachMixView, C::ToggleReferenceTrack,
           C::PlayReference, C::ToggleClipView, C::ExpandClipView, C::ToggleDeviceView, C::SwitchDetailView, C::TogglePluginWindows,
           C::ToggleInfoView, C::UndoHistory, 0, C::AutomationMode, 0, C::ZoomIn, C::ZoomOut, 0,
@@ -8778,8 +8836,7 @@ const std::vector<MenuEntries> &menuBar() {
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
           C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, kAccessibilityMenu, 0, C::Settings}},
 #endif
-        // The views ADI has, in Live's order (§41.4.1): Session View, the Groove Pool and the
-        // Learn View come with those views; the Mixer with its keyboard.
+        // Focus commands follow the views in manual §41.4.1.
         {"Navigate",
          {C::FocusControlBar, C::FocusArrangement, C::FocusClipView, C::FocusDeviceView, C::FocusBrowser, C::FocusClipPanels, 0,
           C::NextNeighbor, C::PreviousNeighbor, 0, C::TabMovesFocus,

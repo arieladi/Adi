@@ -6,6 +6,7 @@
 #include "adi/digest.hpp"
 #include "adi/blob.hpp"
 #include "adi/builtin_catalog.hpp"
+#include "adi/rack_presets.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/engine/clip_details.hpp"
@@ -2055,6 +2056,21 @@ void dropSampleInstrument(const std::filesystem::path &dir) {
               mediaCount() == beforeMedia && OpJournal(document->store()).headSeq() == head,
           "SC-283: a late state refusal rolls back instrument replacement and media import");
     db.exec("DROP TRIGGER reject_sample_state");
+    const auto library = dir / "drop-library";
+    document->devicePresetLibrary = [library] { return library; };
+    const auto visible = document->parameterFeed().current();
+    const auto emptyInstrument = std::find_if(visible->begin(), visible->end(),
+                                              [&](const auto &row) { return row.id == original; });
+    check(emptyInstrument != visible->end() && document->saveSampleDropDefault(*emptyInstrument, true) &&
+              preset::readSampleDrop(library, true).has_value() && !preset::readSampleDrop(library, false),
+          "SC-281: save the empty instrument for pads without changing Device View");
+    const auto folder = library / "Defaults" / "Dropping Samples" / "On Device View";
+    std::filesystem::create_directories(folder);
+    preset::Preset drop;
+    drop.name = drop.deviceName = "OneShot";
+    drop.device = {"internal", "org.adidaw.builtin.oneshot", {}};
+    drop.parameters["18"] = .625;
+    std::filesystem::copy_file(preset::write(library, drop), folder / "OneShot.adipreset");
     const bool loaded = document->loadSampleInstrument(midiTrack, file, 7);
     const auto instrument = deviceOnTrack();
     const auto hasSample = [&] {
@@ -2067,6 +2083,9 @@ void dropSampleInstrument(const std::filesystem::path &dir) {
           "SC-283: dropping one sample creates a filled OneShot on the MIDI track");
     if (!loaded)
         return;
+    const auto *dropped = document->session().instanceFor(instrument);
+    check(dropped && dropped->getParam("18").normalized == .625 && hasSample(),
+          "SC-281: a Device View drop uses the saved instrument settings and the newly dropped sound");
     check(play() > .05f, "SC-283: the MIDI clip's note plays the dropped sample through the live document");
     const auto step = document->ops().nextUndo();
     check(step && step->label == "Load Sample Instrument" && document->ops().undo().ok && document->synchronise() &&
@@ -2074,6 +2093,9 @@ void dropSampleInstrument(const std::filesystem::path &dir) {
           "SC-283: one Undo restores the previous instrument and removes the sample import");
     check(document->ops().redo().ok && document->synchronise() && deviceOnTrack() == instrument && hasSample() && play() > .05f,
           "SC-283: Redo restores the same loaded instrument and its sound");
+    const auto *restored = document->session().instanceFor(instrument);
+    check(restored && restored->getParam("18").normalized == .625,
+          "SC-281: one Redo restores the sample and the settings from the drop");
     const auto playsOnce = [&] {
         auto *instance = document->session().instanceFor(instrument);
         return instance && instance->getParam("1").normalized == .5 && instance->getParam("5").normalized == 0. &&
@@ -2413,6 +2435,74 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
         doc.tick(1);
         return ok;
     };
+
+    // SC-09: change only the opaque chunk, without opening an editor or notifying the host.
+    enum class Edit { Duplicate, Paste, Remove, DeleteTrack };
+    const auto unannouncedDeviceEdits = [&](const char *name, Edit edit) {
+        auto doc = start(name);
+        if (!doc) return;
+        const auto id = fixtureId(*doc);
+        const auto change = [&](std::uint8_t value) {
+            auto *plugin = live(*doc, id);
+            if (plugin) plugin->patch = value;
+            return plugin != nullptr;
+        };
+        const auto select = [&](auto action) {
+            const auto panel = doc->parameterFeed().current();
+            const auto selected = std::find_if(panel->begin(), panel->end(), [id](const auto &p) { return p.id == id; });
+            return selected != panel->end() && action(std::span{&*selected, 1});
+        };
+        const auto hasCopy = [&](int expected) {
+            const auto panel = doc->parameterFeed().current();
+            return std::count_if(panel->begin(), panel->end(), [&](const auto &item) {
+                return item.track == track && item.name == ref.name && item.id != id &&
+                       patch(*doc, item.id) == expected;
+            }) == 1;
+        };
+        std::vector<DeviceCopy> clipboard;
+        const auto copy = [&](auto selection) { return doc->copyDevices(selection, clipboard); };
+        // A retired instance can outlive its row. Check the actual deletion
+        // and the persisted chunk too, so retaining a live object cannot pass.
+        const auto storedPatch = [&] {
+            SQLite::Statement q(doc->store().db(),
+                "SELECT b.data FROM devices d LEFT JOIN plugin_state p ON p.device_id=d.id AND p.stream_role='chunk' "
+                "LEFT JOIN state_blobs b ON b.hash_blake3=p.state_hash WHERE d.id=?");
+            q.bind(1, id);
+            if (!q.executeStep()) return -1;
+            const auto data = q.getColumn(0);
+            return data.getBytes() > 0 ? static_cast<int>(*static_cast<const std::uint8_t *>(data.getBlob())) : -2;
+        };
+        if (edit == Edit::Duplicate) {
+            check(change(11) && select(copy) && doc->pasteDevices(clipboard, track, {}) &&
+                      patch(*doc, id) == 11 && hasCopy(11),
+                  "SC-09: Duplicate takes the live chunk even without an editor or change event");
+            check(undo(*doc) && patch(*doc, id) == 11 && !hasCopy(11),
+                  "SC-09: undoing Duplicate leaves the original playing its live patch");
+        } else if (edit == Edit::Paste) {
+            check(change(22) && select(copy) && change(33) && doc->pasteDevices(clipboard, track, {}) &&
+                      patch(*doc, id) == 33 && hasCopy(22),
+                  "SC-09: Paste uses the Copy-time chunk and keeps later changes on the source");
+            check(undo(*doc) && patch(*doc, id) == 33 && !hasCopy(22),
+                  "SC-09: undoing Paste preserves the later patch on the source");
+        } else if (edit == Edit::Remove) {
+            check(change(44) && select([&](auto selection) { return doc->removeDevices(selection); }) &&
+                      storedPatch() == -1, "SC-09: removing the selected device removes its row");
+            check(undo(*doc) && patch(*doc, id) == 44 && storedPatch() == 44,
+                  "SC-09: Undo after device deletion restores the unannounced patch");
+        } else {
+            OpRequest removeTrack;
+            removeTrack.opType = "track.delete";
+            removeTrack.payload = {{"id", track}};
+            check(change(55) && doc->requirePluginState() && doc->ops().submit(removeTrack).ok &&
+                      doc->synchronise() && storedPatch() == -1, "SC-09: deleting the track removes its device row");
+            check(undo(*doc) && patch(*doc, id) == 55 && storedPatch() == 55,
+                  "SC-09: Undo after track deletion restores the unannounced patch");
+        }
+    };
+    unannouncedDeviceEdits("silent-duplicate.adi", Edit::Duplicate);
+    unannouncedDeviceEdits("silent-paste.adi", Edit::Paste);
+    unannouncedDeviceEdits("silent-device-delete.adi", Edit::Remove);
+    unannouncedDeviceEdits("silent-track-delete.adi", Edit::DeleteTrack);
 
     if (auto doc = start("unchanged.adi")) {
         const auto id = fixtureId(*doc);
@@ -3323,6 +3413,262 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
                                            "AND key='parameter_version'").getInt() == (legacy ? 0 : 1),
               "SC-607: templates reuse the reference order and marker for later Utilities");
     }
+}
+
+void chainUtilityChannels(const std::filesystem::path &dir) {
+    constexpr auto uid = "org.adidaw.builtin.utility";
+    if (const auto *info = findBuiltin(uid); !info || !info->available) return;
+    const auto file = dir / "rack-utility.adi";
+    const auto library = dir / "Utility Chains";
+    std::string error;
+    auto source = ui::ProjectDocument::open(file, true, device::withBuiltinDevices(), error);
+    if (!source) { check(false, "SC-308: open a rack with Utility"); return; }
+    source->store().db().exec(
+        "INSERT INTO device_chains(id,track_id) VALUES(70,4);"
+        "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(80,70,'FX',1,'audio_effect');"
+        "INSERT INTO device_chains(id,parent_device_id,name) VALUES(71,80,'Modes');"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype,version) VALUES"
+        "(90,'internal','org.adidaw.builtin.utility','Utility','effect','2');"
+        "INSERT INTO devices(id,chain_id,plugin_ref_id,ord,name) VALUES"
+        "(81,71,90,0,'Left'),(82,71,90,1,'Stereo'),(83,71,90,2,'Right'),(84,71,90,3,'Swap');"
+        "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES"
+        "(81,'3',0),(82,'3',1./3),(83,'3',2./3),(84,'3',1);");
+    source.reset();
+    source = ui::ProjectDocument::open(file, false, device::withBuiltinDevices(), error);
+    if (!source) { check(false, "SC-308: reopen Utility modes"); return; }
+    source->tick(0);
+    const auto panels = source->parameterFeed().current();
+    const auto rack = std::ranges::find(*panels, 80, &ui::DevicePanelData::id);
+    std::filesystem::path saved;
+    const bool wrote = rack!=panels->end() && source->saveChainPreset(*rack,71,library,"Modes",saved);
+    check(wrote, ("SC-308: save the four Utility modes. " + source->error()).c_str());
+    if (!wrote) return;
+    const auto values = preset::read(saved);
+    auto target = ui::ProjectDocument::open(dir / "utility-recall.adi", true, device::withBuiltinDevices(), error);
+    if (!target) { check(false, "SC-308: open the preset destination"); return; }
+    const auto loaded = target->loadDevicePreset(values, 4, {});
+    check(loaded!=0, ("SC-308: load Utility chain. " + target->error()).c_str());
+    if (!loaded) return;
+    SQLite::Statement modes(target->store().db(),
+        "SELECT p.normalized_value FROM devices d JOIN plugin_params p ON d.id=p.device_id "
+        "JOIN device_chains c ON c.id=d.chain_id WHERE c.parent_device_id=? AND p.param_id='3' ORDER BY d.ord,d.id");
+    modes.bind(1, loaded);
+    for (int mode = 0; mode < 4; ++mode)
+        check(modes.executeStep() && std::abs(modes.getColumn(0).getDouble()-static_cast<double>(mode)/3.) < 1.e-6,
+              ("SC-308: Utility v2 preserves Channel mode " + std::to_string(mode)).c_str());
+}
+
+void rackChainPresets(const std::filesystem::path &dir) {
+    using ui::ProjectDocument;
+    const auto path = dir / "rack-source.adi";
+    const auto library = dir / "Chain Library";
+    std::string error;
+    auto source = ProjectDocument::open(path, true, {}, error);
+    if (!source) { check(false, "SC-308: open the source project"); return; }
+    source->store().db().exec(
+        "INSERT INTO device_chains(id,track_id) VALUES(70,4);"
+        "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(80,70,'FX',1,'audio_effect');"
+        "INSERT INTO device_chains(id,parent_device_id,name,vel_zone,soloed) VALUES(71,80,'Return',X'0C701040',1);"
+        "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(81,71,'Parallel',1,'audio_effect');"
+        "INSERT INTO device_chains(id,parent_device_id,name) VALUES(72,81,'Inner');"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(90,'clap','test.chain','Gain','effect');"
+        "INSERT INTO devices(id,chain_id,plugin_ref_id,ord,name,enabled) VALUES"
+        "(82,72,90,0,'Inside',0),(83,71,90,1,'After',1);"
+        "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(82,'gain',0.625);"
+        "INSERT INTO device_panels(device_id) VALUES(82);"
+        "INSERT INTO device_panel_params(device_id,ord,param_id) VALUES(82,0,'gain');"
+        "INSERT INTO device_expression_routes(device_id,route) VALUES(82,'plain');");
+    source.reset();
+    source = ProjectDocument::open(path, false, {}, error);
+    if (!source) { check(false, "SC-308: reopen a nested rack"); return; }
+    source->tick(0);
+    const auto feed = source->parameterFeed().current();
+    const auto rack = std::ranges::find(*feed, 80, &ui::DevicePanelData::id);
+    std::filesystem::path saved;
+    const auto head = OpJournal(source->store()).headSeq();
+    // This build may leave all children dormant. Exercise a live child inside
+    // the nested rack and a dormant sibling in the very same capture.
+    SilentStateKnobs live;
+    live.patch = 93;
+    const auto snapshot = preset::captureChain(source->store(), source->session().model(), 80, 71,
+        [&](std::int64_t id, preset::Preset &child) {
+            if (id!=82) return false;
+            const auto patch = live.saveState("chunk");
+            child.state["chunk"] = {static_cast<std::byte>(patch.at(0))};
+            child.parameters["gain"] = .875;
+            return true;
+        });
+    const auto &inside = snapshot.chains.at(0).devices.at(0).preset.chains.at(0).devices.at(0).preset;
+    check(inside.state.contains("chunk") && inside.state.at("chunk")==std::vector{std::byte{93}} &&
+              inside.parameters.at("gain")==.875 && inside.panel && inside.panel->at(0)=="gain" &&
+              snapshot.chains.at(0).devices.at(1).preset.state.empty(),
+          "SC-308: a live child supplies its current patch and controls without changing its sibling or panel");
+    const bool wrote = rack != feed->end() && !source->saveChainPreset(*rack, 72, library, "Wrong", saved) &&
+                       source->saveChainPreset(*rack, 71, library, "Wet", saved);
+    check(wrote && preset::list(library).size() == 1 && OpJournal(source->store()).headSeq() == head,
+          "SC-308: only the rack's own chain can be saved, with no edit to the song");
+    if (!wrote) return;
+    source.reset();
+    auto target = ProjectDocument::open(dir / "rack-destination.adi", true, {}, error);
+    if (!target) { check(false, "SC-308: open the destination project"); return; }
+    auto &db = target->store().db();
+    const auto before = OpJournal(target->store()).headSeq();
+    const auto values = preset::read(saved);
+    check(!target->loadDevicePreset(values, 4, {}) && OpJournal(target->store()).headSeq() == before &&
+              db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
+          "SC-308: a missing nested plug-in refuses the whole load without creating an empty rack");
+    target->resolvePresetPlugin = [](const preset::Identity &identity, bool) -> std::optional<rows::PluginRef> {
+        if (identity.format != "clap" || identity.uid != "test.chain") return {};
+        rows::PluginRef ref;
+        ref.format = identity.format; ref.uid = identity.uid; ref.name = "Gain"; ref.subtype = "effect";
+        return ref;
+    };
+    const auto other = target->loadDevicePreset(values, 4, {});
+    const auto intact = [&] {
+        return db.execAndGet("SELECT count(*) FROM device_chains c JOIN devices r ON c.id=r.chain_id "
+            "JOIN device_chains inner_c ON inner_c.parent_device_id=r.id JOIN devices d ON d.chain_id=inner_c.id "
+            "JOIN plugin_params p ON p.device_id=d.id JOIN device_panel_params panel ON panel.device_id=d.id "
+            "JOIN device_expression_routes e ON e.device_id=d.id JOIN devices tail ON tail.chain_id=c.id "
+            "WHERE c.name='Return' AND c.soloed=1 AND c.vel_zone=X'0C701040' AND r.name='Parallel' AND r.is_rack=1 "
+            "AND d.name='Inside' AND d.enabled=0 AND p.normalized_value=0.625 AND panel.param_id='gain' "
+            "AND e.route='plain' AND tail.name='After' AND tail.ord>r.ord AND tail.plugin_ref_id=d.plugin_ref_id").getInt();
+    };
+    check(other && other != 80 && intact() == 1, "SC-308: another song recalls nested chains and their ordered devices");
+    if (!other) return;
+    check(target->ops().undo().ok && target->synchronise() && OpJournal(target->store()).headSeq() == before &&
+              db.execAndGet("SELECT count(*) FROM plugin_refs WHERE uid='test.chain'").getInt() == 0 &&
+              target->ops().redo().ok && target->synchronise() && intact() == 1,
+          "SC-308: the rack, chain, referenced devices and settings undo and redo in one step");
+    check(target->loadDevicePreset(values, 4, other) == other && intact() == 2 &&
+              target->ops().undo().ok && target->synchronise() && intact() == 1,
+          "SC-308: load into the selected matching rack as a second chain with fresh IDs");
+}
+
+void trackRackDefaults(const std::filesystem::path &dir) {
+    const auto library = dir / "rack-track-library";
+    const auto file = dir / "rack-track-source.adi";
+    std::string error;
+    auto source = ui::ProjectDocument::open(file, true, {}, error);
+    if (!source) { check(false, "SC-281: open a rack track"); return; }
+    source->store().db().exec(
+        "INSERT INTO device_chains(id,track_id) VALUES(70,4),(71,2);"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind,enabled) VALUES"
+        "(80,70,0,'Parallel',1,'audio_effect',0),(81,71,0,'Notes',1,'midi_effect',1),"
+        "(82,71,1,'Layered',1,'instrument',1);"
+        "INSERT INTO device_chains(id,parent_device_id,ord,name,muted,key_zone) VALUES"
+        "(72,80,1,'Wet',1,NULL),(73,80,0,'Dry',0,NULL),(74,82,0,'Keys',0,X'107F107F');"
+        "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES"
+        "(83,74,'Kit',1,'drum'),(84,72,'Inner',1,'audio_effect');"
+        "INSERT INTO device_chains(id,parent_device_id,name) VALUES(75,84,'Room');"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(90,'clap','test.fx','Gain','effect');"
+        "INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(85,75,90,'Room Gain'),(86,73,90,'Dry Gain');"
+        "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(85,'gain',0.625),(86,'gain',0.25);");
+    source.reset();
+    source = ui::ProjectDocument::open(file, false, {}, error);
+    if (!source) { check(false, "SC-281: reopen source racks"); return; }
+    source->devicePresetLibrary = [library] { return library; };
+    source->tick(0);
+    const bool audio = source->saveTrackDefault(4);
+    check(audio, ("SC-281: save all parallel chains in an audio track default. " + source->error()).c_str());
+    const bool midi = source->saveTrackDefault(2);
+    check(midi, ("SC-307: save MIDI Effect, Instrument and Drum racks. " + source->error()).c_str());
+    if (!audio || !midi) return;
+    source.reset();
+    auto target = ui::ProjectDocument::open(dir / "rack-track-target.adi", true, {}, error);
+    if (!target) { check(false, "SC-281: open a destination for rack tracks"); return; }
+    target->devicePresetLibrary = [library] { return library; };
+    auto &db = target->store().db();
+    const auto insert = [&](std::int64_t id, bool isMidi) {
+        auto edit = ui::insertTrack(target->view().current()->tracks, 4, isMidi, nullptr, id);
+        const auto result = target->submitNewTrack(std::move(edit.ops));
+        if (!result && id!=40) std::printf("SC-281: %s\n", result.error.c_str());
+        return result.ok && target->synchronise();
+    };
+    check(!insert(40,false) && !target->view().current()->findTrack(40) &&
+              db.execAndGet("SELECT count(*) FROM devices").getInt()==0,
+          "SC-281: a missing plug-in inside a rack refuses the complete track");
+    target->resolvePresetPlugin = [](const preset::Identity &key, bool) -> std::optional<rows::PluginRef> {
+        if (key.format!="clap" || key.uid!="test.fx") return {};
+        rows::PluginRef ref;
+        ref.format=key.format; ref.uid=key.uid; ref.name="Gain"; ref.subtype="effect";
+        return ref;
+    };
+    const auto intact = [&] {
+        return db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains c ON d.chain_id=c.id "
+                             "JOIN devices parent ON c.parent_device_id=parent.id JOIN plugin_params p ON p.device_id=d.id "
+                             "WHERE (parent.name='Parallel' AND parent.enabled=0 AND c.ord=0 AND c.name='Dry' AND p.normalized_value=0.25) "
+                             "OR (parent.name='Inner' AND c.name='Room' AND p.normalized_value=0.625)").getInt()==2 &&
+               db.execAndGet("SELECT count(*) FROM device_chains WHERE name='Wet' AND muted=1 AND ord=1").getInt()==1 &&
+               db.execAndGet("SELECT count(*) FROM plugin_refs WHERE uid='test.fx'").getInt()==1;
+    };
+    check(insert(41,false) && intact(), "SC-281: restore parallel order, mute, nested settings and a shared plug-in reference");
+    check(target->ops().undo().ok && target->synchronise() && !target->view().current()->findTrack(41) &&
+              db.execAndGet("SELECT count(*) FROM devices").getInt()==0 &&
+              target->ops().redo().ok && target->synchronise() && intact(),
+          "SC-281: one Undo and Redo includes the whole rack and its devices");
+    check(insert(42,true) &&
+              db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains c ON d.chain_id=c.id "
+                            "WHERE c.track_id=42 AND ((d.rack_kind='midi_effect' AND d.ord=0) "
+                            "OR (d.rack_kind='instrument' AND d.ord=1))").getInt()==2 &&
+              db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains c ON d.chain_id=c.id "
+                            "WHERE d.rack_kind='drum' AND c.name='Keys' AND c.key_zone=X'107F107F'").getInt()==1,
+          "SC-307: a new MIDI track restores the empty racks, nested kit and key zone");
+}
+
+void trackDefaults(const std::filesystem::path &dir) {
+    constexpr auto utility = "org.adidaw.builtin.utility";
+    if (const auto *info = findBuiltin(utility); !info || !info->available) return;
+    const auto library = dir / "track-library";
+    const auto folder = dir / "track-default-target";
+    std::filesystem::create_directories(folder);
+    std::string why;
+    auto source = ui::ProjectDocument::open(dir / "track-default-source.adi", true, device::withBuiltinDevices(), why);
+    auto target = ui::ProjectDocument::open(folder / "song.adi", true, device::withBuiltinDevices(), why);
+    if (!source || !target) { check(false, "SC-281: open track default projects"); return; }
+    source->devicePresetLibrary = target->devicePresetLibrary = [library] { return library; };
+    check(source->insertBuiltin(utility, 4, {}) && source->insertBuiltin(utility, 4, {}),
+          "SC-281: two devices sharing one identity on the source track");
+    const auto panels = source->parameterFeed().current();
+    if (panels->size() < 2) { check(false, "SC-281: both devices available"); return; }
+    const auto first = panels->front().id;
+    auto *runtime = source->session().instanceFor(first);
+    using engine::ParamEventKind;
+    check(runtime && source->parameterGesture(first, "11", ParamEventKind::Begin, runtime->getParam("11").normalized) &&
+              source->parameterGesture(first, "11", ParamEventKind::Value, .8125) &&
+              source->parameterGesture(first, "11", ParamEventKind::End, .8125),
+          "SC-281: change only the first device");
+    source->tick(0);
+    const auto before = OpJournal(source->store()).headSeq();
+    const bool saved = source->saveTrackDefault(4);
+    check(saved && OpJournal(source->store()).headSeq() == before,
+          ("SC-281: saving the track leaves the source untouched: " + source->error()).c_str());
+    if (!saved) return;
+    auto &db = target->store().db();
+    const auto insert = [&](std::int64_t id) {
+        auto edit = ui::insertTrack(target->view().current()->tracks, 4, false, nullptr, id);
+        const auto result = target->submitNewTrack(std::move(edit.ops));
+        if (!result && id != 42) std::printf("SC-281: %s\n", result.error.c_str());
+        return result.ok && target->synchronise();
+    };
+    const auto count = [&] { return db.execAndGet("SELECT count(*) FROM devices").getInt(); };
+    const auto hasSetting = [&] {
+        const auto id = db.execAndGet("SELECT coalesce(min(id),0) FROM devices").getInt64();
+        const auto *instance = target->session().instanceFor(id);
+        return instance && std::abs(instance->getParam("11").normalized - .8125) < 1e-7;
+    };
+    check(insert(40) && count() == 2 && hasSetting(), "SC-281: a new audio track gets the saved chain and settings");
+    check(target->ops().undo().ok && target->synchronise() && !target->view().current()->findTrack(40) && count() == 0,
+          "SC-281: one Undo removes the track and both devices");
+    preset::writeTrackDefault(folder, false, {});
+    check(target->ops().redo().ok && target->synchronise() && count() == 2 && hasSetting(),
+          "SC-281: Redo uses the captured chain even after defaults change");
+    check(insert(41) && count() == 2, "SC-281: an empty song default overrides the User Library");
+    preset::Preset unavailable;
+    unavailable.name = unavailable.deviceName = "Unavailable";
+    unavailable.device = {"clap", "org.adi.test.absent", {}};
+    preset::writeTrackDefault(folder, false, {{unavailable, true}});
+    check(!insert(42) && !target->view().current()->findTrack(42) && count() == 2,
+          "SC-281: a failed default leaves no partial track");
 }
 
 void deviceDefaultPresets(const std::filesystem::path &dir) {
@@ -9321,6 +9667,25 @@ void defaultProjectTemplate(const std::filesystem::path &dir) {
         return;
     const auto sourceUuid = uuid(source->store());
     const auto sourceOps = OpJournal(source->store()).count();
+    const auto userTemplate = templateFolder / "Writing.adi";
+    using Phase = ui::ProjectDocument::SaveProgress::Phase;
+    const bool started = source->startSave(userTemplate, ui::ProjectDocument::SaveKind::projectTemplate);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    auto saving = source->saveProgress();
+    while (saving && saving->phase != Phase::succeeded && saving->phase != Phase::failed &&
+           saving->phase != Phase::cancelled && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        source->advanceSave();
+        saving = source->saveProgress();
+    }
+    check(started && saving && saving->phase == Phase::succeeded && source->store().path() == templatePath &&
+              uuid(source->store()) == sourceUuid && OpJournal(source->store()).count() == sourceOps,
+          "SC-161: the save worker leaves the current song and Undo intact");
+    source->clearSave();
+    StoreError templateStatus{};
+    auto stored = Store::open(userTemplate, templateStatus, true);
+    check(stored && stored->db().execAndGet("SELECT value FROM adi_meta WHERE key='project_template'").getString() == "1" &&
+              resolvedSample(*stored), "SC-161: the published template is marked and its media resolves");
 
     auto doc = ui::ProjectDocument::open(untitled, true, {}, problem, nullptr, templatePath);
     check(doc != nullptr, "New opens an independent song from the configured template");
@@ -10425,6 +10790,15 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--rack-defaults-only") {
+        test::TempDirectory dir("ui_document", "rack-defaults");
+        chainUtilityChannels(dir.path());
+        rackChainPresets(dir.path());
+        trackDefaults(dir.path());
+        trackRackDefaults(dir.path());
+        std::printf("%d checks, %d failures (rack defaults)\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--outside-edits-only") {
         test::TempDirectory dir("ui_document", "outside-edits");
         outsideProjectEdits(dir.path() / "outside.adi");
@@ -11771,6 +12145,10 @@ int main(int argc, char **argv) {
     builtinDeviceControls(temp.path());
     builtinEqPairedGesture(temp.path());
     builtinEqNameOnReopen(temp.path());
+    trackDefaults(temp.path());
+    trackRackDefaults(temp.path());
+    rackChainPresets(temp.path());
+    chainUtilityChannels(temp.path());
     deviceDefaultPresets(temp.path());
     songFolderDevicePresets(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");
