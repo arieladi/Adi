@@ -5,6 +5,8 @@
 #include "adi/engine/session.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/ops.hpp"
+#include "adi/recording_commands.hpp"
+#include "adi/history.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -440,25 +442,128 @@ class PartialWaveSink final:public AudioRecordingSink {
     DiskFailure& state_;
     const bool fails_;
     bool wrote_=false;
+    const bool failClose_;
+    const std::uint32_t limit_;
 public:
     PartialWaveSink(const std::filesystem::path& file,std::uint32_t rate,std::uint16_t channels,
-                    audio::WavFormat format,DiskFailure& state,bool fails)
-        : writer_(file,rate,channels,format),state_(state),fails_(fails) {}
+                    audio::WavFormat format,DiskFailure& state,bool fails,bool failClose=true,
+                    std::uint32_t limit=std::numeric_limits<std::uint32_t>::max())
+        : writer_(file,rate,channels,format),state_(state),fails_(fails),failClose_(failClose),limit_(limit) {}
     void write(std::span<const float> values,std::uint32_t frames)override {
         if(wrote_ && fails_) {
             state_.failing.store(true,std::memory_order_release);
             throw std::runtime_error("injected disk failure after the first write");
         }
-        writer_.write(values.data(),frames);
+        writer_.write(values.data(),std::min(frames,limit_));
         if(!wrote_)state_.firstWrites.fetch_add(1,std::memory_order_release);
         wrote_=true;
     }
     void close()override {
         state_.closeAttempts.fetch_add(1,std::memory_order_relaxed);
-        if(fails_)throw std::runtime_error("injected failure flushing a damaged writer");
+        if(fails_ && failClose_)throw std::runtime_error("injected failure flushing a damaged writer");
         writer_.close();
     }
 };
+// SC-254: the callback can be several blocks ahead of the last complete write.
+void writerFailurePrefix() {
+    enum class Case { Linear, Loop, Short, Empty };
+    for(const auto mode:{Case::Linear,Case::Loop,Case::Short,Case::Empty}) {
+        test::TempDirectory directory{"audio_recording","writer_prefix"};
+        DiskFailure disk;
+        AudioInputRecorder recorder;
+        auto request=spec(directory.path());
+        const bool loop=mode==Case::Loop;
+        request.targets={{21,{0}}};
+        if(loop) {
+            request.targets.push_back({22,{1}});
+            request.loop=AudioRecordingLoop{100,106,8};
+            request.format=audio::WavFormat::Pcm24;
+        }
+        std::filesystem::path capture;
+        std::string error;
+        std::unique_ptr<Store> store;
+        if(mode==Case::Short) {
+            StoreError problem{};
+            store=Store::createEmpty(directory.path()/"song.adi",problem);
+            if(!store)throw std::runtime_error(toString(problem));
+            store->db().exec("INSERT INTO tracks(id,kind,name,record_armed) VALUES(21,'audio','One',1),(9,'master','Main',0)");
+            if(!recording::configureRecovery(*store,request,error))throw std::runtime_error(error);
+            request.recoveryProjectUuid.clear(); // custom sink, retain the real project identity
+        }
+        if(!recorder.start(request,error,[&](const auto& file,auto rate,auto channels,auto format) {
+            capture=file.parent_path();
+            const bool fails=!loop || file.filename()=="take-1.wav";
+            const auto limit=mode==Case::Empty?0u:mode==Case::Short?64u:128u;
+            return std::make_unique<PartialWaveSink>(file,rate,channels,format,disk,fails,loop,limit);
+        }))throw std::runtime_error(error);
+        Transport transport;
+        if(loop)transport.loop(100,106);
+        transport.locate(100);
+        transport.play();
+        const std::array<float,8> left{.25f,-.5f,0.f,.5f,-.125f,0.f,0.f,.125f};
+        const std::array<float,8> right{-.5f,0.f,.5f,-.125f,0.f,0.f,.125f,.25f};
+        std::array<float,128> block{};
+        block.fill(.25f);
+        const float* channels[]={store?block.data():left.data(),right.data()};
+        AudioIo io;
+        io.in=channels;
+        io.numIn=store?1:2;
+        io.frames=static_cast<int>(store?block.size():left.size());
+        input(recorder,transport,io);
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        while(disk.firstWrites.load(std::memory_order_acquire)!=request.targets.size()) {
+            if(std::chrono::steady_clock::now()>=deadline)throw std::runtime_error("first writes timed out");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        io.streamTimeSamples=io.frames;
+        input(recorder,transport,io);
+        auto result=finish(recorder,true);
+        check(result.failure==RecordingFailure::Io && result.error=="injected disk failure after the first write",
+              "SC-254: keep the original writer failure even if closing the damaged writer also fails");
+        if(mode==Case::Empty) {
+            check(!result.hasAttachableAudio() && std::filesystem::exists(capture/"take-0.wav"),
+                  "SC-254: an acknowledged block without physical PCM cannot authorize attachment");
+        } else if(store) {
+            check(result.hasAttachableAudio() && result.frames==64 && !result.preview &&
+                  audio::WavReader(result.tracks.front().file).frames()==64,
+                  "SC-254: a short file caps the prefix and cannot publish peaks for missing samples");
+            const auto stage=recording::stageTake(result,directory.path());
+            const std::array ids{recording::ClipIds{7,8,"One"}};
+            auto edit=recording::prepareStagedCommit(*store,stage,ids);
+            const bool committed=stage.ok && edit.ok && recording::publishStagedTake(edit) && recording::commit(*store,edit).ok;
+            check(committed && store->db().execAndGet("SELECT count(*) FROM audio_clips WHERE clip_id=7 AND media_id=8").getInt()==1,
+                  "SC-254: the shortened take reaches the song with its verified media");
+            check(committed && recording::cleanupStagedTake(edit).empty() && !std::filesystem::exists(capture) &&
+                  History(*store).undo().ok && store->db().execAndGet("SELECT count(*) FROM clips").getInt()==0,
+                  "SC-254: committing removes both private copies and one Undo removes the clip");
+            continue;
+        } else {
+            check(result.hasAttachableAudio() && result.frames==left.size() && result.startSample==100 &&
+                  result.preview && result.preview->peaks.frames==left.size() && result.tracks.size()==request.targets.size(),
+                  "SC-254: keep only complete common audio and its preview after a writer error");
+            for(const auto& track:result.tracks) {
+                audio::WavReader wave(track.file);
+                std::array<float,8> saved{};
+                check(wave.frames()==saved.size() && wave.read(saved.data(),8)==8 &&
+                      saved==(track.trackId==21?left:right),
+                      "SC-254: every attachable WAV ends at the same verified sample with the original PCM");
+            }
+            if(loop) {
+                const auto passes=result.passes();
+                check(passes.size()==2 && passes[0].frames==6 && passes[1].sourceStartFrame==6 &&
+                      passes[1].frames==2 && passes[1].timelineStartSample==100 && passes[1].timelineEndSample==102,
+                      "SC-254: trim loop passes to the common prefix, including the partial final pass");
+                check(audio::WavReader(capture/"take-0.wav").frames()==16,
+                      "SC-254: trimming a longer track leaves the original recording untouched");
+            } else {
+                check(recording::stageTake(result,directory.path()).ok,
+                      "SC-254: the normal song publisher accepts the verified linear prefix");
+            }
+        }
+        check(!result.discard() && !std::filesystem::exists(capture),
+              "SC-254: one discard removes the original and any private repairs");
+    }
+}
 void keepPrefixAfterPartialDiskFailure() {
     test::TempDirectory directory{"audio_recording","disk_error_keep"};
     DiskFailure disk;
@@ -1590,7 +1695,7 @@ int main() {
         actualQueueWraps();waveformPreviewUsesCapturedFrames();
         mixedTrackTapCapture(false);mixedTrackTapCapture(true);
         discontinuityAndWriterFailures();closeFailureAfterDiscontinuity();
-        keepPrefixAfterPartialDiskFailure();cancelAfterPartialDiskFailure();
+        writerFailurePrefix();keepPrefixAfterPartialDiskFailure();cancelAfterPartialDiskFailure();
 #if defined(_WIN32)
         cancelReportsCleanupDenial();
 #endif

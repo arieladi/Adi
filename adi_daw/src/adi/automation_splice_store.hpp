@@ -19,6 +19,9 @@ struct NativeSpliceKnot {
 /// The floor an `automation_lanes` row is played from (engine::automationFloor,
 /// SPEC §6.3.3): what an edit evaluates at a cut, so the cut plays as before.
 [[nodiscard]] double laneFloor(const Payload &lane);
+// SC-461. A same-track move reconnects the exposed line. At a boundary
+// inside the old span the moved point itself ends that line.
+enum class ClipMove { None, Vacate, Place, OverlapLeft, OverlapRight };
 /// Add a replacement to the caller's row plan using its read snapshot and
 /// shared ID allocator. Earlier staged replacements and new lanes are visible.
 /// Optional guards describe the stored snapshot. Discard the plan on failure.
@@ -26,7 +29,8 @@ void stageEnvelopeSplice(Store &, edit::RowEdits &, clip_edit::CopyIds &, const 
                          std::int64_t laneId, std::int64_t begin, std::int64_t end,
                          std::span<const NativeSpliceKnot> replacement, double sampleRate,
                          OpTransactionInputs *guards = nullptr,
-                         std::size_t pointBudget = kSplicePointBudget);
+                         std::size_t pointBudget = kSplicePointBudget,
+                         ClipMove move = ClipMove::None);
 struct PreparedEnvelopeSplice {
     bool ok = false;
     std::string error;

@@ -188,7 +188,7 @@ bool MidiInputCapture::nextSpan() noexcept {
     return true;
 }
 void MidiInputCapture::record(std::int64_t scheduledSample, std::int64_t inputSample, const Event& event,
-                              std::uint64_t port) noexcept {
+                              std::uint64_t port, const MidiAttack& attack) noexcept {
     if (!transport_ || scheduledSample < epochStart_) return;
     if (event.frame < 0 || event.frame < lastEventFrame_ || event.frame >= sliceFrames_) {
         finish(MidiCaptureState::Discontinuity);
@@ -203,7 +203,7 @@ void MidiInputCapture::record(std::int64_t scheduledSample, std::int64_t inputSa
     auto captured = event;
     captured.frame = static_cast<std::int32_t>(streamSample - span.streamSample);
     (void)append({MidiCapturePacket::Kind::Event, driverEpoch_, pass_, streamSample,
-                  span.timelineSample + captured.frame, inputSample, 0, captured, port});
+                  span.timelineSample + captured.frame, inputSample, 0, captured, port, attack});
 }
 void MidiInputCapture::seed(std::int64_t scheduledSample, std::span<const MidiHeldNote> notes) noexcept {
     if (!seed_ || scheduledSample < epochStart_) return;
@@ -211,7 +211,7 @@ void MidiInputCapture::seed(std::int64_t scheduledSample, std::span<const MidiHe
     for (const auto& note : notes) {
         auto on = note.on;
         on.frame = 0;
-        record(sliceStream_, sliceStream_, on, note.port);
+        record(sliceStream_, sliceStream_, on, note.port, note.attack);
     }
 }
 void MidiInputCapture::endSlice() noexcept {

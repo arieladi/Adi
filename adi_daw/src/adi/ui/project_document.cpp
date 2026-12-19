@@ -104,6 +104,7 @@ struct ProjectDocument::MidiRecording {
         std::optional<engine::Session::MidiRecordMonitor> monitor;
         engine::MidiInputFilter filter;
         RecordQuantizeGrids quantizeGrid;
+        ControllerLayout layout = ControllerLayout::All;
         struct Pass {
             std::vector<notes::NoteValues> notes;
             std::map<std::pair<std::uint64_t, ExpressionDim>, std::vector<ExpressionPoint>> expression;
@@ -276,13 +277,15 @@ struct ProjectDocument::MidiRecording {
                 auto &lane = track.capture.controllerPoints[{event.channel, static_cast<int>(address)}];
                 lane.push_back({lane.size() + 1, at - take.start, controlValue});
             } else if (event.type == engine::EventType::NoteOn) {
-                if (held != track.held.end())
+                const auto pitch = packet.attack[static_cast<std::size_t>(track.layout)];
+                if (held != track.held.end() || pitch.key < 0)
                     continue;
                 const auto index = track.capture.notes.size();
                 const auto velocity = static_cast<int>(std::lround(std::clamp(event.value, 0.0, 1.0) * 127.0));
                 track.held.emplace(event.noteId, Track::Held{index, monitored, track.completed.size()});
-                track.capture.notes.push_back({at - take.start, 1, index + 1, event.dim, std::max(1, velocity), 0, event.channel});
-                take.notes.push_back({at, capturedEnd, event.dim});
+                track.capture.notes.push_back({at - take.start, 1, index + 1, pitch.key, std::max(1, velocity), 0, event.channel});
+                track.capture.notes.back().cents = pitch.cents;
+                take.notes.push_back({at, capturedEnd, pitch.key});
             } else if (event.type == engine::EventType::NoteOff && held != track.held.end() && !monitored &&
                        packet.inputSample < firstStreamSample) {
                 dropNote(track, take, held);
@@ -585,6 +588,55 @@ WaveformCache::BuildSource peaksFrom(std::shared_ptr<WaveformSource> source) {
     };
 }
 } // namespace
+// SC-166. The journal is shared. Only this connection publishes to this observer.
+// A discontinuity before a local commit catches even a writer that slipped in
+// after the last frame. Actor names alone cannot distinguish two user windows.
+struct ProjectDocument::WindowHistory final : AppliedObserver {
+    AppliedSubscription subscription;
+    std::int64_t version = 0;
+    std::optional<std::int64_t> known, boundary;
+
+    void observeHead(std::optional<std::int64_t> head) {
+        if (head != known)
+            boundary = known = head;
+    }
+    void committed(std::shared_ptr<const AppliedBatch> batch) override {
+        observeHead(batch->beforeHead());
+        known = batch->afterHead();
+    }
+    void sourceInvalidated(const AppliedSource &, AppliedSourceInvalidation) override {}
+};
+
+void ProjectDocument::watchProjectWrites() {
+    auto &db = store_->db();
+    db.setBusyTimeout(25); // Bound contention on the window connection only.
+    auto history = std::make_shared<WindowHistory>();
+    history->version = db.execAndGet("PRAGMA main.data_version").getInt64();
+    history->known = History(*store_).head();
+    if (windowHistory_)
+        history->boundary = windowHistory_->boundary;
+    history->subscription = appliedSource(*store_).observe(history).subscription;
+    windowHistory_ = std::move(history);
+    ops_.limitWindowUndo([this](std::int64_t head) {
+        return windowHistory_->known == head && windowHistory_->boundary != head;
+    });
+}
+
+void ProjectDocument::pollProjectWrites() {
+    auto &db = store_->db();
+    if (!windowHistory_ || !sqlite3_get_autocommit(db.getHandle())) return;
+    try {
+        // SQLite increments this connection's value only for other connections.
+        const auto version = db.execAndGet("PRAGMA main.data_version").getInt64();
+        if (version == windowHistory_->version) return;
+        view_.refresh(*store_, session_.overriddenLanes());
+        windowHistory_->observeHead(History(*store_).head());
+        windowHistory_->version = version;
+    } catch (const std::exception &e) {
+        error_ = e.what(); // Keep the old version and retry after contention clears.
+    }
+}
+
 // SC-298. The song always contains the active settings. The other side lives only
 // in this document. Follow committed history receipts, including a multi-step move,
 // so a failed Undo or a cancelled preview can never change the selected bank.
@@ -1032,6 +1084,7 @@ void ProjectDocument::OpenJob::prepare() {
         fail(doc.error_);
         return;
     }
+    doc.watchProjectWrites();
     doc.view_.refresh(*doc.store_);
     // Legacy projects can keep their initial New project history floor.
     doc.ops_.protectRoot(kNewProjectLabel);
@@ -1262,6 +1315,7 @@ bool ProjectDocument::followSaveAs(const StoreFileResult &result, bool keptTake)
     // With the session's overridden lanes, so the marks stand and one refresh does (DF-W30 b).
     std::string refreshError;
     try {
+        watchProjectWrites();
         view_.refresh(*store_, session_.overriddenLanes());
         if (!synchronise()) refreshError = error_;
     } catch (const std::exception &error) {
@@ -2086,6 +2140,7 @@ void ProjectDocument::pollUntitledCleanup(bool synced) {
 }
 void ProjectDocument::tick(std::int64_t milliseconds) {
     if (exporting()) return;
+    pollProjectWrites();
     const bool synced = synchronise();
     session_.tick(milliseconds);
     followOverrides();
@@ -4805,6 +4860,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             auto &timing = midi->tracks[i];
             if (const auto *node = source.findTrack(track)) {
                 timing.filter = engine::midiInputFilter(node->inputRef);
+                timing.layout = node->controllerLayout.value_or(ControllerLayout::All);
                 timing.quantizeGrid = recordQuantizeGrids(node->recording);
             }
             timing.monitor = session_.midiRecordMonitor(track);
@@ -5075,7 +5131,10 @@ std::string recordingFailure(const engine::AudioRecordingResult &r) {
     case F::BlockSize: return "the audio device changed its block size while recording";
     case F::Discontinuity: return "the audio stream jumped while recording (a locate, a loop or a device change)";
     case F::Cancelled: return "the recording was cancelled";
-    case F::Io: return "the take could not be written to disk" + (r.error.empty() ? std::string() : " (" + r.error + ")");
+    case F::Io:
+        if (r.hasAttachableAudio())
+            return "writing to disk failed after " + recordedLength(r.frames, r.sampleRate);
+        return "the take could not be written to disk" + (r.error.empty() ? std::string() : " (" + r.error + ")");
     case F::NoFrames: return "nothing was recorded";
     case F::InvalidCapture: return "the capture was not valid" + (r.error.empty() ? std::string() : " (" + r.error + ")");
     case F::PassLimit: return "the loop recorded more passes than a take can hold";

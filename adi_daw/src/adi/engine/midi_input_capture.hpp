@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include "adi/controller_layout.hpp"
 #include "adi/engine/events.hpp"
 #include "adi/engine/process.hpp"
 #include "adi/engine/transport.hpp"
@@ -22,6 +23,14 @@ enum class MidiCaptureState : std::uint8_t {
     Idle, Waiting, Recording, Complete, InputReset, Discontinuity, Overflow, DeviceStopped
 };
 
+// One input packet can feed several armed tracks with different layouts.
+// Resolve all four pitches at attack, including for keys already down at punch-in.
+struct MidiAttackPitch {
+    int key = -1; // silent on this layout
+    float cents = 0;
+};
+using MidiAttack = std::array<MidiAttackPitch, kControllerLayouts.size()>;
+
 struct MidiCapturePacket {
     enum class Kind : std::uint8_t { Span, Event };
     Kind kind = Kind::Span;
@@ -33,11 +42,13 @@ struct MidiCapturePacket {
     std::int32_t frames = 0;         ///< Span's half-open length
     Event event;                    ///< typed input, frame relative to preceding Span
     std::uint64_t port = 0;         ///< stable identifier of the input endpoint
+    MidiAttack attack{};
 };
 /// A key held on the input, with the port it came from.
 struct MidiHeldNote {
     Event on;
     std::uint64_t port = 0;
+    MidiAttack attack{};
 };
 
 /// One recording at a time. The audio driver publishes packets, in order,
@@ -62,7 +73,8 @@ private:
     void deviceStopped() noexcept; ///< owner, with the driver already quiescent
     void beginSlice(const AudioIo&, const Transport&, std::uint64_t inputEpoch, RecordingPunch,
                     const RecordingPunchWindow&) noexcept;
-    void record(std::int64_t scheduledSample, std::int64_t inputSample, const Event&, std::uint64_t port) noexcept;
+    void record(std::int64_t scheduledSample, std::int64_t inputSample, const Event&, std::uint64_t port,
+                const MidiAttack& attack = {}) noexcept;
     // In the slice that starts the take, before its first event at or after `scheduledSample`: the keys
     // already held begin the take (Live 12 keeps a note held when recording starts).
     void seed(std::int64_t scheduledSample, std::span<const MidiHeldNote>) noexcept;

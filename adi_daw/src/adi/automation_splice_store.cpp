@@ -138,11 +138,42 @@ double laneFloor(const Payload &lane) {
 namespace {
 // What a staged edit plans besides a replacement of [begin,end): a simplification with its tolerance,
 // or one knot cut into the segment that holds `begin`.
+// The splice already evaluated both outside values and retained the
+// outgoing curve domains. Resolve its guards before assigning point IDs.
+void joinMoveEdges(std::vector<SplicedKnot> &knots, std::size_t incoming, ClipMove move) {
+    const auto first = std::find_if(knots.begin(), knots.end(), [](const auto &entry) {
+        return entry.pointOrigin.part == SplicePart::Guard;
+    });
+    // One leading guard, the complete replacement, and either an outgoing
+    // guard or the original point(s) at the end. Keep the far side of a step.
+    const auto last = first + static_cast<std::ptrdiff_t>(incoming);
+    auto outside = last + 1;
+    while (outside + 1 != knots.end() && outside[1].knot.point.time == outside->knot.point.time)
+        ++outside;
+    constexpr auto line = static_cast<std::uint8_t>(engine::CurveShape::Linear);
+    if (move == ClipMove::Vacate) {
+        first->knot.point.curve = line;
+        knots.erase(first + 1, outside);
+        return;
+    }
+    if (move == ClipMove::OverlapLeft) {
+        last->knot.point.curve = line;
+        knots.erase(last + 1, outside + 1);
+    } else if (last->knot.point.value == outside->knot.point.value) {
+        knots.erase(last, outside);
+    } else {
+        knots.erase(last + 1, outside);
+    }
+    if (move == ClipMove::OverlapRight || first->knot.point.value == first[1].knot.point.value)
+        knots.erase(first);
+}
+
 struct SpliceWork {
     std::optional<double> simplification;
     bool knot = false;
     // The native time the envelope ends at: no knot after it is kept (SC-552).
     std::optional<std::int64_t> endsAt;
+    ClipMove move = ClipMove::None;
 };
 } // namespace
 
@@ -249,6 +280,8 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
     require(splice.ok, splice.error.c_str());
     if (splice.knots.empty())
         return;
+    if (work.move != ClipMove::None)
+        joinMoveEdges(splice.knots, incoming.size(), work.move);
     if (work.endsAt) {
         // The moved tail has no following segment to guard. Keep both sides of an authored step.
         while (splice.knots.size() > 1 &&
@@ -331,8 +364,10 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
 void stageEnvelopeSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds &ids,
                          const edit::TimeMap &time, std::int64_t laneId, std::int64_t begin,
                          std::int64_t end, std::span<const NativeSpliceKnot> replacement,
-                         double rate, OpTransactionInputs *guards, std::size_t budget) {
-    stageSplice(store, edits, ids, time, laneId, begin, end, replacement, rate, guards, budget, {});
+                         double rate, OpTransactionInputs *guards, std::size_t budget, ClipMove move) {
+    SpliceWork work{};
+    work.move = move;
+    stageSplice(store, edits, ids, time, laneId, begin, end, replacement, rate, guards, budget, work);
 }
 
 static PreparedEnvelopeSplice prepareSplice(Store &store, std::int64_t laneId, std::int64_t begin,

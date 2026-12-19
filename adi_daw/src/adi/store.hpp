@@ -60,6 +60,7 @@ inline constexpr int kTrackRoutingSchemaUserVersion = 1031; // SC-277, staged
 inline constexpr int kInfoTextSchemaUserVersion = 1041; // SC-367, staged
 inline constexpr int kRecordQuantizeSchemaUserVersion = 1032; // SC-562, staged
 inline constexpr int kClipProgramSchemaUserVersion = 1033; // SC-56, staged
+inline constexpr int kControllerLayoutSchemaUserVersion = 1037; // SC-242, staged
 // Playback understands staged Session and routing tables when a test installs their DDL.
 inline constexpr int kPlaybackSchemaUserVersion =
     kUserVersion < kTrackRoutingSchemaUserVersion ? kTrackRoutingSchemaUserVersion : kUserVersion;
