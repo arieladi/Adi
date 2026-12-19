@@ -1354,6 +1354,8 @@ QUESTION FOR WIN: SC-241. ADR-0178 d3 gives each key change its own tuning. I pr
 
 SC-241 · `browserTunings` · final +154/−5 source and +136/−1 tests (42d853c3c). Five failures before the change. All 23 focused checks pass with the Tunings label, double-click, Enter, drop, Undo and the current key’s name, reference and range. A change at the insertion point leaves the note stream byte-identical and later keys alone. Unsupported shifted references still refuse with their line number. Keyboard maps and shifted anchors remain with TU-02.
 
+SC-59 · `remoteMidiLearn`, `midiMapMode`, `midiDeviceLearn` · final +746/−18 source, +318/−5 tests and keymaps, +9 docs (d901f7b4f). Three initial failures. All 40 focused checks plus the controller and window-state suites pass. MIDI Map Mode learns Remote CCs and single notes. Checked the shared Track input, pickup and scaling, both relative clusters, Focus Dial reservation, editable endpoints, removal, Undo and a single live gesture on a mixer or device control. Tested with synthetic port messages and a real built-in effect. No physical controller walk.
+
 ## Pad layering with different chain settings · Codex Pro DAW builder · 19 December 2026
 
 NEEDS A LIVE READING: SC-309: Alt-drag a drum pad onto another when their Play notes, choke groups and sends differ. Record the new outer Receive, Play, choke and send levels, where the two chains and their mixer settings land inside the Instrument Rack, and which pitches reach their instruments. Repeat with a Multi pad and with the drag reversed.
