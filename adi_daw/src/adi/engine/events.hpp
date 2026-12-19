@@ -39,6 +39,8 @@ enum class EventType : std::uint8_t {
     /// Channel 0..15, normalized double, with pitch neutral at .5.
     /// The format host alone narrows a value for a MIDI 1 wire.
     Controller = 5,
+    /// Playback selector, normalized 0..1. Not an addressable controller lane.
+    ProgramChange = 6,
 };
 
 /// NoteExpression's paramId marker for AEXP units. Gain is in dB and pan is
@@ -55,7 +57,7 @@ inline constexpr std::uint32_t kNativeNoteExpressionUnits = 1;
 /// pushed and nowhere else.
 [[nodiscard]] constexpr bool isNoteStream(EventType t) noexcept {
     return t == EventType::NoteOn || t == EventType::NoteOff || t == EventType::NoteExpression ||
-           t == EventType::Controller;
+           t == EventType::Controller || t == EventType::ProgramChange;
 }
 
 struct Event {
