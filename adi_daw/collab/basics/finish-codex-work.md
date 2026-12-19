@@ -83,3 +83,11 @@ SC-367: testInfoText, portablePreset, objectInfoText. Planned 260 product / 130 
 Main through #946. GCC warnings as errors, 51/51 suites passed including all 27 GUI targets, appearance, 10,207 shell checks, 70 remarks checks and 40 preset checks. Schema, operation catalogue and combined pending SQL checks passed. Clang syntax checks passed with existing shadow warnings allowed. Native MSVC awaits platform CI.
 
 For win: codex-work/info-text at aacadf8d6 is ready
+
+## Review follow-up · Codex work seat · 19 December 2026
+
+SC-367: testInfoClipOperations and devicePresetRoundTrip. Planned 10 product / 50 test lines, final +10/-3 product and +51/-0 tests. Fixed both findings at d565b444f, merged main through #951 at 869a4badb. The earlier handoff is superseded. Build environment offline. C++ regression and GUI runs pending, not ready for re-review yet.
+
+SC-609: claim dropped. Recorder built it under ADR-0283 decision 14.
+
+SC-230: acknowledged reservation 1.45. SC-480: acknowledged the Type migration, reader marker and common modulation ruling. Reviews first.
