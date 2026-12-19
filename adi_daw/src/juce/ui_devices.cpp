@@ -1438,7 +1438,7 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         std::shared_ptr<const engine::RackActivity> activity;
     };
     DevicePanelView &owner;
-    juce::TextButton follow{"Auto Select"};
+    juce::TextButton follow{"Auto Select"}, io{"I/O"};
     std::vector<Chain> rows;
     std::vector<std::uint64_t> observed;
     juce::ListBox list{"Rack Chains", this};
@@ -1467,6 +1467,16 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         owner.addAndMakeVisible(follow);
         owner.addAndMakeVisible(list);
         if (owner.data && owner.data->uid == kDrumRackUid) {
+            io.setTitle("Input/Output");
+            io.setTooltip("Show the Receive, Play and Choke controls.");
+            io.getProperties().set("live.small", true);
+            io.setClickingTogglesState(true);
+            io.onClick = [this] {
+                owner.strip.resized();
+                list.updateContent();
+                list.repaint();
+            };
+            owner.addAndMakeVisible(io);
             pads = std::make_unique<DrumPads>(owner, list);
             owner.addAndMakeVisible(*pads);
         }
@@ -1491,7 +1501,8 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         g.fillRect(1, 1, width - 2, height - 1);
         g.setFont(look::font(11.5f));
         g.setColour(look::text);
-        g.drawText(getNameForRow(index), 6, 0, std::max(0, width - 124), height, juce::Justification::centredLeft);
+        const int controlsWidth = 124 + (io.getToggleState() ? RackMixerStrip::kDrumIOWidth : 0);
+        g.drawText(getNameForRow(index), 6, 0, std::max(0, width - controlsWidth), height, juce::Justification::centredLeft);
     }
     juce::Component *refreshComponentForRow(int index, bool, juce::Component *existing) override {
         std::unique_ptr<RackMixerStrip> chainRowComponent(static_cast<RackMixerStrip *>(existing));
@@ -1503,7 +1514,7 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         for (const auto &node : track->rackChains) {
             if (node.rack != owner.id || node.id != chainId) continue;
             if (!chainRowComponent) chainRowComponent = std::make_unique<RackMixerStrip>(root.mixerView, true);
-            chainRowComponent->bind(track->id, node, index + 1, false);
+            chainRowComponent->bind(track->id, node, index + 1, false, io.getToggleState());
             return chainRowComponent.release();
         }
         return nullptr;
@@ -1512,6 +1523,7 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         follow.setVisible(!folded);
         list.setVisible(!folded);
         if (pads) pads->setVisible(!folded);
+        io.setVisible(pads && !folded);
         if (folded) return;
         if (pads) {
             pads->setBounds(area.removeFromLeft(DrumPads::width));
@@ -1519,6 +1531,7 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         }
         auto top = area.removeFromTop(18);
         follow.setBounds(top.removeFromRight(82));
+        if (pads) io.setBounds(top.removeFromLeft(32));
         area.removeFromTop(3);
         list.setBounds(area);
     }
@@ -2243,7 +2256,8 @@ void DevicePanelView::present(const DevicePanelData &d) {
 int DevicePanelView::widthFor(int height) const noexcept {
     if (strip.folded(id))
         return kFoldedWidth;
-    if (rack_) return rack_->pads ? 208 + DrumPads::width + 4 : 208;
+    if (rack_) return 208 + (rack_->pads ? DrumPads::width + 4 : 0)
+                          + (rack_->io.getToggleState() ? RackMixerStrip::kDrumIOWidth : 0);
     if (const auto cardWidth = builtinCardWidth(height); cardWidth > 0)
         return cardWidth;
     const int top = kTitleHeight + (configuring ? 26 : 2) + (parameterPages.empty() ? 0 : kPageHeight) +

@@ -6551,6 +6551,48 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     root.stopMidiPreview = {};
     root.previewMidiNote = {};
 
+    auto *io = dynamic_cast<juce::Button *>(child(*root.devices.panels.front(), "Input/Output"));
+    check(io && io->isVisible() && list, "SC-295: show the rack's Input/Output section");
+    if (!io || !list) return;
+    io->setToggleState(true, juce::dontSendNotification);
+    if (io->onClick) io->onClick();
+    refresh();
+    const auto control = [&](const char *name) -> juce::Component * {
+        auto *line = list->getComponentForRowNumber(0);
+        return line ? child(*line, name) : nullptr;
+    };
+    const auto receive = [&] { return dynamic_cast<juce::ComboBox *>(control("Receive")); };
+    const auto play = [&] { return dynamic_cast<juce::Slider *>(control("Play")); };
+    const auto choke = [&] { return dynamic_cast<juce::ComboBox *>(control("Choke")); };
+    const bool controls = receive() && play() && choke() && receive()->isVisible() && !receive()->getBounds().isEmpty();
+    check(controls, "SC-295: the drum chain exposes Receive, Play and Choke beside the mixer");
+    if (!controls) return;
+    check(receive()->getNumItems()==129 && receive()->getText().contains("42") &&
+              receive()->getText().contains("F#1") && receive()->getText().containsIgnoreCase("hat") &&
+              choke()->getNumItems()==17, "SC-295: the note chooser includes the GM name, pitch and number");
+    receive()->setSelectedId(37, juce::sendNotificationSync);
+    refresh();
+    play()->setValue(60., juce::sendNotificationSync);
+    refresh();
+    choke()->setSelectedId(17, juce::sendNotificationSync);
+    refresh();
+    const auto mapped = [&] {
+        return db.execAndGet("SELECT count(*) FROM rack_drum_chains WHERE chain_id=72 "
+                             "AND receive_note=36 AND play_note=60 AND choke_group=16").getInt()==1;
+    };
+    advance(juce::KeyPress::upKey,0);
+    advance(juce::KeyPress::upKey,juce::ModifierKeys::altModifier);
+    check(mapped() && kick->getName()=="Kick", "SC-295: the chain plays middle C from C1 in choke group 16");
+    receive()->setSelectedId(129, juce::sendNotificationSync);
+    refresh();
+    check(receive()->getText()=="All Notes" && !play()->isEnabled() && !choke()->isEnabled() &&
+              db.execAndGet("SELECT count(*) FROM rack_drum_chains WHERE chain_id=72 AND receive_note IS NULL "
+                            "AND play_note IS NULL AND choke_group IS NULL").getInt()==1,
+          "SC-295: All Notes passes incoming keys through and disables Play and Choke");
+    check(document->ops().undo().ok && mapped(), "SC-295: one Undo restores all three mapping choices");
+    refresh();
+    check(play()->isEnabled() && choke()->isEnabled() && play()->getValue()==60. && choke()->getSelectedId()==17,
+          "SC-295: the chain controls follow Undo");
 }
 
 void rackMixer(AppCommands &commands, const std::filesystem::path &dir) {

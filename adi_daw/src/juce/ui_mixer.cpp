@@ -16,6 +16,8 @@
 #include "adi/ui/automation_override.hpp"
 #include "adi/ui/cue_edits.hpp"
 #include "adi/ui/midi_tracks.hpp"
+#include "adi/ui/note_geometry.hpp"
+#include <juce_audio_basics/juce_audio_basics.h>
 #include "adi/ui/send_edits.hpp"
 #include "adi/ui/track_edits.hpp"
 #include <algorithm>
@@ -2761,6 +2763,99 @@ MixerPanel::ColumnSections MixerPanel::columnSections(int height) const noexcept
 std::size_t MixerPanel::firstSend(std::size_t shown) const noexcept {
     return shown > 0 && shown < sendReturns_.size() ? std::min(sendOffset_, sendReturns_.size() - shown) : 0;
 }
+// Live 12, manual 24.6. The row belongs to the chain even when several
+// chains share a Receive note. Play and Choke are absent for All Notes.
+struct RackMixerStrip::DrumIO {
+    RackMixerStrip &owner;
+    juce::TextButton preview{">"};
+    juce::ComboBox receive, choke;
+    juce::Slider play{juce::Slider::LinearBar, juce::Slider::TextBoxLeft};
+    rack::DrumMapping mapping;
+    std::uint64_t generation = 0;
+    bool updating = false;
+
+    explicit DrumIO(RackMixerStrip &strip) : owner(strip) {
+        preview.setTitle("Preview");
+        preview.setTooltip("Preview the chain's Receive note.");
+        preview.getProperties().set("live.small", true);
+        receive.setTitle("Receive");
+        receive.setTooltip("Choose the note that triggers this chain.");
+        play.setTitle("Play");
+        play.setTooltip("Choose the pitch sent to the instrument.");
+        choke.setTitle("Choke");
+        choke.setTooltip("Chains in a choke group silence each other.");
+        receive.addItem("All Notes", 129);
+        for (int key = 127; key >= 0; --key) {
+            auto label = juce::String(noteName(key)) + " (" + juce::String(key) + ")";
+            if (const auto *gm = juce::MidiMessage::getRhythmInstrumentName(key); gm && *gm)
+                label += " " + juce::String(gm);
+            receive.addItem(label, key+1);
+        }
+        play.setRange(0., 127., 1.);
+        play.setTextBoxStyle(juce::Slider::TextBoxLeft, true, 40, 16);
+        play.setChangeNotificationOnlyOnRelease(true);
+        play.textFromValueFunction = [](double v) { return juce::String(noteName(static_cast<int>(v))); };
+        choke.addItem("None", 1);
+        for (int group = 1; group <= 16; ++group) choke.addItem(juce::String(group), group+1);
+        owner.addAndMakeVisible(preview);
+        owner.addAndMakeVisible(receive);
+        owner.addAndMakeVisible(play);
+        owner.addAndMakeVisible(choke);
+        receive.onChange = [this] {
+            if (updating || !receive.isEnabled()) return;
+            auto next = mapping;
+            if (receive.getSelectedId()==129) next = {};
+            else next.receive = receive.getSelectedId()-1;
+            write(next, "Change Receive Note");
+        };
+        play.onValueChange = [this] {
+            if (updating || !play.isEnabled()) return;
+            auto next = mapping;
+            next.play = static_cast<int>(play.getValue());
+            write(next, "Change Play Note");
+        };
+        choke.onChange = [this] {
+            if (updating || !choke.isEnabled()) return;
+            auto next = mapping;
+            if (choke.getSelectedId()==1) next.choke.reset();
+            else next.choke = choke.getSelectedId()-1;
+            write(next, "Change Choke Group");
+        };
+        preview.onClick = [this] {
+            auto &root = owner.panel_.root;
+            if (generation == root.projectViewGeneration() && root.previewMidiNote)
+                root.previewMidiNote(owner.track_, static_cast<int>(mapping.receive.value_or(60)), 100, false);
+        };
+    }
+    void show(const rack::DrumMapping &next, bool editable) {
+        const juce::ScopedValueSetter<bool> binding(updating, true);
+        mapping = next;
+        generation = owner.panel_.root.projectViewGeneration();
+        receive.setSelectedId(static_cast<int>(mapping.receive.value_or(128))+1, juce::dontSendNotification);
+        play.setValue(static_cast<double>(mapping.play.value_or(mapping.receive.value_or(60))), juce::dontSendNotification);
+        choke.setSelectedId(static_cast<int>(mapping.choke.value_or(0))+1, juce::dontSendNotification);
+        receive.setEnabled(editable);
+        play.setEnabled(editable && mapping.receive.has_value());
+        choke.setEnabled(editable && mapping.receive.has_value());
+    }
+    void write(const rack::DrumMapping &next, const char *label) {
+        if (mapping==next || generation!=owner.panel_.root.projectViewGeneration()) return;
+        Payload payload{{"id",owner.chain_}};
+        if (next.receive) payload["receive"] = *next.receive;
+        if (next.play) payload["play"] = *next.play;
+        if (next.choke) payload["choke"] = *next.choke;
+        const juce::Component::SafePointer<RackMixerStrip> safe(&owner);
+        if (!owner.panel_.submit("chain.setDrum", std::move(payload), label) && safe && safe->drumIO_.get()==this)
+            show(mapping, receive.isEnabled());
+    }
+    void layout(juce::Rectangle<int> line) {
+        choke.setBounds(line.removeFromRight(52).reduced(1,0));
+        play.setBounds(line.removeFromRight(40).reduced(1,0));
+        preview.setBounds(line.removeFromLeft(18).reduced(1,0));
+        receive.setBounds(line.reduced(1,0));
+    }
+};
+RackMixerStrip::~RackMixerStrip() = default;
 RackMixerStrip::RackMixerStrip(MixerPanel &panel, bool compact) : panel_(panel), compact_(compact) {
     setInterceptsMouseClicks(!compact_, true);
     setWantsKeyboardFocus(true);
@@ -2860,7 +2955,8 @@ bool RackMixerStrip::keyPressed(const juce::KeyPress &key) {
     panel_.root.cancelMixerDrag();
     return true;
 }
-void RackMixerStrip::bind(std::int64_t track, const engine::RackChainNode &node, int number, bool foldable) {
+void RackMixerStrip::bind(std::int64_t track, const engine::RackChainNode &node, int number, bool foldable,
+                          bool showDrumIO) {
     if (chain_ != node.id && dragging_) return;
     if (chain_ != node.id || rack_ != node.rack) {
         levels_ = {};
@@ -2872,6 +2968,12 @@ void RackMixerStrip::bind(std::int64_t track, const engine::RackChainNode &node,
     name_ = node.name.empty() ? "Chain " + juce::String(number) : juce::String::fromUTF8(node.name.c_str());
     const auto *owner = panel_.root.reader().findTrack(track_);
     const bool editable = owner && !owner->frozen && !owner->frozenByGroup;
+    if (compact_ && showDrumIO && node.drum && !node.drum->isReturn) {
+        if (!drumIO_) drumIO_ = std::make_unique<DrumIO>(*this);
+        drumIO_->show(*node.drum, editable);
+    } else {
+        drumIO_.reset();
+    }
     active.setEnabled(editable);
     solo.setEnabled(editable);
     active.setButtonText(juce::String(number));
@@ -2904,6 +3006,7 @@ void RackMixerStrip::resized() {
         active.setBounds(line.removeFromRight(22).reduced(1, 0));
         pan.setBounds(line.removeFromRight(32).reduced(1, 0));
         volume.setBounds(line.removeFromRight(42).reduced(1, 0));
+        if (drumIO_) drumIO_->layout(line.removeFromRight(kDrumIOWidth));
         return;
     }
     const auto sections = panel_.columnSections(getHeight());
