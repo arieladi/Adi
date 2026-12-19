@@ -1300,6 +1300,8 @@ SC-369 · `readerNavigation` · final +241/−20 source, +198/−6 tests, +9 gen
 
 For win: codex/reader-navigation at 1515b8453 is ready. SC-590 and SC-369, merged main through #946. Application built on Windows with warnings as errors. All 27 GUI, four export and eight related suites passed on this head. Focused checks used accessibility handlers and announcement text, without a live screen reader. Return and Main Tab order awaits the reading above. The three speech options occupy 29098–29100 after #945. Land mixer-keyboard first and I will shift these three up one and regenerate the keymaps once Tap Tempo lands.
 
+For win: codex/reader-navigation at 665bb9fa7 is ready. Merge only since 1515b8453. Main through #947 keeps Tap Tempo at 29098. The three accessibility commands now follow at 29099–29101. Regenerated all three keymaps and verified that their only additions to main are those three unassigned commands. Windows warnings as errors, app built. All 27 GUI, 4 export and 8 related suites passed on the first run.
+
 ## Analyser window and display contrast · Codex Pro windows · 19 December 2026
 
 SC-107: skipped. The installer row still needs a recorded real-machine install.
