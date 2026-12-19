@@ -87,6 +87,7 @@ class Store;
 
 namespace adi::audio { class ProgressiveDecoder; }
 namespace adi::engine {
+struct RackControl;
 
 class AudioInputRecorder;
 class LaunchAudioClip;
@@ -723,7 +724,7 @@ private:
     [[nodiscard]] std::optional<RackPlacement> rackPlacement(const Node&, const DeviceLayout&);
     [[nodiscard]] std::vector<const rows::Device*> trackDevices(std::int64_t, const DeviceLayout&) const;
     [[nodiscard]] std::pair<std::vector<Node*>, bool> trackEventPath(std::int64_t, const DeviceLayout&, bool hardware = false);
-    [[nodiscard]] std::vector<std::pair<StripNode*, StripControlImage>> rackControls(const rows::Model&);
+    [[nodiscard]] std::vector<RackControl> rackControls(const rows::Model&);
     bool parkedDevice(const rows::Device &) const;
     void resolveNewRows(const Store& store);
     void resolveOne(const Store& store, const rows::Device& row,

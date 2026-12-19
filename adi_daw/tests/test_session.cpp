@@ -1021,8 +1021,20 @@ void testRackBoundaries() {
                   named(skipped, kind) && named(skipped, "Rack") && exact(skipped, impulseSample, .25, -.125),
               kind + " names the rack and skips its entire subtree");
     }
-    const auto zones = hear("zones", "UPDATE device_chains SET key_zone=x'003c0000' WHERE id=32");
-    check(named(zones, "device_chains#32") && named(zones, "zone"), "stored zones name their chain until admission");
+    const auto zones = hear("zones", "UPDATE device_chains SET key_zone=x'003c003c', vel_zone=x'050a050a';"
+                                     "UPDATE device_chains SET chain_zone=x'017f017f' WHERE id=22");
+    check(exact(zones, impulseSample + delaySamples, .25, -.125) && !named(zones, "full range"),
+          "SC-305: audio chains outside the selector zone receive no signal, key and velocity are ignored");
+    const auto selected = hear("selected",
+        "UPDATE device_chains SET chain_zone=x'007e007e' WHERE id=21;"
+        "UPDATE device_chains SET chain_zone=x'7f7f7f7f' WHERE id=22;"
+        "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(20,'chain_selector',1.0)");
+    check(exact(selected, impulseSample + delaySamples, .50, -.25),
+          "the rack's stored selector reaches 127 and leaves the nested rack at its own defaults");
+    const auto malformed = hear("malformed", "UPDATE device_chains SET chain_zone=x'0102' WHERE id=22");
+    check(exact(malformed, impulseSample + delaySamples, .25, -.125) &&
+              named(malformed, "device_chains#22") && named(malformed, "chain_zone"),
+          "an unreadable selector zone closes the chain and names the stored field");
 }
 
 void testRackChainControls() {

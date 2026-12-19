@@ -28,6 +28,7 @@
 #include <array>
 
 #include "adi/track_recording.hpp"
+#include "adi/rack_zones.hpp"
 #include "adi/tempo_ramp.hpp"
 #include "adi/return_send_tap.hpp"
 #include "adi/engine/clip_fade.hpp"
@@ -331,7 +332,7 @@ struct DeviceChain {
     std::string name;
     bool muted = false;
     bool soloed = false;
-    bool hasZones = false;
+    rack::Zones zones{};
 };
 
 /// `devices`: one row per device in a chain, in `ord` order. Read in

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/gesture_preview.hpp"
+#include "adi/engine/rack_gate.hpp"
 #include "adi/device_param_ref.hpp"
 #include "adi/engine/project_view.hpp"
 #include "adi/engine/session.hpp"
@@ -356,7 +357,7 @@ struct Controls final:GestureControls {
     std::shared_ptr<const CueControlBatch> cue;
     std::vector<SummingControl> summing;
     std::vector<std::pair<InputGainNode*,double>> input;
-    std::vector<std::pair<StripNode*,StripControlImage>> racks;
+    std::vector<RackControl> racks;
     std::shared_ptr<const StripLaneBindings> lanes; // the lanes these controls leave running
     const StripLaneBindings* laneBindings() const noexcept override {return lanes.get();}
     void apply() const noexcept override {
@@ -364,7 +365,7 @@ struct Controls final:GestureControls {
         if(cue)cue->apply();
         for(const auto& value:summing)value.node->setGains(value.pre,value.post);
         for(const auto& [node,db]:input)node->setDb(db);
-        for (const auto& [node, image] : racks) node->applyPublishedControls(image);
+        for (const auto& control : racks) control.apply();
     }
 };
 struct PublishedControls final:Sequenced {
@@ -405,7 +406,7 @@ struct Audio final:GestureAudio {
     void collect() override {publisher.collect();}
     void reset() override {stageReset(current);}
     void stageReset(std::uint64_t tag) override {auto value=std::make_unique<PublishedControls>();value->generation=tag;publish(value);}
-    void publishRackControls(std::vector<std::pair<StripNode*, StripControlImage>> racks) override {
+    void publishRackControls(std::vector<RackControl> racks) override {
         auto value = std::make_unique<PublishedControls>();
         auto controls = std::make_shared<Controls>();
         if (const auto* old = publisher.peek()) {

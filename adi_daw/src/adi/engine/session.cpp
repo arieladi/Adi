@@ -12,6 +12,7 @@
 // mechanics. ADR-0122.
 
 #include "adi/engine/session.hpp"
+#include "adi/engine/rack_gate.hpp"
 #include "adi/engine/midi_expression_clock.hpp"
 #include "adi/engine/project_view.hpp"
 
@@ -306,7 +307,7 @@ struct Session::InputMonitors {
 
 struct Session::RackNodes {
     struct Branch {
-        MixNode gate;
+        RackGate gate;
         StripNode strip{EventFlow::Stop};
     };
     // Instrument chains receive the note stream, without a hybrid track's clip audio.
@@ -765,22 +766,44 @@ std::optional<RackPlacement> Session::rackPlacement(const Node& stage, const Dev
     return result;
 }
 
-std::vector<std::pair<StripNode*, StripControlImage>> Session::rackControls(const rows::Model& model) {
-    std::vector<std::pair<StripNode*, StripControlImage>> controls;
+std::vector<RackControl> Session::rackControls(const rows::Model& model) {
+    std::vector<RackControl> controls;
     std::optional<DeviceLayout> candidate;
     if (&model != &model_) candidate.emplace(model);
     const auto& layout = candidate ? *candidate : *deviceLayout_;
     for (const auto& row : model.devices) {
         if (!row.isRack || !layout.trackOf(row.id)) continue;
-        if (!deviceStage(row, layout)) continue;
+        const auto* stage = deviceStage(row, layout);
+        if (!stage) continue;
         auto& rack = *racks_.at(row.id);
+        const auto kind = stage->eventFlow() == EventFlow::Consume ? rack::RackKind::Instrument
+                                                                   : rack::RackKind::AudioEffect;
+        int selector = 0;
+        for (const auto& param : model.pluginParams) {
+            if (param.deviceId == row.id && param.paramId == "chain_selector" && std::isfinite(param.normalized)) {
+                selector = static_cast<int>(std::lround(std::clamp(param.normalized, 0.0, 1.0) * 127));
+                break;
+            }
+        }
         const auto chains = layout.rackChains(row.id);
         const bool solo = std::ranges::any_of(chains, [](const auto* chain) { return chain->soloed; });
         for (const auto* chain : chains) {
-            const bool audible = row.enabled && !chain->muted && (!solo || chain->soloed);
-            controls.emplace_back(&rack.branches[chain->id].strip, StripControlImage{{}, audible});
+            auto& branch = rack.branches[chain->id];
+            RackGateSettings settings{chain->zones, kind, rack::FadeLaw::Gain, selector, row.enabled};
+            StripControlImage image;
+            image.audible = row.enabled && !chain->muted && (!solo || chain->soloed);
+            // A hard selector edge lets a delay or reverb decay. A fade edge
+            // attenuates that chain's output all the way to silence.
+            const auto& zone = chain->zones.selector;
+            if (const auto gain = rack::zoneWeight(zone, selector, settings.law)) {
+                if (*gain > 0.0) image.config.volumeDb = 20.0 * std::log10(*gain);
+                else image.audible = false;
+            } else if (!zone || (selector < zone->low ? zone->low < zone->lowFade : zone->highFade < zone->high)) {
+                image.audible = false;
+            }
+            controls.push_back({&branch.strip, image, &branch.gate, settings});
         }
-        controls.emplace_back(&rack.dry, StripControlImage{{}, !row.enabled || chains.empty()});
+        controls.push_back({&rack.dry, StripControlImage{{}, !row.enabled || chains.empty()}});
     }
     return controls;
 }
@@ -2578,11 +2601,6 @@ std::vector<std::string> Session::collectProblems(bool includeUnavailable) {
             if (row.isRack && deviceLayout_->unsupportedRack(row.id) == &row)
                 problems.push_back(deviceRef(row) + ": unsupported rack kind " + *row.rackKind +
                                    ", rack and children skipped");
-        }
-        for (const auto& chain : model_.deviceChains) {
-            if (chain.parentDeviceId && chain.hasZones)
-                problems.push_back("device_chains#" + std::to_string(chain.id) +
-                                   ": stored zones play the full range");
         }
     }
     if (includeUnavailable) {

@@ -10,6 +10,7 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -572,6 +573,52 @@ void rackNotesAtSwap(Precision width) {
           "each branch hears its note once and the instrument rack consumes it across the swap");
 }
 
+void rackAdmission(Precision width) {
+    Fixture f(width, 128);
+    f.store->db().exec(
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,1,'Keys',1,'instrument');"
+        "INSERT INTO device_chains(id,parent_device_id,ord,key_zone,vel_zone,chain_zone) VALUES"
+        "(11,10,0,x'003c003c',x'01640164',NULL),"
+        "(12,10,1,x'3d7f3d7f',NULL,NULL),"
+        "(13,10,2,NULL,x'657f657f',NULL),"
+        "(14,10,3,NULL,NULL,x'017f017f');"
+        "UPDATE devices SET chain_id=11 WHERE id=1;"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES"
+        "(2,12,0,1,'Higher keys'),(3,13,0,1,'Higher velocities'),(4,14,0,1,'Other selector')");
+    f.write({Fixture::note(42, 0, 240240)});
+    f.load();
+    f.render();
+    const auto* first = f.instruments[0];
+    const auto othersSilent = [&] {
+        return std::all_of(f.instruments.begin() + 1, f.instruments.end(),
+                           [](auto* instrument) { return instrument && instrument->count == 0; });
+    };
+    check(first && first->events(EventType::NoteOn) == 1 && othersSilent(),
+          "SC-305: only the chain including key 60, velocity 100 and selector 0 receives this note");
+    f.store->db().exec("UPDATE device_chains SET key_zone=x'3d7f3d7f' WHERE id=11");
+    f.refresh();
+    while (f.clock < 1152) f.render();
+    check(first && first->count == 2 && first->heard[1].sample == 1000 && silent(*first) && othersSilent(),
+          "after a zone moves the originally admitted chain still gets its note-off once");
+}
+
+void rackVelocity(Precision width) {
+    Fixture f(width, 128);
+    f.store->db().exec(
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,1,'Keys',1,'instrument');"
+        "INSERT INTO device_chains(id,parent_device_id,ord,key_zone,vel_zone) VALUES"
+        "(11,10,0,x'387f407f',x'607f687f');"
+        "UPDATE devices SET chain_id=11 WHERE id=1");
+    f.write({Fixture::note(42, 0, 24024)});
+    f.load();
+    f.render();
+    const auto* first = f.instruments[0];
+    check(first && first->count == 2 && first->heard[0].event.type == EventType::NoteOn &&
+              std::abs(first->heard[0].event.value - 25.0 / 127.0) < 1e-6 &&
+              first->heard[1].event.type == EventType::NoteOff && silent(*first),
+          "linear key and velocity fades each halve velocity at their midpoints");
+}
+
 void rackInput(Precision width) {
     Fixture f(width, 128);
     f.store->db().exec(
@@ -622,4 +669,4 @@ void audioRackNotes(Precision width) {
           "an audio effect rack passes a single compensated note pair");
 }
 }
-int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);rackNotesAtSwap(width);audioRackNotes(width);rackInput(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);rackNotesAtSwap(width);audioRackNotes(width);rackInput(width);rackAdmission(width);rackVelocity(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

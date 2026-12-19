@@ -12,8 +12,7 @@ class ProjectView;
 class ClipPlayback;
 class MidiClips;
 class StripLaneBindings;
-class StripNode;
-struct StripControlImage;
+struct RackControl;
 struct GestureRuntime;
 /// Owned raw-control images. Only the single audio owner calls apply; the
 /// publisher/generation keeps every lane and node owner alive through it.
@@ -37,7 +36,7 @@ public:
     virtual void collect()=0;
     virtual void reset()=0;
     virtual void stageReset(std::uint64_t generation)=0;
-    virtual void publishRackControls(std::vector<std::pair<StripNode*, StripControlImage>>)=0;
+    virtual void publishRackControls(std::vector<RackControl>)=0;
 };
 std::shared_ptr<GestureAudio> makeGestureAudio();
 std::shared_ptr<const GestureControls> nativeGestureControls(Session&);
