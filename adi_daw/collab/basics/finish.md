@@ -1049,6 +1049,8 @@ SC-610 · `mixerMonitorControls` · final 1 source line, 8 test lines (11385f7ab
 
 SC-368 · `tapTempoPlayback` · final 16 source, 33 test and 3 key map lines (6ea9ccc2e). The missing command was the sole failure before. 873 arrangement checks pass, including a shortcut reload, a held key and playback on the beat after the fourth tap. Shortcuts only, WIN-07 remains separate.
 
+For win: codex/mixer-keyboard at 6ea9ccc2e is ready. SC-630, SC-610, SC-368. Merged main 4a5f96f63. Debug with warnings as errors, all 27 GUI suites, 4 export suites and settings, gesture and UI seams passed. Tap Tempo uses the user's Shortcuts binding. The two display checks for Keep Latency are in mixerMonitorControls.
+
 ## Register checks · Codex Pro windows · 19 December 2026
 
 SC-109 · skipped, needs the high-DPI and second-display walk.
