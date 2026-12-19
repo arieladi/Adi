@@ -122,6 +122,8 @@ void liveSections(std::vector<Setting>& r) {
     static const std::vector<std::pair<const char*, const char*>> table = {
         // Display & Input
         {"lookfeel.language", "Display"},
+        {"window.gpuRenderer", "Display"},
+        {"window.allowMultipleInstances", "Display"},
         {"window.zoom", "Display"},
         {"lookfeel.focusOutline", "Display Options"},
         {"lookfeel.scrollBars", "Display Options"},
@@ -241,6 +243,10 @@ void catalogueSettings(std::vector<Setting>& r) {
     const std::string di = "Display & Input";
     const std::string tc = "Theme & Colors";
     // --- Display & Input (catalogue II §1) ----------------------------------------------------
+    r.push_back(make("window.gpuRenderer", Type::Bool, di, "Enable GPU Renderer",
+                     "Use the native accelerated renderer for the main window when available.", false));
+    r.push_back(make("window.allowMultipleInstances", Type::Bool, di, "Allow Multiple Instances",
+                     "Open a separate copy of ADI on the next launch.", false));
     r.push_back(make("lookfeel.focusOutline", Type::Bool, di, "Outline View in Focus",
                      "Outline the view that has keyboard focus, with the view indicator of ADR-0112.", true));
     r.push_back(choice("lookfeel.scrollBars", di, "Scroll bars", "Show scroll bars always, or only on hover.",
@@ -285,7 +291,7 @@ void catalogueSettings(std::vector<Setting>& r) {
     r.push_back(choice("lookfeel.paletteTone", tc, "Palette tone", "The theme's tone.",
                        {"neutral", "cool", "warm"}, "neutral"));
     r.push_back(ranged("lookfeel.contrast", Type::Int, tc, "Contrast",
-                       "Interface contrast, a slider rather than a high-contrast switch (Bitwig).",
+                       "Raise the contrast of text and controls. 0 keeps the original theme, 100 gives high contrast.",
                        0, 0, 100));
     r.push_back(ranged("lookfeel.gridIntensity", Type::Int, tc, "Grid Line Intensity",
                        "How strongly grid lines are drawn.", 50, 0, 100));

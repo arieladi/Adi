@@ -574,7 +574,7 @@ class AdiRootComponent final : public juce::Component,
     void enablementChanged() override;
     void mouseDown(const juce::MouseEvent &) override;
     // On the Info box (the director's Mac test of 4 December): a click starts its picture again
-    // (resetInfoAnalyser), a double-click opens the Mix View's Analysis tab.
+    // (resetInfoAnalyser), a double-click opens the independent Analysers window.
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
@@ -1477,6 +1477,8 @@ juce::StringArray launchArguments(const juce::String &commandLine);
 // WTS-01: a test launch (--smoke-output, --control-test): an instance of its own, never the running
 // copy's, which keeps its window out of the foreground and reports to stderr.
 bool isTestLaunch(const juce::String &commandLine);
+// SC-664: JUCE's native window backends. A headless peer may offer none.
+int windowRenderer(const juce::StringArray &engines, bool accelerated);
 // SC-100, ADR-0258 d7: with files.projectsFolder unset, projects live where the user can see them,
 // <documents>/ADI/Projects, beside the User Library (Windows). With no documents folder (an ADI_HOME
 // launch passes none), <config>/projects. Not made here.

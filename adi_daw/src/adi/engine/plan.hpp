@@ -28,8 +28,10 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 namespace adi::engine {
@@ -114,6 +116,24 @@ struct GraphPlan {
 
     /// Recorder-only endpoints. They do not contribute an edge to the graph.
     std::vector<std::pair<std::int64_t, rows::TrackAudioInput>> trackInputs{};
+};
+
+/// Owner-side index of the persisted device hierarchy. The Model outlives it.
+class DeviceLayout {
+public:
+    explicit DeviceLayout(const rows::Model&);
+    [[nodiscard]] std::optional<std::int64_t> trackOf(std::int64_t device) const noexcept;
+    [[nodiscard]] const rows::Device* device(std::int64_t id) const noexcept;
+    [[nodiscard]] const rows::Device* unsupportedRack(std::int64_t id) const noexcept;
+    [[nodiscard]] std::span<const rows::DeviceChain* const> trackChains(std::int64_t track) const noexcept;
+    [[nodiscard]] std::span<const rows::DeviceChain* const> rackChains(std::int64_t rack) const noexcept;
+    [[nodiscard]] std::span<const rows::Device* const> devices(std::int64_t chain) const noexcept;
+
+private:
+    std::unordered_map<std::int64_t, const rows::Device*> byDevice_;
+    std::unordered_map<std::int64_t, const rows::DeviceChain*> byChain_;
+    std::unordered_map<std::int64_t, std::vector<const rows::DeviceChain*>> trackChains_, rackChains_;
+    std::unordered_map<std::int64_t, std::vector<const rows::Device*>> devices_;
 };
 
 /// Derive the topology. Total: no input produces a failure to return, including

@@ -768,6 +768,8 @@ PreparedEdit preparePaste(Store& store,const ClipCopy& copy,std::int64_t newId,s
         const bool foreign=filename(store)!=copy.sourceFile;
         if(!foreign)verifyMediaKeys(store,copy.image);
         CopyIds ids(store.db());auto image=cloneImage(copy.image,newId,ids);edit::TimeMap time(store.db());
+        // The staged 1.30 beat origin travels only into a project that has its table.
+        if(!tablePresent(store.db(),"clip_beat_origins"))image["children"].erase("clip_beat_origins");
         relocate(image["row"],track,point,time);
         image["row"]["lane_id"]=nullptr;
         auto envelopes=copy.envelopes;

@@ -48,10 +48,25 @@ const auto kWarpModeLabels = [] {
 // Pending the direct Live reading (R20): an editor click places its local cursor.
 constexpr bool kNoteEditorClickMovesArrangementInsertMarker = false;
 
+// SC-210. The grid works in nonnegative ticks. Put enough whole bars before
+// 1.1.1 for the pickup, in multiples of 16 so even the 8-bar triplet grid
+// lands on 1.1.1. Only the ruler, snapping and position fields use this offset.
+struct BeatGrid {
+    std::int64_t bars = 0, padding = 0;
+    BeatGrid(std::int64_t origin, const textproj::Meter &meter) {
+        const auto span = meter.barTicks();
+        if (origin > 0 && span > 0) {
+            bars = ((origin - 1) / (16 * span) + 1) * 16;
+            padding = bars * span - origin;
+        }
+    }
+};
 // Live's position fields read bar. beat. sixteenth from 1 (manual 8.2).
-juce::String positionText(std::int64_t tick, const std::vector<textproj::Meter> &meters) {
-    const bool before = tick < 0;
-    const auto at = barPosition(before ? -tick : tick, meters);
+juce::String positionText(std::int64_t tick, const std::vector<textproj::Meter> &meters, std::int64_t origin) {
+    const BeatGrid grid(origin, meters.front());
+    const bool before = tick < 0 && origin == 0;
+    auto at = barPosition(before ? -tick : tick + grid.padding, meters);
+    at.bar -= grid.bars;
     return (before ? juce::String("-") : juce::String()) + juce::String(at.bar) + ". " + juce::String(at.beat) + ". " +
            juce::String(at.sixteenth);
 }
@@ -90,7 +105,7 @@ std::optional<std::int64_t> parseSourceClock(const juce::String &text) {
 // The time ruler both editors share: the song's bars along the foot of a dark band, as the
 // arrangement's beat-time ruler draws them. The Note Editor also marks the finer editing grid.
 void paintRuler(juce::Graphics &g, juce::Rectangle<int> area, const ArrangementGeometry &time,
-                const std::vector<textproj::Meter> &meters) {
+                const std::vector<textproj::Meter> &meters, std::int64_t pickupBars = 0) {
     g.setColour(look::band);
     g.fillRect(area);
     juce::Graphics::ScopedSaveState state(g);
@@ -116,6 +131,7 @@ void paintRuler(juce::Graphics &g, juce::Rectangle<int> area, const ArrangementG
         g.drawText(text, x + 4, foot - 14, 60, 13, juce::Justification::centredLeft);
     };
     forEachBar(from - first.barTicks(), to, meters, [&](std::int64_t tick, std::int64_t bar) {
+        bar -= pickupBars;
         if (!beats) {
             if ((bar - 1) % barStep == 0)
                 label(tick, juce::String(bar));
@@ -135,7 +151,7 @@ void paintRuler(juce::Graphics &g, juce::Rectangle<int> area, const ArrangementG
     });
     time.forEachRulerSubdivision(from, to, meters, [&](std::int64_t tick, const std::optional<BarPosition> &at) {
         if (at) {
-            label(tick, juce::String(at->bar) + "." + juce::String(at->beat) + "." + juce::String(at->sixteenth));
+            label(tick, juce::String(at->bar - pickupBars) + "." + juce::String(at->beat) + "." + juce::String(at->sixteenth));
         } else {
             g.setColour(look::rulerLabel);
             g.fillRect(area.getX() + static_cast<int>(time.drawableX(tick)), foot - 5, 1, 3);
@@ -3721,7 +3737,9 @@ std::int64_t SampleEditor::tickAt(int x, const juce::ModifierKeys &mods) const n
 #endif
     if (time.grid.snap == bypass)
         return std::clamp(raw, std::int64_t{0}, sourceEnd_);
-    const auto lo = time.snap(raw, false), hi = time.snap(raw, true);
+    const auto padding = BeatGrid(panel.beatOrigin(), panel.meter()).padding;
+    const auto lo = time.snap(raw + padding, false) - padding;
+    const auto hi = time.snap(raw + padding, true) - padding;
     return std::clamp(raw - lo <= hi - raw ? lo : hi, std::int64_t{0}, sourceEnd_);
 }
 void SampleEditor::mouseDown(const juce::MouseEvent &e) {
@@ -3941,7 +3959,7 @@ std::shared_ptr<const std::vector<std::uint64_t>> SampleEditor::transients() {
 namespace {
 enum WarpContextItem {
     QuantizeSource = 1, PromoteSourceTransients, WarpSourceFromHere, WarpSourceStartAtTempo, WarpSourceStraight,
-    WarpSourceSetTempo, WarpWholeSampleLoop, WarpSelectionLoop, ChooseWarpLoopLength
+    WarpSourceSetTempo, WarpWholeSampleLoop, WarpSelectionLoop, ChooseWarpLoopLength, SetBeatOrigin
 };
 }
 double SampleEditor::setTempo() const noexcept {
@@ -4025,6 +4043,8 @@ juce::PopupMenu SampleEditor::warpContextMenu() {
     const bool canInfer = canWarp && onsets && onsets->size() >= 3;
     const auto tempo = juce::String(setTempo(), 2);
     menu.addSeparator();
+    if (panel.details() && panel.details()->beatOriginTicks)
+        menu.addItem(SetBeatOrigin, "Set 1.1.1 Here", canWarp);
     menu.addItem(WarpSourceFromHere, "Warp From Here", canInfer);
     menu.addItem(WarpSourceStartAtTempo, "Warp From Here (Start At " + tempo + " BPM)", canInfer);
     menu.addItem(WarpSourceStraight, "Warp From Here (Straight)", canInfer);
@@ -4044,6 +4064,10 @@ juce::PopupMenu SampleEditor::warpContextMenu() {
     return menu;
 }
 bool SampleEditor::chooseWarpContextItem(int item) {
+    if (item == SetBeatOrigin)
+        return warpContextTick_ && !markers_.empty() && panel.details() && panel.details()->beatOriginTicks &&
+               panel.root.commitEdit(clip_edit::prepareBeatOrigin(panel.root.editStore(), panel.clip(), *warpContextTick_,
+                                                                  panel.root.editRate()));
     if (item == QuantizeSource)
         return command(AppCommands::Quantize);
     if (item == PromoteSourceTransients) {
@@ -4125,11 +4149,18 @@ void SampleEditor::paint(juce::Graphics &g) {
         return;
     }
     const auto &meters = *time.meters;
-    paintRuler(g, ruler, time, meters);
+    const BeatGrid grid(panel.beatOrigin(), panel.meter());
+    ArrangementGeometry rulerTime;
+    rulerTime.meters = time.meters;
+    rulerTime.clipEditor = true;
+    rulerTime.grid = time.grid;
+    rulerTime.scale = time.scale;
+    rulerTime.left = time.left + static_cast<double>(grid.padding) / textproj::kPPQ;
+    paintRuler(g, ruler, rulerTime, meters, grid.bars);
     g.setColour(look::field);
     g.fillRect(scrubArea());
     const auto area = waveArea();
-    paintGrid(g, area, time, meters);
+    paintGrid(g, area, rulerTime, meters);
     if (sourceRange_) {
         const auto left = std::clamp(time.x(sourceRange_->first), 0., static_cast<double>(area.getWidth()));
         const auto right = std::clamp(time.x(sourceRange_->second), 0., static_cast<double>(area.getWidth()));
@@ -5335,9 +5366,9 @@ ClipViewPanel::Readings ClipViewPanel::readings() const {
         return out;
     const auto &d = *details_;
     out.start = unwarpedTimeField(Field::Start) ? sourceClockText(fieldMilliseconds(Field::Start))
-                                               : positionText(d.startMarkerTicks, clipMeters_);
+                                               : positionText(d.startMarkerTicks, clipMeters_, beatOrigin());
     out.end = unwarpedTimeField(Field::End) ? sourceClockText(fieldMilliseconds(Field::End))
-                                           : positionText(endMarkerOf(d), clipMeters_);
+                                           : positionText(endMarkerOf(d), clipMeters_, beatOrigin());
     out.loop = d.loopEnabled;
     const auto &shownScale = clipScaleChoice(d);
     bool sameRoot = true, sameScaleName = true;
@@ -5373,7 +5404,7 @@ ClipViewPanel::Readings ClipViewPanel::readings() const {
                                    measure(&engine::AudioMediaIdentity::channels, " ch");
         }
     }
-    out.position = positionText(d.loopStartTicks, clipMeters_);
+    out.position = positionText(d.loopStartTicks, clipMeters_, beatOrigin());
     out.length = lengthText(loopLengthOf(d), meter_);
     out.signature = juce::String(meter_.numerator) + " / " + juce::String(meter_.denominator);
     out.scaleRoot = sameRoot ? juce::String(scaleRootName(static_cast<int>(shownScale.root))) : juce::String("*");
@@ -5405,7 +5436,7 @@ ClipViewPanel::Readings ClipViewPanel::readings() const {
             auto &shown = pressed_ == Field::Start ? out.start : pressed_ == Field::End ? out.end : out.position;
             shown = unwarpedTimeField(pressed_)
                 ? sourceClockText(adjustedMilliseconds(pressed_, pressPart_, dragSteps_))
-                : positionText(adjustedTicks(pressed_, pressPart_, dragSteps_), clipMeters_);
+                : positionText(adjustedTicks(pressed_, pressPart_, dragSteps_), clipMeters_, beatOrigin());
         }
     }
     const auto &time = midi() ? notes.time : sample.time;
@@ -6438,13 +6469,16 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
         return setField(field, sample.sourceSecondsToTicks(static_cast<double>(*milliseconds) * .001));
     }
     // A position: bar, beat and sixteenth from 1, in the clip's own time.
-    const auto position = parsePosition(text);
+    const BeatGrid grid(beatOrigin(), meter_);
+    auto position = parsePosition(text, grid.bars != 0);
+    if (position)
+        position->bar += grid.bars;
     const auto tick = position ? tickOf(*position, clipMeters_) : std::optional<std::int64_t>{};
-    if (!tick) {
+    if (!tick || *tick < grid.padding) {
         root.say("Type a position as bar, beat and sixteenth: 1.1.1.");
         return false;
     }
-    return setField(field, *tick);
+    return setField(field, *tick - grid.padding);
 }
 bool ClipViewPanel::setFieldHere(Field field) {
     // Live's Set buttons take the playhead while the song plays (manual 8.2.1); stopped, ADI takes
@@ -6576,7 +6610,7 @@ juce::String ClipViewPanel::fieldText(Field field) {
     case Field::Start:
     case Field::End:
     case Field::Position:
-        return positionText(fieldTicks(field), clipMeters_).removeCharacters(" ");
+        return positionText(fieldTicks(field), clipMeters_, beatOrigin()).removeCharacters(" ");
     case Field::Length:
         return lengthText(fieldTicks(field), meter_).removeCharacters(" ");
     case Field::Signature:
