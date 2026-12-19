@@ -838,6 +838,9 @@ SC-506 · skipped for the native Save dialog walk.
 NEEDS A LIVE READING: SC-507: with playback running, does opening the Export dialog stop transport before Render is pressed? Already requested in the Windows checks.
 SC-660 · awaiting the author’s description of the edit.
 SC-661 · awaiting the author’s description of the edit.
+SC-393 · `linuxAudioBackend`, `linuxBackendChooser` · 145 planned, +148/−24 at `1c1c0cda9`. Main #944. All 34 suites passed, including the 27 GUI targets, 10,197 shell checks and four Export probes. Native Linux compile and no-server probes passed with and without the JACK runtime. No hardware walk.
+CLAIMED SC-08, recorder, 2026-12-19
+SC-08 · `releaseBackgroundAudio` · 100 lines planned for the remaining Audio setting `audio.releaseDeviceInBackground` only. ADR-0203 keeps Never as the default. Other Settings rows remain separate.
 QUESTION FOR WIN: reserve a schema minor for SC-219: audio_clips.ram_mode, a per-clip boolean shared with Session's existing launch flag. The initial push used 1.31 under the old instruction and will be corrected.
 QUESTION FOR WIN: reserve a schema minor for SC-217: relative audio clip Gain, Transpose and Sample Offset envelopes with their clip timing. Which timing and warp-marker rules should be stored for these streams (AU-06, DF-E98)?
 QUESTION FOR WIN: reserve a schema minor for SC-228 and SC-240: the song's groove pool, editable groove notes and groove parameters, per-clip assignment and global amount. Can the two rows use the same minor for this feature?
