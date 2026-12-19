@@ -12782,6 +12782,54 @@ void browserSampleFolders(AppCommands &commands, const std::filesystem::path &di
               browser.load(0) && file(1, drums, 1),
           "an overlapping Place has its own folder tree and browses the shared sample");
 }
+void browserPlaceScan(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ProjectDocument::open(dir / "scanning.adi", true, {}, error);
+    if (!doc)
+        return check(false, "SC-142: open a project to watch the Places scan");
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(), "scan");
+    root.setSize(1200, 1000);
+    auto &browser = root.browser;
+    LibraryListing listing;
+    listing.places.push_back({"Kit", dir / "Kit", "one"});
+    const auto snapshot = std::make_shared<const BrowserLibrarySnapshot>(std::move(listing));
+    browser.setLibrarySnapshot(snapshot);
+    const auto row = [&](const char *name) {
+        const auto &labels = browser.sidebar();
+        const auto entry = std::ranges::find(labels, juce::String(name), &BrowserPanel::Entry::name);
+        return entry == labels.end() ? -1 : static_cast<int>(entry - labels.begin());
+    };
+    const auto pixels = [&](int index) {
+        juce::Image image(juce::Image::ARGB, browser.getWidth(), browser.getHeight(), true, juce::SoftwareImageType());
+        {
+            juce::Graphics g(image);
+            browser.paintEntireComponent(g, false);
+        }
+        auto bounds = browser.sidebarRowBounds(index).getIntersection(browser.sidebarArea()).removeFromRight(18);
+        std::vector<juce::Colour> values;
+        for (int y = bounds.getY(); y < bounds.getBottom(); ++y)
+            for (int x = bounds.getX(); x < bounds.getRight(); ++x)
+                values.push_back(image.getPixelAt(x, y));
+        return values;
+    };
+    const int kit = row("Kit"), samples = row("Samples");
+    if (kit < 0 || samples < 0)
+        return check(false, "SC-142: both the Place and Samples have labels");
+    browser.choose(kit);
+    const auto idle = pixels(kit), ordinary = pixels(samples);
+    browser.setLibrarySnapshot(snapshot, false);
+    check(!idle.empty() && pixels(kit) != idle && pixels(samples) == ordinary,
+          "SC-142: the wheel appears beside the indexing Place only, even on the same snapshot");
+    browser.setLibrarySnapshot(snapshot, true);
+    check(pixels(kit) == idle && browser.selected() == kit, "SC-142: finishing clears the wheel and keeps the Place");
+    const std::array pending{LibraryFolder{"New", dir / "New"}};
+    browser.setLibrarySnapshot(snapshot, false, pending);
+    const auto added = row("New");
+    check(added >= 0 && browser.sidebar()[static_cast<std::size_t>(added)].scanning && pixels(kit) == idle,
+          "SC-142: a new folder appears while waiting for its first index, leaving other Places alone");
+    browser.setLibrarySnapshot(snapshot, true);
+    check(row("New") < 0 && browser.selected() == kit, "SC-142: no temporary row survives a cancelled scan");
+}
 void browserMissingPlace(AppCommands &commands, const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
     // Canonical, so the stored folder text and the scanned Place's root are written alike.
@@ -46576,6 +46624,13 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Note Editor selection)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--place-scan-only") {
+        browserPlaceScan(commands, temp.path());
+        browserLibraryRescan(commands, temp.path());
+        browserMissingPlace(commands, temp.path());
+        std::printf("%d checks, %d failures (Places scan)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--browser-search-speed-only") {
         browserSearchSpeed(commands, temp.path());
         std::printf("%d checks, %d failures (Browser search)\n", checks, failures);
@@ -51023,6 +51078,7 @@ int main(int argc, char **argv) {
     trace("browserPlaces", [&] { browserPlaces(commands, temp.path()); });
     trace("browserLibraryRescan", [&] { browserLibraryRescan(commands, temp.path()); });
     trace("browserSampleFolders", [&] { browserSampleFolders(commands, temp.path()); });
+    trace("browserPlaceScan", [&] { browserPlaceScan(commands, temp.path()); });
     trace("browserMissingPlace", [&] { browserMissingPlace(commands, temp.path()); });
     trace("browserNameAndHide", [&] { browserNameAndHide(commands, temp.path()); });
     trace("browserColumns", [&] { browserColumns(temp.path()); });

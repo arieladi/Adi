@@ -31,6 +31,7 @@ struct LibraryPlace {
     std::string problem{};
     std::vector<std::filesystem::path> directories{}; // relative paths, including empty folders
     bool starterDrums = false;
+    std::filesystem::path configuredRoot{}; // match the next scan without resolving links on the message thread
 };
 struct LibraryFile {
     enum class Kind { Audio, Midi, Project };
@@ -204,6 +205,7 @@ inline LibraryListing scanLibrary(library::Index &index, const std::vector<Libra
             auto id = folder.starterDrums ? kStarterDrumsVolumeId : "folder:" + media::pathUtf8(root);
             LibraryPlace place{folder.name, root, std::move(id), folder.userLibrary};
             place.starterDrums = folder.starterDrums;
+            place.configuredRoot = folder.root;
             if (identified && !byVolume.contains(volume.id)) {
                 auto scanned = index.scan(volume, {}, stop);
                 if (scanned.cancelled) break;
