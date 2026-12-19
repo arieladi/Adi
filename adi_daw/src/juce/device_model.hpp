@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -337,6 +338,10 @@ public:
     [[nodiscard]] virtual std::int32_t sidechainInputChannels() const noexcept { return 0; }
     // Owner records activation intent before the graph is prepared. Formats
     // needing a bus reactivation do it under their existing preparation gate.
+    // Owner-only. The index is a VST3 output bus index or a stable CLAP port ID.
+    struct OutputPort { std::uint32_t index; std::string name; };
+    [[nodiscard]] virtual std::vector<OutputPort> additionalOutputs() const { return {}; }
+    virtual void configureOutputs(std::span<const std::uint32_t>) {}
     virtual bool configureSidechain(bool active) { return !active || sidechainInputChannels()>0; }
 
     [[nodiscard]] virtual bool producesNotes() const noexcept { return false; }

@@ -139,6 +139,8 @@ struct NoteOutput {
 };
 
 /// What a node is handed for one SEGMENT of one block.
+struct PluginOutput;
+
 struct NodeIo {
     /// Summed inputs. Null when the node has none — an instrument or a clip
     /// reader — and a node must check rather than assume.
@@ -192,6 +194,7 @@ struct NodeIo {
     const DeviceTransport* deviceTransport = nullptr; ///< valid only during this call
 
     NoteOutput* noteOutput = nullptr; // writable only during this segment
+    PluginOutput* pluginOutputs = nullptr;
 
     /// This call is at full width: `out64` is the buffer to write.
     [[nodiscard]] bool wide() const noexcept { return out64 != nullptr; }
@@ -252,6 +255,7 @@ class Node {
 public:
     virtual ~Node() = default;
     // Set once by the owner before placement. Helpers and track sums have no device row.
+    [[nodiscard]] std::int64_t processingDeviceId() const noexcept { return processingDeviceId_; }
     void setProcessingDeviceId(std::int64_t id) noexcept { processingDeviceId_ = id; }
     Node(const Node&) = delete;
     Node& operator=(const Node&) = delete;
@@ -530,6 +534,45 @@ private:
     const std::shared_ptr<ScopePorts> scopePorts_ = std::make_shared<ScopePorts>();
     std::atomic<EventSource*> eventSource_{nullptr};
     std::shared_ptr<void> eventSourceOwner_;
+};
+
+/// One graph-owned secondary output. A plug-in can render several segments
+/// before its listeners run. Keep each at its block offset until consumed.
+struct PluginOutput final : Node {
+    PluginOutput(std::uint32_t port, std::int32_t width) : index(port), channels(width) {}
+    std::uint32_t index;
+    PluginOutput* next = nullptr;
+    void prepare(double, std::int32_t frames) override {
+        stride = frames;
+        data.assign(static_cast<std::size_t>(channels) * static_cast<std::size_t>(frames), 0.);
+    }
+    template<class Sample>
+    void write(const NodeIo& io, Sample* const* bus, std::int32_t count) noexcept {
+        if (!bus || count <= 0) return;
+        for (std::int32_t c = 0; c < channels; ++c) {
+            const auto src = count == 1 && c == 1 ? 0 : c;
+            if (src < count && bus[src])
+                std::copy_n(bus[src], io.frames, channel(c) + io.blockOffset);
+        }
+    }
+    const char* name() const noexcept override { return "instrument output"; }
+    bool alwaysProcess() const noexcept override { return true; }
+    bool processesDouble() const noexcept override { return true; }
+    void process(const NodeIo& io) noexcept override {
+        for (std::int32_t c = 0; c < channels; ++c) {
+            auto* src = channel(c) + io.blockOffset;
+            if (io.wide()) std::copy_n(src, io.frames, io.out64[c] + io.blockOffset);
+            else for (std::int32_t i = 0; i < io.frames; ++i)
+                io.out[c][io.blockOffset + i] = static_cast<float>(src[i]);
+            std::fill_n(src, io.frames, 0.);
+        }
+    }
+private:
+    double* channel(std::int32_t c) noexcept {
+        return data.data() + static_cast<std::size_t>(c) * static_cast<std::size_t>(stride);
+    }
+    std::int32_t channels, stride = 0;
+    std::vector<double> data;
 };
 
 using NodeId = std::int32_t;
@@ -1016,6 +1059,7 @@ public:
     [[nodiscard]] bool validateTopology() { error_.clear(); return topoSort(); }
     /// Construction only. An explicit null binding suppresses a node's legacy
     /// source. Owners are retired with the graph, never on the callback.
+    void bindPluginOutput(NodeId source, PluginOutput& output);
     bool setEventSource(NodeId, EventSourceBinding);
     void setNodePreparePolicy(NodePreparePolicy policy) noexcept {
         nodePreparePolicy_ = policy;
@@ -1350,6 +1394,7 @@ private:
             if (fixedLatency) return {*fixedLatency, true};
             return node ? node->latencyReport() : LatencyReport{};
         }
+        PluginOutput* pluginOutputs = nullptr;
         EventSourceBinding eventSource;
         bool explicitEventSource = false;
         std::uint64_t preparationRevision = 0;

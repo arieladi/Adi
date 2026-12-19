@@ -3163,6 +3163,17 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->externalAudioOutputs = [this] { return std::span<const std::pair<int, std::string>>(audioOutputs_); };
         root->monoAudioOutputs = [this] { return std::span<const std::pair<int, std::string>>(monoAudioOutputs_); };
+        root->instrumentOutputs = [this](std::int64_t track) {
+            std::vector<std::pair<rows::TrackAudioInput, std::string>> result;
+            for (auto* node : document_->session().chainFor(track)) {
+                for (auto& port : node->instance().additionalOutputs()) {
+                    rows::TrackAudioInput input{track, engine::Tap::PluginOutput,
+                                                node->processingDeviceId(), port.index};
+                    result.emplace_back(input, std::move(port.name));
+                }
+            }
+            return result;
+        };
         root->validateAudioRouting = [this](const rows::Model &model, std::string &error) {
             return document_->session().validateRouting(model, error);
         };
@@ -4264,7 +4275,7 @@ class AdiApplication final : public juce::JUCEApplication,
             for (auto &copied : deviceClipboard_)
                 if (copied.sourceFile == projectSave_->sourceIdentity)
                     copied.sourceFile = after;
-            commands_->clipClipboard().rebase(projectSave_->sourceIdentity, after);
+            commands_->clipClipboard().rebase(projectSave_->sourceIdentity, after, document_->store());
             untitledIdentity_.reset();
             untitledFolder_.clear();
             root_->needsFirstSave = false;

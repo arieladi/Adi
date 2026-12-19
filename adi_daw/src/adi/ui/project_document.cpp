@@ -512,9 +512,18 @@ long double trackRenderLength(Store &store, const engine::TrackNode &track, doub
         return static_cast<long double>(cache.getColumn(0).getInt64()) / cache.getColumn(1).getDouble();
     }
     edit::TimeMap time(store.db());
-    SQLite::Statement ends(store.db(), R"sql(
+    // A receiver can have no clips of its own. Follow the instrument feeds that
+    // Freeze captures, including those of group members. UNION stops cycles.
+    std::string subtree = R"sql(
         WITH RECURSIVE subtree(id) AS (
             SELECT ? UNION SELECT tracks.id FROM tracks JOIN subtree ON tracks.parent_id=subtree.id
+    )sql";
+    if (store.db().tableExists("track_inputs"))
+        subtree += R"sql(
+            UNION SELECT t.source_track_id FROM track_inputs t JOIN subtree ON t.track_id=subtree.id
+                WHERE t.tap='plugin_output'
+        )sql";
+    SQLite::Statement ends(store.db(), subtree + R"sql(
         )
         SELECT time_base,pos_ticks,length_ticks,pos_ns,length_ns FROM clips
             WHERE lane_id IS NULL AND track_id IN subtree

@@ -2217,6 +2217,13 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
     }
     if (scrubArea().contains(from_))
         return;
+    if (picked_ != RulerPart::None && area.contains(from_) && e.mods.isCommandDown() && !e.mods.isAltDown()) {
+        // The command key moves the selected region's markers here, including on macOS.
+        const auto songTick = time.grid.snap ? time.snap(dragStartTick_, false) : dragStartTick_;
+        panel.setField(e.mods.isShiftDown() ? ClipViewPanel::Field::End : ClipViewPanel::Field::Start,
+                       ClipWindow::of(*clip).toSource(songTick));
+        return;
+    }
     if (std::uint64_t picked = 0; noteAt(from_) == nullptr) {
         if (const auto other = otherClipAt(from_, &picked); other != 0 && picked != 0 && e.mods.isShiftDown() && !panel.focus()) {
             auto &selection = otherSelection(other);
@@ -3037,6 +3044,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     return false;
 }
 void NoteEditor::showClip() {
+    picked_ = RulerPart::None;
     releasePianoPreview();
     fitPending_ = true;
     resized();

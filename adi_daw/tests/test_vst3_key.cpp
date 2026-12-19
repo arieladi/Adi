@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Owned SDK fixture only. No editor, desktop input or audio device.
 #include "adi/blob.hpp"
+#include "adi/audio/wav_file.hpp"
+#include "adi/freeze_commands.hpp"
+#include "adi/history.hpp"
+#include "adi/track_audio_input.hpp"
+#include "juce/clap_host.hpp"
+#include <fstream>
 #include "adi/media/media_ops.hpp"
 #include "adi/ui/project_document.hpp"
 #include "juce/vst3_host.hpp"
 #include <pluginterfaces/vst/ivsteditcontroller.h>
 #include "temp_directory.hpp"
+#include "track_render_wait.hpp"
+#include "adi/textproj.hpp"
 #include "host_note_output.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -748,6 +756,132 @@ void documentContract(device::Vst3Host &host, const juce::PluginDescription &des
     reopened->release();
 }
 
+void pluginOutputs(const engine::DeviceLoader& loader, bool clap) {
+    test::TempDirectory folder("vst3_key", clap ? "clap_outputs" : "vst3_outputs");
+    StoreError error{};
+    auto store = Store::create(folder.path() / "outputs.adi", error);
+    if (!store) throw std::runtime_error(toString(error));
+    auto& db = store->db();
+    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA, std::ios::binary);
+    db.exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+    db.exec("INSERT INTO tracks(id,kind,name,monitor_mode) VALUES(1,'master','Main',0),"
+            "(2,'instrument','Drums',0),(3,'audio','Kick',1),(4,'audio','Snare',1);"
+            "INSERT INTO device_chains(id,track_id) VALUES(7,2)");
+    db.exec(clap ? "INSERT INTO plugin_refs(id,format,uid) VALUES(1,'clap','org.adi.test.native-host')"
+                 : "INSERT INTO plugin_refs(id,format,uid) VALUES(1,'vst3','expression')");
+    db.exec("INSERT INTO devices(id,chain_id,plugin_ref_id,always_process) VALUES(8,7,1,1)");
+    const auto route = [&](std::int64_t track, std::uint32_t port) {
+        return OpJournal(*store).commit(setTrackAudioInput(track,
+            rows::TrackAudioInput{2,engine::Tap::PluginOutput,8,port})).ok;
+    };
+    const float kick = clap ? 0.25f : 0.75f;
+    const float snare = clap ? -0.125f : -0.25f;
+    const float mainLevel = clap ? 0.0f : 0.125f;
+    StereoConstant signal(.125f,.125f);
+    engine::Session session;
+    session.setSourcesFor([&](std::int64_t id) {
+        return id == 2 ? std::vector<engine::Node*>{&signal} : std::vector<engine::Node*>{};
+    });
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store, loader, engine::SessionSpec{2,48000,128}))
+        throw std::runtime_error(session.error());
+    session.transport().play();
+    const auto hears = [&](float expected) {
+        std::array<float,128> left{},right{};
+        std::array<float*,2> outs{left.data(),right.data()};
+        engine::AudioIo io;
+        io.out=outs.data(); io.numOut=2; io.frames=128;
+        for (int i=0;i<16;++i) session.process(io);
+        if (left.back()!=expected || right.back()!=expected)
+            std::printf("%s got %.6f/%.6f expected %.6f\n",clap?"CLAP":"VST3",left.back(),right.back(),expected);
+        return left.back()==expected && right.back()==expected;
+    };
+    const auto chain = session.chainFor(2);
+    check(chain.size() == 1 && chain.front()->processingDeviceId() == 8,
+          "SC-331: chooser identifies the instrument by device instance");
+    if (chain.size() == 1) {
+        const auto ports = chain.front()->instance().additionalOutputs();
+        check(ports.size() == 2 && ports[0].name == "Kick" && ports[1].name == "Snare" &&
+              ports[0].index == (clap ? 37u : 1u) && ports[1].index == (clap ? 11u : 2u),
+              "SC-331: expose the declared additional ports in order, including dormant ones");
+    }
+    check(hears(mainLevel),"SC-331: only the unchanged main output before routing");
+    check(route(3,clap?37u:1u) && route(4,clap?11u:2u) && session.refresh(*store) &&
+          hears(mainLevel+kick+snare),"SC-331: both additional outputs on Monitor In");
+    db.exec("UPDATE tracks SET muted=1 WHERE id=3");
+    check(session.refresh(*store) && hears(mainLevel+snare),"SC-331: muting Kick leaves Snare and main");
+    db.exec("UPDATE tracks SET muted=0,soloed=1 WHERE id=3");
+    check(session.refresh(*store) && hears(kick),"SC-331: solo hears only Kick");
+    db.exec("UPDATE tracks SET soloed=0 WHERE id=3");
+    const auto matches = [](const std::filesystem::path& path, float expected) {
+        audio::WavReader wave(path);
+        std::array<float,1024> samples{};
+        return wave.channels()==2 && wave.read(samples.data(),512)==512 &&
+            std::all_of(samples.begin()+512,samples.end(),[&](float sample){return sample==expected;});
+    };
+    render::Job job;
+    job.session={2,48000,128}; job.endSample=1024;
+    job.project=store->path(); job.directory=folder.path();
+    job.source.trackId=4; job.encoding.format=audio::WavFormat::Float32;
+    render::Queue queue;
+    (void)queue.add(job);
+    queue.run(loader);
+    const auto exported=queue.snapshot().front().result;
+    check(exported.state==render::JobState::Completed,exported.error.c_str());
+    check(exported.state==render::JobState::Completed && matches(exported.output,snare),
+          "SC-331: exported Snare contains only its device port");
+    render::FreezeCaptureSpec freeze;
+    freeze.session=job.session; freeze.endSample=1024; freeze.tracks={3};
+    const auto capture=render::captureFreezeAudio(*store,freeze,loader);
+    check(capture.ready(),capture.error().c_str());
+    if (clap && capture.ready())
+        check(capture.streams().front().preFxLatency == 7,
+              "SC-331: receiver carries the instrument's seven samples of latency");
+    check(capture.ready() && matches(capture.streams().front().preFx,kick) &&
+          matches(capture.streams().front().postFx,kick),"SC-331: Freeze captures the isolated Kick");
+    auto prepared = adi::freeze::prepareFreeze(*store, capture, 0, 100);
+    check(prepared.ready(), prepared.error().c_str());
+    if (prepared.ready()) {
+        const auto committed = adi::freeze::commitFreeze(*store, prepared, 0);
+        check(committed.ok, "SC-331: commit the receiver Freeze");
+        if (committed.ok)
+            check(History(*store).undo().ok && session.refresh(*store) && hears(mainLevel+kick+snare),
+                  "SC-331: Undo Freeze restores both routed outputs");
+    }
+    check(OpJournal(*store).commit(setTrackAudioInput(3,std::nullopt)).ok &&
+          OpJournal(*store).commit(setTrackAudioInput(4,std::nullopt)).ok &&
+          session.refresh(*store) && hears(mainLevel),"SC-331: clearing listeners leaves the main output intact");
+
+    // Unlike the fixed-length capture above, Freeze Track must find its own end.
+    // Only the source has Arrangement material (one beat at 120 BPM).
+    db.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(7,2,'midi',0," +
+            std::to_string(textproj::kPPQ) + ")");
+    if (!route(3, clap ? 37u : 1u) || !store->close()) {
+        check(false, "SC-331: prepare an empty receiving track for Freeze");
+        return;
+    }
+    std::string why;
+    auto document = ui::ProjectDocument::open(folder.path() / "outputs.adi", false, loader, why);
+    if (!document) {
+        check(false, ("SC-331: open receiver for Freeze: " + why).c_str());
+        return;
+    }
+    document->prepare(48000., 128);
+    document->configureFreezeTail(0.);
+    if (!document->freezeTrack(3)) {
+        check(false, ("SC-331: Freeze follows the instrument's MIDI clip: " + document->error()).c_str());
+        return;
+    }
+    std::int64_t tick = 0;
+    const auto outcome = test::waitWhileAdvancing([&] { return document->trackRenderRunning(); },
+        [&] { document->tick(++tick); }, std::chrono::seconds(30), std::chrono::seconds(300));
+    const auto status = document->takeTrackRenderStatus();
+    check(outcome.finished && document->store().db().execAndGet(
+              "SELECT coalesce(max(frames),0) FROM frozen_renders WHERE track_id=3").getInt64() >= 24000,
+          ("SC-331: Freeze covers the full source beat: " + status.value_or(outcome.describe())).c_str());
+    document->release();
+}
+
 void contract() {
     declaredMidiMap();
     monoOnStereo();
@@ -802,6 +936,20 @@ void contract() {
         test::hostedNoteOutput(effect, check);
     }
     transpose(false);
+    pluginOutputs([&](const engine::DeviceRequest& request, std::string& error) {
+        return host.makeDevice(*expression,request.sampleRate,request.maxFrames,error);
+    },false);
+#ifdef ADI_OUTPUT_CLAP
+    device::ClapHost clapHost;
+    pluginOutputs([&](const engine::DeviceRequest& request, std::string& error) {
+        device::ClapPluginRef ref;
+        ref.bundlePath=ADI_OUTPUT_CLAP;
+        ref.id="org.adi.test.native-host";
+        ref.name="Native host test";
+        ref.isInstrument=true;
+        return clapHost.makeDevice(ref,request.sampleRate,request.maxFrames,error);
+    },true);
+#endif
     stateCaptureContract(host, *expression, refuseStreams);
     mpeWire(host, *expression, *mapped, readLegacyMidi, mappedMemberBend);
     mpeSwitchReleases(host, *mapped, readNoteWire);

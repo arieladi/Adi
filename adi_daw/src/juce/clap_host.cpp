@@ -1080,6 +1080,16 @@ engine::LatencyReport ClapDevice::latencyReport() const noexcept {
     return {static_cast<std::int32_t>(l), true};
 }
 
+void ClapDevice::configureOutputs(std::span<const std::uint32_t> ports) {
+    if (!instrument_) return;
+    std::vector<std::uint32_t> wanted(ports.begin(), ports.end());
+    std::sort(wanted.begin(), wanted.end());
+    wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+    if (wanted == requestedOutputs_) return;
+    requestedOutputs_ = std::move(wanted);
+    ++outputRevision_;
+}
+
 void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
     // Every one of these is checked, not just the plugin pointer. A plugin
     // may return an incomplete vtable, and a host that dies because of it is
@@ -1125,7 +1135,7 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
     const std::uint64_t shapeNow = glue_ != nullptr ? glue_->portChanges() : 0;
     const std::uint64_t restartNow = glue_ != nullptr ? glue_->restartRequests() : 0;
     if (activated_ && sampleRate == sampleRate_ && maxFrames == maxFrames_ &&
-        shapeNow == shapeSeen_ && restartNow == restartSeen_ && requestedOffline_ == preparedOffline_) {
+        preparedOutputs_ == outputRevision_ && shapeNow == shapeSeen_ && restartNow == restartSeen_ && requestedOffline_ == preparedOffline_) {
         return;
     }
     // FROM HERE THE PLUG-IN IS STOPPED, DEACTIVATED AND ITS BUSES REBUILT,
@@ -1169,6 +1179,7 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
     // inputs and indexed the second one past the end of our array.
     inBuses_.clear();
     outBuses_.clear();
+    outputPorts_.clear();
     const auto* ports = static_cast<const clap_plugin_audio_ports_t*>(
         plugin_->get_extension(plugin_, CLAP_EXT_AUDIO_PORTS));
 
@@ -1190,10 +1201,13 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
             const std::uint32_t n = ports->count(plugin_, isInput);
             for (std::uint32_t i = 0; i < n; ++i) {
                 clap_audio_port_info_t info{};
-                const std::int32_t chans =
-                    ports->get(plugin_, i, isInput, &info)
-                        ? static_cast<std::int32_t>(info.channel_count) : channels_;
+                const bool found = ports->get(plugin_, i, isInput, &info);
+                const auto chans = found ? static_cast<std::int32_t>(info.channel_count) : channels_;
                 addBus(isInput ? inBuses_ : outBuses_, chans);
+                if (!isInput && i > 0 && instrument_ && found && chans > 0 && info.id != CLAP_INVALID_ID) {
+                    outBuses_.back().port = info.id;
+                    outputPorts_.push_back({info.id, std::string(info.name, std::find(std::begin(info.name), std::end(info.name), '\0'))});
+                }
             }
         }
     } else {
@@ -1234,6 +1248,20 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
     // d2) hands a plugin segments as short as one frame. Passing the block
     // size as the minimum was a promise the graph breaks on every split
     // (linux's audit, C3; ADR-0123).
+    // The activation extension takes enumeration positions, the song stores port IDs.
+    if (outputRevision_ && plugin_->get_extension) {
+        const auto* activation = static_cast<const clap_plugin_audio_ports_activation_t*>(
+            plugin_->get_extension(plugin_, CLAP_EXT_AUDIO_PORTS_ACTIVATION));
+        if (activation && activation->set_active) {
+            for (std::size_t i = 1; i < outBuses_.size(); ++i) {
+                const auto port = outBuses_[i].port;
+                const bool wanted = std::binary_search(requestedOutputs_.begin(), requestedOutputs_.end(), port);
+                if (!activation->set_active(plugin_, false, static_cast<std::uint32_t>(i), wanted, 0) && wanted)
+                    outBuses_[i].port = CLAP_INVALID_ID;
+            }
+        }
+    }
+    preparedOutputs_ = outputRevision_;
     activated_ = plugin_->activate(plugin_, sampleRate, 1u,
                                    static_cast<std::uint32_t>(maxFrames));
     // `start_processing` RETURNS whether it worked, and `process` is legal
@@ -1627,6 +1655,13 @@ void ClapDevice::process(const engine::NodeIo& io) noexcept {
         return;
     }
     pendingRead_.store(read,std::memory_order_release);
+    for (auto* sink = io.pluginOutputs; sink; sink = sink->next) {
+        const auto bus = std::find_if(outBuses_.begin(), outBuses_.end(),
+                                      [&](const Bus& item) { return item.port == sink->index; });
+        if (bus == outBuses_.end() || n != io.frames) continue;
+        if (wide64) sink->write(io, bus->wptrs.data(), bus->channels);
+        else sink->write(io, bus->ptrs.data(), bus->channels);
+    }
 
     if (wideIo) {
         for (std::int32_t c = 0; c < io.channels; ++c) {

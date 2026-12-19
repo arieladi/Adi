@@ -376,6 +376,24 @@ void Vst3Device::readInputBusRoles() {
         if(width>0 && width<=64)keyChannels_=width;
     }
 }
+std::vector<DeviceInstance::OutputPort> Vst3Device::additionalOutputs() const {
+    std::vector<OutputPort> result;
+    if (instrument_ && inst_)
+        for (int i = 1; i < inst_->getBusCount(false); ++i)
+            if (const auto* bus = inst_->getBus(false, i))
+                result.push_back({static_cast<std::uint32_t>(i), bus->getName().toStdString()});
+    return result;
+}
+
+void Vst3Device::configureOutputs(std::span<const std::uint32_t> ports) {
+    const auto previous = requestedOutputs_;
+    requestedOutputs_ = 0;
+    if (instrument_)
+        for (auto port : ports)
+            if (port > 0 && port < 64) requestedOutputs_ |= std::uint64_t{1} << port;
+    if (requestedOutputs_ != previous) ++outputRevision_;
+}
+
 void Vst3Device::prepareAudioBuses() {
     inputLayout_.clear();outputLayout_.clear();
     const auto layout=[&](bool input,std::vector<PreparedBus>& buses) {
@@ -801,6 +819,19 @@ void Vst3Device::prepare(double sampleRate, std::int32_t maxFrames) {
         const bool wanted=wantsKeyBusEnabled();
         if(key->isEnabled()!=wanted && !key->enable(wanted))refuseKey();
     } else if(keyRequested_)refuseKey();
+    // Only undo activations we made. Leave default-active buses alone.
+    if (requestedOutputs_ || enabledByHost_) {
+        for (int i = 1; i < inst_->getBusCount(false) && i < 64; ++i) {
+            auto* bus = inst_->getBus(false, i);
+            if (!bus) continue;
+            const auto bit = std::uint64_t{1} << static_cast<unsigned>(i);
+            if ((requestedOutputs_ & bit) != 0) {
+                if (!bus->isEnabled() && bus->enable(true)) enabledByHost_ |= bit;
+            } else if ((enabledByHost_ & bit) && bus->enable(false)) {
+                enabledByHost_ &= ~bit;
+            }
+        }
+    }
     readInputBusRoles();
     const auto* grantedMain=mainInputBus_>=0?inst_->getBus(true,mainInputBus_):nullptr;
     channels_=std::max(grantedMain?grantedMain->getNumberOfChannels():0,inst_->getMainBusNumOutputChannels());
@@ -1146,6 +1177,12 @@ void Vst3Device::copyIn(const engine::NodeIo& io, std::int32_t n, std::int32_t /
 }
 
 void Vst3Device::copyOut(const engine::NodeIo& io, std::int32_t n, std::int32_t ch) noexcept {
+    for (auto* sink = io.pluginOutputs; sink; sink = sink->next) {
+        if (!sink->index || sink->index >= outputBuses_.size() || n != io.frames) continue;
+        const auto& bus = outputBuses_[sink->index];
+        if (double_) sink->write(io, bus.channelBuffers64, bus.numChannels);
+        else sink->write(io, bus.channelBuffers32, bus.numChannels);
+    }
     const std::int32_t off = io.blockOffset;
     // A segment shorter than the buffer leaves the tail untouched, and the
     // tail is last block's audio: the rest of the segment is silenced.

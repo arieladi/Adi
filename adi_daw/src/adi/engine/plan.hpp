@@ -66,6 +66,7 @@ enum class Tap : std::uint8_t {
     PostFx,      ///< after the audio effects, before the fader: a Pre send
     PostFader,   ///< after the fader, pan and mute: a Post send
     PostMixer,   ///< after the mixer, solo included
+    PluginOutput, ///< secondary instrument output, identified by TrackAudioInput
 };
 
 struct PlannedEdge {

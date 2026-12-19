@@ -150,23 +150,28 @@ struct AutomationOwner {
     std::int64_t id;
     std::string address;
 };
-std::vector<AutomationOwner> trackOwners(SQLite::Database& db,std::int64_t track) {
+std::vector<AutomationOwner> trackOwners(SQLite::Database& db,std::int64_t track,bool portable=false) {
     std::vector<AutomationOwner> owners{{"track",track,""}};
     // The device's position, plug-in and rack kind together identify the
     // corresponding control on another track. The ID wins on the same track.
     SQLite::Statement devices(db,
         "WITH RECURSIVE owned(id,address,visited) AS ("
-        "SELECT d.id,printf('%lld/%lld/%lld/%Q',c.ord,d.ord,coalesce(d.plugin_ref_id,0),d.rack_kind),"
-        "printf('/%lld/',d.id) FROM devices d JOIN device_chains c ON c.id=d.chain_id WHERE c.track_id=? "
-        "UNION ALL SELECT d.id,o.address||printf('/%lld/%lld/%lld/%Q',c.ord,d.ord,coalesce(d.plugin_ref_id,0),d.rack_kind),"
+        "SELECT d.id,printf('%lld/%lld/%Q/%Q',c.ord,d.ord,CASE WHEN ?2 THEN p.format||':'||p.uid ELSE d.plugin_ref_id END,d.rack_kind),"
+        "printf('/%lld/',d.id) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+        "LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE c.track_id=?1 "
+        "UNION ALL SELECT d.id,o.address||printf('/%lld/%lld/%Q/%Q',c.ord,d.ord,CASE WHEN ?2 THEN p.format||':'||p.uid ELSE d.plugin_ref_id END,d.rack_kind),"
         "o.visited||printf('%lld/',d.id) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
-        "JOIN owned o ON c.parent_device_id=o.id WHERE instr(o.visited,printf('/%lld/',d.id))=0) "
+        "LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id JOIN owned o ON c.parent_device_id=o.id "
+        "WHERE instr(o.visited,printf('/%lld/',d.id))=0) "
         "SELECT id,address FROM owned ORDER BY id");
-    devices.bind(1,track);
+    devices.bind(1,track);devices.bind(2,portable?1:0);
     while(devices.executeStep())
         owners.push_back({"device",devices.getColumn(0).getInt64(),devices.getColumn(1).getString()});
-    SQLite::Statement sends(db,"SELECT id,printf('%s/%lld/%lld',dst_kind,dst_id,ord) FROM routing "
-                               "WHERE src_kind='track' AND src_id=? AND kind='send' ORDER BY id");
+    SQLite::Statement sends(db,portable?
+        "SELECT r.id,printf('%s/%Q/%lld',r.dst_kind,t.name,r.ord) FROM routing r JOIN tracks t ON t.id=r.dst_id "
+        "WHERE r.src_kind='track' AND r.src_id=? AND r.kind='send' AND r.dst_kind='track' ORDER BY r.id":
+        "SELECT id,printf('%s/%lld/%lld',dst_kind,dst_id,ord) FROM routing "
+        "WHERE src_kind='track' AND src_id=? AND kind='send' ORDER BY id");
     sends.bind(1,track);
     while(sends.executeStep())
         owners.push_back({"routing",sends.getColumn(0).getInt64(),sends.getColumn(1).getString()});
@@ -760,6 +765,89 @@ Payload copyAutomationTime(Store& store,const TimeMap& time,std::int64_t beginTi
         if(!copied.is_null())result.push_back(std::move(copied));
     }
     return result;
+}
+
+// Only a single-clip copy can leave its project. Keep the clip's own streams
+// intact, but take the control identities with them, never just the row IDs.
+void captureClipTargets(Store& store,Payload& image) {
+    auto& lanes=image["clipTargets"];lanes=Payload::array();
+    for(const auto& data:image.at("children").at("automation_data")) {
+        const auto id=detail::signedInteger(data.at("lane_id"));
+        if(auto lane=detail::captureRow(store.db(),"automation_lanes","id",id)) {
+            if(lane->at("owner_kind")=="clip" && lane->at("owner_id")!=image.at("id"))continue;
+            lanes.push_back(*lane);
+        }
+    }
+    auto& addresses=image["addresses"];addresses=Payload::array();
+    for(const auto& owner:trackOwners(store.db(),detail::signedInteger(image.at("row").at("track_id")),true))
+        addresses.push_back({{"kind",owner.kind},{"id",owner.id},{"address",owner.address}});
+}
+bool remapClipTargets(Store& store,Payload& image,Payload& envelopes,clip_edit::CopyIds& ids) {
+    const auto track=detail::signedInteger(image.at("row").at("track_id"));
+    const auto owners=trackOwners(store.db(),track,true);
+    const auto target=[&](const Payload& lane)->const AutomationOwner* {
+        const AutomationOwner* match=nullptr;
+        for(const auto& address:image.at("addresses")) {
+            if(lane.at("owner_kind")!=address.at("kind") || lane.at("owner_id")!=address.at("id"))continue;
+            for(const auto& owner:owners) {
+                if(address.at("kind")!=owner.kind || address.at("address")!=owner.address)continue;
+                if(match)return nullptr;
+                match=&owner;
+            }
+        }
+        return match;
+    };
+    bool omitted=false;
+    for(auto it=envelopes.begin();it!=envelopes.end();) {
+        auto& lane=it->at("lane");
+        if(const auto* owner=target(lane)) {
+            lane["owner_id"]=owner->id;
+            (*it)["track"]=track;
+            ++it;
+        } else {it=envelopes.erase(it);omitted=true;}
+    }
+    std::map<std::int64_t,std::int64_t> lanes;
+    for(auto lane:image.at("clipTargets")) {
+        const auto key=detail::signedInteger(lane.at("id"));
+        if(lanes.contains(key))continue;
+        if(lane.at("owner_kind")=="clip")lane["owner_id"]=image.at("id");
+        else {
+            const auto* owner=target(lane);
+            if(!owner)continue;
+            const auto existing=ownerLanes(store.db(),*owner);
+            const auto found=std::find_if(existing.begin(),existing.end(),[&](const auto& row){
+                return row.at("param_ref")==lane.at("param_ref");
+            });
+            if(found!=existing.end()) {
+                if(sameControl(lane,*found) && lane.at("time_base")==found->at("time_base"))
+                    lanes[key]=detail::signedInteger(found->at("id"));
+                continue;
+            }
+            lane["owner_id"]=owner->id;
+            lane["default_value"]=destinationDefault(store.db(),*owner,lane);
+        }
+        lane["id"]=lanes[key]=ids.next("automation_lanes");
+        if(!image.contains("owned_lanes"))
+            image["owned_lanes"]={{"automation_lanes",Payload::array()},{"automation_data",Payload::array()},
+                                  {"automation_segment_ranges",Payload::array()}};
+        image["owned_lanes"]["automation_lanes"].push_back(std::move(lane));
+    }
+    auto& children=image.at("children");
+    auto& streams=children.at("automation_data");
+    std::set<std::int64_t> dropped;
+    for(auto it=streams.begin();it!=streams.end();) {
+        const auto lane=lanes.find(detail::signedInteger(it->at("lane_id")));
+        if(lane!=lanes.end()) {(*it)["lane_id"]=lane->second;++it;}
+        else {
+            dropped.insert(detail::signedInteger(it->at("id")));
+            it=streams.erase(it);
+        }
+    }
+    auto& ranges=children.at("automation_segment_ranges");
+    for(auto it=ranges.begin();it!=ranges.end();)
+        if(dropped.contains(detail::signedInteger(it->at("data_id"))))it=ranges.erase(it);
+        else ++it;
+    return omitted || !dropped.empty();
 }
 
 Payload copyAutomationMaterial(Store& store,const TimeMap& time,std::int64_t track,

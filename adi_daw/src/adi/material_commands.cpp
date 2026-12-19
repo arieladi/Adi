@@ -136,7 +136,8 @@ struct ImportedPlacement {
 };
 MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double referenceRate,
                           const library::Index* index, ImportedHashes* hashes = nullptr,
-                          ImportedPlacement* placement = nullptr, const std::vector<WarpMarker>* exactMap = nullptr) {
+                          ImportedPlacement* placement = nullptr, const std::vector<WarpMarker>* exactMap = nullptr,
+                          bool mediaOnly = false) {
     // The callback refusal is a prvalue built in the caller's slot: guaranteed
     // elision, not optional NRVO, so it costs exactly one empty result.
     if(audio::onAudioThread)return {};
@@ -243,6 +244,11 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
             paths(mediaRequest,store,files->target);
         }
         if(!mediaRequest.opType.empty())result.edit.requests.push_back(std::move(mediaRequest));
+        if(mediaOnly) {
+            result.renderedMediaId=mediaId;
+            result.edit.ok=true;
+            return result;
+        }
         edit::TimeMap time(store.db());
         if((options.at.base!=0 && options.at.base!=1) || options.at.value<0)throw std::runtime_error("invalid import placement");
         const auto beginNs=options.at.base==0?time.nanos(options.at.value):options.at.value;
@@ -372,6 +378,20 @@ PreparedEdit prepareBatchReplacement(Store& store, std::span<const edit_plan::Cl
 }
 
 } // namespace
+MaterialEdit prepareClipboardAudio(Store& store,const Payload& source,double referenceRate) {
+    ImportOptions options;
+    std::string error;
+    options.source=media::resolveMedia(media::pathFromUtf8(source.at("folder").get<std::string>()),source,error);
+    if(options.source.empty())throw std::runtime_error(error);
+    options.copyIn=true;
+    options.mediaId=RowIds(store.db()).next("media_files");
+    auto imported=prepareAudio(store,options,referenceRate,nullptr,nullptr,nullptr,nullptr,true);
+    if(!imported.edit.ok)throw std::runtime_error(imported.edit.error);
+    const auto hash=source.at("hash_blake3").get<std::string>();
+    if(!hash.empty() && hash!=imported.files.front()->hash)
+        throw std::runtime_error("The copied clip's audio file changed.");
+    return imported;
+}
 MaterialEdit prepareImportAudio(Store& store,const ImportOptions& options,double referenceRate) {
     return prepareImportAudio(store,options,referenceRate,nullptr);
 }
