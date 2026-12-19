@@ -4,6 +4,26 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Second look: `codex/library-transfer` (`4b61e30de`; fix `2cd9878c0`, SC-143, SC-144, SC-403)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Clean `git merge-tree` against `origin/main` (`4b54f62df`, zero conflicts).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` (`adi_project_files_tests`, `adi_track_delete_tests`, `adi_ui_shell_tests`).
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 4 changed source files (`library_transfer.cpp`, `project_files.cpp`, `track_image.cpp`, `ui_browser.cpp`).
+  - `3/3` affected Linux test suites PASS under Xvfb: `adi_project_files_tests` (`15.64 s`), `adi_track_delete_tests` (`14.61 s`), and `adi_ui_shell_tests --browser-clip-only` (`32 checks, 0 failures`).
+- **All 6 prior findings verified closed (`2cd9878c0`):**
+  1. **Shared/colliding collected audio when saving multiple library clips/tracks to the same folder (Closed):** `StoreFileCollision::ShareLibraryMedia` refuses overwriting an existing `.clip.adi`/`.adi`, reuses identical collected audio by verified file revision + BLAKE3 content hash, and suffixes distinct files with colliding names.
+  2. **Clip save/drop duplicating unused song automation lanes and missing existing target strip lanes (Closed):** `track_image.cpp` captures only track `automation_lanes` referenced by the clip's `automation_data`, and `placeClip` reuses an existing target strip lane by `param_ref` and remaps `automation_data.lane_id` (verified through `bindStripAutomation`).
+  3. **Dropping a library clip onto an occupied span overlapping instead of trimming/splitting (Closed):** `clearCoveredSpan` reserves incoming IDs and prepares the main-lane replacement through `edit_plan::detail::prepareCaptured`, trimming or splitting existing clips cleanly in one Undo step.
+  4. **Cleared or portable built-in sample slots failing library capture (Closed):** `library::capture` skips empty sample slots and accepts valid embedded `source_f32le` portable sample blobs while still refusing genuinely missing media.
+  5. **Double-clicking or pressing Enter on `.clip.adi` in Browser opening it as a project (Closed):** `BrowserPanel::load` routes `isLibraryClip` to `dropLibraryFile(..., true)`, inserting on the selected compatible track or creating a new track when incompatible.
+  6. **Return and Main track library drags prompting for a file name before failing (Closed):** `BrowserPanel::saveLibraryItemAt` rejects `return` and `master` tracks immediately with a status message before opening the name box.
+- **For win:** `codex/library-transfer` (`4b61e30de`) — **LAND**.
+
+---
+
 ## 2026-12-19 — Second look: `codex/clip-paste-and-moves` (`be47028f8`; fix `d635dfe27`, SC-461)
 
 - **Verdict:** **LAND**
