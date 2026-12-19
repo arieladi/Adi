@@ -1601,6 +1601,47 @@ void anchoredTrackResize(AppCommands &commands, const std::filesystem::path &dir
     controls.mouseUp(dragAt(controls, corner, raised));
     root->frame();
 }
+void newerProjectCommands(AppCommands &commands, const std::filesystem::path &dir) {
+    const auto path = dir / "newer-commands.adi";
+    std::string error;
+    {
+        auto made = ProjectDocument::open(path, true, {}, error);
+        if (!made)
+            return check(false, "SC-168: create a project for command availability");
+        made->store().db().exec("PRAGMA user_version = " + std::to_string((kSchemaMajor + 1) * 1000));
+    }
+    auto doc = ProjectDocument::open(path, false, {}, error);
+    if (!doc)
+        return check(false, "SC-168: open a newer major for reading");
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(),
+                          doc->sessionState(), "newer-commands");
+    commands.activate(root);
+    root.setSize(1440, 900);
+    root.frame();
+    using C = AppCommands;
+    const auto info = [&](int id) {
+        juce::ApplicationCommandInfo item(id);
+        commands.getCommandInfo(id, item);
+        return item;
+    };
+    for (const auto id : {C::InsertAudioTrack, C::Undo, C::Paste, C::ActivateTrack1, C::ArrangementRecord,
+                          C::AddLocator, C::ImportAudioFile, C::FreezeTrack}) {
+        const auto item = info(id);
+        check((item.flags & juce::ApplicationCommandInfo::isDisabled) != 0 && item.description.contains("newer") &&
+                  item.description.contains("read-only"),
+              "SC-168: editing commands explain why this newer major is read-only");
+    }
+    check((info(C::ToggleBrowser).flags & juce::ApplicationCommandInfo::isDisabled) == 0 &&
+              (info(C::PlayStop).flags & juce::ApplicationCommandInfo::isDisabled) == 0 &&
+              root.command(C::ToggleBrowser),
+          "SC-168: reading and navigating the song remain available");
+    const auto count = root.reader().tracks().size();
+    check(!root.command(C::InsertAudioTrack) && root.error().find("newer") != std::string::npos &&
+              root.reader().tracks().size() == count,
+          "SC-168: direct edit dispatch gives the same reason before submitting a change");
+    commands.detach(root);
+    doc->release();
+}
 void tapTempoPlayback(const std::filesystem::path &dir) {
     settings::AppSettings settings(appdata::App::Daw, dir / "tap-playback-settings.json");
     AppCommands commands(settings);
@@ -46520,6 +46561,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Arrangement MIDI redraw)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--newer-project-only") {
+        newerProjectCommands(commands, temp.path());
+        std::printf("%d checks, %d failures (newer project commands)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mixer-monitor-only") {
         trace("mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });
         std::printf("%d checks, %d failures (Mixer monitoring)\n", checks, failures);
@@ -50879,6 +50925,7 @@ int main(int argc, char **argv) {
     trace("controlBarFeedback", [&] { controlBarFeedback(temp.path()); });
     trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
     trace("anchoredTrackResize", [&] { anchoredTrackResize(commands, temp.path()); });
+    trace("newerProjectCommands", [&] { newerProjectCommands(commands, temp.path()); });
     trace("tapTempoPlayback", [&] { tapTempoPlayback(temp.path()); });
     trace("groupTracks", [&] { groupTracks(commands, temp.path()); });
     trace("groupCommandContext", [&] { groupCommandContext(commands, temp.path()); });
