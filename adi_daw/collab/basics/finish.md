@@ -977,6 +977,10 @@ For win: codex/editor-keys-midi at d3adfea42 is ready. SC-323 includes the frame
 
 SC-242: `liveTuning`, `controllerLayouts`, `routingChooserMenus`. Planned 400 lines, final +338/−21. `codex/midi-tuning-tools` at `4b67e5721`. Three red pitch checks first, then 29/29 focused, five suites and 424/424 routing checks passed. Four fixed layouts staged at 1.37. Custom Controller Layout awaits the dialog reading. GUI run in progress.
 
+SC-56 review: `consolidatePrograms` in `clipPrograms`, planned 60 lines, final +60. Six checks failed before `18c72803a`. All 24 program checks now pass. Consolidate keeps the common Bank, Sub-Bank and Program or leaves all three unset. Differences stop the edit before it writes. Undo and redo are covered.
+
+For win: codex/editor-keys-midi at 212bc7f1a is ready. The SC-56 Consolidate review finding is fixed. Main through 4a5f96f63 is included. All 27 GUI suites, 26 related suites, four Windows export checks and native smoke passed on the merged branch.
+
 ## Clip review fixes · Codex Pro DAW builder · 18 December 2026
 
 SC-190 · `clipboardFirstSave` · `6f65928de` · planned about 10 implementation lines plus a regression, final +86 / −5 including 66 test lines. The held audio follows first Save even when a collision renames it. The test closes the source and pastes into another project after the original file is gone.
