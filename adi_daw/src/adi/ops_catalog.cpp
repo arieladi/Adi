@@ -1602,7 +1602,8 @@ constexpr Field kFChainCreate[] = {{"id", FieldType::Int, true},
                                    {"name", FieldType::Text, false},
                                    {"muted", FieldType::Bool, false},
                                    {"soloed", FieldType::Bool, false},
-                                   {"mix", FieldType::Object, false, "captured chain mix for Undo"}};
+                                   {"mix", FieldType::Object, false, "legacy chain mix for Undo"},
+                                   {"contents", FieldType::Object, false, "captured chain subtree for Undo"}};
 constexpr Field kFChainVolume[] = {{"id", FieldType::Int, true}, {"db", FieldType::Real, true}};
 constexpr Field kFChainPan[] = {{"id", FieldType::Int, true}, {"pan", FieldType::Real, true}};
 constexpr Field kFChainMixRestore[] = {{"id", FieldType::Int, true}, {"row", FieldType::Object, false}};
@@ -2226,10 +2227,23 @@ bool chainMixApply(OpContext& c, const Payload& p, std::string& err) {
 
 bool chainCreateApply(OpContext& c, const Payload& p, std::string& err) {
     try {
+        const auto id = p.at("id").get<std::int64_t>();
+        if (p.contains("contents")) {
+            if (!c.replay || !c.replay->asInverse || c.replay->opType != "chain.delete")
+                throw std::runtime_error("chain contents require a delete inverse");
+            detail::restoreChain(c.db, id, p.at("contents"));
+            return true;
+        }
+        if (!c.replay && p.contains("device") && !p.at("device").is_null()) {
+            SQLite::Statement parent(c.db, "SELECT is_rack FROM devices WHERE id=?");
+            parent.bind(1, detail::signedInteger(p.at("device")));
+            if (!parent.executeStep() || parent.getColumn(0).getInt() == 0)
+                throw std::runtime_error("a child chain needs an existing rack device");
+        }
         SQLite::Statement st(c.db,
             "INSERT INTO device_chains(id, parent_device_id, track_id, ord, name, muted, soloed) "
             "VALUES (?,?,?,?,?,?,?)");
-        st.bind(1, p.at("id").get<std::int64_t>());
+        st.bind(1, id);
         if (p.contains("device") && !p.at("device").is_null())
             st.bind(2, p.at("device").get<std::int64_t>());
         else
@@ -2256,11 +2270,27 @@ bool chainCreateInverse(OpContext&, const Payload& p, Payload& inv, std::string&
     return true;   // paired: chain.delete
 }
 
+std::optional<Payload> recordedDeleteInverse(const OpContext& c, std::string_view op) {
+    if (!c.replay || c.replay->asInverse || c.replay->opType != op || !c.replay->hasInverse) return std::nullopt;
+    std::string error;
+    auto inverse = decodeFromLog(c.replay->inverse, error);
+    if (!inverse || !inverse->is_object())
+        throw std::runtime_error("invalid recorded delete inverse: " + error);
+    return inverse;
+}
+
 bool chainDeleteApply(OpContext& c, const Payload& p, std::string& err) {
     try {
-        SQLite::Statement st(c.db, "DELETE FROM device_chains WHERE id = ?");
-        st.bind(1, p.at("id").get<std::int64_t>());
-        if (st.exec() == 0) { err = "no such chain"; return false; }
+        const auto id = p.at("id").get<std::int64_t>();
+        const auto inverse = recordedDeleteInverse(c, "chain.delete");
+        const bool creation = c.replay && c.replay->asInverse && c.replay->opType == "chain.create";
+        if (creation || (inverse && !inverse->contains("contents"))) {
+            SQLite::Statement st(c.db, "DELETE FROM device_chains WHERE id = ?");
+            st.bind(1, id);
+            if (st.exec() == 0) throw std::runtime_error("no such chain");
+        } else {
+            detail::deleteChain(c.db, id, inverse ? &inverse->at("contents") : nullptr);
+        }
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -2268,28 +2298,7 @@ bool chainDeleteApply(OpContext& c, const Payload& p, std::string& err) {
 bool chainDeleteInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
     try {
         const auto id = p.at("id").get<std::int64_t>();
-        SQLite::Statement st(c.db,
-            "SELECT parent_device_id, track_id, ord, name, muted, soloed FROM device_chains WHERE id = ?");
-        st.bind(1, id);
-        if (!st.executeStep()) { err = "no such chain to capture"; return false; }
-        inv = Payload::object();
-        inv["id"] = id;
-        if (st.getColumn(0).isNull()) inv["device"] = nullptr;
-        else                          inv["device"] = st.getColumn(0).getInt64();
-        if (st.getColumn(1).isNull()) inv["track"] = nullptr;
-        else                          inv["track"] = st.getColumn(1).getInt64();
-        inv["ord"]  = st.getColumn(2).getInt64();
-        inv["name"] = st.getColumn(3).getString();
-        inv["muted"] = st.getColumn(4).getInt() != 0;
-        inv["soloed"] = st.getColumn(5).getInt() != 0;
-        if (c.db.tableExists("rack_chain_mix")) {
-            if (const auto row = detail::captureRow(c.db, "rack_chain_mix", "chain_id", id))
-                inv["mix"] = *row;
-        }
-        // Devices in the chain cascade away with it. They are NOT captured
-        // here: deleting a chain that still holds devices is a composite the
-        // UI does not offer, and a capture that silently restored them would
-        // make this look like an op it is not.
+        inv = {{"id", id}, {"contents", detail::captureChain(c.db, id, detail::kRackUndoLimitBytes)}};
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -2384,6 +2393,24 @@ int renameDevice(SQLite::Database& db, std::int64_t id, SQLite::Statement& updat
     return changed;
 }
 
+void requireDeviceMoveDestination(SQLite::Database& db, std::int64_t device, std::int64_t chain) {
+    // UNION visits each chain once, including in a malformed cyclic project.
+    SQLite::Statement ancestors(db,
+        "WITH RECURSIVE ancestry(id) AS ("
+        "SELECT id FROM device_chains WHERE id=? "
+        "UNION SELECT parent.chain_id FROM ancestry a "
+        "JOIN device_chains c ON c.id=a.id JOIN devices parent ON parent.id=c.parent_device_id AND parent.is_rack=1"
+        ") SELECT COALESCE(MAX(c.parent_device_id=?),0), COALESCE(MAX(c.track_id IS NOT NULL),0) "
+        "FROM ancestry a JOIN device_chains c ON c.id=a.id");
+    ancestors.bind(1, chain);
+    ancestors.bind(2, device);
+    ancestors.executeStep();
+    if (ancestors.getColumn(0).getInt() != 0)
+        throw std::runtime_error("cannot move a device into its own rack");
+    if (ancestors.getColumn(1).getInt() == 0)
+        throw std::runtime_error("destination chain has an ownership cycle or no valid track owner");
+}
+
 bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const auto id = deviceInteger(p,"id");
@@ -2461,26 +2488,37 @@ bool deviceRemoveApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const auto id = p.at("id").get<std::int64_t>();
         const ReturnDeviceName title(c.db, 0, id);
-        detail::deleteDevice(c.db, id);
+        const auto inverse = recordedDeleteInverse(c, "device.remove");
+        const auto* expected = inverse && detail::isRackUndoPacket(*inverse) ? &inverse->at("contents") : nullptr;
+        detail::deleteDevice(c.db, id, expected);
         title.follow(c.db);
         return true;
     }
     catch(const std::exception& e){err=e.what();return false;}
 }
 
-bool deviceRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+bool captureDeviceSettings(OpContext& c, const Payload& p, Payload& inv, std::string& err, bool removing) {
     try {
         const auto id = p.at("id").get<std::int64_t>();
         SQLite::Statement st(c.db,
             "SELECT chain_id, ord, plugin_ref_id, name, enabled, is_rack, "
-            "preset_name, latency_samples, always_process, missing, rack_kind, remote_host_id "
+            "preset_name, latency_samples, always_process, missing, rack_kind, remote_host_id, "
+            "EXISTS(SELECT 1 FROM device_chains WHERE parent_device_id=devices.id) "
             "FROM devices WHERE id = ?");
         st.bind(1, id);
         if (!st.executeStep()) { err = "no such device to capture"; return false; }
 
+        if (removing && (st.getColumn(5).getInt() != 0 || st.getColumn(12).getInt() != 0)) {
+            // Rack history restores the typed image. Avoid duplicating large
+            // root parameter and state rows in the legacy flat packet.
+            inv = {{"id", id}, {"chain", st.getColumn(0).getInt64()},
+                   {"contents", detail::captureDevice(c.db, id, detail::kRackUndoLimitBytes)}};
+            return true;
+        }
+
         inv = Payload::object();
         inv["id"]    = id;
-        inv["contents"] = detail::captureDevice(c.db,id);
+        if (removing) inv["contents"] = detail::captureDevice(c.db,id);
         inv["chain"] = st.getColumn(0).getInt64();
         inv["ord"]   = st.getColumn(1).getInt64();
         if (st.getColumn(2).isNull()) inv["ref"] = nullptr;
@@ -2515,17 +2553,25 @@ bool deviceRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::stri
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
 
+bool deviceRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+    return captureDeviceSettings(c, p, inv, err, true);
+}
+
 // --- device.move ------------------------------------------------------------
 
 bool deviceMoveApply(OpContext& c, const Payload& p, std::string& err) {
     try {
-        const ReturnDeviceName source(c.db, 0, deviceInteger(p, "id"));
-        const ReturnDeviceName destination(c.db, deviceInteger(p, "chain"));
+        const auto id = deviceInteger(p, "id");
+        const auto chain = deviceInteger(p, "chain");
+        // Replay also covers old cyclic moves and the edits that repaired them.
+        if (!c.replay) requireDeviceMoveDestination(c.db, id, chain);
+        const ReturnDeviceName source(c.db, 0, id);
+        const ReturnDeviceName destination(c.db, chain);
         SQLite::Statement st(c.db,
             "UPDATE devices SET chain_id = ?, ord = ? WHERE id = ?");
-        st.bind(1, p.at("chain").get<std::int64_t>());
+        st.bind(1, chain);
         st.bind(2, p.at("ord").get<std::int64_t>());
-        st.bind(3, p.at("id").get<std::int64_t>());
+        st.bind(3, id);
         if (st.exec() == 0) { err = "no such device"; return false; }
         source.follow(c.db);
         if (source.track != destination.track) destination.follow(c.db);
@@ -3023,6 +3069,10 @@ const OpDescriptor kHandWritten[] = {
 };
 
 }  // namespace
+
+bool detail::captureDeviceForCopy(OpContext& c, std::int64_t id, Payload& settings, std::string& error) {
+    return captureDeviceSettings(c, {{"id", id}}, settings, error, false);
+}
 
 std::span<const OpDescriptor> builtinOps() {
     static const std::vector<OpDescriptor> all = [] {

@@ -10876,15 +10876,20 @@ int main(int argc, char **argv) {
                   "a missing destination track is refused, with the reason");
             // A rack with a chain inside it: the engine cannot paste it yet, so Copy (and Cut) refuse.
             {
-                const auto rack = chainOrder()[0];
-                OpRequest nested;
-                nested.opType = "chain.create";
-                nested.payload = {{"id", 60}, {"device", rack}, {"ord", 0}, {"name", "Nested"}};
+                // A plain effect cannot own a child chain. Insert the rack and its branch together.
+                std::vector<OpRequest> nested(2);
+                nested[0].opType = "device.insert";
+                nested[0].payload = {{"id", 59}, {"chain", 3}, {"ord", 1}, {"rack", true},
+                                     {"rackKind", "audio_effect"}, {"name", "Effects"}};
+                nested[1].opType = "chain.create";
+                nested[1].payload = {{"id", 60}, {"device", 59}, {"ord", 0}, {"name", "Nested"}};
+                const bool inserted = clip->ops().submit(std::move(nested)).ok;
                 DeviceCopy refused;
-                check(clip->ops().submit(nested).ok && clip->synchronise() && !clip->copyDevice(rack, refused) &&
+                check(inserted && clip->synchronise() && !clip->copyDevice(59, refused) &&
                           clip->error().find("nested chain") != std::string::npos,
                       "a rack with chains inside it is refused at Copy, with the engine's reason");
-                check(clip->ops().undo().ok && clip->synchronise(), "the nested chain undone");
+                check(inserted && clip->ops().undo().ok && clip->synchronise() && chainOrder().size() == 1,
+                      "the nested chain and rack undone together");
             }
             // Save As: the same project under a new file; the app moves a held copy over to it.
             {

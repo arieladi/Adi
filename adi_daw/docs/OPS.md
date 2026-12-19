@@ -213,6 +213,12 @@ Where an inverse would still exceed a threshold (proposed: 4 MB), the op is
 marked `lossy_undo` and the user is told **before** it commits. Silently dropping
 undo is not acceptable; neither is a 2 GB op log.
 
+For a new rack `device.remove` or `chain.delete`, the journal accepts
+an encoded inverse of up to 4 MiB. A larger inverse returns `lossy_undo`
+and rolls back the entire transaction, including any earlier operations.
+Existing history replays at its recorded size. Shared state blobs remain
+in the pool. Only the captured references count toward the limit.
+
 ### 6.4 Gestures: preview, then one committed action
 
 ADR-0216 supersedes the proposed 300 ms journal merge. `GestureSession`
@@ -1782,11 +1788,18 @@ SC-303 adds `chain.setVolume {id,db}` and `chain.setPan {id,pan}` for
 rack-owned chains in the staged [1.43 format](format/pending/rack-chain-mix-1.43.md).
 The first edit creates a mix row. Each inverse `chain.restoreMix {id,row?}`
 restores the previous pair, removing the row if it was absent. Undo of
-`chain.delete` restores `muted` and `soloed` and passes the saved row
-as `mix` to `chain.create` when present. Earlier history without these
-switches retains its defaults (both off).
+`chain.delete` restores the chain mix and switches with its other contents.
 `chain.setMute` and `chain.setSolo` keep the original chain flags. Unfolded
 tracks and chains belong to the window and have no journal entries.
+
+DEV-03 (SC-304) captures the chain and all affected rows in `contents`
+when deleting a chain. Undo passes this image to `chain.create` in the
+same transaction. It includes nested devices, their parameters and state
+references, zones, routing, mappings and links cleared on surviving rows.
+Undo refuses a changed survivor. Redo checks the captured subtree before
+removing it again. Older chain operations retain their recorded behaviour.
+New child chains require a rack parent. A `device.move` destination must
+lead to a track without passing through the moving device.
 
 N7's `ParamOps::uiEvent` emits the existing `device.setParam` requests with
 the same first-touch opener and normalization as a plug-in's own edit capture.
