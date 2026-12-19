@@ -892,6 +892,8 @@ SC-403 · `browserProjectTrackDrop`, `libraryTrackImport` · planned about 240 s
 
 For win: codex/library-transfer at 5b797f8a3 is ready. SC-143, SC-144 and SC-403. Main through #941 included. Warning-as-error build passed, 27/27 GUI suites, 4/4 export probes and 16/16 related suites passed. Browser drops merge tracks. A project dropped from the desktop still opens through SC-164.
 
+For win: codex/project-refresh at 3657a0657 is ready after review. SC-140, de2abc0ca, renamed the tag callback parameter to tagTarget (3 lines), merged main through #942. The old parameter shadow was reproduced by a syntax scan and is gone on this head. No further instances of this pattern in changed callbacks on the other open branches. Windows warnings as errors, application built, 27 GUI, 4 export and 8 additional suites passed. Please rerun gcc on review. The open point remains whether later matches join a saved label.
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
