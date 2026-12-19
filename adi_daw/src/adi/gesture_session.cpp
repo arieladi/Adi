@@ -552,7 +552,7 @@ Status screen(const Entry& entry, const Proposal& proposal) {
     static const std::set<std::string> live{
         "mixer.setVolume", "mixer.setPan", "mixer.setPanLeft", "mixer.setPanRight", "mixer.setPanMode",
         "mixer.setInputGain", "routing.setGain", "routing.setPan", "group.setSummingDrive", "track.setMute", "track.setSolo",
-        "device.setParam", "device.loadState"};
+        "chain.setVolume", "chain.setPan", "device.setParam", "device.loadState"};
     for (const auto& request : proposal.requests) {
         const auto* descriptor = OpRegistry::instance().find(request.opType);
         if (!descriptor || !descriptor->apply || !descriptor->buildInverse || descriptor->ephemeral)

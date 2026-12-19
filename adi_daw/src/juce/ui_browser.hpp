@@ -63,7 +63,7 @@ class BrowserList final : public juce::ListBox {
 // (DF-W34); double-click, Enter and drag load through the engine's insert (N57).
 // Sounds lists the user's saved device presets (SC-85).
 class BrowserPanel final : public juce::Component, public juce::SettableTooltipClient,
-                           public juce::FileDragAndDropTarget, private juce::ListBoxModel, private juce::Timer {
+                           public juce::FileDragAndDropTarget, public juce::DragAndDropTarget, private juce::ListBoxModel, private juce::Timer {
   public:
     explicit BrowserPanel(AdiRootComponent &);
     ~BrowserPanel() override {
@@ -78,6 +78,9 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     void mouseMove(const juce::MouseEvent &) override;
     void mouseExit(const juce::MouseEvent &) override;
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
+    bool isInterestedInDragSource(const SourceDetails &) override;
+    void itemDropped(const SourceDetails &) override;
+    std::optional<bool> sampleDropFolder(const SourceDetails &) const;
     bool isInterestedInFileDrag(const juce::StringArray &) override;
     void filesDropped(const juce::StringArray &, int, int) override;
     // With the focus, the up and down arrows move between the sidebar's labels (§41.4.1.6).
@@ -176,6 +179,12 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     // the rescan it asks for comes in (its folder until then). Outside every Place, the file is shown as an
     // unindexed source is, under Current Project. Its folder on the computer is the row's own right-click.
     void revealExported(std::filesystem::path);
+    bool saveLibraryItemAt(juce::Point<int>, std::int64_t track, std::optional<std::int64_t> clip = std::nullopt);
+    static bool projectDrag(const juce::var &);
+    bool dropProject(const juce::var &);
+    bool dropLibraryFile(const juce::StringArray &, std::int64_t track, std::int64_t tick,
+                         bool insertFromList = false);
+    void pollLibraryTransfer();
     std::function<void()> requestAddFolder;
     std::function<void(std::span<const std::filesystem::path>)> addFolders;
     std::function<void(const std::filesystem::path &)> removeFolder;
@@ -211,8 +220,12 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
         // SC-147: a heading of Audio Effects or Plug-Ins (a group, a format, a maker) that folds, as
         // Live's folders do: its key, and `heading` its name. Empty for a fixed heading or notice.
         std::string group{};
-        bool selectable() const noexcept { return heading.isEmpty() || !group.empty(); }
-        bool folds() const noexcept { return folder != nullptr || !group.empty(); }
+        std::int64_t grooveId = 0;
+        bool selectable() const noexcept { return grooveId != 0 || heading.isEmpty() || !group.empty(); }
+        bool project = false;
+        std::int64_t sourceTrack = 0;
+        juce::String trackName{};
+        bool folds() const noexcept { return project || folder != nullptr || !group.empty(); }
     };
     std::function<void(juce::PopupMenu &, const Row &)> appendFavoritesToMenu;
     const std::vector<Row> &rows() const noexcept { return rows_; }
@@ -224,6 +237,11 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     // Activates the row (double-click or Enter).
     bool load(int row);
     std::function<void(const juce::File &)> openTemplate;
+    void enableGrooves();
+    void showGrooves();
+    void refreshGrooves();
+    static juce::var grooveDescription(std::int64_t);
+    static std::int64_t droppedGroove(const juce::var&);
     void setDevicePresets(std::vector<preset::Entry>);
     std::function<bool(const std::filesystem::path &)> loadDevicePreset;
     struct HotSwapFilter {
@@ -353,6 +371,10 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     bool restoringListSelection_ = false;
     void returnKeyPressed(int row) override { load(row); }
     std::vector<Row> rows_;
+    using TrackTree = std::map<std::int64_t, std::vector<std::pair<std::int64_t, juce::String>>>;
+    std::map<std::filesystem::path, TrackTree> unfolded_;
+    void expandProjects();
+    void openBrowserProject(std::filesystem::path, std::optional<std::int64_t> sourceTrack);
     std::map<std::string, unsigned, std::less<>> favoriteMarks_;
     std::map<std::filesystem::path, unsigned> sampleMarks_;
     std::vector<const LibraryFile *> markedSamples_;
@@ -384,6 +406,10 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::size_t baseEntries_ = 0;
     AdiRootComponent &root_;
     std::vector<Entry> sidebar_;
+    struct LibraryJob;
+    std::shared_ptr<LibraryJob> libraryJob_;
+    juce::TextEditor libraryName_;
+    void confirmLibrarySave();
     struct TagView;
     std::shared_ptr<TagView> tags_;
     void initialiseTags();

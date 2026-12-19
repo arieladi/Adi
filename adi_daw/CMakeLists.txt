@@ -412,6 +412,7 @@ add_library(adi_core STATIC
     src/adi/row_capture.cpp
     src/adi/row_capture.cpp
     src/adi/track_image.cpp
+    src/adi/library_transfer.cpp
     src/adi/row_capture.cpp
     src/adi/return_send_tap.cpp
     src/adi/note_transforms.cpp
@@ -519,6 +520,10 @@ add_library(adi_core STATIC
     "${ADI_SCHEMA_HPP}"
     "${ADI_SESSION_SCHEMA_HPP}"
 )
+if(MSVC)
+    # The session's Debug template instantiations exceed the COFF section limit.
+    set_property(SOURCE src/adi/engine/session.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj)
+endif()
 target_sources(adi_core PRIVATE src/adi/split_pan_ops.cpp src/adi/device_key_routes.cpp src/adi/device_key_edit.cpp)
 include(cmake/mix_cores.cmake)
 add_executable(adi_device_key_routes_tests tests/test_device_key_routes.cpp)
@@ -531,6 +536,8 @@ target_sources(adi_core PRIVATE src/adi/engine/warp_r3_pages.cpp)
 target_link_libraries(adi_core PRIVATE adi_rubberband)
 target_sources(adi_core PRIVATE src/adi/row_capture.cpp src/adi/clip_edit_ops.cpp src/adi/take_lane_ops.cpp src/adi/edit_rows.cpp src/adi/edit_time.cpp
   src/adi/clip_volume.cpp
+  src/adi/clip_modulation.cpp
+  src/adi/groove.cpp
   src/adi/clip_fade_shapes.cpp
   src/adi/row_ids.cpp src/adi/automation_time_edit.cpp src/adi/automation_clipboard.cpp src/adi/automation_splice.cpp src/adi/automation_splice_store.cpp src/adi/clip_image.cpp src/adi/clip_commands.cpp src/adi/fade_commands.cpp
   src/adi/edit_placement.cpp src/adi/edit_plan.cpp
@@ -1424,6 +1431,8 @@ add_test(NAME adi_builtin_value_tests COMMAND adi_builtin_value_tests)
 
 add_executable(adi_device_ops_tests tests/test_device_ops.cpp)
 target_link_libraries(adi_device_ops_tests PRIVATE adi_core adi_warnings)
+target_compile_definitions(adi_device_ops_tests PRIVATE
+    ADI_CHAIN_COLOR_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/device-chain-color-1.42.sql")
 add_test(NAME adi_device_ops_tests COMMAND adi_device_ops_tests)
 
 add_executable(adi_plan_tests tests/test_plan.cpp)

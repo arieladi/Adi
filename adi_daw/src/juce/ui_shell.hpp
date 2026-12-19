@@ -25,6 +25,7 @@
 #include "ui_arrangement.hpp"
 #include "ui_history.hpp"
 #include "ui_browser.hpp"
+#include "ui_grooves.hpp"
 #include "ui_controlbar.hpp"
 #include "ui_look.hpp"
 #include "ui_place.hpp"
@@ -46,6 +47,7 @@
 #include <span>
 #include <type_traits>
 #include <variant>
+namespace adi::library { struct Item; }
 namespace adi::automation {
 struct NativeSpliceKnot;
 }
@@ -235,6 +237,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         CompareSwitch,
         CompareCopy,
         TapTempo,
+        ToggleGroovePool,
+        ExtractGroove,
         SaveDefaultSet,
         SaveTemplate,
         LastId = SaveTemplate
@@ -576,7 +580,7 @@ class AdiRootComponent final : public juce::Component,
     void enablementChanged() override;
     void mouseDown(const juce::MouseEvent &) override;
     // On the Info box (the director's Mac test of 4 December): a click starts its picture again
-    // (resetInfoAnalyser), a double-click opens the Mix View's Analysis tab.
+    // (resetInfoAnalyser), a double-click opens the independent Analysers window.
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
@@ -594,8 +598,15 @@ class AdiRootComponent final : public juce::Component,
     // letter, selected; the returns shown again if they were hidden. With `group`, Insert Return Track
     // in Group (ADR-0247 d2): inside it, after what it holds, lettered with its initial ("DA").
     bool insertTrack(bool midi, std::optional<std::int64_t> after = std::nullopt);
+    std::function<void(std::int64_t)> saveTrackDefault;
+    std::function<SubmitResult(std::vector<OpRequest>)> submitNewTrack;
     bool insertReturnTrack(std::int64_t group = 0);
     void attachTrackRendering(ProjectDocument &document) noexcept { trackRenderDocument_ = &document; }
+    struct RackMenu {
+        std::vector<rows::DeviceChain> chains;
+        bool colors = false;
+    };
+    RackMenu rackMenu(std::int64_t device) const;
     void addTrackRenderItems(juce::PopupMenu &, std::int64_t track);
     void mark(unsigned bits) noexcept { dirty_.mark(bits); }
     const SnapshotReader &reader() const noexcept { return *reader_; }
@@ -892,6 +903,7 @@ class AdiRootComponent final : public juce::Component,
     TransportBar transport;
     StatusBar status;
     BrowserPanel browser{*this};
+    GroovePoolView grooves{*this};
     std::function<void(std::filesystem::path)> selectSamplePreview;
     std::function<void(std::filesystem::path, double fraction)> playSamplePreview;
     std::function<void()> stopSamplePreview;
@@ -1077,6 +1089,7 @@ class AdiRootComponent final : public juce::Component,
     double editRate() const noexcept;
     // The store an engine edit is prepared against, and the settings its policy is captured from.
     Store &editStore() noexcept { return submitter_.store(); }
+    bool placeLibraryItem(const library::Item &, std::int64_t track, std::int64_t tick);
     bool writeControllerPoint(const controllers::Address &, const controllers::Point &,
                               const std::optional<std::int64_t> &expectedHead);
     bool deleteControllerPoints(const controllers::Lane &, std::span<const std::uint64_t>);
@@ -1479,6 +1492,8 @@ juce::StringArray launchArguments(const juce::String &commandLine);
 // WTS-01: a test launch (--smoke-output, --control-test): an instance of its own, never the running
 // copy's, which keeps its window out of the foreground and reports to stderr.
 bool isTestLaunch(const juce::String &commandLine);
+// SC-664: JUCE's native window backends. A headless peer may offer none.
+int windowRenderer(const juce::StringArray &engines, bool accelerated);
 // SC-100, ADR-0258 d7: with files.projectsFolder unset, projects live where the user can see them,
 // <documents>/ADI/Projects, beside the User Library (Windows). With no documents folder (an ADI_HOME
 // launch passes none), <config>/projects. Not made here.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -16,6 +17,7 @@ struct Identity {
     bool operator==(const Identity &) const = default;
 };
 
+struct RackChain;
 struct Preset {
     Identity device;
     std::string name, deviceName;
@@ -23,6 +25,24 @@ struct Preset {
     std::map<std::string, std::vector<std::byte>> state;
     // The plug-in panel's control IDs in order. An empty list is an explicitly empty panel.
     std::optional<std::vector<std::string>> panel;
+    std::vector<RackChain> chains{};
+};
+
+// A saved chain is filed under its rack type. Its children carry their own
+// presets, never project-local IDs or paths to plug-in binaries.
+using Zone = std::array<std::uint8_t, 4>;
+struct ChainDevice {
+    std::string name;
+    bool enabled = true;
+    Preset preset;
+    std::string route, presetName;
+};
+struct RackChain {
+    std::string name;
+    std::optional<std::int64_t> color;
+    bool muted = false, soloed = false;
+    std::optional<Zone> keyZone, velZone, chainZone;
+    std::vector<ChainDevice> devices;
 };
 
 struct Entry {
@@ -43,4 +63,16 @@ struct Entry {
 [[nodiscard]] std::optional<Preset> readDefault(const std::filesystem::path &library, const Identity &);
 // Atomically create or replace the device's default.
 [[nodiscard]] std::filesystem::path writeDefault(const std::filesystem::path &library, const Preset &);
+
+// Track defaults are ordered device presets in the library, separate from the song.
+// An empty chain is a deliberate override of the User Library's chain.
+struct TrackDevice {
+    Preset preset;
+    bool enabled = true;
+};
+using TrackDefault = std::vector<TrackDevice>;
+[[nodiscard]] std::optional<TrackDefault> readTrackDefault(const std::filesystem::path &library, bool midi);
+void writeTrackDefault(const std::filesystem::path &library, bool midi, const TrackDefault &);
+[[nodiscard]] std::optional<Preset> readSampleDrop(const std::filesystem::path &library, bool drumRack);
+void writeSampleDrop(const std::filesystem::path &library, bool drumRack, const Preset &);
 } // namespace adi::preset

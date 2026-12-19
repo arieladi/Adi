@@ -391,7 +391,13 @@ class ProjectDocument final : public engine::BlockProcessor {
                     const RecordingDefaults *defaults = nullptr, bool exclusiveArm = false);
     bool saveDevicePreset(const DevicePanelData &, const std::filesystem::path &library,
                           const std::string &name, std::filesystem::path &saved);
+    bool saveChainPreset(const DevicePanelData &rack, std::int64_t chain, const std::filesystem::path &library,
+                         const std::string &name, std::filesystem::path &saved);
     bool saveDefaultDevicePreset(const DevicePanelData &, const std::filesystem::path &library);
+    bool saveSampleDropDefault(const DevicePanelData &, bool drumRack);
+    bool saveTrackDefault(std::int64_t track);
+    SubmitResult submitNewTrack(std::vector<OpRequest> requests);
+    std::function<std::optional<rows::PluginRef>(const preset::Identity &, bool midi)> resolvePresetPlugin;
     // The current User Library, read when a new device is loaded. An empty path has no defaults.
     std::function<std::filesystem::path()> devicePresetLibrary;
     // The audio device's dropout count (its driver's own under- and overruns only), read on this thread
@@ -432,6 +438,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool moveDevice(const DevicePanelData &expected, std::int64_t track,
                     std::optional<std::int64_t> before);
     bool moveDevices(std::span<const DevicePanelData>, std::int64_t track, std::optional<std::int64_t> before);
+    // Live 12 section 24.8.1. Return the new track, or zero when the drag was refused.
+    std::int64_t extractRackChain(std::int64_t track, std::int64_t rack, std::int64_t chain, bool fromMixer,
+                                  const RecordingDefaults *defaults = nullptr);
     // A built-in device's sample slot (D5; N28, #414; ENGINE-SAMPLE-SLOTS.md): `file` imported by its
     // content and prepared for the engine's rate, then the slot replaced, in one undo step; Clear
     // empties it. The live device takes the new state at once (`ParamOps::appliedState`). The
@@ -531,10 +540,14 @@ class ProjectDocument final : public engine::BlockProcessor {
     void pollTrackRender();
     void stopTrackRender();
     bool refuseDuringExport();
-    enum class PresetLoad { Insert, InPlace, Default };
+    std::vector<std::filesystem::path> defaultRoots() const;
+    enum class PresetLoad { Insert, InPlace, Default, Chain };
     std::optional<preset::Preset> captureDevicePreset(const DevicePanelData &, bool asDefault = false);
+    preset::Preset captureRackPreset(std::int64_t rack, std::optional<std::int64_t> chain);
+    void appendDevicePreset(PreparedBuiltinInsert &, preset::Preset &, bool inPlace, OpTransactionInputs &);
     bool finishInsert(PreparedBuiltinInsert, const preset::Identity &);
-    std::int64_t finishDevicePreset(PreparedBuiltinInsert, preset::Preset, PresetLoad = PresetLoad::Insert);
+    std::int64_t finishDevicePreset(PreparedBuiltinInsert, preset::Preset, PresetLoad = PresetLoad::Insert,
+                                    std::vector<std::pair<std::int64_t, preset::Preset>> children = {});
     void publishDeviceEdit(std::optional<std::int64_t> newTrack);
     std::optional<HotSwapTargetInfo> hotSwapTargetAfterCapture(const DevicePanelData &);
     std::vector<DeviceMoveSource> deviceRange(std::span<const DevicePanelData>, bool mutation);

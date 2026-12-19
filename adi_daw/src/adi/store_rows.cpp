@@ -627,9 +627,19 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               m.pluginRefs.push_back(std::move(r));
           });
 
-    query(m, db, "device_chains",
-          "SELECT id, parent_device_id, track_id, ord, name, muted, soloed "
-          "FROM device_chains ORDER BY track_id, parent_device_id, ord, id",
+    // Both staged tables are optional: the chain mix (1.43) and the chain
+    // colour (1.42). A missing one reads as no row.
+    const bool hasChainMix = db.tableExists("rack_chain_mix");
+    const bool hasChainColor = db.tableExists("device_chain_colors");
+    const std::string chainSql =
+        std::string("SELECT c.id, parent_device_id, track_id, ord, name, muted, soloed, key_zone, vel_zone, chain_zone, ") +
+        (hasChainMix ? "coalesce(m.volume_db,0), coalesce(m.pan,0), " : "0, 0, ") +
+        (hasChainColor ? "col.color " : "NULL ") +
+        "FROM device_chains c " +
+        (hasChainMix ? "LEFT JOIN rack_chain_mix m ON m.chain_id=c.id " : "") +
+        (hasChainColor ? "LEFT JOIN device_chain_colors col ON col.chain_id=c.id " : "") +
+        "ORDER BY track_id, parent_device_id, ord, c.id";
+    query(m, db, "device_chains", chainSql.c_str(),
           [&](const SQLite::Statement& st) {
               DeviceChain c;
               c.id = st.getColumn(0).getInt64();
@@ -639,6 +649,25 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               c.name = st.getColumn(4).getString();
               c.muted = flag(st, 5);
               c.soloed = flag(st, 6);
+              const auto readZone = [&](int index, const char *name) -> std::optional<rack::Zone> {
+                  const auto value = st.getColumn(index);
+                  if (value.isNull())
+                      return rack::Zone{};
+                  if (value.getType() == SQLITE_BLOB && value.getBytes() == 4) {
+                      const auto *bytes = static_cast<const std::byte *>(value.getBlob());
+                      if (const auto zone = rack::decodeZone({bytes, 4}))
+                          return zone;
+                  }
+                  m.problems.push_back("device_chains#" + std::to_string(c.id) +
+                                       ": invalid " + name + " zone");
+                  return {};
+              };
+              c.zones.key = readZone(7, "key");
+              c.zones.velocity = readZone(8, "velocity");
+              c.zones.selector = readZone(9, "chain_zone");
+              c.volumeDb = st.getColumn(10).getDouble();
+              c.pan = st.getColumn(11).getDouble();
+              c.color = optInt(st, 12);
               m.deviceChains.push_back(std::move(c));
           });
 

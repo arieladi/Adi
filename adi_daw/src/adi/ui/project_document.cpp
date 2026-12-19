@@ -20,7 +20,9 @@
 #include "adi/mix_function_edit.hpp"
 #include "adi/plugin_editor_save.hpp"
 #include "adi/row_capture.hpp"
+#include "adi/op_transaction_resources_detail.hpp"
 #include "adi/row_ids.hpp"
+#include "adi/rack_presets.hpp"
 #include "adi/device_key_routes.hpp"
 #include "adi/recording_commands.hpp"
 #include "adi/render/background_budget.hpp"
@@ -29,6 +31,8 @@
 #include "adi/automation_splice_store.hpp"
 #include "adi/automation_lanes.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/note_stream_detail.hpp"
+#include "adi/session_launch_copy.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/device_param_ref.hpp"
 #include "adi/gesture_presentation.hpp"
@@ -2835,6 +2839,19 @@ bool ProjectDocument::copyDevice(std::int64_t id, DeviceCopy &out) {
     }
 }
 
+namespace {
+void requireEditableDeviceTrack(SQLite::Database &db, std::int64_t track) {
+    SQLite::Statement editable(db,
+        "WITH RECURSIVE enclosing(id,parent_id,frozen,locked) AS ("
+        " SELECT id,parent_id,frozen,locked FROM tracks WHERE id=?"
+        " UNION SELECT t.id,t.parent_id,t.frozen,t.locked FROM tracks t JOIN enclosing e ON t.id=e.parent_id)"
+        " SELECT 1 FROM enclosing WHERE frozen<>0 OR locked<>0 LIMIT 1");
+    editable.bind(1, track);
+    if (editable.executeStep())
+        throw std::runtime_error("Devices cannot be edited on a frozen or locked track.");
+}
+} // namespace
+
 std::vector<DeviceMoveSource> ProjectDocument::deviceRange(std::span<const DevicePanelData> selected, bool mutation) {
     if (selected.empty())
         throw std::runtime_error("Select one or more devices first.");
@@ -2847,14 +2864,22 @@ std::vector<DeviceMoveSource> ProjectDocument::deviceRange(std::span<const Devic
         if (device.chain != chain || device.track != track || !ids.insert(device.id).second)
             throw std::runtime_error("Select distinct devices from one chain.");
         // A rack child can have a displayed identity but no playback runtime
-        // yet. Require that exact nested publication before copying its rows.
-        if (!mutation && device.runtime.claimIdentity().expired()) {
+        // yet, or a runtime of its own now that racks play their chains.
+        // Require that exact nested publication before copying its rows.
+        const bool live = !device.runtime.claimIdentity().expired();
+        if (!mutation) {
+            const auto sameRuntime = [&](const DevicePanelData &item) {
+                if (!live) return item.runtime.claimIdentity().expired();
+                return !item.runtime.claimIdentity().expired() &&
+                       device.runtime.sameInstance(session_.deviceRuntimeToken(device.id)) &&
+                       session_.resolveDevice(device.runtime) != nullptr;
+            };
             const auto matches = [&](const auto &self, const ParameterPublication &list) -> bool {
                 for (const auto &parent : list)
                     for (const auto &nested : parent.rackChains) {
                         for (const auto &item : nested.devices)
                             if (item.id == device.id && item.chain == chain && item.track == track &&
-                                item.instance == device.instance && item.runtime.claimIdentity().expired())
+                                item.instance == device.instance && sameRuntime(item))
                                 return true;
                         if (self(self, nested.devices)) return true;
                     }
@@ -2869,16 +2894,7 @@ std::vector<DeviceMoveSource> ProjectDocument::deviceRange(std::span<const Devic
     auto &db = store_->db();
     if (track <= 0 || adi::detail::deviceChainOwner(db, chain) != track)
         throw std::runtime_error("The selected device chain changed tracks.");
-    if (mutation) {
-        SQLite::Statement editable(db,
-            "WITH RECURSIVE enclosing(id,parent_id,frozen,locked) AS ("
-            " SELECT id,parent_id,frozen,locked FROM tracks WHERE id=?"
-            " UNION SELECT t.id,t.parent_id,t.frozen,t.locked FROM tracks t JOIN enclosing e ON t.id=e.parent_id)"
-            " SELECT 1 FROM enclosing WHERE frozen<>0 OR locked<>0 LIMIT 1");
-        editable.bind(1, track);
-        if (editable.executeStep())
-            throw std::runtime_error("Devices cannot be edited on a frozen or locked track.");
-    }
+    if (mutation) requireEditableDeviceTrack(db, track);
     std::vector<DeviceMoveSource> ordered;
     ordered.reserve(selected.size());
     for (const auto &device : adi::detail::deviceChainOrder(db, chain))
@@ -3022,7 +3038,7 @@ bool ProjectDocument::insertBuiltin(const std::string &uid, std::int64_t track, 
     if (track != 0)
         return finishInsert(prepareBuiltinInsert(*store_, uid, track, before, retainedDeviceId(), {}, exclusiveArm),
                             identity);
-    const auto *info = findBuiltin(uid);
+    const auto *info = findBrowserDevice(uid);
     const bool midi = info && (info->instrument || info->category == "MIDI Effects");
     return finishInsert(prepareDeviceDrop(*store_, midi, defaults,
         [&](std::int64_t id, std::span<const OpRequest> newTrack) {
@@ -3119,6 +3135,36 @@ bool ProjectDocument::saveDevicePreset(const DevicePanelData &target, const std:
     }
 }
 
+preset::Preset ProjectDocument::captureRackPreset(std::int64_t rack, std::optional<std::int64_t> chain) {
+    return preset::captureChain(*store_, session_.model(), rack, chain,
+        [this](std::int64_t id, preset::Preset &child) {
+            if (!parameterOps_.isAttached(id)) return false;
+            auto live = parameterOps_.readDevicePresetState(id, error_);
+            if (!live) throw std::runtime_error(error_);
+            child.parameters = std::move(live->parameters);
+            child.state = std::move(live->state);
+            return true;
+        });
+}
+
+bool ProjectDocument::saveChainPreset(const DevicePanelData &rack, std::int64_t chain,
+                                      const std::filesystem::path &library, const std::string &name,
+                                      std::filesystem::path &saved) {
+    if (refuseDuringExport() || !settleParameters()) return false;
+    try {
+        if (!deviceTargetCurrent(rack.id, rack.runtime, rack.instance))
+            throw std::runtime_error("The rack changed. Open its menu again.");
+        auto values = captureRackPreset(rack.id, chain);
+        values.name = name;
+        saved = preset::write(library, values);
+        error_.clear();
+        return true;
+    } catch (const std::exception &e) {
+        error_ = e.what();
+        return false;
+    }
+}
+
 bool ProjectDocument::saveDefaultDevicePreset(const DevicePanelData &target, const std::filesystem::path &library) {
     auto values = captureDevicePreset(target, true);
     if (!values)
@@ -3140,6 +3186,11 @@ std::int64_t ProjectDocument::loadDevicePreset(preset::Preset presetValue, std::
     try {
         PreparedBuiltinInsert prepared;
         if (presetValue.device.format == "internal") {
+            if (const auto *info = findBrowserDevice(presetValue.device.uid); info && !info->rackKind.empty()) {
+                if (refuseDuringExport() || !settleParameters()) return 0;
+                auto rack = preset::prepareChain(*store_, presetValue, track, before, retainedDeviceId(), resolvePresetPlugin);
+                return finishDevicePreset(std::move(rack.insert), {}, PresetLoad::Chain, std::move(rack.settings));
+            }
             if (presetValue.device.shellId)
                 throw std::runtime_error("This built-in preset has a plug-in shell ID.");
             prepared = prepareBuiltinInsert(*store_, presetValue.device.uid, track, before, retainedDeviceId());
@@ -3260,8 +3311,123 @@ std::int64_t ProjectDocument::hotSwapPreset(const DevicePanelData &target, prese
     return finishDevicePreset(std::move(prepared), std::move(presetValue), inPlace ? PresetLoad::InPlace : PresetLoad::Insert);
 }
 
+void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset::Preset &presetValue,
+                                         bool inPlace, OpTransactionInputs &inputs) {
+    const auto device = prepared.deviceId;
+    auto add = [&](const char *type, Payload value) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(value);
+        request.targetKind = "device";
+        request.targetId = device;
+        prepared.requests.push_back(std::move(request));
+    };
+    const auto addState = [&](const std::string &role, std::vector<std::byte> bytes) {
+        std::string hint = "adi.device-preset";
+        if (presetValue.device.format == "internal" && role.starts_with("sample:")) {
+            if (bytes.empty())
+                throw std::runtime_error("The preset has an empty sample state stream.");
+            const auto *data = reinterpret_cast<const std::uint8_t *>(bytes.data());
+            const auto sample = Payload::from_cbor(data, data + bytes.size());
+            const auto info = device::inspectBuiltinSample(sample);
+            if (info.uid != presetValue.device.uid || role != "sample:" + std::to_string(info.slot))
+                throw std::runtime_error("The preset contains a sample for a different device or slot.");
+            // Check the embedded PCM before marking the sample portable.
+            (void)device::restoreBuiltinSample(sample, engineRate_);
+            hint = device::kPresetSampleStateHint;
+        }
+        const auto hash = media::blake3Bytes(bytes);
+        if (!hash)
+            throw std::runtime_error("The preset state could not be read.");
+        add("device.loadState", {{"dev", device}, {"role", role}, {"hash", hash.hex}, {"hint", hint}});
+        if (std::ranges::none_of(inputs.stateBlobs, [&](const auto &blob) { return blob.hash == hash.hex; }))
+            inputs.stateBlobs.push_back({hash.hex, std::move(bytes)});
+    };
+    const auto addParam = [&](const std::string &id, Payload value) {
+        add("device.setParam", {{"dev", device}, {"param", id}, {"norm", std::move(value)}});
+    };
+    if (inPlace) {
+        auto baseline = parameterOps_.readDevicePresetState(device, error_);
+        if (!baseline)
+            throw std::runtime_error(error_);
+        auto &db = store_->db();
+        const auto deviceRow = adi::detail::captureRow(db, "devices", "id", device);
+        if (!deviceRow || deviceRow->at("chain_id").get<std::int64_t>() != prepared.chainId)
+            throw std::runtime_error("The Hot-Swap device is no longer in that chain.");
+        const auto ref = deviceRow->at("plugin_ref_id").get<std::int64_t>();
+        const auto refRow = adi::detail::captureRow(db, "plugin_refs", "id", ref);
+        const auto shell = presetValue.device.shellId ? Payload(*presetValue.device.shellId) : Payload(nullptr);
+        if (!refRow || refRow->at("format").get_ref<const std::string &>() != presetValue.device.format ||
+            refRow->at("uid").get_ref<const std::string &>() != presetValue.device.uid || refRow->at("shell_id") != shell)
+            throw std::runtime_error("The Hot-Swap device no longer matches the preset.");
+        inputs.rowGuards.push_back({"devices", {{"id", device}}, deviceRow});
+        inputs.rowGuards.push_back({"plugin_refs", {{"id", ref}}, refRow});
+        const auto readRows = [&](const char *sql, const char *table, const char *key) {
+            OpRowSetGuard guard{table, {{"device_id", device}}, {}};
+            std::set<std::string> recorded;
+            SQLite::Statement rows(db, sql);
+            rows.bind(1, device);
+            while (rows.executeStep()) {
+                auto row = adi::detail::captureQueryRow(rows);
+                recorded.insert(row.at(key).get<std::string>());
+                guard.expectedRows.push_back(std::move(row));
+            }
+            inputs.rowSetGuards.push_back(std::move(guard));
+            return recorded;
+        };
+        const auto recordedParams = readRows("SELECT * FROM plugin_params WHERE device_id=? ORDER BY param_id",
+                                             "plugin_params", "param_id");
+        const auto recordedStates = readRows("SELECT * FROM plugin_state WHERE device_id=? ORDER BY stream_role",
+                                             "plugin_state", "stream_role");
+        for (const auto &[id, normalized] : presetValue.parameters)
+            if (!baseline->parameters.contains(id) || !std::isfinite(normalized) || normalized < 0 || normalized > 1)
+                throw std::runtime_error("The preset contains an unsupported parameter or value.");
+        for (const auto &[id, oldValue] : baseline->parameters) {
+            if (recordedParams.contains(id) || (presetValue.state.empty() && !presetValue.parameters.contains(id)))
+                continue;
+            addParam(id, oldValue);
+            // On Undo, restore the old value after restoring opaque state, then remove the
+            // temporary parameter row. A null replay only acknowledges that a row is absent.
+            if (!presetValue.state.empty())
+                addParam(id, nullptr);
+        }
+        for (const auto &[role, bytes] : presetValue.state) {
+            const auto old = baseline->state.find(role);
+            if (old == baseline->state.end() || bytes.empty())
+                throw std::runtime_error("The preset contains an unsupported or empty state stream.");
+            if (!recordedStates.contains(role))
+                addState(role, std::move(old->second));
+        }
+    }
+    // device.setParam follows loadState. Convert the preset's explicit Channel as well,
+    // before moving the state bytes. A first registration is still pending in this batch.
+    if (presetValue.device.format == "internal" && presetValue.device.uid == "org.adidaw.builtin.utility") {
+        if (auto channel = presetValue.parameters.find("3"); channel != presetValue.parameters.end()) {
+            bool fromLegacy = true;
+            if (const auto state = presetValue.state.find("state"); state != presetValue.state.end()) {
+                const auto *data = reinterpret_cast<const std::uint8_t *>(state->second.data());
+                fromLegacy = Payload::from_cbor(data, data + state->second.size()).value("parameterVersion", 1) == 1;
+            }
+            SQLite::Statement ref(store_->db(), "SELECT 1 FROM plugin_refs WHERE format='internal' "
+                                                "AND uid='org.adidaw.builtin.utility' AND shell_id IS NULL "
+                                                "AND version IN ('','1')");
+            const bool toLegacy = ref.executeStep();
+            if (fromLegacy != toLegacy)
+                channel->second = device::builtin_values::convertUtilityChannel(channel->second, toLegacy);
+        }
+    }
+    for (auto &[role, bytes] : presetValue.state)
+        addState(role, std::move(bytes));
+    for (const auto &[param, normalized] : presetValue.parameters)
+        addParam(param, normalized);
+    if (presetValue.panel)
+        add("device.setPanel", {{"dev", device}, {"params", *presetValue.panel}});
+    add("device.setPreset", {{"dev", device}, {"preset", presetValue.name}});
+}
+
 std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared, preset::Preset presetValue,
-                                                 PresetLoad load) {
+                                                 PresetLoad load,
+                                                 std::vector<std::pair<std::int64_t, preset::Preset>> children) {
     try {
         if (!prepared.ok)
             throw std::runtime_error(prepared.error);
@@ -3269,6 +3435,7 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
         if (!inPlace && prepared.sourceFile != deviceCopyIdentity())
             throw std::runtime_error("The project changed while preparing the device preset.");
         const std::string label = load == PresetLoad::Default ? prepared.requests.front().label
+                                  : load == PresetLoad::Chain ? "Load Chain Preset"
                                   : inPlace ? "Hot-Swap Device Preset" : "Load Device Preset";
         if (prepared.newTrack)
             prepared.requests.front().selBefore = sessionState_.advisory();
@@ -3276,116 +3443,15 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
         const auto device = prepared.deviceId;
         const auto source = appliedSource(*store_);
         OpTransactionInputs inputs;
-        auto add = [&](const char *type, Payload value) {
-            OpRequest request;
-            request.opType = type;
-            request.payload = std::move(value);
-            request.targetKind = "device";
-            request.targetId = device;
-            prepared.requests.push_back(std::move(request));
-        };
-        std::set<std::string> hashes;
-        const auto addState = [&](const std::string &role, std::vector<std::byte> bytes) {
-            std::string hint = "adi.device-preset";
-            if (presetValue.device.format == "internal" && role.starts_with("sample:")) {
-                if (bytes.empty())
-                    throw std::runtime_error("The preset has an empty sample state stream.");
-                const auto *data = reinterpret_cast<const std::uint8_t *>(bytes.data());
-                const auto sample = Payload::from_cbor(data, data + bytes.size());
-                const auto info = device::inspectBuiltinSample(sample);
-                if (info.uid != presetValue.device.uid || role != "sample:" + std::to_string(info.slot))
-                    throw std::runtime_error("The preset contains a sample for a different device or slot.");
-                // Check the embedded PCM before marking the sample portable.
-                (void)device::restoreBuiltinSample(sample, engineRate_);
-                hint = device::kPresetSampleStateHint;
+        if (load == PresetLoad::Chain) {
+            for (auto &[id, values] : children) {
+                prepared.deviceId = id;
+                appendDevicePreset(prepared, values, false, inputs);
             }
-            const auto hash = media::blake3Bytes(bytes);
-            if (!hash)
-                throw std::runtime_error("The preset state could not be read.");
-            add("device.loadState", {{"dev", device}, {"role", role}, {"hash", hash.hex}, {"hint", hint}});
-            if (hashes.insert(hash.hex).second)
-                inputs.stateBlobs.push_back({hash.hex, std::move(bytes)});
-        };
-        const auto addParam = [&](const std::string &id, Payload value) {
-            add("device.setParam", {{"dev", device}, {"param", id}, {"norm", std::move(value)}});
-        };
-        if (inPlace) {
-            auto baseline = parameterOps_.readDevicePresetState(device, error_);
-            if (!baseline)
-                return 0;
-            auto &db = store_->db();
-            const auto deviceRow = adi::detail::captureRow(db, "devices", "id", device);
-            if (!deviceRow || deviceRow->at("chain_id").get<std::int64_t>() != prepared.chainId)
-                throw std::runtime_error("The Hot-Swap device is no longer in that chain.");
-            const auto ref = deviceRow->at("plugin_ref_id").get<std::int64_t>();
-            const auto refRow = adi::detail::captureRow(db, "plugin_refs", "id", ref);
-            const auto shell = presetValue.device.shellId ? Payload(*presetValue.device.shellId) : Payload(nullptr);
-            if (!refRow || refRow->at("format").get_ref<const std::string &>() != presetValue.device.format ||
-                refRow->at("uid").get_ref<const std::string &>() != presetValue.device.uid || refRow->at("shell_id") != shell)
-                throw std::runtime_error("The Hot-Swap device no longer matches the preset.");
-            inputs.rowGuards.push_back({"devices", {{"id", device}}, deviceRow});
-            inputs.rowGuards.push_back({"plugin_refs", {{"id", ref}}, refRow});
-            const auto readRows = [&](const char *sql, const char *table, const char *key) {
-                OpRowSetGuard guard{table, {{"device_id", device}}, {}};
-                std::set<std::string> recorded;
-                SQLite::Statement rows(db, sql);
-                rows.bind(1, device);
-                while (rows.executeStep()) {
-                    auto row = adi::detail::captureQueryRow(rows);
-                    recorded.insert(row.at(key).get<std::string>());
-                    guard.expectedRows.push_back(std::move(row));
-                }
-                inputs.rowSetGuards.push_back(std::move(guard));
-                return recorded;
-            };
-            const auto recordedParams = readRows("SELECT * FROM plugin_params WHERE device_id=? ORDER BY param_id",
-                                                 "plugin_params", "param_id");
-            const auto recordedStates = readRows("SELECT * FROM plugin_state WHERE device_id=? ORDER BY stream_role",
-                                                 "plugin_state", "stream_role");
-            for (const auto &[id, normalized] : presetValue.parameters)
-                if (!baseline->parameters.contains(id) || !std::isfinite(normalized) || normalized < 0 || normalized > 1)
-                    throw std::runtime_error("The preset contains an unsupported parameter or value.");
-            for (const auto &[id, oldValue] : baseline->parameters) {
-                if (recordedParams.contains(id) || (presetValue.state.empty() && !presetValue.parameters.contains(id)))
-                    continue;
-                addParam(id, oldValue);
-                // On Undo, restore the old value after restoring opaque state, then remove the
-                // temporary parameter row. A null replay only acknowledges that a row is absent.
-                if (!presetValue.state.empty())
-                    addParam(id, nullptr);
-            }
-            for (const auto &[role, bytes] : presetValue.state) {
-                const auto old = baseline->state.find(role);
-                if (old == baseline->state.end() || bytes.empty())
-                    throw std::runtime_error("The preset contains an unsupported or empty state stream.");
-                if (!recordedStates.contains(role))
-                    addState(role, std::move(old->second));
-            }
+            prepared.deviceId = device;
+        } else {
+            appendDevicePreset(prepared, presetValue, inPlace, inputs);
         }
-        // device.setParam follows loadState. Convert the preset's explicit Channel as well,
-        // before moving the state bytes. A first registration is still pending in this batch.
-        if (presetValue.device.format == "internal" && presetValue.device.uid == "org.adidaw.builtin.utility") {
-            if (auto channel = presetValue.parameters.find("3"); channel != presetValue.parameters.end()) {
-                bool fromLegacy = true;
-                if (const auto state = presetValue.state.find("state"); state != presetValue.state.end()) {
-                    const auto *data = reinterpret_cast<const std::uint8_t *>(state->second.data());
-                    fromLegacy = Payload::from_cbor(data, data + state->second.size()).value("parameterVersion", 1) == 1;
-                }
-                SQLite::Statement ref(store_->db(), "SELECT 1 FROM plugin_refs WHERE format='internal' "
-                                                    "AND uid='org.adidaw.builtin.utility' AND shell_id IS NULL "
-                                                    "AND version IN ('','1')");
-                const bool toLegacy = ref.executeStep();
-                if (fromLegacy != toLegacy)
-                    channel->second = device::builtin_values::convertUtilityChannel(channel->second, toLegacy);
-            }
-        }
-        for (auto &[role, bytes] : presetValue.state)
-            addState(role, std::move(bytes));
-        for (const auto &[param, normalized] : presetValue.parameters)
-            addParam(param, normalized);
-        if (presetValue.panel)
-            add("device.setPanel", {{"dev", device}, {"params", *presetValue.panel}});
-        add("device.setPreset", {{"dev", device}, {"preset", presetValue.name}});
         for (auto &request : prepared.requests)
             request.label = label;
 
@@ -3410,11 +3476,83 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
     }
 }
 
-bool ProjectDocument::finishInsert(PreparedBuiltinInsert prepared, const preset::Identity &identity) {
-    if (!prepared.ok) {
-        error_ = prepared.error.empty() ? "The device could not be loaded." : prepared.error;
+bool ProjectDocument::saveTrackDefault(std::int64_t track) {
+    if (!settleParameters() || !synchronise()) return false;
+    error_.clear();
+    try {
+        auto &db = store_->db();
+        SQLite::Statement kind(db, "SELECT kind FROM tracks WHERE id=?");
+        kind.bind(1, track);
+        if (!kind.executeStep()) throw std::runtime_error("The track is gone.");
+        const auto type = kind.getColumn(0).getString();
+        const bool midi = type == "midi" || type == "instrument";
+        if (!midi && type != "audio") throw std::runtime_error("Choose an audio or MIDI track.");
+        // Capture the live devices in chain order. No clips, automation, sends
+        // or project-local routing identities enter a default (SC-281).
+        const auto source = appliedSource(*store_);
+        const auto sequence = source.sequence();
+        const auto publication = feed_.current();
+        preset::TrackDefault chain;
+        SQLite::Statement devices(db, "SELECT d.id,d.name,d.enabled,d.is_rack FROM device_chains c JOIN devices d ON d.chain_id=c.id "
+                                      "WHERE c.track_id=? AND c.parent_device_id IS NULL ORDER BY c.ord,c.id,d.ord,d.id");
+        devices.bind(1, track);
+        while (devices.executeStep()) {
+            const auto id = devices.getColumn(0).getInt64();
+            const auto panel = std::find_if(publication->begin(), publication->end(),
+                                            [id](const auto &row) { return row.id == id; });
+            if (panel == publication->end())
+                throw std::runtime_error("A device on this track is unavailable.");
+            if (devices.getColumn(3).getInt() != 0) {
+                chain.push_back({captureRackPreset(id, std::nullopt), devices.getColumn(2).getInt() != 0});
+                continue;
+            }
+            auto captured = captureDevicePreset(*panel);
+            if (!captured) return false;
+            captured->name = devices.getColumn(1).getString();
+            if (captured->name.empty()) captured->name = captured->deviceName;
+            chain.push_back({std::move(*captured), devices.getColumn(2).getInt() != 0});
+        }
+        if (!source.alive() || source.sequence() != sequence || !source.sameConnection(appliedSource(*store_)))
+            throw std::runtime_error("The track changed while saving its default.");
+        preset::writeTrackDefault(devicePresetLibrary ? devicePresetLibrary() : std::filesystem::path{}, midi, chain);
+        return true;
+    } catch (const std::exception &e) {
+        error_ = e.what();
         return false;
     }
+}
+
+SubmitResult ProjectDocument::submitNewTrack(std::vector<OpRequest> requests) {
+    try {
+        if (requests.empty() || requests.front().opType != "track.create")
+            throw std::runtime_error("Choose a track to insert.");
+        const bool midi = requests.front().payload.at("kind") == "midi";
+        std::optional<preset::TrackDefault> chain;
+        for (const auto &root : defaultRoots())
+            if ((chain = preset::readTrackDefault(root, midi))) break;
+        if (!chain || chain->empty()) return ops_.submit(std::move(requests));
+
+        const auto source = appliedSource(*store_);
+        const auto label = requests.front().label;
+        auto load = preset::prepareTrackDefault(*store_, std::move(requests), *chain, retainedDeviceId(), resolvePresetPlugin);
+        auto &prepared = load.insert;
+        OpTransactionInputs inputs;
+        for (auto &[id, values] : load.settings) {
+            prepared.deviceId = id;
+            appendDevicePreset(prepared, values, false, inputs);
+        }
+        for (auto &request : prepared.requests) request.label = label;
+        return ops_.commitPrepared(prepared.requests, [&](Store &store, Actor) {
+            return OpJournal(store).commitCaptured(prepared.requests, source, prepared.options, inputs);
+        });
+    } catch (const std::exception &e) {
+        SubmitResult refused;
+        refused.error = std::string("The track default could not be loaded. ") + e.what();
+        return refused;
+    }
+}
+
+std::vector<std::filesystem::path> ProjectDocument::defaultRoots() const {
     // A Defaults folder in the song's own folder comes first, then the User Library's (SC-668, as Live).
     std::filesystem::path songFolder;
     try {
@@ -3422,10 +3560,17 @@ bool ProjectDocument::finishInsert(PreparedBuiltinInsert prepared, const preset:
     } catch (const std::exception &) {
         // A song kept only in memory has no folder of its own.
     }
+    return {songFolder, devicePresetLibrary ? devicePresetLibrary() : std::filesystem::path{}};
+}
+
+bool ProjectDocument::finishInsert(PreparedBuiltinInsert prepared, const preset::Identity &identity) {
+    if (!prepared.ok) {
+        error_ = prepared.error.empty() ? "The device could not be loaded." : prepared.error;
+        return false;
+    }
     try {
-        std::filesystem::path roots[] = {songFolder, devicePresetLibrary ? devicePresetLibrary() : std::filesystem::path{}};
-        for (const auto &root : roots)
-            if (!root.empty())
+        for (const auto &root : defaultRoots())
+            if (prepared.referenceId && !root.empty())
                 if (auto saved = preset::readDefault(root, identity)) {
                     // Earlier plug-in defaults also contain a patch. Only restore the configured controls.
                     if (identity.format != "internal") {
@@ -3540,6 +3685,194 @@ bool ProjectDocument::moveMixFunction(const DevicePanelData &expected, std::int6
     if (!result.ok || !synchronise()) return false;
     feed_.publish(session_, realisedGeneration_); return true;
 }
+namespace {
+// SC-304. Keep the source key in the new clip. The extracted chain still translates
+// Receive to Play, including any later edits to the notes. A layered sibling must
+// retain its hits even when both branches listen to the same key.
+template<class Append>
+void transferDrumNotes(Store &store, std::int64_t track, std::int64_t rack, std::int64_t chain,
+                       std::int64_t destination, const Payload &mapping, Append &&append) {
+    auto &db = store.db();
+    std::array<bool, 128> shared{};
+    SQLite::Statement siblings(db, "SELECT m.receive_note FROM device_chains c LEFT JOIN rack_drum_chains m "
+                                   "ON c.id=m.chain_id WHERE c.parent_device_id=? AND c.id<>? AND coalesce(m.is_return,0)=0");
+    siblings.bind(1, rack);
+    siblings.bind(2, chain);
+    while (siblings.executeStep()) {
+        if (siblings.getColumn(0).isNull()) shared.fill(true);
+        else shared.at(static_cast<std::size_t>(siblings.getColumn(0).getInt())) = true;
+    }
+    OpContext context{store, db};
+    clip_edit::CopyIds ids(db);
+    SQLite::Statement clips(db, "SELECT id FROM clips WHERE track_id=? AND kind='midi' AND lane_id IS NULL ORDER BY id");
+    clips.bind(1, track);
+    const auto &receive = mapping.at("receive_note");
+    while (clips.executeStep()) {
+        const auto clip = clips.getColumn(0).getInt64();
+        const auto snapshot = notes::captureNotes(store, clip);
+        if (!snapshot.ok) throw std::runtime_error(snapshot.error);
+        if (!snapshot.hasStream()) continue;
+        std::set<std::uint64_t> moved;
+        const auto &baseline = notes::detail::SnapshotAccess::get(snapshot)->baseline;
+        notes::detail::Stream selected{baseline.header, {}, baseline.trailer};
+        notes::Diff diff;
+        std::string error;
+        for (const auto &record : snapshot.records()) {
+            const auto value = notes::values(record, error);
+            if (!value) throw std::runtime_error(error);
+            if (!receive.is_null() && receive != value->key) continue;
+            moved.insert(value->id);
+            selected.records.push_back(record);
+            if (!shared.at(static_cast<std::size_t>(value->key))) diff.removed.push_back(record);
+        }
+        if (moved.empty()) continue;
+        auto image = clip_edit::captureImage(context, clip);
+        auto &children = image.at("children");
+        // Envelopes targeting the old track or its devices do not belong to the new clip.
+        for (const auto *table : {"automation_data", "automation_segment_ranges"})
+            if (children.contains(table)) children[table].clear();
+        bool found = false;
+        for (auto &row : children.at("event_streams")) {
+            if (row.at("id") != *snapshot.streamId()) continue;
+            const auto encoded = notes::detail::encodeNotes(selected, error);
+            if (!encoded) throw std::runtime_error(error);
+            const auto *first = reinterpret_cast<const std::uint8_t *>(encoded->data());
+            row["data"] = Payload::binary(std::vector<std::uint8_t>(first, first + encoded->size()));
+            found = true;
+        }
+        if (!found) throw std::runtime_error("The drum notes changed during extraction.");
+        if (children.contains("note_expression")) {
+            auto &curves = children.at("note_expression");
+            curves.erase(std::remove_if(curves.begin(), curves.end(), [&](const auto &row) {
+                return !moved.contains(notes::detail::expressionNoteId(adi::detail::signedInteger(row.at("note_id"))));
+            }), curves.end());
+        }
+        const auto next = ids.next("clips");
+        auto copy = clip_edit::cloneImage(image, next, ids);
+        copy["row"]["track_id"] = destination;
+        copy["row"]["alias_of"] = nullptr;
+        edit::RowEdits plan(db);
+        clip_edit::createImage(plan, copy);
+        append("clip.duplicate", {{"id", next}, {"changes", plan.changes()}});
+        if (db.tableExists("clip_slots")) {
+            SQLite::Statement slot(db, "SELECT scene_id,has_stop FROM clip_slots WHERE track_id=? AND clip_id=?");
+            slot.bind(1, track);
+            slot.bind(2, clip);
+            if (slot.executeStep()) {
+                const auto scene = slot.getColumn(0).getInt64();
+                append("session.setSlotClip", {{"track", destination}, {"scene", scene}, {"clip", next}});
+                if (slot.getColumn(1).getInt() == 0)
+                    append("session.setStopButton", {{"track", destination}, {"scene", scene}, {"on", false}});
+                if (const auto launch = adi::detail::captureRow(db, "clip_launch", "clip_id", clip))
+                    session_copy::appendLaunchSettings(*launch, next, append);
+            }
+        }
+        if (!diff.removed.empty()) {
+            auto edit = notes::prepareDiff(snapshot, diff);
+            if (!edit.ok) throw std::runtime_error(edit.error);
+            for (auto &request : edit.requests) append(request.opType.c_str(), std::move(request.payload));
+        }
+    }
+}
+} // namespace
+
+std::int64_t ProjectDocument::extractRackChain(std::int64_t track, std::int64_t rack, std::int64_t chain,
+                                                bool fromMixer, const RecordingDefaults *defaults) {
+    if (refuseDuringExport()) return 0;
+    try {
+        if (store_->readOnly()) throw std::runtime_error("The project is read-only.");
+        const auto source = appliedSource(*store_);
+        std::vector<OpRequest> requests;
+        OpTransactionInputs inputs;
+        CommitOptions options;
+        std::int64_t destination = 0;
+        {
+            auto &db = store_->db();
+            SQLite::Transaction read(db, SQLite::TransactionBehavior::DEFERRED);
+            options.expectHead.emplace(OpJournal(*store_).headSeq());
+            const auto snapshot = engine::SnapshotBuilder::fromStore(*store_, {}, false);
+            const auto *owner = snapshot->findTrack(track);
+            if (!owner || adi::detail::deviceChainOwner(db, chain) != track)
+                throw std::runtime_error("The dragged chain changed tracks.");
+            requireEditableDeviceTrack(db, track);
+            const auto branch = std::find_if(owner->rackChains.begin(), owner->rackChains.end(), [&](const auto &node) {
+                return node.rack == rack && node.id == chain;
+            });
+            if (branch == owner->rackChains.end() || (fromMixer && !branch->inMixer))
+                throw std::runtime_error("The dragged rack chain is no longer available.");
+            const auto rackRow = adi::detail::captureRow(db, "devices", "id", rack);
+            if (!rackRow) throw std::runtime_error("The dragged rack disappeared.");
+            const auto &kind = rackRow->at("rack_kind");
+            std::optional<Payload> mapping;
+            if (kind == "drum") {
+                if (db.tableExists("rack_drum_chains"))
+                    mapping = adi::detail::captureRow(db, "rack_drum_chains", "chain_id", chain);
+                if (!mapping) throw std::runtime_error("This drum chain has no Receive mapping.");
+                inputs.rowGuards.push_back({"rack_drum_chains", {{"chain_id", chain}}, mapping});
+            }
+            const bool isReturn = mapping && mapping->at("is_return") == 1;
+            const auto devices = adi::detail::deviceChainOrder(db, chain);
+            const bool midi = kind == "instrument" || kind == "midi_effect" || kind == "drum" ||
+                              (kind.is_null() && (branch->inMixer || std::any_of(devices.begin(), devices.end(),
+                                  [](const auto &d) { return d.role != adi::detail::DeviceRole::AudioEffect; })));
+            RowIds ids(db);
+            destination = ids.next("tracks");
+            auto target = ids.next("device_chains");
+            std::optional<RecordingDefaults> forSong;
+            if (defaults) forSong = recordingDefaultsFor(*store_, *defaults);
+            auto insertion = isReturn ? insertReturnTrack(snapshot->tracks, 0, destination)
+                                      : insertTrack(snapshot->tracks, 0, midi, forSong ? &*forSong : nullptr, destination);
+            if (insertion.ops.empty()) throw std::runtime_error(insertion.refusal);
+            requests = std::move(insertion.ops);
+            constexpr auto label = "Extract Chain";
+            for (auto &op : requests) op.label = label;
+            requests.front().selBefore = sessionState_.advisory();
+            if (!branch->name.empty()) requests.front().payload["name"] = branch->name;
+            const auto append = [&](const char *type, Payload payload) {
+                requests.push_back(track_edits_detail::op(type, std::move(payload), label));
+            };
+            append("chain.create", {{"id", target}, {"track", destination}, {"name", "Devices"}});
+            if (mapping && !isReturn) {
+                const auto kit = ids.next("devices");
+                append("device.insert", {{"id", kit}, {"chain", target}, {"name", rackRow->at("name")},
+                                         {"rack", true}, {"rackKind", "drum"}});
+                target = ids.next("device_chains");
+                append("chain.create", {{"id", target}, {"device", kit}, {"name", branch->name},
+                                        {"drum", {{"receive", mapping->at("receive_note")}, {"play", mapping->at("play_note")},
+                                                  {"choke", mapping->at("choke_group")}}}});
+                if (fromMixer) transferDrumNotes(*store_, track, rack, chain, destination, *mapping, append);
+            }
+            // Keep the device IDs, their live instances, state and any nested racks. The inverse
+            // recreates the empty source branch before moving the original devices back.
+            for (const auto &device : devices)
+                append("device.move", {{"id", device.id}, {"chain", target}, {"ord", device.ord}});
+            if (branch->muted) append("track.setMute", {{"id", destination}, {"muted", true}});
+            if (branch->soloed) append("track.setSolo", {{"id", destination}, {"soloed", true}});
+            if (branch->volumeDb != 0.) append("mixer.setVolume", {{"id", destination}, {"db", branch->volumeDb}});
+            if (branch->pan != 0.) append("mixer.setPan", {{"id", destination}, {"pan", branch->pan}});
+            append("chain.delete", {{"id", chain}});
+            inputs.rowGuards.push_back({"devices", {{"id", rack}}, rackRow});
+            inputs.rowGuards.push_back({"device_chains", {{"id", chain}},
+                                        adi::detail::captureRow(db, "device_chains", "id", chain)});
+            if (branch->mixAvailable)
+                inputs.rowGuards.push_back({"rack_chain_mix", {{"chain_id", chain}},
+                                            adi::detail::captureRow(db, "rack_chain_mix", "chain_id", chain)});
+            const Payload selector{{"chain_id", chain}};
+            inputs.rowSetGuards.push_back({"devices", selector,
+                                           adi::detail::captureGuardRows(*store_, "devices", selector)});
+        }
+        const auto result = ops_.commitPrepared(requests, [&](Store &store, Actor) {
+            return OpJournal(store).commitCaptured(requests, source, options, inputs);
+        });
+        error_ = result.error;
+        if (!result.ok || !synchronise()) return 0;
+        feed_.publish(session_, realisedGeneration_);
+        return destination;
+    } catch (const std::exception &e) {
+        error_ = e.what();
+        return 0;
+    }
+}
 bool ProjectDocument::moveDevice(const DevicePanelData &expected, std::int64_t track,
                                  std::optional<std::int64_t> before) {
     return moveDevices(std::span<const DevicePanelData>(&expected, 1), track, before);
@@ -3590,13 +3923,53 @@ std::vector<Payload> loadStates(const PreparedSampleAssignment &prepared) {
     return out;
 }
 } // namespace
+bool ProjectDocument::saveSampleDropDefault(const DevicePanelData &target, bool drumRack) {
+    auto values = captureDevicePreset(target);
+    if (!values) return false;
+    try {
+        for (const auto &[role, bytes] : values->state) {
+            if (!role.starts_with("sample:")) continue;
+            const auto *data = reinterpret_cast<const std::uint8_t *>(bytes.data());
+            if (!device::inspectBuiltinSample(Payload::from_cbor(data, data + bytes.size())).empty)
+                throw std::runtime_error("Choose an empty OneShot or Sampler.");
+        }
+        // The file being dropped supplies the sample, not the preset.
+        values->state.clear();
+        values->name = "Default";
+        preset::writeSampleDrop(devicePresetLibrary ? devicePresetLibrary() : std::filesystem::path{}, drumRack, *values);
+        return true;
+    } catch (const std::exception &e) {
+        error_ = e.what();
+        return false;
+    }
+}
+
 bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesystem::path &file,
                                            std::int64_t nowUtc) {
+    std::optional<preset::Preset> drop;
+    try {
+        for (const auto &root : defaultRoots())
+            if ((drop = preset::readSampleDrop(root, false))) break;
+    } catch (const std::exception &e) {
+        error_ = std::string("The sample drop default could not be read. ") + e.what();
+        return false;
+    }
     auto prepared = prepareSampleInstrument(*store_, track, file, engineRate_, nowUtc, &audio::defaultDecodeCache(),
-                                            retainedDeviceId());
+                                            retainedDeviceId(), drop ? drop->device.uid : "org.adidaw.builtin.oneshot");
     if (!prepared.ok) {
         error_ = prepared.error.empty() ? "The sample instrument could not be loaded." : prepared.error;
         return false;
+    }
+    if (drop) {
+        for (const auto &[id, value] : drop->parameters) {
+            OpRequest op;
+            op.opType = "device.setParam";
+            op.targetKind = "device";
+            op.targetId = prepared.deviceId;
+            op.label = prepared.requests.front().label;
+            op.payload = {{"dev", prepared.deviceId}, {"param", id}, {"norm", value}};
+            prepared.requests.push_back(std::move(op));
+        }
     }
     const auto result = ops_.commitPrepared(std::move(prepared), [](Store &store, PreparedSampleAssignment &sample, Actor actor) {
         return commitSampleAssignment(store, sample, actor);
@@ -3677,7 +4050,14 @@ bool ProjectDocument::commitSampleEdit(PreparedSampleAssignment prepared) {
         error_.clear();
         return true;
     }
-    const auto states = loadStates(prepared);
+    // A freshly inserted or restored instrument needs its receipt acknowledged
+    // while it is still the current generation. A replacement can now carry
+    // both the sample and its Mode, Loop and Gate in the same batch.
+    const bool changesControls = std::any_of(prepared.requests.begin(), prepared.requests.end(),
+                                             [](const auto &op) { return op.opType == "device.setParam"; });
+    if (changesControls)
+        (void)parameterOps_.retryApplied(captureNowMs());
+    const auto states = changesControls ? std::vector<Payload>{} : loadStates(prepared);
     const auto result = ops_.commitPrepared(std::move(prepared), [](Store &s, PreparedSampleAssignment &p, Actor actor) {
         return commitSampleAssignment(s, p, actor);
     });
@@ -3688,6 +4068,13 @@ bool ProjectDocument::commitSampleEdit(PreparedSampleAssignment prepared) {
         parameterOps_.appliedState(*store_, state, captureNowMs());
     if (!synchronise())
         return false;
+    if (changesControls) {
+        const auto applied = parameterOps_.retryApplied(captureNowMs());
+        if (applied.state == engine::AppliedDeliveryState::Refused || applied.state == engine::AppliedDeliveryState::Invalidated) {
+            error_ = "The sample was recorded, but could not be delivered to the device. " + applied.error;
+            return false;
+        }
+    }
     feed_.publish(session_, realisedGeneration_);
     return true;
 }
@@ -5124,7 +5511,10 @@ std::string recordingFailure(const engine::AudioRecordingResult &r) {
     case F::BlockSize: return "the audio device changed its block size while recording";
     case F::Discontinuity: return "the audio stream jumped while recording (a locate, a loop or a device change)";
     case F::Cancelled: return "the recording was cancelled";
-    case F::Io: return "the take could not be written to disk" + (r.error.empty() ? std::string() : " (" + r.error + ")");
+    case F::Io:
+        if (r.hasAttachableAudio())
+            return "writing to disk failed after " + recordedLength(r.frames, r.sampleRate);
+        return "the take could not be written to disk" + (r.error.empty() ? std::string() : " (" + r.error + ")");
     case F::NoFrames: return "nothing was recorded";
     case F::InvalidCapture: return "the capture was not valid" + (r.error.empty() ? std::string() : " (" + r.error + ")");
     case F::PassLimit: return "the loop recorded more passes than a take can hold";
