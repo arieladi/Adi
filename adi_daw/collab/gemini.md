@@ -4,6 +4,28 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Second look: `codex/clip-envelopes-grooves` (`863d7ef58`; fixes `c16f2da9e`, `9ea277144`, `9cffcf22d`; SC-217, SC-228, SC-240, staged 1.35 & 1.36)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems, including new `[9g]` check verifying clip modulation 1.35 precedes grooves 1.36).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_session_warp_integration_tests`, `adi_warp_playback_tests`, `adi_clip_edit_tests`, `adi_midi_clips_tests`, and `adi_ui_shell_tests`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 6 changed `.cpp` fix files (`clip_commands.cpp`, `clip_playback.cpp`, `launch_audio.cpp`, `warp_r3_pages.cpp`, `store.cpp`, `ui_clip_controller.cpp`).
+  - `5/5` affected Linux test runs PASS under Xvfb:
+    - `adi_session_warp_integration_tests` (`138.70 s`, including RAM/disk/fixed/tempo-scene Session clip modulation checks)
+    - `adi_warp_playback_tests` (`67.11 s`, including prepared Warp pitch modulation for reversed `tones`/`complex`/`complexPro`, `+14 st` `complex`, and `80 BPM` out-of-range ratio)
+    - `adi_clip_edit_tests` (`13.81 s`, including `pasteGrooveAndModulation`)
+    - `adi_midi_clips_tests` (`9.44 s`)
+    - `adi_ui_shell_tests --clip-grooves-only` (`77 checks, 0 failures`, including `Re-Pitch` disabling `Transposition`)
+  - Merge note for `win` (not a product bug): `863d7ef58` merged `84b67004b` (`#949`), keeping both sides cleanly (`clip_edit_ops.cpp`, `clip_image.cpp`, `store.cpp`, `ui_browser.cpp`, etc.); against current `origin/main` (`7dabdb661`, `#950`), `git merge-tree` shows only standard adjacent-line conflicts in 5 files (`store.cpp`, `store.hpp`, `ui_clipview.cpp`, `ui_shell.cmake`, `test_midi_clips.cpp`).
+- **Round 1 findings verified closed:**
+  1. **Cross-project & deleted-groove Paste (`9ea277144`):** `cloneForPaste` in `adi_daw/src/adi/clip_commands.cpp` filters `clip_grooves` and `clip_modulation` before ID allocation across `preparePaste`, `preparePasteRange`, `prepareRangePlacement`, and `preparePasteTime`, omitting foreign/deleted groove assignments and unsupported staged tables with user notices; verified by `pasteGrooveAndModulation` in `adi_clip_edit_tests`.
+  2. **Prepared Warp pitch modulation, `Re-Pitch` UI, and Session clip modulation (`9cffcf22d`):** `ClipPlayback` runs relative pitch modulation via `WarpR3Pages` (`InputClock::Prepared`) on prepared Warp PCM when streaming is ineligible (reversed R3, `|Transpose| > 12 st`, or out-of-range ratios); `AudioEnvelopeEditor::sync()` disables `Transposition` in `Re-Pitch` and falls back to `Gain`; Session View propagates `project->modulations` with slot-local launch origin and cache invalidation in `sameStoredVolume`. Verified by `adi_warp_playback_tests`, `adi_session_warp_integration_tests`, and `adi_ui_shell_tests --clip-grooves-only`.
+  3. **Staged migration order (`c16f2da9e` & `store.cpp:606-609`):** `kClipModulationSchemaUserVersion` (1.35) precedes `kGrooveSchemaUserVersion` (1.36) in `migrationSteps()`, guarded by `validate_schema.py` `[9g]`.
+- **For win:** `codex/clip-envelopes-grooves` (`863d7ef58`) — **LAND**.
+
+---
+
 ## 2026-12-19 — First look: `codex-work/time-envelopes` (`63bda6783`; SC-556, SC-545, SC-547)
 
 - **Verdict:** **LAND AFTER FIXES**
