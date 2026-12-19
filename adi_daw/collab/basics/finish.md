@@ -1194,3 +1194,13 @@ NEEDS A LIVE READING: SC-460: for Volume, Pan and a Send, record every menu entr
 SC-464 · skipped, needs the steady-tone visual comparison of sweep speed.
 
 SC-470 · already on main, test `exportPage`, with the default Show in Browser action calling `root_.showInBrowser` from the Status Bar.
+
+## Rack Auto Select, chain mixer and extraction · Codex Pro DAW builder · 19 December 2026
+
+SC-305 · `rackAutoSelect`, `rackAdmission`, `testRackBoundaries` · `8dc7ddca6` · planned for review +277, final +277 / −7. Sounding chains drive Auto Select in this window. DEV-01 in `30e87b1ba` (+1291 / −214) and DEV-02 in `71a981265` (+373 / −25) supply rack playback and zone admission.
+
+SC-303 · `rackMixer`, `testRackChainMix`, `testRackChainControls` · `2bb9046b7` · planned for review +940, final +940 / −145. Unfold tracks and nested chains, meter and mix them from the mixer or list. Volume and pan are staged at 1.43. Fold state belongs to the window.
+
+SC-304 · `extractRackChain`, `extractDrumChain`, `rackMixer`, `testDrumChainStorage` · `d781c6404` · planned for review +707, final +707 / −39. A mixer drag takes matching drum notes and expression, a list drag leaves the clips alone, and a drum return becomes a return track. Keeps shared hits and the original Receive key pending the reading. Includes the staged 1.44 mapping and send tables for DEV-04. DEV-03 in `9f8d8c3ad` (+546 / −71) supplies exact subtree Undo and move guards.
+
+For win: codex/rack-chains at 82aa0d914 is ready for SC-305, SC-303 and SC-304, merged through #942. MSVC warnings as errors. All 75 suites passed including every GUI target, 10,391 shell and 1,683 document checks, plus native smoke and seven repository checks. Drum playback and pads follow separately on codex/drum-kit.
