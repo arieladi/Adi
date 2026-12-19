@@ -1168,3 +1168,7 @@ NEEDS A LIVE READING: SC-304: in Live 12 §24.8.1, drag one of two chains sharin
 CLAIMED SC-295, daw-builder, 2026-12-19
 
 CLAIMED SC-309, daw-builder, 2026-12-19
+
+## Drum Rack choke behavior · Codex Pro DAW builder · 19 December 2026
+
+NEEDS A LIVE READING: SC-295: A8D-004. With two drum chains in the same choke group, measure the release of a one-shot and a long-release instrument, whether a reverb inside the choked chain dies with the hit, and which hits sound at exactly the same position in both input orders. Repeat with the chains swapped in the list.
