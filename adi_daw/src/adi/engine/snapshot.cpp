@@ -698,6 +698,16 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             else snap->sends.push_back(std::make_shared<const SendRoute>(std::move(send)));
         }
     }
+    if (db.tableExists("object_info")) {
+        Snapshot::InfoText notes;
+        SQLite::Statement query(db, "SELECT kind,coalesce(track_id,clip_id,device_id,chain_id),text FROM object_info");
+        while (query.executeStep())
+            notes.emplace(Snapshot::InfoOwner{query.getColumn(0).getString(), query.getColumn(1).getInt64()},
+                          query.getColumn(2).getString());
+        snap->objectInfo = previous.objectInfo && *previous.objectInfo == notes ? previous.objectInfo
+            : std::make_shared<const Snapshot::InfoText>(std::move(notes));
+    }
+
     // Most projects have no remarks: avoid reading device ownership at all. A guarded
     // block, not an early return: the sections other items append below still run.
     const bool hasRemarks = db.tableExists("remarks") &&

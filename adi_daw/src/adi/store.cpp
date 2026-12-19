@@ -583,6 +583,8 @@ const std::vector<MigrationStep>& migrationSteps() {
             released.push_back({kRecordQuantizeSchemaUserVersion % 1000, {"track_record_quantize_triplets"}});
         if constexpr (kUserVersion >= kClipProgramSchemaUserVersion)
             released.push_back({kClipProgramSchemaUserVersion % 1000, {"midi_clip_programs"}});
+        if constexpr (kUserVersion >= kInfoTextSchemaUserVersion)
+            released.push_back({kInfoTextSchemaUserVersion % 1000, {"object_info"}});
         return released;
     }();
     return steps;

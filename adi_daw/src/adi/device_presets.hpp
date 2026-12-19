@@ -23,6 +23,7 @@ struct Preset {
     std::map<std::string, std::vector<std::byte>> state;
     // The plug-in panel's control IDs in order. An empty list is an explicitly empty panel.
     std::optional<std::vector<std::string>> panel;
+    std::optional<std::string> infoText{};
 };
 
 struct Entry {

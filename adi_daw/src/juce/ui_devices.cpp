@@ -2721,6 +2721,13 @@ juce::PopupMenu DevicePanelView::commands() {
             safe->beginRename();
     };
     m.addItem(std::move(renameItem));
+    if (strip.root.hasObjectInfo())
+        m.addItem("Edit Info Text", [safe, epoch] {
+            if (!safe || safe->menuEpoch_ != epoch) return;
+            safe->endInteraction(Interaction::Menu);
+            if (safe && safe->validTarget())
+                safe->strip.root.editObjectInfo("device", safe->id);
+        });
     m.addSeparator();
     m.addItem("Delete", [safe, epoch, selectionEpoch] {
         if (!safe || safe->menuEpoch_ != epoch) return;

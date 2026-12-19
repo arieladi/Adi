@@ -13,9 +13,10 @@
 namespace adi::clip_edit {
 namespace {
 constexpr char pitchExtractions[]="clip_pitch_extractions";
-constexpr std::array<ChildTable,14> children={{
+constexpr std::array<ChildTable,15> children={{
     {"event_streams","id"},{"note_expression","id"},{"audio_clips","clip_id"},
     {"automation_data","id"},{"automation_segment_ranges","id"},{"clip_properties","clip_id"},{"midi_clip_programs","clip_id"},{"clip_playback_details","clip_id"},{"clip_warp_fade_domains","clip_id"},
+    {"object_info","id"},
     {"clip_pitch_edits","clip_id"},{pitchExtractions,"clip_id"},{clip_volume::kTable,"clip_id"},
     {clip_fade_shapes::kTable,"clip_id"},{"extensions","id","scope_id"}
 }};
@@ -143,7 +144,7 @@ Payload captureImage(OpContext& context,std::int64_t id) {
                     result["children"][child.table]=Payload::array({*shape});
             continue;
         }
-        if(!present && (table=="clip_pitch_edits" || table==pitchExtractions))continue;
+        if(!present && (table=="object_info" || table=="clip_pitch_edits" || table==pitchExtractions))continue;
         auto& records=result["children"][child.table];records=Payload::array();
         if(!present)continue;
         SQLite::Statement st(context.db,"SELECT "+std::string(child.key)+" FROM "+child.table+" WHERE clip_id=? ORDER BY "+child.key);

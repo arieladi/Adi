@@ -23977,6 +23977,85 @@ void autoZoomTracks(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::AutoZoom), "Auto-zoom off");
     root.frame();
 }
+void objectInfoText(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "info-text.adi", true, device::withBuiltinDevices(), error);
+    check(document != nullptr, "SC-367: a Set for Info Text");
+    if (!document)
+        return;
+    std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() / "docs/format/pending/info-text-1.41.sql");
+    auto &db = document->store().db();
+    db.exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+    OpRequest make;
+    make.opType = "clip.create";
+    make.payload = {{"id", 8}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    check(document->ops().submit(make).ok, "SC-367: create the clip");
+    OpRequest remark;
+    remark.opType = "remark.add";
+    remark.payload = {{"id", 1}, {"kind", "clip"}, {"target", 8}, {"author", "user"},
+                      {"text", "Review harmony"}, {"created", 1790000000000000}};
+    check(document->ops().submit(remark).ok && document->synchronise(), "SC-367: an independent clip remark");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "info-text");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geo = root.arrangement.geometry;
+    geo.selection.track = 2;
+    geo.selection.clip = 8;
+    root.publishSelection();
+    root.frame();
+    auto edit = [&]() -> juce::TextEditor * {
+        if (!root.command(AppCommands::EditInfoText))
+            return nullptr;
+        return dynamic_cast<juce::TextEditor *>(root.findChildWithID("objectInfo"));
+    };
+    auto *editor = edit();
+    check(editor && editor->isVisible() && editor->getText().isEmpty(),
+          "SC-367: Edit Info Text opens the selected clip's documentation alone");
+    if (!editor)
+        return;
+    editor->setText("Quiet verse");
+    editor->onFocusLost();
+    root.frame();
+    root.hover(&root.arrangement.canvas, {static_cast<int>(geo.x(textproj::kPPQ)), geo.rowTop(root.reader(), 2) + 10});
+    const auto body = root.infoText();
+    check(body.contains("Quiet verse") && body.indexOf("Quiet verse") < body.indexOf("Review harmony"),
+          "SC-367: Info View shows documentation above the separate remark");
+    check(edit() == editor && editor->getText() == "Quiet verse", "SC-367: reopen just the documentation");
+    editor->setText("Cancel");
+    editor->onEscapeKey();
+    geo.selection.clip = 0;
+    root.publishSelection();
+    check(edit() == editor && editor->getText().isEmpty(), "SC-367: the track has its own Info Text");
+    editor->setText("Piano");
+    editor->onFocusLost();
+    check(db.execAndGet("SELECT count(*) FROM object_info WHERE (track_id=2 AND text='Piano') OR "
+                        "(clip_id=8 AND text='Quiet verse')").getInt() == 2,
+          "SC-367: cancelling leaves the clip alone and committing changes only the track");
+    check(document->addMixFunction(mix::Function::Limiter, 2), "SC-367: a device on the track");
+    document->tick(0);
+    root.frame();
+    const auto feed = document->parameterFeed().current();
+    if (feed && !feed->empty()) {
+        DevicePanelView panel(root.devices, feed->front());
+        const auto menu = panel.commands();
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+            const auto &item = it.getItem();
+            if (item.text == "Edit Info Text" && item.isEnabled && item.action) {
+                item.action();
+                break;
+            }
+        }
+        check(editor->isVisible() && editor->getText().isEmpty(), "SC-367: device menu targets the device");
+        editor->setText("Use headphones");
+        editor->onFocusLost();
+        check(db.execAndGet("SELECT count(*) FROM object_info WHERE kind='device' AND text='Use headphones'").getInt() == 1,
+              "SC-367: device Info Text is committed independently of track selection");
+    } else {
+        check(false, "SC-367: device controls are published");
+    }
+}
+
 // Live's locators (C3, N25; Live 12 manual 6.4, 6.9; MR 3.3): Set, which reads Del on a selected
 // locator; Previous and Next, to the arrangement's start or end past the first or the last; a click
 // jumps, a double-click while stopped plays; Ctrl/Cmd+R renames, Edit Info Text, the arrows move it,
@@ -51604,6 +51683,7 @@ int main(int argc, char **argv) {
     trace("playFromSelection", [&] { playFromSelection(commands, temp.path()); });
     trace("groupOverviewScales", [&] { groupOverviewScales(commands, temp.path()); });
     trace("autoZoomTracks", [&] { autoZoomTracks(commands, temp.path()); });
+    trace("objectInfoText", [&] { objectInfoText(commands, temp.path()); });
     trace("locators", [&] { locators(commands, temp.path()); });
     trace("windowPlaces", [&] { windowPlaces(temp.path()); });
     trace("redoShortcut", [&] { redoShortcut(temp.path()); });

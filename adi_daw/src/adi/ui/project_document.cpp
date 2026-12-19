@@ -3029,6 +3029,12 @@ std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DeviceP
                 values.device.shellId = device.getColumn(2).getInt64();
             values.deviceName = device.getColumn(3).getString();
         }
+        if (!asDefault && store_->db().tableExists("object_info")) {
+            SQLite::Statement note(store_->db(), "SELECT text FROM object_info WHERE device_id=?");
+            note.bind(1, target.id);
+            if (note.executeStep())
+                values.infoText = note.getColumn(0).getString();
+        }
         if (!asDefault || values.device.format == "internal") {
             auto current = parameterOps_.readDevicePresetState(target.id, error_);
             if (!current)
@@ -3327,6 +3333,8 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
             addState(role, std::move(bytes));
         for (const auto &[param, normalized] : presetValue.parameters)
             addParam(param, normalized);
+        if (presetValue.infoText)
+            add("info.setText", {{"kind", "device"}, {"id", device}, {"text", *presetValue.infoText}});
         if (presetValue.panel)
             add("device.setPanel", {{"dev", device}, {"params", *presetValue.panel}});
         add("device.setPreset", {{"dev", device}, {"preset", presetValue.name}});

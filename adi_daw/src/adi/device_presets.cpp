@@ -140,6 +140,8 @@ Json encodePreset(const Preset &preset, const std::string &key) {
                               {"shellId", shellId(preset.device)},
                               {"name", builtinDisplayName(preset.device.format, preset.device.uid, preset.deviceName)}}},
                   {"parameters", std::move(parameters)}, {"state", std::move(state)}};
+    if (preset.infoText)
+        document["infoText"] = *preset.infoText;
     if (preset.panel) {
         checkPanel(*preset.panel);
         document["panel"] = *preset.panel;
@@ -180,6 +182,8 @@ Preset decodePreset(const Json &json, const fs::path &file) {
     const auto &state = json.at("state");
     if (!parameters.is_array() || !state.is_array())
         throw std::runtime_error("Invalid parameter or state list in device preset");
+    if (const auto note = json.find("infoText"); note != json.end())
+        preset.infoText = note->get<std::string>();
     if (const auto panel = json.find("panel"); panel != json.end() && !panel->is_null()) {
         if (!panel->is_array())
             throw std::runtime_error("Invalid panel control list in device preset");

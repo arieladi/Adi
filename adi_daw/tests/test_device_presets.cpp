@@ -81,6 +81,12 @@ void portablePreset() {
                      adi::media::pathUtf8(entry.path().filename()).starts_with(".adi-preset-");
           }),
           "SC-85 exclusive publication cleans its own staging directories");
+    auto annotated = Json::parse(std::ifstream(first));
+    annotated["infoText"] = "Set the level.\nListen in mono.";
+    copyJson(first, annotated);
+    const auto saved = preset::write(temp.path() / "Export", preset::read(first));
+    check(Json::parse(std::ifstream(saved)).value("infoText", "") == annotated["infoText"].get<std::string>(),
+          "SC-367: device Info Text survives loading and saving a preset");
     auto invalid = original;
     invalid.parameters["17"] = std::numeric_limits<double>::quiet_NaN();
     check(refuses([&] { (void)preset::write(library, invalid); }) && preset::list(library).size() == entries.size(),

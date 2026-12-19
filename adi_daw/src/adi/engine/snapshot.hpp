@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <memory>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -252,6 +253,10 @@ struct Snapshot : Sequenced {
     std::vector<std::shared_ptr<const TrackNode>> tracks;
     // Sorted by persistent id, not a display order. Filter by trackId or the
     // raw target address; unresolved anchors retain all their text/metadata.
+    // SC-367. Absent until the Info Text schema step. Remarks remain independent.
+    using InfoOwner = std::pair<std::string, std::int64_t>;
+    using InfoText = std::map<InfoOwner, std::string>;
+    std::shared_ptr<const InfoText> objectInfo;
     std::vector<std::shared_ptr<const RemarkNode>> remarks;
     // All routing kinds, including disabled rows. Zero if no positive id.
     // Observation only: caller must guard INT64_MAX and reserve pending ids.
