@@ -401,9 +401,21 @@ class AdiApplication final : public juce::JUCEApplication,
   public:
     const juce::String getApplicationName() override { return "ADI"; }
     const juce::String getApplicationVersion() override { return ADI_VERSION_STRING; }
-    // WTS-01: a test launch is an instance of its own beside an ordinary ADI, never handing its command
-    // line to the running copy; an ordinary launch hands a file to the copy already running.
-    bool moreThanOneInstanceAllowed() override { return isTestLaunch(getCommandLineParameters()); }
+    // JUCE asks before initialise. Keep this first read, including any corrupt-file notice.
+    bool moreThanOneInstanceAllowed() override {
+        if (isTestLaunch(getCommandLineParameters()))
+            return true; // WTS-01: never read the user's settings for a test launch.
+        if (!settings_)
+            settings_ = std::make_unique<settings::AppSettings>(settings::AppSettings::forApp(appdata::App::Daw));
+        return settings_->get("window.allowMultipleInstances") == true;
+    }
+    void applyWindowRenderer() {
+        if (auto *peer = window_ ? window_->getPeer() : nullptr) {
+            const int engine = windowRenderer(peer->getAvailableRenderingEngines(), settings_->get("window.gpuRenderer") == true);
+            if (engine >= 0 && engine != peer->getCurrentRenderingEngine())
+                peer->setCurrentRenderingEngine(engine);
+        }
+    }
     void initialise(const juce::String &commandLine) override {
         const auto args = launchArguments(commandLine);
         juce::File project;
@@ -466,7 +478,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                                     .getChildFile("smoke-settings.json")
                                                     .getFullPathName()
                                                     .toStdString()));
-        else
+        else if (!settings_)
             settings_ = std::make_unique<settings::AppSettings>(
                 settings::AppSettings::forApp(appdata::App::Daw));
         if (!testLaunch() || !home.isEmpty()) {
@@ -3553,6 +3565,7 @@ class AdiApplication final : public juce::JUCEApplication,
         root->undoHistory.rootLabel = std::string(create ? "New Project: \u201c" : "Open Project: \u201c") +
                                       file.getFileName().toStdString() + "\u201d";
         window_ = std::make_unique<AdiWindow>(std::move(root), *commands_, !headlessProbe());
+        applyWindowRenderer();
         window_->onClose = [this] { systemRequestedQuit(); };
         window_->setName("ADI - " + file.getFileNameWithoutExtension());
         // Where it was when the application last stood (window.places, WIN-02), at first run centred; full
@@ -5316,6 +5329,7 @@ class AdiApplication final : public juce::JUCEApplication,
                     return std::make_unique<ShortcutsPage>(*commands_);
                 };
                 settingsWindow_->panel().onChange = [this] {
+                    applyWindowRenderer();
                     refreshDiagnosticLog();
                     commands_->reload();
                     syncControlHost();
