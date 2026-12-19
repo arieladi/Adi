@@ -4,6 +4,25 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/project-recovery-checks` (`06e335f87`; SC-09, SC-254)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Clean `git merge-tree` against `origin/main` (`62673321e`, zero conflicts).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_audio_recording_tests`, `adi_recording_commands_tests`, and `adi_ui_document_tests`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on both changed `.cpp` source files (`audio_recording.cpp`, `project_document.cpp`).
+  - `3/3` affected Linux suites PASS under Xvfb:
+    - `adi_audio_recording_tests` (`1.07 s`)
+    - `adi_recording_commands_tests` (`11.56 s`)
+    - `adi_ui_document_tests` (`93.90 s`)
+- **Audit notes:**
+  - SC-254: `keepWrittenPrefix` caps to the common verified frame count across all recorded tracks (`inspectWave`), reuses cleanly closed equal WAVs without requiring extra space, writes verified repaired copies into a private `prefix` subdirectory without modifying the original capture files when a sink fails or leaves a short/unclosed file, trims loop passes/gaps/preview to the verified prefix, and `AudioRecordingResult::discard()` removes the parent capture directory (originals, `start.json`, and `prefix`) cleanly on commit or discard while preserving `closeFailureAfterDiscontinuity`.
+  - SC-09: regression tests in `adi_ui_document_tests` verify unannounced opaque plug-in state persistence and exact Undo across Duplicate, Paste, Remove, and Track Delete.
+- **For win:** `codex/project-recovery-checks` (`06e335f87`) — **LAND**.
+
+---
+
 ## 2026-12-19 — Second look: `codex/midi-tuning-tools` (`f6fbb6ab9`; fixes `81b0bd6d9`, `7e85f77d8`; SC-242, SC-243, staged 1.37)
 
 - **Verdict:** **LAND**
