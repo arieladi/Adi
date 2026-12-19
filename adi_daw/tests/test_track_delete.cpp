@@ -2,12 +2,22 @@
 #include "temp_directory.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/plan.hpp"
+#include "adi/engine/automation.hpp"
+#include "adi/engine/mixer.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "adi/track_image.hpp"
+#include "adi/library_transfer.hpp"
+#include "juce/builtin_samples.hpp"
+#include "adi/edit_time.hpp"
+#include "adi/blob.hpp"
+#include "adi/media/blake3.hpp"
+#include "adi/audio/wav_file.hpp"
+#include "adi/media/media_ops.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
@@ -386,5 +396,313 @@ void audioInputFollowsReceiverLifecycle() {
           "Redo clears the restored source references without changing the copied group");
 }
 
+void libraryTrackImport(Store &source, const std::filesystem::path &target) {
+    StoreError error{};
+    auto into = Store::create(target, error);
+    if (!into)
+        throw std::runtime_error(toString(error));
+    auto &db = into->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Existing');"
+            "INSERT INTO media_files(id,hash_blake3,orig_name) VALUES(1,'other','Drum.wav');"
+            "INSERT INTO plugin_refs(id,format,uid) VALUES(1,'internal','other-effect');");
+    const auto before = digestProject(source).text;
+    const auto transfer = library::prepare(*into, library::capture(source, 1, std::nullopt));
+    const auto result = library::commit(*into, transfer, Actor::User);
+    check(result.ok && transfer.track != 1 && db.execAndGet("SELECT count(*) FROM tracks").getInt() == 2,
+          "SC-403: import a track alongside the destination track: " + result.error);
+    if (!result.ok)
+        return;
+    check(db.execAndGet("SELECT count(*) FROM clips c JOIN tracks t ON t.id=c.track_id "
+                        "JOIN audio_clips a ON a.clip_id=c.id JOIN media_files m ON m.id=a.media_id "
+                        "WHERE t.name='Voice' AND m.orig_name='Voice.wav'").getInt() == 2 &&
+              db.execAndGet("SELECT count(*) FROM devices d JOIN plugin_state p ON p.device_id=d.id "
+                            "JOIN state_blobs b ON b.hash_blake3=p.state_hash JOIN plugin_refs r ON r.id=d.plugin_ref_id "
+                            "WHERE r.uid='source-effect' AND b.data=X'010203'").getInt() == 1,
+          "SC-403: remap the two clips, their media, the device reference and its state");
+    const auto after = digestProject(*into).text;
+    check(History(*into).undo().ok && db.execAndGet("SELECT count(*) FROM tracks").getInt() == 1 &&
+              History(*into).redo().ok && after == digestProject(*into).text && before == digestProject(source).text,
+          "SC-403: Undo and Redo are local to the target and restore all imported state");
 }
-int main(){try{fullInverse();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();outputModeFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+void libraryTrackSave(Store &source, const std::filesystem::path &target) {
+    std::filesystem::create_directory(target.parent_path());
+    const auto before = digestProject(source).text;
+    auto item = library::capture(source, 1, std::nullopt);
+    const auto saved = library::save(item, target);
+    check(saved.ok && before == digestProject(source).text, "SC-144: save the entire track from a snapshot: " + saved.error);
+    if (!saved.ok)
+        return;
+    StoreError error{};
+    auto project = Store::open(target, error, true);
+    if (!project)
+        throw std::runtime_error(toString(error));
+    auto &db = project->db();
+    check(db.execAndGet("SELECT count(*) FROM clips").getInt() == 2 &&
+              db.execAndGet("SELECT min(pos_ticks) FROM clips").getInt() == 400 &&
+              db.execAndGet("SELECT max(pos_ticks) FROM clips").getInt() == 640 &&
+              db.execAndGet("SELECT count(DISTINCT media_id) FROM audio_clips").getInt() == 1,
+          "SC-144: both audio clips retain their offsets and share one sample");
+    check(db.execAndGet("SELECT count(*) FROM devices d JOIN plugin_state p ON p.device_id=d.id "
+                        "JOIN state_blobs b ON b.hash_blake3=p.state_hash JOIN automation_lanes l ON "
+                        "l.owner_kind='device' AND l.owner_id=d.id JOIN automation_data a ON a.lane_id=l.id "
+                        "JOIN clips c ON c.id=a.clip_id WHERE c.name='Verse' AND b.data=X'010203'").getInt() == 1,
+          "SC-144: the device, its state and its clip envelope remain connected");
+    const auto id = db.execAndGet("SELECT media_id FROM audio_clips").getInt64();
+    std::string problem;
+    const auto sound = media::resolveMedia(media::projectFolder(*project), media::mediaRow(db, id), problem);
+    check(!sound.empty() && sound.parent_path().parent_path() == target.parent_path(),
+          "SC-144: the saved track has its own audio: " + problem);
+}
+void librarySharedMedia(Store &source, const library::Item &item, const std::filesystem::path &destination) {
+    namespace fs = std::filesystem;
+    const auto folder = destination.parent_path();
+    const auto savedPath = [](const fs::path &file) -> fs::path {
+        StoreError error{};
+        auto saved = Store::open(file, error, true);
+        if (!saved)
+            return {};
+        return file.parent_path() / media::pathFromUtf8(saved->db().execAndGet("SELECT rel_path FROM media_files").getString());
+    };
+    const auto first = savedPath(destination);
+    const auto originalHash = media::blake3File(first).hex;
+    const auto second = folder / "Again.clip.adi";
+    const auto again = library::save(item, second);
+    check(again.ok && savedPath(second) == first, "SC-143: reuse identical collected audio: " + again.error);
+    const auto track = folder / "Both.adi";
+    const auto whole = library::save(library::capture(source, 1, std::nullopt), track);
+    check(whole.ok && savedPath(track) == first, "SC-144: a track can share the library sample: " + whole.error);
+    const auto different = folder / "Another" / "Voice.wav";
+    fs::create_directory(different.parent_path());
+    {
+        audio::WavWriter writer(different, 48000, 1, audio::WavFormat::Float32);
+        std::array<float, 9600> data{};
+        data.fill(.5f);
+        writer.write(data.data(), 9600);
+    }
+    auto alternate = item;
+    const auto differentHash = media::blake3File(different).hex;
+    auto &row = alternate.media.at(1);
+    row["hash_blake3"] = differentHash;
+    row["rel_path"] = nullptr;
+    row["abs_path_hint"] = media::pathUtf8(different);
+    const auto third = folder / "New.clip.adi";
+    const auto collision = library::save(alternate, third);
+    check(collision.ok && savedPath(third) != first && media::blake3File(savedPath(third)).hex == differentHash &&
+              media::blake3File(first).hex == originalHash, "SC-143: different Voice.wav keeps both sounds: " + collision.error);
+
+    // The device state alone can be complete even without a sample in the media pool.
+    const auto sampleState = [&](const Payload &value) {
+        const auto data = Payload::to_cbor(value);
+        const auto hash = media::blake3Bytes(std::as_bytes(std::span(data))).hex;
+        auto &db = source.db();
+        SQLite::Statement blob(db, "INSERT INTO state_blobs(hash_blake3,data,size_bytes) VALUES(?,?,?)");
+        blob.bind(1, hash);
+        blob.bind(2, data.data(), static_cast<int>(data.size()));
+        blob.bind(3, static_cast<int>(data.size()));
+        blob.exec();
+        SQLite::Statement link(db, "INSERT OR REPLACE INTO plugin_state(device_id,stream_role,state_hash,format_hint) "
+                                   "VALUES(1,'sample:1',?,?)");
+        link.bind(1, hash);
+        link.bind(2, device::kPresetSampleStateHint);
+        link.exec();
+        try {
+            return library::capture(source, 1, 1).states.contains(hash) &&
+                   library::capture(source, 1, std::nullopt).states.contains(hash) &&
+                   library::capture(source, 0, std::nullopt).states.contains(hash);
+        } catch (const std::exception &) {
+            return false;
+        }
+    };
+    constexpr auto uid = "org.adidaw.builtin.oneshot";
+    check(sampleState(device::emptyBuiltinSample(uid, 1)), "SC-144: a cleared sample slot needs no media file");
+#if ADI_WITH_PD
+    const auto portable = device::captureBuiltinSample(uid, 1, different, different, 48000.);
+    check(sampleState(portable), "SC-403: an embedded sample is complete without a media row");
+    auto incomplete = portable;
+    incomplete.erase("source_f32le");
+    check(!sampleState(incomplete), "SC-403: a missing sample without a source backup is still refused");
+#endif
+    source.db().exec("DELETE FROM plugin_state WHERE stream_role='sample:1'");
+}
+void libraryClipTransfer() {
+    test::TempDirectory folder("track_delete", "library-clip");
+    StoreError error{};
+    auto from = Store::createEmpty(folder.path() / "source.adi", error);
+    auto into = Store::createEmpty(folder.path() / "target.adi", error);
+    if (!from || !into)
+        throw std::runtime_error(toString(error));
+    const auto original = folder.path() / "Voice.wav";
+    {
+        audio::WavWriter file(original, 48000, 1, audio::WavFormat::Float32);
+        std::array<float, 9600> audioData{};
+        audioData.fill(.25f);
+        file.write(audioData.data(), 9600);
+    }
+    OpRequest mediaOp;
+    const auto captured = media::prepareImport(*from, original, 1, 1, mediaOp);
+    if (!captured.ok || !OpJournal(*from).commit(mediaOp).ok)
+        throw std::runtime_error("Capture a sample for a library clip: " + captured.error);
+    from->db().exec(
+        "INSERT INTO project(id,name) VALUES(1,'Source');"
+        "INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Voice');"
+        "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+        "(1,1,'audio','Verse',400,160),(2,1,'audio','Other',640,160);"
+        "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(1,1,120,960),(2,1,0,60);"
+        "INSERT INTO plugin_refs(id,format,uid) VALUES(1,'internal','source-effect');"
+        "INSERT INTO device_chains(id,track_id,name) VALUES(1,1,'Voice chain');"
+        "INSERT INTO devices(id,chain_id,name,plugin_ref_id) VALUES(1,1,'Compressor',1);"
+        "INSERT INTO plugin_params(device_id,param_id,name,normalized_value) VALUES(1,'gain','Gain',0.75);");
+    const std::array<std::byte, 3> bytes{std::byte{1}, std::byte{2}, std::byte{3}};
+    const auto hash = media::blake3Bytes(bytes).hex;
+    {
+        SQLite::Statement state(from->db(), "INSERT INTO state_blobs(hash_blake3,data,size_bytes) VALUES(?,X'010203',3)");
+        state.bind(1, hash);
+        state.exec();
+        SQLite::Statement link(from->db(), "INSERT INTO plugin_state(device_id,stream_role,state_hash) VALUES(1,'component',?)");
+        link.bind(1, hash);
+        link.exec();
+        from->db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(1,'device',1,'gain');");
+        const std::array<AutomationPoint, 1> points{{{12, 0.5, 0.f, 0, 0, 0, 1}}};
+        const auto stream = writeStream<AutomationPoint>(FourCC::Automation, points);
+        SQLite::Statement envelope(from->db(), "INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(1,1,1,?)");
+        envelope.bind(1, stream.data(), static_cast<int>(stream.size()));
+        envelope.exec();
+    }
+    auto &db = into->db();
+    db.exec("INSERT INTO project(id,name) VALUES(1,'Target');"
+            "INSERT INTO media_files(id,hash_blake3,orig_name) VALUES(1,'other','Drum.wav');"
+            "INSERT INTO plugin_refs(id,format,uid) VALUES(1,'internal','other-effect');");
+    const auto source = digestProject(*from).text;
+    // A pooled blob must remain for Redo. Compute the exact expected Undo
+    // image in a rolled-back transaction, then start with no state in the pool.
+    std::string expectedUndo;
+    {
+        SQLite::Transaction preview(db);
+        SQLite::Statement blob(db, "INSERT INTO state_blobs(hash_blake3,data,size_bytes) VALUES(?,X'010203',3)");
+        blob.bind(1, hash);
+        blob.exec();
+        expectedUndo = digestProject(*into).text;
+    }
+    check(!into->getStateBlob(hash), "SC-143: destination starts without the device state");
+    const auto item = library::capture(*from, 1, 1);
+    const auto transfer = library::prepare(*into, item);
+    const auto result = library::commit(*into, transfer, Actor::User);
+    check(result.ok, "SC-143: transfer a single library clip and its chain: " + result.error);
+    if (!result.ok)
+        return;
+    check(db.execAndGet("SELECT count(*) FROM clips").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON c.id=a.clip_id "
+                            "JOIN media_files f ON f.id=a.media_id WHERE c.name='Verse' AND c.pos_ticks=0 "
+                            "AND a.src_start_frames=120 AND f.orig_name='Voice.wav'").getInt() == 1,
+          "SC-143: just the chosen clip at the start, using its own media despite conflicting ids");
+    check(db.execAndGet("SELECT count(*) FROM devices d JOIN plugin_refs r ON r.id=d.plugin_ref_id "
+                        "JOIN plugin_params p ON p.device_id=d.id WHERE r.uid='source-effect' "
+                        "AND p.param_id='gain' AND p.normalized_value=0.75").getInt() == 1,
+          "SC-143: the original effect and its parameters survive an unrelated plug-in at the same id");
+    const auto stateArrived = [&](Store &song) {
+        const auto state = song.getStateBlob(hash);
+        return state && std::ranges::equal(*state, bytes);
+    };
+    check(stateArrived(*into) && db.execAndGet("SELECT count(*) FROM automation_data a "
+          "JOIN automation_lanes l ON l.id=a.lane_id JOIN devices d ON d.id=l.owner_id "
+          "JOIN clips c ON c.id=a.clip_id WHERE l.param_ref='gain' AND c.name='Verse'").getInt() == 1,
+          "SC-143: state by hash and the envelope connected to the copied device");
+    const auto after = digestProject(*into).text;
+    const auto undone = History(*into).undo();
+    check(undone.ok && digestProject(*into).text == expectedUndo,
+          "SC-143: one Undo leaves only the original project and the blob for Redo: " + undone.error);
+    const auto redone = History(*into).redo();
+    check(redone.ok && digestProject(*into).text == after, "SC-143: Redo restores the exact import: " + redone.error);
+    check(digestProject(*from).text == source, "SC-143: the source song remains untouched");
+    libraryTrackSave(*from, folder.path() / "Tracks" / "Voice.adi");
+    libraryTrackImport(*from, folder.path() / "Import.adi");
+    const auto destination = folder.path() / "Clips" / "Verse.clip.adi";
+    std::filesystem::create_directory(destination.parent_path());
+    const auto saved = library::save(item, destination);
+    check(saved.ok, "SC-143: save a native project for the library clip: " + saved.error);
+    if (!saved.ok)
+        return;
+    check(!library::save(item, destination).ok, "SC-143: refuse an existing library clip without changing it");
+    librarySharedMedia(*from, item, destination);
+    std::filesystem::remove(original);
+    auto reopened = Store::open(destination, error, true);
+    if (!reopened)
+        throw std::runtime_error(toString(error));
+    auto &savedDb = reopened->db();
+    std::string problem;
+    const auto audioId = savedDb.execAndGet("SELECT media_id FROM audio_clips").getInt64();
+    const auto sound = media::resolveMedia(media::projectFolder(*reopened), media::mediaRow(savedDb, audioId), problem);
+    check(stateArrived(*reopened) && !sound.empty() && sound.parent_path().parent_path() == destination.parent_path() &&
+              savedDb.execAndGet("SELECT count(*) FROM clips").getInt() == 1 &&
+              savedDb.execAndGet("SELECT count(*) FROM devices").getInt() == 1,
+          "SC-143: reopen the clip with its own audio after removing the source sample: " + problem);
+    const auto savedTrack = savedDb.execAndGet("SELECT track_id FROM clips").getInt64();
+    const auto savedClip = savedDb.execAndGet("SELECT id FROM clips").getInt64();
+    const auto copy = library::capture(*reopened, savedTrack, savedClip);
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(80,'audio','Empty'),(81,'audio','Busy');"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(80,81,'audio',0,100);");
+    const auto initial = digestProject(*into).text;
+    const auto empty = library::prepare(*into, copy, 80, 720);
+    const auto placed = library::commit(*into, empty, Actor::User);
+    check(placed.ok && db.execAndGet("SELECT count(*) FROM clips WHERE track_id=80 AND pos_ticks=720").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains c ON d.chain_id=c.id WHERE c.track_id=80").getInt() == 1,
+          "SC-143: include devices on an empty track at the drop tick: " + placed.error);
+    check(placed.ok && db.execAndGet("SELECT count(*) FROM automation_data a JOIN clips c ON c.id=a.clip_id "
+                                       "WHERE c.track_id=80").getInt() == 1, "SC-143: a device envelope follows the empty-track drop");
+    check(placed.ok && History(*into).undo().ok && digestProject(*into).text == initial,
+          "SC-143: undo restores the empty track");
+    const auto busy = library::prepare(*into, copy, 81, 960);
+    const auto pasted = library::commit(*into, busy, Actor::User);
+    check(pasted.ok && db.execAndGet("SELECT count(*) FROM clips WHERE track_id=81").getInt() == 2 &&
+              db.execAndGet("SELECT count(*) FROM device_chains WHERE track_id=81").getInt() == 0,
+          "SC-143: a populated track receives only the clip: " + pasted.error);
+    // The source has song automation for volume but only Pan has a clip envelope.
+    from->db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain) VALUES(2,'track',1,'volume','real'),(3,'track',1,'pan','real');"
+                    "INSERT INTO automation_data(id,lane_id,clip_id,data) SELECT 2,2,NULL,data FROM automation_data WHERE id=1;"
+                    "INSERT INTO automation_data(id,lane_id,clip_id,data) SELECT 3,3,1,data FROM automation_data WHERE id=1;");
+    db.exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain) VALUES(80,'track',81,'volume','real'),(81,'track',81,'pan','real');"
+            "INSERT INTO automation_data(id,lane_id,clip_id,data) SELECT 80,80,NULL,data FROM automation_data LIMIT 1;"
+            "INSERT INTO automation_data(id,lane_id,clip_id,data) SELECT 81,81,NULL,data FROM automation_data LIMIT 1;");
+    const auto withPan = library::capture(*from, 1, 1);
+    const auto old = digestProject(*into).text;
+    const auto over = library::prepare(*into, withPan, 81, 1040);
+    const auto dropped = library::commit(*into, over, Actor::User);
+    check(dropped.ok && db.execAndGet("SELECT count(*) FROM automation_lanes WHERE owner_kind='track' AND owner_id=81").getInt() == 2 &&
+              db.execAndGet("SELECT count(*) FROM automation_data WHERE lane_id=81 AND clip_id IS NOT NULL").getInt() == 1,
+          "SC-143: reuse Pan and omit the unused volume lane: " + dropped.error);
+    check(dropped.ok && db.execAndGet("SELECT length_ticks FROM clips WHERE track_id=81 AND pos_ticks=960").getInt64() == 80,
+          "SC-143: trim the old clip at the new clip's start");
+    const auto bound = engine::bindStripAutomation(engine::compileAutomation(rows::readModel(*into), 48000.), {});
+    const auto strip = bound->byTrack.find(81);
+    check(strip != bound->byTrack.end() && strip->second.pan && strip->second.pan->clipEnvelopes.size() == 1,
+          "SC-143: the played Pan lane has the imported envelope");
+    check(dropped.ok && History(*into).undo().ok && digestProject(*into).text == old,
+          "SC-143: Undo restores the whole overlapped clip and original lanes");
+    const auto fresh = library::commit(*into, library::prepare(*into, withPan, 80, 0), Actor::User);
+    check(fresh.ok && db.execAndGet("SELECT count(*) FROM automation_lanes WHERE owner_kind='track' AND owner_id=80").getInt() == 1,
+          "SC-143: a fresh track gets only the lane carrying the envelope");
+    check(fresh.ok && History(*into).undo().ok, "SC-143: remove the fresh-track drop");
+    const auto newTrack = library::prepare(*into, withPan);
+    const auto newDrop = library::commit(*into, newTrack, Actor::User);
+    check(newDrop.ok && db.execAndGet("SELECT count(*) FROM automation_lanes WHERE owner_kind='track' AND owner_id=" +
+              std::to_string(newTrack.track)).getInt() == 1, "SC-143: a new track omits the source song's empty lanes");
+    check(newDrop.ok && History(*into).undo().ok, "SC-143: remove the new track");
+    from->db().exec("UPDATE clips SET length_ticks=40 WHERE id=1");
+    const auto middle = library::prepare(*into, library::capture(*from, 1, 1), 81, 1000);
+    const auto split = library::commit(*into, middle, Actor::User);
+    check(split.ok && db.execAndGet("SELECT count(*) FROM clips WHERE track_id=81 AND ((pos_ticks=960 AND length_ticks=40)"
+                                    " OR (pos_ticks=1000 AND length_ticks=40) OR (pos_ticks=1040 AND length_ticks=80))").getInt() == 3,
+          "SC-143: a middle drop keeps both uncovered parts with distinct ids: " + split.error);
+    check(split.ok && History(*into).undo().ok && digestProject(*into).text == old,
+          "SC-143: one Undo rejoins both parts");
+    from->db().exec("UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,"
+                    "pos_ns=4567,length_ns=9000000 WHERE id=2");
+    const auto linear = library::prepare(*into, library::capture(*from, 1, 2), 81, 1920);
+    const auto timed = library::commit(*into, linear, Actor::User);
+    check(timed.ok && db.execAndGet("SELECT pos_ns FROM clips WHERE name='Other'").getInt64() == edit::TimeMap(db).nanos(1920) &&
+              db.execAndGet("SELECT pos_ticks IS NULL FROM clips WHERE name='Other'").getInt() == 1,
+          "SC-143: a linear clip lands in nanoseconds at the destination song's drop tick: " + timed.error);
+}
+
+}
+int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();outputModeFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
