@@ -14250,18 +14250,51 @@ void adaptiveSubQuarterGrid(AppCommands &commands, const std::filesystem::path &
     auto &geometry = arrangement.geometry;
     auto &ruler = arrangement.ruler;
     geometry.left = 0;
+    const auto labelledBar = [&](int barWidth, int after) {
+        geometry.scale = barWidth / 4.;
+        juce::Image strip(juce::Image::ARGB, ruler.getWidth(), ruler.getHeight(), true, juce::SoftwareImageType{});
+        juce::Graphics paint(strip);
+        ruler.paint(paint);
+        return strip.getPixelAt(barWidth * after, ruler.getHeight() - 10) ==
+               look::rulerLabel.interpolatedWith(look::band, .5f);
+    };
+    check(!labelledBar(12, 2) && labelledBar(12, 4) && !labelledBar(20, 1) && labelledBar(20, 2) &&
+              !labelledBar(39, 1) && labelledBar(40, 1),
+          "SC-577: bar labels use the first doubling with at least 40 pixels between labels");
     geometry.scale = 24;
-    check(geometry.gridQuarters() == 1., "the medium grid is a quarter at 24 px per quarter");
+    check(geometry.grid.narrow == 1 && geometry.gridQuarters() == 1., "SC-577: Narrow is a quarter at 24 px per quarter");
     geometry.zoom(2., 0.);
     check(geometry.gridQuarters() == .5 && geometry.nextGridLine(0, true) == beat / 2,
           "zooming doubles the grid resolution to eighths");
-    geometry.scale = 256;
+    commands.activate(root);
+    const auto tripletState = [&] {
+        juce::ApplicationCommandInfo info(AppCommands::TripletGrid);
+        commands.getCommandInfo(AppCommands::TripletGrid, info);
+        return std::pair{(info.flags & juce::ApplicationCommandInfo::isDisabled) == 0,
+                         (info.flags & juce::ApplicationCommandInfo::isTicked) != 0};
+    };
+    const juce::KeyPress triplets('3', juce::ModifierKeys::commandModifier, 0);
+    geometry.scale = 4.5;
+    root.keyPressed(triplets);
+    check(tripletState() == std::pair{false, false} && !geometry.grid.triplet,
+          "SC-578: Triplet Grid is grey at a bar and Ctrl+3 leaves it off");
+    geometry.scale = 9.;
+    check(root.keyPressed(triplets) && tripletState() == std::pair{true, true},
+          "SC-578: the half-note grid accepts Ctrl+3");
+    geometry.scale = 2.25;
+    root.keyPressed(triplets);
+    check(tripletState() == std::pair{false, false} && geometry.grid.triplet,
+          "SC-578: Ctrl+3 at two bars leaves the remembered triplets alone");
+    geometry.scale = 9.;
+    check(tripletState() == std::pair{true, true} && root.keyPressed(triplets) && !geometry.grid.triplet,
+          "SC-578: the tick returns on zooming in and Ctrl+3 can switch it off");
+    geometry.scale = 320;
     std::vector<std::pair<std::int64_t, std::optional<BarPosition>>> marks;
     geometry.forEachRulerSubdivision(0, beat / 2, root.reader().meters(), [&](auto tick, auto label) {
         marks.emplace_back(tick, label);
     });
-    check(marks.size() == 4 && marks[0] == std::pair{beat / 8, std::optional<BarPosition>{}} &&
-              marks[1] == std::pair{beat / 4, std::optional{BarPosition{1, 1, 2}}},
+    check(marks.size() == 8 && marks[1] == std::pair{beat / 8, std::optional<BarPosition>{}} &&
+              marks[3] == std::pair{beat / 4, std::optional{BarPosition{1, 1, 2}}},
           "the ruler marks a thirty-second and labels the sixteenth as 1.1.2");
     juce::Image image(juce::Image::ARGB, ruler.getWidth(), ruler.getHeight(), true, juce::SoftwareImageType{});
     {
@@ -14269,9 +14302,9 @@ void adaptiveSubQuarterGrid(AppCommands &commands, const std::filesystem::path &
         ruler.paint(graphics);
     }
     const auto tickInk = look::rulerLabel.interpolatedWith(look::band, .5f);
-    check(image.getPixelAt(32, ruler.getHeight() - 2) == tickInk &&
-              image.getPixelAt(64, ruler.getHeight() - 4) == tickInk,
-          "Arrangement paints the short thirty-second tick 32 px from the ruler origin");
+    check(image.getPixelAt(40, ruler.getHeight() - 2) == tickInk &&
+              image.getPixelAt(80, ruler.getHeight() - 4) == tickInk,
+          "Arrangement paints the short thirty-second tick 40 px from the ruler origin");
 
     check(root.insertMidiClips({2}, 0, 4 * beat) && root.showClipView(), "open a one-bar clip in the Note Editor");
     root.resizeClipView(360);
@@ -15231,7 +15264,7 @@ void clipViewNoteGrid(AppCommands &commands, const std::filesystem::path &dir) {
     check(arrangement.scale == 24. && arrangement.grid == arrangementGrid && arrangement.gridQuarters() == 1.,
           "the editor's finer adaptive grid leaves Arrangement's zoom and grid unchanged");
     arrangement.scale = ed.time.scale;
-    check(!arrangement.grid.fixed && arrangement.grid.narrow == 0 && arrangement.gridQuarters() == .125,
+    check(!arrangement.grid.fixed && arrangement.grid.narrow == 1 && arrangement.gridQuarters() == .125,
           "Arrangement follows its own adaptive grid when its zoom changes");
     arrangement.scale = 24.;
 
@@ -47646,7 +47679,7 @@ int main(int argc, char **argv) {
                       lanes.snap(ppq * 3 / 2, true) == 2 * ppq && lanesView.snaps(juce::ModifierKeys()),
                   "the grid by default: zoom-adaptive, a quarter at this zoom, snapping");
             check(viewRoot.keyPressed(juce::KeyPress('1', cmd, 0)) && lanes.gridQuarters() == .5 &&
-                      persistence.load("view-toggles").gridNarrow == 1,
+                      persistence.load("view-toggles").gridNarrow == 2,
                   "Ctrl/Cmd+1 narrows it, kept with the window");
             check(viewRoot.keyPressed(juce::KeyPress('3', cmd, 0)) && lanes.grid.triplet &&
                       std::abs(lanes.gridQuarters() - 1. / 3) < 1e-12 &&
@@ -47708,8 +47741,8 @@ int main(int argc, char **argv) {
                 for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
                     ids.push_back(it.getItem().itemID);
                 check(names(sub(menu, "Adaptive Grid")) ==
-                          juce::StringArray{"Widest", "Wide", "Medium *", "Narrow", "Narrowest"},
-                      "the lanes' menu names the adaptive widths, Medium ticked by default");
+                          juce::StringArray{"Widest", "Wide", "Medium", "Narrow *", "Narrowest"},
+                      "SC-577: the lanes' menu names the adaptive widths, Narrow ticked by default");
                 check(names(sub(menu, "Fixed Grid")) == juce::StringArray{"8 Bars", "4 Bars", "2 Bars", "1 Bar", "1/2",
                                                                           "1/4", "1/8", "1/16", "1/32"},
                       "and the fixed widths, 8 Bars to 1/32, none ticked");
@@ -47727,8 +47760,8 @@ int main(int argc, char **argv) {
                       viewRoot.keyPressed(juce::KeyPress('1', cmd, 0)) && lanes.grid.fixedQuarters == .125,
                   "Ctrl/Cmd+1 narrows a fixed grid no further than 1/32");
             check(pick(sub(gridMenu(), "Adaptive Grid"), "Narrowest") && !lanes.grid.fixed && lanes.grid.narrow == 2 &&
-                      lanes.gridQuarters() == .25 && persistence.load("view-toggles").gridNarrow == 2,
-                  "choosing Narrowest makes it adaptive again, two steps narrower");
+                      lanes.gridQuarters() == .5 && persistence.load("view-toggles").gridNarrow == 2,
+                  "choosing Narrowest makes it adaptive again, one step narrower than Narrow");
             check(viewRoot.keyPressed(juce::KeyPress('1', cmd, 0)) && lanes.grid.narrow == 2,
                   "and Ctrl/Cmd+1 narrows it no further");
             for (int i = 0; i < 5; ++i)
