@@ -4,6 +4,27 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Post-merge check: `codex/rack-chains` (`12150b7d3`; merge `8db585843`, adaptation `12150b7d3`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_device_ops_tests`, `adi_session_tests`, `adi_ui_document_tests`, and `adi_ui_shell_tests`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 5 adapted/merged `.cpp` files (`parameter_feed.cpp`, `project_document.cpp`, `ui_devices.cpp`, `store.cpp`, `gesture_preview.cpp`).
+  - `4/4` affected Linux suites PASS under Xvfb:
+    - `adi_device_ops_tests` (`6.73 s`)
+    - `adi_session_tests` (`4.29 s`)
+    - `adi_ui_document_tests` (`98.99 s`)
+    - `adi_ui_shell_tests` (`189.34 s`, including both rack-chains tests and `main`'s SC-306 nested rack range duplicate test)
+  - Merge note for `win` (not a product bug): `12150b7d3` merged `84b67004b` (`#949`); against current `origin/main` (`1c9d2d79c`, `#951`), `git merge-tree` shows only standard adjacent-line conflicts in 3 files (`RESERVATIONS.md`, `store.cpp`, `store.hpp`).
+- **Post-merge adaptations verified:**
+  1. `adi_daw/src/adi/ui/parameter_feed.cpp`: `data.rackChains` is populated recursively at lines 150–155 before the `if (row.isRack)` branch populates `data.chains` and pushes into `destination`, so both outer and nested racks keep recursive device publication alongside chain activity counters.
+  2. `adi_daw/src/adi/ui/parameter_feed.hpp` & `adi_daw/src/juce/ui_devices.cpp`: branch's `RackChain` renamed cleanly to `RackChainActivity` without colliding with `main`'s `RackChain`.
+  3. `adi_daw/src/adi/ui/project_document.cpp` (`12150b7d3`): `ProjectDocument::deviceRange` verifies live nested runtimes via `sameRuntime` (`device.runtime.sameInstance(session_.deviceRuntimeToken(device.id)) && session_.resolveDevice(device.runtime) != nullptr`) alongside `item.instance == device.instance`, restoring SC-306 nested range duplication now that racks run live chains.
+- **For win:** `codex/rack-chains` (`12150b7d3`) — **LAND**.
+
+---
+
 ## 2026-12-19 — Finding against `main` (`7dabdb661`): Cross-project `preparePaste` fails on all staged clip child tables missing from a plain 1.24 destination
 
 - **Scope:** Finding against **`main`** (NOT a finding against `codex/sample-beats`), checked per `win`'s note.
