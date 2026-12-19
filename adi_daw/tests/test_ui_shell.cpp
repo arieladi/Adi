@@ -9621,6 +9621,53 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     check(captures == 6, "SC-80: each source operation captures once and Paste uses the held state");
     commands.clipClipboard().held = std::monostate{};
 }
+// SC-183. Live 12.4 keeps the pasted range selected. A second paste replaces it.
+void pasteAudioTwice(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "paste-twice.adi", true, {}, error);
+    check(document != nullptr, "SC-183: Arrangement clipboard project");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "paste-twice");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    commands.activate(root);
+    commands.clipClipboard().held = std::monostate{};
+    constexpr auto bar = textproj::kWhole;
+    check(root.submitEdit("clip.create", {{"id", 50}, {"track", 4}, {"kind", "audio"}, {"pos", 0}, {"length", 2 * bar}},
+                          "Audio Clip"), "SC-183: two bars on the first audio track");
+    root.frame();
+    auto &sel = root.arrangement.geometry.selection;
+    sel = {};
+    sel.track = 4;
+    sel.clip = 50;
+    sel.end = 2 * bar;
+    sel.marked = true;
+    check(root.keyPressed(juce::KeyPress('c', juce::ModifierKeys::commandModifier, 0)), "SC-183: copy the audio clip");
+    sel = {};
+    sel.track = 4;
+    sel.start = sel.end = sel.insert = 10 * bar;
+    sel.marked = true;
+    const auto paired = [&](std::int64_t copy) {
+        const auto &clips = root.reader().findTrack(4)->clips;
+        return clips.size() == 2 && clips[0]->id == 50 && clips[0]->posTicks == 0 && clips[0]->lengthTicks == 2 * bar &&
+               clips[1]->id == copy && clips[1]->posTicks == 10 * bar && clips[1]->lengthTicks == 2 * bar;
+    };
+    const auto paste = [&] {
+        check(root.keyPressed(juce::KeyPress('v', juce::ModifierKeys::commandModifier, 0)), "SC-183: paste");
+        root.frame();
+        check(sel.track == 4 && sel.clip != 0 && sel.start == 10 * bar && sel.end == 12 * bar && paired(sel.clip),
+              "SC-183: only the original and one selected copy, with a time selection instead of a separate marker");
+        return sel.clip;
+    };
+    const auto first = paste();
+    const auto second = paste();
+    check(first != second && root.command(AppCommands::Undo), "SC-183: undo the replacement");
+    root.frame();
+    check(paired(first), "SC-183: one undo leaves the first copy in place");
+    commands.clipClipboard().held = std::monostate{};
+}
 void clipboardFirstSave(const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
     const auto staging = dir / "clipboard-untitled" / "Untitled", saved = dir / "clipboard-saved";
@@ -51648,6 +51695,7 @@ int main(int argc, char **argv) {
     trace("deleteArrangementSelection", [&] { deleteArrangementSelection(commands, temp.path()); });
     trace("arrangementClipSelectionPaint", [&] { arrangementClipSelectionPaint(commands, temp.path()); });
     trace("trimClipStart", [&] { trimClipStart(commands, temp.path()); });
+    trace("pasteAudioTwice", [&] { pasteAudioTwice(commands, temp.path()); });
     trace("clipClipboard", [&] { clipClipboard(commands, temp.path()); });
     trace("clipboardFirstSave", [&] { clipboardFirstSave(temp.path()); });
     trace("trackClipboard", [&] { trackClipboard(commands, temp.path()); });
