@@ -1068,6 +1068,8 @@ void LibPdEngine::deliverMidi(const engine::MpeOut& m) noexcept {
                 // `libpd_pitchbend` that takes a signed value and adds 8192,
                 // which is why this does not.
                 inmidi_pitchbend(kPort, channel, static_cast<int>(m.word));
+            } else if (m.ctrl == engine::kCtrlProgramChange) {
+                inmidi_programchange(kPort, channel, static_cast<int>(m.word));
             } else if (m.ctrl == engine::kCtrlAfterTouch) {
                 inmidi_aftertouch(kPort, channel, static_cast<int>(m.word));
             } else if (m.ctrl < 128) {

@@ -131,7 +131,9 @@ int main(int argc, char** argv) {
     std::array<float, 128> input{}, output{};
     for (std::size_t i = 0; i < input.size(); ++i)
         input[i] = static_cast<float>(static_cast<int>(i) - 64) / 128.0f;
-    const std::array events{adi::engine::Event{.frame = 17, .type = adi::engine::EventType::NoteOn,
+    const std::array events{adi::engine::Event{.frame = 17, .type = adi::engine::EventType::ProgramChange,
+                                             .channel = 3, .value = 42.0 / 127.0},
+                            adi::engine::Event{.frame = 17, .type = adi::engine::EventType::NoteOn,
                                              .channel = 3, .dim = 69, .noteId = 14, .value = 1.0}};
     adi::engine::DeviceTransport transport;
     transport.sample = 24000;

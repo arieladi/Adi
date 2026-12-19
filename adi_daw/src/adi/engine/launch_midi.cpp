@@ -89,15 +89,30 @@ std::int64_t nextGrid(std::int64_t cursor, std::int64_t step) noexcept {
 }
 } // namespace
 
+bool sendMidiProgram(EventList& out, std::int32_t frame, MidiProgram selectors) noexcept {
+    const int required = (selectors.bank != 0) + (selectors.subBank != 0) + (selectors.program != 0);
+    if (out.capacity() - out.size() < required) return false;
+    // The track's hardware output applies its own channel at the destination.
+    const auto send = [&](EventType type, std::uint32_t control, int value) {
+        if (value > 0 && value <= 128)
+            out.push({frame, type, 0, 0, 0, control, (value - 1) / 127.0});
+    };
+    send(EventType::Controller, 0, selectors.bank);
+    send(EventType::Controller, 32, selectors.subBank);
+    send(EventType::ProgramChange, 0, selectors.program);
+    return true;
+}
+
 std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
     std::int64_t clipId, std::span<const rows::Note> input,
     std::span<const NoteExpressionCurve* const> expression,
-    std::span<const controllers::Lane* const> controllers, std::vector<std::string>* problems) {
+    std::span<const controllers::Lane* const> controllers, std::vector<std::string>* problems, MidiProgram selectors) {
     if (clipId <= 0 || input.size() > maximumNotes)
         return std::nullopt;
 
     LaunchMidiClip clip;
     clip.id_ = clipId;
+    clip.selectors_ = selectors;
     clip.notes_.reserve(input.size());
     for (const auto& row : input) {
         if (row.clipId != clipId || row.durTicks <= 0 || row.durTicks > tickLimit ||
@@ -469,6 +484,8 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
     const auto chaseControls = (restart || controllerIdentity_ != clip->controllerIdentity_);
     if (chaseControls && (controllerIdentity_ || clip->controllerIdentity_) && controls.reset &&
         !controls.reset(controls.context,out,firstOffset)) return false;
+    if (section.framesSinceStart == 0 && (section.run != run_ || clip_ == 0) &&
+        !sendMidiProgram(out, firstOffset, clip->selectors_)) return false;
     auto controlsBlocked = false;
     const auto emitControllers = [&](std::int64_t sample, std::int32_t offset) {
         const auto tick = std::max(static_cast<double>(section.sourceTick),projection.sourceTick(sample,section));
