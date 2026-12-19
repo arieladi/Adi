@@ -4,6 +4,24 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/window-visibility` (`19a28b0c0`; SC-466, SC-370)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Clean `git merge-tree` against `origin/main` (`1c9d2d79c`, zero conflicts).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_settings_tests` and `adi_ui_shell_tests`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 8 changed `.cpp` source files (`registry.cpp`, `theme.cpp`, `ui_floating.cpp`, `ui_look.cpp`, `ui_mix_analysers.cpp`, `ui_mixview.cpp`, `ui_settings.cpp`, `ui_shell.cpp`).
+  - `2/2` affected Linux suites PASS under Xvfb:
+    - `adi_settings_tests` (`0.48 s`)
+    - `adi_ui_shell_tests` (`183.85 s`, including `independentAnalysers` and `highContrastAppearance`)
+- **Audit notes:**
+  - SC-466: Verified double-clicking the Info box opens an independent `Analysers` floating window via `FloatingHost::openAnalysers()` (`SafePointer` guarded, suspends on hide/minimise/close, saves/restores window geometry and monitor independently of Mix View, preserves deferred-close reopen, and initializes from `infoSpectrum` including line vs filled spectrum mode).
+  - SC-370: Verified `contrastedTheme(ThemeId, int)` interpolates all roles from the unmodified theme preserving alpha and polarity (including Mid Grey's dark ruler / light panels), refreshes `SettingsPanel`, `MixSongStrip`, and `MixViewPanel` live when only Contrast changes, restores exact original swatches at 0, and meets contrast thresholds across all four themes at 100.
+- **For win:** `codex/window-visibility` (`19a28b0c0`) — **LAND**.
+
+---
+
 ## 2026-12-19 — First look: `codex/reader-navigation` (`665bb9fa7`; SC-590, SC-369)
 
 - **Verdict:** **LAND**
