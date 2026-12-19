@@ -45657,7 +45657,24 @@ void settingsPluginScan(const std::filesystem::path &dir) {
               panel.defaults.isEnabled(),
           "SC-651: once the scan ends Rescan and the page's controls come back");
 }
+void testDisplaySwitches(const std::filesystem::path &dir) {
+    const auto file = dir / "display-switches.json";
+    settings::AppSettings prefs(appdata::App::Daw, file);
+    std::string why;
+    for (const auto *key : {"window.gpuRenderer", "window.allowMultipleInstances"}) {
+        const auto *setting = settings::find(key);
+        check(setting && setting->page == "Display & Input" && setting->section == "Display" &&
+                  setting->type == settings::Type::Bool && !setting->agentMayChange && prefs.get(key) == false,
+              "SC-664: Display switches default to off");
+        check(prefs.set(key, true, {}, why), "SC-664: enable a display switch");
+    }
+    check(prefs.save(why), "SC-664: save the two display choices");
+    settings::AppSettings next(appdata::App::Daw, file);
+    check(next.get("window.allowMultipleInstances") == true && next.get("window.gpuRenderer") == true,
+          "SC-664: a new launch sees both choices");
+}
 void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
+    testDisplaySwitches(dir);
     settings::AppSettings settings(appdata::App::Daw, dir / "settings-availability.json");
     SettingsPanel panel(settings);
     panel.setSize(560, 680);
@@ -45687,6 +45704,13 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
         return settingRow && settingRow->control->isEnabled() &&
                !settingRow->getTooltip().contains("Not available in this build");
     };
+    panel.showPage("Display & Input");
+    const auto *gpu = rowFor("window.gpuRenderer");
+    const auto *instances = rowFor("window.allowMultipleInstances");
+    check(gpu && gpu->setting.label == "Enable GPU Renderer" && instances &&
+              instances->setting.label == "Allow Multiple Instances" && available("window.allowMultipleInstances") &&
+              available("window.gpuRenderer") == settingAvailable("window.gpuRenderer"),
+          "SC-664: both display switches appear and unsupported rendering stays disabled");
     panel.showPage("Record, Warp & Launch");
     check(available("record.startPlaybackWithTapTempo"), "SC-586: Start Playback with Tap Tempo is available");
     check(available("audio.keepMonitoringLatency") && available("record.quantize"),
@@ -46522,6 +46546,11 @@ void keymapGolden(AppCommands &commands, settings::AppSettings &settings, const 
 // instance of its own and its window shows quietly. An ordinary launch, a project's name with the words
 // in it, is not one.
 void launchIsolation(AppCommands &commands) {
+    const juce::StringArray engines{"Software Renderer", "Direct2D"};
+    check(windowRenderer(engines, false) == 0 && windowRenderer(engines, true) == 1 &&
+              windowRenderer({"CoreGraphics Renderer", "Software Renderer"}, true) == 0 &&
+              windowRenderer({"Software Renderer"}, true) == 0 && windowRenderer({}, true) == -1,
+          "SC-664: choose the native renderer by name, falling back to software when unavailable");
     check(isTestLaunch("native.adi --no-audio --smoke-output native-actual.png") && isTestLaunch("--control-test") &&
               isTestLaunch("\"my project.adi\" \"--control-test\""),
           "--smoke-output and --control-test make a test launch, quoted or not");
@@ -52010,6 +52039,9 @@ int main(int argc, char **argv) {
             if (box)
                 box->giveAwayKeyboardFocus();
             const bool none = !row->keyFocused();
+            // The two Display switches can put Tooltip delay below the viewport (SC-664).
+            if (auto *viewport = row->findParentComponentOfClass<juce::Viewport>())
+                viewport->setViewPosition(0, row->getY());
             // A real click on the box, through the window's peer: press and release where it is.
             bool clicked = false;
             if (auto *peer = settingsHost.getPeer(); peer != nullptr && box != nullptr) {
