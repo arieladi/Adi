@@ -1164,6 +1164,8 @@ NEEDS A LIVE READING: SC-52: In clean Live 12 settings, when a previously unseen
 
 NEEDS A LIVE READING: SC-245: With Monitor Off on an armed audio track, record across an existing Arrangement clip. Is the old clip audible before, within and after the punched range (R45)? Auto is covered on main.
 
+SC-165 · `testDamagedProjectIsRefused` is on main. The remaining repair command is on `engine-win/project-salvage` (267d716a6), already in the held engine chain pending the PD-13 landing.
+
 ## Rack playback and chains · Codex Pro DAW builder · 19 December 2026
 
 CLAIMED SC-305, daw-builder, 2026-12-19
