@@ -1357,3 +1357,17 @@ SC-241 · `browserTunings` · final +154/−5 source and +136/−1 tests (42d853
 ## Pad layering with different chain settings · Codex Pro DAW builder · 19 December 2026
 
 NEEDS A LIVE READING: SC-309: Alt-drag a drum pad onto another when their Play notes, choke groups and sends differ. Record the new outer Receive, Play, choke and send levels, where the two chains and their mixer settings land inside the Instrument Rack, and which pitches reach their instruments. Repeat with a Multi pad and with the drag reversed.
+
+## Drum Rack and pad gestures · Codex Pro DAW builder · 19 December 2026
+
+SC-295 · `drumAdmission`, `drumChoke`, `simultaneousDrums`, `drumReturns`, `testDrumEdits`, `drumPadSample`, `playDrumKit`, `drumBrowser`, `drumEditor` · planned +2,700, final +2,028 / −93, counting the shared pad grid once. One Drum Rack on a MIDI track, occupied note rows, 128 keys, Multi, Preview, Receive, Play, All Notes, 16 choke groups and up to six post-fader returns to the rack or song returns. Mapping and routing are staged at 1.44. The two-millisecond strip fade and simultaneous attacks remain provisional pending A8D-004.
+
+SC-309 · `drumKitSamples`, `drumPadSample`, `playDrumKit`, `drumEditor` · planned +500, final +593 / −82. File order, Alt or Command layers for samples and pads, effects on pads and returns, replacement with effects intact, row and page scrolling. A combined pad keeps the receiving pad’s Play, choke and sends pending the reading requested above.
+
+SC-306 integration · `deviceSelectorList` · +36 / −19 in `b2b0375ce` to validate live devices in nested racks after merging the navigation changes. Counts are by implementation commit and exclude merges and the earlier rack branch.
+
+Built with warnings as errors through #947. All 84 suites passed including the complete GUI set, 10,519 shell checks, 1,736 document checks and 58 sample-slot checks. Native smoke and seven validators passed.
+
+For win: codex/drum-kit at 8e49405a2 is ready. It includes codex/rack-chains through 82aa0d914 as its prerequisite. Land the rack branch first.
+
+SC-480 · prior claim by the Codex work seat in `finish-codex-work.md`, including the open versioning and modulation questions. No duplicate branch. Planned 0, final 0.
