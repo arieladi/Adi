@@ -260,11 +260,7 @@ void configureWarp(audio::WarpRenderPlan& plan,const ClipWarpSettings& settings,
         plan.fluctuation=settings.fluctuation/100.;
         plan.seed=settings.seed;
     }
-    if (plan.mode == WarpMode::ComplexPro && plan.transposeSemis != 0) {
-        // R3 divides by the pitch ratio. At 0% the formants move with pitch,
-        // at 100% they stay at the source frequencies.
-        plan.formantScale*=std::exp2((1.-settings.formants/100.)*plan.transposeSemis/12.);
-    }
+    if (plan.mode == WarpMode::ComplexPro) plan.formantPreservation=settings.formants/100.;
     if (plan.mode != WarpMode::Beats) return;
     plan.transientEnvelope=settings.transientEnvelope/100.;
     plan.transientLoop=static_cast<audio::TransientLoop>(settings.loopMode);
@@ -1923,6 +1919,7 @@ void renderClipFadesIntoAudio(const Store& store, const rows::Model& model, cons
     projection->folder = media::projectFolder(store);
     projection->folderIsNetwork = media::isProjectNetworkLocation(projection->folder);
     projection->rows.tempo = model.tempo;
+    projection->rows.signatures = model.signatures;
     auto audible = row;
     audible.laneId.reset();
     audible.gainDb = 0;
@@ -2345,8 +2342,10 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
     auto pagedProject = std::make_shared<ClipProject>();
     pagedProject->folder = original.folder;
     pagedProject->rows.tempo.push_back({0, bpm, 0, 0.0});
+    pagedProject->rows.signatures = original.rows.signatures;
     auto warpPageProject = std::make_shared<ClipProject>();
     warpPageProject->folder = original.folder;
+    warpPageProject->rows.signatures = original.rows.signatures;
     for (const auto& event : clock.events)
         warpPageProject->rows.tempo.push_back({event.posTicks,event.bpm,event.curve,event.tension,event.rampSpan});
     struct NativePageSlot {

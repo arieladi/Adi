@@ -140,6 +140,7 @@ WarpR3Pages::WarpR3Pages(const audio::WarpRenderPlan& plan, std::uint32_t source
     voicePlan_.outputRate = plan.outputRate;
     voicePlan_.transposeSemis = plan.transposeSemis;
     voicePlan_.formantScale = plan.formantScale;
+    voicePlan_.formantPreservation = plan.formantPreservation;
     voicePlan_.grainSeconds = plan.grainSeconds;
     latency_ = audio::RealtimeWarpR3::configuredLatencySamples(voicePlan_, sourceRate_, timeRatioAt(firstOutputFrame_));
 }

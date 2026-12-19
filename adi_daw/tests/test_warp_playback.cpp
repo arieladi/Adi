@@ -8,6 +8,7 @@
 #include "adi/audio/warp_timing_cache.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/engine/clip_playback.hpp"
 #include "adi/engine/warp_onset_cache.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/store.hpp"
@@ -98,13 +99,43 @@ struct Fixture {
         return result;
     }
 };
+void beatsPreserveBarFadeRender() {
+    Fixture f;
+    auto& db = f.store->db();
+    test::applyWarpSettings(db);
+    db.exec("UPDATE audio_clips SET warp_mode='beats';"
+            "INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(7,1,0,10);"
+            "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,3,4)");
+    auto model = rows::readModel(*f.store);
+    auto& row = model.clips.front();
+    auto& audioRow = model.audioClips.front();
+    row.lengthTicks = 4*q;
+    audioRow.warpMarkers = audio::writeWarpMap(std::array<WarpMarker,2>{{{0,0},{12000,4*q}}},12000).bytes;
+    model.media.front().channels = 2;
+    model.media.front().hashBlake3 = media::blake3File(f.temporary.path()/"source.wav").hex;
+    const auto render = [&](int local) {
+        if (local) { row.signatureNumerator=local; row.signatureDenominator=4; }
+        const auto out = f.temporary.path()/("fades-"+std::to_string(local)+".wav");
+        renderClipFadesIntoAudio(*f.store,model,row,audioRow,f.temporary.path()/"source.wav",out,48000);
+        audio::WavReader reader(out);
+        const auto frames = static_cast<std::uint32_t>(reader.frames());
+        std::vector<float> pcm(static_cast<std::size_t>(frames)*2);
+        if (reader.read(pcm.data(),frames)!=frames) throw std::runtime_error("read the rendered clip");
+        return pcm;
+    };
+    const auto inherited = render(0);
+    const auto three = render(3);
+    check(!three.empty() && three != render(4) && inherited == three,
+          "SC-211: writing fades uses the song's 3/4 bar when the clip has no meter");
+}
 void clipWarpSettings() {
-    const auto hear=[](const char* mode, const char* fields) {
+    beatsPreserveBarFadeRender();
+    const auto hear=[](const char* mode, const char* fields, int pitch=7) {
         Fixture f;
         auto& db=f.store->db();
         test::applyWarpSettings(db);
         db.exec(std::string("UPDATE audio_clips SET warp_mode='")+mode+"' WHERE clip_id=7");
-        if (std::string_view(mode)=="complexPro") db.exec("UPDATE audio_clips SET transpose_semis=7");
+        if (std::string_view(mode)=="complexPro") db.exec("UPDATE audio_clips SET transpose_semis="+std::to_string(pitch));
         if (fields) db.exec(std::string("INSERT INTO clip_warp_settings(clip_id) VALUES(7);"
                                         "UPDATE clip_warp_settings SET ")+fields);
         f.load(Precision::Float32);
@@ -146,6 +177,9 @@ void clipWarpSettings() {
           "SC-211: crossing the Tones grain threshold changes the stretch window");
     check(hear("complexPro","formants=0")!=hear("complexPro",nullptr),
           "SC-211: a transposed Complex Pro clip can let the formants move with pitch");
+    const auto high=hear("complexPro","formants=0",48);
+    check(std::ranges::any_of(high,[](double v){return std::abs(v)>1e-5;}),
+          "SC-211: +48 semitones with Formants at zero remains audible");
     const auto texture=hear("texture","texture_grain=12,fluctuation=80,seed=71");
     check(hear("texture",nullptr)!=texture,"SC-211: Texture uses the clip's grain and fluctuation");
     check(hear("texture","texture_grain=12,fluctuation=80,seed=71")==texture,
