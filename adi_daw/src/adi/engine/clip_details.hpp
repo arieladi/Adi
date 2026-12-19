@@ -3,6 +3,7 @@
 #include "adi/clip_modulation.hpp"
 
 #include "adi/blob.hpp"
+#include "adi/clip_warp_settings.hpp"
 #include "adi/midi_program.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -63,6 +64,7 @@ struct ClipDetails {
     std::optional<double> transposeSemis;
     bool pitchEnabled = false;
     std::optional<clip_mod::Lanes> modulation;
+    std::optional<ClipWarpSettings> warpSettings;
     std::int64_t contentOffsetTicks = 0, loopStartTicks = 0;
     std::optional<std::int64_t> loopLengthTicks;
     std::int64_t fadeInTicks = 0, fadeOutTicks = 0, fadeInCurve = 1, fadeOutCurve = 1;

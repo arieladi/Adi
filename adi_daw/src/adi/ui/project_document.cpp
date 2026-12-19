@@ -585,6 +585,55 @@ WaveformCache::BuildSource peaksFrom(std::shared_ptr<WaveformSource> source) {
     };
 }
 } // namespace
+// SC-166. The journal is shared. Only this connection publishes to this observer.
+// A discontinuity before a local commit catches even a writer that slipped in
+// after the last frame. Actor names alone cannot distinguish two user windows.
+struct ProjectDocument::WindowHistory final : AppliedObserver {
+    AppliedSubscription subscription;
+    std::int64_t version = 0;
+    std::optional<std::int64_t> known, boundary;
+
+    void observeHead(std::optional<std::int64_t> head) {
+        if (head != known)
+            boundary = known = head;
+    }
+    void committed(std::shared_ptr<const AppliedBatch> batch) override {
+        observeHead(batch->beforeHead());
+        known = batch->afterHead();
+    }
+    void sourceInvalidated(const AppliedSource &, AppliedSourceInvalidation) override {}
+};
+
+void ProjectDocument::watchProjectWrites() {
+    auto &db = store_->db();
+    db.setBusyTimeout(25); // Bound contention on the window connection only.
+    auto history = std::make_shared<WindowHistory>();
+    history->version = db.execAndGet("PRAGMA main.data_version").getInt64();
+    history->known = History(*store_).head();
+    if (windowHistory_)
+        history->boundary = windowHistory_->boundary;
+    history->subscription = appliedSource(*store_).observe(history).subscription;
+    windowHistory_ = std::move(history);
+    ops_.limitWindowUndo([this](std::int64_t head) {
+        return windowHistory_->known == head && windowHistory_->boundary != head;
+    });
+}
+
+void ProjectDocument::pollProjectWrites() {
+    auto &db = store_->db();
+    if (!windowHistory_ || !sqlite3_get_autocommit(db.getHandle())) return;
+    try {
+        // SQLite increments this connection's value only for other connections.
+        const auto version = db.execAndGet("PRAGMA main.data_version").getInt64();
+        if (version == windowHistory_->version) return;
+        view_.refresh(*store_, session_.overriddenLanes());
+        windowHistory_->observeHead(History(*store_).head());
+        windowHistory_->version = version;
+    } catch (const std::exception &e) {
+        error_ = e.what(); // Keep the old version and retry after contention clears.
+    }
+}
+
 // SC-298. The song always contains the active settings. The other side lives only
 // in this document. Follow committed history receipts, including a multi-step move,
 // so a failed Undo or a cancelled preview can never change the selected bank.
@@ -1032,6 +1081,7 @@ void ProjectDocument::OpenJob::prepare() {
         fail(doc.error_);
         return;
     }
+    doc.watchProjectWrites();
     doc.view_.refresh(*doc.store_);
     // Legacy projects can keep their initial New project history floor.
     doc.ops_.protectRoot(kNewProjectLabel);
@@ -1262,6 +1312,7 @@ bool ProjectDocument::followSaveAs(const StoreFileResult &result, bool keptTake)
     // With the session's overridden lanes, so the marks stand and one refresh does (DF-W30 b).
     std::string refreshError;
     try {
+        watchProjectWrites();
         view_.refresh(*store_, session_.overriddenLanes());
         if (!synchronise()) refreshError = error_;
     } catch (const std::exception &error) {
@@ -2086,6 +2137,7 @@ void ProjectDocument::pollUntitledCleanup(bool synced) {
 }
 void ProjectDocument::tick(std::int64_t milliseconds) {
     if (exporting()) return;
+    pollProjectWrites();
     const bool synced = synchronise();
     session_.tick(milliseconds);
     followOverrides();

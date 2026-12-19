@@ -188,6 +188,8 @@ ClipDetailsRead readClipDetails(const Store& store,std::int64_t clipId,bool incl
             if (query.getColumn(23).getInt() != 0 && db.tableExists("clip_modulation"))
                 clip.modulation = clip_mod::read(db, clipId)[clipId];
             clip.transposeSemis = query.getColumn(22).getDouble();
+            if (query.getColumn(23).getInt()!=0 && db.tableExists("clip_warp_settings"))
+                clip.warpSettings = readClipWarpSettings(db,clip.id)[clip.id];
             clip.pitchEnabled = query.getColumn(23).getInt() == 0 || query.getColumn(24).getString() != "re-pitch";
         }
         TempoMap tempo;

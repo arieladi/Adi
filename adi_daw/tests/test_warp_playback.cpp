@@ -7,12 +7,14 @@
 #include "groove_fixture.hpp"
 #include "adi/blob.hpp"
 #include "adi/engine/clip_modulation.hpp"
+#include "warp_settings_fixture.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_timing_cache.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/engine/clip_playback.hpp"
 #include "adi/engine/warp_onset_cache.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/store.hpp"
@@ -215,6 +217,94 @@ void audioClipModulation() {
     const auto raw=render(nullptr,nullptr,0,0,true,false);
     check(render("gain","ratio",0,0,true,false)==raw && render("transpose","semitones",12,12,true,false)==raw,
           "SC-217: Warp off bypasses saved Gain and Transposition");
+}
+void beatsPreserveBarFadeRender() {
+    Fixture f;
+    auto& db = f.store->db();
+    test::applyWarpSettings(db);
+    db.exec("UPDATE audio_clips SET warp_mode='beats';"
+            "INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(7,1,0,10);"
+            "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,3,4)");
+    auto model = rows::readModel(*f.store);
+    auto& row = model.clips.front();
+    auto& audioRow = model.audioClips.front();
+    row.lengthTicks = 4*q;
+    audioRow.warpMarkers = audio::writeWarpMap(std::array<WarpMarker,2>{{{0,0},{12000,4*q}}},12000).bytes;
+    model.media.front().channels = 2;
+    model.media.front().hashBlake3 = media::blake3File(f.temporary.path()/"source.wav").hex;
+    const auto render = [&](int local) {
+        if (local) { row.signatureNumerator=local; row.signatureDenominator=4; }
+        const auto out = f.temporary.path()/("fades-"+std::to_string(local)+".wav");
+        renderClipFadesIntoAudio(*f.store,model,row,audioRow,f.temporary.path()/"source.wav",out,48000);
+        audio::WavReader reader(out);
+        const auto frames = static_cast<std::uint32_t>(reader.frames());
+        std::vector<float> pcm(static_cast<std::size_t>(frames)*2);
+        if (reader.read(pcm.data(),frames)!=frames) throw std::runtime_error("read the rendered clip");
+        return pcm;
+    };
+    const auto inherited = render(0);
+    const auto three = render(3);
+    check(!three.empty() && three != render(4) && inherited == three,
+          "SC-211: writing fades uses the song's 3/4 bar when the clip has no meter");
+}
+void clipWarpSettings() {
+    beatsPreserveBarFadeRender();
+    const auto hear=[](const char* mode, const char* fields, int pitch=7) {
+        Fixture f;
+        auto& db=f.store->db();
+        test::applyWarpSettings(db);
+        db.exec(std::string("UPDATE audio_clips SET warp_mode='")+mode+"' WHERE clip_id=7");
+        if (std::string_view(mode)=="complexPro") db.exec("UPDATE audio_clips SET transpose_semis="+std::to_string(pitch));
+        if (fields) db.exec(std::string("INSERT INTO clip_warp_settings(clip_id) VALUES(7);"
+                                        "UPDATE clip_warp_settings SET ")+fields);
+        f.load(Precision::Float32);
+        auto pcm=f.render(22000,Precision::Float32);
+        check(f.session.problems().empty() && f.session.clips()->underrunSamples()==0,
+              "SC-211: the stored warp settings play without gaps");
+        return pcm;
+    };
+    Fixture controls;
+    auto& db=controls.store->db();
+    test::applyWarpSettings(db);
+    check(!controls.store->essentialExtensionProblem(1029).empty() &&
+          controls.store->essentialExtensionProblem(1030).empty(),
+          "SC-211: readers that ignore Warp settings cannot silently change the sound");
+    const auto set=[&](Payload fields) {
+        OpRequest request;
+        request.opType="audioClip.setWarpSettings";
+        request.payload={{"id",7},{"settings",std::move(fields)}};
+        return OpJournal(*controls.store).commit(request).ok;
+    };
+    const auto saved=[&](const char* sql){ return db.execAndGet(sql).getInt(); };
+    check(set({{"tones_grain",65},{"formants",50}}) && set({{"preserve",8},{"loop_mode",1}}) &&
+          saved("SELECT count(*) FROM clip_warp_settings WHERE preserve=8 AND tones_grain=65 AND formants=50")==1,
+          "SC-211: edits to one mode retain the other modes' values");
+    check(!set({{"preserve",3}}) && !set({{"seed",-1}}) && !set({{"clip_id",8}}),
+          "SC-211: refuse unsupported values and ownership changes");
+    check(History(*controls.store).undo().ok &&
+          saved("SELECT preserve IS NULL AND tones_grain=65 FROM clip_warp_settings")==1,
+          "SC-211: undo one mode to defaults");
+    check(History(*controls.store).undo().ok && saved("SELECT count(*) FROM clip_warp_settings")==0 &&
+          History(*controls.store).redo().ok && saved("SELECT formants FROM clip_warp_settings")==50,
+          "SC-211: Undo removes the first settings row and Redo restores it");
+    const auto beats=hear("beats",nullptr);
+    check(hear("beats","preserve=16,loop_mode=0,transient_envelope=15")!=beats,
+          "SC-211: Beats reads the clip's grid, loop and transient envelope");
+    check(hear("beats","preserve=16,loop_mode=0")!=hear("beats","preserve=8,loop_mode=0"),
+          "SC-211: grid divisions move the Beats slice boundaries");
+    check(hear("tones","tones_grain=80")!=hear("tones",nullptr),
+          "SC-211: crossing the Tones grain threshold changes the stretch window");
+    check(hear("complexPro","formants=0")!=hear("complexPro",nullptr),
+          "SC-211: a transposed Complex Pro clip can let the formants move with pitch");
+    const auto high=hear("complexPro","formants=0",48);
+    check(std::ranges::any_of(high,[](double v){return std::abs(v)>1e-5;}),
+          "SC-211: +48 semitones with Formants at zero remains audible");
+    const auto texture=hear("texture","texture_grain=12,fluctuation=80,seed=71");
+    check(hear("texture",nullptr)!=texture,"SC-211: Texture uses the clip's grain and fluctuation");
+    check(hear("texture","texture_grain=12,fluctuation=80,seed=71")==texture,
+          "SC-211: the same stored seed repeats exactly");
+    check(hear("texture","texture_grain=12,fluctuation=80,seed=72")!=texture,
+          "SC-211: a different Texture seed changes the grains");
 }
 void modesAndLoops() {
     for(const auto width:{Precision::Float32,Precision::Float64})for(const auto* mode:{"beats","tones","texture","re-pitch","complex","complexPro"}) {
@@ -778,8 +868,12 @@ void warpedEditsKeepHeardFades() {
         db.exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760,length_ticks=11531520,fade_in_ticks=8648640,fade_out_ticks=8648640,fade_in_curve=2,fade_out_curve=4");
         db.exec("UPDATE clip_playback_details SET in_tension=0.35,out_tension=-0.4");
         db.exec("ALTER TABLE clip_warp_fade_domains ADD COLUMN future_blob BLOB NOT NULL DEFAULT X'00FF01'");
+        test::applyWarpSettings(db);
+        db.exec("INSERT INTO clip_warp_settings(clip_id,preserve,seed) VALUES(7,16,51)");
         f.load(width);const auto original=f.render(50000,width);const auto before=digestProject(*f.store).text;
         if(!applyEdit(f,clip_edit::prepareSplit(*f.store,7,17,{0,q/2},48000),"split a warped loop inside overlapping fades"))return;
+        check(db.execAndGet("SELECT count(*) FROM clip_warp_settings WHERE seed=51 AND preserve=16").getInt()==2,
+              "SC-211: a split copies the original clip's warp settings to both sides");
         check(db.execAndGet("SELECT count(*) FROM clip_warp_fade_domains WHERE in_begin_ticks=0 AND in_end_ticks=8648640 AND out_begin_ticks=2882880 AND out_end_ticks=11531520 AND hex(future_blob)='00FF01'").getInt()==2,
               "both split pieces retain the original source musical fade domains and future bytes");
         check(f.session.refresh(*f.store),"refresh after Warp split");f.session.transport().locate(0);
@@ -850,11 +944,12 @@ int main(int argc,char** argv) {
 #else
         if(setenv("ADI_HOME",home.path().c_str(),1)!=0)throw std::runtime_error("set Warp playback app data");
 #endif
-        if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
+        if(argc==2 && std::string_view(argv[1])=="--settings-only")clipWarpSettings();
+        else if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
         else if(argc==2 && std::string_view(argv[1])=="--groove-only")grooveAudio();
         else if(argc==2 && std::string_view(argv[1])=="--clip-modulation-only"){audioClipModulation();audioClipEnvelopeHistory();}
         else {
-            grooveAudio();audioClipModulation();audioClipEnvelopeHistory();modesAndLoops();longWarpResponse();sharedBeatsOnsets();sourceRatesAndTempoBoundary();
+            clipWarpSettings();grooveAudio();audioClipModulation();audioClipEnvelopeHistory();modesAndLoops();longWarpResponse();sharedBeatsOnsets();sourceRatesAndTempoBoundary();
             rampProjection();modelAndRefusals();workerFailure();
             replacementSourceInvalidatesWarp();
             unwarpedPitch();compressedPitchAndRecordingWarp();

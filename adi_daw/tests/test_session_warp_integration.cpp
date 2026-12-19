@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "replace_operator_new.hpp"
 #include "session_schema_fixture.hpp"
+#include "warp_settings_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/audio/io_audit.hpp"
@@ -190,6 +191,37 @@ void sceneWithGain(Store& store, const Session& session, int sceneId, int clipId
     operations[1].opType = "session.launchScene";
     operations[1].payload = {{"scene", sceneId}, {"incarnation", session.launchIncarnation()}};
     require(OpJournal(store).commit(operations).ok, "commit the authored gain change with the tempo scene");
+}
+
+void beatsPreserveBarPaged() {
+    const auto render = [](int local) {
+        test::TempDirectory temporary{"session_warp_integration","preserve_bar"};
+        auto store = sceneProject(temporary.path());
+        addClip(*store,temporary.path(),101,10,4,false,3000);
+        auto& db = store->db();
+        test::applyWarpSettings(db);
+        db.exec("UPDATE clip_launch SET ram_mode=0; UPDATE audio_clips SET warp_mode='beats';"
+                "INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(101,1,0,10);"
+                "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,3,4)");
+        if (local) db.exec("INSERT INTO clip_properties(clip_id,signature_numerator,signature_denominator) VALUES(101,"+
+                           std::to_string(local)+",4)");
+        Session session;
+        session.graph().setFadeFrames(0);
+        if (!session.load(*store,{}, {2,rate,blockFrames})) throw std::runtime_error(session.error());
+        require(session.problems().empty(),"prepare the paged Beats slot");
+        std::vector<float> pcm(80000);
+        Playback playback{session,pcm};
+        playback.paged = true;
+        scene(*store,session,10);
+        playback.through(80000);
+        return pcm[75000];
+    };
+    const auto inherited = render(0);
+    const auto three = render(3);
+    const auto four = render(4);
+    std::printf("Beats bar at beat four: song %.6f, local 3/4 %.6f, local 4/4 %.6f\n",inherited,three,four);
+    require(three > four && inherited == three,
+            "SC-211: a paged Beats slot inherits the song's 3/4 bar");
 }
 
 std::vector<float> exercise(bool paged = false, double storedTranspose = 0) {
@@ -2864,6 +2896,8 @@ int main(int argc, char** argv) {
             streamingLaunchClipPathSafety();
             return 0;
         }
+        beatsPreserveBarPaged();
+        if (argc > 1 && std::string_view(argv[1]) == "preserve-bar") return 0;
         streamingLaunchClipPathSafety();
         sessionClipVolumeEnvelope();
         const auto resident = exercise();
