@@ -36584,6 +36584,45 @@ void exportPreferences(const std::filesystem::path &dir) {
               changed.bitDepth == 24 && changed.dither == "No Dither" && preferences.folder(settings, dir) == dir,
           "later Settings changes override their choices and a new project starts with Main");
 }
+void sendArrowKeys(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = openProjectWithReturns(dir / "send-keys.adi", error);
+    if (!document)
+        return check(false, "SC-630: a song with returns");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "send-keys");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.frame();
+    root.frame();
+    for (const auto &strip : root.mixer.strips()) {
+        if (strip->track() != 4 || strip->sendKnobs().empty())
+            continue;
+        auto &send = *strip->sendKnobs().front();
+        const auto at = [&](double db) {
+            const auto song = root.current();
+            const auto *row = findSend(song->sends, 4, strip->sendsTo(0));
+            return std::abs(send.getValue() - db) < .001 && std::abs(sendLevel(row) - db) < .001;
+        };
+        const auto press = [&](int code, int modifiers = 0) {
+            return static_cast<juce::Component &>(send).keyPressed(juce::KeyPress(code, modifiers, 0));
+        };
+        const int up = juce::KeyPress::upKey, down = juce::KeyPress::downKey;
+        check(send.getValue() == kSendFloorDb && press(up) && at(-69.), "SC-630: first Up from silence gives -69 dB");
+        for (int n = 2; n <= 70; ++n) {
+            press(up);
+            if (n == 20 || n == 50 || n == 60 || n == 70)
+                check(at(n - 70.), "SC-630: each arrow moves the stored level by 1 dB along the non-linear send");
+        }
+        press(up);
+        check(at(0.) && press(down) && at(-1.), "SC-630: unity is the ceiling and Down subtracts 1 dB");
+        check(press(up, juce::ModifierKeys::shiftModifier) && at(-.9) &&
+                  press(down, juce::ModifierKeys::shiftModifier) && at(-1.),
+              "SC-630: Shift with either arrow moves a tenth of a dB");
+        return;
+    }
+    check(false, "SC-630: Send A is available on the audio track");
+}
 // MX-23 and SRF-02 from the strip: the fader's own drag is the document's live gesture, one undo step at
 // the release, the selected tracks moving together by the same move, Esc putting them back.
 void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
@@ -46487,6 +46526,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Arrangement MIDI redraw)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--send-arrows-only") {
+        sendArrowKeys(commands, temp.path());
+        std::printf("%d checks, %d failures (send arrows)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mixer-monitor-only") {
         trace("mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });
         std::printf("%d checks, %d failures (Mixer monitoring)\n", checks, failures);
@@ -50922,6 +50966,7 @@ int main(int argc, char **argv) {
     trace("reenableArrangementEnvelope", [&] { reenableArrangementEnvelope(commands, temp.path()); });
     trace("overriddenEnvelopeDashed", [&] { overriddenEnvelopeDashed(commands, temp.path()); });
     trace("lockEnvelopes", [&] { lockEnvelopes(temp.path()); });
+    trace("sendArrowKeys", [&] { sendArrowKeys(commands, temp.path()); });
     trace("sendKnobs", [&] { sendKnobs(commands, temp.path()); });
     trace("mixerSendOverflow", [&] { mixerSendOverflow(commands, temp.path()); });
     trace("audioDrop", [&] { audioDrop(commands, temp.path()); });

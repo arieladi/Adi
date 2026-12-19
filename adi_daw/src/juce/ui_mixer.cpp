@@ -2258,7 +2258,7 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
     knob->valueFromTextFunction = [control = knob.get()](const juce::String &text) {
         return levelValue(text, kSendFloorDb).value_or(control->getValue());
     };
-    knob->enableValueEdits(kSendFloorDb, .1);
+    knob->enableValueEdits(kSendFloorDb, 1.); // SC-630: 1 dB per arrow, 0.1 dB with Shift.
     knob->applyInputSettings(panel_.root.commandSettings());
     knob->setScrollWheelEnabled(false);
     // A drag is one undo step: it commits when the mouse lets go. A typed value commits at once.
