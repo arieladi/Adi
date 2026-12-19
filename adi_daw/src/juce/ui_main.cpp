@@ -2903,6 +2903,11 @@ class AdiApplication final : public juce::JUCEApplication,
             if (root_) root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
+        root->mixerView.extractChain = [this](std::int64_t track, std::int64_t rack, std::int64_t chain, bool mixer) {
+            const auto created = document_->extractRackChain(track, rack, chain, mixer, &commands_->recordingDefaults());
+            if (!created && root_) root_->say(document_->error());
+            return created;
+        };
         root->devices.moveDevice = [this](const DevicePanelData &expected, std::int64_t track,
                                          std::optional<std::int64_t> before) {
             const bool ok = document_->moveDevice(expected, track, before);
@@ -3369,6 +3374,9 @@ class AdiApplication final : public juce::JUCEApplication,
             panel->meter = [this](std::int64_t track) -> const engine::StripMeter * {
                 const auto *strip = document_->session().strips().stripFor(track);
                 return strip != nullptr ? &strip->meter() : nullptr;
+            };
+            panel->rackMeter = [this](std::int64_t rack, std::int64_t chain) {
+                return document_->session().rackMeter(rack, chain);
             };
             panel->midiActivity = [this](std::int64_t track) {
                 const auto *clips = document_->session().midiClips();
