@@ -93,6 +93,17 @@ void backup(Store &source, const fs::path &path, const std::set<std::int64_t> &s
             INSERT OR IGNORE INTO freeze_tracks SELECT id FROM members
         )sql");
     }
+    // Keep the material driving any instrument output used by this capture.
+    if (copy.tableExists("track_inputs"))
+        copy.exec(R"sql(
+            WITH RECURSIVE feeds(id) AS (
+                SELECT id FROM freeze_tracks
+                UNION
+                SELECT t.source_track_id FROM track_inputs t JOIN feeds f ON t.track_id=f.id
+                 WHERE t.tap='plugin_output'
+            )
+            INSERT OR IGNORE INTO freeze_tracks SELECT id FROM feeds
+        )sql");
     std::set<std::int64_t> inactive;
     for (const auto &[root, members] : freeze::groups(copy)) {
         (void)root;

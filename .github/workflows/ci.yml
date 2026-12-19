@@ -367,8 +367,36 @@ jobs:
             cmake -S adi_daw -B adi_daw/build -DCMAKE_BUILD_TYPE=Debug -DADI_ACCEPTANCE=ON \
                   -DCMAKE_OSX_ARCHITECTURES="$OSX_ARCHS" -DADI_AGENT_HELPER_TESTS="$AGENT_HELPER_TESTS"
           else
+            # DISK ON THE HOSTED WINDOWS RUNNER (19 December). Its work drive is small, and the
+            # Debug build of the tree with its 390 test programs has grown to fill it: the leg
+            # died twice at "LNK1180: insufficient disk space to complete link", "cannot grow
+            # ilk file" and "No space left on device", while another pull request's run of the
+            # same tree squeezed through. A program database per target and per test, and an
+            # incremental-link file per test, are most of what the drive holds, and nothing in
+            # this job reads them. So this leg compiles without debug information and links
+            # without the incremental file; the debug runtime and its checks (/MDd, /RTC1) are
+            # untouched, so the tests check what they checked before. The project's own Windows
+            # runner (WIN_RUNNER=self) keeps the full Debug build.
+            # THE HOSTED LINUX RUNNER has the same trouble, and the free-space lines this job now
+            # prints show it: 85G free before the configure, 832M after the gcc build. With so
+            # little left, the media cache refuses to decode (it keeps a minimum of free space)
+            # and four suites fail together: adi_clip_playback_tests, adi_analysis_cache_tests,
+            # adi_pitch_reanalysis_tests, adi_warp_playback_tests. Full debug information in 390
+            # statically linked test programs is what fills the drive. -g1 keeps function names
+            # and line tables, enough for a backtrace, and drops the rest; no optimisation is
+            # added, so the code under test is the same.
+            small=()
+            if [ "${RUNNER_OS:-}" = "Windows" ] && [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+              small=('-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:RelWithDebInfo>:ProgramDatabase>'
+                     '-DCMAKE_EXE_LINKER_FLAGS_DEBUG=-INCREMENTAL:NO'
+                     '-DCMAKE_SHARED_LINKER_FLAGS_DEBUG=-INCREMENTAL:NO'
+                     '-DCMAKE_MODULE_LINKER_FLAGS_DEBUG=-INCREMENTAL:NO')
+            elif [ "${RUNNER_OS:-}" = "Linux" ] && [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+              small=('-DCMAKE_C_FLAGS_DEBUG=-g1' '-DCMAKE_CXX_FLAGS_DEBUG=-g1')
+            fi
+            df -h . 2>/dev/null || true
             cmake -S adi_daw -B adi_daw/build -DCMAKE_BUILD_TYPE=Debug -DADI_ACCEPTANCE=ON \
-                  -DADI_AGENT_HELPER_TESTS="$AGENT_HELPER_TESTS"
+                  -DADI_AGENT_HELPER_TESTS="$AGENT_HELPER_TESTS" ${small[@]+"${small[@]}"}
           fi
 
       # --config is required by the multi-config Visual Studio generator on
@@ -388,6 +416,7 @@ jobs:
         run: |
           jobs="${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
           cmake --build adi_daw/build --config Debug --parallel "$jobs"
+          df -h . 2>/dev/null || true
 
       # A HUNG TEST MUST NAME ITSELF, and before this step it could not. Turning
       # the Pd tier on for MSVC (ADR-0192 d5) left this step running for 4h39m
@@ -1561,8 +1590,16 @@ jobs:
           CXX: g++
         run: |
           set -euo pipefail
+          # -g1 on the hosted runner, as in the build job and for the same reason: with full
+          # debug information this leg's 386 test programs leave the drive nearly full, and the
+          # media cache then refuses to work (19 December, on main: adi_analysis_cache_tests).
+          small=()
+          if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+            small=('-DCMAKE_C_FLAGS_DEBUG=-g1' '-DCMAKE_CXX_FLAGS_DEBUG=-g1')
+          fi
+          df -h . 2>/dev/null || true
           cmake -S adi_daw -B adi_daw/build-pd64 -DCMAKE_BUILD_TYPE=Debug \
-                -DADI_PD_FLOATSIZE_64=ON | tee pd64-configure.log
+                -DADI_PD_FLOATSIZE_64=ON ${small[@]+"${small[@]}"} | tee pd64-configure.log
           if ! grep -q 'Pd tier: PD_FLOATSIZE=64' pd64-configure.log; then
             echo "::error::configured with ADI_PD_FLOATSIZE_64=ON, but CMake never" \
                  "said the Pd tier is in double: the Pd tier is off, or the option" \

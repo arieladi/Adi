@@ -222,6 +222,14 @@ ClipDetailsRead readClipDetails(const Store& store,std::int64_t clipId,bool incl
             }
         }
         localProperties(db, clip);
+        if (clip.kind == "midi" && db.tableExists("midi_clip_programs")) {
+            clip.midiProgram.emplace();
+            SQLite::Statement selectors(db, "SELECT bank,sub_bank,program FROM midi_clip_programs WHERE clip_id=?");
+            selectors.bind(1, clip.id);
+            if (selectors.executeStep())
+                clip.midiProgram = MidiProgram{selectors.getColumn(0).getInt(), selectors.getColumn(1).getInt(),
+                                               selectors.getColumn(2).getInt()};
+        }
         if (!clip.scale.local)
             if (const auto memory = clip_properties::readScaleMemory(db, clip.id)) {
                 ClipScale remembered;

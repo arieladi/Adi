@@ -251,6 +251,46 @@ bool inverse(OpContext& context, const Payload& payload, Payload& captured, std:
         return true;
     } catch (const std::exception& e) { error = e.what(); return false; }
 }
+bool inverseProgram(OpContext& context, const Payload& payload, Payload& captured, std::string& error) {
+    try {
+        const auto clipId = id(payload);
+        captured = {{"id", clipId}};
+        if (!context.db.tableExists("midi_clip_programs"))
+            throw std::runtime_error("MIDI clip program changes require format 1.33");
+        if (const auto row = detail::captureRow(context.db, "midi_clip_programs", "clip_id", clipId)) {
+            if (!row->at("bank").is_null()) captured["bank"] = row->at("bank");
+            if (!row->at("sub_bank").is_null()) captured["subBank"] = row->at("sub_bank");
+            if (!row->at("program").is_null()) captured["program"] = row->at("program");
+        }
+        return true;
+    } catch (const std::exception& e) { error = e.what(); return false; }
+}
+bool program(OpContext& context, const Payload& payload, std::string& error) {
+    try {
+        const auto clipId = id(payload);
+        if (core(context, clipId).at("kind") != "midi")
+            throw std::runtime_error("program changes require a MIDI clip");
+        if (!payload.contains("bank") && !payload.contains("subBank") && !payload.contains("program")) {
+            SQLite::Statement erase(context.db, "DELETE FROM midi_clip_programs WHERE clip_id=?");
+            erase.bind(1, clipId);
+            erase.exec();
+            return true;
+        }
+        SQLite::Statement put(context.db, "INSERT OR REPLACE INTO midi_clip_programs(clip_id,bank,sub_bank,program) VALUES(?,?,?,?)");
+        put.bind(1, clipId);
+        int index = 1;
+        for (const auto* field : {"bank", "subBank", "program"}) {
+            ++index;
+            if (const auto it = payload.find(field); it != payload.end()) {
+                const auto value = signedInteger(*it);
+                if (value < 1 || value > 128) throw std::runtime_error("MIDI selector outside 1 to 128");
+                put.bind(index, value);
+            }
+        }
+        put.exec();
+        return true;
+    } catch (const std::exception& e) { error = e.what(); return false; }
+}
 bool inverseScale(OpContext& context, const Payload& payload, Payload& captured, std::string& error) {
     if (!inverse(context, payload, captured, error))
         return false;

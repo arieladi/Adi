@@ -16,12 +16,13 @@ struct AudioTap {
     std::string_view key;
     const char* label;
 };
-constexpr std::array<AudioTap, 3> audioTaps{{
+constexpr std::array<AudioTap, 4> audioTaps{{
     {engine::Tap::PreFx, "pre_fx", "Pre FX"},
     {engine::Tap::PostFx, "post_fx", "Post FX"},
     {engine::Tap::PostMixer, "post_mixer", "Post Mixer"},
+    {engine::Tap::PluginOutput, "plugin_output", "Plug-in Output"},
 }};
-constexpr std::array<std::string_view, 3> tapKeys{audioTaps[0].key, audioTaps[1].key, audioTaps[2].key};
+constexpr std::array<std::string_view, 4> tapKeys{audioTaps[0].key, audioTaps[1].key, audioTaps[2].key, audioTaps[3].key};
 constexpr std::string_view opName = "routing.setTrackAudioInput";
 
 const AudioTap* findTap(engine::Tap tap) noexcept {
@@ -53,6 +54,9 @@ bool apply(OpContext& context, const Payload& payload, std::string& error) {
     try {
         const auto destination = detail::signedInteger(payload.at("id"));
         checkDestination(context, destination);
+        const bool plugin = payload.value("tap", "") == "plugin_output";
+        if (plugin != payload.contains("device") || plugin != payload.contains("output"))
+            throw std::runtime_error("A plug-in output needs both the source device and output");
         if (!payload.contains("source") && !payload.contains("tap")) {
             SQLite::Statement erase(context.db, "DELETE FROM track_inputs WHERE track_id=?");
             erase.bind(1, destination);
@@ -65,13 +69,30 @@ bool apply(OpContext& context, const Payload& payload, std::string& error) {
         const auto source = detail::signedInteger(payload.at("source"));
         const auto tap = payload.at("tap").get<std::string>();
         if (!findTap(tap))
-            throw std::runtime_error("An audio input tap must be Pre FX, Post FX or Post Mixer");
+            throw std::runtime_error("An audio input tap must be Pre FX, Post FX, Post Mixer or a plug-in output");
         if (source <= 0 || source == destination || !supportsTrackAudioInputSource(trackKind(context.db, source)))
             throw std::runtime_error("An audio input route needs a different source track with audio output");
 
-        SQLite::Statement write(context.db, "INSERT INTO track_inputs(track_id,source_track_id,tap) VALUES(?,?,?) "
-                                             "ON CONFLICT(track_id) DO UPDATE SET "
-                                             "source_track_id=excluded.source_track_id,tap=excluded.tap");
+        SQLite::Statement write(context.db, plugin
+            ? "INSERT OR REPLACE INTO track_inputs(track_id,source_track_id,tap,source_device_id,output_index) VALUES(?,?,?,?,?)"
+            : "INSERT OR REPLACE INTO track_inputs(track_id,source_track_id,tap) VALUES(?,?,?)");
+        if (plugin) {
+            const auto device = detail::signedInteger(payload.at("device"));
+            const auto output = detail::signedInteger(payload.at("output"));
+            SQLite::Statement owner(context.db,
+                "SELECT p.format FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                "JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE d.id=? AND c.track_id=?");
+            owner.bind(1, device);
+            owner.bind(2, source);
+            if (device <= 0 || !owner.executeStep())
+                throw std::runtime_error("Choose a device on the source track");
+            const auto format = owner.getColumn(0).getString();
+            if (output < 0 || (format == "clap" ? output >= 4294967295LL :
+                               format != "vst3" || output == 0 || output >= 64))
+                throw std::runtime_error("Invalid plug-in output");
+            write.bind(4, device);
+            write.bind(5, output);
+        }
         write.bind(1, destination);
         write.bind(2, source);
         write.bind(3, tap);
@@ -88,11 +109,15 @@ bool inverse(OpContext& context, const Payload& payload, Payload& result, std::s
         const auto destination = detail::signedInteger(payload.at("id"));
         checkDestination(context, destination);
         result = {{"id", destination}};
-        SQLite::Statement query(context.db, "SELECT source_track_id,tap FROM track_inputs WHERE track_id=?");
+        SQLite::Statement query(context.db, "SELECT * FROM track_inputs WHERE track_id=?");
         query.bind(1, destination);
         if (query.executeStep()) {
-            result["source"] = query.getColumn(0).getInt64();
-            result["tap"] = query.getColumn(1).getString();
+            result["source"] = query.getColumn("source_track_id").getInt64();
+            result["tap"] = query.getColumn("tap").getString();
+            if (result["tap"] == "plugin_output") {
+                result["device"] = query.getColumn("source_device_id").getInt64();
+                result["output"] = query.getColumn("output_index").getInt64();
+            }
         }
         return true;
     } catch (const std::exception& exception) {
@@ -101,10 +126,12 @@ bool inverse(OpContext& context, const Payload& payload, Payload& result, std::s
     }
 }
 
-constexpr std::array<Field, 3> fields{{
+constexpr std::array<Field, 5> fields{{
     {"id", FieldType::Int, true, "Audio destination track"},
     {"source", FieldType::Int, false, "Source track, absent when clearing"},
     {"tap", FieldType::Text, false, "Audio tap, absent when clearing", tapKeys},
+    {"device", FieldType::Int, false, "Source device instance"},
+    {"output", FieldType::Int, false, "VST3 output bus index or CLAP output port ID"},
 }};
 const std::array<OpDescriptor, 1> descriptors{{
     {opName, "Choose a track's Audio From source and tap", Scope::Edit, EngineImpact::GraphRebuild,
@@ -144,6 +171,10 @@ OpRequest setTrackAudioInput(std::int64_t destination, std::optional<rows::Track
             throw std::invalid_argument("An audio input route needs a supported audio tap");
         request.payload["source"] = route->sourceTrack;
         request.payload["tap"] = tap->key;
+        if (route->tap == engine::Tap::PluginOutput) {
+            request.payload["device"] = route->sourceDevice;
+            request.payload["output"] = route->outputIndex;
+        }
     }
     return request;
 }

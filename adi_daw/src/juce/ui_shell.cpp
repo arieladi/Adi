@@ -489,6 +489,8 @@ const StableEntry *stableEntry(int id) noexcept {
         {"view.performance-impact", "View"}, // TogglePerformanceImpact
         {"edit.freeze-track", "Edit"},
         {"edit.bounce-to-new-track", "Edit"},
+        {"edit.compare-switch", "Edit"},
+        {"edit.compare-copy", "Edit"},
         {"transport.tap-tempo", "Transport"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
@@ -791,7 +793,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
                                   "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
-                                  "Performance Impact", "Freeze Track", "Bounce to New Track", "Tap Tempo"};
+                                  "Performance Impact", "Freeze Track", "Bounce to New Track",
+                                  "Compare: Switch Device State", "Compare: Copy Device State", "Tap Tempo"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1288,6 +1291,16 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.addDefaultKeypress(juce::KeyPress::rightKey, 0);
         info.setActive(active_ && active_->browser.selectedSample() && active_->playSamplePreview);
         break;
+    case CompareSwitch:
+    case CompareCopy: {
+        const auto *target = active_ ? active_->devices.comparisonTarget() : nullptr;
+        const auto action = id == CompareSwitch ? DeviceCompare::Switch : DeviceCompare::Copy;
+        const auto *label = DeviceChainStrip::compareLabel(target && target->bankB, action);
+        info.setInfo(label, names[id - PlayStop], category(id), 0);
+        if (id == CompareSwitch) info.addDefaultKeypress('p', 0);
+        info.setActive(target != nullptr);
+        break;
+    }
     case HotSwap:
         info.addDefaultKeypress('q', 0);
         info.setActive(active_ && active_->devices.hasHotSwapContext());
@@ -1530,6 +1543,9 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         if (!root.noteEditorHasContext() && !root.canQuantizeArrangement())
             return root.command(id);
     }
+    if ((id == CompareSwitch || id == CompareCopy) &&
+        (!root.devices.comparisonTarget() || (root.transport.keyboard.getToggleState() && key == juce::KeyPress('p'))))
+        return false;
     if (id == HotSwap && (!root.devices.hasHotSwapContext() ||
                          (root.transport.keyboard.getToggleState() && key == juce::KeyPress('q'))))
         return false;
@@ -1786,7 +1802,16 @@ void StatusBar::mouseUp(const juce::MouseEvent &e) {
 }
 void StatusBar::mouseDown(const juce::MouseEvent &e) {
     if (e.eventComponent == this) {
-        devicePressed_ = deviceSelector().contains(e.getPosition()) && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+        const bool overSelector = deviceSelector().contains(e.getPosition());
+        devicePressed_ = overSelector && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+        if (overSelector && e.mods.isPopupMenu()) {
+            auto menu = root_.devices.deviceMenu();
+            if (menu.getNumItems() == 0) return;
+            if (onDeviceMenu)
+                onDeviceMenu(std::move(menu));
+            else
+                menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetScreenArea(localAreaToGlobal(deviceSelector())));
+        }
         return;
     }
     if (e.eventComponent != &clipToggle)
@@ -3678,6 +3703,24 @@ std::string imageKind(const Payload &image) {
 }
 std::string kindWord(std::string_view kind) { return kind == "midi" ? "a MIDI" : "an audio"; }
 } // namespace
+void AppCommands::ClipClipboard::rebase(const std::string &from, const std::string &to, Store &saved) {
+    auto *file = std::visit([](auto &copy) { return fileOf(copy); }, held);
+    if (!file || *file != from) return;
+    *file = to;
+    auto *clip = std::get_if<clip_edit::ClipCopy>(&held);
+    if (!clip || !clip->image.contains("audioSource")) return;
+    // First Save can retire the whole Untitled folder and rename an owned file
+    // at a collision. Follow the same media, never a different row reusing its id.
+    auto &source = clip->image.at("audioSource");
+    SQLite::Statement row(saved.db(), "SELECT rel_path,abs_path_hint FROM media_files "
+                                      "WHERE id=? AND coalesce(hash_blake3,'')=?");
+    row.bind(1, clip->image.at("mediaKeys").front().at("id").get<std::int64_t>());
+    row.bind(2, source.at("hash_blake3").get<std::string>());
+    if (!row.executeStep()) return;
+    source["folder"] = media::pathUtf8(media::projectFolder(saved));
+    source["rel_path"] = row.isColumnNull(0) ? Payload(nullptr) : Payload(row.getColumn(0).getString());
+    source["abs_path_hint"] = row.isColumnNull(1) ? Payload(nullptr) : Payload(row.getColumn(1).getString());
+}
 std::uint64_t AppCommands::clipboardWritten(ClipboardSource source) {
     latestClipboardSource_ = source;
     if (source != ClipboardSource::Arrangement)
@@ -4200,9 +4243,9 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
             return fail("Copy a clip or a time selection first.");
         // At the insert marker, or a time selection's start.
         const auto at = from != to ? from : sel.marked ? sel.insert : 0;
-        // A copy from another project: the engine refuses it, so say so before reading its tracks.
+        // Range and time copies still refer to their project's tracks.
         const auto heldFile = board.sourceFile();
-        if (!heldFile.empty() && heldFile != projectFile(store))
+        if (!heldFile.empty() && heldFile != projectFile(store) && !std::holds_alternative<clip_edit::ClipCopy>(board.held))
             return fail("The clipboard holds a copy from another project: copy again in this one.");
         const auto origin = pasteOrigin();
         const auto *track = reader().findTrack(origin);
@@ -4218,9 +4261,15 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
             auto id = audio_drop_detail::newClipId(*current);
             if (copy->image.contains("id") && copy->image["id"].is_number_integer())
                 id = std::max(id, copy->image["id"].get<std::int64_t>() + 1);
-            if (!commitEdit(clip_edit::preparePaste(store, *copy, id, track->id, {0, at}, options)))
+            auto paste = clip_edit::preparePaste(store, *copy, id, track->id, {0, at}, options);
+            auto notice = std::move(paste.notice);
+            if (!commitEdit(std::move(paste)))
                 return false;
             chooseClip(id);
+            succeeded();
+            if (!notice.empty())
+                say(std::move(notice));
+            return true;
         } else {
             // A Time copy's material goes back onto the tracks it came from, at the paste point,
             // without inserting time (Paste Time inserts it). Its track list is the whole Set's,
@@ -8214,6 +8263,9 @@ bool AdiRootComponent::command(int id) {
     }
     case AppCommands::PreviewSelected:
         return browser.previewSelected();
+    case AppCommands::CompareSwitch:
+    case AppCommands::CompareCopy:
+        return devices.compareFocused(id == AppCommands::CompareSwitch ? DeviceCompare::Switch : DeviceCompare::Copy);
     case AppCommands::HotSwap:
         return devices.hotSwapFocused();
     case AppCommands::BrowserBack:
@@ -8570,7 +8622,7 @@ const std::vector<MenuEntries> &menuBar() {
                   C::PasteTime, C::DuplicateTime, C::DeleteTime, C::InsertSilence, 0, C::RenameTrack, C::EditInfoText, C::SelectAll,
                   C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, C::ConsolidateMidi, 0, C::FreezeTrack, C::BounceToNewTrack, 0,
                   C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0,
-                  C::GroupTracks, C::UngroupTracks}},
+                  C::GroupTracks, C::UngroupTracks, 0, C::CompareSwitch, C::CompareCopy}},
         // Add Locator and Delete Locator (manual 6.4) after Insert Time Signature Change, then
         // Create Fade In/Out and Delete Fades/Crossfades (6.8); their place in Live 12's Create
         // menu is to be read on Live.

@@ -179,6 +179,7 @@ bool mapDeclaredMidiControllers(const std::vector<ParamDescriptor>& params, engi
         if (controller < 128) slot = &caps.controllerParam[channel][controller];
         else if (controller == engine::kCtrlAfterTouch) slot = &caps.pressureParam[channel];
         else if (controller == engine::kCtrlPitchBend) slot = &caps.bendParam[channel];
+        else if (controller == engine::kCtrlProgramChange) slot = &caps.programParam[channel];
         if (slot == nullptr || *slot != engine::kNoParam) continue;
         *slot = id;
         if (controller == engine::kCtrlTimbre && caps.timbreParam[channel] == engine::kNoParam)
@@ -244,7 +245,7 @@ namespace {
 /// Every interface obtained through queryInterface is released before
 /// returning: each one carries a reference, and a probe that leaked them would
 /// keep a plugin's controller alive after the plugin was deleted.
-engine::ExpressionCaps probeExpressionCaps(juce::AudioPluginInstance& inst) {
+engine::ExpressionCaps probeExpressionCaps(juce::AudioPluginInstance& inst, std::int32_t& programSteps) {
     namespace SV = Steinberg::Vst;
     engine::ExpressionCaps caps;
 
@@ -259,6 +260,20 @@ engine::ExpressionCaps probeExpressionCaps(juce::AudioPluginInstance& inst) {
         return caps;
     auto* ec = static_cast<SV::IEditController*>(raw);
     caps.controllerReachable = true;
+
+    // SC-56. Controller 130 is a legacy output code outside IMidiMapping's
+    // range. Like the host's program chooser, use the first published
+    // program parameter. Its last index need not be 127.
+    const auto count = ec->getParameterCount();
+    for (Steinberg::int32 index = 0; index < count; ++index) {
+        SV::ParameterInfo info{};
+        if (ec->getParameterInfo(index, info) == Steinberg::kResultOk &&
+            (info.flags & SV::ParameterInfo::kIsProgramChange) != 0 && info.stepCount > 0) {
+            caps.programParam[0] = info.id;
+            programSteps = info.stepCount;
+            break;
+        }
+    }
 
     raw = nullptr;
     if (ec->queryInterface(SV::INoteExpressionController::iid, &raw) == Steinberg::kResultOk &&
@@ -338,7 +353,7 @@ Vst3Device::Vst3Device(std::unique_ptr<juce::AudioPluginInstance> inst, DeviceId
         // ADR-0097: once, here, on the message thread -- IMidiMapping and the
         // note-expression interfaces belong to the controller, which is not
         // called from the audio thread.
-        caps_ = probeExpressionCaps(*inst_);
+        caps_ = probeExpressionCaps(*inst_, programSteps_);
         // SC-312: a controller the host cannot reach still declares its MIDI map as parameters (every
         // JUCE-built plug-in): read it there, so the sustain pedal, the mod wheel and the pitch wheel
         // reach the plug-in rather than being dropped.
@@ -376,6 +391,24 @@ void Vst3Device::readInputBusRoles() {
         if(width>0 && width<=64)keyChannels_=width;
     }
 }
+std::vector<DeviceInstance::OutputPort> Vst3Device::additionalOutputs() const {
+    std::vector<OutputPort> result;
+    if (instrument_ && inst_)
+        for (int i = 1; i < inst_->getBusCount(false); ++i)
+            if (const auto* bus = inst_->getBus(false, i))
+                result.push_back({static_cast<std::uint32_t>(i), bus->getName().toStdString()});
+    return result;
+}
+
+void Vst3Device::configureOutputs(std::span<const std::uint32_t> ports) {
+    const auto previous = requestedOutputs_;
+    requestedOutputs_ = 0;
+    if (instrument_)
+        for (auto port : ports)
+            if (port > 0 && port < 64) requestedOutputs_ |= std::uint64_t{1} << port;
+    if (requestedOutputs_ != previous) ++outputRevision_;
+}
+
 void Vst3Device::prepareAudioBuses() {
     inputLayout_.clear();outputLayout_.clear();
     const auto layout=[&](bool input,std::vector<PreparedBus>& buses) {
@@ -801,6 +834,19 @@ void Vst3Device::prepare(double sampleRate, std::int32_t maxFrames) {
         const bool wanted=wantsKeyBusEnabled();
         if(key->isEnabled()!=wanted && !key->enable(wanted))refuseKey();
     } else if(keyRequested_)refuseKey();
+    // Only undo activations we made. Leave default-active buses alone.
+    if (requestedOutputs_ || enabledByHost_) {
+        for (int i = 1; i < inst_->getBusCount(false) && i < 64; ++i) {
+            auto* bus = inst_->getBus(false, i);
+            if (!bus) continue;
+            const auto bit = std::uint64_t{1} << static_cast<unsigned>(i);
+            if ((requestedOutputs_ & bit) != 0) {
+                if (!bus->isEnabled() && bus->enable(true)) enabledByHost_ |= bit;
+            } else if ((enabledByHost_ & bit) && bus->enable(false)) {
+                enabledByHost_ &= ~bit;
+            }
+        }
+    }
     readInputBusRoles();
     const auto* grantedMain=mainInputBus_>=0?inst_->getBus(true,mainInputBus_):nullptr;
     channels_=std::max(grantedMain?grantedMain->getNumberOfChannels():0,inst_->getMainBusNumOutputChannels());
@@ -963,7 +1009,14 @@ void Vst3Device::process(const engine::NodeIo& io) noexcept {
             if (o.kind == engine::MpeOut::Kind::Control && o.paramId != engine::kNoParam) {
                 const std::int32_t t = o.frame - off;
                 if (t < 0 || t >= n) { ++routedOutOfRange_; continue; }
-                paramChanges_.set(o.paramId, o.value, t);
+                if (o.ctrl == engine::kCtrlProgramChange && programSteps_ > 0) {
+                    if (o.word <= programSteps_)
+                        paramChanges_.set(o.paramId, static_cast<double>(o.word) / programSteps_, t);
+                    else
+                        unsupportedControllers_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    paramChanges_.set(o.paramId, o.value, t);
+                }
             } else if (o.kind == engine::MpeOut::Kind::Control && (!legacyMpe || o.fromControllerEvent)) {
                 unsupportedControllers_.fetch_add(1, std::memory_order_relaxed);
             } else {
@@ -1146,6 +1199,12 @@ void Vst3Device::copyIn(const engine::NodeIo& io, std::int32_t n, std::int32_t /
 }
 
 void Vst3Device::copyOut(const engine::NodeIo& io, std::int32_t n, std::int32_t ch) noexcept {
+    for (auto* sink = io.pluginOutputs; sink; sink = sink->next) {
+        if (!sink->index || sink->index >= outputBuses_.size() || n != io.frames) continue;
+        const auto& bus = outputBuses_[sink->index];
+        if (double_) sink->write(io, bus.channelBuffers64, bus.numChannels);
+        else sink->write(io, bus.channelBuffers32, bus.numChannels);
+    }
     const std::int32_t off = io.blockOffset;
     // A segment shorter than the buffer leaves the tail untouched, and the
     // tail is last block's audio: the rest of the segment is silenced.
