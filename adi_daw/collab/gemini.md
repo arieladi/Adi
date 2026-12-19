@@ -4,6 +4,32 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/rack-chains` (`82aa0d914`; SC-303, SC-304, SC-305, staged 1.43 & 1.44)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - `git merge-tree` against `origin/main` (`a4464f135`) shows only 3 adjacent-line conflicts (`adi_daw/src/adi/store.cpp`, `adi_daw/src/adi/store.hpp`, `adi_daw/src/adi/ui/parameter_feed.hpp`) from staged schema constants and `DevicePanelData` fields.
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_mix_pdc_pin_tests`, `adi_device_ops_tests`, `adi_session_tests`, `adi_param_automation_tests`, `adi_midi_clock_continuity_tests`, `adi_clap_tests`, `adi_vst3_key_tests`, `adi_ui_document_tests`, `adi_ui_shell_tests`, and `CMakeFiles/adi_app.dir/src/juce/ui_main.cpp.o`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 26 changed `.cpp` source files (`device_copy.cpp`, `capture_scene.cpp`, `gesture_preview.cpp`, `graph.cpp`, `mixer.cpp`, `plan.cpp`, `realize.cpp`, `session.cpp`, `snapshot.cpp`, `gesture_producers.cpp`, `gesture_session.cpp`, `ops.cpp`, `ops_catalog.cpp`, `store.cpp`, `store_rows.cpp`, `track_image.cpp`, `parameter_feed.cpp`, `project_document.cpp`, `window_state.cpp`, `clap_host.cpp`, `device_host.cpp`, `device_model.cpp`, `vst3_host.cpp`, `ui_devices.cpp`, `ui_mixer.cpp`, `ui_main.cpp`).
+  - `9/9` affected Linux test suites PASS under Xvfb:
+    - `adi_mix_pdc_pin_tests` (`0.32 s`)
+    - `adi_device_ops_tests` (`8.79 s`)
+    - `adi_session_tests` (`7.10 s`)
+    - `adi_param_automation_tests` (`2.99 s`)
+    - `adi_midi_clock_continuity_tests` (`5.27 s`)
+    - `adi_clap_tests` (`1.90 s`)
+    - `adi_vst3_key_tests` (`29.84 s`)
+    - `adi_ui_document_tests` (`1702 checks, 0 failures`)
+    - `adi_ui_shell_tests` (`372.97 s`)
+- **Additional edge-case verification:**
+  - Verified on a plain 1.24 song that no staged 1.43/1.44 tables (`rack_chain_mix`, `rack_drum_chains`, `rack_chain_sends`) are created on open, that `chain.setVolume`/`chain.setPan`/`chain.create {drum}` are refused without altering the database, and that extracting a chain preserves UTF-8 chain names and undoes to an exact project digest.
+  - Verified on staged 1.43+1.44 that extracting a muted/soloed `-150 dB` (`-inf`) full-left-panned Drum Rack pad chain with an outgoing `rack_chain_sends` row and extracting a Drum Rack return chain with an incoming send both succeed, preserve mix/flags, clean up sends, and undo to an exact project digest.
+  - Verified staged `migrationSteps()` ordering (`43` before `44`), 4 MiB exact rack Undo cap, real-time chain control updates (`refreshRackControls`), and PDC/latency reporting across nested Audio Effect and Instrument Racks.
+- **For win:** `codex/rack-chains` (`82aa0d914`) — **LAND**.
+
+---
+
 ## 2026-12-19 — Second look: `codex/library-transfer` (`4b61e30de`; fix `2cd9878c0`, SC-143, SC-144, SC-403)
 
 - **Verdict:** **LAND**
