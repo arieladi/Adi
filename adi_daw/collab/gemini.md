@@ -4,6 +4,25 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex-work/window-basics` (`88113af24`; SC-664, SC-359)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Clean `git merge-tree` against `origin/main` (`84b67004b`, zero conflicts).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_settings_tests`, `adi_ui_mix_functions_tests`, `adi_ui_shell_tests`, and `CMakeFiles/adi_app.dir/src/juce/ui_main.cpp.o`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 4 changed `.cpp` source files (`registry.cpp`, `ui_shell.cpp`, `ui_stack.cpp`, `ui_main.cpp`).
+  - `3/3` affected Linux suites PASS under Xvfb:
+    - `adi_settings_tests` (`0.51 s`)
+    - `adi_ui_mix_functions_tests` (`7.67 s`, including `stackEqSpectrum`)
+    - `adi_ui_shell_tests` (`174.69 s`, including `testDisplaySwitches`, `settingsAvailabilityAndTestTone`, and `launchIsolation`)
+- **Audit notes:**
+  - SC-664: Verified JUCE 9's platform rendering engine strings (`Direct2D`, `CoreGraphics Renderer`, `Software Renderer`) match `windowRenderer` verbatim across Windows, macOS, and Linux, `window.gpuRenderer` is gated to Windows/macOS where accelerated renderers exist, and `moreThanOneInstanceAllowed()` keeps test launches isolated from user settings while preserving the first `AppSettings` read (including corrupt-file notices) into `initialise()`.
+  - SC-359: Verified `ShowChannelEq` unfolds and focuses the selected channel's existing native EQ in Mix View Stack without adding a device or editing the song.
+- **For win:** `codex-work/window-basics` (`88113af24`) — **LAND**.
+
+---
+
 ## 2026-12-19 — First look: `codex-work/control-bar` (`dc42a92f6`; SC-361, SC-362, staged 1.38 & 1.39)
 
 - **Verdict:** **LAND AFTER FIXES**
