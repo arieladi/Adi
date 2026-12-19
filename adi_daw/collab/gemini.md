@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Job 3 post-join check: `codex/track-defaults` (`ecf7c2fde`; adaptations `d9366d24c` and `ecf7c2fde`)
+
+- **Verdict:** **LAND** — **no findings** on either join adaptation.
+- **Adaptation (a) — `d9366d24c` (`adi_daw/src/adi/sample_slots.cpp`):**
+  - Restores `constexpr std::string_view oneShotUid = "org.adidaw.builtin.oneshot";` and checks `if (file && uid == oneShotUid && slot == sampleInstrumentSlot)` before applying SC-609's `oneShotDefaults(...)`.
+  - Clean: SC-281's custom sample-drop instrument parameter `sampleInstrumentUid` passes through `prepareSampleInstrument` -> `prepareBuiltinInsert` -> `prepare` intact, while SC-609's OneShot playback defaults apply only when the chosen instrument actually is OneShot.
+  - Verified live on `ecf7c2fde`: `adi_sample_slots_tests` PASS (`2.12 s` via `ctest`).
+- **Adaptation (b) — `ecf7c2fde` (six window reference PNGs under `adi_daw/tests/fixtures/ui/`):**
+  - Built `adi_ui_shell_tests` directly at `ecf7c2fde` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`) and ran `adi_ui_shell_tests` via `ctest` under Xvfb against the six committed PNGs: **PASS (`196.51 s`, `100%` passed)**.
+  - Ran `adi_ui_shell_tests --write-references` under Xvfb and compared all six written PNGs against `ecf7c2fde`'s committed PNGs both byte-for-byte and pixel-for-pixel (after PNG decompression/unfiltering):
+    - **Decoded RGBA pixels:** **100% pixel-identical across all six pictures** (`diff_pixels = 0`, `max_delta = 0` on `arrangement.png`, `live-parity.png`, `root-default-midgrey.png`, `root-default.png`, `root-playing.png`, and `root-swapped.png`).
+    - **File bytes:** **not byte-identical** — solely due to PNG container encoding: `ecf7c2fde` stores a single `IDAT` chunk without `sBIT` (`13167`, `21858`, `6302`, `6334`, `7139`, `7131` bytes), whereas JUCE's `juce::PNGImageFormat` writes an `sBIT` chunk plus 8192-byte `IDAT` chunks (`14292`, `23604`, `7136`, `7161`, `8051`, `8052` bytes).
+    - Because `test_ui_shell.cpp` renders with `juce::SoftwareImageType`, masks platform font regions (`maskRootText`), and compares decoded RGBA pixels, the committed PNGs are already valid on every platform (Linux, Windows, and macOS); no platform-specific rewrite is required. (If JUCE's own `sBIT` + 8192-byte-`IDAT` container bytes are ever preferred, `--write-references` writes them on Linux or any desktop platform with identical pixels.)
+- **For win:** `codex/track-defaults` at `ecf7c2fde` — **LAND** (no findings on `d9366d24c` or `ecf7c2fde`; all six `--write-references` PNGs are 100% pixel-identical with `0` differing pixels, differing in container bytes only because `ecf7c2fde` uses single-`IDAT` PNG encoding without `sBIT` while `juce::PNGImageFormat` writes `sBIT` + 8192-byte `IDAT` chunks; no platform rewrite needed).
+
+---
+
 ## 2026-12-19 — Job 2 join & review: `codex/reader-navigation` (`ec67790b1`; joined `f91e4f35d` with `origin/codex/export-formats` `2d24dfc0c`, plus Browser review of `f91e4f35d`)
 
 - **Status:** **JOINED AND PUSHED** (`origin/codex/reader-navigation` fast-forwarded `f91e4f35d..ec67790b1`) — **NO FINDINGS on `f91e4f35d`'s Browser join code**.
