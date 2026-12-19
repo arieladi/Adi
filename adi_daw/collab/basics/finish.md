@@ -820,6 +820,24 @@ For win: codex/clip-paste-and-moves at be47028f8 is ready
 SC-361 and SC-362 · already built on `codex-work/control-bar` at `bf6b32b9e` and `1bc9855af`. No duplicate implementation.
 CLAIMED SC-393, recorder, 2026-12-19
 SC-393 · `linuxAudioBackend` · 145 lines planned. ADR-0145 d4, ALSA or PipeWire/JACK. The separate hardware walk stays with DF-E125.
+SC-62 · skipped as ruled out (ADR-0169). A MIDI track needs an instrument.
+SC-109 · skipped for the second-display and scaling walk.
+SC-163 · skipped as ruled out by ADR-0273 d11.
+SC-381 · `firstRunAudioInput` is on main. The remaining Bluetooth listening test needs a headset.
+SC-426 · skipped for the cold project reopen walk on macOS.
+SC-456 · DF-E124 assigns the device inventory to win and the item decisions to the director.
+SC-463 · the director’s choice of themes is pending.
+SC-472: already on main, test `projectOpenStageLabels` (the earlier probe). Zero lines added.
+SC-478 · the comparison with the live menus belongs to win.
+SC-488 · skipped for the Mac folder permissions walk.
+SC-489 · the instrument playback check is with the Mac seat.
+SC-492 · the lane highlight awaits its picture (DF-W74).
+SC-502 · skipped for the calibrated loopback walk.
+SC-503 · skipped for the recording dropout walk without a reliable frame count.
+SC-506 · skipped for the native Save dialog walk.
+NEEDS A LIVE READING: SC-507: with playback running, does opening the Export dialog stop transport before Render is pressed? Already requested in the Windows checks.
+SC-660 · awaiting the author’s description of the edit.
+SC-661 · awaiting the author’s description of the edit.
 QUESTION FOR WIN: reserve a schema minor for SC-219: audio_clips.ram_mode, a per-clip boolean shared with Session's existing launch flag. The initial push used 1.31 under the old instruction and will be corrected.
 QUESTION FOR WIN: reserve a schema minor for SC-217: relative audio clip Gain, Transpose and Sample Offset envelopes with their clip timing. Which timing and warp-marker rules should be stored for these streams (AU-06, DF-E98)?
 QUESTION FOR WIN: reserve a schema minor for SC-228 and SC-240: the song's groove pool, editable groove notes and groove parameters, per-clip assignment and global amount. Can the two rows use the same minor for this feature?
