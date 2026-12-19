@@ -1310,6 +1310,8 @@ SC-466 · `independentAnalysers` · final +78/−13 source and +112/−5 tests (
 
 SC-370 · `highContrastAppearance` · final +96/−10 source and +94 tests (1c2f63e84). From 22 failures to all 65 appearance checks passing. Theme & Colors now reads the existing 0–100 Contrast slider. Checked intermediate and maximum contrast, theme switches, the Mix View song strip, tabs and list, and exact restoration of every role at zero. The four choices keep their names and densities. The legacy os setting still uses Dark.
 
+For win: codex/window-visibility at 19a28b0c0 is ready. SC-466 and SC-370, merged main through #947. Windows warnings as errors, app built. All 27 GUI, 4 export and 3 related suites passed including one rerun. The document suite exited after its recovery output on the first run. Its unchanged binary passed all 1,699 checks separately. The previous head also passed all 34 suites on the first run.
+
 ## Rack defaults and chain preset review · Codex Pro DAW builder · 19 December 2026
 
 SC-281 and SC-307 · `trackRackDefaults` · `c0ff25b0e` · review estimate +200, final +200 / −112. Audio and MIDI track defaults keep all child chains, including empty and nested racks. The entire track restores in one Undo step. A missing child plug-in leaves no partial track.
