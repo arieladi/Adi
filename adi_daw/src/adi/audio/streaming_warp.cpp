@@ -228,9 +228,16 @@ double StreamingWarp::beatsReadAt(double local, double span) const noexcept {
     return begin + std::min(phase, 2 * (body - 1) - phase);
 }
 
-std::pair<double, double> StreamingWarp::beatsRange(double first, double last, SliceLocation slice) const noexcept {
-    const double localFirst = std::max(0.0, (first - slice.outputFrame) * pitch_);
-    const double localLast = (last - slice.outputFrame) * pitch_;
+static double pitchDistance(double start, double end, WarpStreamClock clock) noexcept {
+    if (!clock.meanPitch) return end - start;
+    return (end-start)*clock.meanPitch(clock.context,clock.tickAtFrame(clock.context,start),
+                                       clock.tickAtFrame(clock.context,end));
+}
+
+std::pair<double, double> StreamingWarp::beatsRange(double first, double last, SliceLocation slice,
+                                                    WarpStreamClock clock) const noexcept {
+    const double localFirst = std::max(0.0, pitchDistance(slice.outputFrame, first, clock) * pitch_);
+    const double localLast = pitchDistance(slice.outputFrame, last, clock) * pitch_;
     const double start = static_cast<double>(slices_[slice.index].frame);
     const double span = static_cast<double>(slices_[slice.next].frame - slices_[slice.index].frame);
     const double a = beatsReadAt(localFirst, span);
@@ -326,7 +333,7 @@ void StreamingWarp::renderTexture(double frame, WarpStreamInput input, WarpStrea
                 reverseTextureCenterTick(center, clock) : clock.tickAtFrame(clock.context, center);
             source = sourceAtTick(sourceTick);
         }
-        const double readAt = source + jitter + (frame - center) * pitch_;
+        const double readAt = source + jitter + pitchDistance(center, frame, clock) * pitch_;
         sampleFrame(input, readAt, {grainPcm.data(), output.size()});
         for (std::uint16_t channel = 0; channel < output.size(); ++channel)
             mix[channel] += grainPcm[channel] * weight;
@@ -426,7 +433,7 @@ bool StreamingWarp::renderFrame(std::int64_t outputFrame, WarpStreamInput input,
         const auto slice = sliceAtFrame(frame, clock);
         const double start = static_cast<double>(slices_[slice.index].frame);
         const double span = static_cast<double>(slices_[slice.next].frame - slices_[slice.index].frame);
-        const double local = (frame - slice.outputFrame) * pitch_;
+        const double local = pitchDistance(slice.outputFrame, frame, clock) * pitch_;
         if (!(local >= 0)) return true;
         const double readAt = beatsReadAt(local, span);
         if (readAt < 0) return true;
@@ -469,12 +476,12 @@ WarpSourceRange StreamingWarp::sourceRange(std::int64_t firstOutputFrame, std::i
         const auto a = sliceAtFrame(first, clock);
         const auto b = sliceAtFrame(last, clock);
         if (a.index == b.index) {
-            const auto range = beatsRange(first, last, a);
+            const auto range = beatsRange(first, last, a, clock);
             begin = range.first;
             end = range.second + 2;
         } else {
-            const auto firstRange = beatsRange(first, sliceStartFrame(a.next, clock) - 1, a);
-            const auto lastRange = beatsRange(b.outputFrame, last, b);
+            const auto firstRange = beatsRange(first, sliceStartFrame(a.next, clock) - 1, a, clock);
+            const auto lastRange = beatsRange(b.outputFrame, last, b, clock);
             begin = std::min(firstRange.first, lastRange.first);
             end = std::max(firstRange.second, lastRange.second) + 2;
             if (b.index > a.next) {
@@ -486,7 +493,7 @@ WarpSourceRange StreamingWarp::sourceRange(std::int64_t firstOutputFrame, std::i
     }
     case WarpMode::Texture: {
         const double half = static_cast<double>(grain_) / 2;
-        const double margin = grainJitterFrames_ + (half + 1) * pitch_;
+        const double margin = grainJitterFrames_ + (half + 1) * pitch_ * clock.pitchBound;
         if (clock.causalTextureCenters && clock.maxTicksPerFrame > 0) {
             const auto [firstGrain, lastGrain] = textureGrains(first, last, clock);
             constexpr auto exactGrainLimit = 32;

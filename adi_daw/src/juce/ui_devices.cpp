@@ -1433,11 +1433,7 @@ void DevicePanelView::refreshColorCabControls() {
 // frames where no parameter publication changed. Silence leaves the last
 // selection available for editing.
 struct DevicePanelView::RackView final : juce::ListBoxModel {
-    struct Chain {
-        std::int64_t id;
-        std::string name;
-        std::shared_ptr<const engine::RackActivity> activity;
-    };
+    using Chain = DevicePanelData::RackChainActivity;
     DevicePanelView &owner;
     juce::TextButton follow{"Auto Select"}, io{"I/O"}, sends{"S"}, returns{"R"}, create{"+"};
     const bool returnList;
@@ -1663,6 +1659,7 @@ DevicePanelView::DevicePanelView(DeviceChainStrip &s, const DevicePanelData &d, 
     title.getProperties().set("live.left", true);
     configureButton.setColour(juce::TextButton::buttonColourId, look::button);
     configureButton.getProperties().set("live.small", true);
+    setFocusContainerType(FocusContainerType::focusContainer);
     setWantsKeyboardFocus(true);
     if (!mixCard_) {
         // Take focus after handling the title press. A Shift click needs the old anchor.
@@ -2215,6 +2212,8 @@ void DevicePanelView::present(const DevicePanelData &d) {
     if (title.getButtonText() != caption) {
         title.setButtonText(caption);
     }
+    if (getTitle() != caption)
+        setTitle(caption);
     enabled.setEnabled(!loadFailed);
     enabled.setToggleState(d.enabledNow() && !loadFailed, juce::dontSendNotification);
     wrench.setEnabled(!loadFailed);
@@ -2638,6 +2637,11 @@ bool DevicePanelView::keyPressed(const juce::KeyPress &k) {
         return navigate ? navigate(k == juce::KeyPress::rightKey) : strip.focusNext(id, k == juce::KeyPress::rightKey);
     return false;
 }
+// Manual 40.4.1.5: the device is the group, its title and parameters are
+// children. Left and Right already move native focus between these groups.
+std::unique_ptr<juce::AccessibilityHandler> DevicePanelView::createAccessibilityHandler() {
+    return std::make_unique<juce::AccessibilityHandler>(*this, juce::AccessibilityRole::group);
+}
 void DevicePanelView::focusGained(FocusChangeType) {
     strip.chose(id);
     if (!mixCard_ && !strip.isSelected(id))
@@ -3009,6 +3013,34 @@ juce::PopupMenu DevicePanelView::commands() {
         }
         m.addSeparator();
         m.addItem(std::move(item));
+    }
+    if (data && !mixCard_ && data->uid.empty()) {
+        const auto rack = strip.root.rackMenu(id);
+        if (!rack.chains.empty()) m.addSeparator();
+        for (const auto &chain : rack.chains) {
+            const auto apply = [safe, epoch, expected = *data, chain](std::optional<int> color) {
+                if (!safe || safe->menuEpoch_ != epoch) return;
+                safe->endInteraction(Interaction::Menu);
+                if (!safe || !safe->validTarget() || !safe || !safe->strip.validExpected(expected) || !safe) return;
+                const auto current = safe->strip.root.rackMenu(expected.id);
+                const auto found = std::ranges::find(current.chains, chain.id, &rows::DeviceChain::id);
+                if (found == current.chains.end() || found->name != chain.name) return;
+                if (!color) {
+                    if (auto save = safe->strip.saveChainPreset) save(expected, *found);
+                } else if (current.colors && found->color == chain.color) {
+                    safe->strip.action("chain.setColor", {{"id", chain.id}, {"color", *color < 0 ? Payload(nullptr) : Payload(*color)}});
+                }
+            };
+            juce::PopupMenu menu;
+            if (strip.saveChainPreset)
+                menu.addItem(juce::String::fromUTF8("Save Preset\xe2\x80\xa6"), [apply] { apply({}); });
+            if (rack.colors) {
+                addPalette(menu, chain.color.value_or(-1), [apply](int index) { apply(index); });
+                menu.addItem("No Colour", chain.color.has_value(), false, [apply] { apply(-1); });
+            }
+            if (menu.getNumItems() > 0)
+                m.addSubMenu(chain.name.empty() ? juce::String("Chain") : juce::String::fromUTF8(chain.name.c_str()), menu);
+        }
     }
     if (strip.savePreset || strip.saveDefaultPreset) {
         const auto current = strip.root.current();
@@ -3636,6 +3668,16 @@ DevicePanelView *DeviceChainStrip::moveSource(const SourceDetails &details) cons
     if (!source || &source->strip.root != &root || source->nativeFunction() || source->draggedDevices_.empty())
         return nullptr;
     return source;
+}
+void DeviceChainStrip::saveSampleDrop(const SourceDetails &details, bool drumRack) {
+    auto *source = moveSource(details);
+    if (!source || !saveSampleDropDefault) return;
+    const auto selected = std::exchange(source->draggedDevices_, {});
+    if (selected.size() != 1) {
+        root.say("Drag one empty OneShot or Sampler.");
+        return;
+    }
+    saveSampleDropDefault(selected.front(), drumRack);
 }
 bool DeviceChainStrip::isMovingDevice(const SourceDetails &details) const {
     return moveSource(details) != nullptr;

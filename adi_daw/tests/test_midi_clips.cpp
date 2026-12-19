@@ -18,6 +18,10 @@
 #include "adi/textproj.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "session_schema_fixture.hpp"
+#include "groove_fixture.hpp"
+#include "adi/groove.hpp"
+#include "adi/groove_edit.hpp"
+#include "adi/store_rows.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -145,6 +149,267 @@ struct Fixture {
     }
     void refresh(){if(!session.refresh(*store))throw std::runtime_error(session.error());}
 };
+void grooveExtract() {
+    Fixture f;
+    f.clip();
+    const auto grid = textproj::kPPQ / 4;
+    auto source = *engine::readClipDetails(*f.store,1).clip;
+    source.contentOffsetTicks = grid;
+    auto hit = source.notes.front();
+    hit.startTicks = grid + grid/8;
+    source.notes.push_back(hit);
+    hit.startTicks = 3*grid;
+    source.notes.push_back(hit);
+    hit.startTicks = 2*grid;
+    hit.active = false;
+    source.notes.push_back(hit);
+    const auto extracted = clip_edit::extractGroove(source,2*grid);
+    check(extracted.length == 2*grid && extracted.notes.size()==1 && extracted.notes.front().start_ticks==grid/8 &&
+          extracted.notes.front().vel_on==93,"SC-240: only sounding hits inside the playing portion become a groove");
+    OpRequest create;
+    create.opType = "clip.create";
+    create.payload = {{"id",2},{"track",1},{"kind","midi"},{"pos",4*grid},{"length",2*grid}};
+    const std::array requests{create,clip_edit::grooveNotes(*f.store,2,20,extracted)};
+    check(OpJournal(*f.store).commit(requests).ok,"SC-240: drop the groove as a new editable MIDI clip");
+    source.kind = "audio";
+    source.loopEnabled = true;
+    source.loopLengthTicks = 2*grid;
+    source.loopStartTicks = 0;
+    const std::array<clip_edit::GrooveHit,3> hits{{{0,92},{grid,74},{2*grid,110}}};
+    const auto audioPattern = clip_edit::extractGroove(source,5*grid,hits);
+    check(audioPattern.length==2*grid && audioPattern.notes.size()==2 &&
+          audioPattern.notes[0].start_ticks==0 && audioPattern.notes[0].vel_on==74 &&
+          audioPattern.notes[1].start_ticks==grid && audioPattern.notes[1].vel_on==92,
+          "SC-240: rotate a loop to its audible start, omitting the transient beyond the loop");
+    const auto copy = engine::readClipDetails(*f.store,2);
+    check(copy.clip && copy.clip->notes.size()==1 && copy.clip->notes.front().velocity==93 &&
+          copy.clip->notes.front().startTicks==grid/8 && History(*f.store).undo().ok &&
+          !engine::readClipDetails(*f.store,2).clip,"SC-240: the new notes and clip undo together");
+}
+void grooveCommit() {
+    Fixture f;
+    f.clip(1,textproj::kPPQ/4);
+    auto& db = f.store->db();
+    test::applyGrooves(db);
+    const auto before = f.store->getEventStream(1,"notes");
+    OpRequest add;
+    add.opType = "groove.set";
+    add.payload = groove::edit(1,groove::swings().at(-5));
+    check(OpJournal(*f.store).commit(add).ok,"SC-240: add swing for Commit");
+    db.exec("INSERT INTO clip_grooves VALUES(1,1)");
+    const auto edit = clip_edit::prepareCommitGroove(*f.store,1,48000);
+    check(edit.ok && edit.requests.size()==2 && edit.requests.front().opType=="note.applyDiff" &&
+          clip_edit::commitPrepared(*f.store,edit).ok,"SC-240: Commit writes one note diff and clears Groove");
+    const auto after = f.store->getEventStream(1,"notes");
+    const auto notes = rows::readModel(*f.store).notes;
+    check(notes.size()==1 && notes.front().startTicks==groove::swings().at(-5).notes.back().start_ticks &&
+          notes.front().noteId==42 && notes.front().tuningCents==31.25 && notes.front().velOff==37 &&
+          after!=before && groove::read(db).assignments.empty(),"SC-240: preserve identity and articulation");
+    History history(*f.store);
+    check(history.undo().ok && f.store->getEventStream(1,"notes")==before && groove::read(db).forClip(1) &&
+          history.redo().ok && f.store->getEventStream(1,"notes")==after && groove::read(db).assignments.empty(),
+          "SC-240: one Undo and Redo restore the exact stream and assignment");
+}
+void grooveHistory() {
+    const auto& swings = groove::swings();
+    check(swings.size() == 10 && swings.at(-10).base == textproj::kPPQ/2 &&
+          swings.at(-1).base == textproj::kPPQ/4 &&
+          std::abs(static_cast<double>(swings.at(-1).notes.back().start_ticks) -
+                   .71 * static_cast<double>(swings.at(-1).length)) < 1.,
+          "SC-228: generated eighth and sixteenth pairs span 54 to 71 percent");
+    Fixture f;
+    f.clip();
+    auto& store = *f.store;
+    auto& db = store.db();
+    test::applyGrooves(db);
+    check(!store.essentialExtensionProblem(1035).empty() && store.essentialExtensionProblem(1036).empty(),
+          "SC-228: an older reader must not silently drop swing");
+    groove::Pattern pattern;
+    pattern.name = "Offbeat";
+    pattern.notes.push_back({pattern.base + pattern.base / 4, pattern.base / 2, 1, 36, 90, 64, 0, 0, 10000, 0, 0});
+    auto commit = [&](const char* name, Payload body) {
+        OpRequest request;
+        request.opType = name;
+        request.payload = std::move(body);
+        return OpJournal(store).commit(request).ok;
+    };
+    check(commit("groove.set", groove::edit(1,pattern)) && commit("clip.setGroove",{{"id",1},{"groove",1}}),
+          "SC-228: add and assign a project groove");
+    const auto pool = [&] { return groove::read(db); };
+    if (!pool().forClip(1)) return;
+    History history(store);
+    check(commit("groove.setAmount",{{"amount",130.}}) && pool().amount == 130 &&
+          !commit("groove.setAmount",{{"amount",131.}}) && history.undo().ok &&
+          db.execAndGet("SELECT count(*) FROM groove_global").getInt()==0 && history.redo().ok && pool().amount==130,
+          "SC-228: global range, Undo to the absent default, Redo");
+    const auto copy = clip_edit::prepareDuplicate(store,1,2,1,{0,2*textproj::kPPQ},48000);
+    check(copy.ok && clip_edit::commitPrepared(store,copy).ok && pool().assignments.size()==2 &&
+          pool().assignments.at(2)==1 && history.undo().ok && pool().assignments.size()==1,
+          "SC-228: a duplicate shares the groove and owns its assignment");
+    groove::Tick straight = pattern.length + pattern.base;
+    groove::Tick velocity = 60;
+    pattern.velocity = -100;
+    pattern.apply(1,1,straight,velocity,100);
+    check(straight == pattern.length + pattern.base + pattern.base / 4 && velocity == 38,
+          "SC-228: repeat the source cycle and reverse the velocity contour");
+    pattern.random = 20;
+    groove::Tick a = 0, b = 0, again = 0;
+    pattern.apply(1,1,a,velocity,100);
+    pattern.apply(1,2,b,velocity,100);
+    pattern.apply(1,1,again,velocity,100);
+    check(a != b && a == again, "SC-228: chord voices get independent offsets stable across rebuilds");
+    pattern.random = pattern.velocity = 0;
+    pattern.timing = 75;
+    check(commit("groove.set",groove::edit(1,pattern)) && pool().forClip(1) && pool().forClip(1)->timing==75 &&
+          history.undo().ok && pool().forClip(1)->timing==100, "SC-228: swapping keeps the assignment");
+    auto bad = groove::edit(1,pattern);
+    bad["pattern"]["data"] = Payload::binary(std::vector<std::uint8_t>{1,2});
+    check(!commit("groove.set",bad) && pool().forClip(1)->notes.size()==1,
+          "SC-228: reject a malformed stream without replacing the groove");
+    check(commit("groove.set",{{"id",1},{"pattern",Payload::object()}}) && pool().assignments.empty() &&
+          history.undo().ok && pool().forClip(1) && history.redo().ok && pool().patterns.empty(),
+          "SC-228: removing a groove clears its assignment and Undo restores both");
+}
+void groovePlayback() {
+    constexpr auto grid = textproj::kPPQ / 4;
+    Fixture f;
+    f.clip(1, grid + 24024);
+    const auto original = f.store->getEventStream(1, "notes");
+    auto& db = f.store->db();
+    test::applyGrooves(db);
+    NoteRecord beat{};
+    beat.start_ticks = grid + grid / 4;
+    beat.dur_ticks = grid / 2;
+    beat.note_id = 1;
+    beat.vel_on = 47;
+    beat.key = 36;
+    beat.probability = 10000;
+    const auto data = writeStream<NoteRecord>(FourCC::Notes, std::vector<NoteRecord>{beat});
+    SQLite::Statement insert(db, "INSERT INTO groove_pool(id,name,length_ticks,base_ticks,quantize,velocity,data)"
+                                 " VALUES(1,'Late',?,?,100,100,?)");
+    insert.bind(1, static_cast<std::int64_t>(2 * grid));
+    insert.bind(2, static_cast<std::int64_t>(grid));
+    insert.bind(3, data.data(), static_cast<int>(data.size()));
+    insert.exec();
+    db.exec("INSERT INTO clip_grooves VALUES(1,1)");
+    f.load();
+    const auto hear = [&](std::int64_t on, int velocity, const char* label) {
+        f.session.transport().locate(0);
+        auto& inst = *f.instrument;
+        inst.count = 0;
+        const auto start = f.clock;
+        while (f.clock < start + 10800) f.render();
+        check(inst.count == 3 && inst.heard[0].clock == start + on &&
+              inst.heard[0].e.value == static_cast<double>(velocity) / 127 &&
+              inst.heard[2].clock == start + on + 2000 && inst.heard[2].e.value == 37. / 127, label);
+    };
+    hear(7500, 47, "SC-228: quantize before swing, play groove velocity and preserve duration and release");
+    db.exec("INSERT INTO groove_global VALUES(1,50)");
+    f.refresh();
+    hear(6750, 70, "SC-228: Global Amount scales swing and velocity, leaving straight quantize intact");
+    db.exec("UPDATE groove_global SET amount=0");
+    f.refresh();
+    hear(6000, 93, "SC-228: global zero leaves only straight quantize");
+    db.exec("DELETE FROM clip_grooves");
+    f.refresh();
+    hear(6100, 93, "SC-228: None restores the original performance");
+    check(f.store->getEventStream(1, "notes") == original, "SC-228: audition never rewrites the MIDI clip");
+}
+// SC-242. A keyboard follows the tuning at the attack. Its release still
+// belongs to the mapped note when the next key change has already passed.
+void loadThreeDegrees(SQLite::Database& db) {
+    db.exec("UPDATE tracks SET monitor_mode=1 WHERE id=1;"
+            "INSERT INTO tuning_systems(id,name,source,period_cents,description) VALUES(4,'Three','scala',1200,'');"
+            "INSERT INTO tuning_degrees(tuning_id,degree,cents,name) VALUES(4,0,0,'C'),(4,1,350,'D'),(4,2,700,'G');"
+            "INSERT INTO key_map(id,pos_ticks,root,scale_id,scale_mask) VALUES(20,0,0,'three',4095),(21,24024,0,'major',2741);"
+            "INSERT INTO key_map_tunings VALUES(20,4);"
+            "INSERT INTO key_map_degrees VALUES(20,0),(20,1),(20,2)");
+}
+
+void liveTuning() {
+    Fixture f(48000, 64);
+    loadThreeDegrees(f.store->db());
+    f.load();
+    check(f.session.enqueueMidiInput(17, {0, EventType::NoteOn, 1, 61, 7, 0, .7}) &&
+          f.session.enqueueMidiInput(40, {0, EventType::NoteExpression, 1, static_cast<std::uint16_t>(ExpressionDim::Pitch), 7, 0, 1.25}) &&
+          f.session.enqueueMidiInput(102, {0, EventType::NoteOff, 1, 61, 7, 0, .4}) &&
+          f.session.enqueueMidiInput(120, {0, EventType::NoteOn, 1, 61, 8, 0, .5}), "queue tuned and untuned keys");
+    const auto before = allocations.load();
+    f.render();
+    f.render();
+    check(allocations.load() == before, "live tuning allocates nothing on the audio thread");
+    const auto& heard = f.instrument->heard;
+    check(f.instrument->count == 5 && heard[0].clock == 17 && heard[0].e.type == EventType::NoteOn &&
+          heard[0].e.dim == 64 && heard[1].clock == 17 && heard[1].e.type == EventType::NoteExpression &&
+          heard[1].e.dim == static_cast<std::uint16_t>(ExpressionDim::Pitch) && heard[1].e.value == -.5 &&
+          heard[1].e.noteId == heard[0].e.noteId, "SC-242 All Keys plays the second tuning degree at 350 cents");
+    check(f.instrument->count == 5 && heard[2].clock == 40 && heard[2].e.value == .75 &&
+          heard[2].e.noteId == heard[0].e.noteId, "live per-note bend adds to the held tuning");
+    check(f.instrument->count == 5 && heard[3].clock == 102 && heard[3].e.type == EventType::NoteOff &&
+          heard[3].e.dim == 64 && heard[3].e.noteId == heard[0].e.noteId &&
+          heard[4].clock == 120 && heard[4].e.dim == 61, "the old key releases in tune and the new attack follows 12-TET");
+}
+
+void controllerLayouts() {
+    const auto set = [](Store& store, int id, const char* layout) {
+        OpRequest op;
+        op.opType = "track.setControllerLayout";
+        op.payload = {{"id", id}, {"layout", layout}};
+        return OpJournal(store).commit(std::vector<OpRequest>{op}).ok;
+    };
+    const auto stage = [](Store& store) {
+        std::ifstream ddl(ADI_CONTROLLER_LAYOUT_SCHEMA);
+        if (!ddl) throw std::runtime_error("missing controller layout DDL");
+        store.db().exec(std::string{std::istreambuf_iterator<char>(ddl), std::istreambuf_iterator<char>()});
+    };
+    Fixture f;
+    auto& db = f.store->db();
+    loadThreeDegrees(db);
+    check(!set(*f.store, 1, "black") && !db.tableExists("track_controller_layouts"),
+          "SC-242 a released project does not acquire the staged table");
+    stage(*f.store);
+    db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'instrument','Other',2),(3,'audio','Mic',3)");
+    check(!set(*f.store, 3, "white") && !set(*f.store, 9, "white") && !set(*f.store, 1, "custom"),
+          "only fixed layouts on MIDI tracks");
+    check(set(*f.store, 1, "black") && set(*f.store, 2, "closest") && set(*f.store, 1, "all"),
+          "the choice belongs to each track");
+    const auto count = [&] { return db.execAndGet("SELECT count(*) FROM track_controller_layouts").getInt(); };
+    check(count() == 1 && History(*f.store).undo().ok && count() == 2 &&
+          db.execAndGet("SELECT layout FROM track_controller_layouts WHERE track_id=1").getString() == "black" &&
+          History(*f.store).redo().ok && count() == 1 &&
+          db.execAndGet("SELECT layout FROM track_controller_layouts WHERE track_id=2").getString() == "closest",
+          "All Keys omits the row and undo and redo leave the other track alone");
+
+    const auto audition = [&](const char* layout, std::uint16_t excluded, std::uint16_t lower,
+                               std::uint16_t middle, std::uint16_t upper) {
+        Fixture live(48000, 64);
+        loadThreeDegrees(live.store->db());
+        stage(*live.store);
+        check(set(*live.store, 1, layout), "save a fixed layout");
+        live.load();
+        const std::array keys{excluded, lower, middle, upper};
+        std::int64_t sample = 0;
+        for (const auto key : keys) {
+            const auto id = static_cast<std::uint64_t>(key) + 1;
+            check(live.session.enqueueMidiInput(sample, {0, EventType::NoteOn, 1, key, id, 0, .7}) &&
+                  live.session.enqueueMidiInput(sample + 2, {0, EventType::NoteOff, 1, key, id, 0, .3}), "queue keyboard pair");
+            sample += 4;
+        }
+        live.render();
+        const auto& notes = live.instrument->heard;
+        const bool closest = std::string_view(layout) == "closest";
+        const auto start = closest ? 2u : 0u;
+        check(live.instrument->count == start + 7 && notes[start].e.dim == 55 && notes[start + 1].e.dim == 55 &&
+              notes[start + 2].e.dim == 60 && notes[start + 3].e.dim == 60 &&
+              notes[start + 4].e.dim == 64 && notes[start + 5].e.value == -.5 &&
+              notes[start + 6].e.dim == 64 && live.instrument->balance() == 0 &&
+              (!closest || notes[0].e.dim == 60), layout);
+    };
+    audition("white", 61, 59, 60, 62);
+    audition("black", 60, 58, 61, 63);
+    audition("closest", 61, 55, 60, 63);
+}
+
 void armedMidiMeter() {
     Fixture f;
     f.store->db().exec("UPDATE tracks SET record_armed=1, monitor_mode=0 WHERE id=1");
@@ -2921,7 +3186,11 @@ void storedSessionMidiPitchBend() {
 
 int main(int argc,char** argv){
     std::setvbuf(stdout,nullptr,_IONBF,0);const std::string only=argc>1?argv[1]:"all";
+    try { if (only == "all" || only == "tuning") { liveTuning(); controllerLayouts(); } }
+    catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "program") clipPrograms(); }
+    catch (const std::exception& e) { check(false, e.what()); }
+    try { if (only == "all" || only == "groove") { groovePlayback(); grooveHistory(); grooveCommit(); grooveExtract(); } }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "meter") armedMidiMeter();
           if (only == "all" || only == "effect") monitoredNoteEffect(); }

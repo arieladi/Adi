@@ -20,6 +20,29 @@
 #include <cstring>
 #include <set>
 
+std::map<std::int64_t,adi::ClipWarpSettings> adi::readClipWarpSettings(
+    const SQLite::Database& db,std::optional<std::int64_t> clip) {
+    std::map<std::int64_t,ClipWarpSettings> result;
+    if (!db.tableExists("clip_warp_settings")) return result;
+    const std::string sql="SELECT clip_id,preserve,loop_mode,transient_envelope,tones_grain,texture_grain,"
+                          "fluctuation,formants,envelope,seed FROM clip_warp_settings";
+    SQLite::Statement st(db,clip ? sql+" WHERE clip_id=?" : sql);
+    if (clip) st.bind(1,*clip);
+    while (st.executeStep()) {
+        auto& value=result[st.getColumn(0).getInt64()];
+        if (!st.isColumnNull(1)) value.preserve=st.getColumn(1).getInt();
+        if (!st.isColumnNull(2)) value.loopMode=st.getColumn(2).getInt();
+        if (!st.isColumnNull(3)) value.transientEnvelope=st.getColumn(3).getInt();
+        if (!st.isColumnNull(4)) value.tonesGrain=st.getColumn(4).getDouble();
+        if (!st.isColumnNull(5)) value.textureGrain=st.getColumn(5).getDouble();
+        if (!st.isColumnNull(6)) value.fluctuation=st.getColumn(6).getDouble();
+        if (!st.isColumnNull(7)) value.formants=st.getColumn(7).getDouble();
+        if (!st.isColumnNull(8)) value.envelope=st.getColumn(8).getInt();
+        if (!st.isColumnNull(9)) value.seed=static_cast<std::uint64_t>(st.getColumn(9).getInt64());
+    }
+    return result;
+}
+
 namespace adi::rows {
 namespace {
 
@@ -64,6 +87,10 @@ bool query(Model& m, const SQLite::Database& db, const char* table, const char* 
 }
 
 }  // namespace
+
+bool clipRamAvailable(const Store& store) {
+    return store.db().tableExists("clip_ram");
+}
 
 bool midiMpeRoutingAvailable(const Store& store) {
     SQLite::Statement version(store.db(), "PRAGMA user_version");
@@ -149,6 +176,18 @@ static PitchExtractionRows readPitchExtractionRows(const SQLite::Database& db) {
     } catch (const std::exception&) {
         return {{}, true};
     }
+}
+
+std::map<std::int64_t, ControllerLayout> readControllerLayouts(const Store& store) {
+    std::map<std::int64_t, ControllerLayout> result;
+    if (!store.db().tableExists("track_controller_layouts")) return result;
+    SQLite::Statement layouts(store.db(), "SELECT track_id,layout FROM track_controller_layouts");
+    while (layouts.executeStep()) {
+        const auto layout = controllerLayout(layouts.getColumn(1).getString());
+        if (!layout) throw std::runtime_error("unknown MIDI controller layout");
+        result.emplace(layouts.getColumn(0).getInt64(), *layout);
+    }
+    return result;
 }
 
 static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pitchEdits,
@@ -307,6 +346,9 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                       ? TrackAudioOutputMode::SendsOnly : TrackAudioOutputMode::ExtOut;
                   track->second->outputRef = ref;
               });
+    for (const auto& [id, layout] : readControllerLayouts(store))
+        if (const auto track = trackById.find(id); track != trackById.end())
+            track->second->layout = layout;
     query(m,db,"track_recording_options",trackRecordingOptionsQuery(store),
         [&](const SQLite::Statement& statement) {
             const auto found=trackById.find(statement.getColumn(0).getInt64());if(found==trackById.end())return;
@@ -450,14 +492,18 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               });
     }
 
-    query(m, db, "audio_clips",
+    const auto warpSettings = readClipWarpSettings(db);
+    const std::string audioQuery =
           "SELECT clip_id, media_id, src_start_frames, src_len_frames, warp_enabled, "
           "       warp_mode, transpose_semis, formant_shift, reverse, channel_mode, length(warp_markers), "
           "       CASE WHEN typeof(warp_markers)='blob' AND length(warp_markers)<=67108864 THEN warp_markers END "
-          "FROM audio_clips",
+          + std::string(clipRamAvailable(store) ? ",EXISTS(SELECT 1 FROM clip_ram r WHERE r.clip_id=audio_clips.clip_id)" : ",0") + " FROM audio_clips";
+    query(m, db, "audio_clips", audioQuery.c_str(),
           [&](const SQLite::Statement& st) {
               AudioClip a;
+              a.ramMode = flag(st, 12);
               a.clipId = st.getColumn(0).getInt64();
+              if (auto it=warpSettings.find(a.clipId); it!=warpSettings.end()) a.warpSettings=it->second;
               a.mediaId = st.getColumn(1).getInt64();
               a.srcStartFrames = st.getColumn(2).getInt64();
               a.srcLenFrames = st.getColumn(3).getInt64();
@@ -581,14 +627,19 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               m.pluginRefs.push_back(std::move(r));
           });
 
-    const bool chainMix = db.tableExists("rack_chain_mix");
+    // Staged tables are optional: chain mix (1.43), chain colour (1.42), and
+    // drum rack pads/returns (1.44). A missing one reads as no row.
+    const bool hasChainMix = db.tableExists("rack_chain_mix");
+    const bool hasChainColor = db.tableExists("device_chain_colors");
     m.drumRackStorage = db.tableExists("rack_drum_chains");
     std::string chainSql =
         "SELECT c.id, parent_device_id, track_id, ord, name, muted, soloed, key_zone, vel_zone, chain_zone, ";
-    chainSql += chainMix ? "coalesce(m.volume_db,0), coalesce(m.pan,0)" : "0, 0";
+    chainSql += hasChainMix ? "coalesce(m.volume_db,0), coalesce(m.pan,0), " : "0, 0, ";
+    chainSql += hasChainColor ? "col.color" : "NULL";
     if (m.drumRackStorage) chainSql += ", d.chain_id, d.receive_note, d.play_note, d.choke_group, d.is_return";
     chainSql += " FROM device_chains c ";
-    if (chainMix) chainSql += "LEFT JOIN rack_chain_mix m ON m.chain_id=c.id ";
+    if (hasChainMix) chainSql += "LEFT JOIN rack_chain_mix m ON m.chain_id=c.id ";
+    if (hasChainColor) chainSql += "LEFT JOIN device_chain_colors col ON col.chain_id=c.id ";
     if (m.drumRackStorage) chainSql += "LEFT JOIN rack_drum_chains d ON d.chain_id=c.id ";
     chainSql += "ORDER BY track_id, parent_device_id, ord, c.id";
     query(m, db, "device_chains", chainSql.c_str(),
@@ -619,8 +670,9 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               c.zones.selector = readZone(9, "chain_zone");
               c.volumeDb = st.getColumn(10).getDouble();
               c.pan = st.getColumn(11).getDouble();
-              if (m.drumRackStorage && !st.getColumn(12).isNull())
-                  c.drum = rack::DrumMapping{optInt(st, 13), optInt(st, 14), optInt(st, 15), flag(st, 16)};
+              c.color = optInt(st, 12);
+              if (m.drumRackStorage && !st.getColumn(13).isNull())
+                  c.drum = rack::DrumMapping{optInt(st, 14), optInt(st, 15), optInt(st, 16), flag(st, 17)};
               m.deviceChains.push_back(std::move(c));
           });
 

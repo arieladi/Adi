@@ -29,6 +29,7 @@ class ArrangementView;
 struct LiveMidiTake;
 inline constexpr float kPlaybackProblemMarkSize = 9.f;
 void paintPlaybackProblemMark(juce::Graphics &, juce::Rectangle<float>);
+void addPalette(juce::PopupMenu &, std::int64_t current, std::function<void(int)> pick);
 // The Overview (Live 12 manual 6.1, ADR-0129): the whole arrangement in miniature,
 // an outline around the part on screen. Drag sideways to scroll, vertically to zoom;
 // a double-click zooms out to the whole arrangement.
@@ -849,6 +850,7 @@ class ArrangementCanvas final : public juce::Component,
     int fadeFromY_ = 0;
     // What a screen reader hears after a key moves the selection.
     void announce(const juce::String &);
+    juce::String spokenSelection() const;
     // Live's left and right arrows (online §41.4.1.3): by the grid, or to a clip's edge with
     // Ctrl (Option on the Mac); with Shift they select.
     bool arrow(bool forward, const juce::ModifierKeys &);
@@ -1202,6 +1204,7 @@ class ArrangementView final : public juce::Component {
     // manual 6.4): where paint draws each, and where a click finds it.
     enum class TopButton { Set, Previous, Next };
     juce::Rectangle<float> topButton(TopButton) const noexcept;
+    bool moveTabFocus(bool backwards, bool wrap);
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
@@ -1463,6 +1466,9 @@ class ArrangementView final : public juce::Component {
     juce::PopupMenu clipVolumeCurveMenu(const engine::Snapshot &, std::span<const std::int64_t> selected);
     std::optional<clip_edit::FadeChange> lastFade_;
     ValueSlider waveformZoom_;
+    PaintedButton setLocator_{"Set Locator"}, previousLocator_{"Previous Locator"}, nextLocator_{"Next Locator"};
+    PaintedButton loopRegion_{"Loop/Punch-Recording Region"};
+    bool deleteLocator_ = false;
     std::optional<LiveTake> liveTake_;
     bool hadLiveMidiTake_ = false;
     std::optional<std::pair<std::int64_t, AutomationTarget>> zoomLane_;

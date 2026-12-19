@@ -59,8 +59,7 @@ void validate(const WarpRenderPlan& plan,const WavReader& reader) {
        plan.sourceFrames>reader.frames()-plan.sourceStart || reader.channels()==0 || reader.channels()>64 ||
        reader.sampleRate()<8000 || reader.sampleRate()>768000 || plan.outputRate<44100 || plan.outputRate>768000 ||
        plan.anchors.size()<2 || plan.anchors.size()>1000000 || !std::isfinite(plan.transposeSemis) ||
-       plan.transposeSemis<-96 || plan.transposeSemis>96 || !std::isfinite(plan.formantScale) ||
-       plan.formantScale<=0 || plan.formantScale>8)
+       plan.transposeSemis<-96 || plan.transposeSemis>96 || !plan.validFormants())
         throw Failure{WarpError::InvalidPlan,"invalid warp source, rate, pitch or anchor count"};
     if(plan.anchors.front()!=WarpAnchor{0,0} || plan.anchors.back().sourceFrame!=plan.sourceFrames ||
        plan.anchors.back().outputFrame==0 || plan.anchors.back().outputFrame>maxFrames)
@@ -268,7 +267,7 @@ void renderR3(const WarpRenderPlan& plan,WavReader& reader,WavWriter& writer,std
     // Correct only the musical transpose: file-rate conversion is already
     // countered by pitchScale, so multiplying by rateScale here would move
     // the formants when the same file is played at a different session rate.
-    if(plan.mode==WarpMode::ComplexPro)stretcher.setFormantScale(plan.formantScale/std::exp2(plan.transposeSemis/12));
+    if(plan.mode==WarpMode::ComplexPro)stretcher.setFormantScale(plan.compensatedFormants()/std::exp2(plan.transposeSemis/12));
     stretcher.setExpectedInputDuration(static_cast<std::size_t>(plan.sourceFrames));
     stretcher.setMaxProcessSize(blockFrames);
     std::map<std::size_t,std::size_t> anchors;
@@ -423,7 +422,7 @@ std::vector<std::uint8_t> warpRecipe(const WarpRenderPlan& plan) {
     // Change the recipe version when the generated PCM can change.
     return nlohmann::json::to_cbor(nlohmann::json::array({
         "adi-warp-v1", plan.sourceStart, plan.sourceFrames, plan.outputRate, plan.mode,
-        plan.transposeSemis, plan.formantScale, plan.grainSeconds, plan.fluctuation,
+        plan.transposeSemis, plan.compensatedFormants(), plan.grainSeconds, plan.fluctuation,
         plan.transientEnvelope, plan.transientLoop, plan.seed, plan.transients, std::move(anchors)
     }));
 }

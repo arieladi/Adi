@@ -2,6 +2,7 @@
 #pragma once
 
 #include "adi/controller_data.hpp"
+#include "adi/clip_modulation.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <cstdint>
 #include <memory>
@@ -13,6 +14,36 @@
 namespace adi::engine { struct ClipNode; }
 namespace adi::ui {
 class ClipViewPanel;
+
+class AudioEnvelopeEditor final : public juce::Component {
+public:
+    explicit AudioEnvelopeEditor(ClipViewPanel&);
+    void sync();
+    bool choose(clip_mod::Lane);
+    bool toggleLink();
+    bool toggleLoop();
+    juce::Rectangle<int> plotArea() const noexcept;
+    void resized() override;
+    void paint(juce::Graphics&) override;
+    void mouseDown(const juce::MouseEvent&) override;
+    void mouseDrag(const juce::MouseEvent&) override;
+    void mouseUp(const juce::MouseEvent&) override;
+    bool keyPressed(const juce::KeyPress&) override;
+private:
+    ClipViewPanel& panel_;
+    clip_mod::Lane lane_=clip_mod::Gain;
+    clip_mod::Envelope data_;
+    juce::ComboBox chooser_;
+    juce::TextButton link_{"Linked"}, loop_{"Loop"}, clear_{"Clear Envelope"};
+    std::array<juce::Label,4> fields_;
+    std::optional<std::size_t> selected_;
+    std::int64_t clip_=0, extent_=1;
+    bool dragging_=false;
+    bool commit();
+    void changeRegion(std::size_t);
+    juce::Point<float> position(const AutomationPoint&) const noexcept;
+};
+
 
 // One MIDI clip controller envelope, read from the published clip snapshot.
 // A click or drag owns an uncommitted breakpoint until release.

@@ -308,7 +308,18 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
             // Read all move sources from the original snapshot, then clear
             // their spans before placing any destination, including overlapping moves.
             const auto none=Payload::array();
+            using automation::ClipMove;
+            std::vector<std::pair<EnvelopePlacement,ClipMove>> moves;
             if(batch.incomingKind==EffectKind::Moved) {
+                // Overlap joins flatten an edge against vacated space. A neighbour
+                // arriving there instead owns its side of the step and its curve.
+                // Use the resolver's common clock even for mixed clip clocks.
+                std::set<std::pair<PlacementLane,std::int64_t>> starts,ends;
+                if(resolved.incoming.size()>1)for(const auto& placed:resolved.incoming) {
+                    if(placed.span.begin==placed.span.end)continue;
+                    starts.emplace(placed.lane,placed.span.begin);
+                    ends.emplace(placed.lane,placed.span.end);
+                }
                 for(const auto& placed:resolved.incoming) {
                     const auto& source=images.at(placed.id);
                     const auto from=laneOf(source);
@@ -320,14 +331,29 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
                     const auto clock=nativeBase(source);
                     const clip_edit::TimePoint first{clock,sourceSpan.begin},last{clock,sourceSpan.end};
                     auto copied=edit::copyAutomationMaterial(store,time,from.track,first,last,options.referenceRate);
-                    edit::placeAutomationMaterial(store,rows,ids,time,from.track,first,last,none,options.referenceRate);
-                    batch.envelopes.push_back({placed.lane.track,{clock,destinationSpan.begin},
-                                               {clock,destinationSpan.end},std::move(copied)});
+                    const bool same=from==placed.lane;
+                    edit::placeAutomationMaterial(store,rows,ids,time,from.track,first,last,none,options.referenceRate,
+                                                  same?ClipMove::Vacate:ClipMove::None);
+                    auto edge=ClipMove::None;
+                    if(same) {
+                        edge=ClipMove::Place;
+                        if(destinationSpan.begin<sourceSpan.begin && destinationSpan.end>sourceSpan.begin &&
+                           !starts.contains({placed.lane,placed.span.end}))
+                            edge=ClipMove::OverlapLeft;
+                        if(destinationSpan.begin>sourceSpan.begin && destinationSpan.begin<sourceSpan.end &&
+                           !ends.contains({placed.lane,placed.span.begin}))
+                            edge=ClipMove::OverlapRight;
+                    }
+                    moves.emplace_back(EnvelopePlacement{placed.lane.track,{clock,destinationSpan.begin},
+                                       {clock,destinationSpan.end},std::move(copied)},edge);
                 }
             }
             for(const auto& envelope:batch.envelopes)
                 edit::placeAutomationMaterial(store,rows,ids,time,envelope.track,envelope.begin,
                                                envelope.end,envelope.envelopes,options.referenceRate);
+            for(const auto& [envelope,edge]:moves)
+                edit::placeAutomationMaterial(store,rows,ids,time,envelope.track,envelope.begin,
+                                               envelope.end,envelope.envelopes,options.referenceRate,edge);
         }
         const auto changes=rows.changes();std::string error;
         if(!changes.empty() && !edit::validateRows(context,{{"changes",changes}},error))throw std::runtime_error(error);

@@ -122,6 +122,8 @@ void liveSections(std::vector<Setting>& r) {
     static const std::vector<std::pair<const char*, const char*>> table = {
         // Display & Input
         {"lookfeel.language", "Display"},
+        {"window.gpuRenderer", "Display"},
+        {"window.allowMultipleInstances", "Display"},
         {"window.zoom", "Display"},
         {"lookfeel.focusOutline", "Display Options"},
         {"lookfeel.scrollBars", "Display Options"},
@@ -241,6 +243,10 @@ void catalogueSettings(std::vector<Setting>& r) {
     const std::string di = "Display & Input";
     const std::string tc = "Theme & Colors";
     // --- Display & Input (catalogue II §1) ----------------------------------------------------
+    r.push_back(make("window.gpuRenderer", Type::Bool, di, "Enable GPU Renderer",
+                     "Use the native accelerated renderer for the main window when available.", false));
+    r.push_back(make("window.allowMultipleInstances", Type::Bool, di, "Allow Multiple Instances",
+                     "Open a separate copy of ADI on the next launch.", false));
     r.push_back(make("lookfeel.focusOutline", Type::Bool, di, "Outline View in Focus",
                      "Outline the view that has keyboard focus, with the view indicator of ADR-0112.", true));
     r.push_back(choice("lookfeel.scrollBars", di, "Scroll bars", "Show scroll bars always, or only on hover.",
@@ -285,7 +291,7 @@ void catalogueSettings(std::vector<Setting>& r) {
     r.push_back(choice("lookfeel.paletteTone", tc, "Palette tone", "The theme's tone.",
                        {"neutral", "cool", "warm"}, "neutral"));
     r.push_back(ranged("lookfeel.contrast", Type::Int, tc, "Contrast",
-                       "Interface contrast, a slider rather than a high-contrast switch (Bitwig).",
+                       "Raise the contrast of text and controls. 0 keeps the original theme, 100 gives high contrast.",
                        0, 0, 100));
     r.push_back(ranged("lookfeel.gridIntensity", Type::Int, tc, "Grid Line Intensity",
                        "How strongly grid lines are drawn.", 50, 0, 100));
@@ -488,6 +494,21 @@ void catalogueSettings(std::vector<Setting>& r) {
         };
         r.push_back(std::move(marks));
     }
+    {
+        auto labels = make(kBrowserLabelsKey, Type::Record, "", "Browser labels",
+                           "Names and visibility of the Browser's sidebar labels.", Value::object());
+        labels.check = [](const Value &value, std::string &why) {
+            for (const auto &[key, label] : value.items()) {
+                if (!key.starts_with("label:") || !label.contains("name") || !label["name"].is_string() ||
+                    !label.contains("hidden") || !label["hidden"].is_boolean()) {
+                    why = "Each Browser label needs a name and a visibility setting.";
+                    return false;
+                }
+            }
+            return true;
+        };
+        r.push_back(std::move(labels));
+    }
     r.push_back(ranged(kBrowserSidebarWidthKey, Type::Int, "", "Browser sidebar width",
                        "The width of the Browser's left list, set by dragging the line beside it.",
                        kBrowserSidebarWidthDefault, kBrowserSidebarWidthMin, kBrowserSidebarWidthMax));
@@ -495,6 +516,14 @@ void catalogueSettings(std::vector<Setting>& r) {
                      "The columns the Browser's list shows beside Name, chosen from its header's menu.", ""));
     r.push_back(make(kBrowserShowExtensionsKey, Type::Bool, "", "Browser file extensions",
                      "Show file names in the Browser with their extension.", true));
+    // Options > Accessibility (manual 40.1.3). Like Browser Preview, these
+    // are application preferences with their own menu, outside the song.
+    r.push_back(make("accessibility.menuCommands", Type::Bool, "", "Speak Menu Commands",
+                     "Announce menu commands when invoked.", false));
+    r.push_back(make("accessibility.sliderLimits", Type::Bool, "", "Speak Minimum and Maximum Slider Values",
+                     "Read the limits when a slider receives focus.", false));
+    r.push_back(make("accessibility.seconds", Type::Bool, "", "Speak Time in Seconds",
+                     "Announce positions in seconds instead of bars and beats.", false));
     r.push_back(make(kBrowserPreviewEnabledKey, Type::Bool, "", "Browser Preview",
                      "Play an audio file when it is selected in the Browser.", kBrowserPreviewStartsEnabled));
     r.push_back(ranged(kStandalonePreviewLevelKey, Type::Real, "", "Preview level without a song",

@@ -28,7 +28,11 @@ struct BuiltinInfo {
     std::span<const BuiltinRange> oldRanges{};
     // Normalized automation and macro ranges belong to this declaration version.
     std::string_view parameterVersion="1";
+    // A Browser rack is a container, with no hosted instance or plug-in reference.
+    std::string_view rackKind{};
 };
+[[nodiscard]] std::span<const BuiltinInfo> browserCatalog() noexcept;
+[[nodiscard]] const BuiltinInfo* findBrowserDevice(std::string_view uid) noexcept;
 [[nodiscard]] std::span<const BuiltinInfo> builtinCatalog() noexcept;
 [[nodiscard]] const BuiltinInfo* findBuiltin(std::string_view uid) noexcept;
 /// Canonical compiled canvas, never the working directory or an installed
@@ -87,6 +91,14 @@ struct PreparedDeviceMove {
 std::span<const OpDescriptor> builtinReferenceOps();
 
 namespace detail {
+// Append the devices of a new track before it exists in the database. The
+// caller adds each device's preset and commits the whole insertion together.
+struct TrackDeviceSpec {
+    rows::PluginRef ref;
+    std::string name;
+    bool enabled;
+    std::string route{}, presetName{};
+};
 enum class DeviceRole { MidiEffect, Instrument, AudioEffect };
 struct ChainDevice {
     std::int64_t id, ord;

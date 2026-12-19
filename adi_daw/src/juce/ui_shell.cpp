@@ -3,6 +3,7 @@
 #include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
 #include "adi/drum_pad.hpp"
+#include "adi/mix_functions.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include "adi/engine/plan.hpp"
@@ -177,6 +178,14 @@ void AppCommands::saveRecentProjects() {
         paths.add(recentProjects_.getFile(i).getFullPathName());
     (void)recentProjectsFile_.replaceWithText(juce::JSON::toString(juce::var(std::move(paths))));
 }
+StartupSong startupSong(const settings::AppSettings &settings, const juce::File &lastProject) {
+    const auto mode = settings.get("files.openOnStart");
+    if (mode == "lastProject" && lastProject.existsAsFile())
+        return {media::pathFromUtf8(lastProject.getFullPathName().toStdString()), false};
+    if (mode == "template")
+        return {media::pathFromUtf8(settings.get("files.startTemplate").get<std::string>()), true};
+    return {};
+}
 void AppCommands::rememberProject(const juce::File &file) {
     if (recentProjects_.getFile(0) == file)
         return;
@@ -231,7 +240,9 @@ void AppCommands::reload() {
         const auto v = settings_.get(key);
         return v.is_string() ? v.get<std::string>() : std::string{};
     };
-    if (look::apply(themeFromSetting(word("lookfeel.theme")), densityFromSetting(word("lookfeel.density"))))
+    const auto contrast = settings_.get("lookfeel.contrast");
+    if (look::apply(themeFromSetting(word("lookfeel.theme")), densityFromSetting(word("lookfeel.density")),
+                    contrast.is_number_integer() ? contrast.get<int>() : 0))
         for (int i = 0; i < juce::Desktop::getInstance().getNumComponents(); ++i)
             if (auto *c = juce::Desktop::getInstance().getComponent(i))
                 c->repaint();
@@ -511,6 +522,13 @@ const StableEntry *stableEntry(int id) noexcept {
         {"edit.compare-switch", "Edit"},
         {"edit.compare-copy", "Edit"},
         {"transport.tap-tempo", "Transport"},
+        {"view.groove-pool", "View"},
+        {"edit.extract-groove", "Edit"},
+        {"file.save-default-set", "File"},
+        {"file.save-template", "File"},
+        {"options.speak-menu-commands", "Options"},
+        {"options.speak-slider-limits", "Options"},
+        {"options.speak-time-in-seconds", "Options"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -657,6 +675,27 @@ bool AppCommands::setAutomationArmed(bool on, std::string &why) {
         return false;
     automationArmed_ = on;
     return settings_.save(why);
+}
+namespace {
+const char *speechKey(int id) {
+    switch (id) {
+    case AppCommands::SpeakCommands: return "accessibility.menuCommands";
+    case AppCommands::SpeakLimits: return "accessibility.sliderLimits";
+    case AppCommands::SpeakSeconds: return "accessibility.seconds";
+    default: return nullptr;
+    }
+}
+} // namespace
+bool AppCommands::speaks(int id) const {
+    const auto *key = speechKey(id);
+    return key && flag(settings_, key, false);
+}
+bool AppCommands::toggleSpeech(int id, std::string &why) {
+    const auto *key = speechKey(id);
+    if (!key || !settings_.set(key, !speaks(id), {}, why) || !settings_.save(why))
+        return false;
+    manager.commandStatusChanged();
+    return true;
 }
 bool AppCommands::setWrapTabNavigation(bool on, std::string &why) {
     if (!settings_.set("lookfeel.wrapTabNavigation", on, {}, why) || !settings_.save(why))
@@ -813,7 +852,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Browser Back", "Browser Forward",
                                   "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
                                   "Performance Impact", "Freeze Track", "Bounce to New Track",
-                                  "Compare: Switch Device State", "Compare: Copy Device State", "Tap Tempo"};
+                                  "Compare: Switch Device State", "Compare: Copy Device State", "Tap Tempo",
+                                  "Groove Pool", "Extract Groove",
+                                  "Save Live Set As Default Set...", "Save Live Set As Template...",
+                                  "Speak Menu Commands", "Speak Minimum and Maximum Slider Values",
+                                  "Speak Time in Seconds"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -857,6 +900,14 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.setActive(track && active_->canRenderTrack(action, *track));
         break;
     }
+    case ToggleGroovePool:
+        info.addDefaultKeypress('6', cmd | alt);
+        info.setActive(active_ && active_->grooves.available);
+        info.setTicked(active_ && active_->grooves.isVisible());
+        break;
+    case ExtractGroove:
+        info.setActive(active_ && active_->grooves.available && active_->arrangement.geometry.selection.clip != 0);
+        break;
     case BounceToNewTrack:
         info.addDefaultKeypress('b', cmd);
         info.setActive(active_ && active_->renderSelection(true).has_value());
@@ -1439,6 +1490,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case DelayCompensation: // manual 18.7: the Options menu's switch, ticked from the setting (MX-04)
         info.setTicked(delayCompensation_);
         break;
+    case SpeakCommands:
+    case SpeakLimits:
+    case SpeakSeconds:
+        info.setTicked(speaks(id));
+        break;
     case ChaseMidiNotes: // SC-232: the Options menu's switch, ticked from `midi.chaseNotes`
         info.setTicked(chaseMidiNotes_);
         break;
@@ -1628,6 +1684,11 @@ bool AppCommands::perform(const InvocationInfo &info) {
             return true;
         if (id == ToggleInOut && active_->state().mixerView)
             id = ToggleMixerInOut;
+    }
+    if (speaks(SpeakCommands)) {
+        juce::ApplicationCommandInfo action(id);
+        getCommandInfo(id, action);
+        active_->announce(action.shortName);
     }
     active_->command(id);
     return true;
@@ -2051,6 +2112,11 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     browser.syncPreviewToggle();
     undoHistory.setLookAndFeel(&look::liveLook());
     auto& store = submitter_.store();
+    if (store.db().tableExists("groove_pool")) {
+        browser.enableGrooves();
+        grooves.enable();
+        addChildComponent(grooves);
+    }
     const auto opening = store.openingHistory();
     undoHistory.openingHead = opening ? opening->seq : OpJournal(store).headSeq();
     if (!opening && !store.readOnly())
@@ -2238,8 +2304,19 @@ bool AdiRootComponent::loadDeviceWithStatus(std::string factoryName, const std::
     say(std::move(message));
     return true;
 }
+AdiRootComponent::RackMenu AdiRootComponent::rackMenu(std::int64_t device) const {
+    RackMenu menu;
+    if (!trackRenderDocument_) return menu;
+    for (const auto &row : trackRenderDocument_->session().model().deviceChains)
+        if (row.parentDeviceId == device) menu.chains.push_back(row);
+    if (!menu.chains.empty()) {
+        auto &store = trackRenderDocument_->store();
+        menu.colors = !store.readOnly() && store.db().tableExists("device_chain_colors");
+    }
+    return menu;
+}
 bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
-    const auto *info = uid == kDrumRackUid ? &kDrumRackInfo : findBuiltin(uid);
+    const auto *info = uid == kDrumRackUid ? &kDrumRackInfo : findBrowserDevice(uid);
     const std::string name = info != nullptr ? std::string(info->name) : std::string("the device");
     if (!loadBuiltin)
         return fail("Devices load in the application.");
@@ -2420,6 +2497,7 @@ void AdiRootComponent::vblankFrame() noexcept {
     vblankFrame_ = false;
 }
 void AdiRootComponent::frame() noexcept {
+    browser.pollLibraryTransfer();
     browser.syncPreviewToggle();
     status.expireZoom();
     // Root owns exactly one reader for the presented frame; descendants borrow it.
@@ -2556,6 +2634,7 @@ void AdiRootComponent::frame() noexcept {
     {
         const auto shown = clipView.clip();
         clipView.frame(reader());
+        grooves.frame();
         if (shown != clipView.clip() || (lastDrain_ & DirtySet::Content) != 0)
             status.repaint();
     }
@@ -2853,7 +2932,12 @@ void AdiRootComponent::resized() {
     mixer.setVisible(!mixerArea_.isEmpty());
     mixer.setBounds(mixerArea_);
     browser.setVisible(!browserArea_.isEmpty());
-    browser.setBounds(browserArea_);
+    auto browserBounds = browserArea_;
+    const bool poolShown = grooves.open && !browserBounds.isEmpty();
+    grooves.setVisible(poolShown);
+    if (poolShown)
+        grooves.setBounds(browserBounds.removeFromBottom(std::min(186,browserBounds.getHeight()/2)));
+    browser.setBounds(browserBounds);
     const int browserEdge = browserLeft ? browserArea_.getRight() : browserArea_.getX();
     browserResizer.setBounds(browserEdge - gap / 2, top, gap, body);
     browserResizer.setVisible(!browserArea_.isEmpty());
@@ -3045,9 +3129,10 @@ void AdiRootComponent::mouseUp(const juce::MouseEvent &e) {
 void AdiRootComponent::mouseDoubleClick(const juce::MouseEvent &e) {
     if (!infoArea_.contains(e.getPosition()) || e.mods.isPopupMenu())
         return;
-    infoResetDue_.reset(); // a double-click only opens the Analysis tab
-    if (state_.mixView || setMixView(true, state_.mixViewDetached))
-        chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Analysis));
+    infoResetDue_.reset();
+    const juce::Component::SafePointer<AdiRootComponent> owner(this);
+    if ((!pluginHost || !pluginHost->openAnalysers()) && owner)
+        owner->say("The Analysers window could not be opened.");
 }
 void AdiRootComponent::resetInfoAnalyser() {
     infoSpectrum.freeze(false);
@@ -3104,6 +3189,8 @@ bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
             commands_.key(key, *this);
         return true;
     }
+    if (plainTab && arrangement.moveTabFocus(mods.isShiftDown(), commands_.wrapTabNavigation()))
+        return true;
     // With Wrap Tab Navigation off, Tab stops at the area's last control (Shift+Tab at its
     // first) instead of going round to the other end.
     if (plainTab && !commands_.wrapTabNavigation())
@@ -3171,7 +3258,19 @@ void AdiRootComponent::releaseComputerMidiKeys() {
             sendComputerMidi(event);
     });
 }
+void AdiRootComponent::announce(const juce::String &words) {
+    lastAnnouncement = words;
+    if (words.isNotEmpty())
+        juce::AccessibilityHandler::postAnnouncement(words, juce::AccessibilityHandler::AnnouncementPriority::medium);
+}
+void AdiRootComponent::announceLimits(juce::Slider &slider) {
+    if (isParentOf(&slider) && commands_.speaks(AppCommands::SpeakLimits))
+        announce("Minimum " + slider.getTextFromValue(slider.getMinimum()) + ", maximum " +
+                 slider.getTextFromValue(slider.getMaximum()));
+}
 void AdiRootComponent::globalFocusChanged(juce::Component *focused) {
+    if (auto *slider = dynamic_cast<juce::Slider *>(focused))
+        announceLimits(*slider);
     // Esc brings the keyboard to the selected track's title (the titles' own keyboard-only frame).
     if (arrangement.headers.keyboardFocus_ && arrangement.headers.hasKeyboardFocus(false))
         keyboardFocusMark_ = true;
@@ -3656,6 +3755,12 @@ bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip
     } catch (const std::exception &e) {
         return fail(e.what());
     }
+}
+bool AdiRootComponent::commitNoteDiff(notes::PreparedDiff prepared) {
+    if (!prepared.ok) return fail(prepared.error);
+    if (prepared.requests.empty()) return true;
+    prepared.requests.front().selBefore = session_.advisory();
+    return edited(submitter_.commitPrepared(std::move(prepared), notes::commitDiff));
 }
 bool AdiRootComponent::commitEdit(clip_edit::PreparedEdit prepared, std::optional<OpRequest> appended) {
     if (!prepared.ok)
@@ -4885,7 +4990,7 @@ std::pair<std::string, bool> AdiRootComponent::historyCommandInfo(bool redo) con
     if (recordingHoldsHistory())
         return {verb, false};
     // A held knob edit is the step Undo takes back: its own label once committed, the verb meanwhile.
-    if (editsHeld && editsHeld())
+    if (clipView.hasToolPreview() || (editsHeld && editsHeld()))
         return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb, true};
     const auto step = redo ? submitter_.nextRedo() : submitter_.nextUndo();
     if (!canUndo(redo))
@@ -4925,7 +5030,7 @@ bool AdiRootComponent::insertTrack(bool midi, std::optional<std::int64_t> after)
     // Its own colour in the same step (ADR-0211 d2): the others keep theirs.
     colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     edit.ops.front().selBefore = session_.advisory();
-    const auto result = submitter_.submit(std::move(edit.ops));
+    const auto result = submitNewTrack ? submitNewTrack(std::move(edit.ops)) : submitter_.submit(std::move(edit.ops));
     if (!result)
         return fail(result.error);
     arrangement.followPaused = true;
@@ -7766,6 +7871,8 @@ bool AdiRootComponent::focusView(int id) {
         else if (clipView.midi())
             focusIfShowing(clipView.envelopesShown() ? static_cast<juce::Component &>(clipView.envelopes)
                                                      : static_cast<juce::Component &>(clipView.notes));
+        else if (clipView.envelopesShown())
+            focusIfShowing(clipView.audioEnvelopes);
         else
             focusIfShowing(clipView.sample);
         return true;
@@ -7847,9 +7954,21 @@ bool AdiRootComponent::command(int id) {
     if ((mixViewPanel.stack.hasToolbarFocus() || mixViewPanel.hasAnalyzerControlFocus() ||
          mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         return false;
+    // Publish the same note edit the editor shows before playback or a file operation reads it.
+    const bool starting = id == AppCommands::PlaySelection ||
+                          ((id == AppCommands::PlayStop || id == AppCommands::ContinuePlay) && !mailbox_.desiredPlaying());
+    const bool saving = id == AppCommands::TakeSnapshot || id == AppCommands::SaveAs ||
+                        id == AppCommands::SaveCopy || id == AppCommands::CollectAllAndSave || id == AppCommands::CollectAndExport;
+    if ((starting || saving) && !clipView.finishTool())
+        return false;
     if (id == AppCommands::Undo || id == AppCommands::Redo) {
         if (recordingHoldsHistory())
             return fail(kRecordingHistoryMessage);
+        if (clipView.hasToolPreview()) {
+            if (id == AppCommands::Redo) return false;
+            clipView.cancelTool();
+            return true;
+        }
         mixViewPanel.stack.cancelInteractions();
         devices.cancelFunctionInteractions();
     }
@@ -7941,6 +8060,7 @@ bool AdiRootComponent::command(int id) {
         return applicationCommand && applicationCommand(id);
     if ((id >= AppCommands::NewProject && id <= AppCommands::Settings) || id == AppCommands::Quit ||
         (id >= AppCommands::SaveCopy && id <= AppCommands::CollectAndExport) || id == AppCommands::About ||
+        id == AppCommands::SaveDefaultSet || id == AppCommands::SaveTemplate ||
         id == AppCommands::AudioEngine || id == AppCommands::ManageProjectFiles || id == AppCommands::OpenBackup)
         return applicationCommand && applicationCommand(id);
     if ((id >= AppCommands::TimeZoomIn && id <= AppCommands::GoStart) ||
@@ -8154,6 +8274,16 @@ bool AdiRootComponent::command(int id) {
         }
         break;
     }
+    case AppCommands::ExtractGroove:
+        return grooves.extract(arrangement.geometry.selection.clip);
+    case AppCommands::ToggleGroovePool:
+        if (!grooves.available) return false;
+        if (browserArea_.isEmpty()) {
+            if (!toggle(Panel::Browser)) return false;
+            grooves.open = true;
+        } else grooves.open = !grooves.open;
+        resized();
+        break;
     case AppCommands::ToggleBrowser:
     case AppCommands::ToggleMixer:
         if (!toggle(id == AppCommands::ToggleBrowser ? Panel::Browser : Panel::Mixer))
@@ -8166,7 +8296,7 @@ bool AdiRootComponent::command(int id) {
             return fail(error_);
         }
         break;
-    case AppCommands::ShowChannelEq:
+    case AppCommands::ShowChannelEq: {
         // ADR-0204 d1's one window is the Mix View's STACK (ADR-0209 d11): opened there, wherever
         // it opens, on the selected track's row.
         if (!state_.mixView) {
@@ -8176,9 +8306,25 @@ bool AdiRootComponent::command(int id) {
         }
         if (!chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack)))
             return false;
+        // SC-359: reveal the channel's own EQ. A channel without one still opens on
+        // its row, without adding a processor or changing the song.
+        const auto track = arrangement.geometry.selection.track;
+        std::int64_t eqDevice = 0;
+        if (const auto feed = devices.publication ? devices.publication() : nullptr)
+            for (const auto &entry : *feed) {
+                if (entry.track != track || entry.plugin)
+                    continue;
+                if (const auto *function = mix::functionForUid(entry.uid); function && function->kind == mix::Function::Eq) {
+                    eqDevice = entry.id;
+                    if (devices.folded(eqDevice))
+                        devices.fold(eqDevice);
+                    break;
+                }
+            }
         mixViewPanel.frame(reader());
-        mixViewPanel.stack.focus(arrangement.geometry.selection.track);
+        mixViewPanel.stack.focus(track, eqDevice);
         break;
+    }
     case AppCommands::ToggleReferenceTrack:
         if (referenceTrack(SnapshotReader(view_.current())) == 0)
             return fail(kNoReferenceTrack);
@@ -8335,6 +8481,13 @@ bool AdiRootComponent::command(int id) {
             applyChaseMidiNotes(commands_.chaseMidiNotes());
         if (!saved)
             return fail(why.empty() ? "Chase MIDI Notes could not be saved." : why);
+        break;
+    }
+    case AppCommands::SpeakCommands:
+    case AppCommands::SpeakLimits:
+    case AppCommands::SpeakSeconds: {
+        std::string why;
+        if (!commands_.toggleSpeech(id, why)) return fail(why);
         break;
     }
     case AppCommands::WrapTabNavigation: {
@@ -8623,7 +8776,7 @@ struct MenuEntries {
     std::vector<int> items;
 };
 // Live 12's View menu submenus, in a menu's items: Arrangement Track Controls and Mixer Controls.
-constexpr int kTrackControlsMenu = -1, kMixerControlsMenu = -2, kOpenRecentMenu = -3;
+constexpr int kTrackControlsMenu = -1, kMixerControlsMenu = -2, kOpenRecentMenu = -3, kAccessibilityMenu = -4;
 constexpr int kFirstRecentProject = 0x4000;
 constexpr int kClearRecentProjects = kFirstRecentProject + kRecentProjectLimit;
 constexpr int kRemoveUnavailableProjects = kClearRecentProjects + 1;
@@ -8632,10 +8785,10 @@ const std::vector<MenuEntries> &menuBar() {
     static const std::vector<MenuEntries> bar{
 #if JUCE_MAC
         {"File", {C::NewProject, C::OpenProject, C::OpenBackup, kOpenRecentMenu, 0, C::TakeSnapshot, C::SaveAs, C::SaveCopy, C::CollectAllAndSave,
-                  C::CollectAndExport, C::ManageProjectFiles, 0, C::ExportAudio, C::ExportMidiClip}},
+                  C::CollectAndExport, C::ManageProjectFiles, C::SaveDefaultSet, C::SaveTemplate, 0, C::ExportAudio, C::ExportMidiClip}},
 #else
         {"File", {C::NewProject, C::OpenProject, C::OpenBackup, kOpenRecentMenu, 0, C::TakeSnapshot, C::SaveAs, C::SaveCopy, C::CollectAllAndSave,
-                  C::CollectAndExport, C::ManageProjectFiles, 0, C::ExportAudio, C::ExportMidiClip, 0, C::Quit}},
+                  C::CollectAndExport, C::ManageProjectFiles, C::SaveDefaultSet, C::SaveTemplate, 0, C::ExportAudio, C::ExportMidiClip, 0, C::Quit}},
 #endif
         // Live's Cut, Copy, Paste and Duplicate, then Delete (§18.2, 41.5); the four act on devices.
         // Loop Selection and Select Loop (manual 6.6, §42.8) after Select All; their place in Live 12's
@@ -8659,7 +8812,7 @@ const std::vector<MenuEntries> &menuBar() {
         // The show and hide toggles in §42.1's order, ADI's Channel EQ after the Mixer. Automation Mode
         // (manual 25.2) after them; its place in Live 12's menu is to be read on Live (PROVISIONAL).
         {"View",
-         {C::FullScreen, 0, C::ToggleBrowser, C::ToggleOverview, kTrackControlsMenu, kMixerControlsMenu,
+         {C::FullScreen, 0, C::ToggleBrowser, C::ToggleGroovePool, C::ToggleOverview, kTrackControlsMenu, kMixerControlsMenu,
           C::ToggleMixerView, C::ShowChannelEq, C::ToggleMixView, C::DetachMixView, C::ToggleReferenceTrack,
           C::PlayReference, C::ToggleClipView, C::ExpandClipView, C::ToggleDeviceView, C::SwitchDetailView, C::TogglePluginWindows,
           C::ToggleInfoView, C::UndoHistory, 0, C::AutomationMode, 0, C::ZoomIn, C::ZoomOut, 0,
@@ -8678,15 +8831,14 @@ const std::vector<MenuEntries> &menuBar() {
         {"Options",
          {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
-          C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace}},
+          C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, kAccessibilityMenu}},
 #else
         {"Options",
          {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
-          C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, C::Settings}},
+          C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, kAccessibilityMenu, 0, C::Settings}},
 #endif
-        // The views ADI has, in Live's order (§41.4.1): Session View, the Groove Pool and the
-        // Learn View come with those views; the Mixer with its keyboard.
+        // Focus commands follow the views in manual §41.4.1.
         {"Navigate",
          {C::FocusControlBar, C::FocusArrangement, C::FocusClipView, C::FocusDeviceView, C::FocusBrowser, C::FocusClipPanels, 0,
           C::NextNeighbor, C::PreviousNeighbor, 0, C::TabMovesFocus,
@@ -8719,6 +8871,13 @@ class ShellMenu final : public juce::MenuBarModel {
                 for (const int id : m.items) {
                     if (id == 0)
                         menu.addSeparator();
+                    else if (id == kAccessibilityMenu) {
+                        juce::PopupMenu speech;
+                        for (const int choice : {AppCommands::SpeakCommands, AppCommands::SpeakLimits,
+                                                 AppCommands::SpeakSeconds})
+                            speech.addCommandItem(&commands.manager, choice);
+                        menu.addSubMenu("Accessibility", std::move(speech));
+                    }
                     else if (id == kTrackControlsMenu)
                         menu.addSubMenu("Arrangement Track Controls", root.trackControlsMenu());
                     else if (id == kMixerControlsMenu)
@@ -8821,6 +8980,13 @@ bool isTestLaunch(const juce::String &commandLine) {
         if (t == "--smoke-output" || t == "--control-test")
             return true;
     return false;
+}
+int windowRenderer(const juce::StringArray &engines, bool accelerated) {
+    if (accelerated)
+        for (const auto *name : {"Direct2D", "CoreGraphics Renderer"})
+            if (const int index = engines.indexOf(name); index >= 0)
+                return index;
+    return engines.indexOf("Software Renderer");
 }
 juce::File defaultProjectsFolder(const settings::AppSettings &settings, const juce::File &documents) {
     if (documents != juce::File{})

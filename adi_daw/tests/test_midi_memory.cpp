@@ -148,8 +148,9 @@ void liveHistoryPublication() {
     constexpr MidiInputFilter filter{port, 4};
     const auto first = std::make_shared<InputHistory>(1, 11, 48000, filter);
     const auto second = std::make_shared<InputHistory>(2, 12, 48000, MidiInputFilter{});
-    const std::array histories{first, second};
-    const auto render = [&](std::int64_t sample, std::span<const std::shared_ptr<InputHistory>> selected) {
+    using InputRoute = LiveMidiInput::HistoryRoute;
+    const std::array histories{InputRoute{first}, InputRoute{second}};
+    const auto render = [&](std::int64_t sample, std::span<const InputRoute> selected) {
         AudioIo io;
         io.frames = 64;
         io.streamTimeSamples = sample;
@@ -170,7 +171,7 @@ void liveHistoryPublication() {
           "a silent callback publishes both histories' new end in one revision");
 
     const auto newlyArmed = std::make_shared<InputHistory>(3, 13, 48000, filter);
-    const std::array changed{first, newlyArmed};
+    const std::array changed{InputRoute{first}, InputRoute{newlyArmed}};
     const auto beforeArm = input.historyRevision();
     render(128, changed);
     check(newlyArmed->memory.listening() && newlyArmed->inputEpoch == first->inputEpoch &&

@@ -39,8 +39,15 @@ struct PluginParameterTouch {
 };
 enum class DeviceCompare { Switch, Copy };
 struct DevicePanelData {
-    bool bankB = false;
+    struct RackChainActivity {
+        std::int64_t id = 0;
+        std::string name;
+        std::shared_ptr<const engine::RackActivity> activity;
+        bool operator==(const RackChainActivity&) const = default;
+    };
     bool rack = false;
+    std::vector<RackChainActivity> chains;
+    bool bankB = false;
     // A rack's devices belong to its chains, never to the enclosing track's serial list.
     struct RackChain {
         std::int64_t id = 0;

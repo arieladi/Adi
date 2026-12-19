@@ -15,6 +15,7 @@ struct RememberedMidiEvent {
     std::int64_t sample=0;
     std::uint64_t serial=0;
     Event event;
+    float tuningCents=0; // attack pitch relative to the stored key
 };
 struct MidiMemorySnapshot {
     std::int64_t inputId=0,trackId=0,endSample=0;
@@ -43,7 +44,7 @@ public:
     [[nodiscard]] bool listening() const noexcept { return listening_.load(std::memory_order_relaxed); }
     // Absolute driver clock, not event.frame or consumer drain time. Original
     // nonnegative block-relative frame is retained unchanged.
-    bool push(const Event&,std::int64_t sample) noexcept;
+    bool push(const Event&,std::int64_t sample,float tuningCents=0) noexcept;
     // After all events through an exclusive block end, including empty blocks,
     // publish the clock so owner-side Capture can later close held notes.
     bool advance(std::int64_t endSample) noexcept;

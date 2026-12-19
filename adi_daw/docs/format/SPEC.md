@@ -734,6 +734,64 @@ Readers stride by rec_size, retaining future record tails and stream trailer
 bytes in the original BLOB; a producer that needs to rewrite unknown fields
 must refuse rather than discard them.
 
+**Clip Warp controls (SC-211, reserved 1.30).** `clip_warp_settings` has
+at most one row per `audio_clips.clip_id`. An absent row or a NULL field
+uses the default. Beats defaults to Preserve Transients, Back-and-Forth
+and Envelope 100. Tones uses 30 ms grains. Texture starts at 65 ms, 25%
+fluctuation and seed zero. Complex Pro defaults to Formants 100% and
+Envelope 128. Envelope is retained for interchange without a rendering
+counterpart in R3. Switching modes leaves all saved values intact. The
+essential project marker `org.adidaw.clip-warp/settings` requires a reader
+at 1030 or later which understands the settings table.
+
+**Clip RAM mode (SC-219, reserved 1.34).** An optional `clip_ram` row keyed
+to `audio_clips.clip_id` requests resident playback. No row means streaming.
+Delete, Undo, duplicate and split carry that row with the source. The migration
+seeds the table from existing audio clips whose `clip_launch.ram_mode` is on.
+Assigning an Arrangement clip to a slot copies its choice to the launch flag.
+For a slotted clip, the Session launch flag controls playback. Changing it
+also adds or removes the audio clip's RAM row in the same undo step, so a
+copy back to Arrangement keeps that choice. No sample data is stored here.
+
+**Project grooves (MI-05, reserved 1.36).** Each `groove_pool` row has
+a positive ID, name, pattern length and Base in ticks. Its `data` holds
+ANOT v1 notes in ascending onset order in the half-open pattern interval.
+Quantize, Timing and Random range from 0 to 100 percent. Velocity ranges
+from −100 to 100 percent. A row of `clip_grooves` assigns one pool ID to
+a clip. Deleting either end removes the assignment. No row means None.
+The optional singleton `groove_global` holds a percentage from 0 to 130
+with an absent default of 100. It scales Timing, Random and Velocity
+after straight Quantize. See `pending/grooves-1.36.sql`.
+
+The Browser generates swing pairs from the Quantize odd division. The
+percentage names the position of the second onset within the pair. Adding
+one to a project stores the resulting notes, so playback is independent
+of the Browser. Random offsets are repeatable for a given clip and voice.
+Warp audition projects interior markers onto the same timing pattern,
+adding missing Base divisions between sparse anchors. Only Commit stores
+the moved map. Both source endpoints and the original sample stay fixed.
+
+**Relative audio clip envelopes (SC-217, AU-06, reserved 1.35).**
+`clip_modulation` stores one row per audio clip and lane, with an integer
+identity and a cascading foreign key to `audio_clips`. Its `data` is an AAUT
+v1 stream (§6.3.3) in clip-local musical ticks, sorted by time. Each point
+has a distinct ID and an outgoing hold (0) or linear (1) curve. Tension,
+flags and reserved bits are zero. An absent lane adds no modulation.
+
+| Lane | Domain | Minimum | Maximum | Playback after automation |
+|---|---|---:|---:|---|
+| `gain` | `ratio` | 0 | 1 | Multiply the current linear gain |
+| `transpose` | `semitones` | −48 | 48 | Add to clip pitch and clamp the sum to ±48 st |
+| `sample_offset` | `sixteenths` | −8 | 8 | In Beats mode, positive reads ahead and negative reads behind |
+
+Linked envelopes follow the clip's start and loop on the Warp beat map.
+An unlinked envelope advances from `start_ticks` and holds at `end_ticks`
+unless `loop_enabled` repeats the span from `loop_start_ticks` for
+`loop_len_ticks`. Changing Warp or mode leaves the streams intact. With
+Warp off the editor hides them and the player bypasses them. The separate
+physical-frame gain curve in schema 1.24 keeps its own clock. The project marker
+`org.adidaw.clip-modulation/envelopes` requires a reader at 1035 or later.
+
 ### 6.5 Session scenes, slots and clip launch settings (reserved schema 1.25)
 
 Through schema 1.24, clips are placed on the Arrangement timeline. ADR-0101 and

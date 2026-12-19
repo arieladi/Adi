@@ -752,14 +752,71 @@ supported commands and explicit refusals.
 | `audioClip.setSourceWindow` | e | S | sym | P0 |
 | `audioClip.setWarpEnabled` | e | S | sym | P1 |
 | `audioClip.setWarpMode` | e | S | sym | P1 |
+| `audioClip.setEnvelope` | e | G | sym | P1 |
+| `groove.set` | e | G | sym | P2 |
+| `clip.setGroove` | e | G | sym | P2 |
+| `groove.setAmount` | e | G | sym | P2 |
 | `audioClip.insertWarpMarker` | e | S | pair `removeWarpMarker` | P1 |
 | `audioClip.moveWarpMarker` | e | S | sym, coalescable | P1 |
 | `audioClip.removeWarpMarker` | e | S | cap | P1 |
 | `audioClip.setWarpMarkers` | e | S | cap | P1 |
 | `audioClip.setTranspose` | e | S | sym | P1 |
+| `audioClip.setRam` | e | G | sym | P1 |
+| `audioClip.setWarpSettings` | e | G | sym | P1 |
 | `audioClip.setFormant` | e | S | sym | P2 |
 | `audioClip.setReverse` | e | S | sym | P1 |
 | `audioClip.setChannelMode` | e | S | sym | P2 |
+
+**Warp controls (SC-211, staged for 1.30).** `audioClip.setWarpSettings {id,settings}` patches
+the named numeric fields in `clip_warp_settings`. Null restores a measured
+default and an empty object removes the row. Undo restores the prior values
+or removes a first edit. The controls survive switching modes and Warp off.
+
+- Beats uses `preserve` (0 for transients, 1 for a bar, otherwise the note
+  denominator), `loop_mode` (0 off, 1 forward, 2 back-and-forth) and
+  `transient_envelope` (percent). The grid follows the clip's Warp markers.
+- `tones_grain` and `texture_grain` are milliseconds. Tones selects the R3
+  window at 50 ms. Texture takes `fluctuation` in percent and a stable `seed`.
+- Complex Pro applies `formants` in percent when transposed. The stored
+  `envelope` value defaults to 128. R3 has no equivalent control, so Clip
+  View leaves that field out (ADR-0188 d2).
+
+**RAM mode (SC-219).** `audioClip.setRam {id,ram}` adds or removes the
+Arrangement audio clip's `clip_ram` row. The pending 1.34 migration defaults to disk playback
+and carries forward the RAM setting of existing Session clips. Assigning a
+clip to a slot copies its RAM choice into the launch settings. For a slotted
+clip, `session.setLaunchSettings` updates both rows in one undo step.
+Real-time playback prepares resident pages off the audio thread. If their
+total would exceed the resident audio budget, the player reports the affected
+clip and streams it. Offline rendering keeps its existing paged reader.
+
+**Grooves (MI-05, staged for 1.36).** `groove.set` takes a positive pool
+`id` and a `pattern` object containing the complete `groove_pool` row.
+An empty object removes the groove. Its inverse carries the previous row
+and the list of assignments in `_clips`. Changing a pattern in place keeps
+every assignment. `clip.setGroove` takes a clip `id` and a pool ID in
+`groove`, or zero to select None. `groove.setAmount` takes the global
+percentage `amount` or an empty request to restore the absent default.
+These operations leave the clip's source notes and Warp markers intact.
+
+Commit Groove groups one `note.applyDiff` on MIDI or a captured
+`arranger.splice` on Warp markers with `clip.setGroove` set to None.
+An unchanged performance needs only the assignment cleared. Undo restores
+both the performance and the assignment. Extract Groove reads only the
+playing portion of the source, beginning at its content offset. Dragging
+a groove to empty time on a MIDI track makes one editable clip and its
+note stream together. Re-extracting those notes creates a pool entry
+that can replace another through Hot-Swap.
+
+**Clip modulation (SC-217, staged for 1.35).** `audioClip.setEnvelope`
+takes the audio clip `id`, the `lane` (`gain`, `transpose` or `sample_offset`)
+and an `envelope` object. Its `linked` and `loop` switches are booleans.
+`start`, `end`, `loopStart` and `length` are local ticks. Each entry of
+`points` is `[tick, value, curve, pointId]` in playback order, with curve 0
+for hold or 1 for linear. The empty object clears the lane. Undo restores
+the previous envelope and its row identity, or removes the first edit.
+The editor submits a whole drag on release. Only authored points enter
+history. See SPEC §6.4 for units and clocks.
 
 **Warp material edits (N17).** The captured clip/range/Time producers also
 accept attached Warp audio. They preserve AWRP/source windows and capture
@@ -1778,6 +1835,7 @@ UI/host producer wiring is introduced.
 | `chain.delete` | e | G | cap | P1 |
 | `chain.reorder` | e | G | sym | P1 |
 | `chain.rename` | e | N | sym | P1 |
+| `chain.setColor` | e | N | sym | P1 |
 | `chain.setZones` | e | S | sym | P2 |
 | `chain.setMute` | e | S | sym | P1 |
 | `chain.setSolo` | e | S | sym | P1 |
@@ -1791,6 +1849,20 @@ UI/host producer wiring is introduced.
 | `macro.map` | e | S | pair `macro.unmap` | P1 |
 | `macro.unmap` | e | S | cap | P1 |
 | `macro.setRange` | e | S | sym | P1 |
+
+SC-308 adds `chain.setColor` for a rack's child chain. Its `id` names the
+chain. `color` is a palette index from 0 through 69, or null to clear it.
+The inverse restores the previous swatch or absence. The optional row in
+`device_chain_colors` requires the staged 1.42 step. A song without the
+table still loads the chain and its sound.
+
+A named chain preset in the User Library belongs to its rack type. Recall
+appends a chain to a selected rack of that type or inserts a rack to hold
+it. One transaction creates the chain and its nested devices with fresh
+IDs. The optional `chain.create` fields `muted`, `soloed`, `color`, `keyZone`,
+`velZone` and `chainZone` also travel in the inverse of `chain.delete`.
+A zone is an array of four bytes in the order in DEV-02. A missing zone
+has full range.
 
 SC-304 and DEV-04 add the optional `drum` object to `chain.create`.
 The owner must be a Drum Rack with [1.44 storage](format/pending/rack-drums-1.44.md).

@@ -346,6 +346,12 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     setWantsKeyboardFocus(true);
     setMouseClickGrabsKeyboardFocus(false);
     addChildComponent(monitor_);
+    if (!panel.vertical()) {
+        for (auto *button : {&inputType_, &inputChannel_, &outputType_, &outputChannel_}) {
+            addChildComponent(button);
+            button->onClick = [this, button] { openRoutingAt(button->getBounds().getCentre()); };
+        }
+    }
     if (panel.vertical()) {
         configureRackFold(rackFold_);
         addChildComponent(rackFold_);
@@ -559,8 +565,11 @@ void ArmButton::paintButton(juce::Graphics &g, bool over, bool down) {
     g.fillEllipse(getLocalBounds().toFloat().withSizeKeepingCentre(8, 8));
 }
 void MixerStrip::bind(std::int64_t id) {
-    if (track_ != id && monitor_.hasKeyboardFocus(false))
-        monitor_.giveAwayKeyboardFocus();
+    if (track_ != id)
+        for (juce::Component *control : std::initializer_list<juce::Component *>{
+                 &monitor_, &inputType_, &inputChannel_, &outputType_, &outputChannel_})
+            if (control->hasKeyboardFocus(false))
+                control->giveAwayKeyboardFocus();
     track_ = id;
     position_ = number_ = 0;
     levels_ = {};
@@ -626,6 +635,11 @@ void MixerStrip::frame(bool changed) noexcept {
                 repaint();
             }
         }
+    }
+    if (const auto layout = t ? t->controllerLayout : std::nullopt; layout != controllerLayout_) {
+        controllerLayout_ = layout;
+        layoutMonitor();
+        repaint();
     }
     // The track's arm and monitoring as the session's rows hold them (MX-09): lit when they change.
     if (const auto record = panel_.root.recordState(track_); record != record_) {
@@ -905,6 +919,14 @@ void MixerStrip::resized() {
         c.setVisible(shown && row < rows);
         c.setBounds(r);
     };
+    const bool routing = showsInOut() && (midi_ || kind_ == "audio");
+    const auto chooser = [&](PaintedButton &button, int row) {
+        place(button, row, {5, 3 + 17 * row, 70, 13}, routing);
+    };
+    chooser(inputType_, 0);
+    chooser(inputChannel_, 1);
+    chooser(outputType_, 3);
+    chooser(outputChannel_, 4);
     if (kind_ == "master") {
         // Live's Main row: no activator, Solo or Arm; its volume where a track has its activator.
         for (juce::Component *c : std::initializer_list<juce::Component *>{&active, &solo, &arm, &prePost})
@@ -1174,6 +1196,10 @@ void MixerStrip::paintMidiMeter(juce::Graphics &g, juce::Rectangle<int> area) co
         g.fillEllipse(x, static_cast<float>(area.getY()) + static_cast<float>(i) * pitch, d, d);
     }
 }
+namespace {
+constexpr std::array layoutLabels{"All Keys", "Black Keys Only", "White Keys Only", "Closest in Pitch to Keyboard"};
+static_assert(layoutLabels.size() == kControllerLayouts.size());
+} // namespace
 void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
     // The track's input and monitoring go above its output.
     const int rows = std::max(1, (getHeight() - 1) / 17);
@@ -1205,9 +1231,11 @@ void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
     chooser(0, midi_ ? midiInputLabel(RoutingChooser::MidiFrom) : audioInputSourceLabel(), true);
     chooser(1, midi_ ? midiInputLabel(RoutingChooser::MidiChannel) : juce::String(inputChannelLabel),
             midi_ || audioChannelEnabled);
-    chooser(3, outputLabel(), true);
+    if (controllerLayout_)
+        chooser(2, layoutLabels[static_cast<std::size_t>(*controllerLayout_)], true);
+    chooser(controllerLayout_ ? 4 : 3, outputLabel(), true);
     const auto [name, enabled] = outputChannel();
-    chooser(4, name, enabled);
+    chooser(controllerLayout_ ? 5 : 4, name, enabled);
 }
 const char *MixerStrip::audioInputLabel() const {
     if (!panel_.root.externalAudioInputs)
@@ -1326,9 +1354,30 @@ juce::Rectangle<int> MixerStrip::monitorBounds() const noexcept {
         return {};
     if (panel_.vertical())
         return io_ > 0 ? monitorBox(4, kMixerTop + 59, 3) : juce::Rectangle<int>{};
-    if (!showsInOut() || (getHeight() - 1) / 17 <= 2)
+    const int row = controllerLayout_ ? 3 : 2;
+    if (!showsInOut() || (getHeight() - 1) / 17 <= row)
         return {};
-    return monitorBox(5, 37, 6);
+    return monitorBox(5, 3 + 17 * row, 6);
+}
+bool MixerStrip::openRoutingAt(juce::Point<int> point) {
+    if (onAudioInput(point)) {
+        showAudioInputMenu(trackAudioInput().has_value() && onAudioInputChannel(point));
+        return true;
+    }
+    if (const auto chooser = routingChooserAt(point)) {
+        showRoutingMenu(*chooser);
+        return true;
+    }
+    return false;
+}
+void MixerStrip::appendArrangementStops(std::vector<juce::Component *> &stops) {
+    stops.insert(stops.end(), {&inputType_, &inputChannel_, &monitor_, &outputType_, &outputChannel_,
+                               &active, &solo, &arm});
+    if (kind_ == "audio") {
+        stops.insert(stops.end(), {&volume, &pan});
+        for (const auto &send : sends_)
+            stops.push_back(send.get());
+    }
 }
 void MixerStrip::layoutMonitor() {
     const auto bounds = monitorBounds();
@@ -1384,7 +1433,7 @@ std::optional<MixerStrip::RoutingChooser> MixerStrip::routingChooserAt(juce::Poi
             return RoutingChooser::MainOut;
         return std::nullopt;
     }
-    if (!externalOutputRef().empty() && on(103, kind_ == "group" || kind_ == "return" ? 1 : 4))
+    if (!externalOutputRef().empty() && on(103, kind_ == "group" || kind_ == "return" ? 1 : (controllerLayout_ ? 5 : 4)))
         return RoutingChooser::AudioChannel;
     if (kind_ == "group" || kind_ == "return")
         return on(87, 0) ? std::optional{RoutingChooser::AudioTo} : std::nullopt;
@@ -1393,8 +1442,10 @@ std::optional<MixerStrip::RoutingChooser> MixerStrip::routingChooserAt(juce::Poi
             return RoutingChooser::MidiFrom;
         if (on(31, 1))
             return RoutingChooser::MidiChannel;
+        if (controllerLayout_ && on(45, 2))
+            return RoutingChooser::MidiLayout;
     }
-    if (on(87, 3))
+    if (on(87, controllerLayout_ ? 4 : 3))
         return audio_ ? RoutingChooser::AudioTo : RoutingChooser::MidiTo;
     return std::nullopt;
 }
@@ -1416,6 +1467,7 @@ juce::String MixerStrip::infoTitleAt(const juce::Component *target, juce::Point<
         switch (*chooser) {
         case RoutingChooser::MidiFrom: return "Input Type";
         case RoutingChooser::MidiChannel: return "Input Channel";
+        case RoutingChooser::MidiLayout: return "MIDI Controller Layout";
         case RoutingChooser::AudioChannel:
         case RoutingChooser::MainOut:
         case RoutingChooser::CueOut: return "Output Channel";
@@ -1427,8 +1479,9 @@ juce::String MixerStrip::infoTitleAt(const juce::Component *target, juce::Point<
     if (onAudioInput(at)) return "Input Type";
     if (panel_.vertical() && io_ > 0 && kind_ != "master" &&
         juce::Rectangle<int>(4, kMixerTop + 103, getWidth() - 10, 13).contains(at)) return "Output Channel";
-    if (!panel_.vertical() && showsInOut() && (midi_ || kind_ == "audio") && (getHeight() - 1) / 17 > 4 &&
-        juce::Rectangle<int>(5, 71, 70, 13).contains(at)) return "Output Channel";
+    const int channelRow = controllerLayout_ ? 5 : 4;
+    if (!panel_.vertical() && showsInOut() && (midi_ || kind_ == "audio") && (getHeight() - 1) / 17 > channelRow &&
+        juce::Rectangle<int>(5, 3 + channelRow * 17, 70, 13).contains(at)) return "Output Channel";
     return {};
 }
 
@@ -1585,6 +1638,20 @@ void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
     case RoutingChooser::MidiChannel:
         menu = midiInputMenu(chooser);
         configure(menu, true);
+        break;
+    case RoutingChooser::MidiLayout:
+        for (std::size_t i = 0; i < layoutLabels.size(); ++i) {
+            const auto value = static_cast<ControllerLayout>(i);
+            menu.addItem(layoutLabels[i], true, controllerLayout_ == value, [safe, id = track_, value, i] {
+                if (!safe || safe->track_ != id) return;
+                auto &owner = safe->panel_.root;
+                const auto current = owner.current();
+                const auto *track = current ? current->findTrack(id) : nullptr;
+                if (track && track->controllerLayout && track->controllerLayout != value)
+                    owner.submitEdit("track.setControllerLayout", {{"id", id}, {"layout", std::string(kControllerLayouts[i])}},
+                                     "MIDI Controller Layout");
+            });
+        }
         break;
     case RoutingChooser::MidiTo:
         menu = midiOutputMenu();
@@ -1808,7 +1875,10 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     chooser(15, midi_ ? midiInputLabel(RoutingChooser::MidiFrom) : audioInputSourceLabel(), true);
     chooser(31, midi_ ? midiInputLabel(RoutingChooser::MidiChannel) : juce::String(inputChannelLabel),
             midi_ || audioChannelEnabled);
-    label(46, "Monitor");
+    if (controllerLayout_)
+        chooser(45, layoutLabels[static_cast<std::size_t>(*controllerLayout_)], true);
+    else
+        label(46, "Monitor");
     label(74, audio_ ? "Audio To" : "MIDI To");
     chooser(87, outputLabel(), true);
     const auto [name, enabled] = outputChannel();
@@ -2100,16 +2170,8 @@ void MixerStrip::mouseDown(const juce::MouseEvent &e) {
             followSendAutomation(returns_[i]);
         return;
     }
-    if (e.eventComponent == this) {
-        if (onAudioInput(e.getPosition())) {
-            showAudioInputMenu(trackAudioInput().has_value() && onAudioInputChannel(e.getPosition()));
-            return;
-        }
-        if (const auto chooser = routingChooserAt(e.getPosition())) {
-            showRoutingMenu(*chooser);
-            return;
-        }
-    }
+    if (e.eventComponent == this && openRoutingAt(e.getPosition()))
+        return;
     // A click on a Mixer View strip's title bar selects its track, as a click on its header does
     // (Live 12 manual 18.1): Ctrl/Cmd+click picks it apart or lets it go, Shift+click reaches across
     // the tracks between. So Ctrl+G after picking strips groups them (walk-B B10).

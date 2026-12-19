@@ -317,14 +317,18 @@ LiveLook &liveLook() {
 namespace {
 ThemeId currentTheme = ThemeId::Dark;
 DensityId currentDensity = DensityId::Compact;
+int currentContrast = 0;
 } // namespace
 ThemeId themeId() noexcept { return currentTheme; }
 DensityId densityId() noexcept { return currentDensity; }
-bool apply(ThemeId theme, DensityId density) {
-    const bool changed = theme != currentTheme || density != currentDensity;
+int contrast() noexcept { return currentContrast; }
+bool apply(ThemeId theme, DensityId density, int percent) {
+    const auto amount = juce::jlimit(0, 100, percent);
+    const bool changed = theme != currentTheme || density != currentDensity || amount != currentContrast;
+    currentContrast = amount;
     currentTheme = theme;
     currentDensity = density;
-    const auto &t = themeFor(theme);
+    const auto t = contrastedTheme(theme, amount);
 #define ADI_LOOK_SET_COLOUR(name) name = juce::Colour(t.name);
     ADI_THEME_ROLES(ADI_LOOK_SET_COLOUR)
 #undef ADI_LOOK_SET_COLOUR

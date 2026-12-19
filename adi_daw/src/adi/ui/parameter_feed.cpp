@@ -212,6 +212,10 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
             if (row.isRack) {
                 data.rack = true;
                 data.instrument = row.rackKind == "instrument" || row.rackKind == "drum";
+                for (const auto &child : model.deviceChains) {
+                    if (child.parentDeviceId == row.id)
+                        data.chains.push_back({child.id, child.name, session.rackActivity(row.id, child.id)});
+                }
                 destination.push_back(std::move(data));
                 continue;
             }

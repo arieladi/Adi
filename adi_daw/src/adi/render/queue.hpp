@@ -22,7 +22,7 @@ enum class JobState { Pending, Running, Completed, Failed, Cancelled };
 // Single-delivery policies. Replace binds the requested ordinary file at
 // preflight; an absent endpoint uses atomic no-clobber publication instead.
 enum class Collision { Fail, Increment, Replace };
-enum class PcmContainer { Wav, Aiff };
+enum class PcmContainer { Wav, Aiff, Flac, Mp3 };
 [[nodiscard]] const char* pcmSuffix(PcmContainer);
 
 // ADR-0071/0205: application job state, never project operations. This first
