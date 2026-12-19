@@ -359,6 +359,8 @@ class DevicePanelView final : public juce::Component,
     std::uint64_t activatorClick_ = 0;
     void updateTitleTooltip();
     bool refreshPlaybackProblem();
+    struct RackView;
+    std::unique_ptr<RackView> rack_;
     struct ColorCabControls;
     std::unique_ptr<ColorCabControls> colorCab_;
     void makeColorCabControls();

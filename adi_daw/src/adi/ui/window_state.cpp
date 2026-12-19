@@ -225,6 +225,9 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
         if (j.contains("folded"))
             for (const auto &id : j.at("folded"))
                 state.foldedDevices.insert(id.get<std::int64_t>());
+        if (j.contains("rackAutoSelect"))
+            for (const auto &id : j.at("rackAutoSelect"))
+                state.rackAutoSelect.insert(id.get<std::int64_t>());
         if (j.contains("foldedGroups"))
             for (const auto &id : j.at("foldedGroups"))
                 state.foldedGroups.insert(id.get<std::int64_t>());
@@ -361,6 +364,7 @@ bool ViewStateStore::save(const std::string &window, const WindowState &state, s
                                    {"collapsed", p.collapsed}});
         if (state.mixStackBaseHeight) j["mixview.stack.baseHeight"] = *state.mixStackBaseHeight;
         j["folded"] = state.foldedDevices;
+        j["rackAutoSelect"] = state.rackAutoSelect;
         j["foldedGroups"] = state.foldedGroups;
         j["foldedTracks"] = state.foldedTracks;
         j["laneHeights"] = nlohmann::json::array();

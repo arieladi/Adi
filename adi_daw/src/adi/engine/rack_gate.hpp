@@ -19,13 +19,14 @@ struct RackGateSettings {
     rack::FadeLaw law = rack::FadeLaw::Gain;
     int selector = 0;
     bool enabled = true;
+    bool audible = true;
 };
 
 // DEV-02. A gate belongs to its chain across graph generations. Route releases
 // by the admitted note identity even when the zones have changed since attack.
 class RackGate final : public Node {
 public:
-    RackGate() { enableNoteOutput(true); }
+    explicit RackGate(RackActivity& activity) : activity_(activity) { enableNoteOutput(true); }
 
     // prepare() also runs when rebuilding a playing graph. The driver still
     // owns its admitted notes then, including releases due in later blocks.
@@ -48,6 +49,7 @@ public:
         }
         copy_.process(audio);
         if (!io.noteOutput) return;
+        bool attack = false;
         for (auto event : io.events) {
             if (!isNoteStream(event.type)) continue;
             if (event.type == EventType::NoteOn) {
@@ -59,8 +61,10 @@ public:
                 event.value *= weights->key * weights->velocity;
                 if (event.value <= 0.0) continue;
                 event.paramId = io.noteOutput->owner;
-                if (io.noteOutput->events.push(event))
+                if (io.noteOutput->events.push(event)) {
                     admitted_[count_++] = {event.noteId, event.dim, event.channel};
+                    attack = true;
+                }
             } else if (event.type == EventType::NoteOff || event.type == EventType::NoteExpression) {
                 std::size_t i = 0;
                 for (; i < count_; ++i) {
@@ -80,9 +84,13 @@ public:
                 (void)io.noteOutput->events.push(event);
             }
         }
+        // Note admission also covers a silent attack before an instrument starts.
+        if (settings_.audible && settings_.kind == rack::RackKind::Instrument && (attack || count_ != 0))
+            activity_.signal();
     }
 
 private:
+    RackActivity& activity_;
     struct Voice {
         std::uint64_t id;
         std::uint16_t key;

@@ -593,6 +593,10 @@ void rackAdmission(Precision width) {
         return std::all_of(f.instruments.begin() + 1, f.instruments.end(),
                            [](auto* instrument) { return instrument && instrument->count == 0; });
     };
+    const auto heard = f.session.rackActivity(10, 11);
+    const auto excluded = f.session.rackActivity(10, 13);
+    check(heard && heard->read() > 0 && excluded && excluded->read() == 0 && !f.session.rackActivity(10, 99),
+          "SC-305: only a branch that admitted the note reports instrument activity");
     check(first && first->events(EventType::NoteOn) == 1 && othersSilent(),
           "SC-305: only the chain including key 60, velocity 100 and selector 0 receives this note");
     f.store->db().exec("UPDATE device_chains SET key_zone=x'3d7f3d7f' WHERE id=11");

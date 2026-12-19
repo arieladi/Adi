@@ -675,6 +675,9 @@ public:
     /// `ord`, every device in it by `ord`, skipping what was not resolved.
     /// The directly placed plug-in leaves, for flat callers.
     [[nodiscard]] std::vector<device::DeviceNode*> chainFor(std::int64_t trackId);
+
+    /// Owner thread. A view may retain the counter after this graph retires.
+    [[nodiscard]] std::shared_ptr<const RackActivity> rackActivity(std::int64_t rack, std::int64_t chain) const;
     /// Every node of a track's chain as the graph is given it: the buss half,
     /// the devices with the input gain after the instrument, the strip, the
     /// channel half (ADR-0122, ADR-0163, ADR-0174).

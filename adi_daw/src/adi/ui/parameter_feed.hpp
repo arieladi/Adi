@@ -37,6 +37,14 @@ struct PluginParameterTouch {
     bool operator==(const PluginParameterTouch &) const = default;
 };
 struct DevicePanelData {
+    struct RackChain {
+        std::int64_t id = 0;
+        std::string name;
+        std::shared_ptr<const engine::RackActivity> activity;
+        bool operator==(const RackChain&) const = default;
+    };
+    bool rack = false;
+    std::vector<RackChain> chains;
     std::int64_t id = 0, track = 0;
     // The track's device chain holding it (`device_chains.id`): where a paste in front of it goes.
     std::int64_t chain = 0;

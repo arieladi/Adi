@@ -892,6 +892,8 @@ struct Observed {
     std::int64_t skipped=0, swaps=0;
     bool sameInstance=false;
     int calls = 0;
+    bool directActivity = false;
+    bool lateActivity = false;
     std::vector<std::string> problems;
 };
 
@@ -950,6 +952,8 @@ Observed render(const std::filesystem::path& path,Topology shape,Precision width
     if (const auto* delay = dynamic_cast<const Delay*>(session.instanceFor(40)))
         result.calls = delay->calls;
     result.problems = session.problems();
+    if (const auto direct = session.rackActivity(20, 21)) result.directActivity = direct->read() > 0;
+    if (const auto late = session.rackActivity(20, 22)) result.lateActivity = late->read() > 0;
     result.skipped=session.stats().skipped;
     result.swaps=session.graph().stats().swaps;
     result.sameInstance=before!=nullptr && before==session.instanceFor(40);
@@ -1023,6 +1027,8 @@ void testRackBoundaries() {
     }
     const auto zones = hear("zones", "UPDATE device_chains SET key_zone=x'003c003c', vel_zone=x'050a050a';"
                                      "UPDATE device_chains SET chain_zone=x'017f017f' WHERE id=22");
+    check(zones.directActivity && !zones.lateActivity,
+          "SC-305: the window can observe a short transient, excluding the silent audio branch");
     check(exact(zones, impulseSample + delaySamples, .25, -.125) && !named(zones, "full range"),
           "SC-305: audio chains outside the selector zone receive no signal, key and velocity are ignored");
     const auto selected = hear("selected",

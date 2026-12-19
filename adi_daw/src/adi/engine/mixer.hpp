@@ -177,6 +177,15 @@ private:
 };
 static_assert(std::atomic<float>::is_always_lock_free);
 
+// SC-305. A short note or transient can start and end between window frames.
+// Each view keeps its own cursor, so observing one never clears another.
+struct RackActivity {
+    std::atomic<std::uint64_t> sequence{0};
+    void signal() noexcept { sequence.fetch_add(1, std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t read() const noexcept { return sequence.load(std::memory_order_relaxed); }
+};
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+
 struct StripControlImage {
     StripConfig config;
     bool audible = true;
@@ -185,7 +194,8 @@ struct StripControlImage {
 class StripNode final : public Node {
 public:
     StripNode() = default;
-    explicit StripNode(EventFlow flow) noexcept : eventFlow_(flow) {}
+    explicit StripNode(EventFlow flow, RackActivity* activity = nullptr) noexcept
+        : eventFlow_(flow), activity_(activity) {}
     [[nodiscard]] EventFlow eventFlow() const noexcept override { return eventFlow_; }
 
     /// Message thread: the model's values. `audible` is the gate automation
@@ -291,6 +301,7 @@ private:
     void writeMeter(const NodeIo& io, const T* const* audio) noexcept;
 
     EventFlow eventFlow_ = EventFlow::Through;
+    RackActivity* activity_ = nullptr;
     StripMeter meter_;
     // Audio thread only. Accumulate segments of one callback; offset zero
     // starts the next. Publication after each segment describes its prefix.

@@ -307,8 +307,9 @@ struct Session::InputMonitors {
 
 struct Session::RackNodes {
     struct Branch {
-        RackGate gate;
-        StripNode strip{EventFlow::Stop};
+        std::shared_ptr<RackActivity> activity = std::make_shared<RackActivity>();
+        RackGate gate{*activity};
+        StripNode strip{EventFlow::Stop, activity.get()};
     };
     // Instrument chains receive the note stream, without a hybrid track's clip audio.
     struct NotesOnly final : Node {
@@ -766,6 +767,18 @@ std::optional<RackPlacement> Session::rackPlacement(const Node& stage, const Dev
     return result;
 }
 
+std::shared_ptr<const RackActivity> Session::rackActivity(std::int64_t rack, std::int64_t chain) const {
+    const auto found = racks_.find(rack);
+    if (found == racks_.end() || !deviceLayout_ || !deviceLayout_->device(rack) ||
+        deviceLayout_->unsupportedRack(rack)) return {};
+    const auto& branches = found->second->branches;
+    const auto branch = branches.find(chain);
+    if (branch == branches.end()) return {};
+    for (const auto* current : deviceLayout_->rackChains(rack))
+        if (current->id == chain) return branch->second.activity;
+    return {};
+}
+
 std::vector<RackControl> Session::rackControls(const rows::Model& model) {
     std::vector<RackControl> controls;
     std::optional<DeviceLayout> candidate;
@@ -801,6 +814,7 @@ std::vector<RackControl> Session::rackControls(const rows::Model& model) {
             } else if (!zone || (selector < zone->low ? zone->low < zone->lowFade : zone->highFade < zone->high)) {
                 image.audible = false;
             }
+            settings.audible = image.audible;
             controls.push_back({&branch.strip, image, &branch.gate, settings});
         }
         controls.push_back({&rack.dry, StripControlImage{{}, !row.enabled || chains.empty()}});

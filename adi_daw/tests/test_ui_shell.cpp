@@ -6296,6 +6296,88 @@ void bypassedDeviceAppearance(AppCommands &commands, const std::filesystem::path
           "SC-90: reactivating restores the appearance of the whole device");
     view.setLookAndFeel(nullptr);
 }
+void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "rack-auto.adi", true, {}, error);
+    check(document != nullptr, "SC-305: a project for rack Auto Select");
+    if (!document) return;
+    auto &db = document->store().db();
+    db.exec("INSERT INTO device_chains(id,track_id) VALUES(77,2);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(78,77,'Layers',1,'instrument');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(79,78,0,'Low'),(80,78,1,'High');");
+    document->view().refresh(document->store());
+    check(document->synchronise(), "SC-305: open the instrument rack");
+    ParameterFeed feed;
+    feed.publish(document->session(), document->view().generation());
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "rack-auto");
+    root.setSize(1200, 720);
+    root.frame();
+    auto publication = std::make_shared<ParameterPublication>(*feed.current());
+    auto low = std::make_shared<engine::RackActivity>();
+    auto high = std::make_shared<engine::RackActivity>();
+    const auto rack = std::find_if(publication->begin(), publication->end(), [](const auto &item) {
+        return item.id == 78;
+    });
+    check(rack != publication->end() && rack->rack && rack->chains.size() == 2 &&
+              rack->chains[0].name == "Low" && rack->chains[1].name == "High" &&
+              rack->chains[0].activity && rack->chains[1].activity,
+          "SC-305: the parameter feed exposes chain names and independent activity in display order");
+    if (rack == publication->end() || rack->chains.size() != 2) return;
+    rack->chains[0].activity = low;
+    rack->chains[1].activity = high;
+    root.devices.publication = [&] { return publication; };
+    root.arrangement.geometry.selection.track = 2;
+    root.frame();
+    check(root.devices.panels.size() == 1, "SC-305: the chosen track presents its rack");
+    if (root.devices.panels.size() != 1) return;
+    auto &panel = *root.devices.panels.front();
+    juce::Button *toggle = nullptr;
+    for (auto *child : panel.getChildren()) {
+        if (child->getTitle() == "Auto Select")
+            toggle = dynamic_cast<juce::Button *>(child);
+    }
+    check(toggle && toggle->isVisible() && !toggle->getToggleState() && !toggle->getBounds().isEmpty(),
+          "SC-305: a rack offers Auto Select above its chains, initially off");
+    juce::ListBox *list = nullptr;
+    for (auto *child : panel.getChildren())
+        if (child->getTitle() == "Rack Chains") list = dynamic_cast<juce::ListBox *>(child);
+    check(list && list->isVisible() && !list->getBounds().isEmpty() && toggle &&
+              panel.getLocalBounds().contains(list->getBounds()) && !toggle->getBounds().intersects(list->getBounds()),
+          "SC-305: chain rows fit beneath the switch");
+    if (!toggle || !list || !toggle->onClick) return;
+    const auto history = History(document->store()).head();
+    list->selectRow(0);
+    high->signal();
+    root.frame();
+    check(list->isRowSelected(0) && !list->isRowSelected(1), "SC-305: manual selection stays put when off");
+    toggle->setToggleState(true, juce::dontSendNotification);
+    toggle->onClick();
+    root.frame();
+    check(document->views().load("rack-auto").rackAutoSelect.contains(78) &&
+              !document->views().load("other-window").rackAutoSelect.contains(78) && list->isRowSelected(0),
+          "SC-305: the switch belongs to this window and ignores pre-activation activity");
+    high->signal();
+    root.frame();
+    check(!list->isRowSelected(0) && list->isRowSelected(1),
+          "SC-305: an unchanged publication follows a brief attack between frames");
+    low->signal();
+    high->signal();
+    root.frame();
+    check(list->getNumSelectedRows() == 2, "SC-305: parallel chains are selected together");
+    low->signal();
+    root.frame();
+    root.frame();
+    check(list->isRowSelected(0) && !list->isRowSelected(1),
+          "SC-305: selection narrows to the remaining voice and survives silence");
+    toggle->setToggleState(false, juce::dontSendNotification);
+    toggle->onClick();
+    high->signal();
+    root.frame();
+    check(list->isRowSelected(0) && !document->views().load("rack-auto").rackAutoSelect.contains(78) &&
+              History(document->store()).head() == history, "SC-305: stopping follow writes no song undo step");
+}
+
 void foldedDeviceGestures(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "folded-device.adi", true, {}, error);
@@ -50983,6 +51065,7 @@ int main(int argc, char **argv) {
     trace("browserPreview", [&] { browserPreview(temp.path()); });
     trace("browserSearchSpeed", [&] { browserSearchSpeed(commands, temp.path()); });
     trace("bypassedDeviceAppearance", [&] { bypassedDeviceAppearance(commands, temp.path()); });
+    trace("rackAutoSelect", [&] { rackAutoSelect(commands, temp.path()); });
     trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });
