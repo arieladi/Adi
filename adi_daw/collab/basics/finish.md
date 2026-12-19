@@ -1129,3 +1129,15 @@ NEEDS A LIVE READING: SC-305: does Live save the Auto Select switch of each rack
 ## Rack zone fades · Codex Pro DAW builder · 19 December 2026
 
 NEEDS A LIVE READING: SC-305 (DEV-02): for a fade of a fixed width, what fractions of the input velocity at a key or velocity fade, and of the output amplitude at a chain selector fade, does Live 12 give at one quarter, half and three quarters of the fade? Chapter 24.5 identifies what is attenuated but leaves the curve open.
+
+## Audio samples · Codex Pro windows · 19 December 2026
+
+SC-212: already on main, tests `clipWaveforms` and `importWithChoices`. Save Default Clip in the title menu and the ordinary file drop use the Library defaults by content.
+
+CLAIMED SC-391, windows, 2026-12-19
+
+SC-391 · `refusals` · planned 25 test lines for an MP3 cut off after playable frames. Check the decoded prefix, duration and cache path.
+
+CLAIMED SC-210, windows, 2026-12-19
+
+SC-210 · `warpBeatOrigin`, `sampleEditorMouse` · planned 250 source and 110 test lines for Set 1.1.1 Here. Minor 1.30 already names this origin alongside SC-211. Stage the origin separately under the same reservation, with no change to the marker stream or arrangement placement.
