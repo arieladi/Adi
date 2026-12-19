@@ -4,6 +4,29 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/clip-playback-controls` (`6e847c096`; SC-211 staged 1.30, SC-219 staged 1.34)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Staging gate & existing 1.24 songs:**
+  - Verified clean on schema 1.24 (`kUserVersion == 1024`): `audioClip.setRam` and `audioClip.setWarpSettings` both refuse cleanly, `readClipDetails` leaves `warpSettings` absent, `Snapshot` leaves `ramMode` absent, and `ClipViewPanel` hides the staged RAM and Warp mode controls while existing 1.24 songs open and play identically.
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`4a5f96f63`).
+  - Built all 7 affected suites cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON`. Explicit GCC `-Wshadow -Werror` checks across all 12 changed `.cpp` files (`changeset.cpp`, `clip_edit_ops.cpp`, `clip_image.cpp`, `edit_rows.cpp`, `clip_details.cpp`, `clip_playback.cpp`, `gesture_preview.cpp`, `snapshot.cpp`, `session_ops.cpp`, `store.cpp`, `store_rows.cpp`, `ui_clipview.cpp`): `0` warnings.
+  - `7/7` Linux suites PASS: `adi_clip_playback_tests` (`147.21 s`), `adi_warp_playback_tests` (`71.77 s`), `adi_session_ops_tests` (`2.07 s`), `adi_ops_tests` (`2.02 s`), `adi_store_tests` (`4.92 s`), `adi_track_delete_tests` (`4.93 s`), and `adi_ui_shell_tests` (`382.74 s` under Xvfb).
+  - Verified in standalone probe on staged schemas: Track Copy+Paste and Track Delete+Undo preserve both `clip_ram` and `clip_warp_settings`.
+- **Findings:**
+  1. **Medium (SC-211 — Complex Pro playback fails to silence above `+36` semitones when Formants is lowered):**
+     - **Repro:** On a schema 1.30 project (`clip_warp_settings` present), set a warped audio clip to `complexPro`, transpose `+37` to `+48` semitones (within Clip View's `-48..+48` st Pitch range), and set `Formants` to `0%` (or any combination where `2^((1 - formants/100) * transposeSemis / 12) > 8`, e.g. `+48 st` with `Formants < 25%`). Reproduced in standalone probe: `+48 st` at `formants=100` plays cleanly (`peak=0.0116`, `0` problems), whereas `+48 st` at `formants=0` and `+37 st` at `formants=0` both fail playback (`peak=0.0000`) with `clips#7: invalid warp source, rate, pitch or anchor count`.
+     - **Cause:** `configureWarp` (`adi_daw/src/adi/engine/clip_playback.cpp:366-370`) multiplies `plan.formantScale` by `std::exp2((1. - settings.formants / 100.) * plan.transposeSemis / 12.)` to cancel Rubber Band R3's later division by `std::exp2(plan.transposeSemis / 12)` (`adi_daw/src/adi/audio/warp.cpp:271`, `adi_daw/src/adi/audio/realtime_warp_r3.cpp:65`). For `+37..+48` semitones with low `Formants` (or `+36` semitones with positive `formant_shift`), `plan.formantScale` exceeds `8.0` (up to `16.0`) even though the effective R3 formant ratio (`plan.formantScale / std::exp2(plan.transposeSemis / 12)`) is `1.0`. `validate()` (`adi_daw/src/adi/audio/warp.cpp:62-63`) and `RealtimeWarpR3::supports()` (`adi_daw/src/adi/audio/realtime_warp_r3.cpp:95-96`) reject `plan.formantScale > 8`.
+     - **Fix size:** Small (validate the effective formant ratio `plan.formantScale / std::exp2(plan.transposeSemis / 12)` against `(0, 8]` for Complex Pro or carry the preservation factor separately on `WarpRenderPlan`, plus a regression check at `+48 st` with `formants=0`).
+  2. **Medium (SC-211 — Beats `Preserve = 1 Bar` ignores the song's time signature during fade flattening and paged Session playback):**
+     - **Repro:** Place a 4-beat audio clip (default inherited clip signature) in a `3/4` song with `warp_mode='beats'` and `preserve=1, loop_mode=0, transient_envelope=10`. Reproduced in standalone probe: live Arrangement playback in `3/4` differs strongly from `4/4` (`playbackMaxDiff=0.24676678`), but `renderClipFadesIntoAudio` produces bit-identical `4/4` output (`flattenMaxDiff=0.00000000`), changing the sound when fades are written into the audio. The same omission affects paged Session clips prepared by `prepareStoredLaunchBank`.
+     - **Cause:** `configureWarp` (`adi_daw/src/adi/engine/clip_playback.cpp:378-389`) reads `model.signatures` when `settings.preserve == 1` and the clip has no local signature override, defaulting to `4/4` when `model.signatures` is empty. `renderClipFadesIntoAudio` (`adi_daw/src/adi/engine/clip_playback.cpp:1922-1925`) and `prepareStoredLaunchBank` (`adi_daw/src/adi/engine/clip_playback.cpp:2345-2348`) copy `tempo` into their synthetic `ClipProject` rows without copying `signatures`.
+     - **Fix size:** Small (copy `model.signatures` into `projection->rows.signatures` at `clip_playback.cpp:1925` and `original.rows.signatures` into `pagedProject->rows.signatures` at `clip_playback.cpp:2347`, plus a `3/4` `preserve=1` regression check).
+- **For win:** `codex/clip-playback-controls` (`6e847c096`) — **LAND AFTER FIXES** (two medium SC-211 playback findings: Complex Pro `plan.formantScale` exceeds the `<= 8` bound above `+36` st with low Formants and fails to silence; `renderClipFadesIntoAudio` and `prepareStoredLaunchBank` omit `rows.signatures`, causing Beats `Preserve = 1 Bar` to render as `4/4` in non-`4/4` songs; SC-219 RAM mode and schema 1.24 staging gate audited clean).
+
+---
+
 ## 2026-12-19 — Second look: `codex/plugin-outputs` (`74237d055`; fix commit `243747838`, SC-331 staged 1.31)
 
 - **Verdict:** **LAND**
