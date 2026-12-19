@@ -1172,3 +1172,15 @@ CLAIMED SC-309, daw-builder, 2026-12-19
 ## Drum Rack choke behavior · Codex Pro DAW builder · 19 December 2026
 
 NEEDS A LIVE READING: SC-295: A8D-004. With two drum chains in the same choke group, measure the release of a one-shot and a long-release instrument, whether a reverb inside the choked chain dies with the hit, and which hits sound at exactly the same position in both input orders. Repeat with the chains swapped in the list.
+
+## Project data recovery · Codex Pro windows · 19 December 2026
+
+SC-157 · The song trash and its backup reference reader are absent on main. Already covered on seats/audio-files-chain at 4b425f5fa by `backupProtectsMediaAfterBranchDrop`, including expiry. Leave this with that branch.
+
+CLAIMED SC-09, windows, 2026-12-19
+
+SC-09 · `unannouncedDeviceEdits` · planned 100 test and up to 85 source lines. Check live state without a change notification through Duplicate, Copy and Paste, and deletion followed by Undo, including track deletion.
+
+CLAIMED SC-254, windows, 2026-12-19
+
+SC-254 · `writerFailurePrefix` · planned 140 test and 150 source lines. Inject a write failure after complete audio and keep only a verified, finalized common prefix. A take without any safely written audio stays unattached.
