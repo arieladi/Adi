@@ -1605,6 +1605,11 @@ constexpr Field kFChainCreate[] = {{"id", FieldType::Int, true},
                                    {"drum", FieldType::Object, false, "Drum Rack note mapping or return"},
                                    {"mix", FieldType::Object, false, "legacy chain mix for Undo"},
                                    {"contents", FieldType::Object, false, "captured chain subtree for Undo"}};
+constexpr Field kFDrumMapping[] = {{"id", FieldType::Int, true}, {"receive", FieldType::Int, false},
+                                    {"play", FieldType::Int, false}, {"choke", FieldType::Int, false}};
+constexpr Field kFDrumSend[] = {{"id", FieldType::Int, true}, {"chain", FieldType::Int, false},
+                                 {"returnChain", FieldType::Int, false}, {"returnTrack", FieldType::Int, false},
+                                 {"db", FieldType::Real, false}};
 constexpr Field kFChainVolume[] = {{"id", FieldType::Int, true}, {"db", FieldType::Real, true}};
 constexpr Field kFChainPan[] = {{"id", FieldType::Int, true}, {"pan", FieldType::Real, true}};
 constexpr Field kFChainMixRestore[] = {{"id", FieldType::Int, true}, {"row", FieldType::Object, false}};
@@ -2222,6 +2227,111 @@ bool chainMixApply(OpContext& c, const Payload& p, std::string& err) {
         write.bind(1, id);
         write.bind(2, value);
         write.exec();
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+// SC-295. Capture public op fields for both directions, so replay and Undo
+// have the same ownership and range checks as the original edit.
+struct DrumBranch {
+    std::int64_t rack;
+    bool isReturn;
+};
+
+DrumBranch drumBranch(SQLite::Database& db, std::int64_t chain) {
+    SQLite::Statement row(db, "SELECT d.id,m.is_return FROM rack_drum_chains m "
+                              "JOIN device_chains c ON c.id=m.chain_id JOIN devices d ON d.id=c.parent_device_id "
+                              "WHERE m.chain_id=? AND d.is_rack=1 AND d.rack_kind='drum'");
+    row.bind(1, chain);
+    if (!row.executeStep()) throw std::runtime_error("No such Drum Rack chain.");
+    return {row.getColumn(0).getInt64(), row.getColumn(1).getInt() != 0};
+}
+
+bool drumMappingInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+    try {
+        const auto id = detail::signedInteger(p.at("id"));
+        const auto row = detail::captureRow(c.db, "rack_drum_chains", "chain_id", id);
+        if (!row || row->at("is_return") != 0) throw std::runtime_error("Choose a drum chain to change its note.");
+        inv = {{"id", id}};
+        if (!row->at("receive_note").is_null()) inv["receive"] = row->at("receive_note");
+        if (!row->at("play_note").is_null()) inv["play"] = row->at("play_note");
+        if (!row->at("choke_group").is_null()) inv["choke"] = row->at("choke_group");
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+bool drumMappingApply(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto id = detail::signedInteger(p.at("id"));
+        if (drumBranch(c.db, id).isReturn) throw std::runtime_error("A return cannot receive MIDI notes.");
+        SQLite::Statement write(c.db, "UPDATE rack_drum_chains SET receive_note=?,play_note=?,choke_group=? "
+                                      "WHERE chain_id=? AND is_return=0");
+        int index = 1;
+        for (const auto* key : {"receive","play","choke"}) {
+            if (p.contains(key)) write.bind(index, detail::signedInteger(p.at(key)));
+            else write.bind(index);
+            ++index;
+        }
+        write.bind(4, id);
+        if (write.exec() != 1) throw std::runtime_error("The drum chain changed.");
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+bool drumSendInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+    try {
+        const auto id = detail::signedInteger(p.at("id"));
+        inv = {{"id", id}};
+        if (const auto row = detail::captureRow(c.db, "rack_chain_sends", "id", id)) {
+            inv["chain"] = row->at("chain_id");
+            inv["db"] = row->at("gain_db");
+            if (!row->at("return_chain_id").is_null()) inv["returnChain"] = row->at("return_chain_id");
+            if (!row->at("return_track_id").is_null()) inv["returnTrack"] = row->at("return_track_id");
+        }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+bool drumSendApply(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto id = detail::signedInteger(p.at("id"));
+        if (id <= 0) throw std::runtime_error("Invalid drum send ID.");
+        if (p.size() == 1) {
+            SQLite::Statement erase(c.db, "DELETE FROM rack_chain_sends WHERE id=?");
+            erase.bind(1, id);
+            if (erase.exec() != 1) throw std::runtime_error("No such drum send.");
+            return true;
+        }
+        const auto chain = detail::signedInteger(p.at("chain"));
+        const auto source = drumBranch(c.db, chain);
+        const auto dbValue = p.at("db").get<double>();
+        if (!std::isfinite(dbValue) || dbValue < -150.0 || dbValue > 6.0)
+            throw std::runtime_error("Drum send gain outside its range.");
+        if (p.contains("returnTrack") != source.isReturn || p.contains("returnChain") == source.isReturn)
+            throw std::runtime_error("Choose one destination for this drum send.");
+        const auto target = detail::signedInteger(p.at(source.isReturn ? "returnTrack" : "returnChain"));
+        if (source.isReturn) {
+            SQLite::Statement valid(c.db, "SELECT 1 FROM tracks WHERE id=? AND kind='return' AND "
+                                          "NOT EXISTS(SELECT 1 FROM rack_chain_sends WHERE chain_id=? AND id<>?)");
+            valid.bind(1, target);
+            valid.bind(2, chain);
+            valid.bind(3, id);
+            if (!valid.executeStep()) throw std::runtime_error("A drum return has one song return destination.");
+        } else {
+            const auto destination = drumBranch(c.db, target);
+            if (!destination.isReturn || source.rack != destination.rack)
+                throw std::runtime_error("Choose a return in the same Drum Rack.");
+        }
+        SQLite::Statement write(c.db, "INSERT INTO rack_chain_sends(id,chain_id,return_chain_id,return_track_id,gain_db) "
+                                      "VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                                      "return_chain_id=excluded.return_chain_id,return_track_id=excluded.return_track_id,"
+                                      "gain_db=excluded.gain_db WHERE chain_id=excluded.chain_id");
+        write.bind(1, id);
+        write.bind(2, chain);
+        if (source.isReturn) { write.bind(3); write.bind(4, target); }
+        else { write.bind(3, target); write.bind(4); }
+        write.bind(5, dbValue);
+        if (write.exec() != 1) throw std::runtime_error("The send belongs to another chain.");
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -2989,6 +3099,10 @@ const OpDescriptor kHandWritten[] = {
     {"project.removeTimeSignature", "Remove a time signature change", Scope::Edit, EngineImpact::Snapshot,
      kFPos, false, false, sigRemoveApply, sigRemoveInverse, "project.insertTimeSignature"},
 
+    {"chain.setDrum", "Set drum note mapping", Scope::Edit, EngineImpact::GraphRebuild, kFDrumMapping, false, false,
+     drumMappingApply, drumMappingInverse, {}},
+    {"chain.setDrumSend", "Set drum send", Scope::Edit, EngineImpact::GraphRebuild, kFDrumSend, false, false,
+     drumSendApply, drumSendInverse, {}},
     {"chain.setVolume", "Set rack chain volume", Scope::Edit, EngineImpact::Snapshot, kFChainVolume, false, false,
      chainMixApply<true>, chainMixInverse, "chain.restoreMix"},
     {"chain.setPan", "Set rack chain pan", Scope::Edit, EngineImpact::Snapshot, kFChainPan, false, false,

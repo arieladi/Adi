@@ -1041,6 +1041,66 @@ void testDrumChainStorage() {
               history.undo().ok && connected(), "Undo restores the whole kit including mappings and sends");
 }
 
+void testDrumEdits() {
+    section("SC-295 -- edit drum mappings and send endpoints without rewriting clips");
+    Scratch scratch("drum-edits");
+    auto store = project(scratch / "drums.adi");
+    if (!store || !seedChainAndDevice(*store)) {
+        check(false, "seed the drum edit project");
+        return;
+    }
+    auto& db = store->db();
+    db.exec("UPDATE devices SET is_rack=1,rack_kind='drum' WHERE id=9;"
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,5,3,'Other',1,'drum');"
+            "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(6,9,0),(7,9,1),(8,9,2),(11,10,0);"
+            "INSERT INTO tracks(id,kind,name) VALUES(2,'return','Room'),(3,'return','Hall');");
+    check(!run(*store, "chain.setDrum", {{"id",6},{"receive",36}}) &&
+              !run(*store, "chain.setDrumSend", {{"id",20},{"chain",6},{"returnChain",7},{"db",-9.0}}),
+          "drum edits refuse an older song without changing its schema");
+    if (!test::installDrumChains(*store)) {
+        check(false, "install the staged Drum Rack schema");
+        return;
+    }
+    db.exec("INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,choke_group,is_return) VALUES"
+            "(6,36,60,1,0),(7,NULL,NULL,NULL,1),(8,NULL,NULL,NULL,0),(11,NULL,NULL,NULL,1)");
+    History history(*store);
+    const auto original = [&] {
+        return db.execAndGet("SELECT receive_note=36 AND play_note=60 AND choke_group=1 FROM rack_drum_chains WHERE chain_id=6").getInt()==1;
+    };
+    const auto head = history.head();
+    check(!run(*store, "chain.setDrum", {{"id",7},{"receive",40}}) &&
+              !run(*store, "chain.setDrum", {{"id",6},{"play",65}}) &&
+              !run(*store, "chain.setDrum", {{"id",6},{"receive",128}}) &&
+              !run(*store, "chain.setDrum", {{"id",6},{"receive",42},{"choke",17}}) &&
+              history.head()==head && original(), "invalid pad edits and MIDI assignments on returns leave no history");
+    check(run(*store, "chain.setDrum", {{"id",6}}) &&
+              db.execAndGet("SELECT receive_note IS NULL AND play_note IS NULL AND choke_group IS NULL "
+                            "FROM rack_drum_chains WHERE chain_id=6").getInt()==1 && history.undo().ok && original(),
+          "All Notes disables Play and Choke, and Undo restores both");
+    check(run(*store, "chain.setDrum", {{"id",8},{"receive",127},{"play",0},{"choke",16}}) &&
+              history.undo().ok && history.redo().ok &&
+              db.execAndGet("SELECT receive_note=127 AND play_note=0 AND choke_group=16 FROM rack_drum_chains WHERE chain_id=8").getInt()==1,
+          "Receive, Play and choke group include their boundaries and survive Redo");
+    const auto send = [&](int id, int chain, const char* field, int target, double dbValue) {
+        return run(*store, "chain.setDrumSend", {{"id",id},{"chain",chain},{field,target},{"db",dbValue}});
+    };
+    const auto empty = [&] { return db.execAndGet("SELECT count(*) FROM rack_chain_sends").getInt()==0; };
+    check(!send(20,6,"returnChain",11,-9) && !send(20,6,"returnChain",8,-9) &&
+              !send(20,6,"returnTrack",2,-9) && !send(20,7,"returnTrack",1,0) &&
+              !send(20,6,"returnChain",7,7) && empty(),
+          "reject cross-rack sends, pad destinations, wrong endpoint kinds and invalid levels");
+    check(send(20,6,"returnChain",7,-9) && !send(21,6,"returnChain",7,-3) &&
+              !send(20,8,"returnChain",7,-3) && send(20,6,"returnChain",7,-3) &&
+              history.undo().ok && db.execAndGet("SELECT gain_db FROM rack_chain_sends WHERE id=20").getDouble()==-9 &&
+              history.undo().ok && empty() && history.redo().ok, "send identity, level and absence survive Undo and Redo");
+    check(send(21,7,"returnTrack",2,0) && !send(22,7,"returnTrack",3,0) && send(21,7,"returnTrack",3,0) &&
+              run(*store, "chain.setDrumSend", {{"id",21}}) &&
+              db.execAndGet("SELECT count(*) FROM rack_chain_sends").getInt()==1 &&
+              history.undo().ok && db.execAndGet("SELECT return_track_id FROM rack_chain_sends WHERE id=21").getInt()==3 &&
+              history.undo().ok && db.execAndGet("SELECT return_track_id FROM rack_chain_sends WHERE id=21").getInt()==2,
+          "a return has one Audio To destination, including the default rack sum restored by removing its route");
+}
+
 void testChainZones() {
     section("DEV-02 -- exact chain zone bytes and admission");
     using namespace adi::rack;
@@ -1179,6 +1239,7 @@ int main() {
     testLegacyDeviceMoveReplay();
     testRackChainMix();
     testDrumChainStorage();
+    testDrumEdits();
     testChainZones();
     testInsertRejectsVca();
     std::printf("\n%s -- %d checks, %d failure(s)\n",

@@ -1778,6 +1778,8 @@ UI/host producer wiring is introduced.
 | `chain.setVolume` | e | S | cap `chain.restoreMix` | P1 |
 | `chain.setPan` | e | S | cap `chain.restoreMix` | P1 |
 | `chain.restoreMix` | e | S | cap | P1 |
+| `chain.setDrum` | e | G | sym | P1 |
+| `chain.setDrumSend` | e | G | cap | P1 |
 | `macro.setValue` | e | S | sym, coalescable | P1 |
 | `macro.rename` | e | N | sym | P1 |
 | `macro.map` | e | S | pair `macro.unmap` | P1 |
@@ -1789,6 +1791,17 @@ The owner must be a Drum Rack with [1.44 storage](format/pending/rack-drums-1.44
 The keys are `receive`, `play`, `choke` and `return`. Omitted note fields mean
 All Notes, unchanged pitch and no choke. A return has no note fields.
 One Drum Rack can have up to six returns.
+
+`chain.setDrum {id,receive?,play?,choke?}` replaces the entire mapping of a
+drum chain. Omit all three values to receive All Notes. The two pitches run
+from 0 to 127 and the choke group from 1 to 16. A pad swap changes only
+these mappings in one batch.
+
+`chain.setDrumSend {id,chain,returnChain,db}` connects a pad to a return in
+the same rack. Use `returnTrack` in place of `returnChain` to route a return
+to a song return. That destination replaces the rack sum. A send keeps its
+source chain. Pass only `id` to remove a send or restore the rack output.
+Undo of creation restores the absence of that row.
 
 SC-303 adds `chain.setVolume {id,db}` and `chain.setPan {id,pan}` for
 rack-owned chains in the staged [1.43 format](format/pending/rack-chain-mix-1.43.md).
