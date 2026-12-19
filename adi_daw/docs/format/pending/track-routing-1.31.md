@@ -2,6 +2,11 @@
 
 `track_inputs` contains one optional Audio From row per receiving track. The
 row names the source track and its `pre_fx`, `post_fx`, or `post_mixer` tap.
+For ADR-0292 a fourth tap, `plugin_output`, requires both
+`source_device_id` (the hosted instrument instance on the source track)
+and `output_index` (the VST3 audio output bus index or CLAP output port ID).
+The three track taps leave both fields NULL. Removing the device removes
+the route in the same captured edit. An unavailable output stays silent.
 The receiver owns the row. Deleting the receiver cascades to the row. A
 source is a reference. The captured track deletion removes its listeners'
 input rows and restores them on Undo. A generic copy of the source therefore

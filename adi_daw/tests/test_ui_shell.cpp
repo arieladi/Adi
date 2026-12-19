@@ -25,6 +25,7 @@
 #include "adi/automation_lanes.hpp"
 #include "adi/blob.hpp"
 #include "adi/cue_settings.hpp"
+#include "adi/material_commands.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
 #include "adi/clip_volume.hpp"
@@ -9548,6 +9549,70 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     check(captures == 6, "SC-80: each source operation captures once and Paste uses the held state");
     commands.clipClipboard().held = std::monostate{};
 }
+void clipboardFirstSave(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    const auto staging = dir / "clipboard-untitled" / "Untitled", saved = dir / "clipboard-saved";
+    fs::create_directories(staging);
+    fs::create_directories(saved);
+    std::string error;
+    auto source = ProjectDocument::open(staging / "Untitled.adi", true, {}, error);
+    if (!source) { check(false, "SC-190: open an unnamed source"); return; }
+    clip_edit::ImportOptions options;
+    options.source = dir / "clipboard-source.wav";
+    options.track = 4;
+    options.clipId = 70;
+    options.mediaId = 71;
+    options.copyIn = true;
+    {
+        audio::WavWriter writer(options.source, 48000, 1, audio::WavFormat::Pcm16);
+        std::vector<float> samples(4800, .25f);
+        writer.write(samples.data(), 4800);
+    }
+    auto audioEdit = clip_edit::prepareImportAudio(source->store(), options, 48000);
+    if (!clip_edit::commitMaterial(source->store(), audioEdit).ok) {
+        check(false, "SC-190: import into the unnamed source");
+        return;
+    }
+    AppCommands::ClipClipboard clipboard;
+    clipboard.held = clip_edit::copyClip(source->store(), 70, 48000);
+    const auto before = source->deviceCopyIdentity();
+    const auto original = media::mediaRow(source->store().db(), 71).at("rel_path").get<std::string>();
+    const auto conflict = saved / media::pathFromUtf8(original);
+    fs::create_directories(conflict.parent_path());
+    {
+        audio::WavWriter writer(conflict, 48000, 1, audio::WavFormat::Pcm16);
+        std::vector<float> samples(4800, .75f);
+        writer.write(samples.data(), 4800);
+    }
+    fs::remove(options.source);
+    const auto song = saved / "Song.adi";
+    StoreError openError{};
+    auto previous = Store::createNewProject(song, openError);
+    if (!previous || !previous->close()) { check(false, "SC-190: prepare the project being replaced"); return; }
+    previous.reset();
+    std::error_code identityError;
+    const auto expected = media::readFileIdentity(song, identityError);
+    if (!expected || !source->saveAs(song, true, StoreFileCollision::ReplaceConfirmed, &*expected)) {
+        check(false, ("SC-190: first Save with a filename collision: " + source->error()).c_str());
+        return;
+    }
+    const auto moved = media::mediaRow(source->store().db(), 71);
+    clipboard.rebase(before, source->deviceCopyIdentity(), source->store());
+    const auto &held = std::get<clip_edit::ClipCopy>(clipboard.held);
+    const auto &locator = held.image.at("audioSource");
+    check(held.sourceFile == source->deviceCopyIdentity() && moved.at("rel_path") != original &&
+              locator.at("folder") == media::pathUtf8(media::projectFolder(source->store())) &&
+              locator.at("rel_path") == moved.at("rel_path") && locator.at("abs_path_hint") == moved.at("abs_path_hint"),
+          "SC-190: the clipboard follows first Save and its renamed audio");
+    source.reset();
+    check(!fs::exists(staging / media::pathFromUtf8(original)), "SC-190: first Save retired the staged audio");
+    auto destination = ProjectDocument::open(dir / "clipboard-receiver.adi", true, {}, error);
+    if (!destination) { check(false, "SC-190: open a receiving project"); return; }
+    const auto paste = clip_edit::preparePaste(destination->store(), held, 80, 4, {0, 0}, 48000);
+    check(clip_edit::commitPrepared(destination->store(), paste).ok,
+          "SC-190: paste the copied sound after first Save removed its original folder");
+}
+
 void clipClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "clipboard.adi", true, {}, error);
@@ -9597,6 +9662,55 @@ void clipClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     // Nothing held: Paste says what to do.
     marker(3, 2 * bar);
     check(!root.command(AppCommands::Paste) && !root.error().empty(), "Paste with nothing copied says to copy first");
+    {
+        StoreError openError{};
+        auto source = Store::create(dir / "clipboard-source.adi", openError);
+        if (!source) { check(false, "SC-190: open the source project"); return; }
+        source->db().exec("INSERT INTO tracks(id,kind,name) VALUES(2,'midi','Source');"
+                          "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(50,2,'midi',0,5765760);"
+                          "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
+                          "INSERT INTO key_map(id,pos_ticks,root) VALUES(1,0,0);"
+                          "INSERT INTO tuning_systems(id,name,source) VALUES(1,'Custom','edo');"
+                          "INSERT INTO key_map_tunings VALUES(1,1);"
+                          "INSERT INTO plugin_refs(id,format,uid,name) VALUES(1,'vst3','filter','Filter');"
+                          "INSERT INTO device_chains(id,track_id) VALUES(1,2);"
+                          "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'Filter');"
+                          "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain)"
+                          " VALUES(101,'device',1,'cutoff','real'),(102,'clip',50,'pressure','normalized')");
+        AutomationPoint point{};
+        point.point_id = 1;
+        point.value = .5;
+        const auto curve = writeStream<AutomationPoint>(FourCC::Automation, std::vector<AutomationPoint>{point});
+        check(source->putAutomationData(101, 50, curve) && source->putAutomationData(102, 50, curve),
+              "SC-190: write a device envelope and a clip envelope");
+        NoteRecord note{};
+        note.dur_ticks = 1000;
+        note.note_id = 1;
+        note.key = 64;
+        note.vel_on = 96;
+        note.probability = 10000;
+        const auto notes = writeStream<NoteRecord>(FourCC::Notes, std::vector<NoteRecord>{note});
+        check(source->putEventStream(50, "notes", notes), "SC-190: write the source notes");
+        auto copied = clip_edit::copyClip(*source, 50, 48000.);
+        check(copied.ok, "SC-190: capture a MIDI clip with its envelopes");
+        commands.setArrangementClipboard(std::move(copied));
+        source.reset();
+        marker(2, 2 * bar);
+        const bool pasted = root.command(AppCommands::Paste);
+        check(pasted, "SC-190: paste after closing the source despite identical clip and track IDs");
+        if (pasted) {
+            auto &db = document->store().db();
+            check(db.execAndGet("SELECT count(*) FROM event_streams WHERE clip_id>51 AND stream_kind='notes'").getInt() == 1 &&
+                      db.execAndGet("SELECT count(*) FROM automation_data d JOIN automation_lanes l ON l.id=d.lane_id "
+                                    "WHERE d.clip_id>51 AND l.owner_kind='clip' AND l.owner_id=d.clip_id").getInt() == 1,
+                  "SC-190: the notes and clip envelope belong to the new clip");
+            check(root.error().find("device") != std::string::npos && root.error().find("tuning") != std::string::npos &&
+                      root.error().find('\n') == std::string::npos, "SC-190: omitted device and tuning in one status line");
+            check(root.command(AppCommands::Undo) && db.execAndGet("SELECT count(*) FROM clips").getInt() == 2,
+                  "SC-190: one Undo removes the paste");
+            root.frame();
+        }
+    }
     // Copy a clip, Paste on another track at the marker: a new clip, one undo step, chosen.
     clickClip(2, 50, 0, bar);
     check(root.keyPressed(copyKey) && !commands.clipClipboard().empty(), "Ctrl/Cmd+C on 1 MIDI's clip");
@@ -17368,6 +17482,23 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
         check(ed.rulerSelection() == Part::StartMarker && submitter.nextUndo()->txnId == beforeRefusal, "a click on a marker selects it and writes nothing");
         check(ed.keyPressed(key(left)) && details().startMarkerTicks == 0 && !root.error().empty() && submitter.nextUndo()->txnId == beforeRefusal,
               "Left at the clip's beginning is refused, with the reason");
+        const auto markerClick = [&](std::int64_t songTick, int modifiers) {
+            const juce::Point<float> point(xAt(songTick) + 1.f, static_cast<float>(area.getY() + 3));
+            ed.mouseDown(pressAt(ed, point, juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier | modifiers)));
+            ed.mouseUp(pressAt(ed, point));
+            root.frame();
+        };
+        markerClick(5 * beat, command);
+        const bool movedStart = details().startMarkerTicks == beat;
+        check(movedStart && undoIs("Set Clip Start", 1), "SC-215: Ctrl/Cmd+click in the notes sets the selected region's Start");
+        markerClick(8 * beat, command | shift);
+        const bool movedEnd = endMarkerOf(details()) == 5 * beat;
+        check(movedEnd && undoIs("Set Clip End", 1), "SC-215: Ctrl/Cmd+Shift+click sets End relative to the new Start");
+        if (movedEnd)
+            check(root.command(AppCommands::Undo), "undo the Note Editor End shortcut");
+        if (movedStart)
+            check(root.command(AppCommands::Undo), "undo the Note Editor Start shortcut");
+        root.frame();
         const juce::Point<float> away(xAt(9 * beat) + 4.f, static_cast<float>(area.getY() + 3));
         ed.mouseDown(pressAt(ed, away));
         ed.mouseUp(pressAt(ed, away));
@@ -17972,6 +18103,29 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
         if (auto stream = file.createOutputStream())
             juce::PNGImageFormat{}.writeImageToStream(picture, *stream);
     }
+    // SC-215: the ruler selection belongs to the clip that was clicked.
+    const bool twoClips = submitter.submit(std::vector<OpRequest>{
+        op("clip.create", {{"id", 85}, {"track", 1}, {"kind", "midi"}, {"pos", 20 * bar}, {"length", bar}}, "Create clip"),
+        op("clip.create", {{"id", 86}, {"track", 1}, {"kind", "midi"}, {"pos", 21 * bar}, {"length", bar}}, "Create clip")}).ok;
+    check(twoClips, "SC-215: two other clips in the Note Editor");
+    if (!twoClips) return;
+    geo.selection.pickedClips.clear();
+    geo.selection.clip = 85;
+    root.frame();
+    const juce::Point<float> startAt(xAt(20 * bar) + 1.f, static_cast<float>(ed.rulerArea().getBottom() - 3));
+    ed.mouseDown(pressAt(ed, startAt));
+    ed.mouseUp(pressAt(ed, startAt));
+    check(ed.rulerSelection() == NoteEditor::RulerPart::StartMarker, "SC-215: select the first clip's Start");
+    geo.selection.clip = 86;
+    root.frame();
+    const auto untouched = submitter.nextUndo()->txnId;
+    const juce::Point<float> inNotes(xAt(21 * bar + beat) + 1.f, static_cast<float>(ed.notesArea().getY() + 3));
+    ed.mouseDown(pressAt(ed, inNotes, juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier | command)));
+    ed.mouseUp(pressAt(ed, inNotes));
+    root.frame();
+    check(panel.details() && panel.details()->id == 86 && panel.details()->startMarkerTicks == 0 &&
+              ed.rulerSelection() == NoteEditor::RulerPart::None && submitter.nextUndo()->txnId == untouched,
+          "SC-215: Ctrl/Cmd-click in a different clip leaves its markers untouched");
 }
 
 // Time inside the clip (manual 10.7): Crop Clip, Duplicate, Delete and Insert Time, Duplicate Loop.
@@ -34077,6 +34231,22 @@ void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &di
     if (tapped) {
         check(root.undoTitle(false) == "Undo Change \"Routing\"", "SC-526: a track audio input uses the same routing label");
         root.frame();
+        root.instrumentOutputs = [](std::int64_t source) {
+            std::vector<std::pair<rows::TrackAudioInput, std::string>> ports;
+            if (source == 5) {
+                ports.push_back({{5, engine::Tap::PluginOutput, 77, 37}, "Kick"});
+                ports.push_back({{5, engine::Tap::PluginOutput, 77, 11}, "Snare"});
+            }
+            return ports;
+        };
+        if (auto* receiverStrip = stripFor(4)) {
+            const auto channelMenu = receiverStrip->audioInputMenu(true);
+            std::vector<std::string> channelLabels331;
+            for (juce::PopupMenu::MenuItemIterator it(channelMenu); it.next();)
+                if (!it.getItem().isSeparator) channelLabels331.push_back(it.getItem().text.toStdString());
+            check(channelLabels331 == std::vector<std::string>{"Pre FX", "Post FX", "Post Mixer", "Kick", "Snare"},
+                  "SC-331: Audio From lists only additional outputs after the taps in declared order");
+        } else check(false, "SC-331: missing receiver strip");
         const auto outputChoices = root.audioOutputChoices(4);
         check(std::ranges::find(outputChoices, 5) == outputChoices.end() &&
                   std::ranges::find(outputChoices, 10) == outputChoices.end() &&
@@ -51102,6 +51272,7 @@ int main(int argc, char **argv) {
     trace("arrangementClipSelectionPaint", [&] { arrangementClipSelectionPaint(commands, temp.path()); });
     trace("trimClipStart", [&] { trimClipStart(commands, temp.path()); });
     trace("clipClipboard", [&] { clipClipboard(commands, temp.path()); });
+    trace("clipboardFirstSave", [&] { clipboardFirstSave(temp.path()); });
     trace("trackClipboard", [&] { trackClipboard(commands, temp.path()); });
     trace("consolidateMidiCommand", [&] { consolidateMidiCommand(commands, temp.path()); });
     trace("timeCommands", [&] { timeCommands(commands, temp.path()); });
