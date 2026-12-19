@@ -1308,3 +1308,13 @@ SC-281 and SC-307 · `trackRackDefaults` · `c0ff25b0e` · review estimate +200,
 SC-308 · `chainUtilityChannels` and `rackChainPresets` · `45c3c2e5e` · review estimate +105, final +105 / −13. All four Utility Channel values survive save and reload. Attached children supply their live parameters and state. Dormant children use the stored image. The live capture test supplies a test plug-in through the capture callback because rack playback is still staged separately.
 
 For win: codex/track-defaults at e46645704 is ready for re-review of both findings, on main through #946. Warnings as errors, 60/60 suites including the whole GUI set, native smoke and seven validators passed. 1,728 document and 10,428 shell checks. The earlier SC-367 dependency for chain Info Text is unchanged.
+
+## Tuning files and MIDI Learn · Codex Pro windows · 19 December 2026
+
+CLAIMED SC-241, windows, 2026-12-19
+
+SC-241 · `browserTunings` · planned 520 source and 180 test lines. List user Scala files in Tunings, load with double-click, Enter or a drop, and show the loaded tuning, reference pitch and range. Use the existing import and project operations.
+
+CLAIMED SC-59, windows, 2026-12-19
+
+SC-59 · `remoteMidiLearn`, `midiMapMode` · planned 1100 source and 360 test lines. Learn through MIDI Map Mode, show the bindings in the Mapping Browser and dispatch Remote messages to parameter gestures. Check Remote-only and shared ports, takeover, Undo and the reserved Focus Dial.
