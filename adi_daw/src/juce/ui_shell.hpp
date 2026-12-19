@@ -765,6 +765,8 @@ class AdiRootComponent final : public juce::Component,
     std::function<void()> configureMidiRouting;
     std::function<std::vector<MidiPortListing>()> midiTrackOutputs;
     std::vector<MidiPortListing> midiInputPorts;
+    using InstrumentOutputs = std::vector<std::pair<rows::TrackAudioInput, std::string>>;
+    std::function<InstrumentOutputs(std::int64_t)> instrumentOutputs;
     std::function<bool(const rows::Model &, std::string &)> validateAudioRouting;
     std::function<std::span<const ExternalAudioInput>()> externalAudioInputs;
     std::shared_ptr<ExternalInputMeter> externalInputMeter;

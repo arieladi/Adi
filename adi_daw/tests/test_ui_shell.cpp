@@ -34132,6 +34132,22 @@ void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &di
     if (tapped) {
         check(root.undoTitle(false) == "Undo Change \"Routing\"", "SC-526: a track audio input uses the same routing label");
         root.frame();
+        root.instrumentOutputs = [](std::int64_t source) {
+            std::vector<std::pair<rows::TrackAudioInput, std::string>> ports;
+            if (source == 5) {
+                ports.push_back({{5, engine::Tap::PluginOutput, 77, 37}, "Kick"});
+                ports.push_back({{5, engine::Tap::PluginOutput, 77, 11}, "Snare"});
+            }
+            return ports;
+        };
+        if (auto* receiverStrip = stripFor(4)) {
+            const auto channelMenu = receiverStrip->audioInputMenu(true);
+            std::vector<std::string> channelLabels331;
+            for (juce::PopupMenu::MenuItemIterator it(channelMenu); it.next();)
+                if (!it.getItem().isSeparator) channelLabels331.push_back(it.getItem().text.toStdString());
+            check(channelLabels331 == std::vector<std::string>{"Pre FX", "Post FX", "Post Mixer", "Kick", "Snare"},
+                  "SC-331: Audio From lists only additional outputs after the taps in declared order");
+        } else check(false, "SC-331: missing receiver strip");
         const auto outputChoices = root.audioOutputChoices(4);
         check(std::ranges::find(outputChoices, 5) == outputChoices.end() &&
                   std::ranges::find(outputChoices, 10) == outputChoices.end() &&
