@@ -16,6 +16,7 @@
 #include <exception>
 #include <limits>
 #include <map>
+#include <tuple>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -859,7 +860,7 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
             throw std::runtime_error("invalid recording loop bounds or pass capacity");
         if(spec.maxGaps>65536)throw std::runtime_error("invalid recording gap capacity");
         auto job=std::make_shared<Job>();job->spec=spec;std::set<std::int64_t> targetIds;std::set<std::uint32_t> channels;
-        std::map<std::pair<std::int64_t, Tap>, std::size_t> tapIndices;
+        std::map<std::tuple<std::int64_t, Tap, std::int64_t, std::uint32_t>, std::size_t> tapIndices;
         std::vector<std::uint32_t> channelBases;
         channelBases.reserve(spec.targets.size());
         if(spec.loop)job->passes.resize(spec.loop->maxPasses);
@@ -882,10 +883,12 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
                 } else if (target.trackTap) {
                     const auto& input = *target.trackTap;
                     if (input.sourceTrack <= 0 || input.sourceTrack == target.trackId ||
-                        (input.tap != Tap::PreFx && input.tap != Tap::PostFx && input.tap != Tap::PostMixer))
+                        (input.tap != Tap::PreFx && input.tap != Tap::PostFx && input.tap != Tap::PostMixer &&
+                         !(input.tap == Tap::PluginOutput && input.sourceDevice > 0)))
                         throw std::runtime_error("Invalid source track or tap for recording");
                     const auto [where, inserted] =
-                        tapIndices.emplace(std::pair{input.sourceTrack, input.tap}, job->trackTaps.size());
+                        tapIndices.emplace(std::tuple{input.sourceTrack, input.tap, input.sourceDevice, input.outputIndex},
+                                           job->trackTaps.size());
                     if (inserted)
                         job->trackTaps.push_back({input, {}});
                     job->trackTaps[where->second].receivers.push_back(target.trackId);

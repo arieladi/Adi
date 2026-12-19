@@ -101,6 +101,10 @@ std::map<std::int64_t, bool> offlineTracks(const rows::Model& model, std::span<c
         if (!inserted && (at->second || !use.afterEffects)) continue;
         at->second = use.afterEffects;
         if (track.kind == "group" && track.frozen) continue; // ingress is baked into its cache
+        if (!track.frozen && track.audioInput && track.audioInput->tap == engine::Tap::PluginOutput &&
+            (track.monitorMode == 1 || (track.monitorMode == 2 && track.recordArmed)))
+            if (const auto source = plan.indexOf(track.audioInput->sourceTrack))
+                pending.push_back({*source, true, false});
         for (const auto* edge : inputs[use.track]) {
             const auto send = sends.find(edge->routingId);
             const bool isSend = edge->kind == "send" && send != sends.end();
@@ -117,6 +121,7 @@ std::map<std::int64_t, bool> offlineTracks(const rows::Model& model, std::span<c
 }
 
 bool inputMonitor(const rows::Track& track) {
+    if (track.audioInput && track.audioInput->tap == engine::Tap::PluginOutput) return false;
     return (track.monitorMode == 1 || (track.monitorMode == 2 && track.recordArmed)) && !track.frozen &&
         ((track.kind == "audio" && (!track.inputRef || track.inputRef->starts_with("ext:"))) ||
          track.kind == "midi" || track.kind == "instrument");
