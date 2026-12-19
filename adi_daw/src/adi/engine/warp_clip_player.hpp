@@ -76,7 +76,11 @@ public:
 
     bool renderFrame(std::int64_t frame, audio::WarpStreamInput input,
                      std::span<float> output) const noexcept {
-        return renderFrame(arrangement_, offset_ ? modulation_->displacedFrame(frame) : frame, input, output);
+        return renderFrame(arrangement_, frame, input, output);
+    }
+
+    double launchGain(Placement placement, std::int64_t frame) const noexcept {
+        return modulation_ ? modulation_->launchGain(frame,placement.sourceOrigin) : 1.;
     }
 
     /// Nominal source phase after reflecting and folding the same clock
@@ -97,6 +101,7 @@ public:
     bool renderFrame(Placement placement, std::int64_t frame, audio::WarpStreamInput input,
                      std::span<float> output) const noexcept {
         const auto* player = get();
+        if (offset_) frame = modulation_->displacedFrame(frame,placement.sourceOrigin-arrangement_.sourceOrigin);
         if (!player || frame < placement.firstFrame || frame >= placement.endFrame) {
             std::fill_n(output.data(), output.size(), 0.0f);
             return true;
@@ -107,20 +112,26 @@ public:
 
     template<class Add>
     void sourceRanges(std::int64_t first, std::int64_t last, Add&& add) const noexcept {
-        if (offset_) {
-            // Request the current attack first, then the reachable source
-            // interval, including jumps between adjacent offset steps.
-            const auto actual = modulation_->displacedFrame(first);
-            sourceRanges(arrangement_, actual, actual, add);
-            const auto bounds = modulation_->bounds(first,last);
-            first = bounds.first;
-            last = bounds.second;
-        }
         sourceRanges(arrangement_, first, last, add);
     }
 
     template<class Add>
     void sourceRanges(Placement placement, std::int64_t first, std::int64_t last, Add&& add) const noexcept {
+        if (offset_) {
+            // Request the current attack first, then the reachable source
+            // interval, including jumps between adjacent offset steps.
+            const auto actual = modulation_->displacedFrame(first,placement.sourceOrigin-arrangement_.sourceOrigin);
+            rangesAt(placement, actual, actual, add);
+            const auto bounds = modulation_->bounds(first,last);
+            first = bounds.first;
+            last = bounds.second;
+        }
+        rangesAt(placement, first, last, add);
+    }
+
+private:
+    template<class Add>
+    void rangesAt(Placement placement, std::int64_t first, std::int64_t last, Add&& add) const noexcept {
         const auto* player = get();
         if (!placement) return;
         first = std::max(first, placement.firstFrame);
@@ -159,6 +170,7 @@ private:
         std::int64_t reverseFrames, textureGridShift;
         bool causalTextureCenters;
         const ClipModulation* modulation;
+        double modulationOrigin;
 
         [[nodiscard]] std::int64_t processorFrame(std::int64_t arrangementFrame) const noexcept {
             const auto relative = arrangementFrame-frameOrigin;
@@ -185,7 +197,7 @@ private:
                 result.meanPitch = [](const void* context,double a,double b) noexcept {
                     const auto& self = *static_cast<const ClockView*>(context);
                     if (self.reverseEndTick > 0) { a=self.reverseEndTick-a; b=self.reverseEndTick-b; }
-                    return self.modulation->meanPitch(self.originTick+a,self.originTick+b);
+                    return self.modulation->meanPitch(self.modulationOrigin+a,self.modulationOrigin+b);
                 };
             }
             return result;
@@ -212,10 +224,13 @@ private:
 
     [[nodiscard]] ClockView clockView(Placement placement, double lap) const noexcept {
         const auto tick = placement.sourceOrigin + lap*loopLength_;
+        // Session placements start at the launch tick. Their envelopes stay
+        // on the clip-local clock even when launch is several bars later.
+        const auto modulationOrigin = arrangement_.sourceOrigin + lap*loopLength_;
         const auto frame = tempo_.frameAtTick(tick);
         const auto rounded = std::llround(frame);
         if (reverseEndTick_ == 0)
-            return {&tempo_, tick, static_cast<double>(rounded), rounded, framesPerTick_, 0, 0, 0, false, modulation_};
+            return {&tempo_, tick, static_cast<double>(rounded), rounded, framesPerTick_, 0, 0, 0, false, modulation_, modulationOrigin};
         // Keep the forward slice boundaries and envelopes. Reflect the
         // playback clock and the requested frame together.
         const auto duration = framesPerTick_ != 0 ? reverseEndTick_*framesPerTick_ :
@@ -231,7 +246,7 @@ private:
             textureGridShift = reverseFrames - phaseFrames;
         }
         return {&tempo_, tick, frame, rounded, framesPerTick_, reverseEndTick_,
-            reverseFrames, textureGridShift, causalTextureCenters, modulation_};
+            reverseFrames, textureGridShift, causalTextureCenters, modulation_, modulationOrigin};
     }
 
 public:

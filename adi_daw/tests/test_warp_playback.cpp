@@ -169,6 +169,40 @@ void audioClipModulation() {
         if(std::abs(crossings-176)>6)std::printf("%s octave crossings: %d\n",mode,crossings);
         check(std::abs(crossings-176)<=6,"SC-217: worker Warp voices play the modulated pitch");
     }
+    // These placements fall outside the streaming R3 clock or pitch limits.
+    // Change pitch halfway through the clip to rule out a fixed shift on load.
+    const auto preparedPitch = [&](const char* mode, int reverse, int semis, int bpm) {
+        Fixture f;
+        auto& db = f.store->db();
+        test::applyClipModulation(db);
+        SQLite::Statement config(db,"UPDATE audio_clips SET warp_mode=?,reverse=?,transpose_semis=?");
+        config.bind(1,mode); config.bind(2,reverse); config.bind(3,semis); config.exec();
+        db.exec("DELETE FROM tempo_map;INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,"+std::to_string(bpm)+")");
+        clip_mod::Envelope lane;
+        lane.end = lane.length = q;
+        lane.points = {{0,0,0,1,0,0,1},{q/2-1,0,0,1,0,0,2},{q/2,12,0,1,0,0,3},{q,12,0,1,0,0,4}};
+        OpRequest edit;
+        edit.opType = "audioClip.setEnvelope";
+        edit.payload = clip_mod::edit(7,clip_mod::Transpose,lane);
+        check(OpJournal(*f.store).commit(edit).ok,"SC-217: store a changing pitch envelope for prepared playback");
+        const auto frames = static_cast<std::size_t>(48000 * 60 / bpm);
+        f.load(Precision::Float64);
+        const auto pcm = f.render(frames,Precision::Float64);
+        const auto crossings = [&](std::size_t start) {
+            int count = 0;
+            for (auto i = start; i < start + 4800; ++i)
+                if (pcm[2*i] <= 0 && pcm[2*i+2] > 0) ++count;
+            return count;
+        };
+        const int low = crossings(3600), high = crossings(frames/2 + 3600);
+        const auto expected = 44. * std::exp2(static_cast<double>(semis)/12.);
+        std::printf("Prepared %s reverse %d pitch %d bpm %d: %d then %d crossings\n",mode,reverse,semis,bpm,low,high);
+        check(std::abs(low-expected) < 6. && std::abs(high-2.*expected) < 9.,
+              "SC-217: prepared Warp changes pitch at the envelope step on the playback clock");
+    };
+    for (const char* mode : {"tones","complex","complexPro"}) preparedPitch(mode,1,0,120);
+    preparedPitch("complex",0,14,120);
+    preparedPitch("complex",0,0,80);
     const WarpArrangementClock clock(std::span<const rows::TempoEvent>{},48000.);
     clip_mod::Lanes controls;
     controls[clip_mod::Transpose].points={{0,0,0,1,0,0,1},{q,12,0,1,0,0,2}};

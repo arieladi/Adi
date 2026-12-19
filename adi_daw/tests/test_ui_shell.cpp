@@ -25756,6 +25756,16 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
             check(panel.envelopesShown() && editor.isVisible() && !panel.sample.isVisible() &&
                   editor.choose(clip_mod::Offset) && editor.choose(clip_mod::Transpose) && editor.choose(clip_mod::Gain),
                   "SC-217: Beats exposes all three clip lanes above the editor");
+            int rePitch = 0;
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                if (it.getItem().text == "Re-Pitch") rePitch = it.getItem().itemID;
+            check(editor.choose(clip_mod::Transpose) && panel.chooseWarpMode(rePitch), "SC-217: switch to Re-Pitch");
+            root.frame();
+            check(!editor.choose(clip_mod::Transpose) && !editor.choose(clip_mod::Offset) && editor.choose(clip_mod::Gain),
+                  "SC-217: Re-Pitch offers Gain only");
+            check(root.command(AppCommands::Undo), "SC-217: restore Beats after Re-Pitch");
+            root.frame();
+            check(editor.choose(clip_mod::Transpose) && editor.choose(clip_mod::Gain), "SC-217: Beats restores Transposition");
             const auto press = pressAt(editor, editor.plotArea().getCentre().toFloat(), juce::ModifierKeys::leftButtonModifier);
             editor.mouseDown(press);
             editor.mouseUp(press);

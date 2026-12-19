@@ -91,13 +91,16 @@ public:
     double gain(std::int64_t frame) const noexcept {
         return value(clip_mod::Gain,clock.tickAtFrame(static_cast<double>(frame)));
     }
+    double launchGain(std::int64_t frame,double sourceOrigin) const noexcept {
+        return value(clip_mod::Gain,clock.tickAtFrame(static_cast<double>(frame))-sourceOrigin);
+    }
     double pitch(double tick) const noexcept {return ratio(value(clip_mod::Transpose,tick));}
     double meanPitch(double a,double b) const noexcept {
         return std::abs(a-b)<1e-6?pitch(a):(unrolled(b)-unrolled(a))/(b-a);
     }
-    std::int64_t displacedFrame(std::int64_t frame) const noexcept {
+    std::int64_t displacedFrame(std::int64_t frame,double launchOrigin=0.) const noexcept {
         const auto tick=clock.tickAtFrame(static_cast<double>(frame));
-        auto target=tick+value(clip_mod::Offset,tick)*(textproj::kPPQ/4.);
+        auto target=tick+value(clip_mod::Offset,tick-launchOrigin)*(textproj::kPPQ/4.);
         if(loopLength>0 && tick>=origin+loopStart && target<origin+loopStart)
             target+=loopLength*std::ceil((origin+loopStart-target)/loopLength);
         return std::llround(std::clamp(clock.frameAtTick(target),-0x1p50,0x1p50));

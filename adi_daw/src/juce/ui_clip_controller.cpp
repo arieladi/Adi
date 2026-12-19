@@ -72,8 +72,10 @@ void AudioEnvelopeEditor::sync() {
     clip_=details->id;
     const auto* node=panel_.node();
     const bool beats=node && node->audio && node->audio->warpMode=="beats";
+    const bool pitched=node && node->audio && node->audio->warpMode!="re-pitch";
+    chooser_.setItemEnabled(2,pitched);
     chooser_.setItemEnabled(3,beats);
-    if(!beats && lane_==clip_mod::Offset)lane_=clip_mod::Gain;
+    if(!chooser_.isItemEnabled(static_cast<int>(lane_)+1))lane_=clip_mod::Gain;
     chooser_.setSelectedId(static_cast<int>(lane_)+1,juce::dontSendNotification);
     data_=(*details->modulation)[lane_];
     const auto end=std::max<std::int64_t>(1,details->endMarkerTicks.value_or(details->lengthTicks.value_or(textproj::kWhole)));
