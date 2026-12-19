@@ -1006,6 +1006,45 @@ void moveAutomationEdges() {
              {94,b},{96,c},{98,d},{100,at48},{100,e}},
          "SC-461d: disjoint move joins the outside values at 44 and 52 and steps at both new edges");
 }
+// SC-461: the inner boundary of a group move belongs to both clips.
+void touchingAutomationEdges() {
+    for(const auto shift:{-4,4})for(const bool rightFirst:{false,true})for(const bool hold:{false,true}) {
+        Project project;
+        auto& store=*project.store;
+        const std::int64_t left=rightFirst?8:7,right=rightFirst?7:8;
+        addClip(store,left,21,0,40*q,8*q,"audio");
+        addClip(store,right,21,0,48*q,8*q,"audio");
+        store.db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value)"
+                        " VALUES(91,'track',21,'volume','real','dB',-150,6)");
+        std::vector<AutomationPoint> line{{44*q,-12.,0,1,0,0,1}};
+        if(!hold)line.push_back({48*q,-12.,0,1,0,0,2});
+        line.push_back({48*q,-2.,0,static_cast<std::uint8_t>(hold?0:1),0,0,3});
+        line.push_back({52*q,hold?-8.:-2.,0,1,0,0,4});
+        const auto before=writeStream<AutomationPoint>(FourCC::Automation,line);
+        check(store.putAutomationData(91,{},before),"SC-461: adjacent clips with Volume automation");
+        const auto seam=(48+shift)*q;
+        const auto edit=move(store,scope(0,64*q),{{7,{21,{}},{0,rightFirst?seam:seam-8*q}},
+                                                  {8,{21,{}},{0,rightFirst?seam-8*q:seam}}});
+        check(edit.ok && commit(store,edit) && spanIs(store,left,21,0,seam-8*q,8*q) &&
+              spanIs(store,right,21,0,seam,8*q),"SC-461: move both adjacent clips together");
+        const auto after=store.getAutomationData(91,{});
+        if(!after){check(false,"SC-461: moved line is present");continue;}
+        const StreamReader<AutomationPoint> reader(*after,FourCC::Automation);
+        std::vector<AutomationPoint> shared;
+        for(std::uint32_t i=0;i<reader.count();++i)
+            if(const auto point=reader.at(i);point && point->time==seam)shared.push_back(*point);
+        if(hold)
+            check(shared.size()==1 && shared.front().value==-2. && shared.front().curve==0 &&
+                  envelopeKnot(store,91,seam+4*q,-8.),"SC-461: shared Hold stays flat until the next point");
+        else
+            check(shared.size()==2 && shared.front().value==-12. && shared.back().value==-2. &&
+                  envelopeKnot(store,91,seam-4*q,-12.) && envelopeKnot(store,91,seam+4*q,-2.),
+                  "SC-461: shared Volume step keeps both sides in order");
+        check(History(store).undo().ok && store.getAutomationData(91,{})==before &&
+              History(store).redo().ok && store.getAutomationData(91,{})==after,
+              "SC-461: Undo and Redo restore the shared edge exactly");
+    }
+}
 void automationAdmissionAndPolicy() {
     Project settingsProject;
     settings::AppSettings app(appdata::App::Daw,settingsProject.temporary.path()/"settings.json");
@@ -1516,7 +1555,7 @@ int main() {
     try {
         clipEditBoundaries();anchoredLeftTrim();trimSourceZeroAndCollapse();trimPhysicalPinsAndCapture();trimWarpFadeDomains();relationsAndSurvivors();swapsAndSparseGroups();completeChildrenAndResize();explicitScopeAndConversions();takeLaneEdits();roundedPhysicalBoundaries();
         takeCompEdits();compTakeAudio();compRetainsSplitFade();compLegacyTempoPrelude();
-        signedIdentitiesAndKinds();preparationAndTransactions();descriptionBinding();moveAutomationEdges();automationAdmissionAndPolicy();
+        signedIdentitiesAndKinds();preparationAndTransactions();descriptionBinding();moveAutomationEdges();touchingAutomationEdges();automationAdmissionAndPolicy();
         explicitEnvelopeRanges();irrelevantRowsAndAliasDeletion();placementAdapters();sparseClipClipboard();seededTransactions();
     } catch(const std::exception& error) {check(false,error.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;

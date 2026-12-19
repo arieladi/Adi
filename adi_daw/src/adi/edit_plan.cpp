@@ -311,6 +311,15 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
             using automation::ClipMove;
             std::vector<std::pair<EnvelopePlacement,ClipMove>> moves;
             if(batch.incomingKind==EffectKind::Moved) {
+                // Overlap joins flatten an edge against vacated space. A neighbour
+                // arriving there instead owns its side of the step and its curve.
+                // Use the resolver's common clock even for mixed clip clocks.
+                std::set<std::pair<PlacementLane,std::int64_t>> starts,ends;
+                if(resolved.incoming.size()>1)for(const auto& placed:resolved.incoming) {
+                    if(placed.span.begin==placed.span.end)continue;
+                    starts.emplace(placed.lane,placed.span.begin);
+                    ends.emplace(placed.lane,placed.span.end);
+                }
                 for(const auto& placed:resolved.incoming) {
                     const auto& source=images.at(placed.id);
                     const auto from=laneOf(source);
@@ -328,9 +337,11 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
                     auto edge=ClipMove::None;
                     if(same) {
                         edge=ClipMove::Place;
-                        if(destinationSpan.begin<sourceSpan.begin && destinationSpan.end>sourceSpan.begin)
+                        if(destinationSpan.begin<sourceSpan.begin && destinationSpan.end>sourceSpan.begin &&
+                           !starts.contains({placed.lane,placed.span.end}))
                             edge=ClipMove::OverlapLeft;
-                        if(destinationSpan.begin>sourceSpan.begin && destinationSpan.begin<sourceSpan.end)
+                        if(destinationSpan.begin>sourceSpan.begin && destinationSpan.begin<sourceSpan.end &&
+                           !ends.contains({placed.lane,placed.span.begin}))
                             edge=ClipMove::OverlapRight;
                     }
                     moves.emplace_back(EnvelopePlacement{placed.lane.track,{clock,destinationSpan.begin},
