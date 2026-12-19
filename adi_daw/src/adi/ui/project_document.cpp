@@ -4272,10 +4272,8 @@ bool ProjectDocument::deviceTargetCurrent(std::int64_t id, const engine::DeviceR
     if (!synchronise()) return false;
     if (pending) feed_.publish(session_, realisedGeneration_);
     const auto publication = feed_.current();
-    const auto shown = std::find_if(publication->begin(), publication->end(), [&](const auto &d) {
-        return d.id == id && d.instance == stamp;
-    });
-    if (shown == publication->end()) return false;
+    const auto *shown = publishedDevice(*publication, id, stamp);
+    if (!shown) return false;
     if (expected.claimIdentity().expired()) return shown->runtime.claimIdentity().expired();
     const auto current = session_.deviceRuntimeToken(id);
     return expected.sameInstance(current) && session_.resolveDevice(expected);
@@ -4286,9 +4284,8 @@ bool ProjectDocument::parameterGestureExpected(std::int64_t id, const std::strin
     if (refuseDuringExport()) return false;
     const bool current = deviceTargetCurrent(id, expected, stamp);
     const auto publication = feed_.current();
-    const bool available = std::any_of(publication->begin(), publication->end(), [&](const auto &d) {
-        return d.id == id && d.instance == stamp && d.available;
-    });
+    const auto *shown = publishedDevice(*publication, id, stamp);
+    const bool available = shown && shown->available;
     if (!current || !available || !session_.resolveDevice(expected)) {
         const auto held = surfaceGestures_.find({id, param});
         if (held != surfaceGestures_.end() && held->second.instance == stamp) {
@@ -4444,9 +4441,8 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
         return cancelled;
     }
     const auto published = feed_.current();
-    const bool available = std::any_of(published->begin(), published->end(), [&](const auto &device) {
-        return device.id == id && device.instance == stamp && device.available;
-    });
+    const auto *shown = publishedDevice(*published, id, stamp);
+    const bool available = shown && shown->available;
     if (!available || !deviceTargetCurrent(id, expected, stamp) || !session_.resolveDevice(expected)) {
         (void)cancel();
         error_ = "That device changed while it was being edited. Start a new edit.";

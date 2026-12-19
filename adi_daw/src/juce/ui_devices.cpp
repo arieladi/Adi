@@ -2680,11 +2680,8 @@ bool samePanelDevice(const DevicePanelData &a, const DevicePanelData &b) {
 }
 const DevicePanelData *findPanelDevice(const std::shared_ptr<const ParameterPublication> &feed,
                                       const DevicePanelData &expected) {
-    if (feed)
-        for (const auto &device : *feed)
-            if (samePanelDevice(device, expected))
-                return &device;
-    return nullptr;
+    const auto *found = feed ? publishedDevice(*feed, expected.id, expected.instance) : nullptr;
+    return found && samePanelDevice(*found, expected) ? found : nullptr;
 }
 const panel::Declared *declaredParameter(const DevicePanelData &device, const std::string &id) {
     const auto &declarations = device.declarations();
@@ -4357,9 +4354,8 @@ bool DeviceChainStrip::editExpected(const DevicePanelData &expected, const std::
 bool DeviceChainStrip::validExpected(const DevicePanelData &expected) const {
     if (targetCurrent) return targetCurrent(expected.id, expected.runtime, expected.instance);
     const auto latest = publication ? publication() : nullptr;
-    return latest && std::any_of(latest->begin(), latest->end(), [&](const auto &d) {
-        return d.id == expected.id && d.instance == expected.instance;
-    });
+    // An activator click retains only the id, runtime and instance stamp.
+    return latest && publishedDevice(*latest, expected.id, expected.instance) != nullptr;
 }
 bool DeviceChainStrip::action(const std::string &op, Payload p) {
     return submit && submit(op, std::move(p));

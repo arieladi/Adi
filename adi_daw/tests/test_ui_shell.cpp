@@ -14666,6 +14666,15 @@ void deviceSelectorList(AppCommands &commands, const std::filesystem::path &dir)
           "SC-306: choosing the last device reveals, selects and scrolls to it");
     if (tone.action) tone.action();
     check(selected(85), "SC-306: the inner Tone, not its namesake on the other chain");
+    const auto publication = document->parameterFeed().current();
+    const auto outer = std::ranges::find(*publication, 81, &DevicePanelData::id);
+    const auto *inner = outer != publication->end() && outer->rackChains.size()==2 && !outer->rackChains[1].devices.empty()
+                            ? &outer->rackChains[1].devices.front() : nullptr;
+    const auto *child = inner && !inner->rackChains.empty() && !inner->rackChains[0].devices.empty()
+                            ? &inner->rackChains[0].devices.front() : nullptr;
+    check(child && child->id==85 && document->deviceTargetCurrent(child->id, child->runtime, child->instance) &&
+              !document->deviceTargetCurrent(child->id, child->runtime, child->instance+1),
+          "SC-306: only the exact nested device instance is a current edit target");
     auto &strip = root.devices;
     strip.duplicate = [&](std::int64_t id, std::int64_t owner, std::optional<std::int64_t> before) {
         DeviceCopy copy;
@@ -14705,7 +14714,8 @@ void deviceSelectorList(AppCommands &commands, const std::filesystem::path &dir)
     }
     made = strip.clipboard(Clip::Duplicate, 86, true);
     check(made && contents() == "Tone,Tail,Tone,Tail",
-          "SC-306: a range ending at the nested chain's end duplicates in order in that chain");
+          ("SC-306: a range ending at the nested chain's end duplicates in order in that chain. " +
+           document->error() + " Contents " + contents()).c_str());
     if (made) check(restore(), "SC-306: Undo the nested range duplicate");
     if (rack.action) rack.action();
     check(selected(81), "SC-306: jump back to the owning rack");
@@ -47468,6 +47478,11 @@ int main(int argc, char **argv) {
         routingChooserMenus(commands, temp.path());
         selectedAudioOutputs(commands, temp.path());
         std::printf("%d checks, %d failures (routing choosers)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--rack-navigation-only") {
+        deviceSelectorList(commands, temp.path());
+        std::printf("%d checks, %d failures (rack navigation)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--drum-kit-only") {

@@ -105,6 +105,16 @@ struct DevicePanelData {
     std::shared_ptr<const std::vector<PluginParameterTouch>> recentPluginTouches{};
 };
 using ParameterPublication = std::vector<DevicePanelData>;
+// Live nested devices have the same instance guard as their top-level siblings.
+// The caller holds the publication while using the returned panel.
+inline const DevicePanelData *publishedDevice(const ParameterPublication &list, std::int64_t id, std::uint64_t stamp) {
+    for (const auto &entry : list) {
+        if (entry.id == id && entry.instance == stamp) return &entry;
+        for (const auto &branch : entry.rackChains)
+            if (const auto *match = publishedDevice(branch.devices, id, stamp)) return match;
+    }
+    return nullptr;
+}
 // One document-owned message-thread publication, shared by every window/surface.
 class ParameterFeed {
   public:
