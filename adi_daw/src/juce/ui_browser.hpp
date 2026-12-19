@@ -237,6 +237,11 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     // The app's scan, each time it changes: Plug-Ins refills when it is shown, and the Status Bar says a
     // scan's start and end while it is.
     void setPluginScan(const PluginScan &);
+    void setDrumRackAvailable(bool available) {
+        if (drumRackAvailable_ == available) return;
+        drumRackAvailable_ = available;
+        refill();
+    }
     const PluginListing &plugins() const noexcept { return pluginScan_.listing; }
     const PluginScan &pluginScan() const noexcept { return pluginScan_; }
     // What a load of a plug-in says where nothing can load it (outside the application).
@@ -357,6 +362,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     bool selectExported(const std::filesystem::path &);
     std::map<std::string, std::set<std::filesystem::path>> openFolders_;
     std::set<std::string, std::less<>> openGroups_;
+    bool drumRackAvailable_ = false;
     bool ready_ = false;
     PluginScan pluginScan_;
     bool pluginsShown() const;

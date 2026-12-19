@@ -528,7 +528,9 @@ void NoteEditor::refold() {
     const auto *clip = panel.details();
     const int height = notesArea().getHeight();
     const bool was = keys.isFolded();
-    if (scaleFolded_ && scaleOn()) {
+    if (!drumNames_.empty()) {
+        keys.foldWhere([this](int key) { return drumNames_.contains(key); }, height);
+    } else if (scaleFolded_ && scaleOn()) {
         // The scale's key tracks, and any that hold notes (manual 10.6).
         bool used[kNoteKeys] = {};
         for (const auto &n : clip->notes)
@@ -577,7 +579,7 @@ void NoteEditor::setFold(bool fold) {
     } else {
         const bool was = folded_;
         folded_ = fold && clip != nullptr;
-        if (!folded_ && scaleFolded_ && scaleOn()) {
+        if (!folded_ && (!drumNames_.empty() || (scaleFolded_ && scaleOn()))) {
             refold();
             return;
         }
@@ -1814,6 +1816,8 @@ std::int64_t NoteEditor::stretchMap(std::int64_t songTick) const noexcept {
 }
 // ---- The editor's context menu -----------------------------------------------------------------
 std::string NoteEditor::named(int key) const {
+    if (const auto it = drumNames_.find(key); it != drumNames_.end() && !it->second.empty())
+        return it->second;
     const auto *clip = panel.details();
     return noteName(key, spelling, clip != nullptr ? static_cast<int>(clip->scale.root) : 0);
 }
@@ -2017,7 +2021,24 @@ void NoteEditor::prune() {
     std::erase_if(otherSelected_, [](const auto &entry) { return entry.second.empty(); });
     if (scaleFolded_ && !scaleOn())
         scaleFolded_ = false;
-    if (folded_ || scaleFolded_ || keys.isFolded())
+    // Manual 10.6. Outside Fold to Notes, show the keys with occupied pads.
+    drumNames_.clear();
+    if (const auto *clip = panel.details()) {
+        if (const auto *track = panel.root.reader().findTrack(clip->trackId)) {
+            for (const auto &chain : track->rackChains) {
+                if (!chain.drum || chain.drum->isReturn || !chain.hasDevices) continue;
+                const auto add = [&](int key) {
+                    auto [it, inserted] = drumNames_.try_emplace(key, chain.name);
+                    if (!inserted) it->second = "Multi";
+                };
+                if (chain.drum->receive)
+                    add(static_cast<int>(*chain.drum->receive));
+                else
+                    for (int key = 0; key < kNoteKeys; ++key) add(key);
+            }
+        }
+    }
+    if (folded_ || scaleFolded_ || keys.isFolded() || !drumNames_.empty())
         refold();
     updateCursor();
 }
@@ -3078,6 +3099,9 @@ void NoteEditor::resized() {
             keys.keyHeight = KeyTracks::kDefaultHeight;
             if (folded_ && !every.empty()) {
                 setFold(true);
+            } else if (!folded_ && !drumNames_.empty()) {
+                refold();
+                keys.scrollY = 0;
             } else {
                 keys.unfold(area.getHeight());
                 const auto range = keyRange(every);
@@ -3332,6 +3356,19 @@ void NoteEditor::paint(juce::Graphics &g) {
                 break;
             const int key = *keys.keyOfRow(row);
             const bool sounding = keySounding(key);
+            if (!drumNames_.empty()) {
+                g.setColour(sounding ? look::accent : look::pianoWhite);
+                g.fillRect(keyboard.getX(), y, keyboard.getWidth(), keys.keyHeight);
+                g.setColour(look::pianoLine);
+                g.fillRect(keyboard.getX(), y + keys.keyHeight - 1, keyboard.getWidth(), 1);
+                if (keys.keyHeight >= 9) {
+                    const juce::Rectangle<int> name(keyboard.getX() + 2, y, keyboard.getWidth() - 4, keys.keyHeight);
+                    labels_.push_back(name);
+                    g.setColour(look::ink);
+                    g.drawText(named(key), name, juce::Justification::centredLeft);
+                }
+                continue;
+            }
             if (blackKey(key)) {
                 g.setColour(look::pianoBlack);
                 g.fillRect(keyboard.getX(), y, keyboard.getWidth() * 3 / 5, keys.keyHeight);

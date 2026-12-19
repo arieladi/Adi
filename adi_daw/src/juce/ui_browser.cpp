@@ -4,6 +4,7 @@
 #include "ui_controls.hpp"
 #include "ui_look.hpp"
 #include "ui_shell.hpp"
+#include "adi/drum_pad.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -850,6 +851,11 @@ void BrowserPanel::refillFavorites(const LibraryQuery &query) {
         }
     if (favoriteMarks_.empty())
         return;
+    if (drumRackAvailable_) {
+        Row row{nullptr, &kDrumRackInfo, {}};
+        if (favoriteMarks(row) && query.matches(kDrumRackInfo.name))
+            rows_.push_back(row);
+    }
     for (const auto &device : builtinCatalog()) {
         Row row{nullptr, &device, {}};
         if (favoriteMarks(row) && query.matches(device.name))
@@ -1017,7 +1023,8 @@ void BrowserPanel::refillRows() {
         const auto role = d.instrument ? Role::Instrument : d.category == "MIDI Effects" ? Role::MidiEffect : Role::AudioEffect;
         if (swappingDevices && (!d.available || swapRole != role))
             return false;
-        const bool ownMatch = all ? std::ranges::binary_search(hits.builtins, &d) : query.matches(d.name);
+        const bool ownMatch = all && &d != &kDrumRackInfo
+                            ? std::ranges::binary_search(hits.builtins, &d) : query.matches(d.name);
         const auto presets = visiblePresets("internal", d.uid, std::nullopt, ownMatch);
         if (!ownMatch && presets.empty())
             return false;
@@ -1066,6 +1073,8 @@ void BrowserPanel::refillRows() {
     for (const auto &[glyph, category] : {std::pair{Instruments, "Instruments"}, std::pair{MidiFx, "MIDI Effects"}}) {
         if (!swappingDevices && !all && chosen.glyph != glyph) continue;
         std::vector<const BuiltinInfo *> in;
+        if (drumRackAvailable_ && !hotSwap_ && glyph == Instruments)
+            in.push_back(&kDrumRackInfo);
         for (const auto &d : builtinCatalog())
             if (d.category == category)
                 in.push_back(&d);
@@ -1524,7 +1533,7 @@ std::string BrowserPanel::droppedDevice(const juce::var &description) {
     if (!text.startsWith("adi-device:"))
         return {};
     const auto uid = text.fromFirstOccurrenceOf("adi-device:", false, false).toStdString();
-    return findBuiltin(uid) != nullptr ? uid : std::string();
+    return uid == kDrumRackUid || findBuiltin(uid) != nullptr ? uid : std::string();
 }
 const PluginEntry *BrowserPanel::draggedPlugin(const juce::DragAndDropTarget::SourceDetails &details) const {
     const auto *parts = details.description.getArray();

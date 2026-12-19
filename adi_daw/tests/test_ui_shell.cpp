@@ -6298,6 +6298,102 @@ void bypassedDeviceAppearance(AppCommands &commands, const std::filesystem::path
           "SC-90: reactivating restores the appearance of the whole device");
     view.setLookAndFeel(nullptr);
 }
+void drumBrowser(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "drum-browser.adi", true, {}, error);
+    check(document != nullptr, "SC-295: open the kit browser");
+    if (!document) return;
+    auto &store = document->store();
+    check(test::installDrumChains(store), "SC-295: stage the drum schema");
+    document->view().refresh(store);
+    check(document->synchronise(), "SC-295: publish the staged project");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "drum-browser");
+    root.loadBuiltin = [&](const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
+        return document->insertBuiltin(uid, track, before);
+    };
+    root.arrangement.geometry.selection.track = 2;
+    root.setSize(1250, 810);
+    root.frame();
+    auto &browser = root.browser;
+    const auto row = [&]() -> int {
+        for (std::size_t i = 0; i < browser.rows().size(); ++i)
+            if (const auto *device = browser.rows()[i].device; device && device->name == "Drum Rack")
+                return static_cast<int>(i);
+        return -1;
+    };
+    const auto choose = [&](const char *label) {
+        for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
+            if (browser.sidebar()[i].name == label) {
+                browser.choose(static_cast<int>(i));
+                break;
+            }
+    };
+    choose("Instruments");
+    check(row()==0, "SC-295: Drum Rack appears alphabetically in Instruments on a staged project");
+    choose("All");
+    browser.search.setText("drum rack", false);
+    browser.search.onTextChange();
+    const auto hit = row();
+    check(hit >= 0, "SC-295: All finds the kit by name");
+    if (hit < 0) return;
+    const auto &info = *browser.rows()[static_cast<std::size_t>(hit)].device;
+    check(BrowserPanel::droppedDevice(BrowserPanel::deviceDescription(info)) == info.uid,
+          "SC-295: the kit can be dragged from search results");
+    check(browser.load(hit) && store.db().execAndGet("SELECT count(*) FROM devices WHERE rack_kind='drum'").getInt()==1,
+          "SC-295: load the search result as an empty kit on the selected MIDI track");
+}
+
+void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "drum-editor.adi", true, {}, error);
+    check(document != nullptr, "SC-295: open a kit in the note editor");
+    if (!document) return;
+    auto &store = document->store();
+    check(test::installDrumChains(store), "SC-295: install pad assignments");
+    auto &db = store.db();
+    db.exec("INSERT INTO device_chains(id,track_id) VALUES(70,2);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(71,70,'Kit',1,'drum');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES"
+            "(72,71,0,'Kick'),(73,71,1,'Hat'),(74,71,2,'Empty'),(75,71,3,'Room');"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES"
+            "(80,72,'Low',1,'instrument'),(81,73,'High',1,'instrument'),(82,75,'Space',1,'audio_effect');"
+            "INSERT INTO rack_drum_chains(chain_id,receive_note,is_return) VALUES"
+            "(72,36,0),(73,42,0),(74,37,0),(75,NULL,1);");
+    document->view().refresh(store);
+    std::vector<OpRequest> setup(2);
+    setup[0].opType = "clip.create";
+    setup[0].payload = {{"id",11},{"track",2},{"kind","midi"},{"pos",0},{"length",textproj::kWhole}};
+    setup[1].opType = "note.insert";
+    setup[1].payload = {{"clip",11},{"note",1},{"start",0},{"dur",120},{"key",36}};
+    check(document->ops().submit(std::move(setup)).ok && document->synchronise(), "SC-295: put a kick in a clip");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "drum-editor");
+    root.setSize(1250, 810);
+    const auto refresh = [&] { document->tick(32); root.frame(); };
+    refresh();
+    root.selectClip(11);
+    root.showClipView();
+    refresh();
+    auto &ed = root.clipView.notes;
+    check(root.clipView.clip()==11 && !ed.folded() && ed.keys.rowCount()==2 && ed.keys.rowOf(42)==0 &&
+              ed.keys.rowOf(36)==1 && ed.named(36)=="Kick" && ed.named(42)=="Hat",
+          "SC-295: with Fold off the ruler names just the two occupied pads, highest first");
+    ed.setFold(true);
+    check(ed.folded() && ed.keys.rowCount()==1 && ed.keys.rowOf(36)==0,
+          "SC-295: Fold to Notes hides the unused hat");
+    check(document->swapDrumPads(2,71,36,38), "SC-295: move the pad while its note is open");
+    refresh();
+    check(ed.keys.rowOf(36)==0 && ed.named(36)!="Kick", "SC-295: Fold to Notes still shows the old note");
+    ed.setFold(false);
+    check(!ed.folded() && ed.keys.rowCount()==2 && !ed.keys.rowOf(36) && ed.named(38)=="Kick",
+          "SC-295: unfold to the new kit mapping");
+    check(document->ops().undo().ok, "SC-295: undo the pad move");
+    refresh();
+    check(ed.keys.rowOf(36)==1 && !ed.keys.rowOf(38) && ed.named(36)=="Kick",
+          "SC-295: the open editor follows Undo without reselecting the clip");
+}
+
 void rackMixer(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "rack-mixer.adi", true, {}, error);
@@ -47069,6 +47165,12 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (routing choosers)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--drum-kit-only") {
+        drumBrowser(commands, temp.path());
+        drumEditor(commands, temp.path());
+        std::printf("%d checks, %d failures (drum kit)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mixview-only") {
         // Deliberately before every UiPeerRoot/addToDesktop/reference() branch below.
         // Fake plug-ins and UiFakePeer only; no native window, desktop input/capture or audio device.
@@ -51500,6 +51602,8 @@ int main(int argc, char **argv) {
     trace("browserPreview", [&] { browserPreview(temp.path()); });
     trace("browserSearchSpeed", [&] { browserSearchSpeed(commands, temp.path()); });
     trace("bypassedDeviceAppearance", [&] { bypassedDeviceAppearance(commands, temp.path()); });
+    trace("drumBrowser", [&] { drumBrowser(commands, temp.path()); });
+    trace("drumEditor", [&] { drumEditor(commands, temp.path()); });
     trace("rackMixer", [&] { rackMixer(commands, temp.path()); });
     trace("rackAutoSelect", [&] { rackAutoSelect(commands, temp.path()); });
     trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });

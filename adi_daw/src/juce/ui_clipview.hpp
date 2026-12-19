@@ -421,6 +421,7 @@ class NoteEditor final : public juce::Component {
     bool copying_ = false, folded_ = false, drawMode_ = false, scaleFolded_ = false;
     // The key tracks shown, after either fold or none.
     void refold();
+    std::map<int, std::string> drumNames_;
     int drawKey_ = 0;
     // A freehand stroke: the key it crossed at each grid step it passed, by the step's song tick.
     bool lockedStroke_ = true;
