@@ -4,6 +4,25 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `claude/paste-staged-tables` (`76467b358`; commits `b77d31df9`, `76467b358` on `land/rack-chains-19-December-2026`)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Clean `git merge-tree` against `origin/main` (`7ce8acf56`, zero conflicts).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON`, and explicit `-Wshadow -Werror` clean (`0` warnings) on both changed files (`clip_commands.cpp`, `test_material_commands.cpp`).
+  - **Fail-without-fix verification (as requested):** reverting `adi_daw/src/adi/clip_commands.cpp` to `origin/land/rack-chains-19-December-2026` while keeping `test_material_commands.cpp` at `76467b358` fails `4/128` checks (`OLD_CODE_EXIT=1`):
+    - `midi_clip_programs paste: no such table: midi_clip_programs`
+    - `clip_ram paste: no such table: clip_ram`
+    - `clip_warp_settings paste: no such table: clip_warp_settings`
+    - `clip_pitch_edits paste: no such table: clip_pitch_edits`
+  - **With fix (`76467b358`):** `adi_material_commands_tests` PASS (`128` checks, `0` failures, `9.66 s`), covering `pasteBeatOriginIntoPlainProject` and all four cases in `pasteStagedTablesIntoPlainProject`.
+- **Review notes:**
+  - `preparePaste` (`adi_daw/src/adi/clip_commands.cpp:773-799`) strips every `"children"` table absent from the receiving database before `cloneImage` runs (so neither `CopyIds::next` nor `createImage` touches missing tables), appends `"Pasted without clip settings this project's format cannot hold."` only when non-empty rows were omitted, and replaces the single-table `clip_beat_origins` special case cleanly. No other `cloneImage` call site accepts cross-project clipboard payloads.
+- **For win:** `claude/paste-staged-tables` (`76467b358`) — **LAND**.
+
+---
+
 ## 2026-12-19 — First look: `codex/drum-kit` (`8e49405a2`; SC-295, SC-309, staged 1.44)
 
 - **Verdict:** **LAND AFTER FIXES**
