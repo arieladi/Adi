@@ -596,8 +596,15 @@ class AdiRootComponent final : public juce::Component,
     // letter, selected; the returns shown again if they were hidden. With `group`, Insert Return Track
     // in Group (ADR-0247 d2): inside it, after what it holds, lettered with its initial ("DA").
     bool insertTrack(bool midi, std::optional<std::int64_t> after = std::nullopt);
+    std::function<void(std::int64_t)> saveTrackDefault;
+    std::function<SubmitResult(std::vector<OpRequest>)> submitNewTrack;
     bool insertReturnTrack(std::int64_t group = 0);
     void attachTrackRendering(ProjectDocument &document) noexcept { trackRenderDocument_ = &document; }
+    struct RackMenu {
+        std::vector<rows::DeviceChain> chains;
+        bool colors = false;
+    };
+    RackMenu rackMenu(std::int64_t device) const;
     void addTrackRenderItems(juce::PopupMenu &, std::int64_t track);
     void mark(unsigned bits) noexcept { dirty_.mark(bits); }
     const SnapshotReader &reader() const noexcept { return *reader_; }

@@ -39,6 +39,7 @@ Main is at 1.24. PLAN PD-10's register of pending minors is this table. Minors l
 | 1.36 | assigned by the lead | SC-228 and SC-240 together: the groove pool (plan row MI-05) | none yet | reserved 18 December |
 | 1.37 | assigned by the lead | SC-242: the controller layout per MIDI track, with its custom mapping to follow the reading of the dialog (Live 12 manual, 15.3.2 and ADR-0178 d5) | `track_controller_layouts` | reserved 18 December |
 | 1.40 | assigned by the lead | SC-243: MIDI Tool settings, pending the reading of what the song retains (Live 12 manual, 11.1 and plan MI-07) | none yet | reserved 18 December |
+| 1.42 | Codex Pro DAW builder | SC-308: a rack chain’s colour, one optional palette index in `device_chain_colors` keyed to `device_chains` | none | reserved by the lead 18 December |
 | 1.43 | Codex Pro DAW builder | SC-303: chain volume and pan, one optional row per rack chain keyed to `device_chains` (ADR-0253 d8, DF-E73). Mute and solo stay on the chain. | none | reserved by the lead 19 December |
 | 1.44 | Codex Pro DAW builder | SC-295 and SC-309, DEV-04. Drum chain Receive, Play, choke group, return identity and post-fader sends to rack and song returns. | none | reserved by the lead 19 December |
 | 1.47 | — | the next minor, by reservation here (1.38, 1.39, 1.41, 1.42, 1.45 and 1.46 are reserved by the lead; their rows arrive with their branches) | — | free |

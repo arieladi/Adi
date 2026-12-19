@@ -147,6 +147,9 @@ class ColourChooser final : public juce::PopupMenu::CustomComponent {
     int hover_ = -1;
 };
 } // namespace
+void addPalette(juce::PopupMenu &menu, std::int64_t current, std::function<void(int)> pick) {
+    menu.addCustomItem(1, std::make_unique<ColourChooser>(std::move(pick), current));
+}
 void paintPlaybackProblemMark(juce::Graphics &g, juce::Rectangle<float> bounds) {
     g.setColour(look::error);
     g.fillRect(bounds);
@@ -4060,6 +4063,13 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
     }
     root.addTrackAutomationDeleteItem(menu, track);
     root.addTrackRenderItems(menu, track);
+    if (channel && (channel->kind == "audio" || channel->kind == "midi" || channel->kind == "instrument")) {
+        menu.addItem(channel->kind == "audio" ? "Save as Default Audio Track" : "Save as Default MIDI Track",
+                     static_cast<bool>(root.saveTrackDefault), false,
+                     [safe = SafePointer<ArrangementView>(this), track] {
+                         if (safe && safe->root.saveTrackDefault) safe->root.saveTrackDefault(track);
+                     });
+    }
     if (const auto *target = reader().findTrack(track); supportsTakeLanes(target)) {
         const bool lanesShown = geometry.shownTakeLanes.contains(track) && !geometry.foldedTracks.contains(track);
         menu.addItem(lanesShown ? "Hide Take Lanes" : "Show Take Lanes", lanesShown || !target->takeLanes.empty(), false,

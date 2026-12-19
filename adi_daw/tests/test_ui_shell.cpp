@@ -5260,6 +5260,14 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                       (menuItem("Delete Track") || menuItem("Delete")) && menuItem("Group Tracks") &&
                       colour && colour->customComponent && !menuItem("Auto Gain Stage: gated RMS, -18 dBFS"),
                   "a channel-name popup selects that track, clears the old edit target and offers its track menu");
+            std::int64_t defaultTrack = 0;
+            root.saveTrackDefault = [&](std::int64_t track) { defaultTrack = track; };
+            two->mouseDown(pressAt(*two, {20.f, 8.f}, right));
+            const auto saveMidi = menuItem("Save as Default MIDI Track");
+            if (saveMidi && saveMidi->isEnabled && saveMidi->action) saveMidi->action();
+            root.saveTrackDefault = {};
+            check(defaultTrack == 2 && !menuItem("Save as Default Audio Track"),
+                  "SC-281: the MIDI track header can save the default MIDI chain");
             four->mouseDown(pressAt(*four, {20.f, 8.f}, juce::ModifierKeys::commandModifier));
             four->mouseDown(pressAt(*four, {20.f, 8.f}, right));
             const auto rename = menuItem("Rename");
@@ -7830,11 +7838,11 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     for (const auto &r : browser.rows()) {
         if (r.heading.isNotEmpty())
             folders.push_back(r.heading);
-        // Every entry loads with Pd on (Hybrid Reverb too, since its native core landed); none with it off.
+        // An empty rack needs no plug-in host, even in a build without Pd.
 #if ADI_WITH_PD
         const bool expected = true;
 #else
-        const bool expected = r.device == nullptr;
+        const bool expected = r.device == nullptr || !r.device->rackKind.empty();
 #endif
         if (r.device != nullptr && BrowserPanel::unavailable(*r.device).empty() != expected)
             dimmedRight = false;
@@ -7843,6 +7851,114 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                                                "Pitch & Modulation", "Reverb & Resonance", "Utilities"} &&
               dimmedRight && find("Auto Filter") >= 0 && find("Chord Comb") < 0,
           "Audio Effects lists Live's seven folders with their effects, each dimmed when this build cannot load it");
+    const auto emptyRack = [&](const char *name, const char *kind, std::int64_t track) {
+        const auto index = find(name);
+        if (index < 0) {
+            check(false, (std::string("SC-307: Browser lists ") + name).c_str());
+            return;
+        }
+        const auto &listed = *browser.rows()[static_cast<std::size_t>(index)].device;
+        const juce::DragAndDropTarget::SourceDetails drag(BrowserPanel::deviceDescription(listed), &browser, {});
+        if (track == 2) {
+            const auto head = OpJournal(document->store()).headSeq();
+            check(!browser.loadDroppedDevice(drag, 4) && OpJournal(document->store()).headSeq() == head,
+                  "SC-307: a MIDI rack dropped on an audio track leaves the song alone");
+            root.say({});
+        }
+        const auto refs = value(document->store(), "SELECT count(*) FROM plugin_refs");
+        const bool loaded = browser.acceptsDeviceDrop(drag) && browser.loadDroppedDevice(drag, track);
+        refresh();
+        const auto count = [&] {
+            SQLite::Statement rack(document->store().db(),
+                "SELECT count(*) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                "WHERE c.track_id=? AND d.name=? AND d.is_rack=1 AND d.plugin_ref_id IS NULL AND d.rack_kind=? "
+                "AND NOT EXISTS (SELECT 1 FROM device_chains child WHERE child.parent_device_id=d.id)");
+            rack.bind(1, track);
+            rack.bind(2, name);
+            rack.bind(3, kind);
+            return rack.executeStep() ? rack.getColumn(0).getInt() : -1;
+        };
+        check(loaded && count() == 1 && value(document->store(), "SELECT count(*) FROM plugin_refs") == refs,
+              (std::string("SC-307: drag an empty ") + name + " onto a track without registering a plug-in").c_str());
+        if (loaded && listed.rackKind == "audio_effect") {
+            // The title menu exposes each chain even while the rack is folded.
+            const auto id = document->store().db().execAndGet("SELECT id FROM devices WHERE rack_kind='audio_effect'").getInt64();
+            check(document->deviceAction("chain.create", {{"id", 909}, {"device", id}, {"name", "Bright"}}),
+                  "SC-308: a named rack chain");
+            refresh();
+            const auto chainMenu = [&] {
+                for (const auto &panel : root.devices.panels) {
+                    if (panel->id != id) continue;
+                    auto menu = panel->commands();
+                    for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                        if (it.getItem().text == "Bright" && it.getItem().subMenu)
+                            return *it.getItem().subMenu;
+                }
+                return juce::PopupMenu{};
+            };
+            const auto library = dir / "Rack Library";
+            std::filesystem::path saved;
+            root.devices.saveChainPreset = [&](const DevicePanelData &target, const rows::DeviceChain &chain) {
+                if (target.id == id && chain.id == 909)
+                    (void)document->saveChainPreset(target, chain.id, library, "Bright chain", saved);
+            };
+            root.devices.submit = [&](const std::string &op, Payload payload) {
+                return document->deviceAction(op, std::move(payload));
+            };
+            const auto own = chainMenu();
+            bool hasSave = false, hasPalette = false;
+            for (juce::PopupMenu::MenuItemIterator it(own); it.next();) {
+                if (it.getItem().text.startsWith("Save Preset")) hasSave = it.getItem().isEnabled;
+                if (it.getItem().customComponent) hasPalette = true;
+            }
+            auto &db = document->store().db();
+            if (!db.tableExists("device_chain_colors")) {
+                check(hasSave && !hasPalette, "SC-308: chain presets work before the colour step is enabled");
+                std::ifstream staged(ADI_CHAIN_COLOR_SCHEMA);
+                check(static_cast<bool>(staged), "SC-308: read the staged chain colour step");
+                db.exec(std::string{std::istreambuf_iterator<char>(staged), std::istreambuf_iterator<char>()});
+            }
+            const auto colored = chainMenu();
+            for (juce::PopupMenu::MenuItemIterator it(colored); it.next();)
+                if (auto *chooser = it.getItem().customComponent.get()) {
+                    chooser->mouseUp(pressAt(*chooser, {7.f, 7.f}));
+                    break;
+                }
+            refresh();
+            const auto picked = [&] { return db.execAndGet(
+                "SELECT count(*) FROM device_chain_colors WHERE chain_id=909 AND color=0").getInt() == 1; };
+            check(picked(), "SC-308: the rack chain menu assigns the first palette colour");
+            const auto toSave = chainMenu();
+            for (juce::PopupMenu::MenuItemIterator it(toSave); it.next();)
+                if (it.getItem().text.startsWith("Save Preset") && it.getItem().action) it.getItem().action();
+            browser.setDevicePresets(preset::list(library));
+            const auto entry = std::ranges::find_if(browser.rows(), [&](const auto &row) {
+                return row.savedPreset && row.savedPreset->path == saved;
+            });
+            const bool listedPreset = entry != browser.rows().end();
+            browser.loadDevicePreset = [&](const std::filesystem::path &file) {
+                return document->loadDevicePreset(preset::read(file), track, id) == id;
+            };
+            const bool recalled = listedPreset && browser.load(static_cast<int>(entry - browser.rows().begin()));
+            refresh();
+            check(recalled && db.execAndGet("SELECT count(*) FROM device_chain_colors WHERE color=0").getInt() == 2,
+                  "SC-308: save a coloured chain and recall it from the Browser under Audio Effect Rack");
+            if (recalled) check(root.command(AppCommands::Undo) && picked(), "SC-308: Undo only the recalled chain");
+            browser.setDevicePresets({});
+            browser.loadDevicePreset = {};
+            root.devices.submit = {};
+            root.devices.saveChainPreset = {};
+            if (picked()) check(root.command(AppCommands::Undo) && !picked(), "SC-308: Undo only the chain colour");
+            check(root.command(AppCommands::Undo), "SC-308: remove the menu fixture chain");
+            refresh();
+        }
+        if (loaded) {
+            check(root.command(AppCommands::Undo) && count() == 0 && root.command(AppCommands::Redo) && count() == 1 &&
+                      root.command(AppCommands::Undo) && count() == 0, "SC-307: rack insertion is one reversible edit");
+            refresh();
+        }
+    };
+    emptyRack("Audio Effect Rack", "audio_effect", 4);
     rowOf = find("Hybrid Reverb");
 #if ADI_WITH_PD
     // It loads on 3 Audio, one step; undone, the track is as it was, still the one chosen.
@@ -7865,25 +7981,44 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     // OneShot loads onto a MIDI track from there, one step, and says why where this build cannot load it.
     root.say({});
     browser.choose(instruments);
-    check(browser.rows().size() == 2 && browser.rows()[0].device != nullptr &&
-              browser.rows()[0].device->name == "OneShot" && browser.rows()[1].device != nullptr &&
-              browser.rows()[1].device->name == "Sampler" &&
+    emptyRack("Instrument Rack", "instrument", 2);
+    emptyRack("Drum Rack", "drum", 2);
+    if (const int index = find("Drum Rack"); index >= 0) {
+        const auto &rack = *browser.rows()[static_cast<std::size_t>(index)].device;
+        const juce::DragAndDropTarget::SourceDetails drag(BrowserPanel::deviceDescription(rack), &browser, {});
+        const auto tracks = value(document->store(), "SELECT count(*) FROM tracks");
+        const bool loaded = browser.loadDroppedDevice(drag, 0);
+        refresh();
+        check(loaded && value(document->store(), "SELECT t.kind FROM tracks t JOIN device_chains c ON c.track_id=t.id "
+              "JOIN devices d ON d.chain_id=c.id WHERE d.rack_kind='drum'") == "midi" &&
+              value(document->store(), "SELECT count(*) FROM tracks") != tracks,
+              "SC-307: a Drum Rack dropped in empty space creates a MIDI track");
+        if (loaded) {
+            check(root.command(AppCommands::Undo) && value(document->store(), "SELECT count(*) FROM tracks") == tracks,
+                  "SC-307: one Undo takes the new track and Drum Rack away together");
+            refresh();
+        }
+    }
+    root.arrangement.geometry.selection.track = 4;
+    const auto oneShotRow = find("OneShot");
+    check(browser.rows().size() == 4 && find("Drum Rack") == 0 && find("Instrument Rack") == 1 &&
+              oneShotRow == 2 && find("Sampler") == 3 &&
               root.error().find("wait for the devices lane") == std::string::npos,
-          "Instruments lists ADI's own instruments, OneShot and Sampler, by name");
+          "Instruments lists the two racks, OneShot and Sampler by name");
 #if ADI_WITH_PD
-    check(!browser.load(0) && root.error().find("load it onto a MIDI track") != std::string::npos,
+    check(!browser.load(oneShotRow) && root.error().find("load it onto a MIDI track") != std::string::npos,
           "OneShot onto the selected 3 Audio is refused, and the Status Bar says to use a MIDI track");
 #endif
     root.arrangement.geometry.selection.track = 2; // 1 MIDI
 #if ADI_WITH_PD
-    check(browser.load(0) && document->ops().nextUndo() && document->ops().nextUndo()->label == "Insert OneShot" &&
+    check(browser.load(oneShotRow) && document->ops().nextUndo() && document->ops().nextUndo()->label == "Insert OneShot" &&
               value(document->store(), "SELECT count(*) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
                                        "WHERE c.track_id=2 AND d.name='OneShot'") == "1",
           "OneShot loads from the Browser's Instruments onto 1 MIDI, one step");
     check(root.command(AppCommands::Undo), "undo the OneShot load");
     refresh();
 #else
-    check(!browser.load(0) && root.error().find("Pd devices") != std::string::npos,
+    check(!browser.load(oneShotRow) && root.error().find("Pd devices") != std::string::npos,
           "without Pd, OneShot is dimmed in Instruments, and a double-click says why");
 #endif
     root.arrangement.geometry.selection.track = 4;
@@ -7891,10 +8026,11 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     check(midiEffects == audioEffects + 1, "SC-294: MIDI Effects follows Audio Effects");
     if (midiEffects >= 0) {
         browser.choose(midiEffects);
-        check(browser.rows().size() == 11 && find("Arpeggiator") == 0 && find("Velocity") == 10 &&
+        emptyRack("MIDI Effect Rack", "midi_effect", 2);
+        check(browser.rows().size() == 12 && find("Arpeggiator") == 0 && find("Velocity") == 11 &&
                   std::ranges::all_of(browser.rows(), [](const auto &row) {
                       return row.device && row.device->category == "MIDI Effects" && row.device->available;
-                  }), "SC-294: eleven available native MIDI effects, by name");
+                  }), "SC-294: eleven available native MIDI effects and an empty rack, by name");
         root.arrangement.geometry.selection.track = 2;
         rows::PluginRef synth;
         synth.format = "clap";
@@ -12461,6 +12597,8 @@ void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
         check(provisionDefaultUserLibrary(library, why) &&
                   std::filesystem::is_directory(library / "Clips") &&
                   std::filesystem::is_directory(library / "Defaults") &&
+                  std::filesystem::is_directory(library / "Defaults/Dropping Samples/On Device View") &&
+                  std::filesystem::is_directory(library / "Defaults/Dropping Samples/On Drum Rack") &&
                   std::filesystem::is_directory(library / "Grooves") &&
                   std::filesystem::is_directory(library / "Presets") &&
                   std::filesystem::is_directory(library / "Samples"),
@@ -12857,6 +12995,9 @@ void browserStarterDrums(AppCommands &commands, const std::filesystem::path &dir
                   return file->path.parent_path().filename() == "Loops";
               }) == 4,
           "SC-128: Drums lists the twelve hits and four loops");
+    check(std::ranges::count_if(browser.rows(), [](const auto &row) {
+              return row.device && row.device->name == "Drum Rack";
+          }) == 1, "SC-307: Drums also offers the generic empty Drum Rack");
     browser.search.setText("128 loop", false);
     browser.search.onTextChange();
     check(browser.shown().size() == 1 && browser.shown().front()->name == "Starter Loop Skips 128 BPM.wav",
@@ -32488,6 +32629,32 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
         refresh();
         return undone && chain() == order;
     };
+    {
+        auto &browser = root.browser;
+        LibraryListing defaults;
+        defaults.places.push_back({"User Library", dir / "Drop Library", "user-defaults", true, {},
+                                   {"Defaults/Dropping Samples/On Device View", "Defaults/Dropping Samples/On Drum Rack"}});
+        browser.setListing(std::move(defaults));
+        for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
+            if (browser.sidebar()[i].place == "user-defaults") browser.choose(static_cast<int>(i));
+        const auto findFolder = [&](std::string_view name) {
+            const auto &rows = browser.rows();
+            const auto found = std::find_if(rows.begin(), rows.end(), [&](const auto &row) {
+                return row.folder && row.folder->name == name;
+            });
+            return found == rows.end() ? -1 : static_cast<int>(found - rows.begin());
+        };
+        const bool opened = browser.load(findFolder("Defaults")) && browser.load(findFolder("Dropping Samples"));
+        std::int64_t saved = 0;
+        root.devices.saveSampleDropDefault = [&](const DevicePanelData &target, bool pad) {
+            if (!pad) saved = target.id;
+        };
+        const auto row = findFolder("On Device View");
+        const auto point = browser.getLocalPoint(&browser.list, browser.list.getRowPosition(row, true).getCentre());
+        check(opened && row >= 0 && move(browser, point) && saved == duplicateId && chain() == order,
+              "SC-281: a title drag to On Device View sends the captured device without moving it");
+        root.devices.saveSampleDropDefault = {};
+    }
     check(move(root.devices, {0, root.devices.getHeight() / 2}) &&
               chain() == std::vector<std::int64_t>{duplicateId, 3} && undoMove(),
           "dropping a plug-in before another device reorders their IDs in one undo step");
