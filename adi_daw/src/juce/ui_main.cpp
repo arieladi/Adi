@@ -643,10 +643,15 @@ class AdiApplication final : public juce::JUCEApplication,
         bool hashing = false;
         std::stop_token stop;
     };
+    struct TagChange {
+        std::string volume, relative, tag;
+        bool assigned;
+    };
     struct LibraryOwner {
         std::mutex mutex;
         std::condition_variable wake;
         std::optional<LibraryRequest> pending;
+        std::vector<TagChange> tags; // authored edits survive cancellation of a scan
         std::stop_source cancel;
         bool stop = false, scanning = false;
     };
@@ -773,6 +778,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                        path});
                 }
         if (file.empty() || smokeOutput_ != juce::File{} || (folders.empty() && !libraryOwner_)) {
+            pendingPlaces_.clear();
             libraryReady_ = true;
             if (root_) {
                 root_->browser.setLibrarySnapshot(library_, true);
@@ -785,8 +791,9 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!libraryOwner_)
             startLibraryWorker(file);
         libraryReady_ = false;
+        pendingPlaces_ = folders;
         if (root_) {
-            root_->browser.setLibrarySnapshot(library_, false);
+            root_->browser.setLibrarySnapshot(library_, false, pendingPlaces_);
             if (rescan) root_->say(kLibraryRescanStatus);
         }
         {
@@ -805,17 +812,31 @@ class AdiApplication final : public juce::JUCEApplication,
             bool hashing = false;
             for (;;) {
                 LibraryRequest request;
+                std::vector<TagChange> tags;
                 {
                     std::unique_lock lock(owner->mutex);
                     owner->wake.wait(lock, [&owner] { return owner->stop || owner->pending.has_value(); });
-                    if (owner->stop)
+                    if (owner->stop && owner->tags.empty())
+                        return;
+                    tags.swap(owner->tags);
+                    if (!owner->pending)
                         return;
                     request = std::move(*owner->pending);
                     owner->pending.reset();
                     owner->scanning = true;
                 }
                 LibraryListing listing;
+                std::string tagError;
                 try {
+                    for (const auto &change : tags) {
+                        if (!index) {
+                            tagError = "The library index is unavailable.";
+                            break;
+                        }
+                        std::string error;
+                        if (!index->editTag(change.volume, change.relative, change.tag, change.assigned, error))
+                            tagError = std::move(error);
+                    }
                     if (index && hashing != request.hashing) {
                         if (request.hashing)
                             index->start();
@@ -839,6 +860,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 } catch (const std::exception &e) {
                     listing.error = std::string("The library could not be indexed: ") + e.what();
                 }
+                if (!tagError.empty())
+                    listing.error = std::move(tagError);
                 std::shared_ptr<const BrowserLibrarySnapshot> snapshot;
                 std::string searchError;
                 if (!request.stop.stop_requested()) {
@@ -858,6 +881,7 @@ class AdiApplication final : public juce::JUCEApplication,
                         if (stop.stop_requested() || juce::JUCEApplicationBase::getInstance() != this)
                             return;
                         if (found) library_ = found;
+                        pendingPlaces_.clear();
                         libraryReady_ = true;
                         if (root_) {
                             root_->browser.setLibrarySnapshot(library_, true);
@@ -2743,8 +2767,19 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->browser.setCurrentProjectSnapshot(projectLibrary_.update(document_->store()));
         root->browser.restoreLabel(*settings_);
-        root->browser.setLibrarySnapshot(library_, libraryReady_);
+        root->browser.setLibrarySnapshot(library_, libraryReady_, pendingPlaces_);
         root->browser.requestLibraryRescan = [this] { startLibrary(true); };
+        root->browser.editFileTag = [this](const LibraryFile &tagTarget, std::string tag, bool assigned) {
+            if (!libraryOwner_ || tagTarget.indexedPath.empty()) {
+                root_->say("Choose a file in an indexed folder.");
+                return;
+            }
+            {
+                std::lock_guard lock(libraryOwner_->mutex);
+                libraryOwner_->tags.push_back({tagTarget.volumeId, tagTarget.indexedPath, std::move(tag), assigned});
+            }
+            startLibrary(true);
+        };
         root->browser.requestAddFolder = [this] { chooseBrowserFolder(); };
         root->browser.addFolders = [this](std::span<const std::filesystem::path> folders) {
             editBrowserFolders(folders, ContentFolderEdit::Add);
@@ -2920,7 +2955,8 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->devices.duplicate = [this](std::int64_t id, std::int64_t track, std::optional<std::int64_t> before) {
             adi::DeviceCopy copy;
-            const bool ok = document_->copyDevice(id, copy) && document_->pasteDevice(copy, track, before);
+            const bool ok = document_->copyDevice(id, copy) &&
+                document_->pasteDevices(std::span(&copy, 1), track, before, ProjectDocument::DevicePaste::Duplicate);
             if (root_)
                 root_->say(ok ? std::string{} : document_->error());
             return ok;
@@ -2928,7 +2964,8 @@ class AdiApplication final : public juce::JUCEApplication,
         root->devices.duplicateSelection = [this](std::span<const DevicePanelData> selection, std::int64_t track,
                                                   std::optional<std::int64_t> before) {
             std::vector<adi::DeviceCopy> copy;
-            const bool ok = document_->copyDevices(selection, copy) && document_->pasteDevices(copy, track, before);
+            const bool ok = document_->copyDevices(selection, copy) &&
+                document_->pasteDevices(copy, track, before, ProjectDocument::DevicePaste::Duplicate);
             if (root_) root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
@@ -3005,6 +3042,11 @@ class AdiApplication final : public juce::JUCEApplication,
             });
         };
         root->retainedDeviceId = [this] { return document_->retainedDeviceId(); };
+        root->devices.compareDevice = [this](const DevicePanelData &target, DeviceCompare action) {
+            const bool ok = document_->compareDevice(target, action);
+            if (root_) root_->say(ok ? std::string{} : document_->error());
+            return ok;
+        };
         root->devices.savePreset = [this](const DevicePanelData &target) { promptDevicePreset(target); };
         root->devices.saveDefaultPreset = [this](const DevicePanelData &target) { saveDefaultPreset(target); };
         root->devices.hotSwap = [this](const DevicePanelData &target, std::optional<std::int32_t> slot) {
@@ -5787,6 +5829,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::shared_ptr<const BrowserLibrarySnapshot> library_;
     ProjectLibrary projectLibrary_;
     bool libraryReady_ = false;
+    std::vector<LibraryFolder> pendingPlaces_;
     // Collect and Export's worker. Completion becomes visible at thread exit.
     std::thread export_;
     std::future<StoreFileResult> exportResult_;

@@ -448,6 +448,7 @@ bool hasInvalidTimingMaps(SQLite::Database& db) {
     return false;
 }
 
+constexpr int clipWarpSettingsVersion = 1030; // SC-211, staged
 std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) {
     try {
         SQLite::Statement exists(db, "SELECT 1 FROM main.sqlite_master "
@@ -468,6 +469,11 @@ std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) 
             if (ns == "org.adidaw.session" && key == "clip_slots" &&
                 readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
+                continue;
+            if (ns == "org.adidaw.clip-warp" && key == "settings" &&
+                readerVersion >= clipWarpSettingsVersion && readerVersion >= minimum &&
+                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull() &&
+                db.tableExists("clip_warp_settings"))
                 continue;
             if (ns == "org.adidaw.track-routing" && key == "audio_io" &&
                 readerVersion >= kTrackRoutingSchemaUserVersion && readerVersion >= minimum &&
@@ -576,8 +582,11 @@ const std::vector<MigrationStep>& migrationSteps() {
         // 1.28 adds optional keys to the existing channel_map. No row rewrites.
         if constexpr (kUserVersion >= kMidiMpeSchemaUserVersion)
             released.push_back({kMidiMpeSchemaUserVersion % 1000, {}});
-        if constexpr (kUserVersion >= kClipBeatOriginSchemaUserVersion)
-            released.push_back({kClipBeatOriginSchemaUserVersion % 1000, {"clip_beat_origins"}});
+        // 1.30 is one staged step: the clip beat origin (SC-210) and the clip
+        // warp settings (SC-211) arrive together.
+        static_assert(kClipBeatOriginSchemaUserVersion == clipWarpSettingsVersion);
+        if constexpr (kUserVersion >= clipWarpSettingsVersion)
+            released.push_back({clipWarpSettingsVersion % 1000, {"clip_beat_origins", "clip_warp_settings"}});
         if constexpr (kUserVersion >= kTrackRoutingSchemaUserVersion)
             released.push_back({kTrackRoutingSchemaUserVersion % 1000,
                 {"track_inputs", "track_inputs_source", "track_outputs"}});
@@ -585,6 +594,8 @@ const std::vector<MigrationStep>& migrationSteps() {
             released.push_back({kRecordQuantizeSchemaUserVersion % 1000, {"track_record_quantize_triplets"}});
         if constexpr (kUserVersion >= kClipProgramSchemaUserVersion)
             released.push_back({kClipProgramSchemaUserVersion % 1000, {"midi_clip_programs"}});
+        if constexpr (kUserVersion >= 1034)
+            released.push_back({34, {"clip_ram"}});
         return released;
     }();
     return steps;
@@ -669,6 +680,15 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                         db.exec(obj.sql);
                 }
             }
+            if (step.toMinor == clipWarpSettingsVersion % 1000) {
+                db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
+                        "VALUES('org.adidaw.clip-warp','settings','essential',1030) "
+                        "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
+                        "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
+            }
+            if (step.toMinor == 34)
+                db.exec("INSERT INTO clip_ram(clip_id) SELECT l.clip_id FROM clip_launch l "
+                        "JOIN audio_clips a ON a.clip_id=l.clip_id WHERE l.ram_mode=1");
             if (step.toMinor == kTrackRoutingSchemaUserVersion % 1000) {
                 // Match the staged schema's project marker on existing files.
                 SQLite::Statement marker(db,

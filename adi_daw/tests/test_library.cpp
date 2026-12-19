@@ -132,6 +132,18 @@ void annotations() {
     more=data;more["media"][hash]["rating"]=6;check(!b.index->importJson(more.dump(),error),"invalid rating refused");
     more=data;more["media"][hash]["bpm"]=0;check(!b.index->importJson(more.dump(),error),"invalid BPM refused");
     Fixture later;check(later.index->importJson(data.dump(),error),"hash metadata may arrive before its file");
+    check(b.index->editTag(b.volume.id, "right", "Bass", true, error) &&
+          b.index->editTag(b.volume.id, "right", "warm", false, error), "SC-140: add and remove authored tags");
+    const auto changed = Json::parse(b.index->exportJson()).at("media").at(hash);
+    check(changed.at("tags") == Json::array({"Bass", "soft"}) && changed.at("rating") == 5 && changed.at("bpm") == 120,
+          "SC-140: tag edits preserve tempo, rating and other tags");
+    fs::rename(b.root / "right", b.root / "moved");
+    b.scan();
+    b.finish();
+    const auto files = b.index->entries();
+    check(std::ranges::any_of(files, [](const auto &entry) {
+        return entry.relativePath == "moved" && entry.tags == std::vector<std::string>{"Bass", "soft"};
+    }), "SC-140: the tags follow the content after a rename");
 }
 void cancellation() {
     {
