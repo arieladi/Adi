@@ -14030,6 +14030,193 @@ void clickControl(juce::Component &control, juce::Point<int> at) {
     control.mouseDown(pressAt(control, at.toFloat(), juce::ModifierKeys::leftButtonModifier));
     control.mouseUp(pressAt(control, at.toFloat()));
 }
+void deviceCompareCommands(AppCommands &commands, const std::filesystem::path &dir) {
+    constexpr auto uid = "org.adidaw.builtin.utility";
+    const auto *utility = findBuiltin(uid);
+    if (!utility || !utility->available) return;
+    std::string error;
+    auto doc = ProjectDocument::open(dir / "compare-commands.adi", true, device::withBuiltinDevices(), error);
+    const bool inserted = doc && doc->insertBuiltin(uid, 4, {});
+    check(inserted, "SC-298: Utility for the Compare commands");
+    if (!inserted) return;
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(),
+                          doc->sessionState(), "compare-commands");
+    UiPeerRoot host;
+    host.setSize(1600, 1000);
+    host.addAndMakeVisible(root);
+    host.setVisible(true);
+    host.addToDesktop(0);
+    root.devices.publication = [&] { return doc->parameterFeed().current(); };
+    root.devices.compareDevice = [&](const DevicePanelData &target, DeviceCompare action) {
+        return doc->compareDevice(target, action);
+    };
+    root.setSize(1200, 800);
+    root.arrangement.geometry.selection.track = 4;
+    root.setDetailViews(false, true);
+    root.frame();
+    if (root.devices.panels.size() != 1) {
+        check(false, "SC-298: show the Utility panel");
+        return;
+    }
+    const auto item = [&](const juce::String &text) -> juce::PopupMenu::Item {
+        const auto menu = root.devices.panels.front()->commands();
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (it.getItem().text == text) return it.getItem();
+        return {};
+    };
+    auto &panel = *root.devices.panels.front();
+    panel.grabKeyboardFocus();
+    commands.activate(root);
+    const auto a = panel.title.getButtonText();
+    const auto toB = item("Compare: Switch to B");
+    const auto key = juce::KeyPress('p');
+    check(toB.action && item("Compare: Copy A to B").action &&
+              commands.manager.getKeyMappings()->findCommandForKeyPress(key) == AppCommands::commandFor("edit.compare-switch") &&
+              AppCommands::commandFor("edit.compare-switch") != 0, "SC-298: P and both A commands");
+    check(commands.key(key, root, false), "SC-298: P switches the focused device");
+    root.frame();
+    const auto toA = item("Compare: Switch to A");
+    check(panel.title.getButtonText() == a + " (B)" && toA.action && item("Compare: Copy B to A").action,
+          "SC-298: B suffix and reversed commands");
+    if (toB.action) toB.action();
+    root.frame();
+    check(panel.title.getButtonText() == a + " (B)", "SC-298: a stale menu does not change sides");
+    if (toA.action) toA.action();
+    root.frame();
+    check(panel.title.getButtonText() == a, "SC-298: the title menu removes the B suffix");
+    root.transport.keyboard.setToggleState(true, juce::dontSendNotification);
+    check(!commands.key(key, root, false), "SC-298: plain P is reserved for an enabled Computer MIDI Keyboard");
+    root.transport.keyboard.setToggleState(false, juce::dontSendNotification);
+    commands.detach(root);
+}
+
+// SC-306, Live 12 manual 24. The menu works even when the strip has no visible panels.
+void deviceSelectorList(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    const auto path = dir / "device-list.adi";
+    auto document = ProjectDocument::open(path, true, {}, error);
+    check(document != nullptr, "SC-306: a project for device navigation");
+    if (!document) return;
+    document->store().db().exec(
+        "INSERT INTO device_chains(id,track_id) VALUES(70,2),(71,1);"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack) VALUES"
+        "(80,70,0,'First',0),(81,70,1,'Rack',1),(82,71,0,'Other track',0);"
+        "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(72,81,1,'Wet'),(73,81,0,'Dry');"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack) VALUES"
+        "(83,73,0,'Tone',0),(84,72,0,'Nested',1);"
+        "INSERT INTO device_chains(id,parent_device_id,name) VALUES(74,84,'Inside');"
+        "INSERT INTO plugin_refs(id,format,uid,name) VALUES(78,'clap','test.nested','Tone');"
+        "INSERT INTO devices(id,chain_id,ord,name,plugin_ref_id) VALUES(85,74,0,'Tone',78),(86,74,1,'Tail',78);"
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<18)"
+        " INSERT INTO devices(id,chain_id,ord,name) SELECT 100+i,70,i+1,'FX '||i FROM n;");
+    document.reset();
+    document = ProjectDocument::open(path, false, {}, error);
+    check(document != nullptr, "SC-306: reopen the nested rack");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "device-list");
+    UiPeerRoot host;
+    host.setSize(1600, 1000);
+    host.addAndMakeVisible(root);
+    host.setVisible(true);
+    host.addToDesktop(0);
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+        document->setParameterDemand(owner, ids);
+    };
+    root.setSize(1200, 800);
+    auto &track = root.arrangement.geometry.selection.track;
+    track = 2;
+    document->tick(0);
+    root.frame();
+    check(root.setDetailViews(false, false) && root.setMixView(true, false), "SC-306: start with Device View covered");
+    std::optional<juce::PopupMenu> menu;
+    auto &bar = root.status;
+    bar.onDeviceMenu = [&](juce::PopupMenu shown) { menu = std::move(shown); };
+    const auto point = bar.deviceSelector().getCentre().toFloat();
+    const auto popup = juce::ModifierKeys::rightButtonModifier;
+    bar.mouseDown(pressAt(bar, point.translated(-90.f, 0.f), popup));
+    check(!menu, "SC-306: only the device selector opens the list");
+    bar.mouseDown(pressAt(bar, point, popup));
+    bar.mouseUp(pressAt(bar, point));
+    check(menu && menu->getNumItems() == 20 && !root.devices.isVisible(),
+          "SC-306: right-click lists just this track in signal order without toggling the view");
+    if (!menu) return;
+    const auto at = [](const juce::PopupMenu *list, int position) -> juce::PopupMenu::Item {
+        if (list)
+            for (juce::PopupMenu::MenuItemIterator it(*list); it.next();)
+                if (position-- == 0) return it.getItem();
+        return {};
+    };
+    const auto first = at(&*menu, 0), rack = at(&*menu, 1), last = at(&*menu, 19);
+    const auto dry = at(rack.subMenu.get(), 0), wet = at(rack.subMenu.get(), 1);
+    const auto nested = at(wet.subMenu.get(), 0), inside = at(nested.subMenu.get(), 0);
+    const auto tone = at(inside.subMenu.get(), 0);
+    check(first.text == "First" && rack.text == "Rack" && rack.action && last.text == "FX 18" &&
+              dry.text == "Dry" && wet.text == "Wet" && nested.text == "Nested" && inside.text == "Inside" &&
+              tone.text == "Tone" && tone.action, "SC-306: racks are selectable and list chains in authored order");
+    const auto selected = [&](std::int64_t id) {
+        root.frame();
+        for (const auto &panel : root.devices.panels)
+            if (panel->id == id)
+                return root.devices.focusedDevice() == id && root.devices.insertPoint() == id &&
+                       root.devices.getLocalBounds().contains(root.devices.getLocalPoint(panel.get(), juce::Point<int>{5, 5}));
+        return false;
+    };
+    if (last.action) last.action();
+    check(!root.state().mixView && root.devices.isVisible() && selected(118),
+          "SC-306: choosing the last device reveals, selects and scrolls to it");
+    if (tone.action) tone.action();
+    check(selected(85), "SC-306: the inner Tone, not its namesake on the other chain");
+    auto &strip = root.devices;
+    strip.duplicate = [&](std::int64_t id, std::int64_t owner, std::optional<std::int64_t> before) {
+        DeviceCopy copy;
+        return document->copyDevice(id, copy) &&
+               document->pasteDevices(std::span(&copy, 1), owner, before, ProjectDocument::DevicePaste::Duplicate);
+    };
+    strip.duplicateSelection = [&](std::span<const DevicePanelData> targets, std::int64_t owner,
+                                   std::optional<std::int64_t> before) {
+        std::vector<DeviceCopy> copies;
+        return document->copyDevices(targets, copies) &&
+               document->pasteDevices(copies, owner, before, ProjectDocument::DevicePaste::Duplicate);
+    };
+    const auto contents = [&] {
+        return value(document->store(), "SELECT group_concat(name,',') FROM "
+                       "(SELECT name FROM devices WHERE chain_id=74 ORDER BY ord,id)");
+    };
+    const auto restore = [&] {
+        const bool undone = document->ops().undo().ok && document->synchronise();
+        document->tick(1);
+        root.frame();
+        if (tone.action) tone.action();
+        return undone && contents() == "Tone,Tail";
+    };
+    using Clip = DeviceChainStrip::Clip;
+    bool made = strip.clipboard(Clip::Duplicate, 85);
+    check(made && contents() == "Tone,Tone,Tail", "SC-306: duplicate before the next nested sibling");
+    if (made) check(restore(), "SC-306: Undo the nested duplicate");
+    made = strip.clipboard(Clip::Duplicate, 86);
+    check(made && contents() == "Tone,Tail,Tail", "SC-306: the last duplicate stays in its nested chain");
+    if (made) check(restore(), "SC-306: Undo the last nested duplicate");
+    for (const auto &panel : strip.panels) {
+        if (panel->id != 85 && panel->id != 86) continue;
+        auto mods = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+        if (panel->id == 86) mods = mods.withFlags(juce::ModifierKeys::shiftModifier);
+        panel->mouseDown(pressAt(panel->title, {4.f, 4.f}, mods));
+        panel->mouseUp(pressAt(panel->title, {4.f, 4.f}));
+    }
+    made = strip.clipboard(Clip::Duplicate, 86, true);
+    check(made && contents() == "Tone,Tail,Tone,Tail",
+          "SC-306: a range ending at the nested chain's end duplicates in order in that chain");
+    if (made) check(restore(), "SC-306: Undo the nested range duplicate");
+    if (rack.action) rack.action();
+    check(selected(81), "SC-306: jump back to the owning rack");
+    track = 1;
+    root.setDetailViews(false, false);
+    if (first.action) first.action();
+    check(!root.devices.isVisible() && track == 1, "SC-306: an old menu cannot reopen another track's devices");
+}
+
 // The director's Mac test of 4 December: in the Mix View a click on the Status Bar's Clip View or
 // Device View selector did nothing. It leaves the Mix View for the Arrangement with that view shown;
 // in the Arrangement the selectors show and hide their views as before. The track's name is Live's
@@ -48160,7 +48347,8 @@ int main(int argc, char **argv) {
                       C::ShowTakeLanes == C::PlaySelection + 1 && C::InsertTakeLane == C::ShowTakeLanes + 1 &&
                       C::TogglePerformanceImpact == C::InsertTakeLane + 1 &&
                       C::FreezeTrack == C::TogglePerformanceImpact + 1 && C::BounceToNewTrack == C::FreezeTrack + 1 &&
-                      C::LastId == C::BounceToNewTrack,
+                      C::CompareSwitch == C::BounceToNewTrack + 1 && C::CompareCopy == C::CompareSwitch + 1 &&
+                      C::LastId == C::CompareCopy,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -48170,7 +48358,8 @@ int main(int argc, char **argv) {
                   "Computer MIDI Keyboard, MIDI import and export, About, Audio Import, Browser Preview controls, "
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
                   "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, Clip Volume Curve visibility, "
-                  "Previous and Next Locator, Chase MIDI Notes, Clip Panels, Play Selection, and the take lane commands");
+                  "Previous and Next Locator, Chase MIDI Notes, Clip Panels, Play Selection, the take lane commands, Performance Impact, "
+                  "Freeze, Bounce and Compare");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -48232,11 +48421,12 @@ int main(int argc, char **argv) {
                                                 C::InsertSilence, 0, C::RenameTrack, C::EditInfoText,
                                                 C::SelectAll, C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split,
                                                 C::CropClip, C::ConsolidateMidi, 0, C::FreezeTrack, C::BounceToNewTrack, 0,
-                                                C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0, C::GroupTracks, C::UngroupTracks},
+                                                C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0, C::GroupTracks, C::UngroupTracks,
+                                                0, C::CompareSwitch, C::CompareCopy},
               "the Edit menu: Cut, Copy, Paste and Duplicate, then Delete and Delete Automation, then the …Time commands and Insert Silence "
               "(6.11), before Rename (§18.2), Select All and Invert Selection, then Loop Selection and Select Loop (§6.6), then "
               "Split, Crop Clip and Consolidate, then Quantize, its settings (10.5.8) and Fit to Time Range (10.5.5), then Group and "
-              "Ungroup Tracks");
+              "Ungroup Tracks and both Compare commands");
         // The Edit menu as drawn after a Delete Track, for the picture beside Live 12's (the director's
         // LK-02 capture): its Undo item names the step, as Live's "Undo Change Value" does, and its
         // Redo item reads "Nothing to Redo", as Live's does with nothing to redo. Worklist F1: what
@@ -51250,6 +51440,8 @@ int main(int argc, char **argv) {
     trace("detailViewSwitch", [&] { detailViewSwitch(commands, temp.path()); });
     trace("browserShowControl", [&] { browserShowControl(commands, temp.path()); });
     trace("mixViewDetailSelectors", [&] { mixViewDetailSelectors(commands, temp.path()); });
+    trace("deviceSelectorList", [&] { deviceSelectorList(commands, temp.path()); });
+    trace("deviceCompareCommands", [&] { deviceCompareCommands(commands, temp.path()); });
     trace("mixerOptionsHitArea", [&] { mixerOptionsHitArea(commands, temp.path()); });
     trace("showHideControls", [&] { showHideControls(commands, temp.path()); });
     trace("adaptiveSubQuarterGrid", [&] { adaptiveSubQuarterGrid(commands, temp.path()); });

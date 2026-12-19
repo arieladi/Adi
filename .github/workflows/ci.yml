@@ -1590,8 +1590,16 @@ jobs:
           CXX: g++
         run: |
           set -euo pipefail
+          # -g1 on the hosted runner, as in the build job and for the same reason: with full
+          # debug information this leg's 386 test programs leave the drive nearly full, and the
+          # media cache then refuses to work (19 December, on main: adi_analysis_cache_tests).
+          small=()
+          if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+            small=('-DCMAKE_C_FLAGS_DEBUG=-g1' '-DCMAKE_CXX_FLAGS_DEBUG=-g1')
+          fi
+          df -h . 2>/dev/null || true
           cmake -S adi_daw -B adi_daw/build-pd64 -DCMAKE_BUILD_TYPE=Debug \
-                -DADI_PD_FLOATSIZE_64=ON | tee pd64-configure.log
+                -DADI_PD_FLOATSIZE_64=ON ${small[@]+"${small[@]}"} | tee pd64-configure.log
           if ! grep -q 'Pd tier: PD_FLOATSIZE=64' pd64-configure.log; then
             echo "::error::configured with ADI_PD_FLOATSIZE_64=ON, but CMake never" \
                  "said the Pd tier is in double: the Pd tier is off, or the option" \
