@@ -1299,6 +1299,8 @@ SC-370 · `highContrastAppearance` · planned 170 source and 100 test lines for 
 
 SC-466 · `independentAnalysers` · final +78/−13 source and +112/−5 tests (755207c91). Two failures before the change. All 24 focused checks and all 964 Mix View checks pass offscreen. Info double-click opens a separate normal window with its own clock, source, page and saved position. It starts on the preview’s renderer and can switch to All without changing the preview or the mixer. Checked the placement and window behaviour without a physical second display.
 
+SC-370 · `highContrastAppearance` · final +96/−10 source and +94 tests (1c2f63e84). From 22 failures to all 65 appearance checks passing. Theme & Colors now reads the existing 0–100 Contrast slider. Checked intermediate and maximum contrast, theme switches, the Mix View song strip, tabs and list, and exact restoration of every role at zero. The four choices keep their names and densities. The legacy os setting still uses Dark.
+
 ## Rack defaults and chain preset review · Codex Pro DAW builder · 19 December 2026
 
 SC-281 and SC-307 · `trackRackDefaults` · `c0ff25b0e` · review estimate +200, final +200 / −112. Audio and MIDI track defaults keep all child chains, including empty and nested racks. The entire track restores in one Undo step. A missing child plug-in leaves no partial track.
