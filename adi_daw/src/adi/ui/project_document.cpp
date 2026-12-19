@@ -2859,14 +2859,22 @@ std::vector<DeviceMoveSource> ProjectDocument::deviceRange(std::span<const Devic
         if (device.chain != chain || device.track != track || !ids.insert(device.id).second)
             throw std::runtime_error("Select distinct devices from one chain.");
         // A rack child can have a displayed identity but no playback runtime
-        // yet. Require that exact nested publication before copying its rows.
-        if (!mutation && device.runtime.claimIdentity().expired()) {
+        // yet, or a runtime of its own now that racks play their chains.
+        // Require that exact nested publication before copying its rows.
+        const bool live = !device.runtime.claimIdentity().expired();
+        if (!mutation) {
+            const auto sameRuntime = [&](const DevicePanelData &item) {
+                if (!live) return item.runtime.claimIdentity().expired();
+                return !item.runtime.claimIdentity().expired() &&
+                       device.runtime.sameInstance(session_.deviceRuntimeToken(device.id)) &&
+                       session_.resolveDevice(device.runtime) != nullptr;
+            };
             const auto matches = [&](const auto &self, const ParameterPublication &list) -> bool {
                 for (const auto &parent : list)
                     for (const auto &nested : parent.rackChains) {
                         for (const auto &item : nested.devices)
                             if (item.id == device.id && item.chain == chain && item.track == track &&
-                                item.instance == device.instance && item.runtime.claimIdentity().expired())
+                                item.instance == device.instance && sameRuntime(item))
                                 return true;
                         if (self(self, nested.devices)) return true;
                     }
