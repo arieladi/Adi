@@ -791,12 +791,23 @@ PreparedEdit preparePaste(Store& store,const ClipCopy& copy,std::int64_t newId,s
         Read read(store.db());
         const bool foreign=filename(store)!=copy.sourceFile;
         if(!foreign)verifyMediaKeys(store,copy.image);
+        // A copy from a project with staged tables carries their rows. A child
+        // table the receiving project lacks stays behind, before any ID is
+        // drawn from it, and the paste says so when rows were left out. A groove
+        // or clip modulation that has rows is left to cloneForPaste, which names it.
+        auto source=copy.image;std::vector<std::string> absent;bool withoutSettings=false;
+        for(const auto& child:source.at("children").items()) {
+            if(tablePresent(store.db(),child.key()))continue;
+            const bool named=(child.key()=="clip_grooves" || child.key()=="clip_modulation") && !child.value().empty();
+            if(named)continue;
+            absent.push_back(child.key());
+            withoutSettings=withoutSettings || !child.value().empty();
+        }
+        for(const auto& table:absent)source["children"].erase(table);
         CopyIds ids(store.db());
         std::string notice;
-        auto image=cloneForPaste(store.db(),copy.image,newId,ids,foreign,notice);
+        auto image=cloneForPaste(store.db(),source,newId,ids,foreign,notice);
         edit::TimeMap time(store.db());
-        // The staged 1.30 beat origin travels only into a project that has its table.
-        if(!tablePresent(store.db(),"clip_beat_origins"))image["children"].erase("clip_beat_origins");
         relocate(image["row"],track,point,time);
         image["row"]["lane_id"]=nullptr;
         auto envelopes=copy.envelopes;
@@ -815,6 +826,8 @@ PreparedEdit preparePaste(Store& store,const ClipCopy& copy,std::int64_t newId,s
                                           "Pasted without unavailable device envelopes.") : "Pasted without the source tuning.";
             }
         }
+        if(withoutSettings)
+            notice+=std::string(notice.empty()?"":" ")+"Pasted without clip settings this project's format cannot hold.";
         const auto sourceTrack=foreign?track:detail::signedInteger(copy.image.at("row").at("track_id"));
         const auto& core=image.at("row");const int base=static_cast<int>(detail::signedInteger(core.at("time_base")));
         const auto first=detail::signedInteger(core.at(base==0?"pos_ticks":"pos_ns"));

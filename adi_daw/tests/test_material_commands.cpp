@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <string>
 namespace {
 using namespace adi;
 int checks=0,failures=0;
@@ -123,6 +124,54 @@ void pasteBeatOriginIntoPlainProject() {
     check(paste.ok && clip_edit::commitPrepared(*target.store,paste).ok &&
           plain.execAndGet("SELECT count(*) FROM audio_clips WHERE clip_id=9 AND warp_enabled=1").getInt()==1,
           "SC-210: paste a warped clip with a beat origin into a 1.24 project without the staged table");
+}
+// Every staged clip child table stays behind when the receiving project lacks
+// it, and the paste says it left settings out.
+void pasteStagedTablesIntoPlainProject() {
+    struct Staged { const char* fixture; const char* table; bool midi; std::string row; };
+    const std::array<Staged,4> cases{{
+        {"midi-clip-program-1.33.sql","midi_clip_programs",true,"INSERT INTO midi_clip_programs(clip_id,program) VALUES(7,5)"},
+        {"clip-ram-1.34.sql","clip_ram",false,"INSERT INTO clip_ram(clip_id) VALUES(7)"},
+        {"clip-warp-settings-1.30.sql","clip_warp_settings",false,"INSERT INTO clip_warp_settings(clip_id,preserve) VALUES(7,1)"},
+        {"clip-pitch-edits-1.27.sql","clip_pitch_edits",false,
+         "INSERT INTO clip_pitch_edits(clip_id,source_hash,sample_rate,source_frames,analysis_version,analysis_configuration,edits) "
+         "VALUES(7,'"+std::string(64,'a')+"',48000,1024,1,0,X'01')"},
+    }};
+    for(const auto& staged:cases) try {
+        Project source,target;
+        auto& db=source.store->db();
+        {
+            std::ifstream in(std::filesystem::path(__FILE__).parent_path().parent_path()/"docs/format/pending"/staged.fixture);
+            if(!in)throw std::runtime_error(std::string("could not open the staged schema ")+staged.fixture);
+            std::string schema{std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()};
+            // The RAM fixture's carry-over from Session clips needs the Session
+            // tables; only its table is wanted here.
+            if(const auto carry=schema.find("-- Preserve RAM mode"); carry!=std::string::npos)schema.resize(carry);
+            db.exec(schema);
+        }
+        if(staged.midi)db.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(7,21,'midi',0,5765760)");
+        else {
+            auto imported=clip_edit::prepareImportAudio(*source.store,source.options(),48000);
+            if(!clip_edit::commitMaterial(*source.store,imported).ok)
+                throw std::runtime_error(std::string("staged import failed for ")+staged.table);
+        }
+        db.exec(staged.row);
+        const auto copy=clip_edit::copyClip(*source.store,7,48000);
+        if(!copy.ok)std::printf("%s copy: %s\n",staged.table,copy.error.c_str());
+        check(copy.ok && copy.image.at("children").contains(staged.table) && !copy.image.at("children").at(staged.table).empty(),
+              "SC-190: the copy carries the staged clip table's row");
+        source.store.reset();
+        auto& plain=target.store->db();
+        check(!plain.tableExists(staged.table),"SC-190: the receiving project is plain 1.24");
+        const auto paste=clip_edit::preparePaste(*target.store,copy,9,21,{0,0},48000);
+        if(!paste.ok)std::printf("%s paste: %s\n",staged.table,paste.error.c_str());
+        check(paste.ok && !paste.notice.empty() && clip_edit::commitPrepared(*target.store,paste).ok &&
+              plain.execAndGet("SELECT count(*) FROM clips WHERE id=9").getInt()==1,
+              "SC-190: paste a clip with a staged child table into a 1.24 project without that table");
+    } catch(const std::exception& e) {
+        std::printf("%s: %s\n",staged.table,e.what());
+        check(false,"SC-190: paste a clip with a staged child table into a 1.24 project without that table");
+    }
 }
 void imports() {
     Project p;auto& db=p.store->db();auto options=p.options();
@@ -834,4 +883,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();pasteStagedTablesIntoPlainProject();imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
