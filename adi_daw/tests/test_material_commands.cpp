@@ -137,13 +137,17 @@ void pasteStagedTablesIntoPlainProject() {
          "INSERT INTO clip_pitch_edits(clip_id,source_hash,sample_rate,source_frames,analysis_version,analysis_configuration,edits) "
          "VALUES(7,'"+std::string(64,'a')+"',48000,1024,1,0,X'01')"},
     }};
-    for(const auto& staged:cases) {
+    for(const auto& staged:cases) try {
         Project source,target;
         auto& db=source.store->db();
         {
             std::ifstream in(std::filesystem::path(__FILE__).parent_path().parent_path()/"docs/format/pending"/staged.fixture);
             if(!in)throw std::runtime_error(std::string("could not open the staged schema ")+staged.fixture);
-            db.exec(std::string{std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()});
+            std::string schema{std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()};
+            // The RAM fixture's carry-over from Session clips needs the Session
+            // tables; only its table is wanted here.
+            if(const auto carry=schema.find("-- Preserve RAM mode"); carry!=std::string::npos)schema.resize(carry);
+            db.exec(schema);
         }
         if(staged.midi)db.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(7,21,'midi',0,5765760)");
         else {
@@ -164,6 +168,9 @@ void pasteStagedTablesIntoPlainProject() {
         check(paste.ok && !paste.notice.empty() && clip_edit::commitPrepared(*target.store,paste).ok &&
               plain.execAndGet("SELECT count(*) FROM clips WHERE id=9").getInt()==1,
               "SC-190: paste a clip with a staged child table into a 1.24 project without that table");
+    } catch(const std::exception& e) {
+        std::printf("%s: %s\n",staged.table,e.what());
+        check(false,"SC-190: paste a clip with a staged child table into a 1.24 project without that table");
     }
 }
 void imports() {
