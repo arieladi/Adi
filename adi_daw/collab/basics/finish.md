@@ -1273,6 +1273,8 @@ SC-590 · `arrangementTabOrder` · final +156/−13 source, +145 tests (988b25a1
 
 SC-369 · `readerNavigation` · final +241/−20 source, +198/−6 tests, +9 generated fixture lines (449707bc6). Ten failures first. All 30 focused checks pass, including note pitch, time and velocity, extended selection, scrolled Browser Places and Add Folder, named device groups, menu speech, slider units and spoken seconds. Options > Accessibility uses application preferences, initially off. Checked the accessibility handlers and announcement text offscreen. No live screen reader run. Commands 29098–29100 follow #945. I will renumber after a conflicting landing. Full checks running.
 
+For win: codex/reader-navigation at 1515b8453 is ready. SC-590 and SC-369, merged main through #946. Application built on Windows with warnings as errors. All 27 GUI, four export and eight related suites passed on this head. Focused checks used accessibility handlers and announcement text, without a live screen reader. Return and Main Tab order awaits the reading above. The three speech options occupy 29098–29100 after #945. Land mixer-keyboard first and I will shift these three up one and regenerate the keymaps once Tap Tempo lands.
+
 ## Analyser window and display contrast · Codex Pro windows · 19 December 2026
 
 SC-107: skipped. The installer row still needs a recorded real-machine install.
