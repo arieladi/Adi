@@ -948,6 +948,8 @@ class AdiRootComponent final : public juce::Component,
     // undo step); `insertDevice` checks there is a track and says why it cannot.
     std::function<bool(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before)> loadBuiltin;
     std::function<bool(std::int64_t track, const std::filesystem::path &, std::string &error)> loadSampleInstrument;
+    std::function<bool(std::int64_t, std::int64_t, int, std::span<const std::filesystem::path>)> loadDrumSamples;
+    std::function<bool(std::int64_t, std::int64_t, int, int)> swapDrumPads;
     // A VST3 or CLAP plug-in from the Browser onto `track`, in front of `before` or where Live places its
     // kind (N57, `ProjectDocument::insertPlugin`): one undo step, and the Status Bar says how it went in.
     // `kindGuessed`: the reference's subtype is the Browser's guess (a VST3 before N58), which a kind the

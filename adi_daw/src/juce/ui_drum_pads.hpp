@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#pragma once
+#include "ui_shell.hpp"
+#include "adi/ui/note_geometry.hpp"
+#include "adi/drum_pad.hpp"
+#include "adi/media/media_ops.hpp"
+
+namespace adi::ui {
+// The sixteen visible pads are a window on the rack's Receive notes (manual 24.6.1).
+// No component owns the mapping. Edit the chains and read the next project snapshot.
+struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropTarget, juce::DragAndDropTarget {
+    static constexpr int width = 268, overview = 24;
+    struct Pad final : juce::Component {
+        DrumPads &grid;
+        struct PreviewButton final : juce::TextButton {
+            Pad &pad;
+            explicit PreviewButton(Pad &cell) : juce::TextButton(">"), pad(cell) {}
+            void mouseDown(const juce::MouseEvent &e) override {
+                juce::TextButton::mouseDown(e);
+                if (e.mods.isLeftButtonDown()) pad.grid.preview(pad.key);
+            }
+            void mouseUp(const juce::MouseEvent &e) override {
+                if (pad.grid.playing==pad.key) pad.grid.release();
+                juce::TextButton::mouseUp(e);
+            }
+            void focusLost(FocusChangeType reason) override {
+                if (pad.grid.playing==pad.key) pad.grid.release();
+                juce::TextButton::focusLost(reason);
+            }
+        } listen{*this};
+        juce::TextButton mute{"M"}, solo{"S"};
+        int key = -1;
+        bool moving = false;
+        explicit Pad(DrumPads &view) : grid(view) {
+            mute.setTitle("Mute");
+            listen.setTitle("Preview");
+            solo.setTitle("Solo");
+            for (auto *button : {&mute, static_cast<juce::TextButton *>(&listen), &solo}) {
+                button->getProperties().set("live.small", true);
+                button->setTooltip(button->getTitle());
+                addChildComponent(button);
+            }
+            mute.onClick = [this] { grid.toggle(key, false); };
+            solo.onClick = [this] { grid.toggle(key, true); };
+        }
+        void bind(int note) {
+            key = note;
+            setTitle(noteName(key));
+            const auto &entries = grid.notes[static_cast<std::size_t>(key)];
+            setName(entries.empty() || (entries.size()==1 && entries.front().name.empty()) ? getTitle()
+                    : entries.size()>1 ? juce::String("Multi") : juce::String(entries.front().name));
+            const auto state = [&](juce::TextButton &button, auto member) {
+                const auto count = std::ranges::count_if(entries, member);
+                button.setToggleState(count!=0, juce::dontSendNotification);
+                button.setAlpha(count!=0 && count!=std::ssize(entries) ? .6f : 1.f);
+            };
+            state(mute, &Entry::muted);
+            state(solo, &Entry::soloed);
+            for (auto *button : {&mute, static_cast<juce::TextButton *>(&listen), &solo}) button->setVisible(!entries.empty());
+            repaint();
+        }
+        void resized() override {
+            auto buttons = getLocalBounds().removeFromBottom(std::min(getHeight()/2, 16));
+            mute.setBounds(buttons.removeFromLeft(getWidth()/3));
+            solo.setBounds(buttons.removeFromRight(getWidth()/3));
+            listen.setBounds(buttons);
+        }
+        void paint(juce::Graphics &g) override {
+            const bool filled = listen.isVisible();
+            g.fillAll(grid.target == key || grid.playing == key ? look::accent
+                    : grid.selected == key ? look::focus : filled ? look::button : look::field);
+            g.setColour(grid.playing==key || grid.target==key ? look::ink : look::text);
+            auto label = getLocalBounds().reduced(2,0);
+            if (filled) label.setBottom(listen.getY());
+            g.setFont(look::font(11.f));
+            g.drawText(getName(), label, juce::Justification::centred);
+        }
+        void mouseDown(const juce::MouseEvent &) override {
+            moving = false;
+            grid.selectNote(key);
+        }
+        void mouseDrag(const juce::MouseEvent &e) override {
+            const int to = grid.keyAt(e.getEventRelativeTo(&grid).getPosition());
+            if (to != key && listen.isVisible()) moving = true;
+            if (moving) grid.highlight(to);
+        }
+        void mouseUp(const juce::MouseEvent &e) override {
+            if (!std::exchange(moving, false)) return;
+            grid.highlight(-1);
+            const int to = grid.keyAt(e.getEventRelativeTo(&grid).getPosition());
+            if (to>=0 && to!=key && grid.current() && grid.root.swapDrumPads)
+                grid.root.swapDrumPads(grid.track, grid.rack, key, to);
+        }
+    };
+    struct Entry {
+        std::int64_t id;
+        std::string name;
+        bool muted, soloed;
+    };
+    DevicePanelView &panel;
+    AdiRootComponent &root;
+    juce::ListBox &list;
+    const std::int64_t track, rack;
+    std::array<std::vector<Entry>, 128> notes;
+    std::array<std::unique_ptr<Pad>, 16> cells;
+    std::uint64_t generation = 0;
+    int first = 36, selected = -1, playing = -1, target = -1;
+    int anchor = 0, origin = 0;
+
+    DrumPads(DevicePanelView &owner, juce::ListBox &chains)
+        : panel(owner), root(owner.strip.root), list(chains), track(owner.data->track), rack(owner.id) {
+        setTitle("Pad View");
+        setWantsKeyboardFocus(true);
+        for (auto &pad : cells) {
+            pad = std::make_unique<Pad>(*this);
+            addAndMakeVisible(*pad);
+        }
+        refresh();
+    }
+    ~DrumPads() override { release(); }
+    bool current() const { return panel.validTarget() && generation==root.projectViewGeneration(); }
+    void refresh() {
+        generation = root.projectViewGeneration();
+        for (auto &entries : notes) entries.clear();
+        if (const auto *node = root.reader().findTrack(track)) {
+            for (const auto &row : node->rackChains) {
+                if (row.rack!=rack || !row.drum || row.drum->isReturn || !row.hasDevices) continue;
+                const auto add = [&](std::size_t key) {
+                    notes[key].push_back({row.id, row.name, row.muted, row.soloed});
+                };
+                if (row.drum->receive)
+                    add(static_cast<std::size_t>(*row.drum->receive));
+                else
+                    for (std::size_t key = 0; key < notes.size(); ++key) add(key);
+            }
+        }
+        show(first);
+    }
+    void show(int start) {
+        const auto next = std::clamp(start, 0, 112);
+        if (first!=next) release();
+        first = next;
+        for (std::size_t i = 0; i < cells.size(); ++i) cells[i]->bind(first + static_cast<int>(i));
+        repaint();
+    }
+    void selectNote(int key) {
+        if (!current() || !panel.data) return;
+        selected = key;
+        const auto &entries = notes[static_cast<std::size_t>(key)];
+        juce::SparseSet<int> picked;
+        int i = 0;
+        for (const auto &chain : panel.data->chains) {
+            if (std::ranges::find(entries, chain.id, &Entry::id) != entries.end()) picked.addRange({i,i+1});
+            ++i;
+        }
+        list.setSelectedRows(picked, juce::dontSendNotification);
+        if (!picked.isEmpty()) list.scrollToEnsureRowIsOnscreen(picked[0]);
+        repaint();
+    }
+    void toggle(int key, bool solo) {
+        if (!current()) return;
+        const auto &entries = notes[static_cast<std::size_t>(key)];
+        const auto member = solo ? &Entry::soloed : &Entry::muted;
+        const bool on = !std::ranges::all_of(entries, member);
+        std::vector<OpRequest> ops;
+        for (const auto &entry : entries) {
+            if (entry.*member == on) continue;
+            auto &op = ops.emplace_back();
+            op.opType = solo ? "chain.setSolo" : "chain.setMute";
+            op.payload = {{"id",entry.id},{solo ? "soloed" : "muted",on}};
+            op.label = solo ? "Solo Drum Pad" : "Mute Drum Pad";
+        }
+        root.submitEdits(std::move(ops));
+    }
+    void preview(int key) {
+        if (!current() || !root.previewMidiNote) return;
+        release();
+        selectNote(key);
+        if (root.previewMidiNote(track,key,100,true)) playing = key;
+        repaint();
+    }
+    void release() {
+        if (std::exchange(playing,-1) < 0) return;
+        if (root.stopMidiPreview) root.stopMidiPreview();
+        repaint();
+    }
+    void visibilityChanged() override { if (!isVisible()) release(); }
+    void focusLost(FocusChangeType) override { release(); }
+    void resized() override {
+        const auto w = std::max(0, getWidth()-overview);
+        for (std::size_t i = 0; i < cells.size(); ++i) {
+            const auto x = static_cast<int>(i%4), y = 3-static_cast<int>(i/4);
+            const auto box = juce::Rectangle<int>::leftTopRightBottom(
+                overview+x*w/4, y*getHeight()/4, overview+(x+1)*w/4, (y+1)*getHeight()/4);
+            cells[i]->setBounds(box.reduced(1));
+        }
+    }
+    void paint(juce::Graphics &g) override {
+        const int h = getHeight();
+        for (int key = 0; key < 128; ++key) {
+            const int row = 31-key/4;
+            g.setColour(notes[static_cast<std::size_t>(key)].empty() ? look::field : look::text);
+            g.fillRect(1+(key%4)*5, row*h/32, 4, std::max(1, (row+1)*h/32-row*h/32-1));
+        }
+        g.setColour(look::accent);
+        g.drawRect(0,(28-first/4)*h/32,21,std::max(1,h/8),1);
+    }
+    bool keyPressed(const juce::KeyPress &key) override {
+        const auto code = key.getKeyCode();
+        if (code!=juce::KeyPress::upKey && code!=juce::KeyPress::downKey) return false;
+        const int step = key.getModifiers().isAltDown() ? 4 : 16;
+        show(first + (code==juce::KeyPress::upKey ? step : -step));
+        return true;
+    }
+    void mouseDown(const juce::MouseEvent &e) override {
+        anchor = e.y;
+        origin = first;
+    }
+    void mouseDrag(const juce::MouseEvent &e) override {
+        const int step = e.mods.isAltDown() ? 4 : 16;
+        const double delta = static_cast<double>(anchor-e.y)*128.0/std::max(1,getHeight());
+        show(origin + step*static_cast<int>(std::lround(delta/step)));
+    }
+    int keyAt(juce::Point<int> point) const {
+        for (const auto &cell : cells)
+            if (cell->getBounds().contains(point)) return cell->key;
+        return -1;
+    }
+    void highlight(int key) {
+        if (target != key) {
+            target = key;
+            repaint();
+        }
+    }
+    bool isInterestedInFileDrag(const juce::StringArray &files) override {
+        return current() && root.loadDrumSamples && isMediaFileDrag(files);
+    }
+    void fileDragMove(const juce::StringArray &, int x, int y) override { highlight(keyAt({x,y})); }
+    void fileDragExit(const juce::StringArray &) override { highlight(-1); }
+    void filesDropped(const juce::StringArray &files, int x, int y) override {
+        highlight(-1);
+        const auto key = keyAt({x,y});
+        if (key<0 || !isInterestedInFileDrag(files)) return;
+        std::vector<std::filesystem::path> paths;
+        for (const auto &file : files) paths.push_back(media::pathFromUtf8(file.toStdString()));
+        root.loadDrumSamples(track,rack,key,paths);
+    }
+    bool isInterestedInDragSource(const SourceDetails &details) override {
+        return isInterestedInFileDrag(BrowserPanel::droppedFiles(details.description));
+    }
+    void itemDragMove(const SourceDetails &details) override { highlight(keyAt(details.localPosition)); }
+    void itemDragExit(const SourceDetails &) override { highlight(-1); }
+    void itemDropped(const SourceDetails &details) override {
+        filesDropped(BrowserPanel::droppedFiles(details.description),details.localPosition.x,details.localPosition.y);
+    }
+};
+}  // namespace adi::ui

@@ -2,6 +2,7 @@
 #include "ui_devices.hpp"
 #include "ui_builtin_cards.hpp"
 #include "ui_shell.hpp"
+#include "ui_drum_pads.hpp"
 #include "ui_automation_menu.hpp"
 #include "ui_browser.hpp"
 #include "ui_value_entry.hpp"
@@ -1437,6 +1438,7 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
     std::vector<Chain> rows;
     std::vector<std::uint64_t> observed;
     juce::ListBox list{"Rack Chains", this};
+    std::unique_ptr<DrumPads> pads;
     std::uint64_t mixGeneration = 0;
 
     explicit RackView(DevicePanelView &panel) : owner(panel) {
@@ -1460,6 +1462,10 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         list.setMultipleSelectionEnabled(true);
         owner.addAndMakeVisible(follow);
         owner.addAndMakeVisible(list);
+        if (owner.data && owner.data->uid == kDrumRackUid) {
+            pads = std::make_unique<DrumPads>(owner, list);
+            owner.addAndMakeVisible(*pads);
+        }
     }
     ~RackView() override { list.setModel(nullptr); }
 
@@ -1501,7 +1507,12 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
     void layout(juce::Rectangle<int> area, bool folded) {
         follow.setVisible(!folded);
         list.setVisible(!folded);
+        if (pads) pads->setVisible(!folded);
         if (folded) return;
+        if (pads) {
+            pads->setBounds(area.removeFromLeft(DrumPads::width));
+            area.removeFromLeft(4);
+        }
         auto top = area.removeFromTop(18);
         follow.setBounds(top.removeFromRight(82));
         area.removeFromTop(3);
@@ -1530,6 +1541,7 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         if (mixGeneration != generation) {
             mixGeneration = generation;
             list.updateContent();
+            if (pads) pads->refresh();
         }
         if (!follow.getToggleState()) return;
         juce::SparseSet<int> active;
@@ -2224,7 +2236,7 @@ void DevicePanelView::present(const DevicePanelData &d) {
 int DevicePanelView::widthFor(int height) const noexcept {
     if (strip.folded(id))
         return kFoldedWidth;
-    if (rack_) return 208;
+    if (rack_) return rack_->pads ? 208 + DrumPads::width + 4 : 208;
     if (const auto cardWidth = builtinCardWidth(height); cardWidth > 0)
         return cardWidth;
     const int top = kTitleHeight + (configuring ? 26 : 2) + (parameterPages.empty() ? 0 : kPageHeight) +

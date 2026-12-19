@@ -6392,6 +6392,124 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     refresh();
     check(ed.keys.rowOf(36)==1 && !ed.keys.rowOf(38) && ed.named(36)=="Kick",
           "SC-295: the open editor follows Undo without reselecting the clip");
+
+    ParameterFeed feed;
+    feed.publish(document->session(), document->view().generation());
+    root.devices.publication = [&] { return feed.current(); };
+    root.arrangement.geometry.selection.track = 2;
+    root.setDetailViews(false, true);
+    refresh();
+    refresh();
+    const auto child = [](juce::Component &parent, const juce::String &title) -> juce::Component * {
+        for (auto *item : parent.getChildren())
+            if (item->getTitle() == title) return item;
+        return nullptr;
+    };
+    auto *pads = root.devices.panels.empty() ? nullptr : child(*root.devices.panels.front(), "Pad View");
+    check(pads && pads->isVisible() && !pads->getBounds().isEmpty(), "SC-295: Drum Rack presents a Pad View");
+    if (!pads) return;
+    auto *kick = child(*pads, "C1");
+    auto *hat = child(*pads, "F#1");
+    auto *last = child(*pads, "D#2");
+    auto *empty = child(*pads, "C#1");
+    check(kick && kick->getName()=="Kick" && hat && hat->getName()=="Hat" && last && empty &&
+              kick->getY()>hat->getY() && kick->getX()<hat->getX() && !child(*pads,"E2"),
+          "SC-295: sixteen pads, C1 at bottom left through D#2 at top right");
+    if (!kick || !hat || !empty) return;
+    const auto centre = [](juce::Component &item) { return item.getLocalBounds().getCentre().toFloat(); };
+    int preview = -1, releases = 0;
+    root.previewMidiNote = [&](std::int64_t track, int key, int velocity, bool held) {
+        if (track==2 && velocity>0 && held) preview = key;
+        return true;
+    };
+    root.stopMidiPreview = [&] { ++releases; };
+    auto *listen = child(*kick, "Preview");
+    if (listen) {
+        listen->mouseDown(pressAt(*listen, centre(*listen), juce::ModifierKeys::leftButtonModifier));
+        listen->mouseUp(pressAt(*listen, centre(*listen)));
+    }
+    check(preview==36 && releases==1, "SC-295: Preview holds a C1 on this track until released");
+    kick->mouseDown(pressAt(*kick, centre(*kick)));
+    kick->mouseUp(pressAt(*kick, centre(*kick)));
+    auto *list = dynamic_cast<juce::ListBox *>(child(*root.devices.panels.front(), "Rack Chains"));
+    check(list && list->isRowSelected(0) && list->getNumSelectedRows()==1, "SC-295: a pad selects its chain");
+    auto *mute = dynamic_cast<juce::Button *>(child(*kick, "Mute"));
+    auto *solo = dynamic_cast<juce::Button *>(child(*hat, "Solo"));
+    if (mute && mute->onClick) mute->onClick();
+    refresh();
+    if (solo && solo->onClick) solo->onClick();
+    refresh();
+    check(db.execAndGet("SELECT muted FROM device_chains WHERE id=72").getInt()==1 &&
+              db.execAndGet("SELECT soloed FROM device_chains WHERE id=73").getInt()==1,
+          "SC-295: Mute and Solo operate on the corresponding chains");
+    int from = -1, to = -1;
+    root.swapDrumPads = [&](std::int64_t track, std::int64_t rack, int a, int b) {
+        if (track!=2 || rack!=71) return false;
+        from=a;
+        to=b;
+        return document->swapDrumPads(track,rack,a,b);
+    };
+    const auto target = kick->getLocalPoint(hat, centre(*hat));
+    kick->mouseDown(pressAt(*kick, centre(*kick), juce::ModifierKeys::leftButtonModifier));
+    kick->mouseDrag(pressAt(*kick, target, juce::ModifierKeys::leftButtonModifier));
+    kick->mouseUp(pressAt(*kick, target));
+    refresh();
+    check(from==36 && to==42 && kick->getName()=="Hat" && hat->getName()=="Kick",
+          "SC-295: dragging between two pads swaps their Receive notes and names");
+    int first = -1;
+    std::vector<std::filesystem::path> samples;
+    root.loadDrumSamples = [&](std::int64_t track, std::int64_t rack, int start,
+                               std::span<const std::filesystem::path> paths) {
+        if (track!=2 || rack!=71) return false;
+        first = start;
+        samples.assign(paths.begin(), paths.end());
+        return true;
+    };
+    const juce::StringArray files{"hat.wav", "kick.wav"};
+    if (auto *drop = dynamic_cast<juce::FileDragAndDropTarget *>(pads); drop && drop->isInterestedInFileDrag(files))
+        drop->filesDropped(files,empty->getBounds().getCentreX(),empty->getBounds().getCentreY());
+    check(first==37 && samples==std::vector<std::filesystem::path>{"hat.wav","kick.wav"},
+          "SC-309: a file drop delivers all samples in order starting at the pointed key");
+
+    OpRequest layer;
+    layer.opType = "chain.setDrum";
+    layer.payload = {{"id",73},{"receive",42}};
+    check(document->ops().submit(std::move(layer)).ok, "SC-295: give two chains the same Receive note");
+    first = -1;
+    if (auto *drop = dynamic_cast<juce::FileDragAndDropTarget *>(pads))
+        drop->filesDropped(files,empty->getBounds().getCentreX(),empty->getBounds().getCentreY());
+    check(first==-1, "SC-295: ignore a stale drop after the mapping changes");
+    refresh();
+    hat->mouseDown(pressAt(*hat, centre(*hat)));
+    hat->mouseUp(pressAt(*hat, centre(*hat)));
+    check(hat->getName()=="Multi" && list && list->getNumSelectedRows()==2 &&
+              list->isRowSelected(0) && list->isRowSelected(1),
+          "SC-295: one pad selects both mapped chains");
+    auto *group = dynamic_cast<juce::Button *>(child(*hat, "Mute"));
+    if (group && group->onClick) group->onClick();
+    refresh();
+    const auto muted = [&] { return db.execAndGet("SELECT sum(muted) FROM device_chains WHERE id IN (72,73)").getInt(); };
+    check(muted()==2, "SC-295: mute both chains from a mixed pad");
+    if (group && group->onClick) group->onClick();
+    refresh();
+    check(muted()==0 && document->ops().undo().ok && muted()==2,
+          "SC-295: unmute both chains in one undoable step");
+    refresh();
+    const auto advance = [&](int key, int flags) { return pads->keyPressed(juce::KeyPress(key, juce::ModifierKeys(flags), 0)); };
+    check(advance(juce::KeyPress::upKey,0) && child(*pads, "E2")==kick &&
+              advance(juce::KeyPress::downKey,juce::ModifierKeys::altModifier) && child(*pads, "C2")==kick,
+          "SC-309: the overview moves sixteen keys with an arrow or a row with Alt");
+    for (int i = 0; i < 10; ++i) advance(juce::KeyPress::upKey,0);
+    check(child(*pads, "G8")==last, "SC-309: the last page ends at key 127");
+    for (int i = 0; i < 10; ++i) advance(juce::KeyPress::downKey,0);
+    check(child(*pads, "C-2")==kick, "SC-309: the first page begins at key 0");
+    const auto bottom = static_cast<float>(pads->getHeight());
+    pads->mouseDown(pressAt(*pads, {8.f, bottom*.95f}));
+    pads->mouseDrag(pressAt(*pads, {8.f, bottom*.825f}, juce::ModifierKeys::leftButtonModifier));
+    check(child(*pads, "E-1")==kick, "SC-309: dragging the overview moves a bank of sixteen");
+    root.stopMidiPreview = {};
+    root.previewMidiNote = {};
+
 }
 
 void rackMixer(AppCommands &commands, const std::filesystem::path &dir) {

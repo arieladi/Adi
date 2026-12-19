@@ -2,6 +2,7 @@
 #include "parameter_feed.hpp"
 #include "juce/builtin_host.hpp"
 #include "adi/builtin_catalog.hpp"
+#include "adi/drum_pad.hpp"
 #include "adi/engine/param_ops.hpp"
 #include <algorithm>
 #include <cmath>
@@ -143,6 +144,7 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
             DevicePanelData data;
             data.id = row.id; data.track = *chain.trackId; data.chain = chain.id;
             data.name = row.name; data.enabled = row.enabled;
+            if (row.isRack && row.rackKind == "drum" && model.drumRackStorage) data.uid = kDrumRackUid;
             if (row.pluginRefId)
                 for (const auto &ref : model.pluginRefs)
                     if (ref.id == *row.pluginRefId) {
