@@ -137,6 +137,12 @@ std::optional<TrackProcessingBlock> Graph::trackProcessingTime() const {
     return {};
 }
 
+void Graph::bindPluginOutput(NodeId source, PluginOutput& output) {
+    auto& slot = slots_.at(static_cast<std::size_t>(source));
+    output.next = slot.pluginOutputs;
+    slot.pluginOutputs = &output;
+}
+
 bool Graph::setEventSource(NodeId id, EventSourceBinding binding) {
     if (prepared_ || id < 0 || id >= static_cast<NodeId>(slots_.size())) return false;
     auto& slot = slots_[static_cast<std::size_t>(id)];
@@ -2069,7 +2075,8 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
     // less was never heard at all, and every longer one lost its final partial
     // block -- up to 85 ms at the 4096-frame blocks this engine is built for.
     // The old test accepted "3 to 6 blocks" for a tail that is exactly 4.
-    bool canSuspend = !infinite && !s.node->alwaysProcess() && !serviceBypass && !active &&
+    // A quiet main output says nothing about the other instrument buses.
+    bool canSuspend = !s.pluginOutputs && !infinite && !s.node->alwaysProcess() && !serviceBypass && !active &&
         s.tailRemaining == 0 && !(measuredTail && exporting_);
     if (canSuspend && s.hasBypass && s.dryDelay.due()) canSuspend = false;
     // AND NOTHING IS STILL DUE ON AN INPUT LINE (`DelayLine::due`). The tail
@@ -2206,6 +2213,7 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
         nio.sidechainSilent = sideSilent;
         nio.sampleRate = sampleRate_;
         nio.renderBlock = renderBlock_;
+        nio.pluginOutputs = s.pluginOutputs;
         nio.configuredLatency = configuredLatency;
         nio.exporting = exporting_;
         nio.deviceTransport = deviceTiming ? &devicePosition : nullptr;
@@ -2388,16 +2396,21 @@ void Graph::writeNodeOutput(NodeId id, const AudioIo& io) const noexcept {
     }
 }
 
-void Graph::addOutputPair(NodeId id, int packed, const AudioIo& io) const noexcept {
+void Graph::addHardwareOutput(NodeId id, int packed, bool mono, const AudioIo& io) const noexcept {
+    const int width = mono ? 1 : 2;
     if (!ok_ || !prepared_ || id < 0 || static_cast<std::size_t>(id) >= slots_.size() ||
-        renderedFrames_ <= 0 || renderedFrames_ != io.frames || packed < 0 || packed > io.numOut - 2) return;
+        renderedFrames_ <= 0 || renderedFrames_ != io.frames || packed < 0 || packed > io.numOut - width) return;
     const auto& slot = slots_[static_cast<std::size_t>(id)];
-    for (int c = 0; c < 2; ++c) {
+    for (int c = 0; c < width; ++c) {
         const auto index = static_cast<std::size_t>(channels_ == 1 ? 0 : c);
         auto* narrow = io.out ? io.out[packed + c] : nullptr;
         auto* wide = io.out64 ? io.out64[packed + c] : nullptr;
         for (int i = 0; i < io.frames; ++i) {
-            const double sample = precision_ == Precision::Float64 ? slot.widePtrs[index][i] : slot.chanPtrs[index][i];
+            double sample = precision_ == Precision::Float64 ? slot.widePtrs[index][i] : slot.chanPtrs[index][i];
+            if (mono && channels_ > 1) {
+                const double right = precision_ == Precision::Float64 ? slot.widePtrs[1][i] : slot.chanPtrs[1][i];
+                sample = (sample + right) * .5;
+            }
             if (narrow) narrow[i] += static_cast<float>(sample);
             if (wide) wide[i] += sample;
         }

@@ -58,6 +58,8 @@ inline constexpr int kSessionSchemaUserVersion = 1025; // TM-SV-02, staged: the 
 inline constexpr int kMidiMpeSchemaUserVersion = 1028; // SC-406, staged on the existing MIDI output row
 inline constexpr int kTrackRoutingSchemaUserVersion = 1031; // SC-277, staged
 inline constexpr int kRecordQuantizeSchemaUserVersion = 1032; // SC-562, staged
+inline constexpr int kClipProgramSchemaUserVersion = 1033; // SC-56, staged
+inline constexpr int kControllerLayoutSchemaUserVersion = 1037; // SC-242, staged
 // Playback understands staged Session and routing tables when a test installs their DDL.
 inline constexpr int kPlaybackSchemaUserVersion =
     kUserVersion < kTrackRoutingSchemaUserVersion ? kTrackRoutingSchemaUserVersion : kUserVersion;
@@ -78,6 +80,7 @@ enum class StoreError {
     MigrationBackupFailed, // the safety copy could not be published, so no upgrade ran
     ProjectFolderReadOnly, // SQLite requires journal files, but cannot create them here
     UnsupportedSchema, // no supported format major in the SQLite user_version
+    Damaged,         // SC-165: SQLite's check found damaged pages; nothing was written to the file
 };
 
 const char* toString(StoreError);
@@ -274,6 +277,15 @@ public:
     /// The live owner guards its durable edits while a stopped export owns this document.
     [[nodiscard]] bool exportInProgress() const noexcept { return exportInProgress_; }
     [[nodiscard]] bool exportCaptureActive() const noexcept { return exportCaptureActive_; }
+    /// SC-171: an owner that edits interactively compacts the history between edits, not inside one.
+    /// With this on, an edit that takes the history over its undo cap commits without compacting it
+    /// and marks the compaction due; the owner then calls `History::compactUndo` at a quiet moment.
+    /// An edit past the cap by more than a tenth still compacts, so the history stays bounded even
+    /// for an owner that never finds a quiet moment.
+    void deferHistoryCompaction(bool defer) noexcept { deferHistoryCompaction_ = defer; }
+    [[nodiscard]] bool historyCompactionDeferred() const noexcept { return deferHistoryCompaction_; }
+    [[nodiscard]] bool historyCompactionDue() const noexcept { return historyCompactionDue_; }
+    void setHistoryCompactionDue(bool due) noexcept { historyCompactionDue_ = due; }
     /// Stable across Save As and copies using the preserve policy. Empty on
     /// an unassigned read-only legacy project or a schema without an identity.
     [[nodiscard]] std::string projectUuid() const;
@@ -380,6 +392,8 @@ private:
     void endFileExport() noexcept;
     bool exportInProgress_ = false;
     bool exportCaptureActive_ = false;
+    bool deferHistoryCompaction_ = false;
+    bool historyCompactionDue_ = false;
     CopyState saveCopyImpl(const std::filesystem::path&, StoreFileCollision, StoreCopyPolicy,
                            std::stop_token, StoreSaveKind = StoreSaveKind::copy) const;
     static void renewProjectUuid(SQLite::Database&);

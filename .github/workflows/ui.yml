@@ -48,7 +48,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_GUI == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
-    timeout-minutes: 45
+    # 75 minutes since 19 December (it was 45). On the hosted Windows runner the fetch took 6
+    # minutes and the build 31, which left the suites 8 of the 45: the job was cut off twice
+    # with adi_ui_shell_tests still running and nothing failed. The limit exists to end a hung
+    # job, so it must stand well clear of a slow runner's honest time.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -64,7 +68,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libxi-dev libglu1-mesa-dev mesa-common-dev libegl-dev
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libxi-dev libglu1-mesa-dev mesa-common-dev libegl-dev
       - name: Fetch pinned sources
         run: bash adi_daw/tools/fetch_external.sh --with-juce
       - name: Select a short build path

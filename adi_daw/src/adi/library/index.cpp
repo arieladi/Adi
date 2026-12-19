@@ -564,10 +564,86 @@ ScanResult Index::scan(const Volume &volume, const fs::path &relativeFolder, std
         return result;
     }
 }
+bool Index::editTag(const std::string &volume, const std::string &relative, const std::string &tag,
+                    bool assigned, std::string &error) {
+    if (audio::onAudioThread)
+        return false;
+    try {
+        const auto name = normalized(tag, true);
+        if (name.empty())
+            throw std::runtime_error("Choose a tag name.");
+        fs::path file;
+        std::int64_t generation = 0, size = 0, time = 0;
+        std::string key;
+        {
+            std::lock_guard lock(impl_->mutex);
+            SQLite::Statement read(*impl_->db, "SELECT v.root,f.path_key,f.generation,f.size,f.mtime FROM files f "
+                "JOIN volumes v ON v.id=f.volume WHERE f.volume=? AND f.rel_path=? AND f.present=1");
+            read.bind(1, volume);
+            read.bind(2, relative);
+            if (!read.executeStep())
+                throw std::runtime_error("Rescan the file's folder before tagging it.");
+            file = media::pathFromUtf8(read.getColumn(0).getString()) / media::pathFromUtf8(relative);
+            key = read.getColumn(1).getString();
+            generation = read.getColumn(2).getInt64();
+            size = read.getColumn(3).getInt64();
+            time = read.getColumn(4).getInt64();
+        }
+        const auto before = metadata(file);
+        const auto result = media::blake3File(file);
+        const auto after = metadata(file);
+        if (!result || before.size != size || after.size != size || before.time != time || after.time != time)
+            throw std::runtime_error("The file changed. Rescan before editing its tags.");
+        std::lock_guard lock(impl_->mutex);
+        SQLite::Transaction tx(*impl_->db, SQLite::TransactionBehavior::IMMEDIATE);
+        SQLite::Statement update(*impl_->db, "UPDATE files SET hash=?,error='' WHERE volume=? AND path_key=? "
+                                            "AND generation=? AND present=1");
+        update.bind(1, result.hex);
+        update.bind(2, volume);
+        update.bind(3, key);
+        update.bind(4, generation);
+        if (update.exec() != 1)
+            throw std::runtime_error("The indexed file changed while tagging it.");
+        Json payload = {{"tags", Json::array()}, {"bpm", nullptr}, {"rating", nullptr}};
+        SQLite::Statement read(*impl_->db, "SELECT payload FROM annotations WHERE hash=?");
+        read.bind(1, result.hex);
+        if (read.executeStep())
+            payload = libraryJson(read.getColumn(0).getString());
+        auto tags = payload.at("tags").get<std::set<std::string>>();
+        if (assigned)
+            tags.insert(name);
+        else
+            tags.erase(name);
+        payload["tags"] = tags;
+        const auto serialized = payload.dump();
+        if (serialized.size() > kMaxSampleWarpBytes * 2 + 65536)
+            throw std::length_error("sample annotation exceeds bounds");
+        SQLite::Statement put(*impl_->db, "INSERT INTO annotations VALUES(?,?) "
+                                          "ON CONFLICT(hash) DO UPDATE SET payload=excluded.payload");
+        put.bind(1, result.hex);
+        put.bind(2, serialized);
+        put.exec();
+        tx.commit();
+        const std::string_view changed = result.hex;
+        impl_->annotationsChanged({&changed, 1});
+        error.clear();
+        return true;
+    } catch (const std::exception &problem) {
+        error = problem.what();
+        return false;
+    }
+}
 std::vector<Entry> Index::entries() const {
     std::lock_guard lock(impl_->mutex); std::vector<Entry> result;
-    SQLite::Statement q(*impl_->db,"SELECT volume,rel_path,size,mtime,coalesce(hash,''),error,present FROM files ORDER BY volume,path_key");
-    while(q.executeStep()) result.push_back({q.getColumn(0).getString(),q.getColumn(1).getString(),q.getColumn(4).getString(),q.getColumn(5).getString(),static_cast<std::uintmax_t>(q.getColumn(2).getInt64()),q.getColumn(3).getInt64(),q.getColumn(6).getInt()!=0});
+    SQLite::Statement q(*impl_->db, "SELECT volume,rel_path,size,mtime,coalesce(f.hash,''),error,present,a.payload "
+                                    "FROM files f LEFT JOIN annotations a ON a.hash=f.hash ORDER BY volume,path_key");
+    while (q.executeStep()) {
+        result.push_back({q.getColumn(0).getString(), q.getColumn(1).getString(), q.getColumn(4).getString(),
+                          q.getColumn(5).getString(), static_cast<std::uintmax_t>(q.getColumn(2).getInt64()),
+                          q.getColumn(3).getInt64(), q.getColumn(6).getInt() != 0});
+        if (!q.getColumn(7).isNull())
+            result.back().tags = readAnalysisOverrides(q.getColumn(7)).tags;
+    }
     return result;
 }
 SampleAnalysisOverrides Index::analysisOverrides(const std::string& hash) const {

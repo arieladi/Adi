@@ -455,6 +455,9 @@ void callbackAnalyzerRateChange(const std::filesystem::path &directory) {
     doc->session().graph().setFadeFrames(0);
     bridge.setRequestedBlockSize(hardware.frames);
     bridge.audioDeviceAboutToStart(&hardware);
+    // A newly opened device has no configured outputs until the app reads the Channel
+    // Configuration (SC-624). Main plays on its pair only once that pair is configured.
+    bridge.setTrackStereoPairs(1u);
     doc->session().transport().play();
 
     const auto broker = doc->analysis();
@@ -540,6 +543,7 @@ void callbackAnalyzerRateChange(const std::filesystem::path &directory) {
     hardware.rate = 44100.;
     tone.channels = {-.25f, .0625f};
     bridge.audioDeviceAboutToStart(&hardware);
+    bridge.setTrackStereoPairs(1u);
     check(bridge.core().reconfigurations() == 1 && bridge.core().streamTime() == streamTime,
           "the open device changes only its sample rate, preserving block size and stream clock");
     verifyReplacement(frozen, frozenMeter);
@@ -549,6 +553,7 @@ void callbackAnalyzerRateChange(const std::filesystem::path &directory) {
     bridge.audioDeviceStopped();
     tone.channels = {.03125f, -.125f};
     bridge.audioDeviceAboutToStart(&hardware);
+    bridge.setTrackStereoPairs(1u);
     check(bridge.core().reconfigurations() == 0 && bridge.core().streamTime() == 0,
           "stopping and reopening at the same format exercises the DeviceBridge open path");
     verifyReplacement(beforeStop, meterBeforeStop);

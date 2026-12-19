@@ -168,7 +168,11 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
             state.noteGridFixedQuarters = std::clamp(quarters, 1. / 8, 32.);
         state.highlightScale = j.value("highlightScale", state.highlightScale);
         state.noteColours = std::clamp(j.value("noteColours", 0), 0, 4);
-        state.noteLaneHeight = std::clamp(j.value("noteLaneHeight", 56), 50, 2000);
+        // 0: the Velocity lane hidden (SC-238); otherwise as its divider left it.
+        if (const int lane = j.value("noteLaneHeight", 56); lane <= 0)
+            state.noteLaneHeight = 0;
+        else
+            state.noteLaneHeight = std::clamp(lane, 50, 2000);
         state.noteSpelling = std::clamp(j.value("noteSpelling", 0), 0, 4);
         state.clipPanelsFolded = j.value("clipPanelsFolded", false);
         // Kept under a new name since the stacked column became the default (the director's Mac test of
@@ -215,7 +219,7 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
         state.gridFixed = j.value("gridFixed", false);
         state.gridTriplet = j.value("gridTriplet", false);
         // Within the widths the lanes' menu names: Widest to Narrowest, 8 Bars to 1/32.
-        state.gridNarrow = std::clamp(j.value("gridNarrow", 0), -2, 2);
+        state.gridNarrow = std::clamp(j.value("gridNarrow", state.gridNarrow), -2, 2);
         const double fixedStep = j.value("gridFixedQuarters", .25);
         state.gridFixedQuarters = std::isfinite(fixedStep) ? std::clamp(fixedStep, 1. / 8, 32.) : .25;
         if (j.contains("folded"))

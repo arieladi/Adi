@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_browser.hpp"
+#include "ui_browser_tag_groups.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "ui_controls.hpp"
 #include "ui_look.hpp"
@@ -14,6 +15,7 @@ constexpr int kSearchClearSlot = 21;
 constexpr int kFolderIndent = 12, kFolderDisclosureWidth = 20;
 enum Glyph { None, Favorite, Sounds, Drums, Instruments, AudioFx, MidiFx, Pd, PlugIns, Clips,
              Samples, Grooves, Templates, Packs, User, Project, AddFolder, All };
+constexpr int kEditLabelWidth = 36;
 constexpr auto kLastLabel = "browser.lastLabel";
 constexpr auto kAllLabel = "label:All";
 constexpr auto kFirstLabel = "label:Instruments";
@@ -52,22 +54,24 @@ constexpr std::array<BrowserColumnName, BrowserPanel::kColumnCount> kColumnNames
 constexpr auto kKindFolder = "Folder", kKindMidi = "MIDI", kKindProject = "Project";
 constexpr auto kDateFormat = "%Y-%m-%d %H:%M";
 constexpr int kColumnTextInset = 4;
-int favoriteMarkWidth(unsigned marks) { return std::popcount(marks) * kFavoriteMarkPitch; }
+int favoriteMarkWidth(unsigned marks) { return std::min(3, std::popcount(marks)) * kFavoriteMarkPitch; }
 void paintFavoriteMarks(juce::Graphics &g, unsigned marks, int width, int height) {
     if (marks == 0)
         return;
-    int x = width - kFavoriteMarkInset;
+    // Live shows the first three in collection order, left to right at the row's end.
+    const int right = width - kFavoriteMarkInset;
+    int x = right - favoriteMarkWidth(marks);
     const int y = (height - kFavoriteMarkSize) / 2;
     if ((marks & (1u << kFavoriteSlot)) != 0) {
-        x -= kFavoriteMarkPitch;
         g.setColour(look::favourite);
         g.drawRect(x, y, kFavoriteMarkSize, kFavoriteMarkSize);
+        x += kFavoriteMarkPitch;
     }
-    for (std::size_t i = 0; i < kCollectionColours.size(); ++i) {
+    for (std::size_t i = 0; i < kCollectionColours.size() && x < right; ++i) {
         if ((marks & (2u << i)) != 0) {
-            x -= kFavoriteMarkPitch;
             g.setColour(collectionColour(i));
             g.fillRect(x, y, kFavoriteMarkSize, kFavoriteMarkSize);
+            x += kFavoriteMarkPitch;
         }
     }
 }
@@ -217,6 +221,21 @@ BrowserPanel::BrowserPanel(AdiRootComponent &root) : root_(root) {
     addChildComponent(searchClear_);
     searchClear_.onClick = [this] { clearSearch(); };
     baseEntries_ = sidebar_.size();
+    int section = -1;
+    for (int i = 0; i < static_cast<int>(baseEntries_); ++i) {
+        auto &entry = sidebar_[static_cast<std::size_t>(i)];
+        if (entry.heading)
+            section = entry.name == "Collections" || entry.name == "Categories" ? i : -1;
+        entry.section = section;
+        if (section >= 0 && !entry.heading)
+            entry.factoryName = entry.name;
+    }
+    labelEditor_.setTitle("Rename");
+    labelEditor_.setFont(look::font(look::fontHeading));
+    labelEditor_.onReturnKey = labelEditor_.onFocusLost = [this] { endLabelRename(true); };
+    labelEditor_.onEscapeKey = [this] { endLabelRename(false); };
+    addChildComponent(labelEditor_);
+    initialiseTags();
     // The search narrows the list as it is typed; Enter or the down arrow goes into it (§41.4.1.6).
     search.onTextChange = [this] { searchEdited(); };
     search.onReturnKey = [this] { enterList(); };
@@ -373,6 +392,7 @@ void BrowserPanel::selectedRowsChanged(int row) {
     if (row < 0 || row >= static_cast<int>(rows_.size()) || rows_[static_cast<std::size_t>(row)].selectable()) {
         lastSelected_ = row;
         updatePreviewSelection();
+        updateTags();
         if (labelSettings_)
             root_.commands().manager.commandStatusChanged();
         return;
@@ -430,7 +450,10 @@ std::string BrowserPanel::labelKey(int index) const {
     const auto &entry = sidebar_[i];
     if (entry.heading || entry.glyph == AddFolder)
         return {};
-    return i < baseEntries_ - 1 ? "label:" + entry.name.toStdString() : "place:" + entry.place;
+    if (!entry.userLabel.empty())
+        return entry.userLabel;
+    const auto &key = entry.section >= 0 ? entry.factoryName : entry.name;
+    return i < baseEntries_ - 1 ? "label:" + key.toStdString() : "place:" + entry.place;
 }
 int BrowserPanel::findLabel(std::string_view key) const {
     if (!key.empty())
@@ -439,9 +462,106 @@ int BrowserPanel::findLabel(std::string_view key) const {
                 return i;
     return -1;
 }
+void BrowserPanel::saveLabel(int index) {
+    if (!labelSettings_)
+        return;
+    const auto &entry = sidebar_[static_cast<std::size_t>(index)];
+    auto labels = labelSettings_->get(settings::kBrowserLabelsKey);
+    const auto key = labelKey(index);
+    if (!entry.userLabel.empty())
+        labels[key] = {{"name", entry.name.toStdString()}, {"hidden", entry.hidden}, {"members", entry.members}};
+    else if (!entry.hidden && entry.name == entry.factoryName)
+        labels.erase(key);
+    else
+        labels[key] = {{"name", entry.name.toStdString()}, {"hidden", entry.hidden}};
+    std::string error;
+    if (!labelSettings_->set(settings::kBrowserLabelsKey, labels, {}, error) || !labelSettings_->save(error))
+        root_.say(std::move(error));
+}
+void BrowserPanel::beginLabelRename(int index) {
+    if (hotSwap_ || index < 0 || collapsed(index))
+        return;
+    const auto &entry = sidebar_[static_cast<std::size_t>(index)];
+    if (entry.factoryName.isEmpty())
+        return;
+    renaming_ = index;
+    labelEditor_.setText(entry.name, false);
+    labelEditor_.setBounds(sidebarRowBounds(index).withTrimmedLeft(22).getIntersection(sidebarArea_));
+    labelEditor_.setVisible(true);
+    if (labelEditor_.isShowing())
+        labelEditor_.grabKeyboardFocus();
+    labelEditor_.selectAll();
+}
+void BrowserPanel::endLabelRename(bool accept) {
+    const int index = std::exchange(renaming_, -1);
+    if (index < 0)
+        return;
+    const auto title = labelEditor_.getText().trim();
+    labelEditor_.setVisible(false);
+    auto &entry = sidebar_[static_cast<std::size_t>(index)];
+    if (accept && title.isNotEmpty() && title != entry.name) {
+        entry.name = title;
+        saveLabel(index);
+        if (index == selected_)
+            refill(-1, true);
+        repaint(sidebarArea_);
+    }
+}
+void BrowserPanel::editSection(int index) {
+    editingSection_ = editingSection_ == index ? -1 : index;
+    setSidebarScroll(sidebarScroll_);
+    repaint(sidebarArea_);
+    if (selected_ >= 0 && collapsed(selected_)) {
+        int fallback = findLabel(kAllLabel);
+        if (collapsed(fallback))
+            fallback = findLabel("label:User Library");
+        choose(fallback);
+    }
+}
+int BrowserPanel::insertUserLabel(std::string key, juce::String title, std::set<std::string> members) {
+    const int samples = findLabel(kSamplesLabel);
+    int at = samples + 1;
+    while (at < static_cast<int>(sidebar_.size()) && !sidebar_[static_cast<std::size_t>(at)].userLabel.empty())
+        ++at;
+    Entry entry(title, Clips);
+    entry.factoryName = title;
+    entry.userLabel = std::move(key);
+    entry.members = std::move(members);
+    entry.section = sidebar_[static_cast<std::size_t>(samples)].section;
+    sidebar_.insert(sidebar_.begin() + at, std::move(entry));
+    ++baseEntries_;
+    if (selected_ >= at)
+        ++selected_;
+    return at;
+}
 void BrowserPanel::restoreLabel(settings::AppSettings &settings) {
     labelSettings_ = &settings;
     loadFavoriteMarks();
+    const auto labels = settings.get(settings::kBrowserLabelsKey);
+    baseEntries_ -= std::erase_if(sidebar_, [](const Entry &entry) { return !entry.userLabel.empty(); });
+    for (const auto &[key, label] : labels.items()) {
+        if (!key.starts_with("label:user:") || !label.contains("members") || !label.at("members").is_array())
+            continue;
+        std::set<std::string> members;
+        for (const auto &value : label.at("members"))
+            if (value.is_string())
+                members.insert(value.get<std::string>());
+        if (!members.empty())
+            insertUserLabel(key, juce::String::fromUTF8(label.at("name").get_ref<const std::string &>().c_str()), std::move(members));
+    }
+    for (int i = 0; i < static_cast<int>(baseEntries_); ++i) {
+        auto &entry = sidebar_[static_cast<std::size_t>(i)];
+        if (entry.factoryName.isEmpty())
+            continue;
+        const auto savedLabel = labels.find(labelKey(i));
+        entry.name = entry.factoryName;
+        entry.hidden = savedLabel != labels.end() && savedLabel->at("hidden").get<bool>();
+        if (savedLabel != labels.end()) {
+            const auto title = juce::String::fromUTF8(savedLabel->at("name").get_ref<const std::string &>().c_str()).trim();
+            if (title.isNotEmpty())
+                entry.name = title;
+        }
+    }
     // The kept width; the layout narrows what it shows when the Browser is narrower, not the kept value.
     if (const auto width = labelSettings_->get(settings::kBrowserSidebarWidthKey); width.is_number_integer()) {
         sidebarWidth_ = std::clamp(width.get<int>(), settings::kBrowserSidebarWidthMin, settings::kBrowserSidebarWidthMax);
@@ -475,9 +595,45 @@ void BrowserPanel::restoreLabel(settings::AppSettings &settings) {
     refill();
     repaint();
 }
-void BrowserPanel::setLibrarySnapshot(std::shared_ptr<const BrowserLibrarySnapshot> library, bool ready) {
+// SC-142: the index publishes all scanned Places together. Keep their old rows usable
+// until then. A newly added folder has only its name and wheel until it has a volume id.
+void BrowserPanel::showPendingPlaces(std::span<const LibraryFolder> pending) {
+    std::erase_if(sidebar_, [](const Entry &e) { return e.heading && e.scanning; });
+    for (auto &e : sidebar_)
+        e.scanning = !ready_ && pending.empty() && !e.place.empty();
+    if (!ready_) {
+        for (const auto &folder : pending) {
+            if (folder.starterDrums)
+                continue;
+            const auto &places = listing().places;
+            const auto place = std::ranges::find_if(places, [&](const LibraryPlace &p) {
+                return !p.starterDrums && (p.configuredRoot.empty() ? p.root : p.configuredRoot) == folder.root;
+            });
+            const auto label = std::ranges::find_if(sidebar_, [&](const Entry &e) {
+                return folder.userLibrary ? !e.heading && e.name == "User Library"
+                                          : place != places.end() && e.place == place->volumeId;
+            });
+            if (label != sidebar_.end())
+                label->scanning = true;
+            else {
+                Entry waiting{juce::String::fromUTF8(folder.name.c_str()), User, true};
+                waiting.scanning = true;
+                sidebar_.insert(sidebar_.end() - 1, std::move(waiting));
+            }
+        }
+    }
+    if (std::ranges::any_of(sidebar_, &Entry::scanning))
+        startTimerHz(10);
+    else
+        stopTimer();
+    setSidebarScroll(sidebarScroll_);
+    repaint(sidebarArea_);
+}
+void BrowserPanel::setLibrarySnapshot(std::shared_ptr<const BrowserLibrarySnapshot> library, bool ready,
+                                      std::span<const LibraryFolder> pending) {
     ready_ = ready;
     if (library_ == library) {
+        showPendingPlaces(pending);
         if (ready_) pendingLabel_.clear();
         return;
     }
@@ -492,7 +648,7 @@ void BrowserPanel::setLibrarySnapshot(std::shared_ptr<const BrowserLibrarySnapsh
     auto addFolder = std::move(sidebar_.back());
     sidebar_.resize(baseEntries_ - 1);
     for (auto &e : sidebar_)
-        if (e.name == "User Library" && !e.heading) {
+        if (e.glyph == User && e.name == "User Library") {
             e.place.clear();
             e.missing = false;
         }
@@ -501,7 +657,7 @@ void BrowserPanel::setLibrarySnapshot(std::shared_ptr<const BrowserLibrarySnapsh
             continue;
         if (place.userLibrary) {
             for (auto &e : sidebar_)
-                if (e.name == "User Library" && !e.heading) {
+                if (e.glyph == User && e.name == "User Library") {
                     e.place = place.volumeId;
                     e.missing = !place.problem.empty();
                 }
@@ -511,6 +667,7 @@ void BrowserPanel::setLibrarySnapshot(std::shared_ptr<const BrowserLibrarySnapsh
         sidebar_.back().missing = !place.problem.empty();
     }
     sidebar_.push_back(addFolder);
+    showPendingPlaces(pending);
     selected_ = findLabel(keep);
     if (ready_ || selected_ >= 0)
         pendingLabel_.clear();
@@ -790,6 +947,7 @@ bool BrowserPanel::toggleFavoriteMark(const std::string &identity, unsigned slot
     if (!labelSettings_ || identity.empty() || slot > kCollectionColours.size())
         return false;
     auto snapshot = labelSettings_->get(settings::kBrowserFavoriteMarksKey);
+    const bool firstMark = snapshot.empty();
     const auto before = snapshot.value(identity, 0u);
     const auto next = before ^ (1u << slot);
     if (next == 0)
@@ -802,6 +960,14 @@ bool BrowserPanel::toggleFavoriteMark(const std::string &identity, unsigned slot
         return true;
     }
     loadFavoriteMarks();
+    if (firstMark) {
+        const int favorites = findLabel("label:Favorites");
+        if (favorites >= 0 && sidebar_[static_cast<std::size_t>(favorites)].hidden) {
+            sidebar_[static_cast<std::size_t>(favorites)].hidden = false;
+            saveLabel(favorites);
+            repaint(sidebarArea_);
+        }
+    }
     if (favoritesShown() && ((before == 0) != (next == 0)))
         refill(-1, true);
     else
@@ -899,6 +1065,7 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
         }
     }
     refillRows();
+    filterRows();
     sortRows();
     noteEmptySearch();
     if (previous) {
@@ -932,13 +1099,14 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
         if (selectRow >= 0)
             list.selectRow(selectRow);
     }
+    updateTags();
     list.repaint();
 }
 void BrowserPanel::refillRows() {
     shown_.clear();
     const Entry none{};
     const auto &chosen = !hotSwap_ && selected_ >= 0 ? sidebar_[static_cast<std::size_t>(selected_)] : none;
-    const bool all = chosen.glyph == All;
+    const bool all = chosen.glyph == All || !chosen.userLabel.empty();
     const bool sounds = chosen.glyph == Sounds;
     const bool swappingDevices = hotSwap_ && !hotSwap_->samples;
     const bool showPlugins = swappingDevices || all || chosen.glyph == PlugIns;
@@ -951,7 +1119,7 @@ void BrowserPanel::refillRows() {
     }
     // Keep the typed results separate from how a panel groups them for display.
     const bool samples = hotSwap_ ? hotSwap_->samples : chosen.samples;
-    const bool browsePlace = !samples && query.empty() && !chosen.place.empty();
+    const bool browsePlace = !samples && query.empty() && !chosen.place.empty() && !hasTagFilters();
     LibraryQueryResults hits;
     if (all) {
         hits.files.swap(shown_);
@@ -976,6 +1144,17 @@ void BrowserPanel::refillRows() {
         library_->appendSamples(query, nullptr, shown_);
     } else if (library_ && !browsePlace && !chosen.place.empty()) {
         library_->appendFiles(query, &chosen.place, shown_);
+    }
+    if (library_ && (sounds || chosen.glyph == Drums)) {
+        std::vector<const LibraryFile *> files;
+        library_->appendSamples(query, nullptr, files);
+        for (const auto *file : files) {
+            const auto matches = [sounds](const std::string &tag) {
+                return sounds ? browser_tags::soundTags.contains(tag) : tag == "Drums";
+            };
+            if (file->volumeId != kStarterDrumsVolumeId && std::ranges::any_of(file->tags, matches))
+                shown_.push_back(file);
+        }
     }
     if (library_ && chosen.glyph == Drums) {
         static const std::string drumVolume{kStarterDrumsVolumeId};
@@ -1808,7 +1987,7 @@ void BrowserPanel::resized() {
     // buttons; the panes run the panel's width between them, one dark-edged block.
     const auto r = getLocalBounds();
     const int edge = look::border;
-    search.setBounds(kStripWidth + edge, edge, std::max(0, r.getWidth() - kStripWidth - 2 * edge), 21);
+    search.setBounds(kStripWidth + edge, edge, std::max(0, r.getWidth() - kStripWidth - 2 * edge - 38), 21);
     syncSearchClearButton();
     const int top = kBarHeight, bottom = r.getHeight() - (previewRowShown_ ? kBarHeight : 0) - edge;
     const bool keepInView = selected_ >= 0 &&
@@ -1822,6 +2001,7 @@ void BrowserPanel::resized() {
         revealSidebarSelection();
     contentArea_ = {sidebarArea_.getRight() + 2, top,
                     std::max(0, r.getWidth() - sidebarArea_.getRight() - 2 - edge), sidebarArea_.getHeight()};
+    contentArea_ = contentArea_.withTrimmedTop(filterHeight(contentArea_.getWidth(), contentArea_.getHeight()));
     // The list fills the content pane below its header.
     list.setBounds(contentArea_.withTrimmedTop(19));
     previewToggle.setVisible(previewRowShown_);
@@ -1865,6 +2045,8 @@ void BrowserPanel::paint(juce::Graphics &g) {
         const int highlighted = sidebarCursor();
         for (int i = first; i < static_cast<int>(sidebar_.size()); ++i) {
             const auto row = sidebarRowBounds(i);
+            if (row.isEmpty())
+                continue;
             if (row.getY() >= sidebarArea_.getBottom())
                 break;
             const auto &e = sidebar_[static_cast<std::size_t>(i)];
@@ -1872,15 +2054,38 @@ void BrowserPanel::paint(juce::Graphics &g) {
                 g.setColour(look::selection);
                 g.fillRect(row);
             }
-            if (e.heading) {
+            if (e.heading && !e.scanning) {
                 g.setColour(look::textDim);
                 g.setFont(look::font(look::fontField));
-                g.drawText(e.name, row.withTrimmedLeft(5), juce::Justification::centredLeft);
+                auto textArea = row.withTrimmedLeft(5);
+                if (!hotSwap_ && e.section >= 0 && (hoverHeading_ == i || editingSection_ == i)) {
+                    const auto action = textArea.removeFromRight(kEditLabelWidth);
+                    g.setColour(look::text);
+                    g.drawText(editingSection_ == i ? "Done" : "Edit", action, juce::Justification::centred);
+                    g.setColour(look::textDim);
+                }
+                g.drawText(e.name, textArea, juce::Justification::centredLeft);
             } else {
-                icon(g, e.glyph, row.withTrimmedLeft(8).withWidth(13).toFloat().withSizeKeepingCentre(13, 13));
+                const auto mark = row.withTrimmedLeft(8).withWidth(13).toFloat().withSizeKeepingCentre(13, 13);
+                if (!hotSwap_ && editingSection_ >= 0 && e.section == editingSection_) {
+                    g.setColour(look::textDim);
+                    g.drawRect(mark, 1.f);
+                    if (!e.hidden) {
+                        g.setColour(look::text);
+                        g.fillPath(getLookAndFeel().getTickShape(11.f),
+                                   juce::AffineTransform::translation(mark.getX() + 1.f, mark.getY() + 1.f));
+                    }
+                } else {
+                    icon(g, e.glyph, mark);
+                }
                 g.setColour(hotSwap_ || e.missing ? look::textDim : look::text);
                 g.setFont(look::font(look::fontHeading));
-                g.drawText(e.name, row.withTrimmedLeft(25), juce::Justification::centredLeft);
+                auto name = row.withTrimmedLeft(25);
+                if (e.scanning) {
+                    const auto wheel = name.removeFromRight(18).withSizeKeepingCentre(16, 16);
+                    getLookAndFeel().drawSpinningWaitAnimation(g, look::text, wheel.getX(), wheel.getY(), 16, 16);
+                }
+                g.drawText(e.name, name, juce::Justification::centredLeft);
             }
         }
     }
@@ -1955,28 +2160,58 @@ void BrowserPanel::paint(juce::Graphics &g) {
         }
     }
 }
+// Keep logical indices stable for visits, places and selection. Only the displayed rows close up.
+bool BrowserPanel::collapsed(int index) const noexcept {
+    if (index < 0 || index >= static_cast<int>(baseEntries_))
+        return false;
+    const auto &entry = sidebar_[static_cast<std::size_t>(index)];
+    return entry.hidden && entry.section != editingSection_;
+}
+int BrowserPanel::visibleBefore(int index) const noexcept {
+    int count = index;
+    for (int i = 0; i < std::min(index, static_cast<int>(baseEntries_)); ++i)
+        if (collapsed(i))
+            --count;
+    return count;
+}
+int BrowserPanel::sidebarRowAt(juce::Point<int> point) const noexcept {
+    if (!sidebarArea_.contains(point))
+        return -1;
+    const int y = point.y - sidebarRowBounds(0).getY();
+    if (y < 0)
+        return -1;
+    int row = y / kRowHeight;
+    for (int i = 0; i <= row && i < static_cast<int>(baseEntries_); ++i)
+        if (collapsed(i))
+            ++row;
+    return row < static_cast<int>(sidebar_.size()) ? row : -1;
+}
 juce::Rectangle<int> BrowserPanel::sidebarRowBounds(int row) const noexcept {
-    return {sidebarArea_.getX(), sidebarArea_.getY() + 1 + row * kRowHeight - juce::roundToInt(sidebarScroll_),
+    if (collapsed(row))
+        return {};
+    return {sidebarArea_.getX(), sidebarArea_.getY() + 1 + visibleBefore(row) * kRowHeight - juce::roundToInt(sidebarScroll_),
             sidebarArea_.getWidth(), kRowHeight};
 }
 void BrowserPanel::setSidebarScroll(double requested) {
     if (sidebarArea_.isEmpty())
         return;
-    const int extent = 1 + static_cast<int>(sidebar_.size()) * kRowHeight;
+    const int extent = 1 + visibleBefore(static_cast<int>(sidebar_.size())) * kRowHeight;
     const double maximum = std::max(0, extent - sidebarArea_.getHeight());
     const double next = std::clamp(requested, 0., maximum);
     if (juce::roundToInt(next) != juce::roundToInt(sidebarScroll_))
         repaint(sidebarArea_);
     sidebarScroll_ = next;
+    if (renaming_ >= 0)
+        labelEditor_.setBounds(sidebarRowBounds(renaming_).withTrimmedLeft(22).getIntersection(sidebarArea_));
 }
 int BrowserPanel::sidebarCursor() const noexcept {
     return addFolderFocused_ ? static_cast<int>(sidebar_.size()) - 1 : selected_;
 }
 void BrowserPanel::revealSidebarSelection() {
     const int row = sidebarCursor();
-    if (row < 0 || sidebarArea_.isEmpty())
+    if (row < 0 || collapsed(row) || sidebarArea_.isEmpty())
         return;
-    const int top = 1 + row * kRowHeight;
+    const int top = 1 + visibleBefore(row) * kRowHeight;
     const int height = sidebarArea_.getHeight();
     const double minimumScroll = top + std::min(height, kRowHeight) - height;
     setSidebarScroll(std::clamp(sidebarScroll_, minimumScroll, static_cast<double>(top)));
@@ -2001,7 +2236,15 @@ void BrowserPanel::setSidebarWidth(int width, bool keep) {
     if (!labelSettings_->set(settings::kBrowserSidebarWidthKey, next, {}, why) || !labelSettings_->save(why))
         root_.say(std::move(why));
 }
+void BrowserPanel::mouseExit(const juce::MouseEvent &) {
+    if (std::exchange(hoverHeading_, -1) >= 0)
+        repaint(sidebarArea_);
+}
 void BrowserPanel::mouseMove(const juce::MouseEvent &e) {
+    const int row = sidebarRowAt(e.getPosition());
+    const int heading = row >= 0 && sidebar_[static_cast<std::size_t>(row)].section == row ? row : -1;
+    if (std::exchange(hoverHeading_, heading) != heading)
+        repaint(sidebarArea_);
     setMouseCursor(sidebarDividerArea().contains(e.getPosition()) ? juce::MouseCursor::LeftRightResizeCursor
                                                                   : juce::MouseCursor::NormalCursor);
 }
@@ -2034,15 +2277,12 @@ void BrowserPanel::mouseDown(const juce::MouseEvent &e) {
         previewSelected(static_cast<double>(e.x - wave.getX()) / std::max(1, wave.getWidth() - 1));
         return;
     }
-    const int y = e.y - sidebarRowBounds(0).getY();
-    if (sidebarArea_.contains(e.getPosition()) && y >= 0)
-        sidebarClick(y / kRowHeight, e);
+    sidebarClick(sidebarRowAt(e.getPosition()), e);
 }
 bool BrowserPanel::hasInfoAt(juce::Point<int> point) const {
     if (sidebarArea_.contains(point)) {
-        const int y = point.y - sidebarRowBounds(0).getY();
-        const auto row = static_cast<std::size_t>(std::max(0, y) / kRowHeight);
-        return y >= 0 && row < sidebar_.size() && sidebar_[row].name.isNotEmpty();
+        const int row = sidebarRowAt(point);
+        return row >= 0 && sidebar_[static_cast<std::size_t>(row)].name.isNotEmpty();
     }
     if (list.getBounds().contains(point)) {
         const auto position = point - list.getPosition();
@@ -2061,17 +2301,37 @@ void BrowserPanel::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWh
 }
 void BrowserPanel::sidebarClick(int row, const juce::MouseEvent &e) {
     if (hotSwap_ || row < 0 || row >= static_cast<int>(sidebar_.size())) return;
+    auto &entry = sidebar_[static_cast<std::size_t>(row)];
     if (!e.mods.isPopupMenu()) {
-        choose(row);
+        if (entry.heading) {
+            if (entry.section >= 0 && e.x >= sidebarArea_.getRight() - kEditLabelWidth)
+                editSection(row);
+        } else if (editingSection_ >= 0 && entry.section == editingSection_) {
+            entry.hidden = !entry.hidden;
+            saveLabel(row);
+            repaint(sidebarArea_);
+        } else {
+            choose(row);
+        }
         return;
     }
-    const auto &entry = sidebar_[static_cast<std::size_t>(row)];
     if (entry.heading)
         return;
     const auto &places = listing().places;
     const auto place = entry.place.empty() ? places.end()
                                           : std::ranges::find(places, entry.place, &LibraryPlace::volumeId);
     juce::PopupMenu menu;
+    if (entry.section >= 0) {
+        menu.addItem("Rename", [safe = SafePointer<BrowserPanel>(this), row] {
+            if (safe)
+                safe->beginLabelRename(row);
+        });
+    }
+    if (!entry.userLabel.empty())
+        menu.addItem("Remove from Sidebar", [safe = SafePointer<BrowserPanel>(this), key = entry.userLabel] {
+            if (safe)
+                safe->removeUserLabel(key);
+        });
     if (place != places.end()) {
         addRevealItem(menu, place->root);
         // SC-142: a Place whose folder has gone is located again in its place.
@@ -2294,6 +2554,12 @@ void BrowserPanel::choose(int i) {
     }
 }
 bool BrowserPanel::keyPressed(const juce::KeyPress &k) {
+    if (!hotSwap_ && selected_ >= 0 && !addFolderFocused_ &&
+        (favoritesShown() || !sidebar_[static_cast<std::size_t>(selected_)].userLabel.empty()) &&
+        root_.commands().manager.getKeyMappings()->findCommandForKeyPress(k) == AppCommands::RenameTrack) {
+        beginLabelRename(selected_);
+        return true;
+    }
     if (k == juce::KeyPress::escapeKey && cancelHotSwap())
         return true;
     if (k == juce::KeyPress::returnKey && addFolderFocused_ && !hotSwap_) {
@@ -2314,7 +2580,7 @@ bool BrowserPanel::keyPressed(const juce::KeyPress &k) {
     // The next label up or down, past the headings; at either end the selection stays.
     const int step = k == juce::KeyPress::downKey ? 1 : -1;
     for (int i = sidebarCursor() + step; i >= 0 && i < static_cast<int>(sidebar_.size()); i += step)
-        if (!sidebar_[static_cast<std::size_t>(i)].heading) {
+        if (!sidebar_[static_cast<std::size_t>(i)].heading && !collapsed(i)) {
             if (sidebar_[static_cast<std::size_t>(i)].glyph == AddFolder) {
                 addFolderFocused_ = true;
                 revealSidebarSelection();

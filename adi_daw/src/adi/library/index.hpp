@@ -19,6 +19,7 @@ struct Entry {
     std::uintmax_t size = 0;
     std::int64_t modifiedNs = 0;
     bool present = true;
+    std::vector<std::string> tags{};
 };
 struct ScanResult {
     bool ok = false;
@@ -63,6 +64,10 @@ public:
     ScanResult scan(const Volume &, const std::filesystem::path &relativeFolder = {},
                     std::stop_token stop = {}, ScanObserver observer = {});
     std::vector<Entry> entries() const;
+    // Authored tags follow the content. Run on the library worker, including
+    // when background hashing is off, and keep unrelated annotations intact.
+    bool editTag(const std::string &volume, const std::string &relative, const std::string &tag,
+                 bool assigned, std::string &error);
     void start();
     void cancel(); // Cooperative stop + join. Pending rows remain restartable.
     void waitIdle(); // Call only with worker started; paused work is not complete.

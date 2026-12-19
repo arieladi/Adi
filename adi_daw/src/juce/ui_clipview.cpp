@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_clipview.hpp"
+#include "ui_midi_tools.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/warp_commands.hpp"
 #include "ui_controls.hpp"
@@ -25,6 +26,10 @@ namespace {
 constexpr double kClipGainLimitDb = 120.;
 constexpr int kPitchLimitCents = 4800;
 constexpr int kLoopWidth = 42, kScaleModeWidth = 38, kScaleRootWidth = 53, kScaleControlGap = 4;
+constexpr std::array kProgramFields{&MidiProgram::bank, &MidiProgram::subBank, &MidiProgram::program};
+juce::String programText(int value) {
+    return value == 0 ? juce::String::charToString(0x2014) : juce::String(value);
+}
 const char *scaleRootName(int key) {
     static constexpr std::array names{"C", "C#/Db", "D", "D#/Eb", "E", "F",
                                       "F#/Gb", "G", "G#/Ab", "A", "A#/Bb", "B"};
@@ -93,7 +98,7 @@ void paintRuler(juce::Graphics &g, juce::Rectangle<int> area, const ArrangementG
     const auto from = time.tick(0.), to = time.tick(static_cast<double>(area.getWidth()));
     const auto &first = meterAt(from, meters);
     const double beatPx = 4. / std::max<double>(1, first.denominator) * time.scale;
-    constexpr auto labelSpacing = ArrangementGeometry::kRulerLabelSpacing;
+    constexpr auto labelSpacing = ArrangementGeometry::kClipRulerLabelSpacing;
     std::int64_t beatStep = 1;
     while (beatStep < first.numerator && static_cast<double>(beatStep) * beatPx < labelSpacing)
         beatStep *= 2;
@@ -196,6 +201,7 @@ bool timeMagnify(ArrangementGeometry &time, float factor, double pixel) {
 
 // ---------------------------------------------------------------------------------------------
 NoteEditor::NoteEditor(ClipViewPanel &p) : panel(p) {
+    time.clipEditor = true;
     setTitle("MIDI Note Editor");
     setOpaque(true);
     setWantsKeyboardFocus(true);
@@ -451,12 +457,61 @@ std::vector<std::int64_t> NoteEditor::drawnSteps() const {
     const auto area = notesArea();
     const auto window = ClipWindow::of(*clip);
     const auto end = time.tick(static_cast<double>(to_.x - area.getX()));
-    const auto a = time.snap(std::min(dragStartTick_, end), false);
-    const auto b = std::max(dragStartTick_, end);
-    const auto step = gridTicks();
-    for (auto at = a; at <= b && out.size() < 4096; at += step)
+    for (const auto at : gridLines(std::min(dragStartTick_, end), std::max(dragStartTick_, end)))
         out.push_back(window.toSource(at));
     return out;
+}
+std::vector<std::int64_t> NoteEditor::gridLines(std::int64_t from, std::int64_t to) const {
+    // The grid's own lines, which restart at each bar line in meters other than 4/4 (manual 6.10).
+    std::vector<std::int64_t> out;
+    for (auto at = time.snap(from, false); at <= to && out.size() < 4096;) {
+        out.push_back(at);
+        const auto next = time.nextGridLine(at, true);
+        if (next <= at)
+            break;
+        at = next;
+    }
+    return out;
+}
+std::vector<DrawnStep> NoteEditor::drawnMelody() const {
+    std::vector<DrawnStep> out;
+    const auto *clip = panel.details();
+    if (clip == nullptr || drag_ != Drag::Draw)
+        return out;
+    const auto area = notesArea();
+    const auto window = ClipWindow::of(*clip);
+    const auto end = time.tick(static_cast<double>(to_.x - area.getX()));
+    for (const auto at : gridLines(std::min(dragStartTick_, end), std::max(dragStartTick_, end))) {
+        const auto crossed = lockedStroke_ ? melody_.end() : melody_.find(at);
+        out.push_back({window.toSource(at), crossed != melody_.end() ? crossed->second : drawKey_});
+    }
+    return out;
+}
+void NoteEditor::drawFreehand() {
+    const auto *clip = panel.details();
+    if (clip == nullptr || drag_ != Drag::Draw || lockedStroke_)
+        return;
+    const auto area = notesArea();
+    const auto key = keys.keyAt(std::clamp(to_.y - area.getY(), 0, std::max(0, area.getHeight() - 1)));
+    if (!key)
+        return;
+    const auto at = time.snap(time.tick(static_cast<double>(to_.x - area.getX())), false);
+    if (!melody_.empty()) {
+        // The steps the pointer jumped over take the key it reached.
+        for (const auto skipped : gridLines(std::min(lastStep_, at), std::max(lastStep_, at)))
+            if (skipped != lastStep_ && skipped != at)
+                melody_[skipped] = *key;
+    }
+    // The steps taken back (outside the first step to here) are forgotten.
+    const auto first = time.snap(dragStartTick_, false);
+    const auto low = std::min(first, at), high = std::max(first, at);
+    std::erase_if(melody_, [low, high](const std::pair<const std::int64_t, int> &entry) {
+        return entry.first < low || entry.first > high;
+    });
+    if (const auto was = melody_.find(at); was == melody_.end() || was->second != *key)
+        audition(clip->trackId, *key);
+    melody_[at] = *key;
+    lastStep_ = at;
 }
 bool NoteEditor::scaleOn() const noexcept {
     const auto *clip = panel.details();
@@ -838,18 +893,26 @@ juce::Rectangle<int> NoteEditor::scrubArea() const noexcept {
 }
 juce::Rectangle<int> NoteEditor::velocityArea() const noexcept {
     // As high as its divider left it, while the key tracks keep their floor; with no room for both, no lane.
+    // Hidden (its divider dragged to the foot, manual 10.1), no lane.
     const int room = getHeight() - scrubArea().getBottom() - kStretchHeight - kKeysFloor;
-    const int h = room >= kLaneFloor ? std::clamp(laneHeight_, kLaneFloor, room) : 0;
+    const int h = room >= kLaneFloor && laneHeight_ > 0 ? std::clamp(laneHeight_, kLaneFloor, room) : 0;
     return {kKeysWidth, getHeight() - h, std::max(0, getWidth() - kKeysWidth), h};
 }
 void NoteEditor::setLaneHeight(int height) {
-    // Held to the room there is once the editor has a size; before that, kept as given.
+    // Held to the room there is once the editor has a size; before that, kept as given. Dragged below
+    // half its floor, the lane hides, as Live's divider shows or hides the lanes (manual 10.1).
     const int room = getHeight() - scrubArea().getBottom() - kStretchHeight - kKeysFloor;
-    laneHeight_ = getHeight() > 0 ? std::clamp(height, kLaneFloor, std::max(kLaneFloor, room)) : std::max(kLaneFloor, height);
+    if (height < kLaneFloor / 2)
+        laneHeight_ = 0;
+    else
+        laneHeight_ = getHeight() > 0 ? std::clamp(height, kLaneFloor, std::max(kLaneFloor, room)) : std::max(kLaneFloor, height);
     keys.clampScroll(notesArea().getHeight());
     repaint();
 }
 juce::Rectangle<int> NoteEditor::laneDivider() const noexcept {
+    // A hidden lane keeps its divider at the editor's foot, to be dragged up again.
+    if (laneHeight_ == 0)
+        return {0, getHeight() - 3, getWidth(), 3};
     const auto lane = velocityArea();
     return lane.isEmpty() ? lane : juce::Rectangle<int>(0, lane.getY() - 3, getWidth(), 6);
 }
@@ -1036,6 +1099,7 @@ std::optional<std::pair<std::int64_t, std::int64_t>> NoteEditor::timeSelection()
     return std::pair{std::min(*insert_, *head_), std::max(*insert_, *head_)};
 }
 void NoteEditor::selectTime(std::int64_t from, std::int64_t to) {
+    if (!panel.finishTool()) return;
     insert_ = from;
     head_ = to;
     if (from == to)
@@ -1935,6 +1999,7 @@ bool NoteEditor::isSelected(std::uint64_t id) const noexcept {
     return selected_.contains(id);
 }
 void NoteEditor::select(std::vector<std::uint64_t> ids) {
+    if (ids != selected_.ids() && !panel.finishTool()) return;
     typedVelocity_.clear();
     if (ids.empty())
         otherSelected_.clear();
@@ -2112,6 +2177,7 @@ void NoteEditor::modifierKeysChanged(const juce::ModifierKeys &mods) {
     juce::Component::modifierKeysChanged(mods);
 }
 void NoteEditor::mouseDown(const juce::MouseEvent &e) {
+    if (!panel.finishTool()) return;
     focusIfShowing(*this);
     releasePianoPreview();
     drag_ = Drag::None;
@@ -2159,6 +2225,13 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
     }
     if (scrubArea().contains(from_))
         return;
+    if (picked_ != RulerPart::None && area.contains(from_) && e.mods.isCommandDown() && !e.mods.isAltDown()) {
+        // The command key moves the selected region's markers here, including on macOS.
+        const auto songTick = time.grid.snap ? time.snap(dragStartTick_, false) : dragStartTick_;
+        panel.setField(e.mods.isShiftDown() ? ClipViewPanel::Field::End : ClipViewPanel::Field::Start,
+                       ClipWindow::of(*clip).toSource(songTick));
+        return;
+    }
     if (std::uint64_t picked = 0; noteAt(from_) == nullptr) {
         if (const auto other = otherClipAt(from_, &picked); other != 0 && picked != 0 && e.mods.isShiftDown() && !panel.focus()) {
             auto &selection = otherSelection(other);
@@ -2329,9 +2402,16 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
             commit(deleteNotes(*clip, {n->id}));
         } else if (const auto key = keys.keyAt(from_.y - notesArea().getY())) {
             drawKey_ = *key;
+            // Pitch Lock (Display & Input) keeps the stroke on this key; Alt draws the other way.
+            lockedStroke_ = (panel.root.commandSettings().get("editing.drawPitchLock") == true) != e.mods.isAltDown();
+            melody_.clear();
             selected_.clear();
             drag_ = Drag::Draw;
             audition(clip->trackId, drawKey_);
+            if (!lockedStroke_) {
+                melody_[time.snap(dragStartTick_, false)] = drawKey_;
+                lastStep_ = time.snap(dragStartTick_, false);
+            }
         }
         repaint();
         return;
@@ -2474,6 +2554,8 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
         velocityDrag();
     } else if (drag_ == Drag::LaneDraw) {
         laneDrawStroke(e.mods);
+    } else if (drag_ == Drag::Draw) {
+        drawFreehand();
     } else if (drag_ == Drag::LaneSize) {
         setLaneHeight(laneFrom_ + (from_.y - to_.y));
     } else if (drag_ == Drag::Stretch) {
@@ -2631,8 +2713,13 @@ void NoteEditor::mouseUp(const juce::MouseEvent &e) {
     } else if (kind == Drag::Draw) {
         drag_ = Drag::Draw;
         const auto steps = drawnSteps();
+        const auto melody = drawnMelody();
         drag_ = Drag::None;
-        commit(drawNotes(*clip, steps, gridTicks(), drawKey_));
+        melody_.clear();
+        if (lockedStroke_)
+            commit(drawNotes(*clip, steps, gridTicks(), drawKey_));
+        else
+            commit(drawMelody(*clip, melody, gridTicks()));
     }
     mouseMove(e);
 }
@@ -2666,6 +2753,8 @@ void NoteEditor::mouseDoubleClick(const juce::MouseEvent &e) {
         audition(track, *key);
 }
 bool NoteEditor::keyPressed(const juce::KeyPress &key) {
+    if (panel.toolsTab() >= 3 && panel.midiTools() && panel.midiTools()->keyPressed(key)) return true;
+    if (!panel.finishTool()) return true;
     if (panel.root.playComputerMidiKey(key))
         return true;
     const auto k = panel.root.computerMidiShortcut(key);
@@ -2965,6 +3054,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     return false;
 }
 void NoteEditor::showClip() {
+    picked_ = RulerPart::None;
     releasePianoPreview();
     fitPending_ = true;
     resized();
@@ -3176,10 +3266,10 @@ void NoteEditor::paint(juce::Graphics &g) {
         if (drag_ == Drag::Draw) {
             // The stroke held: the notes it would draw.
             const auto step = gridTicks();
-            for (const auto start : drawnSteps()) {
+            for (const auto &drawn : drawnMelody()) {
                 engine::ClipNote ghost;
-                ghost.key = static_cast<std::uint8_t>(drawKey_);
-                ghost.startTicks = start;
+                ghost.key = static_cast<std::uint8_t>(drawn.key);
+                ghost.startTicks = drawn.start;
                 ghost.durationTicks = step;
                 if (const auto box = boxOf(ghost)) {
                     const juce::Rectangle<float> r(static_cast<float>(box->x), static_cast<float>(box->y),
@@ -3341,6 +3431,8 @@ void NoteEditor::paint(juce::Graphics &g) {
 
 // ---------------------------------------------------------------------------------------------
 SampleEditor::SampleEditor(ClipViewPanel &p) : panel(p) {
+    time.clipEditor = true;
+    time.grid.narrow = 0;
     setTitle("Sample Editor");
     setWantsKeyboardFocus(true);
     setOpaque(true);
@@ -4324,7 +4416,34 @@ void ClipViewPanel::focusPanel() {
         safe->setWantsKeyboardFocus(false);
 }
 
+const engine::ClipDetails* ClipViewPanel::details() const noexcept {
+    if (midiTools_ && midiTools_->image()) return midiTools_->image();
+    return details_ ? &*details_ : nullptr;
+}
+bool ClipViewPanel::hasToolPreview() const noexcept {
+    return midiTools_ && midiTools_->image();
+}
+void ClipViewPanel::cancelTool() {
+    if (midiTools_) midiTools_->cancel();
+}
+bool ClipViewPanel::finishTool() {
+    return !midiTools_ || midiTools_->finish();
+}
+juce::Rectangle<int> ClipViewPanel::midiToolBox() const noexcept {
+    if (toolsTab_ < 3 || toolsArea().isEmpty()) return {};
+    return toolsArea().withTrimmedTop(2 * kTitleHeight).reduced(6, 5).withHeight(196);
+}
 void ClipViewPanel::layoutValueFields() {
+    if (toolViewport_) {
+        const auto box = midiToolBox();
+        const auto view = box.getIntersection(panelsVertical() ? columnArea() : getLocalBounds());
+        toolViewport_->setVisible(!view.isEmpty());
+        if (!view.isEmpty()) {
+            toolViewport_->setBounds(view);
+            midiTools_->setSize(box.getWidth() - (view.getHeight() < box.getHeight() ? 9 : 0), box.getHeight());
+            if (panelsVertical()) toolViewport_->setViewPosition(0, view.getY() - box.getY());
+        }
+    }
     for (std::size_t i = 1; i < valueFields_.size(); ++i)
         if (const auto &slider = valueFields_[i]) {
             const auto field = static_cast<Field>(i);
@@ -4388,7 +4507,7 @@ juce::Rectangle<int> ClipViewPanel::mainArea() const noexcept {
     if (panelsFolded_)
         return {};
     if (panelsVertical())
-        return {0, kTitleHeight - columnScroll(), kToolsWidth, kMainHeight};
+        return {0, kTitleHeight - columnScroll(), kToolsWidth, kMainHeight + programHeight()};
     return {0, kTitleHeight, kPanelWidth, std::max(0, getHeight() - kTitleHeight)};
 }
 juce::Rectangle<int> ClipViewPanel::headerArea() const noexcept {
@@ -4682,7 +4801,7 @@ juce::Rectangle<int> ClipViewPanel::quantizeChooserBox() const noexcept {
 }
 juce::Rectangle<int> ClipViewPanel::quantizeStartBox() const noexcept {
     const auto button = toolBox(Tool::Quantize);
-    return button.isEmpty() ? button : button.withY(button.getY() + 22);
+    return button.isEmpty() ? button : button.withY(button.getY() + kToolRow);
 }
 juce::Rectangle<int> ClipViewPanel::quantizeEndBox() const noexcept {
     const auto start = quantizeStartBox();
@@ -4905,6 +5024,7 @@ void ClipViewPanel::resized() {
     layoutValueFields();
 }
 void ClipViewPanel::read(const SnapshotReader &reader) {
+    if (midiTools_) midiTools_->cancel();
     details_.reset();
     node_ = nullptr;
     problem_.clear();
@@ -4962,6 +5082,7 @@ void ClipViewPanel::read(const SnapshotReader &reader) {
     }
 }
 bool ClipViewPanel::activate(std::int64_t clip) {
+    if (!finishTool()) return false;
     if (!midi())
         return false;
     const bool shown = std::any_of(others_.begin(), others_.end(), [clip](const ClipLayer &l) { return l.details.id == clip; });
@@ -5083,6 +5204,7 @@ void ClipViewPanel::frame(const SnapshotReader &reader) {
     // Asked once for each clip and each generation: a selected clip that is gone is not read again
     // until the project moves (an Undo may bring it back).
     const bool other = wanted != wanted_ || !read_ || (!none && !sameAsShown());
+    if (other) finishTool();
     const bool refresh = other || generation != generation_;
     if (refresh) {
         wanted_ = wanted;
@@ -5296,6 +5418,17 @@ constexpr int kFieldLabel = 15, kFieldBox = 16;
 constexpr int kDenominators[] = {1, 2, 4, 8, 16};
 }
 juce::Rectangle<int> ClipViewPanel::fieldBox(Field field) const noexcept {
+    if (field == Field::WarpValue || field == Field::WarpFlux) {
+        const auto mode = warpModeBox();
+        if (mode.isEmpty() || !warpControl(field))
+            return {};
+        const auto left = std::max({mode.getRight(), ramBox().getRight(), beatsBox(false).getRight(),
+                                    beatsBox(true).getRight()}) + 4 + (field == Field::WarpFlux ? 110 : 0);
+        const int width = field == Field::WarpFlux ? 78 : 106;
+        if (left + width + 84 > headerArea().getRight())
+            return {};
+        return {left, mode.getY(), width, mode.getHeight()};
+    }
     if (field == Field::SourceTempo) {
         const auto header = headerArea();
         const auto warp = warpBox();
@@ -5349,7 +5482,7 @@ juce::Rectangle<int> ClipViewPanel::fieldBox(Field field) const noexcept {
     if (field == Field::QuantizeAmount || field == Field::QuantizeSwing) {
         // Under Start and End, at the foot of the Functions tab.
         const auto above = field == Field::QuantizeAmount ? quantizeStartBox() : quantizeEndBox();
-        return above.isEmpty() ? above : above.withY(above.getY() + 22);
+        return above.isEmpty() ? above : above.withY(above.getY() + kToolRow);
     }
     if (field == Field::RandomAmount || field == Field::RampStart || field == Field::RampEnd) {
         // In the strip under the lanes: the amount beside Randomize, then the Ramp's two values.
@@ -5367,7 +5500,7 @@ juce::Rectangle<int> ClipViewPanel::fieldBox(Field field) const noexcept {
             return {};
         const int left = toolsArea().getX() + 6;
         const int below = field == Field::VelocityAmount ? 0 : field == Field::VelocityPercent ? 1 : field == Field::Voices ? 6 : 2;
-        const auto box = add.withY(add.getY() + below * 22);
+        const auto box = add.withY(add.getY() + below * kToolRow);
         return field == Field::VelocityHigh ? box : box.withX(left);
     }
     return {main.getX() + column * (half + 6), main.getY() + row + kFieldLabel, half, kFieldBox};
@@ -5379,7 +5512,7 @@ juce::Rectangle<int> ClipViewPanel::toolsArea() const noexcept {
     // Stacked, under the Main panel and a line; side by side, beside it.
     if (panelsVertical()) {
         // As high as its tab, or to the view's foot; moved with the column.
-        const int scrolled = columnScroll(), top = kTitleHeight + kMainHeight + 1 - scrolled;
+        const int scrolled = columnScroll(), top = kTitleHeight + kMainHeight + programHeight() + 1 - scrolled;
         return {0, top, kToolsWidth, std::max(0, std::max(getHeight(), columnHeight() - scrolled) - top)};
     }
     return {kPanelWidth + 1, 0, kToolsWidth - 1, getHeight()};
@@ -5390,8 +5523,8 @@ juce::Rectangle<int> ClipViewPanel::columnArea() const noexcept {
 }
 int ClipViewPanel::columnHeight() const noexcept {
     // The rows under each tab's title, by the lowest thing on it: Legato, the Quantize amounts, the overlaps.
-    static constexpr int kRows[kToolTabs] = {6, 10, 5};
-    return kTitleHeight + kMainHeight + 1 + kTitleHeight + 5 + kRows[toolsTab_] * 22 + kFieldBox + 5;
+    static constexpr int kRows[kToolTabs] = {6, 10, 5, 9, 9};
+    return kTitleHeight + kMainHeight + programHeight() + 1 + 2 * kTitleHeight + 5 + kRows[toolsTab_] * kToolRow + kFieldBox + 5;
 }
 int ClipViewPanel::columnScrollLimit() const noexcept { return panelsVertical() ? std::max(0, columnHeight() - getHeight()) : 0; }
 bool ClipViewPanel::scrollColumn(int to) {
@@ -5422,11 +5555,11 @@ void ClipViewPanel::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseW
         juce::Component::mouseWheelMove(e, w);
 }
 juce::Rectangle<int> ClipViewPanel::rangeBox() const noexcept {
-    const auto inner = toolsArea().withTrimmedTop(kTitleHeight).reduced(6, 5);
+    const auto inner = toolsArea().withTrimmedTop(2 * kTitleHeight).reduced(6, 5);
     return inner.isEmpty() || toolsTab_ != 0 ? juce::Rectangle<int>() : inner.withHeight(kFieldBox);
 }
 juce::Rectangle<int> ClipViewPanel::toolBox(Tool tool) const noexcept {
-    const auto inner = toolsArea().withTrimmedTop(kTitleHeight).reduced(6, 5);
+    const auto inner = toolsArea().withTrimmedTop(2 * kTitleHeight).reduced(6, 5);
     if (inner.isEmpty())
         return {};
     if (tabOf(tool) != toolsTab_)
@@ -5469,7 +5602,7 @@ juce::Rectangle<int> ClipViewPanel::toolBox(Tool tool) const noexcept {
     case Tool::Halve: {
         // x2 and /2 share the place beside the Stretch control.
         const int each = (half - 4) / 2;
-        return {inner.getX() + half + 6 + (tool == Tool::Halve ? each + 4 : 0), inner.getY() + 4 * 22, each, kFieldBox};
+        return {inner.getX() + half + 6 + (tool == Tool::Halve ? each + 4 : 0), inner.getY() + 4 * kToolRow, each, kFieldBox};
     }
     case Tool::FixedLength:
         row = 5;
@@ -5500,7 +5633,7 @@ juce::Rectangle<int> ClipViewPanel::toolBox(Tool tool) const noexcept {
         row = 5;
         break;
     }
-    return {inner.getX() + column * (half + 6), inner.getY() + row * 22, half, kFieldBox};
+    return {inner.getX() + column * (half + 6), inner.getY() + row * kToolRow, half, kFieldBox};
 }
 int ClipViewPanel::tabOf(Tool tool) noexcept {
     switch (tool) {
@@ -5524,7 +5657,19 @@ int ClipViewPanel::tabOf(Tool tool) noexcept {
     }
 }
 void ClipViewPanel::setToolsTab(int tab) {
+    if (tab != toolsTab_ && !finishTool()) return;
     toolsTab_ = std::clamp(tab, 0, kToolTabs - 1);
+    if (toolsTab_ >= 3) {
+        if (!midiTools_) {
+            midiTools_ = std::make_unique<MidiToolPanel>(*this);
+            toolViewport_ = std::make_unique<juce::Viewport>();
+            toolViewport_->setScrollBarThickness(8);
+            toolViewport_->setScrollBarsShown(true, false);
+            toolViewport_->setViewedComponent(midiTools_.get(), false);
+            addChildComponent(*toolViewport_);
+        }
+        midiTools_->showTool(toolsTab_ == 4);
+    }
     scroll_ = columnScroll();
     closeEditor();
     layoutValueFields();
@@ -5534,6 +5679,11 @@ juce::Rectangle<int> ClipViewPanel::tabBox(int tab) const noexcept {
     const auto title = toolsArea().withHeight(kTitleHeight);
     if (title.isEmpty() || tab < 0 || tab >= kToolTabs)
         return {};
+    if (tab >= 3) {
+        const auto row = title.translated(0, kTitleHeight);
+        const int half = row.getWidth() / 2;
+        return tab == 3 ? row.withWidth(half) : row.withTrimmedLeft(half);
+    }
     return tab == 0 ? title.withWidth(88) : tab == 1 ? title.withTrimmedLeft(88).withWidth(62) : title.withTrimmedLeft(150);
 }
 juce::Rectangle<int> ClipViewPanel::durationBox() const noexcept {
@@ -5771,6 +5921,42 @@ bool ClipViewPanel::runTool(Tool tool) {
 bool ClipViewPanel::transpose(int semitones) {
     return details_ && midi() && notes.apply(transposeNotes(*details_, notes.selected(), semitones));
 }
+juce::Rectangle<int> ClipViewPanel::programBox(int index) const noexcept {
+    if (panelsFolded_ || !programHeight() || index < 0 || index >= 3)
+        return {};
+    const auto area = mainArea().reduced(6, 0);
+    const int width = (area.getWidth() - 6) / 3;
+    return {area.getX() + index * (width + 3), area.getY() + kMainHeight + kFieldLabel, width, kFieldBox};
+}
+int ClipViewPanel::programValue(int index) const noexcept {
+    if (!programHeight() || index < 0 || index >= 3)
+        return -1;
+    const auto member = kProgramFields[static_cast<std::size_t>(index)];
+    const int selected = (*details_->midiProgram).*member;
+    const bool same = std::ranges::all_of(others_, [=](const ClipLayer &layer) {
+        return layer.details.midiProgram && (*layer.details.midiProgram).*member == selected;
+    });
+    return same ? selected : -1;
+}
+bool ClipViewPanel::chooseProgram(int index, int value) {
+    if (!programHeight() || index < 0 || index >= 3 || value < 0 || value > 128)
+        return false;
+    return commitForAll([=](const engine::ClipDetails &clip) {
+        TrackEdit edit;
+        if (!clip.midiProgram)
+            return edit;
+        auto next = *clip.midiProgram;
+        next.*kProgramFields[static_cast<std::size_t>(index)] = value;
+        if (next != *clip.midiProgram) {
+            Payload fields{{"id", clip.id}};
+            if (next.bank) fields["bank"] = next.bank;
+            if (next.subBank) fields["subBank"] = next.subBank;
+            if (next.program) fields["program"] = next.program;
+            edit.ops.push_back(track_edits_detail::op("clip.setProgram", std::move(fields), "Change Clip Program"));
+        }
+        return edit;
+    });
+}
 juce::PopupMenu ClipViewPanel::scaleMenu(bool roots) const {
     // Live's two choosers (manual 8.2.5): the root note, and the scale's name. Item ids are from 1.
     juce::PopupMenu menu;
@@ -5848,9 +6034,77 @@ juce::Rectangle<int> ClipViewPanel::warpBox() const noexcept {
         return {};
     return {header.getX() + 72, header.getY() + 2, 52, 13};
 }
+juce::Rectangle<int> ClipViewPanel::ramBox() const noexcept {
+    const auto mode = warpModeBox();
+    if (mode.isEmpty() || !node_->audio->ramMode.has_value() || !others_.empty())
+        return {};
+    const auto left = mode.getRight() + 4;
+    if (headerArea().getRight() - left < 36 + 84)
+        return {};
+    return {left, mode.getY(), 36, mode.getHeight()};
+}
+namespace {
+constexpr int preserveValues[] = {0, 1, 2, 4, 8, 16, 32};
+constexpr const char *preserveNames[] = {"Transients", "1 Bar", "1/2", "1/4", "1/8", "1/16", "1/32"};
+constexpr const char *loopNames[] = {"Off", "Forward", "Back-and-Forth"};
+}
+std::optional<ClipViewPanel::WarpControl> ClipViewPanel::warpControl(Field field) const noexcept {
+    if (!details_ || !details_->warpSettings || !others_.empty() || !node_ || !node_->audio ||
+        !node_->audio->warpEnabled)
+        return {};
+    const auto mode = audio::parseWarpMode(node_->audio->warpMode);
+    const auto &s = *details_->warpSettings;
+    if (field == Field::WarpFlux && mode == audio::WarpMode::Texture)
+        return WarpControl{"fluctuation", "Flux", s.fluctuation, 0., 100., 25.};
+    if (field != Field::WarpValue)
+        return {};
+    if (mode == audio::WarpMode::Beats)
+        return WarpControl{"transient_envelope", "Envelope", static_cast<double>(s.transientEnvelope), 0., 100., 100.};
+    if (mode == audio::WarpMode::Tones)
+        return WarpControl{"tones_grain", "Grain Size", s.tonesGrain, 1., 1000., 30.};
+    if (mode == audio::WarpMode::Texture)
+        return WarpControl{"texture_grain", "Grain Size", s.textureGrain, 1., 1000., 65.};
+    if (mode == audio::WarpMode::ComplexPro)
+        return WarpControl{"formants", "Formants", s.formants, 0., 100., 100.};
+    return {};
+}
+bool ClipViewPanel::commitWarpValue(const char *key, double value) {
+    if (!root.submitEdit("audioClip.setWarpSettings", {{"id", clip_}, {"settings", {{key, value}}}}, "Change Warp Settings"))
+        return false;
+    reread();
+    return true;
+}
+juce::Rectangle<int> ClipViewPanel::beatsBox(bool loop) const noexcept {
+    const auto mode = warpModeBox();
+    if (mode.isEmpty() || !details_ || !details_->warpSettings || !others_.empty() ||
+        audio::parseWarpMode(node_->audio->warpMode) != audio::WarpMode::Beats)
+        return {};
+    const auto left = std::max(mode.getRight(), ramBox().getRight()) + 4 + (loop ? 94 : 0);
+    const int width = loop ? 108 : 90;
+    if (left + width + 84 > headerArea().getRight())
+        return {};
+    return {left, mode.getY(), width, mode.getHeight()};
+}
+juce::PopupMenu ClipViewPanel::beatsMenu(bool loop) const {
+    juce::PopupMenu menu;
+    if (beatsBox(loop).isEmpty())
+        return menu;
+    const auto &s = *details_->warpSettings;
+    for (int i = 0; i < (loop ? 3 : 7); ++i)
+        menu.addItem(i + 1, loop ? loopNames[i] : preserveNames[i], true,
+                     loop ? i == s.loopMode : preserveValues[i] == s.preserve);
+    return menu;
+}
+bool ClipViewPanel::chooseBeats(bool loop, int item) {
+    if (beatsBox(loop).isEmpty() || item < 1 || item > (loop ? 3 : 7))
+        return false;
+    return commitWarpValue(loop ? "loop_mode" : "preserve", loop ? item - 1 : preserveValues[item - 1]);
+}
 int ClipViewPanel::sampleToolsRight() const noexcept {
     return std::max({headerArea().getX() + 72, warpBox().getRight(), fieldBox(Field::SourceTempo).getRight(),
-                     sourceTempoFactorBox(true).getRight(), warpModeBox().getRight()});
+                     sourceTempoFactorBox(true).getRight(), warpModeBox().getRight(), ramBox().getRight(),
+                     beatsBox(false).getRight(), beatsBox(true).getRight(), fieldBox(Field::WarpValue).getRight(),
+                     fieldBox(Field::WarpFlux).getRight()});
 }
 juce::Rectangle<int> ClipViewPanel::sampleEditBox() const noexcept {
     if (!others_.empty() || !node_ || !node_->audio || !node_->audio->mediaInfo)
@@ -5959,6 +6213,8 @@ bool ClipViewPanel::loopAvailable() const noexcept {
                       std::all_of(others_.begin(), others_.end(), [](const ClipLayer &layer) { return layer.warped; }));
 }
 bool ClipViewPanel::fieldEnabled(Field field) const noexcept {
+    if (field == Field::WarpValue || field == Field::WarpFlux)
+        return warpControl(field).has_value();
     if (field == Field::Pitch || field == Field::Detune)
         return details_ && details_->pitchEnabled;
     return (field != Field::Position && field != Field::Length) || loopAvailable();
@@ -5976,7 +6232,8 @@ ClipViewPanel::Field ClipViewPanel::fieldAt(juce::Point<int> at) const noexcept 
                              Field::Transpose, Field::VelocityAmount, Field::VelocityPercent, Field::VelocityLow,
                              Field::VelocityHigh, Field::Voices, Field::RandomAmount, Field::RampStart, Field::RampEnd,
                              Field::FilterA, Field::FilterB, Field::FilterC, Field::QuantizeAmount, Field::QuantizeSwing,
-                             Field::Interval, Field::Stretch, Field::Gain, Field::SourceTempo, Field::Pitch, Field::Detune})
+                             Field::Interval, Field::Stretch, Field::Gain, Field::SourceTempo, Field::WarpValue, Field::WarpFlux,
+                             Field::Pitch, Field::Detune})
         if (fieldEnabled(field) && fieldBox(field).contains(at) && (midi() || field != Field::Transpose))
             return field;
     return Field::None;
@@ -6070,6 +6327,13 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
         return false;
     if (field == Field::Name)
         return rename(typed);
+    if (const auto control = warpControl(field)) {
+        const auto number = decimal::parse(typed.trim().toStdString());
+        if (!number || !(*number >= control->low && *number <= control->high) ||
+            (std::string_view(control->key) == "transient_envelope" && std::round(*number) != *number))
+            return false;
+        return *number == control->value || commitWarpValue(control->key, *number);
+    }
     if (field == Field::SourceTempo) {
         const auto bpm = decimal::parse(typed.trim().toStdString());
         if (!bpm || !(*bpm > 0 && *bpm < 1000)) {
@@ -6300,6 +6564,8 @@ bool ClipViewPanel::setWarp(bool enabled, std::optional<double> sourceBpm) {
     return root.commitEdit(clip_edit::prepareSetWarp(root.editStore(), node_->id, options, root.editRate()));
 }
 juce::String ClipViewPanel::fieldText(Field field) {
+    if (const auto control = warpControl(field))
+        return juce::String(control->value, 2);
     if (unwarpedTimeField(field))
         return sourceClockText(fieldMilliseconds(field));
     if (field == Field::Name)
@@ -6394,6 +6660,7 @@ void ClipViewPanel::showTitleMenu(const juce::PopupMenu::Options &options) {
     });
 }
 bool ClipViewPanel::keyPressed(const juce::KeyPress &key) {
+    if (toolsTab_ >= 3 && midi() && midiTools_ && midiTools_->keyPressed(key)) return true;
     if (!details_ || !hasKeyboardFocus(false))
         return false;
     if (key == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0)) {
@@ -6465,6 +6732,23 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
         }
     if (warpBox().contains(at)) {
         toggleWarp();
+        return;
+    }
+    for (const auto loop : {false, true}) {
+        if (const auto box = beatsBox(loop); box.contains(at)) {
+            juce::Component::SafePointer<ClipViewPanel> safe(this);
+            beatsMenu(loop).showMenuAsync(
+                juce::PopupMenu::Options().withTargetComponent(this).withTargetScreenArea(localAreaToGlobal(box)),
+                [safe, clip = clip_, loop](int item) {
+                    if (item > 0 && safe != nullptr && safe->clip() == clip)
+                        safe->chooseBeats(loop, item);
+                });
+            return;
+        }
+    }
+    if (ramBox().contains(at)) {
+        if (root.submitEdit("audioClip.setRam", {{"id", clip_}, {"ram", !*node_->audio->ramMode}}, "Set RAM Mode"))
+            reread();
         return;
     }
     if (const auto mode = warpModeBox(); mode.contains(at)) {
@@ -6608,6 +6892,22 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
         toggleScaleMode();
         return;
     }
+    for (int index = 0; index < 3; ++index) {
+        const auto box = programBox(index);
+        if (!box.contains(at))
+            continue;
+        const int selected = programValue(index);
+        juce::PopupMenu menu;
+        for (int value = 0; value <= 128; ++value)
+            menu.addItem(value + 1, programText(value), true, selected == value);
+        juce::Component::SafePointer<ClipViewPanel> safe(this);
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withTargetScreenArea(localAreaToGlobal(box)),
+                           [safe, index, clip = clip_](int item) {
+                               if (safe != nullptr && item > 0 && safe->clip() == clip)
+                                   safe->chooseProgram(index, item - 1);
+                           });
+        return;
+    }
     if (scaleRootBox().contains(at) || scaleNameBox().contains(at)) {
         showScaleMenu(scaleRootBox().contains(at));
         return;
@@ -6678,6 +6978,12 @@ void ClipViewPanel::adjustField(Field field, int part, double amount) {
     if (amount == 0.)
         return;
     const int steps = static_cast<int>(amount);
+    if (const auto control = warpControl(field)) {
+        const double next = std::clamp(control->value + steps, control->low, control->high);
+        if (next != control->value)
+            commitWarpValue(control->key, next);
+        return;
+    }
     if (int low = 0, high = 0; auto *value = plainField(field, &low, &high)) {
         *value = std::clamp(*value + steps, low, high);
         repaint();
@@ -6706,6 +7012,8 @@ void ClipViewPanel::adjustField(Field field, int part, double amount) {
     }
 }
 bool ClipViewPanel::resetField(Field field) {
+    if (const auto control = warpControl(field))
+        return control->value == control->initial || commitWarpValue(control->key, control->initial);
     if (!details_ || !fieldEnabled(field))
         return true;
     if (int low = 0, high = 0; auto *value = plainField(field, &low, &high)) {
@@ -6804,7 +7112,7 @@ void ClipViewPanel::paint(juce::Graphics &g) {
     g.fillRect(header);
     g.setColour(look::band);
     if (panelsVertical())
-        g.fillRect(0, kTitleHeight + kMainHeight - columnScroll(), kToolsWidth, 1);
+        g.fillRect(0, kTitleHeight + kMainHeight + programHeight() - columnScroll(), kToolsWidth, 1);
     else if (!panelsFolded_)
         g.fillRect(kPanelWidth, 0, 1, getHeight());
     if (midi() || panelsFolded_)
@@ -6944,12 +7252,25 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         labels_.push_back(scaleName);
     }
 
+    if (d.midiProgram && !panelsFolded_) {
+        constexpr std::array names{"Bank", "Sub-Bank", "Program"};
+        for (int index = 0; index < 3; ++index) {
+            const auto box = programBox(index);
+            const auto i = static_cast<std::size_t>(index);
+            const int selected = programValue(index);
+            text(names[i], box.translated(0, -kFieldLabel).withHeight(kFieldLabel),
+                 juce::Justification::centredLeft, look::text, look::fontCaption);
+            controls::chooser(g, box.toFloat(), selected >= 0 ? programText(selected) : juce::String("*"), look::fontSmall);
+            labels_.push_back(box);
+        }
+    }
+
     if (const auto tools = toolsArea(); !tools.isEmpty()) {
         // The Pitch and Time panel (manual 8.5): its title, the range of the notes it acts on,
         // Transpose, and the utilities.
         // Its tabs: the shared tabs (language.png part D), one ground under the strip, and each tab
         // drawn in its own box so that the tabs stay where their clicks land.
-        static constexpr const char *kTabNames[kToolTabs] = {"Pitch and Time", "Functions", "Chords"};
+        static constexpr const char *kTabNames[kToolTabs] = {"Pitch and Time", "Functions", "Chords", "Transform", "Generate"};
         controls::tabs(g, tabBox(0).getUnion(tabBox(kToolTabs - 1)).toFloat(), juce::StringArray(), -1, look::fontCaption);
         for (int tab = 0; tab < kToolTabs; ++tab) {
             const auto box = tabBox(tab);
@@ -6958,9 +7279,9 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         }
         if (toolsTab_ == 1) {
             // ADI's Functions tab: the velocity functions with their amounts, and the note functions.
-            const auto inner = tools.withTrimmedTop(kTitleHeight).reduced(6, 5);
+            const auto inner = tools.withTrimmedTop(2 * kTitleHeight).reduced(6, 5);
             text("Velocity", inner.withHeight(kFieldBox), juce::Justification::centredLeft, look::text, look::fontCaption, true);
-            text("Notes", inner.withY(inner.getY() + 5 * 22).withHeight(kFieldBox), juce::Justification::centredLeft, look::text, look::fontCaption, true);
+            text("Notes", inner.withY(inner.getY() + 5 * kToolRow).withHeight(kFieldBox), juce::Justification::centredLeft, look::text, look::fontCaption, true);
             const auto number = [&](Field which, const juce::String &suffix) {
                 const auto box = fieldBox(which);
                 int low = 0, high = 0;
@@ -7023,9 +7344,9 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         }
         if (toolsTab_ == 2) {
             // ADI's Chords tab (ADR-0241 d2, from Cubase): the chord tools, and the overlap functions.
-            const auto inner = tools.withTrimmedTop(kTitleHeight).reduced(6, 5);
+            const auto inner = tools.withTrimmedTop(2 * kTitleHeight).reduced(6, 5);
             text("Chords", inner.withHeight(kFieldBox), juce::Justification::centredLeft, look::text, look::fontCaption, true);
-            text("Overlaps", inner.withY(inner.getY() + 4 * 22).withHeight(kFieldBox), juce::Justification::centredLeft, look::text, look::fontCaption, true);
+            text("Overlaps", inner.withY(inner.getY() + 4 * kToolRow).withHeight(kFieldBox), juce::Justification::centredLeft, look::text, look::fontCaption, true);
             // The chord type's chooser, beside Add Chord.
             const auto chord = chordBox();
             controls::chooser(g, chord.toFloat(), chordType().name, look::fontSmall);
@@ -7151,6 +7472,33 @@ void ClipViewPanel::paint(juce::Graphics &g) {
                              doubleTempo ? "×2" : "/2", look::fontSmall);
             labels_.push_back(factorBox);
         }
+    }
+    for (const bool loop : {false, true}) {
+        const auto box = beatsBox(loop);
+        if (box.isEmpty())
+            continue;
+        const auto &s = *details_->warpSettings;
+        const auto division = std::find(std::begin(preserveValues), std::end(preserveValues), s.preserve);
+        const auto index = division == std::end(preserveValues) ? 0 : static_cast<int>(division - std::begin(preserveValues));
+        controls::chooser(g, box.toFloat(), loop ? loopNames[std::clamp(s.loopMode, 0, 2)] : preserveNames[index],
+                          look::fontSmall, true);
+        labels_.push_back(box);
+    }
+    for (const auto which : {Field::WarpValue, Field::WarpFlux}) {
+        const auto box = fieldBox(which);
+        if (box.isEmpty())
+            continue;
+        const auto control = *warpControl(which);
+        const auto value = std::clamp(control.value + (pressed_ == which && dragged_ ? dragSteps_ : 0),
+                                      control.low, control.high);
+        const auto warpText = juce::String(control.label) + " " + juce::String(value, value == std::round(value) ? 0 : 1);
+        controls::valueBox(g, box.toFloat(), warpText, std::nullopt, look::fontSmall);
+        labels_.push_back(box);
+    }
+    if (const auto box = ramBox(); !box.isEmpty()) {
+        controls::button(g, box.toFloat(), *node_->audio->ramMode ? controls::ButtonState::On : controls::ButtonState::Rest,
+                         "RAM", look::fontSmall);
+        labels_.push_back(box);
     }
     if (const auto box = warpModeBox(); !box.isEmpty()) {
         const auto mode = audio::parseWarpMode(node_->audio->warpMode);

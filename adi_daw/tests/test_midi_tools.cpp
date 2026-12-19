@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#include "adi/ui/midi_tools.hpp"
+#include "adi/history.hpp"
+#include "adi/store.hpp"
+#include "temp_directory.hpp"
+
+#include <SQLiteCpp/SQLiteCpp.h>
+#include <cstdio>
+#include <stdexcept>
+
+namespace {
+using namespace adi;
+using namespace adi::ui::midi_tools;
+constexpr auto beat = textproj::kPPQ;
+int checks = 0;
+void check(bool ok, const char* reason) {
+    ++checks;
+    if (!ok) throw std::runtime_error(reason);
+}
+
+void tools() {
+    test::TempDirectory temp{"midi_tools", "preview"};
+    StoreError error{};
+    auto store = Store::createEmpty(temp.path() / "preview.adi", error);
+    check(store != nullptr, "SC-243 project");
+    store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'midi','Notes',0);"
+                     "INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks) VALUES(1,1,'midi',0,5765760,23063040)");
+    const auto read = [&] { return engine::readClipDetails(*store, 1, true, true).clip.value(); };
+    auto clip = read();
+    Euclidean pattern;
+    for (auto& voice : pattern.voices) voice.on = false;
+    check(generate(clip, pattern, {}, beat).ops.empty(), "disabled voices are silent");
+    pattern.voices[0] = {true, 60, 88, 0};
+    auto previewed = preview(*store, clip, generate(clip, pattern, {}, beat));
+    check(previewed.diff.ok, previewed.diff.error.c_str());
+    check(previewed.image && previewed.image->notes.size() == 8 && previewed.image->notes.back().startTicks == 7 * beat / 2,
+          "8 pulses over 16 steps fill a bar");
+    check(read().notes.empty() && !History(*store).head(), "preview rolled back stream creation and wrote no history");
+    check(notes::commitDiff(*store, previewed.diff).ok && History(*store).nextUndo()->opCount == 1, "one applyDiff creates a stream");
+    clip = read();
+    const auto head = History(*store).head();
+    Shaper shaper;
+    shaper.points = {{0., 0.}, {1., 1.}};
+    shaper.low = 20;
+    shaper.high = 100;
+    shaper.loops = 2;
+    shaper.division = 0;
+    shaper.rotate = 1;
+    const auto transform = [&](const std::vector<std::uint64_t>& selected, Selection span = {}) {
+        return preview(*store, clip, shape(clip, shaper, selected, span, beat / 2));
+    };
+    const auto shaped = transform({});
+    check(shaped.image && shaped.image->notes[0].velocity == 80 && shaped.image->notes[1].velocity == 20 &&
+          shaped.image->notes[5].velocity == 20, "Loop and Rotate wrap the envelope by one grid division");
+    shaper.low = shaper.high = 77;
+    const auto limited = transform({clip.notes[2].id});
+    check(limited.image && limited.image->notes[2].velocity == 77 && limited.image->notes[0].velocity == 88,
+          "select just one note and repreview from the original");
+    const auto timed = transform({}, std::pair{beat, 2 * beat});
+    check(timed.image && timed.image->notes[0].velocity == 77 && timed.image->notes[2].velocity == 88,
+          "time selection uses clip source time and an exclusive end");
+    check(History(*store).head() == head && read().notes[2].velocity == 88, "previews leave the song untouched");
+    check(notes::commitDiff(*store, limited.diff).ok && !notes::commitDiff(*store, shaped.diff).ok,
+          "a stale preview cannot overwrite a later edit");
+    check(History(*store).undo().ok && read().notes[2].velocity == 88 &&
+          History(*store).redo().ok && read().notes[2].velocity == 77, "Undo and Redo retain exact note values");
+    clip = read();
+    pattern.voices[0].velocity = 46;
+    pattern.voices[1] = {true, 65, 50, 1};
+    pattern.steps = 4;
+    pattern.density = 2;
+    const auto mixed = preview(*store, clip, generate(clip, pattern, std::pair{beat, 2 * beat}, beat));
+    check(mixed.image && mixed.image->notes.size() == 9 && mixed.image->notes[0].velocity == 46 &&
+          mixed.image->notes[1].key == 65 && mixed.image->notes[1].startTicks == beat / 4 &&
+          mixed.image->notes[3].velocity == 77, "replace collisions only and rotate the second voice");
+    clip.scale.local = true;
+    clip.scale.mask = 2741;
+    check(nextKey(clip, 60, 1) == 62 && nextKey(clip, 60, -1) == 59, "move in scale degrees");
+    clip.loopEnabled = true;
+    clip.loopStartTicks = beat;
+    clip.loopLengthTicks = beat * 2;
+    const auto looped = preview(*store, clip, generate(clip, pattern, {}, beat));
+    check(looped.image && looped.image->notes.size() == 10 && looped.image->notes[0].velocity == 88,
+          "repeat in the loop and leave the lead-in alone");
+}
+} // namespace
+
+int main() {
+    try { tools(); }
+    catch (const std::exception& ex) { std::printf("FAIL %d: %s\n", checks, ex.what()); return 1; }
+    std::printf("PASS %d MIDI Tool checks\n", checks);
+    return 0;
+}

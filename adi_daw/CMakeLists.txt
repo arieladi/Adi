@@ -418,6 +418,7 @@ add_library(adi_core STATIC
     src/adi/note_stream_detail.cpp
     src/adi/note_diff_plan.cpp
     src/adi/note_diff.cpp
+    src/adi/ui/midi_tools.cpp
     src/adi/note_overlap_plan.cpp
     src/adi/controller_lanes.cpp
     src/juce/builtin_samples.cpp
@@ -2012,6 +2013,12 @@ if(ADI_WITH_JUCE)
             JUCE_STANDALONE_APPLICATION=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0
             JUCE_DISABLE_JUCE_VERSION_PRINTING=1 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_VST=0
             JUCE_PLUGINHOST_AU=0 JUCE_PLUGINHOST_LV2=0 JUCE_PLUGINHOST_LADSPA=0 JUCE_PLUGINHOST_ARA=0)
+        target_compile_definitions(adi_vst3_key_tests PRIVATE
+            ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
+        if(TARGET adi_native_host_clap_fixture)
+            target_compile_definitions(adi_vst3_key_tests PRIVATE ADI_OUTPUT_CLAP="${_adi_native_host_clap}")
+            add_dependencies(adi_vst3_key_tests adi_native_host_clap_fixture)
+        endif()
         add_dependencies(adi_vst3_key_tests adi_plugin_scanner adi_test_vst3)
         add_test(NAME adi_vst3_key_tests COMMAND adi_vst3_key_tests)
 
@@ -2702,6 +2709,8 @@ target_sources(adi_core PRIVATE src/adi/engine/midi_controllers.cpp)
 target_sources(adi_core PRIVATE src/adi/engine/midi_memory.cpp)
 target_sources(adi_core PRIVATE src/adi/midi_capture.cpp)
 add_executable(adi_midi_clips_tests tests/test_midi_clips.cpp)
+target_compile_definitions(adi_midi_clips_tests PRIVATE
+    ADI_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-controller-layouts-1.37.sql")
 target_link_libraries(adi_midi_clips_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_midi_clips_tests COMMAND adi_midi_clips_tests)
 
@@ -2884,6 +2893,9 @@ add_test(NAME adi_note_transforms_tests COMMAND adi_note_transforms_tests)
 add_executable(adi_note_diff_tests tests/test_note_diff.cpp)
 target_link_libraries(adi_note_diff_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_note_diff_tests COMMAND adi_note_diff_tests)
+add_executable(adi_midi_tools_tests tests/test_midi_tools.cpp)
+target_link_libraries(adi_midi_tools_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_midi_tools_tests COMMAND adi_midi_tools_tests)
 
 add_executable(adi_note_diff_compat_tests tests/test_note_diff_compat.cpp)
 target_link_libraries(adi_note_diff_compat_tests PRIVATE adi_core adi_warnings)

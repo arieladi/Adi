@@ -289,6 +289,47 @@ class WindowStateKnobs final : public SilentStateKnobs {
     using Scalar = std::array<std::uint8_t, sizeof(double)>;
 };
 
+// SC-171: an edit never stalls because the history is full. At the cap one edit in two hundred used
+// to compact the history inside itself (1.06 s against 0.16 s, measured at 2000 steps). A document's
+// edit over the cap now commits as it is, and the document compacts the history on its tick once
+// nothing has been written for a moment, under the same rules.
+void historyCompactsBetweenEdits(const std::filesystem::path &path) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(path, true, {}, error);
+    check(document != nullptr, "SC-171: open a project");
+    if (!document)
+        return;
+    constexpr std::int64_t cap = 30;
+    UndoRetentionPolicy policy;
+    policy.maxTransactions = cap;
+    check(History(document->store()).setUndoRetentionPolicy(policy).ok, "SC-171: a cap of thirty steps");
+    const auto steps = [&] {
+        return document->store().db().execAndGet(
+            "SELECT COUNT(DISTINCT txn_id) FROM ops WHERE tags<>'ephemeral' AND op_type<>'history.root'").getInt64();
+    };
+    bool committed = true;
+    for (int i = 0; committed && i < 3 * cap && steps() < cap + 2; ++i) {
+        std::vector<OpRequest> rename(1);
+        rename[0].opType = "project.setName";
+        rename[0].payload = {{"name", "Step " + std::to_string(i)}};
+        committed = document->ops().submit(std::move(rename)).ok && document->synchronise();
+    }
+    check(committed && steps() == cap + 2,
+          "SC-171: edits that take the history over its cap commit without compacting it inside the edit");
+    check(document->store().historyCompactionDue(), "SC-171: the compaction is left due");
+    document->tick(10'000);
+    check(steps() == cap + 2, "SC-171: the history is not compacted before the project has been quiet");
+    document->tick(10'000 + ui::ProjectDocument::kHistoryCompactionQuietMs);
+    check(steps() <= cap * 9 / 10 && !document->store().historyCompactionDue(),
+          "SC-171: a quiet moment compacts the history to its low-water mark, outside any edit");
+    std::vector<OpRequest> later(1);
+    later[0].opType = "project.setName";
+    later[0].payload = {{"name", "After"}};
+    check(document->ops().submit(std::move(later)).ok && document->synchronise() &&
+              document->store().db().execAndGet("SELECT name FROM project WHERE id=1").getString() == "After" &&
+              document->ops().undo().ok,
+          "SC-171: the compacted history still takes edits and undoes them");
+}
 void keptRedoReload(const std::filesystem::path &path) {
     std::string error;
     auto document = ui::ProjectDocument::open(path, true, {}, error);
@@ -1997,6 +2038,44 @@ void colorDeviceUndo(const std::filesystem::path &dir) {
     check(document->clearSample(cabId, 1) && document->assignSample(cabId, 1, first, 9) &&
               device::inspectBuiltinSample(Payload::from_cbor(sampleState())).colorCabOptions == design,
           "SC-504: clearing and replacing the sample keep the chosen design");
+    const auto changedSample = sampleState();
+    const auto cabBank = [&](ui::DeviceCompare action) {
+        document->tick(static_cast<std::int64_t>(checks));
+        const auto panels = document->parameterFeed().current();
+        for (const auto &panel : *panels)
+            if (panel.id == cabId) return document->compareDevice(panel, action);
+        return false;
+    };
+    using Compare = ui::DeviceCompare;
+    const auto beforeSwitch = head();
+    check(cabBank(Compare::Switch) && head() != beforeSwitch && sampleState() == emptySample,
+          "SC-298: B starts with the empty colour, not A's sample and design");
+    if (head() != beforeSwitch) {
+        check(navigate(true) && head() == beforeSwitch && sampleState() == changedSample &&
+                  navigate(false) && sampleState() == emptySample,
+              "SC-298: a state-only switch is one Undo and Redo, including the live sample");
+        check(document->assignSample(cabId, 1, next, 10), "SC-298: load a different colour into B");
+        const auto otherSample = sampleState();
+        const auto wet = [&] { return cab->getParam("2").normalized; };
+        const auto originalWet = wet();
+        const auto otherWet = originalWet > .5 ? .25 : .75;
+        check(document->parameterGesture(cabId, "2", ParamEventKind::Begin, originalWet) &&
+                  document->parameterGesture(cabId, "2", ParamEventKind::Value, otherWet) &&
+                  document->parameterGesture(cabId, "2", ParamEventKind::End, otherWet),
+              "SC-298: set a different Dry / Wet in B");
+        const auto editedB = head();
+        check(otherSample != changedSample && cabBank(Compare::Switch) && sampleState() == changedSample &&
+                  slotIs("cab-low.wav", design.size) && std::abs(wet() - originalWet) < 1.e-6,
+              "SC-298: A restores its sample, design, stored size and parameter");
+        check(navigate(true) && head() == editedB && sampleState() == otherSample && std::abs(wet() - otherWet) < 1.e-6 &&
+                  navigate(false) && sampleState() == changedSample && std::abs(wet() - originalWet) < 1.e-6,
+              "SC-298: one Undo and Redo move the parameter and loaded sample together");
+        check(cabBank(Compare::Switch) && sampleState() == otherSample && std::abs(wet() - otherWet) < 1.e-6,
+              "SC-298: B retains the second sample and its own Dry / Wet");
+        const auto both = head();
+        check(cabBank(Compare::Copy) && cabBank(Compare::Switch) && sampleState() == otherSample && head() == both,
+              "SC-298: copying B to A includes its sample and leaves the equal switch out of Undo");
+    }
     document->release();
 #else
     (void)dir;
@@ -2681,6 +2760,93 @@ void devicePresetRoundTrip(const std::filesystem::path &dir) {
     check(originalAutomation() && recall->session().instanceFor(device) == originalRuntime && renderNote(*recall) == expectedAudio,
           "SC-285: Redo restores the same instrument's recalled sound");
     recall->release();
+}
+
+// SC-298. Live 12 manual 23.2.2. Both settings start at the loaded sound.
+void compareDeviceSettings(const std::filesystem::path &dir) {
+    constexpr auto uid = "org.adidaw.builtin.utility";
+    const auto *utility = findBuiltin(uid);
+    if (!utility || !utility->available) return;
+    using ui::DeviceCompare;
+    const auto path = dir / "compare-device.adi";
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    const bool ready = doc && doc->insertBuiltin(uid, 4, {});
+    check(ready, "SC-298: one Utility to compare");
+    if (!ready) return;
+    const auto panel = [&] {
+        doc->tick(0);
+        const auto feed = doc->parameterFeed().current();
+        for (const auto &data : *feed)
+            if (data.track == 4 && data.uid == uid) return data;
+        return ui::DevicePanelData{};
+    };
+    const auto id = panel().id;
+    const auto gain = [&] {
+        const auto *runtime = doc->session().instanceFor(id);
+        return runtime ? runtime->getParam("11").normalized : -1.;
+    };
+    const auto setGain = [&](double value) {
+        using engine::ParamEventKind;
+        return doc->parameterGesture(id, "11", ParamEventKind::Begin, gain()) &&
+               doc->parameterGesture(id, "11", ParamEventKind::Value, value) &&
+               doc->parameterGesture(id, "11", ParamEventKind::End, value);
+    };
+    const auto at = [&](bool b, double value) {
+        const auto shown = panel();
+        return shown.id == id && shown.bankB == b && std::abs(gain() - value) < 1.e-6;
+    };
+    const auto change = [&] { return doc->compareDevice(panel(), DeviceCompare::Switch); };
+    const auto original = gain();
+    check(original >= 0. && setGain(.8125) && at(false, .8125), "SC-298: the first edit affects only A");
+    const auto before = doc->ops().nextUndo();
+    const auto old = panel();
+    const bool switched = change();
+    check(switched && at(true, original), "SC-298: switch to the original sound in B");
+    if (!switched) return;
+    check(!doc->compareDevice(old, DeviceCompare::Switch) && at(true, original),
+          "SC-298: a stale Switch to B action cannot switch back to A");
+    check(doc->ops().undo().ok && doc->synchronise() && at(false, .8125) && before && doc->ops().nextUndo() &&
+              doc->ops().nextUndo()->txnId == before->txnId, "SC-298: one Undo restores A and its values");
+    check(doc->ops().redo().ok && doc->synchronise() && at(true, original), "SC-298: Redo selects B again");
+    check(setGain(.375) && change() && at(false, .8125) && change() && at(true, .375),
+          "SC-298: both sides retain their own changes");
+    check(doc->compareDevice(panel(), DeviceCompare::Copy) && at(true, .375) && setGain(.625) &&
+              change() && at(false, .375), "SC-298: Copy B to A leaves B selected and editable");
+    check(change() && at(true, .625), "SC-298: save while B is selected");
+    DeviceCopy copied;
+    const auto duplicateStartsHere = [&] {
+        if (!doc->copyDevice(id, copied) || !doc->pasteDevice(copied, 5, {})) return false;
+        const auto feed = doc->parameterFeed().current();
+        for (const auto &data : *feed) {
+            if (data.track != 5 || data.uid != uid || data.bankB) continue;
+            const auto *other = doc->session().instanceFor(data.id);
+            return other && std::abs(other->getParam("11").normalized - .625) < 1.e-6 &&
+                   doc->compareDevice(data, DeviceCompare::Switch) &&
+                   std::abs(other->getParam("11").normalized - .625) < 1.e-6;
+        }
+        return false;
+    };
+    check(duplicateStartsHere() && at(true, .625), "SC-298: both sides of a pasted device use only the active values");
+    doc.reset();
+    doc = ui::ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+    check(doc && at(false, .625), "SC-298: reopen with the saved values as A");
+    if (!doc) return;
+    const auto saved = doc->ops().nextUndo();
+    check(change() && at(true, .625) && saved && doc->ops().nextUndo() &&
+              doc->ops().nextUndo()->txnId == saved->txnId, "SC-298: B starts equal, switching adds no empty Undo");
+    automation::LaneSpec lane;
+    lane.id = 1;
+    lane.ownerKind = "device";
+    lane.ownerId = id;
+    lane.paramRef = "11";
+    lane.paramName = "Gain";
+    lane.defaultValue = .5;
+    check(doc->ops().submit(automation::createLane(lane)).ok && doc->synchronise() &&
+              !doc->session().overriddenLanes().contains(1), "SC-298: automation starts active");
+    check(change() && doc->session().overriddenLanes().contains(1) && change() &&
+              doc->session().overriddenLanes().contains(1) && doc->reenableAutomation(1) &&
+              !doc->session().overriddenLanes().contains(1), "SC-298: returning to a bank does not re-enable automation");
 }
 
 void builtinDeviceControls(const std::filesystem::path &dir) {
@@ -6404,6 +6570,69 @@ void longTakeStopResponse(const std::filesystem::path &dir) {
           "long take: one Undo removes all four clips");
     doc->release();
 }
+
+void recordedControllerLayouts(const std::filesystem::path &path, bool record) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "SC-242 project for two keyboard layouts");
+    if (!doc) return;
+    auto &db = doc->store().db();
+    std::ifstream ddl(ADI_CONTROLLER_LAYOUT_SCHEMA);
+    db.exec(std::string{std::istreambuf_iterator<char>(ddl), std::istreambuf_iterator<char>()});
+    db.exec("INSERT INTO tuning_systems(id,name,source,period_cents,description) VALUES(47,'Three','scala',1200,'');"
+            "INSERT INTO tuning_degrees(tuning_id,degree,cents,name) VALUES(47,0,0,'C'),(47,1,350,'D'),(47,2,700,'G');"
+            "INSERT INTO key_map(id,pos_ticks,root,scale_id,scale_mask) VALUES(74,0,0,'three',4095);"
+            "INSERT INTO key_map_tunings VALUES(74,47);"
+            "INSERT INTO key_map_degrees VALUES(74,0),(74,1),(74,2);"
+            "INSERT INTO track_controller_layouts VALUES(2,'white')");
+    for (const int track : {2, 3}) {
+        OpRequest arm;
+        arm.opType = "track.setArm";
+        arm.payload = {{"id", track}, {"armed", true}};
+        check(doc->ops().submit(arm).ok, "arm both MIDI tracks");
+    }
+    check(doc->synchronise(), "publish the two layouts");
+    doc->prepare(48000, 64);
+    if (record && !doc->startRecording(0, 0, false)) {
+        check(false, "start recording both tuned tracks");
+        return;
+    }
+    using engine::EventType;
+    auto &session = doc->session();
+    check(session.enqueueMidiInput(8, {0, EventType::NoteOn, 1, 61, 17, 0, 76 / 127.0}) &&
+          session.enqueueMidiInput(40, {0, EventType::NoteOff, 1, 61, 17, 0, 38 / 127.0}) &&
+          session.enqueueMidiInput(50, {0, EventType::NoteOn, 1, 62, 18, 0, 102 / 127.0}) &&
+          session.enqueueMidiInput(86, {0, EventType::NoteOff, 1, 62, 18, 0, 64 / 127.0}), "play C sharp and D");
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    for (int start = 0; start < 256; start += 64) doc->process({outputs, nullptr, 2, 0, 64, start});
+    ui::ProjectDocument::TakeLanded take;
+    if (record) {
+        doc->stopRecording();
+        doc->process({outputs, nullptr, 2, 0, 64, 256});
+        doc->release();
+        check(doc->settleRecording(), "settle the two tuned takes");
+        if (const auto landed = doc->takeLanded()) take = *landed;
+    } else {
+        take = doc->captureRecentMidi(0, false);
+    }
+    if (!take.ok || take.clips.size() != 2) std::printf("SC-242 %s: %s\n", record ? "Record" : "Capture", take.message.c_str());
+    check(take.ok && take.clips.size() == 2, "both layout clips land");
+    for (const auto clip : take.clips) {
+        const auto read = engine::readClipDetails(doc->store(), clip);
+        check(read.clip.has_value(), "read the stored notes");
+        if (!read.clip) continue;
+        const auto &notes = read.clip->notes;
+        const auto cents = [](const auto &n) { return n.key * 100. + n.tuningCents; };
+        if (read.clip->trackId == 2)
+            check(notes.size() == 1 && cents(notes[0]) == 6350. && notes[0].velocity == 102,
+                  record ? "Record omits silent C sharp and stores D at 350 cents" : "Capture omits silent C sharp and stores D at 350 cents");
+        else
+            check(notes.size() == 2 && cents(notes[0]) == 6350. && cents(notes[1]) == 6700.,
+                  record ? "Record uses All Keys pitches" : "Capture uses All Keys pitches");
+    }
+}
+
 void arrangementMidiRecord(const std::filesystem::path &path, bool mixed, bool quantize = false, bool filtered = false) {
     std::string error;
     constexpr std::int32_t upstreamLatency = 16;
@@ -9773,6 +10002,64 @@ void saveWhileTheWindowIsUsed(const std::filesystem::path &dir) {
         check(clean, "save in use: a repeated save leaves no staging folder");
     }
 }
+void newerProjectNotice(const std::filesystem::path &dir) {
+    std::string error;
+    const auto format = [](int version) {
+        return std::to_string(version / 1000) + "." + std::to_string(version % 1000);
+    };
+    for (const bool major : {true, false}) {
+        const auto path = dir / (major ? "NewerMajor.adi" : "NewerMinor.adi");
+        const int version = major ? (kSchemaMajor + 1) * 1000 : kSchemaMajor * 1000 + 999;
+        {
+            auto made = ui::ProjectDocument::open(path, true, {}, error);
+            check(made != nullptr, "SC-168: create a project to advance");
+            if (!made)
+                continue;
+            if (!major) {
+                made->store().db().exec("CREATE TABLE future_data(payload BLOB);"
+                                        "INSERT INTO future_data VALUES(X'00FF4100FE');"
+                                        "ALTER TABLE tracks ADD COLUMN future_field BLOB;"
+                                        "UPDATE tracks SET future_field=X'8000FF7F00' WHERE id=4;");
+            }
+            made->store().db().exec("PRAGMA user_version = " + std::to_string(version));
+        }
+        auto doc = ui::ProjectDocument::open(path, false, {}, error);
+        check(doc != nullptr, "SC-168: a project in a newer format still opens");
+        if (!doc)
+            continue;
+        const auto &notice = doc->warning();
+        check(notice.find("newer") != std::string::npos && notice.find(format(version)) != std::string::npos &&
+                  notice.find(format(kUserVersion)) != std::string::npos,
+              "SC-168: opening a newer project names both the found and supported formats");
+        if (major)
+            check(doc->store().readOnly() && notice.find("read-only") != std::string::npos &&
+                      notice.find("write-protected") == std::string::npos,
+                  "SC-168: a newer major explains its read-only state without blaming file permissions");
+        if (major)
+            continue;
+        check(!doc->store().readOnly() && notice.find("cannot show") != std::string::npos &&
+                  notice.find("kept") != std::string::npos && notice.find("read-only") == std::string::npos,
+              "SC-168: a newer minor explains that unseen details are kept, and remains editable");
+        OpRequest rename;
+        rename.opType = "track.rename";
+        rename.payload = {{"id", 4}, {"name", "New name"}};
+        check(doc->ops().submit(rename).ok && doc->synchronise(), "SC-168: edit a row with an unknown column");
+        const auto saved = dir / "Variation.adi";
+        const bool copied = doc->saveAs(saved);
+        check(copied, "SC-168: Save As a variation of a newer minor");
+        if (!copied)
+            continue;
+        doc.reset();
+        for (const auto &file : {path, saved}) {
+            SQLite::Database db(media::pathUtf8(file), SQLite::OPEN_READONLY);
+            check(db.execAndGet("PRAGMA user_version").getInt() == version &&
+                      db.execAndGet("SELECT hex(payload) FROM future_data").getString() == "00FF4100FE" &&
+                      db.execAndGet("SELECT hex(future_field) FROM tracks WHERE id=4 AND name='New name'").getString() ==
+                          "8000FF7F00",
+                  "SC-168: both the edited file and its copy keep the newer format and unknown bytes");
+        }
+    }
+}
 // A project file the system protects from writing opens read-only and says so; Save As keeps the work.
 void writeProtectedProject(const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
@@ -9813,6 +10100,69 @@ void writeProtectedProject(const std::filesystem::path &dir) {
     fs::create_directory(saved.parent_path());
     check(doc->saveAs(saved) && !doc->store().readOnly() && doc->ops().submit(rename).ok && doc->synchronise(),
           "write-protected: Save As gives an editable project");
+}
+void outsideProjectEdits(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    StoreError issue{};
+    auto other = Store::open(path, issue);
+    check(doc && other, "SC-166: open the same project on two connections");
+    if (!doc || !other)
+        return;
+    const auto rename = [](const char *name) {
+        OpRequest request;
+        request.opType = "track.rename";
+        request.payload = {{"id", 4}, {"name", name}};
+        return request;
+    };
+    const auto shown = [&](std::string_view name) {
+        for (const auto &track : doc->view().current()->tracks)
+            if (track->id == 4)
+                return track->name == name;
+        return false;
+    };
+    auto &ops = doc->ops();
+    check(ops.submit(rename("Local")).ok && doc->synchronise(), "SC-166: establish a local edit");
+    doc->tick(0);
+    other->db().exec("UPDATE tracks SET name='From another program' WHERE id=4");
+    doc->tick(500);
+    check(shown("From another program"), "SC-166: a commit without a local journal callback reaches the view");
+    check(OpJournal(*other).commit(rename("Outside")).ok, "SC-166: commit from a different connection");
+    const auto head = History(*other).head();
+    doc->tick(1000);
+    const auto &tracks = doc->session().model().tracks;
+    check(std::any_of(tracks.begin(), tracks.end(), [](const auto &track) {
+              return track.id == 4 && track.name == "Outside";
+          }), "SC-166: playback follows the same project as the window");
+    check(shown("Outside") && doc->view().storeCurrent(doc->store()),
+          "SC-166: the next frame shows the outside change without a local edit");
+    const auto generation = doc->view().generation();
+    doc->tick(2000);
+    check(generation == doc->view().generation(), "SC-166: an idle frame does not reload the project");
+    check(!ops.canUndo() && !ops.nextUndo(), "SC-166: the outside step is not the window's Undo");
+    check(ops.submit(rename("Later")).ok && ops.undo().ok && shown("Outside") && ops.canRedo(),
+          "SC-166: Undo of a later local edit restores the outside change");
+    check(!ops.undo().ok && History(*other).head() == head, "SC-166: Undo stops at the other writer's step");
+    check(OpJournal(*other).commit(rename("Between frames")).ok && !ops.undo().ok,
+          "SC-166: Undo cannot take an unseen step between frames");
+    doc->tick(3000);
+    other->db().exec("BEGIN IMMEDIATE");
+    const auto start = std::chrono::steady_clock::now();
+    const auto busy = ops.submit(rename("Blocked"));
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    other->db().exec("ROLLBACK");
+    check(!busy.ok && !busy.error.empty() && elapsed < std::chrono::seconds(1) && shown("Between frames"),
+          "SC-166: a writer lock refuses the edit promptly without changing the view");
+    check(ops.submit(rename("After release")).ok && shown("After release"),
+          "SC-166: editing resumes after release");
+    auto agent = rename("Agent");
+    agent.actor = Actor::Agent;
+    check(OpJournal(*other).commit(agent).ok && ops.submit(rename("Before the next frame")).ok,
+          "SC-166: an agent edit arrives immediately before a local edit");
+    doc->tick(4000);
+    check(ops.undo().ok && shown("Agent") && !ops.canUndo() && !ops.undo().ok,
+          "SC-166: an intervening local commit does not hide the outside Undo boundary");
+    check(ops.redo().ok && shown("Before the next frame"), "SC-166: the local step can still be redone");
 }
 void automaticDailyVersions(const std::filesystem::path &path) {
     constexpr std::int64_t noon = 1'761'566'400'000'000; // 27 October 2025, noon UTC
@@ -9898,6 +10248,18 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--outside-edits-only") {
+        test::TempDirectory dir("ui_document", "outside-edits");
+        outsideProjectEdits(dir.path() / "outside.adi");
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--newer-project-only") {
+        test::TempDirectory dir("ui_document", "newer-project");
+        newerProjectNotice(dir.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--refused-block-only") {
         test::TempDirectory dir("ui_document", "refused-block");
         refusedDeviceBlockKeepsTakeTime(dir.path());
@@ -9920,6 +10282,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--midi-held-note-only") {
         test::TempDirectory directory("ui_document", "record-midi-held");
         arrangementMidiRecordHeldNote(directory.path() / "held.adi");
+        recordedControllerLayouts(directory.path() / "tuned-record.adi", true);
+        recordedControllerLayouts(directory.path() / "tuned-capture.adi", false);
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -10053,6 +10417,8 @@ int main(int argc, char **argv) {
         test::TempDirectory midiRecordingDir("ui_document", "record-midi");
         arrangementMidiRecord(midiRecordingDir.path() / "midi.adi", false);
         arrangementMidiRecordHeldNote(midiRecordingDir.path() / "held.adi");
+        recordedControllerLayouts(midiRecordingDir.path() / "tuned-record.adi", true);
+        recordedControllerLayouts(midiRecordingDir.path() / "tuned-capture.adi", false);
         adi::test::TempDirectory midiFilterDir("ui_document", "midi-input-filter");
         arrangementMidiRecord(midiFilterDir.path() / "midi.adi", false, false, true);
         test::TempDirectory mixedRecordingDir("ui_document", "record-mixed");
@@ -10132,6 +10498,8 @@ int main(int argc, char **argv) {
         saveWhileTheWindowIsUsed(saveInUseDir.path());
         test::TempDirectory cancelledRepeatDir("ui_document", "cancelled-repeat");
         cancelledRepeatOfAFirstSave(cancelledRepeatDir.path());
+        test::TempDirectory newerDir("ui_document", "newer-project");
+        newerProjectNotice(newerDir.path());
         test::TempDirectory protectedDir("ui_document", "write-protected");
         writeProtectedProject(protectedDir.path());
         test::TempDirectory refusedDir("ui_document", "refused");
@@ -10241,6 +10609,7 @@ int main(int argc, char **argv) {
     {
         test::TempDirectory daily("ui_document", "daily-versions");
         automaticDailyVersions(daily.path() / "versions.adi");
+        outsideProjectEdits(daily.path() / "outside.adi");
     }
     auto invalid = ui::ProjectDocument::open(temp.path() / "missing.adi", false, {}, error);
     check(!invalid && doc->session().loaded(), "failed Open leaves current document intact");
@@ -11214,6 +11583,7 @@ int main(int argc, char **argv) {
         test::TempDirectory pluginWindowStateDir("ui_document", "plugin-window-state");
         pluginWindowStateUndo(pluginWindowStateDir.path());
     }
+    compareDeviceSettings(temp.path());
     builtinDeviceControls(temp.path());
     builtinEqPairedGesture(temp.path());
     builtinEqNameOnReopen(temp.path());
@@ -11222,6 +11592,7 @@ int main(int argc, char **argv) {
     mixSurfacePublication(temp.path() / "mix-surface.adi");
     capturedPluginState(temp.path());
     keptRedoReload(temp.path() / "kept-redo-reload.adi");
+    historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
     reportedDeviceLatency(temp.path());
     selectedOrArmedInstrumentStaysAwake(temp.path());
     slowProjectOpen(temp.path());

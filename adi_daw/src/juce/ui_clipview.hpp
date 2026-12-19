@@ -35,6 +35,7 @@
 namespace adi::ui {
 class AdiRootComponent;
 class ClipViewPanel;
+class MidiToolPanel;
 
 // Another selected clip of the same kind as the clip being edited (manual 8.13, 10.8).
 struct ClipLayer {
@@ -186,12 +187,17 @@ class NoteEditor final : public juce::Component {
     std::uint64_t statusStamp() const noexcept;
     juce::Rectangle<int> readoutBox() const noexcept;
     // Draw Mode (manual 10.4.1; B, and the header's switch): a drag across empty space draws a
-    // note at each grid step on the key it began on, one undo step for the stroke; a click on a
-    // note deletes it.
+    // note at each grid step, one undo step for the stroke; a click on a note deletes it. With
+    // Pitch Lock (Display & Input) a stroke stays on the key it began on; off, it draws a melody
+    // freehand across the keys. Alt draws the other way. Drawn back, a stroke takes its steps back.
     bool drawMode() const noexcept { return drawMode_; }
     void setDrawMode(bool);
-    // The grid steps the stroke held now would draw, as source ticks, and its key.
+    // The grid steps the stroke held now would draw, as source ticks.
     std::vector<std::int64_t> drawnSteps() const;
+    // Those steps with the key each would draw on.
+    std::vector<DrawnStep> drawnMelody() const;
+    // Whether the stroke held now keeps to its first key.
+    bool strokeLocked() const noexcept { return lockedStroke_; }
     // Fold to Notes (manual 10.2; F): only the key tracks that hold notes. It follows the notes as
     // they change, and unfolds for a clip with none.
     bool folded() const noexcept { return folded_; }
@@ -417,6 +423,13 @@ class NoteEditor final : public juce::Component {
     // The key tracks shown, after either fold or none.
     void refold();
     int drawKey_ = 0;
+    // A freehand stroke: the key it crossed at each grid step it passed, by the step's song tick.
+    bool lockedStroke_ = true;
+    std::map<std::int64_t, int> melody_;
+    std::int64_t lastStep_ = 0;
+    void drawFreehand();
+    // The grid lines from the one at or before `from` to `to`, in the song's time.
+    std::vector<std::int64_t> gridLines(std::int64_t from, std::int64_t to) const;
     LaneShape shape_ = LaneShape::Pointer;
     LaneHandle handle_ = LaneHandle::None;
     bool trimMode_ = false;
@@ -552,9 +565,10 @@ class ClipViewPanel final : public juce::Component,
     static constexpr int kEdgePull = 24;
     Panels arrangement() const noexcept { return arrangement_; }
     void arrange(Panels);
+    int programHeight() const noexcept { return details_ && details_->midiProgram ? 37 : 0; }
     bool panelsVertical() const noexcept {
         return midi() && !panelsFolded_ &&
-               (arrangement_ == Panels::Vertical || (arrangement_ == Panels::Automatic && getHeight() >= kStackedHeight));
+               (arrangement_ == Panels::Vertical || (arrangement_ == Panels::Automatic && getHeight() >= kStackedHeight + programHeight()));
     }
     juce::Rectangle<int> panelsEdge() const noexcept;
     void mouseMove(const juce::MouseEvent &) override;
@@ -592,12 +606,17 @@ class ClipViewPanel final : public juce::Component,
                                       Tool::InvertUp,   Tool::InvertDown,   Tool::Drop2,        Tool::Drop3,
                                       Tool::VelocityAdd, Tool::VelocityScale, Tool::VelocityLimit, Tool::DeleteDoubles,
                                       Tool::RestrictPolyphony, Tool::Quantize, Tool::AddInterval};
-    // The tools panel's three tabs. Pitch and Time is Live's panel (manual 10.5.9): the range,
+    // The tools panel's first three tabs. Pitch and Time is Live's panel (manual 10.5.9): the range,
     // Transpose, Fit to Scale, Invert, Reverse, the Interval size with Add Interval, the Stretch
     // control with x2 and /2, the Duration chooser with Set Length, and Legato. Functions and
     // Chords hold ADI's additions: the velocity and note functions with the Quantize settings, and
     // the chord and overlap tools.
-    static constexpr int kToolTabs = 3;
+    static constexpr int kToolTabs = 5, kToolRow = 20;
+    juce::Rectangle<int> midiToolBox() const noexcept;
+    MidiToolPanel* midiTools() const noexcept { return midiTools_.get(); }
+    bool hasToolPreview() const noexcept;
+    void cancelTool();
+    bool finishTool();
     // Add Interval: the size, in semitones, or in the scale's degrees while the clip's Scale Mode is on.
     int intervalSize = 7;
     // The Stretch control (manual 10.5.9.5): a factor in per cent, typed or dragged; it stretches the
@@ -675,6 +694,10 @@ class ClipViewPanel final : public juce::Component,
     // The scale row has independent root and scale-name choosers (manual 8.2.5).
     juce::PopupMenu scaleMenu(bool roots) const;
     bool chooseScale(bool roots, int item);
+    // Extended Clip Properties, Live 12 section 8.3.2. Zero is unset.
+    juce::Rectangle<int> programBox(int index) const noexcept;
+    bool chooseProgram(int index, int value);
+    int programValue(int index) const noexcept; // -1 for mixed values
     std::function<void(bool roots, const juce::PopupMenu &)> onScaleMenu;
     // The Main panel's fields (manual 8.2). A drag on one changes it by bars, beats or sixteenths,
     // as the part of the field grabbed; a single click opens it for typing after the double-click
@@ -685,7 +708,7 @@ class ClipViewPanel final : public juce::Component,
         None, Start, End, Position, Length, Signature, Transpose,
         VelocityAmount, VelocityPercent, VelocityLow, VelocityHigh, Voices,
         RandomAmount, RampStart, RampEnd, FilterA, FilterB, FilterC, QuantizeAmount, QuantizeSwing, Interval, Stretch, Name, Gain,
-        SourceTempo, Pitch, Detune
+        SourceTempo, WarpValue, WarpFlux, Pitch, Detune
     };
     // The title bar's context menu (manual 8.1.1): Rename, which opens the name for typing, and the
     // colour, one of the palette's fourteen. With several clips shown both act on all of them
@@ -760,6 +783,10 @@ class ClipViewPanel final : public juce::Component,
     juce::Rectangle<int> loopBox() const noexcept;
     juce::Rectangle<int> warpBox() const noexcept;
     juce::Rectangle<int> warpModeBox() const noexcept;
+    juce::Rectangle<int> ramBox() const noexcept;
+    juce::Rectangle<int> beatsBox(bool loop) const noexcept;
+    juce::PopupMenu beatsMenu(bool loop) const;
+    bool chooseBeats(bool loop, int item);
     juce::PopupMenu warpModeMenu() const;
     bool chooseWarpMode(int item);
     juce::Rectangle<int> sourceTempoFactorBox(bool doubleTempo) const noexcept;
@@ -777,7 +804,7 @@ class ClipViewPanel final : public juce::Component,
     juce::TextEditor &fieldEditor() noexcept { return editor_; }
     // The clip shown: 0 for none. It stays while nothing else is selected, as Live's does.
     std::int64_t clip() const noexcept { return clip_; }
-    const engine::ClipDetails *details() const noexcept { return details_ ? &*details_ : nullptr; }
+    const engine::ClipDetails *details() const noexcept;
     // Why the clip, or its notes, cannot be shown; empty when they can.
     const std::string &problem() const noexcept { return problem_; }
     bool midi() const noexcept { return details_ && details_->kind == "midi"; }
@@ -865,6 +892,12 @@ class ClipViewPanel final : public juce::Component,
     juce::Rectangle<int> scaleFoldSlot() const noexcept;
     juce::Rectangle<int> sampleMetadataArea() const noexcept;
     int sampleToolsRight() const noexcept;
+    struct WarpControl {
+        const char *key, *label;
+        double value, low, high, initial;
+    };
+    std::optional<WarpControl> warpControl(Field) const noexcept;
+    bool commitWarpValue(const char *key, double value);
     void editSample();
     bool setGain(double db);
     int pitchPart(Field, bool preview = false) const noexcept;
@@ -942,6 +975,8 @@ class ClipViewPanel final : public juce::Component,
     double dragAmount_ = 0.;
     std::size_t chord_ = 0, quantizeValue_ = 0, duration_ = 1; // Grid
     int toolsTab_ = 0;
+    std::unique_ptr<MidiToolPanel> midiTools_;
+    std::unique_ptr<juce::Viewport> toolViewport_;
     juce::String editorReading_;
     juce::Component::SafePointer<juce::DialogWindow> quantizeDialog_;
     class FieldEditor final : public juce::TextEditor {

@@ -822,6 +822,56 @@ void rangeTransforms(const std::filesystem::path &directory) {
           close(engine::valueAt(contractedProgram,at(3*quarter)+1),engine::valueAt(originalProgram,at(3*quarter)+1)),
           "compression fills vacated time from the transformed endpoint and preserves the curve after the old span");
     check(History(*store).undo().ok && rows(*store)==before,"one Undo restores complete old compression rows");
+
+    // SC-552: with pushLater the envelope after the span moves by the change of its end, curves kept.
+    edit::AutomationTransform push{quarter,3*quarter,quarter,4*quarter,{}};
+    push.pushLater=true;
+    const auto pushing=edit::prepareAutomationTransform(*store,2,push,rate,"Stretch Automation");
+    check(pushing.ok && pushing.requests.size()==1,"a pushing stretch prepares one sealed edit");
+    if(!pushing.ok || pushing.requests.empty())return;
+    check(OpJournal(*store).commit(pushing.requests).ok,"a pushing stretch commits");
+    const auto pushed=decoded(*store,0);
+    const auto pushedProgram=program(pushed, beats);
+    check(std::any_of(pushed.begin(),pushed.end(),[&](const auto &k){return k.point.time==7*quarter && k.point.value==0.25;}) &&
+          std::none_of(pushed.begin(),pushed.end(),[&](const auto &k){return k.point.time==6*quarter;}) &&
+          close(value(pushedProgram,9*quarter/2),0.8) &&
+          close(value(pushedProgram,17*quarter/4),value(originalProgram,13*quarter/4)) &&
+          close(value(pushedProgram,6*quarter),value(originalProgram,5*quarter)) &&
+          close(value(pushedProgram,5*quarter/2),0.55),
+          "the stretch keeps its interior knot's phase and every later knot and curve moves a quarter later");
+    check(History(*store).undo().ok && rows(*store)==before,"one Undo restores complete old rows after a push");
+
+    // SC-552: a pushing stretch that shortens the span pulls the later envelope in and leaves nothing
+    // where it used to end.
+    edit::AutomationTransform pull{quarter,3*quarter,quarter,2*quarter,{}};
+    pull.pushLater=true;
+    const auto pulling=edit::prepareAutomationTransform(*store,2,pull,rate,"Stretch Automation");
+    check(pulling.ok && pulling.requests.size()==1,"a pulling stretch prepares one sealed edit");
+    if(!pulling.ok || pulling.requests.empty())return;
+    check(OpJournal(*store).commit(pulling.requests).ok,"a pulling stretch commits");
+    const auto pulled=decoded(*store,0);
+    const auto pulledProgram=program(pulled, beats);
+    check(std::any_of(pulled.begin(),pulled.end(),[&](const auto &k){return k.point.time==5*quarter && k.point.value==0.25;}) &&
+          std::none_of(pulled.begin(),pulled.end(),[&](const auto &k){return k.point.time>5*quarter;}) &&
+          close(value(pulledProgram,5*quarter),value(originalProgram,6*quarter)) &&
+          close(value(pulledProgram,4*quarter),value(originalProgram,5*quarter)),
+          "a pulling stretch moves every later knot a quarter earlier and leaves none where the envelope ended");
+    check(History(*store).undo().ok && rows(*store)==before,"one Undo restores complete old rows after a pull");
+
+    // A real step at the end must keep both sides, even after repeated pushes.
+    auto stepped=project(directory/"push-step.adi");
+    stepped->db().exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1,0,120,0)");
+    auto step=old;
+    step.push_back(point(6*quarter,0.75,1,5));
+    stream(*stepped,step);
+    for(const auto end:{7*quarter,8*quarter}) {
+        const auto prepared=edit::prepareAutomationTransform(*stepped,2,push,rate);
+        check(prepared.ok && OpJournal(*stepped).commit(prepared.requests).ok,"push the final step a quarter later");
+        std::vector<double> values;
+        for(const auto &k:decoded(*stepped,0))
+            if(k.point.time==end)values.push_back(k.point.value);
+        check(values==std::vector<double>{0.25,0.75},"each push keeps exactly the two sides of the final step");
+    }
 }
 // SPEC §6.3.3: a Volume lane plays a segment from a knot at silence (-150 dB)
 // up from its -70 dB floor. Stretch and Skew must fit their curve slices to

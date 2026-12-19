@@ -191,6 +191,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Returns how many woke (the view then re-reads the session).
     std::size_t wakeMissingPlugins();
     void tick(std::int64_t milliseconds);
+    // SC-171: how long the project has to go without a write before the history is compacted.
+    static constexpr std::int64_t kHistoryCompactionQuietMs = 1000;
     // Drain and publish queued plug-in edits before a new surface begins observing touches.
     void pollParameterEdits();
     // Commits every parameter edit still held in the capture, each as the undo step it was going to
@@ -354,6 +356,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::optional<std::string> takeTrackRenderStatus();
     // A device edit from the strip (enable, remove, panel), as one op.
     bool deviceAction(const std::string &op, Payload payload);
+    bool compareDevice(const DevicePanelData &, DeviceCompare);
     // Live's device clipboard (manual 23.2.1; N18, #394). Copy captures live state first and uses
     // stored state for a device whose plug-in is not loaded; the clipboard is the app's, not the
     // document's. Paste puts a new device, with the next free id and the copy's stored state, in
@@ -364,7 +367,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool pasteDevice(const DeviceCopy &copy, std::int64_t track, std::optional<std::int64_t> before);
     bool copyDevices(std::span<const DevicePanelData>, std::vector<DeviceCopy> &out, bool cut = false);
     bool removeDevices(std::span<const DevicePanelData>);
-    bool pasteDevices(std::span<const DeviceCopy>, std::int64_t track, std::optional<std::int64_t> before);
+    // Duplicate keeps the captured chain even when there is no following sibling.
+    enum class DevicePaste { Target, Duplicate };
+    bool pasteDevices(std::span<const DeviceCopy>, std::int64_t track, std::optional<std::int64_t> before,
+                      DevicePaste = DevicePaste::Target);
     // The file the engine names a device copy's project by (`DeviceCopy::sourceFile`): after Save As
     // the app moves a held copy over to the new file, the same project under a new name.
     std::string deviceCopyIdentity() const;
@@ -606,6 +612,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     void persistReportedLatencies();
     void refreshReportedLatenciesForSave();
     void updateDailyHistory(bool closing = false);
+    void compactHistoryWhenQuiet(std::int64_t milliseconds);
+    std::int64_t compactionChanges_ = -1, compactionQuietSince_ = 0;
     bool followSaveAs(const StoreFileResult &, bool keptTake);
     void scheduleUntitledCleanup(std::function<bool()> cleanup, bool delayFirst);
     void pollUntitledCleanup(bool synced);
@@ -622,6 +630,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     DailyHistoryClock dailyHistoryClock_;
     engine::ProjectView view_;
     OpSubmitter ops_;
+    struct WindowHistory;
+    std::shared_ptr<WindowHistory> windowHistory_;
+    void watchProjectWrites();
+    void pollProjectWrites();
     ViewStateStore views_;
     SessionState sessionState_;
     engine::Session session_;
@@ -674,6 +686,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     // The mixer drag's gesture (MX-23): the coordinator of this store's gestures, and the open session.
     std::shared_ptr<gesture::Coordinator> coordinator_;
     std::unique_ptr<gesture::Session> mixerDrag_;
+    struct DeviceBanks;
+    std::shared_ptr<DeviceBanks> banks_;
+    void refreshBanks();
     ParameterFeed feed_{parameterOps_};
     // Owner-only. Refresh the pointer even when latency fields still match so
     // an old load of controls is never held after its display changes.

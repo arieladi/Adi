@@ -102,10 +102,10 @@ NodeId RealizedGraph::inputFor(std::int64_t trackId) const noexcept {
 void RealizedGraph::mixExternalOutputs(const AudioIo& io) const noexcept {
     const auto* outputs = physicalOutputs_.data();
     for (std::size_t i = 0; i < physicalOutputs_.size(); ++i) {
-        const auto [node, first] = outputs[i];
-        if ((io.outputChannels.trackStereoPairs & (std::uint64_t{1} << first)) == 0) continue;
-        const int packed = io.packedOutputPair(first);
-        if (packed >= 0) graph_.addOutputPair(node, packed, io);
+        const auto [node, first, mono] = outputs[i];
+        if (!mono && !io.outputChannels.pairConfigured(first)) continue;
+        const int packed = mono ? io.outputChannels.packedMono(first) : io.packedOutputPair(first);
+        if (packed >= 0) graph_.addHardwareOutput(node, packed, mono, io);
     }
 }
 
@@ -244,6 +244,29 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
     for (const auto& [receiver, input] : plan.trackInputs) {
         if (!opts.keyTapFor || !r->has(receiver) || !r->has(input.sourceTrack))
             continue;
+        if (input.tap == Tap::PluginOutput) {
+            // Share one buffer and graph endpoint across all listeners of this port.
+            const auto prior = std::find_if(r->recordingTaps_.begin(), r->recordingTaps_.end(),
+                [&](const auto& item) { return item.second.input == input; });
+            if (prior != r->recordingTaps_.end()) {
+                r->recordingTaps_.emplace(receiver, prior->second);
+                continue;
+            }
+            const auto& chain = r->chains_.at(input.sourceTrack).nodes;
+            const auto instrument = std::find_if(chain.begin(), chain.end(), [&](const auto& entry) {
+                return entry.first->processingDeviceId() == input.sourceDevice;
+            });
+            auto output = std::make_unique<PluginOutput>(input.outputIndex, opts.channels);
+            const auto node = add(*output, input.sourceTrack, 0);
+            if (instrument != chain.end()) {
+                // This dependency orders the read after the instrument and carries its PDC.
+                r->graph_.connect(instrument->second, node, Bus::Sidechain);
+                r->graph_.bindPluginOutput(instrument->second, *output);
+            }
+            r->owned_.push_back(std::move(output));
+            r->recordingTaps_.emplace(receiver, RealizedGraph::RecordingTap{input, node});
+            continue;
+        }
         const auto endpoint = opts.keyTapFor(input.sourceTrack, input.tap);
         if (!endpoint)
             continue;
@@ -441,10 +464,11 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
             r->graph_.connect(from, gate, Bus::Sidechain);
             r->graph_.connect(gate, to);
             const auto source = opts.keyTapFor(input.sourceTrack, input.tap);
-            const auto wire = source && *source ? (*source)->wireKind() : 0;
+            const auto wire = input.tap == Tap::PluginOutput ? input.outputIndex :
+                              source && *source ? (*source)->wireKind() : 0;
             const auto tap = static_cast<std::uint8_t>(input.tap);
             RealizedGraph::EdgeKey key{input.sourceTrack, receiver, static_cast<std::uint8_t>(Bus::Sidechain),
-                                       wire, 0, 0, tap};
+                                       wire, 0, input.sourceDevice, tap};
             r->planEdges_.push_back({key, from, gate, Bus::Sidechain});
             key.bus = static_cast<std::uint8_t>(Bus::Main);
             r->planEdges_.push_back({key, gate, to, Bus::Main});
@@ -472,11 +496,11 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
             return sink;
         };
         for (const auto& track : plan.nodes) {
-            if (track.externalPair < 0 || track.externalPair >= OutputChannelMap::maximumChannels - 1 ||
+            if (track.externalFirst < 0 ||
                 track.trackId == mainTrack || !r->has(track.trackId)) continue;
             if (clock == kInvalidNode) clock = junction();
             const auto sink = aligned(track.trackId, r->outputFor(track.trackId));
-            r->physicalOutputs_.emplace_back(sink, track.externalPair);
+            r->physicalOutputs_.push_back({sink, track.externalFirst, track.externalMono});
         }
         if (clock != kInvalidNode) mainOutput = aligned(mainTrack, mainOutput);
     }

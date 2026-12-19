@@ -25,10 +25,14 @@
 // into node indices. They stop here.
 
 #pragma once
+
+#include "adi/midi_program.hpp"
 #include <array>
 
+#include "adi/controller_layout.hpp"
 #include "adi/track_recording.hpp"
 #include "adi/tempo_ramp.hpp"
+#include "adi/clip_warp_settings.hpp"
 #include "adi/return_send_tap.hpp"
 #include "adi/engine/clip_fade.hpp"
 
@@ -115,6 +119,8 @@ inline bool validOutputRef(std::string_view ref) {
 struct TrackAudioInput {
     std::int64_t sourceTrack = 0;
     engine::Tap tap{};
+    std::int64_t sourceDevice = 0;
+    std::uint32_t outputIndex = 0;
     bool operator==(const TrackAudioInput&) const = default;
 };
 
@@ -137,6 +143,7 @@ struct Track {
     std::int64_t automationMode = 0;
     std::optional<std::int64_t> freezeMediaId;
     TrackRecordingOptions recording;
+    ControllerLayout layout = ControllerLayout::All;
     std::optional<ReturnSendTap> returnSendTap{};
     TrackAudioOutputMode audioOutputMode = TrackAudioOutputMode::Normal;
     std::optional<TrackAudioInput> audioInput{};
@@ -211,8 +218,12 @@ struct Clip {
     std::optional<std::int64_t> scaleRoot = {}, scaleMask = {};
     std::optional<std::string> scaleId = {};
     std::optional<engine::FadeShapes> manualFadeShapes{};
+    MidiProgram midiProgram{};
     bool operator==(const Clip&) const = default;
 };
+
+// SC-219 is staged until the project format includes the per-source switch.
+[[nodiscard]] bool clipRamAvailable(const Store& store);
 
 struct AudioClip {
     std::int64_t clipId = 0;
@@ -226,6 +237,8 @@ struct AudioClip {
     bool reverse = false;
     std::int64_t channelMode = 0;
     std::optional<std::vector<std::byte>> warpMarkers{};
+    bool ramMode = false;
+    ClipWarpSettings warpSettings{};
     bool operator==(const AudioClip&) const = default;
 };
 
@@ -494,6 +507,7 @@ void readClipNotes(Model&, const Store&, std::int64_t clipId);
 /// Never throws: SQLiteCpp does, and a caller of the projection did not choose
 /// that vocabulary. A table that cannot be read leaves its vector empty and
 /// appends to `problems`.
+[[nodiscard]] std::map<std::int64_t, ControllerLayout> readControllerLayouts(const Store&);
 [[nodiscard]] Model readModel(const Store&);
 
 struct PitchExtractionRows {

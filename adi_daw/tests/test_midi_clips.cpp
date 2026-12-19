@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <cstdlib>
 #include <initializer_list>
 #include <new>
@@ -144,6 +145,101 @@ struct Fixture {
     }
     void refresh(){if(!session.refresh(*store))throw std::runtime_error(session.error());}
 };
+// SC-242. A keyboard follows the tuning at the attack. Its release still
+// belongs to the mapped note when the next key change has already passed.
+void loadThreeDegrees(SQLite::Database& db) {
+    db.exec("UPDATE tracks SET monitor_mode=1 WHERE id=1;"
+            "INSERT INTO tuning_systems(id,name,source,period_cents,description) VALUES(4,'Three','scala',1200,'');"
+            "INSERT INTO tuning_degrees(tuning_id,degree,cents,name) VALUES(4,0,0,'C'),(4,1,350,'D'),(4,2,700,'G');"
+            "INSERT INTO key_map(id,pos_ticks,root,scale_id,scale_mask) VALUES(20,0,0,'three',4095),(21,24024,0,'major',2741);"
+            "INSERT INTO key_map_tunings VALUES(20,4);"
+            "INSERT INTO key_map_degrees VALUES(20,0),(20,1),(20,2)");
+}
+
+void liveTuning() {
+    Fixture f(48000, 64);
+    loadThreeDegrees(f.store->db());
+    f.load();
+    check(f.session.enqueueMidiInput(17, {0, EventType::NoteOn, 1, 61, 7, 0, .7}) &&
+          f.session.enqueueMidiInput(40, {0, EventType::NoteExpression, 1, static_cast<std::uint16_t>(ExpressionDim::Pitch), 7, 0, 1.25}) &&
+          f.session.enqueueMidiInput(102, {0, EventType::NoteOff, 1, 61, 7, 0, .4}) &&
+          f.session.enqueueMidiInput(120, {0, EventType::NoteOn, 1, 61, 8, 0, .5}), "queue tuned and untuned keys");
+    const auto before = allocations.load();
+    f.render();
+    f.render();
+    check(allocations.load() == before, "live tuning allocates nothing on the audio thread");
+    const auto& heard = f.instrument->heard;
+    check(f.instrument->count == 5 && heard[0].clock == 17 && heard[0].e.type == EventType::NoteOn &&
+          heard[0].e.dim == 64 && heard[1].clock == 17 && heard[1].e.type == EventType::NoteExpression &&
+          heard[1].e.dim == static_cast<std::uint16_t>(ExpressionDim::Pitch) && heard[1].e.value == -.5 &&
+          heard[1].e.noteId == heard[0].e.noteId, "SC-242 All Keys plays the second tuning degree at 350 cents");
+    check(f.instrument->count == 5 && heard[2].clock == 40 && heard[2].e.value == .75 &&
+          heard[2].e.noteId == heard[0].e.noteId, "live per-note bend adds to the held tuning");
+    check(f.instrument->count == 5 && heard[3].clock == 102 && heard[3].e.type == EventType::NoteOff &&
+          heard[3].e.dim == 64 && heard[3].e.noteId == heard[0].e.noteId &&
+          heard[4].clock == 120 && heard[4].e.dim == 61, "the old key releases in tune and the new attack follows 12-TET");
+}
+
+void controllerLayouts() {
+    const auto set = [](Store& store, int id, const char* layout) {
+        OpRequest op;
+        op.opType = "track.setControllerLayout";
+        op.payload = {{"id", id}, {"layout", layout}};
+        return OpJournal(store).commit(std::vector<OpRequest>{op}).ok;
+    };
+    const auto stage = [](Store& store) {
+        std::ifstream ddl(ADI_CONTROLLER_LAYOUT_SCHEMA);
+        if (!ddl) throw std::runtime_error("missing controller layout DDL");
+        store.db().exec(std::string{std::istreambuf_iterator<char>(ddl), std::istreambuf_iterator<char>()});
+    };
+    Fixture f;
+    auto& db = f.store->db();
+    loadThreeDegrees(db);
+    check(!set(*f.store, 1, "black") && !db.tableExists("track_controller_layouts"),
+          "SC-242 a released project does not acquire the staged table");
+    stage(*f.store);
+    db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'instrument','Other',2),(3,'audio','Mic',3)");
+    check(!set(*f.store, 3, "white") && !set(*f.store, 9, "white") && !set(*f.store, 1, "custom"),
+          "only fixed layouts on MIDI tracks");
+    check(set(*f.store, 1, "black") && set(*f.store, 2, "closest") && set(*f.store, 1, "all"),
+          "the choice belongs to each track");
+    const auto count = [&] { return db.execAndGet("SELECT count(*) FROM track_controller_layouts").getInt(); };
+    check(count() == 1 && History(*f.store).undo().ok && count() == 2 &&
+          db.execAndGet("SELECT layout FROM track_controller_layouts WHERE track_id=1").getString() == "black" &&
+          History(*f.store).redo().ok && count() == 1 &&
+          db.execAndGet("SELECT layout FROM track_controller_layouts WHERE track_id=2").getString() == "closest",
+          "All Keys omits the row and undo and redo leave the other track alone");
+
+    const auto audition = [&](const char* layout, std::uint16_t excluded, std::uint16_t lower,
+                               std::uint16_t middle, std::uint16_t upper) {
+        Fixture live(48000, 64);
+        loadThreeDegrees(live.store->db());
+        stage(*live.store);
+        check(set(*live.store, 1, layout), "save a fixed layout");
+        live.load();
+        const std::array keys{excluded, lower, middle, upper};
+        std::int64_t sample = 0;
+        for (const auto key : keys) {
+            const auto id = static_cast<std::uint64_t>(key) + 1;
+            check(live.session.enqueueMidiInput(sample, {0, EventType::NoteOn, 1, key, id, 0, .7}) &&
+                  live.session.enqueueMidiInput(sample + 2, {0, EventType::NoteOff, 1, key, id, 0, .3}), "queue keyboard pair");
+            sample += 4;
+        }
+        live.render();
+        const auto& notes = live.instrument->heard;
+        const bool closest = std::string_view(layout) == "closest";
+        const auto start = closest ? 2u : 0u;
+        check(live.instrument->count == start + 7 && notes[start].e.dim == 55 && notes[start + 1].e.dim == 55 &&
+              notes[start + 2].e.dim == 60 && notes[start + 3].e.dim == 60 &&
+              notes[start + 4].e.dim == 64 && notes[start + 5].e.value == -.5 &&
+              notes[start + 6].e.dim == 64 && live.instrument->balance() == 0 &&
+              (!closest || notes[0].e.dim == 60), layout);
+    };
+    audition("white", 61, 59, 60, 62);
+    audition("black", 60, 58, 61, 63);
+    audition("closest", 61, 55, 60, 63);
+}
+
 void armedMidiMeter() {
     Fixture f;
     f.store->db().exec("UPDATE tracks SET record_armed=1, monitor_mode=0 WHERE id=1");
@@ -2526,6 +2622,155 @@ void expressionKnotFollowsNoteClock() {
                     static_cast<long long>(chased),static_cast<long long>(chasedValue));
 }
 
+// SC-56. The migration is staged; exercise the same DDL without changing today's format.
+void consolidatePrograms(const std::string& migration) {
+    Fixture f;
+    auto& db = f.store->db();
+    db.exec(migration);
+    f.clip(1);
+    f.clip(2);
+    db.exec("UPDATE clips SET pos_ticks=length_ticks WHERE id=2");
+    const std::array<std::int64_t, 2> ids{1, 2};
+    const auto prepare = [&] {
+        return clip_edit::prepareMidiConsolidation(*f.store, {{1}, {0, 0}, {0, 2 * textproj::kPPQ}}, ids, {48000, {}});
+    };
+    const auto set = [&](int clip, int bank, int subBank, int program) {
+        OpRequest op;
+        op.opType = "clip.setProgram";
+        op.payload = {{"id", clip}, {"bank", bank}, {"subBank", subBank}, {"program", program}};
+        if (!OpJournal(*f.store).commit(op).ok) throw std::runtime_error("set consolidation program");
+    };
+    const auto count = [&] { return db.execAndGet("SELECT count(*) FROM midi_clip_programs").getInt(); };
+    const auto matches = [&] {
+        return db.execAndGet("SELECT count(*) FROM midi_clip_programs WHERE bank=2 AND sub_bank=5 AND program=42").getInt();
+    };
+    History history(*f.store);
+    const auto unset = prepare();
+    check(unset.edit.ok && clip_edit::commitPrepared(*f.store, unset.edit).ok && count() == 0 && history.undo().ok,
+          "SC-56 consolidating two unset clips creates no program row");
+    set(1, 2, 5, 42);
+    const auto refused = [&] {
+        const auto before = history.head();
+        const auto result = prepare();
+        return !result.edit.ok && result.edit.error.find("Program") != std::string::npos && before == history.head();
+    };
+    check(refused() && count() == 1 && matches() == 1, "SC-56 refuses a program alongside an unset clip");
+    set(2, 1, 5, 42);
+    check(refused(), "different banks prevent consolidation");
+    set(2, 2, 6, 42);
+    check(refused(), "different sub-banks prevent consolidation");
+    set(2, 2, 5, 43);
+    check(refused(), "different programs prevent consolidation");
+    set(2, 2, 5, 42);
+    const auto same = prepare();
+    check(same.edit.ok && clip_edit::commitPrepared(*f.store, same.edit).ok && count() == 1 && matches() == 1 &&
+          db.execAndGet("SELECT clip_id FROM midi_clip_programs").getInt64() == same.clip,
+          "SC-56 consolidation preserves all three matching selectors on the new clip");
+    check(history.undo().ok && count() == 2 && matches() == 2 && history.redo().ok && count() == 1 && matches() == 1,
+          "undo restores both source programs and redo restores the consolidated one");
+}
+
+void clipPrograms() {
+    const auto ddl = std::filesystem::path(__FILE__).parent_path().parent_path() /
+                     "docs/format/pending/midi-clip-program-1.33.sql";
+    std::ifstream sql(ddl);
+    const std::string migration{std::istreambuf_iterator<char>{sql}, {}};
+    if (migration.empty()) throw std::runtime_error("missing clip program migration");
+    consolidatePrograms(migration);
+    Fixture f(48000, 64);
+    f.clip(1, 0, 24024);
+    auto& db = f.store->db();
+    const auto set = [&](Payload fields) {
+        OpRequest op;
+        op.opType = "clip.setProgram";
+        op.payload = std::move(fields);
+        return OpJournal(*f.store).commit(op).ok;
+    };
+    const Payload full{{"id", 1}, {"bank", 1}, {"subBank", 17}, {"program", 128}};
+    check(!set(full), "current format cannot save staged program changes");
+    db.exec(migration);
+    check(!set({{"id", 1}, {"bank", 0}}) && !set({{"id", 1}, {"subBank", 129}}) &&
+          !set({{"id", 1}, {"program", -1}}) && !set({{"id", 2}, {"program", 1}}),
+          "clip program fields require a MIDI clip and 1 through 128");
+    check(set(full), "SC-56 set Bank, Sub-Bank and Program on a MIDI clip");
+    check(set({{"id", 1}, {"program", 2}}) &&
+          db.execAndGet("SELECT count(*) FROM midi_clip_programs WHERE bank IS NULL AND sub_bank IS NULL AND program=2").getInt() == 1,
+          "omitted selectors are unset independently");
+    check(set({{"id", 1}}) && db.execAndGet("SELECT count(*) FROM midi_clip_programs").getInt() == 0,
+          "unsetting every selector removes the row");
+    History history(*f.store);
+    check(history.undo().ok && history.redo().ok && history.undo().ok && history.undo().ok,
+          "undo and redo restore the exact optional selectors");
+    OpRequest remove;
+    remove.opType = "clip.delete";
+    remove.payload = {{"id", 1}};
+    check(OpJournal(*f.store).commit(remove).ok && db.execAndGet("SELECT count(*) FROM midi_clip_programs").getInt() == 0 &&
+          history.undo().ok && db.execAndGet("SELECT program FROM midi_clip_programs WHERE clip_id=1").getInt() == 128,
+          "deleting a clip and undoing restores its selectors");
+    db.exec("UPDATE clips SET pos_ticks=24024 WHERE id=1");
+    f.load();
+    const auto before = allocations.load();
+    f.render();
+    f.render();
+    f.render();
+    check(allocations.load() == before, "clip program playback allocates nothing in the callback");
+    const auto& heard = f.instrument->heard;
+    check(f.instrument->count >= 4 &&
+          heard[0].clock == 100 && heard[0].e.type == EventType::Controller &&
+          heard[0].e.paramId == 0 && heard[0].e.value == 0.0 &&
+          heard[1].clock == 100 && heard[1].e.paramId == 32 && std::abs(heard[1].e.value - 16.0 / 127.0) < 1e-6 &&
+          heard[2].clock == 100 && heard[2].e.type == EventType::ProgramChange && heard[2].e.value == 1.0 &&
+          heard[3].clock == 100 && heard[3].e.type == EventType::NoteOn,
+          "SC-56 sends bank MSB, LSB, then program before the first note at the clip frame");
+    HardwareTrace trace;
+    connectMidiHardware(*f.store);
+    f.refresh();
+    f.session.transport().locate(0);
+    const auto at = f.clock + 100;
+    f.render(64, {}, &trace.sink);
+    f.render(64, {}, &trace.sink);
+    check(trace.has(at, 0x20b60000u) && trace.has(at, 0x20b62010u) && trace.has(at, 0x20c67f00u),
+          "MIDI To sends zero-based selectors on the chosen channel");
+    // No Arrangement take or bank controls. A loop seam is not another launch.
+    Fixture slots(48000, 64);
+    auto& sd = slots.store->db();
+    test::applySessionSchema(sd);
+    slots.clip(11, 0, 12012);
+    sd.exec(migration);
+    sd.exec("INSERT INTO scenes(id,ord,name) VALUES(100,0,'One');"
+            "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,100,11);"
+            "INSERT INTO clip_launch(clip_id,launch_quant) VALUES(11,8);"
+            "INSERT INTO midi_clip_programs(clip_id,program) VALUES(11,1);"
+            "UPDATE clips SET loop_enabled=1,loop_len_ticks=24024 WHERE id=11");
+    test::seedSessionMarker(sd);
+    slots.load();
+    slots.clock = 23888;
+    slots.session.transport().locate(slots.clock);
+    slots.render();
+    LaunchRequest launch;
+    launch.kind = LaunchRequestKind::SlotPress;
+    launch.track = 1;
+    launch.scene = 100;
+    launch.clip = 11;
+    launch.incarnation = slots.session.launchIncarnation();
+    check(slots.session.postLaunchGesture(std::array{launch}), "launch the program-only slot");
+    slots.render();
+    const auto& slot = slots.instrument->heard;
+    check(slots.instrument->count >= 2 && slot[0].clock == 24000 && slot[0].e.type == EventType::ProgramChange &&
+          slot[0].e.value == 0 && slot[1].e.type == EventType::NoteOn,
+          "the quantized launch sends Program 1 before its onset and no bank messages");
+    for (int i = 0; i < 5; ++i) slots.render();
+    const auto programs = [&] {
+        return std::ranges::count_if(std::span(slot).first(slots.instrument->count), [](const Heard& item) {
+            return item.e.type == EventType::ProgramChange;
+        });
+    };
+    check(programs() == 1 && slots.instrument->count > 4, "the slot loops without resending Program");
+    check(slots.session.postLaunchGesture(std::array{launch}), "relaunch the same slot");
+    while (slots.clock < 48064) slots.render();
+    check(programs() == 2, "a new run of the same clip sends Program once more");
+}
+
 void storedSessionSlots() {
     constexpr std::int64_t quarterTicks = 5765760;
     Fixture f(48000, 64);
@@ -2771,6 +3016,10 @@ void storedSessionMidiPitchBend() {
 
 int main(int argc,char** argv){
     std::setvbuf(stdout,nullptr,_IONBF,0);const std::string only=argc>1?argv[1]:"all";
+    try { if (only == "all" || only == "tuning") { liveTuning(); controllerLayouts(); } }
+    catch (const std::exception& e) { check(false, e.what()); }
+    try { if (only == "all" || only == "program") clipPrograms(); }
+    catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "meter") armedMidiMeter();
           if (only == "all" || only == "effect") monitoredNoteEffect(); }
     catch (const std::exception& e) { check(false, e.what()); }

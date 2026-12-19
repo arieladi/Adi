@@ -275,6 +275,8 @@ class TrackHeaderList final : public juce::Component,
     // what the Status Bar says.
     bool foldPressed_ = false;
     bool laneButtonPressed_ = false;
+    // The automation choosers' Show Automated Parameters Only: they list only what has automation.
+    bool showAutomatedOnly_ = false;
     Drop drop_;
 };
 // What a screen reader finds for one clip on screen (UI-ARCHITECTURE §6). The
@@ -304,6 +306,9 @@ class ArrangementCanvas final : public juce::Component,
     bool hasInfoAt(juce::Point<int>) const;
     juce::String getTooltip() override;
     void paint(juce::Graphics &) override;
+    // The Arrangement uses its timeline. The Status Bar fits the whole clip into the selector.
+    void paintWaveform(juce::Graphics &, const engine::ClipNode &, std::int64_t pos, float left, float right, float top,
+                       float bottom, std::optional<juce::Colour> selectorInk = {}) const;
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
@@ -897,10 +902,6 @@ class ArrangementCanvas final : public juce::Component,
     const engine::ClipNode *barAt(int x, int y, std::int64_t &track, ResizeEdge &edge) const;
     // A group's lane, row `at`: Live's overview of the clips of what it holds.
     void paintGroupLane(juce::Graphics &, std::size_t at, int y, int h, juce::Colour) const;
-    // An audio clip's waveform in its body, from `left` to `right` and `top` to `bottom`, the clip
-    // drawn at `pos`.
-    void paintWaveform(juce::Graphics &, const engine::ClipNode &, std::int64_t pos, float left, float right, float top,
-                       float bottom) const;
     // Draw the snapshot's note bars over the body, spreading the keys used by
     // the clip over its height (Live 12 manual 6.1).
     void paintNotes(juce::Graphics &, const engine::ClipNode &, std::int64_t pos, std::int64_t clipEnd,
@@ -1475,6 +1476,7 @@ class ArrangementView final : public juce::Component {
     bool namesFirst_ = false;
     [[maybe_unused]] bool menuKeyHeld_ = false; // read only where JUCE reports the Menu key (Windows, X11)
     int controlsGap_ = 0;
+    std::optional<TopButton> pressedTopButton_;
     std::optional<float> elapsedTimeRulerDragX_;
     bool elapsedTimeRulerMoved_ = false; // past the shared drag threshold (movedPastSlop)
 };

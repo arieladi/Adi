@@ -150,23 +150,28 @@ struct AutomationOwner {
     std::int64_t id;
     std::string address;
 };
-std::vector<AutomationOwner> trackOwners(SQLite::Database& db,std::int64_t track) {
+std::vector<AutomationOwner> trackOwners(SQLite::Database& db,std::int64_t track,bool portable=false) {
     std::vector<AutomationOwner> owners{{"track",track,""}};
     // The device's position, plug-in and rack kind together identify the
     // corresponding control on another track. The ID wins on the same track.
     SQLite::Statement devices(db,
         "WITH RECURSIVE owned(id,address,visited) AS ("
-        "SELECT d.id,printf('%lld/%lld/%lld/%Q',c.ord,d.ord,coalesce(d.plugin_ref_id,0),d.rack_kind),"
-        "printf('/%lld/',d.id) FROM devices d JOIN device_chains c ON c.id=d.chain_id WHERE c.track_id=? "
-        "UNION ALL SELECT d.id,o.address||printf('/%lld/%lld/%lld/%Q',c.ord,d.ord,coalesce(d.plugin_ref_id,0),d.rack_kind),"
+        "SELECT d.id,printf('%lld/%lld/%Q/%Q',c.ord,d.ord,CASE WHEN ?2 THEN p.format||':'||p.uid ELSE d.plugin_ref_id END,d.rack_kind),"
+        "printf('/%lld/',d.id) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+        "LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE c.track_id=?1 "
+        "UNION ALL SELECT d.id,o.address||printf('/%lld/%lld/%Q/%Q',c.ord,d.ord,CASE WHEN ?2 THEN p.format||':'||p.uid ELSE d.plugin_ref_id END,d.rack_kind),"
         "o.visited||printf('%lld/',d.id) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
-        "JOIN owned o ON c.parent_device_id=o.id WHERE instr(o.visited,printf('/%lld/',d.id))=0) "
+        "LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id JOIN owned o ON c.parent_device_id=o.id "
+        "WHERE instr(o.visited,printf('/%lld/',d.id))=0) "
         "SELECT id,address FROM owned ORDER BY id");
-    devices.bind(1,track);
+    devices.bind(1,track);devices.bind(2,portable?1:0);
     while(devices.executeStep())
         owners.push_back({"device",devices.getColumn(0).getInt64(),devices.getColumn(1).getString()});
-    SQLite::Statement sends(db,"SELECT id,printf('%s/%lld/%lld',dst_kind,dst_id,ord) FROM routing "
-                               "WHERE src_kind='track' AND src_id=? AND kind='send' ORDER BY id");
+    SQLite::Statement sends(db,portable?
+        "SELECT r.id,printf('%s/%Q/%lld',r.dst_kind,t.name,r.ord) FROM routing r JOIN tracks t ON t.id=r.dst_id "
+        "WHERE r.src_kind='track' AND r.src_id=? AND r.kind='send' AND r.dst_kind='track' ORDER BY r.id":
+        "SELECT id,printf('%s/%lld/%lld',dst_kind,dst_id,ord) FROM routing "
+        "WHERE src_kind='track' AND src_id=? AND kind='send' ORDER BY id");
     sends.bind(1,track);
     while(sends.executeStep())
         owners.push_back({"routing",sends.getColumn(0).getInt64(),sends.getColumn(1).getString()});
@@ -256,7 +261,8 @@ double pastedValue(double value,const Payload& source,const Payload& destination
 
 bool placeLane(Store& store,RowEdits& rows,clip_edit::CopyIds& ids,const TimeMap& time,
                const Payload& staged,const Payload& lane,const Payload* source,clip_edit::TimePoint first,
-               clip_edit::TimePoint last,double rate,bool crossParameter=false) {
+               clip_edit::TimePoint last,double rate,bool crossParameter=false,
+               automation::ClipMove move=automation::ClipMove::None) {
     const auto base=static_cast<int>(detail::signedInteger(lane.at("time_base")));
     const auto begin=nativePosition(first,base,time),end=nativePosition(last,base,time);
     if(begin>=end || sampleAt(time,base,begin,rate)==sampleAt(time,base,end,rate))return false;
@@ -270,6 +276,9 @@ bool placeLane(Store& store,RowEdits& rows,clip_edit::CopyIds& ids,const TimeMap
         for(const auto& range:source->at("ranges"))addRange(envelope,range);
         const auto length=envelope.points.back().time;
         for(std::size_t i=0;i<envelope.points.size();++i) {
+            // At a step on the clip start only the inside value travels.
+            if(move!=automation::ClipMove::None && i+1<envelope.points.size() && envelope.points[i+1].time==0)
+                continue;
             auto point=envelope.points[i];
             if(i+1==envelope.points.size())point.time=end;
             else if(length==end-begin)point.time=addTime(begin,point.time);
@@ -294,7 +303,8 @@ bool placeLane(Store& store,RowEdits& rows,clip_edit::CopyIds& ids,const TimeMap
         incoming.push_back({guard,{}});
         guard.time=end;incoming.push_back({guard,{}});
     }
-    automation::stageEnvelopeSplice(store,rows,ids,time,laneId,begin,end,incoming,rate);
+    automation::stageEnvelopeSplice(store,rows,ids,time,laneId,begin,end,incoming,rate,nullptr,
+                                    automation::kSplicePointBudget,move);
     return true;
 }
 } // namespace
@@ -472,7 +482,7 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
     const AutomationTransform& transform,double rate,std::string_view label,
     std::optional<Payload> selection) {
     try {
-        const auto [sourceBegin,sourceEnd,destinationBegin,destinationEnd,values]=transform;
+        const auto [sourceBegin,sourceEnd,destinationBegin,destinationEnd,values,pushLater]=transform;
         if(sourceBegin<0 || sourceEnd<=sourceBegin || destinationBegin<0 || destinationEnd<=destinationBegin ||
            !std::isfinite(rate) || rate<=0 || rate>768000)
             throw std::runtime_error("automation transform needs positive time spans and a supported rate");
@@ -689,21 +699,47 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
         }
 
         const auto begin=std::min(sourceBegin,destinationBegin);
-        const auto end=std::max(sourceEnd,destinationEnd);
+        auto end=std::max(sourceEnd,destinationEnd);
+        std::optional<std::int64_t> endsAt;
+        // SC-552: with pushLater the envelope after the source span follows
+        // its end, its curves kept, and nothing after it is cut.
+        const auto lastTime=decode(copy.at("row"),0).points.back().time;
+        if(pushLater && destinationEnd!=sourceEnd && lastTime>sourceEnd) {
+            const auto tail=copyLane(db,*lane,time,sourceEnd,lastTime+1,rate,false);
+            auto after=decode({{"data",tail.at("data")}},0);
+            for(const auto& range:tail.at("ranges"))addRange(after,range);
+            after.points.pop_back();
+            // The tail's first knot carries its outgoing curve, so it takes
+            // the place of the span's last knot unless the two make a step.
+            const auto joined=incoming.back().point.value;
+            if(std::abs(after.points.front().value-joined)<=1e-9*std::max(1.,std::abs(joined)))
+                incoming.pop_back();
+            for(std::size_t i=0;i<after.points.size();++i) {
+                auto point=after.points[i];
+                point.time+=destinationEnd;
+                point.point_id=0;
+                const auto slice=after.ranges.contains(i)
+                    ? std::optional<engine::CurveSlice>(sliceAt(after,i)) : std::nullopt;
+                incoming.push_back({point,slice});
+            }
+            end=lastTime+std::max<std::int64_t>(0,destinationEnd-sourceEnd);
+            // Pulled in, the envelope ends at its moved last knot: nothing stays where it used to end.
+            endsAt=lastTime+(destinationEnd-sourceEnd);
+        }
         if(begin<destinationBegin) {
             AutomationPoint hold{};
             hold.time=begin;
             hold.value=incoming.front().point.value;
             incoming.insert(incoming.begin(),automation::NativeSpliceKnot{hold,{}});
         }
-        if(end>destinationEnd) {
+        if(end>incoming.back().point.time) {
             AutomationPoint hold{};
             hold.time=end;
             hold.value=incoming.back().point.value;
             incoming.push_back({hold,{}});
         }
         return automation::prepareEnvelopeSplice(store,laneId,begin,end,incoming,rate,
-            automation::kSplicePointBudget,label,std::move(selection));
+            automation::kSplicePointBudget,label,std::move(selection),endsAt);
     } catch(const std::exception& error) {
         return {false,error.what(),{}};
     }
@@ -736,6 +772,89 @@ Payload copyAutomationTime(Store& store,const TimeMap& time,std::int64_t beginTi
     return result;
 }
 
+// Only a single-clip copy can leave its project. Keep the clip's own streams
+// intact, but take the control identities with them, never just the row IDs.
+void captureClipTargets(Store& store,Payload& image) {
+    auto& lanes=image["clipTargets"];lanes=Payload::array();
+    for(const auto& data:image.at("children").at("automation_data")) {
+        const auto id=detail::signedInteger(data.at("lane_id"));
+        if(auto lane=detail::captureRow(store.db(),"automation_lanes","id",id)) {
+            if(lane->at("owner_kind")=="clip" && lane->at("owner_id")!=image.at("id"))continue;
+            lanes.push_back(*lane);
+        }
+    }
+    auto& addresses=image["addresses"];addresses=Payload::array();
+    for(const auto& owner:trackOwners(store.db(),detail::signedInteger(image.at("row").at("track_id")),true))
+        addresses.push_back({{"kind",owner.kind},{"id",owner.id},{"address",owner.address}});
+}
+bool remapClipTargets(Store& store,Payload& image,Payload& envelopes,clip_edit::CopyIds& ids) {
+    const auto track=detail::signedInteger(image.at("row").at("track_id"));
+    const auto owners=trackOwners(store.db(),track,true);
+    const auto target=[&](const Payload& lane)->const AutomationOwner* {
+        const AutomationOwner* match=nullptr;
+        for(const auto& address:image.at("addresses")) {
+            if(lane.at("owner_kind")!=address.at("kind") || lane.at("owner_id")!=address.at("id"))continue;
+            for(const auto& owner:owners) {
+                if(address.at("kind")!=owner.kind || address.at("address")!=owner.address)continue;
+                if(match)return nullptr;
+                match=&owner;
+            }
+        }
+        return match;
+    };
+    bool omitted=false;
+    for(auto it=envelopes.begin();it!=envelopes.end();) {
+        auto& lane=it->at("lane");
+        if(const auto* owner=target(lane)) {
+            lane["owner_id"]=owner->id;
+            (*it)["track"]=track;
+            ++it;
+        } else {it=envelopes.erase(it);omitted=true;}
+    }
+    std::map<std::int64_t,std::int64_t> lanes;
+    for(auto lane:image.at("clipTargets")) {
+        const auto key=detail::signedInteger(lane.at("id"));
+        if(lanes.contains(key))continue;
+        if(lane.at("owner_kind")=="clip")lane["owner_id"]=image.at("id");
+        else {
+            const auto* owner=target(lane);
+            if(!owner)continue;
+            const auto existing=ownerLanes(store.db(),*owner);
+            const auto found=std::find_if(existing.begin(),existing.end(),[&](const auto& row){
+                return row.at("param_ref")==lane.at("param_ref");
+            });
+            if(found!=existing.end()) {
+                if(sameControl(lane,*found) && lane.at("time_base")==found->at("time_base"))
+                    lanes[key]=detail::signedInteger(found->at("id"));
+                continue;
+            }
+            lane["owner_id"]=owner->id;
+            lane["default_value"]=destinationDefault(store.db(),*owner,lane);
+        }
+        lane["id"]=lanes[key]=ids.next("automation_lanes");
+        if(!image.contains("owned_lanes"))
+            image["owned_lanes"]={{"automation_lanes",Payload::array()},{"automation_data",Payload::array()},
+                                  {"automation_segment_ranges",Payload::array()}};
+        image["owned_lanes"]["automation_lanes"].push_back(std::move(lane));
+    }
+    auto& children=image.at("children");
+    auto& streams=children.at("automation_data");
+    std::set<std::int64_t> dropped;
+    for(auto it=streams.begin();it!=streams.end();) {
+        const auto lane=lanes.find(detail::signedInteger(it->at("lane_id")));
+        if(lane!=lanes.end()) {(*it)["lane_id"]=lane->second;++it;}
+        else {
+            dropped.insert(detail::signedInteger(it->at("id")));
+            it=streams.erase(it);
+        }
+    }
+    auto& ranges=children.at("automation_segment_ranges");
+    for(auto it=ranges.begin();it!=ranges.end();)
+        if(dropped.contains(detail::signedInteger(it->at("data_id"))))it=ranges.erase(it);
+        else ++it;
+    return omitted || !dropped.empty();
+}
+
 Payload copyAutomationMaterial(Store& store,const TimeMap& time,std::int64_t track,
                                clip_edit::TimePoint first,clip_edit::TimePoint last,double rate) {
     Payload result=Payload::array();
@@ -753,7 +872,7 @@ Payload copyAutomationMaterial(Store& store,const TimeMap& time,std::int64_t tra
 
 void placeAutomationMaterial(Store& store,RowEdits& rows,clip_edit::CopyIds& ids,const TimeMap& time,
                              std::int64_t track,clip_edit::TimePoint first,clip_edit::TimePoint last,
-                             const Payload& copied,double rate) {
+                             const Payload& copied,double rate,automation::ClipMove move) {
     const auto owners=trackOwners(store.db(),track);
     const auto staged=rows.changes();
     for(const auto& owner:owners) {
@@ -782,7 +901,7 @@ void placeAutomationMaterial(Store& store,RowEdits& rows,clip_edit::CopyIds& ids
             const auto source=std::find_if(matching.begin(),matching.end(),[&](const auto* envelope) {
                 return sameControl(lane,envelope->at("lane"));
             });
-            placeLane(store,rows,ids,time,staged,lane,source==matching.end()?nullptr:*source,first,last,rate);
+            placeLane(store,rows,ids,time,staged,lane,source==matching.end()?nullptr:*source,first,last,rate,false,move);
         }
         for(const auto* envelope:matching) {
             auto lane=envelope->at("lane");

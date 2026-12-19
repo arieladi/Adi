@@ -39,6 +39,15 @@ struct OutputChannelMap {
 
     // Two individually enabled mono channels need not be an enabled stereo pair.
     std::uint64_t trackStereoPairs = ~std::uint64_t{0}; // bit at each physical left channel
+    std::uint64_t monoOutputs = ~std::uint64_t{0};
+    [[nodiscard]] constexpr int packedMono(int physical) const noexcept {
+        if (physical < 0 || physical >= maximumChannels) return -1;
+        const auto bit = std::uint64_t{1} << physical;
+        return (enabled & monoOutputs & bit) != 0 ? std::popcount(enabled & (bit - 1)) : -1;
+    }
+    [[nodiscard]] constexpr bool pairConfigured(int first) const noexcept {
+        return first >= 0 && first < maximumChannels - 1 && (trackStereoPairs & (std::uint64_t{1} << first)) != 0;
+    }
     [[nodiscard]] constexpr int packedPair(int first) const noexcept {
         if (first < 0 || first >= maximumChannels - 1)
             return -1;

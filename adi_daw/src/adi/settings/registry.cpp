@@ -134,6 +134,7 @@ void liveSections(std::vector<Setting>& r) {
         {"editing.arrowKeysMoveClips", "Navigation and Keyboard"},
         {"lookfeel.penTabletMode", "Mouse and Pen Input"},
         {"lookfeel.permanentScrubAreas", "Mouse and Pen Input"},
+        {"editing.drawPitchLock", "Mouse and Pen Input"},
         {"lookfeel.wheelChangesParameters", "Mouse and Pen Input"},
         // Theme & Colors
         {"lookfeel.theme", "Theme"},
@@ -262,6 +263,10 @@ void catalogueSettings(std::vector<Setting>& r) {
                      false));
     r.push_back(make("lookfeel.permanentScrubAreas", Type::Bool, di, "Permanent Scrub Areas",
                      "Clicking in the scrub area above a track always scrubs.", true));
+    r.push_back(make("editing.drawPitchLock", Type::Bool, di, "Draw Mode with Pitch Lock",
+                     "Draw Mode draws on the key a stroke began on; off, a stroke draws a melody "
+                     "freehand across the keys. Alt draws the other way (Live 12 manual 10.4.1).",
+                     false));
     r.push_back(choice("lookfeel.valueBoxMode", di, "Value box",
                        "A value box edits by dragging, or opens its text on click (R-09). Live's is drag.",
                        {"drag", "text"}, "drag"));
@@ -483,6 +488,21 @@ void catalogueSettings(std::vector<Setting>& r) {
         };
         r.push_back(std::move(marks));
     }
+    {
+        auto labels = make(kBrowserLabelsKey, Type::Record, "", "Browser labels",
+                           "Names and visibility of the Browser's sidebar labels.", Value::object());
+        labels.check = [](const Value &value, std::string &why) {
+            for (const auto &[key, label] : value.items()) {
+                if (!key.starts_with("label:") || !label.contains("name") || !label["name"].is_string() ||
+                    !label.contains("hidden") || !label["hidden"].is_boolean()) {
+                    why = "Each Browser label needs a name and a visibility setting.";
+                    return false;
+                }
+            }
+            return true;
+        };
+        r.push_back(std::move(labels));
+    }
     r.push_back(ranged(kBrowserSidebarWidthKey, Type::Int, "", "Browser sidebar width",
                        "The width of the Browser's left list, set by dragging the line beside it.",
                        kBrowserSidebarWidthDefault, kBrowserSidebarWidthMin, kBrowserSidebarWidthMax));
@@ -602,6 +622,8 @@ void catalogueSettings(std::vector<Setting>& r) {
                        "The port carries MPE. The route per plug-in is ADR-0134 d7's. Stored per port.", false));
     r.push_back(device("midi.port.clockSyncDelayMs", Type::Real, "Tempo & MIDI", "MIDI Clock Sync Delay",
                        "Milliseconds of clock offset, in and out (Bitwig). Stored per port.", 0.0));
+    r.back().min = -300.0;
+    r.back().max = 300.0;
     r.push_back(device("midi.port.syncType", Type::Choice, "Tempo & MIDI", "Sync Type",
                        "MIDI clock or MIDI timecode. Stored per port.", "clock", {"clock", "mtc"}));
     r.push_back(device("midi.port.mtcFrameRate", Type::Choice, "Tempo & MIDI", "MTC Frame Rate",

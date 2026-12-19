@@ -1015,7 +1015,7 @@ def main() -> int:
                 fail("1.31 must reserve its essential project marker for the staged schema")
             staged_routing.executescript("""
                 INSERT INTO tracks(id, kind) VALUES (1, 'audio'), (2, 'midi');
-                INSERT INTO track_inputs VALUES (1, 2, 'post_fx');
+                INSERT INTO track_inputs(track_id, source_track_id, tap) VALUES (1, 2, 'post_fx');
                 INSERT INTO track_outputs(track_id,mode) VALUES (1, 'sends_only');
                 INSERT INTO track_outputs(track_id,mode,output_ref) VALUES (2, 'ext_out', 'ext:mono:65');
                 UPDATE track_outputs SET output_ref='ext:stereo:4' WHERE track_id=2;
@@ -1036,8 +1036,8 @@ def main() -> int:
                     staged_routing.execute("PRAGMA foreign_key_check").fetchall()):
                 fail("the captured deletion must clear the source's listeners and own output mode")
             for sql in (
-                "INSERT INTO track_inputs VALUES (1, 1, 'pre_fx')",
-                "INSERT INTO track_inputs VALUES (1, 99, 'post_mixer')",
+                "INSERT INTO track_inputs(track_id, source_track_id, tap) VALUES (1, 1, 'pre_fx')",
+                "INSERT INTO track_inputs(track_id, source_track_id, tap) VALUES (1, 99, 'post_mixer')",
                 "UPDATE track_outputs SET mode='unknown' WHERE track_id=1",
                 "UPDATE track_outputs SET mode='no_output'",
                 "UPDATE track_outputs SET mode='ext_out'",
@@ -1052,6 +1052,25 @@ def main() -> int:
                 except sqlite3.IntegrityError:
                     continue
                 fail(f"reserved track routing accepted an invalid write: {sql}")
+            staged_routing.executescript("""
+                INSERT INTO tracks(id, kind) VALUES (2, 'midi');
+                INSERT INTO plugin_refs(id, format, uid) VALUES (7, 'clap', 'multi');
+                INSERT INTO device_chains(id, track_id) VALUES (8, 2);
+                INSERT INTO devices(id, chain_id, plugin_ref_id) VALUES (9, 8, 7);
+                INSERT INTO track_inputs(track_id, source_track_id, tap, source_device_id, output_index)
+                    VALUES (1, 2, 'plugin_output', 9, 37);
+            """)
+            for change in ("source_device_id=NULL", "output_index=NULL", "source_device_id=99",
+                           "output_index=-1", "output_index=4294967295", "tap='post_fx'"):
+                try:
+                    with staged_routing:
+                        staged_routing.execute("UPDATE track_inputs SET " + change)
+                except sqlite3.IntegrityError:
+                    continue
+                fail(f"reserved plug-in output accepted {change}")
+            staged_routing.execute("DELETE FROM devices WHERE id=9")
+            if staged_routing.execute("SELECT 1 FROM track_inputs").fetchone():
+                fail("removing a plug-in must clear its output routes")
         except (OSError, sqlite3.Error) as exc:
             fail(f"reserved track routing could not be validated: {exc}")
         finally:

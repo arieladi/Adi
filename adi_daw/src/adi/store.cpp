@@ -434,6 +434,7 @@ bool hasInvalidTimingMaps(SQLite::Database& db) {
     return false;
 }
 
+constexpr int clipWarpSettingsVersion = 1030; // SC-211, staged
 std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) {
     try {
         SQLite::Statement exists(db, "SELECT 1 FROM main.sqlite_master "
@@ -454,6 +455,11 @@ std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) 
             if (ns == "org.adidaw.session" && key == "clip_slots" &&
                 readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
+                continue;
+            if (ns == "org.adidaw.clip-warp" && key == "settings" &&
+                readerVersion >= clipWarpSettingsVersion && readerVersion >= minimum &&
+                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull() &&
+                db.tableExists("clip_warp_settings"))
                 continue;
             if (ns == "org.adidaw.track-routing" && key == "audio_io" &&
                 readerVersion >= kTrackRoutingSchemaUserVersion && readerVersion >= minimum &&
@@ -576,11 +582,19 @@ const std::vector<MigrationStep>& migrationSteps() {
         // 1.28 adds optional keys to the existing channel_map. No row rewrites.
         if constexpr (kUserVersion >= kMidiMpeSchemaUserVersion)
             released.push_back({kMidiMpeSchemaUserVersion % 1000, {}});
+        if constexpr (kUserVersion >= clipWarpSettingsVersion)
+            released.push_back({clipWarpSettingsVersion % 1000, {"clip_warp_settings"}});
         if constexpr (kUserVersion >= kTrackRoutingSchemaUserVersion)
             released.push_back({kTrackRoutingSchemaUserVersion % 1000,
                 {"track_inputs", "track_inputs_source", "track_outputs"}});
         if constexpr (kUserVersion >= kRecordQuantizeSchemaUserVersion)
             released.push_back({kRecordQuantizeSchemaUserVersion % 1000, {"track_record_quantize_triplets"}});
+        if constexpr (kUserVersion >= kClipProgramSchemaUserVersion)
+            released.push_back({kClipProgramSchemaUserVersion % 1000, {"midi_clip_programs"}});
+        if constexpr (kUserVersion >= 1034)
+            released.push_back({34, {"clip_ram"}});
+        if constexpr (kUserVersion >= kControllerLayoutSchemaUserVersion)
+            released.push_back({kControllerLayoutSchemaUserVersion % 1000, {"track_controller_layouts"}});
         return released;
     }();
     return steps;
@@ -665,6 +679,15 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                         db.exec(obj.sql);
                 }
             }
+            if (step.toMinor == clipWarpSettingsVersion % 1000) {
+                db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
+                        "VALUES('org.adidaw.clip-warp','settings','essential',1030) "
+                        "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
+                        "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
+            }
+            if (step.toMinor == 34)
+                db.exec("INSERT INTO clip_ram(clip_id) SELECT l.clip_id FROM clip_launch l "
+                        "JOIN audio_clips a ON a.clip_id=l.clip_id WHERE l.ram_mode=1");
             if (step.toMinor == kTrackRoutingSchemaUserVersion % 1000) {
                 // Match the staged schema's project marker on existing files.
                 SQLite::Statement marker(db,
@@ -709,6 +732,9 @@ const char* toString(StoreError e) {
         case StoreError::SchemaTooNew:  return "the project format is newer than this build";
         case StoreError::UnsupportedSchema: return "the project has an unsupported format version";
         case StoreError::SchemaCorrupt: return "schema present but unreadable";
+        case StoreError::Damaged:
+            return "the project file is damaged: some of it can no longer be read. Nothing was written to it. "
+                   "Open one of its backups, or a copy made before the damage.";
         case StoreError::SqlError:      return "sql error";
         case StoreError::MigrationBackupFailed:
             return "could not save a safety copy before upgrade. The project was left unchanged.";
@@ -1093,6 +1119,24 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
     } catch (const std::exception&) {
         err = StoreError::SchemaCorrupt;
         return nullptr;
+    }
+
+    // SC-165: a damaged file is noticed before anything is written to it, not in the middle of an
+    // edit. SQLite's quick check reads every page of every table and index (it leaves out only the
+    // indexes' agreement with their tables), so pages zeroed by a failing disk or a broken copy are
+    // found here. An open for writing is checked; ADI's own readers open read-only, many times, a
+    // file its owner has already checked.
+    if (!readOnly) {
+        try {
+            SQLite::Statement quick(*db, "PRAGMA quick_check(1)");
+            if (!quick.executeStep() || quick.getColumn(0).getString() != "ok") {
+                err = StoreError::Damaged;
+                return nullptr;
+            }
+        } catch (const SQLite::Exception&) {
+            err = StoreError::Damaged;
+            return nullptr;
+        }
     }
 
     // SPEC §11. A newer MAJOR opens read-only and never read-write: this build

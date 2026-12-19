@@ -618,12 +618,12 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         {&tap, "Tap Tempo", "Click once every beat: the tempo follows your clicking."},
         {&tempo, "Tempo", "The tempo at the play location, from 20 to 999 BPM. Drag anywhere to adjust whole BPM. "
                           "Scroll or use Up and Down to adjust whole BPM or hundredths. Click to type."},
-        {&nudgeDown, "Nudge Down", "Unavailable until playback supports temporary tempo changes.", false},
-        {&nudgeUp, "Nudge Up", "Unavailable until playback supports temporary tempo changes.", false},
+        {&nudgeDown, "Phase Nudge Down", "Unavailable until playback supports temporary tempo changes.", false},
+        {&nudgeUp, "Phase Nudge Up", "Unavailable until playback supports temporary tempo changes.", false},
         {&signature, "Time Signature", "Drag, scroll or use Up and Down to adjust the numerator or denominator "
                                        "at the play location. Click to type a signature such as 3/4."},
         {&metronome, "Metronome", "O toggles the metronome. Its menu sets the click, Count-In, Metronome level and Cue Volume."},
-        {&quantize, "Launch Quantization", "Unavailable until Session View can launch clips.", false},
+        {&quantize, "Quantization Menu", "Unavailable until Session View can launch clips.", false},
         {&undo, "Undo", "Nothing to Undo"},
         {&redo, "Redo", "Nothing to Redo"},
         {&follow, "Follow", "The arrangement follows the playhead while it plays. An edit, a "
@@ -631,30 +631,30 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
                             "(Option+Shift+F on the Mac)."},
         {&position, "Arrangement Position", "Drag, scroll or use Up and Down on a number to move the insert marker "
                                             "by bars, beats or sixteenths. Click to type a position such as 5.2.3."},
-        {&play, "Play", "Starts playback from the insert marker, or stops it. Space."},
-        {&stop, "Stop", "Stops playback. Press while stopped to return to the start."},
-        {&record, "Arrangement Record", "Records into the arrangement. F9."},
+        {&play, "Play Button", "Starts playback from the insert marker, or stops it. Space."},
+        {&stop, "Stop Button", "Stops playback. Press while stopped to return to the start."},
+        {&record, "Arrangement Record Button", "Records into the arrangement. F9."},
         {&overdub, "MIDI Arrangement Overdub", "Adds notes to MIDI clips during Arrangement Record."},
         {&automationArm, "Automation Arm", "While on, moving a control during Arrangement Record writes automation."},
         {&reEnable, "Re-Enable Automation", "Lit while a control you moved overrides its automation. "
                                             "Click to follow every envelope again."},
         {&capture, "Capture MIDI", "Turns recently played MIDI into clips."},
-        {&sessionRecord, "Session Record", "Unavailable until Session View can record clips.", false},
-        {&loopStart, "Loop Start", "Drag, scroll or use Up and Down on a number to move the loop without changing "
+        {&sessionRecord, "Session Record Button", "Unavailable until Session View can record clips.", false},
+        {&loopStart, "Loop Start/Punch-In Point", "Drag, scroll or use Up and Down on a number to move the loop without changing "
                                    "its length. Click to type a start such as 5.1.1."},
         {&punchIn, "Punch-In", "Records from the loop brace's start."},
-        {&loop, "Loop Switch", "Loops the arrangement between the loop brace's ends. Ctrl/Cmd+L loops the selection."},
+        {&loop, "Arrangement Loop", "Loops the arrangement between the loop brace's ends. Ctrl/Cmd+L loops the selection."},
         {&punchOut, "Punch-Out", "Ends the recording at the loop brace's end."},
-        {&loopLength, "Loop Length", "Drag, scroll or use Up and Down on a number to move the loop's end. "
+        {&loopLength, "Loop/Punch-Region Length", "Drag, scroll or use Up and Down on a number to move the loop's end. "
                                      "Click to type a length such as 8.0.0."},
         {&draw, "Draw Mode", "Draws notes and automation with the mouse. B."},
         {&keyboard, "Computer MIDI Keyboard", "Plays MIDI notes from the computer keyboard (M). Z and X change the octave. C and V change velocity."},
         {&key, "Key Map Mode", "Unavailable until controls can be mapped to computer keys.", false},
         {&midi, "MIDI Map Mode", "Unavailable until the app can act on MIDI controller mappings.", false},
-        {&cpu, "CPU Load Meter", "How much of the audio thread's time is used."},
+        {&cpu, "CPU Meter", "How much of the audio thread's time is used."},
         {&indicators, "MIDI In", "Lights when MIDI arrives from a port."},
         {&midiOutIndicator, "MIDI Out", "Lights when MIDI is sent to a port."},
-        {&arrangementPage, "Arrangement", "Return to the Arrangement workspace (F4)."},
+        {&arrangementPage, "Arrangement View Selector", "Return to the Arrangement workspace (F4)."},
         {&mix, "Mix View", "Open the channel chains and analysers (F4)."}};
     for (const auto &info : infos) {
         info.item->setTitle(info.title);
@@ -844,8 +844,10 @@ void TransportBar::resized() {
     const int segment = look::workspaceSegmentWidth;
     std::array right{
         Slot{arrangementPage, segment, 0, Overflow::Workspace}, Slot{mix, segment, look::gap, Overflow::Workspace},
-        Slot{draw, 17, 2, Overflow::EditTools}, Slot{keyboard, 17, 2, Overflow::EditTools}, Slot{key, 26, 12, Overflow::Mapping},
-        Slot{midi, 28, 2, Overflow::Mapping}, Slot{cpu, 58, 2, Overflow::CpuMeter}, Slot{indicators, 13, 1, Overflow::MidiActivity},
+        Slot{draw, 17, 2, Overflow::EditTools}, Slot{keyboard, 17, 2, Overflow::EditTools}, Slot{key, 26, 1, Overflow::Mapping},
+        // Live's first activity light sits between Key and MIDI, leaving room after CPU for overload.
+        Slot{indicators, 10, 1, Overflow::MidiActivity}, Slot{midi, 28, 2, Overflow::Mapping},
+        Slot{cpu, 58, 30, Overflow::CpuMeter},
         Slot{midiOutIndicator, 18, 0, Overflow::MidiActivity},
     };
     const auto widthOf = [](std::span<const Slot> group) {
@@ -1065,6 +1067,14 @@ juce::String lateBlockText(AdiRootComponent &root, const engine::LateBlock &bloc
 } // namespace
 void TransportBar::setCpuLoad(std::optional<CpuLoad> load, bool audioEngineOn) {
     audioEngineOn_ = audioEngineOn;
+    const auto now = root_.input.ms();
+    const bool wasLit = diskUntil_ != 0;
+    if (audioEngineOn && load && load->diskUnderrun)
+        diskUntil_ = now + 150; // Same flash interval as the MIDI activity indicators.
+    else if (!audioEngineOn || !load || load->deviceReset || now >= diskUntil_ || diskUntil_ - now > 150)
+        diskUntil_ = 0;
+    if (wasLit != (diskUntil_ != 0))
+        repaint();
     // Resolve track and device names on a new miss or the first sample with history.
     const bool newLate = load && load->late && (load->missedDeadline || !cpuLoad_ || !cpuLoad_->late);
     cpuLoad_ = load;
@@ -1072,7 +1082,7 @@ void TransportBar::setCpuLoad(std::optional<CpuLoad> load, bool audioEngineOn) {
     if (load && !load->deviceReset && !newLate)
         return;
     const auto description = load && load->late ? lateBlockText(root_, *load->late)
-        : juce::String("CPU Load Meter. How much of the audio thread's time is used.");
+        : juce::String("CPU Meter. How much of the audio thread's time is used.");
     if (cpu.getTooltip() != description) {
         cpu.setTooltip(description);
         root_.refreshInfoFor(cpu);
@@ -1113,6 +1123,16 @@ juce::PopupMenu TransportBar::cpuMenu() {
 }
 void TransportBar::paint(juce::Graphics &g) {
     g.fillAll(look::frame);
+    if (cpu.isVisible()) {
+        const juce::Rectangle<int> light(cpu.getRight() + 1, cpu.getY(), 28, cpu.getHeight());
+        g.setColour(diskUntil_ != 0 ? juce::Colour(0xffff7e43) : look::field);
+        g.fillRect(light);
+        if (diskUntil_ != 0) {
+            g.setColour(look::ink);
+            g.setFont(look::font(look::fontBody));
+            g.drawText("Disk", light, juce::Justification::centred);
+        }
+    }
     const auto group = arrangementPage.getBounds().getUnion(mix.getBounds()).toFloat();
     if (!group.isEmpty()) {
         g.setColour(look::field);

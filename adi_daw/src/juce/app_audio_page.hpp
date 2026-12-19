@@ -26,7 +26,8 @@ std::vector<ExternalAudioInput> externalAudioInputsFor(const settings::ChannelCo
 std::vector<ExternalAudioInput> readExternalAudioInputs(juce::AudioDeviceManager &, const settings::AppSettings &);
 // Enabled physical stereo output pairs, with any names assigned in Output Config.
 std::vector<std::pair<int, std::string>> readExternalAudioOutputs(juce::AudioDeviceManager &,
-                                                                 const settings::AppSettings &, const engine::OutputChannelMap &);
+                                                                 const settings::AppSettings &, const engine::OutputChannelMap &,
+                                                                 std::vector<std::pair<int, std::string>> &monos);
 bool disablesTrackOutput(std::string_view ref, std::span<const std::pair<int, std::string>> active,
                          const settings::ChannelConfig &edited);
 // Keeps one side of a device's record as a dialog edited it, the other side as it was; saved at
@@ -37,6 +38,15 @@ bool keepChannelConfig(settings::AppSettings &, const std::string &device, bool 
 // for the inputs, the output device's for the outputs, Live's default where none is kept. The
 // device manager's error, empty when it opened or nothing changed.
 juce::String useChannelConfig(juce::AudioDeviceManager &, const settings::AppSettings &);
+// SC-08: remember only a device that we closed on focus loss. A device turned
+// off by the user or lost to a driver error must not be opened by a focus change.
+struct BackgroundAudio {
+    bool released = false;
+    juce::String update(juce::AudioDeviceManager &, const settings::AppSettings &, bool foreground, bool playing);
+};
+// SC-393: an empty request permits another driver if the system default fails.
+std::string audioStartupDriver(const settings::AppSettings &);
+bool selectAudioDriver(juce::AudioDeviceManager &, const std::string &choice);
 // The settings' requested startup devices and buffer. An unset rate follows the output's own rate.
 juce::AudioDeviceManager::AudioDeviceSetup audioStartupSetup(const settings::AppSettings &);
 enum class AudioInputPermission { granted, notDetermined, denied };

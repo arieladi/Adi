@@ -165,7 +165,7 @@ class LiveMidiProcessor final : public engine::BlockProcessor {
         currentCpuLoad_.store(load, std::memory_order_release);
         if (lateBlocks_.record(io, static_cast<std::uint64_t>(elapsedMs * 1.e6),
                                static_cast<std::uint64_t>(io.frames * 1.e9 / rate_), work))
-            cpuEvents_.fetch_or(kMissedDeadline, std::memory_order_release);
+            cpuEvents_.fetch_or(kMissedDeadline | (work.disk ? kDiskUnderrun : 0u), std::memory_order_release);
     }
     void processDropout(std::int64_t streamStart, std::int32_t frames) noexcept override {
         if (document_)
@@ -191,6 +191,8 @@ class LiveMidiProcessor final : public engine::BlockProcessor {
             return {};
         TransportBar::CpuLoad load{current, averageCpuLoad_.load(std::memory_order_relaxed),
                                    missed, (events & kDeviceReset) != 0};
+        // A later miss can replace the disk event at the head of the history between ticks.
+        load.diskUnderrun = (events & kDiskUnderrun) != 0;
         if (history.size) load.late = history.blocks[0];
         return load;
     }
@@ -213,7 +215,7 @@ class LiveMidiProcessor final : public engine::BlockProcessor {
     static_assert(std::atomic<float>::is_always_lock_free && std::atomic<unsigned>::is_always_lock_free);
     std::atomic<float> currentCpuLoad_{-1.f}, averageCpuLoad_{-1.f};
     // Latch short overruns for the timer; a device restart discards the previous stream's events.
-    static constexpr unsigned kMissedDeadline = 1, kDeviceReset = 2;
+    static constexpr unsigned kMissedDeadline = 1, kDeviceReset = 2, kDiskUnderrun = 4;
     std::atomic<unsigned> cpuEvents_{0};
 };
 // A name typed into a save chooser, as an `.adi` file. Appended, never swapped in: JUCE's
@@ -641,10 +643,15 @@ class AdiApplication final : public juce::JUCEApplication,
         bool hashing = false;
         std::stop_token stop;
     };
+    struct TagChange {
+        std::string volume, relative, tag;
+        bool assigned;
+    };
     struct LibraryOwner {
         std::mutex mutex;
         std::condition_variable wake;
         std::optional<LibraryRequest> pending;
+        std::vector<TagChange> tags; // authored edits survive cancellation of a scan
         std::stop_source cancel;
         bool stop = false, scanning = false;
     };
@@ -771,6 +778,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                        path});
                 }
         if (file.empty() || smokeOutput_ != juce::File{} || (folders.empty() && !libraryOwner_)) {
+            pendingPlaces_.clear();
             libraryReady_ = true;
             if (root_) {
                 root_->browser.setLibrarySnapshot(library_, true);
@@ -783,8 +791,9 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!libraryOwner_)
             startLibraryWorker(file);
         libraryReady_ = false;
+        pendingPlaces_ = folders;
         if (root_) {
-            root_->browser.setLibrarySnapshot(library_, false);
+            root_->browser.setLibrarySnapshot(library_, false, pendingPlaces_);
             if (rescan) root_->say(kLibraryRescanStatus);
         }
         {
@@ -803,17 +812,31 @@ class AdiApplication final : public juce::JUCEApplication,
             bool hashing = false;
             for (;;) {
                 LibraryRequest request;
+                std::vector<TagChange> tags;
                 {
                     std::unique_lock lock(owner->mutex);
                     owner->wake.wait(lock, [&owner] { return owner->stop || owner->pending.has_value(); });
-                    if (owner->stop)
+                    if (owner->stop && owner->tags.empty())
+                        return;
+                    tags.swap(owner->tags);
+                    if (!owner->pending)
                         return;
                     request = std::move(*owner->pending);
                     owner->pending.reset();
                     owner->scanning = true;
                 }
                 LibraryListing listing;
+                std::string tagError;
                 try {
+                    for (const auto &change : tags) {
+                        if (!index) {
+                            tagError = "The library index is unavailable.";
+                            break;
+                        }
+                        std::string error;
+                        if (!index->editTag(change.volume, change.relative, change.tag, change.assigned, error))
+                            tagError = std::move(error);
+                    }
                     if (index && hashing != request.hashing) {
                         if (request.hashing)
                             index->start();
@@ -837,6 +860,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 } catch (const std::exception &e) {
                     listing.error = std::string("The library could not be indexed: ") + e.what();
                 }
+                if (!tagError.empty())
+                    listing.error = std::move(tagError);
                 std::shared_ptr<const BrowserLibrarySnapshot> snapshot;
                 std::string searchError;
                 if (!request.stop.stop_requested()) {
@@ -856,6 +881,7 @@ class AdiApplication final : public juce::JUCEApplication,
                         if (stop.stop_requested() || juce::JUCEApplicationBase::getInstance() != this)
                             return;
                         if (found) library_ = found;
+                        pendingPlaces_.clear();
                         libraryReady_ = true;
                         if (root_) {
                             root_->browser.setLibrarySnapshot(library_, true);
@@ -2004,6 +2030,11 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void quitAfterFailedOpen() {
         if (!document_) {
+            // SC-173: a launch that has no song yet keeps running and offers its choices again.
+            if (!startupChoices_.empty()) {
+                offerStartupChoices(startupChoices_);
+                return;
+            }
             setApplicationReturnValue(1);
             stopTimer();
             quit();
@@ -2020,12 +2051,88 @@ class AdiApplication final : public juce::JUCEApplication,
             openProject(juce::File(juce::String(media::pathUtf8(startup.source))), false);
             return;
         }
-        if (!installNew(nextUntitledProject(*settings_), startup.source)) {
-            setApplicationReturnValue(1);
-            quit();
+        // Open the default Untitled song directly when there is no requested or recovered project.
+        std::string failure;
+        if (!installNew(nextUntitledProject(*settings_), startup.source, &failure)) {
+            if (testLaunch()) {
+                report(failure);
+                setApplicationReturnValue(1);
+                quit();
+                return;
+            }
+            // SC-173: a full disk or a projects folder that cannot be written does not end the launch
+            // behind an alert that may never show. ADI stays, says what is wrong, and lets the user
+            // open a project or choose another folder.
+            offerStartupChoices(failure);
             return;
         }
+        startupChoices_.clear();
         startAfterFirstOpen();
+    }
+    // SC-173: the launch has no song: none could be made in the projects folder. The message says why;
+    // the user opens a project they have, chooses another projects folder for the new song, or quits.
+    void offerStartupChoices(const std::string &message) {
+        if (document_ || startupPrompt_ != nullptr || chooser_)
+            return;
+        startupChoices_ = message;
+        auto *prompt = new juce::AlertWindow("ADI", juce::String(message), juce::MessageBoxIconType::WarningIcon);
+        startupPrompt_ = prompt;
+        prompt->addButton("Open Project...", 1, juce::KeyPress(juce::KeyPress::returnKey));
+        prompt->addButton("Choose Folder...", 2);
+        prompt->addButton("Quit", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+        prompt->enterModalState(true, juce::ModalCallbackFunction::create([this](int answer) {
+            juce::MessageManager::callAsync([this, answer] {
+                if (juce::JUCEApplicationBase::getInstance() != this || document_)
+                    return;
+                if (answer == 1)
+                    chooseStartupProject(false);
+                else if (answer == 2)
+                    chooseStartupProject(true);
+                else {
+                    startupChoices_.clear();
+                    // The user chose to quit: no song was being opened, so the next launch must not
+                    // read the launch marker installNew() left as an interrupted open (SC-173 review).
+                    projectPlugins_.guard->started(true);
+                    setApplicationReturnValue(1);
+                    stopTimer();
+                    quit();
+                }
+            });
+        }), true);
+    }
+    void chooseStartupProject(bool folder) {
+        const auto start = projectsFolder(*settings_);
+        chooser_ = folder ? std::make_unique<juce::FileChooser>("Choose a Folder for New Projects", start)
+                          : std::make_unique<juce::FileChooser>("Open ADI Project", start, "*.adi");
+        const int flags = juce::FileBrowserComponent::openMode |
+                          (folder ? juce::FileBrowserComponent::canSelectDirectories
+                                  : juce::FileBrowserComponent::canSelectFiles);
+        chooser_->launchAsync(flags, [this, folder](const juce::FileChooser &picker) {
+            const auto chosen = picker.getResult();
+            juce::MessageManager::callAsync([this, folder, chosen] {
+                if (juce::JUCEApplicationBase::getInstance() != this)
+                    return;
+                chooser_.reset();
+                if (document_)
+                    return;
+                if (chosen == juce::File{}) {
+                    offerStartupChoices(startupChoices_);
+                    return;
+                }
+                if (!folder) {
+                    openProject(chosen, false);
+                    return;
+                }
+                std::string why;
+                if (!settings_->set("files.projectsFolder", chosen.getFullPathName().toStdString(),
+                                    {settings::Actor::User, {}, juce::Time::currentTimeMillis() * 1000}, why) ||
+                    !settings_->save(why)) {
+                    offerStartupChoices("ADI could not keep the folder you chose. " + why);
+                    return;
+                }
+                openStartupProject({});
+            });
+        });
     }
     void pollInterruptedRecordings() {
         using namespace std::chrono_literals;
@@ -2127,7 +2234,16 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto failed = projectOpen_ ? projectOpen_->path : std::filesystem::path{};
         startupTake_.reset();
         clearProjectOpen();
+        // SC-165: a launch whose song cannot be opened (a damaged file named on the command line) stays
+        // and says why, with the launch's choices, instead of quitting behind an alert that may not show.
+        if (!document_ && !testLaunch())
+            startupChoices_ = "ADI could not open “" + media::pathUtf8(failed.filename()) + "”. " + error +
+                              "\n\nOpen a project you already have, or choose another folder for new projects.";
         if (!chooseProjectBackup(failed, error)) {
+            if (!document_ && !testLaunch()) {
+                offerStartupChoices(startupChoices_);
+                return;
+            }
             if (!document_ && !failed.empty())
                 error = "ADI could not open “" + media::pathUtf8(failed.filename()) + "”. " + error;
             report(error);
@@ -2138,6 +2254,10 @@ class AdiApplication final : public juce::JUCEApplication,
         clearProjectOpen();
         if (root_)
             root_->say("Project open cancelled.");
+        if (!document_ && !startupChoices_.empty()) {
+            offerStartupChoices(startupChoices_);
+            return;
+        }
         if (!document_) {
             stopTimer();
             quit();
@@ -2294,6 +2414,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (restoreJob_.valid()) restoreJob_.wait();
         if (backupPrompt_ != nullptr) delete backupPrompt_.getComponent();
         if (recordingRecoveryPrompt_ != nullptr) delete recordingRecoveryPrompt_.getComponent();
+        if (startupPrompt_ != nullptr) delete startupPrompt_.getComponent();
         // The normal Quit path waits in the message loop. Keep ownership here
         // if the platform shuts the application down directly.
         if (export_.joinable())
@@ -2428,7 +2549,27 @@ class AdiApplication final : public juce::JUCEApplication,
         juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "ADI",
                                                juce::String(text));
     }
+    void pollBackgroundAudio() {
+        if (!bridge_ || !settings_ ||
+            (!backgroundAudio_.released && !settings_->stored().contains("audio.releaseDeviceInBackground")))
+            return;
+        const bool foreground = juce::Process::isForegroundProcess();
+        if (foreground && !backgroundAudio_.released)
+            return;
+        const auto preview = samplePreview_.status().phase;
+        using Phase = engine::SamplePreview::Phase;
+        const bool playing = preview == Phase::Loading || preview == Phase::Playing ||
+                             (document_ && (document_->mailbox().desiredPlaying() || document_->mailbox().playing() ||
+                                            document_->recording() || document_->landingTake()));
+        const bool wasReleased = backgroundAudio_.released;
+        const auto error = backgroundAudio_.update(manager_, *settings_, foreground, playing);
+        if (backgroundAudio_.released && !wasReleased)
+            bridge_->acknowledgeDeviceSetup(); // an intentional stop, no device-loss warning
+        if (error.isNotEmpty() && root_)
+            root_->status.setAudioDeviceProblem("Could not reopen the audio device: " + error);
+    }
     void detachAudio() {
+        backgroundAudio_ = {};
         if (bridge_)
             manager_.removeAudioCallback(bridge_.get());
         manager_.closeAudioDevice();
@@ -2474,10 +2615,16 @@ class AdiApplication final : public juce::JUCEApplication,
             untitledFolder_.clear();
         }
     }
-    bool installNew(const juce::File &file, const std::filesystem::path &templatePath) {
+    // `failure`, when given, receives the plain words of a failure instead of an alert (SC-173).
+    bool installNew(const juce::File &file, const std::filesystem::path &templatePath = {},
+                    std::string *failure = nullptr) {
         if (!document_) projectPlugins_.guard->step("song", file.getFileName().toStdString());
         if (file == juce::File{}) {
-            report("Cannot create an Untitled project folder in " + projectsFolder(*settings_).getFullPathName().toStdString());
+            const auto words = untitledFolderProblem(projectsFolder(*settings_));
+            if (failure)
+                *failure = words;
+            else
+                report(words);
             return false;
         }
         std::string error;
@@ -2498,6 +2645,13 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!next) {
             if (diagnosticLog_)
                 diagnosticLog_->write("Project creation failed", file.getFileName().toStdString());
+            if (failure) {
+                *failure = untitledFolderProblem(file.getParentDirectory().getParentDirectory(), error);
+                std::error_code ignored;
+                if (std::filesystem::is_empty(projectPath.parent_path(), ignored))
+                    std::filesystem::remove(projectPath.parent_path(), ignored);
+                return false;
+            }
             if (!document_) error = "ADI could not create “" + file.getFileName().toStdString() + "”. " + error;
             report(error);
             return false;
@@ -2640,8 +2794,19 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->browser.setCurrentProjectSnapshot(projectLibrary_.update(document_->store()));
         root->browser.restoreLabel(*settings_);
-        root->browser.setLibrarySnapshot(library_, libraryReady_);
+        root->browser.setLibrarySnapshot(library_, libraryReady_, pendingPlaces_);
         root->browser.requestLibraryRescan = [this] { startLibrary(true); };
+        root->browser.editFileTag = [this](const LibraryFile &tagTarget, std::string tag, bool assigned) {
+            if (!libraryOwner_ || tagTarget.indexedPath.empty()) {
+                root_->say("Choose a file in an indexed folder.");
+                return;
+            }
+            {
+                std::lock_guard lock(libraryOwner_->mutex);
+                libraryOwner_->tags.push_back({tagTarget.volumeId, tagTarget.indexedPath, std::move(tag), assigned});
+            }
+            startLibrary(true);
+        };
         root->browser.requestAddFolder = [this] { chooseBrowserFolder(); };
         root->browser.addFolders = [this](std::span<const std::filesystem::path> folders) {
             editBrowserFolders(folders, ContentFolderEdit::Add);
@@ -2817,7 +2982,8 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->devices.duplicate = [this](std::int64_t id, std::int64_t track, std::optional<std::int64_t> before) {
             adi::DeviceCopy copy;
-            const bool ok = document_->copyDevice(id, copy) && document_->pasteDevice(copy, track, before);
+            const bool ok = document_->copyDevice(id, copy) &&
+                document_->pasteDevices(std::span(&copy, 1), track, before, ProjectDocument::DevicePaste::Duplicate);
             if (root_)
                 root_->say(ok ? std::string{} : document_->error());
             return ok;
@@ -2825,7 +2991,8 @@ class AdiApplication final : public juce::JUCEApplication,
         root->devices.duplicateSelection = [this](std::span<const DevicePanelData> selection, std::int64_t track,
                                                   std::optional<std::int64_t> before) {
             std::vector<adi::DeviceCopy> copy;
-            const bool ok = document_->copyDevices(selection, copy) && document_->pasteDevices(copy, track, before);
+            const bool ok = document_->copyDevices(selection, copy) &&
+                document_->pasteDevices(copy, track, before, ProjectDocument::DevicePaste::Duplicate);
             if (root_) root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
@@ -2902,6 +3069,11 @@ class AdiApplication final : public juce::JUCEApplication,
             });
         };
         root->retainedDeviceId = [this] { return document_->retainedDeviceId(); };
+        root->devices.compareDevice = [this](const DevicePanelData &target, DeviceCompare action) {
+            const bool ok = document_->compareDevice(target, action);
+            if (root_) root_->say(ok ? std::string{} : document_->error());
+            return ok;
+        };
         root->devices.savePreset = [this](const DevicePanelData &target) { promptDevicePreset(target); };
         root->devices.saveDefaultPreset = [this](const DevicePanelData &target) { saveDefaultPreset(target); };
         root->devices.hotSwap = [this](const DevicePanelData &target, std::optional<std::int32_t> slot) {
@@ -3051,9 +3223,21 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         // The same granted channel map the bridge passes to the engine's Cue bus.
         root->physicalOutputChannels = [this] {
-            return bridge_ ? bridge_->physicalOutputChannels() : std::nullopt;
+            return bridge_ ? bridge_->configuredOutputs() : std::nullopt;
         };
         root->externalAudioOutputs = [this] { return std::span<const std::pair<int, std::string>>(audioOutputs_); };
+        root->monoAudioOutputs = [this] { return std::span<const std::pair<int, std::string>>(monoAudioOutputs_); };
+        root->instrumentOutputs = [this](std::int64_t track) {
+            std::vector<std::pair<rows::TrackAudioInput, std::string>> result;
+            for (auto* node : document_->session().chainFor(track)) {
+                for (auto& port : node->instance().additionalOutputs()) {
+                    rows::TrackAudioInput input{track, engine::Tap::PluginOutput,
+                                                node->processingDeviceId(), port.index};
+                    result.emplace_back(input, std::move(port.name));
+                }
+            }
+            return result;
+        };
         root->validateAudioRouting = [this](const rows::Model &model, std::string &error) {
             return document_->session().validateRouting(model, error);
         };
@@ -3631,7 +3815,7 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void attachAudio() {
         const auto setup = audioStartupSetup(*settings_);
-        const auto requested = settings_->get("audio.driverType").get<std::string>();
+        const auto requested = audioStartupDriver(*settings_);
         std::function<void(const std::string &)> openingDevice;
         if (projectPlugins_.guard->starting() && startupScanJob_ == 0) {
             auto devices = requested.empty() ? std::string("system driver") : requested;
@@ -3651,16 +3835,13 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->status.setAudioDeviceProblem(juce::String::fromUTF8(message.c_str()));
             root_->say(std::move(message));
         };
-        bool matched = requested.empty();
-        if (!requested.empty())
-            for (auto *type : manager_.getAvailableDeviceTypes()) {
-                const auto name = type->getTypeName();
-                if (settings::driverSettingNames(requested, name.toStdString())) { // SC-379: the mode too
-                    matched = true;
-                    manager_.setCurrentAudioDeviceType(name, true);
-                    break;
-                }
-            }
+        const bool matched = requested.empty() || selectAudioDriver(manager_, requested);
+#if JUCE_LINUX
+        // Prefer PipeWire/JACK on a fresh installation, with ALSA still available
+        // when the server is absent or its outputs will not open.
+        if (requested.empty())
+            (void)selectAudioDriver(manager_, settings_->get("audio.linuxBackend").get<std::string>());
+#endif
         // SC-375: a driver or device that will not open is said, and the rest goes on: the callback below
         // is attached whatever opened, so a device chosen afterwards in Settings plays at once. Returning
         // here left it unattached, and a device chosen later opened, showed its latency and stayed
@@ -4166,7 +4347,7 @@ class AdiApplication final : public juce::JUCEApplication,
             for (auto &copied : deviceClipboard_)
                 if (copied.sourceFile == projectSave_->sourceIdentity)
                     copied.sourceFile = after;
-            commands_->clipClipboard().rebase(projectSave_->sourceIdentity, after);
+            commands_->clipClipboard().rebase(projectSave_->sourceIdentity, after, document_->store());
             untitledIdentity_.reset();
             untitledFolder_.clear();
             root_->needsFirstSave = false;
@@ -5257,14 +5438,20 @@ class AdiApplication final : public juce::JUCEApplication,
         document_->setExternalAudioInputs(readExternalAudioInputs(manager_, *settings_));
         const auto outputs = bridge_ ? bridge_->physicalOutputChannels() : std::nullopt;
         if (outputs)
-            audioOutputs_ = readExternalAudioOutputs(manager_, *settings_, *outputs);
-        else
+            audioOutputs_ = readExternalAudioOutputs(manager_, *settings_, *outputs, monoAudioOutputs_);
+        else {
             audioOutputs_.clear();
+            monoAudioOutputs_.clear();
+        }
         if (bridge_) {
             std::uint64_t pairs = 0;
             for (const auto &pair : audioOutputs_)
                 pairs |= std::uint64_t{1} << pair.first;
             bridge_->setTrackStereoPairs(pairs);
+            std::uint64_t singles = 0;
+            for (const auto &mono : monoAudioOutputs_)
+                singles |= std::uint64_t{1} << mono.first;
+            bridge_->setMonoOutputs(singles);
         }
         if (root_) {
             root_->mixer.repaint();
@@ -5479,6 +5666,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (std::exchange(quitAfterHistoryReload_, false))
             systemRequestedQuit();
         pollColorCabEdit();
+        pollBackgroundAudio();
         if (!document_) {
             pollBackgroundRender();
             pollCollectAndExport();
@@ -5617,7 +5805,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::optional<StartupScanNotice> startupScanNotice_;
     std::string pluginSourcesKey_;
     bool discoverWakePending_ = false;
-    std::vector<std::pair<int, std::string>> audioOutputs_;
+    std::vector<std::pair<int, std::string>> audioOutputs_, monoAudioOutputs_;
     // The MIDI port host (SRF-05) and until when the MIDI Indicators stay lit.
     // The ports' one consumer (N60), declared before the port host that publishes to it and the
     // processor and the bridge that pump it, so it outlives all three.
@@ -5673,6 +5861,9 @@ class AdiApplication final : public juce::JUCEApplication,
     std::future<RestoreJobResult> restoreJob_;
     std::stop_source backupStop_;
     juce::Component::SafePointer<juce::AlertWindow> backupPrompt_;
+    // SC-173: the launch's choices while it has no song, and the words they were offered with.
+    juce::Component::SafePointer<juce::AlertWindow> startupPrompt_;
+    std::string startupChoices_;
     std::vector<BackupRequest> pendingProjectBackups_;
     backup::Schedule backupSchedule_;
     AppliedSource backupScheduleSource_;
@@ -5693,6 +5884,7 @@ class AdiApplication final : public juce::JUCEApplication,
     engine::SamplePreview samplePreview_;
     std::string previewError_;
     juce::AudioDeviceManager manager_;
+    BackgroundAudio backgroundAudio_;
     // The document with the keyboard in front of it, which the bridge drives (N60).
     std::unique_ptr<LiveMidiProcessor> live_;
     std::unique_ptr<device::DeviceBridge> bridge_;
@@ -5709,6 +5901,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::shared_ptr<const BrowserLibrarySnapshot> library_;
     ProjectLibrary projectLibrary_;
     bool libraryReady_ = false;
+    std::vector<LibraryFolder> pendingPlaces_;
     // Collect and Export's worker. Completion becomes visible at thread exit.
     std::thread export_;
     std::future<StoreFileResult> exportResult_;

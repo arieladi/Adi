@@ -18,7 +18,11 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "audio.driverType",
         "audio.inputDevice",
         "audio.keepMonitoringLatency",
+#if defined(__linux__) && !defined(__ANDROID__)
+        "audio.linuxBackend",
+#endif
         "audio.outputDevice",
+        "audio.releaseDeviceInBackground",
         "audio.sampleRate",
         "audio.testTone",
         "audio.testToneFrequencyHz",
@@ -29,6 +33,7 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "editing.arrowKeysMoveClips",
         "editing.automationFollowsClips",
         "editing.deleteOverlaps",
+        "editing.drawPitchLock",
         "editing.emptyArrangementTrack",
         "editing.importOptions",
         "editing.linkLoopToSelection",

@@ -319,6 +319,27 @@ void testRulings() {
 
 // --- the M0 records: R-e's registry rows (docs/PLAN.md M0 and 6.2) -------------------------
 
+void testMidiClockSyncDelay() {
+    adi::test::TempDirectory temp("settings", "clock-delay");
+    const auto file = temp.path() / "settings.json";
+    std::string why;
+    const auto* delay = find("midi.port.clockSyncDelayMs");
+    check(delay && validate(*delay, -300, why) && validate(*delay, 300, why) &&
+              !validate(*delay, -300.01, why) && !validate(*delay, 300.01, why),
+          "SC-670: the MIDI Clock Sync Delay range includes both endpoints");
+    const Value entered = {{"in:1", {{"clockSyncDelayMs", -1000}, {"track", true}}},
+                           {"out:1", {{"clockSyncDelayMs", 1000}}}, {"out:2", {{"clockSyncDelayMs", 2.75}}}};
+    auto expected = entered;
+    expected["in:1"]["clockSyncDelayMs"] = -300;
+    expected["out:1"]["clockSyncDelayMs"] = 300;
+    writeText(file, Value({{"values", {{"midi.ports", entered}}}}).dump());
+    AppSettings ports(appdata::App::Daw, file);
+    check(ports.get("midi.ports") == expected, "SC-670: old offsets clamp without losing other ports or switches");
+    check(ports.set("midi.ports", entered, kUser, why) && ports.get("midi.ports") == expected &&
+              ports.save(why) && Value::parse(readText(file))["values"]["midi.ports"] == expected,
+          "SC-670: entering -1000 or 1000 stores -300 or 300 ms and preserves fractional delays");
+}
+
 void testM0Records() {
     section("the M0 records: R-e's registry rows (PLAN 6.2; ADR-0203 d4, d9; ADR-0214; ADR-0232)");
     std::string why;
@@ -1254,6 +1275,28 @@ void testDeviceGrant() {
           "an offered grant becomes the setting (the Audio page's own change): " + why);
 }
 
+void linuxAudioBackend() {
+    section("SC-393: the Linux audio backend follows the chosen driver across a restart");
+    using adi::settings::driverSettingFor;
+    using adi::settings::driverSettingNames;
+    check(driverSettingFor("JACK") == "PipeWire/JACK" && driverSettingNames("PipeWire/JACK", "JACK") &&
+              !driverSettingNames("PipeWire/JACK", "ALSA") && driverSettingNames("ALSA", "ALSA"),
+          "JUCE's JACK driver and the PipeWire/JACK choice name each other");
+    adi::test::TempDirectory temp("settings", "linux-backend");
+    const auto file = temp.path() / "settings.json";
+    AppSettings s(appdata::App::Daw, file);
+    std::string why;
+    for (const auto* type : {"ALSA", "JACK"}) {
+        const auto name = driverSettingFor(type);
+        check(keepGrant(s, {name, "", "Speakers", 48000, 512}, kUser, why) && s.save(why),
+              std::string("SC-393: keep the selected ") + type + " device");
+        AppSettings reopened(appdata::App::Daw, file);
+        check(reopened.get("audio.linuxBackend") == name && reopened.get("audio.driverType") == name &&
+                  driverSettingNames(reopened.get("audio.linuxBackend").get<std::string>(), type),
+              std::string("SC-393: reopen the same Linux backend for ") + type);
+    }
+}
+
 void testDriverModeKept() {
     section("SC-379: Windows Audio's mode is kept: Exclusive and Low Latency reopen as themselves");
     using adi::settings::driverSettingFor;
@@ -1545,6 +1588,7 @@ int runAll() {
     std::printf("adi_settings_tests -- ADR-0125, ADR-0127 d5, ADR-0145, ADR-0152, ADR-0203, ADR-0214, ADR-0232\n\n");
     testRegistry();
     testRulings();
+    testMidiClockSyncDelay();
     testM0Records();
     testCatalogue();
     testStoreBasics();
@@ -1559,6 +1603,7 @@ int runAll() {
     testWindowZoom();
     testChannelConfig();
     testDeviceGrant();
+    linuxAudioBackend();
     testDriverModeKept();
     testDeviceUnpluggedAndBack();
     testAgentWhitelist();

@@ -176,6 +176,7 @@ public:
     /// Audio owner after process, before the next process: protected by its
     /// current publication. Copies already rendered samples, never runs DSP.
     [[nodiscard]] bool copyRenderedOutput(const Node&, const AudioIo&) const noexcept;
+    [[nodiscard]] bool copyRenderedMain(const AudioIo&) const noexcept;
 
     /// The realised graph behind it, for callers that need a track's chain
     /// head or tail -- a clip reader pushing into `inputFor`, or a device

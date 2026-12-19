@@ -52,7 +52,7 @@ struct WindowState {
     double noteGridFixedQuarters = .25;
     bool highlightScale = false;
     int noteColours = 0;
-    int noteLaneHeight = 56; // the Velocity lane, as its divider left it
+    int noteLaneHeight = 56; // the Velocity lane, as its divider left it; 0 hidden
     int noteSpelling = 0;    // sharps, flats, both, auto, numbers (manual 10.6)
     bool clipPanelsFolded = false; // the Clip View's panels folded to a strip (manual 8.1.1)
     // By the view's height, side by side, stacked (manual 8.1.2): stacked in one left column until
@@ -132,7 +132,7 @@ struct WindowState {
     std::set<std::int64_t> foldedTracks; // compact ordinary tracks, per window
     // The arrangement's editing grid (§6.10), as ArrangementGeometry::Grid holds it.
     bool gridSnap = true, gridFixed = false, gridTriplet = false;
-    int gridNarrow = 0;
+    int gridNarrow = 1; // Narrow (SC-577)
     double gridFixedQuarters = .25;
     // The strip expands upward only: a height below the floor becomes the floor.
     void setDeviceHeight(int h) noexcept { deviceHeight = h < deviceFloor ? deviceFloor : h; }

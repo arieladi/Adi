@@ -9,6 +9,7 @@
 namespace adi::settings {
 
 std::string driverSettingFor(const std::string& typeName) {
+    if (typeName == "JACK") return "PipeWire/JACK";
     if (typeName == "Windows Audio") return "WASAPI";
     if (typeName == "Windows Audio (Exclusive Mode)") return "WASAPI Exclusive";
     if (typeName == "Windows Audio (Low Latency Mode)") return "WASAPI Low Latency";
@@ -56,6 +57,8 @@ bool keepGrant(AppSettings& s, const DeviceGrant& grant, const ChangeContext& wh
     granted("audio.sampleRate", grant.sampleRate);
     granted("audio.bufferSize", grant.bufferSize);
     set("audio.driverType", grant.driverType);
+    if (grant.driverType == "ALSA" || grant.driverType == "PipeWire/JACK")
+        set("audio.linuxBackend", grant.driverType);
     return ok;
 }
 

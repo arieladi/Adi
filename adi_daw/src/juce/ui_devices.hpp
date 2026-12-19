@@ -133,7 +133,7 @@ class SampleTile final : public juce::Component,
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
-    bool isInterestedInFileDrag(const juce::StringArray &files) override { return !files.isEmpty(); }
+    bool isInterestedInFileDrag(const juce::StringArray &files) override;
     void fileDragEnter(const juce::StringArray &, int, int) override;
     void fileDragExit(const juce::StringArray &) override;
     void filesDropped(const juce::StringArray &files, int x, int y) override;
@@ -197,7 +197,7 @@ class DevicePanelView final : public juce::Component,
     DevicePanelView(DeviceChainStrip &, const DevicePanelData &, bool mixCard = false);
     ~DevicePanelView() override;
     // A sample dropped on the tile, controls or title goes to the tile's selected slot.
-    bool isInterestedInFileDrag(const juce::StringArray &files) override { return sample && !files.isEmpty(); }
+    bool isInterestedInFileDrag(const juce::StringArray &files) override { return sample && sample->isInterestedInFileDrag(files); }
     void fileDragEnter(const juce::StringArray &files, int x, int y) override {
         if (sample) sample->fileDragEnter(files, x, y);
     }
@@ -338,6 +338,7 @@ class DevicePanelView final : public juce::Component,
     bool panelTargetCurrent(const DevicePanelData &);
     void chooseLastTouch(const DevicePanelData &, bool showAutomation);
     bool canHotSwap() const;
+    bool canCompare() const;
     bool requestHotSwap(DevicePanelData expected, std::optional<std::int32_t> slot, std::uint64_t epoch);
     bool editFunctionParameter(const std::string &, engine::ParamEventKind, double);
     void endFunctionParameter();
@@ -444,6 +445,7 @@ class DeviceChainStrip final : public juce::Component,
     void suspendParameters(bool);
     bool parametersSuspended() const noexcept { return parametersSuspended_; }
     void frame(std::int64_t track);
+    juce::PopupMenu deviceMenu();
     void settleParameterTouches() { handleUpdateNowIfNeeded(); }
     // The engine projection supplies sorted, unique device IDs.
     void setPlaybackProblemIds(std::vector<std::int64_t> ids);
@@ -487,6 +489,9 @@ class DeviceChainStrip final : public juce::Component,
     std::optional<std::int64_t> focusedDevice() const;
     bool hasHotSwapContext() const;
     bool hotSwapFocused();
+    const DevicePanelData *comparisonTarget() const;
+    bool compareFocused(DeviceCompare);
+    static const char *compareLabel(bool bankB, DeviceCompare);
     bool deleteDevices(std::optional<std::int64_t> device = {});
     // The strip itself has focus when the insertion point after the last device is chosen.
     bool endChosen() const { return hasKeyboardFocus(false); }
@@ -535,6 +540,7 @@ class DeviceChainStrip final : public juce::Component,
     // The application names and saves a preset for this exact loaded device.
     std::function<void(const DevicePanelData &)> savePreset;
     std::function<void(const DevicePanelData &)> saveDefaultPreset;
+    std::function<bool(const DevicePanelData &, DeviceCompare)> compareDevice;
     // A slot is present when the Browser should offer samples for this device slot.
     std::function<void(const DevicePanelData &, std::optional<std::int32_t> slot)> hotSwap;
     std::function<std::vector<DeviceKeyChoice>(const DevicePanelData&)> keyChoices;
@@ -593,12 +599,16 @@ class DeviceChainStrip final : public juce::Component,
         std::uint64_t instance;
         bool matches(const DevicePanelData &) const;
     };
+    void reveal(const PickedDevice &, const std::vector<std::int64_t> &path);
+    std::vector<std::int64_t> openChains_;
+    bool pathChanged_ = false;
     bool isSelected(std::int64_t) const;
     bool selectionActsOn(std::int64_t) const;
     void selectTitle(const DevicePanelView &, bool extend);
     void clearSelection();
     void chooseEnd();
     std::vector<DevicePanelData> selectedTargets() const;
+    std::optional<std::int64_t> nextInChain(const DevicePanelData &) const;
     bool clipboardSelection(Clip);
     DevicePanelView *focusedHotSwapPanel() const;
     DevicePanelView *moveSource(const SourceDetails &) const;

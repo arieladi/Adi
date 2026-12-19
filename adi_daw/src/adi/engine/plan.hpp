@@ -50,7 +50,8 @@ struct PlannedNode {
     /// materialised default from a decision (ADR-0065).
     enum class Route { None, Default, Auto, User };
     Route route = Route::None;
-    int externalPair = -1; // first physical channel, zero based, -1 if unaddressable
+    int externalFirst = -1; // first physical channel, zero based, -1 if unaddressable
+    bool externalMono = false;
 };
 
 /// Where on its source track an edge leaves (ADR-0203 d3). A main or default
@@ -63,6 +64,7 @@ enum class Tap : std::uint8_t {
     PostFx,      ///< after the audio effects, before the fader: a Pre send
     PostFader,   ///< after the fader, pan and mute: a Post send
     PostMixer,   ///< after the mixer, solo included
+    PluginOutput, ///< secondary instrument output, identified by TrackAudioInput
 };
 
 struct PlannedEdge {
