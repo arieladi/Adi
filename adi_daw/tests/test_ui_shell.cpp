@@ -1654,6 +1654,38 @@ void tapTempoPlayback(const std::filesystem::path &dir) {
     root.command(AppCommands::Stop);
     frameAt(11800);
     check(!document->mailbox().desiredPlaying(), "SC-586: stopping during the last beat cancels the tap start");
+    const int tapId = AppCommands::commandFor("transport.tap-tempo");
+    check(tapId != 0, "SC-368: Tap Tempo is available in Shortcuts");
+    if (tapId != 0) {
+        const juce::KeyPress key(juce::KeyPress::F7Key);
+        auto *keys = commands.manager.getKeyMappings();
+        check(keys->getKeyPressesAssignedToCommand(tapId).isEmpty(), "SC-368: Tap Tempo starts unassigned");
+        keys->addKeyPress(tapId, key);
+        check(commands.storeUserKeys(error), "SC-368: save the user's Tap Tempo key");
+        commands.reload();
+        check(root.setMeterAtPlay("4/4"), "SC-368: set a four-beat bar");
+        bool held = false;
+        root.input.keyDown = [&](int code) { return held && code == key.getKeyCode(); };
+        for (int beat = 0; beat < 4; ++beat) {
+            tapTime = 14000 + beat * 500;
+            held = true;
+            check(root.keyPressed(key), "SC-368: the saved key taps the tempo");
+            if (beat == 0) {
+                tapTime += 300;
+                check(root.keyPressed(key) && root.taps().taps() == 1, "SC-368: holding the key is still one tap");
+            }
+            held = false;
+            root.keyStateChanged(false);
+            root.frame();
+        }
+        root.input.keyDown = {};
+        frameAt(15999);
+        check(!document->mailbox().desiredPlaying() && std::abs(root.bpm() - 120.) < 1e-9,
+              "SC-368: four key taps set 120 BPM and wait for the downbeat");
+        frameAt(16000);
+        document->process(io);
+        check(document->mailbox().playing(), "SC-368: playback starts on the beat after the fourth tap");
+    }
     root.input.now = {};
     document->release();
 }
@@ -47979,7 +48011,7 @@ int main(int argc, char **argv) {
                       C::ShowTakeLanes == C::PlaySelection + 1 && C::InsertTakeLane == C::ShowTakeLanes + 1 &&
                       C::TogglePerformanceImpact == C::InsertTakeLane + 1 &&
                       C::FreezeTrack == C::TogglePerformanceImpact + 1 && C::BounceToNewTrack == C::FreezeTrack + 1 &&
-                      C::LastId == C::BounceToNewTrack,
+                      C::TapTempo == C::BounceToNewTrack + 1 && C::LastId == C::TapTempo,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "

@@ -489,6 +489,7 @@ const StableEntry *stableEntry(int id) noexcept {
         {"view.performance-impact", "View"}, // TogglePerformanceImpact
         {"edit.freeze-track", "Edit"},
         {"edit.bounce-to-new-track", "Edit"},
+        {"transport.tap-tempo", "Transport"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -790,7 +791,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
                                   "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
-                                  "Performance Impact", "Freeze Track", "Bounce to New Track"};
+                                  "Performance Impact", "Freeze Track", "Bounce to New Track", "Tap Tempo"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1514,6 +1515,12 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         id = ComputerMidiKeyboard;
     if (id == ComputerMidiKeyboard)
         return allowComputerMidi && root.pressComputerMidiToggle(physical);
+    // SC-368: a user-assigned key taps once per press, even if the keyboard repeats.
+    if (id == TapTempo) {
+        if (root.tapKey_ == key.getKeyCode() && root.input.down(key.getKeyCode()))
+            return true;
+        root.tapKey_ = key.getKeyCode();
+    }
     if (id == PreviewSelected)
         return root.browser.list.hasKeyboardFocus(true) && root.browser.previewKey(key);
     if (id == Quantize || id == QuantizeSettings) {
@@ -3126,6 +3133,7 @@ void AdiRootComponent::globalFocusChanged(juce::Component *focused) {
         return;
     releaseComputerMidiKeys();
     computerMidiToggleKey_.reset();
+    tapKey_.reset();
 }
 void AdiRootComponent::resizeMixerView(int height) {
     const int body = getHeight() - look::controlBarHeight - look::statusBarHeight - deviceArea_.getHeight();
@@ -3253,6 +3261,8 @@ std::int64_t AdiRootComponent::referenceTrack(const SnapshotReader &snapshot) co
 }
 bool AdiRootComponent::keyStateChanged(bool isKeyDown) {
     const auto now = input.ms();
+    if (tapKey_ && !input.down(*tapKey_))
+        tapKey_.reset();
     if (computerMidiToggleKey_ && !computerMidiKeyDown(input, *computerMidiToggleKey_))
         computerMidiToggleKey_.reset();
     const bool releasedMidi = computerMidiEnabled_ && computerMidi_.releaseUp(
@@ -8426,6 +8436,8 @@ bool AdiRootComponent::command(int id) {
         else
             showUndoHistory();
         return true;
+    case AppCommands::TapTempo:
+        return tapTempo(input.ms());
     // The metronome and the loop are complete on their own too (submitTransport).
     case AppCommands::Metronome:
         return toggleMetronome();
