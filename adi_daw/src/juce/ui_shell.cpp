@@ -1361,7 +1361,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     case TripletGrid:
         info.addDefaultKeypress('3', cmd);
-        info.setTicked(active_ != nullptr && active_->arrangement.geometry.grid.triplet);
+        info.setActive(active_ != nullptr && active_->arrangement.geometry.tripletsAvailable());
+        info.setTicked(active_ != nullptr && active_->arrangement.geometry.tripletsActive());
         break;
     case SnapToGrid:
         info.addDefaultKeypress('4', cmd);
@@ -1479,6 +1480,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
             info.shortName = "Rename";
             info.setActive(true);
         } else if (id == TripletGrid) {
+            info.setActive(true);
             info.setTicked(notes.time.grid.triplet);
         } else if (id == SnapToGrid) {
             info.setTicked(notes.time.grid.snap);
@@ -3666,6 +3668,24 @@ std::string imageKind(const Payload &image) {
 }
 std::string kindWord(std::string_view kind) { return kind == "midi" ? "a MIDI" : "an audio"; }
 } // namespace
+void AppCommands::ClipClipboard::rebase(const std::string &from, const std::string &to, Store &saved) {
+    auto *file = std::visit([](auto &copy) { return fileOf(copy); }, held);
+    if (!file || *file != from) return;
+    *file = to;
+    auto *clip = std::get_if<clip_edit::ClipCopy>(&held);
+    if (!clip || !clip->image.contains("audioSource")) return;
+    // First Save can retire the whole Untitled folder and rename an owned file
+    // at a collision. Follow the same media, never a different row reusing its id.
+    auto &source = clip->image.at("audioSource");
+    SQLite::Statement row(saved.db(), "SELECT rel_path,abs_path_hint FROM media_files "
+                                      "WHERE id=? AND coalesce(hash_blake3,'')=?");
+    row.bind(1, clip->image.at("mediaKeys").front().at("id").get<std::int64_t>());
+    row.bind(2, source.at("hash_blake3").get<std::string>());
+    if (!row.executeStep()) return;
+    source["folder"] = media::pathUtf8(media::projectFolder(saved));
+    source["rel_path"] = row.isColumnNull(0) ? Payload(nullptr) : Payload(row.getColumn(0).getString());
+    source["abs_path_hint"] = row.isColumnNull(1) ? Payload(nullptr) : Payload(row.getColumn(1).getString());
+}
 std::uint64_t AppCommands::clipboardWritten(ClipboardSource source) {
     latestClipboardSource_ = source;
     if (source != ClipboardSource::Arrangement)
@@ -4188,9 +4208,9 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
             return fail("Copy a clip or a time selection first.");
         // At the insert marker, or a time selection's start.
         const auto at = from != to ? from : sel.marked ? sel.insert : 0;
-        // A copy from another project: the engine refuses it, so say so before reading its tracks.
+        // Range and time copies still refer to their project's tracks.
         const auto heldFile = board.sourceFile();
-        if (!heldFile.empty() && heldFile != projectFile(store))
+        if (!heldFile.empty() && heldFile != projectFile(store) && !std::holds_alternative<clip_edit::ClipCopy>(board.held))
             return fail("The clipboard holds a copy from another project: copy again in this one.");
         const auto origin = pasteOrigin();
         const auto *track = reader().findTrack(origin);
@@ -4206,9 +4226,15 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
             auto id = audio_drop_detail::newClipId(*current);
             if (copy->image.contains("id") && copy->image["id"].is_number_integer())
                 id = std::max(id, copy->image["id"].get<std::int64_t>() + 1);
-            if (!commitEdit(clip_edit::preparePaste(store, *copy, id, track->id, {0, at}, options)))
+            auto paste = clip_edit::preparePaste(store, *copy, id, track->id, {0, at}, options);
+            auto notice = std::move(paste.notice);
+            if (!commitEdit(std::move(paste)))
                 return false;
             chooseClip(id);
+            succeeded();
+            if (!notice.empty())
+                say(std::move(notice));
+            return true;
         } else {
             // A Time copy's material goes back onto the tracks it came from, at the paste point,
             // without inserting time (Paste Time inserts it). Its track list is the whole Set's,
