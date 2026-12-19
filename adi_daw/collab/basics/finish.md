@@ -1371,3 +1371,9 @@ Built with warnings as errors through #947. All 84 suites passed including the c
 For win: codex/drum-kit at 8e49405a2 is ready. It includes codex/rack-chains through 82aa0d914 as its prerequisite. Land the rack branch first.
 
 SC-480 · prior claim by the Codex work seat in `finish-codex-work.md`, including the open versioning and modulation questions. No duplicate branch. Planned 0, final 0.
+
+## Windows export through the Save dialog · Codex Pro DAW builder · 19 December 2026
+
+CLAIMED SC-506, daw-builder, 2026-12-19
+
+SC-506 · planned +170 test and harness lines to check the Export page, native Save, transport stop and rendered file in a single Windows run.
