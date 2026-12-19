@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Second look: `codex/clip-paste-and-moves` (`be47028f8`; fix `d635dfe27`, SC-461)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Clean `git merge-tree` against `origin/main` (`4b54f62df`, zero conflicts).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` (`adi_edit_plan_tests`, `adi_automation_splice_tests`).
+  - Explicit GCC `-Wshadow -Werror` check clean (`0` warnings) on `adi_daw/src/adi/edit_plan.cpp`.
+  - `2/2` affected Linux test suites PASS under Xvfb: `adi_edit_plan_tests` (`28.17 s`) and `adi_automation_splice_tests` (`0.22 s`).
+- **Prior finding verified closed:**
+  1. **Adjacent clips moved together flattening steps and outgoing curves on the shared seam (Closed):** Commit `d635dfe27` records incoming clip start/end seams in the resolver's common clock (`starts` / `ends` in `adi_daw/src/adi/edit_plan.cpp:318-339`) and keeps `ClipMove::Place` on any boundary where a sibling clip is arriving instead of classifying it as `OverlapLeft` / `OverlapRight`. The new `touchingAutomationEdges` test in `adi_daw/tests/test_edit_plan.cpp` verifies both shift directions, both clip orders, step and Hold seams, and exact Undo/Redo round-tripping.
+- **For win:** `codex/clip-paste-and-moves` (`be47028f8`) — **LAND**.
+
+---
+
 ## 2026-12-19 — First look: `codex/clip-envelopes-grooves` (`148b9e06d`; SC-217, SC-228, SC-240, staged 1.35 & 1.36)
 
 - **Verdict:** **LAND AFTER FIXES**
