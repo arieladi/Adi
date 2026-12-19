@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/project-status` (`26e4f0802`; SC-168, SC-142)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`4ac27ef77`).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON`, including `adi_app`'s `src/juce/ui_main.cpp.o`, `adi_store_tests`, `adi_project_files_tests`, `adi_library_tests`, `adi_ui_document_tests`, and `adi_ui_shell_tests`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 4 changed `.cpp` files (`project_document.cpp`, `ui_browser.cpp`, `ui_shell.cpp`, `ui_main.cpp`).
+  - Passed Linux test suites under Xvfb: `adi_store_tests` (`4.09 s`), `adi_project_files_tests` (`12.05 s`), `adi_library_tests` (`1.36 s`), `adi_ui_document_tests --newer-project-only` (`12 checks, 0 failures`), `adi_ui_shell_tests --newer-project-only` (`11 checks, 0 failures`), and `adi_ui_shell_tests --place-scan-only` (`31 checks, 0 failures`).
+- **Audit notes:**
+  - SC-168 (`project_document.cpp`, `ui_shell.cpp`): opening a newer major warns with both file and supported versions, opens read-only without blaming file permissions, disables editing commands while preserving playback, navigation, selection, copy, and Save As, and skips writing window state back to the newer file. A newer minor warns that unseen data is kept, stays editable per SPEC §11, and preserves unknown tables and column bytes across edits and Save As.
+  - SC-142 (`library_listing.hpp`, `ui_browser.hpp/cpp`, `ui_main.cpp`): matches pending configured roots without touching the filesystem on the message thread, paints a spinning wait animation beside scanning Places and newly added pending folders, stops the timer once idle, and guards stale scan completions via `std::stop_token`.
+  - No user-facing findings.
+- **For win:** `codex/project-status` (`26e4f0802`) — **LAND** (clean merge-tree, 6/6 validators, GCC `-DADI_WERROR=ON` + `-Wshadow` including `ui_main.cpp.o`, and all SC-168 / SC-142 suites pass).
+
+---
+
 ## 2026-12-19 — First look: `codex/mixer-keyboard` (`6ea9ccc2e`; SC-630, SC-610, SC-368)
 
 - **Verdict:** **LAND**
