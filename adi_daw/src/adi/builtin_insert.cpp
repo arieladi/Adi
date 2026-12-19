@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/builtin_catalog.hpp"
+#include "adi/drum_pad.hpp"
 #include "adi/engine/mpe_output.hpp"
 #include "adi/mix_functions.hpp"
 #include "adi/op_transaction_resources.hpp"
@@ -184,7 +185,8 @@ const std::array<OpDescriptor,2> ops={{
 std::span<const OpDescriptor> builtinReferenceOps(){return ops;}
 static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& ref,std::int64_t track,
     std::optional<std::int64_t> before,std::int64_t retainedDeviceId,std::span<const OpRequest> newTrack,bool exclusiveArm,
-    const PluginInsertOptions* plugin = nullptr, std::optional<std::int64_t> replace = {}) {
+    const PluginInsertOptions* plugin = nullptr, std::optional<std::int64_t> replace = {},
+    std::optional<std::int64_t> padChain = {}) {
     PreparedBuiltinInsert result;
     try {
         if(store.readOnly())throw std::runtime_error("project is read-only");
@@ -240,7 +242,11 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
                 {"shell_id",ref.shellId ? Payload(*ref.shellId) : Payload(nullptr)}});
             append("pluginRef.register",{{"id",result.referenceId},{"row",row}},"plugin",result.referenceId);
         }
-        if (!replace && before) {
+        if (padChain) {
+            result.chainId = *padChain;
+            if (detail::captureRow(db, "device_chains", "id", *padChain) && detail::deviceChainOwner(db, *padChain) != track)
+                throw std::runtime_error("The drum pad changed tracks.");
+        } else if (!replace && before) {
             SQLite::Statement selected(db,"SELECT chain_id FROM devices WHERE id=?");selected.bind(1,*before);
             if(!selected.executeStep())throw std::runtime_error("selected device is missing");
             result.chainId=selected.getColumn(0).getInt64();
@@ -325,7 +331,8 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
     return result;
 }
 static PreparedBuiltinInsert prepareBuiltin(Store& store,std::string_view uid,std::int64_t track,std::optional<std::int64_t> before,
-    std::int64_t retainedDeviceId,std::span<const OpRequest> newTrack,bool exclusiveArm,std::optional<std::int64_t> replace = {}) {
+    std::int64_t retainedDeviceId,std::span<const OpRequest> newTrack,bool exclusiveArm,std::optional<std::int64_t> replace = {},
+    std::optional<std::int64_t> padChain = {}) {
     const auto* info=findBuiltin(uid);
     if(!info || !info->available) {
         PreparedBuiltinInsert result;
@@ -335,7 +342,11 @@ static PreparedBuiltinInsert prepareBuiltin(Store& store,std::string_view uid,st
     rows::PluginRef ref;
     ref.format="internal";ref.uid=uid;ref.name=info->name;ref.vendor="ADI";ref.version=info->oldRanges.empty()?info->parameterVersion:"2";
     ref.subtype=info->instrument?"instrument":info->category=="MIDI Effects"?"midi_effect":"effect";
-    return prepareInsert(store,ref,track,before,retainedDeviceId,newTrack,exclusiveArm,nullptr,replace);
+    return prepareInsert(store,ref,track,before,retainedDeviceId,newTrack,exclusiveArm,nullptr,replace,padChain);
+}
+PreparedBuiltinInsert detail::preparePadBuiltin(Store& store, std::string_view uid, std::int64_t track,
+    std::int64_t chain, std::int64_t retainedDeviceId) {
+    return prepareBuiltin(store, uid, track, {}, retainedDeviceId, {}, false, {}, chain);
 }
 static PreparedBuiltinInsert preparePlugin(Store& store,const rows::PluginRef& ref,std::int64_t track,
     std::optional<std::int64_t> before,const PluginInsertOptions& options,std::int64_t retainedDeviceId,

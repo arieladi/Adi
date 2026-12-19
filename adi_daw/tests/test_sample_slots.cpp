@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
 #include "adi/sample_slots.hpp"
+#include "adi/drum_pad.hpp"
+#include "chain_mix_fixture.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -50,6 +52,60 @@ float render(DeviceInstance& instance) {
     countAllocations=false;
     return output[0][63];
 }
+void drumPadSample() {
+    test::TempDirectory directory{"sample_slots", "drum"};
+    StoreError error{};
+    auto store = Store::create(directory.path()/"song.adi",error);
+    if (!store) throw std::runtime_error(toString(error));
+    auto& db = store->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(1,'midi','Kit'),(2,'audio','Audio'),(9,'master','Main');"
+            "INSERT INTO device_chains(id,track_id) VALUES(5,1);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(6,5,'Kit',1,'drum');");
+    const std::array files{directory.path()/"kick.wav"};
+    writeSample(files.front());
+    const auto drop = [&](int key) { return prepareDrumSamples(*store,1,6,key,files,48000,7,nullptr,40); };
+    check(!drop(36).ok && !db.tableExists("rack_drum_chains"), "sample drop cannot upgrade the song format");
+    if (!test::installDrumChains(*store)) throw std::runtime_error("missing Drum Rack tables");
+    const auto head = OpJournal(*store).headSeq();
+    const auto empty = [&] {
+        return db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt()==0 &&
+               db.execAndGet("SELECT count(*) FROM media_files").getInt()==0 &&
+               db.execAndGet("SELECT count(*) FROM plugin_refs").getInt()==0 &&
+               db.execAndGet("SELECT count(*) FROM devices").getInt()==1;
+    };
+    check(!drop(-1).ok && !drop(128).ok && !prepareDrumSamples(*store,2,6,36,files,48000,7).ok &&
+              !prepareDrumSamples(*store,1,77,36,files,48000,7).ok && empty(),
+          "SC-295: refuse invalid notes, changed track and stale rack without writes");
+    db.exec("UPDATE tracks SET locked=1 WHERE id=1");
+    check(!drop(36).ok && empty(), "SC-295: a locked kit rejects samples");
+    db.exec("UPDATE tracks SET locked=0 WHERE id=1");
+    const auto ready = drop(36);
+    check(ready.ok && ready.deviceId>40 && empty() && OpJournal(*store).headSeq()==head,
+          "SC-295: prepare a mapped OneShot on an empty drum pad without writing to the song");
+    if (!ready.ok) { std::printf("prepare pad: %s\n",ready.error.c_str()); return; }
+    const auto loaded = [&] {
+        return db.execAndGet("SELECT count(*) FROM device_chains c JOIN rack_drum_chains m ON m.chain_id=c.id "
+                             "JOIN devices d ON d.chain_id=c.id JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                             "JOIN plugin_state s ON s.device_id=d.id AND s.stream_role='sample:1' "
+                             "WHERE c.parent_device_id=6 AND c.name='kick' AND m.receive_note=36 AND m.play_note=60 "
+                             "AND p.uid='org.adidaw.builtin.oneshot'").getInt()==1;
+    };
+    const auto inserted = commitSampleAssignment(*store,ready);
+    if (!inserted.ok) std::printf("commit pad: %s\n",inserted.error.c_str());
+    check(inserted.ok && loaded(), "SC-295: pad drop binds the note, sample and instrument to the new chain");
+    if (!inserted.ok) return;
+    History history(*store);
+    check(!commitSampleAssignment(*store,ready).ok && history.undo().ok && empty() && history.redo().ok && loaded(),
+          "SC-295: refuse stale sample preparation, undo and redo the whole pad once");
+    db.exec("INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) "
+            "SELECT 80,chain_id,5,'Echo',1,'audio_effect' FROM rack_drum_chains WHERE receive_note=36;");
+    const auto replacement = drop(36);
+    check(replacement.ok && replacement.deviceId!=ready.deviceId && commitSampleAssignment(*store,replacement).ok &&
+              loaded() && db.execAndGet("SELECT count(*) FROM devices WHERE id=80").getInt()==1 &&
+              db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt()==1 && history.undo().ok && loaded(),
+          "SC-295: replacing a drum keeps its chain, effects and mapping");
+}
+
 void assignmentAndPlayback() {
     test::TempDirectory directory{"sample_slots","project"};StoreError error{};auto store=Store::create(directory.path()/"song.adi",error);
     if(!store)throw std::runtime_error(toString(error));
@@ -148,6 +204,7 @@ void callbackRefusal() {
 }
 int main(){try{
 #if ADI_WITH_PD
+drumPadSample();
 assignmentAndPlayback();
 #endif
 callbackRefusal();}catch(const std::exception& exception){countAllocations=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

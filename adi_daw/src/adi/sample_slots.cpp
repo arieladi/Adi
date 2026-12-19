@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/sample_slots.hpp"
+#include "adi/drum_pad.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/audio/decode.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -164,6 +165,58 @@ PreparedSampleAssignment prepareColorCabDesign(Store& store,std::int64_t deviceI
     } catch(const std::exception& e) {result.error=e.what();}
     return result;
 }
+PreparedSampleAssignment prepareDrumSamples(Store& store, std::int64_t track, std::int64_t rack,
+    int firstKey, std::span<const std::filesystem::path> files, double rate, std::int64_t utc,
+    audio::DecodeCache* cache, std::int64_t retainedDeviceId) {
+    try {
+        if (audio::onAudioThread) throw std::runtime_error("Drum samples must be prepared off the audio thread.");
+        if (files.size()!=1 || firstKey<0 || firstKey>127) throw std::runtime_error("Choose a sample and a drum pad.");
+        auto& db = store.db();
+        std::optional<SQLite::Transaction> read;
+        if (sqlite3_get_autocommit(db.getHandle()) != 0)
+            read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
+        if (!db.tableExists("rack_drum_chains")) throw std::runtime_error("Drum pads require song format 1.44.");
+        requireEditableInstrumentTrack(db, track);
+        SQLite::Statement owner(db, "SELECT chain_id FROM devices WHERE id=? AND is_rack=1 AND rack_kind='drum'");
+        owner.bind(1, rack);
+        if (!owner.executeStep() || detail::deviceChainOwner(db, owner.getColumn(0).getInt64()) != track)
+            throw std::runtime_error("The selected Drum Rack changed.");
+        RowIds ids(db);
+        SQLite::Statement pad(db, "SELECT c.id FROM device_chains c JOIN rack_drum_chains m ON m.chain_id=c.id "
+                                  "WHERE c.parent_device_id=? AND m.is_return=0 AND m.receive_note=? ORDER BY c.ord,c.id");
+        pad.bind(1, rack);
+        pad.bind(2, firstKey);
+        const bool occupied = pad.executeStep();
+        const auto chain = occupied ? pad.getColumn(0).getInt64() : ids.next("device_chains");
+        if (occupied && pad.executeStep()) throw std::runtime_error("Choose one layer to replace on this pad.");
+        auto insertion = detail::preparePadBuiltin(store, sampleInstrumentUid, track, chain, retainedDeviceId);
+        if (!insertion.ok) throw std::runtime_error(insertion.error);
+        auto prepared = prepare(store, insertion.deviceId, sampleInstrumentSlot, &files.front(), rate, utc, cache, {}, sampleInstrumentUid);
+        if (!prepared.ok) return prepared;
+        prepared.requests.insert(prepared.requests.begin(), std::make_move_iterator(insertion.requests.begin()),
+                                  std::make_move_iterator(insertion.requests.end()));
+        if (!occupied) {
+            SQLite::Statement last(db, "SELECT coalesce(max(ord),-1) FROM device_chains WHERE parent_device_id=?");
+            last.bind(1, rack);
+            if (!last.executeStep() || last.getColumn(0).getInt64()==std::numeric_limits<std::int64_t>::max())
+                throw std::runtime_error("Drum chain order is exhausted.");
+            OpRequest create;
+            create.opType = "chain.create";
+            create.targetKind = "chain";
+            create.targetId = chain;
+            create.payload = {{"id",chain},{"device",rack},{"ord",last.getColumn(0).getInt64()+1},
+                              {"name",media::pathUtf8(files.front().stem())},{"drum",{{"receive",firstKey},{"play",60}}}};
+            prepared.requests.insert(prepared.requests.begin(),std::move(create));
+        }
+        for (auto& request : prepared.requests) request.label = "Load Drum Sample";
+        return prepared;
+    } catch (const std::exception& e) {
+        PreparedSampleAssignment refused;
+        refused.error = e.what();
+        return refused;
+    }
+}
+
 PreparedSampleAssignment prepareSampleInstrument(Store& store, std::int64_t track,
     const std::filesystem::path& file, double rate, std::int64_t utc,
     audio::DecodeCache* cache, std::int64_t retainedDeviceId) {
