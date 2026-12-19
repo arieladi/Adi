@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Second look: `codex/plugin-outputs` (`74237d055`; fix commit `243747838`, SC-331 staged 1.31)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems, including `validate_schema.py` check `[9e]`); clean `git merge-tree` against `origin/main` (`c758af516`).
+  - Built `adi_track_delete_tests`, `adi_vst3_key_tests`, `adi_freeze_commands_tests`, and `adi_ui_document_tests` cleanly with zero warnings. Explicit GCC `-Wshadow -Werror` checks on `track_image.cpp` and `project_document.cpp`: `0` warnings.
+  - `4/4` Linux suites PASS: `adi_track_delete_tests` (`4.80 s`), `adi_vst3_key_tests` (`16.23 s`), `adi_freeze_commands_tests` (`32.15 s`), and `adi_ui_document_tests` (`104.93 s` under Xvfb).
+- **Round 1 findings verified closed:**
+  1. **Schema validator `[9e]` (`243747838`):** `validate_schema.py` now recognises staged `track_inputs_source` and passes `[9e]` cleanly (`0` problems).
+  2. **Track Paste with plug-in output source (`243747838`):** `TrackCopyImage` (`adi_daw/src/adi/track_image.cpp:436-438`) now validates `source_device_id` alongside `source_track_id` before keeping `track_inputs`, preventing a foreign-key violation when pasting a track whose `plugin_output` source device was deleted; covered by `adi_track_delete_tests`.
+  3. **Freeze/Bounce length for `plugin_output` receivers (`243747838`):** `trackRenderLength()` (`adi_daw/src/adi/ui/project_document.cpp:512-520`) now walks `plugin_output` audio input sources when sizing Freeze/Bounce renders, covered by `ProjectDocument::freezeTrack(3)` for both VST3 and CLAP in `adi_vst3_key_tests`.
+- **Findings:** None.
+- **For win:** `codex/plugin-outputs` (`74237d055`) — **LAND**.
+
+---
+
 ## 2026-12-19 — First look: `codex/editor-keys-midi` (`d3adfea42`; commits `079205b03` + `0571e5696` SC-323, `0b8a58ab2` + `d3adfea42` SC-56 staged 1.33)
 
 - **Verdict:** **LAND AFTER FIXES**
