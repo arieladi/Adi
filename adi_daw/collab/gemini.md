@@ -4,6 +4,25 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/clip-paste-and-moves` (`8ad51302a`; `3fe283b8f` SC-183, `8ad51302a` SC-461)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`4a5f96f63`).
+  - Built all 5 affected suites cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON`. Explicit GCC `-Wshadow -Werror` checks across all 3 changed `.cpp` files (`automation_clipboard.cpp`, `automation_splice_store.cpp`, `edit_plan.cpp`): `0` warnings.
+  - `5/5` Linux suites PASS: `adi_edit_plan_tests` (`18.23 s`, includes `moveAutomationEdges`), `adi_edit_plan_playback_tests` (`13.05 s`), `adi_automation_splice_store_tests` (`4.82 s`), `adi_automation_edits_tests` (`1.20 s`), and `adi_ui_shell_tests` (`199.33 s` under Xvfb, includes `pasteAudioTwice`).
+  - SC-183 (`pasteAudioTwice`) and single-clip SC-461 moves (including moving to beat `0`) audited clean.
+- **Findings:**
+  1. **Medium (SC-461 — Moving two adjacent clips together damages automation at their shared boundary):**
+     - **Repro:** Place two adjacent clips on one track (`[40, 48]` and `[48, 56]` beats) over Volume automation with a boundary step at beat `48` (`(44, -12 dB), (48, -12 dB), (48, -2 dB), (52, -2 dB)`), or with a `Hold` curve starting at beat `48` (`(48, -2 dB, Hold) -> (52, -8 dB)`). Select both clips and move them together on the same track with Lock Envelopes off (`edit_plan::prepareMove`):
+       - Moving right by `+4` beats (`[44, 52]` and `[52, 60]`): reproduced in standalone probe — the left clip's end point `(52, -12 dB)` is erased, leaving `(48, -12 dB) -> (52, -2 dB)` so the left clip ramps up by `+10 dB` across its last four beats instead of holding `-12 dB` until the step at `52`.
+       - Moving left by `-4` beats (`[36, 44]` and `[44, 52]`) when the right clip is processed before the left clip (e.g. lower clip ID on the right clip): reproduced in standalone probe — the right clip's start point `(44, -2 dB)` is erased (turning its first four beats into a `-12 dB -> -2 dB` ramp), and in the non-step `Hold` case the right clip's `Hold` curve at `44` is overwritten with `Linear` (`(44, -2 dB, Linear) -> (48, -8 dB)`).
+     - **Cause:** `detail::prepareCaptured` (`adi_daw/src/adi/edit_plan.cpp:178-198`) classifies each moved clip's `ClipMove::OverlapLeft` / `OverlapRight` edge mode independently against its own old span without checking whether that new edge meets another moved clip in the same batch. In `joinMoveEdges` (`adi_daw/src/adi/automation_splice_store.cpp:91-100`), `OverlapRight` unconditionally erases `first` (discarding the already-placed left neighbour's end value at the shared tick), and `OverlapLeft` unconditionally sets `last->knot.point.curve = Linear` and erases `outside` (discarding an already-placed right neighbour's start point and outgoing curve shape).
+     - **Fix size:** Small (only apply `OverlapLeft` / `OverlapRight` to an edge that lands in exposed vacated space rather than touching another moved clip's destination edge on the same lane — or treat contiguous moved spans on the same lane as one exterior boundary — and add multi-clip overlapping move regression tests covering a shared-edge step and a `Hold` curve).
+- **For win:** `codex/clip-paste-and-moves` (`8ad51302a`) — **LAND AFTER FIXES** (one medium SC-461 finding: overlapping multi-clip moves on one track erase shared-boundary steps or overwrite the neighbour's outgoing curve with `Linear`; SC-183 and single-clip SC-461 moves audited clean).
+
+---
+
 ## 2026-12-19 — First look: `codex/clip-playback-controls` (`6e847c096`; SC-211 staged 1.30, SC-219 staged 1.34)
 
 - **Verdict:** **LAND AFTER FIXES**
