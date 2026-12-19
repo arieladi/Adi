@@ -1073,6 +1073,7 @@ class AdiRootComponent final : public juce::Component,
     double editRate() const noexcept;
     // The store an engine edit is prepared against, and the settings its policy is captured from.
     Store &editStore() noexcept { return submitter_.store(); }
+    bool loadBrowserTuning(std::filesystem::path);
     bool writeControllerPoint(const controllers::Address &, const controllers::Point &,
                               const std::optional<std::int64_t> &expectedHead);
     bool deleteControllerPoints(const controllers::Lane &, std::span<const std::uint64_t>);

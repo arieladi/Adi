@@ -11807,7 +11807,7 @@ void browserRoster(AppCommands &commands, const std::filesystem::path &dir) {
         return labels;
     };
     const juce::StringArray roster{"Collections", "Favorites", "", "Categories", "All", "Sounds", "Drums", "Instruments",
-                                   "Audio Effects", "MIDI Effects", "Pd Devices", "Plug-Ins", "Samples", "", "Places", "User Library",
+                                   "Audio Effects", "MIDI Effects", "Pd Devices", "Plug-Ins", "Samples", "Tunings", "", "Places", "User Library",
                                    "Add Folder..."};
     check(names() == roster, "SC-127: the empty Browser has the ordered roster of built labels");
     const juce::Rectangle<int> first(4, 28, 113, 19);
@@ -13322,6 +13322,135 @@ void browserColumns(const std::filesystem::path &dir) {
     check(third->browser.columnShown(Column::Kind) && !third->browser.columnShown(Column::Size),
           "SC-138: an unknown column word is passed over");
 }
+void browserTunings(AppCommands &commands, const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    const auto base = dir / "browser-tunings", place = base / "Scales";
+    fs::create_directories(place / "Nested");
+    const auto five = place / "Nested" / "Five.SCL", four = place / "Four.ascl";
+    std::ofstream(five) << "! five notes\nFive equal steps\n5\n240.0\n480.0\n720.0\n960.0\n2/1\n";
+    std::ofstream(four) << "Four steps\n4\n300.0\n600.0\n900.0\n2/1\n";
+    std::ofstream(place / "Kick.wav") << "fixture";
+    std::ofstream(place / "Pattern.mid") << "fixture";
+    std::ofstream(place / "Ignore.scl.txt") << "fixture";
+    std::string error;
+    auto document = ProjectDocument::open(base / "song.adi", true, {}, error);
+    auto index = library::Index::open(base / "library.sqlite", error, false);
+    check(document && index, "SC-241: create a project and an index for user tunings");
+    if (!document || !index) return;
+    library::MarkerVolumeProvider volumes;
+    auto listing = scanLibrary(*index, {{"Scales", place}}, volumes);
+    check(listing.error.empty() && listing.files.size() == 4 && libraryFileKind(five) && libraryFileKind(four) &&
+              !libraryFileKind(place / "Ignore.scl.txt"), "SC-241: index SCL and ASCL from nested Places");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "browser-tunings");
+    root.setSize(1440, 900);
+    root.frame();
+    auto &browser = root.browser;
+    browser.setListing(std::move(listing));
+    auto &list = browser.list;
+    auto &model = *list.getListBoxModel();
+    auto &db = document->store().db();
+    const auto degrees = [&] {
+        return db.execAndGet("SELECT count(*) FROM key_map_tunings k JOIN tuning_degrees t ON k.tuning_id=t.tuning_id")
+            .getInt64();
+    };
+    NoteRecord note{};
+    note.dur_ticks = 480;
+    note.note_id = 1;
+    note.key = 64;
+    note.vel_on = 96;
+    note.probability = 10000;
+    const auto notes = writeStream<NoteRecord>(FourCC::Notes, std::array{note}, 1, StreamFlags::SortedByTime);
+    if (!root.submitEdit("track.create", {{"id", 40}, {"kind", "midi"}, {"name", "Keys"}}, "Create Track")) {
+        check(false, "SC-241: add a track for the existing notes");
+        return;
+    }
+    db.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(50,40,'midi',0,3840)");
+    check(document->store().putEventStream(50, "notes", notes), "SC-241: write an existing MIDI note");
+    const auto before = History(document->store()).head();
+    const auto section = [&]() -> juce::Label * {
+        for (auto *child : browser.getChildren())
+            if (child->getTitle() == "Tuning" && child->isVisible())
+                return dynamic_cast<juce::Label *>(child);
+        return nullptr;
+    };
+    check(!section(), "SC-241: a song without a tuning leaves the Tuning section closed");
+    const auto &labels = browser.sidebar();
+    const auto tunings = std::ranges::find(labels, juce::String("Tunings"), &BrowserPanel::Entry::name);
+    check(tunings != labels.end(), "SC-241: the Browser offers the Tunings label");
+    if (tunings != labels.end()) {
+        browser.choose(static_cast<int>(tunings - labels.begin()));
+        check(browser.rows().size() == 2 && model.getNameForRow(0) == "Five.SCL" && model.getNameForRow(1) == "Four.ascl",
+              "SC-241: Tunings shows only tuning files, across folders");
+        if (browser.rows().size() == 2) {
+            list.selectRow(0);
+            check(!browser.selectedSample() && !browser.previewSelected() && History(document->store()).head() == before,
+                  "SC-241: selection neither auditions nor loads a tuning");
+            model.listBoxItemDoubleClicked(0, pressAt(list, {32.f, 8.f}));
+            root.frame();
+            check(degrees() == 5, "SC-241: double-click loads the tuning on the song's key");
+            const auto *detail = section();
+            check(detail && detail->getText().contains("Five") && detail->getText().contains("440 Hz") &&
+                      detail->getText().contains("0 to 127") && !detail->getBounds().isEmpty() &&
+                      !detail->getBounds().intersects(list.getBounds()) &&
+                      db.execAndGet("SELECT pos_ticks FROM key_map").getInt64() == 0,
+                  "SC-241: show the tuning, supported reference and MIDI range, with an initial key at zero");
+            check(document->ops().undo().ok && degrees() == 0 && History(document->store()).head() == before &&
+                      db.execAndGet("SELECT count(*) FROM tuning_systems").getInt() == 0,
+                  "SC-241: one Undo removes the assignment and the new definition");
+            root.frame();
+            check(!section(), "SC-241: Undo closes the section when no tuning remains");
+            list.selectRow(1);
+            model.returnKeyPressed(1);
+            root.frame();
+            check(degrees() == 4, "SC-241: Enter loads the selected ASCL");
+        }
+    }
+    const juce::StringArray files{juce::String::fromUTF8(media::pathUtf8(five).c_str())};
+    check(browser.isInterestedInFileDrag(files), "SC-241: accept an external Scala file in the Browser");
+    browser.filesDropped(files, 42, 90);
+    root.frame();
+    check(degrees() == 5, "SC-241: external drop uses the same loader");
+    const auto loaded = History(document->store()).head();
+    const auto broken = base / "Broken.scl";
+    std::ofstream(broken) << "Broken\n2\n1/0\n2/1\n";
+    browser.filesDropped({juce::String::fromUTF8(media::pathUtf8(broken).c_str())}, 42, 90);
+    check(History(document->store()).head() == loaded && degrees() == 5,
+          "SC-241: an invalid file leaves the current tuning and history alone");
+    const auto shifted = base / "Shifted.ascl";
+    std::ofstream(shifted) << "Shifted\n1\n2/1\n! @ABL REFERENCE_PITCH 3 0 400\n";
+    browser.filesDropped({juce::String::fromUTF8(media::pathUtf8(shifted).c_str())}, 42, 90);
+    check(History(document->store()).head() == loaded && root.error().find("REFERENCE_PITCH") != std::string::npos &&
+              root.error().find("line 4") != std::string::npos && section() && section()->getText().contains("Five"),
+          "SC-241: explain a shifted reference at its source line, retaining the old tuning");
+    const auto addChange = [&](std::int64_t id, std::int64_t tick) {
+        return root.submitEdit("project.insertKeyEvent",
+                               {{"id", id}, {"pos", tick}, {"scale", {{"root", 5}, {"scale", "major"}, {"mask", 2741}}}},
+                               "Insert Key");
+    };
+    check(addChange(20, 960) && addChange(21, 2880), "SC-241: add two later key changes");
+    auto &insert = root.arrangement.geometry.selection.insert;
+    insert = 1200;
+    root.frame();
+    check(!section(), "SC-241: a later untuned key does not show the previous key's tuning");
+    browser.filesDropped({juce::String::fromUTF8(media::pathUtf8(four).c_str())}, 42, 90);
+    root.frame();
+    check(section() && section()->getText().contains("Four") &&
+              db.execAndGet("SELECT count(*) FROM key_map WHERE id=20 AND pos_ticks=960 AND root=5 "
+                            "AND scale_id='major' AND scale_mask=2741").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM key_map_degrees WHERE key_map_id=20").getInt() == 4 &&
+              db.execAndGet("SELECT count(*) FROM key_map_tunings WHERE key_map_id=21").getInt() == 0,
+          "SC-241: load on the active key only, preserving its root, compatibility mask and later changes");
+    insert = 0;
+    root.frame();
+    check(section() && section()->getText().contains("Five"), "SC-241: moving back shows the first tuning");
+    insert = 2880;
+    root.frame();
+    check(!section(), "SC-241: the untuned key takes effect exactly at the change");
+    check(document->store().getEventStream(50, "notes") == notes,
+          "SC-241: loading and replacing tunings leaves the original note stream byte-for-byte intact");
+}
+
 void browserProjectAndMidiFiles(AppCommands &commands, const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
     using Kind = LibraryFile::Kind;
@@ -47044,6 +47173,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Note Editor selection)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--browser-tunings-only") {
+        browserTunings(commands, temp.path());
+        std::printf("%d checks, %d failures (Browser tunings)\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--place-scan-only") {
         browserPlaceScan(commands, temp.path());
         browserLibraryRescan(commands, temp.path());
@@ -51505,6 +51639,7 @@ int main(int argc, char **argv) {
     trace("browserMissingPlace", [&] { browserMissingPlace(commands, temp.path()); });
     trace("browserNameAndHide", [&] { browserNameAndHide(commands, temp.path()); });
     trace("browserColumns", [&] { browserColumns(temp.path()); });
+    trace("browserTunings", [&] { browserTunings(commands, temp.path()); });
     trace("browserProjectAndMidiFiles", [&] { browserProjectAndMidiFiles(commands, temp.path()); });
     trace("browserPreview", [&] { browserPreview(temp.path()); });
     trace("browserSearchSpeed", [&] { browserSearchSpeed(commands, temp.path()); });

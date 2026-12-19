@@ -2412,6 +2412,7 @@ void AdiRootComponent::vblankFrame() noexcept {
 }
 void AdiRootComponent::frame() noexcept {
     browser.syncPreviewToggle();
+    browser.syncTuning();
     status.expireZoom();
     // Root owns exactly one reader for the presented frame; descendants borrow it.
     // JUCE may paint after this callback, so it remains alive until the next frame.
