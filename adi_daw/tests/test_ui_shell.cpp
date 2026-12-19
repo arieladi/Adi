@@ -6702,6 +6702,27 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     refresh();
     check(output()->getText().contains("Hall") && send()->getValue()==-9., "SC-295: Undo restores the destination");
     const auto add = [&] { return dynamic_cast<juce::Button *>(panelChild("Create Return Chain")); };
+    // With Returns ON and Sends OFF, adding/undoing a return chain keeps panel width unchanged
+    // and must still re-layout the Return Chains list height so new rows are visible.
+    sends->setToggleState(false, juce::dontSendNotification);
+    if (sends->onClick) sends->onClick();
+    refresh();
+    const int oneReturnHeight = section->getHeight();
+    if (add() && add()->isEnabled() && add()->onClick) add()->onClick();
+    refresh();
+    refresh();
+    auto *secondReturnRow = section->getComponentForRowNumber(1);
+    check(section->getListBoxModel()->getNumRows()==2 && section->getHeight()>=oneReturnHeight+20 &&
+              secondReturnRow && section->getLocalBounds().contains(secondReturnRow->getBounds()),
+          "SC-295: creating a return chain with Sends hidden expands the Return Chains section to show it");
+    check(document->ops().undo().ok, "SC-295: undo creating the return chain while Sends is hidden");
+    refresh();
+    refresh();
+    check(section->getListBoxModel()->getNumRows()==1 && section->getHeight()==oneReturnHeight,
+          "SC-295: Undo shrinks the Return Chains section back while Sends is hidden");
+    sends->setToggleState(true, juce::dontSendNotification);
+    if (sends->onClick) sends->onClick();
+    refresh();
     for (int i = 1; i < 6; ++i) {
         if (add() && add()->isEnabled() && add()->onClick) add()->onClick();
         refresh();

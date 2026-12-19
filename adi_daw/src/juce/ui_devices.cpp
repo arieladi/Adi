@@ -1590,8 +1590,11 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
     }
     void present(const std::vector<DevicePanelData::RackChain> &next) {
         if (bottom) {
+            const int previousReturns = bottom->getNumRows();
             bottom->present(next);
             updateCreation();
+            if (bottom->getNumRows() != previousReturns)
+                owner.resized();
         }
         std::vector<Chain> kept;
         for (const auto &chain : next)
