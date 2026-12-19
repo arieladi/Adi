@@ -441,7 +441,9 @@ class TrackCopyImage {
                     omitted.insert(identity);
             } else if (row.table == "track_inputs") {
                 // The input belongs to its receiver. The deletion image also contains tracks listening to us.
-                if (!owned("tracks", values.at("track_id")) || !endpointExists("tracks", values.at("source_track_id")))
+                const auto device = values.find("source_device_id");
+                if (!owned("tracks", values.at("track_id")) || !endpointExists("tracks", values.at("source_track_id")) ||
+                    (device != values.end() && !device->is_null() && !endpointExists("devices", *device)))
                     omitted.insert(identity);
             } else if (row.table == "frozen_renders" || row.table == "frozen_groups") {
                 // Cache fingerprints describe the original track identities.

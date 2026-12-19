@@ -93,7 +93,7 @@ void paintRuler(juce::Graphics &g, juce::Rectangle<int> area, const ArrangementG
     const auto from = time.tick(0.), to = time.tick(static_cast<double>(area.getWidth()));
     const auto &first = meterAt(from, meters);
     const double beatPx = 4. / std::max<double>(1, first.denominator) * time.scale;
-    constexpr auto labelSpacing = ArrangementGeometry::kRulerLabelSpacing;
+    constexpr auto labelSpacing = ArrangementGeometry::kClipRulerLabelSpacing;
     std::int64_t beatStep = 1;
     while (beatStep < first.numerator && static_cast<double>(beatStep) * beatPx < labelSpacing)
         beatStep *= 2;
@@ -196,6 +196,7 @@ bool timeMagnify(ArrangementGeometry &time, float factor, double pixel) {
 
 // ---------------------------------------------------------------------------------------------
 NoteEditor::NoteEditor(ClipViewPanel &p) : panel(p) {
+    time.clipEditor = true;
     setTitle("MIDI Note Editor");
     setOpaque(true);
     setWantsKeyboardFocus(true);
@@ -2216,6 +2217,13 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
     }
     if (scrubArea().contains(from_))
         return;
+    if (picked_ != RulerPart::None && area.contains(from_) && e.mods.isCommandDown() && !e.mods.isAltDown()) {
+        // The command key moves the selected region's markers here, including on macOS.
+        const auto songTick = time.grid.snap ? time.snap(dragStartTick_, false) : dragStartTick_;
+        panel.setField(e.mods.isShiftDown() ? ClipViewPanel::Field::End : ClipViewPanel::Field::Start,
+                       ClipWindow::of(*clip).toSource(songTick));
+        return;
+    }
     if (std::uint64_t picked = 0; noteAt(from_) == nullptr) {
         if (const auto other = otherClipAt(from_, &picked); other != 0 && picked != 0 && e.mods.isShiftDown() && !panel.focus()) {
             auto &selection = otherSelection(other);
@@ -3036,6 +3044,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     return false;
 }
 void NoteEditor::showClip() {
+    picked_ = RulerPart::None;
     releasePianoPreview();
     fitPending_ = true;
     resized();
@@ -3412,6 +3421,8 @@ void NoteEditor::paint(juce::Graphics &g) {
 
 // ---------------------------------------------------------------------------------------------
 SampleEditor::SampleEditor(ClipViewPanel &p) : panel(p) {
+    time.clipEditor = true;
+    time.grid.narrow = 0;
     setTitle("Sample Editor");
     setWantsKeyboardFocus(true);
     setOpaque(true);

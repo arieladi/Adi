@@ -89,7 +89,7 @@ void update(Instrument& instrument, const clap_event_header_t* event) {
 }
 
 clap_process_status CLAP_ABI process(const clap_plugin_t* plugin, const clap_process_t* block) {
-    if (block->audio_outputs_count != 1 || block->audio_outputs[0].channel_count != 2 ||
+    if (block->audio_outputs_count != 3 || block->audio_outputs[0].channel_count != 2 ||
         !block->audio_outputs[0].data32 || !block->in_events) return CLAP_PROCESS_ERROR;
     auto& instrument = data(plugin);
     auto** output = block->audio_outputs[0].data32;
@@ -113,16 +113,26 @@ clap_process_status CLAP_ABI process(const clap_plugin_t* plugin, const clap_pro
         }
         instrument.cursor = (instrument.cursor + 1) % delay;
     }
+    for (std::uint32_t port = 1; port < 3; ++port) {
+        auto& bus = block->audio_outputs[port];
+        if (!bus.data32 || bus.channel_count != 2) return CLAP_PROCESS_ERROR;
+        for (std::uint32_t channel = 0; channel < 2; ++channel)
+            for (std::uint32_t frame = 0; frame < block->frames_count; ++frame)
+                bus.data32[channel][frame] = port == 1 ? 0.25f : -0.125f;
+        bus.constant_mask = 0;
+    }
     block->audio_outputs[0].constant_mask = 0;
     return CLAP_PROCESS_CONTINUE;
 }
 
-std::uint32_t CLAP_ABI audioCount(const clap_plugin_t*, bool input) { return input ? 0 : 1; }
+std::uint32_t CLAP_ABI audioCount(const clap_plugin_t*, bool input) { return input ? 0 : 3; }
 bool CLAP_ABI audioInfo(const clap_plugin_t*, std::uint32_t index, bool input, clap_audio_port_info_t* info) {
-    if (input || index != 0) return false;
+    if (input || index >= 3) return false;
     *info = {};
+    info->id = index == 0 ? 0u : index == 1 ? 37u : 11u;
+    std::memcpy(info->name, index == 0 ? "Main" : index == 1 ? "Kick" : "Snare", index == 2 ? 6u : 5u);
     info->channel_count = 2;
-    info->flags = CLAP_AUDIO_PORT_IS_MAIN;
+    info->flags = index == 0 ? static_cast<std::uint32_t>(CLAP_AUDIO_PORT_IS_MAIN) : 0u;
     info->port_type = CLAP_PORT_STEREO;
     info->in_place_pair = CLAP_INVALID_ID;
     return true;
