@@ -19,7 +19,7 @@ inline std::string timeRulerText(double elapsed, int format, bool status = false
     if (format > 0 && format <= 5) {
         const int nominal = format == 1 ? 24 : format == 2 ? 25 : 30;
         double rate = nominal;
-        if (format >= 4 && status)
+        if (format >= 4)
             rate = 30000. / 1001.;
         // Live's Non-Drop ruler (18 December reading) applies the rate ratio twice at
         // the real-time marks. The point in the status bar uses the actual frame rate.
@@ -27,7 +27,13 @@ inline std::string timeRulerText(double elapsed, int format, bool status = false
             rate = 30000. / 1001. * (1000. / 1001.);
         auto frames = std::llround(elapsed * rate);
         if (format == 4) {
-            // Nine short minutes per ten. Skip 00 and 01 after each full minute except the tenth.
+            // Live labels whole minutes at their first legal frame. Anchor each minute
+            // before numbering frames so the nine short minutes do not accumulate drift.
+            const auto minute = static_cast<std::int64_t>(elapsed / 60.);
+            const auto inBlock = minute % 10;
+            const auto first = (minute / 10) * 17982 + inBlock * 1798 + (inBlock == 0 ? 0 : 2);
+            frames = first + std::llround(std::fmod(elapsed, 60.) * (inBlock == 0 ? 30. : rate));
+            // Skip labels 00 and 01 at the start of each short minute.
             const auto within = frames % 17982;
             frames += 18 * (frames / 17982) + (within >= 2 ? 2 * ((within - 2) / 1798) : 0);
         }

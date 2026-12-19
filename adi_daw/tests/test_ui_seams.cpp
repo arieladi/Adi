@@ -2461,8 +2461,13 @@ void timeRulerFormat() {
     for (int format = 1; format <= 5; ++format)
         check(timeRulerText(10.667, format, true) == status[static_cast<std::size_t>(format - 1)],
               "SC-361: insert time rounds to a frame in the selected format");
-    check(timeRulerText(60., 4) == "00:01:00:02" && timeRulerText(70., 4) == "00:01:10:02" &&
-              timeRulerText(600., 4, true) == "00:10:00:00", "SC-361: drop-frame minute and tenth minute");
+    const auto dropFrame = [](double elapsed, const char *label) {
+        return timeRulerText(elapsed, 4) == label && timeRulerText(elapsed, 4, true) == label;
+    };
+    check(dropFrame(50., "00:00:50:00") && dropFrame(60., "00:01:00:02") && dropFrame(70., "00:01:10:02"),
+          "SC-361: ruler and status agree across the first drop-frame minute");
+    check(dropFrame(600., "00:10:00:00") && dropFrame(3600., "01:00:00:00"),
+          "SC-361: drop-frame time stays aligned at ten minutes and one hour");
     constexpr std::array<const char *, 8> nonDrop{"00:00:09:29", "00:00:19:29", "00:00:29:28", "00:00:39:28",
                                                  "00:00:49:27", "00:00:59:26", "00:01:09:26", "00:01:19:25"};
     int seconds = 0;
