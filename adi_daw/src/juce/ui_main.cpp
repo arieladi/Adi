@@ -2766,14 +2766,14 @@ class AdiApplication final : public juce::JUCEApplication,
         root->browser.restoreLabel(*settings_);
         root->browser.setLibrarySnapshot(library_, libraryReady_);
         root->browser.requestLibraryRescan = [this] { startLibrary(true); };
-        root->browser.editFileTag = [this](const LibraryFile &file, std::string tag, bool assigned) {
-            if (!libraryOwner_ || file.indexedPath.empty()) {
+        root->browser.editFileTag = [this](const LibraryFile &tagTarget, std::string tag, bool assigned) {
+            if (!libraryOwner_ || tagTarget.indexedPath.empty()) {
                 root_->say("Choose a file in an indexed folder.");
                 return;
             }
             {
                 std::lock_guard lock(libraryOwner_->mutex);
-                libraryOwner_->tags.push_back({file.volumeId, file.indexedPath, std::move(tag), assigned});
+                libraryOwner_->tags.push_back({tagTarget.volumeId, tagTarget.indexedPath, std::move(tag), assigned});
             }
             startLibrary(true);
         };
