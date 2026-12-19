@@ -24,6 +24,8 @@
 #include <vector>
 namespace adi::engine {
 struct TrackProcessingBlock;
+struct RackChainNode;
+struct TrackNode;
 struct StripMeter; // adi/engine/mixer.hpp: the engine's post-fader peak and RMS
 struct MidiNoteActivity;
 }
@@ -211,6 +213,8 @@ class MixerStrip final : public juce::Component,
 
   private:
     friend class MixerPanel;
+    friend class RackMixerStrip;
+    juce::TextButton rackFold_;
     void trackTitleMenu(juce::Point<int> where);
     void selectTitle(std::int64_t track);
     bool cancelTitleDrag();
@@ -374,8 +378,39 @@ class MixerStrip final : public juce::Component,
         float peak = 0, rms = 0;
         double peakSince = 0;
     };
-    std::array<MeterLevel, 2> levels_{};
+    using Levels = std::array<MeterLevel, 2>;
+    static bool updateLevels(Levels &, const engine::StripMeter *, double now, double seconds, bool firstFrame);
+    static void paintLevels(juce::Graphics &, juce::Rectangle<int>, const Levels &, const engine::StripMeter *,
+                            bool vertical, bool unavailable, int height);
+    Levels levels_{};
     double lastFrame_ = -1;
+};
+// A rack branch has no track, input, arm or clip slots. The Chain List uses the same controls.
+class RackMixerStrip final : public juce::Component {
+  public:
+    explicit RackMixerStrip(MixerPanel &, bool compact = false);
+    bool keyPressed(const juce::KeyPress &) override;
+    void bind(std::int64_t track, const engine::RackChainNode &, int number, bool foldable);
+    void frame();
+    void resized() override;
+    void paint(juce::Graphics &) override;
+    std::int64_t chain() const noexcept { return chain_; }
+    bool dragging() const noexcept { return dragging_; }
+    ValueSlider volume, pan;
+    juce::TextButton active, solo{"S"};
+
+  private:
+    MixerPanel &panel_;
+    bool compact_, dragging_ = false, live_ = false, cancelled_ = false;
+    double origin_ = 0;
+    std::int64_t track_ = 0, rack_ = 0, chain_ = 0;
+    juce::String name_;
+    juce::TextButton fold_;
+    juce::Rectangle<int> meterArea_;
+    int meterHeight_ = 0;
+    MixerStrip::Levels levels_{};
+    double lastFrame_ = -1;
+    const engine::StripMeter *meter_ = nullptr;
 };
 // Two shapes over one strip: rows level with the arrangement's lanes (the track
 // controls), or Live's Mixer View, vertical strips left to right (manual 18.1).
@@ -430,6 +465,7 @@ class MixerPanel final : public juce::Component {
     // `Session::strips().stripFor(track)->meter()`, #381), written by the audio thread and read
     // with relaxed loads, never a tap. Null for a track the session has no strip for yet.
     std::function<const engine::StripMeter *(std::int64_t)> meter;
+    std::function<const engine::StripMeter *(std::int64_t, std::int64_t)> rackMeter;
     std::function<engine::MidiNoteActivity(std::int64_t)> midiActivity;
     // The ballistics' clock, in seconds; JUCE's while unset (the tests set their own).
     std::function<double()> clock;
@@ -442,6 +478,15 @@ class MixerPanel final : public juce::Component {
 
   private:
     friend class MixerStrip;
+    friend class RackMixerStrip;
+    struct ChainColumn {
+        const engine::RackChainNode *node;
+        int number;
+        bool foldable;
+    };
+    std::vector<ChainColumn> expanded(const engine::TrackNode &) const;
+    void toggleRack(std::int64_t track, std::int64_t chain);
+    std::vector<std::unique_ptr<RackMixerStrip>> chains_;
     struct TitleDrop {
         TrackDrop target;
         int x;

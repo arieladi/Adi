@@ -1769,11 +1769,24 @@ UI/host producer wiring is introduced.
 | `chain.setZones` | e | S | sym | P2 |
 | `chain.setMute` | e | S | sym | P1 |
 | `chain.setSolo` | e | S | sym | P1 |
+| `chain.setVolume` | e | S | cap `chain.restoreMix` | P1 |
+| `chain.setPan` | e | S | cap `chain.restoreMix` | P1 |
+| `chain.restoreMix` | e | S | cap | P1 |
 | `macro.setValue` | e | S | sym, coalescable | P1 |
 | `macro.rename` | e | N | sym | P1 |
 | `macro.map` | e | S | pair `macro.unmap` | P1 |
 | `macro.unmap` | e | S | cap | P1 |
 | `macro.setRange` | e | S | sym | P1 |
+
+SC-303 adds `chain.setVolume {id,db}` and `chain.setPan {id,pan}` for
+rack-owned chains in the staged [1.43 format](format/pending/rack-chain-mix-1.43.md).
+The first edit creates a mix row. Each inverse `chain.restoreMix {id,row?}`
+restores the previous pair, removing the row if it was absent. Undo of
+`chain.delete` restores `muted` and `soloed` and passes the saved row
+as `mix` to `chain.create` when present. Earlier history without these
+switches retains its defaults (both off).
+`chain.setMute` and `chain.setSolo` keep the original chain flags. Unfolded
+tracks and chains belong to the window and have no journal entries.
 
 N7's `ParamOps::uiEvent` emits the existing `device.setParam` requests with
 the same first-touch opener and normalization as a plug-in's own edit capture.

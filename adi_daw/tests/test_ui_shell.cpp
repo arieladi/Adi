@@ -59,6 +59,7 @@
 #include "ui_picture_compare.hpp"
 #include "ui_test_hygiene.hpp"
 #include "temp_directory.hpp"
+#include "chain_mix_fixture.hpp"
 #include "return_project_fixture.hpp"
 #include "ui_fake_peer.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -6296,6 +6297,158 @@ void bypassedDeviceAppearance(AppCommands &commands, const std::filesystem::path
           "SC-90: reactivating restores the appearance of the whole device");
     view.setLookAndFeel(nullptr);
 }
+void rackMixer(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "rack-mixer.adi", true, {}, error);
+    check(document != nullptr, "SC-303: open a rack mixer fixture");
+    if (!document) return;
+    auto &store = document->store();
+    test::installChainMix(store);
+    auto &db = store.db();
+    db.exec("INSERT INTO device_chains(id,track_id) VALUES(70,2);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(71,70,'Layers',1,'instrument');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(72,71,0,'Keys'),(73,71,1,'Bass');"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(74,72,'Voices',1,'instrument');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(75,74,1,'Air'),(76,74,0,'Body');");
+    document->view().refresh(store);
+    check(document->synchronise(), "SC-303: refresh a nested instrument rack");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "rack-mixer");
+    ParameterFeed feed;
+    feed.publish(document->session(), document->view().generation());
+    root.devices.publication = [&] { return feed.current(); };
+    root.arrangement.geometry.selection.track = 2;
+    root.mixerView.rackMeter = [&](std::int64_t rack, std::int64_t chainId) {
+        return document->session().rackMeter(rack, chainId);
+    };
+    root.setSize(1250, 810);
+    const auto refresh = [&] { document->tick(32); root.frame(); };
+    refresh();
+    root.command(AppCommands::ToggleMixerView);
+    root.resizeMixerView(320);
+    refresh();
+    const auto track = [&](std::int64_t id) -> MixerStrip * {
+        for (const auto &strip : root.mixerView.strips())
+            if (strip->isVisible() && strip->track() == id) return strip.get();
+        return nullptr;
+    };
+    const auto fold = [](juce::Component *parent) -> juce::Button * {
+        if (parent)
+            for (auto *child : parent->getChildren())
+                if (child->getTitle() == "Show Rack Chains" && child->isVisible())
+                    return dynamic_cast<juce::Button *>(child);
+        return nullptr;
+    };
+    auto *button = fold(track(2));
+    check(button && !button->getBounds().isEmpty() && !button->getToggleState() && !fold(track(3)),
+          "SC-303: only the track with parallel rack chains has a fold switch on its title");
+    if (!button || !button->onClick) return;
+    const auto chain = [&](std::int64_t id) -> RackMixerStrip * {
+        for (auto *child : root.mixerView.getChildren())
+            if (auto *s = dynamic_cast<RackMixerStrip *>(child); s && s->isVisible() && s->chain() == id) return s;
+        return nullptr;
+    };
+    const auto history = History(store).head();
+    const int width = MixerPanel::kStripWidth;
+    check(!chain(72) && !chain(73), "SC-303: chains start folded");
+    button->onClick();
+    refresh();
+    check(chain(72) && chain(73) && !chain(75) && track(2) && track(3) &&
+              chain(72)->getX() == track(2)->getX() + width && chain(73)->getX() == chain(72)->getX() + width &&
+              track(3)->getX() == chain(73)->getX() + width && !fold(chain(73)),
+          "SC-303: the track opens its two chains in order and moves the following track");
+    auto *inner = fold(chain(72));
+    check(inner && inner->onClick, "SC-303: a nested rack has its own switch");
+    if (!inner || !inner->onClick) return;
+    inner->onClick();
+    refresh();
+    const auto state = document->views().load("rack-mixer");
+    check(chain(76) && chain(75) && chain(73) && chain(72) &&
+              chain(76)->getX() == chain(72)->getX() + width && chain(75)->getX() == chain(76)->getX() + width &&
+              chain(73)->getX() == chain(75)->getX() + width &&
+              state.rackMixerTracks.contains(2) && state.rackMixerChains.contains(72) &&
+              document->views().load("another-window").rackMixerTracks.empty() && History(store).head() == history,
+          "SC-303: nested strips use chain order and each window remembers the folds outside Undo");
+    if (!chain(72) || !chain(75)) return;
+    check(chain(72)->volume.isEnabled() && chain(75)->pan.isEnabled() &&
+              !chain(72)->volume.getBounds().isEmpty() && !chain(75)->active.getBounds().isEmpty() &&
+              document->session().rackMeter(74, 75) && !document->session().rackMeter(71, 75),
+          "SC-303: staged levels and a meter per branch, with no meter on a different rack");
+    root.beginMixerDrag = [&](const gesture::RelativeScalarSelection &selection, std::optional<double> coordinate,
+                              const std::string &label) { return document->beginMixerDrag(selection, coordinate, label); };
+    root.mixerDrag = [&](double coordinate) { return document->mixerDrag(coordinate); };
+    root.endMixerDrag = [&] { return document->endMixerDrag(); };
+    root.cancelMixerDrag = [&] { document->cancelMixerDrag(); };
+    auto &fader = chain(75)->volume;
+    fader.onDragStart();
+    fader.setValue(-14., juce::sendNotificationSync);
+    refresh();
+    const auto projected = [&] {
+        const auto *owner = root.reader().findTrack(2);
+        if (owner)
+            for (const auto &branch : owner->rackChains)
+                if (branch.id == 75) return branch.volumeDb;
+        return 100.;
+    };
+    check(document->mixerDragging() && std::abs(projected() + 14.) < .01 &&
+              db.execAndGet("SELECT count(*) FROM rack_chain_mix").getInt() == 0,
+          "SC-303: live chain volume previews before the first row exists");
+    const bool escaped = chain(75) && chain(75)->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    fader.onDragEnd();
+    refresh();
+    check(escaped && !document->mixerDragging() && projected() == 0 && fader.getValue() == 0 &&
+              history == History(store).head(),
+          "SC-303: Esc cancels a chain drag without committing its release");
+    fader.onDragStart();
+    fader.setValue(-10., juce::sendNotificationSync);
+    fader.setValue(-16., juce::sendNotificationSync);
+    fader.onDragEnd();
+    refresh();
+    check(!document->mixerDragging() && std::abs(projected() + 16.) < .01 && root.command(AppCommands::Undo),
+          "SC-303: releasing a chain fader commits the last value once");
+    refresh();
+    check(projected() == 0 && history == History(store).head(), "SC-303: one Undo restores the chain fader");
+    if (!chain(75)) return;
+    chain(75)->pan.setValue(.5, juce::sendNotificationSync);
+    refresh();
+    check(db.execAndGet("SELECT coalesce((SELECT pan FROM rack_chain_mix WHERE chain_id=75),0)").getDouble() == .5,
+          "SC-303: pan targets the nested chain");
+    check(root.command(AppCommands::Undo), "SC-303: undo a chain pan");
+    refresh();
+    check(chain(75) && chain(75)->pan.getValue() == 0 && db.execAndGet("SELECT count(*) FROM rack_chain_mix").getInt() == 0,
+          "SC-303: Undo clears the first mix row and centres its control");
+    if (!chain(72)) return;
+    chain(72)->volume.setValue(-9, juce::sendNotificationSync);
+    refresh();
+    const auto firstRow = [&]() -> RackMixerStrip * {
+        for (auto &panel : root.devices.panels)
+            for (auto *child : panel->getChildren())
+                if (auto *list = dynamic_cast<juce::ListBox *>(child); list && list->getTitle() == "Rack Chains")
+                    return dynamic_cast<RackMixerStrip *>(list->getComponentForRowNumber(0));
+        return nullptr;
+    };
+    auto *row = firstRow();
+    check(row && row->chain() == 72 && std::abs(row->volume.getValue() + 9.) < .01,
+          "SC-303: the Chain List follows a mixer edit");
+    if (row) {
+        row->active.onClick();
+        refresh();
+        check(chain(72) && !chain(72)->active.getToggleState(),
+              "SC-303: the mixer follows a Chain List activator edit");
+    }
+    if (chain(72)) chain(72)->solo.onClick();
+    refresh();
+    check(firstRow() && firstRow()->solo.getToggleState(), "SC-303: solo is shared in both directions");
+    if (auto *close = fold(track(2))) close->onClick();
+    refresh();
+    check(!chain(72) && !chain(75) && track(2) && track(3) && track(3)->getX() == track(2)->getX() + width,
+          "SC-303: folding a track releases its entire column range");
+    if (auto *open = fold(track(2))) open->onClick();
+    refresh();
+    check(chain(75) && chain(72) && !chain(72)->active.getToggleState() && chain(72)->solo.getToggleState(),
+          "SC-303: reopening restores the nested fold and edited controls");
+}
+
 void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "rack-auto.adi", true, {}, error);
@@ -6346,6 +6499,10 @@ void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {
               panel.getLocalBounds().contains(list->getBounds()) && !toggle->getBounds().intersects(list->getBounds()),
           "SC-305: chain rows fit beneath the switch");
     if (!toggle || !list || !toggle->onClick) return;
+    auto *firstChain = dynamic_cast<RackMixerStrip *>(list->getComponentForRowNumber(0));
+    check(firstChain && !firstChain->volume.isEnabled() && !firstChain->pan.isEnabled() &&
+              firstChain->active.isEnabled() && firstChain->solo.isEnabled() && !db.tableExists("rack_chain_mix"),
+          "SC-303: earlier formats retain the switches without exposing staged edits");
     const auto history = History(document->store()).head();
     list->selectRow(0);
     high->signal();
@@ -51065,6 +51222,7 @@ int main(int argc, char **argv) {
     trace("browserPreview", [&] { browserPreview(temp.path()); });
     trace("browserSearchSpeed", [&] { browserSearchSpeed(commands, temp.path()); });
     trace("bypassedDeviceAppearance", [&] { bypassedDeviceAppearance(commands, temp.path()); });
+    trace("rackMixer", [&] { rackMixer(commands, temp.path()); });
     trace("rackAutoSelect", [&] { rackAutoSelect(commands, temp.path()); });
     trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });

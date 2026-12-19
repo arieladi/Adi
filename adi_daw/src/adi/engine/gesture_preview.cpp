@@ -35,7 +35,7 @@ const std::set<std::string> materialTables{
     "tempo_map","time_signature_map","tuning_systems","tuning_degrees","key_map","key_map_tunings","key_map_degrees",
     "lanes","clips","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_fade_shapes","clip_volume_envelopes","audio_clips","warp_markers",
     "event_streams","note_expression","automation_lanes","automation_data","automation_segment_ranges",
-    "media_files","routing","plugin_refs","device_chains","devices","plugin_params","plugin_state",
+    "media_files","routing","plugin_refs","device_chains","rack_chain_mix","devices","plugin_params","plugin_state",
     "device_panels","device_panel_params","device_expression_routes","markers","marker_details","remarks",
     "frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps","extensions","state_blobs",
     "auto_fade_settings"};
@@ -125,6 +125,7 @@ std::shared_ptr<Image> readImage(const Store& store,const Base& base,const std::
     return out;
 }
 void stripChainSwitches(Tables& tables) {
+    tables.erase("rack_chain_mix");
     const auto chains = tables.find("device_chains");
     if (chains == tables.end()) return;
     for (auto& row : chains->second) {
@@ -181,7 +182,7 @@ Tables topology(Tables value, const std::set<std::int64_t>& trackDelayTargets = 
 }
 const std::set<std::string> scalarOps{"mixer.setVolume","mixer.setPan","mixer.setPanLeft","mixer.setPanRight",
     "mixer.setInputGain","routing.setGain","routing.setPan","group.setSummingDrive","track.setMute","track.setSolo",
-    "chain.setMute","chain.setSolo"};
+    "chain.setMute","chain.setSolo","chain.setVolume","chain.setPan"};
 struct Patch {std::string operation;std::int64_t id;};
 std::vector<Patch> patches(std::span<const OpRequest> requests,gesture::Strategy strategy) {
     std::vector<Patch> result;
@@ -219,7 +220,10 @@ void applyPatch(rows::Model& target,const rows::Model& projected,const Patch& pa
         auto* to=findValue(target.deviceChains,patch.id,key);
         const auto* from=findValue(projected.deviceChains,patch.id,key);
         if(!to || !from)throw std::runtime_error("preview chain target disappeared");
-        if(name=="chain.setMute")to->muted=from->muted;else to->soloed=from->soloed;
+        if (name == "chain.setMute") to->muted = from->muted;
+        else if (name == "chain.setSolo") to->soloed = from->soloed;
+        else if (name == "chain.setVolume") to->volumeDb = from->volumeDb;
+        else if (name == "chain.setPan") to->pan = from->pan;
     } else if(name.starts_with("track.")) {
         auto key=[](const auto& row){return row.id;};
         auto* to=findValue(target.tracks,patch.id,key);const auto* from=findValue(projected.tracks,patch.id,key);
@@ -239,14 +243,33 @@ void applyPatch(rows::Model& target,const rows::Model& projected,const Patch& pa
 }
 std::shared_ptr<const Snapshot> scalarSnapshot(const Snapshot& base,const rows::Model& model) {
     auto out=std::make_shared<Snapshot>(base);
+    std::map<std::int64_t, const rows::DeviceChain*> chains;
+    for (const auto& row : model.deviceChains)
+        if (row.parentDeviceId) chains.emplace(row.id, &row);
     for(auto& track:out->tracks) {
+        // A projected fader belongs to the same immutable track image as the Chain List.
+        std::shared_ptr<TrackNode> value;
+        for (std::size_t i = 0; i < track->rackChains.size(); ++i) {
+            const auto& node = track->rackChains[i];
+            const auto at = chains.find(node.id);
+            if (at == chains.end()) continue;
+            const auto& row = *at->second;
+            if (node.volumeDb == row.volumeDb && node.pan == row.pan &&
+                node.muted == row.muted && node.soloed == row.soloed) continue;
+            if (!value) value = std::make_shared<TrackNode>(*track);
+            auto& target = value->rackChains[i];
+            target.volumeDb = row.volumeDb;
+            target.pan = row.pan;
+            target.muted = row.muted;
+            target.soloed = row.soloed;
+        }
         const auto* flags=findValue(model.tracks,track->id,[](const auto& row){return row.id;});
         const auto* strip=findValue(model.strips,track->id,[](const auto& row){return row.trackId;});
-        if((!flags || (track->muted==flags->muted && track->soloed==flags->soloed)) &&
+        if(!value && (!flags || (track->muted==flags->muted && track->soloed==flags->soloed)) &&
            (!strip || (track->volumeDb==static_cast<float>(strip->volumeDb) &&
                        track->pan==static_cast<float>(strip->pan) && track->panLeft==strip->panLeft &&
                        track->panRight==strip->panRight)))continue;
-        auto value=std::make_shared<TrackNode>(*track);
+        if (!value) value = std::make_shared<TrackNode>(*track);
         if(flags){value->muted=flags->muted;value->soloed=flags->soloed;}
         if(strip) {
             const auto& row=*strip;

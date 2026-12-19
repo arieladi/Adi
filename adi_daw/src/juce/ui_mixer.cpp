@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cmath>
 #include <numbers>
+#include <map>
 #include <span>
 #include <utility>
 namespace adi::ui {
@@ -231,6 +232,92 @@ std::optional<Monitor> monitorCellAt(juce::Rectangle<float> box, juce::Point<int
             return i == 0 ? Monitor::In : i == 1 ? Monitor::Auto : Monitor::Off;
     return std::nullopt;
 }
+void configureMixValues(ValueSlider &volume, ValueSlider &pan, bool vertical) {
+    if (vertical) {
+        // Live's Mixer View: the fader is the ◁ beside the meter, on the meter's scale.
+        volume.setSliderStyle(juce::Slider::LinearVertical);
+        volume.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+        volume.getProperties().set("live.meterFader", true);
+        volume.getProperties().set("live.faderX", 15);
+        volume.getProperties().set("live.faderReach", MixerStrip::kFaderReach);
+        volume.setColour(juce::Slider::textBoxTextColourId, look::text);
+        pan.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+        pan.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    } else {
+        // Live's value boxes: the number in the box, the volume's filled in blue. Dragged up or down, as
+        // Live's value fields are (manual 6.3, 7.1): JUCE's vertical bar, filled across all the same (LiveLook).
+        for (auto *s : {&volume, &pan}) {
+            s->setSliderStyle(juce::Slider::LinearBarVertical);
+            s->setTextBoxStyle(juce::Slider::TextBoxLeft, false, 0, 0);
+            s->setSliderSnapsToMousePosition(false);
+            s->setColour(juce::Slider::textBoxTextColourId, look::text);
+        }
+    }
+    pan.getProperties().set("live.bipolar", true);
+    // A fader drag moves from where it is, not to where it was clicked: a click alone changes nothing.
+    volume.setSliderSnapsToMousePosition(false);
+    if (vertical)
+        volume.setNormalisableRange(juce::NormalisableRange<double>(
+            kFloorDb, kTopDb,
+            // The foot is the floor itself, so the fader reaches silence and -70 maps back to the foot.
+            [](double, double, double proportion) { return stripFaderLevel(1 - proportion); },
+            [](double, double, double db) { return 1 - stripMeterDepth(db); }));
+    else {
+        volume.setRange(kFloorDb, kTopDb, .01);
+        // Live's 0 dB sits at 83 % of the box, not at the linear 92 %.
+        volume.setSkewFactor(2.27);
+    }
+    volume.textFromValueFunction = [](double v) {
+        if (v <= kFloorDb)
+            return juce::String("-inf");
+        return std::abs(v - std::round(v)) < .005 ? juce::String(static_cast<int>(std::lround(v)))
+                                                  : juce::String(v, 1);
+    };
+    volume.updateText();
+    volume.setTitle("Track Volume");
+    volume.setTooltip("Adjusts the track's output level.");
+    volume.valueFromTextFunction = [&volume](const juce::String &text) {
+        return levelValue(text, kFloorDb).value_or(volume.getValue());
+    };
+    volume.enableValueEdits(0, .1);
+    // A drag uses the displayed pan divisions; keyboard steps have their own resolution.
+    pan.setNormalisableRange(juce::NormalisableRange<double>(
+        -1., 1., {}, {}, [&pan](double low, double high, double value) {
+            if (pan.isValueDragging())
+                value = std::floor(value * 50. + .5) / 50.;
+            return std::clamp(value, low, high);
+        }));
+    // Live's pan reads 50L to 50R, C in the middle.
+    pan.textFromValueFunction = [](double v) {
+        const auto n = static_cast<int>(std::lround(std::abs(v) * 50));
+        return n == 0 ? juce::String("C") : juce::String(n) + (v < 0 ? "L" : "R");
+    };
+    pan.updateText();
+    pan.setTitle("Track Panning");
+    pan.setTooltip("Places the track in the stereo field. Right-click for the pan mode.");
+    pan.valueFromTextFunction = [&pan](const juce::String &text) {
+        if (const auto parsed = panValue(text))
+            return std::floor(*parsed * 50. + .5) / 50.;
+        return pan.getValue();
+    };
+    pan.enableValueEdits(0, 1. / 63.);
+    for (auto *s : {&volume, &pan}) {
+        // The wheel only scrolls, as Live (lookfeel.wheelChangesParameters).
+        s->setScrollWheelEnabled(false);
+    }
+}
+void configureRackFold(juce::TextButton &fold) {
+    fold.setTitle("Show Rack Chains");
+    fold.setTooltip("Show or hide rack chains in the mixer.");
+    fold.setMouseClickGrabsKeyboardFocus(false);
+    fold.getProperties().set("live.small", true);
+    fold.setBounds(1, 1, 15, 15);
+}
+void showRackFold(juce::TextButton &fold, bool available, bool expanded) {
+    fold.setVisible(available);
+    fold.setToggleState(expanded, juce::dontSendNotification);
+    fold.setButtonText(expanded ? "-" : "+");
+}
 } // namespace
 PeakHold::PeakHold() : juce::Button("Peak Level") {
     setTitle("Peak Level");
@@ -257,15 +344,9 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     setMouseClickGrabsKeyboardFocus(false);
     addChildComponent(monitor_);
     if (panel.vertical()) {
-        // Live's Mixer View: the fader is the ◁ beside the meter, on the meter's scale.
-        volume.setSliderStyle(juce::Slider::LinearVertical);
-        volume.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-        volume.getProperties().set("live.meterFader", true);
-        volume.getProperties().set("live.faderX", 15);
-        volume.getProperties().set("live.faderReach", kFaderReach);
-        volume.setColour(juce::Slider::textBoxTextColourId, look::text);
-        pan.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-        pan.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+        configureRackFold(rackFold_);
+        addChildComponent(rackFold_);
+        rackFold_.onClick = [this] { panel_.toggleRack(track_, 0); };
         addAndMakeVisible(peakHold);
         // A click resets the track's hold, not only this strip's.
         peakHold.onClick = [this] {
@@ -279,69 +360,11 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
             peakHold.repaint();
         };
         active.getProperties().set("live.font", static_cast<double>(look::fontTitle)); // Live's big number in its mixer
-    } else {
-        // Live's value boxes: the number in the box, the volume's filled in blue. Dragged up or down, as
-        // Live's value fields are (manual 6.3, 7.1): JUCE's vertical bar, filled across all the same (LiveLook).
-        for (auto *s : {&volume, &pan}) {
-            s->setSliderStyle(juce::Slider::LinearBarVertical);
-            s->setTextBoxStyle(juce::Slider::TextBoxLeft, false, 0, 0);
-            s->setSliderSnapsToMousePosition(false);
-            s->setColour(juce::Slider::textBoxTextColourId, look::text);
-        }
     }
-    pan.getProperties().set("live.bipolar", true);
-    // A fader drag moves from where it is, not to where it was clicked: a click alone changes nothing.
-    volume.setSliderSnapsToMousePosition(false);
-    if (panel.vertical())
-        volume.setNormalisableRange(juce::NormalisableRange<double>(
-            kFloorDb, kTopDb,
-            // The foot is the floor itself, so the fader reaches silence and -70 maps back to the foot.
-            [](double, double, double proportion) { return stripFaderLevel(1 - proportion); },
-            [](double, double, double db) { return 1 - stripMeterDepth(db); }));
-    else {
-        volume.setRange(kFloorDb, kTopDb, .01);
-        // Live's 0 dB sits at 83 % of the box, not at the linear 92 %.
-        volume.setSkewFactor(2.27);
-    }
-    volume.textFromValueFunction = [](double v) {
-        if (v <= kFloorDb)
-            return juce::String("-inf");
-        return std::abs(v - std::round(v)) < .005 ? juce::String(static_cast<int>(std::lround(v)))
-                                                  : juce::String(v, 1);
-    };
-    volume.updateText();
-    volume.setTitle("Track Volume");
-    volume.setTooltip("Adjusts the track's output level.");
-    volume.valueFromTextFunction = [this](const juce::String &text) {
-        return levelValue(text, kFloorDb).value_or(volume.getValue());
-    };
-    volume.enableValueEdits(0, .1);
-    // A drag uses the displayed pan divisions; keyboard steps have their own resolution.
-    pan.setNormalisableRange(juce::NormalisableRange<double>(
-        -1., 1., {}, {}, [this](double low, double high, double value) {
-            if (pan.isValueDragging())
-                value = std::floor(value * 50. + .5) / 50.;
-            return std::clamp(value, low, high);
-        }));
-    // Live's pan reads 50L to 50R, C in the middle.
-    pan.textFromValueFunction = [](double v) {
-        const auto n = static_cast<int>(std::lround(std::abs(v) * 50));
-        return n == 0 ? juce::String("C") : juce::String(n) + (v < 0 ? "L" : "R");
-    };
-    pan.updateText();
-    pan.setTitle("Track Panning");
-    pan.setTooltip("Places the track in the stereo field. Right-click for the pan mode.");
-    pan.valueFromTextFunction = [this](const juce::String &text) {
-        if (const auto parsed = panValue(text))
-            return std::floor(*parsed * 50. + .5) / 50.;
-        return pan.getValue();
-    };
-    pan.enableValueEdits(0, 1. / 63.);
+    configureMixValues(volume, pan, panel.vertical());
     for (auto *s : {&volume, &pan}) {
         addAndMakeVisible(*s);
         s->applyInputSettings(panel_.root.commandSettings());
-        // The wheel only scrolls, as Live (lookfeel.wheelChangesParameters).
-        s->setScrollWheelEnabled(false);
     }
     // A drag is heard while it moves and is one undo step when the mouse lets go (MX-23, SRF-02): the
     // document's live gesture, the selected tracks together when this one is among them. Typed and
@@ -739,28 +762,7 @@ void MixerStrip::frame(bool changed) noexcept {
         panel_.peakLevels[track_] = stripPeak; // a track's entry is made at its first rise only
         peakHold.repaint();
     }
-    // The window's ballistics: the level falls from where it was drawn; the peak line holds
-    // kPeakHoldSeconds from its last rise, then falls for the part of this frame past the hold.
-    bool meterChanged = false;
-    for (std::size_t channel = 0; channel < levels_.size(); ++channel) {
-        auto &level = levels_[channel];
-        const auto *readout = meter_ != nullptr ? &meter_->stereo[channel] : nullptr;
-        const float peakNow = readout != nullptr ? readout->peak.load(std::memory_order_relaxed) : 0.f;
-        const float rmsNow = readout != nullptr ? readout->rms.load(std::memory_order_relaxed) : 0.f;
-        const float rms = !firstFrame && rmsNow > level.rms
-            ? std::min(rmsNow, level.rms + rmsNow * static_cast<float>(seconds / kLevelRiseSeconds))
-            : fallen(level.rms, rmsNow, seconds, kLevelFallDbPerSecond);
-        float peak = level.peak;
-        if (peakNow >= level.peak) {
-            peak = peakNow;
-            level.peakSince = now;
-        } else if (const double falling = std::min(seconds, now - level.peakSince - kPeakHoldSeconds); falling > 0)
-            peak = fallen(level.peak, peakNow, falling, kPeakFallDbPerSecond);
-        meterChanged = meterChanged || peak != level.peak || rms != level.rms;
-        level.peak = peak;
-        level.rms = rms;
-    }
-    if (meterChanged) {
+    if (updateLevels(levels_, meter_, now, seconds, firstFrame)) {
         repaint(panel_.vertical() ? meterArea().expanded(1)
                                   : juce::Rectangle<int>((showsInOut() ? MixerPanel::kInOutWidth : 0) + 105, 0,
                                                          10, getHeight()));
@@ -1071,8 +1073,9 @@ void MixerStrip::paint(juce::Graphics &g) {
                 g.setColour(look::ink);
                 g.setFont(look::font(look::fontBody, true));
                 const int badgeSpace = track->frozen ? 14 : 0;
-                g.drawText(juce::String::fromUTF8(displayName(track->name, number_).c_str()), 4, 0,
-                           w - 8 - badgeSpace, 17, juce::Justification::centredLeft);
+                const int inset = rackFold_.isVisible() ? 18 : 4;
+                g.drawText(juce::String::fromUTF8(displayName(track->name, number_).c_str()), inset, 0,
+                           w - inset - 4 - badgeSpace, 17, juce::Justification::centredLeft);
                 if (track->frozen)
                     controls::frozenTrackBadge(g, {static_cast<float>(w - 14), 3, 11, 11});
             }
@@ -1797,16 +1800,45 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     const auto [name, enabled] = outputChannel();
     chooser(103, name, enabled);
 }
+bool MixerStrip::updateLevels(Levels &levels, const engine::StripMeter *meter, double now, double seconds,
+                              bool firstFrame) {
+    // The window's ballistics: the level falls from where it was drawn; the peak line holds
+    // kPeakHoldSeconds from its last rise, then falls for the part of this frame past the hold.
+    bool meterChanged = false;
+    for (std::size_t channel = 0; channel < levels.size(); ++channel) {
+        auto &level = levels[channel];
+        const auto *readout = meter != nullptr ? &meter->stereo[channel] : nullptr;
+        const float peakNow = readout != nullptr ? readout->peak.load(std::memory_order_relaxed) : 0.f;
+        const float rmsNow = readout != nullptr ? readout->rms.load(std::memory_order_relaxed) : 0.f;
+        const float rms = !firstFrame && rmsNow > level.rms
+            ? std::min(rmsNow, level.rms + rmsNow * static_cast<float>(seconds / kLevelRiseSeconds))
+            : fallen(level.rms, rmsNow, seconds, kLevelFallDbPerSecond);
+        float peak = level.peak;
+        if (peakNow >= level.peak) {
+            peak = peakNow;
+            level.peakSince = now;
+        } else if (const double falling = std::min(seconds, now - level.peakSince - kPeakHoldSeconds); falling > 0)
+            peak = fallen(level.peak, peakNow, falling, kPeakFallDbPerSecond);
+        meterChanged = meterChanged || peak != level.peak || rms != level.rms;
+        level.peak = peak;
+        level.rms = rms;
+    }
+    return meterChanged;
+}
 void MixerStrip::paintMeter(juce::Graphics &g, juce::Rectangle<int> area) const {
+    paintLevels(g, area, levels_, meter_, panel_.vertical(), !externalOutputRef().empty() && !outputChannel().second,
+                mixerBottom() - mixerTop());
+}
+void MixerStrip::paintLevels(juce::Graphics &g, juce::Rectangle<int> area, const Levels &levels,
+                             const engine::StripMeter *meter, bool vertical, bool unavailable, int sectionHeight) {
     const int height = area.getHeight();
     if (height <= 0)
         return;
     auto depth = [height](float amplitude) {
         return static_cast<int>(height * stripMeterDepth(20. * std::log10(std::max(amplitude, 1.e-6f))));
     };
-    const int width = panel_.vertical() ? 6 : area.getWidth() / 2 - 1;
-    const std::array columns{area.withWidth(width), area.withTrimmedLeft(width + (panel_.vertical() ? 1 : 2))};
-    const bool unavailable = !externalOutputRef().empty() && !outputChannel().second;
+    const int width = vertical ? 6 : area.getWidth() / 2 - 1;
+    const std::array columns{area.withWidth(width), area.withTrimmedLeft(width + (vertical ? 1 : 2))};
     const auto warmTop = look::record.interpolatedWith(look::lock, .5f);
     const float start = static_cast<float>(area.getY() + height * stripMeterDepth(-15.));
     const float zero = static_cast<float>(area.getY() + height * stripMeterDepth(0.));
@@ -1815,11 +1847,11 @@ void MixerStrip::paintMeter(juce::Graphics &g, juce::Rectangle<int> area) const 
     gradient.addColour(.8, look::lock);
     for (std::size_t channel = 0; channel < columns.size(); ++channel) {
         const auto &column = columns[channel];
-        const auto &level = levels_[channel];
+        const auto &level = levels[channel];
         g.setColour(look::display);
         g.fillRect(column);
         // SC-622: a group switched off shows, in grey, the level its tracks would give.
-        const bool off = meter_ != nullptr && meter_->off.load(std::memory_order_relaxed);
+        const bool off = meter != nullptr && meter->off.load(std::memory_order_relaxed);
         const auto colour = off ? look::mutedClip : unavailable ? look::value : look::meterLevel;
         g.setColour(colour.interpolatedWith(look::display, .6f));
         g.fillRect(column.withTrimmedTop(depth(level.peak)));
@@ -1837,10 +1869,10 @@ void MixerStrip::paintMeter(juce::Graphics &g, juce::Rectangle<int> area) const 
             g.fillRect(column.getX(), column.getY() + depth(level.peak), column.getWidth(), 1);
         }
     }
-    if (!panel_.vertical())
+    if (!vertical)
         return;
     g.setFont(look::font(look::fontBody));
-    for (int db : meterNumbers(mixerBottom() - mixerTop())) {
+    for (int db : meterNumbers(sectionHeight)) {
         const int y = area.getY() + static_cast<int>(height * stripMeterDepth(db));
         g.setColour(look::text);
         g.fillRect(area.getRight() + 5, y, 3, 1);
@@ -2596,6 +2628,7 @@ void MixerPanel::resized() { place(); }
 void MixerPanel::resolveMeters() {
     for (auto &s : strips_)
         s->resolveMeter();
+    if (vertical_ && !chains_.empty()) placeColumns();
 }
 bool MixerPanel::focusTrack(std::int64_t track) {
     if (const auto rows = root.arrangement.geometry.rows(root.reader()); rows.find(track) < rows.size())
@@ -2619,7 +2652,7 @@ void MixerPanel::reveal(std::size_t index) {
         int column = 0;
         for (std::size_t i = 0; i < index; ++i)
             if (geometry.inView(tracks[i].track->id))
-                ++column;
+                column += 1 + static_cast<int>(expanded(*tracks[i].track).size());
         const int left = column * kStripWidth;
         if (left < scrollX_)
             scrollX_ = left;
@@ -2718,43 +2751,253 @@ MixerPanel::ColumnSections MixerPanel::columnSections(int height) const noexcept
 std::size_t MixerPanel::firstSend(std::size_t shown) const noexcept {
     return shown > 0 && shown < sendReturns_.size() ? std::min(sendOffset_, sendReturns_.size() - shown) : 0;
 }
+RackMixerStrip::RackMixerStrip(MixerPanel &panel, bool compact) : panel_(panel), compact_(compact) {
+    setInterceptsMouseClicks(!compact_, true);
+    setWantsKeyboardFocus(true);
+    setMouseClickGrabsKeyboardFocus(false);
+    configureMixValues(volume, pan, !compact_);
+    volume.setTitle("Chain Volume");
+    pan.setTitle("Chain Panning");
+    for (auto *control : {&volume, &pan}) {
+        addAndMakeVisible(*control);
+        control->applyInputSettings(panel_.root.commandSettings());
+        const auto write = [this, control] {
+            if (!control->isEnabled() || !chain_) return;
+            if (control == &volume)
+                panel_.submit("chain.setVolume", {{"id", chain_}, {"db", writtenVolume(volume.getValue())}},
+                              "Change Chain Volume");
+            else
+                panel_.submit("chain.setPan", {{"id", chain_}, {"pan", pan.getValue()}}, "Change Chain Panning");
+        };
+        control->onDragStart = [this, control] {
+            dragging_ = true;
+            live_ = cancelled_ = false;
+            origin_ = control->getValue();
+            auto &root = panel_.root;
+            if (control->isDiscreteEdit() || !root.beginMixerDrag || !root.mixerDrag || !root.endMixerDrag) return;
+            const bool level = control == &volume;
+            const auto kind = level ? gesture::ScalarKind::ChainVolume : gesture::ScalarKind::ChainPan;
+            const auto domain = level ? gesture::ScalarControlDomain{kFloorDb, kTopDb, kSilenceDb}
+                                      : gesture::ScalarControlDomain{-1, 1, std::nullopt};
+            live_ = root.beginMixerDrag({kind, chain_, {}, domain}, std::nullopt,
+                                        level ? "Change Chain Volume" : "Change Chain Panning");
+            if (live_) focusIfShowing(*this);
+        };
+        control->onDragEnd = [this, control, write] {
+            dragging_ = false;
+            if (std::exchange(cancelled_, false))
+                control->setValue(origin_, juce::dontSendNotification);
+            else if (std::exchange(live_, false))
+                panel_.root.endMixerDrag();
+            else if (control->isDiscreteEdit() || origin_ != control->getValue())
+                write();
+        };
+        control->onValueChange = [this, control, write] {
+            if (live_) panel_.root.mixerDrag(control->getValue());
+            else if (!dragging_) write();
+        };
+    }
+    active.setTitle("Chain Activator");
+    active.setTooltip("Turn this chain on or off.");
+    active.getProperties().set(kButtonLit, kAccentButtonLit);
+    active.onClick = [this] {
+        panel_.submit("chain.setMute", {{"id", chain_}, {"muted", active.getToggleState()}}, "Toggle Chain Activator");
+    };
+    solo.setTitle("Solo Chain");
+    solo.setTooltip("Solo this chain in its rack.");
+    solo.setColour(juce::TextButton::buttonOnColourId, look::value);
+    solo.getProperties().set(kButtonLit, kValueButtonLit);
+    solo.onClick = [this] {
+        panel_.submit("chain.setSolo", {{"id", chain_}, {"soloed", !solo.getToggleState()}}, "Solo Chain");
+    };
+    addAndMakeVisible(active);
+    addAndMakeVisible(solo);
+    configureRackFold(fold_);
+    addChildComponent(fold_);
+    fold_.onClick = [this] { panel_.toggleRack(track_, chain_); };
+}
+bool RackMixerStrip::keyPressed(const juce::KeyPress &key) {
+    if (key != juce::KeyPress::escapeKey || !live_ || !panel_.root.cancelMixerDrag) return false;
+    live_ = false;
+    cancelled_ = true;
+    panel_.root.cancelMixerDrag();
+    return true;
+}
+void RackMixerStrip::bind(std::int64_t track, const engine::RackChainNode &node, int number, bool foldable) {
+    if (chain_ != node.id && dragging_) return;
+    if (chain_ != node.id || rack_ != node.rack) {
+        levels_ = {};
+        lastFrame_ = -1;
+    }
+    track_ = track;
+    chain_ = node.id;
+    rack_ = node.rack;
+    name_ = node.name.empty() ? "Chain " + juce::String(number) : juce::String::fromUTF8(node.name.c_str());
+    const auto *owner = panel_.root.reader().findTrack(track_);
+    const bool editable = owner && !owner->frozen && !owner->frozenByGroup;
+    active.setEnabled(editable);
+    solo.setEnabled(editable);
+    active.setButtonText(juce::String(number));
+    active.setToggleState(!node.muted, juce::dontSendNotification);
+    solo.setToggleState(node.soloed, juce::dontSendNotification);
+    volume.setEnabled(editable && node.mixAvailable);
+    pan.setEnabled(editable && node.mixAvailable);
+    volume.setTooltip(node.mixAvailable ? "Adjust this chain's output level." : "Chain volume requires format 1.43.");
+    pan.setTooltip(node.mixAvailable ? "Pan this chain." : "Chain panning requires format 1.43.");
+    if (!dragging_) {
+        volume.setValue(node.volumeDb, juce::dontSendNotification);
+        pan.setValue(node.pan, juce::dontSendNotification);
+    }
+    showRackFold(fold_, !compact_ && foldable, panel_.root.state().rackMixerChains.contains(chain_));
+    meter_ = !compact_ && panel_.rackMeter ? panel_.rackMeter(rack_, chain_) : nullptr;
+    resized();
+    repaint();
+}
+void RackMixerStrip::frame() {
+    const double now = panel_.clock ? panel_.clock() : juce::Time::getMillisecondCounterHiRes() / 1000.;
+    const bool first = lastFrame_ < 0;
+    if (MixerStrip::updateLevels(levels_, meter_, now, first ? 0. : std::max(0., now - lastFrame_), first))
+        repaint(meterArea_);
+    lastFrame_ = now;
+}
+void RackMixerStrip::resized() {
+    if (compact_) {
+        auto line = getLocalBounds().reduced(2);
+        solo.setBounds(line.removeFromRight(18).reduced(1, 0));
+        active.setBounds(line.removeFromRight(22).reduced(1, 0));
+        pan.setBounds(line.removeFromRight(32).reduced(1, 0));
+        volume.setBounds(line.removeFromRight(42).reduced(1, 0));
+        return;
+    }
+    const auto sections = panel_.columnSections(getHeight());
+    const int top = MixerStrip::kMixerTop + sections.inOut + MixerStrip::sendsHeight(sections.sends);
+    const int bottom = getHeight() - sections.trackDelay - sections.impact;
+    meterHeight_ = bottom - top;
+    pan.setBounds(15, bottom - 91, 27, 27);
+    active.setBounds(18, bottom - 59, 21, 21);
+    solo.setBounds(17, bottom - 33, 23, 12);
+    const bool tall = panel_.root.mixerViewArea().getHeight() >= MixerPanel::kVolumeFieldHeight;
+    if (tall != (volume.getTextBoxPosition() == juce::Slider::TextBoxBelow))
+        volume.setTextBoxStyle(tall ? juce::Slider::TextBoxBelow : juce::Slider::NoTextBox,
+                               false, tall ? 40 : 0, tall ? 15 : 0);
+    meterArea_ = {53, top + 6, 13, std::max(0, meterHeight_ - 10 - (tall ? 15 : 0))};
+    constexpr int reach = MixerStrip::kFaderReach;
+    volume.setBounds(meterArea_.getX() - 2, meterArea_.getY() - reach, tall ? 40 : 26,
+                     meterArea_.getHeight() + reach + (tall ? 15 : reach));
+}
+void RackMixerStrip::paint(juce::Graphics &g) {
+    if (compact_) return;
+    g.fillAll(look::panel);
+    g.setColour(look::separator);
+    g.fillRect(0, 0, 1, getHeight());
+    const auto rows = panel_.root.arrangement.geometry.rows(panel_.root.reader());
+    const auto index = rows.find(track_);
+    if (index < rows.size()) {
+        g.setColour(panel_.root.arrangement.colourFor(index).interpolatedWith(look::panel, .25f));
+        g.fillRect(1, 0, getWidth() - 1, MixerStrip::kTitleHeight);
+    }
+    const int inset = fold_.isVisible() ? 18 : 4;
+    g.setColour(look::ink);
+    g.setFont(look::font(look::fontBody, true));
+    g.drawText(name_, inset, 0, getWidth() - inset - 4, MixerStrip::kTitleHeight, juce::Justification::centredLeft);
+    MixerStrip::paintLevels(g, meterArea_, levels_, meter_, true, false, meterHeight_);
+}
+void MixerPanel::toggleRack(std::int64_t track, std::int64_t chain) {
+    auto &open = chain ? root.state().rackMixerChains : root.state().rackMixerTracks;
+    const auto id = chain ? chain : track;
+    if (!open.erase(id)) open.insert(id);
+    root.persist();
+    placeColumns();
+    repaint();
+}
+std::vector<MixerPanel::ChainColumn> MixerPanel::expanded(const engine::TrackNode &track) const {
+    if (track.rackChains.empty() || !root.state().rackMixerTracks.contains(track.id)) return {};
+    std::map<std::int64_t, std::vector<ChainColumn>> children;
+    for (const auto &node : track.rackChains) {
+        if (!node.inMixer) continue;
+        auto &siblings = children[node.parentChain];
+        siblings.push_back({&node, static_cast<int>(siblings.size()) + 1, false});
+    }
+    // Walk depth first without recursing on the user's rack nesting depth.
+    std::vector<ChainColumn> columns, pending;
+    const auto append = [&](std::int64_t parent) {
+        if (const auto it = children.find(parent); it != children.end())
+            pending.insert(pending.end(), it->second.rbegin(), it->second.rend());
+    };
+    append(0);
+    while (!pending.empty()) {
+        auto column = pending.back();
+        pending.pop_back();
+        column.foldable = children.contains(column.node->id);
+        columns.push_back(column);
+        if (column.foldable && root.state().rackMixerChains.contains(column.node->id))
+            append(column.node->id);
+    }
+    return columns;
+}
 void MixerPanel::placeColumns() {
-    // Strips left to right, realising only the columns on screen (UI-ARCHITECTURE §10), in
-    // the lanes' order. Only the tracks the project view shows; a folded group's stay, as
-    // folding is the timeline's (UI-ARCHITECTURE §4).
+    // Count all unfolded columns, but realise just the viewport plus a margin (UI-ARCHITECTURE §10).
     const auto &geometry = root.arrangement.geometry;
     const auto tracks = geometry.rows(root.reader());
+    std::map<std::int64_t, std::vector<ChainColumn>> branches;
     std::size_t count = 0;
-    for (const auto t : tracks)
-        if (geometry.inView(t.track->id))
-            ++count;
+    for (const auto t : tracks) {
+        if (!geometry.inView(t.track->id)) continue;
+        ++count;
+        if (auto extra = expanded(*t.track); !extra.empty()) {
+            count += extra.size();
+            branches.emplace(t.track->id, std::move(extra));
+        }
+    }
     const int total = static_cast<int>(count) * kStripWidth;
     scrollX_ = std::clamp(scrollX_, 0, std::max(0, total - getWidth()));
-    const std::size_t first = static_cast<std::size_t>(scrollX_ / kStripWidth);
-    const std::size_t wanted =
-        std::min(count - std::min(first, count), static_cast<std::size_t>(getWidth() / kStripWidth + 2));
-    while (strips_.size() < wanted) {
-        auto strip = std::make_unique<MixerStrip>(*this);
-        addChildComponent(*strip);
-        strips_.push_back(std::move(strip));
-    }
-    // The n-th strip takes the (first + n)-th track shown.
-    std::size_t n = 0, column = 0;
-    for (std::size_t i = 0; i < tracks.size() && n < wanted; ++i) {
-        const auto id = tracks[i].track->id;
-        if (!geometry.inView(id) || column++ < first)
-            continue;
-        auto &s = *strips_[n++];
-        if (s.track() != id && !s.dragging())
-            s.bind(id);
-        s.setBounds(static_cast<int>(column - 1) * kStripWidth - scrollX_, 0, kStripWidth, getHeight());
-        if (!s.isVisible())
-            s.resized();
-        s.setVisible(true);
+    const auto first = static_cast<std::size_t>(scrollX_ / kStripWidth);
+    const auto end = first + static_cast<std::size_t>(getWidth() / kStripWidth + 2);
+    const auto position = [&](juce::Component &strip, std::size_t column) {
+        strip.setBounds(static_cast<int>(column) * kStripWidth - scrollX_, 0, kStripWidth, getHeight());
+        if (!strip.isVisible()) strip.resized();
+        strip.setVisible(true);
+    };
+    std::size_t n = 0, c = 0, column = 0;
+    for (const auto t : tracks) {
+        if (column >= end) break;
+        const auto id = t.track->id;
+        if (!geometry.inView(id)) continue;
+        if (column >= first) {
+            if (n == strips_.size()) {
+                strips_.push_back(std::make_unique<MixerStrip>(*this));
+                addChildComponent(*strips_.back());
+            }
+            auto &s = *strips_[n++];
+            if (s.track() != id && !s.dragging()) s.bind(id);
+            const auto &nodes = t.track->rackChains;
+            const bool available = std::any_of(nodes.begin(), nodes.end(), [](const auto &node) {
+                return node.parentChain == 0 && node.inMixer;
+            });
+            showRackFold(s.rackFold_, available, branches.contains(id));
+            position(s, column);
+        }
+        ++column;
+        const auto it = branches.find(id);
+        if (it == branches.end()) continue;
+        for (const auto &branch : it->second) {
+            if (column >= end) break;
+            if (column >= first) {
+                if (c == chains_.size()) {
+                    chains_.push_back(std::make_unique<RackMixerStrip>(*this));
+                    addChildComponent(*chains_.back());
+                }
+                auto &s = *chains_[c++];
+                s.bind(id, *branch.node, branch.number, branch.foldable);
+                position(s, column);
+            }
+            ++column;
+        }
     }
     for (; n < strips_.size(); ++n)
-        if (!strips_[n]->dragging())
-            strips_[n]->setVisible(false);
+        if (!strips_[n]->dragging()) strips_[n]->setVisible(false);
+    for (; c < chains_.size(); ++c)
+        if (!chains_[c]->dragging()) chains_[c]->setVisible(false);
 }
 MixerPanel::TitleDrop MixerPanel::trackDropAt(int x, bool movingReturn) const {
     const auto &geometry = root.arrangement.geometry;
@@ -2770,11 +3013,12 @@ MixerPanel::TitleDrop MixerPanel::trackDropAt(int x, bool movingReturn) const {
             mainX = column;
         if (!geometry.inView(place.id))
             continue;
-        if (x >= column && x < column + kStripWidth) {
+        const int span = (1 + static_cast<int>(expanded(*rows[i].track).size())) * kStripWidth;
+        if (x >= column && x < column + span) {
             at = i;
             left = column;
         }
-        column += kStripWidth;
+        column += span;
     }
     if (foot == rows.size())
         footX = mainX = column;
@@ -2817,10 +3061,10 @@ MixerPanel::TitleDrop MixerPanel::trackDropAt(int x, bool movingReturn) const {
     }
     // Past this track and its children, before its next sibling if there is one.
     auto next = at + 1;
-    int right = left + kStripWidth;
+    int right = left + (1 + static_cast<int>(expanded(*rows[at].track).size())) * kStripWidth;
     while (next < foot && rows[next].place.depth > place.depth) {
         if (geometry.inView(rows[next].place.id))
-            right += kStripWidth;
+            right += (1 + static_cast<int>(expanded(*rows[next].track).size())) * kStripWidth;
         ++next;
     }
     const auto before = next < foot && rows[next].place.parent == place.parent ? rows[next].place.id : 0;
@@ -2981,6 +3225,8 @@ void MixerPanel::frame(bool changed) noexcept {
     for (auto &s : strips_)
         if (s->isVisible())
             s->frame(changed);
+    for (auto &s : chains_)
+        if (s->isVisible()) s->frame();
 }
 void MixerPanel::paint(juce::Graphics &g) {
     if (vertical_) {

@@ -12,6 +12,7 @@
 // a real VST3 behind the loader -- is `adi_play`, and it is checked by ear.
 
 #include "temp_directory.hpp"
+#include "chain_mix_fixture.hpp"
 
 #include "adi/engine/midi_hardware.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -1051,6 +1052,7 @@ void testRackChainControls() {
     check(store != nullptr, "create a project for chain controls");
     if (!store) return;
     seed(*store, Topology::Dry);
+    adi::test::installChainMix(*store);
     OpJournal journal(*store);
     commit(journal, "chain.create", {{"id",22}, {"device",20}, {"ord",1}});
     commit(journal, "device.insert", {{"id",30}, {"chain",22}, {"rack",true}, {"rackKind","audio_effect"}});
@@ -1094,6 +1096,21 @@ void testRackChainControls() {
     check(left[0] < .26f && left[239] == .5f && left.back() == .5f, "undo ramps the outer dry branch back");
     check(session.graph().stats().published == published && session.graph().currentGraph() == playing,
           "solo, mute and Undo retain the same graph");
+    commit(journal, "chain.setVolume", {{"id",31}, {"db",-6.020599913279624}});
+    check(session.refresh(*store), "SC-303: set the nested chain to half gain");
+    renderBlock();
+    check(left[0] > .49f && left[100] > .38f && left[100] < .49f &&
+              std::abs(left[239] - .375f) < .00001f && std::abs(right.back() + .1875f) < .00001f,
+          "SC-303: changing the fader ramps its chain alone in 5 ms");
+    commit(journal, "chain.setPan", {{"id",31}, {"pan",1.0}});
+    check(session.refresh(*store), "SC-303: pan the same branch right");
+    renderBlock();
+    check(left[0] > .37f && left[100] > .25f && left[100] < .375f && std::abs(left[239] - .25f) < .00001f,
+          "SC-303: the left leg ramps away while the other branch stays centered");
+    check(History(*store).undo().ok && session.refresh(*store), "SC-303: undo pan");
+    renderBlock();
+    check(std::abs(left.back() - .375f) < .00001f && session.graph().stats().published == published &&
+              session.graph().currentGraph() == playing, "chain volume, pan and Undo keep the running graph");
 
     store->db().exec("UPDATE tracks SET name='Changed without a new receipt' WHERE id=1");
     check(session.refresh(*store) && session.graph().stats().published == published + 1 &&

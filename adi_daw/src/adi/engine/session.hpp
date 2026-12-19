@@ -677,6 +677,7 @@ public:
     [[nodiscard]] std::vector<device::DeviceNode*> chainFor(std::int64_t trackId);
 
     /// Owner thread. A view may retain the counter after this graph retires.
+    [[nodiscard]] const StripMeter* rackMeter(std::int64_t rack, std::int64_t chain) const;
     [[nodiscard]] std::shared_ptr<const RackActivity> rackActivity(std::int64_t rack, std::int64_t chain) const;
     /// Every node of a track's chain as the graph is given it: the buss half,
     /// the devices with the input gain after the instrument, the strip, the

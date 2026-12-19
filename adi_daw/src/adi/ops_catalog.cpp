@@ -1599,7 +1599,13 @@ constexpr Field kFChainCreate[] = {{"id", FieldType::Int, true},
                                    {"track", FieldType::Int, false},
                                    {"device", FieldType::Int, false},
                                    {"ord", FieldType::Int, false},
-                                   {"name", FieldType::Text, false}};
+                                   {"name", FieldType::Text, false},
+                                   {"muted", FieldType::Bool, false},
+                                   {"soloed", FieldType::Bool, false},
+                                   {"mix", FieldType::Object, false, "captured chain mix for Undo"}};
+constexpr Field kFChainVolume[] = {{"id", FieldType::Int, true}, {"db", FieldType::Real, true}};
+constexpr Field kFChainPan[] = {{"id", FieldType::Int, true}, {"pan", FieldType::Real, true}};
+constexpr Field kFChainMixRestore[] = {{"id", FieldType::Int, true}, {"row", FieldType::Object, false}};
 constexpr Field kFDeviceInsert[] = {{"id", FieldType::Int, true},
                                     {"chain", FieldType::Int, true},
                                     {"ord", FieldType::Int, false},
@@ -2154,11 +2160,75 @@ void replayState(OpContext& c, std::int64_t deviceId, const Payload& arr) {
 // or directly off a track, never both and never neither), so this does not
 // restate it -- a payload with both set fails at the INSERT, loudly.
 
+// SC-303. An absent row means 0 dB and centre. Capture that absence so Undo
+// of the first touch does not leave a new object in the project.
+std::int64_t mixChainId(OpContext& c, const Payload& p) {
+    if (!c.db.tableExists("rack_chain_mix"))
+        throw std::runtime_error("chain volume and pan require project format 1.43");
+    const auto id = detail::signedInteger(p.at("id"));
+    SQLite::Statement owner(c.db, "SELECT 1 FROM device_chains c JOIN devices d ON d.id=c.parent_device_id "
+                                  "WHERE c.id=? AND d.is_rack=1");
+    owner.bind(1, id);
+    if (!owner.executeStep()) throw std::runtime_error("no such rack chain");
+    return id;
+}
+
+bool chainMixInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+    try {
+        const auto id = mixChainId(c, p);
+        inv = {{"id", id}};
+        if (const auto row = detail::captureRow(c.db, "rack_chain_mix", "chain_id", id))
+            inv["row"] = *row;
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+bool chainMixRestore(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto id = mixChainId(c, p);
+        if (!p.contains("row")) {
+            SQLite::Statement erase(c.db, "DELETE FROM rack_chain_mix WHERE chain_id=?");
+            erase.bind(1, id);
+            erase.exec();
+        } else {
+            const auto& row = p.at("row");
+            if (detail::signedInteger(row.at("chain_id")) != id) {
+                err = "chain mix identity differs";
+                return false;
+            }
+            const bool exists = detail::captureRow(c.db, "rack_chain_mix", "chain_id", id).has_value();
+            detail::restoreRow(c.db, "rack_chain_mix", row, exists ? "chain_id" : "");
+        }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+template<bool volume>
+bool chainMixApply(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto id = mixChainId(c, p);
+        const auto value = p.at(volume ? "db" : "pan").get<double>();
+        if (!std::isfinite(value) || (volume ? value < -150 || value > 6 : value < -1 || value > 1)) {
+            err = "chain mix setting outside its range";
+            return false;
+        }
+        SQLite::Statement write(c.db, volume
+            ? "INSERT INTO rack_chain_mix(chain_id,volume_db) VALUES(?,?) "
+              "ON CONFLICT(chain_id) DO UPDATE SET volume_db=excluded.volume_db"
+            : "INSERT INTO rack_chain_mix(chain_id,pan) VALUES(?,?) "
+              "ON CONFLICT(chain_id) DO UPDATE SET pan=excluded.pan");
+        write.bind(1, id);
+        write.bind(2, value);
+        write.exec();
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
 bool chainCreateApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         SQLite::Statement st(c.db,
-            "INSERT INTO device_chains(id, parent_device_id, track_id, ord, name) "
-            "VALUES (?,?,?,?,?)");
+            "INSERT INTO device_chains(id, parent_device_id, track_id, ord, name, muted, soloed) "
+            "VALUES (?,?,?,?,?,?,?)");
         st.bind(1, p.at("id").get<std::int64_t>());
         if (p.contains("device") && !p.at("device").is_null())
             st.bind(2, p.at("device").get<std::int64_t>());
@@ -2170,7 +2240,11 @@ bool chainCreateApply(OpContext& c, const Payload& p, std::string& err) {
             st.bind(3);
         st.bind(4, static_cast<std::int64_t>(p.value("ord", std::int64_t{0})));
         st.bind(5, p.value("name", std::string{}));
+        st.bind(6, p.value("muted", false) ? 1 : 0);
+        st.bind(7, p.value("soloed", false) ? 1 : 0);
         st.exec();
+        if (p.contains("mix"))
+            return chainMixRestore(c, {{"id", p.at("id")}, {"row", p.at("mix")}}, err);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -2195,7 +2269,7 @@ bool chainDeleteInverse(OpContext& c, const Payload& p, Payload& inv, std::strin
     try {
         const auto id = p.at("id").get<std::int64_t>();
         SQLite::Statement st(c.db,
-            "SELECT parent_device_id, track_id, ord, name FROM device_chains WHERE id = ?");
+            "SELECT parent_device_id, track_id, ord, name, muted, soloed FROM device_chains WHERE id = ?");
         st.bind(1, id);
         if (!st.executeStep()) { err = "no such chain to capture"; return false; }
         inv = Payload::object();
@@ -2206,6 +2280,12 @@ bool chainDeleteInverse(OpContext& c, const Payload& p, Payload& inv, std::strin
         else                          inv["track"] = st.getColumn(1).getInt64();
         inv["ord"]  = st.getColumn(2).getInt64();
         inv["name"] = st.getColumn(3).getString();
+        inv["muted"] = st.getColumn(4).getInt() != 0;
+        inv["soloed"] = st.getColumn(5).getInt() != 0;
+        if (c.db.tableExists("rack_chain_mix")) {
+            if (const auto row = detail::captureRow(c.db, "rack_chain_mix", "chain_id", id))
+                inv["mix"] = *row;
+        }
         // Devices in the chain cascade away with it. They are NOT captured
         // here: deleting a chain that still holds devices is a composite the
         // UI does not offer, and a capture that silently restored them would
@@ -2825,6 +2905,12 @@ const OpDescriptor kHandWritten[] = {
     {"project.removeTimeSignature", "Remove a time signature change", Scope::Edit, EngineImpact::Snapshot,
      kFPos, false, false, sigRemoveApply, sigRemoveInverse, "project.insertTimeSignature"},
 
+    {"chain.setVolume", "Set rack chain volume", Scope::Edit, EngineImpact::Snapshot, kFChainVolume, false, false,
+     chainMixApply<true>, chainMixInverse, "chain.restoreMix"},
+    {"chain.setPan", "Set rack chain pan", Scope::Edit, EngineImpact::Snapshot, kFChainPan, false, false,
+     chainMixApply<false>, chainMixInverse, "chain.restoreMix"},
+    {"chain.restoreMix", "Restore rack chain mix", Scope::Edit, EngineImpact::Snapshot, kFChainMixRestore, false, false,
+     chainMixRestore, chainMixInverse, {}},
     {"chain.create", "Create a device chain", Scope::Edit, EngineImpact::GraphRebuild, kFChainCreate, false,
      false, chainCreateApply, chainCreateInverse, "chain.delete"},
     {"chain.delete", "Delete a device chain", Scope::Edit, EngineImpact::GraphRebuild, kFId, false, false,

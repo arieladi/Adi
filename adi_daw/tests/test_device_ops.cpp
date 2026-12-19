@@ -22,6 +22,7 @@
 // ADR-0057 is the decision these implement against.
 
 #include "temp_directory.hpp"
+#include "chain_mix_fixture.hpp"
 
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
@@ -602,6 +603,49 @@ void testThePanel() {
     check(readPanel(*s, 11) == std::optional<std::vector<std::string>>({"x", "y"}), "arrives configured");
 }
 
+void testRackChainMix() {
+    section("SC-303 -- staged chain fader and pan with exact undo");
+    Scratch scratch("rack-mix");
+    auto store = project(scratch / "mix.adi");
+    if (!store || !seedChainAndDevice(*store)) {
+        check(false, "seed the rack mixer");
+        return;
+    }
+    auto& db = store->db();
+    db.exec("UPDATE devices SET is_rack=1,rack_kind='audio_effect' WHERE id=9;"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(6,9,0,'Parallel');");
+    check(!db.tableExists("rack_chain_mix") && !run(*store, "chain.setVolume", {{"id",6},{"db",-9.0}}) &&
+              !db.tableExists("rack_chain_mix"), "an older song cannot silently acquire the staged table");
+    test::installChainMix(*store);
+    const auto empty = [&] { return db.execAndGet("SELECT count(*) FROM rack_chain_mix").getInt() == 0; };
+    const auto mix = [&](double dbValue, double pan) {
+        SQLite::Statement row(db, "SELECT volume_db,pan FROM rack_chain_mix WHERE chain_id=6");
+        return row.executeStep() && row.getColumn(0).getDouble() == dbValue && row.getColumn(1).getDouble() == pan;
+    };
+    check(!run(*store, "chain.setPan", {{"id",5},{"pan",.25}}) &&
+              !run(*store, "chain.setPan", {{"id",6},{"pan",1.1}}) &&
+              !run(*store, "chain.setVolume", {{"id",6},{"db",6.1}}) && empty(),
+          "chain mix rejects track chains and out-of-range settings");
+    if (!run(*store, "chain.setVolume", {{"id",6},{"db",-9.0}})) {
+        check(false, "SC-303: adjust the volume of a rack chain");
+        return;
+    }
+    History history(*store);
+    check(mix(-9, 0) && run(*store, "chain.setPan", {{"id",6},{"pan",.25}}) && mix(-9,.25),
+          "a chain pan leaves its volume alone");
+    check(history.undo().ok && mix(-9,0) && history.undo().ok && empty(),
+          "undo the pan and restore the original absence of a mix row");
+    check(history.redo().ok && history.redo().ok && mix(-9,.25), "redo each chain control");
+    check(run(*store, "chain.setMute", {{"id",6},{"muted",true}}) &&
+              run(*store, "chain.setSolo", {{"id",6},{"soloed",true}}), "set both chain switches");
+    check(run(*store, "chain.delete", {{"id",6}}) && empty() &&
+              history.undo().ok && mix(-9,.25) &&
+              db.execAndGet("SELECT muted AND soloed FROM device_chains WHERE id=6").getInt() == 1,
+          "SC-303: Undo of an empty chain deletion restores its level, pan and both switches");
+    check(run(*store, "device.remove", {{"id",9}}) && empty() &&
+              history.undo().ok && mix(-9,.25), "a removed rack brings its chain's mix back on Undo");
+}
+
 void testChainZones() {
     section("DEV-02 -- exact chain zone bytes and admission");
     using namespace adi::rack;
@@ -733,6 +777,7 @@ int main() {
     testChainPair();
     testTheExpressionRoute();
     testThePanel();
+    testRackChainMix();
     testChainZones();
     testInsertRejectsVca();
     std::printf("\n%s -- %d checks, %d failure(s)\n",

@@ -767,6 +767,11 @@ std::optional<RackPlacement> Session::rackPlacement(const Node& stage, const Dev
     return result;
 }
 
+const StripMeter* Session::rackMeter(std::int64_t rack, std::int64_t chain) const {
+    if (!rackActivity(rack, chain)) return nullptr;
+    return &racks_.at(rack)->branches.at(chain).strip.meter();
+}
+
 std::shared_ptr<const RackActivity> Session::rackActivity(std::int64_t rack, std::int64_t chain) const {
     const auto found = racks_.find(rack);
     if (found == racks_.end() || !deviceLayout_ || !deviceLayout_->device(rack) ||
@@ -805,11 +810,13 @@ std::vector<RackControl> Session::rackControls(const rows::Model& model) {
             RackGateSettings settings{chain->zones, kind, rack::FadeLaw::Gain, selector, row.enabled};
             StripControlImage image;
             image.audible = row.enabled && !chain->muted && (!solo || chain->soloed);
+            image.config.volumeDb = chain->volumeDb;
+            image.config.pan = chain->pan;
             // A hard selector edge lets a delay or reverb decay. A fade edge
             // attenuates that chain's output all the way to silence.
             const auto& zone = chain->zones.selector;
             if (const auto gain = rack::zoneWeight(zone, selector, settings.law)) {
-                if (*gain > 0.0) image.config.volumeDb = 20.0 * std::log10(*gain);
+                if (*gain > 0.0) image.config.volumeDb += 20.0 * std::log10(*gain);
                 else image.audible = false;
             } else if (!zone || (selector < zone->low ? zone->low < zone->lowFade : zone->highFade < zone->high)) {
                 image.audible = false;
@@ -2851,7 +2858,9 @@ struct SessionEndpoint::EngineEdits final : AppliedObserver {
         image.reset();
         if (batch->operations().empty()) return;
         if (std::ranges::all_of(batch->operations(), [](const auto& op) {
-                return op.dispatchedType == "chain.setMute" || op.dispatchedType == "chain.setSolo";
+                return op.dispatchedType == "chain.setMute" || op.dispatchedType == "chain.setSolo" ||
+                       op.dispatchedType == "chain.setVolume" || op.dispatchedType == "chain.setPan" ||
+                       op.dispatchedType == "chain.restoreMix";
             })) {
             rackSwitches = std::move(batch);
             return;
@@ -3045,17 +3054,20 @@ bool Session::refreshRackControls(const Store& store) {
         const auto& current = model_.deviceChains[i];
         if (row.id != current.id || row.parentDeviceId != current.parentDeviceId || row.trackId != current.trackId ||
             row.id != playbackModel_.deviceChains[i].id) return false;
-        if (repeat && (row.muted != current.muted || row.soloed != current.soloed)) return false;
+        if (repeat && (row.muted != current.muted || row.soloed != current.soloed ||
+                       row.volumeDb != current.volumeDb || row.pan != current.pan)) return false;
     }
     if (repeat) return true;
     auto nextControls = rackControls(next);
     gestureAudio_->publishRackControls(std::move(nextControls));
-    // The committed receipt contains only the chain switches. Keep the
+    // The committed receipt contains only chain mixer controls. Keep the
     // indexed rows at their stable addresses and update both model views.
     for (std::size_t i = 0; i < next.deviceChains.size(); ++i) {
         const auto& row = next.deviceChains[i];
         model_.deviceChains[i].muted = playbackModel_.deviceChains[i].muted = row.muted;
         model_.deviceChains[i].soloed = playbackModel_.deviceChains[i].soloed = row.soloed;
+        model_.deviceChains[i].volumeDb = playbackModel_.deviceChains[i].volumeDb = row.volumeDb;
+        model_.deviceChains[i].pan = playbackModel_.deviceChains[i].pan = row.pan;
     }
     appliedSequence_ = edits->rackApplied = batch.sequence();
     return true;

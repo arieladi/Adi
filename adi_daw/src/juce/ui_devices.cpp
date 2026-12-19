@@ -1437,6 +1437,7 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
     std::vector<Chain> rows;
     std::vector<std::uint64_t> observed;
     juce::ListBox list{"Rack Chains", this};
+    std::uint64_t mixGeneration = 0;
 
     explicit RackView(DevicePanelView &panel) : owner(panel) {
         follow.setTitle("Auto Select");
@@ -1474,7 +1475,22 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         g.fillRect(1, 1, width - 2, height - 1);
         g.setFont(look::font(11.5f));
         g.setColour(look::text);
-        g.drawText(getNameForRow(index), 6, 0, std::max(0, width - 12), height, juce::Justification::centredLeft);
+        g.drawText(getNameForRow(index), 6, 0, std::max(0, width - 124), height, juce::Justification::centredLeft);
+    }
+    juce::Component *refreshComponentForRow(int index, bool, juce::Component *existing) override {
+        std::unique_ptr<RackMixerStrip> chainRowComponent(static_cast<RackMixerStrip *>(existing));
+        if (index < 0 || index >= getNumRows() || !owner.data) return nullptr;
+        auto &root = owner.strip.root;
+        const auto *track = root.reader().findTrack(owner.data->track);
+        if (!track) return nullptr;
+        const auto chainId = rows[static_cast<std::size_t>(index)].id;
+        for (const auto &node : track->rackChains) {
+            if (node.rack != owner.id || node.id != chainId) continue;
+            if (!chainRowComponent) chainRowComponent = std::make_unique<RackMixerStrip>(root.mixerView, true);
+            chainRowComponent->bind(track->id, node, index + 1, false);
+            return chainRowComponent.release();
+        }
+        return nullptr;
     }
     void layout(juce::Rectangle<int> area, bool folded) {
         follow.setVisible(!folded);
@@ -1504,6 +1520,11 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         list.repaint();
     }
     void frame() {
+        const auto generation = owner.strip.root.projectViewGeneration();
+        if (mixGeneration != generation) {
+            mixGeneration = generation;
+            list.updateContent();
+        }
         if (!follow.getToggleState()) return;
         juce::SparseSet<int> active;
         int first = -1;

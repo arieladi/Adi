@@ -333,6 +333,7 @@ struct DeviceChain {
     bool muted = false;
     bool soloed = false;
     rack::Zones zones{};
+    double volumeDb = 0.0, pan = 0.0;
 };
 
 /// `devices`: one row per device in a chain, in `ord` order. Read in
