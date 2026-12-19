@@ -46629,7 +46629,11 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     int inputAttempts = 0;
     int defaultIn;
     bool refused, held; // held: every output is in use by another program (SC-375, the walk's A35)
-    void scanForDevices() override {}
+    juce::String nextOutput;
+    void scanForDevices() override {
+        if (nextOutput.isNotEmpty())
+            outs.addIfNotAlreadyThere(nextOutput);
+    }
     juce::StringArray getDeviceNames(bool wantInputNames) const override { return wantInputNames ? ins : outs; }
     int getDefaultDeviceIndex(bool forInput) const override { return forInput ? defaultIn : 0; }
     int getIndexOfDevice(juce::AudioIODevice *device, bool asInput) const override {
@@ -46643,6 +46647,87 @@ struct ListedAudioType final : juce::AudioIODeviceType {
                           nativeRate, getTypeName(), reportsInactiveInputs, requireSafeBufferRetry);
     }
 };
+void releaseBackgroundAudio(const std::filesystem::path &dir) {
+    settings::AppSettings store(appdata::App::Daw, dir / "background-audio.json");
+    constexpr auto key = "audio.releaseDeviceInBackground";
+    check(settingAvailable(key) && store.get(key) == "never", "SC-08: releasing background audio is opt-in");
+    juce::AudioDeviceManager manager;
+    auto driver = std::make_unique<ListedAudioType>(juce::StringArray{}, 0);
+    auto *const listed = driver.get();
+    manager.addAudioDeviceType(std::move(driver));
+    BackgroundAudio background;
+    auto update = [&](bool foreground, bool playing) {
+        return background.update(manager, store, foreground, playing);
+    };
+    const auto open = [&] { return manager.getCurrentAudioDevice() != nullptr; };
+    check(openAudioDevice(manager, audioStartupSetup(store), store, false).isEmpty() &&
+              update(false, false).isEmpty() && open(), "SC-08: by default the device stays open on focus loss");
+    const auto before = manager.getAudioDeviceSetup();
+    std::string why;
+    check(store.set(key, "whenStopped", {}, why) && update(false, true).isEmpty() && open() &&
+              update(false, false).isEmpty() && !open() && background.released,
+          "SC-08: When Stopped releases on stop even if focus was already elsewhere");
+    check(update(false, false).isEmpty() && !open() && update(false, true).isEmpty() && open(),
+          "SC-08: When Stopped reopens for playback requested while still in the background");
+    check(update(false, false).isEmpty() && !open() && update(true, false).isEmpty() && open() &&
+              manager.getAudioDeviceSetup() == before && listed->inputAttempts == 0,
+          "SC-08: returning restores the same channels and format without opening the microphone");
+    check(store.set(key, "always", {}, why) && update(false, true).isEmpty() && !open() &&
+              store.set(key, "never", {}, why) && update(false, true).isEmpty() && open(),
+          "SC-08: Always releases during playback too and Never reopens the device");
+    check(store.set(key, "whenStopped", {}, why) && update(false, false).isEmpty() && !open(),
+          "SC-08: release before disconnect");
+    listed->outs.clear();
+    check(update(true, false).isNotEmpty() && !open() && !background.released,
+          "SC-08: report an unavailable device on return");
+    listed->outs.add("Speakers");
+    check(update(true, false).isEmpty() && !open(),
+          "SC-08: no repeated reopen attempts or opening a device we did not release");
+}
+void linuxBackendChooser(const std::filesystem::path &dir) {
+    settings::AppSettings saved(appdata::App::Daw, dir / "linux-backend.json");
+    juce::AudioDeviceManager manager;
+    manager.addAudioDeviceType(std::make_unique<ListedAudioType>(juce::StringArray{}, 0, false, false, "ALSA"));
+    auto server = std::make_unique<ListedAudioType>(juce::StringArray{}, 0, false, false, "JACK");
+    auto *const jack = server.get();
+    manager.addAudioDeviceType(std::move(server));
+    std::string why;
+    check(audioStartupDriver(saved).empty() && saved.set("audio.driverType", "ALSA", {}, why) &&
+              audioStartupDriver(saved) == "ALSA", "SC-393: honour ALSA saved before the backend chooser");
+    check(saved.set("audio.linuxBackend", "PipeWire/JACK", {}, why), "SC-393: save a Linux backend");
+#if JUCE_LINUX
+    check(audioStartupDriver(saved) == "PipeWire/JACK", "SC-393: a Linux backend takes precedence at startup");
+#else
+    check(audioStartupDriver(saved) == "ALSA", "SC-393: the Linux choice is local to Linux");
+#endif
+    jack->outs.clear();
+    check(selectAudioDriver(manager, "ALSA") && !selectAudioDriver(manager, "PipeWire/JACK") &&
+              manager.getCurrentAudioDeviceType() == "ALSA",
+          "SC-393: a stopped server reports an unavailable backend and leaves ALSA alone");
+    jack->nextOutput = "system"; // server started after the initial scan
+    SettingsPanel panel(saved, [&] { return std::make_unique<AudioDevicePage>(manager, saved); });
+    panel.showPage("Audio");
+    check(std::none_of(panel.rows().begin(), panel.rows().end(),
+                       [](const auto &row) { return row->setting.key == "audio.linuxBackend"; }),
+          "SC-393: the driver chooser replaces the separate backend row");
+    juce::ComboBox *drivers = nullptr;
+    for (auto *child : panel.audioDevices()->getChildren())
+        if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Driver Type")
+            drivers = box;
+    check(drivers && drivers->getNumItems() == 2 && drivers->getItemText(0) == "ALSA" &&
+              drivers->getItemText(1) == "PipeWire/JACK", "SC-393: one driver chooser offers both Linux backends");
+    if (drivers) {
+        drivers->setSelectedItemIndex(1, juce::sendNotificationSync);
+        check(manager.getCurrentAudioDeviceType() == "JACK" && drivers->getText() == "PipeWire/JACK" &&
+                  openAudioDevice(manager, audioStartupSetup(saved), saved, false).isEmpty() &&
+                  manager.getAudioDeviceSetup().outputDeviceName == "system" && jack->inputAttempts == 0,
+              "SC-393: the PipeWire/JACK choice opens JUCE's JACK output without a microphone");
+    }
+#if JUCE_LINUX
+    panel.restoreDefaults();
+    check(audioStartupDriver(saved).empty(), "SC-393: Restore Defaults clears the backend and driver together");
+#endif
+}
 // The first launch follows the device's rate and waits to open a microphone until recording needs it.
 void firstRunAudioInput(const std::filesystem::path &dir) {
     settings::AppSettings fresh(appdata::App::Daw, dir / "first-run-audio.json");
@@ -51978,6 +52063,8 @@ int main(int argc, char **argv) {
                 juce::PNGImageFormat{}.writeImageToStream(linkImage, *stream);
         }
     }
+    trace("releaseBackgroundAudio", [&] { releaseBackgroundAudio(temp.path()); });
+    trace("linuxBackendChooser", [&] { linuxBackendChooser(temp.path()); });
     trace("firstRunAudioInput", [&] { firstRunAudioInput(temp.path()); });
     trace("playbackProblemNotices", [&] { playbackProblemNotices(commands, temp.path()); });
     trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });

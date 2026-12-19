@@ -28,8 +28,8 @@ struct DeviceGrant {
 };
 
 /// SC-379: `audio.driverType`'s value for one of JUCE's device type names. Windows Audio has three modes,
-/// each its own type: "WASAPI" (shared), "WASAPI Exclusive", "WASAPI Low Latency"; every other type keeps
-/// its own name. All three were saved as "WASAPI" and reopened shared.
+/// each its own type: "WASAPI" (shared), "WASAPI Exclusive", "WASAPI Low Latency".
+/// SC-393: JACK is the PipeWire/JACK backend. Other types keep their own names.
 [[nodiscard]] std::string driverSettingFor(const std::string& typeName);
 /// Whether JUCE's type `typeName` is the one the setting names.
 [[nodiscard]] bool driverSettingNames(const std::string& setting, const std::string& typeName);
