@@ -2414,6 +2414,74 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
         return ok;
     };
 
+    // SC-09: change only the opaque chunk, without opening an editor or notifying the host.
+    enum class Edit { Duplicate, Paste, Remove, DeleteTrack };
+    const auto unannouncedDeviceEdits = [&](const char *name, Edit edit) {
+        auto doc = start(name);
+        if (!doc) return;
+        const auto id = fixtureId(*doc);
+        const auto change = [&](std::uint8_t value) {
+            auto *plugin = live(*doc, id);
+            if (plugin) plugin->patch = value;
+            return plugin != nullptr;
+        };
+        const auto select = [&](auto action) {
+            const auto panel = doc->parameterFeed().current();
+            const auto selected = std::find_if(panel->begin(), panel->end(), [id](const auto &p) { return p.id == id; });
+            return selected != panel->end() && action(std::span{&*selected, 1});
+        };
+        const auto hasCopy = [&](int expected) {
+            const auto panel = doc->parameterFeed().current();
+            return std::count_if(panel->begin(), panel->end(), [&](const auto &item) {
+                return item.track == track && item.name == ref.name && item.id != id &&
+                       patch(*doc, item.id) == expected;
+            }) == 1;
+        };
+        std::vector<DeviceCopy> clipboard;
+        const auto copy = [&](auto selection) { return doc->copyDevices(selection, clipboard); };
+        // A retired instance can outlive its row. Check the actual deletion
+        // and the persisted chunk too, so retaining a live object cannot pass.
+        const auto storedPatch = [&] {
+            SQLite::Statement q(doc->store().db(),
+                "SELECT b.data FROM devices d LEFT JOIN plugin_state p ON p.device_id=d.id AND p.stream_role='chunk' "
+                "LEFT JOIN state_blobs b ON b.hash_blake3=p.state_hash WHERE d.id=?");
+            q.bind(1, id);
+            if (!q.executeStep()) return -1;
+            const auto data = q.getColumn(0);
+            return data.getBytes() > 0 ? static_cast<int>(*static_cast<const std::uint8_t *>(data.getBlob())) : -2;
+        };
+        if (edit == Edit::Duplicate) {
+            check(change(11) && select(copy) && doc->pasteDevices(clipboard, track, {}) &&
+                      patch(*doc, id) == 11 && hasCopy(11),
+                  "SC-09: Duplicate takes the live chunk even without an editor or change event");
+            check(undo(*doc) && patch(*doc, id) == 11 && !hasCopy(11),
+                  "SC-09: undoing Duplicate leaves the original playing its live patch");
+        } else if (edit == Edit::Paste) {
+            check(change(22) && select(copy) && change(33) && doc->pasteDevices(clipboard, track, {}) &&
+                      patch(*doc, id) == 33 && hasCopy(22),
+                  "SC-09: Paste uses the Copy-time chunk and keeps later changes on the source");
+            check(undo(*doc) && patch(*doc, id) == 33 && !hasCopy(22),
+                  "SC-09: undoing Paste preserves the later patch on the source");
+        } else if (edit == Edit::Remove) {
+            check(change(44) && select([&](auto selection) { return doc->removeDevices(selection); }) &&
+                      storedPatch() == -1, "SC-09: removing the selected device removes its row");
+            check(undo(*doc) && patch(*doc, id) == 44 && storedPatch() == 44,
+                  "SC-09: Undo after device deletion restores the unannounced patch");
+        } else {
+            OpRequest removeTrack;
+            removeTrack.opType = "track.delete";
+            removeTrack.payload = {{"id", track}};
+            check(change(55) && doc->requirePluginState() && doc->ops().submit(removeTrack).ok &&
+                      doc->synchronise() && storedPatch() == -1, "SC-09: deleting the track removes its device row");
+            check(undo(*doc) && patch(*doc, id) == 55 && storedPatch() == 55,
+                  "SC-09: Undo after track deletion restores the unannounced patch");
+        }
+    };
+    unannouncedDeviceEdits("silent-duplicate.adi", Edit::Duplicate);
+    unannouncedDeviceEdits("silent-paste.adi", Edit::Paste);
+    unannouncedDeviceEdits("silent-device-delete.adi", Edit::Remove);
+    unannouncedDeviceEdits("silent-track-delete.adi", Edit::DeleteTrack);
+
     if (auto doc = start("unchanged.adi")) {
         const auto id = fixtureId(*doc);
         const auto before = History(doc->store()).head();

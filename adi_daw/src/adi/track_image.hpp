@@ -3,6 +3,7 @@
 #include "adi/ops.hpp"
 #include <cstddef>
 #include <string_view>
+namespace adi { class RowIds; }
 namespace adi::detail {
 inline constexpr std::size_t kRackUndoLimitBytes = 4 * 1024 * 1024;
 inline constexpr std::string_view kRackUndoLimitMessage = "lossy_undo would exceed the 4 MiB exact rack undo limit";
@@ -29,6 +30,13 @@ struct ClipDropTrack {
 // keeps the original clip id and transfers its envelopes to the cloned device/track lanes.
 ClipDropTrack copyTrackForClipDrop(SQLite::Database &, std::int64_t source, std::int64_t clip, bool copy,
                                   std::int64_t parent, std::int64_t index, std::int64_t retainedDeviceId = 0);
+// SC-143: the source and destination can be different stores. Keep pooled ids
+// for the caller to resolve by hash or plug-in identity before publication.
+Payload captureLibraryRows(SQLite::Database &, std::int64_t track, std::optional<std::int64_t> clip);
+ClipDropTrack cloneLibraryRows(SQLite::Database &, const Payload &, std::optional<std::int64_t> clip,
+                               std::int64_t index, std::int64_t retainedDeviceId, RowIds &ids);
+// Split a cloned clip into device.insert packets and the remaining clip rows.
+std::vector<Payload> takeLibraryDevices(SQLite::Database &, Payload &rows);
 // Read-only causal source rows for render fingerprints. Includes restrictive
 // FK dependants, with no delete/restore safety relaxation. Freeze metadata and
 // purely visual/controller layout rows are excluded to avoid self-reference.

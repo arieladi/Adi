@@ -2421,6 +2421,7 @@ void AdiRootComponent::vblankFrame() noexcept {
     vblankFrame_ = false;
 }
 void AdiRootComponent::frame() noexcept {
+    browser.pollLibraryTransfer();
     browser.syncPreviewToggle();
     status.expireZoom();
     // Root owns exactly one reader for the presented frame; descendants borrow it.
