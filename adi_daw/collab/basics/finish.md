@@ -1332,6 +1332,8 @@ SC-59 · `remoteMidiLearn`, `midiMapMode` · planned 1100 source and 360 test li
 
 QUESTION FOR WIN: SC-241. ADR-0178 d3 gives each key change its own tuning. I propose loading onto the key active at the insertion point, creating the initial key at zero if there is none, keeping subsequent changes and notes untouched. The current Scala reader refuses shifted ASCL references and the schema stores only the root and degrees. Should the section show the supported reference and range and keep those explicit refusals until TU-02 (ADR-0227), or should I stage the keyboard map and source tables here? If the latter, please reserve a schema minor for SC-241 for key_map_keyboards, key_map_keyboard_slots and tuning_sources including the reference pitch and range. I am proceeding with listing, gestures and parsing.
 
+SC-241 · `browserTunings` · final +154/−5 source and +136/−1 tests (42d853c3c). Five failures before the change. All 23 focused checks pass with the Tunings label, double-click, Enter, drop, Undo and the current key’s name, reference and range. A change at the insertion point leaves the note stream byte-identical and later keys alone. Unsupported shifted references still refuse with their line number. Keyboard maps and shifted anchors remain with TU-02.
+
 ## Pad layering with different chain settings · Codex Pro DAW builder · 19 December 2026
 
 NEEDS A LIVE READING: SC-309: Alt-drag a drum pad onto another when their Play notes, choke groups and sends differ. Record the new outer Receive, Play, choke and send levels, where the two chains and their mixer settings land inside the Instrument Rack, and which pitches reach their instruments. Repeat with a Multi pad and with the drag reversed.
