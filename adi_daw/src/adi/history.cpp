@@ -397,7 +397,7 @@ std::optional<History::Step> History::nextRedo() const {
     }
 }
 
-History::Result History::undo(StoredRestore access) {
+History::Result History::undo(StoredRestore access, std::optional<std::int64_t> expectedHead) {
     Result r;
     if (!mutationAllowed(store_, r.error)) return r;
     auto navigation = gesture::detail::beginNavigation(store_);
@@ -420,6 +420,10 @@ History::Result History::undo(StoredRestore access) {
         // the next undo would then act on the wrong transaction.
         SQLite::Transaction txn(db);
         const auto here = head();
+        if (here != step->lastSeq || (expectedHead && here != expectedHead)) {
+            r.error = "The project changed before Undo.";
+            return r;
+        }
         const auto pending = history_detail::capturePendingRedoTip(
             store_, here && !childOf(db, here) ? here : std::nullopt);
         detail::AppliedBatchBuilder applied(store_, r.sessionReloadRequired ? AppliedBatchKind::ReplayBaseReset

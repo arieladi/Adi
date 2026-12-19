@@ -73,6 +73,7 @@ inline constexpr int kGraphWorkersMinimumFrames = 1024;
 inline constexpr char kNewMidiInputTrackKey[] = "midi.trackOnForNewInputs";
 inline constexpr char kEmptyArrangementTrackKey[] = "editing.emptyArrangementTrack";
 inline constexpr char kBrowserFavoriteMarksKey[] = "browser.favoriteMarks";
+inline constexpr char kBrowserLabelsKey[] = "browser.labels";
 inline constexpr char kBrowserPreviewEnabledKey[] = "browser.previewEnabled";
 inline constexpr bool kBrowserPreviewStartsEnabled = false;
 /// SC-145: the width of the Browser's left list, kept with the program as Live keeps its Browser.
