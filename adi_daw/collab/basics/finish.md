@@ -1294,3 +1294,5 @@ SC-466 · `independentAnalysers` · planned 280 source and 130 test lines for th
 CLAIMED SC-370, windows, 2026-12-19
 
 SC-370 · `highContrastAppearance` · planned 170 source and 100 test lines for an optional high-contrast look via Theme & Colors. Use the existing Contrast control and preserve the five themes at its default.
+
+SC-466 · `independentAnalysers` · final +78/−13 source and +112/−5 tests (755207c91). Two failures before the change. All 24 focused checks and all 964 Mix View checks pass offscreen. Info double-click opens a separate normal window with its own clock, source, page and saved position. It starts on the preview’s renderer and can switch to All without changing the preview or the mixer. Checked the placement and window behaviour without a physical second display.
