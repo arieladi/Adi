@@ -817,6 +817,9 @@ SC-240 · `keymapGolden` · six shortcut snapshot lines in `29a78800d`, final +7
 For win: codex/clip-envelopes-grooves at 148b9e06d is ready
 SC-461 review · `touchingAutomationEdges` reproduced both missing steps and the lost Hold. `d635dfe27` (+53/−3) preserves a neighbour’s value and outgoing curve on a shared destination edge. Both directions, both ID orders and exact Undo/Redo passed. Main #942 merged with `pasteAudioTwice` and `clipboardFirstSave` both running. WERROR, five shadow checks and all 53 suites passed together, including all 27 GUI targets. 789 edit-plan checks and 10,185 shell checks passed.
 For win: codex/clip-paste-and-moves at be47028f8 is ready
+SC-361 and SC-362 · already built on `codex-work/control-bar` at `bf6b32b9e` and `1bc9855af`. No duplicate implementation.
+CLAIMED SC-393, recorder, 2026-12-19
+SC-393 · `linuxAudioBackend` · 145 lines planned. ADR-0145 d4, ALSA or PipeWire/JACK. The separate hardware walk stays with DF-E125.
 QUESTION FOR WIN: reserve a schema minor for SC-219: audio_clips.ram_mode, a per-clip boolean shared with Session's existing launch flag. The initial push used 1.31 under the old instruction and will be corrected.
 QUESTION FOR WIN: reserve a schema minor for SC-217: relative audio clip Gain, Transpose and Sample Offset envelopes with their clip timing. Which timing and warp-marker rules should be stored for these streams (AU-06, DF-E98)?
 QUESTION FOR WIN: reserve a schema minor for SC-228 and SC-240: the song's groove pool, editable groove notes and groove parameters, per-clip assignment and global amount. Can the two rows use the same minor for this feature?
