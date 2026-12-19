@@ -157,6 +157,30 @@ void drumKitSamples() {
     History history(*store);
     check(history.undo().ok && empty() && OpJournal(*store).headSeq()==head && history.redo().ok && loaded(),
           "SC-309: Undo and Redo cover the entire sample batch");
+    check(history.undo().ok && empty(), "SC-309: return to an empty rack before layering");
+    const auto layer = [&](const auto& selection) {
+        return prepareDrumSamples(*store,1,6,127,selection,48000,17,nullptr,40,true);
+    };
+    check(!layer(bad).ok && empty(), "SC-309: a missing middle layer cannot leave a nested rack behind");
+    const auto stack = layer(files);
+    check(stack.ok && empty(), "SC-309: Alt-drop can stack three files even on the last pad");
+    if (!stack.ok) return;
+    const auto layered = [&] {
+        return db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt()==1 &&
+               db.execAndGet("SELECT group_concat(v,',') FROM (SELECT c.name AS v FROM rack_drum_chains m "
+                             "JOIN devices r ON r.chain_id=m.chain_id AND r.rack_kind='instrument' AND r.is_rack=1 "
+                             "JOIN device_chains c ON c.parent_device_id=r.id JOIN devices d ON d.chain_id=c.id "
+                             "JOIN plugin_state s ON s.device_id=d.id WHERE m.receive_note=127 AND m.play_note=60 "
+                             "AND s.stream_role='sample:1' AND r.id>40 AND d.id>40 ORDER BY c.ord,c.id)").getString()
+                   =="kick,snare,kick" &&
+               db.execAndGet("SELECT count(*) FROM media_files").getInt()==2 &&
+               db.execAndGet("SELECT count(*) FROM plugin_refs").getInt()==1;
+    };
+    const auto stacked = commitSampleAssignment(*store,stack);
+    if (!stacked.ok) std::printf("layer kit: %s\n",stacked.error.c_str());
+    check(stacked.ok && layered(), "SC-309: one Receive key owns an Instrument Rack with an instrument per sample");
+    check(stacked.ok && history.undo().ok && empty() && history.redo().ok && layered(),
+          "SC-309: Undo and Redo cover the nested rack, all layers and all media");
 }
 
 void assignmentAndPlayback() {

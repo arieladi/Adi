@@ -199,7 +199,8 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
         const bool drumRack = ref.format=="internal" && ref.uid==kDrumRackUid;
         if (drumRack && !db.tableExists("rack_drum_chains"))
             throw std::runtime_error("Drum Racks require song format 1.44.");
-        const bool registered = !drumRack && reference.executeStep();
+        const bool structural = drumRack || (padChain && ref.format=="internal" && ref.uid==detail::kPadLayersUid);
+        const bool registered = !structural && reference.executeStep();
         // The project's existing reference determines the resulting role.
         const auto insertionRole = detail::deviceRole(replace && registered ? reference.getColumn(1).getString() : ref.subtype);
         // Built-in instruments and Browser plug-in loads can replace an
@@ -238,7 +239,7 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
             request.targetKind=kind;request.targetId=id;result.requests.push_back(std::move(request));
         };
         if(registered)result.referenceId=reference.getColumn(0).getInt64();
-        else if (!drumRack) {
+        else if (!structural) {
             result.referenceId=ids.next("plugin_refs");
             auto row=referenceRow(db,{{"id",result.referenceId},{"format",ref.format},{"uid",ref.uid},{"vendor",ref.vendor},
                 {"name",ref.name},{"version",ref.version},{"subtype",ref.subtype},{"path_hint",ref.pathHint},{"is_shell",ref.isShell?1:0},
@@ -309,8 +310,8 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
         result.deviceId=ids.next("devices");
         Payload deviceRow{{"id",result.deviceId},{"chain",result.chainId},
             {"ord",replacementOrd.value_or(static_cast<std::int64_t>(position))},
-            {"name",ref.name},{"enabled",enabled},{"rack",drumRack}};
-        if (drumRack) deviceRow["rackKind"] = "drum";
+            {"name",ref.name},{"enabled",enabled},{"rack",structural}};
+        if (structural) deviceRow["rackKind"] = drumRack ? "drum" : "instrument";
         else deviceRow["ref"] = result.referenceId;
         append("device.insert",std::move(deviceRow),"device",result.deviceId);
         if (plugin && plugin->expressionRoute && *plugin->expressionRoute != engine::RouteChoice::Auto)
@@ -339,7 +340,8 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
 static PreparedBuiltinInsert prepareBuiltin(Store& store,std::string_view uid,std::int64_t track,std::optional<std::int64_t> before,
     std::int64_t retainedDeviceId,std::span<const OpRequest> newTrack,bool exclusiveArm,std::optional<std::int64_t> replace = {},
     std::optional<std::int64_t> padChain = {}) {
-    const auto* info=uid==kDrumRackUid ? &kDrumRackInfo : findBuiltin(uid);
+    static constexpr BuiltinInfo layers{detail::kPadLayersUid,"Instrument Rack","Instruments","Instruments",0,true,true,true};
+    const auto* info=uid==kDrumRackUid ? &kDrumRackInfo : padChain && uid==layers.uid ? &layers : findBuiltin(uid);
     if(!info || !info->available) {
         PreparedBuiltinInsert result;
         result.error=info?std::string(info->name)+" is not available through this built-in loader":"unknown built-in device";

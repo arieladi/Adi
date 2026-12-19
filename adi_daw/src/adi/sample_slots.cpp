@@ -170,11 +170,12 @@ PreparedSampleAssignment prepareColorCabDesign(Store& store,std::int64_t deviceI
 }
 PreparedSampleAssignment prepareDrumSamples(Store& store, std::int64_t track, std::int64_t rack,
     int firstKey, std::span<const std::filesystem::path> files, double rate, std::int64_t utc,
-    audio::DecodeCache* cache, std::int64_t retainedDeviceId) {
+    audio::DecodeCache* cache, std::int64_t retainedDeviceId, bool layer) {
     try {
         if (audio::onAudioThread) throw std::runtime_error("Drum samples must be prepared off the audio thread.");
         if (files.empty() || firstKey<0 || firstKey>127) throw std::runtime_error("Choose samples and a drum pad.");
-        if (files.size()>static_cast<std::size_t>(128-firstKey))
+        const bool stack = layer && files.size()>1;
+        if (!stack && files.size()>static_cast<std::size_t>(128-firstKey))
             throw std::runtime_error("There are not enough pads above this note.");
         auto& db = store.db();
         std::optional<SQLite::Transaction> read;
@@ -194,8 +195,7 @@ PreparedSampleAssignment prepareDrumSamples(Store& store, std::int64_t track, st
         PreparedSampleAssignment batch;
         std::set<std::string> mediaHashes;
         bool newReference = false;
-        for (std::size_t i=0; i<files.size(); ++i) {
-            const int key = firstKey + static_cast<int>(i);
+        const auto padChain = [&](int key, const std::string& name) {
             SQLite::Statement pad(db, "SELECT c.id FROM device_chains c JOIN rack_drum_chains m ON m.chain_id=c.id "
                                       "WHERE c.parent_device_id=? AND m.is_return=0 AND m.receive_note=? ORDER BY c.ord,c.id");
             pad.bind(1, rack);
@@ -210,8 +210,28 @@ PreparedSampleAssignment prepareDrumSamples(Store& store, std::int64_t track, st
                 create.targetKind = "chain";
                 create.targetId = chain;
                 create.payload = {{"id",chain},{"device",rack},{"ord",++order},
-                                  {"name",media::pathUtf8(files[i].stem())},{"drum",{{"receive",key},{"play",60}}}};
+                                  {"name",name},{"drum",{{"receive",key},{"play",60}}}};
                 batch.requests.push_back(std::move(create));
+            }
+            return chain;
+        };
+        std::int64_t nested = 0;
+        if (stack) {
+            const auto parent = padChain(firstKey, "Instrument Rack");
+            auto layers = detail::preparePadBuiltin(store, detail::kPadLayersUid, track, parent, retainedDeviceId);
+            if (!layers.ok) throw std::runtime_error(layers.error);
+            nested = retainedDeviceId = layers.deviceId;
+            for (auto& request : layers.requests) batch.requests.push_back(std::move(request));
+        }
+        for (std::size_t i=0; i<files.size(); ++i) {
+            const auto name = media::pathUtf8(files[i].stem());
+            const auto chain = stack ? ids.next("device_chains") : padChain(firstKey + static_cast<int>(i),name);
+            if (stack) {
+                auto& create = batch.requests.emplace_back();
+                create.opType = "chain.create";
+                create.targetKind = "chain";
+                create.targetId = chain;
+                create.payload = {{"id",chain},{"device",nested},{"ord",static_cast<std::int64_t>(i)},{"name",name}};
             }
             auto insertion = detail::preparePadBuiltin(store, sampleInstrumentUid, track, chain, retainedDeviceId);
             if (!insertion.ok) throw std::runtime_error(insertion.error);
@@ -240,7 +260,8 @@ PreparedSampleAssignment prepareDrumSamples(Store& store, std::int64_t track, st
             }
             batch.blobs.insert(batch.blobs.end(),std::make_move_iterator(sample.blobs.begin()),std::make_move_iterator(sample.blobs.end()));
         }
-        for (auto& request : batch.requests) request.label = files.size()==1 ? "Load Drum Sample" : "Load Drum Samples";
+        for (auto& request : batch.requests)
+            request.label = stack ? "Layer Drum Samples" : files.size()==1 ? "Load Drum Sample" : "Load Drum Samples";
         batch.ok = true;
         return batch;
     } catch (const std::exception& e) {

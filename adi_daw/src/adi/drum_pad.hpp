@@ -9,6 +9,7 @@ inline constexpr char kDrumRackUid[] = "org.adidaw.builtin.drum-rack";
 // A structural instrument. It has a Browser identity but no plug-in reference.
 inline constexpr BuiltinInfo kDrumRackInfo{kDrumRackUid, "Drum Rack", "Instruments", "Instruments", 0, true, true, true};
 namespace detail {
+inline constexpr char kPadLayersUid[] = "org.adidaw.rack.instrument";
 // Only for a chain that the same transaction creates or whose owner the caller verified.
 [[nodiscard]] PreparedBuiltinInsert preparePadBuiltin(Store&, std::string_view uid, std::int64_t track,
     std::int64_t chain, std::int64_t retainedDeviceId);
@@ -16,5 +17,5 @@ namespace detail {
 
 [[nodiscard]] PreparedSampleAssignment prepareDrumSamples(Store&, std::int64_t track, std::int64_t rack,
     int firstKey, std::span<const std::filesystem::path> files, double rate, std::int64_t utc,
-    audio::DecodeCache* = nullptr, std::int64_t retainedDeviceId = 0);
+    audio::DecodeCache* = nullptr, std::int64_t retainedDeviceId = 0, bool layer = false);
 }
