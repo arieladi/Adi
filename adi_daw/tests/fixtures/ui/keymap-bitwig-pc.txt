@@ -169,3 +169,5 @@
 29096 Compare: Switch to B: P
 29097 Compare: Copy A to B: 
 29098 Tap Tempo: 
+29099 Groove Pool: Cmd+Alt+6
+29100 Extract Groove: 

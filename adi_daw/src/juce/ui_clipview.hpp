@@ -829,6 +829,7 @@ class ClipViewPanel final : public juce::Component,
     const engine::ClipNode *node() const noexcept { return node_; }
     juce::Colour colour() const noexcept { return colour_; }
     const textproj::Meter &meter() const noexcept { return meter_; }
+    std::int64_t beatOrigin() const noexcept { return details_ ? details_->beatOriginTicks.value_or(0) : 0; }
     juce::Rectangle<int> activatorArea() const noexcept;
     juce::Rectangle<int> titleArea() const noexcept;
     juce::Rectangle<int> mainArea() const noexcept;
@@ -872,9 +873,13 @@ class ClipViewPanel final : public juce::Component,
     NoteEditor notes;
     SampleEditor sample;
     ClipControllerEditor envelopes;
+    AudioEnvelopeEditor audioEnvelopes;
+    bool audioLanes() const noexcept { return audio() && details_->modulation && others_.empty(); }
     void showEnvelopes(bool);
-    bool envelopesShown() const noexcept { return midi() && envelopesShown_; }
+    bool envelopesShown() const noexcept { return (midi() || audioLanes()) && envelopesShown_; }
     juce::Button &envelopesTab() noexcept { return envelopesTab_; }
+    juce::ComboBox &grooveChooser() noexcept { return grooveChooser_; }
+    bool pickGroove(std::int64_t target, std::int64_t key);
     void visibilityChanged() override;
 
   private:
@@ -926,6 +931,10 @@ class ClipViewPanel final : public juce::Component,
     // What follows a number field's change: a Ramp value ramps; the Randomize amount typed randomizes.
     void numberChanged(Field, bool typed);
     juce::TextButton envelopesTab_{"Envelopes"};
+    juce::ComboBox grooveChooser_;
+    juce::TextButton grooveSwap_{"Swap"}, grooveCommit_{"Commit"};
+    std::vector<std::int64_t> grooveIds_;
+    void refreshGrooveChooser();
     bool envelopesShown_ = false;
     bool panelsFolded_ = false;
     Panels arrangement_ = Panels::Vertical;

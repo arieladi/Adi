@@ -16,6 +16,9 @@ class MixAnalysers final : public juce::Component {
     };
     MixAnalysers();
     ~MixAnalysers() override;
+    // Initialise an independent window once. Its controls and history then
+    // belong to that window, even when the Mix View is switched or hidden.
+    void startFromInfo(const MixAnalysers &, const SharedSpectrumView &, const std::shared_ptr<SharedAnalysis> &);
     void setPage(Page);
     Page page() const noexcept { return page_; }
     void setMode(SharedSpectrumView::Mode);
@@ -57,6 +60,7 @@ class MixAnalysers final : public juce::Component {
     int nextMenuId_ = 3;
     Page page_ = Page::All;
     bool followsSelection_ = false;
+    bool lineSpectrum_ = false;
     bool suspended_ = false;
     bool tableDirty_ = true;
 };

@@ -116,6 +116,7 @@ bool DeviceHost::rebuildModel(const rows::Model& model, engine::NodePreparePolic
     opts.physicalOutputs = spec_.physicalOutputs;
     opts.channels = spec_.channels;
     opts.devicesFor = spec_.devicesFor ? spec_.devicesFor : chainSupplier();
+    opts.rackFor = spec_.rackFor;
     opts.sourcesFor = spec_.sourcesFor;
     opts.trackInputMonitorFor = spec_.trackInputMonitorFor;
     opts.tapFor = spec_.tapFor;

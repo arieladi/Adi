@@ -213,6 +213,12 @@ Where an inverse would still exceed a threshold (proposed: 4 MB), the op is
 marked `lossy_undo` and the user is told **before** it commits. Silently dropping
 undo is not acceptable; neither is a 2 GB op log.
 
+For a new rack `device.remove` or `chain.delete`, the journal accepts
+an encoded inverse of up to 4 MiB. A larger inverse returns `lossy_undo`
+and rolls back the entire transaction, including any earlier operations.
+Existing history replays at its recorded size. Shared state blobs remain
+in the pool. Only the captured references count toward the limit.
+
 ### 6.4 Gestures: preview, then one committed action
 
 ADR-0216 supersedes the proposed 300 ms journal merge. `GestureSession`
@@ -746,6 +752,10 @@ supported commands and explicit refusals.
 | `audioClip.setSourceWindow` | e | S | sym | P0 |
 | `audioClip.setWarpEnabled` | e | S | sym | P1 |
 | `audioClip.setWarpMode` | e | S | sym | P1 |
+| `audioClip.setEnvelope` | e | G | sym | P1 |
+| `groove.set` | e | G | sym | P2 |
+| `clip.setGroove` | e | G | sym | P2 |
+| `groove.setAmount` | e | G | sym | P2 |
 | `audioClip.insertWarpMarker` | e | S | pair `removeWarpMarker` | P1 |
 | `audioClip.moveWarpMarker` | e | S | sym, coalescable | P1 |
 | `audioClip.removeWarpMarker` | e | S | cap | P1 |
@@ -779,6 +789,34 @@ clip, `session.setLaunchSettings` updates both rows in one undo step.
 Real-time playback prepares resident pages off the audio thread. If their
 total would exceed the resident audio budget, the player reports the affected
 clip and streams it. Offline rendering keeps its existing paged reader.
+
+**Grooves (MI-05, staged for 1.36).** `groove.set` takes a positive pool
+`id` and a `pattern` object containing the complete `groove_pool` row.
+An empty object removes the groove. Its inverse carries the previous row
+and the list of assignments in `_clips`. Changing a pattern in place keeps
+every assignment. `clip.setGroove` takes a clip `id` and a pool ID in
+`groove`, or zero to select None. `groove.setAmount` takes the global
+percentage `amount` or an empty request to restore the absent default.
+These operations leave the clip's source notes and Warp markers intact.
+
+Commit Groove groups one `note.applyDiff` on MIDI or a captured
+`arranger.splice` on Warp markers with `clip.setGroove` set to None.
+An unchanged performance needs only the assignment cleared. Undo restores
+both the performance and the assignment. Extract Groove reads only the
+playing portion of the source, beginning at its content offset. Dragging
+a groove to empty time on a MIDI track makes one editable clip and its
+note stream together. Re-extracting those notes creates a pool entry
+that can replace another through Hot-Swap.
+
+**Clip modulation (SC-217, staged for 1.35).** `audioClip.setEnvelope`
+takes the audio clip `id`, the `lane` (`gain`, `transpose` or `sample_offset`)
+and an `envelope` object. Its `linked` and `loop` switches are booleans.
+`start`, `end`, `loopStart` and `length` are local ticks. Each entry of
+`points` is `[tick, value, curve, pointId]` in playback order, with curve 0
+for hold or 1 for linear. The empty object clears the lane. Undo restores
+the previous envelope and its row identity, or removes the first edit.
+The editor submits a whole drag on release. Only authored points enter
+history. See SPEC §6.4 for units and clocks.
 
 **Warp material edits (N17).** The captured clip/range/Time producers also
 accept attached Warp audio. They preserve AWRP/source windows and capture
@@ -1800,11 +1838,37 @@ UI/host producer wiring is introduced.
 | `chain.setZones` | e | S | sym | P2 |
 | `chain.setMute` | e | S | sym | P1 |
 | `chain.setSolo` | e | S | sym | P1 |
+| `chain.setVolume` | e | S | cap `chain.restoreMix` | P1 |
+| `chain.setPan` | e | S | cap `chain.restoreMix` | P1 |
+| `chain.restoreMix` | e | S | cap | P1 |
 | `macro.setValue` | e | S | sym, coalescable | P1 |
 | `macro.rename` | e | N | sym | P1 |
 | `macro.map` | e | S | pair `macro.unmap` | P1 |
 | `macro.unmap` | e | S | cap | P1 |
 | `macro.setRange` | e | S | sym | P1 |
+
+SC-304 and DEV-04 add the optional `drum` object to `chain.create`.
+The owner must be a Drum Rack with [1.44 storage](format/pending/rack-drums-1.44.md).
+The keys are `receive`, `play`, `choke` and `return`. Omitted note fields mean
+All Notes, unchanged pitch and no choke. A return has no note fields.
+One Drum Rack can have up to six returns.
+
+SC-303 adds `chain.setVolume {id,db}` and `chain.setPan {id,pan}` for
+rack-owned chains in the staged [1.43 format](format/pending/rack-chain-mix-1.43.md).
+The first edit creates a mix row. Each inverse `chain.restoreMix {id,row?}`
+restores the previous pair, removing the row if it was absent. Undo of
+`chain.delete` restores the chain mix and switches with its other contents.
+`chain.setMute` and `chain.setSolo` keep the original chain flags. Unfolded
+tracks and chains belong to the window and have no journal entries.
+
+DEV-03 (SC-304) captures the chain and all affected rows in `contents`
+when deleting a chain. Undo passes this image to `chain.create` in the
+same transaction. It includes nested devices, their parameters and state
+references, zones, routing, mappings and links cleared on surviving rows.
+Undo refuses a changed survivor. Redo checks the captured subtree before
+removing it again. Older chain operations retain their recorded behaviour.
+New child chains require a rack parent. A `device.move` destination must
+lead to a track without passing through the moving device.
 
 N7's `ParamOps::uiEvent` emits the existing `device.setParam` requests with
 the same first-touch opener and normalization as a plug-in's own edit capture.

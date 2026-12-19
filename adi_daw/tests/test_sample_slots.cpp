@@ -50,6 +50,63 @@ float render(DeviceInstance& instance) {
     countAllocations=false;
     return output[0][63];
 }
+void oneShotLoadDefaults() {
+    test::TempDirectory directory{"sample_slots", "oneshot"};
+    StoreError error{};
+    auto store = Store::create(directory.path() / "song.adi", error);
+    if (!store) throw std::runtime_error(toString(error));
+    auto& db = store->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(2,'midi','Keys'),(9,'master','Main')");
+    auto sample = [&](const char* name, std::uint32_t frames) {
+        const auto path = directory.path() / name;
+        std::vector<float> wave(frames, .25f);
+        audio::WavWriter writer(path, 8000, 1, audio::WavFormat::Float32);
+        writer.write(wave.data(), frames);
+        writer.close();
+        return path;
+    };
+    const auto hit = sample("hit.wav", 256);
+    const auto insert = prepareSampleInstrument(*store, 2, hit, 48000, 1);
+    if (!insert.ok) throw std::runtime_error(insert.error);
+    check(commitSampleAssignment(*store, insert).ok, "SC-609: drop a drum hit onto a MIDI track");
+    const auto id = insert.deviceId;
+    auto value = [&](const char* param, double fallback) {
+        SQLite::Statement read(db, "SELECT normalized_value FROM plugin_params WHERE device_id=? AND param_id=?");
+        read.bind(1, id);
+        read.bind(2, param);
+        return read.executeStep() ? read.getColumn(0).getDouble() : fallback;
+    };
+    auto trigger = [&] { return value("1", 0.) == .5 && value("5", 1.) == 0. && value("11", 0.) == 0.; };
+    auto loop = [&] { return value("1", 0.) == 0. && value("5", 1.) == 1.; };
+    auto assign = [&](const std::filesystem::path& path) {
+        const auto prepared = prepareSampleAssignment(*store, id, 1, path, 48000, 2);
+        if (!prepared.ok) throw std::runtime_error(prepared.error);
+        return commitSampleAssignment(*store, prepared).ok;
+    };
+    check(trigger(), "SC-609: a short sample loads as 1-Shot, Trigger, Loop off");
+    // 24 bars at 120 BPM in 3/4. Use source frames, independent of the engine rate.
+    db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
+            "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,3,4)");
+    const auto edge = sample("edge.wav", 36 * 8000);
+    const auto longer = sample("longer.wav", 36 * 8000 + 1);
+    check(assign(edge) && trigger(), "SC-609: exactly 24 bars is short");
+    check(assign(longer) && loop(), "SC-609: a frame beyond 24 bars opens in Classic with Loop on");
+    check(History(*store).undo().ok && trigger() && History(*store).redo().ok && loop(),
+          "SC-609: the replacement and its playback settings share one Undo step");
+    db.exec("UPDATE tempo_map SET bpm=60 WHERE pos_ticks=0");
+    check(assign(sample("cap.wav", 64 * 8000)) && trigger() &&
+              assign(sample("over.wav", 64 * 8000 + 1)) && loop(),
+          "SC-609: the 64 second limit wins when 24 bars take longer");
+    OpRequest gate, volume;
+    gate.opType = volume.opType = "device.setParam";
+    gate.payload = {{"dev", id}, {"param", "11"}, {"norm", 1.}};
+    volume.payload = {{"dev", id}, {"param", "18"}, {"norm", .375}};
+    check(OpJournal(*store).commit(std::array{gate, volume}).ok, "SC-609: customize Gate and Volume");
+    check(assign(hit) && trigger() && value("18", 0.) == .375,
+          "SC-609: replacing a loop with a hit selects Trigger and leaves the volume alone");
+    check(History(*store).undo().ok && loop() && value("11", 0.) == 1. && value("18", 0.) == .375,
+          "SC-609: Undo restores the earlier Gate and keeps the volume");
+}
 void assignmentAndPlayback() {
     test::TempDirectory directory{"sample_slots","project"};StoreError error{};auto store=Store::create(directory.path()/"song.adi",error);
     if(!store)throw std::runtime_error(toString(error));
@@ -148,6 +205,7 @@ void callbackRefusal() {
 }
 int main(){try{
 #if ADI_WITH_PD
+oneShotLoadDefaults();
 assignmentAndPlayback();
 #endif
 callbackRefusal();}catch(const std::exception& exception){countAllocations=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

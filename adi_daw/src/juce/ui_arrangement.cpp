@@ -4570,6 +4570,7 @@ juce::PopupMenu ArrangementView::contextMenuItems(bool header, const engine::Aut
                             if (safe != nullptr)
                                 safe->canvas.editMaterialSelection(true);
                         });
+                    if (root.grooves.available && ids.size()==1) addActive(Command::ExtractGroove);
                     if (!deleteFades(current->tracks, ids).ops.empty())
                         addActive(Command::DeleteFades);
                     if (auto fades = clipFadeMenu(*current, ids, pointerTick.value_or(sel.insert)); fades.getNumItems() > 0)
@@ -5959,6 +5960,10 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
     // After the window's state is kept, which clears the Status Bar: a refusal stays on it.
     if (moved) {
         repaint();
+        // SC-144. Dropping a title into a Browser folder saves the track at its original positions.
+        auto &browser = view.root.browser;
+        if (browser.saveLibraryItemAt(browser.getLocalPoint(this, e.getPosition()), dragged))
+            return;
         view.root.moveTracks(dragged, (movingReturn_ ? returnDropAt(e.y) : dropAt(e.y)).to);
     }
 }
@@ -6001,10 +6006,14 @@ bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
     return view.canvas.keyPressed(key);
 }
 bool TrackHeaderList::isInterestedInDragSource(const SourceDetails &details) {
+    if (BrowserPanel::projectDrag(details.description))
+        return true;
     return view.root.devices.isMovingDevice(details) || view.root.browser.acceptsDeviceDrop(details) ||
            !BrowserPanel::droppedFiles(details.description).isEmpty();
 }
 void TrackHeaderList::itemDragMove(const SourceDetails &details) {
+    if (BrowserPanel::projectDrag(details.description))
+        return;
     if (view.root.devices.isMovingDevice(details) || view.root.browser.acceptsDeviceDrop(details)) {
         view.canvas.previewDeviceDrop(details.localPosition.y, true);
         return;
@@ -6014,6 +6023,8 @@ void TrackHeaderList::itemDragMove(const SourceDetails &details) {
 void TrackHeaderList::itemDragExit(const SourceDetails &) { view.canvas.clearDropPreview(); }
 void TrackHeaderList::itemDropped(const SourceDetails &details) {
     view.canvas.clearDropPreview();
+    if (view.root.browser.dropProject(details.description))
+        return;
     if (view.root.devices.isMovingDevice(details)) {
         view.dropMovedDevice(details);
         return;
@@ -6035,7 +6046,8 @@ void TrackHeaderList::fileDragExit(const juce::StringArray &) { view.canvas.clea
 void TrackHeaderList::filesDropped(const juce::StringArray &files, int, int y) {
     view.canvas.clearDropPreview();
     if (const auto *target = view.geometry.trackAt(view.reader(), y))
-        view.root.dropAudioPaths(files, target->id, view.geometry.selection.insert);
+        if (!view.root.browser.dropLibraryFile(files, target->id, view.geometry.selection.insert))
+            view.root.dropAudioPaths(files, target->id, view.geometry.selection.insert);
 }
 void ArrangementCanvas::paint(juce::Graphics &g) {
     // Live's lanes: grey, every other group of bars a shade lighter, the selected
@@ -11109,6 +11121,25 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         view.changed(); // Clear the destination outline even if the range stayed where it was.
         return;
     }
+    if (moving_ && clipMoveStarted_ &&
+        view.root.browser.saveLibraryItemAt(view.root.browser.getLocalPoint(this, e.getPosition()), movingSource_, moving_)) {
+        moving_ = 0;
+        movingAcross_.clear();
+        movingToNewTrack_ = copying_ = selectOnUp_ = clipMoveStarted_ = false;
+        toggleOnUp_ = 0;
+        repaint();
+        return;
+    }
+    if (moving_ && clipMoveStarted_ && view.root.grooves.isVisible() &&
+        view.root.grooves.getLocalBounds().contains(view.root.grooves.getLocalPoint(this,e.getPosition()))) {
+        const auto source = std::exchange(moving_,0);
+        copying_ = movingToNewTrack_ = selectOnUp_ = false;
+        movingAcross_.clear();
+        toggleOnUp_ = 0;
+        view.root.grooves.extract(source);
+        repaint();
+        return;
+    }
     const auto *dropTrack = moving_ != 0 && getLocalBounds().contains(e.getPosition())
         ? view.geometry.trackAt(view.reader(), e.y) : nullptr;
     if (dropTrack && dropTrack->kind == "return")
@@ -12484,6 +12515,9 @@ bool ArrangementCanvas::isInterestedInFileDrag(const juce::StringArray &files) {
     return isMediaFileDrag(files);
 }
 bool ArrangementCanvas::isInterestedInDragSource(const SourceDetails &details) {
+    if (BrowserPanel::projectDrag(details.description))
+        return true;
+    if (BrowserPanel::droppedGroove(details.description)) return true;
     return view.root.devices.isMovingDevice(details) ||
            !BrowserPanel::droppedFiles(details.description).isEmpty() ||
            view.root.browser.acceptsDeviceDrop(details);
@@ -12574,6 +12608,8 @@ void ArrangementCanvas::clearDropPreview() { setDropPreview({}); }
 void ArrangementCanvas::fileDragExit(const juce::StringArray &) { clearDropPreview(); }
 void ArrangementCanvas::itemDragEnter(const SourceDetails &details) { itemDragMove(details); }
 void ArrangementCanvas::itemDragMove(const SourceDetails &details) {
+    if (BrowserPanel::projectDrag(details.description))
+        return;
     const bool moving = view.root.devices.isMovingDevice(details);
     if (moving || view.root.browser.acceptsDeviceDrop(details)) {
         previewDeviceDrop(details.localPosition.y, moving);
@@ -12590,6 +12626,16 @@ void ArrangementView::dropMovedDevice(const juce::DragAndDropTarget::SourceDetai
 }
 void ArrangementCanvas::itemDropped(const SourceDetails &details) {
     clearDropPreview();
+    if (view.root.browser.dropProject(details.description))
+        return;
+    if (const auto key = BrowserPanel::droppedGroove(details.description)) {
+        const auto* target = view.geometry.trackAt(view.reader(), details.localPosition.y);
+        if (const auto* clip = target ? view.geometry.hit(*target, view.geometry.tick(details.localPosition.x)) : nullptr)
+            view.root.clipView.pickGroove(clip->id, key);
+        else if (target)
+            view.root.grooves.makeClip(key,target->id,std::max<std::int64_t>(0,view.geometry.tick(details.localPosition.x)));
+        return;
+    }
     if (details.description.toString() == DevicePanelView::kDeviceMoveDrag) {
         view.dropMovedDevice(details);
         return;
@@ -12612,6 +12658,8 @@ void ArrangementCanvas::filesDropped(const juce::StringArray &files, int x, int 
         return;
     const auto [track, bounds] = dropLane(y);
     if (bounds.isEmpty())
+        return;
+    if (view.root.browser.dropLibraryFile(files, track ? track->id : 0, audioDropTick(x)))
         return;
     // Several files go one after another on that track, or each on a track of its own with Ctrl/Cmd
     // held, as Live places them; one undo step for them all.

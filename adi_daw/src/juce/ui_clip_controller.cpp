@@ -2,6 +2,8 @@
 #include "ui_clip_controller.hpp"
 #include "ui_clipview.hpp"
 #include "ui_controls.hpp"
+#include "ui_decimal.hpp"
+#include "adi/textproj.hpp"
 #include "ui_look.hpp"
 #include "ui_shell.hpp"
 #include "adi/controller_lanes.hpp"
@@ -35,6 +37,206 @@ juce::String laneName(int channel, int cc) {
     return controllerName(cc) + ", Ch " + juce::String(channel + 1);
 }
 } // namespace
+
+AudioEnvelopeEditor::AudioEnvelopeEditor(ClipViewPanel& panel) : panel_(panel) {
+    setWantsKeyboardFocus(true);
+    addAndMakeVisible(chooser_);
+    chooser_.addItem("Gain",1);
+    chooser_.addItem("Transposition",2);
+    chooser_.addItem("Sample Offset",3);
+    chooser_.onChange=[this] {
+        const auto index=chooser_.getSelectedId();
+        if(index>=1 && index<=3)choose(static_cast<clip_mod::Lane>(index-1));
+    };
+    addAndMakeVisible(link_);
+    addAndMakeVisible(loop_);
+    addAndMakeVisible(clear_);
+    link_.onClick=[this]{toggleLink();};
+    loop_.onClick=[this]{toggleLoop();};
+    clear_.onClick=[this]{data_.points.clear();commit();};
+    constexpr std::array titles{"Start","End","Position","Length"};
+    for(std::size_t i=0;i<fields_.size();++i) {
+        auto& field=fields_[i];
+        addAndMakeVisible(field);
+        field.setName(titles[i]);
+        field.setTooltip(field.getName()+" in beats");
+        field.setEditable(true);
+        field.onTextChange=[this,i]{changeRegion(i);};
+    }
+}
+void AudioEnvelopeEditor::sync() {
+    dragging_=false;
+    selected_.reset();
+    const auto* details=panel_.details();
+    if(!details || !details->modulation) {clip_=0;return;}
+    clip_=details->id;
+    const auto* node=panel_.node();
+    const bool beats=node && node->audio && node->audio->warpMode=="beats";
+    const bool pitched=node && node->audio && node->audio->warpMode!="re-pitch";
+    chooser_.setItemEnabled(2,pitched);
+    chooser_.setItemEnabled(3,beats);
+    if(!chooser_.isItemEnabled(static_cast<int>(lane_)+1))lane_=clip_mod::Gain;
+    chooser_.setSelectedId(static_cast<int>(lane_)+1,juce::dontSendNotification);
+    data_=(*details->modulation)[lane_];
+    const auto end=std::max<std::int64_t>(1,details->endMarkerTicks.value_or(details->lengthTicks.value_or(textproj::kWhole)));
+    if(data_.points.empty()) {
+        data_.start=std::min(details->contentOffsetTicks,end-1);
+        data_.end=end;
+        data_.loopStart=details->loopStartTicks;
+        data_.length=details->loopLengthTicks.value_or(end);
+        if(data_.length<1)data_.length=end;
+    }
+    extent_=data_.linked?end:std::max(data_.end,data_.loopStart+data_.length);
+    link_.setButtonText(data_.linked?"Linked":"Unlinked");
+    loop_.setToggleState(data_.loop,juce::dontSendNotification);
+    loop_.setEnabled(!data_.linked);
+    clear_.setEnabled(!data_.points.empty());
+    const std::array ticks{data_.start,data_.end,data_.loopStart,data_.length};
+    for(std::size_t i=0;i<fields_.size();++i) {
+        auto& field=fields_[i];
+        field.setVisible(!data_.linked);
+        field.setText(field.getName()+" "+juce::String(static_cast<double>(ticks[i])/textproj::kPPQ,3),
+                      juce::dontSendNotification);
+    }
+    repaint();
+}
+bool AudioEnvelopeEditor::choose(clip_mod::Lane lane) {
+    if(!chooser_.isItemEnabled(static_cast<int>(lane)+1))return false;
+    lane_=lane;sync();return true;
+}
+bool AudioEnvelopeEditor::commit() {
+    if(!clip_ || panel_.clip()!=clip_ || !panel_.envelopesShown())return false;
+    const auto ok=panel_.root.submitEdit("audioClip.setEnvelope",clip_mod::edit(clip_,lane_,data_),"Edit Clip Envelope");
+    panel_.reread();
+    sync();
+    return ok;
+}
+bool AudioEnvelopeEditor::toggleLink() {
+    if(data_.points.empty())data_.points.push_back({0,clip_mod::neutral[lane_],0,1,0,0,1});
+    data_.linked=!data_.linked;
+    return commit();
+}
+bool AudioEnvelopeEditor::toggleLoop() {
+    if(data_.linked)return false;
+    data_.loop=!data_.loop;
+    return commit();
+}
+void AudioEnvelopeEditor::changeRegion(std::size_t index) {
+    const auto value=decimal::parse(fields_[index].getText().trim().fromLastOccurrenceOf(" ",false,false).toStdString());
+    if(data_.linked || !value || !(*value>=0 && *value<=1.e9)){sync();return;}
+    const std::array targets{&data_.start,&data_.end,&data_.loopStart,&data_.length};
+    *targets[index]=std::llround(*value*textproj::kPPQ);
+    if(data_.start>=data_.end || data_.length<=0){sync();return;}
+    commit();
+}
+juce::Rectangle<int> AudioEnvelopeEditor::plotArea() const noexcept {
+    return getLocalBounds().withTrimmedTop(getWidth()<800?58:32).withTrimmedLeft(52).reduced(6,8);
+}
+void AudioEnvelopeEditor::resized() {
+    auto area=getLocalBounds().reduced(4,2);
+    auto row=area.removeFromTop(24);
+    chooser_.setBounds(row.removeFromLeft(135).reduced(2,1));
+    link_.setBounds(row.removeFromLeft(76).reduced(2,1));
+    loop_.setBounds(row.removeFromLeft(53).reduced(2,1));
+    clear_.setBounds(row.removeFromLeft(108).reduced(2,1));
+    if(getWidth()<800)row=area.removeFromTop(24);
+    const auto width=std::min(110,row.getWidth()/4);
+    for(auto& field:fields_)field.setBounds(row.removeFromLeft(width));
+}
+juce::Point<float> AudioEnvelopeEditor::position(const AutomationPoint& point) const noexcept {
+    const auto plot=plotArea().toFloat();
+    const auto scale=(point.value-clip_mod::low[lane_])/(clip_mod::high[lane_]-clip_mod::low[lane_]);
+    return {plot.getX()+plot.getWidth()*static_cast<float>(static_cast<double>(point.time)/static_cast<double>(extent_)),
+            plot.getBottom()-plot.getHeight()*static_cast<float>(scale)};
+}
+void AudioEnvelopeEditor::paint(juce::Graphics& g) {
+    g.fillAll(look::panel);
+    const auto plot=plotArea();
+    if(plot.isEmpty())return;
+    g.setColour(look::lane);
+    g.fillRect(plot);
+    g.setFont(look::font(look::fontSmall));
+    for(int i=0;i<=4;++i) {
+        const auto y=plot.getBottom()-plot.getHeight()*i/4;
+        g.setColour(look::pianoLine);
+        g.drawHorizontalLine(y,static_cast<float>(plot.getX()),static_cast<float>(plot.getRight()));
+        const auto value=std::lerp(clip_mod::low[lane_],clip_mod::high[lane_],i*.25);
+        const auto label=lane_==clip_mod::Gain?juce::String(value*100,0)+"%":
+            juce::String(value,0)+(lane_==clip_mod::Transpose?" st":" /16");
+        g.setColour(look::text);
+        g.drawText(label,0,y-8,plot.getX()-5,16,juce::Justification::centredRight);
+    }
+    g.reduceClipRegion(plot.expanded(4));
+    g.setColour(look::pianoLine);
+    auto step=static_cast<std::int64_t>(textproj::kPPQ)/4;
+    while(extent_/step>std::max(1,plot.getWidth()/10))step*=2;
+    for(std::int64_t t=0;t<extent_;) {
+        const auto x=position({t,0,0,0,0,0,0}).x;
+        g.drawVerticalLine(juce::roundToInt(x),static_cast<float>(plot.getY()),static_cast<float>(plot.getBottom()));
+        if(extent_-t<=step)break;
+        t+=step;
+    }
+    g.setColour(look::accent);
+    const auto initial=data_.points.empty()?clip_mod::neutral[lane_]:data_.points.front().value;
+    auto prev=position({0,initial,0,0,0,0,0});
+    bool hold=false;
+    for(std::size_t i=0;i<data_.points.size();++i) {
+        const auto at=position(data_.points[i]);
+        if(hold){g.drawLine({prev,{at.x,prev.y}});prev.x=at.x;}
+        g.drawLine({prev,at},1.5f);
+        g.setColour(selected_==i?look::textBright:look::accent);
+        g.fillEllipse(at.x-3,at.y-3,6,6);
+        g.setColour(look::accent);
+        hold=data_.points[i].curve==0;
+        prev=at;
+    }
+    if(prev.x<static_cast<float>(plot.getRight()))g.drawLine(prev.x,prev.y,static_cast<float>(plot.getRight()),prev.y,1.5f);
+}
+void AudioEnvelopeEditor::mouseDown(const juce::MouseEvent& e) {
+    if(!plotArea().contains(e.getPosition()) || !clip_)return;
+    if(isShowing())grabKeyboardFocus();
+    selected_.reset();
+    std::uint64_t id=1;
+    for(std::size_t i=0;i<data_.points.size();++i) {
+        if(position(data_.points[i]).getDistanceFrom(e.position)<6)selected_=i;
+        id=std::max(id,data_.points[i].point_id+1);
+    }
+    if(selected_ && (e.mods.isRightButtonDown() || e.getNumberOfClicks()>1)) {
+        data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
+        commit();return;
+    }
+    if(!selected_) {
+        selected_=data_.points.size();
+        data_.points.push_back({0,0,0,1,0,0,id});
+    }
+    dragging_=true;
+    mouseDrag(e);
+}
+void AudioEnvelopeEditor::mouseDrag(const juce::MouseEvent& e) {
+    if(!dragging_ || !selected_)return;
+    const auto plot=plotArea().toFloat();
+    if(plot.isEmpty())return;
+    auto& p=data_.points[*selected_];
+    p.time=std::llround(static_cast<double>(extent_)*std::clamp((e.position.x-plot.getX())/plot.getWidth(),0.f,1.f));
+    const auto level=std::clamp((plot.getBottom()-e.position.y)/plot.getHeight(),0.f,1.f);
+    p.value=std::lerp(clip_mod::low[lane_],clip_mod::high[lane_],static_cast<double>(level));
+    repaint();
+}
+void AudioEnvelopeEditor::mouseUp(const juce::MouseEvent& e) {
+    if(!dragging_ || !selected_)return;
+    mouseDrag(e);
+    const auto id=data_.points[*selected_].point_id;
+    std::stable_sort(data_.points.begin(),data_.points.end(),[](const auto& a,const auto& b){return a.time<b.time;});
+    dragging_=false;
+    if(commit())for(std::size_t i=0;i<data_.points.size();++i)
+        if(data_.points[i].point_id==id)selected_=i;
+}
+bool AudioEnvelopeEditor::keyPressed(const juce::KeyPress& key) {
+    if(key==juce::KeyPress::escapeKey){sync();return true;}
+    if(!selected_ || (key!=juce::KeyPress::deleteKey && key!=juce::KeyPress::backspaceKey))return false;
+    data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
+    return commit();
+}
 
 ClipControllerEditor::ClipControllerEditor(ClipViewPanel& panel) : panel_(panel) {
     setTitle("MIDI Clip Envelopes");
