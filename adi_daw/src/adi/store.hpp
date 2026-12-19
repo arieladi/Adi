@@ -88,7 +88,9 @@ const char* toString(StoreError);
 // Discard a closed provisional project still owned by this launch, with no edits or recovery files.
 bool discardUntouchedProject(const std::filesystem::path&, const media::FileIdentity&);
 
-enum class StoreFileCollision { Fail, ReplaceConfirmed };
+// ShareLibraryMedia still refuses an existing project. Only the collected
+// audio may be reused by content or published under a different name.
+enum class StoreFileCollision { Fail, ReplaceConfirmed, ShareLibraryMedia };
 
 struct StoreFileResult {
     bool ok = false;
