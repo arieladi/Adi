@@ -582,8 +582,11 @@ const std::vector<MigrationStep>& migrationSteps() {
         // 1.28 adds optional keys to the existing channel_map. No row rewrites.
         if constexpr (kUserVersion >= kMidiMpeSchemaUserVersion)
             released.push_back({kMidiMpeSchemaUserVersion % 1000, {}});
+        // 1.30 is one staged step: the clip beat origin (SC-210) and the clip
+        // warp settings (SC-211) arrive together.
+        static_assert(kClipBeatOriginSchemaUserVersion == clipWarpSettingsVersion);
         if constexpr (kUserVersion >= clipWarpSettingsVersion)
-            released.push_back({clipWarpSettingsVersion % 1000, {"clip_warp_settings"}});
+            released.push_back({clipWarpSettingsVersion % 1000, {"clip_beat_origins", "clip_warp_settings"}});
         if constexpr (kUserVersion >= kTrackRoutingSchemaUserVersion)
             released.push_back({kTrackRoutingSchemaUserVersion % 1000,
                 {"track_inputs", "track_inputs_source", "track_outputs"}});
@@ -595,6 +598,10 @@ const std::vector<MigrationStep>& migrationSteps() {
             released.push_back({34, {"clip_ram"}});
         if constexpr (kUserVersion >= kControllerLayoutSchemaUserVersion)
             released.push_back({kControllerLayoutSchemaUserVersion % 1000, {"track_controller_layouts"}});
+        if constexpr (kUserVersion >= kRackChainMixSchemaUserVersion)
+            released.push_back({kRackChainMixSchemaUserVersion % 1000, {"rack_chain_mix"}});
+        if constexpr (kUserVersion >= kDrumRackSchemaUserVersion)
+            released.push_back({kDrumRackSchemaUserVersion % 1000, {"rack_drum_chains", "rack_chain_sends"}});
         return released;
     }();
     return steps;
