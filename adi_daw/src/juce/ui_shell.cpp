@@ -62,6 +62,24 @@ bool hasSeparateCueOutput(const engine::OutputChannelMap &outputs, const Store &
     }
     return false;
 }
+// SC-168: keep playback, navigation, selection and copying available in a newer major.
+constexpr auto kNewerProjectReason = "This project was made by a newer ADI and opened read-only.";
+bool newerProjectEdit(AdiRootComponent &root, int id) {
+    if (root.editStore().schemaMajor() <= kSchemaMajor)
+        return false;
+    using C = AppCommands;
+    const std::string_view category = C::category(id);
+    if (category == "Edit")
+        return id != C::Copy && id != C::CopyTime && id != C::SelectAll && id != C::SelectLoop &&
+               id != C::InvertSelection;
+    if (category == "Transport")
+        return id != C::PlayStop && id != C::Stop && id != C::ContinuePlay && id != C::GoStart &&
+               id != C::PlaySelection;
+    return category == "Create" || (category == "Mixer" && id != C::FocusMixer) ||
+           id == C::TakeSnapshot || id == C::CollectAllAndSave || id == C::ReverseAudio ||
+           id == C::CueSwitches || id == C::SoloSwitches || id == C::SoloInPlace ||
+           id == C::HotSwap || id == C::DrawMode;
+}
 bool deviceOrTrackEditCommand(int id) noexcept {
     return id == AppCommands::Cut || id == AppCommands::Copy || id == AppCommands::Paste ||
            id == AppCommands::Duplicate || id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack;
@@ -820,10 +838,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     // Live's Activate/Deactivate Track 1…8 (§42.19). The commands stay, for a user's own keys, but
     // with no default (WIN-01): the function keys do functions (ADR-0209 d9). F4 is the Mix View's;
     // F3 and F7 stay free, held for the Session View and offline processing.
-    if (id >= ActivateTrack1 && id <= ActivateTrack8) {
+    if (id >= ActivateTrack1 && id <= ActivateTrack8)
         info.setActive(active_ != nullptr);
-        return;
-    }
     // Live 12 manual §41.1, §41.5, §41.9 and §41.20. Esc stops nothing: in Live
     // it closes a window or a dialog, and the window lane builds Live's keys.
     switch (id) {
@@ -1505,6 +1521,10 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     if (active_ && (active_->mixViewPanel.stack.hasToolbarFocus() || active_->mixViewPanel.hasAnalyzerControlFocus() ||
                     active_->mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         info.setActive(false);
+    if (active_ && newerProjectEdit(*active_, id)) {
+        info.setActive(false);
+        info.description = kNewerProjectReason;
+    }
     if (active_ && !active_->isEnabled())
         info.setActive(false);
 }
@@ -3207,6 +3227,8 @@ bool AdiRootComponent::persist() {
     persistDeferred_ = false;
     persistFirst_.reset();
     persistDue_.reset();
+    if (editStore().schemaMajor() > kSchemaMajor)
+        return true; // Keep view changes for this window without writing the newer project.
     if (persistence_.save(window_, state_, error_))
         return true;
     if (onStatusMessage && !error_.empty())
@@ -7818,6 +7840,8 @@ void AdiRootComponent::showUndoHistory() {
 bool AdiRootComponent::command(int id) {
     if (!isEnabled())
         return false;
+    if (newerProjectEdit(*this, id))
+        return fail(kNewerProjectReason);
     if ((mixViewPanel.stack.hasToolbarFocus() || mixViewPanel.hasAnalyzerControlFocus() ||
          mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         return false;
