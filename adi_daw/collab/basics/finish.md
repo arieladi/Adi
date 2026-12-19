@@ -1033,6 +1033,10 @@ CLAIMED SC-368, windows, 2026-12-19
 
 SC-368 · `tapTempoPlayback` · planned 7 source lines, 25 test lines and 3 key map lines. An assignable Tap Tempo command with no default chord (manual 9.1.2), on the same tap clock and start preference as the button.
 
+SC-630 · `sendArrowKeys` · final 1 source line, 45 test lines (5ddc1704e). The seven level checks failed first. All 8 checks pass with the step corrected.
+
+SC-610 · `mixerMonitorControls` · display fix approved. Plan 1 source line, 8 test lines keeping the two display checks.
+
 ## Register checks · Codex Pro windows · 19 December 2026
 
 SC-109 · skipped, needs the high-DPI and second-display walk.
