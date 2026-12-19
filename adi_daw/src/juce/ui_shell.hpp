@@ -234,6 +234,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         BounceToNewTrack,
         CompareSwitch,
         CompareCopy,
+        TapTempo,
         SpeakCommands,
         SpeakLimits,
         SpeakSeconds,
@@ -1463,6 +1464,7 @@ class AdiRootComponent final : public juce::Component,
     bool drawBeforeLatch_ = false, trimBeforeDrawLatch_ = false;
     bool automationBeforeLatch_ = false;
     TapTempo tap_;
+    std::optional<int> tapKey_;
     std::uint16_t tapsToPlay_ = 0;
     std::optional<std::int64_t> tapPlayAtMs_;
     std::int64_t tapStep_ = 0; // the undo step the tap run made
