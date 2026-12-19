@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Second look: `codex/editor-keys-midi` (`212bc7f1a`; fix `18c72803a`, SC-56 / SC-323)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`71ac278c0`).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON`; explicit GCC `-Wshadow -Werror` check on modified `adi_daw/src/adi/clip_commands.cpp`: `0` warnings.
+  - `adi_midi_clips_tests` PASS (`11.36 s`, including the new `consolidatePrograms()` regression suite).
+  - `adi_ui_shell_tests` ran all `10,346` checks under Xvfb: `10,343` passed (including all SC-323 and SC-56 checks); the 3 failures were all in unrelated `arrangementClipSelectionPaint` where its 1-second background peak-worker wait (`test_ui_shell.cpp:8442-8444`) timed out under load.
+- **Prior finding check:**
+  1. **SC-56 Consolidate (`clip_commands.cpp` `prepareMidiConsolidation`, fixed in `18c72803a`):** **Closed.** Normalizes each source clip's optional `midi_clip_programs` row under `clip_id = output`, refuses consolidation when any clip differs (unset vs set, differing Bank, Sub-Bank, or Program), preserves identical selectors onto the consolidated clip with full Undo/Redo, and leaves canonical `1.24` projects (without `midi_clip_programs`) untouched. Six new checks in `consolidatePrograms()` (`adi_daw/tests/test_midi_clips.cpp`) cover unset pairs, mismatches across all three fields, matching consolidation, and Undo/Redo. No regressions next to the fix.
+- **For win:** `codex/editor-keys-midi` (`212bc7f1a`) — **LAND** (Round 1 SC-56 Consolidate finding verified closed; clean merge-tree, 6/6 validators, GCC `-DADI_WERROR=ON` + `-Wshadow`, and `adi_midi_clips_tests` pass).
+
+---
+
 ## 2026-12-19 — First look: `codex/library-transfer` (`5b797f8a3`; SC-143, SC-144, SC-403)
 
 - **Verdict:** **LAND AFTER FIXES**
