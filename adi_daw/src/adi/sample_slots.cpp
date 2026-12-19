@@ -19,6 +19,8 @@
 #include <stdexcept>
 namespace adi {
 namespace {
+// SC-609 applies its playback modes to OneShot only; a drop preset may name another instrument.
+constexpr std::string_view oneShotUid = "org.adidaw.builtin.oneshot";
 constexpr std::int32_t sampleInstrumentSlot = 1;
 constexpr std::string_view colorCabUid = "org.adidaw.builtin.color-cab";
 constexpr std::string_view sampleStateHint = "adi.builtin.sample.cbor.v1";
@@ -175,7 +177,7 @@ PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t
             if(!existing.executeStep())addState(result,device::emptyBuiltinSample(uid,slot));
         }
         addState(result,state);
-        if (file && uid == sampleInstrumentUid && slot == sampleInstrumentSlot)
+        if (file && uid == oneShotUid && slot == sampleInstrumentSlot)
             oneShotDefaults(db, result, !stagedUid.empty(), longOneShotSample(db, state));
         for(auto& request:result.requests) {
             request.label=file?"Assign device sample":"Clear device sample";
