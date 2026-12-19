@@ -226,6 +226,30 @@ void drumKitSamples() {
     check(stacked.ok && layered(), "SC-309: one Receive key owns an Instrument Rack with an instrument per sample");
     check(stacked.ok && history.undo().ok && empty() && history.redo().ok && layered(),
           "SC-309: Undo and Redo cover the nested rack, all layers and all media");
+    if (!stacked.ok) return;
+
+    rows::PluginRef effect;
+    effect.format = "internal";
+    effect.uid = "org.adidaw.builtin.utility";
+    const auto tail = prepareDrumDevice(*store,{1,6,127},effect);
+    check(tail.ok && commitBuiltinInsert(*store,tail).ok, "SC-309: add a downstream effect to the layered pad");
+    if (!tail.ok) return;
+    const auto single = drop(127,std::array{snare});
+    const auto tailPresent = [&] {
+        const auto order = adi::detail::deviceChainOrder(db,tail.chainId);
+        return order.size()==2 && order.back().id==tail.deviceId;
+    };
+    check(single.ok && commitSampleAssignment(*store,single).ok && tailPresent() &&
+              db.execAndGet("SELECT count(*) FROM devices WHERE rack_kind='instrument'").getInt()==0 &&
+              db.execAndGet("SELECT count(*) FROM plugin_state WHERE stream_role='sample:1'").getInt()==1,
+          "SC-309: a sample drop replaces the pad's nested instrument and keeps the effect after it");
+    check(single.ok && history.undo().ok && tailPresent() &&
+              db.execAndGet("SELECT count(*) FROM plugin_state WHERE stream_role='sample:1'").getInt()==3 &&
+              history.redo().ok && tailPresent() &&
+              db.execAndGet("SELECT count(*) FROM plugin_state WHERE stream_role='sample:1'").getInt()==1,
+          "SC-309: Undo restores all layers and Redo returns to the single sample");
+    check(!prepareBuiltinInsert(*store,"org.adidaw.builtin.oneshot",1).ok,
+          "SC-309: replacing a pad never permits an ordinary track drop to erase its entire rack");
 }
 
 void assignmentAndPlayback() {

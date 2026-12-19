@@ -291,7 +291,9 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
         }
         std::optional<std::int64_t> replacementOrd;
         if (replacement != order.end()) {
-            if (replacement->rack)
+            // A drop on a specific pad replaces its instrument, including an
+            // Alt-drop stack. An ordinary track drop must never erase the kit.
+            if (replacement->rack && !padChain)
                 throw std::runtime_error("select an instrument inside the rack to replace");
             position = static_cast<std::size_t>(replacement - order.begin());
             // A new ID sorts after all peers at the same ord. Only renumber
