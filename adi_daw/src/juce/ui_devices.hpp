@@ -251,6 +251,7 @@ class DevicePanelView final : public juce::Component,
     static constexpr const char *kDeviceMoveDrag = "adi-device-move";
     bool beginDeviceDrag();
     // The device the keyboard chose, itself or one of its controls: where a load goes (D4).
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
     void focusGained(FocusChangeType) override;
     void focusOfChildComponentChanged(FocusChangeType) override;
     // The width this device takes at a given strip height.

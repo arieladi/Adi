@@ -1560,6 +1560,7 @@ DevicePanelView::DevicePanelView(DeviceChainStrip &s, const DevicePanelData &d, 
     title.getProperties().set("live.left", true);
     configureButton.setColour(juce::TextButton::buttonColourId, look::button);
     configureButton.getProperties().set("live.small", true);
+    setFocusContainerType(FocusContainerType::focusContainer);
     setWantsKeyboardFocus(true);
     if (!mixCard_) {
         // Take focus after handling the title press. A Shift click needs the old anchor.
@@ -2112,6 +2113,8 @@ void DevicePanelView::present(const DevicePanelData &d) {
     if (title.getButtonText() != caption) {
         title.setButtonText(caption);
     }
+    if (getTitle() != caption)
+        setTitle(caption);
     enabled.setEnabled(!loadFailed);
     enabled.setToggleState(d.enabledNow() && !loadFailed, juce::dontSendNotification);
     wrench.setEnabled(!loadFailed);
@@ -2533,6 +2536,11 @@ bool DevicePanelView::keyPressed(const juce::KeyPress &k) {
     if (k == juce::KeyPress::leftKey || k == juce::KeyPress::rightKey)
         return navigate ? navigate(k == juce::KeyPress::rightKey) : strip.focusNext(id, k == juce::KeyPress::rightKey);
     return false;
+}
+// Manual 40.4.1.5: the device is the group, its title and parameters are
+// children. Left and Right already move native focus between these groups.
+std::unique_ptr<juce::AccessibilityHandler> DevicePanelView::createAccessibilityHandler() {
+    return std::make_unique<juce::AccessibilityHandler>(*this, juce::AccessibilityRole::group);
 }
 void DevicePanelView::focusGained(FocusChangeType) {
     strip.chose(id);

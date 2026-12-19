@@ -343,6 +343,12 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     setWantsKeyboardFocus(true);
     setMouseClickGrabsKeyboardFocus(false);
     addChildComponent(monitor_);
+    if (!panel.vertical()) {
+        for (auto *button : {&inputType_, &inputChannel_, &outputType_, &outputChannel_}) {
+            addChildComponent(button);
+            button->onClick = [this, button] { openRoutingAt(button->getBounds().getCentre()); };
+        }
+    }
     if (panel.vertical()) {
         configureRackFold(rackFold_);
         addChildComponent(rackFold_);
@@ -556,8 +562,11 @@ void ArmButton::paintButton(juce::Graphics &g, bool over, bool down) {
     g.fillEllipse(getLocalBounds().toFloat().withSizeKeepingCentre(8, 8));
 }
 void MixerStrip::bind(std::int64_t id) {
-    if (track_ != id && monitor_.hasKeyboardFocus(false))
-        monitor_.giveAwayKeyboardFocus();
+    if (track_ != id)
+        for (juce::Component *control : std::initializer_list<juce::Component *>{
+                 &monitor_, &inputType_, &inputChannel_, &outputType_, &outputChannel_})
+            if (control->hasKeyboardFocus(false))
+                control->giveAwayKeyboardFocus();
     track_ = id;
     position_ = number_ = 0;
     levels_ = {};
@@ -907,6 +916,14 @@ void MixerStrip::resized() {
         c.setVisible(shown && row < rows);
         c.setBounds(r);
     };
+    const bool routing = showsInOut() && (midi_ || kind_ == "audio");
+    const auto chooser = [&](PaintedButton &button, int row) {
+        place(button, row, {5, 3 + 17 * row, 70, 13}, routing);
+    };
+    chooser(inputType_, 0);
+    chooser(inputChannel_, 1);
+    chooser(outputType_, 3);
+    chooser(outputChannel_, 4);
     if (kind_ == "master") {
         // Live's Main row: no activator, Solo or Arm; its volume where a track has its activator.
         for (juce::Component *c : std::initializer_list<juce::Component *>{&active, &solo, &arm, &prePost})
@@ -1338,6 +1355,26 @@ juce::Rectangle<int> MixerStrip::monitorBounds() const noexcept {
     if (!showsInOut() || (getHeight() - 1) / 17 <= row)
         return {};
     return monitorBox(5, 3 + 17 * row, 6);
+}
+bool MixerStrip::openRoutingAt(juce::Point<int> point) {
+    if (onAudioInput(point)) {
+        showAudioInputMenu(trackAudioInput().has_value() && onAudioInputChannel(point));
+        return true;
+    }
+    if (const auto chooser = routingChooserAt(point)) {
+        showRoutingMenu(*chooser);
+        return true;
+    }
+    return false;
+}
+void MixerStrip::appendArrangementStops(std::vector<juce::Component *> &stops) {
+    stops.insert(stops.end(), {&inputType_, &inputChannel_, &monitor_, &outputType_, &outputChannel_,
+                               &active, &solo, &arm});
+    if (kind_ == "audio") {
+        stops.insert(stops.end(), {&volume, &pan});
+        for (const auto &send : sends_)
+            stops.push_back(send.get());
+    }
 }
 void MixerStrip::layoutMonitor() {
     const auto bounds = monitorBounds();
@@ -2130,16 +2167,8 @@ void MixerStrip::mouseDown(const juce::MouseEvent &e) {
             followSendAutomation(returns_[i]);
         return;
     }
-    if (e.eventComponent == this) {
-        if (onAudioInput(e.getPosition())) {
-            showAudioInputMenu(trackAudioInput().has_value() && onAudioInputChannel(e.getPosition()));
-            return;
-        }
-        if (const auto chooser = routingChooserAt(e.getPosition())) {
-            showRoutingMenu(*chooser);
-            return;
-        }
-    }
+    if (e.eventComponent == this && openRoutingAt(e.getPosition()))
+        return;
     // A click on a Mixer View strip's title bar selects its track, as a click on its header does
     // (Live 12 manual 18.1): Ctrl/Cmd+click picks it apart or lets it go, Shift+click reaches across
     // the tracks between. So Ctrl+G after picking strips groups them (walk-B B10).
