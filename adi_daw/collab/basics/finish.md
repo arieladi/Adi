@@ -1060,3 +1060,6 @@ NEEDS A LIVE READING: SC-507: during playback, does opening Export Audio/Video s
 CLAIMED SC-610, windows, 2026-12-19
 
 SC-610 · `mixerMonitorControls` · check only per 14 December ruling, planned 12 probe lines and no change to monitoring or Keep Latency defaults. Compare button state and drawing with Monitor Off and In.
+
+SC-610 · `mixerMonitorControls` · final 14 temporary probe lines, zero retained per check-only ruling. Keep Latency stays on and is enabled and drawn identically (FFFFAD3B) for Monitor Off and In. Both display checks failed. Defaults unchanged.
+QUESTION FOR WIN: SC-610: may I now grey Keep Latency on Monitor Off using its disabled state, preserving the stored choice and defaults?
