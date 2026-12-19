@@ -291,7 +291,7 @@ void catalogueSettings(std::vector<Setting>& r) {
     r.push_back(choice("lookfeel.paletteTone", tc, "Palette tone", "The theme's tone.",
                        {"neutral", "cool", "warm"}, "neutral"));
     r.push_back(ranged("lookfeel.contrast", Type::Int, tc, "Contrast",
-                       "Interface contrast, a slider rather than a high-contrast switch (Bitwig).",
+                       "Raise the contrast of text and controls. 0 keeps the original theme, 100 gives high contrast.",
                        0, 0, 100));
     r.push_back(ranged("lookfeel.gridIntensity", Type::Int, tc, "Grid Line Intensity",
                        "How strongly grid lines are drawn.", 50, 0, 100));

@@ -574,7 +574,7 @@ class AdiRootComponent final : public juce::Component,
     void enablementChanged() override;
     void mouseDown(const juce::MouseEvent &) override;
     // On the Info box (the director's Mac test of 4 December): a click starts its picture again
-    // (resetInfoAnalyser), a double-click opens the Mix View's Analysis tab.
+    // (resetInfoAnalyser), a double-click opens the independent Analysers window.
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
