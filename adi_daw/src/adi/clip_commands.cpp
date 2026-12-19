@@ -795,6 +795,8 @@ PreparedEdit preparePaste(Store& store,const ClipCopy& copy,std::int64_t newId,s
         std::string notice;
         auto image=cloneForPaste(store.db(),copy.image,newId,ids,foreign,notice);
         edit::TimeMap time(store.db());
+        // The staged 1.30 beat origin travels only into a project that has its table.
+        if(!tablePresent(store.db(),"clip_beat_origins"))image["children"].erase("clip_beat_origins");
         relocate(image["row"],track,point,time);
         image["row"]["lane_id"]=nullptr;
         auto envelopes=copy.envelopes;

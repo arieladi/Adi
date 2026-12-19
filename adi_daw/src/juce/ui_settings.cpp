@@ -598,9 +598,9 @@ void SettingsPanel::showPage(const std::string &name) {
                 if (shortcuts_ && name == "Shortcuts" && s->key == "shortcuts.overrides")
                     continue;
                 if (audio_ && name == "Audio" &&
-                    (s->key == "audio.driverType" || s->key == "audio.inputDevice" ||
-                     s->key == "audio.outputDevice" || s->key == "audio.sampleRate" ||
-                     s->key == "audio.bufferSize"))
+                    (s->key == "audio.driverType" || s->key == "audio.linuxBackend" ||
+                     s->key == "audio.inputDevice" || s->key == "audio.outputDevice" ||
+                     s->key == "audio.sampleRate" || s->key == "audio.bufferSize"))
                     continue;
                 rows_.push_back(std::make_unique<SettingRow>(*this, *s));
                 // A row the page's head holds stands among the head's own controls, not in the list.

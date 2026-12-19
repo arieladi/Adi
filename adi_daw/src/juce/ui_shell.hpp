@@ -657,7 +657,7 @@ class AdiRootComponent final : public juce::Component,
     bool canUndo(bool redo) const {
         if (recordingHoldsHistory())
             return false;
-        const bool held = editsHeld && editsHeld();
+        const bool held = clipView.hasToolPreview() || (editsHeld && editsHeld());
         return redo ? submitter_.canRedo() && !held
                     : submitter_.canUndo() || held || (pluginEditorStateHeld && pluginEditorStateHeld());
     }
@@ -1027,6 +1027,7 @@ class AdiRootComponent final : public juce::Component,
     // Several ops as one undo step (a batch lands whole or not at all); a refusal goes to the
     // Status Bar.
     bool submitEdits(std::vector<OpRequest> ops);
+    bool commitNoteDiff(notes::PreparedDiff);
     // An engine edit prepared against the store (`clip_edit::prepareSplit`, `prepareDeleteRange`;
     // N17, #393) committed as one batch, with at most one op of the window's on its end: one undo
     // step. The engine's refusal goes to the Status Bar.
@@ -1480,6 +1481,8 @@ juce::StringArray launchArguments(const juce::String &commandLine);
 // WTS-01: a test launch (--smoke-output, --control-test): an instance of its own, never the running
 // copy's, which keeps its window out of the foreground and reports to stderr.
 bool isTestLaunch(const juce::String &commandLine);
+// SC-664: JUCE's native window backends. A headless peer may offer none.
+int windowRenderer(const juce::StringArray &engines, bool accelerated);
 // SC-100, ADR-0258 d7: with files.projectsFolder unset, projects live where the user can see them,
 // <documents>/ADI/Projects, beside the User Library (Windows). With no documents folder (an ADI_HOME
 // launch passes none), <config>/projects. Not made here.

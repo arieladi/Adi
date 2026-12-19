@@ -56,12 +56,16 @@ inline constexpr int kSchemaMinor = 24;   // 1.1: ADR-0136; 1.2: remarks (ADR-01
 inline constexpr int kUserVersion = kSchemaMajor * 1000 + kSchemaMinor;
 inline constexpr int kSessionSchemaUserVersion = 1025; // TM-SV-02, staged: the next minor after the fades (ADR-0278); switched on when its seat lands it
 inline constexpr int kMidiMpeSchemaUserVersion = 1028; // SC-406, staged on the existing MIDI output row
+inline constexpr int kClipBeatOriginSchemaUserVersion = 1030; // SC-210, staged
 inline constexpr int kTrackRoutingSchemaUserVersion = 1031; // SC-277, staged
 inline constexpr int kRecordQuantizeSchemaUserVersion = 1032; // SC-562, staged
 inline constexpr int kClipProgramSchemaUserVersion = 1033; // SC-56, staged
 inline constexpr int kClipModulationSchemaUserVersion = 1035; // SC-217, staged
 inline constexpr int kGrooveSchemaUserVersion = 1036; // MI-05, staged
-// Playback understands these staged tables when a test installs their DDL.
+inline constexpr int kControllerLayoutSchemaUserVersion = 1037; // SC-242, staged
+inline constexpr int kRackChainMixSchemaUserVersion = 1043; // SC-303, staged
+inline constexpr int kDrumRackSchemaUserVersion = 1044; // DEV-04, staged
+// Playback understands staged Session and routing tables when a test installs their DDL.
 inline constexpr int kPlaybackSchemaUserVersion =
     kUserVersion < kGrooveSchemaUserVersion ? kGrooveSchemaUserVersion : kUserVersion;
 inline constexpr int kFadeSchemaUserVersion = 1024; // the first format that stores the fade system (ADR-0272, ADR-0278); its marker triggers leave min_reader at 0

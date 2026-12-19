@@ -63,6 +63,8 @@ public:
 struct ScalarDefinition { const char* table; const char* key; const char* column; const char* operation; const char* field; };
 ScalarDefinition definition(ScalarKind kind) {
     switch (kind) {
+        case ScalarKind::ChainVolume: return {"rack_chain_mix","chain_id","volume_db","chain.setVolume","db"};
+        case ScalarKind::ChainPan: return {"rack_chain_mix","chain_id","pan","chain.setPan","pan"};
         case ScalarKind::TrackVolume: return {"mixer_strip","track_id","volume_db","mixer.setVolume","db"};
         case ScalarKind::TrackPan: return {"mixer_strip","track_id","pan","mixer.setPan","pan"};
         case ScalarKind::TrackPanLeft: return {"mixer_pan_settings","track_id","pan_left","mixer.setPanLeft","pan"};
@@ -75,6 +77,13 @@ ScalarDefinition definition(ScalarKind kind) {
     }
     throw std::runtime_error("unsupported scalar gesture");
 }
+bool chainControl(ScalarKind kind) {
+    return kind == ScalarKind::ChainVolume || kind == ScalarKind::ChainPan;
+}
+const char* scalarOwner(ScalarKind kind) {
+    if (chainControl(kind)) return "device_chains";
+    return kind == ScalarKind::RoutingGain || kind == ScalarKind::RoutingPan ? "routing" : "tracks";
+}
 class ScalarProducer final : public StandardProducer {
 public:
     explicit ScalarProducer(ScalarTarget target) : target_(target) {}
@@ -82,13 +91,17 @@ public:
         try {
             const auto def = definition(target_.kind); auto result = std::make_unique<Captured>();
             const bool routing = target_.kind == ScalarKind::RoutingGain || target_.kind == ScalarKind::RoutingPan;
-            result->rows["root"] = required(store, routing ? "routing" : "tracks", "id", target_.id);
+            const bool chain = chainControl(target_.kind);
+            result->rows["root"] = required(store, scalarOwner(target_.kind), "id", target_.id);
+            if (chain && result->rows.at("root")->at("parent_device_id").is_null())
+                throw std::runtime_error("live chain gesture needs a rack branch");
             result->rows["value"] = row(store, def.table, def.key, target_.id);
             const bool split = target_.kind == ScalarKind::TrackPanLeft || target_.kind == ScalarKind::TrackPanRight;
-            if (!result->rows.at("value") && !split && target_.kind != ScalarKind::TrackDelay)
+            if (!result->rows.at("value") && !split && !chain && target_.kind != ScalarKind::TrackDelay)
                 throw std::runtime_error("scalar gesture needs an existing control row");
             if (routing && result->rows.at("root")->at("kind") != "send") throw std::runtime_error("live routing gesture needs a send");
-            result->claims.push_back(claim(routing ? TargetDomain::Routing : TargetDomain::Track, target_.id, def.operation));
+            const auto domain = chain ? TargetDomain::Chain : routing ? TargetDomain::Routing : TargetDomain::Track;
+            result->claims.push_back(claim(domain, target_.id, def.operation));
             return {{}, std::move(result)};
         } catch (const std::exception& exception) { return {{Error::TargetConflict, exception.what()}, {}}; }
     }
@@ -98,17 +111,19 @@ public:
         try {
             const auto& before = captured(origin); const auto def = definition(target_.kind); Proposal result;
             const bool routing = target_.kind == ScalarKind::RoutingGain || target_.kind == ScalarKind::RoutingPan;
-            const auto root = required(store, routing ? "routing" : "tracks", "id", target_.id);
+            const bool chain = chainControl(target_.kind);
+            const auto root = required(store, scalarOwner(target_.kind), "id", target_.id);
             if (routing) identity(*before.rows.at("root"), root, {"id","src_kind","src_id","dst_kind","dst_id","kind","pre_fader"});
+            else if (chain) identity(*before.rows.at("root"), root, {"id","parent_device_id"});
             else identity(*before.rows.at("root"), root, {"id","kind"});
-            guard(result, store, routing ? "routing" : "tracks", "id", target_.id);
+            guard(result, store, scalarOwner(target_.kind), "id", target_.id);
             guard(result, store, def.table, def.key, target_.id);
             const auto current = row(store, def.table, def.key, target_.id);
             double existing = 0;
             if (current) existing = current->at(def.column).get<double>();
             else if (target_.kind == ScalarKind::TrackPanLeft) existing = -1;
             else if (target_.kind == ScalarKind::TrackPanRight) existing = 1;
-            else if (target_.kind != ScalarKind::TrackDelay) throw std::runtime_error("scalar control row was removed");
+            else if (!chain && target_.kind != ScalarKind::TrackDelay) throw std::runtime_error("scalar control row was removed");
             if (target_.kind == ScalarKind::TrackDelay) {
                 if (existing == value->value) return {{}, std::move(result)};
                 const auto project = row(store, "project", "id", 1);
@@ -147,12 +162,12 @@ void relativeDomain(ScalarKind kind, const ScalarControlDomain &domain) {
         domain.minimum >= domain.maximum || !std::isfinite(domain.maximum - domain.minimum))
         throw std::runtime_error("relative scalar needs a finite positive control range");
     const bool gain = kind == ScalarKind::TrackVolume || kind == ScalarKind::TrackInputGain ||
-                      kind == ScalarKind::RoutingGain;
+                      kind == ScalarKind::RoutingGain || kind == ScalarKind::ChainVolume;
     if (domain.silence &&
         (!gain || !std::isfinite(*domain.silence) || *domain.silence >= domain.minimum))
         throw std::runtime_error("relative scalar silence must be below a gain control's floor");
     const bool pan = kind == ScalarKind::TrackPan || kind == ScalarKind::TrackPanLeft ||
-                     kind == ScalarKind::TrackPanRight || kind == ScalarKind::RoutingPan;
+                     kind == ScalarKind::TrackPanRight || kind == ScalarKind::RoutingPan || kind == ScalarKind::ChainPan;
     if (pan && (domain.minimum < -1 || domain.maximum > 1))
         throw std::runtime_error("relative pan domain exceeds native bounds");
     if (kind == ScalarKind::GroupSummingDrive && (domain.minimum < -12 || domain.maximum > 24))
@@ -193,12 +208,10 @@ class RelativeScalarProducer final : public Producer {
             relativeDomain(selection_.kind, selection_.domain);
             auto selected = selection_.selected;
             uniqueIds(selected);
-            const bool routing = selection_.kind == ScalarKind::RoutingGain ||
-                                 selection_.kind == ScalarKind::RoutingPan;
             // Validate the literal selection, even when the unselected driver
             // acts alone. It is never read again from mutable window state.
             for (const auto id : selected)
-                (void)required(store, routing ? "routing" : "tracks", "id", id);
+                (void)required(store, scalarOwner(selection_.kind), "id", id);
             const auto targets =
                 std::binary_search(selected.begin(), selected.end(), selection_.driver)
                     ? selected

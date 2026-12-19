@@ -18,7 +18,11 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "audio.driverType",
         "audio.inputDevice",
         "audio.keepMonitoringLatency",
+#if defined(__linux__) && !defined(__ANDROID__)
+        "audio.linuxBackend",
+#endif
         "audio.outputDevice",
+        "audio.releaseDeviceInBackground",
         "audio.sampleRate",
         "audio.testTone",
         "audio.testToneFrequencyHz",
@@ -94,6 +98,10 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "shortcuts.overrides",
         "shortcuts.preset",
         "transport.loopSwitchTakesSelection",
+        "window.allowMultipleInstances",
+#if defined(_WIN32) || defined(__APPLE__)
+        "window.gpuRenderer",
+#endif
         "window.places",
         "window.zoom",
     };

@@ -200,6 +200,16 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
             }
             data.runtime = identity.runtime;
             data.instance = identity.stamp; identity.seen = publication;
+            if (row.isRack) {
+                data.rack = true;
+                data.instrument = row.rackKind == "instrument" || row.rackKind == "drum";
+                for (const auto &child : model.deviceChains) {
+                    if (child.parentDeviceId == row.id)
+                        data.chains.push_back({child.id, child.name, session.rackActivity(row.id, child.id)});
+                }
+                destination.push_back(std::move(data));
+                continue;
+            }
             if (parameterOps_ && data.available && (data.format == "vst3" || data.format == "clap") &&
                 session.resolveDevice(data.runtime) == instance) {
                 const auto sequence = parameterOps_->lastTouchSequence(row.id);

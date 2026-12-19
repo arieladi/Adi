@@ -147,11 +147,12 @@ void projectFadeHandles(ClipNode& clip,const TempoMap& tempo,std::int64_t offset
 
 bool same(const TrackNode& a, const TrackNode& b) {
     if (a.id != b.id || a.name != b.name || a.parent != b.parent || a.indexInParent != b.indexInParent ||
-        a.kind != b.kind || a.role != b.role || a.recording != b.recording || a.returnSendTap != b.returnSendTap || a.color != b.color || a.muted != b.muted || a.soloed != b.soloed ||
+        a.kind != b.kind || a.role != b.role || a.recording != b.recording || a.controllerLayout != b.controllerLayout || a.returnSendTap != b.returnSendTap || a.color != b.color || a.muted != b.muted || a.soloed != b.soloed ||
         a.recordArmed != b.recordArmed || a.monitorMode != b.monitorMode || a.inputRef != b.inputRef || a.audioOutput != b.audioOutput ||
         a.midiOutput != b.midiOutput || a.audioInput != b.audioInput || a.audioOutputMode != b.audioOutputMode || a.outputRef != b.outputRef ||
         a.volumeDb != b.volumeDb || a.pan != b.pan || a.panMode != b.panMode ||
         a.panLeft != b.panLeft || a.panRight != b.panRight || a.delaySamples != b.delaySamples ||
+        a.rackChains != b.rackChains ||
         a.clips != b.clips || a.takeClips != b.takeClips || a.takeLanes != b.takeLanes || // pointer identity: already shared
         a.frozen != b.frozen || a.freezeStale != b.freezeStale || a.frozenByGroup != b.frozenByGroup ||
         a.freezeMediaId != b.freezeMediaId || a.freezeMode != b.freezeMode)
@@ -497,6 +498,9 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     }
 
     const auto recording=readTrackRecordingOptions(store);
+    const bool showLayouts = db.tableExists("track_controller_layouts") &&
+        db.execAndGet("SELECT EXISTS(SELECT 1 FROM key_map_tunings)").getInt() != 0;
+    const auto layouts = rows::readControllerLayouts(store);
     // Native role format/migration belongs to win (N38); older projects have
     // no assignment. Read the column in the same statement as each track.
     bool hasRole=false;
@@ -572,6 +576,38 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         }
     }
 
+    std::map<std::int64_t, std::vector<RackChainNode>> rackChains;
+    if (db.execAndGet("SELECT EXISTS(SELECT 1 FROM devices WHERE is_rack=1)").getInt() != 0) {
+        // Follow ownership down and inferred instruments up. UNION also bounds a malformed cycle.
+        const bool mix = db.tableExists("rack_chain_mix");
+        SQLite::Statement chains(db,
+            "WITH RECURSIVE owners(id,track) AS ("
+            " SELECT id,track_id FROM device_chains WHERE track_id IS NOT NULL UNION "
+            " SELECT c.id,o.track FROM owners o JOIN devices d ON d.chain_id=o.id AND d.is_rack=1 "
+            " JOIN device_chains c ON c.parent_device_id=d.id), "
+            "instruments(id) AS ("
+            " SELECT d.id FROM devices d LEFT JOIN plugin_refs r ON r.id=d.plugin_ref_id "
+            " WHERE d.rack_kind IN ('instrument','drum') OR r.subtype='instrument' UNION "
+            " SELECT p.id FROM instruments i JOIN devices d ON d.id=i.id JOIN device_chains c ON c.id=d.chain_id "
+            " JOIN devices p ON p.id=c.parent_device_id WHERE p.is_rack=1 AND p.rack_kind IS NULL), "
+            "parallel(id) AS (SELECT parent_device_id FROM device_chains WHERE parent_device_id IS NOT NULL "
+            " GROUP BY parent_device_id HAVING count(*)>1) "
+            "SELECT o.track,d.id,c.id,CASE WHEN p.track_id IS NULL THEN p.id ELSE 0 END,c.name,c.muted,c.soloed,"
+            " i.id IS NOT NULL AND a.id IS NOT NULL," +
+            std::string(mix ? "coalesce(m.volume_db,0),coalesce(m.pan,0)" : "0,0") +
+            " FROM owners o JOIN device_chains c ON c.id=o.id JOIN devices d ON d.id=c.parent_device_id "
+            " JOIN device_chains p ON p.id=d.chain_id LEFT JOIN instruments i ON i.id=d.id "
+            " LEFT JOIN parallel a ON a.id=d.id " +
+            std::string(mix ? "LEFT JOIN rack_chain_mix m ON m.chain_id=c.id " : "") +
+            "ORDER BY p.ord,p.id,d.ord,d.id,c.ord,c.id");
+        while (chains.executeStep()) {
+            rackChains[chains.getColumn(0).getInt64()].push_back({
+                chains.getColumn(1).getInt64(), chains.getColumn(2).getInt64(), chains.getColumn(3).getInt64(),
+                chains.getColumn(4).getString(), chains.getColumn(5).getInt()!=0, chains.getColumn(6).getInt()!=0,
+                mix, chains.getColumn(7).getInt()!=0, chains.getColumn(8).getDouble(), chains.getColumn(9).getDouble()});
+        }
+    }
+
     std::map<std::int64_t, std::string> instrumentNames;
     try {
         SQLite::Statement instruments(db,
@@ -605,6 +641,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         while (st.executeStep()) {
             TrackNode t;
             t.id = st.getColumn(0).getInt64();
+            if (auto found = rackChains.find(t.id); found != rackChains.end())
+                t.rackChains = std::move(found->second);
             if(const auto options=recording.find(t.id);options!=recording.end())t.recording=options->second;
             t.name = st.getColumn(1).getString();
             t.muted = st.getColumn(2).getInt() != 0;
@@ -617,6 +655,10 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             t.parent = st.getColumn(6).getInt64();
             t.indexInParent = st.getColumn(7).getInt64();
             t.kind = st.getColumn(8).getString();
+            if (showLayouts && (t.kind == "midi" || t.kind == "instrument")) {
+                const auto layout = layouts.find(t.id);
+                t.controllerLayout = layout != layouts.end() ? layout->second : ControllerLayout::All;
+            }
             if (t.kind == "return") {
                 t.name = returnTitle(returnPlaces[t.parent]++, t.parent != 0, st.getColumn(18).getString(), t.name);
             } else if ((t.kind == "midi" || t.kind == "instrument") && t.name == "# MIDI") {

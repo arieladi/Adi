@@ -1275,6 +1275,28 @@ void testDeviceGrant() {
           "an offered grant becomes the setting (the Audio page's own change): " + why);
 }
 
+void linuxAudioBackend() {
+    section("SC-393: the Linux audio backend follows the chosen driver across a restart");
+    using adi::settings::driverSettingFor;
+    using adi::settings::driverSettingNames;
+    check(driverSettingFor("JACK") == "PipeWire/JACK" && driverSettingNames("PipeWire/JACK", "JACK") &&
+              !driverSettingNames("PipeWire/JACK", "ALSA") && driverSettingNames("ALSA", "ALSA"),
+          "JUCE's JACK driver and the PipeWire/JACK choice name each other");
+    adi::test::TempDirectory temp("settings", "linux-backend");
+    const auto file = temp.path() / "settings.json";
+    AppSettings s(appdata::App::Daw, file);
+    std::string why;
+    for (const auto* type : {"ALSA", "JACK"}) {
+        const auto name = driverSettingFor(type);
+        check(keepGrant(s, {name, "", "Speakers", 48000, 512}, kUser, why) && s.save(why),
+              std::string("SC-393: keep the selected ") + type + " device");
+        AppSettings reopened(appdata::App::Daw, file);
+        check(reopened.get("audio.linuxBackend") == name && reopened.get("audio.driverType") == name &&
+                  driverSettingNames(reopened.get("audio.linuxBackend").get<std::string>(), type),
+              std::string("SC-393: reopen the same Linux backend for ") + type);
+    }
+}
+
 void testDriverModeKept() {
     section("SC-379: Windows Audio's mode is kept: Exclusive and Low Latency reopen as themselves");
     using adi::settings::driverSettingFor;
@@ -1581,6 +1603,7 @@ int runAll() {
     testWindowZoom();
     testChannelConfig();
     testDeviceGrant();
+    linuxAudioBackend();
     testDriverModeKept();
     testDeviceUnpluggedAndBack();
     testAgentWhitelist();

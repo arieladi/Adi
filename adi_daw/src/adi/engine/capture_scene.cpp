@@ -2,6 +2,7 @@
 #include "adi/engine/capture_scene.hpp"
 
 #include "adi/clip_image.hpp"
+#include "adi/session_launch_copy.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
@@ -60,32 +61,6 @@ void appendScene(SQLite::Database& db, clip_edit::PreparedEdit& result, std::int
         append(result, "scene.reorder", {{"scenes", std::move(order)}}, "scene", id);
 }
 
-bool storedFlag(const Payload& row, const char* field) {
-    const auto value = adi::detail::signedInteger(row.at(field));
-    if (value != 0 && value != 1)
-        throw std::runtime_error("invalid captured Session flag " + std::string(field));
-    return value == 1;
-}
-
-void appendLaunchSettings(clip_edit::PreparedEdit& result, const Payload& settings, std::int64_t clip) {
-    if (settings.size() != 16)
-        throw std::runtime_error("captured slot uses unrecognized launch settings");
-    append(result, "session.setLaunchMode", {{"clip", clip}, {"mode", settings.at("launch_mode")}}, "clip", clip);
-    append(result, "session.setLaunchQuant", {{"clip", clip}, {"quant", settings.at("launch_quant")}}, "clip", clip);
-    append(result, "session.setLaunchSettings", {{"clip", clip}, {"legato", storedFlag(settings, "legato")},
-        {"velocity", settings.at("velocity_amount")}, {"fade", storedFlag(settings, "clip_fade")},
-        {"ram", storedFlag(settings, "ram_mode")}}, "clip", clip);
-    Payload follow{{"clip", clip}, {"enabled", storedFlag(settings, "follow_enabled")},
-        {"linked", storedFlag(settings, "follow_linked")}, {"loops", settings.at("follow_loop_count")},
-        {"duration", settings.at("follow_duration_ticks")}, {"actionA", settings.at("follow_a")},
-        {"actionB", settings.at("follow_b")}, {"chanceB", settings.at("follow_b_chance")}};
-    if (!settings.at("follow_a_scene_id").is_null())
-        follow["jumpA"] = settings.at("follow_a_scene_id");
-    if (!settings.at("follow_b_scene_id").is_null())
-        follow["jumpB"] = settings.at("follow_b_scene_id");
-    append(result, "session.setFollowAction", std::move(follow), "clip", clip);
-}
-
 CapturedSceneTransfer captureTrack(OpContext& context, clip_edit::PreparedEdit& result,
                                    clip_edit::CopyIds& ids, const LaunchTrackStatus& track,
                                    std::int64_t newScene) {
@@ -105,11 +80,13 @@ CapturedSceneTransfer captureTrack(OpContext& context, clip_edit::PreparedEdit& 
     append(result, "clip.duplicate", {{"id", clip}, {"changes", clone.changes()}}, "clip", clip);
     append(result, "session.setSlotClip", {{"track", track.track}, {"scene", newScene}, {"clip", clip}},
         "clip", clip);
-    if (!storedFlag(*source, "has_stop"))
+    if (!session_copy::storedFlag(*source, "has_stop"))
         append(result, "session.setStopButton", {{"track", track.track}, {"scene", newScene}, {"on", false}},
             "clip", clip);
     if (const auto settings = adi::detail::captureRow(context.db, "clip_launch", "clip_id", track.clip))
-        appendLaunchSettings(result, *settings, clip);
+        session_copy::appendLaunchSettings(*settings, clip, [&](const char* type, Payload payload) {
+            append(result, type, std::move(payload), "clip", clip);
+        });
     return {track.track, track.scene, track.clip, clip, track.sourceTick, track.run};
 }
 

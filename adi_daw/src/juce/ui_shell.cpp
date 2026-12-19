@@ -2,6 +2,7 @@
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
+#include "adi/mix_functions.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include "adi/engine/plan.hpp"
@@ -3677,6 +3678,12 @@ bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip
         return fail(e.what());
     }
 }
+bool AdiRootComponent::commitNoteDiff(notes::PreparedDiff prepared) {
+    if (!prepared.ok) return fail(prepared.error);
+    if (prepared.requests.empty()) return true;
+    prepared.requests.front().selBefore = session_.advisory();
+    return edited(submitter_.commitPrepared(std::move(prepared), notes::commitDiff));
+}
 bool AdiRootComponent::commitEdit(clip_edit::PreparedEdit prepared, std::optional<OpRequest> appended) {
     if (!prepared.ok)
         return fail(prepared.error.empty() ? "The edit could not be prepared." : prepared.error);
@@ -4905,7 +4912,7 @@ std::pair<std::string, bool> AdiRootComponent::historyCommandInfo(bool redo) con
     if (recordingHoldsHistory())
         return {verb, false};
     // A held knob edit is the step Undo takes back: its own label once committed, the verb meanwhile.
-    if (editsHeld && editsHeld())
+    if (clipView.hasToolPreview() || (editsHeld && editsHeld()))
         return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb, true};
     const auto step = redo ? submitter_.nextRedo() : submitter_.nextUndo();
     if (!canUndo(redo))
@@ -7869,9 +7876,21 @@ bool AdiRootComponent::command(int id) {
     if ((mixViewPanel.stack.hasToolbarFocus() || mixViewPanel.hasAnalyzerControlFocus() ||
          mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         return false;
+    // Publish the same note edit the editor shows before playback or a file operation reads it.
+    const bool starting = id == AppCommands::PlaySelection ||
+                          ((id == AppCommands::PlayStop || id == AppCommands::ContinuePlay) && !mailbox_.desiredPlaying());
+    const bool saving = id == AppCommands::TakeSnapshot || id == AppCommands::SaveAs ||
+                        id == AppCommands::SaveCopy || id == AppCommands::CollectAllAndSave || id == AppCommands::CollectAndExport;
+    if ((starting || saving) && !clipView.finishTool())
+        return false;
     if (id == AppCommands::Undo || id == AppCommands::Redo) {
         if (recordingHoldsHistory())
             return fail(kRecordingHistoryMessage);
+        if (clipView.hasToolPreview()) {
+            if (id == AppCommands::Redo) return false;
+            clipView.cancelTool();
+            return true;
+        }
         mixViewPanel.stack.cancelInteractions();
         devices.cancelFunctionInteractions();
     }
@@ -8198,7 +8217,7 @@ bool AdiRootComponent::command(int id) {
             return fail(error_);
         }
         break;
-    case AppCommands::ShowChannelEq:
+    case AppCommands::ShowChannelEq: {
         // ADR-0204 d1's one window is the Mix View's STACK (ADR-0209 d11): opened there, wherever
         // it opens, on the selected track's row.
         if (!state_.mixView) {
@@ -8208,9 +8227,25 @@ bool AdiRootComponent::command(int id) {
         }
         if (!chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack)))
             return false;
+        // SC-359: reveal the channel's own EQ. A channel without one still opens on
+        // its row, without adding a processor or changing the song.
+        const auto track = arrangement.geometry.selection.track;
+        std::int64_t eqDevice = 0;
+        if (const auto feed = devices.publication ? devices.publication() : nullptr)
+            for (const auto &entry : *feed) {
+                if (entry.track != track || entry.plugin)
+                    continue;
+                if (const auto *function = mix::functionForUid(entry.uid); function && function->kind == mix::Function::Eq) {
+                    eqDevice = entry.id;
+                    if (devices.folded(eqDevice))
+                        devices.fold(eqDevice);
+                    break;
+                }
+            }
         mixViewPanel.frame(reader());
-        mixViewPanel.stack.focus(arrangement.geometry.selection.track);
+        mixViewPanel.stack.focus(track, eqDevice);
         break;
+    }
     case AppCommands::ToggleReferenceTrack:
         if (referenceTrack(SnapshotReader(view_.current())) == 0)
             return fail(kNoReferenceTrack);
@@ -8852,6 +8887,13 @@ bool isTestLaunch(const juce::String &commandLine) {
         if (t == "--smoke-output" || t == "--control-test")
             return true;
     return false;
+}
+int windowRenderer(const juce::StringArray &engines, bool accelerated) {
+    if (accelerated)
+        for (const auto *name : {"Direct2D", "CoreGraphics Renderer"})
+            if (const int index = engines.indexOf(name); index >= 0)
+                return index;
+    return engines.indexOf("Software Renderer");
 }
 juce::File defaultProjectsFolder(const settings::AppSettings &settings, const juce::File &documents) {
     if (documents != juce::File{})

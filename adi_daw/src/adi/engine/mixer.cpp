@@ -365,6 +365,7 @@ void StripNode::writeMeter(const NodeIo& io, const T* const* audio) noexcept {
     // A frame can consume the hold between processing parts. Republishing the
     // cumulative callback peak would resurrect an already consumed transient.
     meter_.holdPeak(static_cast<float>(segmentPeak));
+    if (activity_ && segmentPeak > 0.0) activity_->signal();
 }
 
 template <typename T>

@@ -68,6 +68,8 @@ struct ClipDetails {
     std::int64_t contentOffsetTicks = 0, loopStartTicks = 0;
     std::optional<std::int64_t> loopLengthTicks;
     std::int64_t fadeInTicks = 0, fadeOutTicks = 0, fadeInCurve = 1, fadeOutCurve = 1;
+    // Source tick labelled 1.1.1 on a warped sample. Empty if this schema cannot store it.
+    std::optional<std::int64_t> beatOriginTicks;
     std::int64_t startMarkerTicks = 0; // stored content_offset_ticks
     std::optional<std::int64_t> endMarkerTicks;
     bool endMarkerLocal = false;

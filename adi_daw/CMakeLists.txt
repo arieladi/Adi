@@ -418,6 +418,7 @@ add_library(adi_core STATIC
     src/adi/note_stream_detail.cpp
     src/adi/note_diff_plan.cpp
     src/adi/note_diff.cpp
+    src/adi/ui/midi_tools.cpp
     src/adi/note_overlap_plan.cpp
     src/adi/controller_lanes.cpp
     src/juce/builtin_samples.cpp
@@ -2690,6 +2691,8 @@ target_sources(adi_core PRIVATE src/adi/engine/midi_controllers.cpp)
 target_sources(adi_core PRIVATE src/adi/engine/midi_memory.cpp)
 target_sources(adi_core PRIVATE src/adi/midi_capture.cpp)
 add_executable(adi_midi_clips_tests tests/test_midi_clips.cpp)
+target_compile_definitions(adi_midi_clips_tests PRIVATE
+    ADI_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-controller-layouts-1.37.sql")
 target_link_libraries(adi_midi_clips_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_midi_clips_tests COMMAND adi_midi_clips_tests)
 
@@ -2868,6 +2871,9 @@ add_test(NAME adi_note_transforms_tests COMMAND adi_note_transforms_tests)
 add_executable(adi_note_diff_tests tests/test_note_diff.cpp)
 target_link_libraries(adi_note_diff_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_note_diff_tests COMMAND adi_note_diff_tests)
+add_executable(adi_midi_tools_tests tests/test_midi_tools.cpp)
+target_link_libraries(adi_midi_tools_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_midi_tools_tests COMMAND adi_midi_tools_tests)
 
 add_executable(adi_note_diff_compat_tests tests/test_note_diff_compat.cpp)
 target_link_libraries(adi_note_diff_compat_tests PRIVATE adi_core adi_warnings)
