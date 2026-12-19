@@ -54,7 +54,7 @@ void requireDeviceInsertTrack(const SQLite::Database& db, std::int64_t track, De
 }
 DeviceRole deviceRole(std::string_view subtype) noexcept {
     if (subtype == "midi_effect") return DeviceRole::MidiEffect;
-    if (subtype == "instrument") return DeviceRole::Instrument;
+    if (subtype == "instrument" || subtype == "drum") return DeviceRole::Instrument;
     return DeviceRole::AudioEffect;
 }
 std::vector<ChainDevice> deviceChainOrder(const SQLite::Database& db, std::int64_t chain) {

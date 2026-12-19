@@ -726,7 +726,8 @@ Node* Session::deviceStage(const rows::Device& row, const DeviceLayout& layout) 
         rackIds_.emplace(&rack->instrumentSum, row.id);
     }
     // Each graph generation keeps its own immutable choice of audio boundary.
-    if (row.rackKind) return *row.rackKind == "instrument" ? &rack->instrumentSum : &rack->sum;
+    if (row.rackKind)
+        return *row.rackKind == "instrument" || *row.rackKind == "drum" ? &rack->instrumentSum : &rack->sum;
     for (const auto* branch : layout.rackChains(row.id)) {
         for (const auto* child : layout.devices(branch->id)) {
             const auto* stage = deviceStage(*child, layout);
@@ -794,8 +795,8 @@ std::vector<RackControl> Session::rackControls(const rows::Model& model) {
         const auto* stage = deviceStage(row, layout);
         if (!stage) continue;
         auto& rack = *racks_.at(row.id);
-        const auto kind = stage->eventFlow() == EventFlow::Consume ? rack::RackKind::Instrument
-                                                                   : rack::RackKind::AudioEffect;
+        const auto kind = row.rackKind == "drum" ? rack::RackKind::Drum
+            : stage->eventFlow() == EventFlow::Consume ? rack::RackKind::Instrument : rack::RackKind::AudioEffect;
         int selector = 0;
         for (const auto& param : model.pluginParams) {
             if (param.deviceId == row.id && param.paramId == "chain_selector" && std::isfinite(param.normalized)) {
@@ -808,13 +809,19 @@ std::vector<RackControl> Session::rackControls(const rows::Model& model) {
         for (const auto* chain : chains) {
             auto& branch = rack.branches[chain->id];
             RackGateSettings settings{chain->zones, kind, rack::FadeLaw::Gain, selector, row.enabled};
+            if (kind == rack::RackKind::Drum) {
+                // A drum branch listens to its Receive key, never the zone editor.
+                settings.zones = {};
+                settings.drum = chain->drum;
+                settings.enabled = row.enabled && chain->drum && !chain->drum->isReturn;
+            }
             StripControlImage image;
             image.audible = row.enabled && !chain->muted && (!solo || chain->soloed);
             image.config.volumeDb = chain->volumeDb;
             image.config.pan = chain->pan;
             // A hard selector edge lets a delay or reverb decay. A fade edge
             // attenuates that chain's output all the way to silence.
-            const auto& zone = chain->zones.selector;
+            const auto& zone = settings.zones.selector;
             if (const auto gain = rack::zoneWeight(zone, selector, settings.law)) {
                 if (*gain > 0.0) image.config.volumeDb += 20.0 * std::log10(*gain);
                 else image.audible = false;

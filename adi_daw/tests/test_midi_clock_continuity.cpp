@@ -5,6 +5,7 @@
 #include "adi/engine/midi_clips.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/store.hpp"
+#include "chain_mix_fixture.hpp"
 #include "adi/textproj.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -606,6 +607,64 @@ void rackAdmission(Precision width) {
           "after a zone moves the originally admitted chain still gets its note-off once");
 }
 
+void drumAdmission(Precision width) {
+    Fixture f(width, 128);
+    if (!test::installDrumChains(*f.store)) throw std::runtime_error("missing 1.44 drum tables");
+    f.store->db().exec(
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,1,'Kit',1,'drum');"
+        "INSERT INTO device_chains(id,parent_device_id,ord,chain_zone) VALUES"
+        "(11,10,0,x'017f017f'),(12,10,1,NULL),(13,10,2,NULL),(14,10,3,NULL);"
+        "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note) VALUES"
+        "(11,36,60),(12,38,64),(13,NULL,NULL),(14,36,48);"
+        "UPDATE devices SET chain_id=11 WHERE id=1;"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES"
+        "(2,12,0,1,'Snare'),(3,13,0,1,'All'),(4,14,0,1,'Layer')");
+    auto kick = Fixture::note(42, 0, 240240);
+    kick.key = 36;
+    auto snare = Fixture::note(43, 48048, 24024);
+    snare.key = 38;
+    auto other = Fixture::note(44, 96096, 24024);
+    other.key = 52;
+    f.write({kick, snare, other});
+    f.load();
+    f.render();
+    const auto instrument = [&](std::int64_t id) {
+        return dynamic_cast<Instrument*>(f.session.instanceFor(id));
+    };
+    const auto* first = instrument(1);
+    const auto* second = instrument(2);
+    const auto* all = instrument(3);
+    const auto* layer = instrument(4);
+    check(first && second && all && layer, "SC-295: the drum router loads all four branches");
+    if (!first || !second || !all || !layer) return;
+    const auto matches = [](const Heard& heard, EventType type, int key, std::int64_t frame) {
+        return heard.event.type == type && heard.event.dim == key && heard.sample == frame;
+    };
+    check(first->count == 1 && matches(first->heard[0], EventType::NoteOn, 60, 0) &&
+              second->count == 0 && all->count == 1 && matches(all->heard[0], EventType::NoteOn, 36, 0) &&
+              layer->count == 1 && matches(layer->heard[0], EventType::NoteOn, 48, 0),
+          "SC-295: Receive precedes Play for every layer, independent of the selector zone");
+    const auto activity = f.session.rackActivity(10, 11);
+    const auto quiet = f.session.rackActivity(10, 12);
+    check(activity && activity->read() > 0 && quiet && quiet->read() == 0,
+          "SC-295: only hit pads signal activity for Auto Select");
+    f.store->db().exec("UPDATE rack_drum_chains SET receive_note=37,play_note=61 WHERE chain_id=11");
+    f.refresh();
+    while (f.clock < 1152) f.render();
+    check(first == instrument(1) && first->count == 2 && matches(first->heard[1], EventType::NoteOff, 60, 1000) &&
+              first->heard[1].event.noteId == first->heard[0].event.noteId && silent(*first) &&
+              layer->count == 2 && matches(layer->heard[1], EventType::NoteOff, 48, 1000) && silent(*layer),
+          "SC-295: releases keep the admitted Play key and note identity across a mapping edit");
+    check(second->count == 2 && matches(second->heard[0], EventType::NoteOn, 64, 200) &&
+              matches(second->heard[1], EventType::NoteOff, 64, 300) && silent(*second),
+          "SC-295: the other pad plays only its own note at its original sample offsets");
+    check(all->count == 6 && matches(all->heard[1], EventType::NoteOn, 38, 200) &&
+              matches(all->heard[2], EventType::NoteOff, 38, 300) &&
+              matches(all->heard[3], EventType::NoteOn, 52, 400) && matches(all->heard[4], EventType::NoteOff, 52, 500) &&
+              matches(all->heard[5], EventType::NoteOff, 36, 1000) && silent(*all),
+          "SC-295: All Notes preserves pitches including unmapped keys");
+}
+
 void rackVelocity(Precision width) {
     Fixture f(width, 128);
     f.store->db().exec(
@@ -673,4 +732,4 @@ void audioRackNotes(Precision width) {
           "an audio effect rack passes a single compensated note pair");
 }
 }
-int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);rackNotesAtSwap(width);audioRackNotes(width);rackInput(width);rackAdmission(width);rackVelocity(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);rackNotesAtSwap(width);audioRackNotes(width);rackInput(width);rackAdmission(width);drumAdmission(width);rackVelocity(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

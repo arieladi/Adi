@@ -335,6 +335,7 @@ struct DeviceChain {
     bool muted = false;
     bool soloed = false;
     rack::Zones zones{};
+    std::optional<rack::DrumMapping> drum{};
     double volumeDb = 0.0, pan = 0.0;
 };
 
@@ -468,6 +469,7 @@ struct Model {
     std::vector<Media> media;
     std::vector<Routing> routing;
     std::vector<PluginRef> pluginRefs;
+    bool drumRackStorage = false;
     std::vector<DeviceChain> deviceChains;
     std::vector<Device> devices;
     std::vector<PluginParam> pluginParams;

@@ -20,6 +20,7 @@ struct RackGateSettings {
     int selector = 0;
     bool enabled = true;
     bool audible = true;
+    std::optional<rack::DrumMapping> drum{};
 };
 
 // DEV-02. A gate belongs to its chain across graph generations. Route releases
@@ -54,6 +55,11 @@ public:
             if (!isNoteStream(event.type)) continue;
             if (event.type == EventType::NoteOn) {
                 if (!open_ || count_ == admitted_.size()) continue;
+                const auto sourceKey = event.dim;
+                if (settings_.drum && settings_.drum->receive) {
+                    if (sourceKey != *settings_.drum->receive) continue;
+                    if (settings_.drum->play) event.dim = static_cast<std::uint16_t>(*settings_.drum->play);
+                }
                 const int velocity = static_cast<int>(std::lround(std::clamp(event.value, 0.0, 1.0) * 127));
                 const auto weights = rack::evaluateZones(settings_.zones, settings_.kind, event.dim, velocity,
                                                          settings_.selector, settings_.law);
@@ -62,7 +68,7 @@ public:
                 if (event.value <= 0.0) continue;
                 event.paramId = io.noteOutput->owner;
                 if (io.noteOutput->events.push(event)) {
-                    admitted_[count_++] = {event.noteId, event.dim, event.channel};
+                    admitted_[count_++] = {event.noteId, sourceKey, event.dim, event.channel};
                     attack = true;
                 }
             } else if (event.type == EventType::NoteOff || event.type == EventType::NoteExpression) {
@@ -74,6 +80,8 @@ public:
                 }
                 if (i == count_) continue;
                 if (event.type == EventType::NoteOff) {
+                    // Preserve the key that reached this voice, even after remapping the pad.
+                    event.dim = admitted_[i].playedKey;
                     event.paramId = io.noteOutput->owner;
                     if (io.noteOutput->events.push(event)) admitted_[i] = admitted_[--count_];
                 } else {
@@ -85,7 +93,8 @@ public:
             }
         }
         // Note admission also covers a silent attack before an instrument starts.
-        if (settings_.audible && settings_.kind == rack::RackKind::Instrument && (attack || count_ != 0))
+        if (settings_.audible && (attack || count_ != 0) &&
+            (settings_.kind == rack::RackKind::Instrument || settings_.kind == rack::RackKind::Drum))
             activity_.signal();
     }
 
@@ -93,7 +102,7 @@ private:
     RackActivity& activity_;
     struct Voice {
         std::uint64_t id;
-        std::uint16_t key;
+        std::uint16_t key, playedKey;
         std::uint8_t channel;
     };
     std::array<Voice, HeldNotes::kCapacity> admitted_{};

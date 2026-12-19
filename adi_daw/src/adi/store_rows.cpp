@@ -574,12 +574,17 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               m.pluginRefs.push_back(std::move(r));
           });
 
-    query(m, db, "device_chains", db.tableExists("rack_chain_mix")
-          ? "SELECT c.id, parent_device_id, track_id, ord, name, muted, soloed, key_zone, vel_zone, chain_zone, "
-            "       coalesce(m.volume_db,0), coalesce(m.pan,0) FROM device_chains c "
-            "LEFT JOIN rack_chain_mix m ON m.chain_id=c.id ORDER BY track_id, parent_device_id, ord, c.id"
-          : "SELECT id, parent_device_id, track_id, ord, name, muted, soloed, key_zone, vel_zone, chain_zone, 0, 0 "
-            "FROM device_chains ORDER BY track_id, parent_device_id, ord, id",
+    const bool chainMix = db.tableExists("rack_chain_mix");
+    m.drumRackStorage = db.tableExists("rack_drum_chains");
+    std::string chainSql =
+        "SELECT c.id, parent_device_id, track_id, ord, name, muted, soloed, key_zone, vel_zone, chain_zone, ";
+    chainSql += chainMix ? "coalesce(m.volume_db,0), coalesce(m.pan,0)" : "0, 0";
+    if (m.drumRackStorage) chainSql += ", d.chain_id, d.receive_note, d.play_note, d.choke_group, d.is_return";
+    chainSql += " FROM device_chains c ";
+    if (chainMix) chainSql += "LEFT JOIN rack_chain_mix m ON m.chain_id=c.id ";
+    if (m.drumRackStorage) chainSql += "LEFT JOIN rack_drum_chains d ON d.chain_id=c.id ";
+    chainSql += "ORDER BY track_id, parent_device_id, ord, c.id";
+    query(m, db, "device_chains", chainSql.c_str(),
           [&](const SQLite::Statement& st) {
               DeviceChain c;
               c.id = st.getColumn(0).getInt64();
@@ -607,6 +612,8 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               c.zones.selector = readZone(9, "chain_zone");
               c.volumeDb = st.getColumn(10).getDouble();
               c.pan = st.getColumn(11).getDouble();
+              if (m.drumRackStorage && !st.getColumn(12).isNull())
+                  c.drum = rack::DrumMapping{optInt(st, 13), optInt(st, 14), optInt(st, 15), flag(st, 16)};
               m.deviceChains.push_back(std::move(c));
           });
 
