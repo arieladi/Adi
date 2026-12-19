@@ -75,3 +75,11 @@ SC-367 remains here, including rack-chain support for SC-308. Planned 260 produc
 CLAIMED SC-480, Codex work seat, 19 December 2026
 
 QUESTION FOR WIN: SC-480: The filter stores Type as a normalized position among ten choices. Adding Low + High changes those positions. ADR-0287 d7 uses a parameter_version marker, but the current marker only records essential and is already recognized by v2 readers. Which marker must v3 save so older readers refuse the new Type range, preserving existing v1/v2 automation? Should the modulation target be saved separately or fixed to both cutoffs? Planned 0 pending ruling, final 0.
+
+## Object Info Text · Codex work seat · 19 December 2026
+
+SC-367: testInfoText, portablePreset, objectInfoText. Planned 260 product / 130 test lines. Final +250/-9 product, +159/-0 tests, +21/-1 documentation and reservation including pending SQL. Staged 1.41. The chain kind is ready for SC-308. This branch has one row because windows took SC-370.
+
+Main through #946. GCC warnings as errors, 51/51 suites passed including all 27 GUI targets, appearance, 10,207 shell checks, 70 remarks checks and 40 preset checks. Schema, operation catalogue and combined pending SQL checks passed. Clang syntax checks passed with existing shadow warnings allowed. Native MSVC awaits platform CI.
+
+For win: codex-work/info-text at aacadf8d6 is ready
