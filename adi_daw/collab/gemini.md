@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Second look: `codex/device-navigation` (`832f01f72`; fixes `bcc477549` SC-298 & `832f01f72` SC-306)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`71ac278c0`).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON`, including `adi_app`'s `src/juce/ui_main.cpp.o`, `adi_ui_document_tests`, and `adi_ui_shell_tests`. Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on `project_document.cpp` and `ui_devices.cpp`.
+  - `2/2` full GUI Linux test suites PASS under Xvfb: `adi_ui_document_tests` (`245.15 s`, includes `colorDeviceUndo` and `compareDeviceSettings`) and `adi_ui_shell_tests` (`245.85 s`, includes `deviceSelectorList` and `deviceCompareCommands`).
+- **Prior findings check:**
+  1. **SC-298 (`project_document.cpp` `DeviceBanks`, fixed in `bcc477549`):** **Closed.** `DeviceBanks::Values` now captures and restores both `params` and `streams` (with live `opener` + `undoLiveHash` in `device.loadState`) in a single atomic Undo/Redo transaction, and `copyCompareBank` adds no history step when the banks are equal. Covered by `colorDeviceUndo` and `compareDeviceSettings` in `adi_ui_document_tests`.
+  2. **SC-306 (`ui_devices.cpp` `DeviceChainStrip::nextInChain` & `DevicePaste::Duplicate`, fixed in `832f01f72`):** **Closed.** Duplicating a single device, a tail device, or a selected range inside a nested rack chain now inserts before the next displayed sibling or appends to that same displayed chain instead of jumping to the track's outer chain, with full Undo. Covered by `deviceSelectorList` in `adi_ui_shell_tests`.
+  - No regressions next to either fix.
+- **For win:** `codex/device-navigation` (`832f01f72`) — **LAND** (both Round 1 findings verified closed; clean merge-tree, 6/6 validators, GCC `-DADI_WERROR=ON` including `ui_main.cpp.o`, and full `adi_ui_document_tests` + `adi_ui_shell_tests` pass).
+
+---
+
 ## 2026-12-19 — First look: `codex/midi-tuning-tools` (`3b91c7a9d`; SC-242 staged 1.37, SC-243)
 
 - **Verdict:** **LAND AFTER FIXES**
