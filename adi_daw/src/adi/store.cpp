@@ -576,6 +576,8 @@ const std::vector<MigrationStep>& migrationSteps() {
         // 1.28 adds optional keys to the existing channel_map. No row rewrites.
         if constexpr (kUserVersion >= kMidiMpeSchemaUserVersion)
             released.push_back({kMidiMpeSchemaUserVersion % 1000, {}});
+        if constexpr (kUserVersion >= kClipBeatOriginSchemaUserVersion)
+            released.push_back({kClipBeatOriginSchemaUserVersion % 1000, {"clip_beat_origins"}});
         if constexpr (kUserVersion >= kTrackRoutingSchemaUserVersion)
             released.push_back({kTrackRoutingSchemaUserVersion % 1000,
                 {"track_inputs", "track_inputs_source", "track_outputs"}});

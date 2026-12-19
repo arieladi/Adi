@@ -136,6 +136,7 @@ if(ADI_WITH_JUCE)
         target_link_libraries(adi_ui_shell_tests PRIVATE ole32 shell32)
     endif()
     target_compile_definitions(adi_ui_shell_tests PRIVATE ADI_UI_REFERENCES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ui"
+        ADI_CLIP_BEAT_ORIGIN_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/clip-beat-origin-1.30.sql"
         ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql"
         ADI_RECORD_QUANTIZE_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-record-quantize-1.32.sql")
     # The suite's fixtures keep whole root windows on the stack. Windows gives a program 1 MB of stack

@@ -87,9 +87,11 @@ Refusal checkHead(const Store& store, const Changeset& cs, std::string& error) {
 void trackClipWrites(SQLite::Database& db) {
     db.exec("CREATE TEMP TABLE adi_agent_touched_clips(id INTEGER PRIMARY KEY)");
     for (const std::string_view table : {"clips", "clip_properties", "clip_playback_details",
-                                         "clip_warp_fade_domains", "event_streams", "note_expression",
+                                         "clip_warp_fade_domains", "clip_beat_origins", "event_streams", "note_expression",
                                          "audio_clips", "automation_lanes", "automation_data",
                                          "automation_segment_ranges"}) {
+        if (table == "clip_beat_origins" && !db.tableExists("clip_beat_origins"))
+            continue;
         const auto record = [table](std::string_view row) {
             const std::string column = std::string(row) + ".";
             std::string id = column + "clip_id";
