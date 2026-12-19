@@ -1270,3 +1270,25 @@ SC-369 · `readerNavigation` · planned 200 test and 400 source lines. Check spo
 SC-590 · `arrangementTabOrder` · final +156/−13 source, +145 tests (988b25a18). Five failures first, including Tab from the lanes skipping straight to the headers. All 19 focused checks now pass, including forward and reverse traversal on audio and MIDI tracks, hidden and short routing rows, both wrap limits, Set and Delete, and leaving the pointer hit unchanged. Return and Main retain their prior order pending a reading.
 
 SC-369 · `readerNavigation` · final +241/−20 source, +198/−6 tests, +9 generated fixture lines (449707bc6). Ten failures first. All 30 focused checks pass, including note pitch, time and velocity, extended selection, scrolled Browser Places and Add Folder, named device groups, menu speech, slider units and spoken seconds. Options > Accessibility uses application preferences, initially off. Checked the accessibility handlers and announcement text offscreen. No live screen reader run. Commands 29098–29100 follow #945. I will renumber after a conflicting landing. Full checks running.
+
+## Analyser window and display contrast · Codex Pro windows · 19 December 2026
+
+SC-107: skipped. The installer row still needs a recorded real-machine install.
+
+SC-414: already on main, test `largeSongExportSpeed` for the 60-second whole and split clip exports. No claim about an absolute time on the original large song.
+
+SC-465: skipped. The combined display and matching levels need the director’s reference and calibrated readings.
+
+SC-480: skipped. The dual cutoff changes the device’s sound and the modulation target is still open.
+
+SC-481 and SC-483: feature lists on main in the 28 November device parity review. The remaining sound comparisons and device changes need their builders.
+
+SC-562: already on main, tests `tripletChoices`, `tripletDefaults` and `arrangementMidiRecordTriplets`. The five ordinary choices are required while 1.32 is staged.
+
+CLAIMED SC-466, windows, 2026-12-19
+
+SC-466 · `independentAnalysers` · planned 280 source and 130 test lines for the Info box double-click, independent window, reopen and close, preserving Mix View and single click (ADR-0285 d3).
+
+CLAIMED SC-370, windows, 2026-12-19
+
+SC-370 · `highContrastAppearance` · planned 170 source and 100 test lines for an optional high-contrast look via Theme & Colors. Use the existing Contrast control and preserve the five themes at its default.
