@@ -124,7 +124,7 @@ struct TrackState {
     MidiNoteActivity meter;
     std::atomic<std::uint64_t> noteActivity{0};
 };
-struct Scheduled { std::int64_t time; std::size_t note; bool on; };
+struct Scheduled { std::int64_t time; std::size_t index; bool on; bool program = false; };
 class Source final : public Node {
 public:
     Transport& transport;
@@ -137,6 +137,7 @@ public:
     // Built once on the owner; at most 128 bounded binary searches per swap.
     std::vector<std::size_t> byIdentity;
     std::vector<Scheduled> events;
+    std::vector<MidiProgram> programs;
     std::vector<ExpressionSample> expressionSamples;
     std::vector<MidiMonitorRange> monitorRanges;
     bool monitorInputOnly = false;
@@ -789,16 +790,19 @@ public:
                     !releaseControls(out, at, false, true, due))
                     return false;
                 // Releases precede the new controller state; note-ons follow it.
-                for (; it != eventEnd && it->time == due && !it->on; ++it)
+                for (; it != eventEnd && it->time == due && !it->on && !it->program; ++it)
                     for (auto &active : state->active)
                         if (active.used && !active.pending &&
                             active.generation==generation &&
-                            active.occurrence == notes[it->note].start.noteId)
+                            active.occurrence == notes[it->index].start.noteId)
                             stop(active, out, at);
+                for (; it != eventEnd && it->time == due && it->program; ++it)
+                    if (!sendMidiProgram(out, at, programs[it->index]))
+                        return false;
                 if(due==controllerTime)evaluateControls(out,at,due);
                 for (; it != eventEnd && it->time == due; ++it)
                     if (it->on)
-                        start(notes[it->note],out,at,due);
+                        start(notes[it->index],out,at,due);
                 if(!expressionSamples.empty() && !expressionBlocked)expressionBlocked=!emitExpression(out,at,due);
                 cursor = due + 1;
             }
@@ -1005,7 +1009,7 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
             const auto& notes = slotNotes[clip.id];
             const auto label = "clip_slots#" + std::to_string(clip.id) + ": ";
             std::vector<std::string> midiProblems;
-            auto prepared = LaunchMidiClip::prepare(clip.id,notes,slotExpression[clip.id],slotControllers[clip.id],&midiProblems);
+            auto prepared = LaunchMidiClip::prepare(clip.id,notes,slotExpression[clip.id],slotControllers[clip.id],&midiProblems,clip.midiProgram);
             if (!prepared) {
                 impl_->problems.push_back(label + "invalid MIDI intervals; slot silent");
                 continue;
@@ -1206,6 +1210,10 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
                     if(static_cast<std::uint64_t>((length-base)/loop)>maxOccurrences)throw std::runtime_error("MIDI repeat budget exceeded; clip silent");
                 }
             }
+            if (clipEnd > clipStart && clip.midiProgram != MidiProgram{}) {
+                source.events.push_back({clipStart, source.programs.size(), false, true});
+                source.programs.push_back(clip.midiProgram);
+            }
             if(unsupported)impl_->problems.push_back("clips#"+std::to_string(clip.id)+": probability and ties not rendered; notes play independently at full probability");
             if(!expressionProblem.empty())impl_->problems.push_back("clips#"+std::to_string(clip.id)+": "+expressionProblem);
         } catch(const std::exception& e) {
@@ -1234,7 +1242,11 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
             if(source->notes[i].identity.note)source->byIdentity.push_back(i);
         }
         std::sort(source->byIdentity.begin(),source->byIdentity.end(),[&notes=source->notes](std::size_t a,std::size_t b){return notes[a].identity<notes[b].identity;});
-        std::stable_sort(source->events.begin(),source->events.end(),[](const auto& a,const auto& b){return a.time==b.time?a.on<b.on:a.time<b.time;});
+        std::stable_sort(source->events.begin(),source->events.end(),[](const auto& a,const auto& b) {
+            if (a.time != b.time) return a.time < b.time;
+            if (a.on != b.on) return a.on < b.on;
+            return a.program < b.program;
+        });
     }
 }
 MidiClips::~MidiClips()=default;

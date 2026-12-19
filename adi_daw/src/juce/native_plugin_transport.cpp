@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -62,6 +63,12 @@ std::optional<blockWire::Event> clipEvent(const engine::Event& input, std::int32
             }
             return output;
         }
+        case Type::ProgramChange:
+            if (input.channel > 15 || input.value < 0 || input.value > 1) return std::nullopt;
+            output.kind = Kind::Midi1;
+            output.port = 0;
+            output.midi[0] = 0xc0u | input.channel | (static_cast<std::uint32_t>(std::lround(input.value * 127)) << 8);
+            return output;
         case Type::Controller:
             output.kind = Kind::Controller;
             output.port = 0;
