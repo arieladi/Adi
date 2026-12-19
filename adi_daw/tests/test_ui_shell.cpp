@@ -12896,9 +12896,9 @@ void browserRoster(AppCommands &commands, const std::filesystem::path &dir) {
 
     const auto libraryPath = dir / "browser-roster-library";
     const auto written = preset::write(libraryPath, {{"internal", "org.adidaw.builtin.oneshot", {}},
-                                                    "Dusty Keys", "OneShot", {}, {}, std::nullopt});
+                                                    "Dusty Keys", "OneShot", {}, {}, std::nullopt, {}});
     const auto other = preset::write(libraryPath, {{"internal", "org.adidaw.builtin.reverb", {}},
-                                                  "Clean Reverb", "Reverb", {}, {}, std::nullopt});
+                                                  "Clean Reverb", "Reverb", {}, {}, std::nullopt, {}});
     LibraryListing listing;
     listing.places = {{"Drums", dir, "local-drums"}};
     listing.files = {{"Dusty Keys.wav", dir / "Dusty Keys.wav", "local-drums"}};
