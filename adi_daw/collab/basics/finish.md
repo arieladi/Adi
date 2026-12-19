@@ -1116,6 +1116,8 @@ SC-142 · `browserPlaceScan` · plan about 50 source lines and 40 test lines for
 
 SC-168 · `newerProjectNotice`, `newerProjectCommands` · final 42 source, 113 test lines (dcef51d8c). Per ruling, warn upon open, later major read-only with editing commands disabled, later minor writable per SPEC §11. Unknown table and column bytes survive a track rename and Save As in both files. 13 failures before, 23 focused checks pass now.
 
+SC-142 · `browserPlaceScan` · final 59 source and 56 test lines (26e4f0802). The wheel comparison failed first. 31 Places checks pass, including first listing, cancellation, an unchanged snapshot, rescan and Locate Folder. Each requested Place waits until the index publishes its results together.
+
 ## Rack chain presets and colours · Codex Pro DAW builder · 19 December 2026
 
 SC-308 · `testRackChainColor`, `rackChainPreset`, `rackChainPresets`, `browserDevices` · `ebd330f06` · planned for review +855, final +855 / −47. Live 12 §24.4. Save a chain under its rack in the Browser. Recall into a matching rack or a new rack. Nested devices, states, zones, switches and panel settings travel with it. One Undo reverses the load. Chain colour is staged at 1.42.
