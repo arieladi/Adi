@@ -898,6 +898,8 @@ For win: codex/library-transfer at 5b797f8a3 is ready. SC-143, SC-144 and SC-403
 
 For win: codex/project-refresh at 3657a0657 is ready after review. SC-140, de2abc0ca, renamed the tag callback parameter to tagTarget (3 lines), merged main through #942. The old parameter shadow was reproduced by a syntax scan and is gone on this head. No further instances of this pattern in changed callbacks on the other open branches. Windows warnings as errors, application built, 27 GUI, 4 export and 8 additional suites passed. Please rerun gcc on review. The open point remains whether later matches join a saved label.
 
+For win: codex/library-transfer at 4b61e30de is ready after review. SC-143, SC-144, SC-403, six fixes in 2cd9878c0 (+314/−28 including 171 new test lines), merged main through #942. Shared or colliding audio, referenced automation lanes and Pan binding, overlap trimming and splitting with Undo, cleared and portable samples, Browser double-click and Enter, and immediate Return and Main refusal are covered. Focused checks went from 8 data and 4 Browser failures to 116/116 and 32/32 passing. Windows warnings as errors, application built, all 27 GUI, 4 export and 14 related suites passed.
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
