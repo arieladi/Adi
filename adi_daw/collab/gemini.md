@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/oneshot-load-defaults` (`3243200e3`; SC-609)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Clean `git merge-tree` against `origin/main` (`1c9d2d79c`, zero conflicts).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_sample_slots_tests` and `adi_ui_document_tests`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on both changed `.cpp` source files (`sample_slots.cpp`, `project_document.cpp`).
+  - `2/2` affected Linux suites PASS under Xvfb:
+    - `adi_sample_slots_tests` (`1.99 s`, including `oneShotLoadDefaults`)
+    - `adi_ui_document_tests` (`100.33 s`, including `dropSampleInstrument` live OneShot mode/loop/gate checks and Undo/Redo)
+- **Audit notes:**
+  - Verified `longOneShotSample` measures the first 24 bars across `time_signature_map` and `tempo_map` in source frames (independent of engine rate) capped at 64 s, `oneShotDefaults` sets Pd OneShot parameters `"1"` (Mode: Classic vs 1-Shot), `"5"` (Loop), and `"11"` (Gate off: Trigger) with Undo-safe baseline writes while preserving user edits like Volume, `commitSampleEdit` orders sample + control delivery through `parameterOps_.retryApplied`, and `oneShotLoadDefaults` stays under `#if ADI_WITH_PD` for Pd-off builds.
+- **For win:** `codex/oneshot-load-defaults` (`3243200e3`) — **LAND**.
+
+---
+
 ## 2026-12-19 — Post-merge check: `codex/rack-chains` (`12150b7d3`; merge `8db585843`, adaptation `12150b7d3`)
 
 - **Verdict:** **LAND**
