@@ -468,10 +468,13 @@ public:
 void writerFailurePrefix() {
     enum class Case { Linear, Loop, Short, Empty };
     for(const auto mode:{Case::Linear,Case::Loop,Case::Short,Case::Empty}) {
-        test::TempDirectory directory{"audio_recording","writer_prefix"};
+        test::TempDirectory temporary{"audio_recording","writer_prefix"};
+        // The prefix repair opens every parent without following links (macOS
+        // temporary folders sit under the /var link), so record in the real path.
+        const auto root=std::filesystem::canonical(temporary.path());
         DiskFailure disk;
         AudioInputRecorder recorder;
-        auto request=spec(directory.path());
+        auto request=spec(root);
         const bool loop=mode==Case::Loop;
         request.targets={{21,{0}}};
         if(loop) {
@@ -484,7 +487,7 @@ void writerFailurePrefix() {
         std::unique_ptr<Store> store;
         if(mode==Case::Short) {
             StoreError problem{};
-            store=Store::createEmpty(directory.path()/"song.adi",problem);
+            store=Store::createEmpty(root/"song.adi",problem);
             if(!store)throw std::runtime_error(toString(problem));
             store->db().exec("INSERT INTO tracks(id,kind,name,record_armed) VALUES(21,'audio','One',1),(9,'master','Main',0)");
             if(!recording::configureRecovery(*store,request,error))throw std::runtime_error(error);
@@ -527,7 +530,7 @@ void writerFailurePrefix() {
             check(result.hasAttachableAudio() && result.frames==64 && !result.preview &&
                   audio::WavReader(result.tracks.front().file).frames()==64,
                   "SC-254: a short file caps the prefix and cannot publish peaks for missing samples");
-            const auto stage=recording::stageTake(result,directory.path());
+            const auto stage=recording::stageTake(result,root);
             const std::array ids{recording::ClipIds{7,8,"One"}};
             auto edit=recording::prepareStagedCommit(*store,stage,ids);
             const bool committed=stage.ok && edit.ok && recording::publishStagedTake(edit) && recording::commit(*store,edit).ok;
@@ -556,7 +559,7 @@ void writerFailurePrefix() {
                 check(audio::WavReader(capture/"take-0.wav").frames()==16,
                       "SC-254: trimming a longer track leaves the original recording untouched");
             } else {
-                check(recording::stageTake(result,directory.path()).ok,
+                check(recording::stageTake(result,root).ok,
                       "SC-254: the normal song publisher accepts the verified linear prefix");
             }
         }

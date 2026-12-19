@@ -450,7 +450,8 @@ void libraryTrackSave(Store &source, const std::filesystem::path &target) {
     const auto id = db.execAndGet("SELECT media_id FROM audio_clips").getInt64();
     std::string problem;
     const auto sound = media::resolveMedia(media::projectFolder(*project), media::mediaRow(db, id), problem);
-    check(!sound.empty() && sound.parent_path().parent_path() == target.parent_path(),
+    std::error_code same; // the project may name its folder by the real path (macOS temp is under a link)
+    check(!sound.empty() && std::filesystem::equivalent(sound.parent_path().parent_path(), target.parent_path(), same),
           "SC-144: the saved track has its own audio: " + problem);
 }
 void librarySharedMedia(Store &source, const library::Item &item, const std::filesystem::path &destination) {
@@ -632,7 +633,9 @@ void libraryClipTransfer() {
     std::string problem;
     const auto audioId = savedDb.execAndGet("SELECT media_id FROM audio_clips").getInt64();
     const auto sound = media::resolveMedia(media::projectFolder(*reopened), media::mediaRow(savedDb, audioId), problem);
-    check(stateArrived(*reopened) && !sound.empty() && sound.parent_path().parent_path() == destination.parent_path() &&
+    std::error_code same; // the project may name its folder by the real path (macOS temp is under a link)
+    check(stateArrived(*reopened) && !sound.empty() &&
+              std::filesystem::equivalent(sound.parent_path().parent_path(), destination.parent_path(), same) &&
               savedDb.execAndGet("SELECT count(*) FROM clips").getInt() == 1 &&
               savedDb.execAndGet("SELECT count(*) FROM devices").getInt() == 1,
           "SC-143: reopen the clip with its own audio after removing the source sample: " + problem);
