@@ -767,9 +767,17 @@ PreparedEdit preparePaste(Store& store,const ClipCopy& copy,std::int64_t newId,s
         Read read(store.db());
         const bool foreign=filename(store)!=copy.sourceFile;
         if(!foreign)verifyMediaKeys(store,copy.image);
-        CopyIds ids(store.db());auto image=cloneImage(copy.image,newId,ids);edit::TimeMap time(store.db());
-        // The staged 1.30 beat origin travels only into a project that has its table.
-        if(!tablePresent(store.db(),"clip_beat_origins"))image["children"].erase("clip_beat_origins");
+        // A copy from a project with staged tables carries their rows. A child
+        // table the receiving project lacks stays behind, before any ID is
+        // drawn from it, and the paste says so when rows were left out.
+        auto source=copy.image;std::vector<std::string> absent;bool withoutSettings=false;
+        for(const auto& child:source.at("children").items())
+            if(!tablePresent(store.db(),child.key())) {
+                absent.push_back(child.key());
+                withoutSettings=withoutSettings || !child.value().empty();
+            }
+        for(const auto& table:absent)source["children"].erase(table);
+        CopyIds ids(store.db());auto image=cloneImage(source,newId,ids);edit::TimeMap time(store.db());
         relocate(image["row"],track,point,time);
         image["row"]["lane_id"]=nullptr;
         auto envelopes=copy.envelopes;
@@ -787,6 +795,8 @@ PreparedEdit preparePaste(Store& store,const ClipCopy& copy,std::int64_t newId,s
                 notice=omitted ? (tuning ? "Pasted without unavailable device envelopes and tuning." :
                                           "Pasted without unavailable device envelopes.") : "Pasted without the source tuning.";
         }
+        if(withoutSettings)
+            notice+=std::string(notice.empty()?"":" ")+"Pasted without clip settings this project's format cannot hold.";
         const auto sourceTrack=foreign?track:detail::signedInteger(copy.image.at("row").at("track_id"));
         const auto& core=image.at("row");const int base=static_cast<int>(detail::signedInteger(core.at("time_base")));
         const auto first=detail::signedInteger(core.at(base==0?"pos_ticks":"pos_ns"));
