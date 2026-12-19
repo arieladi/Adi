@@ -1017,6 +1017,12 @@ SC-243: `adi_midi_tools_tests`, `clipViewTools`, `clipViewClipTime`. Planned 980
 
 For win: codex/midi-tuning-tools at 3b91c7a9d is ready. Main through 4a5f96f63 is included. All 27 GUI suites, 22 related suites, four Windows export checks and native smoke passed. SC-242 covers the four fixed layouts staged at 1.37. Custom Controller Layout awaits the dialog reading. SC-243 covers Velocity Shaper and Euclidean. Settings stay with the open document pending the reading, with 1.40 reserved and no table. Limits absent from the manual and the four-ring hit distribution are provisional pending the same reading. User tools and custom chord banks are postponed by the lead. SC-235 remains separate pending R60.
 
+SC-243 review, 19 December 2026 · 81b0bd6d9 · clipViewTools in adi_ui_shell_tests. Four checks failed before the fixes. One-step Density is fixed and finite. Undo takes back only the pending tool edit and Play and Save receive it first. All 275 focused checks passed. 58 lines added, 4 removed.
+
+SC-242 review, 19 December 2026 · 7e85f77d8 · recordedControllerLayouts in adi_ui_document_tests. Four checks failed before the fix. Record and Capture MIDI now store the heard pitch and tuning cents per track and omit silenced keys. All 34 focused checks passed with White Keys Only and All Keys on the same input. 169 lines added, 44 removed.
+
+For win: codex/midi-tuning-tools at f6fbb6ab9 is ready. All three review findings addressed. Main through 4ac27ef77 merged. Warnings as errors, all 27 GUI suites including 10,242 shell checks, 29 related suites, four export checks and native smoke passed. The previously noted Live readings remain pending.
+
 ## Clip review fixes · Codex Pro DAW builder · 18 December 2026
 
 SC-190 · `clipboardFirstSave` · `6f65928de` · planned about 10 implementation lines plus a regression, final +86 / −5 including 66 test lines. The held audio follows first Save even when a collision renames it. The test closes the source and pastes into another project after the original file is gone.
