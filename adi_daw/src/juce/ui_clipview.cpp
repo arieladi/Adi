@@ -93,7 +93,7 @@ void paintRuler(juce::Graphics &g, juce::Rectangle<int> area, const ArrangementG
     const auto from = time.tick(0.), to = time.tick(static_cast<double>(area.getWidth()));
     const auto &first = meterAt(from, meters);
     const double beatPx = 4. / std::max<double>(1, first.denominator) * time.scale;
-    constexpr auto labelSpacing = ArrangementGeometry::kRulerLabelSpacing;
+    constexpr auto labelSpacing = ArrangementGeometry::kClipRulerLabelSpacing;
     std::int64_t beatStep = 1;
     while (beatStep < first.numerator && static_cast<double>(beatStep) * beatPx < labelSpacing)
         beatStep *= 2;
@@ -196,6 +196,7 @@ bool timeMagnify(ArrangementGeometry &time, float factor, double pixel) {
 
 // ---------------------------------------------------------------------------------------------
 NoteEditor::NoteEditor(ClipViewPanel &p) : panel(p) {
+    time.clipEditor = true;
     setTitle("MIDI Note Editor");
     setOpaque(true);
     setWantsKeyboardFocus(true);
@@ -3420,6 +3421,8 @@ void NoteEditor::paint(juce::Graphics &g) {
 
 // ---------------------------------------------------------------------------------------------
 SampleEditor::SampleEditor(ClipViewPanel &p) : panel(p) {
+    time.clipEditor = true;
+    time.grid.narrow = 0;
     setTitle("Sample Editor");
     setWantsKeyboardFocus(true);
     setOpaque(true);
