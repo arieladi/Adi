@@ -1141,3 +1141,5 @@ SC-391 · `refusals` · planned 25 test lines for an MP3 cut off after playable 
 CLAIMED SC-210, windows, 2026-12-19
 
 SC-210 · `warpBeatOrigin`, `sampleEditorMouse` · planned 250 source and 110 test lines for Set 1.1.1 Here. Minor 1.30 already names this origin alongside SC-211. Stage the origin separately under the same reservation, with no change to the marker stream or arrangement placement.
+
+SC-391 · `refusals` · final 22 test lines (44de70c97). The decoder already passed on the first run. An interrupted MP3 plays the full recording’s first 3,503 decoded frames exactly, with no padded tail. Replay uses the cache. A partial first audio frame alone is refused. 71 decode checks passed.
