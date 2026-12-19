@@ -62,6 +62,7 @@
 #include "ui_picture_compare.hpp"
 #include "ui_test_hygiene.hpp"
 #include "temp_directory.hpp"
+#include "chain_mix_fixture.hpp"
 #include "clip_ram_fixture.hpp"
 #include "warp_settings_fixture.hpp"
 #include "return_project_fixture.hpp"
@@ -6374,6 +6375,289 @@ void bypassedDeviceAppearance(AppCommands &commands, const std::filesystem::path
           "SC-90: reactivating restores the appearance of the whole device");
     view.setLookAndFeel(nullptr);
 }
+void rackMixer(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "rack-mixer.adi", true, {}, error);
+    check(document != nullptr, "SC-303: open a rack mixer fixture");
+    if (!document) return;
+    auto &store = document->store();
+    test::installChainMix(store);
+    auto &db = store.db();
+    db.exec("INSERT INTO device_chains(id,track_id) VALUES(70,2);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(71,70,'Layers',1,'instrument');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(72,71,0,'Keys'),(73,71,1,'Bass');"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(74,72,'Voices',1,'instrument');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(75,74,1,'Air'),(76,74,0,'Body');");
+    document->view().refresh(store);
+    check(document->synchronise(), "SC-303: refresh a nested instrument rack");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "rack-mixer");
+    ParameterFeed feed;
+    feed.publish(document->session(), document->view().generation());
+    root.devices.publication = [&] { return feed.current(); };
+    root.arrangement.geometry.selection.track = 2;
+    root.mixerView.rackMeter = [&](std::int64_t rack, std::int64_t chainId) {
+        return document->session().rackMeter(rack, chainId);
+    };
+    root.setSize(1250, 810);
+    const auto refresh = [&] { document->tick(32); root.frame(); };
+    refresh();
+    root.command(AppCommands::ToggleMixerView);
+    root.resizeMixerView(320);
+    refresh();
+    const auto track = [&](std::int64_t id) -> MixerStrip * {
+        for (const auto &strip : root.mixerView.strips())
+            if (strip->isVisible() && strip->track() == id) return strip.get();
+        return nullptr;
+    };
+    const auto fold = [](juce::Component *parent) -> juce::Button * {
+        if (parent)
+            for (auto *child : parent->getChildren())
+                if (child->getTitle() == "Show Rack Chains" && child->isVisible())
+                    return dynamic_cast<juce::Button *>(child);
+        return nullptr;
+    };
+    auto *button = fold(track(2));
+    check(button && !button->getBounds().isEmpty() && !button->getToggleState() && !fold(track(3)),
+          "SC-303: only the track with parallel rack chains has a fold switch on its title");
+    if (!button || !button->onClick) return;
+    const auto chain = [&](std::int64_t id) -> RackMixerStrip * {
+        for (auto *child : root.mixerView.getChildren())
+            if (auto *s = dynamic_cast<RackMixerStrip *>(child); s && s->isVisible() && s->chain() == id) return s;
+        return nullptr;
+    };
+    const auto history = History(store).head();
+    const int width = MixerPanel::kStripWidth;
+    check(!chain(72) && !chain(73), "SC-303: chains start folded");
+    button->onClick();
+    refresh();
+    check(chain(72) && chain(73) && !chain(75) && track(2) && track(3) &&
+              chain(72)->getX() == track(2)->getX() + width && chain(73)->getX() == chain(72)->getX() + width &&
+              track(3)->getX() == chain(73)->getX() + width && !fold(chain(73)),
+          "SC-303: the track opens its two chains in order and moves the following track");
+    auto *inner = fold(chain(72));
+    check(inner && inner->onClick, "SC-303: a nested rack has its own switch");
+    if (!inner || !inner->onClick) return;
+    inner->onClick();
+    refresh();
+    const auto state = document->views().load("rack-mixer");
+    check(chain(76) && chain(75) && chain(73) && chain(72) &&
+              chain(76)->getX() == chain(72)->getX() + width && chain(75)->getX() == chain(76)->getX() + width &&
+              chain(73)->getX() == chain(75)->getX() + width &&
+              state.rackMixerTracks.contains(2) && state.rackMixerChains.contains(72) &&
+              document->views().load("another-window").rackMixerTracks.empty() && History(store).head() == history,
+          "SC-303: nested strips use chain order and each window remembers the folds outside Undo");
+    if (!chain(72) || !chain(75)) return;
+    check(chain(72)->volume.isEnabled() && chain(75)->pan.isEnabled() &&
+              !chain(72)->volume.getBounds().isEmpty() && !chain(75)->active.getBounds().isEmpty() &&
+              document->session().rackMeter(74, 75) && !document->session().rackMeter(71, 75),
+          "SC-303: staged levels and a meter per branch, with no meter on a different rack");
+    root.beginMixerDrag = [&](const gesture::RelativeScalarSelection &selection, std::optional<double> coordinate,
+                              const std::string &label) { return document->beginMixerDrag(selection, coordinate, label); };
+    root.mixerDrag = [&](double coordinate) { return document->mixerDrag(coordinate); };
+    root.endMixerDrag = [&] { return document->endMixerDrag(); };
+    root.cancelMixerDrag = [&] { document->cancelMixerDrag(); };
+    auto &fader = chain(75)->volume;
+    fader.onDragStart();
+    fader.setValue(-14., juce::sendNotificationSync);
+    refresh();
+    const auto projected = [&] {
+        const auto *owner = root.reader().findTrack(2);
+        if (owner)
+            for (const auto &branch : owner->rackChains)
+                if (branch.id == 75) return branch.volumeDb;
+        return 100.;
+    };
+    check(document->mixerDragging() && std::abs(projected() + 14.) < .01 &&
+              db.execAndGet("SELECT count(*) FROM rack_chain_mix").getInt() == 0,
+          "SC-303: live chain volume previews before the first row exists");
+    const bool escaped = chain(75) && chain(75)->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    fader.onDragEnd();
+    refresh();
+    check(escaped && !document->mixerDragging() && projected() == 0 && fader.getValue() == 0 &&
+              history == History(store).head(),
+          "SC-303: Esc cancels a chain drag without committing its release");
+    fader.onDragStart();
+    fader.setValue(-10., juce::sendNotificationSync);
+    fader.setValue(-16., juce::sendNotificationSync);
+    fader.onDragEnd();
+    refresh();
+    check(!document->mixerDragging() && std::abs(projected() + 16.) < .01 && root.command(AppCommands::Undo),
+          "SC-303: releasing a chain fader commits the last value once");
+    refresh();
+    check(projected() == 0 && history == History(store).head(), "SC-303: one Undo restores the chain fader");
+    if (!chain(75)) return;
+    chain(75)->pan.setValue(.5, juce::sendNotificationSync);
+    refresh();
+    check(db.execAndGet("SELECT coalesce((SELECT pan FROM rack_chain_mix WHERE chain_id=75),0)").getDouble() == .5,
+          "SC-303: pan targets the nested chain");
+    check(root.command(AppCommands::Undo), "SC-303: undo a chain pan");
+    refresh();
+    check(chain(75) && chain(75)->pan.getValue() == 0 && db.execAndGet("SELECT count(*) FROM rack_chain_mix").getInt() == 0,
+          "SC-303: Undo clears the first mix row and centres its control");
+    if (!chain(72)) return;
+    chain(72)->volume.setValue(-9, juce::sendNotificationSync);
+    refresh();
+    const auto firstRow = [&]() -> RackMixerStrip * {
+        for (auto &panel : root.devices.panels)
+            for (auto *child : panel->getChildren())
+                if (auto *list = dynamic_cast<juce::ListBox *>(child); list && list->getTitle() == "Rack Chains")
+                    return dynamic_cast<RackMixerStrip *>(list->getComponentForRowNumber(0));
+        return nullptr;
+    };
+    auto *row = firstRow();
+    check(row && row->chain() == 72 && std::abs(row->volume.getValue() + 9.) < .01,
+          "SC-303: the Chain List follows a mixer edit");
+    if (row) {
+        row->active.onClick();
+        refresh();
+        check(chain(72) && !chain(72)->active.getToggleState(),
+              "SC-303: the mixer follows a Chain List activator edit");
+    }
+    if (chain(72)) chain(72)->solo.onClick();
+    refresh();
+    check(firstRow() && firstRow()->solo.getToggleState(), "SC-303: solo is shared in both directions");
+    if (auto *close = fold(track(2))) close->onClick();
+    refresh();
+    check(!chain(72) && !chain(75) && track(2) && track(3) && track(3)->getX() == track(2)->getX() + width,
+          "SC-303: folding a track releases its entire column range");
+    if (auto *open = fold(track(2))) open->onClick();
+    refresh();
+    check(chain(75) && chain(72) && !chain(72)->active.getToggleState() && chain(72)->solo.getToggleState(),
+          "SC-303: reopening restores the nested fold and edited controls");
+
+    juce::ListBox *list = nullptr;
+    for (auto &panel : root.devices.panels)
+        for (auto *child : panel->getChildren())
+            if (child->getTitle() == "Rack Chains") list = dynamic_cast<juce::ListBox *>(child);
+    juce::SparseSet<int> picked;
+    picked.addRange({0, 1});
+    const auto description = list ? list->getListBoxModel()->getDragSourceDescription(picked) : juce::var{};
+    int calls = 0;
+    bool mixerOrigin = false;
+    std::int64_t extracted = 0;
+    root.mixerView.extractChain = [&](std::int64_t sourceTrack, std::int64_t rackId, std::int64_t chainId, bool mixer) {
+        ++calls;
+        mixerOrigin = mixer;
+        extracted = document->extractRackChain(sourceTrack, rackId, chainId, mixer);
+        return extracted;
+    };
+    auto *landing = &root.mixerView;
+    const juce::DragAndDropTarget::SourceDetails drop(description, list, {root.mixerView.getWidth() - 2, 10});
+    check(list && !description.isVoid() && landing->isInterestedInDragSource(drop),
+          "SC-304: a Chain List row can be dragged to the mixer drop area");
+    if (!list || !chain(72)) return;
+    const juce::DragAndDropTarget::SourceDetails title(chain(72)->dragDescription(), chain(72), drop.localPosition);
+    check(landing->isInterestedInDragSource(title) && !root.mixer.isInterestedInDragSource(title),
+          "SC-304: a chain title is a mixer source, the horizontal track controls are not an extraction area");
+    landing->itemDropped({description, list, {5, 10}});
+    check(calls == 0, "SC-304: dropping over a strip does not create a track");
+    landing->itemDropped(drop);
+    refresh();
+    check(calls == 1 && !mixerOrigin && extracted > 0 && root.arrangement.geometry.selection.track == extracted &&
+              !landing->isInterestedInDragSource(title),
+          "SC-304: a list drop selects the new track and invalidates earlier drags");
+    if (!extracted || !root.command(AppCommands::Undo)) {
+        check(false, "SC-304: undo the list drop");
+        return;
+    }
+    refresh();
+    if (!chain(72)) {
+        check(false, "SC-304: Undo brings the mixer source back");
+        return;
+    }
+    landing->itemDropped({chain(72)->dragDescription(), chain(72), drop.localPosition});
+    refresh();
+    check(calls == 2 && mixerOrigin && extracted > 0 && root.arrangement.geometry.selection.track == extracted,
+          "SC-304: the title drop identifies its mixer origin for drum note extraction");
+}
+
+void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "rack-auto.adi", true, {}, error);
+    check(document != nullptr, "SC-305: a project for rack Auto Select");
+    if (!document) return;
+    auto &db = document->store().db();
+    db.exec("INSERT INTO device_chains(id,track_id) VALUES(77,2);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(78,77,'Layers',1,'instrument');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(79,78,0,'Low'),(80,78,1,'High');");
+    document->view().refresh(document->store());
+    check(document->synchronise(), "SC-305: open the instrument rack");
+    ParameterFeed feed;
+    feed.publish(document->session(), document->view().generation());
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "rack-auto");
+    root.setSize(1200, 720);
+    root.frame();
+    auto publication = std::make_shared<ParameterPublication>(*feed.current());
+    auto low = std::make_shared<engine::RackActivity>();
+    auto high = std::make_shared<engine::RackActivity>();
+    const auto rack = std::find_if(publication->begin(), publication->end(), [](const auto &item) {
+        return item.id == 78;
+    });
+    check(rack != publication->end() && rack->rack && rack->chains.size() == 2 &&
+              rack->chains[0].name == "Low" && rack->chains[1].name == "High" &&
+              rack->chains[0].activity && rack->chains[1].activity,
+          "SC-305: the parameter feed exposes chain names and independent activity in display order");
+    if (rack == publication->end() || rack->chains.size() != 2) return;
+    rack->chains[0].activity = low;
+    rack->chains[1].activity = high;
+    root.devices.publication = [&] { return publication; };
+    root.arrangement.geometry.selection.track = 2;
+    root.frame();
+    check(root.devices.panels.size() == 1, "SC-305: the chosen track presents its rack");
+    if (root.devices.panels.size() != 1) return;
+    auto &panel = *root.devices.panels.front();
+    juce::Button *toggle = nullptr;
+    for (auto *child : panel.getChildren()) {
+        if (child->getTitle() == "Auto Select")
+            toggle = dynamic_cast<juce::Button *>(child);
+    }
+    check(toggle && toggle->isVisible() && !toggle->getToggleState() && !toggle->getBounds().isEmpty(),
+          "SC-305: a rack offers Auto Select above its chains, initially off");
+    juce::ListBox *list = nullptr;
+    for (auto *child : panel.getChildren())
+        if (child->getTitle() == "Rack Chains") list = dynamic_cast<juce::ListBox *>(child);
+    check(list && list->isVisible() && !list->getBounds().isEmpty() && toggle &&
+              panel.getLocalBounds().contains(list->getBounds()) && !toggle->getBounds().intersects(list->getBounds()),
+          "SC-305: chain rows fit beneath the switch");
+    if (!toggle || !list || !toggle->onClick) return;
+    auto *firstChain = dynamic_cast<RackMixerStrip *>(list->getComponentForRowNumber(0));
+    check(firstChain && !firstChain->volume.isEnabled() && !firstChain->pan.isEnabled() &&
+              firstChain->active.isEnabled() && firstChain->solo.isEnabled() && !db.tableExists("rack_chain_mix"),
+          "SC-303: earlier formats retain the switches without exposing staged edits");
+    const auto history = History(document->store()).head();
+    list->selectRow(0);
+    high->signal();
+    root.frame();
+    check(list->isRowSelected(0) && !list->isRowSelected(1), "SC-305: manual selection stays put when off");
+    toggle->setToggleState(true, juce::dontSendNotification);
+    toggle->onClick();
+    root.frame();
+    check(document->views().load("rack-auto").rackAutoSelect.contains(78) &&
+              !document->views().load("other-window").rackAutoSelect.contains(78) && list->isRowSelected(0),
+          "SC-305: the switch belongs to this window and ignores pre-activation activity");
+    high->signal();
+    root.frame();
+    check(!list->isRowSelected(0) && list->isRowSelected(1),
+          "SC-305: an unchanged publication follows a brief attack between frames");
+    low->signal();
+    high->signal();
+    root.frame();
+    check(list->getNumSelectedRows() == 2, "SC-305: parallel chains are selected together");
+    low->signal();
+    root.frame();
+    root.frame();
+    check(list->isRowSelected(0) && !list->isRowSelected(1),
+          "SC-305: selection narrows to the remaining voice and survives silence");
+    toggle->setToggleState(false, juce::dontSendNotification);
+    toggle->onClick();
+    high->signal();
+    root.frame();
+    check(list->isRowSelected(0) && !document->views().load("rack-auto").rackAutoSelect.contains(78) &&
+              History(document->store()).head() == history, "SC-305: stopping follow writes no song undo step");
+}
+
 void foldedDeviceGestures(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "folded-device.adi", true, {}, error);
@@ -26119,6 +26403,10 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     check(document != nullptr, "a project for the Clip View Warp switch");
     if (!document)
         return;
+    if (!document->store().db().tableExists("clip_beat_origins")) {
+        std::ifstream schema(ADI_CLIP_BEAT_ORIGIN_SCHEMA);
+        document->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
+    }
     test::applyWarpSettings(document->store().db());
     test::applyClipRamSchema(document->store());
     const auto wav = dir / "clip-warp.wav";
@@ -26296,6 +26584,89 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                       snapped.back() == before.back() && root.undoTitle(false) == "Undo Quantize Audio",
                   "Ctrl+U quantizes a Warp marker to the Sample Editor grid in one edit");
             if (quantized) {
+                const auto warpBeatOrigin = [&] {
+                    if (snapped.size() != 3 || !panel.details())
+                        return;
+                    const auto origin = snapped[1].tick;
+                    const auto old = *panel.details();
+                    const auto fields = panel.readings();
+                    const auto oldMap = panel.node()->audio->warpMarkers;
+                    sample.onWarpContextMenu = [](juce::Point<int>) {};
+                    sample.mouseDown(pressAt(sample, pointAt(origin), juce::ModifierKeys::rightButtonModifier));
+                    sample.onWarpContextMenu = {};
+                    const auto items = sample.warpContextMenu();
+                    int setOne = 0;
+                    for (juce::PopupMenu::MenuItemIterator it(items); it.next();)
+                        if (it.getItem().text == "Set 1.1.1 Here" && it.getItem().isEnabled)
+                            setOne = it.getItem().itemID;
+                    check(setOne != 0, "SC-210: a Warp marker offers Set 1.1.1 Here");
+                    if (!setOne)
+                        return;
+                    const bool applied = sample.chooseWarpContextItem(setOne);
+                    root.frame();
+                    check(applied && root.undoTitle(false) == "Undo Set 1.1.1 Here",
+                          "SC-210: moving the beat origin is one edit");
+                    if (!applied)
+                        return;
+                    const auto stored = [&] {
+                        return document->store().db().execAndGet("SELECT coalesce(max(origin_ticks),0) FROM clip_beat_origins").getInt64();
+                    };
+                    const auto changed = panel.readings();
+                    const auto &now = *panel.details();
+                    check(stored() == origin && now.posTicks == old.posTicks && now.lengthTicks == old.lengthTicks &&
+                              now.startMarkerTicks == old.startMarkerTicks && now.loopStartTicks == old.loopStartTicks &&
+                              now.loopLengthTicks == old.loopLengthTicks && markers() == snapped &&
+                              panel.node()->audio->warpMarkers == oldMap,
+                          "SC-210: the saved origin leaves the source map, playback and arrangement in place");
+                    check(changed.start == "0. 3. 1" && changed.end == "1. 3. 1" && changed.position == "0. 3. 1" &&
+                              changed.length == fields.length, "SC-210: pickup and loop positions follow the marker, lengths stay fixed");
+                    sample.time.grid.fixedQuarters = 4.;
+                    sample.keyPressed(juce::KeyPress('u', juce::ModifierKeys::commandModifier, 0));
+                    root.frame();
+                    sample.time.grid.fixedQuarters = .25;
+                    check(markers() == snapped && root.undoTitle(false) == "Undo Set 1.1.1 Here",
+                          "SC-210: bar quantize keeps the marker at the new first bar");
+                    check(root.command(AppCommands::Undo), "SC-210: undo the beat origin");
+                    root.frame();
+                    check(stored() == 0 && panel.readings().start == fields.start && panel.readings().position == fields.position,
+                          "SC-210: Undo restores the former ruler and removes the saved row");
+                    check(root.command(AppCommands::Redo), "SC-210: redo the beat origin");
+                    root.frame();
+                    check(stored() == origin && panel.readings().start == changed.start, "SC-210: Redo restores the pickup");
+                    const bool placed = panel.typeField(ClipViewPanel::Field::Start, "1.1.1");
+                    root.frame();
+                    check(placed && panel.details()->startMarkerTicks == origin, "SC-210: typing 1.1.1 reaches the chosen marker");
+                    if (placed) {
+                        const bool pickup = panel.typeField(ClipViewPanel::Field::Start, "0.3.1");
+                        root.frame();
+                        check(pickup && panel.details()->startMarkerTicks == 0, "SC-210: a pickup remains addressable");
+                        if (pickup) {
+                            root.command(AppCommands::Undo);
+                            root.frame();
+                        }
+                        root.command(AppCommands::Undo);
+                        root.frame();
+                    }
+                    const bool shortBar = panel.typeField(ClipViewPanel::Field::Signature, "2/8");
+                    root.frame();
+                    check(shortBar && panel.readings().start == "-1. 1. 1",
+                          "SC-210: a pickup longer than a bar counts back in the local meter");
+                    if (shortBar) {
+                        const bool negative = panel.typeField(ClipViewPanel::Field::Start, "-1.2.1");
+                        root.frame();
+                        check(negative && panel.details()->startMarkerTicks == textproj::kPPQ / 2,
+                              "SC-210: typing a negative bar can reach a beat before the origin");
+                        if (negative) {
+                            root.command(AppCommands::Undo);
+                            root.frame();
+                        }
+                        root.command(AppCommands::Undo);
+                        root.frame();
+                    }
+                    root.command(AppCommands::Undo);
+                    root.frame();
+                };
+                warpBeatOrigin();
                 check(root.command(AppCommands::Undo), "audio quantize can be undone");
                 root.frame();
                 check(markers() == moved, "Undo keeps the marker's pre-quantize time");
@@ -27254,6 +27625,17 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
         check(original.size() == 2 && waveforms.transients(*panel.node()->audio),
               "the warped clip has only its two fixed anchors and a cached onset map");
         panel.sample.time.grid.fixed = true;
+        if (!document->store().db().tableExists("clip_beat_origins")) {
+            auto &sample = panel.sample;
+            sample.onWarpContextMenu = [](juce::Point<int>) {};
+            sample.mouseDown(pressAt(sample, sample.waveArea().getCentre().toFloat(), juce::ModifierKeys::rightButtonModifier));
+            sample.onWarpContextMenu = {};
+            const auto items = sample.warpContextMenu();
+            bool available = false;
+            for (juce::PopupMenu::MenuItemIterator it(items); it.next();)
+                available |= it.getItem().text == "Set 1.1.1 Here" && it.getItem().isEnabled;
+            check(!available, "SC-210: the released schema cannot write an unstaged beat origin");
+        }
         panel.sample.time.grid.fixedQuarters = 1.;
         const juce::KeyPress quantizeKey('u', juce::ModifierKeys::commandModifier, 0);
         const bool quantized = panel.sample.keyPressed(quantizeKey);
@@ -45657,7 +46039,24 @@ void settingsPluginScan(const std::filesystem::path &dir) {
               panel.defaults.isEnabled(),
           "SC-651: once the scan ends Rescan and the page's controls come back");
 }
+void testDisplaySwitches(const std::filesystem::path &dir) {
+    const auto file = dir / "display-switches.json";
+    settings::AppSettings prefs(appdata::App::Daw, file);
+    std::string why;
+    for (const auto *key : {"window.gpuRenderer", "window.allowMultipleInstances"}) {
+        const auto *setting = settings::find(key);
+        check(setting && setting->page == "Display & Input" && setting->section == "Display" &&
+                  setting->type == settings::Type::Bool && !setting->agentMayChange && prefs.get(key) == false,
+              "SC-664: Display switches default to off");
+        check(prefs.set(key, true, {}, why), "SC-664: enable a display switch");
+    }
+    check(prefs.save(why), "SC-664: save the two display choices");
+    settings::AppSettings next(appdata::App::Daw, file);
+    check(next.get("window.allowMultipleInstances") == true && next.get("window.gpuRenderer") == true,
+          "SC-664: a new launch sees both choices");
+}
 void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
+    testDisplaySwitches(dir);
     settings::AppSettings settings(appdata::App::Daw, dir / "settings-availability.json");
     SettingsPanel panel(settings);
     panel.setSize(560, 680);
@@ -45687,6 +46086,13 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
         return settingRow && settingRow->control->isEnabled() &&
                !settingRow->getTooltip().contains("Not available in this build");
     };
+    panel.showPage("Display & Input");
+    const auto *gpu = rowFor("window.gpuRenderer");
+    const auto *instances = rowFor("window.allowMultipleInstances");
+    check(gpu && gpu->setting.label == "Enable GPU Renderer" && instances &&
+              instances->setting.label == "Allow Multiple Instances" && available("window.allowMultipleInstances") &&
+              available("window.gpuRenderer") == settingAvailable("window.gpuRenderer"),
+          "SC-664: both display switches appear and unsupported rendering stays disabled");
     panel.showPage("Record, Warp & Launch");
     check(available("record.startPlaybackWithTapTempo"), "SC-586: Start Playback with Tap Tempo is available");
     check(available("audio.keepMonitoringLatency") && available("record.quantize"),
@@ -46522,6 +46928,11 @@ void keymapGolden(AppCommands &commands, settings::AppSettings &settings, const 
 // instance of its own and its window shows quietly. An ordinary launch, a project's name with the words
 // in it, is not one.
 void launchIsolation(AppCommands &commands) {
+    const juce::StringArray engines{"Software Renderer", "Direct2D"};
+    check(windowRenderer(engines, false) == 0 && windowRenderer(engines, true) == 1 &&
+              windowRenderer({"CoreGraphics Renderer", "Software Renderer"}, true) == 0 &&
+              windowRenderer({"Software Renderer"}, true) == 0 && windowRenderer({}, true) == -1,
+          "SC-664: choose the native renderer by name, falling back to software when unavailable");
     check(isTestLaunch("native.adi --no-audio --smoke-output native-actual.png") && isTestLaunch("--control-test") &&
               isTestLaunch("\"my project.adi\" \"--control-test\""),
           "--smoke-output and --control-test make a test launch, quoted or not");
@@ -47713,6 +48124,12 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--note-selection-speed-only") {
         noteSelectionSpeed(commands, temp.path());
         std::printf("%d checks, %d failures (Note Editor selection)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--beat-origin-only") {
+        clipWarpSwitch(commands, temp.path());
+        clipWarpSwitchWithOnsets(commands, temp.path());
+        std::printf("%d checks, %d failures (clip beat origin)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--place-scan-only") {
@@ -52010,6 +52427,9 @@ int main(int argc, char **argv) {
             if (box)
                 box->giveAwayKeyboardFocus();
             const bool none = !row->keyFocused();
+            // The two Display switches can put Tooltip delay below the viewport (SC-664).
+            if (auto *viewport = row->findParentComponentOfClass<juce::Viewport>())
+                viewport->setViewPosition(0, row->getY());
             // A real click on the box, through the window's peer: press and release where it is.
             bool clicked = false;
             if (auto *peer = settingsHost.getPeer(); peer != nullptr && box != nullptr) {
@@ -52189,6 +52609,8 @@ int main(int argc, char **argv) {
     trace("browserPreview", [&] { browserPreview(temp.path()); });
     trace("browserSearchSpeed", [&] { browserSearchSpeed(commands, temp.path()); });
     trace("bypassedDeviceAppearance", [&] { bypassedDeviceAppearance(commands, temp.path()); });
+    trace("rackMixer", [&] { rackMixer(commands, temp.path()); });
+    trace("rackAutoSelect", [&] { rackAutoSelect(commands, temp.path()); });
     trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });

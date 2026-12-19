@@ -227,6 +227,28 @@ void refusals(const fs::path& root) {
         }
         check(frames == 4800, "a WAV with zeroed size fields plays its 4800 frames: " + std::to_string(frames) + " " + why);
     }
+    {
+        // SC-391: keep the original MP3 length header, then cut through the fifth audio frame.
+        // This 192 kbps, 48 kHz fixture has a 576-byte Info frame and 576-byte audio frames.
+        const auto partial = root / "interrupted.mp3";
+        fs::copy_file(fixture("tone.mp3"), partial);
+        fs::resize_file(partial, 5 * 576 + 423);
+        const auto reference = cache.playable(fixture("tone.mp3"));
+        const auto full = load(reference);
+        cache.release(reference);
+        const auto path = cache.playable(partial);
+        const auto cut = load(path);
+        cache.release(path);
+        check(cut.rate == 48000 && cut.channels == 2 && cut.frames() == 4 * 1152 - 1105 &&
+                  cut.frames() < full.frames() && std::equal(cut.samples.begin(), cut.samples.end(), full.samples.begin()),
+              "SC-391: a truncated MP3 plays all complete frames after the gapless delay, with no padded tail");
+        const auto again = cache.playable(partial);
+        check(again == path && load(again).samples == cut.samples, "SC-391: the MP3 prefix replays from the cache");
+        cache.release(again);
+        fs::resize_file(partial, 800);
+        check(problemOf([&] { (void)cache.playable(partial); }) == DecodeProblem::Corrupt,
+              "SC-391: the header and a partial first audio frame alone have nothing to play");
+    }
     // The cut-short files above play (SC-391) and are cached; what follows is refused and adds nothing.
     const auto cached = cache.entries().size();
     check(problemOf([&] { (void)cache.playable(fixture("not_audio.bin")); }) == DecodeProblem::UnknownFormat, "not audio: decode.unknown_format");

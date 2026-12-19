@@ -1238,7 +1238,25 @@ void stackEqSpectrum(AppCommands &commands, const std::filesystem::path &directo
     broker->pump();
     check(live.consumers == 1 && broker->stats().consumers == 0 && broker->stats().workerPasses == live.workerPasses,
           "suspending the window removes its last EQ reader and schedules no idle work");
-    peer.removeChildComponent(&surface); peer.removeFromDesktop();
+    peer.removeChildComponent(&surface);
+    root.setMixView(false, false);
+    root.arrangement.geometry.selection.track = 2;
+    root.publishSelection();
+    root.setBounds(peer.getLocalBounds());
+    peer.addAndMakeVisible(root);
+    root.devices.fold(device);
+    root.frame();
+    const auto undo = document->ops().nextUndo();
+    check(root.command(AppCommands::ShowChannelEq), "SC-359: View opens the selected channel's EQ");
+    root.frame();
+    auto &stackView = root.mixViewPanel.stack;
+    check(stackView.model().focus().item.device == device && !root.devices.folded(device) &&
+              findPanel(findPanel, stackView) != nullptr,
+          "SC-359: the command reveals and focuses the existing EQ even when folded");
+    check(undo && document->ops().nextUndo() && undo->txnId == document->ops().nextUndo()->txnId,
+          "SC-359: opening the EQ does not edit the song");
+    peer.removeChildComponent(&root);
+    peer.removeFromDesktop();
 }
 
 void stackLimiterReduction(AppCommands &commands, const std::filesystem::path &directory) {

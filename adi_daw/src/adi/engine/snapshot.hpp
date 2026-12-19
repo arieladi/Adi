@@ -164,6 +164,15 @@ struct TakeLaneNode {
     friend bool operator==(const TakeLaneNode&, const TakeLaneNode&) = default;
 };
 
+// Flat, in rack and sibling order. A chain is never a new arrangement row.
+struct RackChainNode {
+    std::int64_t rack = 0, id = 0, parentChain = 0;
+    std::string name;
+    bool muted = false, soloed = false, mixAvailable = false, inMixer = false;
+    double volumeDb = 0, pan = 0;
+    friend bool operator==(const RackChainNode&, const RackChainNode&) = default;
+};
+
 struct TrackNode {
     std::int64_t id = 0;
     std::int64_t parent = 0;      // 0 at the top of the tree
@@ -198,6 +207,7 @@ struct TrackNode {
     std::optional<rows::MidiOutput> midiOutput;
     std::optional<std::string> inputRef;
     std::vector<std::shared_ptr<const ClipNode>> takeClips; // same ordering; each node names its lane
+    std::vector<RackChainNode> rackChains{};
     std::vector<TakeLaneNode> takeLanes; // visible order, including empty lanes
 };
 

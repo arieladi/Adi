@@ -20,7 +20,7 @@ struct DeviceCopy {
     std::vector<OpStateBlob> stateBlobs;
 };
 /// Stored state on this connection's owner, off the callback. Uses the same
-/// registered capture as device.remove; does not read a live plug-in or write.
+/// settings capture as device.remove, without copying its same-identity Undo image.
 [[nodiscard]] DeviceCopy readDeviceCopy(Store&,std::int64_t);
 struct PreparedDevicePaste {
     bool ok=false;
