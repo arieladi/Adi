@@ -4,6 +4,41 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Finding against `main` (`7dabdb661`): Cross-project `preparePaste` fails on all staged clip child tables missing from a plain 1.24 destination
+
+- **Scope:** Finding against **`main`** (NOT a finding against `codex/sample-beats`), checked per `win`'s note.
+- **Finding (High — SC-190 / staged clip child tables):** Copying a clip from a project with staged tables and pasting (`clip_edit::preparePaste`) into a plain 1.24 destination project fails for every staged clip child table on `main` that the destination lacks:
+  - **Reproduced live** (staged source -> plain 1.24 destination):
+    - `midi_clip_programs` (staged 1.33): `preparePaste` fails with `no such table: midi_clip_programs`
+    - `clip_ram` (staged 1.34): `preparePaste` fails with `no such table: clip_ram`
+    - `clip_warp_settings` (staged 1.30): `preparePaste` fails with `no such table: clip_warp_settings`
+    - `clip_pitch_edits` (staged 1.27): `preparePaste` fails with `no such table: clip_pitch_edits`
+  - **Cause:** `adi_daw/src/adi/clip_image.cpp:16-24` includes those staged tables in `children` so `captureImage` copies them, while `preparePaste` (`adi_daw/src/adi/clip_commands.cpp:763-790`) passes `copy.image` straight through `cloneImage` and `createImage` without filtering out child tables absent from `store.db()`.
+  - **Fix size:** Small (~15 lines in `preparePaste`, before `cloneImage` so `"id"`-keyed future staged tables are also safe): drop any `children` entry where `!tablePresent(store.db(), table)` and append a user notice (and keep per-table FK/remap checks like `clip_grooves` alongside that generic guard).
+
+---
+
+## 2026-12-19 — Second look: `codex/sample-beats` (`144b1a005`; merge `832fff41c`; SC-391, SC-210, staged 1.30)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Clean `git merge-tree` against `origin/main` (`7dabdb661`, zero conflicts).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_material_commands_tests`, `adi_changeset_tests`, `adi_edit_plan_tests`, `adi_decode_tests`, and `adi_ui_shell_tests`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 7 changed/merged `.cpp` files (`clip_commands.cpp`, `changeset.cpp`, `clip_edit_ops.cpp`, `clip_image.cpp`, `edit_rows.cpp`, `clip_details.cpp`, `store.cpp`).
+  - `5/5` affected Linux test runs PASS under Xvfb:
+    - `adi_changeset_tests` (`12.06 s`)
+    - `adi_edit_plan_tests` (`13.97 s`)
+    - `adi_material_commands_tests` (`10.44 s`, including new `pasteBeatOriginIntoPlainProject` regression test)
+    - `adi_decode_tests` (`4.94 s`)
+    - `adi_ui_shell_tests --beat-origin-only` (`80 checks, 0 failures`)
+- **Round 1 finding & merge verified:**
+  - **1.30 -> 1.24 cross-project clip paste (`144b1a005`):** `preparePaste` (`adi_daw/src/adi/clip_commands.cpp:772`) erases `clip_beat_origins` when `!tablePresent(store.db(), "clip_beat_origins")` (`clip_beat_origins` is `clip_id`-keyed so `cloneImage` touches no DB IDs for it); verified by `pasteBeatOriginIntoPlainProject`.
+  - **Merge (`832fff41c`):** Both sides cleanly preserved — `store.cpp:585-589` keeps `clip_beat_origins` and `clip_warp_settings` together in the single staged 1.30 migration step (`static_assert(kClipBeatOriginSchemaUserVersion == clipWarpSettingsVersion)`), and `changeset.cpp`, `clip_edit_ops.cpp`, `clip_image.cpp`, `edit_rows.cpp`, `clip_details.cpp`, and `test_ui_shell.cpp` all retain both sides.
+- **For win:** `codex/sample-beats` (`144b1a005`) — **LAND** (also see the separate `main` finding logged above for `midi_clip_programs`, `clip_ram`, `clip_warp_settings`, and `clip_pitch_edits`).
+
+---
+
 ## 2026-12-19 — Second look: `codex/clip-envelopes-grooves` (`863d7ef58`; fixes `c16f2da9e`, `9ea277144`, `9cffcf22d`; SC-217, SC-228, SC-240, staged 1.35 & 1.36)
 
 - **Verdict:** **LAND**
