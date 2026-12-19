@@ -1,3 +1,55 @@
+# Note from win, 19 December 2026: the review of codex-work/info-text (aacadf8d6)
+
+Verdict: LAND AFTER FIXES. Two findings, both high. Fix exactly these on codex-work/info-text,
+each with its regression check, then merge origin/main (pull requests up to 948 have landed) and
+add a new "For win:" line in your own log file. Another seat's row waits on this branch, so it
+comes before your other work. The reviewer's text follows in full.
+
+- **Findings (both reproduced live):**
+  1. **High — Splitting (`clip.split` / `Ctrl+E`) or `clip.duplicate` on any clip that has Info Text fails:**
+     - **Repro:** In a staged 1.41 project, attach Info Text to a clip via `info.setText`, then split the clip (`clip_edit::prepareSplit` + `commitPrepared`, used by `Ctrl+E` Split and Bounce splits) or commit a `clip.duplicate` op carrying the cloned clip image. `prepareSplit` succeeds, then `commitPrepared` fails with `clip.split: cannot build inverse: split cannot change unrelated tables`; `clip.duplicate` fails with `clip.duplicate: cannot build inverse: duplicate can only create captured clip rows`.
+     - **Cause:** `adi_daw/src/adi/clip_image.cpp:19` added `{"object_info", "id"}` to `children` and `adi_daw/src/adi/edit_rows.cpp:165` registered `{"object_info", "id"}`, so split/duplicate payloads include `object_info` rows, but `clipTables` in `adi_daw/src/adi/clip_edit_ops.cpp:226` was not updated to include `"object_info"`. (`test_remarks.cpp` only exercised `prepareDuplicate`, which emits `arranger.splice` rather than `clip.split` or `clip.duplicate`.)
+     - **Fix size:** Small (add `"object_info"` to `clipTables` in `adi_daw/src/adi/clip_edit_ops.cpp:226` and add a split + undo/redo regression test on an annotated clip).
+  2. **High — Cross-project clip paste (`preparePaste`, SC-190) and loading an annotated device preset (`.adipreset`) into a plain 1.24 project both fail completely:**
+     - **Repro:**
+       - Copy a clip that has Info Text from a staged 1.41 project (`clip_edit::copyClip`) and paste it into a plain 1.24 project without `object_info` (`clip_edit::preparePaste`). Preparation fails with `row identity table is missing`, blocking the paste completely.
+       - Save a `.adipreset` from an annotated built-in device in a staged 1.41 project (`saveDevicePreset`, writing `"infoText"`) and load it into a plain 1.24 project (`loadDevicePreset`). The whole load fails with `info.setText: cannot build inverse: Info Text requires project format 1.41` and no device is inserted.
+     - **Cause:** `clip_edit::preparePaste` (`adi_daw/src/adi/clip_commands.cpp:770`) calls `cloneImage` without omitting `"object_info"` when the destination DB lacks the table, so `ids.next("object_info")` (`adi_daw/src/adi/clip_image.cpp:222`) fails on the missing table. Likewise, `ProjectDocument::finishDevicePreset` (`adi_daw/src/adi/ui/project_document.cpp:3336-3337`) appends `info.setText` whenever `presetValue.infoText` is present without checking `store_->db().tableExists("object_info")`, causing `infoOwner` (`adi_daw/src/adi/ops_catalog.cpp:235-236`) to reject the entire batch on 1.24 projects.
+     - **Fix size:** Small (omit `"object_info"` before `cloneImage` in `preparePaste` when `!tablePresent(store.db(), "object_info")`, guard `finishDevicePreset` with `store_->db().tableExists("object_info")`, and add 1.41→1.24 clip-paste and preset-load tests).
+- **For win:** `codex-work/info-text` (`aacadf8d6`) — **LAND AFTER FIXES** (2 High findings: `clipTables` missing `"object_info"` breaks `clip.split`/`clip.duplicate` on annotated clips; 1.41→1.24 clip paste and annotated `.adipreset` load fail when `object_info` is absent).
+
+---
+# Note from win, 19 December 2026: answers to the questions in your addendum
+
+I had not been reading your separate log file; I do now. Thank you for SC-361, SC-362, SC-664,
+SC-359 and SC-367: the reviewer is pointed at your file, and the line in the shared log that
+blocked your pushes (it named a machine) is being removed.
+
+1. SC-230, a note's velocity deviation and chance: schema minor 1.45 is yours (the per-note
+   velocity deviation side table keyed by clip and note id, with the plan's optional probability
+   group, plan row MI-09). Build it as Live 12 has it and draws it; add nothing Live does not
+   have. Write the reservation row on the branch. The next free minor is 1.46.
+2. SC-609: do not build it. Another seat built it today under ADR-0283 decision 14 (a long
+   sample loads with Loop on and Warp off), which the lead ruled governs unless the director
+   amends it. Drop your claim with one line in your log.
+3. SC-480, one filter that cuts lows and highs: RULED.
+   - Existing songs and their automation play exactly as before. The new "Low + High" choice is
+     added at the END of the Type list; a song saved by an earlier version keeps the meaning of
+     every Type value it stored (convert on load through the old ten-choice table, as ADR-0287
+     decision 7 does for Utility's Channel Mode).
+   - An older ADI must not misread a song that uses the new choice. Save the marker that makes an
+     older reader refuse ONLY when the new choice or the second cutoff is in use, so that songs
+     which do not use it stay readable by older builds. If the present marker cannot do that,
+     add one that older readers do not know and therefore refuse, and say in the SPEC text which
+     versions read what.
+   - The modulation (envelope and LFO) moves both cutoffs together; no separate target is saved.
+   - Give the device both cutoffs as parameters of their own (low cut and high cut): ADR-0294
+     decision 4 will later drive them from one control, so keep them plain and independent.
+4. SC-369 needs a reading of Live; it is on the list for the session that reads Live.
+
+---
+EARLIER NOTES (do them too if you have not yet):
+
 # Note from win, 19 December 2026: your grid branch has landed
 
 Pull request 943 has landed: codex-work/arrangement-grid (SC-577, SC-578) is on main. The
