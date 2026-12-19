@@ -638,6 +638,7 @@ struct BrowserPanel::LibraryJob {
     std::filesystem::path path;
     std::int64_t track = 0, tick = 0;
     std::optional<std::int64_t> clip;
+    bool insertFromList = false;
     std::future<std::optional<library::Item>> work;
     std::future<TrackTree> tracks;
 };
@@ -688,12 +689,16 @@ bool BrowserPanel::saveLibraryItemAt(juce::Point<int> point, std::int64_t track,
             return true;
         }
         SQLite::Statement read(root_.editStore().db(), clip ? "SELECT name FROM clips WHERE track_id=? AND id=?"
-                                                          : "SELECT name FROM tracks WHERE id=?");
+                                                          : "SELECT name,kind FROM tracks WHERE id=?");
         read.bind(1, track);
         if (clip)
             read.bind(2, *clip);
         if (!read.executeStep())
             return true;
+        if (!clip && (read.getColumn(1).getString() == "return" || read.getColumn(1).getString() == "master")) {
+            root_.say("Return and Main tracks cannot be saved to the library.");
+            return true;
+        }
         auto title = juce::File::createLegalFileName(juce::String::fromUTF8(read.getColumn(0).getString().c_str()));
         auto job = std::make_shared<LibraryJob>();
         job->track = track;
@@ -743,7 +748,8 @@ void BrowserPanel::confirmLibrarySave() {
         root_.say(e.what());
     }
 }
-bool BrowserPanel::dropLibraryFile(const juce::StringArray &files, std::int64_t track, std::int64_t tick) {
+bool BrowserPanel::dropLibraryFile(const juce::StringArray &files, std::int64_t track, std::int64_t tick,
+                                   bool insertFromList) {
     if (files.size() != 1 || !files[0].endsWithIgnoreCase(".clip.adi"))
         return false;
     if (libraryJob_) {
@@ -754,6 +760,7 @@ bool BrowserPanel::dropLibraryFile(const juce::StringArray &files, std::int64_t 
         auto job = std::make_shared<LibraryJob>();
         job->track = track;
         job->tick = tick;
+        job->insertFromList = insertFromList;
         job->path = media::pathFromUtf8(files[0].toStdString());
         job->work = std::async(std::launch::async, [path = job->path]() -> std::optional<library::Item> {
             StoreError error{};
@@ -888,9 +895,24 @@ void BrowserPanel::pollLibraryTransfer() {
         return;
     auto job = std::move(libraryJob_);
     try {
-        if (auto item = job->work.get())
+        if (auto item = job->work.get()) {
+            // A list activation can make a new track. A drag has an explicit destination.
+            if (job->insertFromList && job->track && item->clip) {
+                SQLite::Statement destination(root_.editStore().db(),
+                    "SELECT kind FROM tracks WHERE id=? AND locked=0 AND frozen=0");
+                destination.bind(1, job->track);
+                const auto kind = destination.executeStep() ? destination.getColumn(0).getString() : std::string{};
+                for (const auto &entry : item->tracks.front().at("rows")) {
+                    if (entry.at("table") != "clips")
+                        continue;
+                    const bool midi = entry.at("before").at("kind") == "midi";
+                    if (midi ? kind != "midi" && kind != "instrument" : kind != "audio")
+                        job->track = 0;
+                    break;
+                }
+            }
             root_.placeLibraryItem(*item, job->track, job->tick);
-        else
+        } else
             revealExported(job->path);
     } catch (const std::exception &e) {
         root_.say(e.what());
@@ -898,7 +920,7 @@ void BrowserPanel::pollLibraryTransfer() {
 }
 bool AdiRootComponent::placeLibraryItem(const library::Item &item, std::int64_t track, std::int64_t tick) {
     try {
-        auto transfer = library::prepare(editStore(), item, track, tick, retainedDeviceId ? retainedDeviceId() : 0);
+        auto transfer = library::prepare(editStore(), item, track, tick, retainedDeviceId ? retainedDeviceId() : 0, editRate());
         transfer.requests.front().selBefore = session_.advisory();
         const auto placed = transfer.track, clip = transfer.clip;
         if (!edited(submitter_.commitPrepared(std::move(transfer), library::commit)))
@@ -1975,6 +1997,8 @@ bool BrowserPanel::load(int row) {
     }
     auto track = root_.arrangement.geometry.selection.track;
     if (entry.file) {
+        if (isLibraryClip(*entry.file))
+            return dropLibraryFile({nativeFilePath(entry.file->path)}, track, root_.arrangement.geometry.selection.insert, true);
         if (entry.file->kind == LibraryFile::Kind::Project) {
             // The application can replace the root while opening the file.
             auto open = root_.openProjectFile;

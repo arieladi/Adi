@@ -171,7 +171,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     bool saveLibraryItemAt(juce::Point<int>, std::int64_t track, std::optional<std::int64_t> clip = std::nullopt);
     static bool projectDrag(const juce::var &);
     bool dropProject(const juce::var &);
-    bool dropLibraryFile(const juce::StringArray &, std::int64_t track, std::int64_t tick);
+    bool dropLibraryFile(const juce::StringArray &, std::int64_t track, std::int64_t tick,
+                         bool insertFromList = false);
     void pollLibraryTransfer();
     std::function<void()> requestAddFolder;
     std::function<void(std::span<const std::filesystem::path>)> addFolders;

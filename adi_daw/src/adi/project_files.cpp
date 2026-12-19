@@ -133,7 +133,7 @@ struct UntitledMedia {
     };
     fs::path staged, canonicalSource, targetFolder;
     bool privateFolder;
-    bool replacing;
+    StoreFileCollision collision;
     const std::map<fs::path,media::FileIdentity>* previousFiles;
     std::map<fs::path,Move> sources;
     std::set<std::string> destinations;
@@ -142,10 +142,10 @@ struct UntitledMedia {
     bool keepPublished=false;
     bool durable=true;
 
-    UntitledMedia(fs::path stageFolder,fs::path source,fs::path target,bool ownsFolder,bool replace,
+    UntitledMedia(fs::path stageFolder,fs::path source,fs::path target,bool ownsFolder,StoreFileCollision mode,
                   const std::map<fs::path,media::FileIdentity>* previous)
         :staged(std::move(stageFolder)),canonicalSource(std::move(source)),targetFolder(std::move(target)),
-         privateFolder(ownsFolder),replacing(replace),previousFiles(previous){}
+         privateFolder(ownsFolder),collision(mode),previousFiles(previous){}
 
     void makeDirectory(const fs::path& directory) {
         if(directory==targetFolder)return;
@@ -155,14 +155,19 @@ struct UntitledMedia {
             throw std::runtime_error("project media folder is not an ordinary directory");
     }
     std::optional<Reuse> reusable(const fs::path& source,const fs::path& target) const {
-        if(!previousFiles)return {};
-        const auto previous=previousFiles->find(target);
-        if(previous==previousFiles->end())return {};
         std::error_code error;
+        if(collision==StoreFileCollision::ShareLibraryMedia &&
+           (!fs::is_directory(fs::symlink_status(target.parent_path())) ||
+            !fs::is_regular_file(fs::symlink_status(target))))return {};
         const auto targetRevision=media::readFileRevision(target,error);
+        if(!targetRevision)return {};
+        if(collision!=StoreFileCollision::ShareLibraryMedia) {
+            if(!previousFiles)return {};
+            const auto previous=previousFiles->find(target);
+            if(previous==previousFiles->end() || targetRevision->identity!=previous->second)return {};
+        }
         const auto sourceRevision=media::readFileRevision(source,error);
-        if(!targetRevision || targetRevision->identity!=previous->second || !sourceRevision ||
-           sourceRevision->size!=targetRevision->size)return {};
+        if(!sourceRevision || sourceRevision->size!=targetRevision->size)return {};
         const auto sourceHash=media::blake3FileNoBlock(source), targetHash=media::blake3FileNoBlock(target);
         if(!sourceHash || !targetHash || sourceHash.hex!=targetHash.hex ||
            media::readFileRevision(source,error)!=sourceRevision ||
@@ -173,7 +178,7 @@ struct UntitledMedia {
         if(const auto found=sources.find(relative);found!=sources.end())return found->second;
         auto candidate=relative;
         std::optional<Reuse> reused;
-        if(replacing){
+        if(collision!=StoreFileCollision::Fail){
             const auto exists=[](const fs::path& path){return fs::symlink_status(path).type()!=fs::file_type::not_found;};
             for(unsigned suffix=2;;++suffix){
                 auto key=collectionNameKey(candidate);
@@ -553,7 +558,8 @@ std::error_code projectDestinationReady(const fs::path& target) {
     return {};
 }
 bool validCollision(StoreFileCollision collision) noexcept {
-    return collision==StoreFileCollision::Fail || collision==StoreFileCollision::ReplaceConfirmed;
+    return collision==StoreFileCollision::Fail || collision==StoreFileCollision::ReplaceConfirmed ||
+           collision==StoreFileCollision::ShareLibraryMedia;
 }
 fs::path saveDestination(const fs::path& output, const std::shared_ptr<media::ProjectFileLease>& source,
                          StoreFileCollision collision) {
@@ -566,7 +572,7 @@ fs::path saveDestination(const fs::path& output, const std::shared_ptr<media::Pr
             throw std::runtime_error("destination is the active project");
     }
     const auto status = fs::symlink_status(target);
-    if (collision == StoreFileCollision::Fail && status.type() != fs::file_type::not_found)
+    if (collision != StoreFileCollision::ReplaceConfirmed && status.type() != fs::file_type::not_found)
         throw std::runtime_error("output already exists");
     if (status.type() != fs::file_type::not_found && !fs::is_regular_file(status))
         throw std::runtime_error("destination is not a regular file");
@@ -779,6 +785,8 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
         if (kind != StoreSaveKind::copy && kind != StoreSaveKind::saveAs &&
             kind != StoreSaveKind::firstSave && kind != StoreSaveKind::sessionCopy)
             throw std::runtime_error("unknown save kind");
+        if (collision == StoreFileCollision::ShareLibraryMedia && kind != StoreSaveKind::firstSave)
+            throw std::runtime_error("only a new library item can share collected media");
         if (kind == StoreSaveKind::sessionCopy) {
             if (major_ != kSchemaMajor) throw std::runtime_error("session copies need a supported schema major");
             if (collision != StoreFileCollision::Fail)
@@ -1584,7 +1592,7 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
         std::optional<UntitledMedia> mediaToMove;
         if(firstSave && canonicalSource!=targetFolder)
             mediaToMove.emplace(stage.path/"media",canonicalSource,targetFolder,privateFolder,
-                                collision==StoreFileCollision::ReplaceConfirmed,
+                                collision,
                                 previous ? &previous->publishedMedia : nullptr);
         const bool recovering = major == kSchemaMajor && pending && pending->data_->recoveringBackup;
         bool backupImage = false;
@@ -1943,7 +1951,7 @@ StoreFileResult library::save(const Item &item, const std::filesystem::path &des
         const auto collected = project->collectAllAndSave();
         if (!collected.ok)
             return collected;
-        return project->saveUntitledAs(destination);
+        return project->saveUntitledAs(destination, StoreFileCollision::ShareLibraryMedia);
     } catch (const std::exception &e) {
         return {false, e.what(), {}};
     }

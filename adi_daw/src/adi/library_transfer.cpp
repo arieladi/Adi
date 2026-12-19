@@ -2,6 +2,9 @@
 #include "adi/library_transfer.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/edit_rows.hpp"
+#include "adi/clip_image.hpp"
+#include "adi/edit_plan.hpp"
+#include <iterator>
 #include "adi/edit_time.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
@@ -93,6 +96,43 @@ void dependencies(SQLite::Database &db, const Item &item, Payload &rows, Transfe
         for (const auto &[hash, bytes] : item.states)
             transfer.inputs.stateBlobs.push_back({hash, bytes});
 }
+// Resolve the main-lane replacement with the same clock and split rules as a
+// file drop. Reserve the incoming ids before the resolver creates any right tails.
+void clearCoveredSpan(Store &store, const Payload &rows, Transfer &transfer, Id target, double rate) {
+    clip_edit::CopyIds ids(store.db());
+    const Payload *clip = nullptr;
+    for (const auto &entry : rows) {
+        const auto &row = entry.at("before");
+        const auto table = entry.at("table").get<std::string>();
+        if (table == "clips") {
+            clip = &row;
+            ids.reserve(table, row.at("id").get<Id>());
+        } else if (table == "automation_lanes" || table == "event_streams" || table == "note_expression" ||
+                   table == "automation_data" || table == "automation_segment_ranges" || table == "extensions") {
+            ids.reserve(table, row.at("id").get<Id>());
+        }
+    }
+    if (!clip)
+        throw std::runtime_error("The library clip is missing.");
+    const bool linear = clip->at("time_base") == 1;
+    const auto &length = clip->at(linear ? "length_ns" : "length_ticks");
+    if (length.is_null() || length == 0)
+        return;
+    const auto start = clip->at(linear ? "pos_ns" : "pos_ticks").get<Id>();
+    const auto end = edit::addTime(start, length.get<Id>());
+    const auto clock = linear ? edit_plan::PlacementClock::Nanoseconds : edit_plan::PlacementClock::Ticks;
+    auto scope = edit_plan::materialScope(std::span(&target, 1), clock, {start, end});
+    scope.domains = edit_plan::Domains::Clips;
+    edit_plan::Options options{rate, {}};
+    options.policy.automationFollowsClips = false;
+    edit_plan::detail::PlacementBatch batch;
+    batch.clear.push_back({{target, std::nullopt}, {start, end}});
+    auto cleared = edit_plan::detail::prepareCaptured(store, scope, std::move(batch), options, ids, "Insert Library Clip");
+    if (!cleared.ok)
+        throw std::runtime_error(cleared.error);
+    transfer.requests.insert(transfer.requests.end(), std::make_move_iterator(cleared.requests.begin()),
+                             std::make_move_iterator(cleared.requests.end()));
+}
 // Live 12 manual 5.3. An occupied track keeps its sound. On an empty track
 // restore the chain after the clip, so a device envelope can refer to it.
 void placeClip(SQLite::Database &db, const Item &item, Payload &rows, Transfer &transfer, Id target) {
@@ -111,6 +151,20 @@ void placeClip(SQLite::Database &db, const Item &item, Payload &rows, Transfer &
     if (!empty)
         dependencies(db, item, rows, transfer, false);
     edit::RowEdits edits(db);
+    // Clip envelopes use the target strip's single lane per parameter.
+    std::map<Id, Id> reuse;
+    for (const auto &entry : rows) {
+        const auto &lane = entry.at("before");
+        if (entry.at("table") != "automation_lanes" || lane.at("owner_kind") != "track")
+            continue;
+        const auto id = lane.at("id").get<Id>();
+        SQLite::Statement existing(db, "SELECT id FROM automation_lanes WHERE owner_kind='track' AND owner_id=? "
+                                       "AND param_ref=? ORDER BY id LIMIT 1");
+        existing.bind(1, target);
+        existing.bind(2, lane.at("param_ref").get<std::string>());
+        if (existing.executeStep())
+            reuse[id] = existing.getColumn(0).getInt64();
+    }
     std::map<Id, Id> chains;
     for (auto &entry : rows) {
         auto &row = entry.at("before");
@@ -137,12 +191,19 @@ void placeClip(SQLite::Database &db, const Item &item, Payload &rows, Transfer &
                 throw std::runtime_error("Choose a track of the same kind as the clip.");
             row["track_id"] = target;
         } else if (table == "automation_lanes") {
-            if (row.at("owner_kind") == "track")
+            if (row.at("owner_kind") == "track") {
+                const auto id = row.at("id").get<Id>();
+                if (reuse.contains(id))
+                    continue;
                 row["owner_id"] = target;
-            else if (row.at("owner_kind") != "clip")
+            } else if (row.at("owner_kind") != "clip")
                 continue;
+        } else if (table == "automation_data") {
+            // Segment ranges refer to this same data id, not directly to a lane.
+            if (const auto it = reuse.find(row.at("lane_id").get<Id>()); it != reuse.end())
+                row["lane_id"] = it->second;
         } else if (table != "event_streams" && table != "note_expression" && table != "audio_clips" &&
-                   table != "automation_data" && table != "automation_segment_ranges" && table != "extensions" &&
+                   table != "automation_segment_ranges" && table != "extensions" &&
                    !table.starts_with("clip_")) {
             continue;
         }
@@ -199,11 +260,24 @@ Item capture(Store &store, Id track, std::optional<Id> clip) {
                 if (row.at("stream_role").get<std::string>().starts_with("sample:")) {
                     const auto &bytes = item.states.at(hash);
                     const auto *first = reinterpret_cast<const std::uint8_t *>(bytes.data());
-                    const auto sample = device::inspectBuiltinSample(Payload::from_cbor(first, first + bytes.size()));
+                    const auto state = Payload::from_cbor(first, first + bytes.size());
+                    const auto sample = device::inspectBuiltinSample(state);
+                    if (sample.empty || sample.mediaHash.empty())
+                        continue;
                     SQLite::Statement find(db, "SELECT id FROM media_files WHERE hash_blake3=?");
                     find.bind(1, sample.mediaHash);
-                    if (!find.executeStep())
+                    if (!find.executeStep()) {
+                        // A portable preset carries its own source in the state blob.
+                        const auto sourceData = state.find("source_f32le");
+                        if (sourceData != state.end() && sourceData->is_binary()) {
+                            const auto size = sourceData->get_binary().size();
+                            const auto channels = state.value("channels", 1);
+                            if (size > 0 && size <= device::builtinSampleMaxFrames * 4 && (channels == 1 || channels == 2) &&
+                                size % (4 * static_cast<std::size_t>(channels)) == 0)
+                                continue;
+                        }
                         throw std::runtime_error("A device sample is missing from this project.");
+                    }
                     const auto id = find.getColumn(0).getInt64();
                     item.media.try_emplace(id, media::mediaRow(db, id));
                 }
@@ -223,7 +297,7 @@ Item capture(Store &store, Id track, std::optional<Id> clip) {
     snapshot.commit();
     return item;
 }
-Transfer prepare(Store &store, const Item &item, Id target, Id tick, Id retainedDeviceId) {
+Transfer prepare(Store &store, const Item &item, Id target, Id tick, Id retainedDeviceId, double referenceRate) {
     auto &db = store.db();
     Transfer transfer;
     transfer.source = appliedSource(store);
@@ -273,6 +347,7 @@ Transfer prepare(Store &store, const Item &item, Id target, Id tick, Id retained
             }
         }
         if (target != 0 && item.clip) {
+            clearCoveredSpan(store, rows, transfer, target, referenceRate);
             placeClip(db, item, rows, transfer, target);
         } else {
             append(transfer, "track.create", {{"id", copy.id}, {"kind", kind}, {"contents", std::move(copy.contents)}},

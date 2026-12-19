@@ -25,7 +25,7 @@ struct Transfer {
     std::int64_t track = 0, clip = 0;
 };
 Transfer prepare(Store &, const Item &, std::int64_t target = 0, std::int64_t tick = 0,
-                 std::int64_t retainedDeviceId = 0);
+                 std::int64_t retainedDeviceId = 0, double referenceRate = 48000.);
 CommitResult commit(Store &, const Transfer &, Actor);
 StoreFileResult save(const Item &, const std::filesystem::path &destination);
 } // namespace adi::library

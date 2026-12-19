@@ -6704,6 +6704,62 @@ void browserClipDrop(const std::filesystem::path &dir) {
     document->synchronise();
     browserTrackSave(root, *document, clips, place);
     browserProjectTrackDrop(root, *document, clips);
+    browser.requestLibraryRescan = {};
+    listing.files.push_back(saved);
+    browser.setListing(listing);
+    browser.choose(place);
+    auto &model = *browser.list.getListBoxModel();
+    bool opened = false;
+    root.openProjectFile = [&](const juce::File &) { opened = true; };
+    const auto activateClip = [&](bool enter, std::int64_t target) {
+        opened = false;
+        const auto head = OpJournal(document->store()).headSeq();
+        auto &selection = geo.selection;
+        selection.track = target;
+        selection.insert = 12 * beat;
+        if (enter)
+            model.returnKeyPressed(0);
+        else
+            model.listBoxItemDoubleClicked(0, pressAt(browser.list, {45.f, 9.f}));
+        wait([&] { return opened || OpJournal(document->store()).headSeq() != head; });
+        const auto at = db.execAndGet("SELECT coalesce(max(track_id),0) FROM clips WHERE pos_ticks=" +
+                                      std::to_string(12 * beat)).getInt64();
+        check(!opened && (enter ? at == 2 : at != 0 && at != 2 && at != target),
+              enter ? "SC-143: Enter inserts the library clip on the selected MIDI track"
+                    : "SC-143: double-click over an audio selection inserts a MIDI track without opening a project");
+        if (OpJournal(document->store()).headSeq() != head) {
+            check(document->ops().undo().ok && OpJournal(document->store()).headSeq() == head,
+                  "SC-143: one Undo removes the Browser insertion");
+            document->synchronise();
+            root.frame();
+        }
+    };
+    check(model.getNumRows() == 1, "SC-143: the saved clip is listed for insertion");
+    if (model.getNumRows() == 1) {
+        activateClip(true, 2);
+        activateClip(false, 4);
+    }
+    root.openProjectFile = {};
+    if (!db.execAndGet("SELECT count(*) FROM tracks WHERE kind='return'").getInt()) {
+        check(root.submitEdit("track.create", {{"id", 101}, {"kind", "return"}, {"name", "Hall"}}, "Add Return"),
+              "SC-144: a Return track for the library save refusal");
+        root.frame();
+    }
+    const auto destination = browser.sidebarRowBounds(place).getCentre();
+    for (const auto *kind : {"return", "master"}) {
+        const auto track = db.execAndGet(std::string("SELECT coalesce(max(id),0) FROM tracks WHERE kind='") + kind + "'").getInt64();
+        check(track != 0, "SC-144: found the Return or Main track");
+        root.say({});
+        const bool handled = browser.saveLibraryItemAt(destination, track);
+        bool offeredName = false;
+        for (auto *child : browser.getChildren())
+            if (auto *box = dynamic_cast<juce::TextEditor *>(child); box && box != &browser.search && box->isVisible()) {
+                offeredName = true;
+                box->onEscapeKey();
+            }
+        check(handled && !offeredName && root.error().find("Return and Main") != std::string::npos,
+              "SC-144: Return and Main drags are refused before asking for a file name");
+    }
     owner.reset();
     document->release();
 }
