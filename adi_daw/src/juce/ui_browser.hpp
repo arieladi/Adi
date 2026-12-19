@@ -217,7 +217,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
         // SC-147: a heading of Audio Effects or Plug-Ins (a group, a format, a maker) that folds, as
         // Live's folders do: its key, and `heading` its name. Empty for a fixed heading or notice.
         std::string group{};
-        bool selectable() const noexcept { return heading.isEmpty() || !group.empty(); }
+        std::int64_t grooveId = 0;
+        bool selectable() const noexcept { return grooveId != 0 || heading.isEmpty() || !group.empty(); }
         bool project = false;
         std::int64_t sourceTrack = 0;
         juce::String trackName{};
@@ -232,6 +233,11 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
 
     // Activates the row (double-click or Enter).
     bool load(int row);
+    void enableGrooves();
+    void showGrooves();
+    void refreshGrooves();
+    static juce::var grooveDescription(std::int64_t);
+    static std::int64_t droppedGroove(const juce::var&);
     void setDevicePresets(std::vector<preset::Entry>);
     std::function<bool(const std::filesystem::path &)> loadDevicePreset;
     struct HotSwapFilter {

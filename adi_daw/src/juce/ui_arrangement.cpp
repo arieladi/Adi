@@ -4570,6 +4570,7 @@ juce::PopupMenu ArrangementView::contextMenuItems(bool header, const engine::Aut
                             if (safe != nullptr)
                                 safe->canvas.editMaterialSelection(true);
                         });
+                    if (root.grooves.available && ids.size()==1) addActive(Command::ExtractGroove);
                     if (!deleteFades(current->tracks, ids).ops.empty())
                         addActive(Command::DeleteFades);
                     if (auto fades = clipFadeMenu(*current, ids, pointerTick.value_or(sel.insert)); fades.getNumItems() > 0)
@@ -11129,6 +11130,16 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         repaint();
         return;
     }
+    if (moving_ && clipMoveStarted_ && view.root.grooves.isVisible() &&
+        view.root.grooves.getLocalBounds().contains(view.root.grooves.getLocalPoint(this,e.getPosition()))) {
+        const auto source = std::exchange(moving_,0);
+        copying_ = movingToNewTrack_ = selectOnUp_ = false;
+        movingAcross_.clear();
+        toggleOnUp_ = 0;
+        view.root.grooves.extract(source);
+        repaint();
+        return;
+    }
     const auto *dropTrack = moving_ != 0 && getLocalBounds().contains(e.getPosition())
         ? view.geometry.trackAt(view.reader(), e.y) : nullptr;
     if (dropTrack && dropTrack->kind == "return")
@@ -12506,6 +12517,7 @@ bool ArrangementCanvas::isInterestedInFileDrag(const juce::StringArray &files) {
 bool ArrangementCanvas::isInterestedInDragSource(const SourceDetails &details) {
     if (BrowserPanel::projectDrag(details.description))
         return true;
+    if (BrowserPanel::droppedGroove(details.description)) return true;
     return view.root.devices.isMovingDevice(details) ||
            !BrowserPanel::droppedFiles(details.description).isEmpty() ||
            view.root.browser.acceptsDeviceDrop(details);
@@ -12616,6 +12628,14 @@ void ArrangementCanvas::itemDropped(const SourceDetails &details) {
     clearDropPreview();
     if (view.root.browser.dropProject(details.description))
         return;
+    if (const auto key = BrowserPanel::droppedGroove(details.description)) {
+        const auto* target = view.geometry.trackAt(view.reader(), details.localPosition.y);
+        if (const auto* clip = target ? view.geometry.hit(*target, view.geometry.tick(details.localPosition.x)) : nullptr)
+            view.root.clipView.pickGroove(clip->id, key);
+        else if (target)
+            view.root.grooves.makeClip(key,target->id,std::max<std::int64_t>(0,view.geometry.tick(details.localPosition.x)));
+        return;
+    }
     if (details.description.toString() == DevicePanelView::kDeviceMoveDrag) {
         view.dropMovedDevice(details);
         return;

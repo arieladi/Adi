@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "groove_fixture.hpp"
+#include "clip_modulation_fixture.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/clip_fade.hpp"
@@ -54,6 +56,95 @@ struct Project {
     bool fade(Payload value){OpRequest request;request.opType="clip.setFades";request.payload=std::move(value);return OpJournal(*store).commit(request).ok;}
     const ClipNode& clip(const Snapshot& snapshot,std::size_t index=0){return *snapshot.tracks[0]->clips[index];}
 };
+void pasteGrooveAndModulation() {
+    constexpr std::int64_t q = 5765760;
+    Project source;
+    auto& song = *source.store;
+    auto& db = song.db();
+    db.exec("DELETE FROM clips WHERE id<>8; UPDATE tracks SET kind='midi'");
+    const auto stage = [](SQLite::Database& target) {
+        test::applyGrooves(target);
+        test::applyClipModulation(target);
+    };
+    stage(db);
+    const auto addGroove = [](SQLite::Database& target, const char* name) {
+        const auto data = writeStream<NoteRecord>(FourCC::Notes, std::vector<NoteRecord>{});
+        SQLite::Statement insert(target, "INSERT INTO groove_pool(id,name,length_ticks,base_ticks,data)"
+                                         " VALUES(1,?,5765760,1441440,?)");
+        insert.bind(1, name);
+        insert.bind(2, data.data(), static_cast<int>(data.size()));
+        insert.exec();
+    };
+    addGroove(db, "Swing");
+    db.exec("INSERT INTO clip_grooves VALUES(8,1)");
+    const auto clip = clip_edit::copyClip(song, 8, 48000);
+    const auto range = clip_edit::copyRange(song, {{21}, {0,0}, {0,q}}, edit_plan::Options{});
+    const auto time = clip_edit::copyTime(song, 0, q, 48000);
+    check(clip.ok && range.ok && time.ok, "SC-228: capture groove in all three clipboards");
+    const auto pastes = [](Store& dest, const clip_edit::PreparedEdit& edit) {
+        if (!edit.ok) { std::printf("paste: %s\n", edit.error.c_str()); return false; }
+        const auto applied = clip_edit::commitPrepared(dest, edit);
+        if (!applied.ok) std::printf("paste: %s\n", applied.error.c_str());
+        return applied.ok;
+    };
+    check(pastes(song, clip_edit::preparePaste(song, clip, 10, 21, {0,q}, 48000)) &&
+              db.execAndGet("SELECT count(*) FROM clip_grooves").getInt() == 2 && History(song).undo().ok,
+          "SC-228: a live local assignment survives Paste and Undo");
+    for (int mode = 0; mode < 3; ++mode) {
+        Project destination;
+        auto& other = *destination.store;
+        auto& target = other.db();
+        target.exec("DELETE FROM clips; UPDATE tracks SET kind='midi'");
+        if (mode) stage(target);
+        if (mode == 2) addGroove(target, "Different");
+        const auto paste = clip_edit::preparePaste(other, clip, 10, 21, {0,q}, 48000);
+        check(pastes(other, paste) && paste.notice.find("groove") != std::string::npos &&
+                  (!mode || target.execAndGet("SELECT count(*) FROM clip_grooves").getInt() == 0) &&
+                  History(other).undo().ok && History(other).redo().ok,
+              "SC-228: foreign groove omitted with notice for absent, empty and colliding pools");
+    }
+    db.exec("DELETE FROM groove_pool");
+    check(pastes(song, clip_edit::preparePaste(song, clip, 10, 21, {0,q}, 48000)) &&
+              pastes(song, clip_edit::preparePasteRange(song, range, {21}, {0,2*q}, edit_plan::Options{})) &&
+              pastes(song, clip_edit::preparePasteRange(song, range, {21}, {0,3*q}, 48000, true)) &&
+              pastes(song, clip_edit::preparePasteTime(song, time, 4*q, 48000)) &&
+              db.execAndGet("SELECT count(*) FROM clip_grooves").getInt() == 0,
+          "SC-228: removing a groove after Copy permits clip, range, insert and time paste");
+    Project audioProject;
+    auto& original = *audioProject.store;
+    test::applyClipModulation(original.db());
+    clip_edit::ImportOptions options;
+    options.source = audioProject.temporary.path() / "modulated.wav";
+    options.track = 21;
+    options.clipId = 19;
+    options.mediaId = 90;
+    options.at = {0,q};
+    {
+        std::array<float, 1024> tone{};
+        adi::audio::WavWriter writer(options.source, 48000, 1, adi::audio::WavFormat::Float32);
+        writer.write(tone.data(), static_cast<std::uint32_t>(tone.size()));
+        writer.close();
+    }
+    auto imported = clip_edit::prepareImportAudio(original, options, 48000);
+    check(clip_edit::commitMaterial(original, imported).ok, "SC-217: import the clip with an envelope");
+    const std::array<AutomationPoint,2> points{{{0,.5,0,1,0,0,1},{q,1,0,1,0,0,2}}};
+    const auto bytes = writeStream<AutomationPoint>(FourCC::Automation, points);
+    SQLite::Statement lane(original.db(), "INSERT INTO clip_modulation(id,clip_id,lane,domain,data,end_ticks,loop_len_ticks)"
+                                         " VALUES(1,19,'gain','ratio',?,5765760,5765760)");
+    lane.bind(1, bytes.data(), static_cast<int>(bytes.size()));
+    lane.exec();
+    const auto copied = clip_edit::copyClip(original, 19, 48000);
+    for (bool supported : {false, true}) {
+        Project destination;
+        auto& other = *destination.store;
+        if (supported) test::applyClipModulation(other.db());
+        const auto edit = clip_edit::preparePaste(other, copied, 20, 21, {0,2*q}, 48000);
+        check(pastes(other, edit) && (supported ?
+                  other.db().execAndGet("SELECT count(*) FROM clip_modulation WHERE clip_id=20").getInt() == 1 :
+                  edit.notice.find("modulation") != std::string::npos),
+              "SC-217: paste audio with its envelope where supported and report its omission otherwise");
+    }
+}
 void authoredManualFadeShapes() {
     constexpr std::int64_t quarter=5765760;
     Project fixture;
@@ -2567,4 +2658,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{pasteGrooveAndModulation();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

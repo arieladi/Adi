@@ -3,6 +3,7 @@
 #include "adi/library_transfer.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <future>
+#include "adi/groove.hpp"
 #include "ui_browser_tag_groups.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "ui_controls.hpp"
@@ -405,6 +406,9 @@ void BrowserPanel::selectedRowsChanged(int row) {
         return;
     if (row < 0 || row >= static_cast<int>(rows_.size()) || rows_[static_cast<std::size_t>(row)].selectable()) {
         lastSelected_ = row;
+        if (row >= 0 && row < static_cast<int>(rows_.size()) && root_.grooves.swapping())
+            if (const auto key = rows_[static_cast<std::size_t>(row)].grooveId)
+                root_.grooves.audition(key);
         updatePreviewSelection();
         updateTags();
         if (labelSettings_)
@@ -1437,12 +1441,52 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
     updateTags();
     list.repaint();
 }
+void BrowserPanel::enableGrooves() {
+    const auto after = std::ranges::find(sidebar_, Samples, &Entry::glyph);
+    if (after != sidebar_.end() && std::ranges::find(sidebar_, Grooves, &Entry::glyph) == sidebar_.end())
+        sidebar_.insert(after + 1, Entry{"Grooves", Grooves});
+}
+void BrowserPanel::showGrooves() {
+    const auto found = std::ranges::find(sidebar_, Grooves, &Entry::glyph);
+    if (found == sidebar_.end()) return;
+    search.clear();
+    choose(static_cast<int>(found - sidebar_.begin()));
+}
+void BrowserPanel::refreshGrooves() {
+    if (selected_ >= 0 && sidebar_[static_cast<std::size_t>(selected_)].glyph == Grooves) refill();
+}
+juce::var BrowserPanel::grooveDescription(std::int64_t id) {
+    juce::Array<juce::var> data;
+    data.add("adi-groove");
+    data.add(juce::var(static_cast<juce::int64>(id)));
+    return juce::var(std::move(data));
+}
+std::int64_t BrowserPanel::droppedGroove(const juce::var& description) {
+    const auto* data = description.getArray();
+    if (!data || data->size() != 2 || (*data)[0].toString() != "adi-groove" || !(*data)[1].isInt64()) return 0;
+    return static_cast<juce::int64>((*data)[1]);
+}
 void BrowserPanel::refillRows() {
     shown_.clear();
     const Entry none{};
     const auto &chosen = !hotSwap_ && selected_ >= 0 ? sidebar_[static_cast<std::size_t>(selected_)] : none;
     const bool all = chosen.glyph == All || !chosen.userLabel.empty();
     const bool sounds = chosen.glyph == Sounds;
+    if (chosen.glyph == Grooves) {
+        rows_.clear();
+        const auto append = [&](const auto& patterns) {
+            for (const auto& [key, pattern] : patterns) {
+                Row row;
+                row.grooveId = key;
+                row.heading = juce::String::fromUTF8(pattern.name.c_str());
+                if (search.getText().trim().isEmpty() || row.heading.containsIgnoreCase(search.getText().trim())) rows_.push_back(std::move(row));
+            }
+        };
+        append(groove::swings());
+        try { append(groove::read(root_.editStore().db()).patterns); }
+        catch (const std::exception& ex) { root_.say(ex.what()); }
+        return;
+    }
     const bool swappingDevices = hotSwap_ && !hotSwap_->samples;
     const bool showPlugins = swappingDevices || all || chosen.glyph == PlugIns;
     using Role = ::adi::detail::DeviceRole;
@@ -1917,6 +1961,13 @@ void BrowserPanel::paintListBoxItem(int row, juce::Graphics &g, int rowWidth, in
         g.fillAll(look::selection);
     // A heading or a notice keeps the whole row; an entry keeps its name inside the Name column and
     // shows the other columns beside it (SC-138).
+    if (r.grooveId) {
+        icon(g, Grooves, {6.f, (static_cast<float>(height) - 13.f) / 2.f, 13.f, 13.f});
+        g.setColour(look::text);
+        g.setFont(look::font(look::fontHeading));
+        g.drawText(r.heading, 24, 0, rowWidth - 28, height, juce::Justification::centredLeft, true);
+        return;
+    }
     if (r.heading.isNotEmpty() && !r.folds()) {
         g.setColour(r.tooltip.isEmpty() ? look::textDim : look::error);
         g.setFont(look::font(look::fontField, true));
@@ -2007,6 +2058,7 @@ juce::var BrowserPanel::getDragSourceDescription(const juce::SparseSet<int> &row
     for (int i = 0; i < rows.size(); ++i)
         if (const int r = rows[i]; r >= 0 && r < static_cast<int>(rows_.size())) {
             const auto &row = rows_[static_cast<std::size_t>(r)];
+            if (row.grooveId) return grooveDescription(row.grooveId);
             if (rows.size() == 1 && (row.project || row.sourceTrack))
                 return juce::var(juce::Array<juce::var>{"adi-project", nativeFilePath(row.file->path),
                                                        static_cast<juce::int64>(row.sourceTrack)});
@@ -2158,6 +2210,10 @@ bool BrowserPanel::load(int row) {
     const auto &entry = rows_[static_cast<std::size_t>(row)];
     if (hotSwap_)
         return loadHotSwap(entry);
+    if (entry.grooveId) {
+        if (root_.grooves.swapping()) return root_.grooves.swap(0,0);
+        return root_.clipView.pickGroove(0, entry.grooveId);
+    }
     if (entry.folds() && !entry.project)
         return toggleFolder(row);
     if (entry.sourceTrack) {
@@ -2382,7 +2438,7 @@ void BrowserPanel::paint(juce::Graphics &g) {
     g.fillRoundedRectangle(0, bar - 4, w, h - bar - footer + 8, look::radiusControl);
     if (previewRowShown_)
         g.fillRoundedRectangle(strip, h - bar - 4, w - strip, bar + 4, look::radiusControl);
-    // The top round button hides the Browser. MI-05 will bring in the Groove Pool.
+    // The upper button hides the Browser. The lower one opens the Groove Pool.
     controls::roundButton(g, {0, 0.5f, 19, 19}, controls::ButtonState::Rest);
     look::triangle(g, {7, 5.5f, 7, 9}, 0, controls::labelColour(controls::ButtonState::Rest));
     // The search field.
@@ -2391,6 +2447,10 @@ void BrowserPanel::paint(juce::Graphics &g) {
     for (auto area : {sidebarArea_, contentArea_}) {
         g.setColour(look::panel);
         g.fillRect(area);
+    }
+    if (root_.grooves.available) {
+        controls::roundButton(g, {0, h-19.5f, 19, 19}, controls::ButtonState::Rest);
+        icon(g, Grooves, {3.f,h-16.f,13.f,13.f});
     }
     // Draw only the rows that meet the sidebar pane.
     {
@@ -2618,6 +2678,10 @@ void BrowserPanel::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     if (e.mods.isLeftButtonDown() && !e.mods.isPopupMenu()) {
+        if (root_.grooves.available && hideButtonArea().translated(0,getHeight()-20).contains(e.getPosition())) {
+            root_.command(AppCommands::ToggleGroovePool);
+            return;
+        }
         if (hideButtonArea().contains(e.getPosition())) {
             root_.command(AppCommands::ToggleBrowser);
             return;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/clip_playback.hpp"
+#include "adi/groove_edit.hpp"
 #include "adi/engine/late_blocks.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/timeline_clips.hpp"
@@ -60,6 +61,7 @@ struct DecodeProblem {
 }
 struct ClipProject {
     rows::Model rows;
+    groove::Pool grooves;
     AutoFadeConfiguration autoFades;
     fs::path folder;
     bool folderIsNetwork = false;
@@ -69,6 +71,7 @@ struct ClipProject {
     std::optional<std::map<std::int64_t,std::optional<media::FileRevision>>> launchFiles;
     clip_edit::ProjectPitchEditsRead pitchEdits;
     std::map<std::int64_t, clip_volume::Envelope> volumeEnvelopes;
+    std::map<std::int64_t,clip_mod::Lanes> modulations;
 };
 
 namespace {
@@ -160,13 +163,31 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
     }
     p->pitchEdits=clip_edit::readProjectPitchEdits(store);
     p->volumeEnvelopes = clip_volume::readProject(store);
+    p->modulations=clip_mod::read(store.db());
+    p->grooves=groove::read(store.db());
+    clip_edit::projectAudioGrooves(p->rows,p->grooves);
     return p;
+}
+void projectMidiGrooves(const ClipProject& project, rows::Model& model) {
+    project.grooves.projectMidi(model);
 }
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject& project) noexcept {
     return project.noteExpressions;
 }
 
 static bool sameStoredVolume(const ClipProject& a, const ClipProject& b, std::int64_t clipId) noexcept {
+    const auto first = a.modulations.find(clipId), second = b.modulations.find(clipId);
+    if ((first == a.modulations.end()) != (second == b.modulations.end())) return false;
+    if (first != a.modulations.end()) {
+        const auto sameLane = [](const clip_mod::Envelope& x, const clip_mod::Envelope& y) {
+            return std::tie(x.linked,x.loop,x.start,x.end,x.loopStart,x.length) ==
+                   std::tie(y.linked,y.loop,y.start,y.end,y.loopStart,y.length) &&
+                std::ranges::equal(x.points,y.points,[](const AutomationPoint& p, const AutomationPoint& q) {
+                    return std::tie(p.time,p.value,p.tension,p.curve) == std::tie(q.time,q.value,q.tension,q.curve);
+                });
+        };
+        if (!std::ranges::equal(first->second,second->second,sameLane)) return false;
+    }
     const auto left = a.volumeEnvelopes.find(clipId);
     const auto right = b.volumeEnvelopes.find(clipId);
     if (left == a.volumeEnvelopes.end()) return right == b.volumeEnvelopes.end();
@@ -458,6 +479,7 @@ struct Clip {
     std::int64_t volumeSourceStart = 0;
     double constantVolumeGain = 1;
     fs::path path;
+    std::optional<ClipModulation> modulation;
     std::unique_ptr<WarpClipPlayer> streamingWarp;
     std::unique_ptr<WarpR3Pages> r3Warp;
     std::int32_t playbackDelay = 0;
@@ -530,12 +552,12 @@ struct Clip {
         return n < length ? n : -1;
     }
     double volumeRelativeFrame(std::int64_t time) const noexcept {
-        if (r3Warp) return r3Warp->sourceFrameAt(time);
+        if (r3Warp && !prepared) return r3Warp->sourceFrameAt(time);
         if (streamingWarp) {
             const auto frame = streamingWarp->sourceFrameAt(time);
             return reverse ? static_cast<double>(sourceLength - 1) - frame : frame;
         }
-        const auto phase = sourceAt(time);
+        const auto phase = r3Warp ? r3Warp->sourceFrameAt(time) : static_cast<double>(sourceAt(time));
         if (volumeWarpAnchors.empty()) {
             const auto frame = static_cast<double>(phase) * sourceRate / rate;
             return reverse ? static_cast<double>(sourceLength - 1) - frame : frame;
@@ -579,6 +601,7 @@ struct Clip {
                 volumeEnvelope, static_cast<double>(volumeSourceStart) + volumeRelativeFrame(time)));
         else if (constantVolumeGain != 1)
             gainValue *= static_cast<V>(constantVolumeGain);
+        if (modulation) gainValue*=static_cast<V>(modulation->gain(time));
         return gainValue;
     }
     template<class Value>
@@ -1461,9 +1484,16 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             // Re-Pitch reads the same native-rate window before and after
             // flattening. Other edited Warp modes still prepare the composite.
             const bool nativePitchRePitch = pitch && arrangementStreaming && warpMode == audio::WarpMode::RePitch;
+            // Even a fixed-tempo Session bank must render a modulated Beats
+            // or Texture clip with the voice that reads its envelope clock.
+            const auto lanes = project->modulations.find(row.id);
+            const bool nativeEnvelope = lanes != project->modulations.end() &&
+                ((warpMode == audio::WarpMode::Beats && !lanes->second[clip_mod::Offset].points.empty()) ||
+                 ((warpMode == audio::WarpMode::Beats || warpMode == audio::WarpMode::Texture) &&
+                  !lanes->second[clip_mod::Transpose].points.empty()));
             const bool nativeWarp = (!pitch || nativePitchRePitch) &&
-                (arrangementStreaming || warpPlayback == WarpPlayback::NativePages) &&
-                warpMode && a->formantShift == 0 && (!a->reverse || arrangementStreaming) &&
+                (arrangementStreaming || nativeEnvelope || warpPlayback == WarpPlayback::NativePages) &&
+                warpMode && a->formantShift == 0 && (!a->reverse || arrangementStreaming || nativeEnvelope) &&
                 (*warpMode == audio::WarpMode::Beats || *warpMode == audio::WarpMode::Texture ||
                  *warpMode == audio::WarpMode::RePitch);
             const bool r3Mode = !pitch && (arrangementStreaming || warpPlayback == WarpPlayback::AlignedR3) &&
@@ -1583,6 +1613,10 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             if(row.contentOffsetTicks<0 && (a->warpEnabled || !row.contentOffsetNs))
                 throw std::runtime_error("negative clip content offset needs an unwarped source clock");
             const auto sourceOrigin=a->warpEnabled?origin-row.contentOffsetTicks:origin;
+            if (a->warpEnabled && lanes!=project->modulations.end())
+                clip->modulation.emplace(warpClock,lanes->second,static_cast<double>(sourceOrigin),
+                    static_cast<double>(row.contentOffsetTicks),static_cast<double>(row.loopStartTicks),
+                    static_cast<double>(row.loopEnabled?row.loopLenTicks.value_or(0):0),a->transposeSemis);
             if (warpMode) configureWarp(spec,a->warpSettings,map.markers,row,project->rows,origin);
             std::optional<audio::WarpRenderPlan> pitchWarp;
             std::int64_t endTicks=origin;
@@ -1738,11 +1772,13 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 const auto warpSourceOrigin=static_cast<double>(sourceOrigin);
                 if (r3) {
                     clip->r3Warp=std::make_unique<WarpR3Pages>(spec,clip->sourceRate,clip->channels,
-                        map.markers,warpClock,warpSourceOrigin,static_cast<double>(end),loopStart,loopLength,clip->end);
+                        map.markers,warpClock,warpSourceOrigin,static_cast<double>(end),loopStart,loopLength,clip->end,
+                        clip->modulation?&*clip->modulation:nullptr);
                 } else {
                     clip->streamingWarp=std::make_unique<WarpClipPlayer>(warpClock,std::move(spec),
                         std::move(map.markers),clip->sourceRate,clip->channels,warpSourceOrigin,
-                        static_cast<double>(end),loopStart,loopLength,reverseSynthesis);
+                        static_cast<double>(end),loopStart,loopLength,reverseSynthesis,
+                        clip->modulation?&*clip->modulation:nullptr);
                 }
             }
             if(!std::isfinite(row.gainDb) || std::abs(row.gainDb)>120) throw std::runtime_error("invalid clip gain");
@@ -1758,6 +1794,26 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 clip->prepared = std::make_shared<PreparedSource>(std::move(task));
                 clip->sourceStart = 0;
                 clip->reader.reset();
+            }
+            if (!stream && a->warpEnabled && clip->prepared && clip->modulation && clip->modulation->pitched() &&
+                *warpMode != audio::WarpMode::RePitch) {
+                // Reverse and out-of-range ratios require the prepared render.
+                // It already includes the static transpose and Warp timing. Run
+                // only the relative pitch curve on its output-rate PCM, on the
+                // page worker, so an unlinked curve can change on each lap.
+                audio::WarpRenderPlan post;
+                post.mode = *warpMode == audio::WarpMode::ComplexPro ? audio::WarpMode::ComplexPro :
+                            *warpMode == audio::WarpMode::Tones ? audio::WarpMode::Tones : audio::WarpMode::Complex;
+                post.grainSeconds = .03;
+                post.outputRate = clip->rate;
+                post.sourceFrames = clip->sourceLength;
+                const auto tail = map.markers.back().tick;
+                const auto end = row.loopEnabled ? tail : std::min(tail,row.endMarkerTicks.value_or(tail));
+                clip->r3Warp = std::make_unique<WarpR3Pages>(post,clip->rate,clip->channels,
+                    std::span<const WarpMarker>{},warpClock,static_cast<double>(sourceOrigin),static_cast<double>(end),
+                    static_cast<double>(row.loopEnabled ? row.loopStartTicks : 0),
+                    static_cast<double>(row.loopEnabled ? row.loopLenTicks.value_or(0) : 0),
+                    clip->end,&*clip->modulation,WarpR3Pages::InputClock::Prepared);
             }
             auto track=std::find_if(impl_->tracks.begin(),impl_->tracks.end(),[&](const auto& x){return x->track==row.trackId;});
             if(track==impl_->tracks.end()) {
@@ -2161,6 +2217,8 @@ static void appendLaunchSource(ClipProject& project, const ClipProject& original
         project.hints.emplace(hint->first, hint->second);
     if (const auto volume = original.volumeEnvelopes.find(authored.id); volume != original.volumeEnvelopes.end())
         project.volumeEnvelopes.emplace(authored.id, volume->second);
+    if (const auto it = original.modulations.find(authored.id); it != original.modulations.end())
+        project.modulations.emplace(authored.id, it->second);
 
     auto source = authored;
     source.trackId = sourceTrack;
@@ -2239,6 +2297,8 @@ static LaunchAudioClip prepareStreamingLaunchClip(const ClipProject& project, co
         nativeChannels,static_cast<int>(audioRow.channelMode),static_cast<float>(std::pow(10.0,clip.gainDb/20.0)),endTick};
     if (const auto volume = project.volumeEnvelopes.find(clip.id); volume != project.volumeEnvelopes.end())
         prepared.volumeEnvelope = volume->second;
+    if (const auto it = project.modulations.find(clip.id); it != project.modulations.end())
+        prepared.modulation = std::make_shared<ClipModulation>(*clock, it->second, 0., 0., 0., 0., audioRow.transposeSemis);
     return LaunchAudioClip::fromWarp(clip.id,channels,static_cast<std::uint64_t>(referenceFrames),
                                      std::move(prepared),std::move(pcm));
 }
@@ -2399,7 +2459,10 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
         const auto nativeMode = warped ? nativeLaunchWarpMode(*audioRow) : std::nullopt;
         // Arrangement streams Re-Pitch. Use the same interpolation at a steady
         // Session tempo so an authored Warp capture replays the performed PCM.
-        const auto mode = nativeMode && !fixedProjection && (useNativeWarp || *nativeMode == audio::WarpMode::RePitch)
+        // A modulated slot needs the same local clock for RAM and disk,
+        // including a steady tempo without a scene tempo change.
+        const auto mode = nativeMode && !fixedProjection &&
+            (useNativeWarp || *nativeMode == audio::WarpMode::RePitch || original.modulations.contains(clip->id))
             ? nativeMode : std::nullopt;
         const auto& slotClock = mode ? nativeReferenceClock : fixedClock;
         const auto setting = data.settings(clip->id).value_or(launch::ClipLaunchSettings{});

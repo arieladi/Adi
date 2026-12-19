@@ -25,6 +25,7 @@
 #include "ui_arrangement.hpp"
 #include "ui_history.hpp"
 #include "ui_browser.hpp"
+#include "ui_grooves.hpp"
 #include "ui_controlbar.hpp"
 #include "ui_look.hpp"
 #include "ui_place.hpp"
@@ -236,7 +237,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         CompareSwitch,
         CompareCopy,
         TapTempo,
-        LastId = TapTempo
+        ToggleGroovePool,
+        ExtractGroove,
+        LastId = ExtractGroove
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -891,6 +894,7 @@ class AdiRootComponent final : public juce::Component,
     TransportBar transport;
     StatusBar status;
     BrowserPanel browser{*this};
+    GroovePoolView grooves{*this};
     std::function<void(std::filesystem::path)> selectSamplePreview;
     std::function<void(std::filesystem::path, double fraction)> playSamplePreview;
     std::function<void()> stopSamplePreview;

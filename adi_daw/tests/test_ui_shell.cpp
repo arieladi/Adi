@@ -61,6 +61,9 @@
 #include "mix_seek_fixture.hpp"
 #include "ui_picture_compare.hpp"
 #include "ui_test_hygiene.hpp"
+#include "clip_modulation_fixture.hpp"
+#include "groove_fixture.hpp"
+#include "adi/groove.hpp"
 #include "temp_directory.hpp"
 #include "chain_mix_fixture.hpp"
 #include "clip_ram_fixture.hpp"
@@ -26685,6 +26688,8 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     check(document != nullptr, "a project for the Clip View Warp switch");
     if (!document)
         return;
+    test::applyClipModulation(document->store().db());
+    test::applyGrooves(document->store().db());
     if (!document->store().db().tableExists("clip_beat_origins")) {
         std::ifstream schema(ADI_CLIP_BEAT_ORIGIN_SCHEMA);
         document->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
@@ -26770,6 +26775,110 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         }
         check(!panel.warpModeBox().isEmpty() && choices == 6 && beats && texture > 0,
               "a placed warped clip offers the same six modes as import and shows its current mode");
+        const auto clipEnvelopeControls = [&] {
+            check(panel.envelopesTab().isVisible(), "SC-217: a warped audio clip has an Envelopes tab");
+            panel.showEnvelopes(true);
+            auto& editor = panel.audioEnvelopes;
+            check(panel.envelopesShown() && editor.isVisible() && !panel.sample.isVisible() &&
+                  editor.choose(clip_mod::Offset) && editor.choose(clip_mod::Transpose) && editor.choose(clip_mod::Gain),
+                  "SC-217: Beats exposes all three clip lanes above the editor");
+            int rePitch = 0;
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                if (it.getItem().text == "Re-Pitch") rePitch = it.getItem().itemID;
+            check(editor.choose(clip_mod::Transpose) && panel.chooseWarpMode(rePitch), "SC-217: switch to Re-Pitch");
+            root.frame();
+            check(!editor.choose(clip_mod::Transpose) && !editor.choose(clip_mod::Offset) && editor.choose(clip_mod::Gain),
+                  "SC-217: Re-Pitch offers Gain only");
+            check(root.command(AppCommands::Undo), "SC-217: restore Beats after Re-Pitch");
+            root.frame();
+            check(editor.choose(clip_mod::Transpose) && editor.choose(clip_mod::Gain), "SC-217: Beats restores Transposition");
+            const auto press = pressAt(editor, editor.plotArea().getCentre().toFloat(), juce::ModifierKeys::leftButtonModifier);
+            editor.mouseDown(press);
+            editor.mouseUp(press);
+            root.frame();
+            auto& db = document->store().db();
+            const auto knot = [&] { return clip_mod::read(db,id)[id][clip_mod::Gain]; };
+            const auto before = knot();
+            check(before.points.size() == 1 && std::abs(before.points.front().value - .5) < .03 && before.linked,
+                  "SC-217: draw a relative Gain breakpoint");
+            if (before.points.empty()) {
+                panel.showEnvelopes(false);
+                return;
+            }
+            check(editor.toggleLink() && editor.toggleLoop(), "SC-217: unlink and enable the envelope loop");
+            root.frame();
+            check(!knot().linked && knot().loop, "SC-217: the envelope has its own loop");
+            check(panel.toggleWarp(), "SC-217: switch off Warp with an envelope");
+            root.frame();
+            check(!panel.envelopesTab().isVisible() && !editor.isVisible() && panel.sample.isVisible() &&
+                  knot().points.size() == 1, "SC-217: Warp off hides the tab and retains its stream");
+            check(root.command(AppCommands::Undo), "SC-217: restore Warp");
+            root.frame();
+            const auto after = knot();
+            check(panel.envelopesTab().isVisible() && after.points.size() == 1 &&
+                  after.points.front().time == before.points.front().time &&
+                  after.points.front().value == before.points.front().value && !after.linked && after.loop,
+                  "SC-217: restoring Warp brings back the same beat, value and loop");
+            panel.showEnvelopes(false);
+            check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                  knot().points.empty(), "SC-217: Undo restores the absent envelope");
+            root.frame();
+        };
+        clipEnvelopeControls();
+        const auto groovePicker = [&] {
+            auto& browser = root.browser;
+            browser.showGrooves();
+            const auto& rows = browser.rows();
+            check(rows.size() == 10 && rows.front().grooveId < 0 &&
+                  browser.columnText(rows.front(), BrowserPanel::Column::Name).contains("Swing"),
+                  "SC-228: Browser offers generated 1/8 and 1/16 swing");
+            if (rows.empty()) return;
+            const auto source = BrowserPanel::grooveDescription(rows.front().grooveId);
+            const juce::DragAndDropTarget::SourceDetails drop(source, &browser.list, {4,4});
+            check(panel.isInterestedInDragSource(drop), "SC-228: drop a groove onto a warped clip");
+            panel.itemDropped(drop);
+            root.frame();
+            const auto pool = [&] { return groove::read(document->store().db()); };
+            check(pool().patterns.size() == 1 && pool().forClip(id) && panel.grooveChooser().isVisible() &&
+                  panel.grooveChooser().getText().contains("Swing"),
+                  "SC-228: the clip chooser shows the newly assigned pool entry");
+            const auto groovePoolControls = [&] {
+                check(root.command(AppCommands::ToggleGroovePool) && root.grooves.isVisible() &&
+                      root.transport.hasGroove && root.grooves.forClip(id),
+                      "SC-240: open the pool below the Browser and show Global Amount in the transport");
+                check(root.grooves.setAmount(65.), "SC-240: edit Global Amount");
+                root.frame();
+                check(root.grooves.amount.getValue()==65. && root.transport.grooveAmount.getValue()==65. &&
+                      pool().amount==65., "SC-240: both controls read the same saved amount");
+                if (pool().patterns.empty()) return;
+                const auto key = pool().patterns.begin()->first;
+                check(root.grooves.swap(key,0) && root.grooves.audition(-1) && root.grooves.swap(key,0),
+                      "SC-240: hot-swap a pattern in place");
+                root.frame();
+                check(pool().forClip(id) && pool().forClip(id)->name==groove::swings().at(-1).name,
+                      "SC-240: swapped groove still drives the assigned clip");
+                check(root.grooves.commit(id) && !pool().forClip(id),
+                      "SC-240: Commit above the chooser resets Groove to None");
+                root.frame();
+                check(!root.transport.hasGroove && root.command(AppCommands::Undo) &&
+                      root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                      pool().forClip(id) && pool().amount==100., "SC-240: Undo Commit, Swap and Global Amount");
+                root.frame();
+                check(root.command(AppCommands::ToggleGroovePool) && !root.grooves.isVisible(),
+                      "SC-240: close the pool");
+            };
+            groovePoolControls();
+            check(panel.pickGroove(id, 0) && !pool().forClip(id), "SC-228: choose None");
+            root.frame();
+            panel.grooveChooser().setSelectedItemIndex(1, juce::sendNotificationSync);
+            root.frame();
+            check(pool().forClip(id) != nullptr, "SC-228: choose the stored groove from Clip View");
+            check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                  root.command(AppCommands::Undo) && pool().patterns.empty(),
+                  "SC-228: first drop was one Undo step including the pool entry");
+            root.frame();
+        };
+        groovePicker();
         const auto warpModeControls = [&] {
             using F = ClipViewPanel::Field;
             const auto preserve = panel.beatsBox(false), loop = panel.beatsBox(true), env = panel.fieldBox(F::WarpValue);
@@ -48515,6 +48624,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Browser clip)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--clip-grooves-only") {
+        clipWarpSwitch(commands, temp.path());
+        std::printf("%d checks, %d failures (clip envelopes and grooves)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--browser-tags-only") {
         browserTagLabels(temp.path());
         std::printf("%d checks, %d failures (Browser tags)\n", checks, failures);
@@ -50030,7 +50144,9 @@ int main(int argc, char **argv) {
                       C::TogglePerformanceImpact == C::InsertTakeLane + 1 &&
                       C::FreezeTrack == C::TogglePerformanceImpact + 1 && C::BounceToNewTrack == C::FreezeTrack + 1 &&
                       C::CompareSwitch == C::BounceToNewTrack + 1 && C::CompareCopy == C::CompareSwitch + 1 &&
-                      C::TapTempo == C::CompareCopy + 1 && C::LastId == C::TapTempo,
+                      C::TapTempo == C::CompareCopy + 1 &&
+                      C::ToggleGroovePool == C::TapTempo + 1 && C::ExtractGroove == C::ToggleGroovePool + 1 &&
+                      C::LastId == C::ExtractGroove,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -50041,7 +50157,7 @@ int main(int argc, char **argv) {
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
                   "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, Clip Volume Curve visibility, "
                   "Previous and Next Locator, Chase MIDI Notes, Clip Panels, Play Selection, the take lane commands, Performance Impact, "
-                  "Freeze, Bounce, Compare and Tap Tempo");
+                  "Freeze, Bounce, Compare, Tap Tempo and grooves");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -50051,6 +50167,9 @@ int main(int argc, char **argv) {
                 };
                 const auto on = [&](int id, int code, int mods) { return named(id).defaultKeypresses.contains(juce::KeyPress(code, juce::ModifierKeys(mods), 0)); };
                 const int ctrl = juce::ModifierKeys::commandModifier, shifted = juce::ModifierKeys::shiftModifier, alted = juce::ModifierKeys::altModifier;
+                check(named(C::ToggleGroovePool).shortName == "Groove Pool" && on(C::ToggleGroovePool, '6', ctrl | alted) &&
+                          named(C::ExtractGroove).shortName == "Extract Groove",
+                      "SC-240: Groove Pool uses Ctrl/Cmd+Alt+6 and the clip menu names Extract Groove");
                 check(named(C::FreezeTrack).shortName == "Freeze Track" && on(C::FreezeTrack, 'f', ctrl | alted | shifted) &&
                           named(C::BounceToNewTrack).shortName == "Bounce to New Track" && on(C::BounceToNewTrack, 'b', ctrl),
                       "SC-579: Freeze and Bounce have their Live Edit menu shortcuts");

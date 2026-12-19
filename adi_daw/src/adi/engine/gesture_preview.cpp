@@ -33,7 +33,7 @@ using TempoFor=std::function<std::vector<rows::TempoEvent>(const rows::Model&)>;
 const std::set<std::string> materialTables{
     "project","tracks","track_inputs","track_outputs","track_recording_options","track_record_quantize_triplets","track_controller_layouts","mixer_strip","mixer_pan_settings","group_summing",
     "tempo_map","time_signature_map","tuning_systems","tuning_degrees","key_map","key_map_tunings","key_map_degrees",
-    "lanes","clips","clip_properties","midi_clip_programs","clip_playback_details","clip_ram","clip_warp_fade_domains","clip_warp_settings","clip_fade_shapes","clip_volume_envelopes","audio_clips","warp_markers",
+    "lanes","clips","clip_properties","midi_clip_programs","clip_playback_details","clip_ram","clip_warp_fade_domains","clip_warp_settings","clip_fade_shapes","clip_volume_envelopes","clip_modulation","clip_grooves","groove_pool","groove_global","audio_clips","warp_markers",
     "event_streams","note_expression","automation_lanes","automation_data","automation_segment_ranges",
     "media_files","routing","plugin_refs","device_chains","rack_chain_mix","devices","plugin_params","plugin_state",
     "device_panels","device_panel_params","device_expression_routes","markers","marker_details","remarks",
@@ -613,6 +613,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         auto* owner=engine();if(!owner)throw std::runtime_error("preview Session ended");
         auto out=std::make_shared<Generation>();out->image=image;
         auto playback=image->model;
+        projectMidiGrooves(*image->clips, playback);
         playback.tempo=owner->playbackTempo(image->model);
         const auto& previousGraph = owner->devices_.rebuildSpec();
         const auto* previousTiming = dynamic_cast<const Session::TimingView*>(previousGraph.transportState.get());
@@ -837,6 +838,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             std::shared_ptr<Generation> baseGeneration;
             std::unique_ptr<PublishedControls> baseControls;
             rows::Model nextModel=next->model,nextPlayback=next->model;
+            projectMidiGrooves(*next->clips, nextPlayback);
             DeviceLayout nextLayout(nextModel);
             auto rackBasis = owner->racks_.empty() ? std::vector<std::uint8_t>{} : rackControlBasis(next->tables);
             CueSettings nextCue=next->cue;
@@ -1019,6 +1021,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             auto nextOverrides=manualOverrides(owner->model_,actual->model,owner->overridden_,owner->writingAutomation_,owner->spec_.sampleRate);
             actual->snapshot=annotateSnapshot(*actual->snapshot,nextOverrides);actual->overrides=nextOverrides;
             rows::Model nextModel=actual->model,nextPlayback=actual->model;
+            projectMidiGrooves(*actual->clips, nextPlayback);
             DeviceLayout nextLayout(nextModel);
             auto rackBasis = owner->racks_.empty() ? std::vector<std::uint8_t>{} : rackControlBasis(actual->tables);
             nextPlayback.tempo=owner->playbackTempo(nextPlayback);

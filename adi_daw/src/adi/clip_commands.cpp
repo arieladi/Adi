@@ -692,6 +692,30 @@ PreparedEdit prepareSetSource(Store& store,std::int64_t clipId,std::int64_t medi
     return result;
 }
 namespace {
+// Groove ids belong to one project. A clipboard can outlive its assignment
+// or land in a file without the staged tables. Filter before allocating ids.
+Payload cloneForPaste(SQLite::Database& db, const Payload& source, std::int64_t id, CopyIds& ids,
+                      bool foreign, std::string& notice, ClonePurpose purpose = ClonePurpose::Independent) {
+    const auto& children = source.at("children");
+    const auto links = children.find("clip_grooves");
+    const auto lanes = children.find("clip_modulation");
+    bool omitGroove = links != children.end() && !links->empty();
+    if (omitGroove && !foreign && tablePresent(db,"clip_grooves") && tablePresent(db,"groove_pool")) {
+        SQLite::Statement pool(db, "SELECT 1 FROM groove_pool WHERE id=?");
+        pool.bind(1, detail::signedInteger(links->front().at("groove_id")));
+        omitGroove = !pool.executeStep();
+    }
+    const bool omitModulation = lanes != children.end() && !lanes->empty() && !tablePresent(db,"clip_modulation");
+    if (!omitGroove && !omitModulation) return cloneImage(source, id, ids, purpose);
+    auto filtered = source;
+    if (omitGroove) filtered["children"].erase("clip_grooves");
+    if (omitModulation) filtered["children"].erase("clip_modulation");
+    if (notice.empty())
+        notice = omitGroove ? (omitModulation ? "Pasted without the source groove and clip modulation."
+                                              : "Pasted without the source groove.")
+                            : "Pasted without clip modulation.";
+    return cloneImage(filtered, id, ids, purpose);
+}
 Payload tuningKey(Store&,std::int64_t);
 Payload clipTuning(Store& store,const Payload& image,const edit::TimeMap& time) {
     const auto& properties=image.at("children").at("clip_properties");
@@ -767,14 +791,16 @@ PreparedEdit preparePaste(Store& store,const ClipCopy& copy,std::int64_t newId,s
         Read read(store.db());
         const bool foreign=filename(store)!=copy.sourceFile;
         if(!foreign)verifyMediaKeys(store,copy.image);
-        CopyIds ids(store.db());auto image=cloneImage(copy.image,newId,ids);edit::TimeMap time(store.db());
+        CopyIds ids(store.db());
+        std::string notice;
+        auto image=cloneForPaste(store.db(),copy.image,newId,ids,foreign,notice);
+        edit::TimeMap time(store.db());
         // The staged 1.30 beat origin travels only into a project that has its table.
         if(!tablePresent(store.db(),"clip_beat_origins"))image["children"].erase("clip_beat_origins");
         relocate(image["row"],track,point,time);
         image["row"]["lane_id"]=nullptr;
         auto envelopes=copy.envelopes;
         MaterialEdit imported;
-        std::string notice;
         if(foreign) {
             image["row"]["alias_of"]=nullptr;
             if(image.at("row").at("kind")=="audio") {
@@ -783,9 +809,11 @@ PreparedEdit preparePaste(Store& store,const ClipCopy& copy,std::int64_t newId,s
             }
             const bool omitted=image.contains("clipTargets") && edit::remapClipTargets(store,image,envelopes,ids);
             const bool tuning=!image.at("tuning").is_null() && image.at("tuning")!=clipTuning(store,image,time);
-            if(omitted || tuning)
-                notice=omitted ? (tuning ? "Pasted without unavailable device envelopes and tuning." :
+            if(omitted || tuning) {
+                if (!notice.empty()) notice += " ";
+                notice+=omitted ? (tuning ? "Pasted without unavailable device envelopes and tuning." :
                                           "Pasted without unavailable device envelopes.") : "Pasted without the source tuning.";
+            }
         }
         const auto sourceTrack=foreign?track:detail::signedInteger(copy.image.at("row").at("track_id"));
         const auto& core=image.at("row");const int base=static_cast<int>(detail::signedInteger(core.at("time_base")));
@@ -1779,7 +1807,7 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
         for(const auto& image:copy.images)ids.reserve("clips",detail::signedInteger(image.at("id")));
         for(const auto& original:copy.images) {
             verifyMediaKeys(store,original);
-            auto image=cloneImage(original,ids.next("clips"),ids);
+            auto image=cloneForPaste(store.db(),original,ids.next("clips"),ids,false,result.notice);
             const auto index=original.at("trackIndex").get<std::size_t>();
             if(index>=tracks.size())throw std::runtime_error("clipboard track offset is invalid");
             auto& core=image["row"];const int base=static_cast<int>(detail::signedInteger(core.at("time_base")));
@@ -1839,11 +1867,12 @@ PreparedEdit prepareRangePlacement(Store& store,const RangeCopy& copy,const std:
             }
         }
         for(const auto& image:copy.images)ids.reserve("clips",detail::signedInteger(image.at("id")));
+        std::string notice;
         for(std::size_t imageIndex=0;imageIndex<copy.images.size();++imageIndex) {
             const auto& original=copy.images[imageIndex];
             verifyMediaKeys(store,original);
-            auto image=cloneImage(original,ids.next("clips"),ids,
-                                  move ? ClonePurpose::SplitPiece : ClonePurpose::Independent);
+            auto image=cloneForPaste(store.db(),original,ids.next("clips"),ids,false,notice,
+                                     move ? ClonePurpose::SplitPiece : ClonePurpose::Independent);
             const auto index=original.at("trackIndex").get<std::size_t>();
             if(index>=tracks.size())throw std::runtime_error("clipboard track offset is invalid");
             auto& row=image["row"];const auto native=static_cast<int>(detail::signedInteger(row.at("time_base")));
@@ -1868,6 +1897,7 @@ PreparedEdit prepareRangePlacement(Store& store,const RangeCopy& copy,const std:
         const auto scope=edit_plan::materialScope(literals,edit_plan::PlacementClock::Nanoseconds,{scopeBegin,scopeEnd});
         const char* label=placementLabel?placementLabel:(move?"Move Material":"Paste Material");
         result=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),options,ids,label,compClock);
+        result.notice=std::move(notice);
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -2111,7 +2141,7 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
         for(const auto& original:copy.material.images) {
             verifyMediaKeys(store,original);
             const auto track=original.at("trackIndex").get<std::size_t>();if(track>=copy.material.selection.tracks.size())throw std::runtime_error("clipboard track index differs");
-            auto image=cloneImage(original,ids.next("clips"),ids);auto& core=image["row"];
+            auto image=cloneForPaste(db,original,ids.next("clips"),ids,false,result.notice);auto& core=image["row"];
             const auto base=detail::signedInteger(core.at("time_base"));if(base!=0 && base!=1)throw std::runtime_error("copied clip has an unknown clock");
             const char* position=base==0?"pos_ticks":"pos_ns";
             core[position]=edit::addTime(base==0?atTicks:atNs,detail::signedInteger(core.at(position)));

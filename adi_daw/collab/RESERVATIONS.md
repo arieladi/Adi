@@ -121,6 +121,8 @@ Claimed by open pull requests, or reserved for a named PLAN row before its pull 
 
 | Op | Pull request(s) | Seat |
 |---|---|---|
+| `audioClip.setEnvelope` | SC-217, staged with 1.35 | Codex Pro recorder |
+| `groove.set`, `clip.setGroove`, `groove.setAmount` | SC-228 and SC-240, staged with 1.36 | Codex Pro recorder |
 | `audioClip.setRam` | SC-219, staged with 1.34 | Codex Pro recorder |
 | `audioClip.setWarpSettings` | SC-211, staged with 1.30 | Codex Pro recorder |
 | `routing.setKeyTap` | #651 (landed), #674 (landed, carried the same) | mixview |
