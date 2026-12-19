@@ -34490,6 +34490,7 @@ void mixerMonitorControls(AppCommands &commands, const std::filesystem::path &di
     root.setSize(1440, 1300);
     root.afterEdit = [&] { document->synchronise(); };
     root.readRecordStates = [&] { return document->recordStates(); };
+    root.state().mixerTrackOptions = true;
     root.state().mixerInOut = true;
     root.state().inOut = false;
     if (!root.mixer.isVisible())
@@ -34527,6 +34528,10 @@ void mixerMonitorControls(AppCommands &commands, const std::filesystem::path &di
         }
         return image.getPixelAt(image.getWidth() / 2, image.getHeight() / 2);
     };
+    const auto beforeMonitor = drawActivator(strip->keepLatency);
+    check(root.recordState(audio).monitor == Monitor::Off && strip->keepLatency.isVisible() &&
+              !strip->keepLatency.isEnabled() && strip->keepLatency.getToggleState(),
+          "SC-610: disabled but still on with Monitor Off");
     auto &selection = root.arrangement.geometry.selection;
     selection.track = midi;
     selection.toTrack = audio;
@@ -34541,6 +34546,9 @@ void mixerMonitorControls(AppCommands &commands, const std::filesystem::path &di
     check(root.recordState(audio).monitor == Monitor::In && root.recordState(midi).monitor == Monitor::In &&
               root.recordState(other).monitor == Monitor::Off,
           "Monitor In acts on the selected audio and MIDI tracks");
+    const auto afterMonitor = drawActivator(strip->keepLatency);
+    check(strip->keepLatency.isEnabled() && strip->keepLatency.getToggleState() && beforeMonitor != afterMonitor,
+          "SC-610: Keep Latency lights on Monitor In without a toggle");
     check(drawActivator(strip->active) == look::value && drawActivator(row->active) == look::value && !row->showsInOut() &&
               strip->active.getToggleState() && row->active.getToggleState(),
           "Monitor In paints both Track Activators blue, including where In/Out is hidden");

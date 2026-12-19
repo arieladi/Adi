@@ -611,6 +611,7 @@ void MixerStrip::frame(bool changed) noexcept {
         arm.setToggleState(record.armed, juce::dontSendNotification);
         monitor_.repaint();
     }
+    keepLatency.setEnabled(record_.monitor != Monitor::Off); // SC-610: keep the stored toggle while greyed.
     // The selected tracks' controls are lighter, as Live's, a selection across tracks lighting each.
     const bool selected = track_ != 0 && panel_.root.arrangement.geometry.inSelection(panel_.root.reader(), track_);
     if (selected != selected_) {
