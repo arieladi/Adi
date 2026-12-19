@@ -13,12 +13,15 @@
 #include "temp_directory.hpp"
 
 #include "adi/blob.hpp"
+#include "adi/clip_commands.hpp"
+#include "adi/edit_plan.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
+#include <array>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -112,9 +115,23 @@ void testSongScale() {
     const auto name = [&](int id) { return scalarText(store, "SELECT scale_id FROM clip_properties WHERE clip_id=?", id); };
     check(clip(1) && name(1) == "major" && scalarInt(store, "SELECT scale_root FROM clip_properties WHERE clip_id=?", 1) == 0,
           "SC-362: a new Set starts with C Major active for new MIDI clips");
+    const std::array<std::int64_t, 2> selected{1, 2};
+    const auto consolidate = [&] {
+        return clip_edit::prepareMidiConsolidation(store, {{1}, {0, 5765760}, {0, 17297280}}, selected,
+                                                   edit_plan::Options{48000, {}});
+    };
+    check(clip(2), "SC-362: create two ordinary MIDI clips with Scale Mode on");
+    const auto combined = consolidate();
+    check(combined.edit.ok && clip_edit::commitPrepared(store, combined.edit).ok &&
+              scalarText(store, "SELECT scale_id FROM clip_properties WHERE clip_id=?", combined.clip) == "major" &&
+              scalarInt(store, "SELECT scale_root FROM clip_properties WHERE clip_id=?", combined.clip) == 0 &&
+              History(store).undo().ok && name(1) == "major" && name(2) == "major",
+          "SC-362: Consolidate keeps C Major and Undo restores both clips. " + combined.edit.error);
+    check(History(store).undo().ok, "SC-362: remove the second C Major clip");
     check(set(true, 3, "dorian") && clip(2) && name(2) == "dorian" && name(1) == "major" &&
               scalarInt(store, "SELECT scale_root FROM clip_properties WHERE clip_id=?", 2) == 3,
           "SC-362: a new MIDI clip takes the Set's D sharp Dorian, leaving unselected clips alone");
+    check(!consolidate().edit.ok, "SC-362: Consolidate refuses different active scales");
     check(!set(true, 12, "major") && !set(true, 0, "unknown"), "SC-362: reject a bad root or unknown scale");
     check(set(false, 3, "dorian") && clip(3) && countRows(store,
               "SELECT count(*) FROM clip_properties WHERE clip_id=3 AND scale_id IS NOT NULL") == 0 &&
