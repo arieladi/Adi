@@ -773,6 +773,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                        path});
                 }
         if (file.empty() || smokeOutput_ != juce::File{} || (folders.empty() && !libraryOwner_)) {
+            pendingPlaces_.clear();
             libraryReady_ = true;
             if (root_) {
                 root_->browser.setLibrarySnapshot(library_, true);
@@ -785,8 +786,9 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!libraryOwner_)
             startLibraryWorker(file);
         libraryReady_ = false;
+        pendingPlaces_ = folders;
         if (root_) {
-            root_->browser.setLibrarySnapshot(library_, false);
+            root_->browser.setLibrarySnapshot(library_, false, pendingPlaces_);
             if (rescan) root_->say(kLibraryRescanStatus);
         }
         {
@@ -858,6 +860,7 @@ class AdiApplication final : public juce::JUCEApplication,
                         if (stop.stop_requested() || juce::JUCEApplicationBase::getInstance() != this)
                             return;
                         if (found) library_ = found;
+                        pendingPlaces_.clear();
                         libraryReady_ = true;
                         if (root_) {
                             root_->browser.setLibrarySnapshot(library_, true);
@@ -2743,7 +2746,7 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->browser.setCurrentProjectSnapshot(projectLibrary_.update(document_->store()));
         root->browser.restoreLabel(*settings_);
-        root->browser.setLibrarySnapshot(library_, libraryReady_);
+        root->browser.setLibrarySnapshot(library_, libraryReady_, pendingPlaces_);
         root->browser.requestLibraryRescan = [this] { startLibrary(true); };
         root->browser.requestAddFolder = [this] { chooseBrowserFolder(); };
         root->browser.addFolders = [this](std::span<const std::filesystem::path> folders) {
@@ -2920,7 +2923,8 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->devices.duplicate = [this](std::int64_t id, std::int64_t track, std::optional<std::int64_t> before) {
             adi::DeviceCopy copy;
-            const bool ok = document_->copyDevice(id, copy) && document_->pasteDevice(copy, track, before);
+            const bool ok = document_->copyDevice(id, copy) &&
+                document_->pasteDevices(std::span(&copy, 1), track, before, ProjectDocument::DevicePaste::Duplicate);
             if (root_)
                 root_->say(ok ? std::string{} : document_->error());
             return ok;
@@ -2928,7 +2932,8 @@ class AdiApplication final : public juce::JUCEApplication,
         root->devices.duplicateSelection = [this](std::span<const DevicePanelData> selection, std::int64_t track,
                                                   std::optional<std::int64_t> before) {
             std::vector<adi::DeviceCopy> copy;
-            const bool ok = document_->copyDevices(selection, copy) && document_->pasteDevices(copy, track, before);
+            const bool ok = document_->copyDevices(selection, copy) &&
+                document_->pasteDevices(copy, track, before, ProjectDocument::DevicePaste::Duplicate);
             if (root_) root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
@@ -3005,6 +3010,11 @@ class AdiApplication final : public juce::JUCEApplication,
             });
         };
         root->retainedDeviceId = [this] { return document_->retainedDeviceId(); };
+        root->devices.compareDevice = [this](const DevicePanelData &target, DeviceCompare action) {
+            const bool ok = document_->compareDevice(target, action);
+            if (root_) root_->say(ok ? std::string{} : document_->error());
+            return ok;
+        };
         root->devices.savePreset = [this](const DevicePanelData &target) { promptDevicePreset(target); };
         root->devices.saveDefaultPreset = [this](const DevicePanelData &target) { saveDefaultPreset(target); };
         root->devices.hotSwap = [this](const DevicePanelData &target, std::optional<std::int32_t> slot) {
@@ -5787,6 +5797,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::shared_ptr<const BrowserLibrarySnapshot> library_;
     ProjectLibrary projectLibrary_;
     bool libraryReady_ = false;
+    std::vector<LibraryFolder> pendingPlaces_;
     // Collect and Export's worker. Completion becomes visible at thread exit.
     std::thread export_;
     std::future<StoreFileResult> exportResult_;

@@ -36,6 +36,7 @@ bool LiveMidiInput::push(std::int64_t sample, const Event& event, std::int64_t i
                          std::uint64_t port) noexcept {
     if (sample < 0 || inputSample < 0 || inputSample > sample || !isNoteStream(event.type) || event.channel > 15 || !std::isfinite(event.value))
         return false;
+    if (event.type == EventType::ProgramChange) return false; // playback only
     if (event.type == EventType::Controller &&
         (!controllers::validController(event.paramId) ||
          (event.paramId == controllers::kPitchBend && (event.value < 0 || event.value > 1)))) return false;

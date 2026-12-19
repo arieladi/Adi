@@ -30,7 +30,7 @@ def send(sock, command, payload=b"", *, version=1):
 def process(block, sequence):
     magic, version, flags, block_id, channels, frames, events, total = BLOCK.unpack_from(block)
     assert (magic, version, flags, block_id, channels, frames, events, total) == (
-        b"ADCB", 1, 1, sequence, 2, 64, 7, len(block)
+        b"ADCB", 1, 1, sequence, 2, 64, 8, len(block)
     )
     assert struct.unpack_from("<qd", block, BLOCK.size + 8) == (0, 1.125)
     assert struct.unpack_from("<d", block, BLOCK.size + 32)[0] == 120.03125
@@ -40,6 +40,7 @@ def process(block, sequence):
     assert audio[0] == 0 and audio[64] == .5
     decoded = list(EVENT.iter_unpack(block[event_start:]))
     expected = [
+        (11, 0, 4, 0, -1, 0, -1, -1, 0, 0, 0.),
         (1, 0, 4, 0, 11, 0, 0, 69, 0, 0, .7),
         (1, 0, 4, 0, 12, 0, 0, 69, 0, 0, .7),
         (5, 0, 4, 0, 12, 0, 0, -1, 2, 0, .1778234567889),
@@ -49,7 +50,8 @@ def process(block, sequence):
         (14, 0, 6, 0, 12, -1, -1, -1, 1500, 0, -.43217889),
     ]
     assert [event[:11] for event in decoded] == expected, decoded
-    assert all(not any(event[11:]) for event in decoded)
+    assert decoded[0][11:] == (0x2ac5, 0, 0, 0)
+    assert all(not any(event[11:]) for event in decoded[1:])
     return struct.pack("<128f", *(sample * .25 for sample in audio))
 
 

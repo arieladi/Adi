@@ -58,6 +58,7 @@ inline constexpr int kSessionSchemaUserVersion = 1025; // TM-SV-02, staged: the 
 inline constexpr int kMidiMpeSchemaUserVersion = 1028; // SC-406, staged on the existing MIDI output row
 inline constexpr int kTrackRoutingSchemaUserVersion = 1031; // SC-277, staged
 inline constexpr int kRecordQuantizeSchemaUserVersion = 1032; // SC-562, staged
+inline constexpr int kClipProgramSchemaUserVersion = 1033; // SC-56, staged
 inline constexpr int kClipModulationSchemaUserVersion = 1035; // SC-217, staged
 inline constexpr int kGrooveSchemaUserVersion = 1036; // MI-05, staged
 // Playback understands these staged tables when a test installs their DDL.

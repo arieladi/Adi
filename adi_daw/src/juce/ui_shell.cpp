@@ -62,6 +62,24 @@ bool hasSeparateCueOutput(const engine::OutputChannelMap &outputs, const Store &
     }
     return false;
 }
+// SC-168: keep playback, navigation, selection and copying available in a newer major.
+constexpr auto kNewerProjectReason = "This project was made by a newer ADI and opened read-only.";
+bool newerProjectEdit(AdiRootComponent &root, int id) {
+    if (root.editStore().schemaMajor() <= kSchemaMajor)
+        return false;
+    using C = AppCommands;
+    const std::string_view category = C::category(id);
+    if (category == "Edit")
+        return id != C::Copy && id != C::CopyTime && id != C::SelectAll && id != C::SelectLoop &&
+               id != C::InvertSelection;
+    if (category == "Transport")
+        return id != C::PlayStop && id != C::Stop && id != C::ContinuePlay && id != C::GoStart &&
+               id != C::PlaySelection;
+    return category == "Create" || (category == "Mixer" && id != C::FocusMixer) ||
+           id == C::TakeSnapshot || id == C::CollectAllAndSave || id == C::ReverseAudio ||
+           id == C::CueSwitches || id == C::SoloSwitches || id == C::SoloInPlace ||
+           id == C::HotSwap || id == C::DrawMode;
+}
 bool deviceOrTrackEditCommand(int id) noexcept {
     return id == AppCommands::Cut || id == AppCommands::Copy || id == AppCommands::Paste ||
            id == AppCommands::Duplicate || id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack;
@@ -489,6 +507,8 @@ const StableEntry *stableEntry(int id) noexcept {
         {"view.performance-impact", "View"}, // TogglePerformanceImpact
         {"edit.freeze-track", "Edit"},
         {"edit.bounce-to-new-track", "Edit"},
+        {"edit.compare-switch", "Edit"},
+        {"edit.compare-copy", "Edit"},
         {"view.groove-pool", "View"},
         {"edit.extract-groove", "Edit"},
     });
@@ -793,6 +813,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Browser Back", "Browser Forward",
                                   "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
                                   "Performance Impact", "Freeze Track", "Bounce to New Track",
+                                  "Compare: Switch Device State", "Compare: Copy Device State",
                                   "Groove Pool", "Extract Groove"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
@@ -819,10 +840,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     // Live's Activate/Deactivate Track 1…8 (§42.19). The commands stay, for a user's own keys, but
     // with no default (WIN-01): the function keys do functions (ADR-0209 d9). F4 is the Mix View's;
     // F3 and F7 stay free, held for the Session View and offline processing.
-    if (id >= ActivateTrack1 && id <= ActivateTrack8) {
+    if (id >= ActivateTrack1 && id <= ActivateTrack8)
         info.setActive(active_ != nullptr);
-        return;
-    }
     // Live 12 manual §41.1, §41.5, §41.9 and §41.20. Esc stops nothing: in Live
     // it closes a window or a dialog, and the window lane builds Live's keys.
     switch (id) {
@@ -1298,6 +1317,16 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.addDefaultKeypress(juce::KeyPress::rightKey, 0);
         info.setActive(active_ && active_->browser.selectedSample() && active_->playSamplePreview);
         break;
+    case CompareSwitch:
+    case CompareCopy: {
+        const auto *target = active_ ? active_->devices.comparisonTarget() : nullptr;
+        const auto action = id == CompareSwitch ? DeviceCompare::Switch : DeviceCompare::Copy;
+        const auto *label = DeviceChainStrip::compareLabel(target && target->bankB, action);
+        info.setInfo(label, names[id - PlayStop], category(id), 0);
+        if (id == CompareSwitch) info.addDefaultKeypress('p', 0);
+        info.setActive(target != nullptr);
+        break;
+    }
     case HotSwap:
         info.addDefaultKeypress('q', 0);
         info.setActive(active_ && active_->devices.hasHotSwapContext());
@@ -1502,6 +1531,10 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     if (active_ && (active_->mixViewPanel.stack.hasToolbarFocus() || active_->mixViewPanel.hasAnalyzerControlFocus() ||
                     active_->mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         info.setActive(false);
+    if (active_ && newerProjectEdit(*active_, id)) {
+        info.setActive(false);
+        info.description = kNewerProjectReason;
+    }
     if (active_ && !active_->isEnabled())
         info.setActive(false);
 }
@@ -1534,6 +1567,9 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         if (!root.noteEditorHasContext() && !root.canQuantizeArrangement())
             return root.command(id);
     }
+    if ((id == CompareSwitch || id == CompareCopy) &&
+        (!root.devices.comparisonTarget() || (root.transport.keyboard.getToggleState() && key == juce::KeyPress('p'))))
+        return false;
     if (id == HotSwap && (!root.devices.hasHotSwapContext() ||
                          (root.transport.keyboard.getToggleState() && key == juce::KeyPress('q'))))
         return false;
@@ -1790,7 +1826,16 @@ void StatusBar::mouseUp(const juce::MouseEvent &e) {
 }
 void StatusBar::mouseDown(const juce::MouseEvent &e) {
     if (e.eventComponent == this) {
-        devicePressed_ = deviceSelector().contains(e.getPosition()) && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+        const bool overSelector = deviceSelector().contains(e.getPosition());
+        devicePressed_ = overSelector && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+        if (overSelector && e.mods.isPopupMenu()) {
+            auto menu = root_.devices.deviceMenu();
+            if (menu.getNumItems() == 0) return;
+            if (onDeviceMenu)
+                onDeviceMenu(std::move(menu));
+            else
+                menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetScreenArea(localAreaToGlobal(deviceSelector())));
+        }
         return;
     }
     if (e.eventComponent != &clipToggle)
@@ -3196,6 +3241,8 @@ bool AdiRootComponent::persist() {
     persistDeferred_ = false;
     persistFirst_.reset();
     persistDue_.reset();
+    if (editStore().schemaMajor() > kSchemaMajor)
+        return true; // Keep view changes for this window without writing the newer project.
     if (persistence_.save(window_, state_, error_))
         return true;
     if (onStatusMessage && !error_.empty())
@@ -7807,6 +7854,8 @@ void AdiRootComponent::showUndoHistory() {
 bool AdiRootComponent::command(int id) {
     if (!isEnabled())
         return false;
+    if (newerProjectEdit(*this, id))
+        return fail(kNewerProjectReason);
     if ((mixViewPanel.stack.hasToolbarFocus() || mixViewPanel.hasAnalyzerControlFocus() ||
          mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         return false;
@@ -8262,6 +8311,9 @@ bool AdiRootComponent::command(int id) {
     }
     case AppCommands::PreviewSelected:
         return browser.previewSelected();
+    case AppCommands::CompareSwitch:
+    case AppCommands::CompareCopy:
+        return devices.compareFocused(id == AppCommands::CompareSwitch ? DeviceCompare::Switch : DeviceCompare::Copy);
     case AppCommands::HotSwap:
         return devices.hotSwapFocused();
     case AppCommands::BrowserBack:
@@ -8616,7 +8668,7 @@ const std::vector<MenuEntries> &menuBar() {
                   C::PasteTime, C::DuplicateTime, C::DeleteTime, C::InsertSilence, 0, C::RenameTrack, C::EditInfoText, C::SelectAll,
                   C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, C::ConsolidateMidi, 0, C::FreezeTrack, C::BounceToNewTrack, 0,
                   C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0,
-                  C::GroupTracks, C::UngroupTracks}},
+                  C::GroupTracks, C::UngroupTracks, 0, C::CompareSwitch, C::CompareCopy}},
         // Add Locator and Delete Locator (manual 6.4) after Insert Time Signature Change, then
         // Create Fade In/Out and Delete Fades/Crossfades (6.8); their place in Live 12's Create
         // menu is to be read on Live.

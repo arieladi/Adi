@@ -591,10 +591,12 @@ const std::vector<MigrationStep>& migrationSteps() {
                 {"track_inputs", "track_inputs_source", "track_outputs"}});
         if constexpr (kUserVersion >= kRecordQuantizeSchemaUserVersion)
             released.push_back({kRecordQuantizeSchemaUserVersion % 1000, {"track_record_quantize_triplets"}});
-        if constexpr (kUserVersion >= kGrooveSchemaUserVersion)
-            released.push_back({kGrooveSchemaUserVersion % 1000, {"groove_pool","clip_grooves","groove_global"}});
+        if constexpr (kUserVersion >= kClipProgramSchemaUserVersion)
+            released.push_back({kClipProgramSchemaUserVersion % 1000, {"midi_clip_programs"}});
         if constexpr (kUserVersion >= kClipModulationSchemaUserVersion)
             released.push_back({kClipModulationSchemaUserVersion % 1000, {"clip_modulation"}});
+        if constexpr (kUserVersion >= kGrooveSchemaUserVersion)
+            released.push_back({kGrooveSchemaUserVersion % 1000, {"groove_pool","clip_grooves","groove_global"}});
         return released;
     }();
     return steps;
