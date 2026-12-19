@@ -151,6 +151,7 @@ AudioRecordingPreview::Range AudioRecordingPreview::latestPass(std::uint64_t acc
 
 struct AudioRecordingResult::Files {
     fs::path directory;
+    fs::path repaired; // private child, removed with its original capture on commit or discard
     std::shared_ptr<media::ProjectFileLease> recordingOwner;
     bool hasOriginalPlan=false;
     bool ephemeralStage=false;
@@ -175,11 +176,16 @@ bool AudioRecordingResult::hasAttachableAudio()const noexcept {
     case RecordingFailure::Discontinuity:
     case RecordingFailure::UnmeasuredInputGap:
     case RecordingFailure::PassLimit:
+    case RecordingFailure::Io:
     case RecordingFailure::DiskFull:return finalizedPrefix_;
     default:return false;
     }
 }
-const fs::path& AudioRecordingResult::directory()const noexcept {static const fs::path empty;return files_?files_->directory:empty;}
+const fs::path& AudioRecordingResult::directory()const noexcept {
+    static const fs::path empty;
+    if(!files_)return empty;
+    return files_->repaired.empty()?files_->directory:files_->repaired;
+}
 std::error_code AudioRecordingResult::discard() {
     if(audio::onAudioThread)return std::make_error_code(std::errc::operation_not_permitted);
     if(!files_)return {};
@@ -261,6 +267,11 @@ struct Job {
     std::atomic<bool> stopWriter{false},done{false},transportEnded{false};
     std::thread worker;
     std::exception_ptr writerError;
+    bool writeFailed=false;
+    std::vector<media::FileIdentity> takeIdentities;
+    std::uint64_t verifiedFrames=0;
+    fs::path repaired;
+    std::stop_source cancelRepair;
     // Accumulation stays on the writer. Only the immutable pointer crosses to the owner.
     AudioRecordingPreview accumulatingPreview;
     bool previewDisabled=false;
@@ -387,16 +398,61 @@ struct Job {
         if(!writerError)writerError=std::current_exception();
         fail(RecordingFailure::Io);
     }
-    void closeWriters()noexcept {
+    bool closeWriters()noexcept {
+        bool closed=true;
         for(auto& writer:writers) {
             try {
                 writer->close();
             } catch(...) {
+                closed=false;
                 noteWriterError();
             }
         }
         // A sink whose close throws may still own a file handle.
         writers.clear();
+        return closed;
+    }
+    // SC-254: only count blocks acknowledged by every writer. A later sink
+    // may have failed after an earlier one wrote part or all of the next block.
+    // Reopen after releasing every handle, on the writer thread.
+    void keepWrittenPrefix(std::uint64_t completed,bool closed) {
+        const auto& identities=recovery?recovery->plan.identities:takeIdentities;
+        if(completed==0 || identities.size()!=tracks.size())return;
+        const auto format=[&](const RecordedTrack& track) {
+            return recording_recovery::WaveFormat{spec.sampleRate,track.channels,spec.format};
+        };
+        auto frames=completed;
+        bool direct=closed;
+        for(std::size_t i=0;i<tracks.size();++i) {
+            const auto& track=tracks[i];
+            const auto wave=recording_recovery::inspectWave(track.file,identities[i],format(track));
+            frames=std::min(frames,wave.frames);
+            if(frames==0 || cancelRepair.stop_requested())return;
+            if(direct) {
+                try {
+                    const audio::WavReader reader(track.file);
+                    direct=wave.frames==completed && reader.frames()==completed &&
+                           reader.channels()==track.channels && reader.sampleRate()==spec.sampleRate &&
+                           reader.format()==spec.format;
+                } catch(const std::exception&) {
+                    direct=false; // a stale header can still have a complete payload
+                }
+            }
+        }
+        // Reuse equal, cleanly closed files without requiring more free space.
+        // Otherwise make a strictly verified set and leave the originals intact.
+        if(!direct) {
+            const auto stage=directory/"prefix";
+            if(!fs::create_directory(stage))return;
+            for(std::size_t i=0;i<tracks.size();++i) {
+                const auto& track=tracks[i];
+                recording_recovery::copyRepaired(track.file,identities[i],format(track),
+                                                stage/track.file.filename(),frames,cancelRepair.get_token());
+            }
+            repaired=stage;
+        }
+        verifiedFrames=frames;
+        finalized=true;
     }
     [[nodiscard]] std::shared_ptr<const AudioRecordingPreview> latestPreview() const noexcept {
         const std::lock_guard lock(previewMutex);
@@ -501,7 +557,12 @@ struct Job {
             const auto& mapping=mappings[target];auto& values=output[target];
             for(std::uint32_t frame=0;frame<frames;++frame)for(std::size_t channel=0;channel<mapping.size();++channel)
                 values[static_cast<std::size_t>(frame)*mapping.size()+channel]=readBuffer[static_cast<std::size_t>(frame)*inputChannels.size()+mapping[channel]];
-            writers[target]->write(std::span<const float>(values.data(),static_cast<std::size_t>(frames)*mapping.size()),frames);
+            try {
+                writers[target]->write(std::span<const float>(values.data(),static_cast<std::size_t>(frames)*mapping.size()),frames);
+            } catch(...) {
+                writeFailed=true;
+                throw;
+            }
         }
         appendPreview(frames);
     }
@@ -532,8 +593,8 @@ struct Job {
     }
     void run()noexcept {
         bool drained=false;
+        std::uint64_t saved=0;
         try {
-            std::uint64_t saved=0;
             while(true) {
                 checkSpace(Clock::now());
                 noteGaps(Clock::now(),false);
@@ -579,11 +640,17 @@ struct Job {
         } catch(...) {
             noteWriterError();
         }
-        closeWriters();
+        const bool closed=closeWriters();
         // The last length of a gap that grew until the take ended.
         noteGaps(Clock::now(),true);
-        // A kept prefix needs the whole write loop and every close to succeed.
         finalized=drained && !writerError;
+        if(writeFailed && !cancelRepair.stop_requested()) {
+            try {
+                keepWrittenPrefix(saved,closed);
+            } catch(...) {
+                // Preserve the first writer error and retain the capture for recovery.
+            }
+        }
         publishPreview(Clock::now());
         done.store(true,std::memory_order_release);
     }
@@ -947,6 +1014,13 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
             job->mappings.push_back(std::move(mapping));job->output.emplace_back(4096*target.channels.size());
             auto writer=factory?factory(file,spec.sampleRate,width,spec.format):std::make_unique<WaveSink>(file,spec.sampleRate,width,spec.format);
             if(!writer)throw std::runtime_error("recording writer was not created");
+            if(spec.recoveryProjectUuid.empty()) {
+                // Optional adapters need not create files. Without an original
+                // identity we can never authorize a replacement after a fault.
+                std::error_code unavailable;
+                if(auto identity=media::readFileIdentity(file,unavailable))
+                    job->takeIdentities.push_back(*identity);
+            }
             job->writers.push_back(std::move(writer));
         }
         if(!spec.recoveryProjectUuid.empty()) {
@@ -961,7 +1035,11 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
 }
 void AudioInputRecorder::stop(bool cancel) {
     if(!impl_->job)return;
-    if(cancel){impl_->job->discardRequested=true;impl_->job->fail(RecordingFailure::Cancelled);}
+    if(cancel){
+        impl_->job->discardRequested=true;
+        impl_->job->cancelRepair.request_stop();
+        impl_->job->fail(RecordingFailure::Cancelled);
+    }
     if(impl_->stoppedSeq==0){impl_->published->publish(std::make_unique<State>());impl_->stoppedSeq=impl_->published->publishedSeq();}
 }
 std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped) {
@@ -992,6 +1070,27 @@ std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped)
         }
     }
     if(!job->discardRequested)result.preview=job->latestPreview();
+    if(job->verifiedFrames!=0) {
+        // Callback metadata can extend beyond the last block on disk. Only
+        // touch the pass list here, after the callback has relinquished it.
+        result.frames=job->verifiedFrames;
+        while(!result.passes_.empty() && result.passes_.back().sourceStartFrame>=result.frames)
+            result.passes_.pop_back();
+        if(!result.passes_.empty()) {
+            auto& last=result.passes_.back();
+            last.frames=std::min(last.frames,result.frames-last.sourceStartFrame);
+            last.timelineEndSample=last.timelineStartSample+static_cast<std::int64_t>(last.frames);
+        }
+        while(!result.gaps_.empty() && result.gaps_.back().sourceStartFrame>=result.frames)
+            result.gaps_.pop_back();
+        if(!result.gaps_.empty()) {
+            auto& last=result.gaps_.back();
+            last.frames=std::min(last.frames,result.frames-last.sourceStartFrame);
+        }
+        if(result.preview && result.preview->peaks.frames>result.frames)result.preview.reset();
+        if(!job->repaired.empty())
+            for(auto& track:result.tracks)track.file=job->repaired/track.file.filename();
+    }
     if(result.failure==RecordingFailure::None && result.frames==0)result.failure=RecordingFailure::NoFrames;
     if(result.error.empty())switch(result.failure) {
         case RecordingFailure::None:break;
@@ -1008,6 +1107,7 @@ std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped)
         case RecordingFailure::DiskFull:result.error="The recording drive is nearly full";break;
     }
     result.files_=std::make_shared<AudioRecordingResult::Files>();result.files_->directory=job->directory;
+    result.files_->repaired=job->repaired;
     if(job->recovery) {
         result.recordingId_=job->recovery->plan.recordingId;
         result.recoveryProjectUuid_=job->recovery->plan.projectUuid;
