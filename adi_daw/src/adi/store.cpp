@@ -582,8 +582,11 @@ const std::vector<MigrationStep>& migrationSteps() {
         // 1.28 adds optional keys to the existing channel_map. No row rewrites.
         if constexpr (kUserVersion >= kMidiMpeSchemaUserVersion)
             released.push_back({kMidiMpeSchemaUserVersion % 1000, {}});
+        // 1.30 is one staged step: the clip beat origin (SC-210) and the clip
+        // warp settings (SC-211) arrive together.
+        static_assert(kClipBeatOriginSchemaUserVersion == clipWarpSettingsVersion);
         if constexpr (kUserVersion >= clipWarpSettingsVersion)
-            released.push_back({clipWarpSettingsVersion % 1000, {"clip_warp_settings"}});
+            released.push_back({clipWarpSettingsVersion % 1000, {"clip_beat_origins", "clip_warp_settings"}});
         if constexpr (kUserVersion >= kTrackRoutingSchemaUserVersion)
             released.push_back({kTrackRoutingSchemaUserVersion % 1000,
                 {"track_inputs", "track_inputs_source", "track_outputs"}});

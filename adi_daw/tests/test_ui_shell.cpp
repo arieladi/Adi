@@ -26119,6 +26119,10 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     check(document != nullptr, "a project for the Clip View Warp switch");
     if (!document)
         return;
+    if (!document->store().db().tableExists("clip_beat_origins")) {
+        std::ifstream schema(ADI_CLIP_BEAT_ORIGIN_SCHEMA);
+        document->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
+    }
     test::applyWarpSettings(document->store().db());
     test::applyClipRamSchema(document->store());
     const auto wav = dir / "clip-warp.wav";
@@ -26296,6 +26300,89 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                       snapped.back() == before.back() && root.undoTitle(false) == "Undo Quantize Audio",
                   "Ctrl+U quantizes a Warp marker to the Sample Editor grid in one edit");
             if (quantized) {
+                const auto warpBeatOrigin = [&] {
+                    if (snapped.size() != 3 || !panel.details())
+                        return;
+                    const auto origin = snapped[1].tick;
+                    const auto old = *panel.details();
+                    const auto fields = panel.readings();
+                    const auto oldMap = panel.node()->audio->warpMarkers;
+                    sample.onWarpContextMenu = [](juce::Point<int>) {};
+                    sample.mouseDown(pressAt(sample, pointAt(origin), juce::ModifierKeys::rightButtonModifier));
+                    sample.onWarpContextMenu = {};
+                    const auto items = sample.warpContextMenu();
+                    int setOne = 0;
+                    for (juce::PopupMenu::MenuItemIterator it(items); it.next();)
+                        if (it.getItem().text == "Set 1.1.1 Here" && it.getItem().isEnabled)
+                            setOne = it.getItem().itemID;
+                    check(setOne != 0, "SC-210: a Warp marker offers Set 1.1.1 Here");
+                    if (!setOne)
+                        return;
+                    const bool applied = sample.chooseWarpContextItem(setOne);
+                    root.frame();
+                    check(applied && root.undoTitle(false) == "Undo Set 1.1.1 Here",
+                          "SC-210: moving the beat origin is one edit");
+                    if (!applied)
+                        return;
+                    const auto stored = [&] {
+                        return document->store().db().execAndGet("SELECT coalesce(max(origin_ticks),0) FROM clip_beat_origins").getInt64();
+                    };
+                    const auto changed = panel.readings();
+                    const auto &now = *panel.details();
+                    check(stored() == origin && now.posTicks == old.posTicks && now.lengthTicks == old.lengthTicks &&
+                              now.startMarkerTicks == old.startMarkerTicks && now.loopStartTicks == old.loopStartTicks &&
+                              now.loopLengthTicks == old.loopLengthTicks && markers() == snapped &&
+                              panel.node()->audio->warpMarkers == oldMap,
+                          "SC-210: the saved origin leaves the source map, playback and arrangement in place");
+                    check(changed.start == "0. 3. 1" && changed.end == "1. 3. 1" && changed.position == "0. 3. 1" &&
+                              changed.length == fields.length, "SC-210: pickup and loop positions follow the marker, lengths stay fixed");
+                    sample.time.grid.fixedQuarters = 4.;
+                    sample.keyPressed(juce::KeyPress('u', juce::ModifierKeys::commandModifier, 0));
+                    root.frame();
+                    sample.time.grid.fixedQuarters = .25;
+                    check(markers() == snapped && root.undoTitle(false) == "Undo Set 1.1.1 Here",
+                          "SC-210: bar quantize keeps the marker at the new first bar");
+                    check(root.command(AppCommands::Undo), "SC-210: undo the beat origin");
+                    root.frame();
+                    check(stored() == 0 && panel.readings().start == fields.start && panel.readings().position == fields.position,
+                          "SC-210: Undo restores the former ruler and removes the saved row");
+                    check(root.command(AppCommands::Redo), "SC-210: redo the beat origin");
+                    root.frame();
+                    check(stored() == origin && panel.readings().start == changed.start, "SC-210: Redo restores the pickup");
+                    const bool placed = panel.typeField(ClipViewPanel::Field::Start, "1.1.1");
+                    root.frame();
+                    check(placed && panel.details()->startMarkerTicks == origin, "SC-210: typing 1.1.1 reaches the chosen marker");
+                    if (placed) {
+                        const bool pickup = panel.typeField(ClipViewPanel::Field::Start, "0.3.1");
+                        root.frame();
+                        check(pickup && panel.details()->startMarkerTicks == 0, "SC-210: a pickup remains addressable");
+                        if (pickup) {
+                            root.command(AppCommands::Undo);
+                            root.frame();
+                        }
+                        root.command(AppCommands::Undo);
+                        root.frame();
+                    }
+                    const bool shortBar = panel.typeField(ClipViewPanel::Field::Signature, "2/8");
+                    root.frame();
+                    check(shortBar && panel.readings().start == "-1. 1. 1",
+                          "SC-210: a pickup longer than a bar counts back in the local meter");
+                    if (shortBar) {
+                        const bool negative = panel.typeField(ClipViewPanel::Field::Start, "-1.2.1");
+                        root.frame();
+                        check(negative && panel.details()->startMarkerTicks == textproj::kPPQ / 2,
+                              "SC-210: typing a negative bar can reach a beat before the origin");
+                        if (negative) {
+                            root.command(AppCommands::Undo);
+                            root.frame();
+                        }
+                        root.command(AppCommands::Undo);
+                        root.frame();
+                    }
+                    root.command(AppCommands::Undo);
+                    root.frame();
+                };
+                warpBeatOrigin();
                 check(root.command(AppCommands::Undo), "audio quantize can be undone");
                 root.frame();
                 check(markers() == moved, "Undo keeps the marker's pre-quantize time");
@@ -27254,6 +27341,17 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
         check(original.size() == 2 && waveforms.transients(*panel.node()->audio),
               "the warped clip has only its two fixed anchors and a cached onset map");
         panel.sample.time.grid.fixed = true;
+        if (!document->store().db().tableExists("clip_beat_origins")) {
+            auto &sample = panel.sample;
+            sample.onWarpContextMenu = [](juce::Point<int>) {};
+            sample.mouseDown(pressAt(sample, sample.waveArea().getCentre().toFloat(), juce::ModifierKeys::rightButtonModifier));
+            sample.onWarpContextMenu = {};
+            const auto items = sample.warpContextMenu();
+            bool available = false;
+            for (juce::PopupMenu::MenuItemIterator it(items); it.next();)
+                available |= it.getItem().text == "Set 1.1.1 Here" && it.getItem().isEnabled;
+            check(!available, "SC-210: the released schema cannot write an unstaged beat origin");
+        }
         panel.sample.time.grid.fixedQuarters = 1.;
         const juce::KeyPress quantizeKey('u', juce::ModifierKeys::commandModifier, 0);
         const bool quantized = panel.sample.keyPressed(quantizeKey);
@@ -47742,6 +47840,12 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--note-selection-speed-only") {
         noteSelectionSpeed(commands, temp.path());
         std::printf("%d checks, %d failures (Note Editor selection)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--beat-origin-only") {
+        clipWarpSwitch(commands, temp.path());
+        clipWarpSwitchWithOnsets(commands, temp.path());
+        std::printf("%d checks, %d failures (clip beat origin)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--place-scan-only") {
