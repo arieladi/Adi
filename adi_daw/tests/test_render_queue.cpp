@@ -1372,8 +1372,12 @@ void encodedExportCancellation() {
         control.wavProgress = [&](JobId, double fraction) { last = fraction; };
         const auto completed = renderWav(job,{},control);
         const auto decoded = audio::openPcmStream(path);
-        check(completed.state == JobState::Completed && completed.output == path && last == 1.0 &&
-              decoded.ready() && decoded.stream->info().sampleRate == 44100 &&
+        // Replace freezes the delivery under its canonical parent (prepareOutput), which can differ
+        // from the fixture's temp path (Windows 8.3 short paths, macOS /var -> /private/var).
+        const auto delivered = fs::canonical(job.directory) / path.filename();
+        check(completed.state == JobState::Completed && completed.output == delivered &&
+              completed.output.filename() == path.filename() && fs::equivalent(completed.output, path) &&
+              last == 1.0 && decoded.ready() && decoded.stream->info().sampleRate == 44100 &&
               decoded.stream->info().channels == 2 && decoded.stream->info().frames == 18001 && f.noStage(),
               completed.error.empty() ? "SC-398: literal replacement at 44.1 kHz publishes only after verification"
                                       : completed.error.c_str());
