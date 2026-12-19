@@ -401,6 +401,7 @@ private:
 
     // ADR-0097. The router's output is sized at prepare and reused.
     engine::ExpressionCaps caps_{};
+    std::int32_t programSteps_ = 0;
     engine::MpeRouter router_;
     std::vector<engine::MpeOut> routedStore_;
     engine::MpeOutList routed_;
