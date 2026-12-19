@@ -955,6 +955,8 @@ For win: codex/library-transfer at 4b61e30de is ready after review. SC-143, SC-1
 
 For win: codex/project-refresh at e25164f98 is ready. Merge only — main through #946 into reviewed 3657a0657. Retained both document observers, the scanning flag alongside label fields and both focused document test commands. Compared both parents’ changes line by line, with no additions or omissions in the merge. Windows application built with warnings as errors, all 27 GUI, four export and eight related suites passed. Later additions to a saved label remain unmeasured.
 
+For win: codex/library-transfer at 4bd37dec1 is ready. Merge only since the reviewed 4b61e30de. Merged codex/project-refresh e25164f98 and main through #947. Retained the transfer and tag declarations, both complete sets of Browser tests and their command switches. Windows warnings as errors, app built. All 27 GUI, 4 export and 17 related suites passed on the first run.
+
 ## Window basics · Codex work seat · 18 December 2026
 
 CLAIMED SC-664, Codex work seat, 18 December 2026
