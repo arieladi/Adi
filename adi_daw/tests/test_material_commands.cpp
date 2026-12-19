@@ -11,10 +11,12 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
+#include "adi/warp_commands.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 namespace {
 using namespace adi;
@@ -84,6 +86,43 @@ void pasteBetweenProjects() {
     check(History(*target.store).undo().ok && db.execAndGet("SELECT count(*) FROM clips").getInt()==0 &&
           db.execAndGet("SELECT count(*) FROM media_files").getInt()==1 && History(*target.store).redo().ok,
           "SC-190: one Undo and Redo for the clip and media");
+}
+// SC-210: a warped clip with a saved beat origin (staged 1.30) still pastes
+// into a plain 1.24 project, which has no clip_beat_origins table.
+void pasteBeatOriginIntoPlainProject() {
+    Project source, target;
+    auto& db=source.store->db();
+    {
+        std::ifstream in(std::filesystem::path(__FILE__).parent_path().parent_path()/"docs/format/pending/clip-beat-origin-1.30.sql");
+        if(!in)throw std::runtime_error("could not open the staged beat origin schema");
+        db.exec(std::string{std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()});
+    }
+    auto staged=clip_edit::prepareImportAudio(*source.store,source.options(),48000);
+    if(!clip_edit::commitMaterial(*source.store,staged).ok)throw std::runtime_error("beat origin import failed");
+    db.exec("UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ticks=123000,length_ns=NULL WHERE id=7");
+    const std::vector<WarpMarker> markers{{0,0},{1024,123000}};
+    const auto encoded=audio::writeWarpMap(markers,1024);
+    if(!encoded)throw std::runtime_error("beat origin marker fixture failed");
+    {
+        SQLite::Statement warp(db,"UPDATE audio_clips SET warp_enabled=1,warp_mode=?,warp_markers=? WHERE clip_id=7");
+        warp.bind(1,audio::warpModeName(audio::WarpMode::RePitch));
+        warp.bind(2,encoded.bytes.data(),static_cast<int>(encoded.bytes.size()));
+        warp.exec();
+    }
+    const auto origin=clip_edit::prepareBeatOrigin(*source.store,7,40000,48000);
+    check(origin.ok && clip_edit::commitPrepared(*source.store,origin).ok &&
+          db.execAndGet("SELECT origin_ticks FROM clip_beat_origins WHERE clip_id=7").getInt64()==40000,
+          "SC-210: save a beat origin on a warped clip in a staged 1.30 project");
+    const auto copy=clip_edit::copyClip(*source.store,7,48000);
+    check(copy.ok && copy.image.at("children").contains("clip_beat_origins"),"SC-210: the copy carries the beat origin");
+    source.store.reset();
+    auto& plain=target.store->db();
+    check(!plain.tableExists("clip_beat_origins"),"SC-210: the receiving project is plain 1.24");
+    const auto paste=clip_edit::preparePaste(*target.store,copy,9,21,{0,0},48000);
+    if(!paste.ok)std::printf("beat origin paste: %s\n",paste.error.c_str());
+    check(paste.ok && clip_edit::commitPrepared(*target.store,paste).ok &&
+          plain.execAndGet("SELECT count(*) FROM audio_clips WHERE clip_id=9 AND warp_enabled=1").getInt()==1,
+          "SC-210: paste a warped clip with a beat origin into a 1.24 project without the staged table");
 }
 void imports() {
     Project p;auto& db=p.store->db();auto options=p.options();
@@ -795,4 +834,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
