@@ -87,6 +87,13 @@ public:
         const MidiInputFilter filter;
         std::uint64_t inputEpoch = 0; // audio driver only
         std::uint64_t consumed = 0; // owner only, first uncaptured serial
+        struct Key { std::uint64_t id = 0; int mapped = -1; };
+        std::array<Key, 128> keys{}; // driver only, follows the attack across layout changes
+        void remember(Event, std::int64_t sample, MidiAttackPitch) noexcept;
+    };
+    struct HistoryRoute {
+        std::shared_ptr<History> history;
+        ControllerLayout layout = ControllerLayout::All;
     };
     struct PreviewVoice {
         Event off;
@@ -103,7 +110,7 @@ public:
     bool push(std::int64_t sample, const Event&, std::int64_t inputSample, std::uint64_t port) noexcept;
     void reset() noexcept;
     void render(const GraphHost::RenderBlock&, const AudioIo&, std::span<const Route>,
-                std::span<const std::shared_ptr<History>>, const Transport&, const PlayClock&,
+                std::span<const HistoryRoute>, const Transport&, const PlayClock&,
                 MidiInputCapture*, RecordingPunch, const RecordingPunchWindow&) noexcept;
     [[nodiscard]] std::uint64_t historyRevision() const noexcept { return historyRevision_.load(); }
     // A separate owner-to-driver queue keeps audition out of Track input and recording.
@@ -132,7 +139,7 @@ private:
     // Keys held on the input in this epoch, Record or not, for a take that starts while they are.
     std::array<MidiHeldNote, 128> held_{};
     std::size_t heldCount_ = 0;
-    void hold(const Timed&) noexcept;
+    void hold(const Timed&, const MidiAttack&) noexcept;
 
     struct PreviewCommand {
         const Node* node = nullptr; // null is a release request

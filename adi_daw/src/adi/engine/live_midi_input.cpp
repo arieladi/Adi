@@ -276,19 +276,41 @@ void LiveMidiInput::drainPending(const GraphHost::RenderBlock& block, const Rout
     }
 }
 
-void LiveMidiInput::hold(const Timed& item) noexcept {
+void LiveMidiInput::History::remember(Event event, std::int64_t sample, MidiAttackPitch attack) noexcept {
+    float cents = 0;
+    if (event.type == EventType::NoteOn) {
+        const auto free = std::find_if(keys.begin(), keys.end(), [](const Key& key) { return !key.id; });
+        if (free != keys.end()) *free = {event.noteId, attack.key};
+        if (attack.key < 0) return;
+        event.dim = static_cast<std::uint16_t>(attack.key);
+        cents = attack.cents;
+    } else if (event.type == EventType::NoteOff || (event.type == EventType::NoteExpression && event.noteId)) {
+        const auto held = std::find_if(keys.begin(), keys.end(), [&](const Key& key) { return key.id == event.noteId; });
+        if (held != keys.end()) {
+            const auto mapped = held->mapped;
+            if (event.type == EventType::NoteOff) {
+                *held = {};
+                if (mapped >= 0) event.dim = static_cast<std::uint16_t>(mapped);
+            }
+            if (mapped < 0) return;
+        }
+    }
+    memory.push(event, sample, cents);
+}
+
+void LiveMidiInput::hold(const Timed& item, const MidiAttack& attack) noexcept {
     const auto first = held_.begin(), last = first + static_cast<std::ptrdiff_t>(heldCount_);
     const auto found = std::find_if(first, last, [&](const MidiHeldNote& note) { return note.on.noteId == item.event.noteId; });
     if (item.event.type == EventType::NoteOff && found != last) {
         std::move(found + 1, last, found);
         --heldCount_;
     } else if (item.event.type == EventType::NoteOn && found == last && heldCount_ < held_.size()) {
-        held_[heldCount_++] = {item.event, item.port};
+        held_[heldCount_++] = {item.event, item.port, attack};
     }
 }
 
 void LiveMidiInput::render(const GraphHost::RenderBlock& block, const AudioIo& io,
-                          std::span<const Route> routes, std::span<const std::shared_ptr<History>> histories,
+                          std::span<const Route> routes, std::span<const HistoryRoute> histories,
                           const Transport& transport, const PlayClock& clock,
                           MidiInputCapture* capture, RecordingPunch punch, const RecordingPunchWindow& punchWindow) noexcept {
     const auto epoch = epoch_.load(std::memory_order_acquire);
@@ -324,8 +346,10 @@ void LiveMidiInput::render(const GraphHost::RenderBlock& block, const AudioIo& i
     // armed history can appear without changing the input epoch.
     const bool changesHistory = !histories.empty();
     if (changesHistory) historyRevision_.fetch_add(1);
-    for (const auto& history : histories) {
+    for (const auto& input : histories) {
+        const auto& history = input.history;
         if (history->inputEpoch == epoch) continue;
+        history->keys.fill({});
         history->memory.setListening(true, false);
         history->memory.discontinuity(io.streamTimeSamples);
         history->inputEpoch = epoch;
@@ -339,27 +363,33 @@ void LiveMidiInput::render(const GraphHost::RenderBlock& block, const AudioIo& i
         if (item.epoch < epoch) continue;
         if (item.epoch != epoch || item.sample >= end) break;
         if (capture) capture->seed(item.sample, std::span(held_).first(heldCount_));
-        hold(item);
-        if (capture || !histories.empty()) {
-            auto event = item.event;
-            event.frame = eventFrame(item);
-            if (capture) capture->record(item.sample, item.inputSample, event, item.port);
-            for (const auto& history : histories)
-                if (history->filter.matches(item.port, event.channel)) {
-                    history->memory.push(event, io.streamTimeSamples + event.frame);
-                    if (history->meter) history->meter->observe(event);
-                }
+        auto event = item.event;
+        event.frame = eventFrame(item);
+        MidiAttack attack{};
+        if (event.type == EventType::NoteOn) {
+            for (std::size_t i = 0; i < attack.size(); ++i)
+                if (const auto mapped = mappedKey(clock, transport, static_cast<ControllerLayout>(i), event))
+                    attack[i] = {mapped->key, mapped->tuningCents};
+        }
+        hold(item, attack);
+        if (capture) capture->record(item.sample, item.inputSample, event, item.port, attack);
+        for (const auto& input : histories) {
+            const auto& history = input.history;
+            if (!history->filter.matches(item.port, event.channel)) continue;
+            history->remember(event, io.streamTimeSamples + event.frame, attack[static_cast<std::size_t>(input.layout)]);
+            if (history->meter) history->meter->observe(event);
         }
     }
     if (capture) capture->seed(end, std::span(held_).first(heldCount_));
-    for (const auto& history : histories) {
+    for (const auto& input : histories) {
+        const auto& history = input.history;
         history->memory.advance(end);
         if (history->meter)
             history->meter->held = std::any_of(held_.begin(), held_.begin() + static_cast<std::ptrdiff_t>(heldCount_),
                 [&](const MidiHeldNote& note) { return history->filter.matches(note.port, note.on.channel); });
     }
     if (changesHistory) historyRevision_.fetch_add(1);
-    // Only monitoring is gated. Recording above sees the original input regardless of the track's Monitor switch.
+    // Only monitoring is gated. Recording follows the layout even with monitoring off.
     for (const auto& route : routes) {
         if (!route.monitorTrack || route.slot == kInvalidNode) continue;
         auto& state = *route.voices;

@@ -102,6 +102,7 @@ struct ProjectDocument::MidiRecording {
         std::optional<engine::Session::MidiRecordMonitor> monitor;
         engine::MidiInputFilter filter;
         RecordQuantizeGrids quantizeGrid;
+        ControllerLayout layout = ControllerLayout::All;
         struct Pass {
             std::vector<notes::NoteValues> notes;
             std::map<std::pair<std::uint64_t, ExpressionDim>, std::vector<ExpressionPoint>> expression;
@@ -274,13 +275,15 @@ struct ProjectDocument::MidiRecording {
                 auto &lane = track.capture.controllerPoints[{event.channel, static_cast<int>(address)}];
                 lane.push_back({lane.size() + 1, at - take.start, controlValue});
             } else if (event.type == engine::EventType::NoteOn) {
-                if (held != track.held.end())
+                const auto pitch = packet.attack[static_cast<std::size_t>(track.layout)];
+                if (held != track.held.end() || pitch.key < 0)
                     continue;
                 const auto index = track.capture.notes.size();
                 const auto velocity = static_cast<int>(std::lround(std::clamp(event.value, 0.0, 1.0) * 127.0));
                 track.held.emplace(event.noteId, Track::Held{index, monitored, track.completed.size()});
-                track.capture.notes.push_back({at - take.start, 1, index + 1, event.dim, std::max(1, velocity), 0, event.channel});
-                take.notes.push_back({at, capturedEnd, event.dim});
+                track.capture.notes.push_back({at - take.start, 1, index + 1, pitch.key, std::max(1, velocity), 0, event.channel});
+                track.capture.notes.back().cents = pitch.cents;
+                take.notes.push_back({at, capturedEnd, pitch.key});
             } else if (event.type == engine::EventType::NoteOff && held != track.held.end() && !monitored &&
                        packet.inputSample < firstStreamSample) {
                 dropNote(track, take, held);
@@ -4569,6 +4572,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             auto &timing = midi->tracks[i];
             if (const auto *node = source.findTrack(track)) {
                 timing.filter = engine::midiInputFilter(node->inputRef);
+                timing.layout = node->controllerLayout.value_or(ControllerLayout::All);
                 timing.quantizeGrid = recordQuantizeGrids(node->recording);
             }
             timing.monitor = session_.midiRecordMonitor(track);

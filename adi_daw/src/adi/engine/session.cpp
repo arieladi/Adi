@@ -1899,7 +1899,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
                 history = std::make_shared<LiveMidiInput::History>(++lastMidiHistoryId_, track.id, rate, filter);
                 history->meter = clips.inputMeter(track.id);
             }
-            timing.midiHistories.push_back(history);
+            timing.midiHistories.push_back({history, track.layout});
             histories.emplace(track.id, std::move(history));
         }
         const bool monitorMidi = midi && (track.monitorMode == 1 || (track.monitorMode == 2 && armed));
@@ -1967,8 +1967,8 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
         route.processes = true;
         timing.midiInputRoutes.push_back(std::move(route));
     }
-    if (std::any_of(timing.midiInputRoutes.begin(), timing.midiInputRoutes.end(),
-                    [&](const auto& route) { return route.processes && (route.playGrid != 0 || !model.keyTunings.empty()); }))
+    if (!model.keyTunings.empty() || std::any_of(timing.midiInputRoutes.begin(), timing.midiInputRoutes.end(),
+                    [](const auto& route) { return route.processes && route.playGrid != 0; }))
         timing.playQuantizeClock.emplace(timing.tempo, timing.sampleRate);
     midiHistories_.swap(histories);
     prepareMidiPreview(timing, model);
@@ -5146,8 +5146,8 @@ std::optional<Session::MidiRecordMonitor> Session::midiRecordMonitor(std::int64_
 bool Session::midiHistoryAvailable() const noexcept {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
     if (!live_ || !timing) return false;
-    return std::any_of(timing->midiHistories.begin(), timing->midiHistories.end(), [](const auto& history) {
-        return history->memory.hasEventsAfter(history->consumed);
+    return std::any_of(timing->midiHistories.begin(), timing->midiHistories.end(), [](const auto& input) {
+        return input.history->memory.hasEventsAfter(input.history->consumed);
     });
 }
 
@@ -5160,7 +5160,8 @@ bool Session::readMidiHistories(std::vector<MidiMemorySnapshot>& output, std::st
             error = "A MIDI input block is arriving. Try Capture MIDI again.";
             return false;
         }
-        for (const auto& history : timing->midiHistories) {
+        for (const auto& input : timing->midiHistories) {
+            const auto& history = input.history;
             if (!history->memory.hasEventsAfter(history->consumed)) continue;
             MidiMemorySnapshot snapshot;
             if (!history->memory.snapshot(snapshot, error)) {
@@ -5186,11 +5187,11 @@ void Session::consumeMidiHistories(std::span<const MidiMemorySnapshot> snapshots
     if (!timing) return;
     for (const auto& snapshot : snapshots) {
         if (snapshot.events.empty()) continue;
-        const auto found = std::find_if(timing->midiHistories.begin(), timing->midiHistories.end(), [&](const auto& history) {
-            return history->inputId == snapshot.inputId;
+        const auto found = std::find_if(timing->midiHistories.begin(), timing->midiHistories.end(), [&](const auto& input) {
+            return input.history->inputId == snapshot.inputId;
         });
         if (found != timing->midiHistories.end())
-            (*found)->consumed = std::max((*found)->consumed, snapshot.events.back().serial + 1);
+            found->history->consumed = std::max(found->history->consumed, snapshot.events.back().serial + 1);
     }
 }
 

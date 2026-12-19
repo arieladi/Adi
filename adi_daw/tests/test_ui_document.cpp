@@ -6445,6 +6445,69 @@ void longTakeStopResponse(const std::filesystem::path &dir) {
           "long take: one Undo removes all four clips");
     doc->release();
 }
+
+void recordedControllerLayouts(const std::filesystem::path &path, bool record) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "SC-242 project for two keyboard layouts");
+    if (!doc) return;
+    auto &db = doc->store().db();
+    std::ifstream ddl(ADI_CONTROLLER_LAYOUT_SCHEMA);
+    db.exec(std::string{std::istreambuf_iterator<char>(ddl), std::istreambuf_iterator<char>()});
+    db.exec("INSERT INTO tuning_systems(id,name,source,period_cents,description) VALUES(47,'Three','scala',1200,'');"
+            "INSERT INTO tuning_degrees(tuning_id,degree,cents,name) VALUES(47,0,0,'C'),(47,1,350,'D'),(47,2,700,'G');"
+            "INSERT INTO key_map(id,pos_ticks,root,scale_id,scale_mask) VALUES(74,0,0,'three',4095);"
+            "INSERT INTO key_map_tunings VALUES(74,47);"
+            "INSERT INTO key_map_degrees VALUES(74,0),(74,1),(74,2);"
+            "INSERT INTO track_controller_layouts VALUES(2,'white')");
+    for (const int track : {2, 3}) {
+        OpRequest arm;
+        arm.opType = "track.setArm";
+        arm.payload = {{"id", track}, {"armed", true}};
+        check(doc->ops().submit(arm).ok, "arm both MIDI tracks");
+    }
+    check(doc->synchronise(), "publish the two layouts");
+    doc->prepare(48000, 64);
+    if (record && !doc->startRecording(0, 0, false)) {
+        check(false, "start recording both tuned tracks");
+        return;
+    }
+    using engine::EventType;
+    auto &session = doc->session();
+    check(session.enqueueMidiInput(8, {0, EventType::NoteOn, 1, 61, 17, 0, 76 / 127.0}) &&
+          session.enqueueMidiInput(40, {0, EventType::NoteOff, 1, 61, 17, 0, 38 / 127.0}) &&
+          session.enqueueMidiInput(50, {0, EventType::NoteOn, 1, 62, 18, 0, 102 / 127.0}) &&
+          session.enqueueMidiInput(86, {0, EventType::NoteOff, 1, 62, 18, 0, 64 / 127.0}), "play C sharp and D");
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    for (int start = 0; start < 256; start += 64) doc->process({outputs, nullptr, 2, 0, 64, start});
+    ui::ProjectDocument::TakeLanded take;
+    if (record) {
+        doc->stopRecording();
+        doc->process({outputs, nullptr, 2, 0, 64, 256});
+        doc->release();
+        check(doc->settleRecording(), "settle the two tuned takes");
+        if (const auto landed = doc->takeLanded()) take = *landed;
+    } else {
+        take = doc->captureRecentMidi(0, false);
+    }
+    if (!take.ok || take.clips.size() != 2) std::printf("SC-242 %s: %s\n", record ? "Record" : "Capture", take.message.c_str());
+    check(take.ok && take.clips.size() == 2, "both layout clips land");
+    for (const auto clip : take.clips) {
+        const auto read = engine::readClipDetails(doc->store(), clip);
+        check(read.clip.has_value(), "read the stored notes");
+        if (!read.clip) continue;
+        const auto &notes = read.clip->notes;
+        const auto cents = [](const auto &n) { return n.key * 100. + n.tuningCents; };
+        if (read.clip->trackId == 2)
+            check(notes.size() == 1 && cents(notes[0]) == 6350. && notes[0].velocity == 102,
+                  record ? "Record omits silent C sharp and stores D at 350 cents" : "Capture omits silent C sharp and stores D at 350 cents");
+        else
+            check(notes.size() == 2 && cents(notes[0]) == 6350. && cents(notes[1]) == 6700.,
+                  record ? "Record uses All Keys pitches" : "Capture uses All Keys pitches");
+    }
+}
+
 void arrangementMidiRecord(const std::filesystem::path &path, bool mixed, bool quantize = false, bool filtered = false) {
     std::string error;
     constexpr std::int32_t upstreamLatency = 16;
@@ -9942,6 +10005,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--midi-held-note-only") {
         test::TempDirectory directory("ui_document", "record-midi-held");
         arrangementMidiRecordHeldNote(directory.path() / "held.adi");
+        recordedControllerLayouts(directory.path() / "tuned-record.adi", true);
+        recordedControllerLayouts(directory.path() / "tuned-capture.adi", false);
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -10075,6 +10140,8 @@ int main(int argc, char **argv) {
         test::TempDirectory midiRecordingDir("ui_document", "record-midi");
         arrangementMidiRecord(midiRecordingDir.path() / "midi.adi", false);
         arrangementMidiRecordHeldNote(midiRecordingDir.path() / "held.adi");
+        recordedControllerLayouts(midiRecordingDir.path() / "tuned-record.adi", true);
+        recordedControllerLayouts(midiRecordingDir.path() / "tuned-capture.adi", false);
         adi::test::TempDirectory midiFilterDir("ui_document", "midi-input-filter");
         arrangementMidiRecord(midiFilterDir.path() / "midi.adi", false, false, true);
         test::TempDirectory mixedRecordingDir("ui_document", "record-mixed");
