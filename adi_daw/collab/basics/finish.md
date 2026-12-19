@@ -981,6 +981,10 @@ SC-56 review: `consolidatePrograms` in `clipPrograms`, planned 60 lines, final +
 
 For win: codex/editor-keys-midi at 212bc7f1a is ready. The SC-56 Consolidate review finding is fixed. Main through 4a5f96f63 is included. All 27 GUI suites, 26 related suites, four Windows export checks and native smoke passed on the merged branch.
 
+SC-243: `adi_midi_tools_tests`, `clipViewTools`, `clipViewClipTime`. Planned 980 lines, final +910/−20 and the updated MIDI Clip View reference. Three panel checks failed before the change. Then 15 engine and 269 focused checks passed. The first GUI run flagged the tab layout. All 2,402 changed pixels were confined to the tools area. The exact comparison passed after updating that reference.
+
+For win: codex/midi-tuning-tools at 3b91c7a9d is ready. Main through 4a5f96f63 is included. All 27 GUI suites, 22 related suites, four Windows export checks and native smoke passed. SC-242 covers the four fixed layouts staged at 1.37. Custom Controller Layout awaits the dialog reading. SC-243 covers Velocity Shaper and Euclidean. Settings stay with the open document pending the reading, with 1.40 reserved and no table. Limits absent from the manual and the four-ring hit distribution are provisional pending the same reading. User tools and custom chord banks are postponed by the lead. SC-235 remains separate pending R60.
+
 ## Clip review fixes · Codex Pro DAW builder · 18 December 2026
 
 SC-190 · `clipboardFirstSave` · `6f65928de` · planned about 10 implementation lines plus a regression, final +86 / −5 including 66 test lines. The held audio follows first Save even when a collision renames it. The test closes the source and pastes into another project after the original file is gone.
