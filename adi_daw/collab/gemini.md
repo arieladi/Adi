@@ -4,6 +4,36 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Job 3 repair: `codex/export-formats` (`3a96851d8`; merge `f15d715e9` of `main` `7ce8acf56` onto `414e63734`, test fix `3a96851d8`)
+
+- **Status:** **REPAIRED AND PUSHED** (`origin/codex/export-formats` updated `562507fb2..3a96851d8`; ready for `win`'s own review)
+- **Root cause of the GitHub CI-only failure (`adi_render_queue_tests`, `encodedExportCancellation`):**
+  - The product is right; the test's path comparison was wrong.
+  - Under `Collision::Replace`, `detail::prepareOutput` (`adi_daw/src/adi/render/queue.cpp:696-701`) intentionally freezes the destination parent directory via `result.output = fs::canonical(directory) / result.output.filename();` so a later working-directory or parent-symlink change cannot redirect a confirmed overwrite.
+  - Both earlier `Collision::Replace` checks in `adi_daw/tests/test_render_queue.cpp` already accounted for that (`singleWavDestination` at line 1867 checks `filename()` + `fs::equivalent`, and `identityBoundReplace` at line 2086 compares against `fs::canonical(job.directory) / target.filename()`).
+  - `encodedExportCancellation` (`adi_daw/tests/test_render_queue.cpp:1375`) instead compared raw `completed.output == path` (where `path = job.directory / *job.exactPcmFilename` came from `std::filesystem::temp_directory_path()`). On Windows CI runners where the temp folder uses an 8.3 short alias and on macOS where `/var` is a symlink to `/private/var`, `fs::canonical(job.directory) != job.directory`, so both the FLAC and MP3 checks failed even though the published file was exact.
+  - Audited every other `.output ==` and `Collision::Replace` check in `adi_daw/tests/test_render_queue.cpp`; none had the same bug.
+- **Reproduced before the fix and verified after (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, pinned libFLAC 1.5.0 and SHA-256-verified LAME 3.100):**
+  - **Before fix (`f15d715e9`):** `adi_render_queue_tests` passed under normal `TMPDIR` (`579` checks, `0` failures) and failed under a symlinked `TMPDIR` (`579` checks, `2` failures — both `"SC-398: literal replacement at 44.1 kHz publishes only after verification"`, FLAC and MP3, matching GitHub CI identically).
+  - **Fix (`3a96851d8`):** `encodedExportCancellation` now checks `completed.output == fs::canonical(job.directory) / path.filename() && completed.output.filename() == path.filename() && fs::equivalent(completed.output, path)`.
+  - **After fix (`3a96851d8`):** `adi_render_queue_tests` PASS under **both** normal `TMPDIR` (`579/579`, `0` failures) and symlinked `TMPDIR` (`579/579`, `0` failures).
+- **Merge with `origin/main` (`f15d715e9`, starting from `origin/land/export-formats-17-December-2026` `414e63734` + `origin/main` `7ce8acf56`):**
+  - Kept all six Browser left-list rows (`Audio Effects`, `MIDI Effects`, `Pd Devices`, `Plug-Ins`, `Samples`, `Templates`) in both `adi_daw/src/juce/ui_browser.cpp` and `adi_daw/tests/test_ui_shell.cpp`.
+  - Kept `main`'s `CompareSwitch`, `CompareCopy`, and `TapTempo` at command IDs `29096..29098`, placing `SaveDefaultSet` and `SaveTemplate` at `29099..29100` in `ui_shell.hpp`, `ui_shell.cpp`, `test_ui_shell.cpp`, and all three PC keymap fixtures.
+  - Merged `startupSong` / `templatePath` with `main`'s `offerStartupChoices` / `failure` handling in `ui_main.cpp`, and placed `LibraryFile::projectTemplate` after `tags` and `indexedPath` in `library_listing.hpp` so positional aggregate initializers stay valid.
+- **Validation & suites on `3a96851d8`:**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit GCC `-Wshadow -Werror` clean (`0` warnings) on `test_render_queue.cpp`, `project_library.cpp`, `library_query.cpp`, `ui_browser.cpp`, `ui_shell.cpp`, and `ui_main.cpp`.
+  - `5/5` Linux suites PASS under Xvfb:
+    - `adi_render_queue_tests` (`7.53 s`, `579/579` normal and symlinked `TMPDIR`)
+    - `adi_project_files_tests` (`8.06 s`)
+    - `adi_library_query_tests` (`0.23 s`)
+    - `adi_ui_document_tests` (`98.08 s`)
+    - `adi_ui_shell_tests` (`166.34 s`)
+- **For win:** `codex/export-formats` at `3a96851d8` is repaired, merged with `origin/main` (`7ce8acf56`), verified with FLAC+LAME under a symlinked `TMPDIR`, and pushed for your review.
+
+---
+
 ## 2026-12-19 — First look: `claude/paste-staged-tables` (`76467b358`; commits `b77d31df9`, `76467b358` on `land/rack-chains-19-December-2026`)
 
 - **Verdict:** **LAND**
