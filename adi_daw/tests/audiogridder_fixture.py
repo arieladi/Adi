@@ -267,7 +267,7 @@ class Fixture:
             if self.expect_note:
                 assert struct.unpack_from("<f", pcm)[0] == -0.5
                 assert struct.unpack_from("<f", pcm, frames * 4)[0] == 0.0
-                assert midi == [(17, b"\x93\x45\x7f")], midi
+                assert midi == [(17, b"\xc3\x2a"), (17, b"\x93\x45\x7f")], midi
                 assert struct.unpack_from("<ii", transport) == (5, 4)
                 assert struct.unpack_from("<d", transport, 32)[0] == 0.5
                 assert struct.unpack_from("<d", transport, 48)[0] == 1

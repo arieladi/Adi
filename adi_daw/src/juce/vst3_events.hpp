@@ -52,6 +52,7 @@ static_assert(static_cast<std::uint32_t>(engine::Vst3NoteExprType::Brightness)
 // --- ADR-0097's constants, checked the same way ----------------------------
 
 static_assert(engine::kCtrlAfterTouch == SV::kAfterTouch, "kAfterTouch drifted");
+static_assert(engine::kCtrlProgramChange == SV::kCtrlProgramChange, "kCtrlProgramChange drifted");
 static_assert(engine::kCtrlPitchBend == SV::kPitchBend, "kPitchBend drifted");
 static_assert(engine::kNoParam == SV::kNoParamId, "kNoParamId drifted");
 

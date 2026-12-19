@@ -233,7 +233,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         TogglePerformanceImpact,
         FreezeTrack,
         BounceToNewTrack,
-        LastId = BounceToNewTrack
+        CompareSwitch,
+        CompareCopy,
+        LastId = CompareCopy
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -471,6 +473,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     // Live's Device View Selector: the selected track's name, before the Mixer View Control. A click
     // shows or hides the Device View, as the corner button beside it does.
     juce::Rectangle<int> deviceSelector() const noexcept { return {getWidth() - 162, 8, 76, 22}; }
+    std::function<void(juce::PopupMenu)> onDeviceMenu;
     // A click on a selector or its corner button. In the docked Mix View it leads back to the
     // Arrangement with the view clicked shown (the director's Mac test of 4 December); in the
     // Arrangement it shows or hides that view, and Alt shows both.

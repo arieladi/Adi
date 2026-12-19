@@ -407,6 +407,13 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
     std::map<std::int64_t,Clip*> fadeClipOf;
     for(auto& clip:m.clips)fadeClipOf[clip.id]=&clip;
     for(auto& clip:m.slotClips)fadeClipOf[clip.id]=&clip;
+    if (db.tableExists("midi_clip_programs"))
+        query(m,db,"midi_clip_programs","SELECT clip_id,bank,sub_bank,program FROM midi_clip_programs",
+              [&](const SQLite::Statement& st) {
+                  const auto it = fadeClipOf.find(st.getColumn(0).getInt64());
+                  if (it != fadeClipOf.end() && it->second->kind == "midi")
+                      it->second->midiProgram = {st.getColumn(1).getInt(), st.getColumn(2).getInt(), st.getColumn(3).getInt()};
+              });
     query(m,db,"clip_playback_details","SELECT clip_id,in_tension,out_tension,content_offset_ns,loop_begin_ns,loop_end_ns,source_end_ns,in_begin_ns,in_end_ns,out_begin_ns,out_end_ns FROM clip_playback_details",
           [&](const SQLite::Statement& st) {
               if(const auto it=fadeClipOf.find(st.getColumn(0).getInt64());it!=fadeClipOf.end()) {

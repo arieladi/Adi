@@ -488,6 +488,21 @@ void catalogueSettings(std::vector<Setting>& r) {
         };
         r.push_back(std::move(marks));
     }
+    {
+        auto labels = make(kBrowserLabelsKey, Type::Record, "", "Browser labels",
+                           "Names and visibility of the Browser's sidebar labels.", Value::object());
+        labels.check = [](const Value &value, std::string &why) {
+            for (const auto &[key, label] : value.items()) {
+                if (!key.starts_with("label:") || !label.contains("name") || !label["name"].is_string() ||
+                    !label.contains("hidden") || !label["hidden"].is_boolean()) {
+                    why = "Each Browser label needs a name and a visibility setting.";
+                    return false;
+                }
+            }
+            return true;
+        };
+        r.push_back(std::move(labels));
+    }
     r.push_back(ranged(kBrowserSidebarWidthKey, Type::Int, "", "Browser sidebar width",
                        "The width of the Browser's left list, set by dragging the line beside it.",
                        kBrowserSidebarWidthDefault, kBrowserSidebarWidthMin, kBrowserSidebarWidthMax));
