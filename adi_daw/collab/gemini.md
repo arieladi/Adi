@@ -4,6 +4,29 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/sample-beats` (`ff72e752f`; SC-391, SC-210, staged 1.30)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - `git merge-tree` against `origin/main` (`62673321e`) shows adjacent-line conflicts in 6 files (`changeset.cpp`, `clip_edit_ops.cpp`, `clip_image.cpp`, `edit_rows.cpp`, `store.cpp`, `test_ui_shell.cpp`) from staged schema lists and test entries.
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_changeset_tests`, `adi_edit_plan_tests`, `adi_decode_tests`, and `adi_ui_shell_tests`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 8 changed `.cpp` source files (`changeset.cpp`, `clip_edit_ops.cpp`, `clip_image.cpp`, `edit_rows.cpp`, `clip_details.cpp`, `store.cpp`, `warp_commands.cpp`, `ui_clipview.cpp`).
+  - `4/4` affected Linux test runs PASS under Xvfb:
+    - `adi_changeset_tests` (`11.57 s`)
+    - `adi_edit_plan_tests` (`13.58 s`)
+    - `adi_decode_tests` (`4.64 s`, including SC-391 truncated MP3 prefix/cache/refusal checks)
+    - `adi_ui_shell_tests --beat-origin-only` (`74 checks, 0 failures`)
+  - Verified plain 1.24 gating (no `clip_beat_origins` table created on open, `prepareBeatOrigin` cleanly refused, `beatOriginTicks` absent), `Set 1.1.1 Here` at `sourceTick = 0` no-op (`0` ops), same-project `prepareSplit` + Undo with `clip_beat_origins`, and `parsePosition` pickup/negative-bar parsing.
+- **Finding (reproduced live):**
+  1. **High — Cross-project clip paste (`preparePaste`, SC-190) of a warped audio clip with a saved beat origin (`Set 1.1.1 Here`, staged 1.30) into a plain 1.24 project fails completely:**
+     - **Repro:** In a staged 1.30 project, import a warped audio clip, set a non-zero beat origin (`clip_edit::prepareBeatOrigin` + commit), copy the clip (`clip_edit::copyClip`), and paste it into a plain 1.24 project that does not have `clip_beat_origins` (`clip_edit::preparePaste`). Preparation fails with `no such table: clip_beat_origins`, preventing the audio clip from being pasted at all.
+     - **Cause:** `adi_daw/src/adi/clip_image.cpp:56, 65` captures `clip_beat_origins` in the clip image's `children`, and `clip_edit::preparePaste` (`adi_daw/src/adi/clip_commands.cpp:770`) clones and places that image without omitting `"clip_beat_origins"` when the destination database does not have the staged table (`!tablePresent(store.db(), "clip_beat_origins")`). `createImage` (`adi_daw/src/adi/clip_image.cpp:77`) then queries `plan.current("clip_beat_origins", key)` on the 1.24 database and throws `no such table: clip_beat_origins`.
+     - **Fix size:** Small (strip `"clip_beat_origins"` from the incoming clip image in `preparePaste` when `!tablePresent(store.db(), "clip_beat_origins")`, and add a 1.30→1.24 cross-project clip paste regression test).
+- **For win:** `codex/sample-beats` (`ff72e752f`) — **LAND AFTER FIXES** (1 High finding: cross-project clip paste from staged 1.30 into a plain 1.24 project fails with `no such table: clip_beat_origins`).
+
+---
+
 ## 2026-12-19 — First look: `codex/project-recovery-checks` (`06e335f87`; SC-09, SC-254)
 
 - **Verdict:** **LAND**
