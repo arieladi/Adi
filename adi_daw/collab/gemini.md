@@ -4,6 +4,43 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/drum-kit` (`8e49405a2`; SC-295, SC-309, staged 1.44)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems, including staged 1.44 `rack_drum_chains` / `rack_chain_sends`).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_sample_slots_tests`, `adi_device_ops_tests`, `adi_midi_clock_continuity_tests`, `adi_ui_document_tests`, `adi_ui_shell_tests`, and `ui_main.cpp.o`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 17 changed `.cpp` source files (`builtin_insert.cpp`, `mixer.cpp`, `plan.cpp`, `realize.cpp`, `session.cpp`, `snapshot.cpp`, `ops_catalog.cpp`, `sample_slots.cpp`, `store_rows.cpp`, `parameter_feed.cpp`, `project_document.cpp`, `ui_browser.cpp`, `ui_clipview.cpp`, `ui_devices.cpp`, `ui_mixer.cpp`, `ui_shell.cpp`, `ui_main.cpp`).
+  - `5/5` affected Linux suites PASS under Xvfb:
+    - `adi_sample_slots_tests` (`2.33 s`)
+    - `adi_device_ops_tests` (`7.05 s`)
+    - `adi_midi_clock_continuity_tests` (`7.06 s`)
+    - `adi_ui_document_tests` (`105.93 s`)
+    - `adi_ui_shell_tests` (`169.26 s`)
+  - Verified plain 1.24 songs are unaffected (Browser hides Drum Rack and `chain.setDrum` / `chain.setDrumSend` / `prepareDrumSamples` / `prepareDrumDevice` refuse cleanly before 1.44 is switched on), choke arbitration, pad swap/layering, multi-sample drops over effects, All Notes extraction, and Undo/Redo all pass.
+  - Merge note (prerequisite `codex/rack-chains` landing): against `origin/main` (`3ab95b84f`), `git merge-tree` has expected adjacent-line conflicts in `RESERVATIONS.md`, `store.cpp`, `store.hpp`, `test_ui_document.cpp`, and `test_ui_shell.cpp`.
+- **Findings:**
+  1. **[High — wrong sound] Drum Return chains routed to a Song Return track ignore Track Mute, Group Mute, and Solo-in-Place:**
+     - **Repro:** On a staged 1.44 project, insert a Drum Rack on MIDI track "Drums", load a sample on pad C3 (`receive_note=60`), create a Drum Return chain ("Room"), send the pad to "Room" at `0 dB`, and set "Room"'s `Audio To` to a Song Return track ("Hall", `return_track_id`). Put a MIDI clip playing note 60 on "Drums", and give another track ("Audio", silent) a normal send to "Hall". Reproduced in a live `ProjectDocument` audio render after settling gain ramps:
+       - Baseline (`Drums` fader at `-150 dB` so only `Room -> Hall -> Main` plays): peak `0.1256`.
+       - **Solo `Drums` (default Solo-in-Place ON):** `Hall` is muted; peak drops from `0.1256` to **`0.0000`** (soloing the drum track kills its own song-return reverb).
+       - **Mute `Drums` (`tracks.muted = 1`, fader `0 dB`):** dry output is muted, **but `Room -> Hall -> Main` still plays at full `0.1256`**.
+       - **Solo `"Audio"` (which sends to `"Hall"`, keeping `"Hall"` audible; `"Drums"` not soloed):** un-soloed `"Drums"` bleeds into `"Hall"` at full **`0.1256`**.
+       - **Place `"Drums"` inside a Group track and mute the Group:** `Room -> Hall -> Main` still plays at full **`0.1256`**.
+     - **Cause:**
+       - `adi_daw/src/adi/engine/realize.cpp:286-299` and `531-539` wire each Drum Return's `StripNode` into an ungated static `KeyGain(send.gainDb, 0.0, EventFlow::Stop)` connected directly to `r->inputFor(destination)`, bypassing the host track's strip/mute/group-mute and solo gating.
+       - `Session::rackControls` (`adi_daw/src/adi/engine/session.cpp:835-850`) sets the Drum Return strip's `audible` solely from rack-internal mute/solo, never from the host track's hearing/mute state.
+       - `planGraph` / `hearing` (`adi_daw/src/adi/engine/plan.cpp`, `adi_daw/src/adi/engine/mixer.cpp:481-628`) only inspect `model.routing` sends, not `rack_chain_sends.return_track_id`, so Solo-in-Place does not keep the target Song Return track audible when the Drum Rack's track (or its Group) is soloed, nor does it gate the feed when another track is soloed.
+     - **Fix size:** Medium (~50-90 lines across `plan.cpp`, `mixer.cpp`, `session.cpp`, and `realize.cpp`, plus regression tests). Feed active Drum Return -> Song Return routes into `hearing()` so Solo-in-Place keeps the destination Song Return open when the host track/group is soloed (and soloing the return hears the source), and gate each Drum Return -> Song Return connection through a session-owned controlled node updated alongside `StripBank::sync` / `hearing()` so host track mute, group mute, and solo gating apply as they do for track sends (`mixer.cpp:521-522, 626`).
+  2. **[Medium — wrong screen result] Newly created Drum Return chains stay hidden out of view when `Returns` is open and `Sends` is off:**
+     - **Repro:** Open a Drum Rack with 1 return chain in Device View, click `Returns` (`R`) ON while leaving `Sends` (`S`) OFF (`Return Chains` list starts at `rows=1`, `height=20`, `panelW=590`), then click `Create Return Chain` (`+`) three times so 4 return chains exist. Reproduced in a live `AdiRootComponent` harness:
+       - `Return Chains` now has `4` rows, **but stays stuck at `height=20` (`row1Y=20`, outside its 20 px bounds)** so Return B, Return C, and Return D are clipped off-screen until the user toggles `Sends` ON (which widens the panel from `590` to `664`, triggering `DevicePanelView::resized()` and expanding `Return Chains` to `height=71`).
+     - **Cause:** `RackView::present` (`adi_daw/src/juce/ui_devices.cpp:1595-1620`) updates `bottom->rows` via `bottom->present(next)` without calling `owner.resized()`. `DeviceChainStrip::present` (`ui_devices.cpp:4225`) calls `DeviceChainStrip::resized()` -> `p->setBounds(x, 0, width, h)` (`ui_devices.cpp:4318`), which is a no-op when `width` is unchanged (`Sends` OFF leaves `extraWidth()` and `sectionWidth()` unchanged), so `RackView::layout` (`ui_devices.cpp:1585`, computing `20 * std::max(1, bottom->getNumRows())`) never re-runs.
+     - **Fix size:** Small (~5 lines in `RackView::present` in `adi_daw/src/juce/ui_devices.cpp` to call `owner.resized()` whenever `bottom->getNumRows()` changes, plus a UI test adding/undoing return chains with `Returns` ON and `Sends` OFF).
+- **For win:** `codex/drum-kit` (`8e49405a2`) — **LAND AFTER FIXES** (two findings: Drum Return -> Song Return track ignoring Track/Group Mute and Solo-in-Place, and `Return Chains` height staying stuck at 1 row when adding returns with `Sends` off).
+
+---
+
 ## 2026-12-19 — Second look: `codex/track-defaults` (`e46645704`; fixes `c0ff25b0e`, `45c3c2e5e`; SC-281, SC-307, SC-308 staged 1.42)
 
 - **Verdict:** **LAND**
