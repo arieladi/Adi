@@ -829,6 +829,7 @@ class ClipViewPanel final : public juce::Component,
     const engine::ClipNode *node() const noexcept { return node_; }
     juce::Colour colour() const noexcept { return colour_; }
     const textproj::Meter &meter() const noexcept { return meter_; }
+    std::int64_t beatOrigin() const noexcept { return details_ ? details_->beatOriginTicks.value_or(0) : 0; }
     juce::Rectangle<int> activatorArea() const noexcept;
     juce::Rectangle<int> titleArea() const noexcept;
     juce::Rectangle<int> mainArea() const noexcept;
