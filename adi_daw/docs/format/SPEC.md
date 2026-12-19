@@ -772,6 +772,11 @@ A track's signal path is an ordered list of `devices`. A device MAY own nested
 velocity and chain-select zones. `macros` and `macro_mappings` give the 8/16-macro
 model with per-target range and curve.
 
+A rack's `rack_kind` is `audio_effect`, `instrument`, `midi_effect` or `drum`.
+When it is NULL, infer the kind from the contents. An instrument inside a
+nested chain makes the enclosing rack an Instrument Rack. A reader skips
+an unfamiliar kind and its children and names the rack (ADR-0253).
+
 Modelling racks natively — rather than as "a plugin that happens to contain
 plugins" — is what lets the AI agent reason about and build them.
 

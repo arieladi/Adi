@@ -569,7 +569,8 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
           });
 
     query(m, db, "device_chains",
-          "SELECT id, parent_device_id, track_id, ord, name, muted, soloed "
+          "SELECT id, parent_device_id, track_id, ord, name, muted, soloed, "
+          "       key_zone IS NOT NULL OR vel_zone IS NOT NULL OR chain_zone IS NOT NULL "
           "FROM device_chains ORDER BY track_id, parent_device_id, ord, id",
           [&](const SQLite::Statement& st) {
               DeviceChain c;
@@ -580,6 +581,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               c.name = st.getColumn(4).getString();
               c.muted = flag(st, 5);
               c.soloed = flag(st, 6);
+              c.hasZones = flag(st, 7);
               m.deviceChains.push_back(std::move(c));
           });
 

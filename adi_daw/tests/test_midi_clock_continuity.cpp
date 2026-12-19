@@ -530,5 +530,96 @@ void fanoutReleases(Precision width) {
     check(stopped.instruments[0]->events(EventType::NoteOn)==130 && stopped.instruments[0]->events(EventType::NoteOff)==130 &&
           silent(*stopped.instruments[0]),"a delayed dead-end Stop branch cannot retain released ownership and exhaust the bounded voice table");
 }
+
+void rackNotesAtSwap(Precision width) {
+    Fixture f(width, 128);
+    f.store->db().exec(
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack) VALUES(10,1,1,'Legacy Rack',1);"
+        "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(11,10,0),(12,10,1);"
+        "UPDATE devices SET chain_id=11 WHERE id=1;"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(20,12,0,'Nested',1,'instrument');"
+        "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(21,20,0);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,21,0,1,'Delay'),(3,21,1,1,'Slow');"
+        "INSERT INTO device_chains(id,track_id) VALUES(9,9);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(4,9,0,1,'Downstream')");
+    f.write({Fixture::note(42, 0, 24024)});
+    f.load();
+    check(f.session.tapFor(1, Tap::PreFx) && f.session.tapFor(1, Tap::PreFx) == f.session.tapFor(1, Tap::PostFx),
+          "a legacy kindless instrument rack's Pre FX tap follows its sum");
+    const auto instrument = [&](std::int64_t id) {
+        return dynamic_cast<Instrument*>(f.session.instanceFor(id));
+    };
+    const auto* fast = instrument(1);
+    const auto* slow = instrument(3);
+    const auto* downstream = instrument(4);
+    check(fast && slow && downstream, "all rack instruments and the downstream consumer were placed");
+    if (!fast || !slow || !downstream) return;
+    f.render();
+    check(fast->count == 2 && slow->count == 0 && downstream->count == 0,
+          "the fast consumer heard both events while the delayed branch still held them");
+    f.store->db().exec("UPDATE device_chains SET ord=2 WHERE id=11");
+    f.refresh();
+    while (f.clock < 768) f.render();
+    check(instrument(1) == fast && instrument(3) == slow && instrument(4) == downstream && f.loads == 3,
+          "reordering a branch retains all instrument identities");
+    const auto pairAt = [](const Instrument& instance, std::int64_t on) {
+        return instance.count == 2 && instance.heard[0].event.type == EventType::NoteOn &&
+               instance.heard[0].sample == on && instance.heard[1].event.type == EventType::NoteOff &&
+               instance.heard[1].sample == on + 100 &&
+               instance.heard[1].event.noteId == instance.heard[0].event.noteId && silent(instance);
+    };
+    check(pairAt(*fast, 0) && pairAt(*slow, 512) && downstream->count == 0,
+          "each branch hears its note once and the instrument rack consumes it across the swap");
 }
-int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+
+void rackInput(Precision width) {
+    Fixture f(width, 128);
+    f.store->db().exec(
+        "UPDATE tracks SET monitor_mode=1 WHERE id=1;"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,1,'Keys',1,'instrument');"
+        "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(11,10,0),(12,10,1);"
+        "UPDATE devices SET chain_id=11 WHERE id=1;"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,12,0,1,'Second')");
+    f.write({Fixture::note(42, q * 2, q)});
+    f.load();
+    f.render();
+    const auto both = [&](EventType type, std::size_t count) {
+        return f.instruments[0] && f.instruments[1] &&
+               f.instruments[0]->events(type) == count && f.instruments[1]->events(type) == count;
+    };
+    check(f.session.previewMidiNote(1, 65, 96, true), "start an instrument rack audition");
+    f.render();
+    check(both(EventType::NoteOn, 1), "one audition reaches both instrument branches once");
+    check((f.session.midiKeysSounding(1)[1] & 2u) != 0, "the track shows a held rack audition key");
+    f.session.stopMidiPreview();
+    // The preview driver's minimum audible duration is 20 ms (960 samples).
+    while (f.clock < 128 + 960) f.render();
+    check(both(EventType::NoteOff, 1) && f.instruments[0]->heard[1].sample == 128 + 960 &&
+              f.instruments[1]->heard[1].sample == 128 + 960,
+          "both instruments release the short audition at the same minimum duration");
+    check((f.session.midiKeysSounding(1)[1] & 2u) == 0, "the audition key clears with its release");
+    check(f.session.enqueueMidiInput(f.clock, {0, EventType::NoteOn, 1, 61, 7, 0, 96./127.}) &&
+          f.session.enqueueMidiInput(f.clock + 32, {0, EventType::NoteOff, 1, 61, 7, 0, 0.}),
+          "queue a monitored note");
+    f.render();
+    check(both(EventType::NoteOn, 2) && both(EventType::NoteOff, 2),
+          "each instrument receives the monitored pair once");
+}
+
+void audioRackNotes(Precision width) {
+    Fixture f(width, 128);
+    f.store->db().exec(
+        "UPDATE devices SET ord=2 WHERE id=1;"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,0,'Parallel',1,'audio_effect');"
+        "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(11,10,0),(12,10,1);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,11,0,1,'Delay')");
+    f.write({Fixture::note(42, 0, 24024)});
+    f.load();
+    const auto* instrument = dynamic_cast<Instrument*>(f.session.instanceFor(1));
+    while (f.clock < 768) f.render();
+    check(instrument && instrument->count == 2 && instrument->heard[0].sample == 512 &&
+              instrument->heard[1].sample == 612 && silent(*instrument),
+          "an audio effect rack passes a single compensated note pair");
+}
+}
+int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);rackNotesAtSwap(width);audioRackNotes(width);rackInput(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

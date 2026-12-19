@@ -76,6 +76,8 @@ void presetFileLoads(device::Vst3Host& host, const juce::PluginDescription& desc
     auto* client = instance->getVST3Client();
     const juce::MemoryBlock preset = client != nullptr ? client->getPreset() : juce::MemoryBlock();
     device::Vst3Device vst(std::move(instance), device::identityOf(desc));
+    check(!vst.latencyReport().known && vst.latencySamples() == 0,
+          "a VST3 opened before playback preparation has unknown latency");
     check(preset.getSize() > 48, "the fixture's state saves as a .vstpreset (Steinberg's PresetFile)");
     check(vst.programNames().empty() && vst.currentProgram() == -1 && !vst.selectProgram(0),
           "a plug-in that declares no programs lists none and takes no program change");

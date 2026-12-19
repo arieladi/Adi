@@ -331,6 +331,7 @@ struct DeviceChain {
     std::string name;
     bool muted = false;
     bool soloed = false;
+    bool hasZones = false;
 };
 
 /// `devices`: one row per device in a chain, in `ord` order. Read in
