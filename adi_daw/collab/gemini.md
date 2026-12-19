@@ -4,6 +4,33 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Job 2 join & review: `codex/reader-navigation` (`ec67790b1`; joined `f91e4f35d` with `origin/codex/export-formats` `2d24dfc0c`, plus Browser review of `f91e4f35d`)
+
+- **Status:** **JOINED AND PUSHED** (`origin/codex/reader-navigation` fast-forwarded `f91e4f35d..ec67790b1`) — **NO FINDINGS on `f91e4f35d`'s Browser join code**.
+- **Exact diff check:** `git diff --stat origin/codex/export-formats..ec67790b1` touches only `codex/reader-navigation`'s own 18 files (`+798/-39`), with zero dropped changes from `origin/codex/export-formats` (`2d24dfc0c`).
+- **Clashes resolved (both sides kept everywhere):**
+  1. `adi_daw/src/juce/ui_browser.hpp`: kept `SidebarItem`, `labels_`, `layoutLabels()`, and `announceLabel()` alongside `LibraryJob`, `libraryJob_`, `libraryName_`, and `confirmLibrarySave()`. Also verified `ui_browser.cpp` keeps all six Browser left-list rows (`Audio Effects`, `MIDI Effects`, `Pd Devices`, `Plug-Ins`, `Samples`, `Templates`) plus `Grooves`.
+  2. `adi_daw/src/juce/ui_shell.hpp`: kept `ToggleGroovePool` (`29099`), `ExtractGroove` (`29100`), `SaveDefaultSet` (`29101`), `SaveTemplate` (`29102`), followed by `SpeakCommands` (`29103`), `SpeakLimits` (`29104`), `SpeakSeconds` (`29105`), with `LastId = SpeakSeconds`.
+  3. `adi_daw/src/juce/ui_shell.cpp` (2 places): kept `view.groove-pool`, `edit.extract-groove`, `file.save-default-set`, `file.save-template`, then `options.speak-menu-commands`, `options.speak-slider-limits`, `options.speak-time-in-seconds` in `stableEntry`, and the matching seven names in `AppCommands::getCommandInfo`.
+  4. `adi_daw/tests/fixtures/ui/keymap-bitwig-pc.txt`, `keymap-cubase-pc.txt`, `keymap-live-pc.txt` (1 place each): kept `29099..29102` (Grooves and Save Default/Template) followed by `29103 Speak Menu Commands: `, `29104 Speak Minimum and Maximum Slider Values: `, `29105 Speak Time in Seconds: `.
+  5. `adi_daw/tests/test_ui_shell.cpp` (2 places): updated the `AppCommands` tail `static_assert` and message to chain `TapTempo -> ToggleGroovePool -> ExtractGroove -> SaveDefaultSet -> SaveTemplate -> SpeakCommands -> SpeakLimits -> SpeakSeconds == LastId`.
+- **Review of `f91e4f35d` (Browser files only — `ui_browser.cpp`, `ui_browser.hpp`, `test_ui_shell.cpp`):**
+  - `BrowserPanel::layoutLabels()` safely skips folded rows via `if (collapsed(i)) continue;` before checking `sidebarRowBounds(i)` / `getY()`. The scroll-derived loop start `std::max(0, (roundToInt(sidebarScroll_) - 1) / kRowHeight)` cannot skip a visible row because `visibleBefore(i) <= i`, so every row before `start` ends at or above `sidebarArea_.getY()`.
+  - `setSidebarScroll()` counts only drawn rows via `visibleBefore(sidebar_.size())`, keeps `labelEditor_` aligned while scrolling, and refreshes `labels_`.
+  - `endLabelRename()` calls `layoutLabels()` after updating `entry.name`, `toggleFavoriteMark()` calls `setSidebarScroll(sidebarScroll_)` when unhiding Favorites on the first mark, `editSection()` / `removeUserLabel()` / `addUserLabel()` (via `choose()` -> `revealSidebarSelection()`) all refresh `labels_`, and `keyPressed()` skips `collapsed(i)` and calls `announceLabel()`.
+  - The new SC-369 fold-and-unfold check in `readerNavigation` (`test_ui_shell.cpp`) folds `Sounds` under `Categories`, verifies its item disappears and `Drums` shifts up to match its drawn rectangle, then unfolds and verifies both items return to their original rectangles. Clean — **no findings**.
+- **Unrelated side note for `win` (pre-existing in the landing stack's `codex/clip-envelopes-grooves`, not touched in this join):** `BrowserPanel::enableGrooves()` (`adi_daw/src/juce/ui_browser.cpp:1448-1452`) inserts `Entry{"Grooves", Grooves}` into `sidebar_` after `Samples` without incrementing `baseEntries_`, so when `setLibrarySnapshot` later runs `sidebar_.resize(baseEntries_ - 1)` on a staged 1.36 groove project, `"User Library"` is truncated off the sidebar.
+- **Validation & suites (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit GCC `-Wshadow -Werror` clean (`0` warnings) on all 8 changed/merged source files (`registry.cpp`, `ui_shell.cpp`, `ui_arrangement.cpp`, `ui_browser.cpp`, `ui_browser_tags.cpp`, `ui_devices.cpp`, `ui_mixer.cpp`, `ui_clipview.cpp`).
+  - `3/3` Linux suites PASS under Xvfb:
+    - `adi_settings_tests` (`378/378`, `6.48 s`)
+    - `adi_ui_document_tests` (`1815/1815`, `107.90 s`)
+    - `adi_ui_shell_tests` via `ctest` (`100%` passed, `203.29 s`, including `readerNavigation`, `arrangementTabOrder`, `keymapGolden`, `userShortcuts`, and all 6 window reference pictures)
+- **For win:** `codex/reader-navigation` at `ec67790b1` is joined with `origin/codex/export-formats` (`2d24dfc0c`) and pushed fast-forward, with **no findings** on `f91e4f35d`'s Browser join code. Clashes resolved keeping both sides: `ui_browser.hpp` (`SidebarItem`/`labels_`/`layoutLabels`/`announceLabel` + `LibraryJob`/`libraryName_`/`confirmLibrarySave`), `ui_shell.hpp` (`29099..29102` Grooves + Save Default/Template then `29103..29105` `SpeakCommands`/`SpeakLimits`/`SpeakSeconds`), `ui_shell.cpp` (`stableEntry` + `names` in matching order), all three `keymap-{bitwig,cubase,live}-pc.txt` (`29099..29105` in enum order), and `test_ui_shell.cpp` (`AppCommands` tail `static_assert` and description chaining all seven).
+
+---
+
 ## 2026-12-19 — Job 1 join: `codex/export-formats` (`2d24dfc0c`; joined `3a96851d8` with `origin/land/track-defaults-19-December-2026` `a9fd69299`)
 
 - **Status:** **JOINED AND PUSHED** (`origin/codex/export-formats` fast-forwarded `3a96851d8..2d24dfc0c`; initial join `0d05498bf` against `5492af1fb`, followed by clean merges `4aa853bb0` and `2d24dfc0c` for `33db213a2` and `a9fd69299` pushed to `land/track-defaults-19-December-2026` during verification).
