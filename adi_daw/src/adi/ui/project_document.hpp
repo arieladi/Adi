@@ -444,7 +444,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool insertDrumDevice(const DrumTarget&, const rows::PluginRef&);
     bool loadDrumSamples(std::int64_t track, std::int64_t rack, int key,
                          std::span<const std::filesystem::path> files, std::int64_t nowUtc, bool layer = false);
-    bool swapDrumPads(std::int64_t track, std::int64_t rack, int from, int to);
+    bool swapDrumPads(std::int64_t track, std::int64_t rack, int from, int to, bool layer = false);
     bool loadSampleInstrument(std::int64_t track, const std::filesystem::path &file, std::int64_t nowUtc);
     bool assignSample(std::int64_t device, std::int32_t slot, const std::filesystem::path &file, std::int64_t nowUtc);
     bool clearSample(std::int64_t device, std::int32_t slot);

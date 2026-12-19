@@ -89,7 +89,7 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
             grid.highlight(-1);
             const int to = grid.keyAt(e.getEventRelativeTo(&grid).getPosition());
             if (to>=0 && to!=key && grid.current() && grid.root.swapDrumPads)
-                grid.root.swapDrumPads(grid.track, grid.rack, key, to);
+                grid.root.swapDrumPads(grid.track, grid.rack, key, to, layering(e.mods));
         }
     };
     struct Entry {

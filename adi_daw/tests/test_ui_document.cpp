@@ -2090,6 +2090,23 @@ void playDrumKit(const std::filesystem::path &dir) {
     check(joined && placed() && doubled(), "SC-309: Utility follows the nested rack on its own pad and passes both sounds");
     check(joined && document->ops().undo().ok && document->synchronise() && !placed() && doubled(),
           "SC-309: Undo removes only the effect from the layered pad");
+    const auto devices = [&] {
+        return db.execAndGet("SELECT group_concat(id,',') FROM (SELECT id FROM devices "
+                             "WHERE is_rack=0 ORDER BY id)").getString();
+    };
+    const auto instruments = devices();
+    const bool combined = document->swapDrumPads(midiTrack,rack,36,60,true);
+    const auto allThree = [&] {
+        return devices()==instruments && notes::captureNotes(store,1).from()==notesBefore &&
+               db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt()==1 &&
+               db.execAndGet("SELECT count(*) FROM rack_drum_chains m JOIN devices r ON r.chain_id=m.chain_id "
+                             "JOIN device_chains c ON c.parent_device_id=r.id WHERE m.receive_note=60 "
+                             "AND r.rack_kind='instrument'").getInt()==2 && play()>2.5f*one;
+    };
+    check(combined && allThree(), "SC-309: Alt-drag a single hit onto a layered pad, playing all three original voices");
+    check(combined && document->ops().undo().ok && document->synchronise() && devices()==instruments && doubled() &&
+              document->ops().redo().ok && document->synchronise() && allThree(),
+          "SC-309: Undo and Redo move both device trees intact without rewriting clip notes");
     check(document->insertBuiltin(kDrumRackUid,0,{}) &&
               db.execAndGet("SELECT count(*) FROM devices WHERE rack_kind='drum'").getInt()==2,
           "SC-295: dropping the kit into empty space creates a MIDI track");

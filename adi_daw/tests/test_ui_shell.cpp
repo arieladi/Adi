@@ -6517,7 +6517,9 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
               db.execAndGet("SELECT soloed FROM device_chains WHERE id=73").getInt()==1,
           "SC-295: Mute and Solo operate on the corresponding chains");
     int from = -1, to = -1;
-    root.swapDrumPads = [&](std::int64_t track, std::int64_t rack, int a, int b) {
+    bool combine = false;
+    root.swapDrumPads = [&](std::int64_t track, std::int64_t rack, int a, int b, bool layerPads) {
+        combine = layerPads;
         if (track!=2 || rack!=71) return false;
         from=a;
         to=b;
@@ -6528,7 +6530,7 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     kick->mouseDrag(pressAt(*kick, target, juce::ModifierKeys::leftButtonModifier));
     kick->mouseUp(pressAt(*kick, target));
     refresh();
-    check(from==36 && to==42 && kick->getName()=="Hat" && hat->getName()=="Kick",
+    check(!combine && from==36 && to==42 && kick->getName()=="Hat" && hat->getName()=="Kick",
           "SC-295: dragging between two pads swaps their Receive notes and names");
     int first = -1;
     std::vector<std::filesystem::path> samples;
@@ -6720,6 +6722,32 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     check(destination.track==2 && destination.rack==71 && destination.returnChain==75 &&
               dropped=="org.adidaw.builtin.utility", "SC-309: the return strip accepts an effect on its own chain");
     root.loadDrumDevice = {};
+    root.swapDrumPads = [&](std::int64_t track, std::int64_t rack, int a, int b, bool layerPads) {
+        combine = layerPads && track==2 && rack==71 && a==36 && b==42;
+        return true;
+    };
+#if JUCE_MAC
+    const int layerModifier = juce::ModifierKeys::commandModifier;
+#else
+    const int layerModifier = juce::ModifierKeys::altModifier;
+#endif
+    const auto end = kick->getLocalPoint(hat,centre(*hat));
+    kick->mouseDown(pressAt(*kick,centre(*kick),juce::ModifierKeys::leftButtonModifier|layerModifier));
+    kick->mouseDrag(pressAt(*kick,end,juce::ModifierKeys::leftButtonModifier|layerModifier));
+    kick->mouseUp(pressAt(*kick,end,layerModifier));
+    check(combine, "SC-309: Alt-drag from pad to pad requests one combined Instrument Rack");
+    const bool grouped = document->swapDrumPads(2,71,36,42,true);
+    check(grouped && db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains l ON l.id=d.chain_id "
+                                 "JOIN devices r ON r.id=l.parent_device_id AND r.rack_kind='instrument' "
+                                 "JOIN rack_drum_chains m ON m.chain_id=r.chain_id "
+                                 "WHERE m.receive_note=42 AND l.muted=1 AND d.id IN (80,81)").getInt()==2 &&
+              db.execAndGet("SELECT count(*) FROM device_chains WHERE id=73 AND muted=0 AND soloed=0").getInt()==1,
+          "SC-309: move the individual mixers inside the new rack and leave the combined pad active");
+    check(grouped && document->ops().undo().ok && muted()==2 && mapped() &&
+              db.execAndGet("SELECT count(*) FROM rack_chain_sends WHERE chain_id=72 AND return_chain_id=75 "
+                            "AND gain_db=-9").getInt()==1,
+          "SC-309: one Undo restores the source mixer, mapping, choke and send");
+    root.swapDrumPads = {};
 }
 
 void rackMixer(AppCommands &commands, const std::filesystem::path &dir) {

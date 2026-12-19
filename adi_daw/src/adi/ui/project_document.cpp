@@ -3729,8 +3729,72 @@ std::vector<Payload> loadStates(const PreparedSampleAssignment &prepared) {
             out.push_back(r.payload);
     return out;
 }
+// Keep the destination chain as the single pad facing the Drum Rack. Move the
+// devices themselves so a layer keeps its instrument, effects and live state.
+void layerDrumPads(Store &store, std::int64_t track, std::int64_t rack, int from, int to,
+                   std::int64_t retained, std::vector<OpRequest> &requests, OpTransactionInputs &inputs) {
+    const auto snapshot = engine::SnapshotBuilder::fromStore(store, {}, false);
+    const auto *owner = snapshot->findTrack(track);
+    if (!owner) throw std::runtime_error("The drum track disappeared.");
+    std::vector<const engine::RackChainNode *> layers;
+    const engine::RackChainNode *source = nullptr, *destination = nullptr;
+    for (const auto &node : owner->rackChains) {
+        if (node.rack!=rack || !node.drum || node.drum->isReturn) continue;
+        if (node.drum->receive==from) {
+            if (!source && node.hasDevices) source = &node;
+        } else if (node.drum->receive==to) {
+            if (!destination) destination = &node;
+        } else continue;
+        layers.push_back(&node);
+    }
+    if (!source) throw std::runtime_error("The dragged pad is empty.");
+    auto &db = store.db();
+    RowIds ids(db);
+    ids.reserve("devices",retained);
+    const auto nested = ids.next("devices");
+    const auto append = [&](const char *type, Payload payload) {
+        requests.push_back(track_edits_detail::op(type, std::move(payload), "Layer Drum Pads"));
+    };
+    if (!destination) {
+        destination = source;
+        Payload mapping{{"id",source->id},{"receive",to}};
+        if (source->drum->play) mapping["play"] = *source->drum->play;
+        if (source->drum->choke) mapping["choke"] = *source->drum->choke;
+        append("chain.setDrum",std::move(mapping));
+    }
+    append("device.insert",{{"id",nested},{"chain",destination->id},{"ord",0},
+                            {"name","Instrument Rack"},{"rack",true},{"rackKind","instrument"}});
+    std::int64_t order = 0;
+    for (const auto *node : layers) {
+        const auto id = node->id;
+        inputs.rowGuards.push_back({"device_chains", {{"id",id}}, adi::detail::captureRow(db,"device_chains","id",id)});
+        inputs.rowGuards.push_back({"rack_drum_chains", {{"chain_id",id}},
+                                    adi::detail::captureRow(db,"rack_drum_chains","chain_id",id)});
+        if (node->mixAvailable)
+            inputs.rowGuards.push_back({"rack_chain_mix", {{"chain_id",id}},
+                                        adi::detail::captureRow(db,"rack_chain_mix","chain_id",id)});
+        const Payload selector{{"chain_id",id}};
+        inputs.rowSetGuards.push_back({"devices",selector,adi::detail::captureGuardRows(store,"devices",selector)});
+        const auto branch = ids.next("device_chains");
+        append("chain.create",{{"id",branch},{"device",nested},{"ord",order++},{"name",node->name},
+                               {"muted",node->muted},{"soloed",node->soloed}});
+        if (node->volumeDb!=0.) append("chain.setVolume",{{"id",branch},{"db",node->volumeDb}});
+        if (node->pan!=0.) append("chain.setPan",{{"id",branch},{"pan",node->pan}});
+        for (const auto &device : adi::detail::deviceChainOrder(db,id))
+            append("device.move",{{"id",device.id},{"chain",branch},{"ord",device.ord}});
+        if (node!=destination) {
+            append("chain.delete",{{"id",id}});
+            continue;
+        }
+        // Apply the individual mix once, inside the Instrument Rack.
+        if (node->muted) append("chain.setMute",{{"id",id},{"muted",false}});
+        if (node->soloed) append("chain.setSolo",{{"id",id},{"soloed",false}});
+        if (node->volumeDb!=0.) append("chain.setVolume",{{"id",id},{"db",0.}});
+        if (node->pan!=0.) append("chain.setPan",{{"id",id},{"pan",0.}});
+    }
+}
 } // namespace
-bool ProjectDocument::swapDrumPads(std::int64_t track, std::int64_t rack, int from, int to) {
+bool ProjectDocument::swapDrumPads(std::int64_t track, std::int64_t rack, int from, int to, bool layer) {
     if (refuseDuringExport()) return false;
     try {
         if (from < 0 || from > 127 || to < 0 || to > 127 || from == to)
@@ -3749,26 +3813,30 @@ bool ProjectDocument::swapDrumPads(std::int64_t track, std::int64_t rack, int fr
                 adi::detail::deviceChainOwner(db, adi::detail::signedInteger(owner->at("chain_id"))) != track)
                 throw std::runtime_error("The selected Drum Rack changed.");
             inputs.rowGuards.push_back({"devices", {{"id",rack}}, owner});
-            SQLite::Statement rows(db, "SELECT m.chain_id,m.receive_note,m.play_note,m.choke_group "
-                                        "FROM rack_drum_chains m JOIN device_chains c ON c.id=m.chain_id "
-                                        "WHERE c.parent_device_id=? AND m.receive_note IN (?,?) AND m.is_return=0 "
-                                        "ORDER BY c.ord,c.id");
-            rows.bind(1, rack);
-            rows.bind(2, from);
-            rows.bind(3, to);
-            bool hasSource = false;
-            while (rows.executeStep()) {
-                const auto id = rows.getColumn(0).getInt64();
-                const bool picked = rows.getColumn(1).getInt() == from;
-                hasSource = hasSource || picked;
-                Payload mapping{{"id", id}, {"receive", picked ? to : from}};
-                if (!rows.getColumn(2).isNull()) mapping["play"] = rows.getColumn(2).getInt();
-                if (!rows.getColumn(3).isNull()) mapping["choke"] = rows.getColumn(3).getInt();
-                requests.push_back(track_edits_detail::op("chain.setDrum", std::move(mapping), "Swap Drum Pads"));
-                inputs.rowGuards.push_back({"rack_drum_chains", {{"chain_id",id}},
-                    adi::detail::captureRow(db, "rack_drum_chains", "chain_id", id)});
+            if (layer) {
+                layerDrumPads(*store_,track,rack,from,to,retainedDeviceId(),requests,inputs);
+            } else {
+                SQLite::Statement rows(db, "SELECT m.chain_id,m.receive_note,m.play_note,m.choke_group "
+                                            "FROM rack_drum_chains m JOIN device_chains c ON c.id=m.chain_id "
+                                            "WHERE c.parent_device_id=? AND m.receive_note IN (?,?) AND m.is_return=0 "
+                                            "ORDER BY c.ord,c.id");
+                rows.bind(1, rack);
+                rows.bind(2, from);
+                rows.bind(3, to);
+                bool hasSource = false;
+                while (rows.executeStep()) {
+                    const auto id = rows.getColumn(0).getInt64();
+                    const bool picked = rows.getColumn(1).getInt() == from;
+                    hasSource = hasSource || picked;
+                    Payload mapping{{"id", id}, {"receive", picked ? to : from}};
+                    if (!rows.getColumn(2).isNull()) mapping["play"] = rows.getColumn(2).getInt();
+                    if (!rows.getColumn(3).isNull()) mapping["choke"] = rows.getColumn(3).getInt();
+                    requests.push_back(track_edits_detail::op("chain.setDrum", std::move(mapping), "Swap Drum Pads"));
+                    inputs.rowGuards.push_back({"rack_drum_chains", {{"chain_id",id}},
+                        adi::detail::captureRow(db, "rack_drum_chains", "chain_id", id)});
+                }
+                if (!hasSource) throw std::runtime_error("The dragged pad is empty.");
             }
-            if (!hasSource) throw std::runtime_error("The dragged pad is empty.");
         }
         const auto result = ops_.commitPrepared(requests, [&](Store &store, Actor) {
             return OpJournal(store).commitCaptured(requests, source, options, inputs);

@@ -3070,8 +3070,8 @@ class AdiApplication final : public juce::JUCEApplication,
             if (root_) root_->say(document_->error());
             return false;
         };
-        root->swapDrumPads = [this](std::int64_t track, std::int64_t rack, int from, int to) {
-            if (document_->swapDrumPads(track, rack, from, to)) return true;
+        root->swapDrumPads = [this](std::int64_t track, std::int64_t rack, int from, int to, bool layer) {
+            if (document_->swapDrumPads(track, rack, from, to, layer)) return true;
             if (root_) root_->say(document_->error());
             return false;
         };
