@@ -4,6 +4,31 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex-work/info-text` (`aacadf8d6`; SC-367, staged 1.41)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Clean `git merge-tree` against `origin/main` (`a4464f135`, zero conflicts).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_remarks_tests`, `adi_device_presets_tests`, `adi_edit_plan_tests`, `adi_ui_document_tests`, and `adi_ui_shell_tests`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 12 changed `.cpp` source files (`clip_image.cpp`, `device_copy.cpp`, `device_presets.cpp`, `edit_rows.cpp`, `snapshot.cpp`, `ops_catalog.cpp`, `store.cpp`, `track_image.cpp`, `project_document.cpp`, `ui_arrangement.cpp`, `ui_devices.cpp`, `ui_shell.cpp`).
+  - `4/4` affected Linux suites PASS under Xvfb: `adi_remarks_tests` (`4.81 s`), `adi_device_presets_tests` (`1.48 s`), `adi_edit_plan_tests` (`20.19 s`), and `adi_ui_shell_tests` (`211.69 s`).
+  - Verified plain 1.24 gating (no `object_info` table created on open, `snapshot->objectInfo == nullptr`, `info.setText` cleanly refused), UTF-8 Info Text round-trip + Undo/Redo, and range-delete mid-clip split (`arranger.splice`).
+- **Findings (both reproduced live):**
+  1. **High — Splitting (`clip.split` / `Ctrl+E`) or `clip.duplicate` on any clip that has Info Text fails:**
+     - **Repro:** In a staged 1.41 project, attach Info Text to a clip via `info.setText`, then split the clip (`clip_edit::prepareSplit` + `commitPrepared`, used by `Ctrl+E` Split and Bounce splits) or commit a `clip.duplicate` op carrying the cloned clip image. `prepareSplit` succeeds, then `commitPrepared` fails with `clip.split: cannot build inverse: split cannot change unrelated tables`; `clip.duplicate` fails with `clip.duplicate: cannot build inverse: duplicate can only create captured clip rows`.
+     - **Cause:** `adi_daw/src/adi/clip_image.cpp:19` added `{"object_info", "id"}` to `children` and `adi_daw/src/adi/edit_rows.cpp:165` registered `{"object_info", "id"}`, so split/duplicate payloads include `object_info` rows, but `clipTables` in `adi_daw/src/adi/clip_edit_ops.cpp:226` was not updated to include `"object_info"`. (`test_remarks.cpp` only exercised `prepareDuplicate`, which emits `arranger.splice` rather than `clip.split` or `clip.duplicate`.)
+     - **Fix size:** Small (add `"object_info"` to `clipTables` in `adi_daw/src/adi/clip_edit_ops.cpp:226` and add a split + undo/redo regression test on an annotated clip).
+  2. **High — Cross-project clip paste (`preparePaste`, SC-190) and loading an annotated device preset (`.adipreset`) into a plain 1.24 project both fail completely:**
+     - **Repro:**
+       - Copy a clip that has Info Text from a staged 1.41 project (`clip_edit::copyClip`) and paste it into a plain 1.24 project without `object_info` (`clip_edit::preparePaste`). Preparation fails with `row identity table is missing`, blocking the paste completely.
+       - Save a `.adipreset` from an annotated built-in device in a staged 1.41 project (`saveDevicePreset`, writing `"infoText"`) and load it into a plain 1.24 project (`loadDevicePreset`). The whole load fails with `info.setText: cannot build inverse: Info Text requires project format 1.41` and no device is inserted.
+     - **Cause:** `clip_edit::preparePaste` (`adi_daw/src/adi/clip_commands.cpp:770`) calls `cloneImage` without omitting `"object_info"` when the destination DB lacks the table, so `ids.next("object_info")` (`adi_daw/src/adi/clip_image.cpp:222`) fails on the missing table. Likewise, `ProjectDocument::finishDevicePreset` (`adi_daw/src/adi/ui/project_document.cpp:3336-3337`) appends `info.setText` whenever `presetValue.infoText` is present without checking `store_->db().tableExists("object_info")`, causing `infoOwner` (`adi_daw/src/adi/ops_catalog.cpp:235-236`) to reject the entire batch on 1.24 projects.
+     - **Fix size:** Small (omit `"object_info"` before `cloneImage` in `preparePaste` when `!tablePresent(store.db(), "object_info")`, guard `finishDevicePreset` with `store_->db().tableExists("object_info")`, and add 1.41→1.24 clip-paste and preset-load tests).
+- **For win:** `codex-work/info-text` (`aacadf8d6`) — **LAND AFTER FIXES** (2 High findings: `clipTables` missing `"object_info"` breaks `clip.split`/`clip.duplicate` on annotated clips; 1.41→1.24 clip paste and annotated `.adipreset` load fail when `object_info` is absent).
+
+---
+
 ## 2026-12-19 — First look: `codex/rack-chains` (`82aa0d914`; SC-303, SC-304, SC-305, staged 1.43 & 1.44)
 
 - **Verdict:** **LAND**
