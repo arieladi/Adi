@@ -754,6 +754,11 @@ std::optional<RackPlacement> Session::rackPlacement(const Node& stage, const Dev
         auto& branch = result.branches.emplace_back();
         branch.gate = &nodes.gate;
         branch.strip = &nodes.strip;
+        if (row->rackKind == "drum" && chain->drum) {
+            branch.chain = chain->id;
+            branch.drumReturn = chain->drum->isReturn;
+            branch.sends = chain->drumSends;
+        }
         for (const auto* device : layout.devices(chain->id)) {
             if (auto* node = deviceStage(*device, layout)) branch.devices.push_back(node);
             if (!device->isRack) {
@@ -805,7 +810,11 @@ std::vector<RackControl> Session::rackControls(const rows::Model& model) {
             }
         }
         const auto chains = layout.rackChains(row.id);
-        const bool solo = std::ranges::any_of(chains, [](const auto* chain) { return chain->soloed; });
+        const auto isReturn = [kind](const auto* chain) {
+            return kind == rack::RackKind::Drum && chain->drum && chain->drum->isReturn;
+        };
+        const bool solo = std::ranges::any_of(chains, [&](const auto* chain) { return !isReturn(chain) && chain->soloed; });
+        const bool soloReturn = std::ranges::any_of(chains, [&](const auto* chain) { return isReturn(chain) && chain->soloed; });
         for (const auto* chain : chains) {
             auto& branch = rack.branches[chain->id];
             RackGateSettings settings{chain->zones, kind, rack::FadeLaw::Gain, selector, row.enabled};
@@ -813,7 +822,7 @@ std::vector<RackControl> Session::rackControls(const rows::Model& model) {
                 // A drum branch listens to its Receive key, never the zone editor.
                 settings.zones = {};
                 settings.drum = chain->drum;
-                settings.enabled = row.enabled && chain->drum && !chain->drum->isReturn;
+                settings.enabled = row.enabled && chain->drum.has_value();
                 if (settings.enabled && chain->drum->choke) {
                     for (const auto* other : chains) {
                         if (!other->drum || !other->drum->receive || other->drum->choke != chain->drum->choke ||
@@ -824,7 +833,8 @@ std::vector<RackControl> Session::rackControls(const rows::Model& model) {
                 }
             }
             StripControlImage image;
-            image.audible = row.enabled && !chain->muted && (!solo || chain->soloed);
+            const bool groupSolo = isReturn(chain) ? soloReturn : solo;
+            image.audible = settings.enabled && !chain->muted && (!groupSolo || chain->soloed);
             image.config.volumeDb = chain->volumeDb;
             image.config.pan = chain->pan;
             // A hard selector edge lets a delay or reverb decay. A fade edge

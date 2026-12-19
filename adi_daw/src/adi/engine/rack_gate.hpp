@@ -55,7 +55,7 @@ public:
         }
         copy_.process(audio);
         choke.begin(io);
-        if (!io.noteOutput) return;
+        if (!io.noteOutput || (settings_.drum && settings_.drum->isReturn)) return;
         bool attack = false;
         const bool grouped = open_ && settings_.drum && settings_.drum->choke;
         std::int32_t lastFrame = -1;

@@ -87,6 +87,9 @@ struct RackBranch {
     Node* gate = nullptr;
     std::vector<Node*> devices;
     Node* strip = nullptr;
+    std::int64_t chain = 0;
+    bool drumReturn = false;
+    std::span<const rows::DrumSend> sends{};
 };
 
 /// `devicesFor` supplies a rack's sum as a serial stage. Its placement expands
@@ -309,6 +312,8 @@ public:
             Send,   ///< from a tap into a send's node, named by its routing row
             Branch, ///< rack router into one stable branch gate
             Join,   ///< a rack branch returning to its sum
+            DrumSend, ///< from a drum strip into a send gain
+            DrumReturn, ///< from the send gain to a rack or song return
         };
         std::int64_t track = 0;
         Leg leg = Leg::Next;

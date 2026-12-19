@@ -617,6 +617,33 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               m.deviceChains.push_back(std::move(c));
           });
 
+    if (m.drumRackStorage && db.tableExists("rack_chain_sends")) {
+        std::map<std::int64_t, DeviceChain*> branches;
+        for (auto& branch : m.deviceChains)
+            if (branch.drum && branch.parentDeviceId) branches.emplace(branch.id, &branch);
+        query(m, db, "rack_chain_sends",
+              "SELECT id,chain_id,return_chain_id,return_track_id,gain_db FROM rack_chain_sends ORDER BY id",
+              [&](const SQLite::Statement& st) {
+                  const DrumSend send{st.getColumn(0).getInt64(), optInt(st, 2), optInt(st, 3), st.getColumn(4).getDouble()};
+                  const auto source = branches.find(st.getColumn(1).getInt64());
+                  const auto target = send.returnChain ? branches.find(*send.returnChain) : branches.end();
+                  if (source != branches.end()) {
+                      auto& branch = *source->second;
+                      if (!branch.drum->isReturn && target != branches.end() && target->second->drum->isReturn &&
+                          target->second->parentDeviceId == branch.parentDeviceId && !send.returnTrack) {
+                          branch.drumSends.push_back(send);
+                          return;
+                      }
+                      if (branch.drum->isReturn && !send.returnChain && send.returnTrack && branch.drumSends.empty() &&
+                          trackById.contains(*send.returnTrack) && trackById.at(*send.returnTrack)->kind == "return") {
+                          branch.drumSends.push_back(send);
+                          return;
+                      }
+                  }
+                  m.problems.push_back("rack_chain_sends#" + std::to_string(send.id) + ": invalid drum send endpoints");
+              });
+    }
+
     query(m, db, "devices",
           "SELECT id, chain_id, ord, plugin_ref_id, name, enabled, is_rack, "
           "       rack_kind, preset_name, latency_samples, remote_host_id, "

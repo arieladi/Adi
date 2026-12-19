@@ -744,6 +744,51 @@ void simultaneousDrums(Precision width, bool reverse) {
           "SC-295: release the old voice before both simultaneous attacks in either order");
 }
 
+void drumReturns(Precision width) {
+    const auto render = [&](const char* change) {
+        Fixture f(width, 128);
+        test::installChainMix(*f.store);
+        if (!test::installDrumChains(*f.store)) throw std::runtime_error("missing drum sends");
+        auto& db = f.store->db();
+        db.exec(
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,1,'Kit',1,'drum');"
+            "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(11,10,1),(12,10,0);"
+            "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,is_return) VALUES"
+            "(11,60,60,0),(12,NULL,NULL,1);"
+            "UPDATE devices SET chain_id=11 WHERE id=1;"
+            "INSERT INTO rack_chain_mix(chain_id,volume_db) VALUES(11,-6.020599913279624),(12,-6.020599913279624);"
+            "INSERT INTO rack_chain_sends(id,chain_id,return_chain_id,gain_db) VALUES(20,11,12,-6.020599913279624);");
+        db.exec(change);
+        f.load();
+        for (int i=0; i<4; ++i) f.render();
+        return width == Precision::Float64 ? f.wide[64] : static_cast<double>(f.narrow[64]);
+    };
+    // Instrument 1/4, pad 1/2, send 1/2, return 1/2. The return is ordered
+    // before its source to keep graph order independent of Chain List order.
+    const auto close = [](double a, double b) { return std::abs(a-b) < 1e-6; };
+    check(close(render("DELETE FROM rack_chain_sends"), .125),
+          "SC-295: a drum return has no independent dry feed from the rack");
+    check(close(render("UPDATE device_chains SET ord=2 WHERE id=11"), .15625),
+          "SC-295: a post-fader send adds the wet branch to the dry pad exactly once");
+    check(close(render("UPDATE rack_chain_mix SET volume_db=0 WHERE chain_id=11"), .3125),
+          "SC-295: moving the pad fader changes its dry and sent levels together");
+    check(close(render("UPDATE device_chains SET muted=1 WHERE id=11"), 0.0) &&
+              close(render("UPDATE device_chains SET muted=1 WHERE id=12"), .125),
+          "SC-295: muting a pad removes its send, muting a return keeps the dry pad");
+    check(close(render("UPDATE device_chains SET soloed=1 WHERE id=11"), .15625),
+          "SC-295: a soloed drum still feeds its return");
+    check(close(render("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(8,'return','Room',1);"
+                       "INSERT INTO mixer_strip(track_id,volume_db) VALUES(8,-6.020599913279624);"
+                       "INSERT INTO rack_chain_sends(id,chain_id,return_track_id) VALUES(21,12,8);"), .140625),
+          "SC-295: a drum return routed to a song return leaves the rack sum and crosses its fader once");
+    check(close(render("INSERT INTO rack_chain_sends(id,chain_id,return_track_id) VALUES(21,12,1);"), .15625),
+          "SC-295: an invalid song destination keeps the return in the rack");
+    check(close(render("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(8,'return','Room',1);"
+                       "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES(81,'track',8,'track',1,'main');"
+                       "INSERT INTO rack_chain_sends(id,chain_id,return_track_id) VALUES(21,12,8);"), .15625),
+          "SC-295: an output back into the kit cannot create a cycle through its return");
+}
+
 void rackVelocity(Precision width) {
     Fixture f(width, 128);
     f.store->db().exec(
@@ -811,4 +856,4 @@ void audioRackNotes(Precision width) {
           "an audio effect rack passes a single compensated note pair");
 }
 }
-int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);rackNotesAtSwap(width);audioRackNotes(width);rackInput(width);rackAdmission(width);drumAdmission(width);drumChoke(width);simultaneousDrums(width,false);simultaneousDrums(width,true);rackVelocity(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);rackNotesAtSwap(width);audioRackNotes(width);rackInput(width);rackAdmission(width);drumAdmission(width);drumChoke(width);simultaneousDrums(width,false);simultaneousDrums(width,true);drumReturns(width);rackVelocity(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
