@@ -174,7 +174,8 @@ void MidiToolPanel::sync() {
     low.setValue(shaper_.low, quiet);
     high.setValue(shaper_.high, quiet);
     valueBox(amount, generate_ ? "Steps" : "Loop", 1, generate_ ? 128 : 64);
-    valueBox(offset, generate_ ? "Density" : "Rotate", generate_ ? 1 : -128, generate_ ? rhythm_.steps : 128);
+    valueBox(offset, generate_ ? "Density" : "Rotate", generate_ ? 1 : -128, generate_ ? std::max(2, rhythm_.steps) : 128);
+    offset.setEnabled(!generate_ || rhythm_.steps > 1);
     amount.setValue(generate_ ? rhythm_.steps : shaper_.loops, quiet);
     offset.setValue(generate_ ? rhythm_.density : shaper_.rotate, quiet);
     division.setSelectedId(1 + (generate_ ? rhythm_.division : shaper_.division), quiet);

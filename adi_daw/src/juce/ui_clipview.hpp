@@ -613,6 +613,9 @@ class ClipViewPanel final : public juce::Component,
     static constexpr int kToolTabs = 5, kToolRow = 20;
     juce::Rectangle<int> midiToolBox() const noexcept;
     MidiToolPanel* midiTools() const noexcept { return midiTools_.get(); }
+    bool hasToolPreview() const noexcept;
+    void cancelTool();
+    bool finishTool();
     // Add Interval: the size, in semitones, or in the scale's degrees while the clip's Scale Mode is on.
     int intervalSize = 7;
     // The Stretch control (manual 10.5.9.5): a factor in per cent, typed or dragged; it stretches the
@@ -959,7 +962,6 @@ class ClipViewPanel final : public juce::Component,
     int toolsTab_ = 0;
     std::unique_ptr<MidiToolPanel> midiTools_;
     std::unique_ptr<juce::Viewport> toolViewport_;
-    bool finishTool();
     juce::String editorReading_;
     juce::Component::SafePointer<juce::DialogWindow> quantizeDialog_;
     class FieldEditor final : public juce::TextEditor {

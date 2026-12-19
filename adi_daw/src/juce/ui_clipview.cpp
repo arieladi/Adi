@@ -4408,6 +4408,12 @@ const engine::ClipDetails* ClipViewPanel::details() const noexcept {
     if (midiTools_ && midiTools_->image()) return midiTools_->image();
     return details_ ? &*details_ : nullptr;
 }
+bool ClipViewPanel::hasToolPreview() const noexcept {
+    return midiTools_ && midiTools_->image();
+}
+void ClipViewPanel::cancelTool() {
+    if (midiTools_) midiTools_->cancel();
+}
 bool ClipViewPanel::finishTool() {
     return !midiTools_ || midiTools_->finish();
 }
