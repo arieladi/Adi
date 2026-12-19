@@ -4,6 +4,37 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/clip-envelopes-grooves` (`148b9e06d`; SC-217, SC-228, SC-240, staged 1.35 & 1.36)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` (`adi_midi_clips_tests`, `adi_warp_playback_tests`, `adi_ui_shell_tests`).
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 23 changed source `.cpp` files (`realtime_warp_r3.cpp`, `streaming_warp.cpp`, `changeset.cpp`, `clip_edit_ops.cpp`, `clip_image.cpp`, `clip_modulation.cpp`, `edit_rows.cpp`, `clip_details.cpp`, `clip_playback.cpp`, `gesture_preview.cpp`, `session.cpp`, `warp_r3_pages.cpp`, `groove.cpp`, `note_transforms.cpp`, `store.cpp`, `warp_commands.cpp`, `ui_arrangement.cpp`, `ui_browser.cpp`, `ui_clip_controller.cpp`, `ui_clipview.cpp`, `ui_controlbar.cpp`, `ui_grooves.cpp`, `ui_shell.cpp`).
+  - Targeted Linux test suites PASS under Xvfb: `adi_warp_playback_tests` (`74.61 s`), `adi_midi_clips_tests` (`12.05 s`), and `adi_ui_shell_tests --clip-grooves-only` (`67 checks, 0 failures`).
+  - Merge note for `win` (not a product bug): `git merge-tree` against `origin/main` (`4b54f62df`) has standard adjacent-line conflicts from `#944`–`#946` in `clip_edit_ops.cpp`, `clip_image.cpp`, `edit_rows.cpp`, `gesture_preview.cpp`, `store.cpp`, `store.hpp`, `ui_shell.cpp`, `ui_shell.hpp`, `keymap-*-pc.txt`, `test_midi_clips.cpp`, and `test_ui_shell.cpp`.
+- **Findings (reproduced live):**
+  1. **High (SC-228 + SC-190): Copying a clip with a Groove or Clip Modulation breaks Paste across projects — and breaks same-project Paste if the Groove is removed from the Groove Pool after Copy.**
+     - *Repro:* Confirmed live in three cases:
+       - Assign a groove (`groove_id = 1`) to a MIDI or audio clip in Project A, copy the clip (`clip_edit::copyClip`), and paste (`preparePaste` + `commitPrepared`) into Project B (which has staged 1.36 tables and an empty `groove_pool`): `commitPrepared` fails with `arranger.splice: FOREIGN KEY constraint failed`. (If Project B happens to have a different groove at `id = 1`, Paste silently attaches the unrelated groove instead.)
+       - Copy that clip in Project A, delete groove `#1` from the Groove Pool, and paste in Project A: `commitPrepared` fails with `arranger.splice: FOREIGN KEY constraint failed`.
+       - Copy a clip with a groove or `clip_modulation` lane in a 1.35/1.36 song and paste into a 1.24 song without those staged tables: `preparePaste` fails with `no such table: clip_grooves` or `row identity table is missing`.
+     - *Cause:* `clip_image.cpp:17` adds `clip_grooves` and `clip_modulation` to `children`, so `captureImage`/`cloneImage` carry them verbatim with the source project's raw `groove_id`. `preparePaste` (`adi_daw/src/adi/clip_commands.cpp:763-809`, and `preparePasteRange`/`preparePasteTime`) neither checks whether the destination database has those tables nor validates/remaps `clip_grooves.groove_id` against the destination's `groove_pool`.
+     - *Fix size:* Small — drop `clip_grooves` / `clip_modulation` when the destination database lacks those tables, drop stale `clip_grooves` assignments whose `groove_id` was deleted on same-project paste, and on cross-project paste either import/match the groove into the destination `groove_pool` or strip the foreign `clip_grooves` row with a user notice (matching how `preparePaste` reports omitted device envelopes/tuning).
+  2. **High (SC-217): Transposition clip modulation envelopes silently produce unchanged audio (`maxDiff = 0`) whenever an audio clip takes the non-streaming Warp path (reversed `Tones`/`Complex`/`ComplexPro`, R3 clip with `|Transpose| > 12 st`, or R3 Warp ratio outside `[0.5, 2.0]`), and `AudioEnvelopeEditor` leaves `Transposition` editable in `Re-Pitch` mode where playback ignores it.**
+     - *Repro:* Confirmed live with a `+12 st` Transposition envelope on a warped 440 Hz clip: rendered output matches dry audio bit-for-bit (`maxDiff = 0`) in all four cases — `complex` reversed (`dryZC = 91, modZC = 91`), `complex` with clip `Transpose = +14 st` (`dryZC = 206, modZC = 206`), `complex` stretched 3× slower (`ratio > 2.0`: `dryZC = 92, modZC = 92`), and `re-pitch` (`dryZC = 92, modZC = 92`). Meanwhile `AudioEnvelopeEditor::sync()` (`adi_daw/src/juce/ui_clip_controller.cpp:1929-1932`) only disables `Sample Offset` when `!beats` and leaves `Transposition` selectable and editable in `Re-Pitch` (whereas static clip `Transpose` is disabled in `Re-Pitch` via `clip.pitchEnabled`). (Also note that Session View audio clip preparation in `clip_playback.cpp:2063-2175` — `appendLaunchSource` and `prepareStreamingLaunchClip` — never copies `project->modulations`, so Session clips drop all three clip modulation lanes.)
+     - *Cause:* `ClipPlayback` (`adi_daw/src/adi/engine/clip_playback.cpp:1374-1386, 1528-1590`) passes `clip->modulation` only to `WarpClipPlayer` (`streamingWarp`) and `WarpR3Pages` (`r3Warp`). Whenever `stream` is false (reversed R3, R3 `pitchScale` outside `[0.5, 2.0]`, or R3 time ratio outside `[0.5, 2.0]`), `ClipPlayback` falls back to `audio::requestWarp(spec)`, which has no `ClipModulation` support; and `StreamingWarp` never applies `clock.meanPitch` in `Re-Pitch` mode.
+     - *Fix size:* Medium — carry `ClipModulation` pitch into the prepared Warp path (or keep modulated clips on a path that honors `Transpose`), disable the `Transposition` lane in `AudioEnvelopeEditor` when `warpMode == "re-pitch"`, and propagate `modulations` in Session audio clip preparation if Session clips expose envelopes.
+  3. **Medium (staged 1.35 / 1.36 schema migration): `migrationSteps()` appends minor `36` before minor `35`, breaking `migrateSchema` once switched on.**
+     - *Repro / Cause:* `adi_daw/src/adi/store.cpp:594-598` pushes `kGrooveSchemaUserVersion` (`36`) before `kClipModulationSchemaUserVersion` (`35`). `migrateSchema()` (`store.cpp:620-624`) checks `steps[i].toMinor == static_cast<int>(i) + 1` and fails with `"migration table is not contiguous at minor 35"` as soon as `kUserVersion` reaches `1036`.
+     - *Fix size:* Trivial (2-line swap in `adi_daw/src/adi/store.cpp:594-598` so 1.35 precedes 1.36).
+- **Verified working (no finding):**
+  - Negative `Sample Offset` (`-2 /16`) on a long looped `Beats` clip (4 beats / 96,000 frames across 12 pages) wraps and streams cleanly with zero silent blocks.
+  - `Commit Groove` on a MIDI clip with early negative shift + `Random = 100%` commits cleanly and restores on Undo.
+- **For win:** `codex/clip-envelopes-grooves` (`148b9e06d`) — **LAND AFTER FIXES** (fix the three findings above; after fixes, re-review checks only those fixes and regressions next to them).
+
+---
+
 ## 2026-12-19 — Second look: `codex/project-refresh` (`3657a0657`; fix `de2abc0ca`, SC-140)
 
 - **Verdict:** **LAND**
