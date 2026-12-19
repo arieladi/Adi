@@ -1152,3 +1152,7 @@ CLAIMED SC-210, windows, 2026-12-19
 SC-210 · `warpBeatOrigin`, `sampleEditorMouse` · planned 250 source and 110 test lines for Set 1.1.1 Here. Minor 1.30 already names this origin alongside SC-211. Stage the origin separately under the same reservation, with no change to the marker stream or arrangement placement.
 
 SC-391 · `refusals` · final 22 test lines (44de70c97). The decoder already passed on the first run. An interrupted MP3 plays the full recording’s first 3,503 decoded frames exactly, with no padded tail. Replay uses the cache. A partial first audio frame alone is refused. 71 decode checks passed.
+
+## Drum chain extraction · Codex Pro DAW builder · 19 December 2026
+
+NEEDS A LIVE READING: SC-304: in Live 12 §24.8.1, drag one of two chains sharing a Receive note from the mixer to a new track. Does that note stay in the source clip as well? Repeat with an All Notes chain. When Receive differs from Play, does the new track keep the original pitch with a rack mapping, or write the translated pitch? Check both Arrangement and Session clips.
