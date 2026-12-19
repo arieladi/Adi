@@ -59,7 +59,9 @@ void Pattern::apply(Tick clip, std::uint64_t voice, Tick& start, Tick& level, do
     }
     if (random > 0 && global > 0) {
         // One repeatable draw per voice so rebuilding, seeking and committing agree.
-        std::minstd_rand rng(static_cast<unsigned long>((voice * 48271u) ^ static_cast<std::uint64_t>(clip)));
+        // The seed is cut to 32 bits on purpose, so that every platform draws the same value.
+        std::minstd_rand rng(static_cast<std::minstd_rand::result_type>(
+            static_cast<std::uint32_t>((voice * 48271u) ^ static_cast<std::uint64_t>(clip))));
         rng.discard(2);
         delta += (static_cast<double>(rng()) / std::minstd_rand::max() - .5) *
                  static_cast<double>(base) * random / 100. * global;
