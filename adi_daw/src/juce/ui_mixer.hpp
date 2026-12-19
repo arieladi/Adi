@@ -67,6 +67,7 @@ class MixerStrip final : public juce::Component,
     // Esc during a live drag cancels it (MX-23).
     bool keyPressed(const juce::KeyPress &) override;
     explicit MixerStrip(MixerPanel &);
+    void appendArrangementStops(std::vector<juce::Component *> &);
     ~MixerStrip() override { pan.setLookAndFeel(nullptr); }
     void bind(std::int64_t track);
     void frame(bool changed) noexcept;
@@ -251,6 +252,9 @@ class MixerStrip final : public juce::Component,
         MixerStrip &strip_;
     };
     MonitorSwitch monitor_{*this};
+    PaintedButton inputType_{"Input Type"}, inputChannel_{"Input Channel"};
+    PaintedButton outputType_{"Output Type"}, outputChannel_{"Output Channel"};
+    bool openRoutingAt(juce::Point<int>);
 
     // The Mixer View strip's In/Out section, as Live 12's Mixer draws it.
     void paintMixerInOut(juce::Graphics &) const;

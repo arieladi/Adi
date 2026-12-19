@@ -1202,6 +1202,7 @@ class ArrangementView final : public juce::Component {
     // manual 6.4): where paint draws each, and where a click finds it.
     enum class TopButton { Set, Previous, Next };
     juce::Rectangle<float> topButton(TopButton) const noexcept;
+    bool moveTabFocus(bool backwards, bool wrap);
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
@@ -1463,6 +1464,9 @@ class ArrangementView final : public juce::Component {
     juce::PopupMenu clipVolumeCurveMenu(const engine::Snapshot &, std::span<const std::int64_t> selected);
     std::optional<clip_edit::FadeChange> lastFade_;
     ValueSlider waveformZoom_;
+    PaintedButton setLocator_{"Set Locator"}, previousLocator_{"Previous Locator"}, nextLocator_{"Next Locator"};
+    PaintedButton loopRegion_{"Loop/Punch-Recording Region"};
+    bool deleteLocator_ = false;
     std::optional<LiveTake> liveTake_;
     bool hadLiveMidiTake_ = false;
     std::optional<std::pair<std::int64_t, AutomationTarget>> zoomLane_;

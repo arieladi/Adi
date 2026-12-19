@@ -3050,6 +3050,8 @@ bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
             commands_.key(key, *this);
         return true;
     }
+    if (plainTab && arrangement.moveTabFocus(mods.isShiftDown(), commands_.wrapTabNavigation()))
+        return true;
     // With Wrap Tab Navigation off, Tab stops at the area's last control (Shift+Tab at its
     // first) instead of going round to the other end.
     if (plainTab && !commands_.wrapTabNavigation())

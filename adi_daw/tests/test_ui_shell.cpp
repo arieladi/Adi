@@ -37198,6 +37198,145 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
 // An automated mixer control shows its automation (Live 12 manual 25.4; walk-A A13): the envelope's value
 // at the playhead in the track controls and the Mixer View, shown without an op; once a manual change
 // overrides the lane, the manual value; Re-Enable Automation follows the lane again.
+// SC-590: dispatch real key presses through the software peer, including the
+// controls that have no native window and the separate track-control panel.
+void arrangementTabOrder(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = openProjectWithReturns(dir / "tab-order.adi", error);
+    check(document != nullptr, "SC-590: a song with MIDI and audio tracks and two sends");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "tab-order");
+    root.afterEdit = [&] { document->synchronise(); };
+    UiPeerRoot host;
+    host.setSize(1600, 1000);
+    host.addAndMakeVisible(root);
+    root.setBounds(host.getLocalBounds());
+    host.setVisible(true);
+    host.addToDesktop(0);
+    auto *peer = host.getPeer();
+    check(dynamic_cast<UiFakePeer *>(peer) != nullptr, "SC-590: test keyboard input on a software peer");
+    if (!peer) return;
+    auto &view = root.arrangement;
+    auto &bar = root.namesBar;
+    const auto select = [&](std::int64_t id) -> MixerStrip * {
+        view.geometry.selection.track = id;
+        view.geometry.resizeTrack(id, 115);
+        view.reveal(id);
+        view.changed();
+        root.mark(DirtySet::All);
+        root.frame();
+        for (const auto &strip : root.mixer.strips())
+            if (strip->isVisible() && strip->track() == id)
+                return strip.get();
+        return nullptr;
+    };
+    root.setAutomationMode(false);
+    root.frame();
+    if (!root.state().inOut) bar.inOut.onClick();
+    const juce::KeyPress tab(juce::KeyPress::tabKey);
+    const juce::KeyPress back(juce::KeyPress::tabKey, juce::ModifierKeys::shiftModifier, 0);
+    const bool previousTab = commands.tabMovesFocus();
+    const bool previousWrap = commands.wrapTabNavigation();
+    check(commands.setTabMovesFocus(false, error) && commands.setWrapTabNavigation(true, error),
+          "SC-590: start with focus navigation off");
+    auto *audio = select(4);
+    view.canvas.grabKeyboardFocus();
+    check(peer->handleKeyPress(tab) && view.canvas.hasKeyboardFocus(false),
+          "SC-590: Tab leaves focus on the lanes when focus navigation is off");
+    check(commands.setTabMovesFocus(true, error), "SC-590: turn on Tab focus navigation");
+    struct Stop {
+        juce::Component *component;
+        const char *title;
+        bool routingCell = false;
+    };
+    const auto walk = [&](MixerStrip *strip, bool audioTrack, bool routing) {
+        if (!strip) return false;
+        auto *zoom = view.findChildWithID("waveformVerticalZoom");
+        if (!zoom || (audioTrack && strip->sendKnobs().size() != 2)) return false;
+        std::vector<Stop> order{{&view.canvas, "Lanes"}, {nullptr, "Set Locator"},
+                                {nullptr, "Previous Locator"}, {nullptr, "Next Locator"}};
+        if (routing && (!bar.automation.isShowing() || !bar.lock.isShowing())) return false;
+        if (bar.automation.isShowing()) order.push_back({&bar.automation, "Automation Mode"});
+        if (bar.lock.isShowing()) order.push_back({&bar.lock, "Lock Envelopes"});
+        order.push_back({&view.headers, "Track Title Bar"});
+        if (routing)
+            order.insert(order.end(), {{nullptr, "Input Type", true}, {nullptr, "Input Channel", true},
+                                       {nullptr, "Monitor", true}, {nullptr, "Output Type", true},
+                                       {nullptr, "Output Channel", true}});
+        order.insert(order.end(), {{&strip->active, "Track Activator"}, {&strip->solo, "Solo"}, {&strip->arm, "Arm"}});
+        if (audioTrack) {
+            order.push_back({&strip->volume, "Volume"});
+            order.push_back({&strip->pan, "Pan"});
+            for (const auto &send : strip->sendKnobs()) order.push_back({send.get(), "Send"});
+        }
+        order.insert(order.end(), {{zoom, "Waveform Vertical Zoom"}, {nullptr, "Waveform Vertical Zoom Level"}});
+        if (routing && (!bar.height.isShowing() || !bar.width.isShowing())) return false;
+        if (bar.height.isShowing()) order.push_back({&bar.height, "Optimize Height"});
+        if (bar.width.isShowing()) order.push_back({&bar.width, "Optimize Width"});
+        order.push_back({nullptr, "Loop/Punch-Recording Region"});
+        view.canvas.grabKeyboardFocus();
+        for (bool reverse : {false, true}) {
+            for (std::size_t step = 1; step <= order.size(); ++step) {
+                const auto &expected = order[reverse ? order.size() - step : step % order.size()];
+                const bool handled = peer->handleKeyPress(reverse ? back : tab);
+                const auto *actual = juce::Component::getCurrentlyFocusedComponent();
+                if (!handled || !actual || (expected.component ? actual != expected.component :
+                                             actual->getTitle() != expected.title)) {
+                    std::printf("SC-590: %s expected %s, got %s\n", reverse ? "Shift+Tab" : "Tab", expected.title,
+                                actual ? actual->getTitle().toRawUTF8() : "no focus");
+                    return false;
+                }
+                if (expected.routingCell && !strip->isParentOf(actual))
+                    return false;
+            }
+        }
+        return true;
+    };
+    check(walk(audio, true, true) && view.geometry.selection.track == 4,
+          "SC-590: audio forward and reverse include only the selected track, volume, pan and sends");
+    root.setAutomationMode(true);
+    check(walk(select(2), false, true) && view.geometry.selection.track == 2,
+          "SC-590: MIDI skips the audio controls and the automation choosers");
+    bar.inOut.onClick();
+    check(walk(select(4), true, false), "SC-590: hidden routing controls are not focus stops");
+    bar.inOut.onClick();
+    view.canvas.grabKeyboardFocus();
+    check(commands.setWrapTabNavigation(false, error) && peer->handleKeyPress(back) &&
+              view.canvas.hasKeyboardFocus(false), "SC-590: without wrapping Shift+Tab stops at the lanes");
+    check(peer->handleKeyPress(tab) && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::returnKey)),
+          "SC-590: activate Set Locator from the keyboard");
+    root.frame();
+    check(root.setLocatorDeletes(), "SC-590: the Set button creates and selects the locator");
+    auto *locator = juce::Component::getCurrentlyFocusedComponent();
+    check(locator && locator->getTitle() == "Delete Locator" && !locator->hitTest(2, 2) &&
+              locator->getBounds() == view.topButton(ArrangementView::TopButton::Set).toNearestInt(),
+          "SC-590: the same stop now says Delete and leaves pointer handling with the drawn button");
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::returnKey)), "SC-590: Delete from the same stop");
+    root.frame();
+    check(!root.setLocatorDeletes() && view.selectedLocator == 0 && locator && locator->getTitle() == "Set Locator",
+          "SC-590: deleting the selected locator restores the Set name");
+    bar.width.grabKeyboardFocus();
+    check(peer->handleKeyPress(tab), "SC-590: reach the loop region with wrapping off");
+    auto *region = juce::Component::getCurrentlyFocusedComponent();
+    check(region && region->getTitle() == "Loop/Punch-Recording Region" && peer->handleKeyPress(tab) &&
+              region->hasKeyboardFocus(false) && peer->handleKeyPress(back) && bar.width.hasKeyboardFocus(false),
+          "SC-590: the last stop holds focus without wrapping and Shift+Tab returns to Optimize Width");
+    view.geometry.resizeTrack(4, 24);
+    view.changed();
+    root.mark(DirtySet::All);
+    root.frame();
+    view.headers.focusSelected();
+    const auto titleIs = [](const char *title) {
+        const auto *focused = juce::Component::getCurrentlyFocusedComponent();
+        return focused && focused->getTitle() == title;
+    };
+    check(peer->handleKeyPress(tab) && titleIs("Input Type") && peer->handleKeyPress(tab) &&
+              titleIs("Track Activator") && peer->handleKeyPress(back) && titleIs("Input Type"),
+          "SC-590: a short row skips the channel, monitor and output cells that did not fit");
+    check(commands.setWrapTabNavigation(previousWrap, error) && commands.setTabMovesFocus(previousTab, error),
+          "SC-590: restore the two navigation settings");
+}
 void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = openProjectWithReturns(dir / "mixer-automation-menus.adi", error);
@@ -46753,6 +46892,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Arrangement MIDI redraw)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--arrangement-tab-only") {
+        arrangementTabOrder(commands, temp.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mixer-monitor-only") {
         trace("mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });
         std::printf("%d checks, %d failures (Mixer monitoring)\n", checks, failures);
@@ -51159,6 +51303,7 @@ int main(int argc, char **argv) {
     trace("mixerDragLive", [&] { mixerDragLive(commands, temp.path()); });
     trace("mixerAutomationReset", [&] { mixerAutomationReset(commands, temp.path()); });
     trace("mixerShowsAutomation", [&] { mixerShowsAutomation(commands, temp.path()); });
+    trace("arrangementTabOrder", [&] { arrangementTabOrder(commands, temp.path()); });
     trace("mixerAutomationMenus", [&] { mixerAutomationMenus(commands, temp.path()); });
     trace("mixerViewFaderHandle", [&] { mixerViewFaderHandle(commands, temp.path()); });
     trace("firstSendDragHeard", [&] { firstSendDragHeard(commands, temp.path()); });
