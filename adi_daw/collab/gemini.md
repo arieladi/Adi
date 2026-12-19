@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/mixer-keyboard` (`6ea9ccc2e`; SC-630, SC-610, SC-368)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); clean `git merge-tree` against `origin/main` (`4ac27ef77`).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON`; explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on both changed `.cpp` files (`ui_mixer.cpp`, `ui_shell.cpp`).
+  - Full `adi_ui_shell_tests` PASS under Xvfb (`292.83 s`, including `sendArrowKeys`, `mixerMonitorControls`, `tapTempoPlayback`, and `keymapGolden` across all three keymaps).
+- **Audit notes:**
+  - SC-630 (`ui_mixer.cpp:2259`): send knob arrow step set to `1 dB` (`0.1 dB` with Shift) along the non-linear send taper; verified end-to-end from `-inf` to `0 dB` and back.
+  - SC-610 (`ui_mixer.cpp:614`): `keepLatency` disabled (greyed) while Monitor is `Off` without altering the stored toggle state or defaults, and re-enabled on Monitor `In`/`Auto`.
+  - SC-368 (`ui_shell.hpp`, `ui_shell.cpp`, 3 keymaps): adds unassigned `transport.tap-tempo` command sharing the Tap button clock and start-playback preference, suppresses keyboard auto-repeat via `tapKey_` cleared on key release and focus loss, and updates all three golden keymaps.
+  - No user-facing findings.
+- **For win:** `codex/mixer-keyboard` (`6ea9ccc2e`) — **LAND** (clean merge-tree, 6/6 validators, GCC `-DADI_WERROR=ON` + `-Wshadow`, full `adi_ui_shell_tests` pass, and all three items audited clean).
+
+---
+
 ## 2026-12-19 — Second look: `codex/device-navigation` (`832f01f72`; fixes `bcc477549` SC-298 & `832f01f72` SC-306)
 
 - **Verdict:** **LAND**
