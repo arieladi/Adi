@@ -1118,6 +1118,8 @@ SC-168 · `newerProjectNotice`, `newerProjectCommands` · final 42 source, 113 t
 
 SC-142 · `browserPlaceScan` · final 59 source and 56 test lines (26e4f0802). The wheel comparison failed first. 31 Places checks pass, including first listing, cancellation, an unchanged snapshot, rescan and Locate Folder. Each requested Place waits until the index publishes its results together.
 
+For win: codex/project-status at 26e4f0802 is ready for SC-168 and SC-142. Includes main through #943. Warnings as errors, all 27 GUI, 4 export and 6 additional suites passed (project files, store, library queries, library, Browser samples and UI seams). The newer minor stays writable and preserves unknown values. A newer major opens read-only. Pending Places show a wheel until the single index update.
+
 ## Rack chain presets and colours · Codex Pro DAW builder · 19 December 2026
 
 SC-308 · `testRackChainColor`, `rackChainPreset`, `rackChainPresets`, `browserDevices` · `ebd330f06` · planned for review +855, final +855 / −47. Live 12 §24.4. Save a chain under its rack in the Browser. Recall into a matching rack or a new rack. Nested devices, states, zones, switches and panel settings travel with it. One Undo reverses the load. Chain colour is staged at 1.42.
