@@ -1233,3 +1233,15 @@ SC-303 · `rackMixer`, `testRackChainMix`, `testRackChainControls` · `2bb9046b7
 SC-304 · `extractRackChain`, `extractDrumChain`, `rackMixer`, `testDrumChainStorage` · `d781c6404` · planned for review +707, final +707 / −39. A mixer drag takes matching drum notes and expression, a list drag leaves the clips alone, and a drum return becomes a return track. Keeps shared hits and the original Receive key pending the reading. Includes the staged 1.44 mapping and send tables for DEV-04. DEV-03 in `9f8d8c3ad` (+546 / −71) supplies exact subtree Undo and move guards.
 
 For win: codex/rack-chains at 82aa0d914 is ready for SC-305, SC-303 and SC-304, merged through #942. MSVC warnings as errors. All 75 suites passed including every GUI target, 10,391 shell and 1,683 document checks, plus native smoke and seven repository checks. Drum playback and pads follow separately on codex/drum-kit.
+
+## Keyboard and screen reader access · Codex Pro windows · 19 December 2026
+
+CLAIMED SC-590, windows, 2026-12-19
+
+SC-590 · `arrangementTabOrder` · planned 185 test and 350 source lines. Forward and reverse order in the 14 December reading for the selected audio or MIDI track, including the locator buttons, the final controls and the lanes. Preserve the disabled setting.
+
+NEEDS A LIVE READING: SC-590: the 14 December reading covers audio and MIDI tracks. What is the exact forward and backward order when a Return or Main is selected? Keep the existing fallback outside the measured cases.
+
+CLAIMED SC-369, windows, 2026-12-19
+
+SC-369 · `readerNavigation` · planned 200 test and 400 source lines. Check spoken note details, Browser labels and devices as focus moves, and the Accessibility choices documented in manual chapter 40.
