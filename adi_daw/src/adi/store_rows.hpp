@@ -115,6 +115,8 @@ inline bool validOutputRef(std::string_view ref) {
 struct TrackAudioInput {
     std::int64_t sourceTrack = 0;
     engine::Tap tap{};
+    std::int64_t sourceDevice = 0;
+    std::uint32_t outputIndex = 0;
     bool operator==(const TrackAudioInput&) const = default;
 };
 

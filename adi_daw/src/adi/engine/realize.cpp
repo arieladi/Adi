@@ -244,6 +244,29 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
     for (const auto& [receiver, input] : plan.trackInputs) {
         if (!opts.keyTapFor || !r->has(receiver) || !r->has(input.sourceTrack))
             continue;
+        if (input.tap == Tap::PluginOutput) {
+            // Share one buffer and graph endpoint across all listeners of this port.
+            const auto prior = std::find_if(r->recordingTaps_.begin(), r->recordingTaps_.end(),
+                [&](const auto& item) { return item.second.input == input; });
+            if (prior != r->recordingTaps_.end()) {
+                r->recordingTaps_.emplace(receiver, prior->second);
+                continue;
+            }
+            const auto& chain = r->chains_.at(input.sourceTrack).nodes;
+            const auto instrument = std::find_if(chain.begin(), chain.end(), [&](const auto& entry) {
+                return entry.first->processingDeviceId() == input.sourceDevice;
+            });
+            auto output = std::make_unique<PluginOutput>(input.outputIndex, opts.channels);
+            const auto node = add(*output, input.sourceTrack, 0);
+            if (instrument != chain.end()) {
+                // This dependency orders the read after the instrument and carries its PDC.
+                r->graph_.connect(instrument->second, node, Bus::Sidechain);
+                r->graph_.bindPluginOutput(instrument->second, *output);
+            }
+            r->owned_.push_back(std::move(output));
+            r->recordingTaps_.emplace(receiver, RealizedGraph::RecordingTap{input, node});
+            continue;
+        }
         const auto endpoint = opts.keyTapFor(input.sourceTrack, input.tap);
         if (!endpoint)
             continue;
@@ -441,10 +464,11 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
             r->graph_.connect(from, gate, Bus::Sidechain);
             r->graph_.connect(gate, to);
             const auto source = opts.keyTapFor(input.sourceTrack, input.tap);
-            const auto wire = source && *source ? (*source)->wireKind() : 0;
+            const auto wire = input.tap == Tap::PluginOutput ? input.outputIndex :
+                              source && *source ? (*source)->wireKind() : 0;
             const auto tap = static_cast<std::uint8_t>(input.tap);
             RealizedGraph::EdgeKey key{input.sourceTrack, receiver, static_cast<std::uint8_t>(Bus::Sidechain),
-                                       wire, 0, 0, tap};
+                                       wire, 0, input.sourceDevice, tap};
             r->planEdges_.push_back({key, from, gate, Bus::Sidechain});
             key.bus = static_cast<std::uint8_t>(Bus::Main);
             r->planEdges_.push_back({key, gate, to, Bus::Main});
