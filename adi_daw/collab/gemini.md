@@ -4,6 +4,24 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex/reader-navigation` (`665bb9fa7`; SC-590, SC-369)
+
+- **Verdict:** **LAND**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_settings_tests` and `adi_ui_shell_tests`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 7 changed `.cpp` source files (`registry.cpp`, `ui_arrangement.cpp`, `ui_browser.cpp`, `ui_clipview.cpp`, `ui_devices.cpp`, `ui_mixer.cpp`, `ui_shell.cpp`).
+  - `2/2` affected Linux suites PASS under Xvfb:
+    - `adi_settings_tests` (`0.46 s`)
+    - `adi_ui_shell_tests` (`185.11 s`, including `readerNavigation`, `arrangementTabOrder`, Options > Accessibility submenu persistence, and keymap fixtures `29099`–`29101`)
+  - Merge note for `win` (not a product bug): `665bb9fa7` merged `#947`; against current `origin/main` (`1c9d2d79c`), `git merge-tree` shows only standard adjacent-line conflicts in `ui_browser.cpp` and `ui_browser.hpp` from `#949`.
+- **Audit notes:**
+  - SC-590: Verified `ArrangementView::moveTabFocus` + `MixerStrip::appendArrangementStops` match the measured Live 12.4 Arrangement Tab / Shift+Tab order across audio and MIDI tracks, hidden In/Out sections, short track rows, `wrapTabNavigation`, and `PaintedButton` mouse pass-through (`setInterceptsMouseClicks(false, false)`).
+  - SC-369: Verified `NoteEditor` accessible description and announcements (including `Speak Time in Seconds` without changing the visible status bar), `BrowserPanel` `SidebarItem` virtualized accessible list items kept in sync through every `sidebar_` / scroll / Hot-Swap update (including `Add Folder...`), `DevicePanelView` group role/title, and the three persistent `Options -> Accessibility` preferences (`Speak Menu Commands`, `Speak Minimum and Maximum Slider Values`, `Speak Time in Seconds`).
+- **For win:** `codex/reader-navigation` (`665bb9fa7`) — **LAND**.
+
+---
+
 ## 2026-12-19 — First look: `codex/oneshot-load-defaults` (`3243200e3`; SC-609)
 
 - **Verdict:** **LAND**
