@@ -634,6 +634,7 @@ void MixerStrip::frame(bool changed) noexcept {
         arm.setToggleState(record.armed, juce::dontSendNotification);
         monitor_.repaint();
     }
+    keepLatency.setEnabled(record_.monitor != Monitor::Off); // SC-610: keep the stored toggle while greyed.
     // The selected tracks' controls are lighter, as Live's, a selection across tracks lighting each.
     const bool selected = track_ != 0 && panel_.root.arrangement.geometry.inSelection(panel_.root.reader(), track_);
     if (selected != selected_) {
@@ -2300,7 +2301,7 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
     knob->valueFromTextFunction = [control = knob.get()](const juce::String &text) {
         return levelValue(text, kSendFloorDb).value_or(control->getValue());
     };
-    knob->enableValueEdits(kSendFloorDb, .1);
+    knob->enableValueEdits(kSendFloorDb, 1.); // SC-630: 1 dB per arrow, 0.1 dB with Shift.
     knob->applyInputSettings(panel_.root.commandSettings());
     knob->setScrollWheelEnabled(false);
     // A drag is one undo step: it commits when the mouse lets go. A typed value commits at once.

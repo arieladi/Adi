@@ -276,6 +276,10 @@ void editSlotClip(OpContext& context, Patch& patch, Key key, const Payload& payl
             setSlot(patch,*old,std::move(previous));
             const Key settings{Table::Launch,newClip};
             patch.set(settings,patch.current(settings));
+        } else if (context.db.tableExists("clip_ram") && patch.clips.current("clip_ram",newClip)) {
+            auto settings = launchDefaults(newClip);
+            settings["ram_mode"] = 1;
+            patch.set({Table::Launch,newClip},std::move(settings));
         }
         const auto musical = clip->at("time_base") == 0;
         (*clip)["lane_id"] = nullptr;
@@ -358,6 +362,13 @@ Payload plan(OpContext& context, const Payload& payload, Action action) {
             setFlag(row,payload,"legato","legato");
             setFlag(row,payload,"fade","clip_fade");
             setFlag(row,payload,"ram","ram_mode");
+            if (clip && present(payload,"ram") && context.db.tableExists("clip_ram") &&
+                patch.clips.current("audio_clips",key.id)) {
+                if (payload.at("ram").get<bool>())
+                    patch.clips.set("clip_ram",key.id,Payload{{"clip_id",key.id}});
+                else
+                    patch.clips.set("clip_ram",key.id,std::nullopt);
+            }
             if (present(payload,"velocity")) row["velocity_amount"] = payload.at("velocity");
         }
         if (action == Action::Follow) editFollow(patch,row,payload,clip);

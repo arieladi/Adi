@@ -2,6 +2,8 @@
 #pragma once
 
 #include "adi/blob.hpp"
+#include "adi/clip_warp_settings.hpp"
+#include "adi/midi_program.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -60,6 +62,7 @@ struct ClipDetails {
     double gainDb = 0.0;
     std::optional<double> transposeSemis;
     bool pitchEnabled = false;
+    std::optional<ClipWarpSettings> warpSettings;
     std::int64_t contentOffsetTicks = 0, loopStartTicks = 0;
     std::optional<std::int64_t> loopLengthTicks;
     std::int64_t fadeInTicks = 0, fadeOutTicks = 0, fadeInCurve = 1, fadeOutCurve = 1;
@@ -68,6 +71,7 @@ struct ClipDetails {
     bool endMarkerLocal = false;
     ClipSignature signature;
     ClipScale scale;
+    std::optional<MidiProgram> midiProgram; // available with the staged 1.33 table
     std::optional<ClipScale> rememberedScale; // Last authored 12-TET scale while the clip inherits.
     std::vector<ClipNote> notes;
     std::string notesProblem, propertiesProblem;

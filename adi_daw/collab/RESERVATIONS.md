@@ -119,6 +119,8 @@ Claimed by open pull requests, or reserved for a named PLAN row before its pull 
 
 | Op | Pull request(s) | Seat |
 |---|---|---|
+| `audioClip.setRam` | SC-219, staged with 1.34 | Codex Pro recorder |
+| `audioClip.setWarpSettings` | SC-211, staged with 1.30 | Codex Pro recorder |
 | `routing.setKeyTap` | #651 (landed), #674 (landed, carried the same) | mixview |
 | `routing.setSendTap` | #677 (landed); #665 closed | engine |
 | `lane.restore` | #662 (landed) | engine-win |

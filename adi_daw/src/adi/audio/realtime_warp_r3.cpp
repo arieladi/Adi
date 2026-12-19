@@ -62,7 +62,7 @@ struct RealtimeWarpR3::Impl {
             input[channel] = output[channel];
         }
         if (plan.mode == WarpMode::ComplexPro)
-            stretcher.setFormantScale(plan.formantScale / std::exp2(plan.transposeSemis / 12));
+            stretcher.setFormantScale(plan.compensatedFormants() / std::exp2(plan.transposeSemis / 12));
         stretcher.setMaxProcessSize(quantum);
         prime(ratio);
     }
@@ -92,8 +92,7 @@ bool RealtimeWarpR3::supports(const WarpRenderPlan& plan, std::uint32_t sourceRa
                               std::uint16_t channels) noexcept {
     if (sourceRate < 8000 || sourceRate > 192000 || plan.outputRate < 8000 ||
         plan.outputRate > 192000 || channels == 0 || channels > maxChannels ||
-        !supportsRatio(pitchScale(plan, sourceRate)) || !std::isfinite(plan.formantScale) ||
-        plan.formantScale <= 0 || plan.formantScale > 8) return false;
+        !supportsRatio(pitchScale(plan, sourceRate)) || !plan.validFormants()) return false;
     switch (plan.mode) {
         case WarpMode::Tones:
             return plan.grainSeconds >= 0.001 && plan.grainSeconds <= 1.0;

@@ -108,6 +108,7 @@ int main(int argc, char** argv) {
         input[i] = static_cast<float>(i) / 128.0f;
     const auto pitch = static_cast<std::uint16_t>(adi::ExpressionDim::Pitch);
     const std::array events{
+        adi::engine::Event{.frame = 4, .type = Type::ProgramChange, .channel = 5, .value = 42.0 / 127.0},
         adi::engine::Event{.frame = 4, .type = Type::NoteOn, .channel = 5, .dim = 69, .noteId = 11, .value = .7},
         adi::engine::Event{.frame = 4, .type = Type::NoteOn, .channel = 5, .dim = 69, .noteId = 12, .value = .7},
         adi::engine::Event{.frame = 4, .type = Type::NoteExpression, .channel = 5, .dim = pitch,

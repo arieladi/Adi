@@ -2,6 +2,7 @@
 #pragma once
 #include "adi/engine/session.hpp"
 #include "adi/panel.hpp"
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -36,15 +37,24 @@ struct PluginParameterTouch {
     std::uint64_t sequence = 0;
     bool operator==(const PluginParameterTouch &) const = default;
 };
+enum class DeviceCompare { Switch, Copy };
 struct DevicePanelData {
-    struct RackChain {
+    struct RackChainActivity {
         std::int64_t id = 0;
         std::string name;
         std::shared_ptr<const engine::RackActivity> activity;
-        bool operator==(const RackChain&) const = default;
+        bool operator==(const RackChainActivity&) const = default;
     };
     bool rack = false;
-    std::vector<RackChain> chains;
+    std::vector<RackChainActivity> chains;
+    bool bankB = false;
+    // A rack's devices belong to its chains, never to the enclosing track's serial list.
+    struct RackChain {
+        std::int64_t id;
+        std::string name;
+        std::vector<DevicePanelData> devices;
+    };
+    std::vector<RackChain> rackChains;
     std::int64_t id = 0, track = 0;
     // The track's device chain holding it (`device_chains.id`): where a paste in front of it goes.
     std::int64_t chain = 0;
@@ -105,6 +115,7 @@ using ParameterPublication = std::vector<DevicePanelData>;
 class ParameterFeed {
   public:
     ParameterFeed() = default;
+    std::function<bool(std::int64_t)> comparingB;
     explicit ParameterFeed(const engine::ParamOps &parameterOps) : parameterOps_(&parameterOps) {}
     void publish(engine::Session &, std::uint64_t modelRevision);
     // Read declarations and defaults for an explicit lane chooser on one

@@ -25,11 +25,14 @@
 // into node indices. They stop here.
 
 #pragma once
+
+#include "adi/midi_program.hpp"
 #include <array>
 
 #include "adi/track_recording.hpp"
 #include "adi/rack_zones.hpp"
 #include "adi/tempo_ramp.hpp"
+#include "adi/clip_warp_settings.hpp"
 #include "adi/return_send_tap.hpp"
 #include "adi/engine/clip_fade.hpp"
 
@@ -214,8 +217,12 @@ struct Clip {
     std::optional<std::int64_t> scaleRoot = {}, scaleMask = {};
     std::optional<std::string> scaleId = {};
     std::optional<engine::FadeShapes> manualFadeShapes{};
+    MidiProgram midiProgram{};
     bool operator==(const Clip&) const = default;
 };
+
+// SC-219 is staged until the project format includes the per-source switch.
+[[nodiscard]] bool clipRamAvailable(const Store& store);
 
 struct AudioClip {
     std::int64_t clipId = 0;
@@ -229,6 +236,8 @@ struct AudioClip {
     bool reverse = false;
     std::int64_t channelMode = 0;
     std::optional<std::vector<std::byte>> warpMarkers{};
+    bool ramMode = false;
+    ClipWarpSettings warpSettings{};
     bool operator==(const AudioClip&) const = default;
 };
 

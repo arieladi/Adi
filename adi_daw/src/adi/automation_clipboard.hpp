@@ -69,5 +69,6 @@ Payload copyAutomationMaterial(Store&,const TimeMap&,std::int64_t track,
 // An empty clipboard clears the selected span.
 void placeAutomationMaterial(Store&,RowEdits&,clip_edit::CopyIds&,const TimeMap&,
                              std::int64_t track,clip_edit::TimePoint begin,clip_edit::TimePoint end,
-                             const Payload& clipboard,double rate);
+                             const Payload& clipboard,double rate,
+                             automation::ClipMove move=automation::ClipMove::None);
 }

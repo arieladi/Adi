@@ -520,6 +520,27 @@ void testPlainRoute() {
           "a second finger on the same key, collapsed onto channel 0, is counted");
 }
 
+void testClipProgram() {
+    // SC-56. This selector is a two-byte message, never a lane or channel pressure.
+    const Event program{7, EventType::ProgramChange, 4, 0, 0, 0, 1.0};
+    ExpressionCaps caps;
+    caps.programParam[4] = 23;
+    MpeOut native;
+    check(noteExpressionOut(program, caps, native) && native.paramId == 23 && native.word == 127,
+          "the instrument can map the program to its own parameter");
+    for (const auto mode : {ExpressionRoute::Plain, ExpressionRoute::NoteExpression, ExpressionRoute::MpeMidi}) {
+        MpeRouter router;
+        router.configure(mode, caps);
+        Out output;
+        route(router, {program}, output);
+        const auto selected = controls(output.all(), 4, kCtrlProgramChange);
+        std::array<std::uint8_t, 3> bytes{};
+        check(selected.size() == 1 && selected[0].frame == 7 && selected[0].paramId == 23 &&
+                  encodeMpeMidi1(selected[0], bytes) == 2 && bytes[0] == 0xc4 && bytes[1] == 127,
+              "program change keeps its channel and frame on each route");
+    }
+}
+
 void testChannelPitchWheel() {
     section("An ordinary pitch wheel stays a channel message on every route");
     for (const auto mode : {ExpressionRoute::Plain, ExpressionRoute::NoteExpression, ExpressionRoute::MpeMidi}) {
@@ -957,6 +978,7 @@ int main() {
     testParameterPath();
     testPlainRoute();
     testChannelWideExpressionIsAChannelMessage();
+    testClipProgram();
     testChannelPitchWheel();
     testSwitchingRoutesEndsNotesWhereTheyStarted();
     testUnassignedIdsAndCapacity();
