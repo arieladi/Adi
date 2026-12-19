@@ -49,6 +49,8 @@ struct ClipLayer {
 class NoteEditor final : public juce::Component {
   public:
     explicit NoteEditor(ClipViewPanel &);
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
+    void focusGained(FocusChangeType) override;
     void paint(juce::Graphics &) override;
     void resized() override;
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
@@ -410,6 +412,7 @@ class NoteEditor final : public juce::Component {
     // Alt and an arrow (manual 10.5.2, 41.12): with no note selected, left and right take the marker
     // to the next note edge and up and down select the note nearest it; with one, up and down go to
     // the previous and next note in time, left and right to those on the same key. Shift extends.
+    juce::String reading() const;
     bool walk(bool sideways, bool forward, bool extend);
     Drag drag_ = Drag::None;
     bool pastSlop_ = false; // the press has moved past the shared drag threshold (movedPastSlop)

@@ -66,6 +66,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
                            public juce::FileDragAndDropTarget, private juce::ListBoxModel {
   public:
     explicit BrowserPanel(AdiRootComponent &);
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
     ~BrowserPanel() override {
         search.removeKeyListener(&searchKeys_);
         list.setModel(nullptr);
@@ -372,6 +373,15 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::size_t baseEntries_ = 0;
     AdiRootComponent &root_;
     std::vector<Entry> sidebar_;
+    struct SidebarItem final : juce::Component {
+        explicit SidebarItem(BrowserPanel &owner) : browser(owner) { setInterceptsMouseClicks(false, false); }
+        std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
+        BrowserPanel &browser;
+        int row = -1;
+    };
+    std::vector<std::unique_ptr<SidebarItem>> labels_;
+    void layoutLabels();
+    void announceLabel();
     int selected_ = -1;
     settings::AppSettings *labelSettings_ = nullptr;
     std::string pendingLabel_;

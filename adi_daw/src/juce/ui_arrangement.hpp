@@ -849,6 +849,7 @@ class ArrangementCanvas final : public juce::Component,
     int fadeFromY_ = 0;
     // What a screen reader hears after a key moves the selection.
     void announce(const juce::String &);
+    juce::String spokenSelection() const;
     // Live's left and right arrows (online §41.4.1.3): by the grid, or to a clip's edge with
     // Ctrl (Option on the Mac); with Shift they select.
     bool arrow(bool forward, const juce::ModifierKeys &);

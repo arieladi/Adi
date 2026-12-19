@@ -203,6 +203,7 @@ BrowserPanel::BrowserPanel(AdiRootComponent &root) : root_(root) {
                 {{}, None, true}, {"Places", None, true}, {"User Library", User},
                 {"Add Folder...", AddFolder}};
     setTitle("Browser");
+    setFocusContainerType(FocusContainerType::focusContainer);
     setTooltip("Live's browser: your sounds, devices, plug-ins and files.");
     setWantsKeyboardFocus(true);
 #if JUCE_MAC
@@ -688,6 +689,7 @@ void BrowserPanel::setHotSwap(std::optional<HotSwapFilter> filter) {
         search.setText(std::exchange(idleSearch_, {}), false);
     }
     hotSwap_ = std::move(filter);
+    layoutLabels();
     syncSearchClearButton();
     list.setMultipleSelectionEnabled(!hotSwap_);
     refill();
@@ -1959,15 +1961,69 @@ juce::Rectangle<int> BrowserPanel::sidebarRowBounds(int row) const noexcept {
     return {sidebarArea_.getX(), sidebarArea_.getY() + 1 + row * kRowHeight - juce::roundToInt(sidebarScroll_),
             sidebarArea_.getWidth(), kRowHeight};
 }
+std::unique_ptr<juce::AccessibilityHandler> BrowserPanel::createAccessibilityHandler() {
+    return std::make_unique<juce::AccessibilityHandler>(*this, juce::AccessibilityRole::group);
+}
+std::unique_ptr<juce::AccessibilityHandler> BrowserPanel::SidebarItem::createAccessibilityHandler() {
+    struct Handler final : juce::AccessibilityHandler {
+        explicit Handler(SidebarItem &item)
+            : AccessibilityHandler(item, juce::AccessibilityRole::listItem,
+                  juce::AccessibilityActions().addAction(juce::AccessibilityActionType::press, [&item] {
+                      if (item.isShowing() && item.row >= 0)
+                          item.browser.choose(item.row);
+                  })), label(item) {}
+        juce::AccessibleState getCurrentState() const override {
+            auto state = AccessibilityHandler::getCurrentState().withSelectable();
+            return label.row >= 0 && label.row == label.browser.sidebarCursor() ? state.withSelected() : state;
+        }
+        SidebarItem &label;
+    };
+    return std::make_unique<Handler>(*this);
+}
+// Only the visible painted labels need children. They follow the same viewport
+// and hit rectangles as the sidebar, and never take keyboard or mouse input.
+void BrowserPanel::layoutLabels() {
+    std::size_t used = 0;
+    if (!sidebarArea_.isEmpty() && !hotSwap_) {
+        const int start = std::max(0, (juce::roundToInt(sidebarScroll_) - 1) / kRowHeight);
+        for (int i = start; i < static_cast<int>(sidebar_.size()); ++i) {
+            const auto box = sidebarRowBounds(i);
+            if (box.getY() >= sidebarArea_.getBottom()) break;
+            const auto &entry = sidebar_[static_cast<std::size_t>(i)];
+            if (entry.heading || !box.intersects(sidebarArea_)) continue;
+            if (used == labels_.size()) {
+                labels_.push_back(std::make_unique<SidebarItem>(*this));
+                addChildComponent(*labels_.back());
+            }
+            auto &item = *labels_[used++];
+            item.row = i;
+            item.setTitle(entry.name);
+            item.setBounds(box.getIntersection(sidebarArea_));
+            item.setVisible(true);
+        }
+    }
+    for (; used < labels_.size(); ++used) {
+        labels_[used]->row = -1;
+        labels_[used]->setVisible(false);
+    }
+}
+void BrowserPanel::announceLabel() {
+    const auto labelIndex = static_cast<std::size_t>(sidebarCursor());
+    if (!hotSwap_ && labelIndex < sidebar_.size() && !sidebar_[labelIndex].heading)
+        root_.announce(sidebar_[labelIndex].name);
+}
 void BrowserPanel::setSidebarScroll(double requested) {
-    if (sidebarArea_.isEmpty())
+    if (sidebarArea_.isEmpty()) {
+        layoutLabels();
         return;
+    }
     const int extent = 1 + static_cast<int>(sidebar_.size()) * kRowHeight;
     const double maximum = std::max(0, extent - sidebarArea_.getHeight());
     const double next = std::clamp(requested, 0., maximum);
     if (juce::roundToInt(next) != juce::roundToInt(sidebarScroll_))
         repaint(sidebarArea_);
     sidebarScroll_ = next;
+    layoutLabels();
 }
 int BrowserPanel::sidebarCursor() const noexcept {
     return addFolderFocused_ ? static_cast<int>(sidebar_.size()) - 1 : selected_;
@@ -2322,12 +2378,14 @@ bool BrowserPanel::keyPressed(const juce::KeyPress &k) {
             } else {
                 choose(i);
             }
+            announceLabel();
             break;
         }
     return true;
 }
 void BrowserPanel::focusGained(FocusChangeType cause) {
     ring_ = cause != focusChangedByMouseClick;
+    if (ring_) announceLabel();
     repaint();
 }
 void BrowserPanel::focusLost(FocusChangeType) {

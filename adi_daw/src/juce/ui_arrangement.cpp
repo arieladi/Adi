@@ -1114,9 +1114,14 @@ juce::String ArrangementCanvas::describe(std::int64_t trackId, std::int64_t clip
             const auto beats = static_cast<double>(c->lengthTicks) / textproj::kPPQ;
             // The clip's name when it has one: "2 Audio, Verse, at bar 9 beat 1, 16.00 beats".
             const auto clip = c->name.empty() ? juce::String("clip") : juce::String::fromUTF8(c->name.c_str()) + ",";
-            return juce::String::fromUTF8(displayName(t->name, rows[i].number()).c_str()) + ", " + clip +
-                   " at bar " + juce::String(at.bar) + " beat " + juce::String(at.beat) + ", " +
-                   juce::String(beats, 2) + " beats" +
+            auto timing = " at bar " + juce::String(at.bar) + " beat " + juce::String(at.beat) + ", " +
+                          juce::String(beats, 2) + " beats";
+            if (const auto *tempo = view.reader().tempo(); tempo && view.root.commands().speaks(AppCommands::SpeakSeconds)) {
+                const auto start = tempo->ticksToSeconds(c->posTicks);
+                const auto end = tempo->ticksToSeconds(c->posTicks + c->lengthTicks);
+                timing = " at " + juce::String(start, 3) + " seconds, " + juce::String(end - start, 3) + " seconds";
+            }
+            return juce::String::fromUTF8(displayName(t->name, rows[i].number()).c_str()) + ", " + clip + timing +
                    (c->muted ? ", muted" : "") + (hasPlaybackProblem(clipId) ? ", playback problem" : "") +
                    (c->volumeCurve ? ", edited volume curve" : "");
         }
@@ -1159,6 +1164,18 @@ void ArrangementCanvas::realiseAccessible() {
     }
     for (std::size_t i = used; i < accessible_.size(); ++i)
         accessible_[i]->setVisible(false);
+}
+juce::String ArrangementCanvas::spokenSelection() const {
+    const auto *tempo = view.reader().tempo();
+    if (!tempo || !view.root.commands().speaks(AppCommands::SpeakSeconds))
+        return view.root.selectionText();
+    const auto seconds = [tempo](std::int64_t tick) {
+        return juce::String(tempo->ticksToSeconds(tick), 3) + " seconds";
+    };
+    const auto &s = view.geometry.selection;
+    if (s.start != s.end)
+        return "Time Selection " + seconds(std::min(s.start, s.end)) + " to " + seconds(std::max(s.start, s.end));
+    return "Insert Mark " + seconds(s.marked ? s.insert : 0);
 }
 void ArrangementCanvas::announce(const juce::String &words) {
     // The keyboard moves the selection; a screen reader says where it landed.
@@ -11394,7 +11411,7 @@ void ArrangementCanvas::extendTo(int x, int y, bool snapToGrid) {
     sel.clip = 0;
     sel.pickedClips.clear();
     view.changed();
-    announce(view.root.selectionText());
+    announce(spokenSelection());
 }
 namespace {
 // These existing planner exclusions keep the window's whole-clip Delete behavior.
@@ -12176,7 +12193,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
             if (const auto tick = commitResize())
                 sel.insert = sel.start = sel.end = *tick;
             view.changed();
-            announce(view.root.selectionText());
+            announce(spokenSelection());
             return true;
         }
         resizing_ = 0;
@@ -12280,7 +12297,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
             sel.pickedClips.clear();
             view.reveal(far);
             view.changed();
-            announce(view.root.selectionText());
+            announce(spokenSelection());
             return true;
         }
         sel.track = tracks[to].track->id;
@@ -12367,7 +12384,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
             view.locate();
         }
         view.root.linkLoopToSelection();
-        announce(view.root.selectionText());
+        announce(spokenSelection());
         return true;
     }
     if (mods.isShiftDown()) {
@@ -12386,7 +12403,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
                     sel.clip = c->id;
         view.changed();
         view.root.linkLoopToSelection();
-        announce(sel.clip != 0 ? describe(sel.track, sel.clip) : view.root.selectionText());
+        announce(sel.clip != 0 ? describe(sel.track, sel.clip) : spokenSelection());
         return true;
     }
     if (edgeKey) {
@@ -12400,7 +12417,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         sel.marked = true;
         view.locate();
         view.changed();
-        announce(view.root.selectionText());
+        announce(spokenSelection());
         return true;
     }
     if (sel.start != sel.end && !view.root.commands().arrowKeysMoveClips()) {
@@ -12411,7 +12428,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         sel.pickedClips.clear();
         view.locate();
         view.changed();
-        announce(view.root.selectionText());
+        announce(spokenSelection());
         return true;
     }
     if (!sel.pickedClips.empty()) {
@@ -12453,7 +12470,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         if (view.root.placeClips(clips, "Nudge Clip(s)")) {
             selectPlacedClips(sel.clip);
             view.changed();
-            announce(view.root.selectionText());
+            announce(spokenSelection());
         }
         return true;
     }
@@ -12468,7 +12485,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
                     if (target != from && view.root.placeClips({{id, sel.track, target}}, "Nudge Clip(s)")) {
                         selectPlacedClips(id);
                         view.changed();
-                        announce(view.root.selectionText());
+                        announce(spokenSelection());
                     }
                     break;
                 }
@@ -12478,7 +12495,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         if (moveTimeSelection(geo.nextGridLine(std::min(sel.start, sel.end), forward))) {
             view.locate();
             view.changed();
-            announce(view.root.selectionText());
+            announce(spokenSelection());
         }
         return true;
     }
@@ -12487,7 +12504,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
     sel.marked = true;
     view.locate();
     view.changed();
-    announce(view.root.selectionText());
+    announce(spokenSelection());
     return true;
 }
 bool ArrangementCanvas::moveTimeSelection(std::int64_t target, bool linkBrace) {

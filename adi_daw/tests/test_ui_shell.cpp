@@ -37385,6 +37385,162 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
 // An automated mixer control shows its automation (Live 12 manual 25.4; walk-A A13): the envelope's value
 // at the playhead in the track controls and the Mixer View, shown without an op; once a manual change
 // overrides the lane, the manual value; Re-Enable Automation follows the lane again.
+// SC-369: query the same handlers before and after real keyboard moves. A
+// screen reader must be able to ask again without seeing the previous item.
+void readerNavigation(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ProjectDocument::open(dir / "reader-navigation.adi", true, {}, error);
+    check(doc != nullptr, "SC-369: an empty song for screen reader navigation");
+    if (!doc) return;
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(),
+                          "reader-navigation");
+    UiPeerRoot host;
+    host.setSize(1600, 1000);
+    host.addAndMakeVisible(root);
+    host.setVisible(true);
+    host.addToDesktop(0);
+    root.setBounds(host.getLocalBounds());
+    auto *peer = host.getPeer();
+    check(dynamic_cast<UiFakePeer *>(peer) != nullptr, "SC-369: exercise the focused component on a software peer");
+    if (!peer) return;
+    commands.activate(root);
+    root.afterEdit = [&] { doc->synchronise(); };
+    constexpr auto beat = textproj::kPPQ;
+    check(root.insertMidiClips({2}, 4 * beat, 8 * beat) && root.showClipView(), "SC-369: MIDI clip at bar two");
+    root.resizeClipView(360);
+    root.frame();
+    const auto *clip = root.clipView.details();
+    if (!clip) {
+        check(false, "SC-369: MIDI clip in the editor");
+        return;
+    }
+    const auto insert = [id = clip->id](int n, int pitch, std::int64_t start, std::int64_t length) {
+        OpRequest op;
+        op.opType = "note.insert";
+        op.payload = {{"clip", id}, {"note", n}, {"start", start}, {"dur", length}, {"key", pitch}};
+        op.label = "Add Note";
+        return op;
+    };
+    check(root.submitEdits({insert(1, 60, 0, beat), insert(2, 64, beat, beat / 2)}), "SC-369: two different notes");
+    root.frame();
+    auto &editor = root.clipView.notes;
+    editor.grabKeyboardFocus();
+    editor.select({});
+    const juce::KeyPress down(juce::KeyPress::downKey, juce::ModifierKeys::altModifier, 0);
+    const juce::KeyPress up(juce::KeyPress::upKey, juce::ModifierKeys::altModifier, 0);
+    auto notes = editor.createAccessibilityHandler();
+    const auto says = [&](const char *pitch, const char *position) {
+        const auto words = notes->getDescription();
+        return words.contains(pitch) && words.contains(position) && words.containsIgnoreCase("velocity");
+    };
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::homeKey)) && peer->handleKeyPress(down) &&
+              editor.selected() == std::vector<std::uint64_t>{1}, "SC-369: Alt+Down reaches C3");
+    check(notes && notes->getRole() == juce::AccessibilityRole::list && says("C3", "2.1.1"),
+          "SC-369: the note description includes pitch, position in the song and velocity");
+    check(peer->handleKeyPress(down) && notes && says("E3", "2.2.1") && !notes->getDescription().contains("C3"),
+          "SC-369: moving on replaces the description");
+    check(peer->handleKeyPress(up) && notes && says("C3", "2.1.1"), "SC-369: reading backwards follows the anchor");
+    check(notes && root.lastAnnouncement == notes->getDescription(), "SC-369: Alt+Up posts the note that was reached");
+    const juce::KeyPress extend(juce::KeyPress::downKey, juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0);
+    check(peer->handleKeyPress(extend) && notes && says("E3", "2.2.1") &&
+              root.lastAnnouncement.contains("2 selected"), "SC-369: extending reads the new anchor and selection size");
+    check(peer->handleKeyPress(up) && notes && says("C3", "2.1.1") && !root.lastAnnouncement.contains("2 selected"),
+          "SC-369: a plain step replaces an extended selection");
+    const auto status = root.selectionText();
+    check(root.command(AppCommands::SpeakSeconds) && peer->handleKeyPress(down) &&
+              root.lastAnnouncement.contains("seconds") && root.lastAnnouncement.contains("E3") &&
+              !root.lastAnnouncement.contains("2.2.1"), "SC-369: use seconds for spoken note times");
+    check(peer->handleKeyPress(up) && root.selectionText() == status && root.command(AppCommands::SpeakSeconds),
+          "SC-369: speech settings leave the visible status unchanged");
+    auto &browser = root.browser;
+    if (!browser.isVisible()) root.command(AppCommands::ToggleBrowser);
+    root.frame();
+    browser.grabKeyboardFocus();
+    const auto readLabel = [&]() -> juce::String {
+        for (auto *item : browser.getChildren()) {
+            if (!item->isShowing() || !browser.sidebarArea().intersects(item->getBounds())) continue;
+            const auto handler = item->createAccessibilityHandler();
+            if (handler && handler->getRole() == juce::AccessibilityRole::listItem &&
+                handler->getCurrentState().isSelected())
+                return handler->getTitle();
+        }
+        return {};
+    };
+    const auto labelName = [&]() -> juce::String {
+        const auto index = static_cast<std::size_t>(browser.selected());
+        return index < browser.sidebar().size() ? browser.sidebar()[index].name : juce::String{};
+    };
+    const auto initial = labelName();
+    check(initial.isNotEmpty() && readLabel() == initial, "SC-369: the current Browser label is an accessible list item");
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::downKey)) && initial != labelName() &&
+              readLabel() == labelName() && root.lastAnnouncement == labelName(),
+          "SC-369: Down selects and announces a different Browser label");
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::upKey)) && readLabel() == initial,
+          "SC-369: the highlighted label follows Up past headings");
+    LibraryListing places;
+    for (int i = 1; i <= 52; ++i) {
+        const auto name = "Place " + std::to_string(i);
+        places.places.push_back({name, dir / name, "volume-" + std::to_string(i)});
+    }
+    browser.setListing(places);
+    browser.choose(static_cast<int>(browser.sidebar().size()) - 2);
+    browser.grabKeyboardFocus();
+    check(readLabel() == "Place 52" && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::downKey)) &&
+              readLabel() == "Add Folder..." && root.lastAnnouncement == readLabel() && labelName() == "Place 52",
+          "SC-369: Add Folder speaks at the scrolled cursor while the last Place stays selected");
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::upKey)) && readLabel() == "Place 52",
+          "SC-369: Up returns from Add Folder to the last Place");
+    browser.setListing({});
+    check(readLabel() == labelName() && !readLabel().startsWith("Place "),
+          "SC-369: removing the scrolled folders drops their old names");
+    auto publication = std::make_shared<ParameterPublication>();
+    for (const auto *name : {"First effect", "Second effect"}) {
+        DevicePanelData data;
+        data.track = 4;
+        data.id = static_cast<std::int64_t>(publication->size()) + 31;
+        data.name = name;
+        publication->push_back(data);
+    }
+    root.devices.publication = [publication] { return publication; };
+    root.arrangement.geometry.selection.track = 4;
+    root.setDetailViews(false, true);
+    root.frame();
+    auto &chain = root.devices.panels;
+    check(chain.size() == 2, "SC-369: two devices in the focused chain");
+    if (chain.size() != 2) return;
+    chain.front()->grabKeyboardFocus();
+    const auto group = [](DevicePanelView &device, const char *name) {
+        const auto handler = device.createAccessibilityHandler();
+        return device.hasKeyboardFocus(false) && handler && handler->getRole() == juce::AccessibilityRole::group &&
+               handler->getTitle() == name;
+    };
+    check(group(*chain.front(), "First effect"), "SC-369: a device is a group named after its title");
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::rightKey)) && group(*chain.back(), "Second effect"),
+          "SC-369: the next device has its own group name");
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::leftKey)) && group(*chain.front(), "First effect"),
+          "SC-369: the previous group is focused again");
+    using C = AppCommands;
+    auto *zoom = dynamic_cast<juce::Slider *>(root.arrangement.findChildWithID("waveformVerticalZoom"));
+    if (zoom) {
+        root.announce({});
+        root.announceLimits(*zoom);
+        check(root.lastAnnouncement.isEmpty(), "SC-369: slider limits are optional");
+        check(root.command(C::SpeakLimits), "SC-369: enable slider limits");
+        root.announceLimits(*zoom);
+        check(root.lastAnnouncement == "Minimum 0 dB, maximum 36 dB" && root.command(C::SpeakLimits),
+              "SC-369: slider limits use the control's own units");
+    } else check(false, "SC-369: waveform zoom available");
+    juce::ApplicationCommandInfo info(C::ToggleOverview);
+    commands.getCommandInfo(C::ToggleOverview, info);
+    root.announce({});
+    check(root.command(C::SpeakCommands) && commands.manager.invokeDirectly(C::ToggleOverview, false) &&
+              root.lastAnnouncement == info.shortName, "SC-369: a menu invocation announces its current name");
+    root.announce({});
+    check(root.command(C::SpeakCommands) && commands.manager.invokeDirectly(C::ToggleOverview, false) &&
+              root.lastAnnouncement.isEmpty(), "SC-369: turning menu speech off silences the same command");
+    check(C::commandFor("options.speak-menu-commands") != 0 && C::commandFor("options.speak-slider-limits") != 0 &&
+              C::commandFor("options.speak-time-in-seconds") != 0, "SC-369: three speech choices in Options");
+}
 // SC-590: dispatch real key presses through the software peer, including the
 // controls that have no native window and the separate track-control panel.
 void arrangementTabOrder(AppCommands &commands, const std::filesystem::path &dir) {
@@ -47079,6 +47235,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Arrangement MIDI redraw)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--reader-navigation-only") {
+        readerNavigation(commands, temp.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--arrangement-tab-only") {
         arrangementTabOrder(commands, temp.path());
         std::printf("%d checks, %d failures\n", checks, failures);
@@ -48354,9 +48515,9 @@ int main(int argc, char **argv) {
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
                                                    C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
-                                                   C::CueSwitches, C::SoloInPlace},
+                                                   C::CueSwitches, C::SoloInPlace, 0, 0},
               "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, then "
-              "Solo in Place (§18.6)");
+              "Solo in Place (§18.6) and Accessibility (§40.1.3)");
         check(items("File") == std::vector<int>{C::NewProject, C::OpenProject, C::OpenBackup, 0, 0, C::TakeSnapshot, C::SaveAs,
                                                 C::SaveCopy, C::CollectAllAndSave, C::CollectAndExport, C::ManageProjectFiles, 0, C::ExportAudio,
                                                 C::ExportMidiClip},
@@ -48373,12 +48534,41 @@ int main(int argc, char **argv) {
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
                                                    C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
-                                                   C::CueSwitches, C::SoloInPlace, 0,
+                                                   C::CueSwitches, C::SoloInPlace, 0, 0, 0,
                                                    C::Settings},
               "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, Solo in "
-              "Place (§18.6), then Settings off the Mac "
+              "Place (§18.6), Accessibility (§40.1.3), then Settings off the Mac "
               "(§2.3)");
 #endif
+        {
+            const auto speech = [&] {
+                const auto options = bar->getMenuForIndex(names.indexOf("Options"), "Options");
+                for (juce::PopupMenu::MenuItemIterator it(options); it.next();)
+                    if (it.getItem().text == "Accessibility" && it.getItem().subMenu)
+                        return *it.getItem().subMenu;
+                return juce::PopupMenu{};
+            };
+            const auto hasSwitch = [&](int id, const char *label, bool ticked) {
+                const auto submenu = speech();
+                for (juce::PopupMenu::MenuItemIterator it(submenu); it.next();) {
+                    const auto &choice = it.getItem();
+                    if (choice.itemID == id)
+                        return choice.text == label && choice.isEnabled && choice.isTicked == ticked;
+                }
+                return false;
+            };
+            const auto toggle = [&](int id, const char *label) {
+                const bool before = commands.speaks(id);
+                if (!hasSwitch(id, label, before) || !window.root().command(id)) return false;
+                AppCommands restored(settings);
+                const bool changed = hasSwitch(id, label, !before) && restored.speaks(id) == !before;
+                return window.root().command(id) && changed && hasSwitch(id, label, before);
+            };
+            check(toggle(C::SpeakCommands, "Speak Menu Commands") &&
+                      toggle(C::SpeakLimits, "Speak Minimum and Maximum Slider Values") &&
+                      toggle(C::SpeakSeconds, "Speak Time in Seconds"),
+                  "SC-369: Options > Accessibility has three independent persistent switches");
+        }
         {
             const auto fileIndex = names.indexOf("File");
             const auto recentMenu = [&] {
@@ -48492,7 +48682,8 @@ int main(int argc, char **argv) {
                       C::TogglePerformanceImpact == C::InsertTakeLane + 1 &&
                       C::FreezeTrack == C::TogglePerformanceImpact + 1 && C::BounceToNewTrack == C::FreezeTrack + 1 &&
                       C::CompareSwitch == C::BounceToNewTrack + 1 && C::CompareCopy == C::CompareSwitch + 1 &&
-                      C::LastId == C::CompareCopy,
+                      C::SpeakCommands == C::CompareCopy + 1 && C::SpeakLimits == C::SpeakCommands + 1 &&
+                      C::SpeakSeconds == C::SpeakLimits + 1 && C::LastId == C::SpeakSeconds,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -48503,7 +48694,7 @@ int main(int argc, char **argv) {
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
                   "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, Clip Volume Curve visibility, "
                   "Previous and Next Locator, Chase MIDI Notes, Clip Panels, Play Selection, the take lane commands, Performance Impact, "
-                  "Freeze, Bounce and Compare");
+                  "Freeze, Bounce, Compare and the Accessibility switches");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -51493,6 +51684,7 @@ int main(int argc, char **argv) {
     trace("mixerDragLive", [&] { mixerDragLive(commands, temp.path()); });
     trace("mixerAutomationReset", [&] { mixerAutomationReset(commands, temp.path()); });
     trace("mixerShowsAutomation", [&] { mixerShowsAutomation(commands, temp.path()); });
+    trace("readerNavigation", [&] { readerNavigation(commands, temp.path()); });
     trace("arrangementTabOrder", [&] { arrangementTabOrder(commands, temp.path()); });
     trace("mixerAutomationMenus", [&] { mixerAutomationMenus(commands, temp.path()); });
     trace("mixerViewFaderHandle", [&] { mixerViewFaderHandle(commands, temp.path()); });

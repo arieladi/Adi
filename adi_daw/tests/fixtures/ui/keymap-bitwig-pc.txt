@@ -168,3 +168,6 @@
 29095 Bounce to New Track: Cmd+B
 29096 Compare: Switch to B: P
 29097 Compare: Copy A to B: 
+29098 Speak Menu Commands: 
+29099 Speak Minimum and Maximum Slider Values: 
+29100 Speak Time in Seconds: 

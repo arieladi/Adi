@@ -495,6 +495,14 @@ void catalogueSettings(std::vector<Setting>& r) {
                      "The columns the Browser's list shows beside Name, chosen from its header's menu.", ""));
     r.push_back(make(kBrowserShowExtensionsKey, Type::Bool, "", "Browser file extensions",
                      "Show file names in the Browser with their extension.", true));
+    // Options > Accessibility (manual 40.1.3). Like Browser Preview, these
+    // are application preferences with their own menu, outside the song.
+    r.push_back(make("accessibility.menuCommands", Type::Bool, "", "Speak Menu Commands",
+                     "Announce menu commands when invoked.", false));
+    r.push_back(make("accessibility.sliderLimits", Type::Bool, "", "Speak Minimum and Maximum Slider Values",
+                     "Read the limits when a slider receives focus.", false));
+    r.push_back(make("accessibility.seconds", Type::Bool, "", "Speak Time in Seconds",
+                     "Announce positions in seconds instead of bars and beats.", false));
     r.push_back(make(kBrowserPreviewEnabledKey, Type::Bool, "", "Browser Preview",
                      "Play an audio file when it is selected in the Browser.", kBrowserPreviewStartsEnabled));
     r.push_back(ranged(kStandalonePreviewLevelKey, Type::Real, "", "Preview level without a song",

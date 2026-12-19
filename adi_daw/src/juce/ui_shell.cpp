@@ -491,6 +491,9 @@ const StableEntry *stableEntry(int id) noexcept {
         {"edit.bounce-to-new-track", "Edit"},
         {"edit.compare-switch", "Edit"},
         {"edit.compare-copy", "Edit"},
+        {"options.speak-menu-commands", "Options"},
+        {"options.speak-slider-limits", "Options"},
+        {"options.speak-time-in-seconds", "Options"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -637,6 +640,27 @@ bool AppCommands::setAutomationArmed(bool on, std::string &why) {
         return false;
     automationArmed_ = on;
     return settings_.save(why);
+}
+namespace {
+const char *speechKey(int id) {
+    switch (id) {
+    case AppCommands::SpeakCommands: return "accessibility.menuCommands";
+    case AppCommands::SpeakLimits: return "accessibility.sliderLimits";
+    case AppCommands::SpeakSeconds: return "accessibility.seconds";
+    default: return nullptr;
+    }
+}
+} // namespace
+bool AppCommands::speaks(int id) const {
+    const auto *key = speechKey(id);
+    return key && flag(settings_, key, false);
+}
+bool AppCommands::toggleSpeech(int id, std::string &why) {
+    const auto *key = speechKey(id);
+    if (!key || !settings_.set(key, !speaks(id), {}, why) || !settings_.save(why))
+        return false;
+    manager.commandStatusChanged();
+    return true;
 }
 bool AppCommands::setWrapTabNavigation(bool on, std::string &why) {
     if (!settings_.set("lookfeel.wrapTabNavigation", on, {}, why) || !settings_.save(why))
@@ -793,7 +817,9 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Browser Back", "Browser Forward",
                                   "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane",
                                   "Performance Impact", "Freeze Track", "Bounce to New Track",
-                                  "Compare: Switch Device State", "Compare: Copy Device State"};
+                                  "Compare: Switch Device State", "Compare: Copy Device State",
+                                  "Speak Menu Commands", "Speak Minimum and Maximum Slider Values",
+                                  "Speak Time in Seconds"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1421,6 +1447,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case DelayCompensation: // manual 18.7: the Options menu's switch, ticked from the setting (MX-04)
         info.setTicked(delayCompensation_);
         break;
+    case SpeakCommands:
+    case SpeakLimits:
+    case SpeakSeconds:
+        info.setTicked(speaks(id));
+        break;
     case ChaseMidiNotes: // SC-232: the Options menu's switch, ticked from `midi.chaseNotes`
         info.setTicked(chaseMidiNotes_);
         break;
@@ -1600,6 +1631,11 @@ bool AppCommands::perform(const InvocationInfo &info) {
             return true;
         if (id == ToggleInOut && active_->state().mixerView)
             id = ToggleMixerInOut;
+    }
+    if (speaks(SpeakCommands)) {
+        juce::ApplicationCommandInfo action(id);
+        getCommandInfo(id, action);
+        active_->announce(action.shortName);
     }
     active_->command(id);
     return true;
@@ -3144,7 +3180,19 @@ void AdiRootComponent::releaseComputerMidiKeys() {
             sendComputerMidi(event);
     });
 }
+void AdiRootComponent::announce(const juce::String &words) {
+    lastAnnouncement = words;
+    if (words.isNotEmpty())
+        juce::AccessibilityHandler::postAnnouncement(words, juce::AccessibilityHandler::AnnouncementPriority::medium);
+}
+void AdiRootComponent::announceLimits(juce::Slider &slider) {
+    if (isParentOf(&slider) && commands_.speaks(AppCommands::SpeakLimits))
+        announce("Minimum " + slider.getTextFromValue(slider.getMinimum()) + ", maximum " +
+                 slider.getTextFromValue(slider.getMaximum()));
+}
 void AdiRootComponent::globalFocusChanged(juce::Component *focused) {
+    if (auto *slider = dynamic_cast<juce::Slider *>(focused))
+        announceLimits(*slider);
     // Esc brings the keyboard to the selected track's title (the titles' own keyboard-only frame).
     if (arrangement.headers.keyboardFocus_ && arrangement.headers.hasKeyboardFocus(false))
         keyboardFocusMark_ = true;
@@ -8303,6 +8351,13 @@ bool AdiRootComponent::command(int id) {
             return fail(why.empty() ? "Chase MIDI Notes could not be saved." : why);
         break;
     }
+    case AppCommands::SpeakCommands:
+    case AppCommands::SpeakLimits:
+    case AppCommands::SpeakSeconds: {
+        std::string why;
+        if (!commands_.toggleSpeech(id, why)) return fail(why);
+        break;
+    }
     case AppCommands::WrapTabNavigation: {
         std::string why;
         if (!commands_.setWrapTabNavigation(!commands_.wrapTabNavigation(), why))
@@ -8587,7 +8642,7 @@ struct MenuEntries {
     std::vector<int> items;
 };
 // Live 12's View menu submenus, in a menu's items: Arrangement Track Controls and Mixer Controls.
-constexpr int kTrackControlsMenu = -1, kMixerControlsMenu = -2, kOpenRecentMenu = -3;
+constexpr int kTrackControlsMenu = -1, kMixerControlsMenu = -2, kOpenRecentMenu = -3, kAccessibilityMenu = -4;
 constexpr int kFirstRecentProject = 0x4000;
 constexpr int kClearRecentProjects = kFirstRecentProject + kRecentProjectLimit;
 constexpr int kRemoveUnavailableProjects = kClearRecentProjects + 1;
@@ -8642,12 +8697,12 @@ const std::vector<MenuEntries> &menuBar() {
         {"Options",
          {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
-          C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace}},
+          C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, kAccessibilityMenu}},
 #else
         {"Options",
          {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
-          C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, C::Settings}},
+          C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, kAccessibilityMenu, 0, C::Settings}},
 #endif
         // The views ADI has, in Live's order (§41.4.1): Session View, the Groove Pool and the
         // Learn View come with those views; the Mixer with its keyboard.
@@ -8683,6 +8738,13 @@ class ShellMenu final : public juce::MenuBarModel {
                 for (const int id : m.items) {
                     if (id == 0)
                         menu.addSeparator();
+                    else if (id == kAccessibilityMenu) {
+                        juce::PopupMenu speech;
+                        for (const int choice : {AppCommands::SpeakCommands, AppCommands::SpeakLimits,
+                                                 AppCommands::SpeakSeconds})
+                            speech.addCommandItem(&commands.manager, choice);
+                        menu.addSubMenu("Accessibility", std::move(speech));
+                    }
                     else if (id == kTrackControlsMenu)
                         menu.addSubMenu("Arrangement Track Controls", root.trackControlsMenu());
                     else if (id == kMixerControlsMenu)

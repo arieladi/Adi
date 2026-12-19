@@ -1193,6 +1193,48 @@ void NoteEditor::invertSelection() {
             invert(otherSelection(layer.details.id), layer.details);
     repaint();
 }
+std::unique_ptr<juce::AccessibilityHandler> NoteEditor::createAccessibilityHandler() {
+    struct Handler final : juce::AccessibilityHandler {
+        explicit Handler(NoteEditor &owner) : AccessibilityHandler(owner, juce::AccessibilityRole::list),
+                                              editor(owner) {}
+        juce::String getDescription() const override { return editor.reading(); }
+        NoteEditor &editor;
+    };
+    return std::make_unique<Handler>(*this);
+}
+void NoteEditor::focusGained(FocusChangeType cause) {
+    if (cause != focusChangedByMouseClick)
+        panel.root.announce(reading());
+}
+juce::String NoteEditor::reading() const {
+    const auto *clip = panel.details();
+    if (!clip) return {};
+    const auto &reader = panel.root.reader();
+    const auto *tempo = reader.tempo();
+    const bool seconds = tempo != nullptr && panel.root.commands().speaks(AppCommands::SpeakSeconds);
+    const auto position = [&](std::int64_t tick) {
+        if (seconds)
+            return juce::String(tempo->ticksToSeconds(tick), 3) + " seconds";
+        const auto at = barPosition(tick, reader.meters());
+        return juce::String(at.bar) + "." + juce::String(at.beat) + "." + juce::String(at.sixteenth);
+    };
+    if (selected_.empty()) {
+        if (const auto span = timeSelection())
+            return "Time Selection " + position(span->first) + " to " + position(span->second);
+        if (insert_) return "Insert Mark " + position(*insert_);
+        return {};
+    }
+    const auto *note = note_edits_detail::find(*clip, isSelected(anchor_) ? anchor_ : selected().back());
+    if (!note) return {};
+    const auto window = ClipWindow::of(*clip);
+    const auto begin = window.toArrangement(note->startTicks);
+    const auto end = window.toArrangement(note->startTicks + note->durationTicks);
+    auto words = juce::String(named(note->key)) + ", " + position(begin) + " to " + position(end) +
+                 ", velocity " + juce::String(static_cast<int>(note->velocity));
+    if (!note->active) words += ", muted";
+    if (selected().size() > 1) words += ", " + juce::String(static_cast<int>(selected().size())) + " selected";
+    return words;
+}
 bool NoteEditor::walk(bool sideways, bool forward, bool extend) {
     const auto *clip = panel.details();
     if (clip == nullptr)
@@ -1211,6 +1253,7 @@ bool NoteEditor::walk(bool sideways, bool forward, bool extend) {
                 if (extend && !insert_)
                     insert_ = window.pos;
                 placeMarker(*best, extend);
+                panel.root.announce(reading());
             }
             return true;
         }
@@ -1224,6 +1267,7 @@ bool NoteEditor::walk(bool sideways, bool forward, bool extend) {
         if (nearest != nullptr) {
             selected_.set({nearest->id});
             anchor_ = nearest->id;
+            panel.root.announce(reading());
         }
         repaint();
         return true;
@@ -1252,6 +1296,7 @@ bool NoteEditor::walk(bool sideways, bool forward, bool extend) {
         selected_.add(next->id);
         anchor_ = next->id;
         head_.reset();
+        panel.root.announce(reading());
     }
     repaint();
     return true;
