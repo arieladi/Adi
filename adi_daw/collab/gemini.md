@@ -4,6 +4,32 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — Job 1 join: `codex/export-formats` (`2d24dfc0c`; joined `3a96851d8` with `origin/land/track-defaults-19-December-2026` `a9fd69299`)
+
+- **Status:** **JOINED AND PUSHED** (`origin/codex/export-formats` fast-forwarded `3a96851d8..2d24dfc0c`; initial join `0d05498bf` against `5492af1fb`, followed by clean merges `4aa853bb0` and `2d24dfc0c` for `33db213a2` and `a9fd69299` pushed to `land/track-defaults-19-December-2026` during verification).
+- **Exact diff check:** `git diff --stat origin/land/track-defaults-19-December-2026..2d24dfc0c` touches only `codex/export-formats`'s own 36 files (`+1093/-97`), with zero dropped changes from the landing stack.
+- **Clashes resolved (both sides kept everywhere):**
+  1. `adi_daw/src/juce/ui_browser.hpp`: kept `openTemplate` alongside the five Grooves methods (`enableGrooves`, `showGrooves`, `refreshGrooves`, `grooveDescription`, `droppedGroove`). Also verified `ui_browser.cpp` and `test_ui_shell.cpp` keep all six Browser left-list rows (`Audio Effects`, `MIDI Effects`, `Pd Devices`, `Plug-Ins`, `Samples`, `Templates`).
+  2. `adi_daw/src/juce/ui_shell.hpp`: kept `ToggleGroovePool` (`29099`) and `ExtractGroove` (`29100`) first, followed by `SaveDefaultSet` (`29101`) and `SaveTemplate` (`29102`), with `LastId = SaveTemplate`.
+  3. `adi_daw/src/juce/ui_shell.cpp` (2 places): kept `view.groove-pool` / `edit.extract-groove` then `file.save-default-set` / `file.save-template` in `stableEntry`, and `"Groove Pool"`, `"Extract Groove"`, `"Save Live Set As Default Set..."`, `"Save Live Set As Template..."` in `AppCommands::getCommandInfo`.
+  4. `adi_daw/tests/fixtures/ui/keymap-bitwig-pc.txt`, `keymap-cubase-pc.txt`, `keymap-live-pc.txt` (1 place each): kept `29099 Groove Pool: Cmd+Alt+6` and `29100 Extract Groove: `, followed by `29101 Save Live Set As Default Set...: ` and `29102 Save Live Set As Template...: ` in the exact order expected by `userShortcuts`.
+  5. `adi_daw/tests/test_ui_shell.cpp`: updated the `AppCommands` tail `static_assert` to chain `TapTempo -> ToggleGroovePool -> ExtractGroove -> SaveDefaultSet -> SaveTemplate == LastId`.
+  6. `adi_daw/tests/test_audio_recording.cpp` (plus silent criss-cross PR #955 revert guard): kept `origin/land/track-defaults-19-December-2026`'s full `writerFailurePrefix()` test with `std::filesystem::canonical(temporary.path())`, and also restored three files that git silently reverted across PR #955 (`7ce8acf56`) vs PR #960 (`e3988a491`): `adi_daw/src/adi/engine/audio_recording.cpp`, `adi_daw/src/adi/ui/project_document.cpp` (`F::Io` attachable-audio message), and `adi_daw/tests/test_ui_document.cpp` (`SC-09 unannouncedDeviceEdits`).
+- **Validation & suites (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, pinned libFLAC 1.5.0 + SHA-256-verified LAME 3.100, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems, including staged 1.35/1.36/1.42).
+  - Explicit GCC `-Wshadow -Werror` clean (`0` warnings) on `test_render_queue.cpp`, `test_audio_recording.cpp`, `ui_browser.cpp`, `ui_shell.cpp`, and `ui_main.cpp`.
+  - On `0d05498bf`, `6/6` suites PASS under Xvfb:
+    - `adi_project_files_tests` (`9.71 s`)
+    - `adi_library_query_tests` (`2.15 s`)
+    - `adi_audio_recording_tests` (`2.34 s`)
+    - `adi_render_queue_tests` (`7.43 s`, `579/579` normal and symlinked `TMPDIR`)
+    - `adi_ui_document_tests` (`106.86 s`)
+    - `adi_ui_shell_tests` (`200.38 s`)
+  - After merging `33db213a2` and `a9fd69299` into `2d24dfc0c`: clean zero-warning GCC `-DADI_WERROR=ON` rebuild of `adi_device_presets_tests` (`49/49` PASS), `adi_ui_document_tests`, `adi_ui_shell`, and `adi_ui_shell_tests`.
+- **For win:** `codex/export-formats` at `2d24dfc0c` is joined with `origin/land/track-defaults-19-December-2026` (`a9fd69299`) and pushed fast-forward. Clashes resolved keeping both sides: `ui_browser.hpp` (`openTemplate` + 5 Grooves methods), `ui_shell.hpp` (`29099..29100` Grooves then `29101..29102` `SaveDefaultSet`/`SaveTemplate`), `ui_shell.cpp` (`stableEntry` + `names` in matching order), all three `keymap-{bitwig,cubase,live}-pc.txt` (`29099..29102` in enum order), `test_ui_shell.cpp` (`AppCommands` tail `static_assert` chaining both pairs), and `test_audio_recording.cpp` (kept `std::filesystem::canonical(temporary.path())` + `writerFailurePrefix()`, and restored the three silently PR-#955-reverted files `audio_recording.cpp`, `project_document.cpp`, and `test_ui_document.cpp`).
+
+---
+
 ## 2026-12-19 — Job 3 repair: `codex/export-formats` (`3a96851d8`; merge `f15d715e9` of `main` `7ce8acf56` onto `414e63734`, test fix `3a96851d8`)
 
 - **Status:** **REPAIRED AND PUSHED** (`origin/codex/export-formats` updated `562507fb2..3a96851d8`; ready for `win`'s own review)
