@@ -4,6 +4,7 @@
 #include "adi/engine/events.hpp"
 #include "adi/engine/launcher.hpp"
 #include "adi/blob.hpp"
+#include "adi/midi_program.hpp"
 
 #include <array>
 #include <cstddef>
@@ -17,6 +18,9 @@ namespace adi::engine {
 
 struct NoteExpressionCurve;
 
+/// Send the selected messages in MIDI order as one group before new notes.
+bool sendMidiProgram(EventList&, std::int32_t frame, MidiProgram) noexcept;
+
 /// Owner-prepared ANOT intervals in a slot clip's native musical coordinates.
 /// A zero or duplicate stored note ID can play, but cannot authorize retaining
 /// a voice when a new clip program is published.
@@ -26,7 +30,7 @@ public:
         std::int64_t clipId, std::span<const rows::Note> notes,
         std::span<const NoteExpressionCurve* const> expression = {},
         std::span<const controllers::Lane* const> controllers = {},
-        std::vector<std::string>* problems = nullptr);
+        std::vector<std::string>* problems = nullptr, MidiProgram selectors = {});
     [[nodiscard]] std::int64_t id() const noexcept { return id_; }
 
 private:
@@ -50,6 +54,7 @@ private:
 
     [[nodiscard]] const std::size_t* stableIndex(std::uint64_t id) const noexcept;
     std::int64_t id_ = 0;
+    MidiProgram selectors_{};
     std::vector<Note> notes_;
     std::vector<Boundary> boundaries_;
     std::vector<std::pair<std::uint64_t, std::size_t>> byId_;

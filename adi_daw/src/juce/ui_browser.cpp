@@ -477,9 +477,45 @@ void BrowserPanel::restoreLabel(settings::AppSettings &settings) {
     refill();
     repaint();
 }
-void BrowserPanel::setLibrarySnapshot(std::shared_ptr<const BrowserLibrarySnapshot> library, bool ready) {
+// SC-142: the index publishes all scanned Places together. Keep their old rows usable
+// until then. A newly added folder has only its name and wheel until it has a volume id.
+void BrowserPanel::showPendingPlaces(std::span<const LibraryFolder> pending) {
+    std::erase_if(sidebar_, [](const Entry &e) { return e.heading && e.scanning; });
+    for (auto &e : sidebar_)
+        e.scanning = !ready_ && pending.empty() && !e.place.empty();
+    if (!ready_) {
+        for (const auto &folder : pending) {
+            if (folder.starterDrums)
+                continue;
+            const auto &places = listing().places;
+            const auto place = std::ranges::find_if(places, [&](const LibraryPlace &p) {
+                return !p.starterDrums && (p.configuredRoot.empty() ? p.root : p.configuredRoot) == folder.root;
+            });
+            const auto label = std::ranges::find_if(sidebar_, [&](const Entry &e) {
+                return folder.userLibrary ? !e.heading && e.name == "User Library"
+                                          : place != places.end() && e.place == place->volumeId;
+            });
+            if (label != sidebar_.end())
+                label->scanning = true;
+            else {
+                Entry waiting{juce::String::fromUTF8(folder.name.c_str()), User, true};
+                waiting.scanning = true;
+                sidebar_.insert(sidebar_.end() - 1, std::move(waiting));
+            }
+        }
+    }
+    if (std::ranges::any_of(sidebar_, &Entry::scanning))
+        startTimerHz(10);
+    else
+        stopTimer();
+    setSidebarScroll(sidebarScroll_);
+    repaint(sidebarArea_);
+}
+void BrowserPanel::setLibrarySnapshot(std::shared_ptr<const BrowserLibrarySnapshot> library, bool ready,
+                                      std::span<const LibraryFolder> pending) {
     ready_ = ready;
     if (library_ == library) {
+        showPendingPlaces(pending);
         if (ready_) pendingLabel_.clear();
         return;
     }
@@ -513,6 +549,7 @@ void BrowserPanel::setLibrarySnapshot(std::shared_ptr<const BrowserLibrarySnapsh
         sidebar_.back().missing = !place.problem.empty();
     }
     sidebar_.push_back(addFolder);
+    showPendingPlaces(pending);
     selected_ = findLabel(keep);
     if (ready_ || selected_ >= 0)
         pendingLabel_.clear();
@@ -1872,7 +1909,7 @@ void BrowserPanel::paint(juce::Graphics &g) {
                 g.setColour(look::selection);
                 g.fillRect(row);
             }
-            if (e.heading) {
+            if (e.heading && !e.scanning) {
                 g.setColour(look::textDim);
                 g.setFont(look::font(look::fontField));
                 g.drawText(e.name, row.withTrimmedLeft(5), juce::Justification::centredLeft);
@@ -1880,7 +1917,12 @@ void BrowserPanel::paint(juce::Graphics &g) {
                 icon(g, e.glyph, row.withTrimmedLeft(8).withWidth(13).toFloat().withSizeKeepingCentre(13, 13));
                 g.setColour(hotSwap_ || e.missing ? look::textDim : look::text);
                 g.setFont(look::font(look::fontHeading));
-                g.drawText(e.name, row.withTrimmedLeft(25), juce::Justification::centredLeft);
+                auto name = row.withTrimmedLeft(25);
+                if (e.scanning) {
+                    const auto wheel = name.removeFromRight(18).withSizeKeepingCentre(16, 16);
+                    getLookAndFeel().drawSpinningWaitAnimation(g, look::text, wheel.getX(), wheel.getY(), 16, 16);
+                }
+                g.drawText(e.name, name, juce::Justification::centredLeft);
             }
         }
     }

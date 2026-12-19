@@ -5,6 +5,8 @@
 #include "adi/bounce_commands.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/controller_data.hpp"
+#include "adi/applied_batches.hpp"
+#include "adi/builtin_catalog.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
@@ -509,9 +511,18 @@ long double trackRenderLength(Store &store, const engine::TrackNode &track, doub
         return static_cast<long double>(cache.getColumn(0).getInt64()) / cache.getColumn(1).getDouble();
     }
     edit::TimeMap time(store.db());
-    SQLite::Statement ends(store.db(), R"sql(
+    // A receiver can have no clips of its own. Follow the instrument feeds that
+    // Freeze captures, including those of group members. UNION stops cycles.
+    std::string subtree = R"sql(
         WITH RECURSIVE subtree(id) AS (
             SELECT ? UNION SELECT tracks.id FROM tracks JOIN subtree ON tracks.parent_id=subtree.id
+    )sql";
+    if (store.db().tableExists("track_inputs"))
+        subtree += R"sql(
+            UNION SELECT t.source_track_id FROM track_inputs t JOIN subtree ON t.track_id=subtree.id
+                WHERE t.tap='plugin_output'
+        )sql";
+    SQLite::Statement ends(store.db(), subtree + R"sql(
         )
         SELECT time_base,pos_ticks,length_ticks,pos_ns,length_ns FROM clips
             WHERE lane_id IS NULL AND track_id IN subtree
@@ -574,6 +585,85 @@ WaveformCache::BuildSource peaksFrom(std::shared_ptr<WaveformSource> source) {
     };
 }
 } // namespace
+// SC-298. The song always contains the active settings. The other side lives only
+// in this document. Follow committed history receipts, including a multi-step move,
+// so a failed Undo or a cancelled preview can never change the selected bank.
+struct ProjectDocument::DeviceBanks final : AppliedObserver {
+    struct Stream {
+        std::string hash, hint;
+        // Only a role that has no row yet needs its live opening bytes.
+        // Stored samples stay in the project's content pool.
+        std::vector<std::byte> opener;
+    };
+    struct Values {
+        std::map<std::string, double> params;
+        std::map<std::string, Stream> streams;
+    };
+    struct State {
+        std::int64_t ref;
+        bool b;
+        std::shared_ptr<const Values> other;
+    };
+    struct Switch {
+        std::int64_t id;
+        State before, after;
+    };
+    std::map<std::int64_t, State> active;
+    std::map<std::int64_t, Switch> switches;
+    AppliedSubscription subscription;
+
+    static std::shared_ptr<const Values> settings(const rows::Model &model, std::int64_t id,
+                                                   const device::DeviceInstance &instance) {
+        auto result = std::make_shared<Values>();
+        for (const auto &param : model.pluginParams)
+            if (param.deviceId == id) result->params.emplace(param.paramId, param.normalized);
+        for (const auto &row : model.pluginState)
+            if (row.deviceId == id) result->streams.emplace(row.role, Stream{row.hash, row.formatHint, {}});
+        // Removing a plugin_state row alone does not unload the playing sample.
+        // Keep the original empty slot so switching back can actually load it.
+        for (const auto &role : instance.stateRoles()) {
+            if (result->streams.contains(role)) continue;
+            const auto bytes = instance.saveState(role);
+            if (bytes.empty()) continue;
+            const auto data = std::as_bytes(std::span(bytes));
+            const auto hash = media::blake3Bytes(data);
+            if (hash)
+                result->streams.emplace(role, Stream{hash.hex, role.starts_with("sample:") ?
+                    "adi.builtin.sample.cbor.v1" : "internal", {data.begin(), data.end()}});
+        }
+        return result;
+    }
+    void committed(std::shared_ptr<const AppliedBatch> batch) override {
+        if (batch->kind() == AppliedBatchKind::Commit) return;
+        for (const auto &op : batch->operations()) {
+            const auto step = switches.find(op.seq);
+            if (step == switches.end()) continue;
+            const auto &change = step->second;
+            active.insert_or_assign(change.id, op.inverse ? change.before : change.after);
+        }
+    }
+    void sourceInvalidated(const AppliedSource &, AppliedSourceInvalidation) override {}
+};
+
+void ProjectDocument::refreshBanks() {
+    if (!banks_->subscription.active())
+        banks_->subscription = std::move(appliedSource(*store_).observe(banks_).subscription);
+    const auto &model = session_.model();
+    auto &active = banks_->active;
+    std::erase_if(active, [&](const auto &item) {
+        const auto *entry = session_.entryFor(item.first);
+        return !entry || entry->retired || entry->resolvedPluginRef != item.second.ref;
+    });
+    for (const auto &row : model.devices) {
+        if (active.contains(row.id) || !row.pluginRefId || row.isRack) continue;
+        const auto *entry = session_.entryFor(row.id);
+        if (!entry || entry->retired || entry->resolvedFormat != "internal" || !findBuiltin(entry->resolvedUid)) continue;
+        if (const auto *instance = session_.instanceFor(row.id); instance && instance->loaded())
+            active.emplace(row.id, DeviceBanks::State{*row.pluginRefId, false,
+                                                      DeviceBanks::settings(model, row.id, *instance)});
+    }
+}
+
 ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
     : store_(std::move(s)), name_(std::move(name)), dailyHistory_(*store_),
       dailyHistorySource_(appliedSource(*store_)), dailyHistorySequence_(dailyHistorySource_.sequence()),
@@ -594,6 +684,11 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
     // the session's own member, alive as long as this document.
     ops_.followOverrides(session_.overriddenLanes());
+    banks_ = std::make_shared<DeviceBanks>();
+    feed_.comparingB = [this](std::int64_t id) {
+        const auto it = banks_->active.find(id);
+        return it != banks_->active.end() && it->second.b;
+    };
     ops_.prepareProjectUndo([this](std::string &reason) {
         if (settlePluginEditors()) return true;
         reason = error_;
@@ -990,12 +1085,25 @@ void ProjectDocument::OpenJob::advance() {
         }
         doc.realisedGeneration_ = doc.view_.generation();
         doc.parameterOps_.attachSession(doc.session_);
+        doc.refreshBanks();
         doc.feed_.publish(doc.session_, doc.realisedGeneration_);
         doc.persistReportedLatencies();
         appendSharedStorageWarning(*doc.store_, doc.warning_);
-        // The document always asks to write. A supported project that opened read-only all the same
-        // is a file the system protects from writing: say so once, with the way to keep working.
-        if (doc.store_->readOnly() && doc.store_->schemaMajor() == kSchemaMajor) {
+        // SC-168, SPEC 11: a later minor preserves extensions on edit. Only a later major
+        // requires read-only access by version alone. Keep the other opening notices too.
+        const int major = doc.store_->schemaMajor(), minor = doc.store_->schemaMinor();
+        if (major > kSchemaMajor || (major == kSchemaMajor && minor > kSchemaMinor)) {
+            if (!doc.warning_.empty())
+                doc.warning_ += ' ';
+            doc.warning_ += "This project was made by a newer ADI (format " + std::to_string(major) + "." +
+                            std::to_string(minor) + ", this build supports " + std::to_string(kSchemaMajor) + "." +
+                            std::to_string(kSchemaMinor) + "). ";
+            if (major > kSchemaMajor)
+                doc.warning_ += "It opened read-only. Use a newer ADI to edit it.";
+            else
+                doc.warning_ += "This build cannot show everything in the project. Unseen data is kept as it is.";
+        }
+        if (doc.store_->readOnly() && major == kSchemaMajor) {
             if (!doc.warning_.empty())
                 doc.warning_ += ' ';
             doc.warning_ += "This project's file is write-protected, so it opened read-only. "
@@ -1451,6 +1559,7 @@ StoreFileResult ProjectDocument::runCollectAndExport(const ExportJob &job, const
     }
 }
 void ProjectDocument::refreshSessionSources() {
+    refreshBanks();
     refreshLimiterReductionSources();
     realisedGeneration_ = view_.generation();
     // A retained retiree can share its row ID with a newer instance.
@@ -2418,6 +2527,107 @@ std::optional<std::string> ProjectDocument::takeTrackRenderStatus() {
     return std::exchange(trackRenderStatus_, std::nullopt);
 }
 
+bool ProjectDocument::compareDevice(const DevicePanelData &target, DeviceCompare action) {
+    if (refuseDuringExport() || !settleParameters()) return false;
+    if (!target.available || target.format != "internal" || !findBuiltin(target.uid) ||
+        !deviceTargetCurrent(target.id, target.runtime, target.instance)) {
+        error_ = "The device is no longer available for comparison.";
+        return false;
+    }
+    refreshBanks();
+    const auto id = target.id;
+    const auto found = banks_->active.find(id);
+    const auto *instance = session_.instanceFor(id);
+    if (!instance || found == banks_->active.end() || found->second.b != target.bankB ||
+        !banks_->subscription.active()) {
+        error_ = "The device changed while the Compare menu was open.";
+        return false;
+    }
+    const auto before = found->second;
+    CommitOptions options;
+    options.expectHead.emplace(OpJournal(*store_).headSeq());
+    const auto current = DeviceBanks::settings(session_.model(), id, *instance);
+    if (action == DeviceCompare::Copy) {
+        found->second.other = current;
+        error_.clear();
+        return true;
+    }
+
+    std::vector<OpRequest> edits;
+    OpTransactionInputs inputs;
+    std::set<std::string> included;
+    const auto attach = [&](const DeviceBanks::Stream &stream) {
+        if (!stream.opener.empty() && included.insert(stream.hash).second)
+            inputs.stateBlobs.push_back({stream.hash, stream.opener});
+    };
+    const char *label = before.b ? "Compare: Switch to A" : "Compare: Switch to B";
+    bool loadsControls = false;
+    for (const auto &[role, next] : before.other->streams) {
+        const auto previous = current->streams.find(role);
+        if (previous == current->streams.end()) {
+            error_ = "The device no longer provides a state stream for comparison.";
+            return false;
+        }
+        const auto &old = previous->second;
+        if (old.hash == next.hash || (!old.opener.empty() && !next.opener.empty())) continue;
+        OpRequest request;
+        request.opType = "device.loadState";
+        request.payload = {{"dev", id}, {"role", role}, {"hash", next.hash}, {"hint", next.hint}};
+        request.label = label;
+        attach(next);
+        if (!old.opener.empty()) {
+            attach(old);
+            request.payload["undoLiveHash"] = old.hash;
+        }
+        edits.push_back(std::move(request));
+        if (role == "state") loadsControls = true;
+    }
+    // A whole-state load can change even an unchanged parameter. Reapply its
+    // explicit value after the stream, in the same transaction.
+    for (std::int32_t i = 0; i < instance->paramCount(); ++i) {
+        const auto *param = instance->paramAt(i);
+        if (!param || param->missing) continue;
+        const auto value = [&](const DeviceBanks::Values &values) {
+            const auto entry = values.params.find(param->id);
+            return entry == values.params.end() ? param->defaultValue.normalized : entry->second;
+        };
+        const auto next = value(*before.other);
+        if (value(*current) == next && !(loadsControls && before.other->params.contains(param->id))) continue;
+        OpRequest request;
+        request.opType = "device.setParam";
+        request.payload = {{"dev", id}, {"param", param->id}, {"norm", next}};
+        request.label = label;
+        edits.push_back(std::move(request));
+    }
+    const auto source = appliedSource(*store_);
+    const auto result = inputs.stateBlobs.empty() ? ops_.submit(std::move(edits)) :
+        ops_.commitPrepared(edits, [&](Store &store, Actor) {
+            return OpJournal(store).commitCaptured(edits, source, options, inputs);
+        });
+    error_ = result.error;
+    if (!result.ok) return false;
+    const DeviceBanks::State after{before.ref, !before.b, current};
+    if (!result.seqs.empty())
+        banks_->switches.emplace(result.seqs.front(), DeviceBanks::Switch{id, before, after});
+    banks_->active.insert_or_assign(id, after);
+    if (!synchronise()) return false;
+    const auto applied = parameterOps_.retryApplied(captureNowMs());
+    if (applied.state == engine::AppliedDeliveryState::Refused || applied.state == engine::AppliedDeliveryState::Invalidated) {
+        error_ = "The comparison was recorded, but could not be delivered to the device. " + applied.error;
+        return false;
+    }
+    // Manual 23.2.2: even unchanged controls lose automation on a switch.
+    for (const auto &lane : session_.model().automationLanes)
+        if (lane.ownerKind == "device" && lane.ownerId == id && lane.paramRef != kDeviceActivatorParamRef &&
+            !session_.overrideDeviceAutomation(id, lane.paramRef)) {
+            error_ = session_.error();
+            return false;
+        }
+    followOverrides();
+    feed_.publish(session_, realisedGeneration_);
+    return true;
+}
+
 bool ProjectDocument::deviceAction(const std::string &op, Payload payload) {
     if (op == "device.remove" && !capturePluginState(payload.value("id", std::int64_t{})))
         return false;
@@ -2580,6 +2790,22 @@ std::vector<DeviceMoveSource> ProjectDocument::deviceRange(std::span<const Devic
     for (const auto &device : selected) {
         if (device.chain != chain || device.track != track || !ids.insert(device.id).second)
             throw std::runtime_error("Select distinct devices from one chain.");
+        // A rack child can have a displayed identity but no playback runtime
+        // yet. Require that exact nested publication before copying its rows.
+        if (!mutation && device.runtime.claimIdentity().expired()) {
+            const auto matches = [&](const auto &self, const ParameterPublication &list) -> bool {
+                for (const auto &parent : list)
+                    for (const auto &nested : parent.rackChains) {
+                        for (const auto &item : nested.devices)
+                            if (item.id == device.id && item.chain == chain && item.track == track &&
+                                item.instance == device.instance && item.runtime.claimIdentity().expired())
+                                return true;
+                        if (self(self, nested.devices)) return true;
+                    }
+                return false;
+            };
+            if (synchronise() && matches(matches, *feed_.current())) continue;
+        }
         if ((selected.size() > 1 && device.runtime.claimIdentity().expired()) ||
             !deviceTargetCurrent(device.id, device.runtime, device.instance))
             throw std::runtime_error("One of the selected devices changed or belongs to another project.");
@@ -3420,7 +3646,7 @@ bool ProjectDocument::pasteDevice(const DeviceCopy &copy, std::int64_t track, st
     return pasteDevices(std::span<const DeviceCopy>(&copy, 1), track, before);
 }
 bool ProjectDocument::pasteDevices(std::span<const DeviceCopy> copies, std::int64_t track,
-                                   std::optional<std::int64_t> before) {
+                                   std::optional<std::int64_t> before, DevicePaste mode) {
     PreparedDevicePaste prepared;
     try {
         if (copies.empty())
@@ -3446,18 +3672,20 @@ bool ProjectDocument::pasteDevices(std::span<const DeviceCopy> copies, std::int6
             if (exists.executeStep())
                 throw std::runtime_error("That function is already present on this channel.");
         }
-        // A paste can go before a device in a nested chain or at the end of
-        // the track chain. The first paste can also create that track chain.
-        std::int64_t chain = 0;
+        // Only a plain paste without an anchor falls back to the track chain.
+        std::int64_t chain = mode == DevicePaste::Duplicate ? copies.front().insert.at("chain").get<std::int64_t>() : 0;
         if (before) {
             SQLite::Statement q(db, "SELECT chain_id FROM devices WHERE id = ?");
             q.bind(1, *before);
             if (!q.executeStep())
                 throw std::runtime_error("The device selected for pasting before is gone.");
-            chain = q.getColumn(0).getInt64();
-            if (adi::detail::deviceChainOwner(db, chain) != track)
-                throw std::runtime_error("The paste position is on a different track.");
+            const auto destination = q.getColumn(0).getInt64();
+            if (chain && chain != destination)
+                throw std::runtime_error("The next device changed chains.");
+            chain = destination;
         }
+        if (chain && adi::detail::deviceChainOwner(db, chain) != track)
+            throw std::runtime_error("The paste position is on a different track.");
         auto floor = retainedDeviceId();
         for (const auto &copy : copies)
             if (copy.ok && copy.insert.contains("id") && copy.insert.at("id").is_number_integer())
@@ -3468,8 +3696,8 @@ bool ProjectDocument::pasteDevices(std::span<const DeviceCopy> copies, std::int6
         newIds.reserve(copies.size());
         for (std::size_t n = 0; n < copies.size(); ++n)
             newIds.push_back(ids.next("devices"));
-        prepared = before ? prepareDevicePaste(*store_, copies, newIds, chain, before)
-                          : prepareDevicePasteForTrack(*store_, copies, newIds, track);
+        prepared = chain ? prepareDevicePaste(*store_, copies, newIds, chain, before)
+                         : prepareDevicePasteForTrack(*store_, copies, newIds, track);
     } catch (const std::exception &e) {
         error_ = e.what();
         return false;

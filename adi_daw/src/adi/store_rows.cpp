@@ -10,6 +10,7 @@
 #include "adi/pitch_edit_store.hpp"
 #include "adi/store.hpp"
 #include "adi/track_audio_input.hpp"
+#include "adi/engine/plan.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -270,7 +271,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
     std::map<std::int64_t,Track*> trackById;
     for(auto& track:m.tracks)trackById.emplace(track.id,&track);
     if (hasTrackAudioInputStorage(store))
-        query(m, db, "track_inputs", "SELECT track_id,source_track_id,tap FROM track_inputs ORDER BY track_id",
+        query(m, db, "track_inputs", "SELECT * FROM track_inputs ORDER BY track_id",
               [&](const SQLite::Statement& st) {
                   const auto destination = st.getColumn(0).getInt64();
                   const auto source = st.getColumn(1).getInt64();
@@ -283,7 +284,12 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                       m.problems.push_back("track_inputs#" + std::to_string(destination) + ": invalid audio input");
                       return;
                   }
-                  receiver->second->audioInput = TrackAudioInput{source, *tap};
+                  TrackAudioInput input{source, *tap};
+                  if (*tap == engine::Tap::PluginOutput) {
+                      input.sourceDevice = st.getColumn("source_device_id").getInt64();
+                      input.outputIndex = static_cast<std::uint32_t>(st.getColumn("output_index").getInt64());
+                  }
+                  receiver->second->audioInput = input;
               });
     if (db.tableExists("track_outputs"))
         query(m, db, "track_outputs", "SELECT track_id,mode,output_ref FROM track_outputs ORDER BY track_id",
@@ -401,6 +407,13 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
     std::map<std::int64_t,Clip*> fadeClipOf;
     for(auto& clip:m.clips)fadeClipOf[clip.id]=&clip;
     for(auto& clip:m.slotClips)fadeClipOf[clip.id]=&clip;
+    if (db.tableExists("midi_clip_programs"))
+        query(m,db,"midi_clip_programs","SELECT clip_id,bank,sub_bank,program FROM midi_clip_programs",
+              [&](const SQLite::Statement& st) {
+                  const auto it = fadeClipOf.find(st.getColumn(0).getInt64());
+                  if (it != fadeClipOf.end() && it->second->kind == "midi")
+                      it->second->midiProgram = {st.getColumn(1).getInt(), st.getColumn(2).getInt(), st.getColumn(3).getInt()};
+              });
     query(m,db,"clip_playback_details","SELECT clip_id,in_tension,out_tension,content_offset_ns,loop_begin_ns,loop_end_ns,source_end_ns,in_begin_ns,in_end_ns,out_begin_ns,out_end_ns FROM clip_playback_details",
           [&](const SQLite::Statement& st) {
               if(const auto it=fadeClipOf.find(st.getColumn(0).getInt64());it!=fadeClipOf.end()) {

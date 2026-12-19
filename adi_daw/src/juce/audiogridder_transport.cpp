@@ -439,6 +439,7 @@ bool appendMidi(std::vector<std::byte>& request, const engine::Event& event, std
     switch (event.type) {
         case Type::NoteOff: status = 0x80; break;
         case Type::NoteOn:  status = 0x90; break;
+        case Type::ProgramChange: status = 0xc0; break;
         case Type::Controller: status = 0xb0; key = event.paramId; break;
         case Type::NoteExpression:
             error = "stock v13 cannot carry per-note expression";
@@ -456,12 +457,13 @@ bool appendMidi(std::vector<std::byte>& request, const engine::Event& event, std
     auto value = static_cast<std::uint8_t>(std::lround(event.value * 127.0));
     if (event.type == Type::NoteOn) value = std::max(value, std::uint8_t{1});
     const auto offset = request.size();
-    request.resize(offset + 11);
+    const bool program = event.type == Type::ProgramChange;
+    request.resize(offset + (program ? 10u : 11u));
     put(request, offset, event.frame);
-    put(request, offset + 4, std::int32_t{3});
+    put(request, offset + 4, program ? std::int32_t{2} : std::int32_t{3});
     request[offset + 8] = static_cast<std::byte>(status | event.channel);
-    request[offset + 9] = static_cast<std::byte>(key);
-    request[offset + 10] = static_cast<std::byte>(value);
+    request[offset + 9] = static_cast<std::byte>(program ? value : key);
+    if (!program) request[offset + 10] = static_cast<std::byte>(value);
     return true;
 }
 
