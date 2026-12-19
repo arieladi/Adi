@@ -83,6 +83,15 @@ def ok(msg: str) -> None:
     print(f"  ok    {msg}")
 
 
+def clip_migration_order(source: str) -> bool:
+    # These rows are compiled out until their minors ship, so migrationSteps()
+    # in the current store cannot exercise their order yet.
+    steps = source.split("migrationSteps() {", 1)[-1].split("return released;", 1)[0]
+    return re.findall(r"released\.push_back\(\{\s*(k(?:ClipModulation|Groove)SchemaUserVersion)", steps) == [
+        "kClipModulationSchemaUserVersion", "kGrooveSchemaUserVersion"
+    ]
+
+
 def main() -> int:
     if not SCHEMA.exists():
         print(f"schema not found: {SCHEMA}")
@@ -1127,6 +1136,13 @@ def main() -> int:
             staged_triplets.close()
         if fail.count == before_triplets:  # type: ignore[attr-defined]
             ok("1.32 is staged with one triplet row per options row, cascaded with it, and no marker")
+
+    if spec_minor < 36:
+        print("[9g] staged clip modulation and groove migrations")
+        if not clip_migration_order((HERE.parent / "src/adi/store.cpp").read_text(encoding="utf-8")):
+            fail("clip modulation 1.35 must precede grooves 1.36 in the migration table")
+        else:
+            ok("clip modulation 1.35 precedes grooves 1.36")
 
     n = fail.count  # type: ignore[attr-defined]
     print()
