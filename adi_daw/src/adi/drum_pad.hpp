@@ -8,6 +8,13 @@ namespace adi {
 inline constexpr char kDrumRackUid[] = "org.adidaw.builtin.drum-rack";
 // A structural instrument. It has a Browser identity but no plug-in reference.
 inline constexpr BuiltinInfo kDrumRackInfo{kDrumRackUid, "Drum Rack", "Instruments", "Instruments", 0, true, true, true};
+struct DrumTarget {
+    std::int64_t track, rack;
+    int key;
+    std::int64_t returnChain = 0;
+};
+[[nodiscard]] PreparedBuiltinInsert prepareDrumDevice(Store&, DrumTarget, const rows::PluginRef&,
+    std::int64_t retainedDeviceId = 0, PluginInsertOptions = {});
 namespace detail {
 inline constexpr char kPadLayersUid[] = "org.adidaw.rack.instrument";
 // Only for a chain that the same transaction creates or whose owner the caller verified.

@@ -104,6 +104,51 @@ void drumPadSample() {
               loaded() && db.execAndGet("SELECT count(*) FROM devices WHERE id=80").getInt()==1 &&
               db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt()==1 && history.undo().ok && loaded(),
           "SC-295: replacing a drum keeps its chain, effects and mapping");
+
+    const auto chain = db.execAndGet("SELECT chain_id FROM rack_drum_chains WHERE receive_note=36").getInt64();
+    const auto builtin = [](const char* uid) {
+        rows::PluginRef ref;
+        ref.format="internal";
+        ref.uid=uid;
+        return ref;
+    };
+    const auto audioFx = builtin("org.adidaw.builtin.utility");
+    const auto midiFx = builtin("org.adidaw.builtin.pitch");
+    const DrumTarget pad{1,6,36};
+    const auto fx = prepareDrumDevice(*store,pad,audioFx,100);
+    check(fx.ok && fx.chainId==chain && fx.deviceId>100 && commitBuiltinInsert(*store,fx).ok,
+          "SC-309: an audio effect dropped on the kick joins its chain");
+    if (!fx.ok) return;
+    const auto pitch = prepareDrumDevice(*store,pad,midiFx,100);
+    const auto ordered = [&] {
+        const auto order = adi::detail::deviceChainOrder(db,chain);
+        return order.size()==4 && order[0].id==pitch.deviceId && order[1].id==ready.deviceId &&
+               order[2].id==80 && order[3].id==fx.deviceId && loaded();
+    };
+    check(pitch.ok && commitBuiltinInsert(*store,pitch).ok && ordered(),
+          "SC-309: place MIDI effects ahead of the instrument and audio effects after existing effects");
+    check(!commitBuiltinInsert(*store,fx).ok && history.undo().ok && adi::detail::deviceChainOrder(db,chain).size()==3 &&
+              history.redo().ok && ordered(), "SC-309: reject stale edits and undo and redo just the last effect");
+    db.exec("INSERT INTO device_chains(id,parent_device_id,name,ord) VALUES(90,6,'Room',8);"
+            "INSERT INTO rack_drum_chains(chain_id,is_return) VALUES(90,1);");
+    const DrumTarget room{1,6,-1,90};
+    rows::PluginRef hosted;
+    hosted.format="clap";
+    hosted.uid="test.drum.room";
+    hosted.name="Room";
+    hosted.subtype="effect";
+    const auto reverb = prepareDrumDevice(*store,room,hosted);
+    check(reverb.ok && reverb.chainId==90 && commitBuiltinInsert(*store,reverb).ok &&
+              !prepareDrumDevice(*store,room,midiFx).ok && !prepareDrumDevice(*store,{1,6,-1,chain},audioFx).ok,
+          "SC-309: only audio effects belong on a drum return");
+    const auto start = prepareDrumDevice(*store,{1,6,37},audioFx);
+    check(start.ok && commitBuiltinInsert(*store,start).ok &&
+              db.execAndGet("SELECT count(*) FROM rack_drum_chains WHERE receive_note=37").getInt()==1 &&
+              history.undo().ok && db.execAndGet("SELECT count(*) FROM rack_drum_chains WHERE receive_note=37").getInt()==0,
+          "SC-309: an effect on an empty pad creates one mapped chain in the same Undo step");
+    db.exec("UPDATE tracks SET locked=1 WHERE id=1");
+    check(!prepareDrumDevice(*store,pad,audioFx).ok && !prepareDrumDevice(*store,room,hosted).ok,
+          "SC-309: a locked track rejects pad and return effects");
 }
 
 void drumKitSamples() {
