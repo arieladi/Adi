@@ -1320,3 +1320,5 @@ SC-241 · `browserTunings` · planned 520 source and 180 test lines. List user S
 CLAIMED SC-59, windows, 2026-12-19
 
 SC-59 · `remoteMidiLearn`, `midiMapMode` · planned 1100 source and 360 test lines. Learn through MIDI Map Mode, show the bindings in the Mapping Browser and dispatch Remote messages to parameter gestures. Check Remote-only and shared ports, takeover, Undo and the reserved Focus Dial.
+
+QUESTION FOR WIN: SC-241. ADR-0178 d3 gives each key change its own tuning. I propose loading onto the key active at the insertion point, creating the initial key at zero if there is none, keeping subsequent changes and notes untouched. The current Scala reader refuses shifted ASCL references and the schema stores only the root and degrees. Should the section show the supported reference and range and keep those explicit refusals until TU-02 (ADR-0227), or should I stage the keyboard map and source tables here? If the latter, please reserve a schema minor for SC-241 for key_map_keyboards, key_map_keyboard_slots and tuning_sources including the reference pitch and range. I am proceeding with listing, gestures and parsing.
