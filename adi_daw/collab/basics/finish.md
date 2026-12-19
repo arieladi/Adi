@@ -1067,3 +1067,21 @@ SC-610 · `mixerMonitorControls` · check only per 14 December ruling, planned 1
 
 SC-610 · `mixerMonitorControls` · final 14 temporary probe lines, zero retained per check-only ruling. Keep Latency stays on and is enabled and drawn identically (FFFFAD3B) for Monitor Off and In. Both display checks failed. Defaults unchanged.
 QUESTION FOR WIN: SC-610: may I now grey Keep Latency on Monitor Off using its disabled state, preserving the stored choice and defaults?
+
+## Rack playback and chains · Codex Pro DAW builder · 19 December 2026
+
+CLAIMED SC-305, daw-builder, 2026-12-19
+
+CLAIMED SC-303, daw-builder, 2026-12-19
+
+CLAIMED SC-304, daw-builder, 2026-12-19
+
+QUESTION FOR WIN: SC-305 and SC-303: should the Auto Select switch on each rack and the fold state for chain strips follow the open view? I suggest view state, with no song field or Undo for either switch. I plan to port the existing engine/dev01-rack-playback and engine/dev02-chain-zone-admission work onto current main where needed to provide real sounding-chain activity under ADR-0253. Please flag if another seat owns that port.
+
+QUESTION FOR WIN: reserve a schema minor for SC-303: optional chain volume and pan keyed to device_chains.id (ADR-0253 d8, DF-E73). Existing muted and soloed stay on device_chains.
+
+QUESTION FOR WIN: reserve a schema minor for SC-295 and SC-309: Drum Rack Receive, Play, choke group, return chain identity and post-fader sends to a rack or Set return under DEV-04.
+
+NEEDS A LIVE READING: SC-305: for an Audio Effect Rack with no chains, does its input pass dry or mute (DF-E75)?
+
+NEEDS A LIVE READING: SC-303: the levels at left, centre and right and intermediate positions for a chain pan control, with a fixed mono and a fixed stereo signal (DF-E73).
