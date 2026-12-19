@@ -1202,6 +1202,8 @@ SC-464 · skipped, needs the steady-tone visual comparison of sweep speed.
 
 SC-470 · already on main, test `exportPage`, with the default Show in Browser action calling `root_.showInBrowser` from the Status Bar.
 
+SC-09 · `unannouncedDeviceEdits` · planned 100 test and up to 85 source lines, final +68 tests, no source change. `7ec43f688` on `codex/project-recovery-checks`. The four early failures were in the fixture. Fresh projects avoid pending updates after a previous Undo. A deleted row can still have a retired instance, so the checks now require the actual row to go away and Undo to restore both the stored chunk and live patch. Duplicate and Paste also keep later source changes distinct from the clipboard. 52/52 focused checks passed.
+
 ## Rack Auto Select, chain mixer and extraction · Codex Pro DAW builder · 19 December 2026
 
 SC-305 · `rackAutoSelect`, `rackAdmission`, `testRackBoundaries` · `8dc7ddca6` · planned for review +277, final +277 / −7. Sounding chains drive Auto Select in this window. DEV-01 in `30e87b1ba` (+1291 / −214) and DEV-02 in `71a981265` (+373 / −25) supply rack playback and zone admission.
