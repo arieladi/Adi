@@ -1196,6 +1196,8 @@ SC-391 · `refusals` · final 22 test lines (44de70c97). The decoder already pas
 
 SC-210 · `warpBeatOrigin` in `clipWarpSwitch`, `clipWarpSwitchWithOnsets` · final +111/−28 source, schema and build, +104 tests (daa14ce7d). A missing menu check failed first. All 74 focused checks passed, including a two-bar pickup in 2/8, the stored map, placement, quantization, undo and redo. The 1.30 migration needs `clip_beat_origins` alongside `clip_warp_settings` when joining SC-211. Main through #942 merged at cb3d16a64. Full checks running.
 
+For win: codex/sample-beats at ff72e752f is ready. SC-391 and SC-210, merged through #944. Keep both `clip_beat_origins` and SC-211’s `clip_warp_settings` in the single staged 1.30 migration when joining the branches. Warnings as errors. All 27 GUI, four export and 19 of 20 related suites passed first try. The 10,000-clip changeset preview took 60.74 s against 60 s, then passed unchanged in 26.33 s (110/110). The paged ramp case that needed a rerun on cb3d16a64 passed first try on this head.
+
 ## Drum chain extraction · Codex Pro DAW builder · 19 December 2026
 
 NEEDS A LIVE READING: SC-304: in Live 12 §24.8.1, drag one of two chains sharing a Receive note from the mixer to a new track. Does that note stay in the source clip as well? Repeat with an All Notes chain. When Receive differs from Play, does the new track keep the original pitch with a rack mapping, or write the translated pitch? Check both Arrangement and Session clips.
