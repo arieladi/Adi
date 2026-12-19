@@ -22,6 +22,7 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "audio.linuxBackend",
 #endif
         "audio.outputDevice",
+        "audio.releaseDeviceInBackground",
         "audio.sampleRate",
         "audio.testTone",
         "audio.testToneFrequencyHz",

@@ -199,6 +199,23 @@ juce::String useChannelConfig(juce::AudioDeviceManager &manager, const settings:
         return {};
     return manager.setAudioDeviceSetup(setup, true);
 }
+juce::String BackgroundAudio::update(juce::AudioDeviceManager &manager, const settings::AppSettings &store,
+                                     bool foreground, bool playing) {
+    if (!foreground) {
+        const auto mode = store.get("audio.releaseDeviceInBackground");
+        if (mode == "always" || (mode == "whenStopped" && !playing)) {
+            if (manager.getCurrentAudioDevice() != nullptr) {
+                manager.closeAudioDevice();
+                released = true;
+            }
+            return {};
+        }
+    }
+    // Like restartLastAudioDevice, but return the driver's error once on failure.
+    if (std::exchange(released, false) && manager.getCurrentAudioDevice() == nullptr)
+        return manager.setAudioDeviceSetup(manager.getAudioDeviceSetup(), false);
+    return {};
+}
 std::string audioStartupDriver(const settings::AppSettings &store) {
 #if JUCE_LINUX
     // Existing ALSA configurations predate the Linux backend setting.

@@ -2518,7 +2518,27 @@ class AdiApplication final : public juce::JUCEApplication,
         juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "ADI",
                                                juce::String(text));
     }
+    void pollBackgroundAudio() {
+        if (!bridge_ || !settings_ ||
+            (!backgroundAudio_.released && !settings_->stored().contains("audio.releaseDeviceInBackground")))
+            return;
+        const bool foreground = juce::Process::isForegroundProcess();
+        if (foreground && !backgroundAudio_.released)
+            return;
+        const auto preview = samplePreview_.status().phase;
+        using Phase = engine::SamplePreview::Phase;
+        const bool playing = preview == Phase::Loading || preview == Phase::Playing ||
+                             (document_ && (document_->mailbox().desiredPlaying() || document_->mailbox().playing() ||
+                                            document_->recording() || document_->landingTake()));
+        const bool wasReleased = backgroundAudio_.released;
+        const auto error = backgroundAudio_.update(manager_, *settings_, foreground, playing);
+        if (backgroundAudio_.released && !wasReleased)
+            bridge_->acknowledgeDeviceSetup(); // an intentional stop, no device-loss warning
+        if (error.isNotEmpty() && root_)
+            root_->status.setAudioDeviceProblem("Could not reopen the audio device: " + error);
+    }
     void detachAudio() {
+        backgroundAudio_ = {};
         if (bridge_)
             manager_.removeAudioCallback(bridge_.get());
         manager_.closeAudioDevice();
@@ -5558,6 +5578,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (std::exchange(quitAfterHistoryReload_, false))
             systemRequestedQuit();
         pollColorCabEdit();
+        pollBackgroundAudio();
         if (!document_) {
             pollBackgroundRender();
             pollCollectAndExport();
@@ -5775,6 +5796,7 @@ class AdiApplication final : public juce::JUCEApplication,
     engine::SamplePreview samplePreview_;
     std::string previewError_;
     juce::AudioDeviceManager manager_;
+    BackgroundAudio backgroundAudio_;
     // The document with the keyboard in front of it, which the bridge drives (N60).
     std::unique_ptr<LiveMidiProcessor> live_;
     std::unique_ptr<device::DeviceBridge> bridge_;

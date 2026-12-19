@@ -45987,6 +45987,43 @@ struct ListedAudioType final : juce::AudioIODeviceType {
                           nativeRate, getTypeName(), reportsInactiveInputs, requireSafeBufferRetry);
     }
 };
+void releaseBackgroundAudio(const std::filesystem::path &dir) {
+    settings::AppSettings store(appdata::App::Daw, dir / "background-audio.json");
+    constexpr auto key = "audio.releaseDeviceInBackground";
+    check(settingAvailable(key) && store.get(key) == "never", "SC-08: releasing background audio is opt-in");
+    juce::AudioDeviceManager manager;
+    auto driver = std::make_unique<ListedAudioType>(juce::StringArray{}, 0);
+    auto *const listed = driver.get();
+    manager.addAudioDeviceType(std::move(driver));
+    BackgroundAudio background;
+    auto update = [&](bool foreground, bool playing) {
+        return background.update(manager, store, foreground, playing);
+    };
+    const auto open = [&] { return manager.getCurrentAudioDevice() != nullptr; };
+    check(openAudioDevice(manager, audioStartupSetup(store), store, false).isEmpty() &&
+              update(false, false).isEmpty() && open(), "SC-08: by default the device stays open on focus loss");
+    const auto before = manager.getAudioDeviceSetup();
+    std::string why;
+    check(store.set(key, "whenStopped", {}, why) && update(false, true).isEmpty() && open() &&
+              update(false, false).isEmpty() && !open() && background.released,
+          "SC-08: When Stopped releases on stop even if focus was already elsewhere");
+    check(update(false, false).isEmpty() && !open() && update(false, true).isEmpty() && open(),
+          "SC-08: When Stopped reopens for playback requested while still in the background");
+    check(update(false, false).isEmpty() && !open() && update(true, false).isEmpty() && open() &&
+              manager.getAudioDeviceSetup() == before && listed->inputAttempts == 0,
+          "SC-08: returning restores the same channels and format without opening the microphone");
+    check(store.set(key, "always", {}, why) && update(false, true).isEmpty() && !open() &&
+              store.set(key, "never", {}, why) && update(false, true).isEmpty() && open(),
+          "SC-08: Always releases during playback too and Never reopens the device");
+    check(store.set(key, "whenStopped", {}, why) && update(false, false).isEmpty() && !open(),
+          "SC-08: release before disconnect");
+    listed->outs.clear();
+    check(update(true, false).isNotEmpty() && !open() && !background.released,
+          "SC-08: report an unavailable device on return");
+    listed->outs.add("Speakers");
+    check(update(true, false).isEmpty() && !open(),
+          "SC-08: no repeated reopen attempts or opening a device we did not release");
+}
 void linuxBackendChooser(const std::filesystem::path &dir) {
     settings::AppSettings saved(appdata::App::Daw, dir / "linux-backend.json");
     juce::AudioDeviceManager manager;
@@ -51333,6 +51370,7 @@ int main(int argc, char **argv) {
                 juce::PNGImageFormat{}.writeImageToStream(linkImage, *stream);
         }
     }
+    trace("releaseBackgroundAudio", [&] { releaseBackgroundAudio(temp.path()); });
     trace("linuxBackendChooser", [&] { linuxBackendChooser(temp.path()); });
     trace("firstRunAudioInput", [&] { firstRunAudioInput(temp.path()); });
     trace("playbackProblemNotices", [&] { playbackProblemNotices(commands, temp.path()); });
