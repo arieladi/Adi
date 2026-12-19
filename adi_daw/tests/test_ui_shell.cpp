@@ -60,6 +60,8 @@
 #include "ui_picture_compare.hpp"
 #include "ui_test_hygiene.hpp"
 #include "temp_directory.hpp"
+#include "clip_ram_fixture.hpp"
+#include "warp_settings_fixture.hpp"
 #include "return_project_fixture.hpp"
 #include "ui_fake_peer.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -25697,6 +25699,8 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     check(document != nullptr, "a project for the Clip View Warp switch");
     if (!document)
         return;
+    test::applyWarpSettings(document->store().db());
+    test::applyClipRamSchema(document->store());
     const auto wav = dir / "clip-warp.wav";
     {
         std::vector<float> frames(96000, .3f);
@@ -25776,11 +25780,37 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         }
         check(!panel.warpModeBox().isEmpty() && choices == 6 && beats && texture > 0,
               "a placed warped clip offers the same six modes as import and shows its current mode");
+        const auto warpModeControls = [&] {
+            using F = ClipViewPanel::Field;
+            const auto preserve = panel.beatsBox(false), loop = panel.beatsBox(true), env = panel.fieldBox(F::WarpValue);
+            check(!preserve.isEmpty() && !loop.isEmpty() && !env.isEmpty() &&
+                      !preserve.intersects(panel.ramBox()) && !loop.intersects(preserve) && !env.intersects(loop) &&
+                      panel.fieldBox(F::WarpFlux).isEmpty(), "SC-211: separate Beats controls beside RAM");
+            check(panel.chooseBeats(false, 6) && panel.chooseBeats(true, 2) && panel.typeField(F::WarpValue, "45"),
+                  "SC-211: set Preserve to 1/16, loop Forward and type the transient envelope");
+            root.frame();
+            const auto saved = panel.details()->warpSettings;
+            check(saved && saved->preserve == 16 && saved->loopMode == 1 && saved->transientEnvelope == 45 &&
+                      !panel.typeField(F::WarpValue, "101"), "SC-211: read the three controls and reject an invalid level");
+        };
+        warpModeControls();
         check(panel.chooseWarpMode(texture), "choose Texture for the already-placed clip");
         root.frame();
         check(warped() && panel.node()->audio->warpMode == "texture" && root.undoTitle(false) == "Undo Change Warp Mode" &&
                   std::abs(panel.sample.sourceBpm() - 120.) < .01,
               "mode choice changes the placed clip in one edit without changing its source BPM");
+        const auto grain = ClipViewPanel::Field::WarpValue, flux = ClipViewPanel::Field::WarpFlux;
+        check(panel.beatsBox(true).isEmpty() && !panel.fieldBox(grain).isEmpty() && !panel.fieldBox(flux).isEmpty() &&
+                  !panel.fieldBox(grain).intersects(panel.fieldBox(flux)) &&
+                  panel.typeField(grain, "32.5") && panel.typeField(flux, "70"),
+              "SC-211: Texture replaces the Beats controls with editable Grain Size and Flux");
+        root.frame();
+        const auto textureValues = panel.details()->warpSettings;
+        check(textureValues && textureValues->textureGrain == 32.5 && textureValues->fluctuation == 70 &&
+                  textureValues->transientEnvelope == 45, "SC-211: switching modes retains independent controls");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
+              "SC-211: Undo Texture flux and grain separately");
+        root.frame();
         check(root.command(AppCommands::Undo), "undo the Warp mode choice");
         root.frame();
         check(warped() && panel.node()->audio->warpMode == "beats", "the chooser follows the restored mode");
@@ -26273,6 +26303,8 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     check(document != nullptr, "a project to exercise the Sample Editor");
     if (!document)
         return;
+    auto &ramDb = document->store().db();
+    test::applyClipRamSchema(document->store());
     const auto wav = dir / "sample-gestures.wav";
     {
         std::vector<float> frames(192000, .3f);
@@ -26341,6 +26373,18 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
         root.frame();
         check(panel.details() && panel.details()->scale.local && panel.details()->scale.root == 2 && panel.details()->scale.id == "minor-blues",
               "undo restores the audio clip's authored scale");
+    }
+    const auto ram = panel.ramBox();
+    check(!ram.isEmpty() && !ram.intersects(panel.warpModeBox()) && !ram.intersects(panel.sampleEditBox()),
+          "SC-219: RAM has its own hit target beside the sample controls");
+    if (!ram.isEmpty()) {
+        const auto loaded = [&] { return ramDb.execAndGet("SELECT count(*) FROM clip_ram").getInt() != 0; };
+        check(!loaded(), "SC-219: an imported clip streams by default");
+        panel.mouseDown(pressAt(panel, ram.getCentre().toFloat(), juce::ModifierKeys::leftButtonModifier));
+        root.frame();
+        check(loaded() && root.undoTitle(false) == "Undo Set RAM Mode", "SC-219: click RAM to load this clip");
+        check(root.command(AppCommands::Undo) && !loaded(), "SC-219: Undo returns to disk playback");
+        root.frame();
     }
     check(root.commandSettings().get("files.sampleEditorOpens") == "inPlace",
           "the external editor opens the project sample in place by default");

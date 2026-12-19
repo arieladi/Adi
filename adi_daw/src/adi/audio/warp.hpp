@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -35,6 +36,18 @@ struct WarpRenderPlan {
     TransientLoop transientLoop=TransientLoop::PingPong;
     std::uint64_t seed=0;
     std::vector<std::uint64_t> transients;
+    // The authored shift and the proportion of pitch to preserve have
+    // separate domains. The numerator passed to R3 can exceed the shift
+    // limit before division by the pitch ratio, e.g. 16 / 16 at +48 st.
+    double formantPreservation = 1;
+    bool validFormants() const noexcept {
+        return formantScale > 0 && formantScale <= 8 &&
+               formantPreservation >= 0 && formantPreservation <= 1;
+    }
+    double compensatedFormants() const noexcept {
+        if (mode != WarpMode::ComplexPro || formantPreservation == 1) return formantScale;
+        return formantScale * std::exp2((1 - formantPreservation) * transposeSemis / 12);
+    }
 };
 enum class WarpError { None,Realtime,InvalidPlan,UnsupportedMode,Cancelled,Io,Process };
 /// Owns a private prepared PCM file, never a project/media-pool file. Keep it
