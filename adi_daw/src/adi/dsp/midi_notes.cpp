@@ -824,7 +824,8 @@ void MidiNotes::handle(const Event& e) noexcept {
         learn(index, e.paramId / 127.);
         learn(31, 0);
     }
-    if (e.type == EventType::Controller || (e.type == EventType::NoteExpression && !e.noteId)) {
+    if (e.type == EventType::Controller || e.type == EventType::ProgramChange ||
+        (e.type == EventType::NoteExpression && !e.noteId)) {
         emit(e);
         return;
     }

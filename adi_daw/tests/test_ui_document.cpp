@@ -2060,6 +2060,44 @@ void colorDeviceUndo(const std::filesystem::path &dir) {
     check(document->clearSample(cabId, 1) && document->assignSample(cabId, 1, first, 9) &&
               device::inspectBuiltinSample(Payload::from_cbor(sampleState())).colorCabOptions == design,
           "SC-504: clearing and replacing the sample keep the chosen design");
+    const auto changedSample = sampleState();
+    const auto cabBank = [&](ui::DeviceCompare action) {
+        document->tick(static_cast<std::int64_t>(checks));
+        const auto panels = document->parameterFeed().current();
+        for (const auto &panel : *panels)
+            if (panel.id == cabId) return document->compareDevice(panel, action);
+        return false;
+    };
+    using Compare = ui::DeviceCompare;
+    const auto beforeSwitch = head();
+    check(cabBank(Compare::Switch) && head() != beforeSwitch && sampleState() == emptySample,
+          "SC-298: B starts with the empty colour, not A's sample and design");
+    if (head() != beforeSwitch) {
+        check(navigate(true) && head() == beforeSwitch && sampleState() == changedSample &&
+                  navigate(false) && sampleState() == emptySample,
+              "SC-298: a state-only switch is one Undo and Redo, including the live sample");
+        check(document->assignSample(cabId, 1, next, 10), "SC-298: load a different colour into B");
+        const auto otherSample = sampleState();
+        const auto wet = [&] { return cab->getParam("2").normalized; };
+        const auto originalWet = wet();
+        const auto otherWet = originalWet > .5 ? .25 : .75;
+        check(document->parameterGesture(cabId, "2", ParamEventKind::Begin, originalWet) &&
+                  document->parameterGesture(cabId, "2", ParamEventKind::Value, otherWet) &&
+                  document->parameterGesture(cabId, "2", ParamEventKind::End, otherWet),
+              "SC-298: set a different Dry / Wet in B");
+        const auto editedB = head();
+        check(otherSample != changedSample && cabBank(Compare::Switch) && sampleState() == changedSample &&
+                  slotIs("cab-low.wav", design.size) && std::abs(wet() - originalWet) < 1.e-6,
+              "SC-298: A restores its sample, design, stored size and parameter");
+        check(navigate(true) && head() == editedB && sampleState() == otherSample && std::abs(wet() - otherWet) < 1.e-6 &&
+                  navigate(false) && sampleState() == changedSample && std::abs(wet() - originalWet) < 1.e-6,
+              "SC-298: one Undo and Redo move the parameter and loaded sample together");
+        check(cabBank(Compare::Switch) && sampleState() == otherSample && std::abs(wet() - otherWet) < 1.e-6,
+              "SC-298: B retains the second sample and its own Dry / Wet");
+        const auto both = head();
+        check(cabBank(Compare::Copy) && cabBank(Compare::Switch) && sampleState() == otherSample && head() == both,
+              "SC-298: copying B to A includes its sample and leaves the equal switch out of Undo");
+    }
     document->release();
 #else
     (void)dir;
@@ -2744,6 +2782,93 @@ void devicePresetRoundTrip(const std::filesystem::path &dir) {
     check(originalAutomation() && recall->session().instanceFor(device) == originalRuntime && renderNote(*recall) == expectedAudio,
           "SC-285: Redo restores the same instrument's recalled sound");
     recall->release();
+}
+
+// SC-298. Live 12 manual 23.2.2. Both settings start at the loaded sound.
+void compareDeviceSettings(const std::filesystem::path &dir) {
+    constexpr auto uid = "org.adidaw.builtin.utility";
+    const auto *utility = findBuiltin(uid);
+    if (!utility || !utility->available) return;
+    using ui::DeviceCompare;
+    const auto path = dir / "compare-device.adi";
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    const bool ready = doc && doc->insertBuiltin(uid, 4, {});
+    check(ready, "SC-298: one Utility to compare");
+    if (!ready) return;
+    const auto panel = [&] {
+        doc->tick(0);
+        const auto feed = doc->parameterFeed().current();
+        for (const auto &data : *feed)
+            if (data.track == 4 && data.uid == uid) return data;
+        return ui::DevicePanelData{};
+    };
+    const auto id = panel().id;
+    const auto gain = [&] {
+        const auto *runtime = doc->session().instanceFor(id);
+        return runtime ? runtime->getParam("11").normalized : -1.;
+    };
+    const auto setGain = [&](double value) {
+        using engine::ParamEventKind;
+        return doc->parameterGesture(id, "11", ParamEventKind::Begin, gain()) &&
+               doc->parameterGesture(id, "11", ParamEventKind::Value, value) &&
+               doc->parameterGesture(id, "11", ParamEventKind::End, value);
+    };
+    const auto at = [&](bool b, double value) {
+        const auto shown = panel();
+        return shown.id == id && shown.bankB == b && std::abs(gain() - value) < 1.e-6;
+    };
+    const auto change = [&] { return doc->compareDevice(panel(), DeviceCompare::Switch); };
+    const auto original = gain();
+    check(original >= 0. && setGain(.8125) && at(false, .8125), "SC-298: the first edit affects only A");
+    const auto before = doc->ops().nextUndo();
+    const auto old = panel();
+    const bool switched = change();
+    check(switched && at(true, original), "SC-298: switch to the original sound in B");
+    if (!switched) return;
+    check(!doc->compareDevice(old, DeviceCompare::Switch) && at(true, original),
+          "SC-298: a stale Switch to B action cannot switch back to A");
+    check(doc->ops().undo().ok && doc->synchronise() && at(false, .8125) && before && doc->ops().nextUndo() &&
+              doc->ops().nextUndo()->txnId == before->txnId, "SC-298: one Undo restores A and its values");
+    check(doc->ops().redo().ok && doc->synchronise() && at(true, original), "SC-298: Redo selects B again");
+    check(setGain(.375) && change() && at(false, .8125) && change() && at(true, .375),
+          "SC-298: both sides retain their own changes");
+    check(doc->compareDevice(panel(), DeviceCompare::Copy) && at(true, .375) && setGain(.625) &&
+              change() && at(false, .375), "SC-298: Copy B to A leaves B selected and editable");
+    check(change() && at(true, .625), "SC-298: save while B is selected");
+    DeviceCopy copied;
+    const auto duplicateStartsHere = [&] {
+        if (!doc->copyDevice(id, copied) || !doc->pasteDevice(copied, 5, {})) return false;
+        const auto feed = doc->parameterFeed().current();
+        for (const auto &data : *feed) {
+            if (data.track != 5 || data.uid != uid || data.bankB) continue;
+            const auto *other = doc->session().instanceFor(data.id);
+            return other && std::abs(other->getParam("11").normalized - .625) < 1.e-6 &&
+                   doc->compareDevice(data, DeviceCompare::Switch) &&
+                   std::abs(other->getParam("11").normalized - .625) < 1.e-6;
+        }
+        return false;
+    };
+    check(duplicateStartsHere() && at(true, .625), "SC-298: both sides of a pasted device use only the active values");
+    doc.reset();
+    doc = ui::ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+    check(doc && at(false, .625), "SC-298: reopen with the saved values as A");
+    if (!doc) return;
+    const auto saved = doc->ops().nextUndo();
+    check(change() && at(true, .625) && saved && doc->ops().nextUndo() &&
+              doc->ops().nextUndo()->txnId == saved->txnId, "SC-298: B starts equal, switching adds no empty Undo");
+    automation::LaneSpec lane;
+    lane.id = 1;
+    lane.ownerKind = "device";
+    lane.ownerId = id;
+    lane.paramRef = "11";
+    lane.paramName = "Gain";
+    lane.defaultValue = .5;
+    check(doc->ops().submit(automation::createLane(lane)).ok && doc->synchronise() &&
+              !doc->session().overriddenLanes().contains(1), "SC-298: automation starts active");
+    check(change() && doc->session().overriddenLanes().contains(1) && change() &&
+              doc->session().overriddenLanes().contains(1) && doc->reenableAutomation(1) &&
+              !doc->session().overriddenLanes().contains(1), "SC-298: returning to a bank does not re-enable automation");
 }
 
 void builtinDeviceControls(const std::filesystem::path &dir) {
@@ -10073,6 +10198,64 @@ void saveWhileTheWindowIsUsed(const std::filesystem::path &dir) {
         check(clean, "save in use: a repeated save leaves no staging folder");
     }
 }
+void newerProjectNotice(const std::filesystem::path &dir) {
+    std::string error;
+    const auto format = [](int version) {
+        return std::to_string(version / 1000) + "." + std::to_string(version % 1000);
+    };
+    for (const bool major : {true, false}) {
+        const auto path = dir / (major ? "NewerMajor.adi" : "NewerMinor.adi");
+        const int version = major ? (kSchemaMajor + 1) * 1000 : kSchemaMajor * 1000 + 999;
+        {
+            auto made = ui::ProjectDocument::open(path, true, {}, error);
+            check(made != nullptr, "SC-168: create a project to advance");
+            if (!made)
+                continue;
+            if (!major) {
+                made->store().db().exec("CREATE TABLE future_data(payload BLOB);"
+                                        "INSERT INTO future_data VALUES(X'00FF4100FE');"
+                                        "ALTER TABLE tracks ADD COLUMN future_field BLOB;"
+                                        "UPDATE tracks SET future_field=X'8000FF7F00' WHERE id=4;");
+            }
+            made->store().db().exec("PRAGMA user_version = " + std::to_string(version));
+        }
+        auto doc = ui::ProjectDocument::open(path, false, {}, error);
+        check(doc != nullptr, "SC-168: a project in a newer format still opens");
+        if (!doc)
+            continue;
+        const auto &notice = doc->warning();
+        check(notice.find("newer") != std::string::npos && notice.find(format(version)) != std::string::npos &&
+                  notice.find(format(kUserVersion)) != std::string::npos,
+              "SC-168: opening a newer project names both the found and supported formats");
+        if (major)
+            check(doc->store().readOnly() && notice.find("read-only") != std::string::npos &&
+                      notice.find("write-protected") == std::string::npos,
+                  "SC-168: a newer major explains its read-only state without blaming file permissions");
+        if (major)
+            continue;
+        check(!doc->store().readOnly() && notice.find("cannot show") != std::string::npos &&
+                  notice.find("kept") != std::string::npos && notice.find("read-only") == std::string::npos,
+              "SC-168: a newer minor explains that unseen details are kept, and remains editable");
+        OpRequest rename;
+        rename.opType = "track.rename";
+        rename.payload = {{"id", 4}, {"name", "New name"}};
+        check(doc->ops().submit(rename).ok && doc->synchronise(), "SC-168: edit a row with an unknown column");
+        const auto saved = dir / "Variation.adi";
+        const bool copied = doc->saveAs(saved);
+        check(copied, "SC-168: Save As a variation of a newer minor");
+        if (!copied)
+            continue;
+        doc.reset();
+        for (const auto &file : {path, saved}) {
+            SQLite::Database db(media::pathUtf8(file), SQLite::OPEN_READONLY);
+            check(db.execAndGet("PRAGMA user_version").getInt() == version &&
+                      db.execAndGet("SELECT hex(payload) FROM future_data").getString() == "00FF4100FE" &&
+                      db.execAndGet("SELECT hex(future_field) FROM tracks WHERE id=4 AND name='New name'").getString() ==
+                          "8000FF7F00",
+                  "SC-168: both the edited file and its copy keep the newer format and unknown bytes");
+        }
+    }
+}
 // A project file the system protects from writing opens read-only and says so; Save As keeps the work.
 void writeProtectedProject(const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
@@ -10205,6 +10388,12 @@ int main(int argc, char **argv) {
         trackDefaults(dir.path());
         trackRackDefaults(dir.path());
         std::printf("%d checks, %d failures (rack defaults)\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--newer-project-only") {
+        test::TempDirectory dir("ui_document", "newer-project");
+        newerProjectNotice(dir.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--refused-block-only") {
@@ -10441,6 +10630,8 @@ int main(int argc, char **argv) {
         saveWhileTheWindowIsUsed(saveInUseDir.path());
         test::TempDirectory cancelledRepeatDir("ui_document", "cancelled-repeat");
         cancelledRepeatOfAFirstSave(cancelledRepeatDir.path());
+        test::TempDirectory newerDir("ui_document", "newer-project");
+        newerProjectNotice(newerDir.path());
         test::TempDirectory protectedDir("ui_document", "write-protected");
         writeProtectedProject(protectedDir.path());
         test::TempDirectory refusedDir("ui_document", "refused");
@@ -11523,6 +11714,7 @@ int main(int argc, char **argv) {
         test::TempDirectory pluginWindowStateDir("ui_document", "plugin-window-state");
         pluginWindowStateUndo(pluginWindowStateDir.path());
     }
+    compareDeviceSettings(temp.path());
     builtinDeviceControls(temp.path());
     builtinEqPairedGesture(temp.path());
     builtinEqNameOnReopen(temp.path());

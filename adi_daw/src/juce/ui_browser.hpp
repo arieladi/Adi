@@ -63,7 +63,7 @@ class BrowserList final : public juce::ListBox {
 // (DF-W34); double-click, Enter and drag load through the engine's insert (N57).
 // Sounds lists the user's saved device presets (SC-85).
 class BrowserPanel final : public juce::Component, public juce::SettableTooltipClient,
-                           public juce::FileDragAndDropTarget, public juce::DragAndDropTarget, private juce::ListBoxModel {
+                           public juce::FileDragAndDropTarget, public juce::DragAndDropTarget, private juce::ListBoxModel, private juce::Timer {
   public:
     explicit BrowserPanel(AdiRootComponent &);
     ~BrowserPanel() override {
@@ -98,6 +98,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
         bool samples = false; // the Samples label
         std::string place;    // a Place's volume id, matched by identity: two folders may share a name
         bool missing = false; // SC-142: a Place whose folder could not be read, drawn dim
+        bool scanning = false;
     };
     const std::vector<Entry> &sidebar() const noexcept { return sidebar_; }
     int selected() const noexcept { return selected_; }
@@ -157,7 +158,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     // What the library index holds, from the app's indexing worker: the Places join the sidebar
     // after Current Project, before Add Folder (Live's added folders), and the list shows again.
     // `ready` is false while the first scan still runs: the Status Bar says so, not "set a folder".
-    void setLibrarySnapshot(std::shared_ptr<const BrowserLibrarySnapshot>, bool ready = true);
+    void setLibrarySnapshot(std::shared_ptr<const BrowserLibrarySnapshot>, bool ready = true,
+                            std::span<const LibraryFolder> pending = {});
     void setCurrentProjectSnapshot(std::shared_ptr<const BrowserLibrarySnapshot>);
     void setListing(LibraryListing, bool ready = true);
     const LibraryListing &listing() const noexcept;
@@ -361,6 +363,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::map<std::string, std::set<std::filesystem::path>> openFolders_;
     std::set<std::string, std::less<>> openGroups_;
     bool ready_ = false;
+    void showPendingPlaces(std::span<const LibraryFolder>);
+    void timerCallback() override { repaint(sidebarArea_); }
     PluginScan pluginScan_;
     bool pluginsShown() const;
     void startSearchPluginScan();

@@ -258,7 +258,7 @@ public:
         bus.direction = dir;
         bus.channelCount = type == kAudio ? busWidth(dir, index) : 16;
         copy128(bus.name, type == kEvent ? "Notes" : index == 0 ? (dir == kInput ? "In" : "Out")
-                : dir == kInput && index == 1 ? "Key" : "Additional");
+                : dir == kOutput ? (index == 1 ? "Kick" : "Snare") : index == 1 ? "Key" : "Additional");
         bus.busType = index == 0 ? kMain : kAux;
         bool activeByDefault = index == 0 || (variant_ == Variant::Plain && index == 1);
         if (variant_ == Variant::NoteExpr)
@@ -733,7 +733,7 @@ private:
     bool extraBuses(ProcessData& data) {
         if (!data.inputs || !data.outputs || data.numInputs != 4 || data.numOutputs != 3 ||
             !inputsActive_[0] || inputsActive_[2] || !inputsActive_[3] ||
-            !outputsActive_[0] || !outputsActive_[1] || outputsActive_[2])
+            !outputsActive_[0] || !outputsActive_[1])
             return false;
         for (const auto direction : {kInput, kOutput}) {
             auto* buses = direction == kInput ? data.inputs : data.outputs;
@@ -764,6 +764,8 @@ private:
             silent = silent && sink[frame] == Sample{};
             sink[frame] = static_cast<Sample>(0.75);
         }
+        if (outputsActive_[2])
+            std::fill_n(channels<Sample>(data.outputs[2])[0], data.numSamples, static_cast<Sample>(-0.25));
         g_auxiliarySinkSilent.store(silent ? 1 : 0, std::memory_order_relaxed);
         return true;
     }

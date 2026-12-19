@@ -773,6 +773,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                        path});
                 }
         if (file.empty() || smokeOutput_ != juce::File{} || (folders.empty() && !libraryOwner_)) {
+            pendingPlaces_.clear();
             libraryReady_ = true;
             if (root_) {
                 root_->browser.setLibrarySnapshot(library_, true);
@@ -785,8 +786,9 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!libraryOwner_)
             startLibraryWorker(file);
         libraryReady_ = false;
+        pendingPlaces_ = folders;
         if (root_) {
-            root_->browser.setLibrarySnapshot(library_, false);
+            root_->browser.setLibrarySnapshot(library_, false, pendingPlaces_);
             if (rescan) root_->say(kLibraryRescanStatus);
         }
         {
@@ -858,6 +860,7 @@ class AdiApplication final : public juce::JUCEApplication,
                         if (stop.stop_requested() || juce::JUCEApplicationBase::getInstance() != this)
                             return;
                         if (found) library_ = found;
+                        pendingPlaces_.clear();
                         libraryReady_ = true;
                         if (root_) {
                             root_->browser.setLibrarySnapshot(library_, true);
@@ -2746,7 +2749,7 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->browser.setCurrentProjectSnapshot(projectLibrary_.update(document_->store()));
         root->browser.restoreLabel(*settings_);
-        root->browser.setLibrarySnapshot(library_, libraryReady_);
+        root->browser.setLibrarySnapshot(library_, libraryReady_, pendingPlaces_);
         root->browser.requestLibraryRescan = [this] { startLibrary(true); };
         root->browser.requestAddFolder = [this] { chooseBrowserFolder(); };
         root->browser.addFolders = [this](std::span<const std::filesystem::path> folders) {
@@ -2923,7 +2926,8 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->devices.duplicate = [this](std::int64_t id, std::int64_t track, std::optional<std::int64_t> before) {
             adi::DeviceCopy copy;
-            const bool ok = document_->copyDevice(id, copy) && document_->pasteDevice(copy, track, before);
+            const bool ok = document_->copyDevice(id, copy) &&
+                document_->pasteDevices(std::span(&copy, 1), track, before, ProjectDocument::DevicePaste::Duplicate);
             if (root_)
                 root_->say(ok ? std::string{} : document_->error());
             return ok;
@@ -2931,7 +2935,8 @@ class AdiApplication final : public juce::JUCEApplication,
         root->devices.duplicateSelection = [this](std::span<const DevicePanelData> selection, std::int64_t track,
                                                   std::optional<std::int64_t> before) {
             std::vector<adi::DeviceCopy> copy;
-            const bool ok = document_->copyDevices(selection, copy) && document_->pasteDevices(copy, track, before);
+            const bool ok = document_->copyDevices(selection, copy) &&
+                document_->pasteDevices(copy, track, before, ProjectDocument::DevicePaste::Duplicate);
             if (root_) root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
@@ -3008,6 +3013,11 @@ class AdiApplication final : public juce::JUCEApplication,
             });
         };
         root->retainedDeviceId = [this] { return document_->retainedDeviceId(); };
+        root->devices.compareDevice = [this](const DevicePanelData &target, DeviceCompare action) {
+            const bool ok = document_->compareDevice(target, action);
+            if (root_) root_->say(ok ? std::string{} : document_->error());
+            return ok;
+        };
         root->devices.savePreset = [this](const DevicePanelData &target) { promptDevicePreset(target); };
         root->devices.saveChainPreset = [this](const DevicePanelData &rack, const rows::DeviceChain &chain) {
             promptDevicePreset(rack, chain);
@@ -3175,6 +3185,17 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->externalAudioOutputs = [this] { return std::span<const std::pair<int, std::string>>(audioOutputs_); };
         root->monoAudioOutputs = [this] { return std::span<const std::pair<int, std::string>>(monoAudioOutputs_); };
+        root->instrumentOutputs = [this](std::int64_t track) {
+            std::vector<std::pair<rows::TrackAudioInput, std::string>> result;
+            for (auto* node : document_->session().chainFor(track)) {
+                for (auto& port : node->instance().additionalOutputs()) {
+                    rows::TrackAudioInput input{track, engine::Tap::PluginOutput,
+                                                node->processingDeviceId(), port.index};
+                    result.emplace_back(input, std::move(port.name));
+                }
+            }
+            return result;
+        };
         root->validateAudioRouting = [this](const rows::Model &model, std::string &error) {
             return document_->session().validateRouting(model, error);
         };
@@ -4276,7 +4297,7 @@ class AdiApplication final : public juce::JUCEApplication,
             for (auto &copied : deviceClipboard_)
                 if (copied.sourceFile == projectSave_->sourceIdentity)
                     copied.sourceFile = after;
-            commands_->clipClipboard().rebase(projectSave_->sourceIdentity, after);
+            commands_->clipClipboard().rebase(projectSave_->sourceIdentity, after, document_->store());
             untitledIdentity_.reset();
             untitledFolder_.clear();
             root_->needsFirstSave = false;
@@ -5796,6 +5817,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::shared_ptr<const BrowserLibrarySnapshot> library_;
     ProjectLibrary projectLibrary_;
     bool libraryReady_ = false;
+    std::vector<LibraryFolder> pendingPlaces_;
     // Collect and Export's worker. Completion becomes visible at thread exit.
     std::thread export_;
     std::future<StoreFileResult> exportResult_;

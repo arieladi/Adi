@@ -14,5 +14,7 @@ bool loop(OpContext&, const Payload&, std::string&);
 bool signature(OpContext&, const Payload&, std::string&);
 bool scale(OpContext&, const Payload&, std::string&);
 bool inverse(OpContext&, const Payload&, Payload&, std::string&);
+bool program(OpContext&, const Payload&, std::string&);
+bool inverseProgram(OpContext&, const Payload&, Payload&, std::string&);
 bool inverseScale(OpContext&, const Payload&, Payload&, std::string&);
 } // namespace adi::clip_properties
