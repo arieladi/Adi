@@ -8,6 +8,14 @@ CLAIMED SC-361, Codex work seat, 19 December 2026
 
 CLAIMED SC-362, Codex work seat, 19 December 2026
 
+SC-361: testTimeRulerFormat, timeRulerFormat, timeRulerMenu. Planned 150 product / 100 test lines. Final +142/-14 product and +116/-4 tests including both menu-order checks. Staged 1.38. The Non-Drop ruler uses the rate ratio twice to match the measured sequence, the status point once.
+
+SC-362: testSongScale, controlBarScale. Planned 200 product / 90 test lines. Final +210/-16 product and +89/-0 tests. Staged 1.39 for the Set, reusing the clip scale and inactive choice.
+
+Merged through #946. GCC warnings as errors. 38/38 suites passed, including all 27 GUI targets, appearance and 10,211 shell checks. Schema and operation catalogue validation passed. Clang syntax checks with existing shadow warnings allowed. MSVC awaits platform CI.
+
+For win: codex-work/control-bar at dc42a92f6 is ready
+
 ## Window basics · Codex work seat · 19 December 2026
 
 SC-664: testDisplaySwitches, launchIsolation, settingsAvailabilityAndTestTone. Planned 45 product / 35 test lines. Final +37/-4 product and +32/-0 tests including the viewport fix in the merge.
