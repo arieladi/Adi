@@ -4,6 +4,33 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-19 — First look: `codex-work/control-bar` (`dc42a92f6`; SC-361, SC-362, staged 1.38 & 1.39)
+
+- **Verdict:** **LAND AFTER FIXES**
+- **Build & tests (`-DADI_WERROR=ON`, GCC 15.2.0, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - `git merge-tree` against `origin/main` (`84b67004b`) shows 1 adjacent-line conflict (`adi_daw/src/adi/store.cpp`, staged schema constants).
+  - Built cleanly with zero warnings under GCC 15.2.0 `-DADI_WERROR=ON` across `adi_catalog_tests`, `adi_ui_seams_tests`, and `adi_ui_shell_tests`.
+  - Explicit GCC `-Wshadow -Werror` checks clean (`0` warnings) on all 8 changed `.cpp` source files (`snapshot.cpp`, `ops_catalog.cpp`, `store.cpp`, `window_state.cpp`, `ui_arrangement.cpp`, `ui_clipview.cpp`, `ui_controlbar.cpp`, `ui_shell.cpp`).
+  - `3/3` affected Linux suites PASS under Xvfb: `adi_catalog_tests` (`0.79 s`), `adi_ui_seams_tests` (`10.71 s`), and `adi_ui_shell_tests` (`182.00 s`, including `controlBarScale`, `timeRulerMenu`, and both menu-bar layout checks).
+  - Verified plain 1.24 gating (neither `project_time_ruler` nor `project_scale_mode` created on open, `snapshot->timeRulerFormat` and `snapshot->scaleMode` absent, `clip.create` leaves `clip_properties` empty) and `clip.delete` + Undo preserving an earlier clip's scale after the Set scale changes.
+- **Findings (both reproduced live):**
+  1. **High (SC-362) — Staged 1.39 (`project_scale_mode`) breaks MIDI Consolidate (`Ctrl+J`, `prepareMidiConsolidation`) for every newly created MIDI clip:**
+     - **Repro:** In a project with staged 1.39 (`project_scale_mode` present, default Scale Mode on in C Major), create two ordinary MIDI clips via `clip.create` (`Insert MIDI Clip`) and run `clip_edit::prepareMidiConsolidation`. On plain 1.24 the same two clips consolidate cleanly, whereas with 1.39 active each new clip gets a `clip_properties` row (`clipProps = 2`) and Consolidate refuses with `Consolidate cannot yet combine muted, linked or specially configured clips.`.
+     - **Cause:** `clipCreateApply` (`adi_daw/src/adi/ops_catalog.cpp:706-717`) writes a `clip_properties` scale row on every newly created MIDI clip whenever `project_scale_mode` exists and Scale Mode is enabled (the default for new Sets), while `prepareMidiConsolidation` (`adi_daw/src/adi/clip_commands.cpp:1598`) rejects any clip with `!sourceChildren.at("clip_properties").empty()`.
+     - **Fix size:** Small (allow MIDI clips with scale-only `clip_properties` rows in `prepareMidiConsolidation` — carrying or matching the common scale like `commonProgram` right below it at `clip_commands.cpp:1604-1609` — and add a regression test consolidating newly created MIDI clips in a staged 1.39 Set).
+  2. **High (SC-361) — `29.97 fps (Drop Frame / NTSC-TV)` Time Ruler drifts +18 frames per 10 minutes (+3.6 seconds per hour) and disagrees with the Status Bar at the same tick:**
+     - **Repro:** Compare `ui::timeRulerText(elapsed, 4, false)` (Arrangement / Sample Editor ruler) against `ui::timeRulerText(elapsed, 4, true)` (Status Bar insert-mark readout):
+       - `60 s`: ruler `00:01:00:02` vs status `00:00:59:28`
+       - `70 s`: ruler `00:01:10:02` vs status `00:01:10:00`
+       - `600 s` (10 min): ruler `00:10:00:18` vs status `00:10:00:00`
+       - `3600 s` (1 hour): ruler `01:00:03:18` vs status `01:00:00:00`
+     - **Cause:** `adi_daw/src/adi/ui/time_ruler.hpp:310-321` only sets `rate = 30000. / 1001.` when `status == true`. For `format == 4` on the ruler (`status == false`), it computes `frames = std::llround(elapsed * 30.0)` and then adds the drop-frame skips (`+18` per 17,982 frames, `+2` per minute except every tenth) on top of nominal 30 fps, causing continuous forward drift instead of tracking wall-clock time. (`test_ui_seams.cpp:954-955` checked `600 s` only with `status = true`.)
+     - **Fix size:** Small (apply `30000. / 1001.` for `format == 4` on both ruler and status readouts — keeping the Non-Drop `format == 5` ruler rule separate if required by the Live reading — and assert ruler/status agreement at `600 s` and `3600 s`).
+- **For win:** `codex-work/control-bar` (`dc42a92f6`) — **LAND AFTER FIXES** (2 High findings: default 1.39 MIDI clip scale rows break `prepareMidiConsolidation` for every new MIDI clip; 29.97 Drop Frame ruler runs drop-frame skips on top of 30.0 fps and drifts +18 frames/10 min from real time and the Status Bar).
+
+---
+
 ## 2026-12-19 — First look: `codex/linux-audio-backend` (`a8a9477cd`; SC-393, SC-08)
 
 - **Verdict:** **LAND**
