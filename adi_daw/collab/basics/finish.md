@@ -1119,3 +1119,7 @@ SC-308 · `testRackChainColor`, `rackChainPreset`, `rackChainPresets`, `browserD
 For win: codex/track-defaults at ebd330f06 is ready for SC-281, SC-307 and the colour and preset parts of SC-308, on main through #943. Chain Info Text waits for SC-367 on main as ruled. MSVC warnings as errors, 59/59 suites including the whole GUI set, native smoke, six validators and the landing tools test passed. One earlier run failed the recording settlement check after device loss. The unchanged document suite passed alone and in the final complete run with two suites at a time (1,681 document and 10,359 shell checks).
 
 NEEDS A LIVE READING: SC-305: does Live save the Auto Select switch of each rack with the Set? View state until ruled otherwise.
+
+## Rack zone fades · Codex Pro DAW builder · 19 December 2026
+
+NEEDS A LIVE READING: SC-305 (DEV-02): for a fade of a fixed width, what fractions of the input velocity at a key or velocity fade, and of the output amplitude at a chain selector fade, does Live 12 give at one quarter, half and three quarters of the fade? Chapter 24.5 identifies what is attenuated but leaves the curve open.
