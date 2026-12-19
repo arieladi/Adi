@@ -10,7 +10,16 @@ that separate reader is compatible with this format and is not a build dependenc
 | `clip.setEndMarker` | `{id,ticks}` |
 | `clip.setLoop` | `{id,on,start?,length?}` |
 | `clip.setTimeSignature` | `{id,num?,den?}` |
+| `clip.setProgram` | `{id,bank?,subBank?,program?}` (MIDI, staged 1.33, each 1–128, omitted clears) |
 | `clip.setScale` | `{id,root?,scale?,mask?}` |
+
+SC-56 (Live 12 §8.3.2) sends Bank (CC 0), Sub-Bank (CC 32), then Program
+at the start of an Arrangement clip or on a Session launch, before new
+notes. The MIDI values are zero-based. An unset selector sends nothing.
+Looping inside the clip does not send the selection again. The hardware
+route supplies its output channel. A plug-in receives channel 1 or its
+mapped parameters where supported. For VST3, program selection needs a
+published program parameter accessible to the host.
 
 Source markers and the loop window use musical ticks, including on a linear
 clip; arrangement position/length retain their original units and values.

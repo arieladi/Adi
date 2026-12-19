@@ -87,8 +87,8 @@ std::uint8_t encodeMpeMidi1(const MpeOut& event, std::array<std::uint8_t, 3>& by
                 bytes = {status(0xe0), low, static_cast<std::uint8_t>((event.word >> 7) & 0x7f)};
                 return 3;
             }
-            if (event.ctrl == kCtrlAfterTouch) {
-                bytes = {status(0xd0), low, 0};
+            if (event.ctrl == kCtrlAfterTouch || event.ctrl == kCtrlProgramChange) {
+                bytes = {status(event.ctrl == kCtrlProgramChange ? 0xc0 : 0xd0), low, 0};
                 return 2;
             }
             if (event.ctrl < 128) {
@@ -169,6 +169,17 @@ bool noteExpressionOut(const Event& in, const ExpressionCaps& caps, MpeOut& out)
             return true;
         }
 
+        case EventType::ProgramChange:
+            if (in.channel > 15 || !std::isfinite(in.value) || in.value < 0 || in.value > 1)
+                return false;
+            out.kind = MpeOut::Kind::Control;
+            out.channel = in.channel;
+            out.ctrl = kCtrlProgramChange;
+            out.fromControllerEvent = true;
+            out.value = in.value;
+            out.word = static_cast<std::uint16_t>(std::lround(in.value * 127.0));
+            out.paramId = caps.programParam[in.channel];
+            return true;
         case EventType::Controller: {
             if (in.channel > 15 || !controllers::validController(in.paramId) || !std::isfinite(in.value) || in.value < 0 ||
                 in.value > 1)
@@ -389,15 +400,16 @@ void MpeRouter::route(const Event* events, std::int32_t n, std::int32_t segmentS
             case EventType::NoteOn:         noteOn(events, n, i, out); break;
             case EventType::NoteOff:        noteOff(events[i], out); break;
             case EventType::NoteExpression: expression(events[i], out); break;
+            case EventType::ProgramChange:
             case EventType::Controller: {
                 const auto& event = events[i];
                 const auto channel = hardwareZone_ ? zone_.masterChannel() : event.channel;
-                if (event.paramId == kCtrlPitchBend) {
+                if (event.type == EventType::ProgramChange || event.paramId == kCtrlPitchBend) {
                     Event mapped = event;
                     mapped.channel = channel;
-                    MpeOut wheel;
-                    if (noteExpressionOut(mapped, caps_, wheel))
-                        out.push(wheel);
+                    MpeOut message;
+                    if (noteExpressionOut(mapped, caps_, message))
+                        out.push(message);
                 } else if (channel < 16 && event.paramId <= kCtrlAfterTouch && std::isfinite(event.value) &&
                            event.value >= 0 && event.value <= 1)
                     control(channel, static_cast<std::uint16_t>(event.paramId), event.value,
