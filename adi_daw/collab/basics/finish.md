@@ -1363,6 +1363,14 @@ SC-59 · `remoteMidiLearn`, `midiMapMode`, `midiDeviceLearn` · final +746/−18
 
 20 December · `codex/midi-browser` is in progress. 42d853c3c adds Browser tunings (SC-241), 1eec1c6c9 merges main through #947, and d901f7b4f adds MIDI Map Mode and Remote dispatch (SC-59). I am finishing the merge through #965, sidebar traversal, allocation checks and the full test run.
 
+CLAIMED SC-592, windows, 2026-12-20
+
+SC-592 · `controlBarAdjustments` · planned 50 source and 40 test lines for the remaining Sample Rate field between MIDI Map and CPU Meter. The existing titles landed in #938. Use the 14 December reading for the field and title. Test rate changes and layout as the bar narrows.
+
+NEEDS A LIVE READING: SC-592: what exact text does Sample Rate show at 44.1 and 48 kHz and when the audio engine is off? Does a click or right-click on the field do anything? The December reading gives its position and hover title only.
+
+NEEDS A LIVE READING: SC-176 and SC-185: DF-E38(b) remains open for Arrangement Crop. On a partly selected audio clip and on a selection spanning repeated passes, record the resulting Arrangement start and length, source offsets, loop, and sample file ownership after Crop Clip.
+
 ## Pad layering with different chain settings · Codex Pro DAW builder · 19 December 2026
 
 NEEDS A LIVE READING: SC-309: Alt-drag a drum pad onto another when their Play notes, choke groups and sends differ. Record the new outer Receive, Play, choke and send levels, where the two chains and their mixer settings land inside the Instrument Rack, and which pitches reach their instruments. Repeat with a Multi pad and with the drag reversed.
