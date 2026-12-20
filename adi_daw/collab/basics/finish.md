@@ -1385,3 +1385,7 @@ SC-480 · prior claim by the Codex work seat in `finish-codex-work.md`, includin
 CLAIMED SC-506, daw-builder, 2026-12-19
 
 SC-506 · planned +170 test and harness lines to check the Export page, native Save, transport stop and rendered file in a single Windows run.
+
+## Recording after lost input · Codex Pro DAW builder · 20 December 2026
+
+QUESTION FOR WIN: SC-503 asks to keep capturing across an input gap of unknown length. On main `markedInputsKeepResampling` requires recording to stop and keep the verified prefix for both a single unmeasured frame and a block-wide loss. ADR-0271 d13 covers counted disk gaps. Should an unknown hardware gap still stop the take with a warning, or should capture restart in a separate clip when reliable timing returns? Joining audio across an unknown interval could put later notes out of time.
