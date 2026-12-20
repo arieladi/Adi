@@ -24,9 +24,10 @@ struct PreparedSampleAssignment {
     audio::DecodeCache* =nullptr,std::string_view expectedHash={});
 [[nodiscard]] PreparedSampleAssignment prepareSampleClear(Store&,std::int64_t device,std::int32_t slot);
 [[nodiscard]] PreparedSampleAssignment prepareColorCabDesign(Store&,std::int64_t device,dsp::ColorCabOptions,double engineRate);
-// Prepare OneShot and its first sample together for a drop on a MIDI track.
+// Prepare the drop instrument and its first sample together for a MIDI track.
 [[nodiscard]] PreparedSampleAssignment prepareSampleInstrument(Store&, std::int64_t track,
     const std::filesystem::path&, double engineRate, std::int64_t importedUtc,
-    audio::DecodeCache* = nullptr, std::int64_t retainedDeviceId = 0);
+    audio::DecodeCache* = nullptr, std::int64_t retainedDeviceId = 0,
+    std::string_view instrument = "org.adidaw.builtin.oneshot");
 [[nodiscard]] CommitResult commitSampleAssignment(Store&,const PreparedSampleAssignment&,Actor=Actor::User);
 }

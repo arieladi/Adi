@@ -15,11 +15,12 @@ struct R3WarpInput {
     // with zeros for intentional silence outside the source window.
     bool (*readFrame)(void*, std::int64_t, std::span<float>);
     double (*timeRatioAt)(void*, std::int64_t) noexcept;
+    double (*pitchFactor)(void*) noexcept = nullptr;
 };
 
 /// Bounded, single-consumer R3 voice for Tones, Complex and Complex Pro.
 /// Keep the voice on a worker: R3 can allocate during reset and error recovery.
-/// A voice keeps its pitch scale, including file-rate conversion, fixed.
+/// Clip modulation multiplies the initial pitch scale on the worker.
 class RealtimeWarpR3 {
 public:
     static constexpr double minRatio = 0.5;

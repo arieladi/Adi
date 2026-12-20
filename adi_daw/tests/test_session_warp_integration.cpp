@@ -8,6 +8,8 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/clip_modulation.hpp"
+#include "clip_modulation_fixture.hpp"
 #include "adi/engine/capture_scene.hpp"
 #include "adi/engine/clip_playback.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
@@ -76,7 +78,7 @@ std::unique_ptr<Store> sceneProject(const std::filesystem::path& folder) {
 }
 
 void addClip(Store& store, const std::filesystem::path& folder, int clip, int scene,
-             int beats, bool legato, int pulseOffsetFrames = 0, int track = 1, int sourceFramesPerBeat = rate / 2) {
+             int beats, bool legato, int pulseOffsetFrames = 0, int track = 1, int sourceFramesPerBeat = rate / 2, bool tone = false) {
     constexpr int halfWidth = 48;
     const auto frames = static_cast<std::uint32_t>(beats * sourceFramesPerBeat);
     const auto name = std::to_string(clip) + ".wav";
@@ -88,6 +90,9 @@ void addClip(Store& store, const std::filesystem::path& folder, int clip, int sc
         const auto level = legato ? -0.5 - 0.1 * beat : 0.55;
         pcm[static_cast<std::size_t>(frame)] = static_cast<float>(level * (0.5 + 0.5 * std::cos(offset * std::numbers::pi / halfWidth)));
     }
+    if (tone)
+        for (std::uint32_t i = 0; i < frames; ++i)
+            pcm[i] = static_cast<float>(.25 * std::sin(2 * std::numbers::pi * 443 * i / rate));
     {
         audio::WavWriter writer(file, rate, 1, audio::WavFormat::Float32);
         writer.write(pcm.data(), frames);
@@ -346,7 +351,75 @@ void sessionClipVolumeEnvelope() {
                 require(dry[frame] > 0.25f && std::abs(shaped[frame] - expected) < 3e-5,
                         "Session clip volume follows the non-identity Warp phase and repeats with the slot loop");
             }
+            test::applyClipModulation(store->db());
+            clip_mod::Envelope level;
+            level.end = level.length = 3 * quarter;
+            level.points = {{0,.5,0,1,0,0,1}};
+            OpRequest edit;
+            edit.opType = "audioClip.setEnvelope";
+            edit.payload = clip_mod::edit(slotId,clip_mod::Gain,level);
+            require(OpJournal(*store).commit(edit).ok, "SC-217: store modulation on a Session clip");
+            const auto changed = readClipProject(*store, rows::readModel(*store), true);
+            require(!sameLaunchSource(*after,*changed) && !sameStoredLaunchSources(*after,*changed) &&
+                        !sameStoredWarpSource(*after,*changed,slotId),
+                    "SC-217: a Session modulation edit invalidates the warmed bank");
+            Session updated;
+            updated.graph().setFadeFrames(0);
+            require(updated.load(*store, {}, {2,rate,blockFrames}), "load modulated Session clip");
+            const auto modulated = render(updated);
+            const auto attack = static_cast<std::size_t>(launchSample + outputPulse);
+            require(std::abs(modulated[attack] - shaped[attack] * .5f) < 3e-5f,
+                    "SC-217: Gain modulation follows the launched clip in RAM and on disk");
         }
+    }
+    // A launch two seconds into the song must begin on the first beat of
+    // the pitch lane. Offset moves its source by a sixteenth (6,000 frames).
+    for (bool resident : {false,true}) for (bool tempoScene : {false,true}) {
+        test::TempDirectory folder{"session_modulation",resident ? "ram" : "disk"};
+        auto store = sceneProject(folder.path());
+        if (tempoScene) enableTempoScene(*store);
+        addClip(*store,folder.path(),slotId,10,3,false,0,1,rate/2,true);
+        auto& db = store->db();
+        db.exec("UPDATE audio_clips SET warp_mode='beats'");
+        if (!resident) db.exec("UPDATE clip_launch SET ram_mode=0");
+        test::applyClipModulation(db);
+        const auto save = [&](clip_mod::Lane lane, double first) {
+            clip_mod::Envelope curve;
+            curve.end = curve.length = 3 * quarter;
+            curve.points = {{0,first,0,1,0,0,1},{quarter-1,first,0,1,0,0,2},{quarter,0,0,1,0,0,3}};
+            OpRequest op;
+            op.opType = "audioClip.setEnvelope";
+            op.payload = clip_mod::edit(slotId,lane,curve);
+            require(OpJournal(*store).commit(op).ok,"save Session Beats modulation");
+        };
+        const auto renderBeat = [&] {
+            Session song;
+            song.graph().setFadeFrames(0);
+            require(song.load(*store, {}, {2,rate,blockFrames}),"load Session Beats modulation");
+            song.transport().play();
+            std::vector<float> pcm(launchSample + referenceBeat);
+            Playback driver{song,pcm};
+            driver.paged = !resident;
+            driver.through(blockFrames);
+            scene(*store,song,10);
+            driver.through(launchSample + referenceBeat);
+            for (const auto& problem : song.problems()) std::printf("Session modulation: %s\n",problem.c_str());
+            require(driver.count == 1 && driver.edges[0].sample == launchSample && song.problems().empty(),
+                    "launch a Session clip with a pitch envelope");
+            return pcm;
+        };
+        save(clip_mod::Transpose,12);
+        const auto shifted = renderBeat();
+        save(clip_mod::Offset,1);
+        const auto advanced = renderBeat();
+        int rises = 0;
+        for (std::size_t i = launchSample+1000; i < launchSample+5800; ++i)
+            if (shifted[i] <= 0 && shifted[i+1] > 0) ++rises;
+        const auto first = advanced.begin()+launchSample+1000;
+        const bool moved = std::equal(first,first+4800,shifted.begin()+launchSample+7000);
+        std::printf("Session Beats RAM %d tempo scene %d: %d rises, advanced %d\n",
+                    static_cast<int>(resident),static_cast<int>(tempoScene),rises,static_cast<int>(moved));
+        require(std::abs(rises-89) <= 3 && moved,"SC-217: Session Transposition and Sample Offset follow the slot clock");
     }
     require(callbackAllocations == 0 && audio::callbackFileIo == 0,
             "prepared and native volume playback perform no callback allocation or file I/O");

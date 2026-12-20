@@ -10,6 +10,8 @@ struct QuantizeSettings {
     bool starts = true, ends = false;
     std::int64_t alternateGridTicks = 0;
 };
+// Odd division within a pair of grid steps. Swing is in hundredths of a percent.
+std::int64_t swungDivision(std::int64_t grid, int swing);
 OpRequest quantizeRequest(std::int64_t clip, std::span<const std::uint64_t> ids, const QuantizeSettings &);
 OpRequest transposeRequest(std::int64_t clip, std::span<const std::uint64_t> ids, int semitones);
 std::span<const OpDescriptor> transformOps();

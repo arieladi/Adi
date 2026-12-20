@@ -20,19 +20,20 @@ std::string trackRef(std::int64_t id) { return "tracks#" + std::to_string(id); }
 // allocation, worker, source-fader duplication or SDK calls in its callback.
 class KeyGain final : public Node {
 public:
-    KeyGain(double db,double pan) {
+    KeyGain(double db,double pan, EventFlow flow = EventFlow::Consume) : flow_(flow) {
         const auto p=panGainsWide(pan,PanLaw::Live);
         gain_=faderGain(db);left_=gain_*p.left;right_=gain_*p.right;
     }
     std::int64_t tailSamples() const noexcept override {return 0;}
     bool processesDouble() const noexcept override {return true;}
-    EventFlow eventFlow() const noexcept override {return EventFlow::Consume;}
-    const char* name() const noexcept override {return "device key gain";}
+    EventFlow eventFlow() const noexcept override {return flow_;}
+    const char* name() const noexcept override {return flow_ == EventFlow::Stop ? "drum send" : "device key gain";}
     void process(const NodeIo& io) noexcept override {
         if(io.wide())run(io,io.in64,io.out64);
         else run(io,io.in,io.out);
     }
 private:
+    EventFlow flow_;
     double gain_=1,left_=1,right_=1;
     template<class T>void run(const NodeIo& io,const T*const* in,T*const* out) noexcept {
         if(!out)return;
@@ -123,6 +124,15 @@ bool RealizedGraph::has(std::int64_t trackId) const noexcept {
     return chains_.find(trackId) != chains_.end();
 }
 
+std::optional<RackLatency> RealizedGraph::rackLatency(std::int64_t deviceId) const noexcept {
+    const auto found = racks_.find(deviceId);
+    if (found == racks_.end()) return std::nullopt;
+    const auto& rack = found->second;
+    auto report = graph_.pathLatencyBetween(rack.router, rack.sum, rack.last);
+    if (report) report->known = report->known && rack.known;
+    return report;
+}
+
 // ---------------------------------------------------------------------------
 // realize
 // ---------------------------------------------------------------------------
@@ -152,10 +162,11 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
     r->graph_.setChannels(opts.channels);
     // Every placement, including feedback and monitor nodes, owns the same
     // lifetime/binding contract. No candidate mutates a shared Node binding.
-    const auto add = [&](Node& node, std::int64_t track, std::optional<std::int32_t> intrinsicLatency = {}) {
+    const auto add = [&](Node& node, std::int64_t track, std::optional<std::int32_t> intrinsicLatency = {},
+                         bool rackOff = false) {
         if (auto owner = node.sourceLifetime()) r->sourceOwners_.push_back(std::move(owner));
         const auto fixed = opts.fixedLatencyFor ? opts.fixedLatencyFor(node) : std::nullopt;
-        const NodeId id = r->graph_.addNode(node, fixed ? fixed : intrinsicLatency, track);
+        const NodeId id = r->graph_.addNode(node, fixed ? fixed : intrinsicLatency, track, rackOff);
         if (opts.eventSourceFor) {
             if (auto binding = opts.eventSourceFor(node))
                 (void)r->graph_.setEventSource(id, std::move(*binding));
@@ -173,6 +184,16 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
         return false;
     };
 
+    // A song return may appear later in the track list. Connect after the
+    // plan edges so the cycle check also sees any routes back to this rack.
+    struct DrumOutput {
+        std::int64_t track;
+        NodeId gain, strip, sum;
+        const Node* source;
+        rows::DrumSend send;
+    };
+    std::vector<DrumOutput> drumOutputs;
+
     // --- one chain per planned node ----------------------------------------
     for (const PlannedNode& pn : plan.nodes) {
         // A VCA controls; it does not carry audio. The planner emits one
@@ -184,7 +205,6 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
         const NodeId head = add(*mix, pn.trackId, 0);
         r->owned_.push_back(std::move(mix));
 
-        NodeId tail = head;
         // Sources first, so a track's own audio is an edge into the junction
         // like every upstream track's (ADR-0044 sums them all there). Not
         // owned: the same rule as devices, for the same reason.
@@ -207,35 +227,109 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
                                               id, head, Bus::Main});
             }
         }
-        const Node* prev = nullptr;   // the junction
         RealizedGraph::Chain built;
-        if (opts.devicesFor) {
-            const std::vector<Node*> chain = opts.devicesFor(pn.trackId);
-            for (Node* d : chain) {
-                if (d == nullptr) {
-                    // Named, not skipped silently. A null in a chain means the
-                    // caller lost a device between planning and realising, and
-                    // the signal path it produces is shorter than the project
-                    // says -- exactly what ADR-0011 has `MissingDevice` for.
-                    r->problems_.push_back(trackRef(pn.trackId) +
-                                           ": a null device in the chain was dropped");
-                    continue;
-                }
-                if (!placeOnce(d, trackRef(pn.trackId), "a chain node")) continue;
-                // ADR-0164: a chain node may hold data the audio thread reads
-                // -- a strip's automation lanes -- and this graph keeps it alive.
-                const NodeId id = add(*d, pn.trackId);
-                if (r->graph_.connect(tail, id))
-                    r->chainEdges_.push_back({{pn.trackId, RealizedGraph::ChainKey::Leg::Next, prev, 0},
-                                              tail, id, Bus::Main});
-                tail = id;
-                prev = d;
-                built.nodes.emplace_back(d, id);
+        using Leg = RealizedGraph::ChainKey::Leg;
+        struct Endpoint {
+            NodeId id;
+            const Node* node;
+        };
+        const auto connect = [&](Endpoint from, NodeId to, Leg leg = Leg::Next) {
+            if (r->graph_.connect(from.id, to))
+                r->chainEdges_.push_back({{pn.trackId, leg, from.node, 0}, from.id, to, Bus::Main});
+        };
+        const auto place = [&](Node& node, bool rackOff = false) {
+            const NodeId id = add(node, pn.trackId, {}, rackOff);
+            built.nodes.emplace_back(&node, id);
+            return id;
+        };
+        const auto placeStage = [&](auto&& self, Node* node, Endpoint& before, bool& latencyKnown,
+                                    bool rackOff) -> void {
+            if (!node) {
+                r->problems_.push_back(trackRef(pn.trackId) + ": a null device in the chain was dropped");
+                return;
             }
+            if (!placeOnce(node, trackRef(pn.trackId), "a chain node")) return;
+            auto rack = opts.rackFor ? opts.rackFor(*node) : std::nullopt;
+            if (!rack) {
+                const NodeId id = place(*node, rackOff);
+                connect(before, id);
+                before = {id, node};
+                return;
+            }
+
+            const NodeId router = place(*rack->router);
+            connect(before, router);
+            const NodeId sum = place(*node);
+            bool known = rack->latencyKnown;
+            const auto startBranch = [&](Node& gate) {
+                const auto id = place(gate);
+                if (r->graph_.connect(router, id))
+                    r->chainEdges_.push_back({{pn.trackId, Leg::Branch, &gate, 0}, router, id, Bus::Main});
+                return Endpoint{id, &gate};
+            };
+            std::map<std::int64_t, Endpoint> returns;
+            std::vector<std::pair<NodeId, rows::DrumSend>> sends;
+            for (auto& branch : rack->branches) {
+                // Returns have no connection to the instrument router. Their
+                // inputs come solely from post-fader sends in this rack.
+                auto branchTail = branch.drumReturn ? Endpoint{place(*branch.gate), branch.gate}
+                                                    : startBranch(*branch.gate);
+                if (branch.drumReturn) returns.emplace(branch.chain, branchTail);
+                for (auto* device : branch.devices) self(self, device, branchTail, known, rackOff || !rack->enabled);
+                if (branch.strip) {
+                    const auto id = place(*branch.strip);
+                    connect(branchTail, id);
+                    branchTail = {id, branch.strip};
+                }
+                bool routed = false;
+                if (!rackOff && rack->enabled) {
+                    for (const auto& send : branch.sends) {
+                        NodeId id = kInvalidNode;
+                        if (branch.drumReturn && send.returnTrack) {
+                            if (auto* controlled = opts.drumSendFor ? opts.drumSendFor(send.id) : nullptr) {
+                                if (!placeOnce(controlled, trackRef(pn.trackId), "a drum return send")) continue;
+                                id = add(*controlled, pn.trackId, 0);
+                            }
+                        }
+                        if (id == kInvalidNode) {
+                            auto gain = std::make_unique<KeyGain>(send.gainDb, 0.0, EventFlow::Stop);
+                            id = add(*gain, pn.trackId, 0);
+                            r->owned_.push_back(std::move(gain));
+                        }
+                        if (!r->graph_.connect(branchTail.id, id)) continue;
+                        r->chainEdges_.push_back({{pn.trackId, Leg::DrumSend, branchTail.node,
+                            static_cast<std::uint64_t>(send.id)}, branchTail.id, id, Bus::Main});
+                        if (branch.drumReturn && send.returnTrack) {
+                            drumOutputs.push_back({pn.trackId, id, branchTail.id, sum, branchTail.node, send});
+                            routed = true;
+                        } else if (send.returnChain) {
+                            sends.emplace_back(id, send);
+                        }
+                    }
+                }
+                if (!routed) connect(branchTail, sum, Leg::Join);
+            }
+            for (const auto& [from, send] : sends) {
+                const auto target = returns.find(*send.returnChain);
+                if (target != returns.end() && r->graph_.connect(from, target->second.id))
+                    r->chainEdges_.push_back({{pn.trackId, Leg::DrumReturn, target->second.node,
+                        static_cast<std::uint64_t>(send.id)}, from, target->second.id, Bus::Main});
+            }
+            // Expansion places every node from this rack in one contiguous
+            // range. Scan that range's applied latency flags for diagnostics.
+            const auto last = static_cast<NodeId>(r->graph_.nodeCount() - 1);
+            r->racks_.emplace(rack->deviceId, RealizedGraph::RackEndpoints{router, sum, last, known});
+            latencyKnown = latencyKnown && known;
+            before = {sum, node};
+        };
+        Endpoint previous{head, nullptr};
+        if (opts.devicesFor) {
+            bool latencyKnown = true;
+            for (auto* stage : opts.devicesFor(pn.trackId)) placeStage(placeStage, stage, previous, latencyKnown, false);
         }
         built.head = head;
-        built.tail = tail;
-        built.tailNode = prev;
+        built.tail = previous.id;
+        built.tailNode = previous.node;
         r->chains_[pn.trackId] = std::move(built);
     }
 
@@ -353,7 +447,7 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
                 continue;
             }
             const RealizedGraph::Chain& chain = r->chains_.at(srcId);
-            const Node* tapNode = chain.nodes.empty() ? nullptr : chain.nodes.back().first;
+            const Node* tapNode = chain.tailNode;
             NodeId at = chain.tail;
             if (e.tap != Tap::Tail && opts.tapFor) {
                 tapNode = opts.tapFor(srcId, e.tap);
@@ -442,6 +536,22 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
         rec.to = to;
         rec.bus = e.bus;
         r->planEdges_.push_back(rec);
+    }
+    for (const auto& route : drumOutputs) {
+        const auto destination = *route.send.returnTrack;
+        const auto target = r->inputFor(destination);
+        const auto index = plan.indexOf(destination);
+        if (index && plan.nodes[*index].kind == PlannedKind::Return && target != kInvalidNode &&
+            !r->graph_.wouldCycle(route.gain, target) && r->graph_.connect(route.gain, target)) {
+            r->chainEdges_.push_back({{destination, RealizedGraph::ChainKey::Leg::DrumReturn, route.source,
+                static_cast<std::uint64_t>(route.send.id)}, route.gain, target, Bus::Main});
+        } else {
+            r->problems_.push_back(trackRef(route.track) + ": unavailable or cyclic drum return to " +
+                                   trackRef(destination) + ", using the rack output");
+            if (r->graph_.connect(route.strip, route.sum))
+                r->chainEdges_.push_back({{route.track, RealizedGraph::ChainKey::Leg::Join, route.source, 0},
+                                          route.strip, route.sum, Bus::Main});
+        }
     }
     // An Audio From tap feeds the receiver's monitor without moving the source's output.
     if (opts.trackInputMonitorFor) {

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/warp_commands.hpp"
+#include "adi/groove_edit.hpp"
+#include "adi/engine/clip_details.hpp"
+#include "adi/note_diff.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/audio/decode.hpp"
 #include "adi/audio/warp_source_analysis.hpp"
 #include "adi/clip_image.hpp"
@@ -388,7 +392,7 @@ void promoteTransients(std::vector<WarpMarker>& markers,const Payload& source,
 }
 template<class Transform>
 PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenceRate,const char* label,
-                                Transform transform) {
+                                Transform transform,bool writeMap=true) {
     PreparedEdit result;
     try {
         if(store.readOnly())throw std::runtime_error("project is read-only");
@@ -416,7 +420,7 @@ PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenc
         if(!map || map.futureLayout)throw std::runtime_error("Warp map is unreadable or in a newer format");
         edit::RowEdits plan(store.db());
         transform(map.markers,source,image,plan);
-        source["warp_markers"]=capturedWarpMap(map.markers,static_cast<std::uint64_t>(frames));
+        if(writeMap)source["warp_markers"]=capturedWarpMap(map.markers,static_cast<std::uint64_t>(frames));
         engine::TempoMap tempo;
         SQLite::Statement points(store.db(),"SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
         while(points.executeStep())
@@ -443,6 +447,158 @@ PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenc
     return result;
 }
 }
+namespace {
+// One map builder for audition and Commit. Retain each authored source frame.
+// A sparse two-anchor loop also needs interior divisions on which to hear swing.
+void applyGroove(std::vector<WarpMarker>& points, const groove::Pattern& pattern,
+                 std::int64_t clip, double amount) {
+    if (points.size()<2) return;
+    const auto grid = pattern.base;
+    if (points.back().tick / grid > 1000000) throw std::runtime_error("Groove grid exceeds the Warp marker limit");
+    std::vector<WarpMarker> expanded;
+    expanded.reserve(points.size());
+    expanded.push_back(points.front());
+    for (std::size_t i=1; i<points.size(); ++i) {
+        const auto& a = points[i-1];
+        const auto& b = points[i];
+        // An off-grid onset already owns the nearest division.
+        for (auto t = a.tick - a.tick % grid + grid; t < b.tick; t += grid) {
+            if (t-a.tick <= grid/2 || b.tick-t < (grid+1)/2) continue;
+            const auto frame = mapPosition(std::span<const WarpMarker>(points).subspan(i-1,2),
+                                           t,&WarpMarker::tick,&WarpMarker::sourceFrame);
+            if (frame > expanded.back().sourceFrame && frame < b.sourceFrame) expanded.push_back({frame,t});
+        }
+        expanded.push_back(b);
+    }
+    bool moved = false;
+    for (std::size_t i=1; i+1<expanded.size(); ++i) {
+        auto& marker = expanded[i];
+        auto tick = marker.tick;
+        std::int64_t unused = 100;
+        pattern.apply(clip,static_cast<std::uint64_t>(marker.sourceFrame),tick,unused,amount);
+        const auto newTick = std::clamp(tick,expanded[i-1].tick+1,expanded[i+1].tick-1);
+        moved = moved || newTick != marker.tick;
+        marker.tick = newTick;
+    }
+    if (moved) points = std::move(expanded);
+}
+}
+void projectAudioGrooves(rows::Model& model, const groove::Pool& pool) {
+    if (pool.assignments.empty()) return;
+    for (auto& row : model.audioClips) {
+        const auto* pattern = pool.forClip(row.clipId);
+        if (!pattern || !row.warpEnabled || !row.warpMarkers || row.srcLenFrames<=0) continue;
+        const auto frames = static_cast<std::uint64_t>(row.srcLenFrames);
+        auto map = audio::readWarpMap(*row.warpMarkers,frames);
+        if (!map || map.futureLayout) continue;
+        applyGroove(map.markers,*pattern,row.clipId,pool.amount);
+        auto bytes = audio::writeWarpMap(map.markers,frames);
+        if (!bytes) throw std::runtime_error("Invalid groove Warp map");
+        row.warpMarkers = std::move(bytes.bytes);
+    }
+}
+groove::Pattern extractGroove(const engine::ClipDetails& clip, std::int64_t length,
+                              std::span<const GrooveHit> hits) {
+    groove::Pattern p;
+    p.name = clip.name.empty() ? "Groove" : clip.name;
+    const auto start = clip.contentOffsetTicks;
+    const auto loop = clip.loopEnabled ? clip.loopLengthTicks.value_or(0) : 0;
+    constexpr auto limit = std::int64_t{1} << 52;
+    if (length <= 0 || length > limit || start < 0 || start > limit ||
+        clip.loopStartTicks < 0 || clip.loopStartTicks > limit || loop < 0 || loop > limit)
+        throw std::runtime_error("Invalid playing range for Extract Groove.");
+    if (loop > 0)
+        length = std::min(length,loop + std::max<std::int64_t>(0,clip.loopStartTicks-start));
+    else if (clip.endMarkerLocal && clip.endMarkerTicks && *clip.endMarkerTicks >= start)
+        length = std::min(length,*clip.endMarkerTicks-start);
+    p.length = length;
+    const auto append = [&](std::int64_t tick, std::uint8_t velocity) {
+        if (tick < 0 || tick > limit || velocity == 0) return;
+        auto elapsed = tick-start;
+        if (loop > 0) {
+            if (tick >= clip.loopStartTicks+loop) return;
+            if (elapsed < 0 && tick >= clip.loopStartTicks) elapsed += loop;
+        }
+        if (elapsed < 0 || elapsed >= length) return;
+        p.notes.push_back({elapsed,std::min(p.base/2,length-elapsed),p.notes.size()+1,36,velocity,64,0,0,10000,0,0});
+    };
+    if (clip.kind == "midi") {
+        for (const auto& n : clip.notes) if (n.active) append(n.startTicks,n.velocity);
+    } else {
+        for (const auto& hit : hits) append(hit.tick,hit.velocity);
+    }
+    if (p.notes.empty()) throw std::runtime_error("No notes or transients in the playing portion of the clip.");
+    std::stable_sort(p.notes.begin(),p.notes.end(),[](const auto& a,const auto& b){return a.start_ticks<b.start_ticks;});
+    return p;
+}
+OpRequest grooveNotes(Store& store,std::int64_t clip,std::int64_t stream,const groove::Pattern& p) {
+    auto empty = notes::captureNotesForNewClip(store,clip,stream);
+    if (!empty.ok) throw std::runtime_error(empty.error);
+    notes::Diff diff;
+    std::string error;
+    for (const auto& n : p.notes) {
+        notes::NoteValues value;
+        value.start = n.start_ticks;
+        value.duration = n.dur_ticks;
+        value.id = diff.added.size()+1;
+        value.key = n.key;
+        value.velocity = n.vel_on;
+        value.releaseVelocity = n.vel_off;
+        auto record = notes::makeRecord(value,{},error);
+        if (!record) throw std::runtime_error(error);
+        diff.added.push_back(std::move(*record));
+    }
+    auto edit = notes::prepareDiff(empty,diff);
+    if (!edit.ok || edit.requests.size()!=1) throw std::runtime_error(edit.error);
+    return std::move(edit.requests.front());
+}
+PreparedEdit prepareCommitGroove(Store& store,std::int64_t clip,double referenceRate) {
+    PreparedEdit result;
+    try {
+        Read read(store.db());
+        const auto pool = groove::read(store.db());
+        const auto* pattern = pool.forClip(clip);
+        if (!pattern) throw std::runtime_error("Choose a clip groove first.");
+        const auto row = detail::captureRow(store.db(),"clips","id",clip);
+        if (!row || !row->at("alias_of").is_null()) throw std::runtime_error("Choose an independent clip.");
+        if (row->at("kind")=="audio") {
+            result = prepareWarpMapEdit(store,clip,referenceRate,"Commit Groove",
+                [&](auto& markers,const Payload&,Payload&,edit::RowEdits&) {
+                    applyGroove(markers,*pattern,clip,pool.amount);
+                });
+            if (!result.ok) return result;
+        } else {
+            const auto snapshot = notes::captureNotes(store,clip);
+            if (!snapshot.ok) throw std::runtime_error(snapshot.error);
+            notes::Diff diff;
+            std::string error;
+            for (const auto& record : snapshot.records()) {
+                auto value = notes::values(record,error);
+                if (!value) throw std::runtime_error(error);
+                auto tick = value->start;
+                std::int64_t level = value->velocity;
+                pattern->apply(clip,value->id,tick,level,pool.amount);
+                if (tick == value->start && level == value->velocity) continue;
+                value->start = tick;
+                value->velocity = static_cast<int>(level);
+                auto changed = notes::withValues(record,*value,error);
+                if (!changed) throw std::runtime_error(error);
+                diff.changed.push_back({record,std::move(*changed)});
+            }
+            auto prepared = notes::prepareDiff(snapshot,diff);
+            if (!prepared.ok) throw std::runtime_error(prepared.error);
+            result.sourceFile = std::move(prepared.sourceFile);
+            result.options = std::move(prepared.options);
+            result.requests = std::move(prepared.requests);
+        }
+        auto& clear = result.requests.emplace_back();
+        clear.opType = "clip.setGroove";
+        clear.payload = {{"id",clip},{"groove",0}};
+        for (auto& op : result.requests) op.label = "Commit Groove";
+        result.ok = true;
+    } catch (const std::exception& e) { result.ok=false; result.error=e.what(); }
+    return result;
+}
 PreparedEdit prepareWarpMarkerEdit(Store& store,std::int64_t clipId,WarpMarkerChange change,
                                   WarpMarker marker,double referenceRate) {
     const auto* label=change==WarpMarkerChange::Add?"Insert Warp Marker(s)":
@@ -462,15 +618,35 @@ PreparedEdit prepareWarpMarkerEdit(Store& store,std::int64_t clipId,WarpMarkerCh
         }
     });
 }
+PreparedEdit prepareBeatOrigin(Store& store,std::int64_t clipId,std::int64_t sourceTick,double referenceRate) {
+    return prepareWarpMapEdit(store,clipId,referenceRate,"Set 1.1.1 Here",
+        [&](const auto& markers,const Payload&,Payload&,edit::RowEdits& plan) {
+            if(!tablePresent(store.db(),"clip_beat_origins"))
+                throw std::runtime_error("This project format cannot save a beat origin.");
+            if(sourceTick<0 || sourceTick>=markers.back().tick)
+                throw std::runtime_error("Choose a point before the end of the sample.");
+            if(sourceTick==0) {
+                plan.set("clip_beat_origins",clipId,std::nullopt);
+                return;
+            }
+            auto row=plan.current("clip_beat_origins",clipId);
+            if(!row)row=edit::defaultRow(store.db(),"clip_beat_origins",{{"clip_id",clipId},{"origin_ticks",sourceTick}});
+            (*row)["origin_ticks"]=sourceTick;
+            plan.set("clip_beat_origins",clipId,std::move(row));
+        },false);
+}
 PreparedEdit prepareQuantizeWarpMarkers(Store& store,std::int64_t clipId,std::int64_t gridTicks,double referenceRate,
                                         std::span<const std::uint64_t> fileFrames) {
-    return prepareWarpMapEdit(store,clipId,referenceRate,"Quantize Audio",[&](auto& markers,const Payload& source,Payload&,edit::RowEdits&) {
+    return prepareWarpMapEdit(store,clipId,referenceRate,"Quantize Audio",[&](auto& markers,const Payload& source,Payload& image,edit::RowEdits&) {
         if(gridTicks<=0 || gridTicks>(std::int64_t{1}<<50))
             throw std::runtime_error("The audio quantize grid is out of range.");
         if(!fileFrames.empty())promoteTransients(markers,source,fileFrames);
+        const auto& children=image.at("children");
+        const auto origin=children.contains("clip_beat_origins")?
+            integer(children.at("clip_beat_origins").front(),"origin_ticks"):0;
         for(std::size_t i=1;i+1<markers.size();++i) {
             const auto tick=markers[i].tick;
-            const auto within=tick%gridTicks;
+            const auto within=((tick-origin)%gridTicks+gridTicks)%gridTicks;
             const auto snapped=tick-within+(within>=(gridTicks+1)/2?gridTicks:0);
             // Keep clips valid when close markers would otherwise land on the same grid point.
             markers[i].tick=std::clamp(snapped,markers[i-1].tick+1,markers[i+1].tick-1);

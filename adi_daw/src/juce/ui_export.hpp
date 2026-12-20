@@ -101,6 +101,8 @@ class OneOfChoice final : public juce::Component {
     std::vector<bool> enabled_;
     int choice_ = -1;
 };
+void setExportEncodingChoices(OneOfChoice &depths, juce::ComboBox &rates, juce::ComboBox &dithers,
+                              juce::ComboBox &levels, bool mp3, bool flac, int bits, int projectRate, bool setup);
 // The running and done states' ground over Set up's controls, below their own buttons.
 class ExportVeil final : public juce::Component {
   public:

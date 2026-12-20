@@ -44,6 +44,7 @@ struct LibraryFile {
     std::int64_t modifiedNs = 0; // since the Unix epoch, as the library index keeps it
     std::vector<std::string> tags{};
     std::string indexedPath{}; // the index's portable spelling within volumeId
+    bool projectTemplate = false;
     bool isSample() const noexcept { return kind == Kind::Audio; }
 };
 // The standard lets file_clock convert through either the system clock or UTC: MSVC has to_utc,
@@ -104,7 +105,9 @@ inline bool provisionDefaultUserLibrary(const std::filesystem::path& root, std::
         return false;
     }
     std::vector<fs::path> created;
-    for (const auto* name : {"Clips", "Defaults", "Grooves", "Presets", "Samples"}) {
+    for (const auto* name : {"Clips", "Defaults", "Defaults/Dropping Samples",
+                             "Defaults/Dropping Samples/On Device View", "Defaults/Dropping Samples/On Drum Rack",
+                             "Grooves", "Presets", "Samples"}) {
         const auto folder = root / name;
         if (fs::create_directory(folder, status))
             created.push_back(folder);

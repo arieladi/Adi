@@ -127,6 +127,11 @@ constexpr ScalarSpec kScalars[] = {
     {"track.reorder", "Move a track within its parent", "tracks", "id",
      "index_in_parent", "index", FieldType::Int, EngineImpact::Snapshot, false},
 
+    // --- rack chains ----------------------------------------------------
+    {"chain.setMute", "Mute or unmute a rack chain", "device_chains", "id", "muted", "muted",
+     FieldType::Bool, EngineImpact::Snapshot, false},
+    {"chain.setSolo", "Solo or unsolo a rack chain", "device_chains", "id", "soloed", "soloed",
+     FieldType::Bool, EngineImpact::Snapshot, false},
     // --- clips ----------------------------------------------------------
     // --- devices (OPS.md 9.7) -------------------------------------------
     // The three that ARE a single column. The other six are hand-written
@@ -1651,7 +1656,24 @@ constexpr Field kFChainCreate[] = {{"id", FieldType::Int, true},
                                    {"ord", FieldType::Int, false},
                                    {"name", FieldType::Text, false},
                                    {"_note", FieldType::Text, false},
-                                   {"_noteId", FieldType::Int, false}};
+                                   {"_noteId", FieldType::Int, false},
+                                   {"color", FieldType::Int, false},
+                                   {"muted", FieldType::Bool, false},
+                                   {"soloed", FieldType::Bool, false},
+                                   {"keyZone", FieldType::Array, false},
+                                   {"velZone", FieldType::Array, false},
+                                   {"chainZone", FieldType::Array, false},
+                                   {"drum", FieldType::Object, false, "Drum Rack note mapping or return"},
+                                   {"mix", FieldType::Object, false, "legacy chain mix for Undo"},
+                                   {"contents", FieldType::Object, false, "captured chain subtree for Undo"}};
+constexpr Field kFDrumMapping[] = {{"id", FieldType::Int, true}, {"receive", FieldType::Int, false},
+                                    {"play", FieldType::Int, false}, {"choke", FieldType::Int, false}};
+constexpr Field kFDrumSend[] = {{"id", FieldType::Int, true}, {"chain", FieldType::Int, false},
+                                 {"returnChain", FieldType::Int, false}, {"returnTrack", FieldType::Int, false},
+                                 {"db", FieldType::Real, false}};
+constexpr Field kFChainVolume[] = {{"id", FieldType::Int, true}, {"db", FieldType::Real, true}};
+constexpr Field kFChainPan[] = {{"id", FieldType::Int, true}, {"pan", FieldType::Real, true}};
+constexpr Field kFChainMixRestore[] = {{"id", FieldType::Int, true}, {"row", FieldType::Object, false}};
 constexpr Field kFDeviceInsert[] = {{"id", FieldType::Int, true},
                                     {"chain", FieldType::Int, true},
                                     {"ord", FieldType::Int, false},
@@ -1766,7 +1788,7 @@ constexpr Field kFClipScale[] = {{"id",FieldType::Int,true},{"root",FieldType::I
 constexpr Field kFMarkerId[]={{"id",FieldType::Int,true}};
 constexpr Field kFMarkerMove[]={{"id",FieldType::Int,true},{"pos",FieldType::Int,true}};
 constexpr Field kFMarkerName[]={{"id",FieldType::Int,true},{"name",FieldType::Text,true}};
-constexpr Field kFMarkerColor[]={{"id",FieldType::Int,true},{"color",FieldType::Int,false}};
+constexpr Field kFPaletteColor[]={{"id",FieldType::Int,true},{"color",FieldType::Int,false}};
 constexpr Field kFMarkerText[]={{"id",FieldType::Int,true},{"text",FieldType::Text,true}};
 constexpr Field kFMarkerLength[]={{"id",FieldType::Int,true},{"length",FieldType::Int,true}};
 
@@ -2212,12 +2234,273 @@ void replayState(OpContext& c, std::int64_t deviceId, const Payload& arr) {
 // or directly off a track, never both and never neither), so this does not
 // restate it -- a payload with both set fails at the INSERT, loudly.
 
+// SC-308. No row is different from swatch zero. A track's own device
+// chain has no independent palette, only a rack's child chains do.
+bool chainColorApply(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto id = detail::signedInteger(p.at("id"));
+        const auto& color = p.at("color");
+        if (!c.db.tableExists("device_chain_colors"))
+            throw std::runtime_error("This song format does not store chain colours.");
+        SQLite::Statement owner(c.db, "SELECT 1 FROM device_chains c JOIN devices d ON d.id=c.parent_device_id "
+                                     "WHERE c.id=? AND d.is_rack=1");
+        owner.bind(1, id);
+        if (!owner.executeStep()) throw std::runtime_error("Choose a chain in a rack.");
+        if (color.is_null()) {
+            SQLite::Statement clear(c.db, "DELETE FROM device_chain_colors WHERE chain_id=?");
+            clear.bind(1, id);
+            clear.exec();
+        } else {
+            SQLite::Statement set(c.db, "INSERT INTO device_chain_colors(chain_id,color) VALUES(?,?) "
+                                        "ON CONFLICT(chain_id) DO UPDATE SET color=excluded.color");
+            set.bind(1, id);
+            set.bind(2, detail::signedInteger(color));
+            set.exec();
+        }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+// SC-303. An absent row means 0 dB and centre. Capture that absence so Undo
+// of the first touch does not leave a new object in the project.
+std::int64_t mixChainId(OpContext& c, const Payload& p) {
+    if (!c.db.tableExists("rack_chain_mix"))
+        throw std::runtime_error("chain volume and pan require project format 1.43");
+    const auto id = detail::signedInteger(p.at("id"));
+    SQLite::Statement owner(c.db, "SELECT 1 FROM device_chains c JOIN devices d ON d.id=c.parent_device_id "
+                                  "WHERE c.id=? AND d.is_rack=1");
+    owner.bind(1, id);
+    if (!owner.executeStep()) throw std::runtime_error("no such rack chain");
+    return id;
+}
+
+bool chainMixInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+    try {
+        const auto id = mixChainId(c, p);
+        inv = {{"id", id}};
+        if (const auto row = detail::captureRow(c.db, "rack_chain_mix", "chain_id", id))
+            inv["row"] = *row;
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+bool chainMixRestore(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto id = mixChainId(c, p);
+        if (!p.contains("row")) {
+            SQLite::Statement erase(c.db, "DELETE FROM rack_chain_mix WHERE chain_id=?");
+            erase.bind(1, id);
+            erase.exec();
+        } else {
+            const auto& row = p.at("row");
+            if (detail::signedInteger(row.at("chain_id")) != id) {
+                err = "chain mix identity differs";
+                return false;
+            }
+            const bool exists = detail::captureRow(c.db, "rack_chain_mix", "chain_id", id).has_value();
+            detail::restoreRow(c.db, "rack_chain_mix", row, exists ? "chain_id" : "");
+        }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+void captureChainColor(SQLite::Database& db, std::int64_t id, Payload& inv) {
+    if (!db.tableExists("device_chain_colors")) return;
+    SQLite::Statement color(db, "SELECT color FROM device_chain_colors WHERE chain_id=?");
+    color.bind(1, id);
+    if (color.executeStep()) inv["color"] = color.getColumn(0).getInt64();
+}
+
+bool chainColorInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+    try {
+        const auto id = detail::signedInteger(p.at("id"));
+        inv = {{"id", id}, {"color", nullptr}};
+        captureChainColor(c.db, id, inv);
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+template<bool volume>
+bool chainMixApply(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto id = mixChainId(c, p);
+        const auto value = p.at(volume ? "db" : "pan").get<double>();
+        if (!std::isfinite(value) || (volume ? value < -150 || value > 6 : value < -1 || value > 1)) {
+            err = "chain mix setting outside its range";
+            return false;
+        }
+        SQLite::Statement write(c.db, volume
+            ? "INSERT INTO rack_chain_mix(chain_id,volume_db) VALUES(?,?) "
+              "ON CONFLICT(chain_id) DO UPDATE SET volume_db=excluded.volume_db"
+            : "INSERT INTO rack_chain_mix(chain_id,pan) VALUES(?,?) "
+              "ON CONFLICT(chain_id) DO UPDATE SET pan=excluded.pan");
+        write.bind(1, id);
+        write.bind(2, value);
+        write.exec();
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+// SC-295. Capture public op fields for both directions, so replay and Undo
+// have the same ownership and range checks as the original edit.
+struct DrumBranch {
+    std::int64_t rack;
+    bool isReturn;
+};
+
+DrumBranch drumBranch(SQLite::Database& db, std::int64_t chain) {
+    SQLite::Statement row(db, "SELECT d.id,m.is_return FROM rack_drum_chains m "
+                              "JOIN device_chains c ON c.id=m.chain_id JOIN devices d ON d.id=c.parent_device_id "
+                              "WHERE m.chain_id=? AND d.is_rack=1 AND d.rack_kind='drum'");
+    row.bind(1, chain);
+    if (!row.executeStep()) throw std::runtime_error("No such Drum Rack chain.");
+    return {row.getColumn(0).getInt64(), row.getColumn(1).getInt() != 0};
+}
+
+bool drumMappingInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+    try {
+        const auto id = detail::signedInteger(p.at("id"));
+        const auto row = detail::captureRow(c.db, "rack_drum_chains", "chain_id", id);
+        if (!row || row->at("is_return") != 0) throw std::runtime_error("Choose a drum chain to change its note.");
+        inv = {{"id", id}};
+        if (!row->at("receive_note").is_null()) inv["receive"] = row->at("receive_note");
+        if (!row->at("play_note").is_null()) inv["play"] = row->at("play_note");
+        if (!row->at("choke_group").is_null()) inv["choke"] = row->at("choke_group");
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+bool drumMappingApply(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto id = detail::signedInteger(p.at("id"));
+        if (drumBranch(c.db, id).isReturn) throw std::runtime_error("A return cannot receive MIDI notes.");
+        SQLite::Statement write(c.db, "UPDATE rack_drum_chains SET receive_note=?,play_note=?,choke_group=? "
+                                      "WHERE chain_id=? AND is_return=0");
+        int index = 1;
+        for (const auto* key : {"receive","play","choke"}) {
+            if (p.contains(key)) write.bind(index, detail::signedInteger(p.at(key)));
+            else write.bind(index);
+            ++index;
+        }
+        write.bind(4, id);
+        if (write.exec() != 1) throw std::runtime_error("The drum chain changed.");
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+bool drumSendInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+    try {
+        const auto id = detail::signedInteger(p.at("id"));
+        inv = {{"id", id}};
+        if (const auto row = detail::captureRow(c.db, "rack_chain_sends", "id", id)) {
+            inv["chain"] = row->at("chain_id");
+            inv["db"] = row->at("gain_db");
+            if (!row->at("return_chain_id").is_null()) inv["returnChain"] = row->at("return_chain_id");
+            if (!row->at("return_track_id").is_null()) inv["returnTrack"] = row->at("return_track_id");
+        }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+bool drumSendApply(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto id = detail::signedInteger(p.at("id"));
+        if (id <= 0) throw std::runtime_error("Invalid drum send ID.");
+        if (p.size() == 1) {
+            SQLite::Statement erase(c.db, "DELETE FROM rack_chain_sends WHERE id=?");
+            erase.bind(1, id);
+            if (erase.exec() != 1) throw std::runtime_error("No such drum send.");
+            return true;
+        }
+        const auto chain = detail::signedInteger(p.at("chain"));
+        const auto source = drumBranch(c.db, chain);
+        const auto dbValue = p.at("db").get<double>();
+        if (!std::isfinite(dbValue) || dbValue < -150.0 || dbValue > 6.0)
+            throw std::runtime_error("Drum send gain outside its range.");
+        if (p.contains("returnTrack") != source.isReturn || p.contains("returnChain") == source.isReturn)
+            throw std::runtime_error("Choose one destination for this drum send.");
+        const auto target = detail::signedInteger(p.at(source.isReturn ? "returnTrack" : "returnChain"));
+        if (source.isReturn) {
+            SQLite::Statement valid(c.db, "SELECT 1 FROM tracks WHERE id=? AND kind='return' AND "
+                                          "NOT EXISTS(SELECT 1 FROM rack_chain_sends WHERE chain_id=? AND id<>?)");
+            valid.bind(1, target);
+            valid.bind(2, chain);
+            valid.bind(3, id);
+            if (!valid.executeStep()) throw std::runtime_error("A drum return has one song return destination.");
+        } else {
+            const auto destination = drumBranch(c.db, target);
+            if (!destination.isReturn || source.rack != destination.rack)
+                throw std::runtime_error("Choose a return in the same Drum Rack.");
+        }
+        SQLite::Statement write(c.db, "INSERT INTO rack_chain_sends(id,chain_id,return_chain_id,return_track_id,gain_db) "
+                                      "VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                                      "return_chain_id=excluded.return_chain_id,return_track_id=excluded.return_track_id,"
+                                      "gain_db=excluded.gain_db WHERE chain_id=excluded.chain_id");
+        write.bind(1, id);
+        write.bind(2, chain);
+        if (source.isReturn) { write.bind(3); write.bind(4, target); }
+        else { write.bind(3, target); write.bind(4); }
+        write.bind(5, dbValue);
+        if (write.exec() != 1) throw std::runtime_error("The send belongs to another chain.");
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+void createDrumMapping(SQLite::Database& db, std::int64_t id, const Payload& mapping) {
+    if (!db.tableExists("rack_drum_chains"))
+        throw std::runtime_error("Drum Rack mappings require song format 1.44.");
+    SQLite::Statement parent(db, "SELECT d.id FROM device_chains c JOIN devices d ON d.id=c.parent_device_id "
+                                 "WHERE c.id=? AND d.is_rack=1 AND d.rack_kind='drum'");
+    parent.bind(1, id);
+    if (!parent.executeStep()) throw std::runtime_error("A drum mapping needs a Drum Rack.");
+    if (!mapping.is_object()) throw std::runtime_error("Invalid drum mapping.");
+    for (const auto& [key, value] : mapping.items()) {
+        if (key == "return" && value.is_boolean()) continue;
+        if (key != "receive" && key != "play" && key != "choke")
+            throw std::runtime_error("Invalid drum mapping field.");
+    }
+    const bool isReturn = mapping.value("return", false);
+    if (isReturn) {
+        SQLite::Statement count(db, "SELECT count(*) FROM rack_drum_chains m JOIN device_chains c ON c.id=m.chain_id "
+                                    "WHERE c.parent_device_id=? AND m.is_return=1");
+        count.bind(1, parent.getColumn(0).getInt64());
+        if (count.executeStep() && count.getColumn(0).getInt() >= 6)
+            throw std::runtime_error("A Drum Rack has at most six returns.");
+    }
+    SQLite::Statement add(db, "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,choke_group,is_return) "
+                              "VALUES(?,?,?,?,?)");
+    add.bind(1, id);
+    const auto bind = [&](int index, const char* field) {
+        if (mapping.contains(field) && !mapping.at(field).is_null())
+            add.bind(index, detail::signedInteger(mapping.at(field)));
+        else add.bind(index);
+    };
+    bind(2, "receive");
+    bind(3, "play");
+    bind(4, "choke");
+    add.bind(5, isReturn ? 1 : 0);
+    add.exec();
+}
+
 bool chainCreateApply(OpContext& c, const Payload& p, std::string& err) {
     try {
+        const auto id = p.at("id").get<std::int64_t>();
+        if (p.contains("contents")) {
+            if (!c.replay || !c.replay->asInverse || c.replay->opType != "chain.delete")
+                throw std::runtime_error("chain contents require a delete inverse");
+            detail::restoreChain(c.db, id, p.at("contents"));
+            return true;
+        }
+        if (!c.replay && p.contains("device") && !p.at("device").is_null()) {
+            SQLite::Statement parent(c.db, "SELECT is_rack FROM devices WHERE id=?");
+            parent.bind(1, detail::signedInteger(p.at("device")));
+            if (!parent.executeStep() || parent.getColumn(0).getInt() == 0)
+                throw std::runtime_error("a child chain needs an existing rack device");
+        }
         SQLite::Statement st(c.db,
-            "INSERT INTO device_chains(id, parent_device_id, track_id, ord, name) "
-            "VALUES (?,?,?,?,?)");
-        st.bind(1, p.at("id").get<std::int64_t>());
+            "INSERT INTO device_chains(id, parent_device_id, track_id, ord, name, muted, soloed, "
+            "key_zone, vel_zone, chain_zone) VALUES (?,?,?,?,?,?,?,?,?,?)");
+        st.bind(1, id);
         if (p.contains("device") && !p.at("device").is_null())
             st.bind(2, p.at("device").get<std::int64_t>());
         else
@@ -2228,10 +2511,33 @@ bool chainCreateApply(OpContext& c, const Payload& p, std::string& err) {
             st.bind(3);
         st.bind(4, static_cast<std::int64_t>(p.value("ord", std::int64_t{0})));
         st.bind(5, p.value("name", std::string{}));
+        st.bind(6, p.value("muted", false) ? 1 : 0);
+        st.bind(7, p.value("soloed", false) ? 1 : 0);
+        int column = 8;
+        for (const auto *key : {"keyZone", "velZone", "chainZone"}) {
+            const auto zone = p.find(key);
+            if (zone != p.end() && !zone->is_null()) {
+                std::array<std::uint8_t, 4> bytes{};
+                if (!zone->is_array() || zone->size() != bytes.size())
+                    throw std::runtime_error("A chain zone needs four bytes");
+                for (std::size_t i = 0; i < bytes.size(); ++i) {
+                    const auto value = detail::signedInteger(zone->at(i));
+                    if (value < 0 || value > 255) throw std::runtime_error("Invalid chain zone byte");
+                    bytes[i] = static_cast<std::uint8_t>(value);
+                }
+                st.bind(column, bytes.data(), static_cast<int>(bytes.size()));
+            }
+            ++column;
+        }
         st.exec();
-        if (p.contains("_note"))
-            return infoSetApply(c, {{"kind", "chain"}, {"id", p.at("id")}, {"text", p.at("_note")},
-                                    {"_row", p.at("_noteId")}}, err);
+        if (p.contains("drum")) createDrumMapping(c.db, id, p.at("drum"));
+        if (p.contains("color") && !p.at("color").is_null() && !chainColorApply(c, p, err))
+            return false;
+        if (p.contains("mix") && !chainMixRestore(c, {{"id", p.at("id")}, {"row", p.at("mix")}}, err))
+            return false;
+        if (p.contains("_note") && !infoSetApply(c, {{"kind", "chain"}, {"id", p.at("id")}, {"text", p.at("_note")},
+                                                     {"_row", p.at("_noteId")}}, err))
+            return false;
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -2243,11 +2549,27 @@ bool chainCreateInverse(OpContext&, const Payload& p, Payload& inv, std::string&
     return true;   // paired: chain.delete
 }
 
+std::optional<Payload> recordedDeleteInverse(const OpContext& c, std::string_view op) {
+    if (!c.replay || c.replay->asInverse || c.replay->opType != op || !c.replay->hasInverse) return std::nullopt;
+    std::string error;
+    auto inverse = decodeFromLog(c.replay->inverse, error);
+    if (!inverse || !inverse->is_object())
+        throw std::runtime_error("invalid recorded delete inverse: " + error);
+    return inverse;
+}
+
 bool chainDeleteApply(OpContext& c, const Payload& p, std::string& err) {
     try {
-        SQLite::Statement st(c.db, "DELETE FROM device_chains WHERE id = ?");
-        st.bind(1, p.at("id").get<std::int64_t>());
-        if (st.exec() == 0) { err = "no such chain"; return false; }
+        const auto id = p.at("id").get<std::int64_t>();
+        const auto inverse = recordedDeleteInverse(c, "chain.delete");
+        const bool creation = c.replay && c.replay->asInverse && c.replay->opType == "chain.create";
+        if (creation || (inverse && !inverse->contains("contents"))) {
+            SQLite::Statement st(c.db, "DELETE FROM device_chains WHERE id = ?");
+            st.bind(1, id);
+            if (st.exec() == 0) throw std::runtime_error("no such chain");
+        } else {
+            detail::deleteChain(c.db, id, inverse ? &inverse->at("contents") : nullptr);
+        }
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -2255,30 +2577,7 @@ bool chainDeleteApply(OpContext& c, const Payload& p, std::string& err) {
 bool chainDeleteInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
     try {
         const auto id = p.at("id").get<std::int64_t>();
-        SQLite::Statement st(c.db,
-            "SELECT parent_device_id, track_id, ord, name FROM device_chains WHERE id = ?");
-        st.bind(1, id);
-        if (!st.executeStep()) { err = "no such chain to capture"; return false; }
-        inv = Payload::object();
-        inv["id"] = id;
-        if (st.getColumn(0).isNull()) inv["device"] = nullptr;
-        else                          inv["device"] = st.getColumn(0).getInt64();
-        if (st.getColumn(1).isNull()) inv["track"] = nullptr;
-        else                          inv["track"] = st.getColumn(1).getInt64();
-        inv["ord"]  = st.getColumn(2).getInt64();
-        inv["name"] = st.getColumn(3).getString();
-        if (c.db.tableExists("object_info")) {
-            SQLite::Statement note(c.db, "SELECT id,text FROM object_info WHERE chain_id=?");
-            note.bind(1, id);
-            if (note.executeStep()) {
-                inv["_noteId"] = note.getColumn(0).getInt64();
-                inv["_note"] = note.getColumn(1).getString();
-            }
-        }
-        // Devices in the chain cascade away with it. They are NOT captured
-        // here: deleting a chain that still holds devices is a composite the
-        // UI does not offer, and a capture that silently restored them would
-        // make this look like an op it is not.
+        inv = {{"id", id}, {"contents", detail::captureChain(c.db, id, detail::kRackUndoLimitBytes)}};
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -2373,6 +2672,24 @@ int renameDevice(SQLite::Database& db, std::int64_t id, SQLite::Statement& updat
     return changed;
 }
 
+void requireDeviceMoveDestination(SQLite::Database& db, std::int64_t device, std::int64_t chain) {
+    // UNION visits each chain once, including in a malformed cyclic project.
+    SQLite::Statement ancestors(db,
+        "WITH RECURSIVE ancestry(id) AS ("
+        "SELECT id FROM device_chains WHERE id=? "
+        "UNION SELECT parent.chain_id FROM ancestry a "
+        "JOIN device_chains c ON c.id=a.id JOIN devices parent ON parent.id=c.parent_device_id AND parent.is_rack=1"
+        ") SELECT COALESCE(MAX(c.parent_device_id=?),0), COALESCE(MAX(c.track_id IS NOT NULL),0) "
+        "FROM ancestry a JOIN device_chains c ON c.id=a.id");
+    ancestors.bind(1, chain);
+    ancestors.bind(2, device);
+    ancestors.executeStep();
+    if (ancestors.getColumn(0).getInt() != 0)
+        throw std::runtime_error("cannot move a device into its own rack");
+    if (ancestors.getColumn(1).getInt() == 0)
+        throw std::runtime_error("destination chain has an ownership cycle or no valid track owner");
+}
+
 bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const auto id = deviceInteger(p,"id");
@@ -2450,26 +2767,37 @@ bool deviceRemoveApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const auto id = p.at("id").get<std::int64_t>();
         const ReturnDeviceName title(c.db, 0, id);
-        detail::deleteDevice(c.db, id);
+        const auto inverse = recordedDeleteInverse(c, "device.remove");
+        const auto* expected = inverse && detail::isRackUndoPacket(*inverse) ? &inverse->at("contents") : nullptr;
+        detail::deleteDevice(c.db, id, expected);
         title.follow(c.db);
         return true;
     }
     catch(const std::exception& e){err=e.what();return false;}
 }
 
-bool deviceRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+bool captureDeviceSettings(OpContext& c, const Payload& p, Payload& inv, std::string& err, bool removing) {
     try {
         const auto id = p.at("id").get<std::int64_t>();
         SQLite::Statement st(c.db,
             "SELECT chain_id, ord, plugin_ref_id, name, enabled, is_rack, "
-            "preset_name, latency_samples, always_process, missing, rack_kind, remote_host_id "
+            "preset_name, latency_samples, always_process, missing, rack_kind, remote_host_id, "
+            "EXISTS(SELECT 1 FROM device_chains WHERE parent_device_id=devices.id) "
             "FROM devices WHERE id = ?");
         st.bind(1, id);
         if (!st.executeStep()) { err = "no such device to capture"; return false; }
 
+        if (removing && (st.getColumn(5).getInt() != 0 || st.getColumn(12).getInt() != 0)) {
+            // Rack history restores the typed image. Avoid duplicating large
+            // root parameter and state rows in the legacy flat packet.
+            inv = {{"id", id}, {"chain", st.getColumn(0).getInt64()},
+                   {"contents", detail::captureDevice(c.db, id, detail::kRackUndoLimitBytes)}};
+            return true;
+        }
+
         inv = Payload::object();
         inv["id"]    = id;
-        inv["contents"] = detail::captureDevice(c.db,id);
+        if (removing) inv["contents"] = detail::captureDevice(c.db,id);
         inv["chain"] = st.getColumn(0).getInt64();
         inv["ord"]   = st.getColumn(1).getInt64();
         if (st.getColumn(2).isNull()) inv["ref"] = nullptr;
@@ -2504,17 +2832,25 @@ bool deviceRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::stri
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
 
+bool deviceRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+    return captureDeviceSettings(c, p, inv, err, true);
+}
+
 // --- device.move ------------------------------------------------------------
 
 bool deviceMoveApply(OpContext& c, const Payload& p, std::string& err) {
     try {
-        const ReturnDeviceName source(c.db, 0, deviceInteger(p, "id"));
-        const ReturnDeviceName destination(c.db, deviceInteger(p, "chain"));
+        const auto id = deviceInteger(p, "id");
+        const auto chain = deviceInteger(p, "chain");
+        // Replay also covers old cyclic moves and the edits that repaired them.
+        if (!c.replay) requireDeviceMoveDestination(c.db, id, chain);
+        const ReturnDeviceName source(c.db, 0, id);
+        const ReturnDeviceName destination(c.db, chain);
         SQLite::Statement st(c.db,
             "UPDATE devices SET chain_id = ?, ord = ? WHERE id = ?");
-        st.bind(1, p.at("chain").get<std::int64_t>());
+        st.bind(1, chain);
         st.bind(2, p.at("ord").get<std::int64_t>());
-        st.bind(3, p.at("id").get<std::int64_t>());
+        st.bind(3, id);
         if (st.exec() == 0) { err = "no such device"; return false; }
         source.follow(c.db);
         if (source.track != destination.track) destination.follow(c.db);
@@ -2894,10 +3230,22 @@ const OpDescriptor kHandWritten[] = {
     {"project.removeTimeSignature", "Remove a time signature change", Scope::Edit, EngineImpact::Snapshot,
      kFPos, false, false, sigRemoveApply, sigRemoveInverse, "project.insertTimeSignature"},
 
+    {"chain.setDrum", "Set drum note mapping", Scope::Edit, EngineImpact::GraphRebuild, kFDrumMapping, false, false,
+     drumMappingApply, drumMappingInverse, {}},
+    {"chain.setDrumSend", "Set drum send", Scope::Edit, EngineImpact::GraphRebuild, kFDrumSend, false, false,
+     drumSendApply, drumSendInverse, {}},
+    {"chain.setVolume", "Set rack chain volume", Scope::Edit, EngineImpact::Snapshot, kFChainVolume, false, false,
+     chainMixApply<true>, chainMixInverse, "chain.restoreMix"},
+    {"chain.setPan", "Set rack chain pan", Scope::Edit, EngineImpact::Snapshot, kFChainPan, false, false,
+     chainMixApply<false>, chainMixInverse, "chain.restoreMix"},
+    {"chain.restoreMix", "Restore rack chain mix", Scope::Edit, EngineImpact::Snapshot, kFChainMixRestore, false, false,
+     chainMixRestore, chainMixInverse, {}},
     {"chain.create", "Create a device chain", Scope::Edit, EngineImpact::GraphRebuild, kFChainCreate, false,
      false, chainCreateApply, chainCreateInverse, "chain.delete"},
     {"chain.delete", "Delete a device chain", Scope::Edit, EngineImpact::GraphRebuild, kFId, false, false,
      chainDeleteApply, chainDeleteInverse, "chain.create"},
+    {"chain.setColor", "Set or clear a rack chain colour", Scope::Edit, EngineImpact::None, kFPaletteColor, false,
+     false, chainColorApply, chainColorInverse, ""},
 
     {"device.insert", "Add a device to a chain", Scope::Edit, EngineImpact::GraphRebuild, kFDeviceInsert,
      false, false, deviceInsertApply, deviceInsertInverse, "device.remove"},
@@ -2943,7 +3291,7 @@ const OpDescriptor kHandWritten[] = {
     {"marker.delete","Delete a marker and its text",Scope::Edit,EngineImpact::Snapshot,kFMarkerId,false,false,marker::erase,marker::eraseInverse,"marker.create"},
     {"marker.move","Move a marker in its own time base",Scope::Edit,EngineImpact::Snapshot,kFMarkerMove,true,false,marker::move,marker::moveInverse,""},
     {"marker.rename","Rename a marker",Scope::Edit,EngineImpact::Snapshot,kFMarkerName,false,false,marker::rename,marker::renameInverse,""},
-    {"marker.setColor","Set or clear a marker palette colour",Scope::Edit,EngineImpact::Snapshot,kFMarkerColor,false,false,marker::color,marker::rowInverse,""},
+    {"marker.setColor","Set or clear a marker palette colour",Scope::Edit,EngineImpact::Snapshot,kFPaletteColor,false,false,marker::color,marker::rowInverse,""},
     {"marker.resize","Resize a cycle marker",Scope::Edit,EngineImpact::Snapshot,kFMarkerLength,false,false,marker::resize,marker::rowInverse,""},
     {"marker.setNote","Set a marker's note",Scope::Edit,EngineImpact::Snapshot,kFMarkerText,false,false,marker::note,marker::detailsInverse,""},
     {"marker.setPrompt","Set a marker's literal prompt",Scope::Edit,EngineImpact::Snapshot,kFMarkerText,false,false,marker::prompt,marker::detailsInverse,""},
@@ -3009,6 +3357,10 @@ const OpDescriptor kHandWritten[] = {
 };
 
 }  // namespace
+
+bool detail::captureDeviceForCopy(OpContext& c, std::int64_t id, Payload& settings, std::string& error) {
+    return captureDeviceSettings(c, {{"id", id}}, settings, error, false);
+}
 
 std::span<const OpDescriptor> builtinOps() {
     static const std::vector<OpDescriptor> all = [] {

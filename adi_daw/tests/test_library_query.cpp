@@ -7,11 +7,13 @@
 #include "adi/ui/plugin_listing.hpp"
 #include "adi/ui/project_library.hpp"
 #include "temp_directory.hpp"
+#include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <cstdio>
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <string>
 #include <vector>
@@ -219,6 +221,81 @@ void currentProjectAfterCollection() {
           "SC-134: after Collect All and Save the publisher lists the collected copy");
     check(project.update(*store) == after, "SC-134: the collected listing is reused until the song changes again");
 }
+
+void templateScanValidation() {
+    namespace fs = std::filesystem;
+    const test::TempDirectory temp("library_query", "templates");
+    const auto userLibrary = fs::canonical(temp.path()) / "User Library";
+    const auto templates = userLibrary / "Templates";
+    fs::create_directories(templates);
+
+    const auto goodPath = templates / "Good.adi";
+    const auto regularPath = templates / "Regular.adi";
+    const auto viewMetaPath = templates / "ViewMeta.adi";
+    const auto extraViewPath = templates / "ExtraView.adi";
+    const auto extraTriggerPath = templates / "ExtraTrigger.adi";
+    const auto foreignPath = templates / "Foreign.adi";
+    const auto corruptPath = templates / "Corrupt.adi";
+
+    StoreError error{};
+    {
+        auto source = Store::createNewProject(regularPath, error);
+        check(source != nullptr, "SC-161: create source project in Templates");
+        if (!source)
+            return;
+        check(source->saveCopy(goodPath, StoreFileCollision::Fail, StoreCopyPolicy::projectTemplate).ok,
+              "SC-161: save well-formed project template");
+    }
+    {
+        SQLite::Database crafted(media::pathUtf8(viewMetaPath), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+        crafted.exec("PRAGMA application_id = " + std::to_string(kApplicationId));
+        crafted.exec("PRAGMA user_version = " + std::to_string(kUserVersion));
+        crafted.exec("CREATE VIEW adi_meta AS "
+                     "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 200000) "
+                     "SELECT 'project_template' AS key, '1' AS value FROM x WHERE n = 200000");
+    }
+    fs::copy_file(goodPath, extraViewPath);
+    {
+        SQLite::Database crafted(media::pathUtf8(extraViewPath), SQLite::OPEN_READWRITE);
+        crafted.exec("CREATE VIEW v_untrusted AS SELECT 1");
+    }
+    fs::copy_file(goodPath, extraTriggerPath);
+    {
+        SQLite::Database crafted(media::pathUtf8(extraTriggerPath), SQLite::OPEN_READWRITE);
+        crafted.exec("CREATE TRIGGER tr_untrusted AFTER INSERT ON adi_meta BEGIN SELECT 1; END");
+    }
+    {
+        SQLite::Database foreign(media::pathUtf8(foreignPath), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+        foreign.exec("CREATE TABLE adi_meta(key TEXT PRIMARY KEY, value TEXT)");
+        foreign.exec("INSERT INTO adi_meta(key, value) VALUES('project_template', '1')");
+    }
+    {
+        std::ofstream garbage(corruptPath, std::ios::binary);
+        garbage << "not a sqlite database";
+    }
+
+    using Kind = LibraryFile::Kind;
+    const BrowserLibrarySnapshot snapshot(
+        {{{"User Library", userLibrary, "user", true}},
+         {{"Good.adi", goodPath, "user", Kind::Project},
+          {"Regular.adi", regularPath, "user", Kind::Project},
+          {"ViewMeta.adi", viewMetaPath, "user", Kind::Project},
+          {"ExtraView.adi", extraViewPath, "user", Kind::Project},
+          {"ExtraTrigger.adi", extraTriggerPath, "user", Kind::Project},
+          {"Foreign.adi", foreignPath, "user", Kind::Project},
+          {"Corrupt.adi", corruptPath, "user", Kind::Project}},
+         {}});
+
+    std::vector<const LibraryFile *> found;
+    snapshot.appendFiles(LibraryQuery{""}, nullptr, found, BrowserLibrarySnapshot::FileFilter::Templates);
+    check(found.size() == 1 && found.front()->path == goodPath,
+          "SC-161: only the well-formed template is listed; view, trigger, foreign and corrupt files are skipped");
+    const auto &files = snapshot.listing().files;
+    check(files[0].projectTemplate && !files[1].projectTemplate && !files[2].projectTemplate &&
+              !files[3].projectTemplate && !files[4].projectTemplate && !files[5].projectTemplate &&
+              !files[6].projectTemplate,
+          "SC-161: template flag rejects view-backed adi_meta and untrusted project files");
+}
 } // namespace
 
 int main() {
@@ -227,5 +304,6 @@ int main() {
     currentProjectOrdering();
     currentProjectAudio();
     currentProjectAfterCollection();
+    templateScanValidation();
     return failures ? 1 : 0;
 }

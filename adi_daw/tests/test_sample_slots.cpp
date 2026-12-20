@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
 #include "adi/sample_slots.hpp"
+#include "adi/drum_pad.hpp"
+#include "chain_mix_fixture.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -49,6 +51,263 @@ float render(DeviceInstance& instance) {
     for(int block=0;block<40;++block)instance.process(io);
     countAllocations=false;
     return output[0][63];
+}
+void drumPadSample() {
+    test::TempDirectory directory{"sample_slots", "drum"};
+    StoreError error{};
+    auto store = Store::create(directory.path()/"song.adi",error);
+    if (!store) throw std::runtime_error(toString(error));
+    auto& db = store->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(1,'midi','Kit'),(2,'audio','Audio'),(9,'master','Main');"
+            "INSERT INTO device_chains(id,track_id) VALUES(5,1);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(6,5,'Kit',1,'drum');");
+    const std::array files{directory.path()/"kick.wav"};
+    writeSample(files.front());
+    const auto drop = [&](int key) { return prepareDrumSamples(*store,1,6,key,files,48000,7,nullptr,40); };
+    check(!drop(36).ok && !db.tableExists("rack_drum_chains"), "sample drop cannot upgrade the song format");
+    if (!test::installDrumChains(*store)) throw std::runtime_error("missing Drum Rack tables");
+    const auto head = OpJournal(*store).headSeq();
+    const auto empty = [&] {
+        return db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt()==0 &&
+               db.execAndGet("SELECT count(*) FROM media_files").getInt()==0 &&
+               db.execAndGet("SELECT count(*) FROM plugin_refs").getInt()==0 &&
+               db.execAndGet("SELECT count(*) FROM devices").getInt()==1;
+    };
+    check(!drop(-1).ok && !drop(128).ok && !prepareDrumSamples(*store,2,6,36,files,48000,7).ok &&
+              !prepareDrumSamples(*store,1,77,36,files,48000,7).ok && empty(),
+          "SC-295: refuse invalid notes, changed track and stale rack without writes");
+    db.exec("UPDATE tracks SET locked=1 WHERE id=1");
+    check(!drop(36).ok && empty(), "SC-295: a locked kit rejects samples");
+    db.exec("UPDATE tracks SET locked=0 WHERE id=1");
+    const auto ready = drop(36);
+    check(ready.ok && ready.deviceId>40 && empty() && OpJournal(*store).headSeq()==head,
+          "SC-295: prepare a mapped OneShot on an empty drum pad without writing to the song");
+    if (!ready.ok) { std::printf("prepare pad: %s\n",ready.error.c_str()); return; }
+    const auto loaded = [&] {
+        return db.execAndGet("SELECT count(*) FROM device_chains c JOIN rack_drum_chains m ON m.chain_id=c.id "
+                             "JOIN devices d ON d.chain_id=c.id JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                             "JOIN plugin_state s ON s.device_id=d.id AND s.stream_role='sample:1' "
+                             "WHERE c.parent_device_id=6 AND c.name='kick' AND m.receive_note=36 AND m.play_note=60 "
+                             "AND p.uid='org.adidaw.builtin.oneshot'").getInt()==1;
+    };
+    const auto inserted = commitSampleAssignment(*store,ready);
+    if (!inserted.ok) std::printf("commit pad: %s\n",inserted.error.c_str());
+    check(inserted.ok && loaded(), "SC-295: pad drop binds the note, sample and instrument to the new chain");
+    if (!inserted.ok) return;
+    History history(*store);
+    check(!commitSampleAssignment(*store,ready).ok && history.undo().ok && empty() && history.redo().ok && loaded(),
+          "SC-295: refuse stale sample preparation, undo and redo the whole pad once");
+    db.exec("INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) "
+            "SELECT 80,chain_id,5,'Echo',1,'audio_effect' FROM rack_drum_chains WHERE receive_note=36;");
+    const auto replacement = drop(36);
+    check(replacement.ok && replacement.deviceId!=ready.deviceId && commitSampleAssignment(*store,replacement).ok &&
+              loaded() && db.execAndGet("SELECT count(*) FROM devices WHERE id=80").getInt()==1 &&
+              db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt()==1 && history.undo().ok && loaded(),
+          "SC-295: replacing a drum keeps its chain, effects and mapping");
+
+    const auto chain = db.execAndGet("SELECT chain_id FROM rack_drum_chains WHERE receive_note=36").getInt64();
+    const auto builtin = [](const char* uid) {
+        rows::PluginRef ref;
+        ref.format="internal";
+        ref.uid=uid;
+        return ref;
+    };
+    const auto audioFx = builtin("org.adidaw.builtin.utility");
+    const auto midiFx = builtin("org.adidaw.builtin.pitch");
+    const DrumTarget pad{1,6,36};
+    const auto fx = prepareDrumDevice(*store,pad,audioFx,100);
+    check(fx.ok && fx.chainId==chain && fx.deviceId>100 && commitBuiltinInsert(*store,fx).ok,
+          "SC-309: an audio effect dropped on the kick joins its chain");
+    if (!fx.ok) return;
+    const auto pitch = prepareDrumDevice(*store,pad,midiFx,100);
+    const auto ordered = [&] {
+        const auto order = adi::detail::deviceChainOrder(db,chain);
+        return order.size()==4 && order[0].id==pitch.deviceId && order[1].id==ready.deviceId &&
+               order[2].id==80 && order[3].id==fx.deviceId && loaded();
+    };
+    check(pitch.ok && commitBuiltinInsert(*store,pitch).ok && ordered(),
+          "SC-309: place MIDI effects ahead of the instrument and audio effects after existing effects");
+    check(!commitBuiltinInsert(*store,fx).ok && history.undo().ok && adi::detail::deviceChainOrder(db,chain).size()==3 &&
+              history.redo().ok && ordered(), "SC-309: reject stale edits and undo and redo just the last effect");
+    db.exec("INSERT INTO device_chains(id,parent_device_id,name,ord) VALUES(90,6,'Room',8);"
+            "INSERT INTO rack_drum_chains(chain_id,is_return) VALUES(90,1);");
+    const DrumTarget room{1,6,-1,90};
+    rows::PluginRef hosted;
+    hosted.format="clap";
+    hosted.uid="test.drum.room";
+    hosted.name="Room";
+    hosted.subtype="effect";
+    const auto reverb = prepareDrumDevice(*store,room,hosted);
+    check(reverb.ok && reverb.chainId==90 && commitBuiltinInsert(*store,reverb).ok &&
+              !prepareDrumDevice(*store,room,midiFx).ok && !prepareDrumDevice(*store,{1,6,-1,chain},audioFx).ok,
+          "SC-309: only audio effects belong on a drum return");
+    const auto start = prepareDrumDevice(*store,{1,6,37},audioFx);
+    check(start.ok && commitBuiltinInsert(*store,start).ok &&
+              db.execAndGet("SELECT count(*) FROM rack_drum_chains WHERE receive_note=37").getInt()==1 &&
+              history.undo().ok && db.execAndGet("SELECT count(*) FROM rack_drum_chains WHERE receive_note=37").getInt()==0,
+          "SC-309: an effect on an empty pad creates one mapped chain in the same Undo step");
+    db.exec("UPDATE tracks SET locked=1 WHERE id=1");
+    check(!prepareDrumDevice(*store,pad,audioFx).ok && !prepareDrumDevice(*store,room,hosted).ok,
+          "SC-309: a locked track rejects pad and return effects");
+}
+
+void drumKitSamples() {
+    test::TempDirectory directory{"sample_slots","kit"};
+    StoreError error{};
+    auto store = Store::create(directory.path()/"kit.adi",error);
+    if (!store || !test::installDrumChains(*store)) throw std::runtime_error("create drum kit project");
+    auto& db = store->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(1,'midi','Kit'),(9,'master','Main');"
+            "INSERT INTO device_chains(id,track_id) VALUES(5,1);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(6,5,'Kit',1,'drum');");
+    const auto kick = directory.path()/"kick.wav";
+    const auto snare = directory.path()/"snare.wav";
+    writeSample(kick);
+    {
+        std::vector<float> hit(256,0.25f);
+        audio::WavWriter writer(snare,48000,1,audio::WavFormat::Float32);
+        writer.write(hit.data(),256);
+        writer.close();
+    }
+    const auto drop = [&](int key, const auto& files) {
+        return prepareDrumSamples(*store,1,6,key,files,48000,17);
+    };
+    const auto empty = [&] {
+        return db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt()==0 &&
+               db.execAndGet("SELECT count(*) FROM media_files").getInt()==0 &&
+               db.execAndGet("SELECT count(*) FROM plugin_refs").getInt()==0 &&
+               db.execAndGet("SELECT count(*) FROM devices").getInt()==1;
+    };
+    const auto files = std::array{kick,snare,kick};
+    const auto bad = std::array{kick,directory.path()/"missing.wav",snare};
+    const auto head = OpJournal(*store).headSeq();
+    check(!drop(126,files).ok && !drop(36,bad).ok && empty() && OpJournal(*store).headSeq()==head,
+          "SC-309: a missing middle file or pad overflow cannot partially change the kit");
+    const auto prepared = drop(125,files);
+    check(prepared.ok && empty(), "SC-309: prepare the last three pads as one batch without writes");
+    if (!prepared.ok) { std::printf("prepare kit: %s\n",prepared.error.c_str()); return; }
+    const auto loaded = [&] {
+        return db.execAndGet("SELECT group_concat(v,',') FROM (SELECT m.receive_note||':'||c.name AS v "
+                             "FROM rack_drum_chains m JOIN device_chains c ON c.id=m.chain_id "
+                             "JOIN devices d ON d.chain_id=c.id JOIN plugin_state s ON s.device_id=d.id "
+                             "WHERE s.stream_role='sample:1' ORDER BY m.receive_note)").getString()=="125:kick,126:snare,127:kick" &&
+               db.execAndGet("SELECT count(*) FROM plugin_refs").getInt()==1 &&
+               db.execAndGet("SELECT count(*) FROM media_files").getInt()==2 &&
+               db.execAndGet("SELECT count(DISTINCT state_hash) FROM plugin_state WHERE stream_role='sample:1'").getInt()==2;
+    };
+    const auto applied = commitSampleAssignment(*store,prepared);
+    if (!applied.ok) std::printf("commit kit: %s\n",applied.error.c_str());
+    check(applied.ok && loaded(), "SC-309: consecutive pads keep file order with shared content and distinct instruments");
+    if (!applied.ok) return;
+    History history(*store);
+    check(history.undo().ok && empty() && OpJournal(*store).headSeq()==head && history.redo().ok && loaded(),
+          "SC-309: Undo and Redo cover the entire sample batch");
+    check(history.undo().ok && empty(), "SC-309: return to an empty rack before layering");
+    const auto layer = [&](const auto& selection) {
+        return prepareDrumSamples(*store,1,6,127,selection,48000,17,nullptr,40,true);
+    };
+    check(!layer(bad).ok && empty(), "SC-309: a missing middle layer cannot leave a nested rack behind");
+    const auto stack = layer(files);
+    check(stack.ok && empty(), "SC-309: Alt-drop can stack three files even on the last pad");
+    if (!stack.ok) return;
+    const auto layered = [&] {
+        return db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt()==1 &&
+               db.execAndGet("SELECT group_concat(v,',') FROM (SELECT c.name AS v FROM rack_drum_chains m "
+                             "JOIN devices r ON r.chain_id=m.chain_id AND r.rack_kind='instrument' AND r.is_rack=1 "
+                             "JOIN device_chains c ON c.parent_device_id=r.id JOIN devices d ON d.chain_id=c.id "
+                             "JOIN plugin_state s ON s.device_id=d.id WHERE m.receive_note=127 AND m.play_note=60 "
+                             "AND s.stream_role='sample:1' AND r.id>40 AND d.id>40 ORDER BY c.ord,c.id)").getString()
+                   =="kick,snare,kick" &&
+               db.execAndGet("SELECT count(*) FROM media_files").getInt()==2 &&
+               db.execAndGet("SELECT count(*) FROM plugin_refs").getInt()==1;
+    };
+    const auto stacked = commitSampleAssignment(*store,stack);
+    if (!stacked.ok) std::printf("layer kit: %s\n",stacked.error.c_str());
+    check(stacked.ok && layered(), "SC-309: one Receive key owns an Instrument Rack with an instrument per sample");
+    check(stacked.ok && history.undo().ok && empty() && history.redo().ok && layered(),
+          "SC-309: Undo and Redo cover the nested rack, all layers and all media");
+    if (!stacked.ok) return;
+
+    rows::PluginRef effect;
+    effect.format = "internal";
+    effect.uid = "org.adidaw.builtin.utility";
+    const auto tail = prepareDrumDevice(*store,{1,6,127},effect);
+    check(tail.ok && commitBuiltinInsert(*store,tail).ok, "SC-309: add a downstream effect to the layered pad");
+    if (!tail.ok) return;
+    const auto single = drop(127,std::array{snare});
+    const auto tailPresent = [&] {
+        const auto order = adi::detail::deviceChainOrder(db,tail.chainId);
+        return order.size()==2 && order.back().id==tail.deviceId;
+    };
+    check(single.ok && commitSampleAssignment(*store,single).ok && tailPresent() &&
+              db.execAndGet("SELECT count(*) FROM devices WHERE rack_kind='instrument'").getInt()==0 &&
+              db.execAndGet("SELECT count(*) FROM plugin_state WHERE stream_role='sample:1'").getInt()==1,
+          "SC-309: a sample drop replaces the pad's nested instrument and keeps the effect after it");
+    check(single.ok && history.undo().ok && tailPresent() &&
+              db.execAndGet("SELECT count(*) FROM plugin_state WHERE stream_role='sample:1'").getInt()==3 &&
+              history.redo().ok && tailPresent() &&
+              db.execAndGet("SELECT count(*) FROM plugin_state WHERE stream_role='sample:1'").getInt()==1,
+          "SC-309: Undo restores all layers and Redo returns to the single sample");
+    check(!prepareBuiltinInsert(*store,"org.adidaw.builtin.oneshot",1).ok,
+          "SC-309: replacing a pad never permits an ordinary track drop to erase its entire rack");
+}
+
+void oneShotLoadDefaults() {
+    test::TempDirectory directory{"sample_slots", "oneshot"};
+    StoreError error{};
+    auto store = Store::create(directory.path() / "song.adi", error);
+    if (!store) throw std::runtime_error(toString(error));
+    auto& db = store->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(2,'midi','Keys'),(9,'master','Main')");
+    auto sample = [&](const char* name, std::uint32_t frames) {
+        const auto path = directory.path() / name;
+        std::vector<float> wave(frames, .25f);
+        audio::WavWriter writer(path, 8000, 1, audio::WavFormat::Float32);
+        writer.write(wave.data(), frames);
+        writer.close();
+        return path;
+    };
+    const auto hit = sample("hit.wav", 256);
+    const auto insert = prepareSampleInstrument(*store, 2, hit, 48000, 1);
+    if (!insert.ok) throw std::runtime_error(insert.error);
+    check(commitSampleAssignment(*store, insert).ok, "SC-609: drop a drum hit onto a MIDI track");
+    const auto id = insert.deviceId;
+    auto value = [&](const char* param, double fallback) {
+        SQLite::Statement read(db, "SELECT normalized_value FROM plugin_params WHERE device_id=? AND param_id=?");
+        read.bind(1, id);
+        read.bind(2, param);
+        return read.executeStep() ? read.getColumn(0).getDouble() : fallback;
+    };
+    auto trigger = [&] { return value("1", 0.) == .5 && value("5", 1.) == 0. && value("11", 0.) == 0.; };
+    auto loop = [&] { return value("1", 0.) == 0. && value("5", 1.) == 1.; };
+    auto assign = [&](const std::filesystem::path& path) {
+        const auto prepared = prepareSampleAssignment(*store, id, 1, path, 48000, 2);
+        if (!prepared.ok) throw std::runtime_error(prepared.error);
+        return commitSampleAssignment(*store, prepared).ok;
+    };
+    check(trigger(), "SC-609: a short sample loads as 1-Shot, Trigger, Loop off");
+    // 24 bars at 120 BPM in 3/4. Use source frames, independent of the engine rate.
+    db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
+            "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,3,4)");
+    const auto edge = sample("edge.wav", 36 * 8000);
+    const auto longer = sample("longer.wav", 36 * 8000 + 1);
+    check(assign(edge) && trigger(), "SC-609: exactly 24 bars is short");
+    check(assign(longer) && loop(), "SC-609: a frame beyond 24 bars opens in Classic with Loop on");
+    check(History(*store).undo().ok && trigger() && History(*store).redo().ok && loop(),
+          "SC-609: the replacement and its playback settings share one Undo step");
+    db.exec("UPDATE tempo_map SET bpm=60 WHERE pos_ticks=0");
+    check(assign(sample("cap.wav", 64 * 8000)) && trigger() &&
+              assign(sample("over.wav", 64 * 8000 + 1)) && loop(),
+          "SC-609: the 64 second limit wins when 24 bars take longer");
+    OpRequest gate, volume;
+    gate.opType = volume.opType = "device.setParam";
+    gate.payload = {{"dev", id}, {"param", "11"}, {"norm", 1.}};
+    volume.payload = {{"dev", id}, {"param", "18"}, {"norm", .375}};
+    check(OpJournal(*store).commit(std::array{gate, volume}).ok, "SC-609: customize Gate and Volume");
+    check(assign(hit) && trigger() && value("18", 0.) == .375,
+          "SC-609: replacing a loop with a hit selects Trigger and leaves the volume alone");
+    check(History(*store).undo().ok && loop() && value("11", 0.) == 1. && value("18", 0.) == .375,
+          "SC-609: Undo restores the earlier Gate and keeps the volume");
 }
 void assignmentAndPlayback() {
     test::TempDirectory directory{"sample_slots","project"};StoreError error{};auto store=Store::create(directory.path()/"song.adi",error);
@@ -148,6 +407,9 @@ void callbackRefusal() {
 }
 int main(){try{
 #if ADI_WITH_PD
+drumPadSample();
+drumKitSamples();
+oneShotLoadDefaults();
 assignmentAndPlayback();
 #endif
 callbackRefusal();}catch(const std::exception& exception){countAllocations=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

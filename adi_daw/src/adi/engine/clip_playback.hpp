@@ -38,6 +38,7 @@ void renderClipFadesIntoAudio(const Store&, const rows::Model&, const rows::Clip
                               std::uint32_t sampleRate, std::stop_token = {});
 [[nodiscard]] bool sameLaunchSource(const ClipProject&, const ClipProject&) noexcept;
 [[nodiscard]] bool launchFilesCurrent(const ClipProject&);
+void projectMidiGrooves(const ClipProject&, rows::Model&);
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject&) noexcept;
 bool sameStoredLaunchSources(const ClipProject&, const ClipProject&);
 bool sameStoredWarpSource(const ClipProject&, const ClipProject&, std::int64_t clip);

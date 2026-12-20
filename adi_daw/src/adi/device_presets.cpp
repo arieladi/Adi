@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-#include "adi/device_presets.hpp"
+#include "adi/rack_presets.hpp"
+#include "adi/store.hpp"
+#include <SQLiteCpp/SQLiteCpp.h>
 #include "adi/audio/io_audit.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/media/blake3.hpp"
@@ -124,7 +126,27 @@ std::vector<std::byte> decode(std::string_view text) {
     }
     return bytes;
 }
-Json encodePreset(const Preset &preset, const std::string &key) {
+void checkContainer(const Preset &preset, unsigned depth) {
+    if (depth > 32) throw std::runtime_error("Too many nested racks in a preset");
+    const auto *info = preset.device.format == "internal" ? findBrowserDevice(preset.device.uid) : nullptr;
+    if (info && !info->rackKind.empty()) {
+        if (preset.device.shellId || !preset.state.empty() || !preset.parameters.empty() || preset.panel)
+            throw std::runtime_error("A rack cannot hold plug-in state");
+    } else if (!preset.chains.empty()) {
+        throw std::runtime_error("Only a rack preset can own chains");
+    }
+    // DEV-02 stores the two fade endpoints inside the inclusive MIDI range.
+    for (const auto &chain : preset.chains) {
+        for (const auto *zone : {&chain.keyZone, &chain.velZone, &chain.chainZone}) {
+            if (!*zone) continue;
+            const auto &[low, high, lowFade, highFade] = **zone;
+            if (low > lowFade || lowFade > highFade || highFade > high || high > 127)
+                throw std::runtime_error("The chain's fade endpoints must be in order inside its zone.");
+        }
+    }
+}
+Json encodePreset(const Preset &preset, const std::string &key, unsigned depth = 0) {
+    checkContainer(preset, depth);
     auto parameters = Json::array();
     for (const auto &[id, normalized] : preset.parameters) {
         checkParameter(id, normalized);
@@ -146,9 +168,40 @@ Json encodePreset(const Preset &preset, const std::string &key) {
         checkPanel(*preset.panel);
         document["panel"] = *preset.panel;
     }
+    for (const auto &chain : preset.chains) {
+        Json row{{"name", chain.name}, {"muted", chain.muted}, {"soloed", chain.soloed}, {"devices", Json::array()}};
+        if (chain.color) row["color"] = *chain.color;
+        if (chain.keyZone) row["keyZone"] = *chain.keyZone;
+        if (chain.velZone) row["velZone"] = *chain.velZone;
+        if (chain.chainZone) row["chainZone"] = *chain.chainZone;
+        for (const auto &child : chain.devices) {
+            checkName(child.preset);
+            Json item{{"name", child.name}, {"enabled", child.enabled},
+                      {"preset", encodePreset(child.preset, deviceKey(child.preset.device), depth + 1)}};
+            if (!child.route.empty()) item["route"] = child.route;
+            if (!child.presetName.empty()) item["presetName"] = child.presetName;
+            row["devices"].push_back(std::move(item));
+        }
+        document["chains"].push_back(std::move(row));
+    }
     return document;
 }
-Preset decodePreset(const Json &json, const fs::path &file) {
+std::optional<Zone> readZone(const Json &row, const char *key) {
+    const auto field = row.find(key);
+    if (field == row.end()) return {};
+    Zone zone{};
+    if (!field->is_array() || field->size() != zone.size())
+        throw std::runtime_error("A chain zone needs four bytes");
+    for (std::size_t i = 0; i < zone.size(); ++i) {
+        const auto &byte = field->at(i);
+        if (!byte.is_number_integer() || byte < 0 || byte > 255)
+            throw std::runtime_error("Invalid chain zone byte");
+        zone[i] = byte.get<std::uint8_t>();
+    }
+    return zone;
+}
+Preset decodePreset(const Json &json, const fs::path &file, unsigned depth = 0) {
+    if (depth > 32) throw std::runtime_error("Too many nested racks in a preset");
     const auto &format = json.at("format");
     if (!format.is_string() || format.get_ref<const std::string &>() != kDocument ||
         !json.at("version").is_number_integer() || json.at("version") != 1)
@@ -210,6 +263,33 @@ Preset decodePreset(const Json &json, const fs::path &file) {
         if (!preset.state.emplace(name, std::move(bytes)).second)
             throw std::runtime_error("Duplicate device preset state role");
     }
+    if (const auto chains = json.find("chains"); chains != json.end()) {
+        if (!chains->is_array()) throw std::runtime_error("Invalid rack chain list");
+        for (const auto &row : *chains) {
+            auto &chain = preset.chains.emplace_back();
+            chain.name = row.at("name").get<std::string>();
+            chain.muted = row.at("muted").get<bool>();
+            chain.soloed = row.at("soloed").get<bool>();
+            if (const auto color = row.find("color"); color != row.end()) {
+                if (!color->is_number_integer() || *color < 0 || *color >= 70)
+                    throw std::runtime_error("Invalid chain colour");
+                chain.color = color->get<std::int64_t>();
+            }
+            chain.keyZone = readZone(row, "keyZone");
+            chain.velZone = readZone(row, "velZone");
+            chain.chainZone = readZone(row, "chainZone");
+            if (!row.at("devices").is_array()) throw std::runtime_error("Invalid chain device list");
+            for (const auto &item : row.at("devices")) {
+                auto &child = chain.devices.emplace_back();
+                child.name = item.at("name").get<std::string>();
+                child.enabled = item.at("enabled").get<bool>();
+                child.route = item.value("route", std::string{});
+                child.presetName = item.value("presetName", std::string{});
+                child.preset = decodePreset(item.at("preset"), {}, depth + 1);
+            }
+        }
+    }
+    checkContainer(preset, depth);
     return preset;
 }
 void ensureDirectory(const fs::path &path) {
@@ -263,6 +343,89 @@ fs::path defaultPath(const fs::path &library, const std::string &key) {
 }
 } // namespace
 
+Preset captureChain(const Store &store, const rows::Model &model, std::int64_t rack, std::optional<std::int64_t> chain,
+                    const ReadChild &readChild) {
+    const auto capture = [&](const auto &self, const rows::Device &device, unsigned depth) -> Preset {
+        if (depth > 32) throw std::runtime_error("Too many nested racks to save a preset.");
+        Preset result;
+        if (!device.isRack) {
+            const auto ref = std::ranges::find(model.pluginRefs, device.pluginRefId.value_or(0), &rows::PluginRef::id);
+            if (ref == model.pluginRefs.end()) throw std::runtime_error("A chain device has no plug-in reference.");
+            result.device = {ref->format, ref->uid, ref->shellId};
+            result.deviceName = ref->name;
+            if (!readChild || !readChild(device.id, result)) {
+                for (const auto &param : model.pluginParams)
+                    if (param.deviceId == device.id) result.parameters.emplace(param.paramId, param.normalized);
+                for (const auto &stream : model.pluginState) {
+                    if (stream.deviceId != device.id) continue;
+                    auto bytes = store.getStateBlob(stream.hash);
+                    if (!bytes || stateDigest(*bytes) != stream.hash)
+                        throw std::runtime_error("A chain device's state is missing or damaged.");
+                    result.state.emplace(stream.role, std::move(*bytes));
+                }
+                // A parameter-only Utility otherwise looks like v1 to the
+                // Channel migrator. Preserve an existing state byte for byte.
+                if (ref->format == "internal" && ref->uid == "org.adidaw.builtin.utility" &&
+                    !ref->version.empty() && ref->version != "1" && !result.state.contains("state")) {
+                    const auto data = Json::to_cbor(Json{{"uid", ref->uid}, {"version", 1},
+                                                         {"parameterVersion", 2}, {"params", Json::object()}});
+                    const auto bytes = std::as_bytes(std::span(data));
+                    result.state["state"].assign(bytes.begin(), bytes.end());
+                }
+            }
+            for (const auto &panel : model.devicePanels)
+                if (panel.deviceId == device.id) result.panel = panel.params;
+        } else {
+            const auto entries = browserCatalog();
+            const auto info = std::ranges::find(entries, device.rackKind.value_or(""), &BuiltinInfo::rackKind);
+            if (info == entries.end() || info->rackKind.empty())
+                throw std::runtime_error("This rack has no recognised type.");
+            result.device = {"internal", std::string(info->uid), {}};
+            result.deviceName = info->name;
+            for (const auto &row : model.deviceChains) {
+                if (row.parentDeviceId != device.id || (depth == 0 && chain && row.id != *chain)) continue;
+                auto &saved = result.chains.emplace_back();
+                saved.name = row.name;
+                saved.color = row.color;
+                saved.muted = row.muted;
+                saved.soloed = row.soloed;
+                SQLite::Statement zones(store.db(), "SELECT key_zone,vel_zone,chain_zone FROM device_chains WHERE id=?");
+                zones.bind(1, row.id);
+                if (!zones.executeStep()) throw std::runtime_error("The rack chain changed.");
+                const auto read = [&](int index) -> std::optional<Zone> {
+                    const auto value = zones.getColumn(index);
+                    if (value.isNull()) return {};
+                    Zone zone{};
+                    if (value.getBytes() != static_cast<int>(zone.size()))
+                        throw std::runtime_error("Invalid stored chain zone.");
+                    std::copy_n(static_cast<const std::uint8_t *>(value.getBlob()), zone.size(), zone.begin());
+                    return zone;
+                };
+                saved.keyZone = read(0);
+                saved.velZone = read(1);
+                saved.chainZone = read(2);
+                for (const auto &child : model.devices) {
+                    if (child.chainId != row.id) continue;
+                    auto &item = saved.devices.emplace_back();
+                    item.name = child.name;
+                    item.enabled = child.enabled;
+                    item.presetName = child.presetName;
+                    item.preset = self(self, child, depth + 1);
+                    for (const auto &route : model.deviceRoutes)
+                        if (route.deviceId == child.id) item.route = route.route;
+                }
+            }
+        }
+        result.name = device.name.empty() ? result.deviceName : device.name;
+        return result;
+    };
+    const auto owner = std::ranges::find(model.devices, rack, &rows::Device::id);
+    if (owner == model.devices.end() || !owner->isRack) throw std::runtime_error("Select a rack.");
+    auto preset = capture(capture, *owner, 0);
+    if (chain && preset.chains.size() != 1) throw std::runtime_error("That chain no longer belongs to this rack.");
+    return preset;
+}
+
 std::string deviceKey(const Identity &identity) {
     if ((identity.format != "internal" && identity.format != "clap" && identity.format != "vst3") ||
         !validText(identity.uid))
@@ -297,7 +460,7 @@ std::vector<Entry> list(const fs::path &library) {
     });
     return entries;
 }
-Preset read(const fs::path &file) {
+static Json readDocument(const fs::path &file) {
     requireOwner();
     if (!hasExtension(file) || !fs::is_regular_file(fs::symlink_status(file)))
         throw std::runtime_error("Choose an ADI device preset file");
@@ -309,7 +472,14 @@ Preset read(const fs::path &file) {
         throw std::runtime_error("The device preset file is too large to open");
     stream.seekg(0);
     try {
-        return decodePreset(Json::parse(stream), file);
+        return Json::parse(stream);
+    } catch (const Json::exception &error) {
+        throw std::runtime_error(std::string("Invalid ADI device preset: ") + error.what());
+    }
+}
+Preset read(const fs::path &file) {
+    try {
+        return decodePreset(readDocument(file), file);
     } catch (const Json::exception &error) {
         throw std::runtime_error(std::string("Invalid ADI device preset: ") + error.what());
     }
@@ -368,6 +538,16 @@ std::optional<Preset> readDefault(const fs::path &library, const Identity &ident
         throw std::runtime_error("The default preset does not match this device");
     return loaded;
 }
+static void publishDefault(const fs::path &file, const Json &document) {
+    const auto directory = file.parent_path();
+    const PresetStage stage(directory);
+    writeDocument(stage.file(), document);
+    auto result = media::publishFile(stage.file(), file, {}, media::PublishPolicy::AtomicOnly);
+    if (result.status == media::PublishStatus::exists)
+        result = media::replaceFile(stage.file(), file);
+    if (result.status != media::PublishStatus::published)
+        throw std::runtime_error("Could not save the default device preset: " + result.error);
+}
 fs::path writeDefault(const fs::path &library, const Preset &preset) {
     requireOwner();
     if (library.empty())
@@ -380,13 +560,86 @@ fs::path writeDefault(const fs::path &library, const Preset &preset) {
     fs::create_directories(library);
     ensureDirectory(directory.parent_path());
     ensureDirectory(directory);
-    const PresetStage stage(directory);
-    writeDocument(stage.file(), document);
-    auto result = media::publishFile(stage.file(), file, {}, media::PublishPolicy::AtomicOnly);
-    if (result.status == media::PublishStatus::exists)
-        result = media::replaceFile(stage.file(), file);
-    if (result.status != media::PublishStatus::published)
-        throw std::runtime_error("Could not save the default device preset: " + result.error);
+    publishDefault(file, document);
     return file;
+}
+
+namespace {
+fs::path defaultFolder(const fs::path &library, const char *group, const char *name, bool create) {
+    requireOwner();
+    if (library.empty()) {
+        if (create) throw std::runtime_error("Choose a User Library folder first.");
+        return {};
+    }
+    if (create) fs::create_directories(library);
+    auto directory = library;
+    for (const auto *component : {"Defaults", group, name}) {
+        directory /= component;
+        if (create) ensureDirectory(directory);
+        else {
+            const auto status = fs::symlink_status(directory);
+            if (!fs::exists(status)) return {};
+            if (!fs::is_directory(status)) throw std::runtime_error("Invalid defaults folder");
+        }
+    }
+    return directory;
+}
+fs::path trackFile(const fs::path &library, bool midi, bool create) {
+    const auto folder = defaultFolder(library, "Creating Tracks", midi ? "MIDI Track" : "Audio Track", create);
+    if (folder.empty()) return {};
+    return folder / (midi ? "Default MIDI Track.adipreset" : "Default Audio Track.adipreset");
+}
+fs::path sampleFile(const fs::path &library, bool drumRack, bool create) {
+    const auto folder = defaultFolder(library, "Dropping Samples", drumRack ? "On Drum Rack" : "On Device View", create);
+    if (folder.empty()) return {};
+    fs::path file;
+    for (const auto &item : fs::directory_iterator(folder)) {
+        if (!hasExtension(item.path())) continue;
+        if (!file.empty() || !fs::is_regular_file(item.symlink_status()))
+            throw std::runtime_error("Keep one instrument preset in the sample drop folder.");
+        file = item.path();
+    }
+    return create && file.empty() ? folder / "Default.adipreset" : file;
+}
+void checkSampler(const Identity &device) {
+    if (device.format != "internal" || device.shellId ||
+        (device.uid != "org.adidaw.builtin.oneshot" && device.uid != "org.adidaw.builtin.sampler"))
+        throw std::runtime_error("Choose an empty OneShot or Sampler.");
+}
+} // namespace
+
+std::optional<TrackDefault> readTrackDefault(const fs::path &library, bool midi) {
+    const auto file = trackFile(library, midi, false);
+    if (file.empty() || !fs::exists(fs::symlink_status(file))) return std::nullopt;
+    const auto doc = readDocument(file);
+    if (doc.at("format") != "adi.track-default" || doc.at("version") != 1 ||
+        doc.at("midi") != midi || !doc.at("devices").is_array())
+        throw std::runtime_error("Invalid track default");
+    TrackDefault chain;
+    for (const auto &item : doc.at("devices"))
+        chain.push_back({decodePreset(item.at("preset"), file), item.at("enabled").get<bool>()});
+    return chain;
+}
+void writeTrackDefault(const fs::path &library, bool midi, const TrackDefault &chain) {
+    const auto file = trackFile(library, midi, true);
+    Json devices = Json::array();
+    for (const auto &item : chain) {
+        checkName(item.preset);
+        devices.push_back({{"enabled", item.enabled}, {"preset", encodePreset(item.preset, deviceKey(item.preset.device))}});
+    }
+    publishDefault(file, {{"format", "adi.track-default"}, {"version", 1}, {"midi", midi}, {"devices", std::move(devices)}});
+}
+std::optional<Preset> readSampleDrop(const fs::path &library, bool drumRack) {
+    const auto file = sampleFile(library, drumRack, false);
+    if (file.empty()) return std::nullopt;
+    auto preset = read(file);
+    checkSampler(preset.device);
+    return preset;
+}
+void writeSampleDrop(const fs::path &library, bool drumRack, const Preset &preset) {
+    checkSampler(preset.device);
+    checkName(preset);
+    const auto file = sampleFile(library, drumRack, true);
+    publishDefault(file, encodePreset(preset, deviceKey(preset.device)));
 }
 } // namespace adi::preset
