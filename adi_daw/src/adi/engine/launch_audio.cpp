@@ -36,8 +36,9 @@ LaunchAudioClip::LaunchAudioClip(std::int64_t clip, std::int64_t firstTick, std:
 struct LaunchAudioClip::Warp {
     explicit Warp(LaunchWarpMedia&& media)
         : volumeSourceStart(static_cast<double>(media.plan.sourceStart)), clock(std::move(media.clock)),
+          modulation(std::move(media.modulation)),
           player(*clock, std::move(media.plan), std::move(media.markers), media.sourceRate,
-                 media.sourceChannels, 0, static_cast<double>(media.endTick), 0, 0),
+                 media.sourceChannels, 0, static_cast<double>(media.endTick), 0, 0, false, modulation.get()),
           channels(media.sourceChannels), channelMode(media.channelMode), gain(media.gain),
           volumeEnvelope(std::move(media.volumeEnvelope)) {
         if (volumeEnvelope.size() == 1) {
@@ -48,6 +49,7 @@ struct LaunchAudioClip::Warp {
 
     double volumeSourceStart;
     std::shared_ptr<const WarpArrangementClock> clock;
+    std::shared_ptr<const ClipModulation> modulation;
     WarpClipPlayer player;
     std::uint16_t channels;
     int channelMode;
@@ -228,6 +230,7 @@ bool LaunchAudioClip::renderWarp(const AudioIo& io, std::int32_t offset, std::in
         auto clipGain = sourceGain;
         if (placement) {
             const auto selected = tail ? std::min(at, placement.endFrame-1) : at;
+            clipGain *= static_cast<float>(player.launchGain(placement,selected));
             if (pages) pages->renderFrame(placement,selected,window);
             else if (!player.renderFrame(placement,selected,reader,window))
                 std::fill_n(window.data(),window.size(),0.0f);

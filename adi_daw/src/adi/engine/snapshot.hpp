@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <memory>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -164,6 +165,17 @@ struct TakeLaneNode {
     friend bool operator==(const TakeLaneNode&, const TakeLaneNode&) = default;
 };
 
+// Flat, in rack and sibling order. A chain is never a new arrangement row.
+struct RackChainNode {
+    std::int64_t rack = 0, id = 0, parentChain = 0;
+    std::string name;
+    bool muted = false, soloed = false, mixAvailable = false, inMixer = false;
+    double volumeDb = 0, pan = 0;
+    std::optional<rack::DrumMapping> drum{};
+    bool hasDevices = false;
+    friend bool operator==(const RackChainNode&, const RackChainNode&) = default;
+};
+
 struct TrackNode {
     std::int64_t id = 0;
     std::int64_t parent = 0;      // 0 at the top of the tree
@@ -198,6 +210,7 @@ struct TrackNode {
     std::optional<rows::MidiOutput> midiOutput;
     std::optional<std::string> inputRef;
     std::vector<std::shared_ptr<const ClipNode>> takeClips; // same ordering; each node names its lane
+    std::vector<RackChainNode> rackChains{};
     std::vector<TakeLaneNode> takeLanes; // visible order, including empty lanes
 };
 
@@ -255,6 +268,10 @@ struct Snapshot : Sequenced {
     std::vector<std::shared_ptr<const TrackNode>> tracks;
     // Sorted by persistent id, not a display order. Filter by trackId or the
     // raw target address; unresolved anchors retain all their text/metadata.
+    // SC-367. Absent until the Info Text schema step. Remarks remain independent.
+    using InfoOwner = std::pair<std::string, std::int64_t>;
+    using InfoText = std::map<InfoOwner, std::string>;
+    std::shared_ptr<const InfoText> objectInfo;
     std::vector<std::shared_ptr<const RemarkNode>> remarks;
     // All routing kinds, including disabled rows. Zero if no positive id.
     // Observation only: caller must guard INT64_MAX and reserve pending ids.

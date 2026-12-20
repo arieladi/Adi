@@ -845,6 +845,7 @@ void TransportBar::resized() {
         Slot{scaleMode, scaleAvailable_ ? 19 : 0, 2, Overflow::Secondary},
         Slot{scaleRoot, scaleAvailable_ ? 52 : 0, 2, Overflow::Secondary},
         Slot{scaleName, scaleAvailable_ ? 91 : 0, 2, Overflow::Secondary},
+        Slot{grooveAmount, hasGroove ? 61 : 0, 2, Overflow::Fields},
     };
     std::array middle{
         Slot{follow, 21, 2, Overflow::Secondary}, Slot{position, 82, 18, Overflow::Fields},
@@ -995,11 +996,18 @@ void TransportBar::refreshScale() {
         scale = findScale(choice.id);
         enabled = clip->scale.local;
     }
-    shownRoot_ = std::clamp(tonic, 0, 11);
-    shownScale_ = scale ? static_cast<int>(scale - kScales.data()) : 0;
+    const int nextRoot = std::clamp(tonic, 0, 11);
+    const int nextScale = scale ? static_cast<int>(scale - kScales.data()) : 0;
     scaleMode.setToggleState(enabled, juce::dontSendNotification);
-    scaleRoot.setText(kScaleRoots[static_cast<std::size_t>(shownRoot_)]);
-    scaleName.setText(kScales[static_cast<std::size_t>(shownScale_)].name);
+    // Avoid constructing two temporary JUCE strings on every frame.
+    if (nextRoot != shownRoot_) {
+        shownRoot_ = nextRoot;
+        scaleRoot.setText(kScaleRoots[static_cast<std::size_t>(shownRoot_)]);
+    }
+    if (nextScale != shownScale_) {
+        shownScale_ = nextScale;
+        scaleName.setText(kScales[static_cast<std::size_t>(shownScale_)].name);
+    }
     for (auto *item : {&scaleRoot, &scaleName}) {
         item->setEnabled(enabled);
         item->setAlpha(enabled ? 1.f : .45f);

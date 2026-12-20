@@ -10,6 +10,10 @@
 
 #include "temp_directory.hpp"
 
+#include "adi/clip_commands.hpp"
+#include "adi/clip_image.hpp"
+#include "adi/device_copy.hpp"
+#include "adi/track_image.hpp"
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
@@ -20,6 +24,7 @@
 #include <cstdio>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 
@@ -245,7 +250,117 @@ void testDeterministic() {
     check(da.text == db.text, "and the two digests are equal");
 }
 
+void testInfoText() {
+    Fixture f("info-text");
+    auto& db = f.db();
+    const auto write = [&](const char* kind, int id, const char* text) {
+        return run(*f.store, "info.setText", {{"kind", kind}, {"id", id}, {"text", text}}).ok;
+    };
+    check(!write("track", 1, "Too soon"), "SC-367: Info Text waits for its schema step");
+    std::ifstream sql(fs::path(__FILE__).parent_path().parent_path() / "docs/format/pending/info-text-1.41.sql");
+    if (sql)
+        db.exec(std::string(std::istreambuf_iterator<char>(sql), {}));
+    db.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(1,1,'audio',0,5765760);"
+            "INSERT INTO device_chains(id,track_id) VALUES(1,1);"
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack) VALUES(1,1,0,'Rack',1);"
+            "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(2,1,0);");
+    check(run(*f.store, "remark.add", trackRemark(1, "Review")).ok, "SC-367: an independent remark");
+    const auto remark = row(*f.store, 1);
+    check(write("track", 1, "Bass"), "SC-367: track Info Text");
+    check(write("clip", 1, "Bridge"), "SC-367: clip Info Text");
+    check(write("device", 1, "Level"), "SC-367: device Info Text");
+    check(write("chain", 2, "Parallel"), "SC-367: rack chain Info Text");
+    if (!db.tableExists("object_info"))
+        return;
+    const auto text = [&] {
+        return db.execAndGet("SELECT group_concat(text,'/') FROM (SELECT text FROM object_info ORDER BY kind)").getString();
+    };
+    check(text() == "Parallel/Bridge/Level/Bass" && row(*f.store, 1) == remark,
+          "SC-367: overlapping ids are distinct and leave remarks untouched");
+    check(!write("chain", 1, "Top level") && !write("clip", 99, "Missing") && !write("other", 1, "Unknown"),
+          "SC-367: reject non-rack chains, absent objects and unknown kinds");
+    History history(*f.store);
+    check(write("track", 1, "New") && write("chain", 2, "") && text() == "Bridge/Level/New",
+          "SC-367: replace a note and clear another");
+    check(history.undo().ok && history.undo().ok && text() == "Parallel/Bridge/Level/Bass" &&
+              history.redo().ok && text() == "Parallel/Bridge/Level/New" && row(*f.store, 1) == remark,
+          "SC-367: undo and redo preserve each note separately from remarks");
+    const auto source = detail::captureTrackForCopy(db, 1);
+    const auto copy = detail::copyTrackContents(db, source, 0, 2);
+    const auto track = copy.at("root").get<std::int64_t>();
+    check(run(*f.store, "track.create", {{"id", track}, {"kind", "audio"}, {"contents", copy}}).ok &&
+              db.execAndGet("SELECT count(*) FROM object_info").getInt() == 8 && history.undo().ok,
+          "SC-367: a track duplicate carries all four notes and reassigns each owner");
+    check(run(*f.store, "chain.delete", {{"id", 2}}).ok && history.undo().ok &&
+              text() == "Parallel/Bridge/Level/New", "SC-367: deleting and restoring a rack chain restores its note");
+    const auto duplicate = clip_edit::prepareDuplicate(*f.store, 1, 7, 1, {0, 5765760}, 48000);
+    check(duplicate.ok && clip_edit::commitPrepared(*f.store, duplicate).ok &&
+              db.execAndGet("SELECT count(*) FROM object_info WHERE clip_id=7 AND text='Bridge'").getInt() == 1,
+          "SC-367: Duplicate reassigns a clip's note to its new id. " + duplicate.error);
+    check(run(*f.store, "clip.delete", {{"id", 1}}).ok && history.undo().ok &&
+              db.execAndGet("SELECT count(*) FROM object_info WHERE clip_id=1 AND text='Bridge'").getInt() == 1,
+          "SC-367: a deleted clip's Info Text comes back with it");
+    db.exec("INSERT INTO devices(id,chain_id,ord,name) VALUES(5,1,1,'Effect')");
+    check(write("device", 5, "Dry"), "SC-367: annotate a device");
+    const auto device = readDeviceCopy(*f.store, 5);
+    const auto paste = prepareDevicePaste(*f.store, device, 6, 1);
+    check(device.ok && paste.ok && commitDevicePaste(*f.store, paste).ok &&
+              db.execAndGet("SELECT count(*) FROM object_info WHERE device_id=6 AND text='Dry'").getInt() == 1,
+          "SC-367: the device clipboard carries a note. " + device.error + paste.error);
+    check(run(*f.store, "device.remove", {{"id", 5}}).ok &&
+              db.execAndGet("SELECT count(*) FROM object_info WHERE device_id=5").getInt() == 0 &&
+              history.undo().ok && db.execAndGet("SELECT count(*) FROM object_info WHERE text='Dry'").getInt() == 2,
+          "SC-367: deleting the source preserves the pasted note and Undo restores both");
+    f.store.reset();
+    StoreError status{};
+    f.store = Store::open(f.temp.path() / "p.adi", status);
+    check(f.store && f.db().execAndGet("SELECT count(*) FROM object_info WHERE chain_id=2 AND text='Parallel'").getInt() == 1 &&
+              row(*f.store, 1) == remark, "SC-367: reopening retains the chain note and the original track remark");
+}
+
+void testInfoClipOperations() {
+    Fixture source("info-clip"), plain("info-paste");
+    auto& db = source.db();
+    std::ifstream sql(fs::path(__FILE__).parent_path().parent_path() / "docs/format/pending/info-text-1.41.sql");
+    db.exec(std::string(std::istreambuf_iterator<char>(sql), {}));
+    const Payload track = {{"id", 2}, {"kind", "midi"}, {"name", "Keys"}};
+    if (!run(*source.store, "track.create", track).ok || !run(*plain.store, "track.create", track).ok ||
+        !run(*source.store, "clip.create", {{"id", 1}, {"track", 2}, {"kind", "midi"},
+                                           {"pos", 0}, {"length", 5765760}}).ok ||
+        !run(*source.store, "info.setText", {{"kind", "clip"}, {"id", 1}, {"text", "Intro"}}).ok) {
+        check(false, "SC-367: create an annotated MIDI clip");
+        return;
+    }
+    const auto notes = [&] {
+        return db.execAndGet("SELECT count(*) FROM object_info WHERE clip_id IN (1,2) AND text='Intro'").getInt();
+    };
+    History history(*source.store);
+    const auto split = clip_edit::prepareSplit(*source.store, 1, 2, {0, 2882880}, 48000);
+    check(split.ok && clip_edit::commitPrepared(*source.store, split).ok && notes() == 2 &&
+              history.undo().ok && notes() == 1 && history.redo().ok && notes() == 2 && history.undo().ok,
+          "SC-367: Split, Undo and Redo keep the text with each piece");
+    const auto copy = clip_edit::copyClip(*source.store, 1, 48000);
+    check(copy.ok, "SC-367: copy an annotated MIDI clip");
+    if (!copy.ok)
+        return;
+    clip_edit::CopyIds ids(db);
+    auto clone = clip_edit::cloneImage(copy.image, 3, ids);
+    clone["row"]["pos_ticks"] = 5765760;
+    edit::RowEdits rows(db);
+    clip_edit::createImage(rows, clone);
+    check(run(*source.store, "clip.duplicate", {{"id", 3}, {"changes", rows.changes()}}).ok &&
+              db.execAndGet("SELECT count(*) FROM object_info WHERE clip_id=3 AND text='Intro'").getInt() == 1,
+          "SC-367: clip.duplicate accepts the cloned Info Text row");
+    const auto paste = clip_edit::preparePaste(*plain.store, copy, 4, 2, {0, 0}, 48000);
+    check(paste.ok && clip_edit::commitPrepared(*plain.store, paste).ok && !plain.db().tableExists("object_info") &&
+              plain.db().execAndGet("SELECT count(*) FROM clips WHERE id=4 AND track_id=2 AND length_ticks=5765760").getInt() == 1 &&
+              notes() == 1,
+          "SC-367: paste into an older Set omits only the unsupported note. " + paste.error);
+}
+
 int runAll() {
+    testInfoClipOperations();
+    testInfoText();
     std::printf("adi_remarks_tests -- ADR-0131, SPEC 6.8, OPS.md 9.12\n\n");
     testRegistered();
     testAdd();

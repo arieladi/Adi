@@ -12,6 +12,8 @@
 #include "adi/engine/snapshot.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/render/queue.hpp"
+#include "adi/render/flac_writer.hpp"
+#include "adi/render/mp3_writer.hpp"
 #include "adi/ui/meters.hpp"
 #include <algorithm>
 #include <array>
@@ -160,11 +162,28 @@ struct ExportRanges {
 inline constexpr std::array<int, 8> kExportSampleRates{22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000};
 inline constexpr std::array<const char *, 4> kExportFileTypes{"WAV", "AIFF", "FLAC", "AAC"};
 inline render::PcmContainer exportContainer(const ExportChoices &c) {
+    if (c.encodeMp3 || c.fileType == "MP3") return render::PcmContainer::Mp3;
+    if (c.fileType == "FLAC") return render::PcmContainer::Flac;
     return c.fileType == "AIFF" ? render::PcmContainer::Aiff : render::PcmContainer::Wav;
 }
 inline constexpr std::array<int, 3> kExportBitDepths{16, 24, 32};
 inline constexpr std::array<const char *, 6> kExportDithers{"No Dither", "Rectangular", "Triangular",
                                                             "Shaped 1", "Shaped 2", "Shaped 3"};
+inline bool mp3Rate(int hz) { return hz == 44100 || hz == 48000; }
+inline std::string encoderRefusal(const std::string &type, int hz, int bits, bool normalize) {
+    if (type == "MP3") {
+        if (!render::mp3ExportAvailable()) return "This build has no MP3 encoder.";
+        if (!mp3Rate(hz)) return "MP3 needs 44100 or 48000 Hz.";
+        if (normalize) return "Turn normalization off for MP3.";
+    } else if (type == "FLAC") {
+        if (!render::flacExportAvailable()) return "This build has no FLAC encoder.";
+        if (hz < 44100) return "FLAC needs a render rate of at least 44100 Hz.";
+        if (bits != 16 && bits != 24) return "FLAC needs 16 or 24 bit audio.";
+    } else if (type != "WAV" && type != "AIFF") {
+        return type + " export is unavailable. Choose WAV or AIFF.";
+    }
+    return {};
+}
 // Why a choice cannot be made yet, for the page to show beside it; empty when the renderer takes it.
 inline std::string unsupported(const ExportChoices &c, const char *choice) {
     const std::string what(choice);
@@ -184,13 +203,13 @@ inline std::string unsupported(const ExportChoices &c, const char *choice) {
         return "A mono file beside the stereo one cannot be written yet. Turn off Create a mono file too.";
     if (what == "createAnalysisFile" && c.createAnalysisFile)
         return "Analysis files are unavailable. Turn off Create Analysis File to export audio.";
-    if (what == "fileType" && c.fileType != "WAV" && c.fileType != "AIFF")
-        return c.fileType + " export is unavailable. Choose WAV or AIFF.";
+    if (what == "fileType" && c.encodePcm)
+        return encoderRefusal(c.fileType, c.sampleRate, c.bitDepth, c.normalize);
     // A float file is never dithered: the dither the greyed-out control holds then counts for nothing.
-    if (what == "dither" && c.bitDepth != 32 && c.dither.starts_with("Shaped "))
+    if (what == "dither" && c.encodePcm && c.bitDepth != 32 && c.dither.starts_with("Shaped "))
         return "Shaped dither is unavailable. Choose triangular, rectangular or no dither.";
     if (what == "encodeMp3" && c.encodeMp3)
-        return "MP3 export is unavailable. Choose WAV or AIFF.";
+        return c.encodePcm ? "Choose either MP3 or PCM." : encoderRefusal("MP3", c.sampleRate, c.bitDepth, c.normalize);
     if (what == "video" && c.video)
         return "Video export is unavailable. Turn off Export Video to export audio.";
     // MP3 alone is one choice of the File type; its own line says why.
@@ -287,7 +306,7 @@ inline render::Job exportJob(const ExportChoices &c, const std::filesystem::path
     job.encoding.format = c.bitDepth == 16 ? audio::WavFormat::Pcm16
                           : c.bitDepth == 32 ? audio::WavFormat::Float32
                                              : audio::WavFormat::Pcm24;
-    job.encoding.dither = c.bitDepth == 32 || c.dither == "No Dither" ? audio::WavDither::None
+    job.encoding.dither = job.container == render::PcmContainer::Mp3 || c.bitDepth == 32 || c.dither == "No Dither" ? audio::WavDither::None
                           : c.dither == "Rectangular" ? audio::WavDither::Rectangular
                                                       : audio::WavDither::Triangular;
     if (c.normalize)
@@ -337,11 +356,11 @@ inline std::vector<ExportPart> partsBetweenLocators(const std::vector<std::pair<
     return parts;
 }
 // Why a format card cannot be written now; empty when the renderer takes it.
-inline std::string exportFormatRefusal(const ExportFormat &f) {
+inline std::string exportFormatRefusal(const ExportFormat &f, int projectRate = 48000) {
     const auto name = "\"" + (f.name.empty() ? f.container : f.name) + "\": ";
-    if (f.container != "WAV" && f.container != "AIFF")
-        return name + f.container + " export is unavailable. Choose WAV or AIFF.";
-    if (f.bitDepth != 32 && f.dither.starts_with("Shaped "))
+    const auto why = encoderRefusal(f.container, f.sampleRate ? f.sampleRate : projectRate, f.bitDepth, f.normalize);
+    if (!why.empty()) return name + why;
+    if (f.container != "MP3" && f.bitDepth != 32 && f.dither.starts_with("Shaped "))
         return name + "shaped dither is unavailable. Choose triangular, rectangular or no dither.";
     if (f.normalize && f.normalization.mode == render::NormalizeMode::Loudness &&
         !(f.normalization.truePeakCeilingDb >= -12 && f.normalization.truePeakCeilingDb <= 0))
@@ -411,7 +430,7 @@ inline std::vector<std::string> exportBatchRefusals(const ExportChoices &c,
         out.push_back("Tick at least one part of the song.");
     // Formats.
     for (const auto *f : exportFormatsOn(b))
-        if (auto why = exportFormatRefusal(*f); !why.empty())
+        if (auto why = exportFormatRefusal(*f, b.projectRate); !why.empty())
             out.push_back(std::move(why));
     if (b.monoBeside)
         out.push_back("A mono file beside each cannot be written yet. Turn it off.");
@@ -584,6 +603,8 @@ inline std::vector<render::Job> exportBatchJobs(const ExportChoices &c, const st
                 one.startTicks = part->start;
                 one.lengthTicks = part->length;
                 one.fileType = format->container;
+                one.encodeMp3 = format->container == "MP3";
+                one.encodePcm = !one.encodeMp3;
                 one.sampleRate = format->sampleRate > 0 ? format->sampleRate : b.projectRate;
                 one.bitDepth = format->bitDepth;
                 one.dither = format->dither;

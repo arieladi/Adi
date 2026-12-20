@@ -149,6 +149,43 @@ void testSongScale() {
           "SC-362: the Set and selected clip reopen in D sharp Dorian");
 }
 
+void testControlBarPaste() {
+    Fixture staged("control-staged"), plain("control-plain");
+    for (const auto* step : {"time-ruler-1.38.sql", "scale-mode-1.39.sql"}) {
+        std::ifstream sql(fs::path(__FILE__).parent_path().parent_path() / "docs/format/pending" / step);
+        if (sql)
+            staged.store->db().exec(std::string(std::istreambuf_iterator<char>(sql), {}));
+    }
+    std::string error;
+    OpJournal settings(*staged.store);
+    check(run(settings, "project.setTimeRulerFormat", {{"format", 4}}, error) &&
+              run(settings, "project.setScaleMode", {{"enabled", true}, {"root", 3}, {"scale", "dorian"}}, error),
+          "SC-361/362: choose a non-default ruler and scale in the staged Set");
+    for (auto* song : {staged.store.get(), plain.store.get()}) {
+        OpJournal journal(*song);
+        check(run(journal, "track.create", {{"id", 1}, {"kind", "midi"}, {"name", "Keys"}}, error) &&
+                  run(journal, "clip.create", {{"id", 1}, {"track", 1}, {"kind", "midi"},
+                                               {"pos", 0}, {"length", 5765760}}, error),
+              "SC-362: create a MIDI clip in each Set");
+    }
+    const auto paste = [](Store& from, Store& to) {
+        const auto copy = clip_edit::copyClip(from, 1, 48000);
+        const auto edit = clip_edit::preparePaste(to, copy, 2, 1, {0, 5765760}, 48000);
+        return edit.ok && clip_edit::commitPrepared(to, edit).ok &&
+               countRows(to, "SELECT count(*) FROM clips WHERE id=2 AND kind='midi'") == 1;
+    };
+    check(paste(*staged.store, *plain.store) &&
+              scalarText(*plain.store, "SELECT scale_id FROM clip_properties WHERE clip_id=?", 2) == "dorian" &&
+              scalarInt(*plain.store, "SELECT scale_root FROM clip_properties WHERE clip_id=?", 2) == 3 &&
+              !plain.store->db().tableExists("project_scale_mode") && !plain.store->db().tableExists("project_time_ruler"),
+          "SC-362: paste the clip scale into a plain Set without adding project settings");
+    check(paste(*plain.store, *staged.store) &&
+              countRows(*staged.store, "SELECT count(*) FROM clip_properties WHERE clip_id=2 AND scale_id IS NOT NULL") == 0 &&
+              countRows(*staged.store, "SELECT count(*) FROM project_scale_mode WHERE root=3 AND scale_id='dorian'") == 1 &&
+              countRows(*staged.store, "SELECT count(*) FROM project_time_ruler WHERE format=4") == 1,
+          "SC-361/362: a plain clip stays unscaled and leaves the destination scale and ruler alone");
+}
+
 void testTimeRulerFormat() {
     Fixture f("ruler");
     std::string error;
@@ -511,6 +548,7 @@ int main() {
     try {
         testTimeRulerFormat();
         testSongScale();
+        testControlBarPaste();
         testRegistryGrew();
         testScalarSetters();
         testClips();

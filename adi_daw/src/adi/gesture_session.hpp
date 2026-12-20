@@ -65,7 +65,7 @@ struct Spec {
 class Origin { public: virtual ~Origin() = default; };
 class Input { public: virtual ~Input() = default; };
 enum class ClaimKind { Structural, ScalarEndpoint, DeviceInstance };
-enum class TargetDomain { Material, Track, Routing, Group, Device };
+enum class TargetDomain { Material, Track, Routing, Group, Device, Chain };
 struct TargetClaim {
     ClaimKind kind;
     TargetDomain domain;

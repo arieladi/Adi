@@ -50,6 +50,8 @@ struct ClipLayer {
 class NoteEditor final : public juce::Component {
   public:
     explicit NoteEditor(ClipViewPanel &);
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
+    void focusGained(FocusChangeType) override;
     void paint(juce::Graphics &) override;
     void resized() override;
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
@@ -411,6 +413,7 @@ class NoteEditor final : public juce::Component {
     // Alt and an arrow (manual 10.5.2, 41.12): with no note selected, left and right take the marker
     // to the next note edge and up and down select the note nearest it; with one, up and down go to
     // the previous and next note in time, left and right to those on the same key. Shift extends.
+    juce::String reading() const;
     bool walk(bool sideways, bool forward, bool extend);
     Drag drag_ = Drag::None;
     bool pastSlop_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
@@ -422,6 +425,7 @@ class NoteEditor final : public juce::Component {
     bool copying_ = false, folded_ = false, drawMode_ = false, scaleFolded_ = false;
     // The key tracks shown, after either fold or none.
     void refold();
+    std::map<int, std::string> drumNames_;
     int drawKey_ = 0;
     // A freehand stroke: the key it crossed at each grid step it passed, by the step's song tick.
     bool lockedStroke_ = true;
@@ -829,6 +833,7 @@ class ClipViewPanel final : public juce::Component,
     const engine::ClipNode *node() const noexcept { return node_; }
     juce::Colour colour() const noexcept { return colour_; }
     const textproj::Meter &meter() const noexcept { return meter_; }
+    std::int64_t beatOrigin() const noexcept { return details_ ? details_->beatOriginTicks.value_or(0) : 0; }
     juce::Rectangle<int> activatorArea() const noexcept;
     juce::Rectangle<int> titleArea() const noexcept;
     juce::Rectangle<int> mainArea() const noexcept;
@@ -872,9 +877,13 @@ class ClipViewPanel final : public juce::Component,
     NoteEditor notes;
     SampleEditor sample;
     ClipControllerEditor envelopes;
+    AudioEnvelopeEditor audioEnvelopes;
+    bool audioLanes() const noexcept { return audio() && details_->modulation && others_.empty(); }
     void showEnvelopes(bool);
-    bool envelopesShown() const noexcept { return midi() && envelopesShown_; }
+    bool envelopesShown() const noexcept { return (midi() || audioLanes()) && envelopesShown_; }
     juce::Button &envelopesTab() noexcept { return envelopesTab_; }
+    juce::ComboBox &grooveChooser() noexcept { return grooveChooser_; }
+    bool pickGroove(std::int64_t target, std::int64_t key);
     void visibilityChanged() override;
 
   private:
@@ -927,6 +936,10 @@ class ClipViewPanel final : public juce::Component,
     // What follows a number field's change: a Ramp value ramps; the Randomize amount typed randomizes.
     void numberChanged(Field, bool typed);
     juce::TextButton envelopesTab_{"Envelopes"};
+    juce::ComboBox grooveChooser_;
+    juce::TextButton grooveSwap_{"Swap"}, grooveCommit_{"Commit"};
+    std::vector<std::int64_t> grooveIds_;
+    void refreshGrooveChooser();
     bool envelopesShown_ = false;
     bool panelsFolded_ = false;
     Panels arrangement_ = Panels::Vertical;

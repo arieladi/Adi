@@ -36,6 +36,52 @@ void copyJson(const fs::path &output, const Json &document) {
     file << document;
     file.close();
 }
+// SC-308. A chain is listed under its parent rack. Each device carries its
+// own portable preset, even when it has no running instance in the song.
+void rackChainPreset() {
+    const adi::test::TempDirectory temp("device_presets", "rack-chain");
+    const auto library = temp.path() / "User Library";
+    const auto json = [](const fs::path &path) {
+        std::ifstream file(path, std::ios::binary);
+        return Json::parse(file);
+    };
+    preset::Preset leaf;
+    leaf.device = {"internal", "org.adidaw.builtin.utility", {}};
+    leaf.name = leaf.deviceName = "Utility";
+    leaf.parameters = {{"11", .75}};
+    leaf.state = {{"state", {std::byte{0}, std::byte{0x42}}}};
+    leaf.panel = {"11"};
+    const auto device = json(preset::write(library, leaf));
+    preset::Preset rack;
+    rack.device = {"internal", "org.adidaw.rack.audio-effect", {}};
+    rack.name = "Parallel";
+    rack.deviceName = "Audio Effect Rack";
+    const auto file = preset::write(library, rack);
+    auto doc = json(file);
+    const Json child{{"name", "Gain"}, {"enabled", false}, {"preset", device}};
+    const Json chain{{"name","Parallel"}, {"color",0}, {"muted",true}, {"soloed",false},
+                     {"keyZone",{0,65,0,3}}, {"devices",Json::array({child})}};
+    doc["chains"] = Json::array({chain});
+    copyJson(file, doc);
+    const auto restored = json(preset::write(library, preset::read(file)));
+    check(restored.contains("chains") && restored.at("chains") == doc.at("chains"),
+          "SC-308: a Browser chain preset round-trips the chain and the complete device setting");
+    auto broken = doc;
+    broken["chains"][0]["devices"][0]["preset"]["state"][0]["blake3"] = "bad";
+    copyJson(file, broken);
+    check(refuses([&] { (void)preset::read(file); }), "SC-308: a damaged child state is refused");
+    broken = doc;
+    broken["chains"][0]["keyZone"] = {0, 60};
+    copyJson(file, broken);
+    check(refuses([&] { (void)preset::read(file); }), "SC-308: an incomplete chain zone is refused");
+    broken["chains"][0]["keyZone"] = {36, 72, 48, 30};
+    copyJson(file, broken);
+    check(refuses([&] { (void)preset::read(file); }), "SC-308: reject crossed chain fades before loading");
+    doc["chains"][0]["color"] = 70;
+    copyJson(file, doc);
+    check(refuses([&] { (void)preset::read(file); }), "SC-308: a colour outside the palette is refused");
+}
+
 void portablePreset() {
     const adi::test::TempDirectory temp("device_presets", "files");
     const auto library = temp.path() / "User Library";
@@ -81,6 +127,12 @@ void portablePreset() {
                      adi::media::pathUtf8(entry.path().filename()).starts_with(".adi-preset-");
           }),
           "SC-85 exclusive publication cleans its own staging directories");
+    auto annotated = Json::parse(std::ifstream(first));
+    annotated["infoText"] = "Set the level.\nListen in mono.";
+    copyJson(first, annotated);
+    const auto saved = preset::write(temp.path() / "Export", preset::read(first));
+    check(Json::parse(std::ifstream(saved)).value("infoText", "") == annotated["infoText"].get<std::string>(),
+          "SC-367: device Info Text survives loading and saving a preset");
     auto invalid = original;
     invalid.parameters["17"] = std::numeric_limits<double>::quiet_NaN();
     check(refuses([&] { (void)preset::write(library, invalid); }) && preset::list(library).size() == entries.size(),
@@ -185,6 +237,24 @@ void defaultPreset() {
     values.state = {{"chunk", {std::byte{0xff}, std::byte{0}, std::byte{0x12}}}};
     values.panel = std::vector<std::string>{"22", "3", "13"};
     const auto originalPanel = values.panel;
+    check(!preset::readTrackDefault(library, true), "SC-281: no initial MIDI default");
+    preset::writeTrackDefault(library, true, {{values, false}, {values, true}});
+    const auto chain = preset::readTrackDefault(library, true);
+    check(chain && chain->size() == 2 && !chain->front().enabled && chain->back().enabled &&
+              chain->front().preset.state == values.state && chain->back().preset.panel == values.panel &&
+              !preset::readTrackDefault(library, false), "SC-281: ordered track devices, independent of the audio default");
+    preset::writeTrackDefault(library, true, {});
+    const auto empty = preset::readTrackDefault(library, true);
+    check(empty && empty->empty(), "SC-281: an explicitly empty track replaces an earlier default");
+    check(refuses([&] { preset::writeSampleDrop(library, false, values); }),
+          "SC-281: only a sample instrument can become the drop default");
+    auto sampler = values;
+    sampler.device = {"internal", "org.adidaw.builtin.sampler", {}};
+    sampler.state.clear();
+    preset::writeSampleDrop(library, false, sampler);
+    check(preset::readSampleDrop(library, false)->device == sampler.device &&
+              !preset::readSampleDrop(library, true), "SC-281: independent Device View and pad defaults");
+
     check(!preset::readDefault(library, values.device), "SC-299 a missing User Library has no default");
     const auto namedFile = preset::write(library, values);
     check(!preset::readDefault(library, values.device) && preset::read(namedFile).panel == values.panel,
@@ -231,6 +301,7 @@ void defaultPreset() {
 int main() {
     try {
         portablePreset();
+        rackChainPreset();
         externalPreset();
         renamedBuiltinPreset();
         defaultPreset();

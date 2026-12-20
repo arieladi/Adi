@@ -99,7 +99,7 @@ ExportCompletion exportCompletion(const std::vector<render::Entry> &entries, boo
         done.sampleRate = first.job.session.sampleRate;
         if (done.sampleRate > 0)
             done.seconds = static_cast<double>(first.result.framesWritten) / done.sampleRate;
-        done.bitDepth = first.job.encoding.format == audio::WavFormat::Pcm16   ? 16
+        done.bitDepth = first.job.container == render::PcmContainer::Mp3 ? 0 : first.job.encoding.format == audio::WavFormat::Pcm16   ? 16
                         : first.job.encoding.format == audio::WavFormat::Float32 ? 32
                                                                                  : 24;
         // The level as written: measured after a target, or the source's moved by the gain applied.
@@ -857,6 +857,21 @@ void ExportPage::read() {
     } else if (peakOk_)
         choices_.normalization.truePeakCeilingDb = ceiling;
 }
+void setExportEncodingChoices(OneOfChoice &depths, juce::ComboBox &rates, juce::ComboBox &dithers,
+                              juce::ComboBox &levels, bool mp3, bool flac, int bits, int projectRate, bool setup) {
+    depths.setEnabled(setup && !mp3);
+    depths.setItemEnabled(2, !flac);
+    dithers.setEnabled(setup && !mp3 && bits != 32);
+    for (int i = 0; i < rates.getNumItems(); ++i) {
+        const int hz = rates.getItemText(i).getIntValue();
+        rates.setItemEnabled(rates.getItemId(i), mp3 ? mp3Rate(hz ? hz : projectRate) : !flac || (hz ? hz : projectRate) >= 44100);
+    }
+    for (int i = 1; i < levels.getNumItems(); ++i)
+        levels.setItemEnabled(levels.getItemId(i), !mp3);
+    rates.setTooltip(mp3 ? "MP3 needs 44100 or 48000 Hz." : flac ? "FLAC needs at least 44100 Hz." : "");
+    levels.setTooltip(mp3 ? "MP3 is encoded without normalization." : "");
+    dithers.setTooltip(mp3 ? "MP3 has no PCM bit depth or dither." : "");
+}
 void ExportPage::judge() {
     const bool setUp = state_ == State::SetUp;
     const bool loud = choices_.normalize && choices_.normalization.mode == render::NormalizeMode::Loudness;
@@ -865,8 +880,9 @@ void ExportPage::judge() {
     length.setEnabled(setUp);
     choose.setEnabled(setUp);
     // Live greys the dither at 32-bit float; the ceiling counts only under a loudness target.
-    dither.setEnabled(setUp && choices_.bitDepth != 32);
-    truePeak.setEnabled(setUp && loud);
+    setExportEncodingChoices(bitDepth, sampleRate, dither, loudness, choices_.encodeMp3,
+                             choices_.fileType == "FLAC", choices_.bitDepth, around_.projectRate, setUp);
+    truePeak.setEnabled(setUp && loud && !choices_.encodeMp3);
     // A control that cannot be used while the page is set up is dimmed (the veil covers them all otherwise).
     for (const auto &row : rows_)
         row.control->setAlpha(!setUp || row.control->isEnabled() ? 1.f : 0.45f);
@@ -909,7 +925,7 @@ void ExportPage::judge() {
     side.setEnabled(setUp);
     // The owner's admission first, by name (a track that needs real time, a hardware-only selection).
     refusals_ = exportRefusals(choices_, setUp && around_.admission ? around_.admission(choices_) : std::string{});
-    if (loud && !peakOk_)
+    if (loud && !choices_.encodeMp3 && !peakOk_)
         refusals_.insert(refusals_.begin(), "The true peak ceiling is a level from -12 to 0 dBTP.");
     if (!startOk_)
         refusals_.insert(refusals_.begin(), "The start is not a position in the song (bar.beat.sixteenth).");
@@ -1049,7 +1065,7 @@ void ExportPage::showWritten(const ExportCompletion &done) {
     written_ = true;
     headline_ = fileName(done.output) + (done.files > 1 ? " and " + juce::String(static_cast<int>(done.files) - 1) + " more are written" : " is written");
     const auto dot = juce::String::fromUTF8("  \xc2\xb7  ");
-    detail_ = duration(done.seconds) + dot + rate(done.sampleRate) + dot + depth(done.bitDepth) + dot +
+    detail_ = duration(done.seconds) + dot + rate(done.sampleRate) + dot + (done.bitDepth ? depth(done.bitDepth) : juce::String("320 kbps")) + dot +
               size(static_cast<double>(done.bytes));
     measure_.clear();
     if (done.peakDb)

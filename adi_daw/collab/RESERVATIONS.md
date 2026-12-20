@@ -41,7 +41,11 @@ Main is at 1.24. PLAN PD-10's register of pending minors is this table. Minors l
 | 1.38 | Codex work seat | SC-361, Time Ruler Format saved with the Set in `project_time_ruler` | none | reserved 19 December |
 | 1.39 | Codex work seat | SC-362, Scale Mode for the Set in `project_scale_mode`. MIDI clips reuse `clip_properties` and the existing inactive scale memory | none | reserved 19 December |
 | 1.40 | assigned by the lead | SC-243: MIDI Tool settings, pending the reading of what the song retains (Live 12 manual, 11.1 and plan MI-07) | none yet | reserved 18 December |
-| 1.41 | — | the next minor, by reservation here | — | free |
+| 1.41 | Codex work seat | SC-367, object Info Text in `object_info`, including rack chains | none | reserved 19 December |
+| 1.42 | Codex Pro DAW builder | SC-308: a rack chain’s colour, one optional palette index in `device_chain_colors` keyed to `device_chains` | none | reserved by the lead 18 December |
+| 1.43 | Codex Pro DAW builder | SC-303: chain volume and pan, one optional row per rack chain keyed to `device_chains` (ADR-0253 d8, DF-E73). Mute and solo stay on the chain. | none | reserved by the lead 19 December |
+| 1.44 | Codex Pro DAW builder | SC-295 and SC-309, DEV-04. Drum chain Receive, Play, choke group, return identity and post-fader sends to rack and song returns. | none | reserved by the lead 19 December |
+| 1.47 | — | the next minor, by reservation here (1.38, 1.39, 1.41, 1.42, 1.45 and 1.46 are reserved by the lead; their rows arrive with their branches) | — | free |
 
 **Changed on 29 November (ADR-0272 d8).** By the director's word Session View takes the next step and does not wait for racks: its minor became 1.24, the rack macro tables moved to 1.25 and the modulation routes to 1.26. Nothing was on main under any of the three numbers, so nothing is burned. The next note moved two of the three again.
 
@@ -121,6 +125,8 @@ Claimed by open pull requests, or reserved for a named PLAN row before its pull 
 
 | Op | Pull request(s) | Seat |
 |---|---|---|
+| `audioClip.setEnvelope` | SC-217, staged with 1.35 | Codex Pro recorder |
+| `groove.set`, `clip.setGroove`, `groove.setAmount` | SC-228 and SC-240, staged with 1.36 | Codex Pro recorder |
 | `audioClip.setRam` | SC-219, staged with 1.34 | Codex Pro recorder |
 | `audioClip.setWarpSettings` | SC-211, staged with 1.30 | Codex Pro recorder |
 | `routing.setKeyTap` | #651 (landed), #674 (landed, carried the same) | mixview |

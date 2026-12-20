@@ -102,6 +102,8 @@ class BarValue final : public ValueSlider {
 class TransportBar final : public juce::Component {
   public:
     explicit TransportBar(AdiRootComponent &);
+    juce::Slider grooveAmount;
+    bool hasGroove = false;
     void paint(juce::Graphics &) override;
     void resized() override;
     // Refreshes the live fields: the tempo, the position, the transport's state.
