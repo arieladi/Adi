@@ -1439,3 +1439,9 @@ For win: codex/record-through-gaps at 876a870f5 is ready. Changed `markedInputsK
 SC-308 · `browserDevices`, `testInfoClipOperations` · planned +65 / −2, final +56 / −6. The chain submenu calls the shared Info View and info.setText for kind chain on staged 1.41. The first run failed only on the absent menu item. The plain project hides it. Edit, reopen, cancel and Undo preserve the chosen chain colour. The clip clipboard crosses between 1.41 and plain 1.24 both ways, omitting unsupported notes and leaving the original intact. The annotated preset into a plain project also passed. All 37 suites including every GUI target, native smoke and seven validators passed with warnings as errors through #967.
 
 For win: codex/rack-chain-info at 10c03e113 is ready
+
+## Classic Scope sweep · Codex Pro DAW builder · 20 December 2026
+
+CLAIMED SC-464, daw-builder, 2026-12-20
+
+SC-464 · planned +85 test lines. The name and controls are on main. Compare the rendered trace across equal time intervals, and compare Time settings on the same steady tone. Leave the factory controls unchanged.
