@@ -1716,3 +1716,9 @@ Transferred from the Codex work seat. Follows DF-E134 and the rack and drum read
 ## Note chance and velocity deviation · Codex Pro inspector · 20 December 2026
 
 CLAIMED SC-230, inspector, 2026-12-20 (transferred by the lead after the work seat released it). Planned about 750 product lines and 300 test lines, plus staged 1.45 for MI-09. Note Editor, Play All and Play One, Arrangement and Session, Undo, copy, Consolidate and staged/plain paste in both directions.
+
+## Pan under a held fader · Codex Pro DAW builder · 20 December 2026
+
+DF-E134 · `commitKeepsClipSounding` · planned 100 runs per revision, line count left open pending diagnosis, final +22 / −3. Ordinary failures 0/100 at de6714d05 and 0/100 at b7dc9593c. Delaying only the replacement reader through the first callback reproduced one silent block on both. The pan commit now retains buffered readers for unchanged source data and topology. The new reader identity check failed on main, and the fixed build passed with the delay, audible pan and both full bursts. All 40 suites, native smoke and seven validators passed through #971 with warnings as errors.
+
+For win: codex/commit-keeps-sounding at 1a7b1458e is ready
