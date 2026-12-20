@@ -170,6 +170,8 @@ struct RackChainNode {
     std::string name;
     bool muted = false, soloed = false, mixAvailable = false, inMixer = false;
     double volumeDb = 0, pan = 0;
+    std::optional<rack::DrumMapping> drum{};
+    bool hasDevices = false;
     friend bool operator==(const RackChainNode&, const RackChainNode&) = default;
 };
 

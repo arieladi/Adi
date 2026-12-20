@@ -32,6 +32,7 @@
 #include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 #include "chain_mix_fixture.hpp"
+#include "adi/drum_pad.hpp"
 #include "adi/note_diff.hpp"
 #include "return_project_fixture.hpp"
 #include "scoped_environment.hpp"
@@ -1966,6 +1967,296 @@ void dropDeviceOnNewTrack(const std::filesystem::path &dir) {
         const auto *track = loaded ? document->view().current()->findTrack(document->sessionState().selection().track) : nullptr;
         check(track != nullptr && track->kind == "audio",
               "SC-84: an ADI audio effect dropped below the tracks creates an audio track too");
+    }
+}
+
+void playDrumKit(const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(dir / "play-drum-kit.adi", true, device::withBuiltinDevices(), error);
+    check(document != nullptr, "SC-295: a project for a playable drum kit");
+    if (!document) return;
+    constexpr std::int64_t midiTrack = 2;
+    auto &store = document->store();
+    auto &db = store.db();
+    check(!document->insertBuiltin(kDrumRackUid, midiTrack, {}) && !db.tableExists("rack_drum_chains"),
+          "SC-295: an older song refuses kit creation");
+    if (!test::installDrumChains(store)) return;
+    check(!document->insertBuiltin(kDrumRackUid, 4, {}), "SC-295: Drum Rack requires a MIDI track");
+    const bool made = document->insertBuiltin(kDrumRackUid, midiTrack, {});
+    check(made, ("SC-295: insert an empty Drum Rack from Instruments. " + document->error()).c_str());
+    if (!made) return;
+    const auto rack = db.execAndGet("SELECT id FROM devices WHERE is_rack=1 AND rack_kind='drum'").getInt64();
+    const auto *oneShot = findBuiltin("org.adidaw.builtin.oneshot");
+    if (!oneShot || !oneShot->available) return;
+    const auto file = dir / media::pathFromUtf8("drum-tone-\xc3\xa9.wav");
+    {
+        std::array<float, 1024> samples{};
+        for (std::size_t sample = 0; sample < samples.size(); ++sample)
+            samples[sample] = static_cast<float>(.5 * std::sin(static_cast<double>(sample) * .13));
+        audio::WavWriter writer(file, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    document->session().graph().setFadeFrames(0);
+    document->prepare(48000, 64);
+    std::vector<OpRequest> setup(2);
+    setup[0].opType = "clip.create";
+    setup[0].payload = {{"id", 1}, {"track", midiTrack}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    setup[1].opType = "note.insert";
+    setup[1].payload = {{"clip", 1}, {"note", 1}, {"start", 0}, {"dur", textproj::kPPQ}, {"key", 60}, {"vel", 127}};
+    const bool midiReady = document->ops().submit(std::move(setup)).ok && document->synchronise();
+    check(midiReady, "a note is ready to play on a fresh MIDI track");
+    if (!midiReady)
+        return;
+    std::int64_t stream = 0;
+    const auto play = [&] {
+        document->mailbox().post(ui::TransportMailbox::Command::Locate, 0);
+        document->mailbox().post(ui::TransportMailbox::Command::Play);
+        std::array<float, 64> left{}, right{};
+        float *out[]{left.data(), right.data()};
+        engine::AudioIo io;
+        io.out = out;
+        io.numOut = 2;
+        io.frames = 64;
+        float peak = 0.f;
+        for (int block = 0; block < 16; ++block) {
+            left.fill(1.f);
+            right.fill(1.f);
+            io.streamTimeSamples = stream;
+            document->process(io);
+            stream += io.frames;
+            for (const float value : left)
+                peak = std::max(peak, std::abs(value));
+            for (const float value : right)
+                peak = std::max(peak, std::abs(value));
+        }
+        document->mailbox().post(ui::TransportMailbox::Command::Stop);
+        // The default patch loops while held and releases for 50 ms after Stop.
+        // Drain that hit before testing whether the next attack reaches the pad.
+        for (int block = 0; block < 64; ++block) {
+            io.streamTimeSamples = stream;
+            document->process(io);
+            stream += io.frames;
+        }
+        return peak;
+    };
+    const std::array files{file};
+    const auto notesBefore = notes::captureNotes(store,1).from();
+    const bool filled = document->loadDrumSamples(midiTrack, rack, 60, files, 7);
+    check(filled, ("SC-295: commit OneShot to the selected pad. " + document->error()).c_str());
+    if (!filled) return;
+    check(play() > 0.01f, "SC-295: a MIDI clip sounds the OneShot on its pad");
+    const auto head = History(store).head();
+    check(!document->swapDrumPads(4,rack,60,36) && !document->swapDrumPads(midiTrack,rack,-1,36) &&
+              !document->swapDrumPads(midiTrack,rack,60,128) && History(store).head()==head,
+          "SC-295: wrong owner or invalid keys cannot alter the kit");
+    const auto moved = document->swapDrumPads(midiTrack,rack,60,36);
+    check(moved && db.execAndGet("SELECT receive_note FROM rack_drum_chains").getInt()==36 &&
+              notes::captureNotes(store,1).from()==notesBefore && play()==0.f,
+          "SC-295: moving a pad to an empty key leaves the clip byte-identical and changes what it plays");
+    if (!moved) return;
+    check(document->ops().undo().ok && document->synchronise() && play()>0.01f &&
+              document->ops().redo().ok && document->synchronise() && play()==0.f,
+          "SC-295: pad Undo and Redo change playback with the mapping");
+    check(document->loadDrumSamples(midiTrack, rack, 60, files, 8), "SC-295: load the second pad");
+    const auto first = db.execAndGet("SELECT chain_id FROM rack_drum_chains WHERE receive_note=36").getInt64();
+    check(document->swapDrumPads(midiTrack,rack,36,60) &&
+              db.execAndGet("SELECT chain_id FROM rack_drum_chains WHERE receive_note=60").getInt64()==first &&
+              db.execAndGet("SELECT count(*) FROM rack_drum_chains WHERE receive_note=36").getInt()==1 &&
+              document->ops().undo().ok && document->synchronise() &&
+              db.execAndGet("SELECT chain_id FROM rack_drum_chains WHERE receive_note=36").getInt64()==first,
+          "SC-295: occupied pads swap in one step");
+    const auto one = play();
+    const std::array pair{file, file};
+    const bool stack = document->loadDrumSamples(midiTrack, rack, 60, pair, 9, true);
+    const auto doubled = [&] {
+        return db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt()==2 &&
+               db.execAndGet("SELECT count(*) FROM devices WHERE rack_kind='instrument'").getInt()==1 &&
+               notes::captureNotes(store,1).from()==notesBefore && one>.01f && play()>1.8f*one;
+    };
+    check(stack && doubled(), "SC-309: Alt-drop on an occupied pad plays both layers together from its original note");
+    check(stack && document->ops().undo().ok && document->synchronise() && std::abs(play()-one)<.001f &&
+              document->ops().redo().ok && document->synchronise() && doubled(),
+          "SC-309: one Undo and Redo switch between the single hit and both layers");
+    rows::PluginRef fx;
+    fx.format = "internal";
+    fx.uid = "org.adidaw.builtin.utility";
+    const auto placed = [&] {
+        return db.execAndGet("SELECT count(*) FROM devices d JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                             "JOIN rack_drum_chains m ON m.chain_id=d.chain_id JOIN devices r ON r.chain_id=d.chain_id "
+                             "WHERE m.receive_note=60 AND p.uid='org.adidaw.builtin.utility' AND d.ord>r.ord "
+                             "AND r.rack_kind='instrument'").getInt()==1;
+    };
+    const bool joined = document->insertDrumDevice({midiTrack,rack,60},fx);
+    check(joined && placed() && doubled(), "SC-309: Utility follows the nested rack on its own pad and passes both sounds");
+    check(joined && document->ops().undo().ok && document->synchronise() && !placed() && doubled(),
+          "SC-309: Undo removes only the effect from the layered pad");
+    const auto devices = [&] {
+        return db.execAndGet("SELECT group_concat(id,',') FROM (SELECT id FROM devices "
+                             "WHERE is_rack=0 ORDER BY id)").getString();
+    };
+    const auto instruments = devices();
+    const bool combined = document->swapDrumPads(midiTrack,rack,36,60,true);
+    const auto allThree = [&] {
+        return devices()==instruments && notes::captureNotes(store,1).from()==notesBefore &&
+               db.execAndGet("SELECT count(*) FROM rack_drum_chains").getInt()==1 &&
+               db.execAndGet("SELECT count(*) FROM rack_drum_chains m JOIN devices r ON r.chain_id=m.chain_id "
+                             "JOIN device_chains c ON c.parent_device_id=r.id WHERE m.receive_note=60 "
+                             "AND r.rack_kind='instrument'").getInt()==2 && play()>2.5f*one;
+    };
+    check(combined && allThree(), "SC-309: Alt-drag a single hit onto a layered pad, playing all three original voices");
+    check(combined && document->ops().undo().ok && document->synchronise() && devices()==instruments && doubled() &&
+              document->ops().redo().ok && document->synchronise() && allThree(),
+          "SC-309: Undo and Redo move both device trees intact without rewriting clip notes");
+    check(document->insertBuiltin(kDrumRackUid,0,{}) &&
+              db.execAndGet("SELECT count(*) FROM devices WHERE rack_kind='drum'").getInt()==2,
+          "SC-295: dropping the kit into empty space creates a MIDI track");
+}
+
+void drumReturnMixerGating(const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(dir / "drum-return-gating.adi", true, device::withBuiltinDevices(), error);
+    check(document != nullptr, "SC-295: a project for Drum Return to Song Return mixer gating");
+    if (!document) return;
+    auto &store = document->store();
+    if (!test::installDrumChains(store)) return;
+    auto &db = store.db();
+    const auto midiTrack = db.execAndGet("SELECT id FROM tracks WHERE kind='midi' ORDER BY id LIMIT 1").getInt64();
+    const auto otherTrack = db.execAndGet("SELECT id FROM tracks WHERE kind='audio' ORDER BY id LIMIT 1").getInt64();
+    {
+        std::vector<OpRequest> ops(3);
+        ops[0].opType = "track.create";
+        ops[0].payload = {{"id", 41}, {"kind", "return"}, {"name", "Hall"}};
+        ops[1].opType = "routing.connect";
+        ops[1].payload = {{"id", 500}, {"srcKind", "track"}, {"src", otherTrack},
+                          {"dstKind", "track"}, {"dst", 41}, {"kind", "send"}};
+        ops[2].opType = "routing.setGain";
+        ops[2].payload = {{"id", 500}, {"db", 0.0}};
+        check(document->ops().submit(std::move(ops)).ok, "SC-295: create Hall return and send from Audio");
+    }
+    const bool made = document->insertBuiltin(kDrumRackUid, midiTrack, {});
+    check(made, "SC-295: insert Drum Rack for return routing check");
+    if (!made) return;
+    const auto rack = db.execAndGet("SELECT id FROM devices WHERE rack_kind='drum' LIMIT 1").getInt64();
+    const auto *oneShot = findBuiltin("org.adidaw.builtin.oneshot");
+    if (!oneShot || !oneShot->available) return;
+    const auto wav = dir / "drum-return-hit.wav";
+    {
+        std::array<float, 1024> samples{};
+        for (std::size_t sample = 0; sample < samples.size(); ++sample)
+            samples[sample] = static_cast<float>(0.5 * std::sin(static_cast<double>(sample) * 0.13));
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    document->session().graph().setFadeFrames(0);
+    document->prepare(48000, 64);
+    {
+        std::vector<OpRequest> ops(2);
+        ops[0].opType = "clip.create";
+        ops[0].payload = {{"id", 101}, {"track", midiTrack}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+        ops[1].opType = "note.insert";
+        ops[1].payload = {{"clip", 101}, {"note", 1}, {"start", 0}, {"dur", textproj::kPPQ}, {"key", 60}, {"vel", 127}};
+        check(document->ops().submit(std::move(ops)).ok && document->synchronise(), "SC-295: add MIDI note for return gating");
+    }
+    const std::array files{wav};
+    check(document->loadDrumSamples(midiTrack, rack, 60, files, 10), "SC-295: load pad sample for return gating");
+    const auto padChain = db.execAndGet("SELECT chain_id FROM rack_drum_chains WHERE receive_note=60").getInt64();
+    {
+        std::vector<OpRequest> ops(3);
+        ops[0].opType = "chain.create";
+        ops[0].payload = {{"id", 800}, {"device", rack}, {"ord", 10}, {"name", "Room"}, {"drum", {{"return", true}}}};
+        ops[1].opType = "chain.setDrumSend";
+        ops[1].payload = {{"id", 901}, {"chain", padChain}, {"returnChain", 800}, {"db", 0.0}};
+        ops[2].opType = "chain.setDrumSend";
+        ops[2].payload = {{"id", 902}, {"chain", 800}, {"returnTrack", 41}, {"db", 0.0}};
+        check(document->ops().submit(std::move(ops)).ok && document->synchronise(),
+              "SC-295: route Drum Return Room to Song Return Hall");
+    }
+    std::int64_t stream = 0;
+    const auto play = [&] {
+        std::array<float, 64> left{}, right{};
+        float *out[]{left.data(), right.data()};
+        engine::AudioIo io;
+        io.out = out;
+        io.numOut = 2;
+        io.frames = 64;
+        for (int block = 0; block < 32; ++block) {
+            io.streamTimeSamples = stream;
+            document->process(io);
+            stream += io.frames;
+        }
+        document->mailbox().post(ui::TransportMailbox::Command::Locate, 0);
+        document->mailbox().post(ui::TransportMailbox::Command::Play);
+        float peak = 0.f;
+        for (int block = 0; block < 16; ++block) {
+            left.fill(0.f);
+            right.fill(0.f);
+            io.streamTimeSamples = stream;
+            document->process(io);
+            stream += io.frames;
+            for (const float value : left) peak = std::max(peak, std::abs(value));
+            for (const float value : right) peak = std::max(peak, std::abs(value));
+        }
+        document->mailbox().post(ui::TransportMailbox::Command::Stop);
+        for (int block = 0; block < 64; ++block) {
+            io.streamTimeSamples = stream;
+            document->process(io);
+            stream += io.frames;
+        }
+        return peak;
+    };
+    const auto submitOne = [&](const char *type, Payload payload) {
+        OpRequest op;
+        op.opType = type;
+        op.payload = std::move(payload);
+        return document->ops().submit(std::move(op)).ok && document->synchronise();
+    };
+
+    // Silence dry output (-150 dB) so only Room -> Hall -> Main can reach Main.
+    check(submitOne("mixer.setVolume", {{"id", midiTrack}, {"db", -150.0}}), "SC-295: silence dry drum track");
+    check(play() > 0.01f, "SC-295: Drum Return routed to Song Return plays wet audio");
+    check(submitOne("track.setSolo", {{"id", midiTrack}, {"soloed", true}}) && play() > 0.01f,
+          "SC-295: soloing the drum track keeps its Song Return audible under Solo in Place");
+    {
+        std::vector<OpRequest> ops(3);
+        ops[0].opType = "track.setSolo"; ops[0].payload = {{"id", midiTrack}, {"soloed", false}};
+        ops[1].opType = "mixer.setVolume"; ops[1].payload = {{"id", midiTrack}, {"db", 0.0}};
+        ops[2].opType = "track.setMute"; ops[2].payload = {{"id", midiTrack}, {"muted", true}};
+        check(document->ops().submit(std::move(ops)).ok && document->synchronise() && play() < 1e-4f,
+              "SC-295: muting the drum track silences its Drum Return -> Song Return route");
+    }
+    {
+        std::vector<OpRequest> ops(3);
+        ops[0].opType = "track.setMute"; ops[0].payload = {{"id", midiTrack}, {"muted", false}};
+        ops[1].opType = "mixer.setVolume"; ops[1].payload = {{"id", midiTrack}, {"db", -150.0}};
+        ops[2].opType = "track.setSolo"; ops[2].payload = {{"id", otherTrack}, {"soloed", true}};
+        check(document->ops().submit(std::move(ops)).ok && document->synchronise() && play() < 1e-4f,
+              "SC-295: soloing another track feeding the same Song Return does not leak the un-soloed drum track");
+    }
+    {
+        std::vector<OpRequest> ops(2);
+        ops[0].opType = "track.setSolo"; ops[0].payload = {{"id", otherTrack}, {"soloed", false}};
+        ops[1].opType = "track.setSolo"; ops[1].payload = {{"id", 41}, {"soloed", true}};
+        check(document->ops().submit(std::move(ops)).ok && document->synchronise() && play() > 0.01f,
+              "SC-295: soloing the Song Return hears the Drum Return feeding it");
+    }
+    {
+        std::vector<OpRequest> ops(3);
+        ops[0].opType = "track.setSolo"; ops[0].payload = {{"id", 41}, {"soloed", false}};
+        ops[1].opType = "track.create"; ops[1].payload = {{"id", 42}, {"kind", "group"}, {"name", "Band"}};
+        ops[2].opType = "track.setParent"; ops[2].payload = {{"id", midiTrack}, {"parent", 42}};
+        check(document->ops().submit(std::move(ops)).ok && document->synchronise(),
+              "SC-295: move the drum track inside a Group track");
+    }
+    check(submitOne("track.setSolo", {{"id", 42}, {"soloed", true}}) && play() > 0.01f,
+          "SC-295: soloing the enclosing Group keeps the Drum Return's Song Return audible");
+    {
+        std::vector<OpRequest> ops(2);
+        ops[0].opType = "track.setSolo"; ops[0].payload = {{"id", 42}, {"soloed", false}};
+        ops[1].opType = "track.setMute"; ops[1].payload = {{"id", 42}, {"muted", true}};
+        check(document->ops().submit(std::move(ops)).ok && document->synchronise() && play() < 1e-4f,
+              "SC-295: muting the enclosing Group silences the Drum Return -> Song Return route");
     }
 }
 
@@ -10790,6 +11081,13 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--drum-kit-only") {
+        test::TempDirectory dir("ui_document", "kit");
+        playDrumKit(dir.path());
+        drumReturnMixerGating(dir.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--rack-defaults-only") {
         test::TempDirectory dir("ui_document", "rack-defaults");
         chainUtilityChannels(dir.path());
@@ -12129,6 +12427,8 @@ int main(int argc, char **argv) {
     extractRackChain(temp.path());
     extractDrumChain(temp.path());
     dropDeviceOnNewTrack(temp.path());
+    playDrumKit(temp.path());
+    drumReturnMixerGating(temp.path());
     dropSampleInstrument(temp.path());
     colorDeviceUndo(temp.path());
     devicePresetRoundTrip(temp.path());

@@ -191,11 +191,12 @@ struct StripControlImage {
     bool audible = true;
 };
 
+class RackChoke;
 class StripNode final : public Node {
 public:
     StripNode() = default;
-    explicit StripNode(EventFlow flow, RackActivity* activity = nullptr) noexcept
-        : eventFlow_(flow), activity_(activity) {}
+    explicit StripNode(EventFlow flow, RackActivity* activity = nullptr, RackChoke* choke = nullptr) noexcept
+        : eventFlow_(flow), activity_(activity), choke_(choke) {}
     [[nodiscard]] EventFlow eventFlow() const noexcept override { return eventFlow_; }
 
     /// Message thread: the model's values. `audible` is the gate automation
@@ -302,6 +303,7 @@ private:
 
     EventFlow eventFlow_ = EventFlow::Through;
     RackActivity* activity_ = nullptr;
+    RackChoke* choke_ = nullptr;
     StripMeter meter_;
     // Audio thread only. Accumulate segments of one callback; offset zero
     // starts the next. Publication after each segment describes its prefix.
@@ -664,6 +666,10 @@ struct Hearing {
     /// not follow solo. A muted source is silent in all its sends at the
     /// send's own first stage, as at its strip, so the mute is not here.
     std::map<std::int64_t, bool> send;
+    /// By rack_chain_sends row: whether solo lets a Drum Return -> Song Return
+    /// route through. Host track and enclosing group mutes live on the SendNode's
+    /// first stage.
+    std::map<std::int64_t, bool> drumSend;
 };
 [[nodiscard]] Hearing hearing(const rows::Model&, const GraphPlan&, const HearingFlags& = {});
 
@@ -740,6 +746,10 @@ public:
     /// level move ramps and the send's edges keep their history.
     [[nodiscard]] SendNode* sendFor(std::int64_t routingId) noexcept;
 
+    /// The node a Drum Return -> Song Return route plays through, by its
+    /// rack_chain_sends row, or null. Applies host track/group mute and solo.
+    [[nodiscard]] SendNode* drumSendFor(std::int64_t sendId) noexcept;
+
     /// The loop a return's send into itself closes (ADR-0203 d3), by its
     /// routing row, or null. Kept for the session, so its echoes cross every
     /// rebuild.
@@ -764,6 +774,8 @@ private:
     std::map<std::int64_t, std::unique_ptr<StripNode>> strips_;
     std::map<std::int64_t, std::unique_ptr<SendNode>> sends_;
     std::set<std::int64_t> liveSends_;   ///< the rows planned at the last sync
+    std::map<std::int64_t, std::unique_ptr<SendNode>> drumSends_;
+    std::set<std::int64_t> liveDrumSends_;
     std::map<std::int64_t, std::unique_ptr<FeedbackLoop>> loops_;
     /// Loops replaced by a larger shape, kept until the session ends: a
     /// retired graph may still name their nodes (ADR-0122's rule).

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/mixer.hpp"
+#include "adi/engine/rack_choke.hpp"
 #include <stdexcept>
 
 #include <algorithm>
@@ -279,17 +280,20 @@ void StripNode::process(const NodeIo& io) noexcept {
     if (io.wide()) {
         writeTap<double>(preFaderTap_, io, io.in64);
         processGains<double>(io, io.in64, io.out64);
+        if (choke_) choke_->apply(io, io.out64);
         writeTap<double>(tap_, io, io.out64);
         writeMeter<double>(io, io.out64);
         return;
     }
     writeTap<float>(preFaderTap_, io, io.in);
     processGains<float>(io, io.in, io.out);
+    if (choke_) choke_->apply(io, io.out);
     writeTap<float>(tap_, io, io.out);
     writeMeter<float>(io, io.out);
 }
 
 void StripNode::silenceTaps(const NodeIo& io) noexcept {
+    if (choke_) choke_->apply<float>(io, nullptr);
     writeMeter<float>(io, nullptr);
     writeTap<float>(preFaderTap_, io, nullptr);
     writeTap<float>(tap_, io, nullptr);
@@ -498,6 +502,43 @@ Hearing hearing(const rows::Model& model, const GraphPlan& plan, const HearingFl
         sends.push_back({e.routingId, e.from, e.to, e.tap != Tap::PostFader, carries});
     }
 
+    struct DrumReturnSend {
+        std::int64_t id = 0;
+        std::int64_t trackId = 0;
+        std::size_t from = 0, to = 0;
+        double gainDb = 0.0;
+    };
+    auto activeDrumReturnSends = [](const rows::Model& srcModel, const GraphPlan& srcPlan) {
+        std::vector<DrumReturnSend> routes;
+        if (!srcModel.drumRackStorage || srcModel.deviceChains.empty()) return routes;
+        const DeviceLayout layout(srcModel);
+        const std::size_t count = srcPlan.nodes.size();
+        auto walk = [&](auto&& self, std::int64_t trackId, std::size_t fromIndex, std::int64_t chainId, bool active) -> void {
+            for (const rows::Device* device : layout.devices(chainId)) {
+                if (!device->isRack) continue;
+                const bool rackActive = active && device->enabled;
+                const bool isDrum = device->rackKind == "drum";
+                for (const rows::DeviceChain* child : layout.rackChains(device->id)) {
+                    self(self, trackId, fromIndex, child->id, rackActive);
+                    if (!rackActive || !isDrum || !child->drum || !child->drum->isReturn) continue;
+                    for (const rows::DrumSend& send : child->drumSends) {
+                        if (!send.returnTrack) continue;
+                        const auto toIndex = srcPlan.indexOf(*send.returnTrack);
+                        if (!toIndex || *toIndex >= count || srcPlan.nodes[*toIndex].kind != PlannedKind::Return) continue;
+                        routes.push_back({send.id, trackId, fromIndex, *toIndex, send.gainDb});
+                    }
+                }
+            }
+        };
+        for (std::size_t fromIndex = 0; fromIndex < count; ++fromIndex) {
+            const std::int64_t trackId = srcPlan.nodes[fromIndex].trackId;
+            for (const rows::DeviceChain* chain : layout.trackChains(trackId))
+                walk(walk, trackId, fromIndex, chain->id, true);
+        }
+        return routes;
+    };
+    const std::vector<DrumReturnSend> drumSends = activeDrumReturnSends(model, plan);
+
     std::vector<bool> muted(n, false), soloed(n, false), defeat(n, false);
     bool anySolo = false;
     for (std::size_t i = 0; i < n; ++i) {
@@ -520,6 +561,7 @@ Hearing hearing(const rows::Model& model, const GraphPlan& plan, const HearingFl
     if (!anySolo) {
         for (std::size_t i = 0; i < n; ++i) out.track[plan.nodes[i].trackId] = !muted[i];
         for (const PlannedSend& s : sends) out.send[s.id] = true;
+        for (const DrumReturnSend& ds : drumSends) out.drumSend[ds.id] = true;
         return out;
     }
 
@@ -538,6 +580,8 @@ Hearing hearing(const rows::Model& model, const GraphPlan& plan, const HearingFl
     // fully down never opens that track's own audio.
     for (const PlannedSend& s : sends)
         if (s.carries || plan.nodes[s.to].kind == PlannedKind::Return) sentTo[s.from].push_back(s.to);
+    for (const DrumReturnSend& ds : drumSends)
+        sentTo[ds.from].push_back(ds.to);
 
     auto reach = [&](const std::vector<std::vector<std::size_t>>& adj) {
         std::vector<bool> seen(n, false);
@@ -612,6 +656,20 @@ Hearing hearing(const rows::Model& model, const GraphPlan& plan, const HearingFl
                 for (const std::size_t prev : up[k]) todo.push_back(prev);
             }
         }
+        for (const DrumReturnSend& ds : drumSends) {
+            if (!(ds.gainDb > kSilenceDb) || !feed[ds.to] || feed[ds.from]) continue;
+            feed[ds.from] = true;
+            grew = true;
+            if (heard[ds.from]) continue;
+            std::vector<std::size_t> todo(up[ds.from]);
+            while (!todo.empty()) {
+                const std::size_t k = todo.back();
+                todo.pop_back();
+                if (intoSender[k]) continue;
+                intoSender[k] = feed[k] = true;
+                for (const std::size_t prev : up[k]) todo.push_back(prev);
+            }
+        }
     }
     for (std::size_t i = 0; i < n; ++i)
         out.track[plan.nodes[i].trackId] = !muted[i] && (heard[i] || intoSender[i]);
@@ -620,6 +678,8 @@ Hearing hearing(const rows::Model& model, const GraphPlan& plan, const HearingFl
     // follow solo.
     for (const PlannedSend& s : sends)
         out.send[s.id] = feed[s.to] || (heard[s.from] && heard[s.to]) || (s.pre && !flags.preFollowsSolo);
+    for (const DrumReturnSend& ds : drumSends)
+        out.drumSend[ds.id] = feed[ds.to] || (heard[ds.from] && heard[ds.to]);
     return out;
 }
 
@@ -744,6 +804,11 @@ std::shared_ptr<const MixerControlBatch> MixerStrips::prepareControls(
         if(target==sends_.end())throw std::runtime_error("preview needs a new send");
         out->sends_.push_back({target->second.get(),node->captureControls()});
     }
+    for(const auto& [id,node]:staged.drumSends_) {
+        const auto target=drumSends_.find(id);
+        if(target==drumSends_.end())throw std::runtime_error("preview needs a new drum return send");
+        out->sends_.push_back({target->second.get(),node->captureControls()});
+    }
     return out;
 }
 
@@ -760,6 +825,9 @@ void MixerStrips::sync(const rows::Model& model, const Transport* transport,
     // while the solo and reference-track gates keep their independent say.
     for (auto& track : hearingModel.tracks) track.muted = false;
     hearingModel.routing = model.routing;
+    hearingModel.devices = model.devices;
+    hearingModel.deviceChains = model.deviceChains;
+    hearingModel.drumRackStorage = model.drumRackStorage;
     if (automation) for (auto& route : hearingModel.routing) {
         const auto at = automation->bySend.find(route.id);
         if (at == automation->bySend.end() || !at->second.volume) continue;
@@ -941,16 +1009,86 @@ void MixerStrips::sync(const rows::Model& model, const Transport* transport,
     for (auto& [id, send] : sends_)
         if (!live.count(id)) { send->set(kSilenceDb, 0.0, PanLaw::Live, false); send->setAutomation(nullptr, {}); }
     liveSends_ = std::move(live);
+
+    // Drum Return -> Song Return routes follow their host track's mute, any
+    // enclosing group's mute, and global solo reachability from hearing().
+    std::set<std::int64_t> liveDrum;
+    if (model.drumRackStorage && !model.deviceChains.empty()) {
+        std::map<std::int64_t, const rows::Track*> trackById;
+        for (const rows::Track& t : model.tracks) trackById[t.id] = &t;
+        auto ancestorsUnmuted = [&](std::int64_t trackId) {
+            std::set<std::int64_t> seen{trackId};
+            const auto selfTrack = trackById.find(trackId);
+            if (selfTrack == trackById.end()) return true;
+            for (std::optional<std::int64_t> cur = selfTrack->second->parentId; cur && seen.insert(*cur).second;) {
+                const auto it = trackById.find(*cur);
+                if (it == trackById.end()) break;
+                if (it->second->muted) return false;
+                cur = it->second->parentId;
+            }
+            return true;
+        };
+        const DeviceLayout layout(model);
+        auto syncDrumChain = [&](auto&& self, std::int64_t trackId, std::int64_t chainId, bool active) -> void {
+            for (const rows::Device* device : layout.devices(chainId)) {
+                if (!device->isRack) continue;
+                const bool rackActive = active && device->enabled;
+                const bool isDrum = device->rackKind == "drum";
+                for (const rows::DeviceChain* child : layout.rackChains(device->id)) {
+                    self(self, trackId, child->id, rackActive);
+                    if (!rackActive || !isDrum || !child->drum || !child->drum->isReturn) continue;
+                    for (const rows::DrumSend& ds : child->drumSends) {
+                        if (!ds.returnTrack) continue;
+                        const auto toIndex = plan.indexOf(*ds.returnTrack);
+                        if (!toIndex || plan.nodes[*toIndex].kind != PlannedKind::Return) continue;
+                        auto& drumSend = drumSends_[ds.id];
+                        if (!drumSend) drumSend = std::make_unique<SendNode>();
+                        else if (!liveDrumSends_.count(ds.id)) drumSend->restart();
+                        StripConfig pre;
+                        pre.unmuted = unmuted[trackId];
+                        const AutomationLaneProgram* lane = nullptr;
+                        if (automation) {
+                            const auto it = automation->byTrack.find(trackId);
+                            if (it != automation->byTrack.end()) lane = it->second.mute;
+                        }
+                        if (lane != nullptr) {
+                            struct Held {
+                                StripLanes lanes;
+                                std::shared_ptr<void> program;
+                            };
+                            auto held = std::make_shared<Held>();
+                            held->lanes.mute = lane;
+                            held->program = automation;
+                            pre.lanes = &held->lanes;
+                            pre.keepAlive = std::move(held);
+                        }
+                        drumSend->setSource(pre, transport, ancestorsUnmuted(trackId) && trackId != flags.referenceTrack);
+                        const auto gate = hears.drumSend.find(ds.id);
+                        drumSend->set(ds.gainDb, 0.0, PanLaw::Live, gate != hears.drumSend.end() && gate->second);
+                        drumSend->setAutomation(nullptr, {});
+                        liveDrum.insert(ds.id);
+                    }
+                }
+            }
+        };
+        for (const PlannedNode& node : plan.nodes)
+            for (const rows::DeviceChain* chain : layout.trackChains(node.trackId))
+                syncDrumChain(syncDrumChain, node.trackId, chain->id, true);
+    }
+    for (auto& [id, drumSend] : drumSends_)
+        if (!liveDrum.count(id)) { drumSend->set(kSilenceDb, 0.0, PanLaw::Live, false); drumSend->setAutomation(nullptr, {}); }
+    liveDrumSends_ = std::move(liveDrum);
 }
 
 std::shared_ptr<StripLaneBindings> MixerStrips::captureLanes() const {
     auto captured=std::make_shared<StripLaneBindings>();
-    captured->entries_.reserve(strips_.size()+sends_.size()*2);
+    captured->entries_.reserve(strips_.size()+(sends_.size()+drumSends_.size())*2);
     auto retain=[&](const StripNode& node) {
         captured->entries_.push_back({&node,node.lanes_.load(std::memory_order_acquire),node.sourceLifetime()});
     };
     for(const auto& [id,strip]:strips_) { (void)id;retain(*strip); }
     for(const auto& [id,send]:sends_) { (void)id;retain(send->source_);retain(send->gain_); }
+    for(const auto& [id,drumSend]:drumSends_) { (void)id;retain(drumSend->source_);retain(drumSend->gain_); }
     std::sort(captured->entries_.begin(),captured->entries_.end(),
         [](const auto& left,const auto& right){return std::less<const StripNode*>{}(left.node,right.node);});
     return captured;
@@ -970,6 +1108,11 @@ void SendNode::process(const NodeIo& io) noexcept {
 SendNode* MixerStrips::sendFor(std::int64_t routingId) noexcept {
     const auto it = sends_.find(routingId);
     return it == sends_.end() ? nullptr : it->second.get();
+}
+
+SendNode* MixerStrips::drumSendFor(std::int64_t sendId) noexcept {
+    const auto it = drumSends_.find(sendId);
+    return it == drumSends_.end() ? nullptr : it->second.get();
 }
 
 FeedbackLoop* MixerStrips::loopFor(std::int64_t routingId) noexcept {

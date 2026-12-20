@@ -9,6 +9,7 @@
 #include "ui_controls.hpp"
 #include "ui_look.hpp"
 #include "ui_shell.hpp"
+#include "adi/drum_pad.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -1356,6 +1357,11 @@ void BrowserPanel::refillFavorites(const LibraryQuery &query) {
         }
     if (favoriteMarks_.empty())
         return;
+    if (drumRackAvailable_) {
+        Row row{nullptr, &kDrumRackInfo, {}};
+        if (favoriteMarks(row) && query.matches(kDrumRackInfo.name))
+            rows_.push_back(row);
+    }
     for (const auto &device : browserCatalog()) {
         Row row{nullptr, &device, {}};
         if (favoriteMarks(row) && query.matches(device.name))
@@ -1579,7 +1585,8 @@ void BrowserPanel::refillRows() {
         const auto role = d.instrument ? Role::Instrument : d.category == "MIDI Effects" ? Role::MidiEffect : Role::AudioEffect;
         if (swappingDevices && (!d.rackKind.empty() || !d.available || swapRole != role))
             return false;
-        const bool ownMatch = all ? std::ranges::binary_search(hits.builtins, &d) : query.matches(d.name);
+        const bool ownMatch = all && &d != &kDrumRackInfo
+                            ? std::ranges::binary_search(hits.builtins, &d) : query.matches(d.name);
         const auto presets = visiblePresets("internal", d.uid, std::nullopt, ownMatch);
         if (!ownMatch && presets.empty())
             return false;
@@ -1628,6 +1635,8 @@ void BrowserPanel::refillRows() {
     for (const auto &[glyph, category] : {std::pair{Instruments, "Instruments"}, std::pair{MidiFx, "MIDI Effects"}}) {
         if (!swappingDevices && !all && chosen.glyph != glyph) continue;
         std::vector<const BuiltinInfo *> in;
+        if (drumRackAvailable_ && !hotSwap_ && glyph == Instruments)
+            in.push_back(&kDrumRackInfo);
         for (const auto &d : browserCatalog())
             if (d.category == category)
                 in.push_back(&d);
@@ -2105,7 +2114,7 @@ std::string BrowserPanel::droppedDevice(const juce::var &description) {
     if (!text.startsWith("adi-device:"))
         return {};
     const auto uid = text.fromFirstOccurrenceOf("adi-device:", false, false).toStdString();
-    return findBrowserDevice(uid) != nullptr ? uid : std::string();
+    return uid == kDrumRackUid || findBrowserDevice(uid) != nullptr ? uid : std::string();
 }
 const PluginEntry *BrowserPanel::draggedPlugin(const juce::DragAndDropTarget::SourceDetails &details) const {
     const auto *parts = details.description.getArray();
@@ -2123,6 +2132,20 @@ const PluginEntry *BrowserPanel::draggedPlugin(const juce::DragAndDropTarget::So
 }
 bool BrowserPanel::acceptsDeviceDrop(const juce::DragAndDropTarget::SourceDetails &details) const {
     return !droppedDevice(details.description).empty() || (root_.loadPlugin && draggedPlugin(details) != nullptr);
+}
+bool BrowserPanel::dropOnDrum(const juce::DragAndDropTarget::SourceDetails &details, const DrumTarget &target) {
+    if (!root_.loadDrumDevice) return false;
+    rows::PluginRef ref;
+    if (const auto *builtin = findBuiltin(droppedDevice(details.description))) {
+        ref.format = "internal";
+        ref.uid = builtin->uid;
+        ref.name = builtin->name;
+    } else if (const auto *plugin = draggedPlugin(details)) {
+        ref = pluginReference(*plugin, !target.returnChain);
+    } else {
+        return false;
+    }
+    return root_.loadDeviceWithStatus(ref.name, [&] { return root_.loadDrumDevice(target,ref); });
 }
 bool BrowserPanel::loadDroppedDevice(const juce::DragAndDropTarget::SourceDetails &details, std::int64_t track,
                                     std::optional<std::int64_t> before) {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/sample_slots.hpp"
+#include "adi/drum_pad.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/ui/meters.hpp"
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <iterator>
 #include <limits>
+#include <set>
 #include <stdexcept>
 namespace adi {
 namespace {
@@ -134,7 +136,8 @@ void oneShotDefaults(SQLite::Database& db, PreparedSampleAssignment& prepared, b
     if (!loop) set("11", 0., 0., 1.); // Gate off: Trigger
 }
 PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t slot,const std::filesystem::path* file,
-    double rate,std::int64_t utc,audio::DecodeCache* cache,std::string_view expectedHash={},std::string_view stagedUid={}) {
+    double rate,std::int64_t utc,audio::DecodeCache* cache,std::string_view expectedHash={},std::string_view stagedUid={},
+    RowIds* batchIds=nullptr) {
     PreparedSampleAssignment result;result.deviceId=deviceId;
     try {
         if(audio::onAudioThread)throw std::runtime_error("sample assignment belongs off the audio thread");
@@ -146,7 +149,8 @@ PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t
         const auto options = uid == colorCabUid ? colorCabOptionsForReplacement(store, deviceId) : dsp::ColorCabOptions{};
         auto state = device::emptyBuiltinSample(uid, slot, options);
         if(file) {
-            RowIds ids(db);
+            RowIds local(db);
+            auto& ids = batchIds ? *batchIds : local;
             OpRequest import;const auto imported=media::prepareImport(store,*file,ids.next("media_files"),utc,import,cache);
             if(!imported.ok)throw std::runtime_error(imported.error);
             result.mediaId=imported.mediaId;
@@ -220,6 +224,109 @@ PreparedSampleAssignment prepareColorCabDesign(Store& store,std::int64_t deviceI
     } catch(const std::exception& e) {result.error=e.what();}
     return result;
 }
+PreparedSampleAssignment prepareDrumSamples(Store& store, std::int64_t track, std::int64_t rack,
+    int firstKey, std::span<const std::filesystem::path> files, double rate, std::int64_t utc,
+    audio::DecodeCache* cache, std::int64_t retainedDeviceId, bool layer) {
+    try {
+        if (audio::onAudioThread) throw std::runtime_error("Drum samples must be prepared off the audio thread.");
+        if (files.empty() || firstKey<0 || firstKey>127) throw std::runtime_error("Choose samples and a drum pad.");
+        const bool stack = layer && files.size()>1;
+        if (!stack && files.size()>static_cast<std::size_t>(128-firstKey))
+            throw std::runtime_error("There are not enough pads above this note.");
+        auto& db = store.db();
+        std::optional<SQLite::Transaction> read;
+        if (sqlite3_get_autocommit(db.getHandle()) != 0)
+            read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
+        if (!db.tableExists("rack_drum_chains")) throw std::runtime_error("Drum pads require song format 1.44.");
+        requireEditableInstrumentTrack(db, track);
+        SQLite::Statement owner(db, "SELECT chain_id FROM devices WHERE id=? AND is_rack=1 AND rack_kind='drum'");
+        owner.bind(1, rack);
+        if (!owner.executeStep() || detail::deviceChainOwner(db, owner.getColumn(0).getInt64()) != track)
+            throw std::runtime_error("The selected Drum Rack changed.");
+        RowIds ids(db);
+        SQLite::Statement last(db, "SELECT coalesce(max(ord),-1) FROM device_chains WHERE parent_device_id=?");
+        last.bind(1, rack);
+        if (!last.executeStep()) throw std::runtime_error("The Drum Rack changed.");
+        auto order = last.getColumn(0).getInt64();
+        PreparedSampleAssignment batch;
+        std::set<std::string> mediaHashes;
+        bool newReference = false;
+        const auto padChain = [&](int key, const std::string& name) {
+            SQLite::Statement pad(db, "SELECT c.id FROM device_chains c JOIN rack_drum_chains m ON m.chain_id=c.id "
+                                      "WHERE c.parent_device_id=? AND m.is_return=0 AND m.receive_note=? ORDER BY c.ord,c.id");
+            pad.bind(1, rack);
+            pad.bind(2, key);
+            const bool occupied = pad.executeStep();
+            const auto chain = occupied ? pad.getColumn(0).getInt64() : ids.next("device_chains");
+            if (occupied && pad.executeStep()) throw std::runtime_error("Choose one layer to replace on this pad.");
+            if (!occupied) {
+                if (order==std::numeric_limits<std::int64_t>::max()) throw std::runtime_error("Drum chain order is exhausted.");
+                OpRequest create;
+                create.opType = "chain.create";
+                create.targetKind = "chain";
+                create.targetId = chain;
+                create.payload = {{"id",chain},{"device",rack},{"ord",++order},
+                                  {"name",name},{"drum",{{"receive",key},{"play",60}}}};
+                batch.requests.push_back(std::move(create));
+            }
+            return chain;
+        };
+        std::int64_t nested = 0;
+        if (stack) {
+            const auto parent = padChain(firstKey, "Instrument Rack");
+            auto layers = detail::preparePadBuiltin(store, detail::kPadLayersUid, track, parent, retainedDeviceId);
+            if (!layers.ok) throw std::runtime_error(layers.error);
+            nested = retainedDeviceId = layers.deviceId;
+            for (auto& request : layers.requests) batch.requests.push_back(std::move(request));
+        }
+        for (std::size_t i=0; i<files.size(); ++i) {
+            const auto name = media::pathUtf8(files[i].stem());
+            const auto chain = stack ? ids.next("device_chains") : padChain(firstKey + static_cast<int>(i),name);
+            if (stack) {
+                auto& create = batch.requests.emplace_back();
+                create.opType = "chain.create";
+                create.targetKind = "chain";
+                create.targetId = chain;
+                create.payload = {{"id",chain},{"device",nested},{"ord",static_cast<std::int64_t>(i)},{"name",name}};
+            }
+            auto insertion = detail::preparePadBuiltin(store, oneShotUid, track, chain, retainedDeviceId);
+            if (!insertion.ok) throw std::runtime_error(insertion.error);
+            retainedDeviceId = insertion.deviceId;
+            auto sample = prepare(store, insertion.deviceId, sampleInstrumentSlot, &files[i], rate, utc, cache, {}, oneShotUid, &ids);
+            if (!sample.ok) return sample;
+            if (i==0) {
+                batch.sourceFile = sample.sourceFile;
+                batch.options = sample.options;
+                batch.deviceId = insertion.deviceId;
+                batch.mediaId = sample.mediaId;
+            }
+            // Each preparation sees the same read snapshot. All OneShots in
+            // this batch share its single reference and one import per hash.
+            for (auto& request : insertion.requests) {
+                if (request.opType=="pluginRef.register") {
+                    if (newReference) continue;
+                    newReference = true;
+                }
+                batch.requests.push_back(std::move(request));
+            }
+            for (auto& request : sample.requests) {
+                if (request.opType=="media.import" &&
+                    !mediaHashes.insert(request.payload.at("row").at("hash_blake3").get<std::string>()).second) continue;
+                batch.requests.push_back(std::move(request));
+            }
+            batch.blobs.insert(batch.blobs.end(),std::make_move_iterator(sample.blobs.begin()),std::make_move_iterator(sample.blobs.end()));
+        }
+        for (auto& request : batch.requests)
+            request.label = stack ? "Layer Drum Samples" : files.size()==1 ? "Load Drum Sample" : "Load Drum Samples";
+        batch.ok = true;
+        return batch;
+    } catch (const std::exception& e) {
+        PreparedSampleAssignment refused;
+        refused.error = e.what();
+        return refused;
+    }
+}
+
 PreparedSampleAssignment prepareSampleInstrument(Store& store, std::int64_t track,
     const std::filesystem::path& file, double rate, std::int64_t utc,
     audio::DecodeCache* cache, std::int64_t retainedDeviceId, std::string_view sampleInstrumentUid) {

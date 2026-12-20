@@ -123,6 +123,7 @@ bool DeviceHost::rebuildModel(const rows::Model& model, engine::NodePreparePolic
     opts.keyTapFor = spec_.keyTapFor;
     opts.keyDeviceFor = spec_.keyDeviceFor;
     opts.sendFor = spec_.sendFor;
+    opts.drumSendFor = spec_.drumSendFor;
     opts.sendTailFor = spec_.sendTailFor;
     opts.feedbackFor = spec_.feedbackFor;
     opts.eventSourceFor = spec_.eventSourceFor;

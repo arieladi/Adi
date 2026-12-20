@@ -16,6 +16,13 @@ struct Zone {
 enum class FadeLaw : std::uint8_t { Gain, Power };
 enum class RackKind : std::uint8_t { Instrument, MidiEffect, AudioEffect, Drum };
 
+// DEV-04. All Notes has no Receive key and always passes the incoming pitch.
+struct DrumMapping {
+    std::optional<std::int64_t> receive, play, choke;
+    bool isReturn = false;
+    bool operator==(const DrumMapping &) const = default;
+};
+
 struct Zones {
     // A SQL NULL is a present full-range Zone. An empty optional denotes
     // malformed persisted bytes, which cannot admit an applicable event.

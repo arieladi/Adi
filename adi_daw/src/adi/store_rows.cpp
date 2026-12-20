@@ -627,18 +627,21 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               m.pluginRefs.push_back(std::move(r));
           });
 
-    // Both staged tables are optional: the chain mix (1.43) and the chain
-    // colour (1.42). A missing one reads as no row.
+    // Staged tables are optional: chain mix (1.43), chain colour (1.42), and
+    // drum rack pads/returns (1.44). A missing one reads as no row.
     const bool hasChainMix = db.tableExists("rack_chain_mix");
     const bool hasChainColor = db.tableExists("device_chain_colors");
-    const std::string chainSql =
-        std::string("SELECT c.id, parent_device_id, track_id, ord, name, muted, soloed, key_zone, vel_zone, chain_zone, ") +
-        (hasChainMix ? "coalesce(m.volume_db,0), coalesce(m.pan,0), " : "0, 0, ") +
-        (hasChainColor ? "col.color " : "NULL ") +
-        "FROM device_chains c " +
-        (hasChainMix ? "LEFT JOIN rack_chain_mix m ON m.chain_id=c.id " : "") +
-        (hasChainColor ? "LEFT JOIN device_chain_colors col ON col.chain_id=c.id " : "") +
-        "ORDER BY track_id, parent_device_id, ord, c.id";
+    m.drumRackStorage = db.tableExists("rack_drum_chains");
+    std::string chainSql =
+        "SELECT c.id, parent_device_id, track_id, ord, name, muted, soloed, key_zone, vel_zone, chain_zone, ";
+    chainSql += hasChainMix ? "coalesce(m.volume_db,0), coalesce(m.pan,0), " : "0, 0, ";
+    chainSql += hasChainColor ? "col.color" : "NULL";
+    if (m.drumRackStorage) chainSql += ", d.chain_id, d.receive_note, d.play_note, d.choke_group, d.is_return";
+    chainSql += " FROM device_chains c ";
+    if (hasChainMix) chainSql += "LEFT JOIN rack_chain_mix m ON m.chain_id=c.id ";
+    if (hasChainColor) chainSql += "LEFT JOIN device_chain_colors col ON col.chain_id=c.id ";
+    if (m.drumRackStorage) chainSql += "LEFT JOIN rack_drum_chains d ON d.chain_id=c.id ";
+    chainSql += "ORDER BY track_id, parent_device_id, ord, c.id";
     query(m, db, "device_chains", chainSql.c_str(),
           [&](const SQLite::Statement& st) {
               DeviceChain c;
@@ -668,8 +671,37 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               c.volumeDb = st.getColumn(10).getDouble();
               c.pan = st.getColumn(11).getDouble();
               c.color = optInt(st, 12);
+              if (m.drumRackStorage && !st.getColumn(13).isNull())
+                  c.drum = rack::DrumMapping{optInt(st, 14), optInt(st, 15), optInt(st, 16), flag(st, 17)};
               m.deviceChains.push_back(std::move(c));
           });
+
+    if (m.drumRackStorage && db.tableExists("rack_chain_sends")) {
+        std::map<std::int64_t, DeviceChain*> branches;
+        for (auto& branch : m.deviceChains)
+            if (branch.drum && branch.parentDeviceId) branches.emplace(branch.id, &branch);
+        query(m, db, "rack_chain_sends",
+              "SELECT id,chain_id,return_chain_id,return_track_id,gain_db FROM rack_chain_sends ORDER BY id",
+              [&](const SQLite::Statement& st) {
+                  const DrumSend send{st.getColumn(0).getInt64(), optInt(st, 2), optInt(st, 3), st.getColumn(4).getDouble()};
+                  const auto source = branches.find(st.getColumn(1).getInt64());
+                  const auto target = send.returnChain ? branches.find(*send.returnChain) : branches.end();
+                  if (source != branches.end()) {
+                      auto& branch = *source->second;
+                      if (!branch.drum->isReturn && target != branches.end() && target->second->drum->isReturn &&
+                          target->second->parentDeviceId == branch.parentDeviceId && !send.returnTrack) {
+                          branch.drumSends.push_back(send);
+                          return;
+                      }
+                      if (branch.drum->isReturn && !send.returnChain && send.returnTrack && branch.drumSends.empty() &&
+                          trackById.contains(*send.returnTrack) && trackById.at(*send.returnTrack)->kind == "return") {
+                          branch.drumSends.push_back(send);
+                          return;
+                      }
+                  }
+                  m.problems.push_back("rack_chain_sends#" + std::to_string(send.id) + ": invalid drum send endpoints");
+              });
+    }
 
     query(m, db, "devices",
           "SELECT id, chain_id, ord, plugin_ref_id, name, enabled, is_rack, "

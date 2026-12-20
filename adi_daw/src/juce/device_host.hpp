@@ -110,6 +110,7 @@ public:
         engine::KeyTapFn keyTapFor;
         engine::DeviceKeyFn keyDeviceFor;
         engine::SendFn sendFor;
+        engine::SendFn drumSendFor;
         engine::SendFn sendTailFor;
         /// And what closes a return's send into itself. Unset, no loop is made.
         engine::FeedbackFn feedbackFor;

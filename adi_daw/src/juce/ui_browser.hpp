@@ -18,6 +18,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+namespace adi { struct DrumTarget; }
 namespace adi::settings { class AppSettings; }
 namespace adi::ui {
 class AdiRootComponent;
@@ -266,6 +267,11 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     // The app's scan, each time it changes: Plug-Ins refills when it is shown, and the Status Bar says a
     // scan's start and end while it is.
     void setPluginScan(const PluginScan &);
+    void setDrumRackAvailable(bool available) {
+        if (drumRackAvailable_ == available) return;
+        drumRackAvailable_ = available;
+        refill();
+    }
     const PluginListing &plugins() const noexcept { return pluginScan_.listing; }
     const PluginScan &pluginScan() const noexcept { return pluginScan_; }
     // What a load of a plug-in says where nothing can load it (outside the application).
@@ -276,6 +282,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     static juce::String deviceDescription(const BuiltinInfo &);
     static std::string droppedDevice(const juce::var &description);
     bool acceptsDeviceDrop(const juce::DragAndDropTarget::SourceDetails &) const;
+    bool dropOnDrum(const juce::DragAndDropTarget::SourceDetails &, const DrumTarget &);
     bool loadDroppedDevice(const juce::DragAndDropTarget::SourceDetails &, std::int64_t track,
                            std::optional<std::int64_t> before = {});
     // The drag's description of these files: what the lanes accept as a drop (`dropDescription`).
@@ -390,6 +397,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     bool selectExported(const std::filesystem::path &);
     std::map<std::string, std::set<std::filesystem::path>> openFolders_;
     std::set<std::string, std::less<>> openGroups_;
+    bool drumRackAvailable_ = false;
     bool ready_ = false;
     void showPendingPlaces(std::span<const LibraryFolder>);
     void timerCallback() override { repaint(sidebarArea_); }

@@ -335,6 +335,12 @@ struct PluginRef {
     std::optional<std::int64_t> shellId;
 };
 
+struct DrumSend {
+    std::int64_t id = 0;
+    std::optional<std::int64_t> returnChain, returnTrack;
+    double gainDb = 0;
+};
+
 /// `device_chains`: exactly one owner, a track or a rack device (the schema's
 /// CHECK). A chain directly on a track IS that track's signal path.
 struct DeviceChain {
@@ -347,6 +353,8 @@ struct DeviceChain {
     bool soloed = false;
     std::optional<std::int64_t> color;
     rack::Zones zones{};
+    std::optional<rack::DrumMapping> drum{};
+    std::vector<DrumSend> drumSends{};
     double volumeDb = 0.0, pan = 0.0;
 };
 
@@ -480,6 +488,7 @@ struct Model {
     std::vector<Media> media;
     std::vector<Routing> routing;
     std::vector<PluginRef> pluginRefs;
+    bool drumRackStorage = false;
     std::vector<DeviceChain> deviceChains;
     std::vector<Device> devices;
     std::vector<PluginParam> pluginParams;

@@ -14,6 +14,7 @@
 #include "../src/juce/ui_builtin_cards.hpp"
 #include "../src/juce/builtin_cards/vocoder.hpp"
 #include "adi/dsp/multiband_dynamics.hpp"
+#include "adi/drum_pad.hpp"
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
@@ -6386,6 +6387,408 @@ void bypassedDeviceAppearance(AppCommands &commands, const std::filesystem::path
           "SC-90: reactivating restores the appearance of the whole device");
     view.setLookAndFeel(nullptr);
 }
+void drumBrowser(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "drum-browser.adi", true, {}, error);
+    check(document != nullptr, "SC-295: open the kit browser");
+    if (!document) return;
+    auto &store = document->store();
+    check(test::installDrumChains(store), "SC-295: stage the drum schema");
+    document->view().refresh(store);
+    check(document->synchronise(), "SC-295: publish the staged project");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "drum-browser");
+    root.loadBuiltin = [&](const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
+        return document->insertBuiltin(uid, track, before);
+    };
+    root.arrangement.geometry.selection.track = 2;
+    root.setSize(1250, 810);
+    root.frame();
+    auto &browser = root.browser;
+    const auto row = [&]() -> int {
+        for (std::size_t i = 0; i < browser.rows().size(); ++i)
+            if (const auto *device = browser.rows()[i].device; device && device->name == "Drum Rack")
+                return static_cast<int>(i);
+        return -1;
+    };
+    const auto choose = [&](const char *label) {
+        for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
+            if (browser.sidebar()[i].name == label) {
+                browser.choose(static_cast<int>(i));
+                break;
+            }
+    };
+    choose("Instruments");
+    check(row()==0, "SC-295: Drum Rack appears alphabetically in Instruments on a staged project");
+    choose("All");
+    browser.search.setText("drum rack", false);
+    browser.search.onTextChange();
+    const auto hit = row();
+    check(hit >= 0, "SC-295: All finds the kit by name");
+    if (hit < 0) return;
+    const auto &info = *browser.rows()[static_cast<std::size_t>(hit)].device;
+    check(BrowserPanel::droppedDevice(BrowserPanel::deviceDescription(info)) == info.uid,
+          "SC-295: the kit can be dragged from search results");
+    check(browser.load(hit) && store.db().execAndGet("SELECT count(*) FROM devices WHERE rack_kind='drum'").getInt()==1,
+          "SC-295: load the search result as an empty kit on the selected MIDI track");
+}
+
+void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "drum-editor.adi", true, {}, error);
+    check(document != nullptr, "SC-295: open a kit in the note editor");
+    if (!document) return;
+    auto &store = document->store();
+    check(test::installDrumChains(store), "SC-295: install pad assignments");
+    auto &db = store.db();
+    db.exec("INSERT INTO device_chains(id,track_id) VALUES(70,2);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(71,70,'Kit',1,'drum');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES"
+            "(72,71,0,'Kick'),(73,71,1,'Hat'),(74,71,2,'Empty'),(75,71,3,'Room');"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES"
+            "(80,72,'Low',1,'instrument'),(81,73,'High',1,'instrument'),(82,75,'Space',1,'audio_effect');"
+            "INSERT INTO rack_drum_chains(chain_id,receive_note,is_return) VALUES"
+            "(72,36,0),(73,42,0),(74,37,0),(75,NULL,1);");
+    document->view().refresh(store);
+    std::vector<OpRequest> setup(3);
+    setup[2].opType = "track.create";
+    setup[2].payload = {{"id",41},{"kind","return"},{"name","Hall"}};
+    setup[0].opType = "clip.create";
+    setup[0].payload = {{"id",11},{"track",2},{"kind","midi"},{"pos",0},{"length",textproj::kWhole}};
+    setup[1].opType = "note.insert";
+    setup[1].payload = {{"clip",11},{"note",1},{"start",0},{"dur",120},{"key",36}};
+    check(document->ops().submit(std::move(setup)).ok && document->synchronise(), "SC-295: put a kick in a clip");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "drum-editor");
+    root.setSize(1250, 810);
+    const auto refresh = [&] { document->tick(32); root.frame(); };
+    refresh();
+    root.selectClip(11);
+    root.showClipView();
+    refresh();
+    auto &ed = root.clipView.notes;
+    check(root.clipView.clip()==11 && !ed.folded() && ed.keys.rowCount()==2 && ed.keys.rowOf(42)==0 &&
+              ed.keys.rowOf(36)==1 && ed.named(36)=="Kick" && ed.named(42)=="Hat",
+          "SC-295: with Fold off the ruler names just the two occupied pads, highest first");
+    ed.setFold(true);
+    check(ed.folded() && ed.keys.rowCount()==1 && ed.keys.rowOf(36)==0,
+          "SC-295: Fold to Notes hides the unused hat");
+    check(document->swapDrumPads(2,71,36,38), "SC-295: move the pad while its note is open");
+    refresh();
+    check(ed.keys.rowOf(36)==0 && ed.named(36)!="Kick", "SC-295: Fold to Notes still shows the old note");
+    ed.setFold(false);
+    check(!ed.folded() && ed.keys.rowCount()==2 && !ed.keys.rowOf(36) && ed.named(38)=="Kick",
+          "SC-295: unfold to the new kit mapping");
+    check(document->ops().undo().ok, "SC-295: undo the pad move");
+    refresh();
+    check(ed.keys.rowOf(36)==1 && !ed.keys.rowOf(38) && ed.named(36)=="Kick",
+          "SC-295: the open editor follows Undo without reselecting the clip");
+
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.arrangement.geometry.selection.track = 2;
+    root.setDetailViews(false, true);
+    refresh();
+    refresh();
+    const auto child = [](juce::Component &parent, const juce::String &title) -> juce::Component * {
+        for (auto *item : parent.getChildren())
+            if (item->getTitle() == title) return item;
+        return nullptr;
+    };
+    auto *pads = root.devices.panels.empty() ? nullptr : child(*root.devices.panels.front(), "Pad View");
+    check(pads && pads->isVisible() && !pads->getBounds().isEmpty(), "SC-295: Drum Rack presents a Pad View");
+    if (!pads) return;
+    auto *kick = child(*pads, "C1");
+    auto *hat = child(*pads, "F#1");
+    auto *last = child(*pads, "D#2");
+    auto *empty = child(*pads, "C#1");
+    check(kick && kick->getName()=="Kick" && hat && hat->getName()=="Hat" && last && empty &&
+              kick->getY()>hat->getY() && kick->getX()<hat->getX() && !child(*pads,"E2"),
+          "SC-295: sixteen pads, C1 at bottom left through D#2 at top right");
+    if (!kick || !hat || !empty) return;
+    const auto centre = [](juce::Component &item) { return item.getLocalBounds().getCentre().toFloat(); };
+    int preview = -1, releases = 0;
+    root.previewMidiNote = [&](std::int64_t track, int key, int velocity, bool held) {
+        if (track==2 && velocity>0 && held) preview = key;
+        return true;
+    };
+    root.stopMidiPreview = [&] { ++releases; };
+    auto *listen = child(*kick, "Preview");
+    if (listen) {
+        listen->mouseDown(pressAt(*listen, centre(*listen), juce::ModifierKeys::leftButtonModifier));
+        listen->mouseUp(pressAt(*listen, centre(*listen)));
+    }
+    check(preview==36 && releases==1, "SC-295: Preview holds a C1 on this track until released");
+    kick->mouseDown(pressAt(*kick, centre(*kick)));
+    kick->mouseUp(pressAt(*kick, centre(*kick)));
+    auto *list = dynamic_cast<juce::ListBox *>(child(*root.devices.panels.front(), "Rack Chains"));
+    check(list && list->isRowSelected(0) && list->getNumSelectedRows()==1, "SC-295: a pad selects its chain");
+    auto *mute = dynamic_cast<juce::Button *>(child(*kick, "Mute"));
+    auto *solo = dynamic_cast<juce::Button *>(child(*hat, "Solo"));
+    if (mute && mute->onClick) mute->onClick();
+    refresh();
+    if (solo && solo->onClick) solo->onClick();
+    refresh();
+    check(db.execAndGet("SELECT muted FROM device_chains WHERE id=72").getInt()==1 &&
+              db.execAndGet("SELECT soloed FROM device_chains WHERE id=73").getInt()==1,
+          "SC-295: Mute and Solo operate on the corresponding chains");
+    int from = -1, to = -1;
+    bool combine = false;
+    root.swapDrumPads = [&](std::int64_t track, std::int64_t rack, int a, int b, bool layerPads) {
+        combine = layerPads;
+        if (track!=2 || rack!=71) return false;
+        from=a;
+        to=b;
+        return document->swapDrumPads(track,rack,a,b);
+    };
+    const auto target = kick->getLocalPoint(hat, centre(*hat));
+    kick->mouseDown(pressAt(*kick, centre(*kick), juce::ModifierKeys::leftButtonModifier));
+    kick->mouseDrag(pressAt(*kick, target, juce::ModifierKeys::leftButtonModifier));
+    kick->mouseUp(pressAt(*kick, target));
+    refresh();
+    check(!combine && from==36 && to==42 && kick->getName()=="Hat" && hat->getName()=="Kick",
+          "SC-295: dragging between two pads swaps their Receive notes and names");
+    int first = -1;
+    std::vector<std::filesystem::path> samples;
+    bool stacked = false;
+    root.loadDrumSamples = [&](std::int64_t track, std::int64_t rack, int start,
+                               std::span<const std::filesystem::path> paths, bool stack) {
+        stacked = stack;
+        if (track!=2 || rack!=71) return false;
+        first = start;
+        samples.assign(paths.begin(), paths.end());
+        return true;
+    };
+    const juce::StringArray files{"hat.wav", "kick.wav"};
+    if (auto *drop = dynamic_cast<juce::FileDragAndDropTarget *>(pads); drop && drop->isInterestedInFileDrag(files))
+        drop->filesDropped(files,empty->getBounds().getCentreX(),empty->getBounds().getCentreY());
+    check(first==37 && samples==std::vector<std::filesystem::path>{"hat.wav","kick.wav"},
+          "SC-309: a file drop delivers all samples in order starting at the pointed key");
+    check(!stacked, "SC-309: an ordinary drop fills successive pads");
+    {
+#if JUCE_MAC
+        const int modifier = juce::ModifierKeys::commandModifier;
+#else
+        const int modifier = juce::ModifierKeys::altModifier;
+#endif
+        const juce::ScopedValueSetter<juce::ModifierKeys> held(juce::ModifierKeys::currentModifiers,
+                                                             juce::ModifierKeys(modifier));
+        auto *drop = dynamic_cast<juce::DragAndDropTarget *>(pads);
+        const juce::DragAndDropTarget::SourceDetails details("adi-sample:hat.wav\nkick.wav", nullptr,
+                                                             hat->getBounds().getCentre());
+        if (drop && drop->isInterestedInDragSource(details)) drop->itemDropped(details);
+        check(stacked && first==42 && samples.size()==2, "SC-309: Alt-drag from the Browser layers both files on F#1");
+    }
+
+    OpRequest layer;
+    layer.opType = "chain.setDrum";
+    layer.payload = {{"id",73},{"receive",42}};
+    check(document->ops().submit(std::move(layer)).ok, "SC-295: give two chains the same Receive note");
+    first = -1;
+    if (auto *drop = dynamic_cast<juce::FileDragAndDropTarget *>(pads))
+        drop->filesDropped(files,empty->getBounds().getCentreX(),empty->getBounds().getCentreY());
+    check(first==-1, "SC-295: ignore a stale drop after the mapping changes");
+    refresh();
+    hat->mouseDown(pressAt(*hat, centre(*hat)));
+    hat->mouseUp(pressAt(*hat, centre(*hat)));
+    check(hat->getName()=="Multi" && list && list->getNumSelectedRows()==2 &&
+              list->isRowSelected(0) && list->isRowSelected(1),
+          "SC-295: one pad selects both mapped chains");
+    auto *group = dynamic_cast<juce::Button *>(child(*hat, "Mute"));
+    if (group && group->onClick) group->onClick();
+    refresh();
+    const auto muted = [&] { return db.execAndGet("SELECT sum(muted) FROM device_chains WHERE id IN (72,73)").getInt(); };
+    check(muted()==2, "SC-295: mute both chains from a mixed pad");
+    if (group && group->onClick) group->onClick();
+    refresh();
+    check(muted()==0 && document->ops().undo().ok && muted()==2,
+          "SC-295: unmute both chains in one undoable step");
+    refresh();
+    const auto advance = [&](int key, int flags) { return pads->keyPressed(juce::KeyPress(key, juce::ModifierKeys(flags), 0)); };
+    check(advance(juce::KeyPress::upKey,0) && child(*pads, "E2")==kick &&
+              advance(juce::KeyPress::downKey,juce::ModifierKeys::altModifier) && child(*pads, "C2")==kick,
+          "SC-309: the overview moves sixteen keys with an arrow or a row with Alt");
+    for (int i = 0; i < 10; ++i) advance(juce::KeyPress::upKey,0);
+    check(child(*pads, "G8")==last, "SC-309: the last page ends at key 127");
+    for (int i = 0; i < 10; ++i) advance(juce::KeyPress::downKey,0);
+    check(child(*pads, "C-2")==kick, "SC-309: the first page begins at key 0");
+    const auto bottom = static_cast<float>(pads->getHeight());
+    pads->mouseDown(pressAt(*pads, {8.f, bottom*.95f}));
+    pads->mouseDrag(pressAt(*pads, {8.f, bottom*.825f}, juce::ModifierKeys::leftButtonModifier));
+    check(child(*pads, "E-1")==kick, "SC-309: dragging the overview moves a bank of sixteen");
+    root.stopMidiPreview = {};
+    root.previewMidiNote = {};
+
+    auto *io = dynamic_cast<juce::Button *>(child(*root.devices.panels.front(), "Input/Output"));
+    check(io && io->isVisible() && list, "SC-295: show the rack's Input/Output section");
+    if (!io || !list) return;
+    io->setToggleState(true, juce::dontSendNotification);
+    if (io->onClick) io->onClick();
+    refresh();
+    const auto control = [&](const char *name) -> juce::Component * {
+        auto *line = list->getComponentForRowNumber(0);
+        return line ? child(*line, name) : nullptr;
+    };
+    const auto receive = [&] { return dynamic_cast<juce::ComboBox *>(control("Receive")); };
+    const auto play = [&] { return dynamic_cast<juce::Slider *>(control("Play")); };
+    const auto choke = [&] { return dynamic_cast<juce::ComboBox *>(control("Choke")); };
+    const bool controls = receive() && play() && choke() && receive()->isVisible() && !receive()->getBounds().isEmpty();
+    check(controls, "SC-295: the drum chain exposes Receive, Play and Choke beside the mixer");
+    if (!controls) return;
+    check(receive()->getNumItems()==129 && receive()->getText().contains("42") &&
+              receive()->getText().contains("F#1") && receive()->getText().containsIgnoreCase("hat") &&
+              choke()->getNumItems()==17, "SC-295: the note chooser includes the GM name, pitch and number");
+    receive()->setSelectedId(37, juce::sendNotificationSync);
+    refresh();
+    play()->setValue(60., juce::sendNotificationSync);
+    refresh();
+    choke()->setSelectedId(17, juce::sendNotificationSync);
+    refresh();
+    const auto mapped = [&] {
+        return db.execAndGet("SELECT count(*) FROM rack_drum_chains WHERE chain_id=72 "
+                             "AND receive_note=36 AND play_note=60 AND choke_group=16").getInt()==1;
+    };
+    advance(juce::KeyPress::upKey,0);
+    advance(juce::KeyPress::upKey,juce::ModifierKeys::altModifier);
+    check(mapped() && kick->getName()=="Kick", "SC-295: the chain plays middle C from C1 in choke group 16");
+    receive()->setSelectedId(129, juce::sendNotificationSync);
+    refresh();
+    check(receive()->getText()=="All Notes" && !play()->isEnabled() && !choke()->isEnabled() &&
+              db.execAndGet("SELECT count(*) FROM rack_drum_chains WHERE chain_id=72 AND receive_note IS NULL "
+                            "AND play_note IS NULL AND choke_group IS NULL").getInt()==1,
+          "SC-295: All Notes passes incoming keys through and disables Play and Choke");
+    check(document->ops().undo().ok && mapped(), "SC-295: one Undo restores all three mapping choices");
+    refresh();
+    check(play()->isEnabled() && choke()->isEnabled() && play()->getValue()==60. && choke()->getSelectedId()==17,
+          "SC-295: the chain controls follow Undo");
+
+    const auto panelChild = [&](const char *title) { return child(*root.devices.panels.front(), title); };
+    auto *sends = dynamic_cast<juce::Button *>(panelChild("Sends"));
+    auto *returns = dynamic_cast<juce::Button *>(panelChild("Returns"));
+    check(sends && returns && list->getListBoxModel()->getNumRows()==3 && !control("Send A"),
+          "SC-295: a return lives outside the three regular chains, with Sends and Returns initially hidden");
+    if (!sends || !returns) return;
+    for (auto *button : {sends, returns}) {
+        button->setToggleState(true, juce::dontSendNotification);
+        if (button->onClick) button->onClick();
+        refresh();
+    }
+    const auto send = [&] { return dynamic_cast<juce::Slider *>(control("Send A")); };
+    auto *section = dynamic_cast<juce::ListBox *>(panelChild("Return Chains"));
+    const auto output = [&] {
+        auto *line = section ? section->getComponentForRowNumber(0) : nullptr;
+        return line ? dynamic_cast<juce::ComboBox *>(child(*line,"Audio To")) : nullptr;
+    };
+    check(section && section->isVisible() && section->getY()>=list->getBottom() && section->getListBoxModel()->getNumRows()==1 &&
+              output() && output()->getText()=="Rack Output" && !output()->getBounds().isEmpty() &&
+              send() && send()->getValue()==-150. && !send()->getBounds().isEmpty(),
+          "SC-295: send A starts off and the return below the chains feeds the rack");
+    if (!send() || !output()) return;
+    // The slider snaps -9 to its 0.1 dB step; Apple clang's arithmetic leaves that a few ulps
+    // from -9 (-8.9999999999999929), so the dB values below are compared within 1e-9.
+    send()->setValue(-9., juce::sendNotificationSync);
+    refresh();
+    check(db.execAndGet("SELECT count(*) FROM rack_chain_sends WHERE chain_id=72 AND return_chain_id=75 "
+                        "AND abs(gain_db+9)<1e-9").getInt()==1, "SC-295: set the kick send to the Room return");
+    for (int i = 0; i < output()->getNumItems(); ++i)
+        if (output()->getItemText(i).contains("Hall")) {
+            output()->setSelectedItemIndex(i, juce::sendNotificationSync);
+            break;
+        }
+    refresh();
+    check(db.execAndGet("SELECT count(*) FROM rack_chain_sends WHERE chain_id=75 AND return_track_id=41 "
+                        "AND gain_db=0").getInt()==1, "SC-295: route Room to the song's Hall return");
+    output()->setSelectedItemIndex(0,juce::sendNotificationSync);
+    refresh();
+    check(db.execAndGet("SELECT count(*) FROM rack_chain_sends").getInt()==1 && document->ops().undo().ok,
+          "SC-295: returning to Rack Output clears just the song send");
+    refresh();
+    check(output()->getText().contains("Hall") && std::abs(send()->getValue()+9.)<1e-9,
+          "SC-295: Undo restores the destination");
+    const auto add = [&] { return dynamic_cast<juce::Button *>(panelChild("Create Return Chain")); };
+    // With Returns ON and Sends OFF, adding/undoing a return chain keeps panel width unchanged
+    // and must still re-layout the Return Chains list height so new rows are visible.
+    sends->setToggleState(false, juce::dontSendNotification);
+    if (sends->onClick) sends->onClick();
+    refresh();
+    const int oneReturnHeight = section->getHeight();
+    if (add() && add()->isEnabled() && add()->onClick) add()->onClick();
+    refresh();
+    refresh();
+    auto *secondReturnRow = section->getComponentForRowNumber(1);
+    check(section->getListBoxModel()->getNumRows()==2 && section->getHeight()>=oneReturnHeight+20 &&
+              secondReturnRow && section->getLocalBounds().contains(secondReturnRow->getBounds()),
+          "SC-295: creating a return chain with Sends hidden expands the Return Chains section to show it");
+    check(document->ops().undo().ok, "SC-295: undo creating the return chain while Sends is hidden");
+    refresh();
+    refresh();
+    check(section->getListBoxModel()->getNumRows()==1 && section->getHeight()==oneReturnHeight,
+          "SC-295: Undo shrinks the Return Chains section back while Sends is hidden");
+    sends->setToggleState(true, juce::dontSendNotification);
+    if (sends->onClick) sends->onClick();
+    refresh();
+    for (int i = 1; i < 6; ++i) {
+        if (add() && add()->isEnabled() && add()->onClick) add()->onClick();
+        refresh();
+        refresh();
+    }
+    check(add() && add()->isVisible() && !add()->isEnabled() && section->getListBoxModel()->getNumRows()==6 &&
+              list->getListBoxModel()->getNumRows()==3 && control("Send F") && !control("Send G"),
+          "SC-295: six returns provide six send controls and disable creation of a seventh");
+    check(document->ops().undo().ok, "SC-295: undo adding a return");
+    refresh();
+    refresh();
+    check(add() && add()->isEnabled() && !control("Send F") && control("Send E"),
+          "SC-295: Undo removes the corresponding send and re-enables creation");
+
+    DrumTarget destination{};
+    std::string dropped;
+    root.loadDrumDevice = [&](const DrumTarget &target, const rows::PluginRef &ref) {
+        destination = target;
+        dropped = ref.uid;
+        return true;
+    };
+    const auto dropEffect = [](juce::Component *area, juce::Point<int> point) {
+        auto *drop = dynamic_cast<juce::DragAndDropTarget *>(area);
+        const juce::DragAndDropTarget::SourceDetails details("adi-device:org.adidaw.builtin.utility", nullptr, point);
+        if (drop && drop->isInterestedInDragSource(details)) drop->itemDropped(details);
+    };
+    dropEffect(pads,kick->getBounds().getCentre());
+    check(destination.track==2 && destination.rack==71 && destination.key==36 &&
+              !destination.returnChain && dropped=="org.adidaw.builtin.utility",
+          "SC-309: dropping an effect on the kick targets its note inside the rack");
+    dropped.clear();
+    dropEffect(section->getComponentForRowNumber(0),{10,10});
+    check(destination.track==2 && destination.rack==71 && destination.returnChain==75 &&
+              dropped=="org.adidaw.builtin.utility", "SC-309: the return strip accepts an effect on its own chain");
+    root.loadDrumDevice = {};
+    root.swapDrumPads = [&](std::int64_t track, std::int64_t rack, int a, int b, bool layerPads) {
+        combine = layerPads && track==2 && rack==71 && a==36 && b==42;
+        return true;
+    };
+#if JUCE_MAC
+    const int layerModifier = juce::ModifierKeys::commandModifier;
+#else
+    const int layerModifier = juce::ModifierKeys::altModifier;
+#endif
+    const auto end = kick->getLocalPoint(hat,centre(*hat));
+    kick->mouseDown(pressAt(*kick,centre(*kick),juce::ModifierKeys::leftButtonModifier|layerModifier));
+    kick->mouseDrag(pressAt(*kick,end,juce::ModifierKeys::leftButtonModifier|layerModifier));
+    kick->mouseUp(pressAt(*kick,end,layerModifier));
+    check(combine, "SC-309: Alt-drag from pad to pad requests one combined Instrument Rack");
+    const bool grouped = document->swapDrumPads(2,71,36,42,true);
+    check(grouped && db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains l ON l.id=d.chain_id "
+                                 "JOIN devices r ON r.id=l.parent_device_id AND r.rack_kind='instrument' "
+                                 "JOIN rack_drum_chains m ON m.chain_id=r.chain_id "
+                                 "WHERE m.receive_note=42 AND l.muted=1 AND d.id IN (80,81)").getInt()==2 &&
+              db.execAndGet("SELECT count(*) FROM device_chains WHERE id=73 AND muted=0 AND soloed=0").getInt()==1,
+          "SC-309: move the individual mixers inside the new rack and leave the combined pad active");
+    check(grouped && document->ops().undo().ok && muted()==2 && mapped() &&
+              db.execAndGet("SELECT count(*) FROM rack_chain_sends WHERE chain_id=72 AND return_chain_id=75 "
+                            "AND abs(gain_db+9)<1e-9").getInt()==1,
+          "SC-309: one Undo restores the source mixer, mapping, choke and send");
+    root.swapDrumPads = {};
+}
+
 void rackMixer(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "rack-mixer.adi", true, {}, error);
@@ -6606,13 +7009,13 @@ void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {
     const auto rack = std::find_if(publication->begin(), publication->end(), [](const auto &item) {
         return item.id == 78;
     });
-    check(rack != publication->end() && rack->rack && rack->chains.size() == 2 &&
-              rack->chains[0].name == "Low" && rack->chains[1].name == "High" &&
-              rack->chains[0].activity && rack->chains[1].activity,
+    check(rack != publication->end() && rack->rack && rack->rackChains.size() == 2 &&
+              rack->rackChains[0].name == "Low" && rack->rackChains[1].name == "High" &&
+              rack->rackChains[0].activity && rack->rackChains[1].activity,
           "SC-305: the parameter feed exposes chain names and independent activity in display order");
-    if (rack == publication->end() || rack->chains.size() != 2) return;
-    rack->chains[0].activity = low;
-    rack->chains[1].activity = high;
+    if (rack == publication->end() || rack->rackChains.size() != 2) return;
+    rack->rackChains[0].activity = low;
+    rack->rackChains[1].activity = high;
     root.devices.publication = [&] { return publication; };
     root.arrangement.geometry.selection.track = 2;
     root.frame();
@@ -15352,6 +15755,15 @@ void deviceSelectorList(AppCommands &commands, const std::filesystem::path &dir)
           "SC-306: choosing the last device reveals, selects and scrolls to it");
     if (tone.action) tone.action();
     check(selected(85), "SC-306: the inner Tone, not its namesake on the other chain");
+    const auto publication = document->parameterFeed().current();
+    const auto outer = std::ranges::find(*publication, 81, &DevicePanelData::id);
+    const auto *inner = outer != publication->end() && outer->rackChains.size()==2 && !outer->rackChains[1].devices.empty()
+                            ? &outer->rackChains[1].devices.front() : nullptr;
+    const auto *child = inner && !inner->rackChains.empty() && !inner->rackChains[0].devices.empty()
+                            ? &inner->rackChains[0].devices.front() : nullptr;
+    check(child && child->id==85 && document->deviceTargetCurrent(child->id, child->runtime, child->instance) &&
+              !document->deviceTargetCurrent(child->id, child->runtime, child->instance+1),
+          "SC-306: only the exact nested device instance is a current edit target");
     auto &strip = root.devices;
     strip.duplicate = [&](std::int64_t id, std::int64_t owner, std::optional<std::int64_t> before) {
         DeviceCopy copy;
@@ -15391,7 +15803,8 @@ void deviceSelectorList(AppCommands &commands, const std::filesystem::path &dir)
     }
     made = strip.clipboard(Clip::Duplicate, 86, true);
     check(made && contents() == "Tone,Tail,Tone,Tail",
-          "SC-306: a range ending at the nested chain's end duplicates in order in that chain");
+          ("SC-306: a range ending at the nested chain's end duplicates in order in that chain. " +
+           document->error() + " Contents " + contents()).c_str());
     if (made) check(restore(), "SC-306: Undo the nested range duplicate");
     if (rack.action) rack.action();
     check(selected(81), "SC-306: jump back to the owning rack");
@@ -49336,6 +49749,17 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (routing choosers)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--rack-navigation-only") {
+        deviceSelectorList(commands, temp.path());
+        std::printf("%d checks, %d failures (rack navigation)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--drum-kit-only") {
+        drumBrowser(commands, temp.path());
+        drumEditor(commands, temp.path());
+        std::printf("%d checks, %d failures (drum kit)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--independent-analysers-only") {
         independentAnalysers(commands, temp.path());
         std::printf("%d checks, %d failures\n", checks, failures);
@@ -53834,6 +54258,8 @@ int main(int argc, char **argv) {
     trace("browserPreview", [&] { browserPreview(temp.path()); });
     trace("browserSearchSpeed", [&] { browserSearchSpeed(commands, temp.path()); });
     trace("bypassedDeviceAppearance", [&] { bypassedDeviceAppearance(commands, temp.path()); });
+    trace("drumBrowser", [&] { drumBrowser(commands, temp.path()); });
+    trace("drumEditor", [&] { drumEditor(commands, temp.path()); });
     trace("rackMixer", [&] { rackMixer(commands, temp.path()); });
     trace("rackAutoSelect", [&] { rackAutoSelect(commands, temp.path()); });
     trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
