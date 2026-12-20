@@ -1131,6 +1131,20 @@ void testRackChainControls() {
     check(std::abs(left.back() - .375f) < .00001f && session.graph().stats().published == published &&
               session.graph().currentGraph() == playing, "chain volume, pan and Undo keep the running graph");
 
+    // Live 12, 20 December. The unchanged outer branch contributes .25 and
+    // -.125. The half-gain inner branch must balance its two channels independently.
+    const auto balance = [&](double pan, double l, double r) {
+        commit(journal, "chain.setPan", {{"id",31}, {"pan",pan}});
+        if (!session.refresh(*store)) return false;
+        renderBlock();
+        return std::abs(left.back() - (.25 + .125 * l)) < .00001 &&
+               std::abs(right.back() + (.125 + .0625 * r)) < .00001;
+    };
+    check(balance(-1, 1.414214, 0) && balance(-.5, 1.306563, .541196) && balance(0, 1, 1) &&
+              balance(.5, .541196, 1.306563) && balance(1, 0, 1.414214) && balance(0, 1, 1) &&
+              session.graph().currentGraph() == playing,
+          "SC-303: chain pan keeps unity at centre, raises the favoured side and never mixes channels");
+
     store->db().exec("UPDATE tracks SET name='Changed without a new receipt' WHERE id=1");
     check(session.refresh(*store) && session.graph().stats().published == published + 1 &&
               std::ranges::any_of(session.model().tracks, [](const auto& track) {
