@@ -1584,6 +1584,8 @@ DF-W41 · probeWave (local extension of the document waveform test), planned and
 
 DF-W55 · probeSave (local extension of saveAsKeepsTheTake), planned and final 0 repository lines. Could not reproduce on the document code through #968. Twenty saves during Record and twenty with a pending or just-landed take, including queued and completed waveform reads and both Save As paths. Both files kept the take with no old-project warning or remaining WAL or SHM.
 
+For win: codex/audio-settings at c2a0aa831 is ready. DF-E84 (Settings only) and DF-W51. Merged main through #968. Windows warnings as errors, 27 GUI, four export and five related suites passed, plus 47 focused checks. The combined interface was simulated. The standalone debug run still reports the same two 32-byte allocations at exit.
+
 ## Groove extraction and Random after the Live readings · Codex Pro recorder · 20 December 2026
 CLAIMED SC-240, recorder, 2026-12-20 · follow-up to items 4 and 5, `codex/groove-readings`. `grooveExtract`, `grooveCommit`, `groovePlayback`, 360 lines planned for extraction, note timing and loop passes.
 
