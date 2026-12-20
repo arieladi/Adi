@@ -18,6 +18,7 @@ struct DeviceCopy {
     bool hasNestedChains=false;
     /// Owned live role bytes that may have no corresponding row in the source.
     std::vector<OpStateBlob> stateBlobs;
+    std::string infoText{};
 };
 /// Stored state on this connection's owner, off the callback. Uses the same
 /// settings capture as device.remove, without copying its same-identity Undo image.

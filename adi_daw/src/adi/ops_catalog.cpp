@@ -1175,6 +1175,61 @@ bool routingDisconnectInverse(OpContext& c, const Payload& p, Payload& inv, std:
 // handler cannot see who submitted it, and must not (the replay corpus runs one
 // log under two actors and demands the same project).
 
+// SC-367. Only these four fixed owner columns can be used for Info Text.
+std::string infoOwner(SQLite::Database& db, const std::string& kind, std::int64_t id) {
+    if (!db.tableExists("object_info"))
+        throw std::runtime_error("Info Text requires project format 1.41");
+    const char* source = kind == "track" ? "tracks" : kind == "clip" ? "clips" :
+                         kind == "device" ? "devices" : kind == "chain" ? "device_chains" : nullptr;
+    if (!source)
+        throw std::runtime_error("Unknown Info Text owner");
+    SQLite::Statement owner(db, std::string("SELECT 1 FROM ") + source + " WHERE id=?" +
+        (kind == "chain" ? " AND parent_device_id IN (SELECT id FROM devices WHERE is_rack=1)" : ""));
+    owner.bind(1, id);
+    if (!owner.executeStep())
+        throw std::runtime_error("No such Info Text owner");
+    return kind + "_id";
+}
+
+bool infoSetApply(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto kind = p.at("kind").get<std::string>();
+        const auto id = p.at("id").get<std::int64_t>();
+        const auto column = infoOwner(c.db, kind, id);
+        const auto text = p.at("text").get<std::string>();
+        if (text.empty()) {
+            SQLite::Statement remove(c.db, "DELETE FROM object_info WHERE " + column + "=?");
+            remove.bind(1, id);
+            remove.exec();
+        } else {
+            SQLite::Statement put(c.db, "INSERT INTO object_info(id,kind," + column +
+                ",text) VALUES(?,?,?,?) ON CONFLICT(" + column + ") DO UPDATE SET text=excluded.text");
+            if (p.contains("_row")) put.bind(1, p.at("_row").get<std::int64_t>());
+            else put.bind(1);
+            put.bind(2, kind);
+            put.bind(3, id);
+            put.bind(4, text);
+            put.exec();
+        }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+bool infoSetInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+    try {
+        const auto id = p.at("id").get<std::int64_t>();
+        const auto column = infoOwner(c.db, p.at("kind").get<std::string>(), id);
+        SQLite::Statement old(c.db, "SELECT id,text FROM object_info WHERE " + column + "=?");
+        old.bind(1, id);
+        inv = {{"kind", p.at("kind")}, {"id", id}, {"text", ""}};
+        if (old.executeStep()) {
+            inv["text"] = old.getColumn(1).getString();
+            if (p.at("text") == "") inv["_row"] = old.getColumn(0).getInt64();
+        }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
 bool remarkAddApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         SQLite::Statement st(c.db,
@@ -1600,6 +1655,8 @@ constexpr Field kFChainCreate[] = {{"id", FieldType::Int, true},
                                    {"device", FieldType::Int, false},
                                    {"ord", FieldType::Int, false},
                                    {"name", FieldType::Text, false},
+                                   {"_note", FieldType::Text, false},
+                                   {"_noteId", FieldType::Int, false},
                                    {"color", FieldType::Int, false},
                                    {"muted", FieldType::Bool, false},
                                    {"soloed", FieldType::Bool, false},
@@ -1680,6 +1737,8 @@ constexpr Field kFSetParent[] = {{"id", FieldType::Int, true},
                                   {}, {}, {}, {}, {}, kFPeerParent},
                                  {"groupedSends", FieldType::Array, false,
                                   "captured grouped sends restored by Undo"}};
+constexpr Field kFInfoText[] = {{"kind", FieldType::Text, true}, {"id", FieldType::Int, true},
+                                 {"text", FieldType::Text, true}, {"_row", FieldType::Int, false}};
 constexpr Field kFRemarkAdd[] = {{"id", FieldType::Int, true},
                                  {"kind", FieldType::Text, true},
                                  {"target", FieldType::Int, true},
@@ -2474,8 +2533,11 @@ bool chainCreateApply(OpContext& c, const Payload& p, std::string& err) {
         if (p.contains("drum")) createDrumMapping(c.db, id, p.at("drum"));
         if (p.contains("color") && !p.at("color").is_null() && !chainColorApply(c, p, err))
             return false;
-        if (p.contains("mix"))
-            return chainMixRestore(c, {{"id", p.at("id")}, {"row", p.at("mix")}}, err);
+        if (p.contains("mix") && !chainMixRestore(c, {{"id", p.at("id")}, {"row", p.at("mix")}}, err))
+            return false;
+        if (p.contains("_note") && !infoSetApply(c, {{"kind", "chain"}, {"id", p.at("id")}, {"text", p.at("_note")},
+                                                     {"_row", p.at("_noteId")}}, err))
+            return false;
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -3214,6 +3276,8 @@ const OpDescriptor kHandWritten[] = {
 
     // ADR-0131. No engine impact: a remark is read by people and the agent,
     // never by the audio graph.
+    {"info.setText", "Edit Info Text", Scope::Edit, EngineImpact::Snapshot, kFInfoText, false, false,
+     infoSetApply, infoSetInverse, ""},
     {"remark.add", "Anchor a remark to a track, clip, device or parameter", Scope::Edit, EngineImpact::None,
      kFRemarkAdd, false, false, remarkAddApply, remarkAddInverse, "remark.remove"},
     {"remark.remove", "Remove a remark", Scope::Edit, EngineImpact::None, kFId, false, false,

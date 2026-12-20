@@ -2451,14 +2451,19 @@ the on interval of its controller. Other controls use their automation travel
 (including fader taper). Only the final parameter value is committed for a turn.
 The port queue, pickup position and current Learn selection stay out of the song.
 
-### 9.12 Remarks (ADR-0131)
+### 9.12 Info Text and remarks (ADR-0228, ADR-0131)
 
 | Op | S | E | Inv | P |
 |---|---|---|---|---|
+| `info.setText` | e | S | sym | P1 |
 | `remark.add` | e | N | pair `remark.remove` | P2 |
 | `remark.edit` | e | N | sym | P2 |
 | `remark.resolve` | e | N | sym | P2 |
 | `remark.remove` | e | N | cap | P2 |
+
+`info.setText {kind,id,text}` (SC-367, staged 1.41) edits a track, clip,
+device or rack chain. Empty text clears the note. Undo retains its row id.
+The note belongs to the object and stays separate from remarks.
 
 A remark is project data, so it is edited through ops and undoes like anything
 else (ADR-0131 d2). Payloads, all keys permanent:
