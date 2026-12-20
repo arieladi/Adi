@@ -82,6 +82,17 @@ class Knobs final : public device::DeviceInstance {
             }
         return false;
     }
+    bool supportsParameterPair(const ParameterPair &values) const noexcept override {
+        return values[0].first != values[1].first && !refuse &&
+               (values[0].first == params_[0].id || values[0].first == params_[1].id) &&
+               (values[1].first == params_[0].id || values[1].first == params_[1].id);
+    }
+    bool setParameterPair(const ParameterPair &values) override {
+        if (!supportsParameterPair(values)) return false;
+        for (const auto &[key, value] : values)
+            if (!setParam(key, device::ParamValue::fromNormalized(value))) return false;
+        return true;
+    }
     // Set to make the plug-in refuse every value, as a host whose set failed.
     bool refuse = false;
     int sets = 0;

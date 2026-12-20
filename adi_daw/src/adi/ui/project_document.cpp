@@ -5,6 +5,7 @@
 #include "adi/bounce_commands.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/controller_data.hpp"
+#include "adi/panel_axes.hpp"
 #include "adi/applied_batches.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/drum_pad.hpp"
@@ -3119,6 +3120,8 @@ std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DeviceP
         const auto panel = std::find_if(panels.begin(), panels.end(), [&](const auto &row) { return row.deviceId == target.id; });
         if (panel != panels.end())
             values.panel = panel->params;
+        const auto& axes = session_.model().panelAxes;
+        if (const auto found = axes.find(target.id); found != axes.end()) values.axes = found->second;
         return values;
     } catch (const std::exception &e) {
         error_ = e.what();
@@ -3429,8 +3432,13 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
         addParam(param, normalized);
     if (presetValue.infoText && store_->db().tableExists("object_info"))
         add("info.setText", {{"kind", "device"}, {"id", device}, {"text", *presetValue.infoText}});
-    if (presetValue.panel)
-        add("device.setPanel", {{"dev", device}, {"params", *presetValue.panel}});
+    const bool supportsAxes = store_->db().tableExists("device_panel_axes");
+    if (presetValue.panel || (supportsAxes && presetValue.axes != panel::Axes{})) {
+        Payload panelEdit{{"dev", device}, {"params", nullptr}};
+        if (presetValue.panel) panelEdit["params"] = *presetValue.panel;
+        if (supportsAxes) panelEdit["axes"] = panel::encodeAxes(presetValue.axes);
+        add("device.setPanel", std::move(panelEdit));
+    }
     add("device.setPreset", {{"dev", device}, {"preset", presetValue.name}});
 }
 
@@ -4786,7 +4794,7 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
         if (cancelled) {
             feed_.publish(session_, realisedGeneration_);
             error_.clear();
-        } else error_ = "The paired EQ edit is waiting to restore its values.";
+        } else error_ = "The paired edit is waiting to restore its values.";
         return cancelled;
     }
     const auto published = feed_.current();
@@ -4803,7 +4811,7 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
     if (!committed || !taken) {
         (void)cancel();
         feed_.publish(session_, realisedGeneration_);
-        if (committed) error_ = "The plug-in did not take the paired EQ edit.";
+        if (committed) error_ = "The plug-in did not take the paired edit.";
         return false;
     }
     if (event == Event::End) {

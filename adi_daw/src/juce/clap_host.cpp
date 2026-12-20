@@ -3,6 +3,7 @@
 // See clap_host.hpp for why this file has no JUCE in it.
 
 #include "juce/clap_host.hpp"
+#include "juce/hosted_pair.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/engine/graph.hpp"
 #include "adi/scan_batch.hpp"
@@ -693,12 +694,53 @@ bool ClapDevice::setParam(const std::string& paramId, const ParamValue& v) {
         const auto write = pendingWrite_.load(std::memory_order_relaxed);
         const auto next = write+1 == pending_.size() ? 0 : write+1;
         if (next == pendingRead_.load(std::memory_order_acquire)) { ++pendingDropped_; return false; }
-        pending_[write].id = paramIds_[i];
-        pending_[write].value = plain;
+        pending_[write] = {paramIds_[i], plain};
         pendingWrite_.store(next,std::memory_order_release);
         return true;
     }
     return false;
+}
+
+bool ClapDevice::supportsParameterPair(const ParameterPair& values) const noexcept {
+    return hostedPairIndices(params_, values).has_value();
+}
+
+bool ClapDevice::setParameterPair(const ParameterPair& values) {
+    const auto slots = hostedPairIndices(params_, values);
+    if (!slots) return false;
+    std::array<PendingParam, 2> changes{};
+    for (std::size_t i = 0; i < changes.size(); ++i) {
+        const auto index = (*slots)[i];
+        const auto& parameter = params_[index];
+        changes[i] = {paramIds_[index], parameter.minReal +
+                      values[i].second * (parameter.maxReal - parameter.minReal), i == 0};
+    }
+    if (!activated_) {
+        if (!paramsExt_ || !paramsExt_->flush) return false;
+        ClapEventList both;
+        both.reserve(2);
+        for (const auto& change : changes) {
+            engine::Event event;
+            event.type = engine::EventType::ParamValue;
+            event.paramId = change.id;
+            event.value = change.value;
+            if (!both.add(event)) return false;
+        }
+        if (glue_) glue_->muteStateSignals();
+        paramsExt_->flush(plugin_, both.inputEvents(), &outEvents_);
+        if (glue_) glue_->unmuteStateSignals();
+        return true;
+    }
+    if (pending_.empty()) return false;
+    const auto first = pendingWrite_.load(std::memory_order_relaxed);
+    const auto second = (first + 1) % pending_.size();
+    const auto next = (second + 1) % pending_.size();
+    const auto read = pendingRead_.load(std::memory_order_acquire);
+    if (second == read || next == read) { ++pendingDropped_; return false; }
+    pending_[first] = changes[0];
+    pending_[second] = changes[1];
+    pendingWrite_.store(next, std::memory_order_release);
+    return true;
 }
 
 std::vector<std::string> ClapDevice::stateRoles() const {
@@ -1585,6 +1627,7 @@ void ClapDevice::process(const engine::NodeIo& io) noexcept {
     auto read = pendingRead_.load(std::memory_order_relaxed);
     const auto pendingEnd = pendingWrite_.load(std::memory_order_acquire);
     while (read != pendingEnd && !events_.full()) {
+        if (pending_[read].pairStart && events_.remaining() < 2) break;
         engine::Event e;
         e.type = engine::EventType::ParamValue;
         e.paramId = static_cast<std::uint32_t>(pending_[read].id);

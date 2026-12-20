@@ -159,7 +159,7 @@ void renamedParameterShows(device::Vst3Host& host, const juce::PluginDescription
 }
 
 void valuesReachProcessor(device::Vst3Host& host, const juce::PluginDescription& desc, double (*processorDrive)(),
-                          bool offline) {
+                          double (*processorMix)(), bool offline) {
     constexpr double sampleRate = 48000.0;
     constexpr std::int32_t frames = 64;
     std::string error;
@@ -193,6 +193,19 @@ void valuesReachProcessor(device::Vst3Host& host, const juce::PluginDescription&
     check(near(processorDrive(), 0.35),
           offline ? "offline: a value set before the first block reaches the processor in it"
                   : "a value set before the first block (a project opening) reaches the processor in it");
+    using Pair = device::DeviceInstance::ParameterPair;
+    const Pair axes{{{"4000", 0.41}, {"4010", 0.73}}};
+    const Pair duplicate{{axes[0], axes[0]}};
+    const Pair missing{{axes[0], {"gone", 0.5}}};
+    const Pair invalid{{axes[0], {"4010", 1.01}}};
+    check(!vst.setParameterPair(missing) && !vst.setParameterPair(duplicate) && !vst.setParameterPair(invalid) &&
+              near(vst.getParam("4000").normalized, 0.35), "SC-326: invalid X-Y refuses both axes");
+    check(vst.supportsParameterPair(axes) && vst.setParameterPair(axes) &&
+              near(vst.getParam("4000").normalized, 0.41) && near(vst.getParam("4010").normalized, 0.73),
+          "SC-326: X-Y moves both controller parameters");
+    block();
+    check(near(processorDrive(), 0.41) && near(processorMix(), 0.73),
+          "SC-326: both X-Y values reach the raw processor in the next block");
     const auto beforePanelEdit = vst.processWakeRevision();
     check(vst.setParam("4000", device::ParamValue::fromNormalized(0.65)), "Drive set from the panel");
     check(vst.processWakeRevision() != beforePanelEdit, "the queued panel edit can wake a sleeping VST3");
@@ -956,9 +969,15 @@ void contract() {
     expressionBlock(host, *expression, completedProcessCalls);
     const auto processorDrive = reinterpret_cast<double (*)()>(module.getFunction("adiFixtureProcessorDrive"));
     check(processorDrive != nullptr, "the fixture reports Drive as its processor received it");
-    if (processorDrive != nullptr)
+    const auto processorMix = reinterpret_cast<double (*)()>(module.getFunction("adiFixtureProcessorMix"));
+    const auto enableXY = reinterpret_cast<void (*)(int)>(module.getFunction("adiFixtureXY"));
+    check(processorMix && enableXY, "the fixture offers an independent X-Y axis");
+    if (processorDrive && processorMix && enableXY) {
+        enableXY(1);
         for (const bool offline : {false, true})
-            valuesReachProcessor(host, *expression, processorDrive, offline);
+            valuesReachProcessor(host, *expression, processorDrive, processorMix, offline);
+        enableXY(0);
+    }
     if (processorDrive != nullptr)
         editorAndAutomationFollow(host, *expression, processorDrive);
     const auto rename = reinterpret_cast<void (*)(int)>(module.getFunction("adiFixtureRenameDrive"));

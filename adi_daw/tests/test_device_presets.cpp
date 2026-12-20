@@ -67,6 +67,10 @@ void rackChainPreset() {
     check(restored.contains("chains") && restored.at("chains") == doc.at("chains"),
           "SC-308: a Browser chain preset round-trips the chain and the complete device setting");
     auto broken = doc;
+    broken["axes"] = {"a", "b"};
+    copyJson(file, broken);
+    check(refuses([&] { (void)preset::read(file); }), "SC-326: a rack cannot claim hosted axes");
+    broken = doc;
     broken["chains"][0]["devices"][0]["preset"]["state"][0]["blake3"] = "bad";
     copyJson(file, broken);
     check(refuses([&] { (void)preset::read(file); }), "SC-308: a damaged child state is refused");
@@ -189,6 +193,18 @@ void externalPreset() {
     test([](Json &j) { j["panel"] = Json::array({""}); }, "SC-299 an empty panel ID is refused");
     test([](Json &j) { j["panel"] = Json::array({std::string("x\0y", 3)}); }, "SC-299 a panel ID with a NUL is refused");
     test([](Json &j) { j["panel"] = Json::array({"12", "17", "12"}); }, "SC-299 duplicate panel IDs are refused");
+    test([](Json &j) { j["axes"] = Json::array({"12", "12"}); }, "SC-326 duplicate X-Y axes are refused");
+    test([](Json &j) { j["axes"] = Json::array({nullptr, 12}); }, "SC-326 a numeric axis ID is refused");
+    test([](Json &j) { j["axes"] = {"12", "99"}; j["panel"] = {"12"}; },
+         "SC-326: assigned axes must be on a configured panel");
+    auto withAxes = baseline;
+    withAxes["axes"] = Json::array({nullptr, "12"});
+    copyJson(copy, withAxes);
+    const auto saved = preset::write(library, preset::read(copy));
+    Json again;
+    std::ifstream(saved, std::ios::binary) >> again;
+    check(again.contains("axes") && again.at("axes") == withAxes.at("axes") && !again.contains("panel"),
+          "SC-326: the Y assignment survives a preset round trip independently of Configure");
     const auto wrongFolder = library / "Presets" / preset::deviceKey(clap.device) / "wrong.adipreset";
     copyJson(wrongFolder, baseline);
     check(refuses([&] { (void)preset::read(wrongFolder); }),
@@ -236,6 +252,7 @@ void defaultPreset() {
     values.parameters = {{"3", .5}, {"22", .75}};
     values.state = {{"chunk", {std::byte{0xff}, std::byte{0}, std::byte{0x12}}}};
     values.panel = std::vector<std::string>{"22", "3", "13"};
+    values.axes = {"3", "22"};
     const auto originalPanel = values.panel;
     check(!preset::readTrackDefault(library, true), "SC-281: no initial MIDI default");
     preset::writeTrackDefault(library, true, {{values, false}, {values, true}});
@@ -243,6 +260,9 @@ void defaultPreset() {
     check(chain && chain->size() == 2 && !chain->front().enabled && chain->back().enabled &&
               chain->front().preset.state == values.state && chain->back().preset.panel == values.panel &&
               !preset::readTrackDefault(library, false), "SC-281: ordered track devices, independent of the audio default");
+    check(chain && !chain->empty() && chain->front().preset.axes == values.axes,
+          "SC-326: track defaults preserve hosted X-Y choices");
+    values.axes = {};
     preset::writeTrackDefault(library, true, {});
     const auto empty = preset::readTrackDefault(library, true);
     check(empty && empty->empty(), "SC-281: an explicitly empty track replaces an earlier default");

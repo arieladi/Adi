@@ -149,6 +149,9 @@ std::atomic<double> g_mappedMemberBend{-1.0};
 // fixture is one object, so its controller's own value would reach the sound without the host; a VST3
 // that keeps its processor apart learns a value only this way, and this records exactly that.
 std::atomic<double> g_processorDrive{-1.0};
+std::atomic<double> g_processorMix{-1.0};
+std::atomic<bool> g_xyFixture{false};
+constexpr ParamID kMix = 4010;
 // SC-332: "Drive" is renamed on demand, as a plug-in renames a macro, and the host told so.
 std::atomic<bool> g_driveRenamed{false};
 // This fixture implements both interfaces with one method. JUCE asks the component first,
@@ -431,13 +434,20 @@ public:
         if (variant_ == Variant::Plain) return 1;
         return 0;
     }
-    int32 PLUGIN_API getParameterCount() override { return baseParameterCount() + kExtraParams; }
+    int32 PLUGIN_API getParameterCount() override { return baseParameterCount() + kExtraParams + (g_xyFixture.load() ? 1 : 0); }
     tresult PLUGIN_API getParameterInfo(int32 index, ParameterInfo& info) override {
         if (index < 0 || index >= getParameterCount()) return kInvalidArgument;
         info = ParameterInfo{};
         char name[64];
         if (index >= baseParameterCount()) {
             const int32 k = index - baseParameterCount();
+            if (k == kExtraParams) {
+                info.id = kMix;
+                copy128(info.title, "Mix");
+                copy128(info.shortTitle, "Mix");
+                info.flags = ParameterInfo::kCanAutomate;
+                return kResultOk;
+            }
             static constexpr ParamID ids[kExtraParams] = {kDrive, kGestureTrigger, kDeferredEcho,
                                                           kPresetTrigger, kPatch, kDeferredRestart,
                                                           kSlowBlock, kRefuseBlock};
@@ -484,11 +494,13 @@ public:
     ParamValue PLUGIN_API normalizedParamToPlain(ParamID, ParamValue v) override { return v; }
     ParamValue PLUGIN_API plainParamToNormalized(ParamID, ParamValue v) override { return v; }
     ParamValue PLUGIN_API getParamNormalized(ParamID id) override {
+        if (id == kMix) return mix_;
         if (id == kDrive) return drive_;
         if (id == kPatch) return patch_ / 127.0;
         return 0.0;
     }
     tresult PLUGIN_API setParamNormalized(ParamID id, ParamValue v) override {
+        if (id == kMix) { mix_ = v; return kResultOk; }
         if (id == kDrive) {
             const bool changed = std::fabs(v - drive_) > 1e-9;
             drive_ = v;
@@ -636,6 +648,7 @@ private:
         else if (id == kDataEntry && rpnMsb_ == 0 && rpnLsb_ == 6)
             memberBend_ = std::lround(v * 127.0) > 0 ? 48.0 : 2.0;   // the MCM: MPE's +/-48
         else if (id == kDrive) g_processorDrive.store(v, std::memory_order_relaxed);
+        else if (id == kMix) g_processorMix.store(v, std::memory_order_relaxed);
         else if (id == kSlowBlock && v > 0.5) slow_ = true;
         else if (id == kRefuseBlock && v > 0.5) refuse_ = true;
     }
@@ -829,6 +842,7 @@ private:
     std::atomic<uint32> refs_{1};
     IComponentHandler* handler_ = nullptr;   ///< the host's, held with a reference
     double drive_ = kDriveDefault;
+    double mix_ = 0.0;
     int32 patch_ = 0;                        ///< ADR-0142: state no parameter carries
     bool dragging_ = false;
     double pendingEcho_ = 0.0;
@@ -1000,6 +1014,8 @@ extern "C" SMTG_EXPORT_SYMBOL int adiFixtureReadNoteWire(int* output, int rows) 
     }
     return count;
 }
+extern "C" SMTG_EXPORT_SYMBOL void adiFixtureXY(int enabled) { g_xyFixture.store(enabled != 0); }
+extern "C" SMTG_EXPORT_SYMBOL double adiFixtureProcessorMix() { return g_processorMix.load(); }
 extern "C" SMTG_EXPORT_SYMBOL double adiFixtureProcessorDrive() { return g_processorDrive.load(); }
 extern "C" SMTG_EXPORT_SYMBOL void adiFixtureRenameDrive(int renamed) {
     g_driveRenamed.store(renamed != 0, std::memory_order_relaxed);
