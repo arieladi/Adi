@@ -1818,6 +1818,8 @@ void extractDrumChain(const std::filesystem::path &dir) {
     const auto kick = doc->extractRackChain(2, 71, 72, true);
     check(kick > 0, ("SC-304: extract the kick from the mixer. " + doc->error()).c_str());
     if (kick <= 0) return;
+    const auto step = doc->ops().nextUndo();
+    check(step && step->label == "Insert Device and Track", "SC-304: a mixer drag names the single insertion step");
     const auto only = [&](std::int64_t clip, int key) {
         const auto notesForClip = notes::captureNotes(store, clip);
         if (!notesForClip.ok || notesForClip.records().size() != 1) return false;
@@ -1851,6 +1853,30 @@ void extractDrumChain(const std::filesystem::path &dir) {
         check(false, "SC-304: restore the kit");
         return;
     }
+    db.exec("UPDATE rack_drum_chains SET receive_note=NULL,play_note=NULL WHERE chain_id=72");
+    doc->view().refresh(store);
+    const auto allBefore = digestProject(store).text;
+    const auto arrangementBefore = notes::captureNotes(store, 101).from();
+    const auto sessionBefore = notes::captureNotes(store, 102).from();
+    const auto all = doc->extractRackChain(2, 71, 72, true);
+    SQLite::Statement allChain(db, "SELECT t.name FROM tracks t JOIN device_chains root ON root.track_id=t.id "
+                                   "JOIN devices kit ON kit.chain_id=root.id AND kit.rack_kind='drum' "
+                                   "JOIN device_chains c ON c.parent_device_id=kit.id "
+                                   "JOIN rack_drum_chains r ON r.chain_id=c.id "
+                                   "JOIN devices d ON d.chain_id=c.id "
+                                   "WHERE t.id=? AND d.id=75 AND r.receive_note IS NULL AND r.is_return=0");
+    allChain.bind(1, all);
+    check(all > 0 && allChain.executeStep() && allChain.getColumn(0).getString() == "Kick" &&
+              !allChain.executeStep() && db.execAndGet("SELECT count(*) FROM clips").getInt() == 2 &&
+              db.execAndGet("SELECT count(*) FROM note_expression").getInt() == 2 &&
+              notes::captureNotes(store, 101).from() == arrangementBefore &&
+              notes::captureNotes(store, 102).from() == sessionBefore,
+          "SC-304: All Notes moves the chain without creating clips or taking notes in either view");
+    if (all <= 0 || !doc->ops().undo().ok || !doc->synchronise() || digestProject(store).text != allBefore) {
+        check(false, "SC-304: undo extraction of an All Notes chain");
+        return;
+    }
+    db.exec("UPDATE rack_drum_chains SET receive_note=36,play_note=60 WHERE chain_id=72");
     db.exec("INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(80,71,3,'Layer');"
             "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note) VALUES(80,36,48);");
     doc->view().refresh(store);
@@ -11163,6 +11189,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--drum-kit-only") {
         test::TempDirectory dir("ui_document", "kit");
         playDrumKit(dir.path());
+        extractDrumChain(dir.path());
         drumReturnMixerGating(dir.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
