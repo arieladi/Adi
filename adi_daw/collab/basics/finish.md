@@ -1373,6 +1373,8 @@ NEEDS A LIVE READING: SC-592: what exact text does Sample Rate show at 44.1 and 
 
 NEEDS A LIVE READING: SC-176 and SC-185: DF-E38(b) remains open for Arrangement Crop. On a partly selected audio clip and on a selection spanning repeated passes, record the resulting Arrangement start and length, source offsets, loop, and sample file ownership after Crop Clip.
 
+SC-592 · `controlBarAdjustments` · final +27/−4 source and +34 tests (181a09a1b). One failure before the change, then 878/878 checks passed. The Sample Rate field shows the device’s granted rate between MIDI Map and CPU Meter. Checked 44.1 and 48 kHz, hover text, resizing from 520 to 1680 pixels and hiding a stale rate when audio is off. Used kHz and no inactive readout pending the exact Live reading. No click action assumed.
+
 ## Pad layering with different chain settings · Codex Pro DAW builder · 19 December 2026
 
 NEEDS A LIVE READING: SC-309: Alt-drag a drum pad onto another when their Play notes, choke groups and sends differ. Record the new outer Receive, Play, choke and send levels, where the two chains and their mixer settings land inside the Instrument Rack, and which pitches reach their instruments. Repeat with a Multi pad and with the drag reversed.
