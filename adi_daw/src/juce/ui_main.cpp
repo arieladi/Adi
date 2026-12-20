@@ -2735,6 +2735,9 @@ class AdiApplication final : public juce::JUCEApplication,
         if (appControl_) appControl_->attach(document_.get());
         projectPlugins_ = std::move(plugins);
         document_->devicePresetLibrary = [this] { return userLibraryPath(); };
+        document_->resolvePresetPlugin = [this](const preset::Identity &identity, bool midi) {
+            return installedPresetDevice(identity, midi);
+        };
         // SC-447. AudioDeviceManager::getXRunCount adds two causes: the driver's own under- and overruns
         // (the device's count, -1 where the driver cannot count) and the callbacks that overran their time
         // (the computer fell behind). Each is reported as what it is.
@@ -3085,7 +3088,21 @@ class AdiApplication final : public juce::JUCEApplication,
             return ok;
         };
         root->devices.savePreset = [this](const DevicePanelData &target) { promptDevicePreset(target); };
+        root->devices.saveChainPreset = [this](const DevicePanelData &rack, const rows::DeviceChain &chain) {
+            promptDevicePreset(rack, chain);
+        };
         root->devices.saveDefaultPreset = [this](const DevicePanelData &target) { saveDefaultPreset(target); };
+        root->submitNewTrack = [this](std::vector<OpRequest> requests) {
+            return document_->submitNewTrack(std::move(requests));
+        };
+        root->saveTrackDefault = [this](std::int64_t track) {
+            const bool saved = document_->saveTrackDefault(track);
+            root_->say(saved ? "Saved the default track." : document_->error());
+        };
+        root->devices.saveSampleDropDefault = [this](const DevicePanelData &target, bool drumRack) {
+            const bool saved = document_->saveSampleDropDefault(target, drumRack);
+            root_->say(saved ? "Saved the sample drop default." : document_->error());
+        };
         root->devices.hotSwap = [this](const DevicePanelData &target, std::optional<std::int32_t> slot) {
             beginHotSwap(target, slot);
         };
@@ -3940,7 +3957,7 @@ class AdiApplication final : public juce::JUCEApplication,
             }),
             true);
     }
-    void promptDevicePreset(const DevicePanelData &target) {
+    void promptDevicePreset(const DevicePanelData &target, std::optional<rows::DeviceChain> chain = {}) {
         if (!root_ || !document_)
             return;
         if (presetPrompt_) {
@@ -3953,13 +3970,14 @@ class AdiApplication final : public juce::JUCEApplication,
             return;
         }
         const auto source = appliedSource(document_->store());
-        auto *prompt = new juce::AlertWindow("Save Preset", "Name this device preset.", juce::MessageBoxIconType::NoIcon);
-        prompt->addTextEditor("name", juce::String::fromUTF8(target.name.c_str()));
+        auto *prompt = new juce::AlertWindow("Save Preset", chain ? "Name this chain preset." : "Name this device preset.",
+                                             juce::MessageBoxIconType::NoIcon);
+        prompt->addTextEditor("name", juce::String::fromUTF8(chain ? chain->name.c_str() : target.name.c_str()));
         prompt->addButton("Save Preset", 1, juce::KeyPress(juce::KeyPress::returnKey));
         prompt->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
         presetPrompt_ = prompt;
         prompt->enterModalState(
-            true, juce::ModalCallbackFunction::create([this, prompt, target, source, library](int chosen) {
+            true, juce::ModalCallbackFunction::create([this, prompt, target, source, library, chain](int chosen) {
                 if (chosen != 1 || !root_ || !document_)
                     return;
                 if (!source.sameConnection(appliedSource(document_->store())) || library != userLibraryPath()) {
@@ -3968,7 +3986,9 @@ class AdiApplication final : public juce::JUCEApplication,
                 }
                 std::filesystem::path saved;
                 const auto name = prompt->getTextEditorContents("name").trim().toStdString();
-                if (!document_->saveDevicePreset(target, library, name, saved)) {
+                const auto ok = chain ? document_->saveChainPreset(target, chain->id, library, name, saved)
+                                      : document_->saveDevicePreset(target, library, name, saved);
+                if (!ok) {
                     root_->say(document_->error());
                     return;
                 }

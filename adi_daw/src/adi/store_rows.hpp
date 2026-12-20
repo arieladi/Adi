@@ -345,6 +345,7 @@ struct DeviceChain {
     std::string name;
     bool muted = false;
     bool soloed = false;
+    std::optional<std::int64_t> color;
     rack::Zones zones{};
     double volumeDb = 0.0, pan = 0.0;
 };

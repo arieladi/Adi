@@ -1600,8 +1600,12 @@ constexpr Field kFChainCreate[] = {{"id", FieldType::Int, true},
                                    {"device", FieldType::Int, false},
                                    {"ord", FieldType::Int, false},
                                    {"name", FieldType::Text, false},
+                                   {"color", FieldType::Int, false},
                                    {"muted", FieldType::Bool, false},
                                    {"soloed", FieldType::Bool, false},
+                                   {"keyZone", FieldType::Array, false},
+                                   {"velZone", FieldType::Array, false},
+                                   {"chainZone", FieldType::Array, false},
                                    {"drum", FieldType::Object, false, "Drum Rack note mapping or return"},
                                    {"mix", FieldType::Object, false, "legacy chain mix for Undo"},
                                    {"contents", FieldType::Object, false, "captured chain subtree for Undo"}};
@@ -1720,7 +1724,7 @@ constexpr Field kFClipScale[] = {{"id",FieldType::Int,true},{"root",FieldType::I
 constexpr Field kFMarkerId[]={{"id",FieldType::Int,true}};
 constexpr Field kFMarkerMove[]={{"id",FieldType::Int,true},{"pos",FieldType::Int,true}};
 constexpr Field kFMarkerName[]={{"id",FieldType::Int,true},{"name",FieldType::Text,true}};
-constexpr Field kFMarkerColor[]={{"id",FieldType::Int,true},{"color",FieldType::Int,false}};
+constexpr Field kFPaletteColor[]={{"id",FieldType::Int,true},{"color",FieldType::Int,false}};
 constexpr Field kFMarkerText[]={{"id",FieldType::Int,true},{"text",FieldType::Text,true}};
 constexpr Field kFMarkerLength[]={{"id",FieldType::Int,true},{"length",FieldType::Int,true}};
 
@@ -2166,6 +2170,33 @@ void replayState(OpContext& c, std::int64_t deviceId, const Payload& arr) {
 // or directly off a track, never both and never neither), so this does not
 // restate it -- a payload with both set fails at the INSERT, loudly.
 
+// SC-308. No row is different from swatch zero. A track's own device
+// chain has no independent palette, only a rack's child chains do.
+bool chainColorApply(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto id = detail::signedInteger(p.at("id"));
+        const auto& color = p.at("color");
+        if (!c.db.tableExists("device_chain_colors"))
+            throw std::runtime_error("This song format does not store chain colours.");
+        SQLite::Statement owner(c.db, "SELECT 1 FROM device_chains c JOIN devices d ON d.id=c.parent_device_id "
+                                     "WHERE c.id=? AND d.is_rack=1");
+        owner.bind(1, id);
+        if (!owner.executeStep()) throw std::runtime_error("Choose a chain in a rack.");
+        if (color.is_null()) {
+            SQLite::Statement clear(c.db, "DELETE FROM device_chain_colors WHERE chain_id=?");
+            clear.bind(1, id);
+            clear.exec();
+        } else {
+            SQLite::Statement set(c.db, "INSERT INTO device_chain_colors(chain_id,color) VALUES(?,?) "
+                                        "ON CONFLICT(chain_id) DO UPDATE SET color=excluded.color");
+            set.bind(1, id);
+            set.bind(2, detail::signedInteger(color));
+            set.exec();
+        }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
 // SC-303. An absent row means 0 dB and centre. Capture that absence so Undo
 // of the first touch does not leave a new object in the project.
 std::int64_t mixChainId(OpContext& c, const Payload& p) {
@@ -2205,6 +2236,22 @@ bool chainMixRestore(OpContext& c, const Payload& p, std::string& err) {
             const bool exists = detail::captureRow(c.db, "rack_chain_mix", "chain_id", id).has_value();
             detail::restoreRow(c.db, "rack_chain_mix", row, exists ? "chain_id" : "");
         }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+void captureChainColor(SQLite::Database& db, std::int64_t id, Payload& inv) {
+    if (!db.tableExists("device_chain_colors")) return;
+    SQLite::Statement color(db, "SELECT color FROM device_chain_colors WHERE chain_id=?");
+    color.bind(1, id);
+    if (color.executeStep()) inv["color"] = color.getColumn(0).getInt64();
+}
+
+bool chainColorInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+    try {
+        const auto id = detail::signedInteger(p.at("id"));
+        inv = {{"id", id}, {"color", nullptr}};
+        captureChainColor(c.db, id, inv);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -2282,8 +2329,8 @@ bool chainCreateApply(OpContext& c, const Payload& p, std::string& err) {
                 throw std::runtime_error("a child chain needs an existing rack device");
         }
         SQLite::Statement st(c.db,
-            "INSERT INTO device_chains(id, parent_device_id, track_id, ord, name, muted, soloed) "
-            "VALUES (?,?,?,?,?,?,?)");
+            "INSERT INTO device_chains(id, parent_device_id, track_id, ord, name, muted, soloed, "
+            "key_zone, vel_zone, chain_zone) VALUES (?,?,?,?,?,?,?,?,?,?)");
         st.bind(1, id);
         if (p.contains("device") && !p.at("device").is_null())
             st.bind(2, p.at("device").get<std::int64_t>());
@@ -2297,8 +2344,26 @@ bool chainCreateApply(OpContext& c, const Payload& p, std::string& err) {
         st.bind(5, p.value("name", std::string{}));
         st.bind(6, p.value("muted", false) ? 1 : 0);
         st.bind(7, p.value("soloed", false) ? 1 : 0);
+        int column = 8;
+        for (const auto *key : {"keyZone", "velZone", "chainZone"}) {
+            const auto zone = p.find(key);
+            if (zone != p.end() && !zone->is_null()) {
+                std::array<std::uint8_t, 4> bytes{};
+                if (!zone->is_array() || zone->size() != bytes.size())
+                    throw std::runtime_error("A chain zone needs four bytes");
+                for (std::size_t i = 0; i < bytes.size(); ++i) {
+                    const auto value = detail::signedInteger(zone->at(i));
+                    if (value < 0 || value > 255) throw std::runtime_error("Invalid chain zone byte");
+                    bytes[i] = static_cast<std::uint8_t>(value);
+                }
+                st.bind(column, bytes.data(), static_cast<int>(bytes.size()));
+            }
+            ++column;
+        }
         st.exec();
         if (p.contains("drum")) createDrumMapping(c.db, id, p.at("drum"));
+        if (p.contains("color") && !p.at("color").is_null() && !chainColorApply(c, p, err))
+            return false;
         if (p.contains("mix"))
             return chainMixRestore(c, {{"id", p.at("id")}, {"row", p.at("mix")}}, err);
         return true;
@@ -3003,6 +3068,8 @@ const OpDescriptor kHandWritten[] = {
      false, chainCreateApply, chainCreateInverse, "chain.delete"},
     {"chain.delete", "Delete a device chain", Scope::Edit, EngineImpact::GraphRebuild, kFId, false, false,
      chainDeleteApply, chainDeleteInverse, "chain.create"},
+    {"chain.setColor", "Set or clear a rack chain colour", Scope::Edit, EngineImpact::None, kFPaletteColor, false,
+     false, chainColorApply, chainColorInverse, ""},
 
     {"device.insert", "Add a device to a chain", Scope::Edit, EngineImpact::GraphRebuild, kFDeviceInsert,
      false, false, deviceInsertApply, deviceInsertInverse, "device.remove"},
@@ -3046,7 +3113,7 @@ const OpDescriptor kHandWritten[] = {
     {"marker.delete","Delete a marker and its text",Scope::Edit,EngineImpact::Snapshot,kFMarkerId,false,false,marker::erase,marker::eraseInverse,"marker.create"},
     {"marker.move","Move a marker in its own time base",Scope::Edit,EngineImpact::Snapshot,kFMarkerMove,true,false,marker::move,marker::moveInverse,""},
     {"marker.rename","Rename a marker",Scope::Edit,EngineImpact::Snapshot,kFMarkerName,false,false,marker::rename,marker::renameInverse,""},
-    {"marker.setColor","Set or clear a marker palette colour",Scope::Edit,EngineImpact::Snapshot,kFMarkerColor,false,false,marker::color,marker::rowInverse,""},
+    {"marker.setColor","Set or clear a marker palette colour",Scope::Edit,EngineImpact::Snapshot,kFPaletteColor,false,false,marker::color,marker::rowInverse,""},
     {"marker.resize","Resize a cycle marker",Scope::Edit,EngineImpact::Snapshot,kFMarkerLength,false,false,marker::resize,marker::rowInverse,""},
     {"marker.setNote","Set a marker's note",Scope::Edit,EngineImpact::Snapshot,kFMarkerText,false,false,marker::note,marker::detailsInverse,""},
     {"marker.setPrompt","Set a marker's literal prompt",Scope::Edit,EngineImpact::Snapshot,kFMarkerText,false,false,marker::prompt,marker::detailsInverse,""},

@@ -612,6 +612,8 @@ const std::vector<MigrationStep>& migrationSteps() {
             released.push_back({kGrooveSchemaUserVersion % 1000, {"groove_pool","clip_grooves","groove_global"}});
         if constexpr (kUserVersion >= kControllerLayoutSchemaUserVersion)
             released.push_back({kControllerLayoutSchemaUserVersion % 1000, {"track_controller_layouts"}});
+        if constexpr (kUserVersion >= kChainColorSchemaUserVersion)
+            released.push_back({kChainColorSchemaUserVersion % 1000, {"device_chain_colors"}});
         if constexpr (kUserVersion >= kRackChainMixSchemaUserVersion)
             released.push_back({kRackChainMixSchemaUserVersion % 1000, {"rack_chain_mix"}});
         if constexpr (kUserVersion >= kDrumRackSchemaUserVersion)

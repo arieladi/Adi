@@ -1352,7 +1352,7 @@ void BrowserPanel::refillFavorites(const LibraryQuery &query) {
         }
     if (favoriteMarks_.empty())
         return;
-    for (const auto &device : builtinCatalog()) {
+    for (const auto &device : browserCatalog()) {
         Row row{nullptr, &device, {}};
         if (favoriteMarks(row) && query.matches(device.name))
             rows_.push_back(row);
@@ -1502,7 +1502,7 @@ void BrowserPanel::refillRows() {
     LibraryQueryResults hits;
     if (all) {
         hits.files.swap(shown_);
-        queryLibrary(query, {library_.get(), builtinCatalog(), pluginScan_.listing.plugins, &devicePresets_,
+        queryLibrary(query, {library_.get(), browserCatalog(), pluginScan_.listing.plugins, &devicePresets_,
                              projectLibrary_.get()}, hits);
         hits.files.swap(shown_);
     } else if (chosen.glyph == Project) {
@@ -1571,7 +1571,7 @@ void BrowserPanel::refillRows() {
     };
     const auto addBuiltin = [&](const BuiltinInfo &d, int depth, const char *heading = nullptr) {
         const auto role = d.instrument ? Role::Instrument : d.category == "MIDI Effects" ? Role::MidiEffect : Role::AudioEffect;
-        if (swappingDevices && (!d.available || swapRole != role))
+        if (swappingDevices && (!d.rackKind.empty() || !d.available || swapRole != role))
             return false;
         const bool ownMatch = all ? std::ranges::binary_search(hits.builtins, &d) : query.matches(d.name);
         const auto presets = visiblePresets("internal", d.uid, std::nullopt, ownMatch);
@@ -1603,7 +1603,7 @@ void BrowserPanel::refillRows() {
         for (const char *folder : {"EQ & Filters", "Delay & Loop", "Dynamics", "Drive & Color", "Pitch & Modulation",
                                    "Reverb & Resonance", "Utilities"}) {
             std::vector<const BuiltinInfo *> in;
-            for (const auto &d : builtinCatalog())
+            for (const auto &d : browserCatalog())
                 if (d.category == "Audio Effects" && d.group == folder)
                     in.push_back(&d);
             std::sort(in.begin(), in.end(), [](const BuiltinInfo *a, const BuiltinInfo *b) { return a->name < b->name; });
@@ -1622,15 +1622,19 @@ void BrowserPanel::refillRows() {
     for (const auto &[glyph, category] : {std::pair{Instruments, "Instruments"}, std::pair{MidiFx, "MIDI Effects"}}) {
         if (!swappingDevices && !all && chosen.glyph != glyph) continue;
         std::vector<const BuiltinInfo *> in;
-        for (const auto &d : builtinCatalog())
+        for (const auto &d : browserCatalog())
             if (d.category == category)
                 in.push_back(&d);
         std::sort(in.begin(), in.end(), [](const BuiltinInfo *a, const BuiltinInfo *b) { return a->name < b->name; });
         for (const auto *d : in)
             addBuiltin(*d, 0);
     }
+    if (!hotSwap_ && chosen.glyph == Drums)
+        for (const auto &d : browserCatalog())
+            if (d.rackKind == "drum")
+                addBuiltin(d, 0);
     if (swappingDevices || all || chosen.glyph == Pd) {
-        for (const auto &d : builtinCatalog())
+        for (const auto &d : browserCatalog())
             if (d.category == "ADI")
                 addBuiltin(d, 0);
     }
@@ -2095,7 +2099,7 @@ std::string BrowserPanel::droppedDevice(const juce::var &description) {
     if (!text.startsWith("adi-device:"))
         return {};
     const auto uid = text.fromFirstOccurrenceOf("adi-device:", false, false).toStdString();
-    return findBuiltin(uid) != nullptr ? uid : std::string();
+    return findBrowserDevice(uid) != nullptr ? uid : std::string();
 }
 const PluginEntry *BrowserPanel::draggedPlugin(const juce::DragAndDropTarget::SourceDetails &details) const {
     const auto *parts = details.description.getArray();
@@ -2822,6 +2826,31 @@ bool droppedDirectory(const juce::String &file) {
     return juce::File::isAbsolutePath(file) && juce::File(file).isDirectory();
 }
 } // namespace
+// Only accept a device over one of the User Library's two default folders.
+// A similarly named folder in an added Place is not a preset destination.
+std::optional<bool> BrowserPanel::sampleDropFolder(const SourceDetails &details) const {
+    if (!root_.devices.saveSampleDropDefault || !root_.devices.isMovingDevice(details) || selected_ < 0)
+        return {};
+    const auto &place = sidebar_[static_cast<std::size_t>(selected_)];
+    if (place.glyph != User || place.missing || place.place.empty()) return {};
+    const auto &places = listing().places;
+    const auto volume = std::ranges::find(places, place.place, &LibraryPlace::volumeId);
+    if (volume == places.end() || !volume->userLibrary) return {};
+    const auto pos = list.getLocalPoint(this, details.localPosition);
+    const auto row = list.getRowContainingPosition(pos.x, pos.y);
+    if (row < 0 || static_cast<std::size_t>(row) >= rows_.size()) return {};
+    const auto *folder = rows_[static_cast<std::size_t>(row)].folder;
+    if (!folder || folder->path.parent_path() != std::filesystem::path("Defaults") / "Dropping Samples") return {};
+    if (folder->name == "On Device View") return false;
+    if (folder->name == "On Drum Rack") return true;
+    return {};
+}
+bool BrowserPanel::isInterestedInDragSource(const SourceDetails &details) {
+    return sampleDropFolder(details).has_value();
+}
+void BrowserPanel::itemDropped(const SourceDetails &details) {
+    if (const auto drumRack = sampleDropFolder(details)) root_.devices.saveSampleDrop(details, *drumRack);
+}
 bool BrowserPanel::isInterestedInFileDrag(const juce::StringArray &files) {
     return addFolders && std::ranges::any_of(files, droppedDirectory);
 }

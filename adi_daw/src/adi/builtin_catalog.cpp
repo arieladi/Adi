@@ -65,11 +65,33 @@ constexpr BuiltinInfo entries[]={
  {"org.adidaw.builtin.cc-control","CC Control","MIDI Effects","MIDI Effects",2,true,true,false,true,true},
  {"org.adidaw.builtin.midi-monitor","MIDI Monitor","MIDI Effects","MIDI Effects",2,true,true,false,true,true},
  {"org.adidaw.builtin.mpe-control","MPE Control","MIDI Effects","MIDI Effects",2,true,true,false,true,true},
+ // SC-307. Only the Browser offers these four empty containers.
+ {.uid="org.adidaw.rack.audio-effect", .name="Audio Effect Rack", .category="Audio Effects", .group="Utilities",
+  .available=true, .rackKind="audio_effect"},
+ {.uid="org.adidaw.rack.instrument", .name="Instrument Rack", .category="Instruments", .group="Instruments",
+  .inputs=0, .available=true, .midi=true, .instrument=true, .rackKind="instrument"},
+ {.uid="org.adidaw.rack.drum", .name="Drum Rack", .category="Instruments", .group="Instruments",
+  .inputs=0, .available=true, .midi=true, .instrument=true, .rackKind="drum"},
+ {.uid="org.adidaw.rack.midi-effect", .name="MIDI Effect Rack", .category="MIDI Effects", .group="MIDI Effects",
+  .available=true, .midi=true, .rackKind="midi_effect"},
 };
+constexpr auto hostedCount = [] {
+    std::size_t count = 0;
+    for (const auto& entry : entries) {
+        if (!entry.rackKind.empty()) break;
+        ++count;
+    }
+    return count;
+}();
 }
-std::span<const BuiltinInfo> builtinCatalog() noexcept{return entries;}
-const BuiltinInfo* findBuiltin(std::string_view uid) noexcept {
+std::span<const BuiltinInfo> browserCatalog() noexcept{return entries;}
+std::span<const BuiltinInfo> builtinCatalog() noexcept{return {entries, hostedCount};}
+const BuiltinInfo* findBrowserDevice(std::string_view uid) noexcept {
     for(const auto& entry:entries)if(entry.uid==uid)return &entry;
+    return nullptr;
+}
+const BuiltinInfo* findBuiltin(std::string_view uid) noexcept {
+    for(const auto& entry:builtinCatalog())if(entry.uid==uid)return &entry;
     return nullptr;
 }
 std::string_view builtinDisplayName(std::string_view format, std::string_view uid, std::string_view savedName) noexcept {
