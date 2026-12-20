@@ -2174,7 +2174,7 @@ void drumReturnMixerGating(const std::filesystem::path &dir) {
               "SC-295: route Drum Return Room to Song Return Hall");
     }
     std::int64_t stream = 0;
-    const auto play = [&] {
+    const auto play = [&](int firstBlock = 0) {
         std::array<float, 64> left{}, right{};
         float *out[]{left.data(), right.data()};
         engine::AudioIo io;
@@ -2195,6 +2195,7 @@ void drumReturnMixerGating(const std::filesystem::path &dir) {
             io.streamTimeSamples = stream;
             document->process(io);
             stream += io.frames;
+            if (block < firstBlock) continue;
             for (const float value : left) peak = std::max(peak, std::abs(value));
             for (const float value : right) peak = std::max(peak, std::abs(value));
         }
@@ -2258,6 +2259,58 @@ void drumReturnMixerGating(const std::filesystem::path &dir) {
         check(document->ops().submit(std::move(ops)).ok && document->synchronise() && play() < 1e-4f,
               "SC-295: muting the enclosing Group silences the Drum Return -> Song Return route");
     }
+    // SC-295: automated Track Activators replace their own static switch.
+    // Listen after the five-millisecond gain ramp. The dry fader is still down.
+    const auto muteLane = [&](std::int64_t laneId, std::int64_t owner, bool muted, bool switchOff = false) {
+        automation::LaneSpec lane;
+        lane.id = laneId;
+        lane.ownerId = owner;
+        lane.paramRef = "mute";
+        lane.paramName = "Mute";
+        auto points = Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", muted ? 1.0 : 0.0},
+                                               {"curve", 0}, {"tension", 0.0}}});
+        if (switchOff)
+            points.push_back({{"id", 2}, {"time", textproj::kPPQ / 64}, {"value", 1.0}, {"curve", 0}, {"tension", 0.0}});
+        std::vector<OpRequest> ops;
+        ops.push_back(automation::createLane(lane));
+        ops.push_back(automation::writePoints(laneId, laneId, nullptr, std::move(points)));
+        return document->ops().submit(std::move(ops)).ok && document->synchronise();
+    };
+    const auto eraseLane = [&](std::int64_t id) {
+        return document->ops().submit(automation::deleteLane(id)).ok && document->synchronise();
+    };
+    check(submitOne("track.setMute", {{"id", 42}, {"muted", false}}) && play(5) > 0.01f,
+          "SC-295: unmuted Group restores the wet-only signal");
+    check(muteLane(701, 42, true) && play(5) < 1e-4f,
+          "SC-295: automated Group mute silences the Drum Return");
+    check(eraseLane(701) && muteLane(702, midiTrack, true) && play(5) < 1e-4f,
+          "SC-295: the drum track's own mute automation gates the send");
+    check(eraseLane(702) && submitOne("track.setMute", {{"id", 42}, {"muted", true}}) &&
+              muteLane(703, 42, false) && play(5) > 0.01f,
+          "SC-295: Group automation can open a statically muted Group");
+    check(submitOne("track.setMute", {{"id", 42}, {"muted", false}}) &&
+              submitOne("track.create", {{"id", 43}, {"kind", "group"}, {"name", "Outer"}}) &&
+              submitOne("track.setParent", {{"id", 42}, {"parent", 43}}) && play(5) > 0.01f,
+          "SC-295: the wet-only signal passes both open Groups");
+    check(muteLane(704, 43, true) && play(5) < 1e-4f,
+          "SC-295: an automated mute two Groups up silences the Drum Return");
+    check(submitOne("track.setSolo", {{"id", midiTrack}, {"soloed", true}}) && play(5) < 1e-4f,
+          "SC-295: Solo-in-Place cannot bypass the outer Group's automated mute");
+    check(eraseLane(704) && muteLane(705, 43, false, true) && play() > 0.01f && play(12) < 1e-4f,
+          "SC-295: Solo-in-Place keeps the Return until the outer mute point inside the note");
+    check(eraseLane(705) && play(5) > 0.01f,
+          "SC-295: removing the outer lane leaves the inner Group's unmute in force");
+    check(submitOne("track.setSolo", {{"id", midiTrack}, {"soloed", false}}) &&
+              submitOne("track.setSolo", {{"id", otherTrack}, {"soloed", true}}) && play(5) < 1e-4f,
+          "SC-295: Group unmute automation cannot open a send excluded by solo");
+    check(submitOne("track.setSolo", {{"id", otherTrack}, {"soloed", false}}) &&
+              submitOne("track.setMute", {{"id", 42}, {"muted", true}}) && eraseLane(703) && play(5) < 1e-4f,
+          "SC-295: removing the inner lane restores its static mute");
+    check(submitOne("track.setMute", {{"id", 42}, {"muted", false}}) &&
+              submitOne("chain.setDrumSend", {{"id", 902}, {"chain", 800}, {"returnTrack", 41}, {"db", -150.0}}) &&
+              submitOne("mixer.setVolume", {{"id", midiTrack}, {"db", 0.0}}) && play(5) > 0.01f &&
+              muteLane(706, 42, true) && play(5) < 1e-4f,
+          "SC-295: the dry-only control follows the same Group automation");
 }
 
 void dropSampleInstrument(const std::filesystem::path &dir) {
@@ -6569,10 +6622,13 @@ void takeIsWholeWhileTheOwnerWorks(const std::filesystem::path &dir) {
 }
 // Even when Stop comes before another callback, the refused block belongs
 // to the take as a reported range of silence at the original stream position.
-void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stopImmediately = false) {
+enum class DeviceGap { Refused, RefusedAtStop, Unmeasured };
+void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, DeviceGap gap = DeviceGap::Refused) {
+    const bool stopImmediately = gap == DeviceGap::RefusedAtStop;
+    const bool unmeasured = gap == DeviceGap::Unmeasured;
+    const auto file = unmeasured ? "unmeasured.adi" : stopImmediately ? "refused-block-stop.adi" : "refused-block.adi";
     std::string error;
-    auto doc = ui::ProjectDocument::open(dir / (stopImmediately ? "refused-block-stop.adi" : "refused-block.adi"),
-                                         true, {}, error);
+    auto doc = ui::ProjectDocument::open(dir / file, true, {}, error);
     check(doc != nullptr, "refused block: a project to record into");
     if (!doc)
         return;
@@ -6585,7 +6641,9 @@ void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stop
     check(set("track.setArm", {{"id", 4}, {"armed", true}}) && set("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) &&
               doc->synchronise(),
           "refused block: arm the audio track");
-    constexpr int granted = 256, prefix = 4 * granted, missing = 2 * granted;
+    constexpr int granted = 256, prefix = 4 * granted;
+    const int missing = unmeasured ? granted : 2 * granted;
+    const int click = prefix + missing + granted + 17;
     device::DeviceCore driver;
     check(driver.open(*doc, 48000, granted, granted).opened, "refused block: the device opens at 256 frames");
     const bool started = doc->startRecording(0, 1, false);
@@ -6601,14 +6659,23 @@ void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stop
     const auto callback = [&](int frames) {
         for (int i = 0; i < frames; ++i)
             input[static_cast<std::size_t>(i)] = static_cast<float>(fed + i) / 8192.f;
-        driver.process(outputs, 2, inputs, 1, frames, engine::OutputChannelMap{3});
+        // SC-503: the driver reports one more loss, with no timestamps or lost
+        // frame count. A later click must still line up with the engine clock.
+        device::CallbackTiming timing;
+        if (unmeasured) {
+            timing.xrunCount = fed < prefix ? 0 : 1;
+            if (fed >= prefix + missing)
+                for (int i = 0; i < frames; ++i)
+                    input[static_cast<std::size_t>(i)] = fed + i == click ? .75f : 0.f;
+        }
+        driver.process(outputs, 2, inputs, 1, frames, engine::OutputChannelMap{3}, timing);
         fed += frames;
     };
     for (int block = 0; block < 4; ++block)
         callback(granted);
     callback(missing);
-    check(driver.oversizeRefusals() == 1 && driver.streamTime() == prefix + missing,
-          "refused block: the refusal is counted and the stream clock shows its frames went by");
+    check(driver.oversizeRefusals() == (unmeasured ? 0 : 1) && driver.streamTime() == prefix + missing,
+          "device gap: the stream clock counts the flagged or refused block");
     if (!stopImmediately) {
         for (int block = 0; block < 4; ++block)
             callback(granted);
@@ -6624,9 +6691,9 @@ void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stop
         std::printf("refused block: %s\n", landed->message.c_str());
     check(landed && landed->ok && landed->clips.size() == 1,
           "refused block: the take lands through the device gap");
-    check(landed && landed->message.find("512 frames of audio lost at take frame 1024 and replaced with silence") !=
-                        std::string::npos,
-          "refused block: the message gives the gap's length and position");
+    const auto notice = std::to_string(missing) + " frames of audio lost at take frame 1024 and replaced with silence";
+    check(landed && landed->message.find(notice) != std::string::npos,
+          "device gap: the message gives the gap's length and position");
     if (!landed || landed->clips.size() != 1)
         return;
     SQLite::Statement take(doc->store().db(),
@@ -6642,10 +6709,13 @@ void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stop
     bool exact = saved.channels() == 1 && saved.frames() == static_cast<std::uint64_t>(takeFrames) &&
                  saved.read(audio.data(), static_cast<std::uint32_t>(audio.size())) == audio.size();
     for (std::size_t i = 0; exact && i < audio.size(); ++i) {
-        const float expected = i >= prefix && i < prefix + missing ? 0.f : static_cast<float>(i) / 8192.f;
+        float expected = static_cast<float>(i) / 8192.f;
+        if (i >= prefix && i < static_cast<std::size_t>(prefix + missing)) expected = 0.f;
+        else if (unmeasured && i >= prefix) expected = i == static_cast<std::size_t>(click) ? .75f : 0.f;
         exact = audio[i] == expected;
     }
-    check(exact, "refused block: the take holds exact silence at the gap and preserves every other sample");
+    check(exact, unmeasured ? "SC-503: the same clip holds silence and the later click at its engine frame"
+                            : "refused block: the take holds exact silence at the gap and preserves every other sample");
 }
 // SC-447: a cycle the driver drops never reaches ADI's stream clock, so the take cannot see it. The
 // device counts its dropouts; a take during which the count rose says so when it lands, never silently
@@ -11122,7 +11192,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--refused-block-only") {
         test::TempDirectory dir("ui_document", "refused-block");
         refusedDeviceBlockKeepsTakeTime(dir.path());
-        refusedDeviceBlockKeepsTakeTime(dir.path(), true);
+        refusedDeviceBlockKeepsTakeTime(dir.path(), DeviceGap::RefusedAtStop);
+        refusedDeviceBlockKeepsTakeTime(dir.path(), DeviceGap::Unmeasured);
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -11306,7 +11377,8 @@ int main(int argc, char **argv) {
         takeIsWholeWhileTheOwnerWorks(wholeTakeDir.path());
         test::TempDirectory refusedBlockDir("ui_document", "refused-block");
         refusedDeviceBlockKeepsTakeTime(refusedBlockDir.path());
-        refusedDeviceBlockKeepsTakeTime(refusedBlockDir.path(), true);
+        refusedDeviceBlockKeepsTakeTime(refusedBlockDir.path(), DeviceGap::RefusedAtStop);
+        refusedDeviceBlockKeepsTakeTime(refusedBlockDir.path(), DeviceGap::Unmeasured);
         test::TempDirectory dropoutsDir("ui_document", "dropouts");
         dropoutsWhileRecordingAreSaid(dropoutsDir.path());
         test::TempDirectory recoveredGapsDir("ui_document", "recovered-gaps");
