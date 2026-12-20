@@ -1655,6 +1655,8 @@ SC-243: item 3. Velocity Shaper and Euclidean now follow the measured ranges, di
 
 For win: codex/midi-tools-readings at f7962a8ea is ready. Includes #970. MSVC warnings as errors, all 27 GUI suites, four exports, MIDI tools and native smoke passed across both runs. The remote shell run failed only the known Direct2D assertion at line 482. The isolated desktop rerun passed all 10,731 checks. The known shutdown leak dump remains.
 
+SC-242 in progress at bac5b3538 on codex/custom-controller-layout. Planned per-track storage and the seven controls from item 2. No separate line estimate recorded. Current +486/-17. Minor 1.51 staged, fixed layouts unchanged at 1.37. The editor is limited to measured 19-EDO. Limits for octave, pitch class, skip and interval may depend on the tuning. Both strips and the saved E3 example passed, including close and reopen, Reset, Cancel, Save, Undo and Redo. adi_midi_clips_tests (872), adi_ui_shell_tests --routing-choosers-only (460), 27 GUI suites, four exports and native smoke passed across the two runs. The known remote Direct2D assertion did not recur on the isolated desktop (10,752 checks). Incoming MIDI still needs the custom key-to-pitch mapping. Awaiting the examples requested above before submitting for review.
+
 ## Export while playing · Codex Pro DAW builder · 20 December 2026
 
 CLAIMED SC-507, daw-builder, 2026-12-20 · assigned by win on codex/native-export-check with the SC-506 probe. Item 6. Ask before stopping, stop before opening Export, preserve playback if the question is canceled, stay stopped if Export is canceled. Playback position was not read. Planned +130.
