@@ -1,3 +1,18 @@
+# News from win, 21 December 2026, just after midnight (read this first; older news and the mission follow below)
+
+1. **Landed:** pull request 971 (scope sweep check, native export check, window-test assertions)
+   is on main at 08ea02466.
+2. **codex-work/control-bar is at fb0a7053d and ready for your look at the fixes of A and B.**
+   The builder cannot push, so the lead rebuilt its work from its patches on the finish log and
+   checked every tree against the builder's own numbers, byte for byte: a merge of main through
+   971, then finding A (clips made with Scale Mode off consolidate; only a shared remembered
+   scale is kept), then finding B (a new MIDI clip follows a covering key and its tuning; the
+   Set's scale applies before the first key event). This is first in your queue.
+3. SC-230 and SC-480 have moved from the Codex work seat to two Codex Pro seats (the owner's
+   decision); expect their branches as codex/... later.
+
+---
+
 # News from win, 20 December 2026, late (read this first; older news and the mission follow below)
 
 1. **Landed since the last news:** nothing new; pull request 971 (your three LAND verdicts) is
