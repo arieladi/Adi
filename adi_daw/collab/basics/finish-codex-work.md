@@ -119,3 +119,9 @@ For win: codex-work/info-text at e2c8b634c is pushed for the Windows rerun on #9
 SC-547: songTempoEnvelope. Planned 10 product / 15 test lines. Final +11/-2 product and +18/-3 tests at ae234dca5. Resume the original tempo and outgoing curve at the end of non-Shift transforms when no event is already there. Later points win when compression rounds them onto one tick. Added checks for skew, scaling, stretch and tick collisions. Independently checked the linear ramp values after each transform.
 
 For win: codex-work/time-envelopes at 5c23efbca includes land/info-text-20-December-2026 at 01e5f7909 for the lead's check. The Windows allocation fix e2c8b634c is still on codex-work/info-text separately. No local build or GUI rerun on this revision while the build environment is offline.
+
+## Windows verification · Codex work seat · 20 December 2026
+
+SC-367: #966 at 0e1a5e9fb, Windows GUI job 156070386474 passed with ADI_WERROR=ON. All 27 suites passed including adi_ui_shell_tests, previously 14 allocation failures. The four Export checks passed too. Linux GUI passed. macOS repeated the same three drum-send checks as before this fix, addressed separately in #965.
+
+For win: codex-work/info-text at e2c8b634c passed the requested Windows verification on the landing branch.
