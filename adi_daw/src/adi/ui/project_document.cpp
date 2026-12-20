@@ -5652,9 +5652,6 @@ std::string recordingFailure(const engine::AudioRecordingResult &r) {
     case F::DiskFull:
         return "the recording drive was nearly full, so recording stopped after " + recordedLength(r.frames, r.sampleRate);
     case F::MissingInput: return "the audio device did not deliver the input channels the track records from";
-    case F::UnmeasuredInputGap:
-        return "the driver reported missing input without a reliable frame count. The last verified audio ends at take frame " +
-               std::to_string(r.frames);
     case F::BlockSize: return "the audio device changed its block size while recording";
     case F::Discontinuity: return "the audio stream jumped while recording (a locate, a loop or a device change)";
     case F::Cancelled: return "the recording was cancelled";
@@ -5890,8 +5887,8 @@ void ProjectDocument::landTake() {
     const auto dropoutsBefore = std::exchange(dropoutsAtStart_, std::nullopt);
     const auto overrunsBefore = std::exchange(overrunsAtStart_, std::nullopt);
     dropoutNote_.clear();
-    const bool reportedLoss = audio && (audio->failure == engine::RecordingFailure::UnmeasuredInputGap ||
-        std::ranges::any_of(audio->gaps(), [](const auto &gap) { return !gap.diskBacklog; }));
+    const bool reportedLoss = audio &&
+        std::ranges::any_of(audio->gaps(), [](const auto &gap) { return !gap.diskBacklog; });
     if (const auto dropoutsAfter = deviceDropouts();
         audio && !reportedLoss && dropoutsBefore && dropoutsAfter && *dropoutsAfter > *dropoutsBefore) {
         const auto count = *dropoutsAfter - *dropoutsBefore;

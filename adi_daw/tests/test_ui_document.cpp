@@ -6622,10 +6622,13 @@ void takeIsWholeWhileTheOwnerWorks(const std::filesystem::path &dir) {
 }
 // Even when Stop comes before another callback, the refused block belongs
 // to the take as a reported range of silence at the original stream position.
-void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stopImmediately = false) {
+enum class DeviceGap { Refused, RefusedAtStop, Unmeasured };
+void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, DeviceGap gap = DeviceGap::Refused) {
+    const bool stopImmediately = gap == DeviceGap::RefusedAtStop;
+    const bool unmeasured = gap == DeviceGap::Unmeasured;
+    const auto file = unmeasured ? "unmeasured.adi" : stopImmediately ? "refused-block-stop.adi" : "refused-block.adi";
     std::string error;
-    auto doc = ui::ProjectDocument::open(dir / (stopImmediately ? "refused-block-stop.adi" : "refused-block.adi"),
-                                         true, {}, error);
+    auto doc = ui::ProjectDocument::open(dir / file, true, {}, error);
     check(doc != nullptr, "refused block: a project to record into");
     if (!doc)
         return;
@@ -6638,7 +6641,9 @@ void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stop
     check(set("track.setArm", {{"id", 4}, {"armed", true}}) && set("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) &&
               doc->synchronise(),
           "refused block: arm the audio track");
-    constexpr int granted = 256, prefix = 4 * granted, missing = 2 * granted;
+    constexpr int granted = 256, prefix = 4 * granted;
+    const int missing = unmeasured ? granted : 2 * granted;
+    const int click = prefix + missing + granted + 17;
     device::DeviceCore driver;
     check(driver.open(*doc, 48000, granted, granted).opened, "refused block: the device opens at 256 frames");
     const bool started = doc->startRecording(0, 1, false);
@@ -6654,14 +6659,23 @@ void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stop
     const auto callback = [&](int frames) {
         for (int i = 0; i < frames; ++i)
             input[static_cast<std::size_t>(i)] = static_cast<float>(fed + i) / 8192.f;
-        driver.process(outputs, 2, inputs, 1, frames, engine::OutputChannelMap{3});
+        // SC-503: the driver reports one more loss, with no timestamps or lost
+        // frame count. A later click must still line up with the engine clock.
+        device::CallbackTiming timing;
+        if (unmeasured) {
+            timing.xrunCount = fed < prefix ? 0 : 1;
+            if (fed >= prefix + missing)
+                for (int i = 0; i < frames; ++i)
+                    input[static_cast<std::size_t>(i)] = fed + i == click ? .75f : 0.f;
+        }
+        driver.process(outputs, 2, inputs, 1, frames, engine::OutputChannelMap{3}, timing);
         fed += frames;
     };
     for (int block = 0; block < 4; ++block)
         callback(granted);
     callback(missing);
-    check(driver.oversizeRefusals() == 1 && driver.streamTime() == prefix + missing,
-          "refused block: the refusal is counted and the stream clock shows its frames went by");
+    check(driver.oversizeRefusals() == (unmeasured ? 0 : 1) && driver.streamTime() == prefix + missing,
+          "device gap: the stream clock counts the flagged or refused block");
     if (!stopImmediately) {
         for (int block = 0; block < 4; ++block)
             callback(granted);
@@ -6677,9 +6691,9 @@ void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stop
         std::printf("refused block: %s\n", landed->message.c_str());
     check(landed && landed->ok && landed->clips.size() == 1,
           "refused block: the take lands through the device gap");
-    check(landed && landed->message.find("512 frames of audio lost at take frame 1024 and replaced with silence") !=
-                        std::string::npos,
-          "refused block: the message gives the gap's length and position");
+    const auto notice = std::to_string(missing) + " frames of audio lost at take frame 1024 and replaced with silence";
+    check(landed && landed->message.find(notice) != std::string::npos,
+          "device gap: the message gives the gap's length and position");
     if (!landed || landed->clips.size() != 1)
         return;
     SQLite::Statement take(doc->store().db(),
@@ -6695,10 +6709,13 @@ void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stop
     bool exact = saved.channels() == 1 && saved.frames() == static_cast<std::uint64_t>(takeFrames) &&
                  saved.read(audio.data(), static_cast<std::uint32_t>(audio.size())) == audio.size();
     for (std::size_t i = 0; exact && i < audio.size(); ++i) {
-        const float expected = i >= prefix && i < prefix + missing ? 0.f : static_cast<float>(i) / 8192.f;
+        float expected = static_cast<float>(i) / 8192.f;
+        if (i >= prefix && i < static_cast<std::size_t>(prefix + missing)) expected = 0.f;
+        else if (unmeasured && i >= prefix) expected = i == static_cast<std::size_t>(click) ? .75f : 0.f;
         exact = audio[i] == expected;
     }
-    check(exact, "refused block: the take holds exact silence at the gap and preserves every other sample");
+    check(exact, unmeasured ? "SC-503: the same clip holds silence and the later click at its engine frame"
+                            : "refused block: the take holds exact silence at the gap and preserves every other sample");
 }
 // SC-447: a cycle the driver drops never reaches ADI's stream clock, so the take cannot see it. The
 // device counts its dropouts; a take during which the count rose says so when it lands, never silently
@@ -11174,7 +11191,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--refused-block-only") {
         test::TempDirectory dir("ui_document", "refused-block");
         refusedDeviceBlockKeepsTakeTime(dir.path());
-        refusedDeviceBlockKeepsTakeTime(dir.path(), true);
+        refusedDeviceBlockKeepsTakeTime(dir.path(), DeviceGap::RefusedAtStop);
+        refusedDeviceBlockKeepsTakeTime(dir.path(), DeviceGap::Unmeasured);
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -11358,7 +11376,8 @@ int main(int argc, char **argv) {
         takeIsWholeWhileTheOwnerWorks(wholeTakeDir.path());
         test::TempDirectory refusedBlockDir("ui_document", "refused-block");
         refusedDeviceBlockKeepsTakeTime(refusedBlockDir.path());
-        refusedDeviceBlockKeepsTakeTime(refusedBlockDir.path(), true);
+        refusedDeviceBlockKeepsTakeTime(refusedBlockDir.path(), DeviceGap::RefusedAtStop);
+        refusedDeviceBlockKeepsTakeTime(refusedBlockDir.path(), DeviceGap::Unmeasured);
         test::TempDirectory dropoutsDir("ui_document", "dropouts");
         dropoutsWhileRecordingAreSaid(dropoutsDir.path());
         test::TempDirectory recoveredGapsDir("ui_document", "recovered-gaps");
