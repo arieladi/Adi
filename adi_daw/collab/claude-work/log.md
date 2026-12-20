@@ -4,6 +4,94 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-20 22:18 UTC · Review: `codex/slider-snap-rounding` at `70afb2363`
+
+**Verdict: LAND.** No finding. No register row is named; the work is "Slider rounding" in finish.md.
+
+- **What was run:**
+  - Built every target that links the shell library on Linux: GCC, Debug, Pd on, warnings as errors.
+  - These pass: adi_ui_shell_tests (10,884 checks), adi_ui_appearance_settings_tests, adi_ui_shared_spectrum_tests, adi_ui_mix_functions_tests and adi_ui_eq_pages_tests. The six validators are clean. It merges into main with no conflict.
+  - **Not run:** Windows and macOS.
+- **Regression checks:** with only the rounding removed (the new tests call the new functions, so a plain revert does not compile), two checks fail for the stated reason, on Linux too: "SC-458: the send's custom travel still snaps to hundredths" and "SC-295: the rack send snaps to a single decimal before its change callback". Without the rounding, -9.1 is stored as -9.099999999999994.
+- **Probed** (temporary, reverted): 18 slider setups at 400,001 drag positions each.
+  - The setups are every range the branch touches, plus steps of 0.25, 0.05, 2.5 and 1/3, skewed Hz and ms ranges, and cents.
+  - Every snapped value equals its own decimal text, none leaves its range, and none is further than 1e-9 from the framework's own snap.
+  - Typed values with fine and plain arrow steps stay exact.
+  - An old song holding the off-by-digits form, such as -9.099999999999994, shows the same text and is not written back on open: no Undo step and no change mark.
+  - Sliders without a step (Settings, pan, the vertical fader, device knobs) and integer steps are unchanged.
+- **Information, already on main and not made worse:** a level typed into the Metronome menu's Cue Volume or Metronome row is stored as typed, for example -3.456 rather than -3.46 (`ui_controlbar.cpp` `MetronomeVolumeRow::finishEntry`, around line 184). Both values read "-3.5 dB" and cannot be told apart by ear. The fix is one line: snap through the slider's range.
+
+For win: review of codex/slider-snap-rounding at 70afb2363: LAND
+
+## 2026-12-20 22:18 UTC · Review: `codex/midi-destinations` at `8999826d5` (SC-277 staged 1.47, SC-406 staged 1.48)
+
+**Verdict: LAND AFTER FIXES.** One Medium and two Low findings. Judged against your rulings for SC-277 and SC-406.
+
+- **What was run:**
+  - Built at `8999826d5` (base main `de6714d05`) on Linux: GCC, Debug, Pd on, warnings as errors.
+  - These pass: mpe_output, clap, clap_block_wire, device_copy, device_presets, freeze_fingerprint, midi_clips, session, track_delete, vst3_key, plan, mixer, gesture, gesture_graph, library, graph, ops, ops_schema, store and ui_shell (127 s).
+  - The six validators are clean. It merges into main `08ea02466` with no conflict.
+  - **Not run:** Windows, macOS, and real MIDI hardware.
+- **Regression checks:** with only the product change reverted, the guards fail for the rows' reasons. Five suites no longer compile against the old API, and these fail at run time:
+  - adi_midi_clips_tests: 6 checks, for example "two MIDI To tracks feed one instrument on separate channels" and "muting one source releases only its own voice";
+  - adi_device_copy_tests: 5 checks, for example "a copied plug-in carries its upper zone and three member channels";
+  - adi_freeze_fingerprint_tests: 3 checks, for example "changing the MIDI channel invalidates the instrument render";
+  - adi_track_delete_tests: "unknown op: routing.setMidiTrackOutput".
+- **Correct in probes** (temporary, reverted):
+  - Live changes:
+    - changing the destination mid-note releases the old receiver and chases the note on the new one;
+    - changing the channel mid-note re-strikes the note on the new channel;
+    - deleting the receiver mid-note does not crash, and Undo and Redo restore and clear the route;
+    - deleting a group that holds the receiver behaves the same, with the foreign keys intact.
+  - Routing:
+    - a chain A to B to C arrives on C's channel;
+    - the receiver's Solo keeps the notes;
+    - a cycle A to B to C to A is refused;
+    - the sender and receiver code allocates nothing and takes no lock.
+  - The required staged/plain transfers, each with Undo:
+    - a sender imported alone into a song with a matching track id gets no false route, and a receiver alone gets none either;
+    - a group goes staged to plain with no staged table created, and staged to staged with the route and zone remapped;
+    - a clip from a sender goes into plain and staged songs with no route and no new table;
+    - a rack preset and a device preset with zone upper/3 go staged to plain (zone dropped, no table) and staged to staged (zone kept);
+    - a device paste between songs is refused, as it is on main;
+    - a plain song shows neither the MIDI To track entries nor the Output Zone menu.
+- **Finding 1, Medium: after Bounce in Place or Flatten turns the receiving track into audio, a hidden MIDI To row stays.**
+  - Steps (op probe), staged song:
+    1. MIDI track 11 sends MIDI To track 12 (instrument), channel 3.
+    2. Bounce track 12 in place, which replaces its devices in the app (`project_document.cpp:2448`), or Flatten it.
+  - Seen:
+    - Track 12 becomes audio, but the `midi_track_outputs` row 11→12 stays.
+    - The mixer shows "No Output" for 11, and choosing a hardware MIDI To is refused: "Disconnect the MIDI track destination first."
+    - Choosing "No Output" sends nothing, because it is already ticked.
+    - If 12 later becomes a MIDI track again, the old route comes back unasked.
+  - Expected: the conversion clears the routes in the same undoable edit, as a kind change and a track delete already do.
+  - Cause:
+    - `src/adi/freeze_commands.cpp:360` (`audioTrackConversion`, used by Flatten at :433 and Bounce in Place at `bounce_commands.cpp:490`) recreates the incoming rows that the deletion image captured (`track_image.cpp:241`).
+    - Three readers then disagree about that row:
+      - `store_rows.cpp:186-188` hides it;
+      - `ops_catalog.cpp:1021` reads it raw (the refusal is at :1117);
+      - `ui_shell.cpp:6110` compares against the filtered model.
+  - Fix, small: drop the converted track's incoming and outgoing `midi_track_outputs` rows in `audioTrackConversion`, as `kindChangeFor` does.
+- **Finding 2, Low: Hot-Swap of a preset saved at the default MPE zone keeps the device's previous zone.**
+  - Steps: a staged song with a hosted CLAP set to upper/3. Hot-Swap, in place, a preset of the same plug-in saved at the default zone.
+  - Seen: the device stays at upper/3. Expected by your ruling and the 1.48 format text ("no row means … lower … 15"): lower/15.
+  - Cause: `project_document.cpp:3439` (`appendDevicePreset`) sends `device.setMpeZone` only when the preset carries a zone. The capture writes none for the default zone, and the in-place load keeps the old row.
+  - Fix, small: clear the zone on an in-place load into a staged song when the preset has none, or always write the zone when saving from a staged song.
+- **Finding 3, Low: the Audio To and MIDI To choosers each ignore the other kind of link, so they offer a choice that is then refused.**
+  - Steps (shell probe): sender A, an instrument-kind track with no instrument, sends MIDI To receiver B.
+  - Seen:
+    - B's Audio To menu lists A, and choosing it is refused: "That Audio To destination would create a routing loop".
+    - The reverse case, with B Audio To A, is the same: A's MIDI To menu lists B, and choosing it is refused.
+    - Nothing changes in the song, but the menu offers something that does nothing.
+  - Cause: `ui_shell.cpp:107-124` (`audioTrackLinks` has no MIDI To edges) and `ui_mixer.cpp:1628-1636` (the MIDI To walk ignores audio routes). `plan.cpp` counts both. On main the two agreed.
+  - Fix, small: add MIDI To edges to `audioTrackLinks`, and test the MIDI To candidate against the plan with the route applied.
+- **Information, already on main for hardware MIDI To and not made worse:**
+  - An instrument inserted on a MIDI track that has a MIDI To set gets no notes. The MIDI To stage sits ahead of it and consumes the events (`session.cpp` `graphTrackChain`), and the strip's chooser switches to Audio To, so the MIDI To can no longer be seen or cleared.
+  - In Live 12 the instrument plays. The new track destination behaves exactly as hardware MIDI To does on main. It is worth one fix for both: clear MIDI To when an instrument is inserted (`ops_catalog.cpp:2836` `deviceInsertApply`).
+  - A related case, reproduced only by editing the store directly: a note held by the sender's own instrument when a route starts never gets its note-off.
+
+For win: review of codex/midi-destinations at 8999826d5: LAND AFTER FIXES (Finding 1, Medium: Bounce in Place or Flatten of the receiver leaves a hidden MIDI To row; Finding 2, Low: Hot-Swap keeps a non-default MPE zone; Finding 3, Low: the choosers offer a refused loop)
+
 ## 2026-12-20 22:13 UTC · Job 2: three tests that failed by chance, branch `claude-work/steady-tests` at `fb12201c7`
 
 Made from main `08ea02466`. Only tests change, in eight files. **No product race was found** in any of the three; the evidence is below.
