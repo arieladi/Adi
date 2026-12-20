@@ -873,6 +873,26 @@ For win: codex/linux-audio-backend at a8a9477cd is ready (merge only).
 SC-183, SC-461 · codex/clip-paste-and-moves has only two leftover merges of main (d860c6c16 and 5d187737c). All feature commits landed in #948. No work remains on the branch.
 SC-326 · `hostedPanelXY`, `hostedPairGesture`, `hostedAxes`, `transferPanelAxes` · 950 lines planned, +886/−28 final. Hosted X-Y choices staged at 1.46. One Undo per drag. Rack presets and track import in both format directions checked. Main through #967, warnings as errors, 20 shadow checks, schema and ops validators, 66/66 suites including the GUI list and exports, 10,911 shell checks. An earlier build without the pinned encoders failed six export checks. All passed with both enabled.
 For win: codex/hosted-panel-xy at 13e98f9e5 is ready
+SC-107 · skipped for the real-machine installer check in DF-R12.
+SC-157 · backup-only media retention and expiry are already covered by `backupProtectsMediaAfterBranchDrop` on seats/audio-files-chain.
+SC-165 · `testDamagedProjectIsRefused` is on main. Repair is already on engine-win/project-salvage.
+SC-271 · skipped pending the measured colour palette.
+SC-280 · skipped pending the Solo ruling in AWAITING 36 and the quantize reading.
+SC-361 · Time Ruler Format already built on codex-work/control-bar.
+SC-362 · Scale Mode already built on codex-work/control-bar.
+SC-434 · skipped pending the measured colour palette in AWAITING 51.
+SC-455 · skipped pending the expanded device and Slice sheets.
+SC-465 · skipped for the director’s reference panel and calibrated display comparison.
+SC-481 · the parity list is on main. DF-R8 assigns the outstanding plan choices to win.
+SC-482 · skipped pending the Slice sheet and the DF-R8 decisions on OneShot.
+SC-483 · the Sampler parity list is on main. DF-R8 awaits the plan decisions.
+SC-509 · skipped for the Mac comparison of Echo’s filter response.
+NEEDS A LIVE READING: SC-52: Is Track enabled by default for a new MIDI input without a control surface?
+NEEDS A LIVE READING: SC-176: What does Crop do to a partially selected Arrangement audio clip and its source file?
+NEEDS A LIVE READING: SC-185: What start, length, source offset and loop survive Crop across repeated passes?
+NEEDS A LIVE READING: SC-245: Does Monitor Off play the old take inside a punched recording (R45)?
+NEEDS A LIVE READING: SC-287: Does double-clicking an instrument with an audio track selected create a new MIDI track, and where?
+NEEDS A LIVE READING: SC-460: What entries, order and enabled states do Volume, Pan and Send menus show with and without automation?
 QUESTION FOR WIN: reserve a schema minor for SC-219: audio_clips.ram_mode, a per-clip boolean shared with Session's existing launch flag. The initial push used 1.31 under the old instruction and will be corrected.
 QUESTION FOR WIN: reserve a schema minor for SC-217: relative audio clip Gain, Transpose and Sample Offset envelopes with their clip timing. Which timing and warp-marker rules should be stored for these streams (AU-06, DF-E98)?
 QUESTION FOR WIN: reserve a schema minor for SC-228 and SC-240: the song's groove pool, editable groove notes and groove parameters, per-clip assignment and global amount. Can the two rows use the same minor for this feature?
