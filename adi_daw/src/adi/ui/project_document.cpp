@@ -3433,10 +3433,25 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
     if (presetValue.infoText && store_->db().tableExists("object_info"))
         add("info.setText", {{"kind", "device"}, {"id", device}, {"text", *presetValue.infoText}});
     const bool supportsAxes = store_->db().tableExists("device_panel_axes");
-    if (presetValue.panel || (supportsAxes && presetValue.axes != panel::Axes{})) {
+    const bool hasAxes = supportsAxes && presetValue.axes != panel::Axes{};
+    if (presetValue.panel || hasAxes) {
+        // setPanel requires the full control list. A preset with only axes
+        // must respect the panel already configured on the target.
         Payload panelEdit{{"dev", device}, {"params", nullptr}};
         if (presetValue.panel) panelEdit["params"] = *presetValue.panel;
-        if (supportsAxes) panelEdit["axes"] = panel::encodeAxes(presetValue.axes);
+        else if (inPlace) {
+            const auto &panels = session_.model().devicePanels;
+            const auto current = std::find_if(panels.begin(), panels.end(), [&](const auto &row) {
+                return row.deviceId == device;
+            });
+            if (current != panels.end()) {
+                panelEdit["params"] = current->params;
+                for (auto &axis : presetValue.axes)
+                    if (std::ranges::find(current->params, axis) == current->params.end()) axis.clear();
+            }
+        }
+        // Omitting axes lets the op prune existing choices against the new panel.
+        if (hasAxes) panelEdit["axes"] = panel::encodeAxes(presetValue.axes);
         add("device.setPanel", std::move(panelEdit));
     }
     add("device.setPreset", {{"dev", device}, {"preset", presetValue.name}});

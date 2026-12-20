@@ -59,6 +59,7 @@
 #include "adi/ui/cue_edits.hpp"
 #include "adi/ui/automation_override.hpp"
 #include "knobs_device.hpp"
+#include "adi/panel_axes.hpp"
 #include "mix_seek_fixture.hpp"
 #include "ui_picture_compare.hpp"
 #include "ui_test_hygiene.hpp"
@@ -34777,6 +34778,43 @@ void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
                   db.execAndGet("SELECT count(*) FROM device_panel_axes").getInt() == 2,
               "SC-326: a plain preset loads in a staged song without inventing axis choices");
     }
+    const auto swap = [&](preset::Preset values) {
+        const auto panels = document->parameterFeed().current();
+        const auto target = std::find_if(panels->begin(), panels->end(), [&](const auto &entry) { return entry.id == id; });
+        return target != panels->end() && document->hotSwapPreset(*target, std::move(values)) == id;
+    };
+    const auto axesMatch = [&](const panel::Axes &expected) {
+        const auto &choices = document->session().model().panelAxes;
+        return choices.contains(id) && choices.at(id) == expected;
+    };
+    preset::Preset plainPanel;
+    plainPanel.device = {plugin.format, plugin.uid, {}};
+    plainPanel.name = "Panel only";
+    plainPanel.panel = std::vector<std::string>{"0000001f", "gain"};
+    const panel::Axes both{"0000001f", "gain"};
+    check(axesMatch(both) && swap(plainPanel) && axesMatch(both),
+          "SC-326: Hot-Swap keeps both axis choices when an older preset includes both controls");
+    check(document->ops().undo().ok && document->synchronise() && axesMatch(both),
+          "SC-326: undo the plain preset");
+    plainPanel.panel = std::vector<std::string>{"gain"};
+    check(swap(plainPanel) && axesMatch({"", "gain"}),
+          "SC-326: a panel-only preset prunes just the missing axis");
+    check(document->deviceAction("device.setPanel", {{"dev", id}, {"params", *plainPanel.panel},
+              {"axes", Payload::array({nullptr, "gain"})}}), "SC-326: choose Gain on the one-control panel");
+    const auto gainOnly = [&] {
+        const auto &panels = document->session().model().devicePanels;
+        return std::any_of(panels.begin(), panels.end(), [&](const auto &row) {
+            return row.deviceId == id && row.params == *plainPanel.panel;
+        });
+    };
+    preset::Preset axesOnly;
+    axesOnly.device = plainPanel.device;
+    axesOnly.name = "Default panel";
+    axesOnly.axes = {"gain", "0000001f"};
+    check(gainOnly() && swap(axesOnly) && gainOnly() && axesMatch({"gain", ""}),
+          "SC-326: preset axes respect the current one-control panel when the preset has no panel");
+    check(document->ops().undo().ok && document->synchronise() && gainOnly() && axesMatch({"", "gain"}),
+          "SC-326: undo restores the previous assignment on the same panel");
 }
 
 void pluginConfigureTouches(AppCommands &commands, const std::filesystem::path &dir) {
