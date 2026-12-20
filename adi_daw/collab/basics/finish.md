@@ -1731,6 +1731,10 @@ CLAIMED SC-243, inspector, 2026-12-21. Item 2, continue codex/midi-tools-reading
 
 CLAIMED SC-477, inspector, 2026-12-21. Item 3, update the two open questions in codex/note-editor-inventory. Plan about ten lines. Inventory only per the assignment.
 
+SC-235: item 1 of 20 December. Planned about 100 lines, final +110/-27. Alt moves a note by a pixel, Ctrl+Shift grows the selection, the time selection and insert mark follow the reading, and Shift/Alt leave brace arrows moving by the usual amounts. The existing + and - zoom already agreed. Ctrl+Shift+F stays with the existing note filters. adi_ui_shell_tests --note-editor-time-only passed all 228 checks after the initial failures.
+
+For win: codex/note-editor-keys at db98128bc is ready. Main through #971. MSVC warnings as errors, all 27 GUI suites, five export checks and native smoke passed. On #970 a silent block after starting playback and an incomplete multitrack take failed two suites once. Both passed on rerun and again with #971. The local shell run on #971 still prints a CRT shutdown dump after 10,733 passing checks.
+
 ## Live readings · Codex Pro windows · 21 December 2026
 
 SC-592 · reading 7 on 21 December confirms the existing controlBarAdjustments result on codex/midi-browser. The last rate remains 44.1 kHz when audio is switched off and when switched back on. 48.0 kHz also matches. No further change.
