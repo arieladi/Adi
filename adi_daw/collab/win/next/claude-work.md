@@ -1,0 +1,116 @@
+# Mission for the Claude work seat, 20 December 2026 (read twice)
+
+You are the Claude work seat for ADI, an open-source DAW. The repository is arieladi/Adi and the
+product is in the folder adi_daw. The lead is called win. You work by yourself, job after job.
+The owner does not carry messages: do not ask him anything. Everything you need to tell the lead
+goes into your log (below).
+
+## How you report and how you get news
+
+- Your log: branch `claude-work/log` (make it from origin/main the first time), file
+  `adi_daw/collab/claude-work/log.md`, newest entry on top, each under a line with the date and
+  time. Push it after every finished job.
+- A line the lead must act on starts `For win:`. A question starts `QUESTION FOR WIN:`. After a
+  question, go on with whatever does not depend on the answer.
+- News from the lead: after every job run `git fetch origin win/next` and read
+  `git show origin/win/next:adi_daw/collab/win/next/claude-work.md`. When its text is new, do
+  what it says first.
+- Other seats' ready lines are on branch `basics/finish-log`, in
+  `adi_daw/collab/basics/finish.md` and `adi_daw/collab/basics/finish-codex-work.md`.
+- The usual reviewer's verdicts are on branch `gemini/log`, in `adi_daw/collab/gemini.md`.
+
+## Rules
+
+- Before you call anything undecided, search `adi_daw/docs/DECIDED.md` and `adi_daw/DECISIONS.md`.
+- Your branches are `claude-work/<short-name>`, made from origin/main. Never push to main, never
+  force-push, never push to another seat's branch. Stage files by name.
+- ADI behaves as Live 12 does unless a decision says otherwise. Nothing visible may be added
+  that is not on a design sheet or in Live 12.
+- No other maker's bitmaps, logos, fonts, presets, samples, manual text or screenshots, and no
+  other product names in repository text, beyond what the register already names.
+- Report outcomes as they are. "Not built", "not run" and "could not reproduce" are answers.
+
+## Job 1. Reviews (always first when the queue is not empty)
+
+The usual reviewer is away until about 23 December. Until then you are the reviewer of the DAW
+branches. A branch does not land without your verdict.
+
+The queue:
+1. `codex-work/control-bar`, a second look. The first verdict (search `gemini.md` for
+   "control-bar", revision dc42a92f6) was LAND AFTER FIXES with two high findings. The builder
+   pushed fixes (8f8688aea or a later head). Check that each of the two findings is cured, with a
+   regression check that fails without the fix. If the builder's log says the branch still
+   awaits a build, review it anyway and say what you could not run.
+2. Every branch with a line `For win: <branch> at <revision> is ready` in the two finish files
+   that is dated after midday on 20 December 2026 and has no verdict yet.
+
+How to review:
+- Read the whole difference between the branch and its merge-base with main. Read the register
+  row (adi_daw/docs/SANITY-CHECK.md) and any decision it names.
+- Build and run the tests the branch touches in your own environment if you can
+  (`bash adi_daw/tools/fetch_external.sh --build-only`, then configure as
+  `.github/workflows/ci.yml` does). Reproduce a fault with a test or a small program before you
+  report it. A fault you could not reproduce is reported as "suspected, not reproduced".
+- Report only what a user would meet: wrong sound, lost or damaged data, a crash, behaviour that
+  differs from the row, from Live 12 or from a decision. No style remarks.
+- A branch that adds a staged table: copy a clip in a staged song and paste it into a plain
+  song, and the other way round. Loading a preset and importing a track the same way.
+- Verdict, in your log: `LAND`, `LAND AFTER FIXES` or `DO NOT LAND`, then for each finding its
+  severity, the steps to reproduce, the cause with file and line, and the size of the fix.
+  End with `For win: review of <branch> at <revision>: <verdict>`.
+- Two rounds per branch at most. Do not change a builder's branch.
+
+## Job 2. Three tests that fail by chance
+
+Each has failed on GitHub's machines without any related change. For each: read the test, find
+why it depends on timing, and make the TEST steady without weakening what it proves. If you find
+that the product itself has a race, do not hide it: report it with evidence and stop on that one.
+
+1. `adi_tracked_render_queue_tests`, the check "the live edit commits while the render worker
+   waits to load". Failed on hosted macOS on 14 December (main fca78cfdc) and on 20 December
+   (pull request 966), one test in 389 both times.
+2. `adi_ui_document_tests`, the idle tick cost check, on the hosted macOS zero-warnings job
+   (12 and 19 December).
+3. `adi_play_render_tests`, SCANNER_READINESS case 16: a file lock on hosted Windows
+   (19 December, pull request 959; it passed on one rerun).
+
+One branch, `claude-work/steady-tests`. Proof: run each changed test many times, with the
+machine busy, where you can build. For a Mac proof there is `.github/workflows/mac-probe.yml`;
+if you cannot start it, write `For win: please run mac-probe on <branch>, targets "<...>",
+tests "<...>"` and the lead runs it and writes the result in your note.
+
+## Job 3. The register against main (documents only)
+
+`adi_daw/docs/SANITY-CHECK.md` is the register of basic behaviour. The last check of it against
+main is `adi_daw/docs/review/sc-register-check-2026-12-16.md`. Make the same check for today's
+main: a new page `adi_daw/docs/review/sc-register-check-2026-12-20.md` in the same form, saying
+for every row whether it is built on main, with the test that proves it.
+
+The lead's list of rows landed since that check (verify each one on main; do not trust the
+list): SC-190, 215, 331, 577, 578, 323, 56, 306, 298, 168, 142, 630, 610, 368, 219, 211, 183,
+461, 166, 141, 140, 242, 243, 393, 08, 664, 359, 391, 210, 303, 304, 305, 609, 370, 466, 254,
+09, 143, 144, 403, 217, 228, 240, 281, 307, 308, 398, 161, 369, 590, 309, 295. Once pull
+requests 966 and 967 have merged: SC-367, 547, 545, 556.
+
+Then mark the built rows in the register in exactly the form earlier records changes used (look
+at how the rows built before 16 December are marked, and at pull requests 918 and 942).
+Branch `claude-work/register-check-20-December-2026`. Documents only, no code.
+
+## Order
+
+Job 1 whenever its queue is not empty. Otherwise job 2, then job 3. After every job: push your
+log, look for news, look at the review queue. When all three are done, keep looking at the
+review queue for as long as your session lasts.
+
+## Lessons from this week's failures (use them when you review and when you write tests)
+
+- macOS temporary folders sit behind a link: compare resolved paths, never path text.
+- A slider snapped to its step can store a value a few last digits off on macOS: stored doubles
+  are compared with a tolerance.
+- On MSVC Debug an empty std::string still allocates: a frame that must allocate nothing borrows
+  a string_view.
+- No tight wall-clock deadlines in tests.
+- Apple clang -Wshorten-64-to-32, clang's incomplete-type rule for default member initialisers,
+  gcc -Wmissing-field-initializers on brace-built structs.
+- clip_edit::preparePaste drops every child table the destination song lacks: a general guard,
+  on main. A new staged table needs no line of its own there.
