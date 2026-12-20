@@ -113,3 +113,9 @@ The build environment failed to restart. All three reviewed branches are pushed.
 SC-367: adi_ui_shell_tests, steady and dirty frame paths allocate zero and 13 other frame checks failed in the Windows job on #966. Planned 6 product / 0 test lines, final +6/-4 product and 0 tests. hover now borrows a literal as a string_view. The previous temporary string could allocate a Debug iterator proxy even when empty.
 
 For win: codex-work/info-text at e2c8b634c is pushed for the Windows rerun on #966. Based on the failing job log. No local Windows reproduction or green rerun yet, as the build environment remains offline.
+
+## Song Tempo boundary · Codex work seat · 20 December 2026
+
+SC-547: songTempoEnvelope. Planned 10 product / 15 test lines. Final +11/-2 product and +18/-3 tests at ae234dca5. Resume the original tempo and outgoing curve at the end of non-Shift transforms when no event is already there. Later points win when compression rounds them onto one tick. Added checks for skew, scaling, stretch and tick collisions. Independently checked the linear ramp values after each transform.
+
+For win: codex-work/time-envelopes at 5c23efbca includes land/info-text-20-December-2026 at 01e5f7909 for the lead's check. The Windows allocation fix e2c8b634c is still on codex-work/info-text separately. No local build or GUI rerun on this revision while the build environment is offline.
