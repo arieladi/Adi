@@ -1225,9 +1225,9 @@ QUESTION FOR WIN: reserve a schema minor for SC-303: optional chain volume and p
 
 QUESTION FOR WIN: reserve a schema minor for SC-295 and SC-309: Drum Rack Receive, Play, choke group, return chain identity and post-fader sends to a rack or Set return under DEV-04.
 
-NEEDS A LIVE READING: SC-305: for an Audio Effect Rack with no chains, does its input pass dry or mute (DF-E75)?
+SC-305: item 8 confirms dry bypass with no chains (DF-E75).
 
-NEEDS A LIVE READING: SC-303: the levels at left, centre and right and intermediate positions for a chain pan control, with a fixed mono and a fixed stereo signal (DF-E73).
+SC-303: item 11 confirms the existing chain pan law (DF-E73).
 
 ## Project and library status · Codex Pro windows · 19 December 2026
 
@@ -1255,11 +1255,11 @@ SC-308 · `testRackChainColor`, `rackChainPreset`, `rackChainPresets`, `browserD
 
 For win: codex/track-defaults at ebd330f06 is ready for SC-281, SC-307 and the colour and preset parts of SC-308, on main through #943. Chain Info Text waits for SC-367 on main as ruled. MSVC warnings as errors, 59/59 suites including the whole GUI set, native smoke, six validators and the landing tools test passed. One earlier run failed the recording settlement check after device loss. The unchanged document suite passed alone and in the final complete run with two suites at a time (1,681 document and 10,359 shell checks).
 
-NEEDS A LIVE READING: SC-305: does Live save the Auto Select switch of each rack with the Set? View state until ruled otherwise.
+SC-305: item 9 confirms per-rack storage on a changed Set. Reserved 1.50.
 
 ## Rack zone fades · Codex Pro DAW builder · 19 December 2026
 
-NEEDS A LIVE READING: SC-305 (DEV-02): for a fade of a fixed width, what fractions of the input velocity at a key or velocity fade, and of the output amplitude at a chain selector fade, does Live 12 give at one quarter, half and three quarters of the fade? Chapter 24.5 identifies what is attenuated but leaves the curve open.
+SC-305 (DEV-02): item 10 confirms inclusive linear key and velocity fades and a quarter sine for the selector.
 
 ## Audio samples · Codex Pro windows · 19 December 2026
 
@@ -1638,3 +1638,11 @@ Compact Debug: planned about 65 lines, final +74. The two opt-in Ninja presets u
 Compared 389 commands and 389 property records against normal Debug after normalizing paths. Checked each named MSVC result, including both performance tests. 388 passed and adi_loudness_ffmpeg_tests skipped because ffmpeg was absent. All 27 GUI suites, four export tests and native smoke passed. The shell log includes the intentional assertion probe and the known shutdown dump covered separately by codex/window-test-assertions. Linux flags matched hosted CI by inspection. No Linux build here.
 
 For win: codex/compact-debug-preset at 87f022ef3 is ready. Main through #968 is included.
+
+## Rack zone fades and chain balance · Codex Pro DAW builder · 20 December 2026
+
+SC-305 · `testRackBoundaries`, `rackVelocity`, `testChainZones` · `f72e36b79` · planned +70, final +49 / −13. Empty audio rack already matched item 8, sample-exact. Item 10 corrected both fade edges, instrument velocity and selector amplitude after failing both playback suites. Item 9 storage follows separately at 1.50.
+
+SC-303 · `testRackChainControls` · `fad0e7960` · planned +20, final +15 / −1. Item 11 agrees at all five positions on unequal stereo channels. Existing chain balance retained. DF-E73 and DF-E75 ready to close. Merged through #968, warnings as errors, all 35 suites including the whole GUI set, native smoke and seven validators passed.
+
+For win: codex/rack-zone-levels at fad0e7960 is ready
