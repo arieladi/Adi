@@ -963,11 +963,17 @@ bool tempoRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::strin
 bool sigInsertApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         SQLite::Statement st(c.db,
-            "INSERT INTO time_signature_map(pos_ticks, numerator, denominator) "
-            "VALUES (?,?,?)");
+            "INSERT INTO time_signature_map(pos_ticks, numerator, denominator, id) "
+            "VALUES (?,?,?,?)");
         st.bind(1, p.at("pos").get<std::int64_t>());
         st.bind(2, p.at("num").get<std::int64_t>());
         st.bind(3, p.at("den").get<std::int64_t>());
+        // An earlier time edit may still refer to this row by id (DF-E107).
+        // Ordinary inserts and older inverses keep SQLite's automatic id.
+        if (c.replay && c.replay->asInverse && p.contains("id"))
+            st.bind(4, detail::signedInteger(p.at("id")));
+        else
+            st.bind(4);
         st.exec();
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
@@ -989,13 +995,14 @@ bool sigRemoveApply(OpContext& c, const Payload& p, std::string& err) {
 bool sigRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
     try {
         SQLite::Statement st(c.db,
-            "SELECT numerator, denominator FROM time_signature_map WHERE pos_ticks = ?");
+            "SELECT numerator, denominator, id FROM time_signature_map WHERE pos_ticks = ?");
         st.bind(1, p.at("pos").get<std::int64_t>());
         if (!st.executeStep()) { err = "no signature to capture"; return false; }
         inv = Payload::object();
         inv["pos"] = p.at("pos");
         inv["num"] = st.getColumn(0).getInt64();
         inv["den"] = st.getColumn(1).getInt64();
+        inv["id"] = st.getColumn(2).getInt64();
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }

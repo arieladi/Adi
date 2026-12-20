@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/marker_ops.hpp"
+#include "adi/edit_rows.hpp"
 #include "adi/row_capture.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -116,10 +117,14 @@ bool createInverse(OpContext&, const Payload& payload, Payload& inverse, std::st
 }
 bool erase(OpContext& context, const Payload& payload, std::string& error) {
     try {
-        (void)row(context, payload);
-        SQLite::Statement eraseRow(context.db, "DELETE FROM markers WHERE id=?");
-        eraseRow.bind(1, id(payload)); eraseRow.exec();
-        return true;
+        const auto markerId = id(payload);
+        edit::RowEdits rows(context.db);
+        if (!rows.current("markers", markerId)) throw std::runtime_error("no such marker");
+        // Only these two rows are captured by the inverse. Guard both against
+        // foreign keys that would remove or change other rows (DF-E107).
+        rows.set("marker_details", markerId, std::nullopt);
+        rows.set("markers", markerId, std::nullopt);
+        return edit::applyRows(context, {{"changes", rows.changes()}}, error);
     } catch (const std::exception& e) { error = e.what(); return false; }
 }
 bool eraseInverse(OpContext& context, const Payload& payload, Payload& inverse, std::string& error) {
