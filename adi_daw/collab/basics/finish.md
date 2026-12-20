@@ -1467,6 +1467,12 @@ For win: codex/window-test-assertions at 49589ef23 is ready. Merged through #967
 Slider rounding · sharedValueSlider, drumEditor and automationFollowsControl · planned about 70 lines, final +69/−27. The range rounds a snapped value to its step's decimals before any listener sees it. Both the arithmetic with −8.9999999999999929 and a real rack send at −9.1 failed before the change on Windows and passed after it.
 For win: codex/slider-snap-rounding at 70afb2363 is ready. Warnings as errors, 27 GUI suites (10,721 shell checks), four export checks and native smoke passed. The final merge through #968 changes only the unrelated host test timeout.
 
+SC-477 · Planned one page, final 77 lines. Compared Live 12 chapters 8, 10–12, 15 and 26 and the SC-362 reading with ADI. Checked 47 rows including all 17 MIDI Tools and verified the seven relative links. Documentation only, no build or test run requested.
+
+NEEDS A LIVE READING: SC-477: With a populated D♯ Dorian clip and one out-of-scale note, what octave labels and key marks remain when only Highlight is off, first unfolded and then folded to scale? With Find, Velocity, Chance and a tool open, which controls disappear first as Clip View narrows and how do they reopen?
+
+For win: codex/note-editor-inventory at c627edc88 is ready. Inventory only, through #968.
+
 ## Drum Return mute automation · Codex Pro DAW builder · 20 December 2026
 
 CLAIMED SC-295, daw-builder, 2026-12-20 · automated mute follow-up assigned by win, codex/drum-return-automated-mute. Planned +120 / −20 including nested Group, host and Solo-in-Place checks.
