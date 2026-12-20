@@ -19251,20 +19251,36 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
     check(ed.keyPressed(key(down, alt)) && ed.selected() == Ids({4}), "at the last note it stays");
     check(ed.keyPressed(key(up, alt)) && ed.selected() == Ids({3}), "Alt and Up, the previous note");
     check(ed.keyPressed(key(up, alt | shift)) && ed.selected() == Ids({3, 2}), "with Shift, the previous note joins the selection");
-    ed.select({3});
-    check(ed.keyPressed(key(left, alt)) && ed.selected() == Ids({1}) && ed.keyPressed(key(right, alt)) && ed.selected() == Ids({3}) &&
-              ed.keyPressed(key(right, alt)) && ed.selected() == Ids({3}),
-          "Alt and Left or Right go to the previous and next note on the same key");
-    check(submitter.nextUndo()->txnId == beforeKeys, "walking the notes moves none of them");
-    // With no note selected, Alt and Left or Right take the insert marker to the next note edge.
+    ed.select({2});
+    const auto oldVelocity = note(2).velocity;
+    check(ed.keyPressed(key(up, command | shift)) && ed.selected() == Ids({2, 3}) &&
+              ed.keyPressed(key(up, command | shift)) && ed.selected() == Ids({2, 3, 4}) &&
+              ed.keyPressed(key(down, command | shift)) && ed.selected() == Ids({2, 3, 4, 1}),
+          "SC-235: Ctrl+Shift grows the selection in time, lower pitch first at a tie, and back from the other end");
+    check(ed.keyPressed(key(up, command | shift)) && ed.keyPressed(key(down, command | shift)) &&
+              ed.selected() == Ids({2, 3, 4, 1}) && note(2).velocity == oldVelocity && submitter.nextUndo()->txnId == beforeKeys,
+          "SC-235: at either end nothing changes, including velocity and history");
+    const double beforeZoom = ed.time.scale;
+    check(ed.keyPressed(key('+')) && ed.time.scale > beforeZoom && ed.keyPressed(key('-')) &&
+              ed.selected() == Ids({2, 3, 4, 1}) && submitter.nextUndo()->txnId == beforeKeys,
+          "SC-235: plus and minus zoom a group without editing or deselecting it");
     ed.select({});
-    ed.keyPressed(key(juce::KeyPress::homeKey));
-    check(ed.keyPressed(key(right, alt)) && ed.insertMarker() == 5 * beat && ed.keyPressed(key(right, alt)) && ed.insertMarker() == 6 * beat &&
-              ed.keyPressed(key(right, alt)) && ed.insertMarker() == 7 * beat && ed.keyPressed(key(right, alt)) && ed.insertMarker() == 8 * beat &&
-              ed.keyPressed(key(right, alt)) && ed.insertMarker() == 8 * beat,
-          "Alt and Right: the insert marker goes from note edge to note edge, and stops at the last");
-    check(ed.keyPressed(key(left, alt | shift)) && ed.timeSelection() == Span({7 * beat, 8 * beat}),
-          "with Shift, the time selection reaches to the previous note edge");
+    ed.selectTime(6 * beat, 5 * beat);
+    check(ed.keyPressed(key(right, alt)) && !ed.timeSelection() && ed.insertMarker() == 6 * beat,
+          "SC-235: Alt+Right collapses reversed time to its right end");
+    const auto fine = 6 * beat - std::llround(static_cast<double>(beat) / ed.time.scale);
+    check(ed.keyPressed(key(left, alt)) && ed.insertMarker() == fine && !ed.timeSelection(),
+          "SC-235: Alt+Left moves the insert marker off grid by one pixel");
+    check(ed.keyPressed(key(right, shift)) && ed.timeSelection() == Span({fine, 6 * beat}) &&
+              ed.keyPressed(key(left, shift)) && ed.timeSelection() == Span({6 * beat - g, fine}),
+          "SC-235: Shift extends to grid lines on either side of the off-grid anchor");
+    check(ed.keyPressed(key(up, alt)) && ed.timeSelection() == Span({6 * beat - g, fine}) && ed.selected().empty(),
+          "SC-235: Alt+Up leaves the time selection alone");
+    check(ed.keyPressed(key(up, shift)) && ed.timeSelection() == Span({fine, 6 * beat}) && ed.insertMarker() == fine,
+          "SC-235: Shift+Up extends time to the next note start");
+    ed.selectTime(5 * beat, 6 * beat);
+    check(ed.keyPressed(key(left, alt)) && !ed.timeSelection() && ed.insertMarker() == 5 * beat,
+          "SC-235: Alt+Left collapses time to its left end");
 
     // Invert Selection.
     ed.keyPressed(key(juce::KeyPress::escapeKey));
@@ -19287,6 +19303,18 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
     ed.mouseDown(pressAt(ed, pianoKey(61)));
     ed.mouseUp(pressAt(ed, pianoKey(61)));
     check(ed.selected().empty() && submitter.nextUndo()->txnId == beforeKeys, "a click on a key with no notes selects none; no selecting is an undo step");
+
+    ed.select({2});
+    for (const double pixels : {69., 138.}) {
+        ed.time.scale = pixels;
+        const auto step = std::llround(static_cast<double>(beat) / pixels);
+        check(ed.keyPressed(key(right, alt)) && ed.selected() == Ids({2}) && note(2).startTicks == beat + step &&
+                  note(2).durationTicks == beat && note(2).velocity == oldVelocity && submitter.nextUndo()->label == "Move Notes",
+              "SC-235: Alt+Right nudges a note by one pixel at the current zoom");
+        check(ed.keyPressed(key(left, alt)) && note(2).startTicks == beat && ed.selected() == Ids({2}),
+              "SC-235: Alt+Left returns to the same tick");
+    }
+    ed.time.scale = beforeZoom;
 
     // With a note selected the arrows still move it.
     ed.select({2});
@@ -19340,6 +19368,14 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
               "Right and Left nudge the selected brace by the grid");
         check(ed.keyPressed(key(up)) && details().loopStartTicks == 5 * beat && ed.keyPressed(key(down)) && details().loopStartTicks == 2 * beat,
               "Up and Down move it by its length");
+        for (const int modifier : {alt, shift}) {
+            check(ed.keyPressed(key(right, modifier)) && details().loopStartTicks == 2 * beat + g &&
+                      ed.keyPressed(key(left, modifier)) && details().loopStartTicks == 2 * beat && details().loopLengthTicks == 3 * beat,
+                  "SC-235: Alt or Shift keeps the loop brace moving by the grid");
+            check(ed.keyPressed(key(up, modifier)) && details().loopStartTicks == 5 * beat &&
+                      ed.keyPressed(key(down, modifier)) && details().loopStartTicks == 2 * beat && details().loopLengthTicks == 3 * beat,
+                  "SC-235: Alt or Shift keeps the loop brace moving by its length");
+        }
         check(ed.keyPressed(key(right, command)) && details().loopLengthTicks == 3 * beat + g && ed.keyPressed(key(left, command)) &&
                   details().loopLengthTicks == 3 * beat && details().loopStartTicks == 2 * beat,
               "Ctrl and Right or Left lengthen and shorten it by the grid");
@@ -19462,7 +19498,8 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
         // Ctrl/Cmd and up or down.
         check(ed.keyPressed(key(down, command)) && note(1).velocity == 117 && note(2).velocity == 117 && undoIs("Change Velocity", 1),
               "Ctrl and Down take 10 off the selected notes' velocity");
-        check(ed.keyPressed(key(up, command | shift)) && note(1).velocity == 118, "with Shift, Up adds 1");
+        check(ed.keyPressed(key(up, command | shift)) && note(1).velocity == 117 && note(2).velocity == 117,
+              "SC-235: Ctrl+Shift+Up leaves selected velocities alone");
         // Alt (Cmd on the Mac) and a vertical drag on a note.
         ed.select({});
         if (const auto box = ed.boxOf(note(2))) {
@@ -19470,10 +19507,10 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
             const juce::Point<float> higher(on.x + 30.f, on.y - 5.f);
             ed.mouseDown(pressAt(ed, on, bypass));
             ed.mouseDrag(dragAt(ed, on, higher, bypass));
-            check(ed.velocityReadout() == "123", "Alt and a drag up on a note: its velocity rises a value a pixel, shown while held");
+            check(ed.velocityReadout() == "122", "Alt and a drag up on a note: its velocity rises a value a pixel, shown while held");
             ed.mouseUp(dragAt(ed, on, higher, bypass));
         }
-        check(note(2).velocity == 123 && note(2).startTicks == beat && note(2).key == 64 && undoIs("Change Velocity", 1) && ed.selected() == Ids({2}),
+        check(note(2).velocity == 122 && note(2).startTicks == beat && note(2).key == 64 && undoIs("Change Velocity", 1) && ed.selected() == Ids({2}),
               "released: the velocity is set and the note has not moved");
 
         // Draw Mode in the lane (manual 10.5.12.1).
@@ -49978,6 +50015,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--arrangement-take-lanes-only") {
         arrangementTakeLanes(commands, temp.path());
         std::printf("%d checks, %d failures (Arrangement take lanes)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--note-editor-time-only") {
+        clipViewTime(commands, temp.path());
+        std::printf("%d checks, %d failures (Note Editor time)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--midi-tools-only") {

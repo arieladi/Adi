@@ -1300,6 +1300,11 @@ bool NoteEditor::walk(bool sideways, bool forward, bool extend) {
     const auto before = [](const engine::ClipNote &a, const engine::ClipNote &b) {
         return a.startTicks != b.startTicks ? a.startTicks < b.startTicks : a.key != b.key ? a.key < b.key : a.id < b.id;
     };
+    // Growing in the opposite direction starts from the other end of the selection.
+    if (extend && !sideways)
+        for (const auto &n : clip->notes)
+            if (isSelected(n.id) && (forward ? before(*from, n) : before(n, *from)))
+                from = &n;
     const engine::ClipNote *next = nullptr;
     for (const auto &n : clip->notes) {
         if (n.id == from->id || (sideways && n.key != from->key))
@@ -1417,9 +1422,7 @@ bool NoteEditor::rulerKey(const juce::KeyPress &k) {
         return false;
     const auto window = ClipWindow::of(*clip);
     if (picked_ == RulerPart::Loop) {
-        if (mods.isShiftDown() || mods.isAltDown())
-            return true;
-        // As the Arrangement's brace (manual 8.9), on the song's grid.
+        // SC-235: Alt and Shift leave the brace's arrow steps unchanged.
         const auto key = code == juce::KeyPress::leftKey    ? BraceKey::Left
                          : code == juce::KeyPress::rightKey ? BraceKey::Right
                          : code == juce::KeyPress::upKey    ? BraceKey::Up
@@ -2877,10 +2880,12 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
             if (code == juce::KeyPress::escapeKey)
                 return true;
         }
-        // Ctrl/Cmd and up or down: the selected notes' velocity by 10; with Shift, by 1.
+        // SC-235: Ctrl/Cmd changes velocity. Adding Shift extends the selection instead.
         if (mods.isCommandDown() && !mods.isAltDown() && anySelected() &&
             (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey)) {
-            const int by = (code == juce::KeyPress::upKey ? 1 : -1) * (mods.isShiftDown() ? 1 : 10);
+            if (mods.isShiftDown())
+                return walk(false, code == juce::KeyPress::upKey, true);
+            const int by = code == juce::KeyPress::upKey ? 10 : -10;
             commit(across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return changeVelocities(of, ids, by); }));
             return true;
         }
@@ -3091,8 +3096,45 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
             placeMarker(code == juce::KeyPress::homeKey ? window.pos : window.end(), false);
             return true;
         }
-        // Alt and the arrows walk the notes and their edges. The manual's shortcut table gives Alt on
-        // Windows and Option on the Mac; its text says Ctrl on Windows, which the table gives to velocity.
+        // At the measured 69 pixels per beat, a nudge is 1/69 beat. Round the distance once
+        // so a step back restores the original tick, even when the start was off grid.
+        if (sideways && mods.isAltDown() && !mods.isCommandDown() && !mods.isShiftDown()) {
+            const auto pixel = std::max<std::int64_t>(1, std::llround(static_cast<double>(textproj::kPPQ) / time.scale));
+            const auto by = forward ? pixel : -pixel;
+            if (anySelected()) {
+                auto edit = across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+                    return moveNotes(of, ids, by, 0);
+                });
+                for (auto &op : edit.ops)
+                    op.label = "Move Notes";
+                if (commit(std::move(edit)))
+                    auditionSelected();
+            } else if (const auto span = timeSelection()) {
+                placeMarker(forward ? span->second : span->first, false);
+            } else {
+                placeMarker(std::clamp<std::int64_t>(insert_.value_or(window.pos) + by, window.pos, window.end()), false);
+            }
+            return true;
+        }
+        if (code == juce::KeyPress::upKey && !anySelected() && !mods.isCommandDown()) {
+            if (mods.isAltDown() && !mods.isShiftDown() && timeSelection())
+                return true;
+            if (mods.isShiftDown() && !mods.isAltDown()) {
+                const auto from = head_.value_or(insert_.value_or(window.pos));
+                std::optional<std::int64_t> next;
+                for (const auto &n : clip->notes) {
+                    const auto start = window.toArrangement(n.startTicks);
+                    if (start > from && start <= window.end() && (!next || start < *next))
+                        next = start;
+                }
+                if (next) {
+                    if (!insert_)
+                        insert_ = window.pos;
+                    placeMarker(*next, true);
+                }
+                return true;
+            }
+        }
         if (mods.isAltDown() && !mods.isCommandDown() && (sideways || upDown))
             return walk(sideways, forward, mods.isShiftDown());
         // With no note selected, left and right move the insert marker by the grid; with Shift they
