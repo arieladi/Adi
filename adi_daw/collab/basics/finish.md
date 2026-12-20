@@ -1583,3 +1583,6 @@ CLAIMED DF-E17, windows, 2026-12-20
 DF-W41 · probeWave (local extension of the document waveform test), planned and final 0 repository lines. Already on main through #968. A take alone retained the same peaks, moving back kept the build count at one, and dropping the last reference released them.
 
 DF-W55 · probeSave (local extension of saveAsKeepsTheTake), planned and final 0 repository lines. Could not reproduce on the document code through #968. Twenty saves during Record and twenty with a pending or just-landed take, including queued and completed waveform reads and both Save As paths. Both files kept the take with no old-project warning or remaining WAL or SHM.
+
+## Groove extraction and Random after the Live readings · Codex Pro recorder · 20 December 2026
+CLAIMED SC-240, recorder, 2026-12-20 · follow-up to items 4 and 5, `codex/groove-readings`. `grooveExtract`, `grooveCommit`, `groovePlayback`, 360 lines planned for extraction, note timing and loop passes.
