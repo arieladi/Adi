@@ -6279,6 +6279,69 @@ void refusedRecordingKeepsAudio(const std::filesystem::path &dir, bool loop = fa
         check(exact, "the saved but unplaced WAV still holds all captured PCM");
     }
 }
+// SC-502: measure a click sent through a software cable with Loop and Monitor off.
+// At 48 kHz the reported 114 ms spans eleven full callbacks and 192 more frames.
+void calibratedOverdub(const std::filesystem::path &dir) {
+    constexpr int rate = 48000, frames = 480, total = 24 * frames, delay = 5472;
+    const auto record = [&](const char *file, std::int64_t compensation) {
+        std::string error;
+        auto doc = ui::ProjectDocument::open(dir / file, true, {}, error);
+        if (!doc) throw std::runtime_error(error);
+        const auto set = [&](const char *type, Payload payload) {
+            OpRequest request;
+            request.opType = type;
+            request.payload = std::move(payload);
+            return doc->ops().submit(request).ok;
+        };
+        if (!set("track.setArm", {{"id", 4}, {"armed", true}}) ||
+            !set("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) ||
+            !set("transport.setMetronome", {{"on", true}}) || !doc->synchronise() ||
+            readTransportSettings(doc->store()).loopEnabled)
+            throw std::runtime_error("SC-502: could not arm a linear take");
+        device::DeviceCore driver;
+        if (!driver.open(*doc, rate, frames, frames).opened)
+            throw std::runtime_error("SC-502: could not open the software device");
+        doc->setInputChannels(1);
+        const auto tempo = doc->view().current()->tempo;
+        const auto beat = 2 * textproj::kPPQ;
+        if (!doc->startRecording(beat, 1, false, compensation)) throw std::runtime_error(doc->error());
+        std::vector<float> cable(total + delay), captured(total);
+        std::array<float, frames> right{};
+        for (int at = 0; at < total; at += frames) {
+            const float *inputs[]{cable.data() + at};
+            float *outputs[]{cable.data() + at + delay, right.data()};
+            driver.process(outputs, 2, inputs, 1, frames, engine::OutputChannelMap{3});
+        }
+        driver.close();
+        const bool settled = doc->settleRecording();
+        const auto landed = doc->takeLanded();
+        if (!settled || !landed || !landed->ok || landed->clips.size() != 1)
+            throw std::runtime_error("SC-502: expected one recorded clip");
+        SQLite::Statement row(doc->store().db(),
+            "SELECT c.pos_ticks,a.src_start_frames,m.rel_path FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+            "JOIN media_files m ON m.id=a.media_id WHERE c.id=?");
+        row.bind(1, landed->clips.front());
+        if (!row.executeStep()) throw std::runtime_error("SC-502: missing take");
+        audio::WavReader saved(media::projectFolder(doc->store()) / media::pathFromUtf8(row.getColumn(2).getString()));
+        if (saved.channels() != 1 || saved.frames() != total || saved.read(captured.data(), total) != total)
+            throw std::runtime_error("SC-502: incomplete loopback file");
+        const auto onset = [](auto first, auto last) {
+            const auto click = std::find_if(first, last, [](float v) { return std::abs(v) > .1f; });
+            if (click == last) throw std::runtime_error("SC-502: missing click");
+            return click - first;
+        };
+        const auto sent = onset(cable.begin() + delay, cable.end());
+        check(sent < frames, "SC-502: the metronome clicks in the first block of the beat");
+        const auto returned = onset(captured.begin(), captured.end());
+        const auto placed = std::llround(tempo->ticksToSeconds(row.getColumn(0).getInt64()) * rate);
+        const auto grid = std::llround(tempo->ticksToSeconds(beat) * rate);
+        return placed - row.getColumn(1).getInt64() + returned - grid - sent;
+    };
+    const auto measured = record("calibrate.adi", 0);
+    check(measured == delay, "SC-502: uncompensated take is late by exactly the cable delay");
+    check(record("overdub.adi", measured) == 0, "SC-502: the compensated transient lands on the emitted click");
+}
+
 // `startSample` 0 is the take most songs begin with: Record from 1.1.1. The correction then reaches
 // before the song's start, and the clip must hide those first samples instead of landing late.
 void recordWithDeviceLatency(const std::filesystem::path &dir, int startSample = 48000) {
@@ -11201,6 +11264,8 @@ int main(int argc, char **argv) {
         test::TempDirectory shortMixed("ui_document", "short-mixed-latency");
         test::TempDirectory loopLatency("ui_document", "loop-latency");
         test::TempDirectory loopPassCount("ui_document", "loop-pass-count");
+        test::TempDirectory calibrated("ui_document", "calibrated-loop");
+        calibratedOverdub(calibrated.path());
         recordWithDeviceLatency(songStart.path(), 0);
         recordMidiWhenAudioFallsBeforeSongStart(shortMixed.path());
         loopRecordWithDeviceLatency(loopLatency.path());
@@ -11367,6 +11432,8 @@ int main(int argc, char **argv) {
         test::TempDirectory partialPunchDir("ui_document", "mixed-punch-partial");
         mixedPunchKeepsMidi(partialPunchDir.path(), true);
         test::TempDirectory latencyDir("ui_document", "latency");
+        test::TempDirectory calibrated("ui_document", "calibrated-loop");
+        calibratedOverdub(calibrated.path());
         recordWithDeviceLatency(latencyDir.path());
         test::TempDirectory songStartLatencyDir("ui_document", "latency-at-song-start");
         recordWithDeviceLatency(songStartLatencyDir.path(), 0);
