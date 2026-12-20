@@ -1,0 +1,56 @@
+diff --git a/adi_daw/src/adi/ops_catalog.cpp b/adi_daw/src/adi/ops_catalog.cpp
+index a4b006b33942b00e552ffb1cc99bbb71e2c5f990..e4b74cecd9002d1f96d81c439ab8ec2b98379559 100644
+--- a/adi_daw/src/adi/ops_catalog.cpp
++++ b/adi_daw/src/adi/ops_catalog.cpp
+@@ -696,4 +696,9 @@ void restoreClipAudio(SQLite::Database& db, std::int64_t clip, const Payload& ro
+     q.exec();
+ }
++bool keyEventCovers(SQLite::Database& db, std::int64_t position) {
++    SQLite::Statement event(db, "SELECT 1 FROM key_map WHERE pos_ticks<=? LIMIT 1");
++    event.bind(1, position);
++    return event.executeStep();
++}
+ bool clipCreateApply(OpContext& c, const Payload& p, std::string& err) {
+     try {
+@@ -709,5 +714,7 @@ bool clipCreateApply(OpContext& c, const Payload& p, std::string& err) {
+         st.bind(6, p.at("length").get<std::int64_t>());
+         st.exec();
+-        if (p.at("kind") == "midi" && c.db.tableExists("project_scale_mode")) {
++        // A local scale would mask both the inherited key and its tuning (ADR-0178).
++        if (p.at("kind") == "midi" && c.db.tableExists("project_scale_mode") &&
++            !keyEventCovers(c.db, p.at("pos").get<std::int64_t>())) {
+             const auto chosen = songScale(c.db);
+             const auto* scale = ui::findScale(chosen.at("scale").get_ref<const std::string&>());
+diff --git a/adi_daw/tests/test_catalog.cpp b/adi_daw/tests/test_catalog.cpp
+index 5891d1c838cd690e74b507180661f97a4f357558..3c58e406ba74803b401f4b639e89d24bc1001c4b 100644
+--- a/adi_daw/tests/test_catalog.cpp
++++ b/adi_daw/tests/test_catalog.cpp
+@@ -16,4 +16,5 @@
+ #include "adi/clip_commands.hpp"
+ #include "adi/engine/clip_details.hpp"
++#include "adi/tuning_ops.hpp"
+ #include "adi/edit_plan.hpp"
+ #include "adi/history.hpp"
+@@ -159,4 +160,22 @@ void testSongScale() {
+     check(History(store).undo().ok && History(store).undo().ok && clip(4) && name(4) == "dorian",
+           "SC-362: undoing the switch restores the active scale");
++    engine::TuningDefinition tuning;
++    tuning.id = 1;
++    tuning.name = "Test tuning";
++    tuning.source = "edo";
++    for (int degree = 0; degree < 12; ++degree)
++        tuning.degrees.push_back({degree, degree * 100., ""});
++    check(run(journal, "tuning.create", {{"id", 1}, {"definition", tunings::definitionPayload(tuning)}}, error) &&
++          run(journal, "project.insertKeyEvent", {{"id", 1}, {"pos", 6 * 5765760},
++              {"scale", {{"root", 2}, {"scale", "minor"}, {"mask", 1453}, {"tuning", 1},
++                         {"degrees", {0, 2, 3, 5, 7, 8, 10}}}}}, error) && clip(5) && clip(6),
++          "SC-362 B: make MIDI clips before and at a tuned key change");
++    const auto before = engine::readClipDetails(store, 5, false).clip;
++    const auto atKey = engine::readClipDetails(store, 6, false).clip;
++    check(before && before->scale.local && before->scale.id == "dorian" && before->scale.root == 3,
++          "SC-362 B: a later key event leaves the Control Bar default in force");
++    check(atKey && !atKey->scale.local && atKey->scale.root == 2 && atKey->scale.id == "minor" &&
++          atKey->scale.tuningId == 1 && atKey->scale.degrees.size() == 7,
++          "SC-362 B: a covering key event supplies the clip scale and tuning");
+     f.store.reset();
+     StoreError status{};
