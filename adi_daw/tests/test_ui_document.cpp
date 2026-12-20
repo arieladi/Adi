@@ -2174,7 +2174,7 @@ void drumReturnMixerGating(const std::filesystem::path &dir) {
               "SC-295: route Drum Return Room to Song Return Hall");
     }
     std::int64_t stream = 0;
-    const auto play = [&] {
+    const auto play = [&](int firstBlock = 0) {
         std::array<float, 64> left{}, right{};
         float *out[]{left.data(), right.data()};
         engine::AudioIo io;
@@ -2195,6 +2195,7 @@ void drumReturnMixerGating(const std::filesystem::path &dir) {
             io.streamTimeSamples = stream;
             document->process(io);
             stream += io.frames;
+            if (block < firstBlock) continue;
             for (const float value : left) peak = std::max(peak, std::abs(value));
             for (const float value : right) peak = std::max(peak, std::abs(value));
         }
@@ -2258,6 +2259,58 @@ void drumReturnMixerGating(const std::filesystem::path &dir) {
         check(document->ops().submit(std::move(ops)).ok && document->synchronise() && play() < 1e-4f,
               "SC-295: muting the enclosing Group silences the Drum Return -> Song Return route");
     }
+    // SC-295: automated Track Activators replace their own static switch.
+    // Listen after the five-millisecond gain ramp. The dry fader is still down.
+    const auto muteLane = [&](std::int64_t laneId, std::int64_t owner, bool muted, bool switchOff = false) {
+        automation::LaneSpec lane;
+        lane.id = laneId;
+        lane.ownerId = owner;
+        lane.paramRef = "mute";
+        lane.paramName = "Mute";
+        auto points = Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", muted ? 1.0 : 0.0},
+                                               {"curve", 0}, {"tension", 0.0}}});
+        if (switchOff)
+            points.push_back({{"id", 2}, {"time", textproj::kPPQ / 64}, {"value", 1.0}, {"curve", 0}, {"tension", 0.0}});
+        std::vector<OpRequest> ops;
+        ops.push_back(automation::createLane(lane));
+        ops.push_back(automation::writePoints(laneId, laneId, nullptr, std::move(points)));
+        return document->ops().submit(std::move(ops)).ok && document->synchronise();
+    };
+    const auto eraseLane = [&](std::int64_t id) {
+        return document->ops().submit(automation::deleteLane(id)).ok && document->synchronise();
+    };
+    check(submitOne("track.setMute", {{"id", 42}, {"muted", false}}) && play(5) > 0.01f,
+          "SC-295: unmuted Group restores the wet-only signal");
+    check(muteLane(701, 42, true) && play(5) < 1e-4f,
+          "SC-295: automated Group mute silences the Drum Return");
+    check(eraseLane(701) && muteLane(702, midiTrack, true) && play(5) < 1e-4f,
+          "SC-295: the drum track's own mute automation gates the send");
+    check(eraseLane(702) && submitOne("track.setMute", {{"id", 42}, {"muted", true}}) &&
+              muteLane(703, 42, false) && play(5) > 0.01f,
+          "SC-295: Group automation can open a statically muted Group");
+    check(submitOne("track.setMute", {{"id", 42}, {"muted", false}}) &&
+              submitOne("track.create", {{"id", 43}, {"kind", "group"}, {"name", "Outer"}}) &&
+              submitOne("track.setParent", {{"id", 42}, {"parent", 43}}) && play(5) > 0.01f,
+          "SC-295: the wet-only signal passes both open Groups");
+    check(muteLane(704, 43, true) && play(5) < 1e-4f,
+          "SC-295: an automated mute two Groups up silences the Drum Return");
+    check(submitOne("track.setSolo", {{"id", midiTrack}, {"soloed", true}}) && play(5) < 1e-4f,
+          "SC-295: Solo-in-Place cannot bypass the outer Group's automated mute");
+    check(eraseLane(704) && muteLane(705, 43, false, true) && play() > 0.01f && play(12) < 1e-4f,
+          "SC-295: Solo-in-Place keeps the Return until the outer mute point inside the note");
+    check(eraseLane(705) && play(5) > 0.01f,
+          "SC-295: removing the outer lane leaves the inner Group's unmute in force");
+    check(submitOne("track.setSolo", {{"id", midiTrack}, {"soloed", false}}) &&
+              submitOne("track.setSolo", {{"id", otherTrack}, {"soloed", true}}) && play(5) < 1e-4f,
+          "SC-295: Group unmute automation cannot open a send excluded by solo");
+    check(submitOne("track.setSolo", {{"id", otherTrack}, {"soloed", false}}) &&
+              submitOne("track.setMute", {{"id", 42}, {"muted", true}}) && eraseLane(703) && play(5) < 1e-4f,
+          "SC-295: removing the inner lane restores its static mute");
+    check(submitOne("track.setMute", {{"id", 42}, {"muted", false}}) &&
+              submitOne("chain.setDrumSend", {{"id", 902}, {"chain", 800}, {"returnTrack", 41}, {"db", -150.0}}) &&
+              submitOne("mixer.setVolume", {{"id", midiTrack}, {"db", 0.0}}) && play(5) > 0.01f &&
+              muteLane(706, 42, true) && play(5) < 1e-4f,
+          "SC-295: the dry-only control follows the same Group automation");
 }
 
 void dropSampleInstrument(const std::filesystem::path &dir) {
