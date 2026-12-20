@@ -67,7 +67,7 @@ For win: review of codex/window-test-assertions at 49589ef23: LAND
     4. Recall the preset from the Browser into the same song.
        - Expected: both chains carry the note.
        - Seen: only the source chain has it.
-  - A second probe on a rack preset showed the same loss: a nested child device's note was lost as well.
+  - A second probe gave a child device inside a chain its own note and saved the chain as a preset. The file held neither the chain's note nor the child's. Rack presets go through the same capture code, so they lose both too; that path was read, not run.
   - Why a user meets it now: the chain preset is the only way to take a chain into another song. The device clipboard refuses racks that have chains, and it refuses pastes between projects. ADR-0228 d1 keeps Info Text in presets. SC-308 covers both the chain's Info Text and the chain saved as a preset. Main has the same gap, but there a chain note could be set only by an op. This branch adds the first way to type one, so the user now types a note and loses it silently.
   - Cause:
     - `src/adi/device_presets.cpp:384-391`: `captureChain` never reads `object_info`, for the chain or for its child devices.
