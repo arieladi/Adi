@@ -1712,3 +1712,7 @@ CLAIMED DF-E134 follow-up, daw-builder, 2026-12-20 · assigned by win. Compare c
 CLAIMED SC-480, daw-builder, 2026-12-20
 
 Transferred from the Codex work seat. Follows DF-E134 and the rack and drum readings.
+
+## Note chance and velocity deviation · Codex Pro inspector · 20 December 2026
+
+CLAIMED SC-230, inspector, 2026-12-20 (transferred by the lead after the work seat released it). Planned about 750 product lines and 300 test lines, plus staged 1.45 for MI-09. Note Editor, Play All and Play One, Arrangement and Session, Undo, copy, Consolidate and staged/plain paste in both directions.
