@@ -1433,3 +1433,9 @@ For win: codex/drum-return-automated-mute at 2bcc1f724 is ready
 SC-503 · `markedInputsKeepResampling`, `refusedDeviceBlockKeepsTakeTime` · planned +125 / −35, final +71 / −63. Reproduced truncation at frame 1024 with a driver loss counter and no timestamps. A single flagged physical frame or a whole flagged block now leaves the existing silence mark. Main resampling is unchanged. The 256-frame gap notice and the click at engine frame 1553 are checked against the one saved clip. All 39 suites including the GUI set, 27 focused device checks, native smoke and seven validators passed with warnings as errors through #967.
 
 For win: codex/record-through-gaps at 876a870f5 is ready. Changed `markedInputsKeepResampling` from stopping on unmeasured loss to continuing the same take, as ruled.
+
+## Rack-chain Info Text · Codex Pro DAW builder · 20 December 2026
+
+SC-308 · `browserDevices`, `testInfoClipOperations` · planned +65 / −2, final +56 / −6. The chain submenu calls the shared Info View and info.setText for kind chain on staged 1.41. The first run failed only on the absent menu item. The plain project hides it. Edit, reopen, cancel and Undo preserve the chosen chain colour. The clip clipboard crosses between 1.41 and plain 1.24 both ways, omitting unsupported notes and leaving the original intact. The annotated preset into a plain project also passed. All 37 suites including every GUI target, native smoke and seven validators passed with warnings as errors through #967.
+
+For win: codex/rack-chain-info at 10c03e113 is ready
