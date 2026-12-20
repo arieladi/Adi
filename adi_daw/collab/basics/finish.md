@@ -1664,3 +1664,11 @@ For win: codex/rack-zone-levels at fad0e7960 is ready
 ## Mixer Debug lock · Codex Pro DAW builder · 20 December 2026
 
 CLAIMED SC-295, daw-builder, 2026-12-20 · win review follow-up after #970, codex/mixer-debug-lock. Replace the group mute range loop in StripNode::desired with indexed access. Planned +3.
+
+## Group mute lanes in MSVC Debug · Codex Pro DAW builder · 20 December 2026
+
+SC-295 · `adi_mixer_tests`, `adi_strip_lane_bindings_tests` · planned +3, final +3 / −2. Indexed the group mute loop in `StripNode::desired`. In an isolated MSVC Debug build of this loop the local compiler emitted unchecked begin/end calls before and none after. No lock observed locally. Warnings as errors through #970. All 36 suites passed including the full GUI set, with `adi_audio_recording_tests` passing twice unchanged in isolation after a five-second finalization timeout in the combined run. Native smoke and seven validators passed.
+
+SC-507 · win has queued SC-506 at dc8332f98. The playback confirmation and revised probe will use a new branch after that landing. No push to the queued branch.
+
+For win: codex/mixer-debug-lock at 658eec8f0 is ready
