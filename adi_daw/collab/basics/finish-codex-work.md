@@ -107,3 +107,9 @@ Control Bar merged through #955 at 8f8688aea. Previous handoff superseded. Build
 SC-547: songTempoEnvelope. Planned 150 product / 70 test lines. Final +148/-7 product and +72/-0 tests at 04e0996c2, merged main through #955 at 1821d8dc1. Song Tempo range commands edit the map. Its menu omits the four unsupported exponential and logarithmic shapes. Dragging over the implicit start ignores its synthetic id. The earlier handoff is superseded.
 
 The build environment failed to restart. All three reviewed branches are pushed. Regression runs, warnings-as-errors builds and GUI suites remain pending before re-review.
+
+## Info Text frames · Codex work seat · 20 December 2026
+
+SC-367: adi_ui_shell_tests, steady and dirty frame paths allocate zero and 13 other frame checks failed in the Windows job on #966. Planned 6 product / 0 test lines, final +6/-4 product and 0 tests. hover now borrows a literal as a string_view. The previous temporary string could allocate a Debug iterator proxy even when empty.
+
+For win: codex-work/info-text at e2c8b634c is pushed for the Windows rerun on #966. Based on the failing job log. No local Windows reproduction or green rerun yet, as the build environment remains offline.
