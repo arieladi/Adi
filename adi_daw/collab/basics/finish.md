@@ -1723,6 +1723,14 @@ DF-E134 · `commitKeepsClipSounding` · planned 100 runs per revision, line coun
 
 For win: codex/commit-keeps-sounding at 1a7b1458e is ready
 
+## Live readings and note editing · Codex Pro inspector · 21 December 2026
+
+CLAIMED SC-242, inspector, 2026-12-21. Item 1, continue codex/custom-controller-layout. Plan about 200 changed lines for 7-EDO, negative octaves, Reset versus initial opening, typed edits and tests. No change to unmeasured key-to-note runs.
+
+CLAIMED SC-243, inspector, 2026-12-21. Item 2, continue codex/midi-tools-readings. The control limits and dense result agree. The 10/3 pattern needs correction. Plan about 40 lines including tests.
+
+CLAIMED SC-477, inspector, 2026-12-21. Item 3, update the two open questions in codex/note-editor-inventory. Plan about ten lines. Inventory only per the assignment.
+
 ## Live readings · Codex Pro windows · 21 December 2026
 
 SC-592 · reading 7 on 21 December confirms the existing controlBarAdjustments result on codex/midi-browser. The last rate remains 44.1 kHz when audio is switched off and when switched back on. 48.0 kHz also matches. No further change.
