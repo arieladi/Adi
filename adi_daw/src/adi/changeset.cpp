@@ -90,7 +90,8 @@ void trackClipWrites(SQLite::Database& db) {
                                          "clip_warp_fade_domains", "clip_warp_settings", "clip_beat_origins",
                                          "event_streams", "note_expression",
                                          "audio_clips", "automation_lanes", "automation_data",
-                                         "automation_segment_ranges"}) {
+                                         "automation_segment_ranges", "clip_modulation", "clip_grooves"}) {
+        if ((table == "clip_modulation" || table == "clip_grooves") && !db.tableExists(std::string(table))) continue;
         if (table == "clip_warp_settings" && !db.tableExists("clip_warp_settings")) continue;
         if (table == "clip_ram" && !db.tableExists("clip_ram")) continue;
         if (table == "clip_beat_origins" && !db.tableExists("clip_beat_origins"))

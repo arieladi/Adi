@@ -752,6 +752,10 @@ supported commands and explicit refusals.
 | `audioClip.setSourceWindow` | e | S | sym | P0 |
 | `audioClip.setWarpEnabled` | e | S | sym | P1 |
 | `audioClip.setWarpMode` | e | S | sym | P1 |
+| `audioClip.setEnvelope` | e | G | sym | P1 |
+| `groove.set` | e | G | sym | P2 |
+| `clip.setGroove` | e | G | sym | P2 |
+| `groove.setAmount` | e | G | sym | P2 |
 | `audioClip.insertWarpMarker` | e | S | pair `removeWarpMarker` | P1 |
 | `audioClip.moveWarpMarker` | e | S | sym, coalescable | P1 |
 | `audioClip.removeWarpMarker` | e | S | cap | P1 |
@@ -785,6 +789,34 @@ clip, `session.setLaunchSettings` updates both rows in one undo step.
 Real-time playback prepares resident pages off the audio thread. If their
 total would exceed the resident audio budget, the player reports the affected
 clip and streams it. Offline rendering keeps its existing paged reader.
+
+**Grooves (MI-05, staged for 1.36).** `groove.set` takes a positive pool
+`id` and a `pattern` object containing the complete `groove_pool` row.
+An empty object removes the groove. Its inverse carries the previous row
+and the list of assignments in `_clips`. Changing a pattern in place keeps
+every assignment. `clip.setGroove` takes a clip `id` and a pool ID in
+`groove`, or zero to select None. `groove.setAmount` takes the global
+percentage `amount` or an empty request to restore the absent default.
+These operations leave the clip's source notes and Warp markers intact.
+
+Commit Groove groups one `note.applyDiff` on MIDI or a captured
+`arranger.splice` on Warp markers with `clip.setGroove` set to None.
+An unchanged performance needs only the assignment cleared. Undo restores
+both the performance and the assignment. Extract Groove reads only the
+playing portion of the source, beginning at its content offset. Dragging
+a groove to empty time on a MIDI track makes one editable clip and its
+note stream together. Re-extracting those notes creates a pool entry
+that can replace another through Hot-Swap.
+
+**Clip modulation (SC-217, staged for 1.35).** `audioClip.setEnvelope`
+takes the audio clip `id`, the `lane` (`gain`, `transpose` or `sample_offset`)
+and an `envelope` object. Its `linked` and `loop` switches are booleans.
+`start`, `end`, `loopStart` and `length` are local ticks. Each entry of
+`points` is `[tick, value, curve, pointId]` in playback order, with curve 0
+for hold or 1 for linear. The empty object clears the lane. Undo restores
+the previous envelope and its row identity, or removes the first edit.
+The editor submits a whole drag on release. Only authored points enter
+history. See SPEC §6.4 for units and clocks.
 
 **Warp material edits (N17).** The captured clip/range/Time producers also
 accept attached Warp audio. They preserve AWRP/source windows and capture

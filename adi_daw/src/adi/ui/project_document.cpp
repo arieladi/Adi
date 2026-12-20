@@ -5340,7 +5340,10 @@ std::string recordingFailure(const engine::AudioRecordingResult &r) {
     case F::BlockSize: return "the audio device changed its block size while recording";
     case F::Discontinuity: return "the audio stream jumped while recording (a locate, a loop or a device change)";
     case F::Cancelled: return "the recording was cancelled";
-    case F::Io: return "the take could not be written to disk" + (r.error.empty() ? std::string() : " (" + r.error + ")");
+    case F::Io:
+        if (r.hasAttachableAudio())
+            return "writing to disk failed after " + recordedLength(r.frames, r.sampleRate);
+        return "the take could not be written to disk" + (r.error.empty() ? std::string() : " (" + r.error + ")");
     case F::NoFrames: return "nothing was recorded";
     case F::InvalidCapture: return "the capture was not valid" + (r.error.empty() ? std::string() : " (" + r.error + ")");
     case F::PassLimit: return "the loop recorded more passes than a take can hold";

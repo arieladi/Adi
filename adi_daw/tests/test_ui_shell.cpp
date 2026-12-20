@@ -61,6 +61,9 @@
 #include "mix_seek_fixture.hpp"
 #include "ui_picture_compare.hpp"
 #include "ui_test_hygiene.hpp"
+#include "clip_modulation_fixture.hpp"
+#include "groove_fixture.hpp"
+#include "adi/groove.hpp"
 #include "temp_directory.hpp"
 #include "chain_mix_fixture.hpp"
 #include "clip_ram_fixture.hpp"
@@ -6842,6 +6845,288 @@ void browserSidebarScroll(AppCommands &commands, const std::filesystem::path &di
     check(scrollPosition >= 0 && scrollPosition <= std::max(0, remainingScroll) &&
               viewport.contains(browser.sidebarRowBounds(browser.selected())),
           "SC-124: removing folders clamps the sidebar to its shorter extent");
+}
+void browserTrackSave(AdiRootComponent &root, ProjectDocument &document, const std::filesystem::path &folder, int place) {
+    auto &browser = root.browser;
+    auto &headers = root.arrangement.headers;
+    auto &store = document.store();
+    constexpr std::int64_t beat = textproj::kPPQ;
+    check(root.submitEdit("track.rename", {{"id", 2}, {"name", "Keys"}}, "Rename Track") &&
+              root.submitEdit("clip.create", {{"id", 51}, {"track", 2}, {"kind", "midi"}, {"pos", 6 * beat},
+                                               {"length", 2 * beat}, {"name", "Outro"}}, "Add MIDI Clip"),
+          "SC-144: two separated clips on a named track");
+    root.frame();
+    const auto head = OpJournal(store).headSeq();
+    const auto drag = [&]() -> juce::TextEditor * {
+        const auto from = juce::Point<float>{60.f, static_cast<float>(laneTop(root, 2) + 16)};
+        const auto to = headers.getLocalPoint(&browser, browser.sidebarRowBounds(place).getCentre().toFloat());
+        const auto left = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+        headers.mouseDown(pressAt(headers, from, left));
+        headers.mouseDrag(dragAt(headers, from, to, left));
+        headers.mouseUp(dragAt(headers, from, to));
+        for (auto *child : browser.getChildren())
+            if (auto *box = dynamic_cast<juce::TextEditor *>(child); box && box != &browser.search && box->isVisible())
+                return box;
+        return nullptr;
+    };
+    int rescans = 0;
+    browser.requestLibraryRescan = [&] { ++rescans; };
+    auto *name = drag();
+    check(name && name->getText() == "Keys" && OpJournal(store).headSeq() == head,
+          "SC-144: dropping a track header on a Place proposes the track name instead of reordering the song");
+    if (!name)
+        return;
+    name->onEscapeKey();
+    check(!name->isVisible() && !std::filesystem::exists(folder / "Keys.adi") && rescans == 0,
+          "SC-144: escape cancels a track save");
+    name = drag();
+    if (!name)
+        return check(false, "SC-144: a second drag can save the track");
+    name->setText("Final keys.clip");
+    name->onReturnKey();
+    check(name->isVisible() && rescans == 0, "SC-144: a whole track cannot accidentally take the library clip ending");
+    name->setText("Final keys");
+    name->onReturnKey();
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (!rescans && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        root.frame();
+    }
+    const auto file = folder / "Final keys.adi";
+    check(rescans == 1 && std::filesystem::is_regular_file(file) && OpJournal(store).headSeq() == head,
+          "SC-144: Enter creates a separate native project and rescans the Browser without editing the source");
+    StoreError problem{};
+    auto copy = Store::open(file, problem, true);
+    check(copy && copy->db().execAndGet("SELECT count(*) FROM tracks WHERE kind<>'master'").getInt() == 1 &&
+              copy->db().execAndGet("SELECT count(*) FROM clips c JOIN tracks t ON t.id=c.track_id "
+                                    "WHERE t.name='Keys' AND c.kind='midi'").getInt() == 2 &&
+              copy->db().execAndGet("SELECT max(pos_ticks) FROM clips").getInt64() == 6 * beat &&
+              copy->db().execAndGet("SELECT count(*) FROM event_streams WHERE stream_kind='notes'").getInt() == 1,
+          "SC-144: the track project preserves both clips, the second clip's position and the first clip's notes");
+    browser.requestLibraryRescan = {};
+}
+void browserProjectTrackDrop(AdiRootComponent &root, ProjectDocument &document, const std::filesystem::path &folder) {
+    // SC-403. A project from the Browser merges. A desktop project still opens (SC-164).
+    const auto path = folder / "Other song.adi";
+    StoreError error{};
+    {
+        auto other = Store::create(path, error);
+        if (!other)
+            return check(false, "SC-403: create a second song");
+        other->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'midi','Flute',0),"
+                         "(3,'midi','Clarinet',1),(4,'return','Hall',2),(5,'master','Main',3);"
+                         "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+                         "(50,2,'midi','Wind',350,700),(51,3,'midi','Wood',700,350);");
+    }
+    LibraryListing listing;
+    listing.places.push_back({"Songs", folder, "songs"});
+    listing.files.push_back({"Other song.adi", path, "songs", LibraryFile::Kind::Project});
+    auto &browser = root.browser;
+    browser.setListing(std::move(listing));
+    for (int i = 0; i < static_cast<int>(browser.sidebar().size()); ++i)
+        if (browser.sidebar()[static_cast<std::size_t>(i)].place == "songs") {
+            browser.choose(i);
+            break;
+        }
+    auto &model = *browser.list.getListBoxModel();
+    const auto drag = [&](int row) {
+        juce::SparseSet<int> selection;
+        selection.addRange({row, row + 1});
+        return model.getDragSourceDescription(selection);
+    };
+    check(model.getNumRows() == 1 && !drag(0).isVoid(), "SC-403: a Browser project can be dragged into the song");
+    if (model.getNumRows() != 1)
+        return;
+    const auto project = drag(0);
+    const auto until = [&](const auto &ready) {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (!ready() && std::chrono::steady_clock::now() < limit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            root.frame();
+        }
+        return ready();
+    };
+    const auto head = OpJournal(document.store()).headSeq();
+    if (!browser.rows()[0].folds())
+        return check(false, "SC-403: a project has a disclosure arrow for its tracks");
+    model.listBoxItemClicked(0, pressAt(browser.list, {9.f, 8.f}, juce::ModifierKeys::leftButtonModifier));
+    check(until([&] { return model.getNumRows() == 3; }) && model.getNameForRow(1) == "Flute" &&
+              model.getNameForRow(2) == "Clarinet" && browser.rows()[1].depth == 1,
+          "SC-403: unfold the other project to see source tracks in order without Main or returns");
+    if (model.getNumRows() != 3)
+        return;
+    auto &db = document.store().db();
+    const auto imported = [&] { return OpJournal(document.store()).headSeq() != head; };
+    const auto count = [&] { return db.execAndGet("SELECT count(*) FROM tracks WHERE name IN ('Flute','Clarinet')").getInt(); };
+    auto &canvas = root.arrangement.canvas;
+    using Drop = juce::DragAndDropTarget;
+    Drop::SourceDetails one(drag(2), &browser.list, {120, laneTop(root, 2) + 6});
+    check(canvas.isInterestedInDragSource(one), "SC-403: lanes accept a track from another song");
+    canvas.itemDropped(one);
+    check(until(imported) && count() == 1 &&
+              db.execAndGet("SELECT count(*) FROM tracks t JOIN clips c ON t.id=c.track_id "
+                            "WHERE t.name='Clarinet' AND c.name='Wood' AND c.pos_ticks=700").getInt() == 1,
+          "SC-403: drop one track without replacing the current lane or moving the source clip");
+    check(document.ops().undo().ok && count() == 0 && !imported(), "SC-403: one Undo takes the track back out");
+    document.synchronise();
+    root.frame();
+    auto &headers = root.arrangement.headers;
+    Drop::SourceDetails all(project, &browser.list, {60, laneTop(root, 2) + 16});
+    check(headers.isInterestedInDragSource(all), "SC-403: a title accepts the whole Browser project");
+    headers.itemDropped(all);
+    check(until(imported) && count() == 2 && db.execAndGet("SELECT count(*) FROM tracks WHERE name='Hall'").getInt() == 0,
+          "SC-403: the project brings both source tracks without returns");
+    check(document.ops().undo().ok && count() == 0 && !imported(), "SC-403: one Undo removes both tracks");
+}
+void browserClipDrop(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "browser-clip.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-clip.adi", true, {}, error);
+    check(document != nullptr, "SC-143: open the source song");
+    if (!document)
+        return;
+    auto owner = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                   document->views(), document->sessionState(), "browser-clip");
+    auto &root = *owner;
+    root.afterEdit = [&] { document->synchronise(); };
+    constexpr std::int64_t beat = textproj::kPPQ;
+    check(root.submitEdit("clip.create", {{"id", 50}, {"track", 2}, {"kind", "midi"}, {"pos", beat},
+                                           {"length", 4 * beat}, {"name", "Idea"}}, "Add MIDI Clip") &&
+              root.submitEdit("note.insert", {{"clip", 50}, {"note", 1}, {"start", beat},
+                                               {"dur", beat}, {"key", 60}, {"vel", 100}}, "Add Note"),
+          "SC-143: make the MIDI idea");
+    const auto clips = dir / "My clips";
+    std::filesystem::create_directory(clips);
+    auto &browser = root.browser;
+    browser.restoreLabel(settings);
+    auto &canvas = root.arrangement.canvas;
+    auto &geo = root.arrangement.geometry;
+    geo.left = 0.;
+    geo.scale = 64.;
+    geo.resizeTrack(2, 72);
+    root.setSize(1440, 900);
+    if (!browser.isVisible())
+        root.command(AppCommands::ToggleBrowser);
+    root.frame();
+    LibraryListing listing;
+    listing.places.push_back({"My clips", clips, "ideas"});
+    browser.setListing(listing);
+    int place = -1;
+    for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
+        if (browser.sidebar()[i].place == "ideas")
+            place = static_cast<int>(i);
+    if (place < 0) {
+        check(false, "SC-143: the destination Place is listed");
+        return;
+    }
+    const auto before = OpJournal(document->store()).headSeq();
+    const auto from = juce::Point<float>{static_cast<float>(geo.x(2 * beat)), static_cast<float>(laneTop(root, 2) + 5)};
+    const auto to = canvas.getLocalPoint(&browser, browser.sidebarRowBounds(place).getCentre().toFloat());
+    const auto left = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+    canvas.mouseDown(pressAt(canvas, from, left));
+    canvas.mouseDrag(dragAt(canvas, from, to, left));
+    canvas.mouseUp(dragAt(canvas, from, to));
+    juce::TextEditor *editor = nullptr;
+    for (auto *child : browser.getChildren())
+        if (auto *box = dynamic_cast<juce::TextEditor *>(child); box && box != &browser.search && box->isVisible())
+            editor = box;
+    check(editor && editor->getText() == "Idea" && OpJournal(document->store()).headSeq() == before,
+          "SC-143: dragging onto a Place proposes the clip name and leaves the original alone");
+    if (!editor)
+        return;
+    int scanned = 0;
+    browser.requestLibraryRescan = [&] { ++scanned; };
+    editor->setText("Melody");
+    editor->onReturnKey();
+    const auto wait = [&](const auto &ready) {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (!ready() && std::chrono::steady_clock::now() < limit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            root.frame();
+        }
+        return ready();
+    };
+    const auto file = clips / "Melody.clip.adi";
+    check(wait([&] { return scanned > 0; }) && std::filesystem::is_regular_file(file) &&
+              OpJournal(document->store()).headSeq() == before,
+          "SC-143: Enter saves the library clip and asks for a rescan without changing the song");
+    if (!std::filesystem::is_regular_file(file))
+        return;
+    LibraryFile saved{file.filename().string(), file, "ideas", LibraryFile::Kind::Project};
+    const auto paths = BrowserPanel::droppedFiles(BrowserPanel::dragDescription({&saved}));
+    check(paths.size() == 1, "SC-143: a library clip drags from the Browser");
+    if (paths.isEmpty())
+        return;
+    canvas.filesDropped(paths, static_cast<int>(geo.x(6 * beat)), laneTop(root, 2) + 5);
+    auto &db = document->store().db();
+    check(wait([&] { return OpJournal(document->store()).headSeq() != before; }) &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=2").getInt() == 2 &&
+              db.execAndGet("SELECT count(DISTINCT clip_id) FROM event_streams WHERE stream_kind='notes'").getInt() == 2,
+          "SC-143: drop the saved MIDI clip back onto an occupied lane with its notes");
+    check(document->ops().undo().ok && OpJournal(document->store()).headSeq() == before,
+          "SC-143: one Undo removes the imported clip");
+    document->synchronise();
+    browserTrackSave(root, *document, clips, place);
+    browserProjectTrackDrop(root, *document, clips);
+    browser.requestLibraryRescan = {};
+    listing.files.push_back(saved);
+    browser.setListing(listing);
+    browser.choose(place);
+    auto &model = *browser.list.getListBoxModel();
+    bool opened = false;
+    root.openProjectFile = [&](const juce::File &) { opened = true; };
+    const auto activateClip = [&](bool enter, std::int64_t target) {
+        opened = false;
+        const auto head = OpJournal(document->store()).headSeq();
+        auto &selection = geo.selection;
+        selection.track = target;
+        selection.insert = 12 * beat;
+        if (enter)
+            model.returnKeyPressed(0);
+        else
+            model.listBoxItemDoubleClicked(0, pressAt(browser.list, {45.f, 9.f}));
+        wait([&] { return opened || OpJournal(document->store()).headSeq() != head; });
+        const auto at = db.execAndGet("SELECT coalesce(max(track_id),0) FROM clips WHERE pos_ticks=" +
+                                      std::to_string(12 * beat)).getInt64();
+        check(!opened && (enter ? at == 2 : at != 0 && at != 2 && at != target),
+              enter ? "SC-143: Enter inserts the library clip on the selected MIDI track"
+                    : "SC-143: double-click over an audio selection inserts a MIDI track without opening a project");
+        if (OpJournal(document->store()).headSeq() != head) {
+            check(document->ops().undo().ok && OpJournal(document->store()).headSeq() == head,
+                  "SC-143: one Undo removes the Browser insertion");
+            document->synchronise();
+            root.frame();
+        }
+    };
+    check(model.getNumRows() == 1, "SC-143: the saved clip is listed for insertion");
+    if (model.getNumRows() == 1) {
+        activateClip(true, 2);
+        activateClip(false, 4);
+    }
+    root.openProjectFile = {};
+    if (!db.execAndGet("SELECT count(*) FROM tracks WHERE kind='return'").getInt()) {
+        check(root.submitEdit("track.create", {{"id", 101}, {"kind", "return"}, {"name", "Hall"}}, "Add Return"),
+              "SC-144: a Return track for the library save refusal");
+        root.frame();
+    }
+    const auto destination = browser.sidebarRowBounds(place).getCentre();
+    for (const auto *kind : {"return", "master"}) {
+        const auto track = db.execAndGet(std::string("SELECT coalesce(max(id),0) FROM tracks WHERE kind='") + kind + "'").getInt64();
+        check(track != 0, "SC-144: found the Return or Main track");
+        root.say({});
+        const bool handled = browser.saveLibraryItemAt(destination, track);
+        bool offeredName = false;
+        for (auto *child : browser.getChildren())
+            if (auto *box = dynamic_cast<juce::TextEditor *>(child); box && box != &browser.search && box->isVisible()) {
+                offeredName = true;
+                box->onEscapeKey();
+            }
+        check(handled && !offeredName && root.error().find("Return and Main") != std::string::npos,
+              "SC-144: Return and Main drags are refused before asking for a file name");
+    }
+    owner.reset();
+    document->release();
 }
 void browserTagLabels(const std::filesystem::path &dir) {
     const auto folder = dir / "Tagged";
@@ -26403,6 +26688,8 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     check(document != nullptr, "a project for the Clip View Warp switch");
     if (!document)
         return;
+    test::applyClipModulation(document->store().db());
+    test::applyGrooves(document->store().db());
     if (!document->store().db().tableExists("clip_beat_origins")) {
         std::ifstream schema(ADI_CLIP_BEAT_ORIGIN_SCHEMA);
         document->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
@@ -26488,6 +26775,110 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         }
         check(!panel.warpModeBox().isEmpty() && choices == 6 && beats && texture > 0,
               "a placed warped clip offers the same six modes as import and shows its current mode");
+        const auto clipEnvelopeControls = [&] {
+            check(panel.envelopesTab().isVisible(), "SC-217: a warped audio clip has an Envelopes tab");
+            panel.showEnvelopes(true);
+            auto& editor = panel.audioEnvelopes;
+            check(panel.envelopesShown() && editor.isVisible() && !panel.sample.isVisible() &&
+                  editor.choose(clip_mod::Offset) && editor.choose(clip_mod::Transpose) && editor.choose(clip_mod::Gain),
+                  "SC-217: Beats exposes all three clip lanes above the editor");
+            int rePitch = 0;
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                if (it.getItem().text == "Re-Pitch") rePitch = it.getItem().itemID;
+            check(editor.choose(clip_mod::Transpose) && panel.chooseWarpMode(rePitch), "SC-217: switch to Re-Pitch");
+            root.frame();
+            check(!editor.choose(clip_mod::Transpose) && !editor.choose(clip_mod::Offset) && editor.choose(clip_mod::Gain),
+                  "SC-217: Re-Pitch offers Gain only");
+            check(root.command(AppCommands::Undo), "SC-217: restore Beats after Re-Pitch");
+            root.frame();
+            check(editor.choose(clip_mod::Transpose) && editor.choose(clip_mod::Gain), "SC-217: Beats restores Transposition");
+            const auto press = pressAt(editor, editor.plotArea().getCentre().toFloat(), juce::ModifierKeys::leftButtonModifier);
+            editor.mouseDown(press);
+            editor.mouseUp(press);
+            root.frame();
+            auto& db = document->store().db();
+            const auto knot = [&] { return clip_mod::read(db,id)[id][clip_mod::Gain]; };
+            const auto before = knot();
+            check(before.points.size() == 1 && std::abs(before.points.front().value - .5) < .03 && before.linked,
+                  "SC-217: draw a relative Gain breakpoint");
+            if (before.points.empty()) {
+                panel.showEnvelopes(false);
+                return;
+            }
+            check(editor.toggleLink() && editor.toggleLoop(), "SC-217: unlink and enable the envelope loop");
+            root.frame();
+            check(!knot().linked && knot().loop, "SC-217: the envelope has its own loop");
+            check(panel.toggleWarp(), "SC-217: switch off Warp with an envelope");
+            root.frame();
+            check(!panel.envelopesTab().isVisible() && !editor.isVisible() && panel.sample.isVisible() &&
+                  knot().points.size() == 1, "SC-217: Warp off hides the tab and retains its stream");
+            check(root.command(AppCommands::Undo), "SC-217: restore Warp");
+            root.frame();
+            const auto after = knot();
+            check(panel.envelopesTab().isVisible() && after.points.size() == 1 &&
+                  after.points.front().time == before.points.front().time &&
+                  after.points.front().value == before.points.front().value && !after.linked && after.loop,
+                  "SC-217: restoring Warp brings back the same beat, value and loop");
+            panel.showEnvelopes(false);
+            check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                  knot().points.empty(), "SC-217: Undo restores the absent envelope");
+            root.frame();
+        };
+        clipEnvelopeControls();
+        const auto groovePicker = [&] {
+            auto& browser = root.browser;
+            browser.showGrooves();
+            const auto& rows = browser.rows();
+            check(rows.size() == 10 && rows.front().grooveId < 0 &&
+                  browser.columnText(rows.front(), BrowserPanel::Column::Name).contains("Swing"),
+                  "SC-228: Browser offers generated 1/8 and 1/16 swing");
+            if (rows.empty()) return;
+            const auto source = BrowserPanel::grooveDescription(rows.front().grooveId);
+            const juce::DragAndDropTarget::SourceDetails drop(source, &browser.list, {4,4});
+            check(panel.isInterestedInDragSource(drop), "SC-228: drop a groove onto a warped clip");
+            panel.itemDropped(drop);
+            root.frame();
+            const auto pool = [&] { return groove::read(document->store().db()); };
+            check(pool().patterns.size() == 1 && pool().forClip(id) && panel.grooveChooser().isVisible() &&
+                  panel.grooveChooser().getText().contains("Swing"),
+                  "SC-228: the clip chooser shows the newly assigned pool entry");
+            const auto groovePoolControls = [&] {
+                check(root.command(AppCommands::ToggleGroovePool) && root.grooves.isVisible() &&
+                      root.transport.hasGroove && root.grooves.forClip(id),
+                      "SC-240: open the pool below the Browser and show Global Amount in the transport");
+                check(root.grooves.setAmount(65.), "SC-240: edit Global Amount");
+                root.frame();
+                check(root.grooves.amount.getValue()==65. && root.transport.grooveAmount.getValue()==65. &&
+                      pool().amount==65., "SC-240: both controls read the same saved amount");
+                if (pool().patterns.empty()) return;
+                const auto key = pool().patterns.begin()->first;
+                check(root.grooves.swap(key,0) && root.grooves.audition(-1) && root.grooves.swap(key,0),
+                      "SC-240: hot-swap a pattern in place");
+                root.frame();
+                check(pool().forClip(id) && pool().forClip(id)->name==groove::swings().at(-1).name,
+                      "SC-240: swapped groove still drives the assigned clip");
+                check(root.grooves.commit(id) && !pool().forClip(id),
+                      "SC-240: Commit above the chooser resets Groove to None");
+                root.frame();
+                check(!root.transport.hasGroove && root.command(AppCommands::Undo) &&
+                      root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                      pool().forClip(id) && pool().amount==100., "SC-240: Undo Commit, Swap and Global Amount");
+                root.frame();
+                check(root.command(AppCommands::ToggleGroovePool) && !root.grooves.isVisible(),
+                      "SC-240: close the pool");
+            };
+            groovePoolControls();
+            check(panel.pickGroove(id, 0) && !pool().forClip(id), "SC-228: choose None");
+            root.frame();
+            panel.grooveChooser().setSelectedItemIndex(1, juce::sendNotificationSync);
+            root.frame();
+            check(pool().forClip(id) != nullptr, "SC-228: choose the stored groove from Clip View");
+            check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                  root.command(AppCommands::Undo) && pool().patterns.empty(),
+                  "SC-228: first drop was one Undo step including the pool entry");
+            root.frame();
+        };
+        groovePicker();
         const auto warpModeControls = [&] {
             using F = ClipViewPanel::Field;
             const auto preserve = panel.beatsBox(false), loop = panel.beatsBox(true), env = panel.fieldBox(F::WarpValue);
@@ -48228,6 +48619,16 @@ int main(int argc, char **argv) {
         fixture();
         std::fprintf(stderr, "[shell] end %s\n", name);
     };
+    if (argc == 2 && std::string(argv[1]) == "--browser-clip-only") {
+        browserClipDrop(temp.path());
+        std::printf("%d checks, %d failures (Browser clip)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--clip-grooves-only") {
+        clipWarpSwitch(commands, temp.path());
+        std::printf("%d checks, %d failures (clip envelopes and grooves)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--browser-tags-only") {
         browserTagLabels(temp.path());
         std::printf("%d checks, %d failures (Browser tags)\n", checks, failures);
@@ -49743,7 +50144,9 @@ int main(int argc, char **argv) {
                       C::TogglePerformanceImpact == C::InsertTakeLane + 1 &&
                       C::FreezeTrack == C::TogglePerformanceImpact + 1 && C::BounceToNewTrack == C::FreezeTrack + 1 &&
                       C::CompareSwitch == C::BounceToNewTrack + 1 && C::CompareCopy == C::CompareSwitch + 1 &&
-                      C::TapTempo == C::CompareCopy + 1 && C::LastId == C::TapTempo,
+                      C::TapTempo == C::CompareCopy + 1 &&
+                      C::ToggleGroovePool == C::TapTempo + 1 && C::ExtractGroove == C::ToggleGroovePool + 1 &&
+                      C::LastId == C::ExtractGroove,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -49754,7 +50157,7 @@ int main(int argc, char **argv) {
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
                   "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, Clip Volume Curve visibility, "
                   "Previous and Next Locator, Chase MIDI Notes, Clip Panels, Play Selection, the take lane commands, Performance Impact, "
-                  "Freeze, Bounce, Compare and Tap Tempo");
+                  "Freeze, Bounce, Compare, Tap Tempo and grooves");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -49764,6 +50167,9 @@ int main(int argc, char **argv) {
                 };
                 const auto on = [&](int id, int code, int mods) { return named(id).defaultKeypresses.contains(juce::KeyPress(code, juce::ModifierKeys(mods), 0)); };
                 const int ctrl = juce::ModifierKeys::commandModifier, shifted = juce::ModifierKeys::shiftModifier, alted = juce::ModifierKeys::altModifier;
+                check(named(C::ToggleGroovePool).shortName == "Groove Pool" && on(C::ToggleGroovePool, '6', ctrl | alted) &&
+                          named(C::ExtractGroove).shortName == "Extract Groove",
+                      "SC-240: Groove Pool uses Ctrl/Cmd+Alt+6 and the clip menu names Extract Groove");
                 check(named(C::FreezeTrack).shortName == "Freeze Track" && on(C::FreezeTrack, 'f', ctrl | alted | shifted) &&
                           named(C::BounceToNewTrack).shortName == "Bounce to New Track" && on(C::BounceToNewTrack, 'b', ctrl),
                       "SC-579: Freeze and Bounce have their Live Edit menu shortcuts");
@@ -52814,6 +53220,7 @@ int main(int argc, char **argv) {
     trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });
+    trace("browserClipDrop", [&] { browserClipDrop(temp.path()); });
     trace("browserTagLabels", [&] { browserTagLabels(temp.path()); });
     trace("browserLabelEditing", [&] { browserLabelEditing(temp.path()); });
     trace("browserSidebarResize", [&] { browserSidebarResize(temp.path()); });

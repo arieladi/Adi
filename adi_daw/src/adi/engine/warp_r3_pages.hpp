@@ -14,6 +14,7 @@
 namespace adi::engine {
 
 class WarpArrangementClock;
+class ClipModulation;
 
 struct WarpR3Source {
     void* context = nullptr;
@@ -26,11 +27,13 @@ struct WarpR3Source {
 /// each occurrence. The callback reads published PCM pages; it never enters R3.
 class WarpR3Pages {
 public:
+    enum class InputClock { Source, Prepared };
     WarpR3Pages(const audio::WarpRenderPlan&, std::uint32_t sourceRate,
                 std::uint16_t channels, std::span<const WarpMarker>,
                 const WarpArrangementClock&, double sourceOriginTick, double endTick,
                 double loopStartTick, double loopLengthTicks,
-                std::optional<std::int64_t> placementEndFrame = std::nullopt);
+                std::optional<std::int64_t> placementEndFrame = std::nullopt,
+                const ClipModulation* modulation = nullptr, InputClock inputClock = InputClock::Source);
 
     [[nodiscard]] std::int32_t latencySamples() const noexcept;
     /// Nominal physical phase for a clip envelope outside the Warp DSP.
@@ -75,6 +78,8 @@ private:
     const std::uint32_t sourceRate_;
     const std::uint16_t channels_;
     const double originTick_, loopStartTick_, loopLengthTicks_;
+    const ClipModulation* modulation_;
+    const InputClock inputClock_;
     const double steadyFramesPerTick_;
     double endFileFrame_ = 0;
     double loopStartFileFrame_ = 0, loopLengthFileFrames_ = 0;
