@@ -63,6 +63,7 @@ inline constexpr int kClipProgramSchemaUserVersion = 1033; // SC-56, staged
 inline constexpr int kClipModulationSchemaUserVersion = 1035; // SC-217, staged
 inline constexpr int kGrooveSchemaUserVersion = 1036; // MI-05, staged
 inline constexpr int kControllerLayoutSchemaUserVersion = 1037; // SC-242, staged
+inline constexpr int kInfoTextSchemaUserVersion = 1041; // SC-367, staged
 inline constexpr int kChainColorSchemaUserVersion = 1042; // SC-308, staged
 inline constexpr int kRackChainMixSchemaUserVersion = 1043; // SC-303, staged
 inline constexpr int kDrumRackSchemaUserVersion = 1044; // DEV-04, staged

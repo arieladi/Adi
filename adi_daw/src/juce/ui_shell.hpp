@@ -888,6 +888,8 @@ class AdiRootComponent final : public juce::Component,
     // Whether this view's own window fills the screen (Live's Full Screen, §42.1).
     bool fullScreen() const;
     // What the Info View shows: the element under the mouse, read in the frame.
+    bool hasObjectInfo() const;
+    bool editObjectInfo(const std::string &kind, std::int64_t id);
     const juce::String &infoText() const noexcept { return infoText_; }
     void hover(juce::Component *, juce::Point<int> position = {});
     void refreshInfoFor(juce::Component &control) {
@@ -1449,6 +1451,11 @@ class AdiRootComponent final : public juce::Component,
     juce::String mixerStatusText_;
     void refreshMixerStatus();
     juce::String infoText_;
+    engine::Snapshot::InfoOwner hoveredOwner_, editedOwner_;
+    std::uint64_t infoGeneration_ = 0;
+    juce::TextEditor infoEditor_;
+    juce::String originalInfo_;
+    void finishObjectInfo(bool commit);
     void refreshHoveredInfo();
     struct HistoryControlState {
         std::uint64_t committedGeneration;
