@@ -1739,6 +1739,10 @@ SC-477: item 3. Planned ten lines, update +8/-6, 79 lines total. The inventory n
 
 For win: codex/note-editor-inventory at 60634032c is ready. Includes #971.
 
+SC-243, item 2. Correction to the claim above — Density agreed. Rotation stopped at 5 with six steps. It now reaches 15 and survives a Steps change. The generator and diagram give hits 1, 4, 7, 11 and 14 at Steps 10, Density 3, and every sixteenth at 6/16. Planned about 40 lines including tests, final +35/-12 for the follow-up, +186/-48 for the branch. The 10/3 pattern and two Rotation checks failed first. Now adi_midi_tools_tests 247 checks, adi_ui_shell_tests --midi-tools-only 299 checks, all 27 GUI suites and the smoke test pass with warnings as errors through #971. All five export probes pass together on repeat. The first export run timed out in adi_ui_export_doors_tests after the cancellation check.
+
+For win: codex/midi-tools-readings at ab7bdc7f1 is ready.
+
 ## Live readings · Codex Pro windows · 21 December 2026
 
 SC-592 · reading 7 on 21 December confirms the existing controlBarAdjustments result on codex/midi-browser. The last rate remains 44.1 kHz when audio is switched off and when switched back on. 48.0 kHz also matches. No further change.
