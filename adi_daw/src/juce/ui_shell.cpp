@@ -7451,17 +7451,28 @@ bool AdiRootComponent::deleteAutomationLanes(const std::vector<std::int64_t> &id
     return submitEdits(std::move(requests));
 }
 
-void AdiRootComponent::addAutomationDeleteItem(juce::PopupMenu &menu, const AutomationTarget &target) {
+void AdiRootComponent::deleteControlAutomation(const AutomationTarget &target) {
+    const auto snapshot = view_.current();
+    if (!snapshot || submitter_.store().readOnly())
+        return;
+    const auto ids = matchingAutomation(*snapshot, target.ownerKind, target.ownerId, target.paramRef);
+    if (!ids.empty())
+        deleteAutomationLanes(ids, "Delete Automation");
+}
+
+void AdiRootComponent::addAutomationDeleteItem(juce::PopupMenu &menu, const AutomationTarget &target,
+                                                juce::String shortcut) {
     const auto current = view_.current();
     if (!current || submitter_.store().readOnly() ||
         matchingAutomation(*current, target.ownerKind, target.ownerId, target.paramRef).empty())
         return;
-    menu.addItem("Delete Automation", [safe = SafePointer<AdiRootComponent>(this), target] {
+    juce::PopupMenu::Item entry("Delete Automation");
+    entry.shortcutKeyDescription = std::move(shortcut);
+    entry.action = [safe = SafePointer<AdiRootComponent>(this), target] {
         if (safe)
-            if (const auto snapshot = safe->view_.current())
-                safe->deleteAutomationLanes(matchingAutomation(*snapshot, target.ownerKind, target.ownerId,
-                                                                target.paramRef), "Delete Automation");
-    });
+            safe->deleteControlAutomation(target);
+    };
+    menu.addItem(std::move(entry));
 }
 
 std::vector<std::int64_t> AdiRootComponent::trackAutomationLanes(std::int64_t track) {

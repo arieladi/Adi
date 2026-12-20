@@ -1206,6 +1206,21 @@ void sendsAsBatches() {
     check(ui::enableAllSends(*view.current(), 2, {10, 11}).refusal == "Every send of this return is on already.",
           "a track's sends with no row read on: Enable All Sends makes no row for them");
 
+    const auto preservedGain = ui::findSend(view.current()->sends, 2, 10)->gainDb;
+    auto disableBoth = ui::enableAllSends(*view.current(), 2, {10, 11}, false);
+    check(disableBoth.refusal.empty() && sub.submit(std::move(disableBoth.ops)).ok &&
+              sub.nextUndo() && sub.nextUndo()->label == "Disable All Sends",
+          "SC-460: disabling a stored and an implicit send is one edit");
+    const auto *storedOff = ui::findSend(view.current()->sends, 2, 10);
+    const auto *implicitOff = ui::findSend(view.current()->sends, 2, 11);
+    check(storedOff && !storedOff->enabled && storedOff->gainDb == preservedGain &&
+              implicitOff && !implicitOff->enabled && implicitOff->gainDb == ui::kSendSilenceDb &&
+              ui::enableAllSends(*view.current(), 2, {10, 11}, false).ops.empty(),
+          "SC-460: preserve a stored level, create silence and skip an already disabled send");
+    check(sub.undo().ok && ui::findSend(view.current()->sends, 2, 10)->enabled &&
+              ui::findSend(view.current()->sends, 2, 11) == nullptr,
+          "SC-460: Undo restores both send states and removes only the new route");
+
     // A return's Pre/Post (ADR-0203 d3) is the return's own (#405, N42): one switch on the return, read
     // from `TrackNode::returnSendTap`, written as one `return.setSendTap` that the engine spreads over
     // every send into the return; it holds with no send, and a send made afterwards follows it.
@@ -1340,6 +1355,9 @@ void sendsAsBatches() {
     check(noId.ops.empty() && noId.refusal == ui::kSendNoIdLeft, "a new send from a knob is refused: no routing id is left");
     auto noIdEnable = ui::enableSend(*view.current(), 3, 10, false);
     check(noIdEnable.ops.empty() && noIdEnable.refusal == ui::kSendNoIdLeft, "Disable Send on a send without a row: refused the same");
+    const auto noIdDisable = ui::enableAllSends(*view.current(), 2, {10, 11}, false);
+    check(noIdDisable.ops.empty() && noIdDisable.refusal == ui::kSendNoIdLeft,
+          "SC-460: Disable All Sends cannot partially disable an existing route when no new ID fits");
     auto noIdAll = ui::enableAllSends(*view.current(), 11, {10, 11, 12});
     check(noIdAll.ops.empty() && noIdAll.refusal == ui::kSendNoIdLeft,
           "Enable All Sends needing one new row: refused whole, nothing switched on");

@@ -807,7 +807,8 @@ class AdiRootComponent final : public juce::Component,
     // The item in a control's context menu while the control has a lane (`lane`, null for none):
     // available while that lane is overridden, as Live's.
     void addReenableAutomation(juce::PopupMenu &menu, const engine::AutomationLaneNode *lane);
-    void addAutomationDeleteItem(juce::PopupMenu &, const AutomationTarget &);
+    void addAutomationDeleteItem(juce::PopupMenu &, const AutomationTarget &, juce::String shortcut = {});
+    void deleteControlAutomation(const AutomationTarget &);
     std::vector<std::int64_t> trackAutomationLanes(std::int64_t track);
     void addTrackAutomationDeleteItem(juce::PopupMenu &, std::int64_t track);
     void addDeviceAutomationDeleteItem(juce::PopupMenu &, std::int64_t device);
