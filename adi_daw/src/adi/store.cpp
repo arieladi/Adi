@@ -399,20 +399,6 @@ bool validTimeSignatureDenominator(std::int64_t d) noexcept {
     }
 }
 
-bool hasUntrustedViewsOrTriggers(SQLite::Database& db) {
-    SQLite::Statement st(db,
-        "SELECT type, name, sql FROM main.sqlite_master WHERE type IN ('trigger','view')");
-    while (st.executeStep()) {
-        if (st.getColumn(0).getString() != "trigger" || st.getColumn(2).isNull())
-            return true;
-        const auto name = st.getColumn(1).getString();
-        const auto sql = st.getColumn(2).getString();
-        if (!detail::matchesSchemaTrigger(name, sql) && !detail::isKnownSessionTrigger(name, sql))
-            return true;
-    }
-    return false;
-}
-
 bool hasInvalidTimingMaps(SQLite::Database& db) {
     if (db.tableExists("tempo_map")) {
         SQLite::Statement st(db, "SELECT pos_ticks, bpm, curve, tension FROM main.tempo_map ORDER BY pos_ticks, id");
@@ -518,6 +504,20 @@ std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) 
 }  // namespace
 
 namespace detail {
+bool hasUntrustedViewsOrTriggers(SQLite::Database& db) {
+    SQLite::Statement st(db,
+        "SELECT type, name, sql FROM main.sqlite_master WHERE type IN ('trigger','view')");
+    while (st.executeStep()) {
+        if (st.getColumn(0).getString() != "trigger" || st.getColumn(2).isNull())
+            return true;
+        const auto name = st.getColumn(1).getString();
+        const auto sql = st.getColumn(2).getString();
+        if (!matchesSchemaTrigger(name, sql) && !isKnownSessionTrigger(name, sql))
+            return true;
+    }
+    return false;
+}
+
 void hardenProjectDatabase(SQLite::Database& db) noexcept {
     auto* handle = db.getHandle();
     if (!handle) return;
@@ -1141,7 +1141,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
 
     // Refuse untrusted views or triggers and corrupt timing maps before any write.
     try {
-        if (hasUntrustedViewsOrTriggers(*db)) {
+        if (detail::hasUntrustedViewsOrTriggers(*db)) {
             err = StoreError::SchemaCorrupt;
             return nullptr;
         }

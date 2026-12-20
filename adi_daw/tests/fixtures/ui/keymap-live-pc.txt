@@ -171,3 +171,5 @@
 29098 Tap Tempo: 
 29099 Groove Pool: Cmd+Alt+6
 29100 Extract Groove: 
+29101 Save Live Set As Default Set...: 
+29102 Save Live Set As Template...: 
