@@ -1445,3 +1445,9 @@ For win: codex/rack-chain-info at 10c03e113 is ready
 CLAIMED SC-464, daw-builder, 2026-12-20
 
 SC-464 · planned +85 test lines. The name and controls are on main. Compare the rendered trace across equal time intervals, and compare Time settings on the same steady tone. Leave the factory controls unchanged.
+
+## Native Windows audio export · Codex Pro DAW builder · 20 December 2026
+
+SC-506 · `adi_ui_native_export_tests` · planned +170, final +215 / −14 including a standalone test driver to keep the Save dialog on a private desktop and the Windows workflow check. The first run stalled at Save. The driver now presses Save only for its own child. The Export page must receive the chosen destination, wait for the playing transport to acknowledge Stop and finish with an audible stereo WAV at that path. Three consecutive native passes, 35 other suites including every GUI target, native smoke and seven validators passed with warnings as errors through #967. SC-507 still needs the timing reading.
+
+For win: codex/native-export-check at dc8332f98 is ready
