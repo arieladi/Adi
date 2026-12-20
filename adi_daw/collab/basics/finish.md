@@ -1735,6 +1735,10 @@ SC-235: item 1 of 20 December. Planned about 100 lines, final +110/-27. Alt move
 
 For win: codex/note-editor-keys at db98128bc is ready. Main through #971. MSVC warnings as errors, all 27 GUI suites, five export checks and native smoke passed. On #970 a silent block after starting playback and an incomplete multitrack take failed two suites once. Both passed on rerun and again with #971. The local shell run on #971 still prints a CRT shutdown dump after 10,733 passing checks.
 
+SC-477: item 3. Planned ten lines, update +8/-6, 79 lines total. The inventory now distinguishes the scale marks, tint, label positions, spelling and folded E3, and describes the narrowing order down to about 520 px. Nothing was observed below that width. All eight relative links checked. Documentation only under the original ruling.
+
+For win: codex/note-editor-inventory at 60634032c is ready. Includes #971.
+
 ## Live readings · Codex Pro windows · 21 December 2026
 
 SC-592 · reading 7 on 21 December confirms the existing controlBarAdjustments result on codex/midi-browser. The last rate remains 44.1 kHz when audio is switched off and when switched back on. 48.0 kHz also matches. No further change.
