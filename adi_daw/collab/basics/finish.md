@@ -1652,3 +1652,7 @@ SC-305 · `testRackBoundaries`, `rackVelocity`, `testChainZones` · `f72e36b79` 
 SC-303 · `testRackChainControls` · `fad0e7960` · planned +20, final +15 / −1. Item 11 agrees at all five positions on unequal stereo channels. Existing chain balance retained. DF-E73 and DF-E75 ready to close. Merged through #968, warnings as errors, all 35 suites including the whole GUI set, native smoke and seven validators passed.
 
 For win: codex/rack-zone-levels at fad0e7960 is ready
+
+## Mixer Debug lock · Codex Pro DAW builder · 20 December 2026
+
+CLAIMED SC-295, daw-builder, 2026-12-20 · win review follow-up after #970, codex/mixer-debug-lock. Replace the group mute range loop in StripNode::desired with indexed access. Planned +3.
