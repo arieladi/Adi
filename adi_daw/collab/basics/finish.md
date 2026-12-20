@@ -870,6 +870,7 @@ SC-183 / SC-461 · main through #947 merged, zero new feature lines. WERROR, fiv
 For win: codex/clip-paste-and-moves at 5d187737c is ready (merge only).
 SC-393 · main through #947 merged, zero new feature lines. WERROR, six shadow checks and 34/34 suites passed on the first run, including all GUI targets (10,256 shell checks) and four exports. Linux ALSA and JACK factories passed with and without the JACK runtime, no server or hardware required. The real-device walk stays with DF-E125.
 For win: codex/linux-audio-backend at a8a9477cd is ready (merge only).
+SC-183, SC-461 · codex/clip-paste-and-moves has only two leftover merges of main (d860c6c16 and 5d187737c). All feature commits landed in #948. No work remains on the branch.
 QUESTION FOR WIN: reserve a schema minor for SC-219: audio_clips.ram_mode, a per-clip boolean shared with Session's existing launch flag. The initial push used 1.31 under the old instruction and will be corrected.
 QUESTION FOR WIN: reserve a schema minor for SC-217: relative audio clip Gain, Transpose and Sample Offset envelopes with their clip timing. Which timing and warp-marker rules should be stored for these streams (AU-06, DF-E98)?
 QUESTION FOR WIN: reserve a schema minor for SC-228 and SC-240: the song's groove pool, editable groove notes and groove parameters, per-clip assignment and global amount. Can the two rows use the same minor for this feature?
