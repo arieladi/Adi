@@ -173,3 +173,6 @@
 29100 Extract Groove: 
 29101 Save Live Set As Default Set...: 
 29102 Save Live Set As Template...: 
+29103 Speak Menu Commands: 
+29104 Speak Minimum and Maximum Slider Values: 
+29105 Speak Time in Seconds: 

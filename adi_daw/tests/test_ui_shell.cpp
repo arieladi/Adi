@@ -39044,6 +39044,346 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
 // An automated mixer control shows its automation (Live 12 manual 25.4; walk-A A13): the envelope's value
 // at the playhead in the track controls and the Mixer View, shown without an op; once a manual change
 // overrides the lane, the manual value; Re-Enable Automation follows the lane again.
+// SC-369: query the same handlers before and after real keyboard moves. A
+// screen reader must be able to ask again without seeing the previous item.
+void readerNavigation(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ProjectDocument::open(dir / "reader-navigation.adi", true, {}, error);
+    check(doc != nullptr, "SC-369: an empty song for screen reader navigation");
+    if (!doc) return;
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(),
+                          "reader-navigation");
+    UiPeerRoot host;
+    host.setSize(1600, 1000);
+    host.addAndMakeVisible(root);
+    host.setVisible(true);
+    host.addToDesktop(0);
+    root.setBounds(host.getLocalBounds());
+    auto *peer = host.getPeer();
+    check(dynamic_cast<UiFakePeer *>(peer) != nullptr, "SC-369: exercise the focused component on a software peer");
+    if (!peer) return;
+    commands.activate(root);
+    root.afterEdit = [&] { doc->synchronise(); };
+    constexpr auto beat = textproj::kPPQ;
+    check(root.insertMidiClips({2}, 4 * beat, 8 * beat) && root.showClipView(), "SC-369: MIDI clip at bar two");
+    root.resizeClipView(360);
+    root.frame();
+    const auto *clip = root.clipView.details();
+    if (!clip) {
+        check(false, "SC-369: MIDI clip in the editor");
+        return;
+    }
+    const auto insert = [id = clip->id](int n, int pitch, std::int64_t start, std::int64_t length) {
+        OpRequest op;
+        op.opType = "note.insert";
+        op.payload = {{"clip", id}, {"note", n}, {"start", start}, {"dur", length}, {"key", pitch}};
+        op.label = "Add Note";
+        return op;
+    };
+    check(root.submitEdits({insert(1, 60, 0, beat), insert(2, 64, beat, beat / 2)}), "SC-369: two different notes");
+    root.frame();
+    auto &editor = root.clipView.notes;
+    editor.grabKeyboardFocus();
+    editor.select({});
+    const juce::KeyPress down(juce::KeyPress::downKey, juce::ModifierKeys::altModifier, 0);
+    const juce::KeyPress up(juce::KeyPress::upKey, juce::ModifierKeys::altModifier, 0);
+    auto notes = editor.createAccessibilityHandler();
+    const auto says = [&](const char *pitch, const char *position) {
+        const auto words = notes->getDescription();
+        return words.contains(pitch) && words.contains(position) && words.containsIgnoreCase("velocity");
+    };
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::homeKey)) && peer->handleKeyPress(down) &&
+              editor.selected() == std::vector<std::uint64_t>{1}, "SC-369: Alt+Down reaches C3");
+    check(notes && notes->getRole() == juce::AccessibilityRole::list && says("C3", "2.1.1"),
+          "SC-369: the note description includes pitch, position in the song and velocity");
+    check(peer->handleKeyPress(down) && notes && says("E3", "2.2.1") && !notes->getDescription().contains("C3"),
+          "SC-369: moving on replaces the description");
+    check(peer->handleKeyPress(up) && notes && says("C3", "2.1.1"), "SC-369: reading backwards follows the anchor");
+    check(notes && root.lastAnnouncement == notes->getDescription(), "SC-369: Alt+Up posts the note that was reached");
+    const juce::KeyPress extend(juce::KeyPress::downKey, juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0);
+    check(peer->handleKeyPress(extend) && notes && says("E3", "2.2.1") &&
+              root.lastAnnouncement.contains("2 selected"), "SC-369: extending reads the new anchor and selection size");
+    check(peer->handleKeyPress(up) && notes && says("C3", "2.1.1") && !root.lastAnnouncement.contains("2 selected"),
+          "SC-369: a plain step replaces an extended selection");
+    const auto status = root.selectionText();
+    check(root.command(AppCommands::SpeakSeconds) && peer->handleKeyPress(down) &&
+              root.lastAnnouncement.contains("seconds") && root.lastAnnouncement.contains("E3") &&
+              !root.lastAnnouncement.contains("2.2.1"), "SC-369: use seconds for spoken note times");
+    check(peer->handleKeyPress(up) && root.selectionText() == status && root.command(AppCommands::SpeakSeconds),
+          "SC-369: speech settings leave the visible status unchanged");
+    auto &browser = root.browser;
+    if (!browser.isVisible()) root.command(AppCommands::ToggleBrowser);
+    root.frame();
+    browser.grabKeyboardFocus();
+    const auto readLabel = [&]() -> juce::String {
+        for (auto *item : browser.getChildren()) {
+            if (!item->isShowing() || !browser.sidebarArea().intersects(item->getBounds())) continue;
+            const auto handler = item->createAccessibilityHandler();
+            if (handler && handler->getRole() == juce::AccessibilityRole::listItem &&
+                handler->getCurrentState().isSelected())
+                return handler->getTitle();
+        }
+        return {};
+    };
+    const auto labelName = [&]() -> juce::String {
+        const auto index = static_cast<std::size_t>(browser.selected());
+        return index < browser.sidebar().size() ? browser.sidebar()[index].name : juce::String{};
+    };
+    const auto initial = labelName();
+    check(initial.isNotEmpty() && readLabel() == initial, "SC-369: the current Browser label is an accessible list item");
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::downKey)) && initial != labelName() &&
+              readLabel() == labelName() && root.lastAnnouncement == labelName(),
+          "SC-369: Down selects and announces a different Browser label");
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::upKey)) && readLabel() == initial,
+          "SC-369: the highlighted label follows Up past headings");
+    LibraryListing places;
+    for (int i = 1; i <= 52; ++i) {
+        const auto name = "Place " + std::to_string(i);
+        places.places.push_back({name, dir / name, "volume-" + std::to_string(i)});
+    }
+    browser.setListing(places);
+    browser.choose(static_cast<int>(browser.sidebar().size()) - 2);
+    browser.grabKeyboardFocus();
+    check(readLabel() == "Place 52" && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::downKey)) &&
+              readLabel() == "Add Folder..." && root.lastAnnouncement == readLabel() && labelName() == "Place 52",
+          "SC-369: Add Folder speaks at the scrolled cursor while the last Place stays selected");
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::upKey)) && readLabel() == "Place 52",
+          "SC-369: Up returns from Add Folder to the last Place");
+    browser.setListing({});
+    check(readLabel() == labelName() && !readLabel().startsWith("Place "),
+          "SC-369: removing the scrolled folders drops their old names");
+    {
+        const auto sidebarRow = [&](const juce::String &name) {
+            for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
+                if (browser.sidebar()[i].name == name)
+                    return static_cast<int>(i);
+            return -1;
+        };
+        const auto offered = [&](const juce::String &name) -> std::optional<juce::Rectangle<int>> {
+            for (auto *item : browser.getChildren()) {
+                if (!item->isShowing() || !browser.sidebarArea().intersects(item->getBounds())) continue;
+                const auto handler = item->createAccessibilityHandler();
+                if (handler && handler->getRole() == juce::AccessibilityRole::listItem && handler->getTitle() == name)
+                    return item->getBounds();
+            }
+            return std::nullopt;
+        };
+        const auto clickRow = [&](int index) {
+            const auto bounds = browser.sidebarRowBounds(index);
+            const auto point = juce::Point<int>{bounds.getRight() - 16, bounds.getCentreY()}.toFloat();
+            browser.mouseMove(pressAt(browser, point));
+            browser.mouseDown(pressAt(browser, point, juce::ModifierKeys::leftButtonModifier));
+        };
+        juce::MouseWheelDetails toTop{};
+        toTop.deltaY = 10.f;
+        browser.mouseWheelMove(pressAt(browser, browser.sidebarArea().getCentre().toFloat()), toTop);
+        const int categories = sidebarRow("Categories"), sounds = sidebarRow("Sounds"), drums = sidebarRow("Drums");
+        const auto soundsBefore = offered("Sounds"), drumsBefore = offered("Drums");
+        check(categories >= 0 && sounds >= 0 && drums > sounds && soundsBefore.has_value() && drumsBefore.has_value(),
+              "SC-369: the Sounds and Drums labels are offered before folding");
+        if (categories >= 0 && sounds >= 0 && soundsBefore && drumsBefore) {
+            clickRow(categories);
+            clickRow(sounds);
+            clickRow(categories);
+            const auto drumsAfter = offered("Drums");
+            check(browser.sidebarRowBounds(sounds).isEmpty() && !offered("Sounds").has_value() && drumsAfter.has_value() &&
+                      drumsAfter->getY() < drumsBefore->getY() &&
+                      *drumsAfter == browser.sidebarRowBounds(drums).getIntersection(browser.sidebarArea()),
+                  "SC-369: a folded label is no longer offered and the labels after it move up with the drawn rows");
+            clickRow(categories);
+            clickRow(sounds);
+            clickRow(categories);
+            check(offered("Sounds") == soundsBefore && offered("Drums") == drumsBefore,
+                  "SC-369: unfolding offers the label again where it was");
+        }
+    }
+    auto publication = std::make_shared<ParameterPublication>();
+    for (const auto *name : {"First effect", "Second effect"}) {
+        DevicePanelData data;
+        data.track = 4;
+        data.id = static_cast<std::int64_t>(publication->size()) + 31;
+        data.name = name;
+        publication->push_back(data);
+    }
+    root.devices.publication = [publication] { return publication; };
+    root.arrangement.geometry.selection.track = 4;
+    root.setDetailViews(false, true);
+    root.frame();
+    auto &chain = root.devices.panels;
+    check(chain.size() == 2, "SC-369: two devices in the focused chain");
+    if (chain.size() != 2) return;
+    chain.front()->grabKeyboardFocus();
+    const auto group = [](DevicePanelView &device, const char *name) {
+        const auto handler = device.createAccessibilityHandler();
+        return device.hasKeyboardFocus(false) && handler && handler->getRole() == juce::AccessibilityRole::group &&
+               handler->getTitle() == name;
+    };
+    check(group(*chain.front(), "First effect"), "SC-369: a device is a group named after its title");
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::rightKey)) && group(*chain.back(), "Second effect"),
+          "SC-369: the next device has its own group name");
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::leftKey)) && group(*chain.front(), "First effect"),
+          "SC-369: the previous group is focused again");
+    using C = AppCommands;
+    auto *zoom = dynamic_cast<juce::Slider *>(root.arrangement.findChildWithID("waveformVerticalZoom"));
+    if (zoom) {
+        root.announce({});
+        root.announceLimits(*zoom);
+        check(root.lastAnnouncement.isEmpty(), "SC-369: slider limits are optional");
+        check(root.command(C::SpeakLimits), "SC-369: enable slider limits");
+        root.announceLimits(*zoom);
+        check(root.lastAnnouncement == "Minimum 0 dB, maximum 36 dB" && root.command(C::SpeakLimits),
+              "SC-369: slider limits use the control's own units");
+    } else check(false, "SC-369: waveform zoom available");
+    juce::ApplicationCommandInfo info(C::ToggleOverview);
+    commands.getCommandInfo(C::ToggleOverview, info);
+    root.announce({});
+    check(root.command(C::SpeakCommands) && commands.manager.invokeDirectly(C::ToggleOverview, false) &&
+              root.lastAnnouncement == info.shortName, "SC-369: a menu invocation announces its current name");
+    root.announce({});
+    check(root.command(C::SpeakCommands) && commands.manager.invokeDirectly(C::ToggleOverview, false) &&
+              root.lastAnnouncement.isEmpty(), "SC-369: turning menu speech off silences the same command");
+    check(C::commandFor("options.speak-menu-commands") != 0 && C::commandFor("options.speak-slider-limits") != 0 &&
+              C::commandFor("options.speak-time-in-seconds") != 0, "SC-369: three speech choices in Options");
+}
+// SC-590: dispatch real key presses through the software peer, including the
+// controls that have no native window and the separate track-control panel.
+void arrangementTabOrder(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = openProjectWithReturns(dir / "tab-order.adi", error);
+    check(document != nullptr, "SC-590: a song with MIDI and audio tracks and two sends");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "tab-order");
+    root.afterEdit = [&] { document->synchronise(); };
+    UiPeerRoot host;
+    host.setSize(1600, 1000);
+    host.addAndMakeVisible(root);
+    root.setBounds(host.getLocalBounds());
+    host.setVisible(true);
+    host.addToDesktop(0);
+    auto *peer = host.getPeer();
+    check(dynamic_cast<UiFakePeer *>(peer) != nullptr, "SC-590: test keyboard input on a software peer");
+    if (!peer) return;
+    auto &view = root.arrangement;
+    auto &bar = root.namesBar;
+    const auto select = [&](std::int64_t id) -> MixerStrip * {
+        view.geometry.selection.track = id;
+        view.geometry.resizeTrack(id, 115);
+        view.reveal(id);
+        view.changed();
+        root.mark(DirtySet::All);
+        root.frame();
+        for (const auto &strip : root.mixer.strips())
+            if (strip->isVisible() && strip->track() == id)
+                return strip.get();
+        return nullptr;
+    };
+    root.setAutomationMode(false);
+    root.frame();
+    if (!root.state().inOut) bar.inOut.onClick();
+    const juce::KeyPress tab(juce::KeyPress::tabKey);
+    const juce::KeyPress back(juce::KeyPress::tabKey, juce::ModifierKeys::shiftModifier, 0);
+    const bool previousTab = commands.tabMovesFocus();
+    const bool previousWrap = commands.wrapTabNavigation();
+    check(commands.setTabMovesFocus(false, error) && commands.setWrapTabNavigation(true, error),
+          "SC-590: start with focus navigation off");
+    auto *audio = select(4);
+    view.canvas.grabKeyboardFocus();
+    check(peer->handleKeyPress(tab) && view.canvas.hasKeyboardFocus(false),
+          "SC-590: Tab leaves focus on the lanes when focus navigation is off");
+    check(commands.setTabMovesFocus(true, error), "SC-590: turn on Tab focus navigation");
+    struct Stop {
+        juce::Component *component;
+        const char *title;
+        bool routingCell = false;
+    };
+    const auto walk = [&](MixerStrip *strip, bool audioTrack, bool routing) {
+        if (!strip) return false;
+        auto *zoom = view.findChildWithID("waveformVerticalZoom");
+        if (!zoom || (audioTrack && strip->sendKnobs().size() != 2)) return false;
+        std::vector<Stop> order{{&view.canvas, "Lanes"}, {nullptr, "Set Locator"},
+                                {nullptr, "Previous Locator"}, {nullptr, "Next Locator"}};
+        if (routing && (!bar.automation.isShowing() || !bar.lock.isShowing())) return false;
+        if (bar.automation.isShowing()) order.push_back({&bar.automation, "Automation Mode"});
+        if (bar.lock.isShowing()) order.push_back({&bar.lock, "Lock Envelopes"});
+        order.push_back({&view.headers, "Track Title Bar"});
+        if (routing)
+            order.insert(order.end(), {{nullptr, "Input Type", true}, {nullptr, "Input Channel", true},
+                                       {nullptr, "Monitor", true}, {nullptr, "Output Type", true},
+                                       {nullptr, "Output Channel", true}});
+        order.insert(order.end(), {{&strip->active, "Track Activator"}, {&strip->solo, "Solo"}, {&strip->arm, "Arm"}});
+        if (audioTrack) {
+            order.push_back({&strip->volume, "Volume"});
+            order.push_back({&strip->pan, "Pan"});
+            for (const auto &send : strip->sendKnobs()) order.push_back({send.get(), "Send"});
+        }
+        order.insert(order.end(), {{zoom, "Waveform Vertical Zoom"}, {nullptr, "Waveform Vertical Zoom Level"}});
+        if (routing && (!bar.height.isShowing() || !bar.width.isShowing())) return false;
+        if (bar.height.isShowing()) order.push_back({&bar.height, "Optimize Height"});
+        if (bar.width.isShowing()) order.push_back({&bar.width, "Optimize Width"});
+        order.push_back({nullptr, "Loop/Punch-Recording Region"});
+        view.canvas.grabKeyboardFocus();
+        for (bool reverse : {false, true}) {
+            for (std::size_t step = 1; step <= order.size(); ++step) {
+                const auto &expected = order[reverse ? order.size() - step : step % order.size()];
+                const bool handled = peer->handleKeyPress(reverse ? back : tab);
+                const auto *actual = juce::Component::getCurrentlyFocusedComponent();
+                if (!handled || !actual || (expected.component ? actual != expected.component :
+                                             actual->getTitle() != expected.title)) {
+                    std::printf("SC-590: %s expected %s, got %s\n", reverse ? "Shift+Tab" : "Tab", expected.title,
+                                actual ? actual->getTitle().toRawUTF8() : "no focus");
+                    return false;
+                }
+                if (expected.routingCell && !strip->isParentOf(actual))
+                    return false;
+            }
+        }
+        return true;
+    };
+    check(walk(audio, true, true) && view.geometry.selection.track == 4,
+          "SC-590: audio forward and reverse include only the selected track, volume, pan and sends");
+    root.setAutomationMode(true);
+    check(walk(select(2), false, true) && view.geometry.selection.track == 2,
+          "SC-590: MIDI skips the audio controls and the automation choosers");
+    bar.inOut.onClick();
+    check(walk(select(4), true, false), "SC-590: hidden routing controls are not focus stops");
+    bar.inOut.onClick();
+    view.canvas.grabKeyboardFocus();
+    check(commands.setWrapTabNavigation(false, error) && peer->handleKeyPress(back) &&
+              view.canvas.hasKeyboardFocus(false), "SC-590: without wrapping Shift+Tab stops at the lanes");
+    check(peer->handleKeyPress(tab) && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::returnKey)),
+          "SC-590: activate Set Locator from the keyboard");
+    root.frame();
+    check(root.setLocatorDeletes(), "SC-590: the Set button creates and selects the locator");
+    auto *locator = juce::Component::getCurrentlyFocusedComponent();
+    check(locator && locator->getTitle() == "Delete Locator" && !locator->hitTest(2, 2) &&
+              locator->getBounds() == view.topButton(ArrangementView::TopButton::Set).toNearestInt(),
+          "SC-590: the same stop now says Delete and leaves pointer handling with the drawn button");
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::returnKey)), "SC-590: Delete from the same stop");
+    root.frame();
+    check(!root.setLocatorDeletes() && view.selectedLocator == 0 && locator && locator->getTitle() == "Set Locator",
+          "SC-590: deleting the selected locator restores the Set name");
+    bar.width.grabKeyboardFocus();
+    check(peer->handleKeyPress(tab), "SC-590: reach the loop region with wrapping off");
+    auto *region = juce::Component::getCurrentlyFocusedComponent();
+    check(region && region->getTitle() == "Loop/Punch-Recording Region" && peer->handleKeyPress(tab) &&
+              region->hasKeyboardFocus(false) && peer->handleKeyPress(back) && bar.width.hasKeyboardFocus(false),
+          "SC-590: the last stop holds focus without wrapping and Shift+Tab returns to Optimize Width");
+    view.geometry.resizeTrack(4, 24);
+    view.changed();
+    root.mark(DirtySet::All);
+    root.frame();
+    view.headers.focusSelected();
+    const auto titleIs = [](const char *title) {
+        const auto *focused = juce::Component::getCurrentlyFocusedComponent();
+        return focused && focused->getTitle() == title;
+    };
+    check(peer->handleKeyPress(tab) && titleIs("Input Type") && peer->handleKeyPress(tab) &&
+              titleIs("Track Activator") && peer->handleKeyPress(back) && titleIs("Input Type"),
+          "SC-590: a short row skips the channel, monitor and output cells that did not fit");
+    check(commands.setWrapTabNavigation(previousWrap, error) && commands.setTabMovesFocus(previousTab, error),
+          "SC-590: restore the two navigation settings");
+}
 void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = openProjectWithReturns(dir / "mixer-automation-menus.adi", error);
@@ -48925,6 +49265,16 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Arrangement MIDI redraw)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--reader-navigation-only") {
+        readerNavigation(commands, temp.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--arrangement-tab-only") {
+        arrangementTabOrder(commands, temp.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--newer-project-only") {
         newerProjectCommands(commands, temp.path());
         std::printf("%d checks, %d failures (newer project commands)\n", checks, failures);
@@ -50232,9 +50582,9 @@ int main(int argc, char **argv) {
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
                                                    C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
-                                                   C::CueSwitches, C::SoloInPlace},
+                                                   C::CueSwitches, C::SoloInPlace, 0, 0},
               "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, then "
-              "Solo in Place (§18.6)");
+              "Solo in Place (§18.6) and Accessibility (§40.1.3)");
         check(items("File") == std::vector<int>{C::NewProject, C::OpenProject, C::OpenBackup, 0, 0, C::TakeSnapshot, C::SaveAs,
                                                 C::SaveCopy, C::CollectAllAndSave, C::CollectAndExport, C::ManageProjectFiles,
                                                 C::SaveDefaultSet, C::SaveTemplate, 0, C::ExportAudio,
@@ -50253,12 +50603,41 @@ int main(int argc, char **argv) {
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
                                                    C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
-                                                   C::CueSwitches, C::SoloInPlace, 0,
+                                                   C::CueSwitches, C::SoloInPlace, 0, 0, 0,
                                                    C::Settings},
               "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, Solo in "
-              "Place (§18.6), then Settings off the Mac "
+              "Place (§18.6), Accessibility (§40.1.3), then Settings off the Mac "
               "(§2.3)");
 #endif
+        {
+            const auto speech = [&] {
+                const auto options = bar->getMenuForIndex(names.indexOf("Options"), "Options");
+                for (juce::PopupMenu::MenuItemIterator it(options); it.next();)
+                    if (it.getItem().text == "Accessibility" && it.getItem().subMenu)
+                        return *it.getItem().subMenu;
+                return juce::PopupMenu{};
+            };
+            const auto hasSwitch = [&](int id, const char *label, bool ticked) {
+                const auto submenu = speech();
+                for (juce::PopupMenu::MenuItemIterator it(submenu); it.next();) {
+                    const auto &choice = it.getItem();
+                    if (choice.itemID == id)
+                        return choice.text == label && choice.isEnabled && choice.isTicked == ticked;
+                }
+                return false;
+            };
+            const auto toggle = [&](int id, const char *label) {
+                const bool before = commands.speaks(id);
+                if (!hasSwitch(id, label, before) || !window.root().command(id)) return false;
+                AppCommands restored(settings);
+                const bool changed = hasSwitch(id, label, !before) && restored.speaks(id) == !before;
+                return window.root().command(id) && changed && hasSwitch(id, label, before);
+            };
+            check(toggle(C::SpeakCommands, "Speak Menu Commands") &&
+                      toggle(C::SpeakLimits, "Speak Minimum and Maximum Slider Values") &&
+                      toggle(C::SpeakSeconds, "Speak Time in Seconds"),
+                  "SC-369: Options > Accessibility has three independent persistent switches");
+        }
         {
             const auto fileIndex = names.indexOf("File");
             const auto recentMenu = [&] {
@@ -50375,7 +50754,8 @@ int main(int argc, char **argv) {
                       C::TapTempo == C::CompareCopy + 1 &&
                       C::ToggleGroovePool == C::TapTempo + 1 && C::ExtractGroove == C::ToggleGroovePool + 1 &&
                       C::SaveDefaultSet == C::ExtractGroove + 1 && C::SaveTemplate == C::SaveDefaultSet + 1 &&
-                      C::LastId == C::SaveTemplate,
+                      C::SpeakCommands == C::SaveTemplate + 1 && C::SpeakLimits == C::SpeakCommands + 1 &&
+                      C::SpeakSeconds == C::SpeakLimits + 1 && C::LastId == C::SpeakSeconds,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -50386,7 +50766,7 @@ int main(int argc, char **argv) {
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
                   "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, Clip Volume Curve visibility, "
                   "Previous and Next Locator, Chase MIDI Notes, Clip Panels, Play Selection, the take lane commands, Performance Impact, "
-                  "Freeze, Bounce, Compare, Tap Tempo and grooves");
+                  "Freeze, Bounce, Compare, Tap Tempo, grooves, templates and the Accessibility switches");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -53393,6 +53773,8 @@ int main(int argc, char **argv) {
     trace("mixerDragLive", [&] { mixerDragLive(commands, temp.path()); });
     trace("mixerAutomationReset", [&] { mixerAutomationReset(commands, temp.path()); });
     trace("mixerShowsAutomation", [&] { mixerShowsAutomation(commands, temp.path()); });
+    trace("readerNavigation", [&] { readerNavigation(commands, temp.path()); });
+    trace("arrangementTabOrder", [&] { arrangementTabOrder(commands, temp.path()); });
     trace("mixerAutomationMenus", [&] { mixerAutomationMenus(commands, temp.path()); });
     trace("mixerViewFaderHandle", [&] { mixerViewFaderHandle(commands, temp.path()); });
     trace("firstSendDragHeard", [&] { firstSendDragHeard(commands, temp.path()); });

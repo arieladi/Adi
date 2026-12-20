@@ -241,7 +241,10 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         ExtractGroove,
         SaveDefaultSet,
         SaveTemplate,
-        LastId = SaveTemplate
+        SpeakCommands,
+        SpeakLimits,
+        SpeakSeconds,
+        LastId = SpeakSeconds
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -298,6 +301,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     // Live's Wrap Tab Navigation (§41.1.1), on by default: Tab from an area's last control
     // returns to its first; off, it stops there.
     bool wrapTabNavigation() const noexcept { return wrapTab_; }
+    bool speaks(int id) const;
+    bool toggleSpeech(int id, std::string &why);
     bool setWrapTabNavigation(bool on, std::string &why);
     // Live's Move Clips with Arrow Keys (§41.1.1), on by default; off, left and right
     // collapse a selection to its start or its end.
@@ -651,6 +656,9 @@ class AdiRootComponent final : public juce::Component,
     ViewStateStore &viewStateStore() noexcept { return persistence_; }
     // A message for the Status Bar from outside the root (the application's commands).
     void say(std::string message);
+    void announce(const juce::String &);
+    void announceLimits(juce::Slider &);
+    juce::String lastAnnouncement;
     std::function<void(const std::string &)> onStatusMessage;
     // The fade editor's saved fades and the fade new fades start from (sheet fades-1, 3): the user's, kept
     // by the application in a file of the app's data as the Export page's presets are; none in a test
