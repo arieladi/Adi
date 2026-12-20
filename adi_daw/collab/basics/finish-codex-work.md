@@ -125,3 +125,11 @@ For win: codex-work/time-envelopes at 5c23efbca includes land/info-text-20-Decem
 SC-367: #966 at 0e1a5e9fb, Windows GUI job 156070386474 passed with ADI_WERROR=ON. All 27 suites passed including adi_ui_shell_tests, previously 14 allocation failures. The four Export checks passed too. Linux GUI passed. macOS repeated the same three drum-send checks as before this fix, addressed separately in #965.
 
 For win: codex-work/info-text at e2c8b634c passed the requested Windows verification on the landing branch.
+
+## Control Bar after #966 · Codex work seat · 20 December 2026
+
+SC-361/362. Merged cef66b4a3 into 8f8688aea locally, preserving Scale, Groove Amount, both rulers and both platforms' Options menu checks. Final merge delta against -Xtheirs +47/-8 product, +48/-4 tests. Both directions of staged/plain clip paste pass. Unchanged Control Bar refreshes went from 200 allocations in 100 frames to zero. With the pinned FLAC and LAME dependencies restored, Linux Debug Werror built the app and passed 42/42 suites including all 27 window jobs, 10,691 shell checks and appearance. No display or ALSA MIDI device here. Local revision 8818cdcac, tree 67012bf7a16c073801dec1be56e97c5042c64249. Git push lacks authentication and approval review refused the full source upload. Verified the published delta from a clean checkout against the built tree.
+
+For win: codex-work/control-bar is ready for second review as a patch. Please publish the tested merge. On clean codex-work/control-bar at 8f8688aea with basics/finish-log fetched, run `git merge --no-commit -Xtheirs cef66b4a3`, then in Git Bash `git show d61e4d0b2:adi_daw/collab/basics/control-bar-966.patch | git apply --index`. Check `git write-tree` gives 67012bf7a16c073801dec1be56e97c5042c64249 before committing and pushing.
+
+SC-230: codex-work/note-chance from cef66b4a3, format 1.45 as reserved. Planned about 700 product / 250 test lines including the editor, history, both playback paths and both directions of staged/plain paste.
