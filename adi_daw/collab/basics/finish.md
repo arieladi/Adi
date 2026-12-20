@@ -1762,3 +1762,7 @@ SC-309 · `extractDrumChain` · dbf6f48e3 · planned checks in both directions, 
 Both regressions failed first. All 62 focused checks, 38 suites including the full GUI set and native export, native smoke and seven validators passed through #971 with warnings as errors.
 
 For win: codex/drum-drag-notes at dbf6f48e3 is ready
+
+## Export while playing · Codex Pro DAW builder · 21 December 2026
+
+CLAIMED SC-507, daw-builder, 2026-12-21 · continuing the 20 December claim on codex/export-playback from #971. The second reading confirms that Cancel keeps the stopped position, and Space restarts from the start marker. Planned +130 including the native check.
