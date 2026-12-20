@@ -1549,3 +1549,11 @@ QUESTION FOR WIN: DF-W83. #961 supplies the 1.36 Groove Pool. #967 still disable
 QUESTION FOR WIN: DF-W49. The original walk expects the Export page to close when rendering starts. The newer sheets and exportPage test show progress, cancellation and Show in Browser on completion. Should the page keep its current behaviour?
 QUESTION FOR WIN: DF-W6. The key-input minor 1.22 is past. test_track_roles still adds tracks.role by hand and RESERVATIONS lists it as unassigned. Is it time to reserve a staged minor for the nullable role (kick, bass, vocal, reference), or does it stay with the later Mix View work?
 QUESTION FOR WIN: DF-W32. The measured strip still reads the instantaneous peak. Does the approved Arrangement meter cover taking each strip's held peak once per frame and sharing it across views, with no change in appearance, or do we wait for a separate mixer sheet?
+
+QUESTION FOR WIN: DF-E84. The recording work is on main and audio.loopbackSource is still only in the registry and catalogue. Is loopback wiring assigned to engine-win, or is the setting to be retired by ADR?
+QUESTION FOR WIN: DF-E96(b). clipVolumeFreezeStaleness tests the stale flag and sheet fades-3 says to mark it. I found no reader in the window or drawing of the mark. Should I append "stale" to the existing frozen-track label and accessibility text? Part (a) still has no ruling in DECIDED.
+QUESTION FOR WIN: DF-E129. SC-607 is on main and the old ref remains after deleting its last Utility. Does the postponed change to upgrade an unused v1 ref on insertion now go to the engine seat, or should I take it?
+
+CLAIMED DF-W53, windows, 2026-12-20
+CLAIMED DF-W54, windows, 2026-12-20
+DF-W53 and DF-W54 · Floating editor updates and document lifetime. The window lane's return is the trigger. Planned 200 product lines and 180 regression lines. Tests will cover deferred editor work, teardown and stale document callbacks.
