@@ -133,3 +133,11 @@ SC-361/362. Merged cef66b4a3 into 8f8688aea locally, preserving Scale, Groove Am
 For win: codex-work/control-bar is ready for second review as a patch. Please publish the tested merge. On clean codex-work/control-bar at 8f8688aea with basics/finish-log fetched, run `git merge --no-commit -Xtheirs cef66b4a3`, then in Git Bash `git show d61e4d0b2:adi_daw/collab/basics/control-bar-966.patch | git apply --index`. Check `git write-tree` gives 67012bf7a16c073801dec1be56e97c5042c64249 before committing and pushing.
 
 SC-230: codex-work/note-chance from cef66b4a3, format 1.45 as reserved. Planned about 700 product / 250 test lines including the editor, history, both playback paths and both directions of staged/plain paste.
+
+## SC-230 · Codex work seat · 20 December 2026
+
+SC-230: local codex-work/note-chance at f0462b3bc after merging 0f534e472. Final +669/-85 product, +259/-1 tests, +34 format and reservation. Chance, signed velocity deviation, Play All and Play One, Arrangement and Session playback, note history, copy and consolidation. The 1.45 migration is staged. Verified clip paste staged to plain and plain to staged. Linux Debug Werror built the app and passed 49/49 suites including 27 window suites, appearance and 10,705 shell checks. Clang syntax checks and schema and op validators passed. No display or MIDI device here.
+
+For win: SC-230 passed locally but publication is blocked. The remote codex-work/note-chance is still at 0f534e472. Git push has no login and automatic approval review declined public posting of the source patch. The local tree is c9b1be6a701991972de93889977a44bcd8d0965e. Keep it out of the landing line until source is available for review.
+
+SC-480: codex-work/dual-cut from 0f534e472. Planned about 300 product / 150 test lines for independent cutoffs, shared modulation, Type compatibility and the conditional reader marker.
