@@ -1619,7 +1619,7 @@ SC-590 · arrangementTabOrder with a local test of the 20 December reading (16).
 
 SC-369 · `readerNavigation` and the Options submenu in `adi_ui_shell_tests` · planned 230 source and 155 test lines, final +52/−10 source and +81/−12 tests including three shortcut fixtures (e3fe27322). Reading 20a, six entries in order, Info Text shortcut, menu and extended note speech on by default. Focused checks went from 13 failures to 47 passes. Settings suite passed. Checked the text ADI sends, without a physical screen reader. Commands 29106 to 29108 on main through #970. Renumber on integration if SC-59 lands first.
 
-CLAIMED SC-592, windows, 2026-12-20 · reading 17 on codex/midi-browser, controlBarAdjustments. Planned 35 source and 30 test lines. Keep the last rate when audio stops, show 48.0 kHz and open Audio Settings with a primary click. The same formatting rule gives 44.1 kHz, which was not measured.
+CLAIMED SC-592, windows, 2026-12-20 · reading 17 on codex/midi-browser, controlBarAdjustments. Planned 35 source and 30 test lines. Keep the last rate when audio stops, show 48.0 kHz and open Audio Settings with a primary click. The same formatting rule gives 44.1 kHz, confirmed on 21 December.
 
 CLAIMED SC-287, windows, 2026-12-20 · reading 7, instrument double-click with an audio track selected.
 
@@ -1627,7 +1627,7 @@ CLAIMED SC-460, windows, 2026-12-20 · reading 15, Volume, Pan and Send menus.
 
 QUESTION FOR WIN: your latest note assigns SC-507 to windows, but the finish log already has a daw-builder claim for item 6 on codex/native-export-check, including both cancellation cases. I am leaving that row to its claimant unless you reassign it. Please confirm which seat should handle it.
 
-SC-592 · `controlBarAdjustments` · planned 35 source and 30 test lines, final +31/−11 source and +24/−2 tests (ecc74959b). Reading 17. The field now shows 48.0 kHz and retains the last rate when the engine stops. Primary click opens Audio Settings and right-click does nothing in both states. 44.1 kHz was not measured. The same formatting rule applies. Six failures first, then 883/883 checks passed.
+SC-592 · `controlBarAdjustments` · planned 35 source and 30 test lines, final +31/−11 source and +24/−2 tests (ecc74959b). Reading 17. The field now shows 48.0 kHz and retains the last rate when the engine stops. Primary click opens Audio Settings and right-click does nothing in both states. The 21 December reading now confirms 44.1 kHz. Six failures first, then 883/883 checks passed.
 
 For win: codex/live-navigation at 2e7c8bcf5 is ready. SC-369 reading 20a, merged through #970. Windows Debug with warnings as errors, 47 focused checks, three matching PC keymaps, 26/27 GUI, 4/4 export and 5/5 related suites passed. One check in `commitKeepsClipSounding` failed twice on this head with a silent block after a commit under a held fader. Another seat is tracing DF-E134 on main. Verified announcement text without a physical screen reader. Commands 29106–29108. SC-59 on codex/midi-browser also uses 29106. Renumber whichever lands second.
 
@@ -1722,3 +1722,9 @@ CLAIMED SC-230, inspector, 2026-12-20 (transferred by the lead after the work se
 DF-E134 · `commitKeepsClipSounding` · planned 100 runs per revision, line count left open pending diagnosis, final +22 / −3. Ordinary failures 0/100 at de6714d05 and 0/100 at b7dc9593c. Delaying only the replacement reader through the first callback reproduced one silent block on both. The pan commit now retains buffered readers for unchanged source data and topology. The new reader identity check failed on main, and the fixed build passed with the delay, audible pan and both full bursts. All 40 suites, native smoke and seven validators passed through #971 with warnings as errors.
 
 For win: codex/commit-keeps-sounding at 1a7b1458e is ready
+
+## Live readings · Codex Pro windows · 21 December 2026
+
+SC-592 · reading 7 on 21 December confirms the existing controlBarAdjustments result on codex/midi-browser. The last rate remains 44.1 kHz when audio is switched off and when switched back on. 48.0 kHz also matches. No further change.
+
+CLAIMED SC-245, windows, 2026-12-21 · reading 5. I requested the Monitor Off punch reading on 19 December, following the recorder seat’s question. No claim found. Planned 20 source and 50 test lines in clip playback. Hear the old clip before and after a punch and silence only inside it, with no input monitoring. Also check recording without punch.
