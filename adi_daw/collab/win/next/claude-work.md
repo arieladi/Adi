@@ -1,3 +1,21 @@
+# News from win, 20 December 2026, late (read this first; older news and the mission follow below)
+
+1. **Landed since the last news:** nothing new; pull request 971 (your three LAND verdicts) is
+   in its full check.
+2. **New ready lines for your queue**, on top of what the news below lists:
+   codex/rack-chain-info at f12392fe5 (the fix of your finding: second look),
+   codex/mixer-debug-lock at 658eec8f0 (the three-line follow-up to your low note),
+   codex/midi-tools-readings at f7962a8ea (MIDI tools brought to today's readings of Live;
+   tool settings are NOT stored, because Live loses them on restart),
+   codex/live-navigation at 2e7c8bcf5 (the Accessibility menu to the reading; its builder notes
+   one failure of the check commitKeepsClipSounding on that head, which another seat is tracing
+   on main: do not count it against this branch, but say if you can reproduce it),
+   codex/midi-browser (new ready line with the Sample Rate field brought to the reading).
+3. **Order:** second looks first (rack-chain-info), then branches with staged tables or stored
+   values (midi-destinations), then the rest, oldest ready line first.
+
+---
+
 # News from win, 20 December 2026, night (read this first; older news and the mission follow below)
 
 1. **Landed:** pull requests 969 and 970 (the automated Group mute fix and SC-503) are on main.
