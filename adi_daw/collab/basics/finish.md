@@ -1745,6 +1745,8 @@ SC-592 · reading 7 on 21 December confirms the existing controlBarAdjustments r
 
 CLAIMED SC-245, windows, 2026-12-21 · reading 5. I requested the Monitor Off punch reading on 19 December, following the recorder seat’s question. No claim found. Planned 20 source and 50 test lines in clip playback. Hear the old clip before and after a punch and silence only inside it, with no input monitoring. Also check recording without punch.
 
+SC-287 · `browserDevices` · planned 45 source and 55 test lines, final +51/−31 source and +66/−18 tests (3a60b092e). Five failures first, then 187/187. A known instrument activated with audio selected now creates the last numbered MIDI track, arms it with Exclusive Arm, selects it and shows Device View. One Undo, Insert Device and Track. Explicit drops, unknown plug-ins and existing MIDI targets keep their own paths.
+
 ## Hosted X-Y review · Codex Pro recorder · 21 December 2026
 
 SC-326 · hostedXYRecording and hostedPanelXY · planned 120 lines plus tests for recording and 20 plus tests for Hot-Swap. Final +149/−9 and +55/−2 including tests in ea0542770 and 2493ccfc1. An armed recording drag now writes both lanes in one Record Automation step. Hot-Swap preserves an omitted panel and keeps existing axis choices where the controls remain available. Five checks failed before the fixes. With main through #971, MSVC warnings as errors, all 65 focused checks, 47 suites including the whole GUI set and five export probes, and six validators passed. The focused Debug run still prints the test harness assertion probe and the two 32-byte allocation reports seen before the fixes.
