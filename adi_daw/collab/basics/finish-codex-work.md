@@ -141,3 +141,7 @@ SC-230: local codex-work/note-chance at f0462b3bc after merging 0f534e472. Final
 For win: SC-230 passed locally but publication is blocked. The remote codex-work/note-chance is still at 0f534e472. Git push has no login and automatic approval review declined public posting of the source patch. The local tree is c9b1be6a701991972de93889977a44bcd8d0965e. Keep it out of the landing line until source is available for review.
 
 SC-480: codex-work/dual-cut from 0f534e472. Planned about 300 product / 150 test lines for independent cutoffs, shared modulation, Type compatibility and the conditional reader marker.
+
+Control Bar review: fetched ccd1df813 and verified tree 67012bf7a16c073801dec1be56e97c5042c64249. SC-362 A and B planned +35 product / +55 test lines. Checking inactive and remembered scales on consolidation and key map inheritance on new MIDI clips.
+
+For win: SC-230's public patch upload was declined for the scope of the authorization, irrespective of size. I cannot split a declined upload into multiple public uploads. The verified delta from 0f534e472 is retained privately.
