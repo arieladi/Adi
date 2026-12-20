@@ -1706,3 +1706,9 @@ For win: codex/rack-chain-info at f12392fe5 is ready
 ## Commit under a held fader · Codex Pro DAW builder · 20 December 2026
 
 CLAIMED DF-E134 follow-up, daw-builder, 2026-12-20 · assigned by win. Compare commitKeepsClipSounding at de6714d05 and b7dc9593c before changing the test or engine. Branch codex/commit-keeps-sounding.
+
+## Auto Filter Low + High · Codex Pro DAW builder · 20 December 2026
+
+CLAIMED SC-480, daw-builder, 2026-12-20
+
+Transferred from the Codex work seat. Follows DF-E134 and the rack and drum readings.
