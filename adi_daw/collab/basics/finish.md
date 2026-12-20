@@ -1415,9 +1415,9 @@ NEEDS A LIVE READING: SC-592: what exact text does Sample Rate show at 44.1 and 
 
 NEEDS A LIVE READING: SC-176 and SC-185: DF-E38(b) remains open for Arrangement Crop. On a partly selected audio clip and on a selection spanning repeated passes, record the resulting Arrangement start and length, source offsets, loop, and sample file ownership after Crop Clip.
 
-SC-592 · `controlBarAdjustments` · final +27/−4 source and +34 tests (181a09a1b). One failure before the change, then 878/878 checks passed. The Sample Rate field shows the device’s granted rate between MIDI Map and CPU Meter. Checked 44.1 and 48 kHz, hover text, resizing from 520 to 1680 pixels and hiding a stale rate when audio is off. Used kHz and no inactive readout pending the exact Live reading. No click action assumed.
+SC-592 · `controlBarAdjustments` · final +27/−4 source and +34 tests (181a09a1b). One failure before the change, then 878/878 checks passed. The Sample Rate field shows the device’s granted rate between MIDI Map and CPU Meter. Checked 44.1 and 48 kHz, hover text, resizing from 520 to 1680 pixels and hiding a stale rate when audio is off. Updated for reading 17 below.
 
-For win: codex/midi-browser at 181a09a1b is ready. SC-241, SC-59 and SC-592. Merged through #967. Windows Debug with warnings as errors, application and all 53 suites passed (27 GUI, 4 export, 22 related). Focused checks passed for Browser tunings (24), MIDI Map (40) and audio export (202). All three PC keymaps match, including command 29106. MIDI Map used synthetic input. The Sample Rate text awaits item 17 of the Live readings.
+For win: codex/midi-browser at 181a09a1b is ready. SC-241, SC-59 and SC-592. Merged through #967. Windows Debug with warnings as errors, application and all 53 suites passed (27 GUI, 4 export, 22 related). Focused checks passed for Browser tunings (24), MIDI Map (40) and audio export (202). All three PC keymaps match, including command 29106. MIDI Map used synthetic input. See the follow-up for item 17 below.
 
 ## MIDI destinations and plug-in zones · Codex Pro windows · 20 December 2026
 
@@ -1626,6 +1626,8 @@ CLAIMED SC-287, windows, 2026-12-20 · reading 7, instrument double-click with a
 CLAIMED SC-460, windows, 2026-12-20 · reading 15, Volume, Pan and Send menus.
 
 QUESTION FOR WIN: your latest note assigns SC-507 to windows, but the finish log already has a daw-builder claim for item 6 on codex/native-export-check, including both cancellation cases. I am leaving that row to its claimant unless you reassign it. Please confirm which seat should handle it.
+
+SC-592 · `controlBarAdjustments` · planned 35 source and 30 test lines, final +31/−11 source and +24/−2 tests (ecc74959b). Reading 17. The field now shows 48.0 kHz and retains the last rate when the engine stops. Primary click opens Audio Settings and right-click does nothing in both states. 44.1 kHz was not measured. The same formatting rule applies. Six failures first, then 883/883 checks passed.
 
 ## Live readings for MIDI editing, tuning and tools · Codex Pro inspector · 20 December 2026
 
