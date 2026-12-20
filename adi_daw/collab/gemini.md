@@ -4,6 +4,39 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-20 — Join with landing line: `codex-work/info-text` (`0b7004dc5`; merge of `origin/land/drum-kit-20-December-2026` `439f98132` into `ad897ce68`)
+
+- **Status:** **JOINED AND PUSHED** (`origin/codex-work/info-text` fast-forwarded `ad897ce68..0b7004dc5` after verifying remote head was still `ad897ce68`).
+- **PR #960 / landing-line integrity check:** `git diff --stat origin/land/drum-kit-20-December-2026..0b7004dc5` touches only `codex-work/info-text`'s own 25 files (`+477/-14`; `clip_commands.cpp` is cleanly subsumed by the landing line's general absent-child-table guard). Zero files from PR #960 or the landing line were silently reverted.
+- **Clash resolution across all 9 conflicting files (plus 2 accompanying updates):**
+  1. `adi_daw/collab/RESERVATIONS.md` (1 place): kept `1.41` (SC-367 `object_info`) followed by `1.42`, `1.43`, `1.44` in minor order, and kept the final `"next minor"` row at **`1.47`**.
+  2. `adi_daw/src/adi/clip_commands.cpp` (1 place, `preparePaste`): kept the landing line's general absent-child-table guard first (which strips `"object_info"` when absent in a plain destination song while leaving non-empty `clip_grooves` / `clip_modulation` rows to `cloneForPaste`).
+  3. `adi_daw/src/adi/clip_edit_ops.cpp` (1 place, `clipTables`): kept every table from both sides (`clip_modulation`, `clip_grooves`, `object_info`, `clip_beat_origins`, and all prior clip child tables).
+  4. `adi_daw/src/adi/clip_image.cpp` (2 places): expanded `children` array size to **`20`** keeping `clip_modulation`, `clip_grooves`, `object_info`, and `clip_beat_origins`, and combined both absent-table skip checks (`object_info || clip_grooves || clip_modulation || clip_pitch_edits || pitchExtractions`).
+  5. `adi_daw/src/adi/device_copy.cpp` (1 place): kept `detail::captureDeviceForCopy(context, id, result.insert, result.error)` followed by the `object_info` query populating `result.infoText`.
+  6. `adi_daw/src/adi/device_presets.hpp` (1 place) + `adi_daw/tests/test_ui_shell.cpp` (`browserRoster`): kept `std::optional<std::string> infoText{};` followed by `std::vector<RackChain> chains;` **without** an initialiser (for Clang with incomplete `RackChain`), and named every field in both brace-built `Preset` literals in `browserRoster` (`std::nullopt, std::nullopt, {}`) for `-Wmissing-field-initializers -Werror`.
+  7. `adi_daw/src/adi/ops_catalog.cpp` (3 places):
+     - `kFChainCreate`: kept `_note` and `_noteId` alongside `color`, `muted`, `soloed`, `keyZone`, `velZone`, `chainZone`, `drum`, `mix`, `contents`, plus the drum/chain-mix field lists.
+     - `chainCreateApply`: kept `drum`, `color`, `mix`, and `_note` (ensuring `mix` does not return early before `_note` is applied).
+     - `chainDeleteInverse`: kept `detail::captureChain(c.db, id, detail::kRackUndoLimitBytes)` (`Image::collect("device_chains", root)` in `track_image.cpp` follows SQLite foreign keys and captures/restores `object_info` rows on chains and nested devices; verified live by `adi_remarks_tests`).
+  8. `adi_daw/src/adi/store.cpp` (1 place) + `adi_daw/src/adi/store.hpp`: placed `kInfoTextSchemaUserVersion = 1041` and its `migrationSteps()` entry (`object_info`) in exact minor order between `1037` and `1042`, followed by `1042`, `1043`, `1044`.
+  9. `adi_daw/src/adi/ui/project_document.cpp` (1 place): moved `if (presetValue.infoText && store_->db().tableExists("object_info")) add("info.setText", ...);` into `appendDevicePreset(...)` (covering single-device and nested chain/rack presets while guarding plain 1.24 projects) and removed the superseded pre-refactor block in `finishDevicePreset(...)`.
+- **Build & tests on `0b7004dc5` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit GCC `-Wshadow -Werror` clean (`0` warnings) on all `9/9` joined/touched source files (`store.cpp`, `ops_catalog.cpp`, `device_copy.cpp`, `device_presets.cpp`, `clip_edit_ops.cpp`, `clip_image.cpp`, `clip_commands.cpp`, `project_document.cpp`, `test_remarks.cpp`).
+  - `8/8` full Linux `ctest` suites PASS under Xvfb:
+    - `adi_remarks_tests` (`1.76 s`)
+    - `adi_device_presets_tests` (`0.41 s`)
+    - `adi_edit_plan_tests` (`12.32 s`)
+    - `adi_material_commands_tests` (`9.45 s`)
+    - `adi_clip_edit_tests` (`11.63 s`)
+    - `adi_audio_recording_tests` (`1.93 s`, PR #960 intact)
+    - `adi_ui_document_tests` (`106.58 s`)
+    - `adi_ui_shell_tests` (`205.58 s`)
+- **For win:** `codex-work/info-text` at `0b7004dc5` is cleanly joined with `origin/land/drum-kit-20-December-2026` (`439f98132`) and pushed fast-forward (`ad897ce68..0b7004dc5`). Clashes resolved: (1) `RESERVATIONS.md` (`1.41..1.44` in minor order, final next-minor row `1.47`); (2) `clip_commands.cpp` (`preparePaste` keeps landing line's general absent-child-table guard first, leaving non-empty grooves/modulation to `cloneForPaste`); (3) `clip_edit_ops.cpp` (`clipTables` keeps all tables from both sides); (4) `clip_image.cpp` (2 places: `children` size `20` keeping both sides, combined absent-table skip check); (5) `device_copy.cpp` (`detail::captureDeviceForCopy` plus `object_info` query); (6) `device_presets.hpp` (`infoText` kept, `Preset::chains` kept without initialiser, plus both `browserRoster` brace-built `Preset`s in `test_ui_shell.cpp` naming all fields); (7) `ops_catalog.cpp` (3 places: `kFChainCreate` keeps `_note`/`_noteId` + drum/mix fields, `chainCreateApply` handles `drum`/`color`/`mix` and `_note`, `chainDeleteInverse` keeps `detail::captureChain` which collects FK-linked `object_info`); (8) `store.cpp` + `store.hpp` (`1041` in minor order before `1042..1044`); (9) `project_document.cpp` (`infoText` + `tableExists("object_info")` guard moved into `appendDevicePreset`). Zero PR #960 silent reverts (`25` info-text files only); `6/6` validators, `9/9` `-Wshadow -Werror`, and `8/8` suites PASS.
+
+---
+
 ## 2026-12-20 — Second look: `codex-work/info-text` (`ad897ce68`; fix `d565b444f`, SC-367, staged 1.41)
 
 - **Verdict:** **LAND** (both Round 1 high findings closed; **needs join with `origin/land/drum-kit-20-December-2026` beyond "keep both sides"** — details below).
