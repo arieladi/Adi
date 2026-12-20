@@ -6684,7 +6684,17 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-295: send A starts off and the return below the chains feeds the rack");
     if (!send() || !output()) return;
     send()->setValue(-9., juce::sendNotificationSync);
+    std::fprintf(stderr, "PROBE send value %.17g enabled %d\n", send()->getValue(), send()->isEnabled() ? 1 : 0);
     refresh();
+    {
+        SQLite::Statement rowsNow(db, "SELECT id,chain_id,ifnull(return_chain_id,-1),ifnull(return_track_id,-1),gain_db FROM rack_chain_sends");
+        while (rowsNow.executeStep())
+            std::fprintf(stderr, "PROBE send row %lld %lld %lld %lld %.17g\n",
+                         static_cast<long long>(rowsNow.getColumn(0).getInt64()), static_cast<long long>(rowsNow.getColumn(1).getInt64()),
+                         static_cast<long long>(rowsNow.getColumn(2).getInt64()), static_cast<long long>(rowsNow.getColumn(3).getInt64()),
+                         rowsNow.getColumn(4).getDouble());
+        std::fprintf(stderr, "PROBE error [%s]\n", root.error().c_str());
+    }
     check(db.execAndGet("SELECT count(*) FROM rack_chain_sends WHERE chain_id=72 AND return_chain_id=75 "
                         "AND gain_db=-9").getInt()==1, "SC-295: set the kick send to the Room return");
     for (int i = 0; i < output()->getNumItems(); ++i)
