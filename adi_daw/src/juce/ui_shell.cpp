@@ -2697,7 +2697,8 @@ void AdiRootComponent::hover(juce::Component *c, juce::Point<int> position) {
         if (!strip) strip = c->findParentComponentOfClass<MixerStrip>();
         if (strip) mixerTitle = strip->infoTitleAt(c, strip->getLocalPoint(c, position));
     }
-    engine::Snapshot::InfoOwner owner;
+    // The kind is a literal. Even an empty owning string can allocate a Debug iterator proxy.
+    std::pair<std::string_view, std::int64_t> owner{};
     if (c && hasObjectInfo()) {
         auto *panel = dynamic_cast<DevicePanelView *>(c);
         if (!panel) panel = c->findParentComponentOfClass<DevicePanelView>();
@@ -2717,11 +2718,12 @@ void AdiRootComponent::hover(juce::Component *c, juce::Point<int> position) {
             }
         }
     }
-    if (target == hovered_ && mixerTitle == mixerInfoTitle_ && owner == hoveredOwner_ &&
-        infoGeneration_ == committedGeneration())
+    if (target == hovered_ && mixerTitle == mixerInfoTitle_ && owner.first == hoveredOwner_.first &&
+        owner.second == hoveredOwner_.second && (!owner.second || infoGeneration_ == committedGeneration()))
         return;
     infoGeneration_ = committedGeneration();
-    hoveredOwner_ = std::move(owner);
+    hoveredOwner_.first.assign(owner.first);
+    hoveredOwner_.second = owner.second;
     mixerInfoTitle_ = mixerTitle;
     hovered_ = target;
     refreshMixerStatus();
