@@ -48,7 +48,7 @@ bool catalogueContracts() {
 
     // Even a persistent cache hit would try to open the configured helper.
     // A known identity or path must answer from the populated catalogue.
-    if (!fs::remove(config.executable)) return false;
+    if (!adi::test::removeFinishedFile(config.executable)) return false;
     instance = make(request, error);
     if (!instance || !instance->loaded()) return false;
     instance.reset();
@@ -93,7 +93,7 @@ bool persistentCatalogueContracts() {
     if(!vstModule || !clapModule)return false;
     const auto vstPacket=adi::scan::encodeMetadata("vst3",vstPath,vstModule->plugins,error);
     const auto clapPacket=adi::scan::encodeMetadata("clap",clapCanonical,clapModule->plugins,error);
-    if(!vstPacket || !clapPacket || !fs::remove(config.executable))return false;
+    if(!vstPacket || !clapPacket || !adi::test::removeFinishedFile(config.executable))return false;
     const auto description=vstTypes.getTypes().getReference(0);
     adi::rows::PluginRef vstRef;vstRef.format="vst3";vstRef.uid=adi::device::identityOf(description).uid;
     vstRef.pathHint=description.fileOrIdentifier.toStdString();
