@@ -1567,3 +1567,5 @@ CLAIMED DF-W51, windows, 2026-12-20
 DF-E84 and DF-W51 · Audio Settings. Check the Audio page and search for Loopback, retaining the registry and catalogue. Reproduce a combined device with active inputs but no separate input name. Planned 4 product and 14 test lines for DF-E84, 20 product and 55 test lines for DF-W51.
 
 For win: codex/window-guards at db3772d59 is ready. DF-W53 and DF-W54. Main through #968. Warnings as errors, 27 GUI, 4 export and 11 related suites passed, plus 112 focused checks. Simulated editor callbacks and prompt lifetimes on an isolated desktop. No physical two-monitor walk. The focused debug runs still report the same two 32-byte allocations at exit as before the change.
+
+DF-E84 · `settingsAvailabilityAndTestTone` · planned 4 product and 14 test lines, final +3 product and +16/−3 tests (e9e899e74). The inactive input appeared on Audio and in Find. Both checks failed first and then all 40 passed. The registry key and catalogue line stay intact. Loopback wiring remains with the engine.
