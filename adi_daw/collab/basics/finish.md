@@ -1631,6 +1631,8 @@ SC-592 · `controlBarAdjustments` · planned 35 source and 30 test lines, final 
 
 For win: codex/live-navigation at 2e7c8bcf5 is ready. SC-369 reading 20a, merged through #970. Windows Debug with warnings as errors, 47 focused checks, three matching PC keymaps, 26/27 GUI, 4/4 export and 5/5 related suites passed. One check in `commitKeepsClipSounding` failed twice on this head with a silent block after a commit under a held fader. Another seat is tracing DF-E134 on main. Verified announcement text without a physical screen reader. Commands 29106–29108. SC-59 on codex/midi-browser also uses 29106. Renumber whichever lands second.
 
+SC-287 · `browserDevices` · planned 45 source and 55 test lines for reading 7. Double-click a known instrument with the first audio track selected. Check the new last MIDI track, numbered name, exclusive arming, Device View, selection and single Undo. Keep explicit drops and unknown plug-in routing separate.
+
 ## Live readings for MIDI editing, tuning and tools · Codex Pro inspector · 20 December 2026
 
 CLAIMED SC-235, inspector, 2026-12-20 (item 1, Note Editor keys)
