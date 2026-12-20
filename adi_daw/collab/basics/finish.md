@@ -1441,6 +1441,8 @@ SC-277 · `midiTrackDestinations`, `liveMidiTrackDestinations`, `midiOutputFollo
 
 SC-406 · `pluginMpeZone`, `testConfiguredZonesAndMidiWire`, `testChangingAnActiveZoneReleasesBeforeConfiguration`, `testConfiguredClapMpeZone`, `mpeOutputZoneMenu` in the shell · planned 600 source and 270 test lines, final +397/−101 source, +348/−1 tests, +17 format (a3bc98220). Staged 1.48. The first device copy failed alone (1/86). Adapted the host and wire work of 8f14f5756 to current CLAP and VST3, keeping program changes, channel pressure and the independent hardware output. Both zones and all member counts, a change during a held note, Undo, reopen, presets, local device copy and cross-project library transfers checked. The full shell passed. Merged #968 for the combined branch run.
 
+For win: codex/midi-destinations at 8999826d5 is ready. SC-277 and SC-406, staged at 1.47 and 1.48. Merged main through #968. Warnings-as-errors build and all 69 suites passed on this head (27 GUI, 4 export and 38 related), plus 476 routing chooser checks. The focused run still reports two 32-byte allocations at exit, also seen before this branch. No physical MIDI hardware was used.
+
 ## Pad layering with different chain settings · Codex Pro DAW builder · 19 December 2026
 
 NEEDS A LIVE READING: SC-309: Alt-drag a drum pad onto another when their Play notes, choke groups and sends differ. Record the new outer Receive, Play, choke and send levels, where the two chains and their mixer settings land inside the Instrument Rack, and which pitches reach their instruments. Repeat with a Multi pad and with the drag reversed.
