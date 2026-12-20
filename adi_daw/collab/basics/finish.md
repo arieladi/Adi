@@ -1395,6 +1395,8 @@ NEEDS A LIVE READING: SC-176 and SC-185: DF-E38(b) remains open for Arrangement 
 
 SC-592 · `controlBarAdjustments` · final +27/−4 source and +34 tests (181a09a1b). One failure before the change, then 878/878 checks passed. The Sample Rate field shows the device’s granted rate between MIDI Map and CPU Meter. Checked 44.1 and 48 kHz, hover text, resizing from 520 to 1680 pixels and hiding a stale rate when audio is off. Used kHz and no inactive readout pending the exact Live reading. No click action assumed.
 
+For win: codex/midi-browser at 181a09a1b is ready. SC-241, SC-59 and SC-592. Merged through #967. Windows Debug with warnings as errors, application and all 53 suites passed (27 GUI, 4 export, 22 related). Focused checks passed for Browser tunings (24), MIDI Map (40) and audio export (202). All three PC keymaps match, including command 29106. MIDI Map used synthetic input. The Sample Rate text awaits item 17 of the Live readings.
+
 ## MIDI destinations and plug-in zones · Codex Pro windows · 20 December 2026
 
 CLAIMED SC-277, windows, 2026-12-20
