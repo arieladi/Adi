@@ -171,6 +171,10 @@ StripNode::Gains StripNode::desired(const StripLanes* lanes, std::int32_t frame)
         if (lanes->panLeft != nullptr) left = valueAt(*lanes->panLeft, at);
         if (lanes->panRight != nullptr) right = valueAt(*lanes->panRight, at);
         if (lanes->mute != nullptr) unmuted = heldValueAt(*lanes->mute, at, unmuted ? 0.0 : 1.0) < 0.5;
+        for (const auto& group : lanes->groupMutes) {
+            if (!unmuted) break;
+            unmuted = heldValueAt(*group.lane, at, group.muted ? 1.0 : 0.0) < 0.5;
+        }
     }
     const bool heard = (gates & kAudible) != 0 && unmuted;
     activatorOff_ = (gates & kAudible) != 0 && !unmuted;
@@ -393,7 +397,7 @@ void StripNode::processGains(const NodeIo& io, const T* const* in, T* const* out
     const StripLanes* lanes = lanesFor(io);
     const bool moving = lanes != nullptr && transport_.load(std::memory_order_acquire) != nullptr &&
                         (lanes->volume != nullptr || lanes->pan != nullptr || lanes->mute != nullptr ||
-                         lanes->panLeft != nullptr || lanes->panRight != nullptr);
+                         lanes->panLeft != nullptr || lanes->panRight != nullptr || !lanes->groupMutes.empty());
     const std::int32_t off = io.blockOffset;
     // SC-622: a group its activator alone silences meters, on this same sweep
     // of the control grid, its input at the gains it would have on.
@@ -1027,14 +1031,24 @@ void MixerStrips::sync(const rows::Model& model, const Transport* transport,
     if (model.drumRackStorage && !model.deviceChains.empty()) {
         std::map<std::int64_t, const rows::Track*> trackById;
         for (const rows::Track& t : model.tracks) trackById[t.id] = &t;
-        auto ancestorsUnmuted = [&](std::int64_t trackId) {
+        const auto muteLane = [&](std::int64_t id) -> const AutomationLaneProgram* {
+            if (!automation || !transport) return nullptr;
+            const auto it = automation->byTrack.find(id);
+            return it == automation->byTrack.end() ? nullptr : it->second.mute;
+        };
+        // Only static mutes can close the gate for the whole graph. Evaluate
+        // automated Groups at the same transport position as the host strip.
+        auto bindGroupMutes = [&](std::int64_t trackId, StripLanes& lanes) {
             std::set<std::int64_t> seen{trackId};
             const auto selfTrack = trackById.find(trackId);
             if (selfTrack == trackById.end()) return true;
             for (std::optional<std::int64_t> cur = selfTrack->second->parentId; cur && seen.insert(*cur).second;) {
                 const auto it = trackById.find(*cur);
                 if (it == trackById.end()) break;
-                if (it->second->muted) return false;
+                if (const auto* lane = muteLane(*cur))
+                    lanes.groupMutes.push_back({lane, it->second->muted});
+                else if (it->second->muted)
+                    return false;
                 cur = it->second->parentId;
             }
             return true;
@@ -1057,23 +1071,21 @@ void MixerStrips::sync(const rows::Model& model, const Transport* transport,
                         else if (!liveDrumSends_.count(ds.id)) drumSend->restart();
                         StripConfig pre;
                         pre.unmuted = unmuted[trackId];
-                        const AutomationLaneProgram* lane = nullptr;
-                        if (automation) {
-                            const auto it = automation->byTrack.find(trackId);
-                            if (it != automation->byTrack.end()) lane = it->second.mute;
-                        }
-                        if (lane != nullptr) {
+                        StripLanes lanes;
+                        lanes.mute = muteLane(trackId);
+                        const bool groupsOpen = bindGroupMutes(trackId, lanes);
+                        if (lanes.mute || !lanes.groupMutes.empty()) {
                             struct Held {
                                 StripLanes lanes;
                                 std::shared_ptr<void> program;
                             };
                             auto held = std::make_shared<Held>();
-                            held->lanes.mute = lane;
+                            held->lanes = std::move(lanes);
                             held->program = automation;
                             pre.lanes = &held->lanes;
                             pre.keepAlive = std::move(held);
                         }
-                        drumSend->setSource(pre, transport, ancestorsUnmuted(trackId) && trackId != flags.referenceTrack);
+                        drumSend->setSource(pre, transport, groupsOpen && trackId != flags.referenceTrack);
                         const auto gate = hears.drumSend.find(ds.id);
                         drumSend->set(ds.gainDb, 0.0, PanLaw::Live, gate != hears.drumSend.end() && gate->second);
                         drumSend->setAutomation(nullptr, {});
