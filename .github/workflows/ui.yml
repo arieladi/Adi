@@ -108,23 +108,24 @@ jobs:
           fi
           # An unset DISPLAY deliberately proves the Linux offscreen path.
           env -u DISPLAY ctest --test-dir "$ADI_UI_BUILD" -C Debug -R "$re" --no-tests=error --output-on-failure
-      # The four Export checks start the real program with a probe argument
+      # The five Export checks start the real program with a probe argument
       # (tests/run_quit_export_probe.cmake): Export while quitting, a dropped
-      # audio block, the doors that exclude one another, and a batch with MIDI.
+      # audio block, the doors that exclude one another, a batch with MIDI, and
+      # the native Save dialog on a private Windows desktop.
       # No standing check ran them before 30 November. They need adi_app and
       # adi_ui_document_tests, which the build step above already builds.
       # Windows first, where the build PC proved them; macOS and Linux are owed.
       # They run although a window test above failed: a red test step must not
       # hide these. They do not run when the build failed or the run was
       # cancelled.
-      - name: The four Export checks, in the real program
+      - name: The five Export checks, in the real program
         if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Windows' }}
         run: |
           set -euo pipefail
-          re='^adi_ui_(quit_export|export_drop|export_doors|export_batch_midi)_tests$'
+          re='^adi_ui_(quit_export|export_drop|export_doors|export_batch_midi|native_export)_tests$'
           n=$(ctest --test-dir "$ADI_UI_BUILD" -C Debug -N -R "$re" | grep -c 'Test *#' || true)
-          if [ "$n" -ne 4 ]; then
-            echo "::error::expected 4 Export checks to match, found $n"
+          if [ "$n" -ne 5 ]; then
+            echo "::error::expected 5 Export checks to match, found $n"
             exit 1
           fi
           ctest --test-dir "$ADI_UI_BUILD" -C Debug -R "$re" --no-tests=error --output-on-failure

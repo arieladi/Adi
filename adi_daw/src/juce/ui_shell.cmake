@@ -268,6 +268,12 @@ if(ADI_WITH_JUCE)
     target_link_libraries(adi_app PRIVATE adi_app_resources adi_ui_shell adi_mix_pipeline_host juce::juce_audio_processors juce::juce_audio_utils juce::juce_audio_devices)
     if(WIN32)
         target_link_libraries(adi_app PRIVATE ole32 shell32)
+        add_executable(adi_native_export_driver tests/native_export_dialog.cpp)
+        target_link_libraries(adi_native_export_driver PRIVATE adi_warnings user32)
+        add_dependencies(adi_ui_document_tests adi_native_export_driver)
+        add_test(NAME adi_ui_native_export_tests
+            COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
+                    "-DPROBE_EXPORT_NATIVE=$<TARGET_FILE:adi_native_export_driver>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
     endif()
     add_test(NAME adi_ui_quit_export_tests
         COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
