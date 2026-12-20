@@ -4,6 +4,141 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-20 19:21 UTC · Review: `codex/scope-sweep-check` at `d5bd374ad` (SC-464)
+
+**Verdict: LAND.** No finding. The branch changes tests only.
+
+- **What was run:**
+  - Built at `d5bd374ad` (base main `0f534e472`) on Linux: GCC, Debug, warnings as errors. These pass: adi_ui_shared_spectrum_tests (643 checks), adi_ui_shared_analysis_tests and adi_ui_triggered_scope_tests. The six validators are clean. It merges into main with no conflict.
+  - Steadiness: 20 runs with six busy loops on four cores, 20 of 20 pass. The test uses no wall clock: the broker is pumped by hand and the renderer is software.
+  - **Not run:** Windows and macOS. The changed lines were read for the known portability faults, and none was found.
+- **Does the test catch faults?** Three product faults were put in one at a time, then removed:
+  - a sweep that depends on callback size gives 3 failures, all in the new test, and no older check catches it;
+  - trace columns drawn at twice their x gives 10 failures;
+  - a changed Time slope with the same factory point gives 1 failure, in the new test only.
+- **For your judgement, not a finding:** the test records the factory sweep: about 2.3 s per full sweep, 5.4 columns per cycle of a 50 Hz tone. It does not change that speed. Whether this answers the row's "readable speed" complaint is still yours or the director's to judge. The test drives the scope panel at its native size. It does not go through the Analysers page view and its scaling.
+
+For win: review of codex/scope-sweep-check at d5bd374ad: LAND
+
+## 2026-12-20 19:21 UTC · Review: `codex/native-export-check` at `dc8332f98` (SC-506)
+
+**Verdict: LAND.** No finding that holds up. One optional hardening is noted below.
+
+- **What was run:**
+  - Built adi_app and adi_ui_document_tests at `dc8332f98` (base main `0f534e472`) on Linux: GCC, Debug, warnings as errors. Both pass, and so do the four existing Export probes, whose cmake runner this branch changes (20 of 20 each under full load). The six validators are clean. It merges into main with no conflict, and the merged ui.yml still requires exactly five Export tests.
+  - **Not run: the new test itself.** It is Windows only, and this host has no Windows. No CI run exists for `dc8332f98`. To check the rest, I made temporary changes: the probe code compiled on Linux, and the native dialog was replaced by setting the destination directly. That walk passes 20 of 20 under load and writes a two-second stereo 24-bit WAV with sound in it. It fails, as it should, when the render is allowed to start before Stop ("Export did not queue Stop before rendering").
+  - Nothing a user meets changes. The probe flag is parsed only on Windows. It also needs the headless-probe switches and a fixture project in an export-probe folder next to `ADI_HOME`.
+- **Hardening, refuted as a fault:** the driver presses Save once, with a posted BM_CLICK, and never presses again (`tests/native_export_dialog.cpp:28-29, 59-60`). The check that tried to refute this showed the dialog runs modally on the chooser's own thread, so the press is not lost for lack of activation. No failure of the current driver is on record; the stall in the builder's log came before the driver was given its process and desktop filter. If the test ever stalls at "native Save is still open", the fix is about 3 lines: send `WM_COMMAND` for IDOK to the dialog, or keep pressing until the dialog is gone.
+- **Information:** the row asked for the real-window script to drive the dialog. This branch uses its own small C++ driver instead, and it clicks only the Save dialog for real. The page's Choose and Export buttons are pressed in code, and there is no audio device.
+
+For win: review of codex/native-export-check at dc8332f98: LAND
+
+## 2026-12-20 19:21 UTC · Review: `codex/window-test-assertions` at `49589ef23`
+
+**Verdict: LAND.** No finding. The branch changes tests only: `tests/test_ui_shell.cpp` and `tests/ui_test_hygiene.hpp`.
+
+- **What was run:**
+  - Built adi_ui_shell_tests at `49589ef23` (base main `0f534e472`) on Linux: GCC, Debug, warnings as errors. It passes, and the six validators are clean. It merges into main with no conflict.
+  - Steadiness: 20 runs, two at a time with their own `ADI_HOME`, with four busy loops on four cores. 20 of 20 pass, with 10,880 checks and 0 failures each.
+  - **Not run:** Windows. Every new check is Windows only. I read those checks against the vendored framework source:
+    - The ignored assertion is matched exactly, at line 482 of the Direct2D window file (the `swap.resize` check in `setSize`). It is ignored only when running as a service.
+    - Any other line, or an interactive session, still fails the run. If the framework moves that line, the run fails loudly; the check cannot pass with nothing tested.
+  - The new `<windows.h>` include in the hygiene header exposes no fixture header to a clashing Windows macro.
+- **Does the new peer check catch the fault?** Yes. I turned the shutdown block on for Linux for a moment and ran it under a virtual display. Before the release, three windows were still open (two dismissed callouts and one menu); after it, none. So without the release, the new "no windows left" check would fail.
+
+For win: review of codex/window-test-assertions at 49589ef23: LAND
+
+## 2026-12-20 19:21 UTC · Review: `codex/rack-chain-info` at `10c03e113` (SC-308, staged 1.41)
+
+**Verdict: LAND AFTER FIXES.** One Medium finding.
+
+- **What was run:**
+  - Built at `10c03e113` (base main `0f534e472`) on Linux: GCC, Debug, warnings as errors. These pass: adi_ui_shell_tests (twice), adi_remarks_tests, adi_device_copy_tests, adi_device_presets_tests, adi_snapshot_remarks_tests and adi_ui_document_tests. The six validators are clean. It merges into main with no conflict.
+  - **Not run:** Windows and macOS. The changed lines were read for the known portability faults, and none was found.
+- **Regression check:** with only the product change reverted (`ui_devices.cpp`), adi_ui_shell_tests fails for the row's reason: "SC-308: a rack chain offers Edit Info Text".
+- **Covered and correct:** a plain song offers no Edit Info Text. In a staged song the chain's text commits, reopens and cancels with Escape, and one Undo removes only the note. A track duplicate and a chain delete with Undo keep the note. A plain-origin preset recalled into a staged song invents no note.
+- **Finding 1, Medium: a chain saved as a preset loses its Info Text.**
+  - Steps, staged 1.41 song:
+    1. Make an Audio Effect Rack with a chain called "Bright".
+    2. Chain menu > Edit Info Text, type "Keep me", commit. `object_info` now holds the row.
+    3. Chain menu > Save Preset….
+       - Expected: the 475-byte file holds the text.
+       - Seen: the file does not contain "Keep me".
+    4. Recall the preset from the Browser into the same song.
+       - Expected: both chains carry the note.
+       - Seen: only the source chain has it.
+  - A second probe on a rack preset showed the same loss: a nested child device's note was lost as well.
+  - Why a user meets it now: the chain preset is the only way to take a chain into another song. The device clipboard refuses racks that have chains, and it refuses pastes between projects. ADR-0228 d1 keeps Info Text in presets. SC-308 covers both the chain's Info Text and the chain saved as a preset. Main has the same gap, but there a chain note could be set only by an op. This branch adds the first way to type one, so the user now types a note and loses it silently.
+  - Cause:
+    - `src/adi/device_presets.cpp:384-391`: `captureChain` never reads `object_info`, for the chain or for its child devices.
+    - `device_presets.hpp:42-48`: `preset::RackChain` has no Info Text field.
+    - `device_presets.cpp:171-186` and `:268-292`: the chain row is encoded and decoded without one.
+    - `src/adi/builtin_insert.cpp:470-484`: `prepareChain` sends no `info.setText` after `chain.create`.
+  - Fix, about 30-50 lines plus a test:
+    - Add an optional Info Text to the saved chain.
+    - Read it, and each child device's, when `object_info` exists.
+    - Encode and decode it.
+    - Send an `info.setText` (kind chain) only when the destination has `object_info`, so a plain song drops it without a word.
+    - Extend browserDevices to check the file and the recalled chain.
+
+For win: review of codex/rack-chain-info at 10c03e113: LAND AFTER FIXES (Finding 1, Medium: chain and rack presets drop chain and child Info Text)
+
+## 2026-12-20 19:21 UTC · Review: `codex/hosted-panel-xy` at `13e98f9e5` (SC-326, staged 1.46)
+
+**Verdict: LAND AFTER FIXES.** One Medium and one Low finding.
+
+- **What was run:**
+  - Built at `13e98f9e5` (base main `0f534e472`) on Linux: GCC, Debug, Pd on, warnings as errors.
+    - These pass: adi_clap_tests, adi_device_copy_tests, adi_device_presets_tests, adi_track_delete_tests, adi_vst3_key_tests and adi_ui_shell_tests (`--hosted-xy-only`: 52 checks, 0 failures).
+    - The neighbouring suites also pass: ui_document, store, ops, ops_schema, device_ops, param_ops, ui_param_capture, mix_parameter_feed, mix_eq_pipeline, ui_eq_pages, library, clap_block_wire, param_automation and history_stored.
+  - The six validators are clean. clang 18 with `-Wextra` raises no missing-field-initializer warning on the brace-built `PendingParam`. It merges into main with no conflict.
+  - **Not run:** Windows and macOS.
+  - The minor 1.46 was reserved by the lead, and your news names it for this row. Note: `codex/midi-destinations` edits the same "1.47 next minor" line in RESERVATIONS.md, so whichever lands second needs a one-line text fix there.
+- **Regression checks:** with only `src` reverted, all six suites fail for the row's reason. Examples: CLAP "both plain values arrive in one block", device copy "Undo and Redo restore the previous chooser values", presets "duplicate X-Y axes are refused", VST3 "X-Y moves both controller parameters" (realtime and offline), and the shell's "both choosers assign a default panel…".
+- **The required staged/plain transfers, all probed:**
+  - Clip copy:
+    - staged to plain: the plain song gets no new table;
+    - plain to staged: no axes are invented;
+    - staged to staged: the axes row is copied.
+    - In each case Undo restores the song exactly and Redo works.
+  - Track import works both ways, with Undo.
+  - Presets:
+    - a staged preset loads into a plain song with its two controls and no table;
+    - a plain preset loads into a staged song without axes;
+    - a rack preset keeps the child's axes.
+  - Other paths:
+    - replacing the plug-in gives the new device no axes, and Undo brings the old ones back;
+    - an updated plug-in that lost an axis's parameter keeps the choice until the missing control is removed, and then only that axis is cleared;
+    - a plain 1.24 song shows no X-Y field.
+- **Finding 1, Medium: moving the X-Y field while recording with automation armed records no automation.**
+  - Steps (probe, reverted):
+    1. Staged song, a CLAP plug-in on a track, axes set to two of its parameters.
+    2. Arm automation and start Arrangement Record.
+    3. Drag the X-Y point through eight steps, then release.
+    4. Stop.
+  - Expected: Live 12 writes envelopes for both the X and Y parameters, as one recorded edit.
+  - Seen:
+    - No automation lane is created. The two parameters are left at their last values as a static edit, and the Undo step is "X-Y".
+    - A single knob dragged the same way records a lane, with Undo "Record Automation".
+  - Cause:
+    - `ProjectDocument::parameterPairGestureExpected` (`src/adi/ui/project_document.cpp:4781-4835`) only sends the pair through `uiParameterPairEvent` and `commitPending`. It lacks the recording path that `parameterGesture` has (`:4712-4725`: prepare, write, then suspend or commit the automation pass).
+    - VST3 `setParameterPair` runs inside `HostMutationScope`, so the native observer does not catch the change either.
+    - Main has the same gap for EQ Eight's band dot. This branch puts the pair path on every hosted plug-in.
+  - Fix, about 60-120 lines plus a test: when recording and armed, open one automation pass per axis at Begin, feed both on each Value, and commit both at End as one "Record Automation" step.
+- **Finding 2, Low: a preset Hot-Swap in a staged song changes the panel or the X-Y choices, depending on whether the preset carries axes.**
+  - Steps (probe, reverted):
+    - (a) Set the device's panel to one control. Hot-Swap a preset with no panel and with axes. The user's panel is reset to the default. The same preset without axes leaves the panel alone.
+    - (b) Choose axes on a device. Hot-Swap a preset saved in a plain song, whose panel holds both parameters. The X-Y choices are wiped, although both parameters are still on the panel.
+    - Undo restores both cases.
+  - Expected: as on main, a field the preset lacks leaves the device's setting alone.
+  - Cause: `ProjectDocument::appendDevicePreset` (`project_document.cpp:3435-3441`).
+    - Axes in the preset always send `params:null`, which means "reset to default".
+    - A panel in the preset always sends empty axes, which means "clear both". An empty list cannot tell "none chosen" from "a preset from a plain song".
+  - Fix, about 10-20 lines: leave the panel alone when the preset has none. Send axes only when the preset carries a choice, otherwise prune the existing choices against the new panel with the existing prune path.
+- **Refuted:** a suspicion that the X-Y field shows for network-hosted plug-ins, where a drag cannot work. The app never creates such a device, because no authorised connection is ever passed (`ui_main.cpp:1485, 2234, 2654`).
+
+For win: review of codex/hosted-panel-xy at 13e98f9e5: LAND AFTER FIXES (Finding 1, Medium: X-Y drag records no automation; Finding 2, Low: preset Hot-Swap changes panel or axes)
+
 ## 2026-12-20 14:22 UTC · Review: `codex/record-through-gaps` at `876a870f5` (SC-503, under win's ruling)
 
 **Verdict: LAND.** No finding.
