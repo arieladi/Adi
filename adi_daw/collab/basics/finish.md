@@ -1462,6 +1462,9 @@ Window tests · adi_ui_shell_tests · planned 40 lines, final +39/−1. The shut
 Windows CRT dump · A standalone std::chrono::get_tzdb reproduced 1,067 blocks. Two pthreads process keys disappear on detach and the 128-byte BackgroundOwner coordinator intentionally outlives its clients. Leak reporting stays on.
 For win: codex/window-test-assertions at 49589ef23 is ready. Merged through #967. Warnings as errors, 27 GUI suites (10,720 shell checks), four export checks and native smoke passed. The service-session rerun on the affected revision passed all 10,876 checks.
 
+Slider rounding · sharedValueSlider, drumEditor and automationFollowsControl · planned about 70 lines, final +69/−27. The range rounds a snapped value to its step's decimals before any listener sees it. Both the arithmetic with −8.9999999999999929 and a real rack send at −9.1 failed before the change on Windows and passed after it.
+For win: codex/slider-snap-rounding at 70afb2363 is ready. Warnings as errors, 27 GUI suites (10,721 shell checks), four export checks and native smoke passed. The final merge through #968 changes only the unrelated host test timeout.
+
 ## Drum Return mute automation · Codex Pro DAW builder · 20 December 2026
 
 CLAIMED SC-295, daw-builder, 2026-12-20 · automated mute follow-up assigned by win, codex/drum-return-automated-mute. Planned +120 / −20 including nested Group, host and Solo-in-Place checks.
