@@ -14,6 +14,7 @@
 
 #include "adi/blob.hpp"
 #include "adi/clip_commands.hpp"
+#include "adi/engine/clip_details.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
@@ -137,6 +138,24 @@ void testSongScale() {
               "SELECT count(*) FROM clip_properties WHERE clip_id=3 AND scale_id IS NOT NULL") == 0 &&
               countRows(store, "SELECT count(*) FROM extensions WHERE scope_kind='clip' AND scope_id=3") == 1,
           "SC-362: a new clip with Scale Mode off remembers the inactive choice");
+    const auto consolidateOff = [&](bool shared) {
+        const std::array<std::int64_t, 2> pair{3, 4};
+        const auto joined = clip_edit::prepareMidiConsolidation(store, {{1}, {0, 3 * 5765760}, {0, 5 * 5765760}},
+                                                                 pair, edit_plan::Options{48000, {}});
+        if (!joined.edit.ok || !clip_edit::commitPrepared(store, joined.edit).ok)
+            return false;
+        const auto details = engine::readClipDetails(store, joined.clip, false).clip;
+        const bool correct = details && !details->scale.local &&
+            (shared ? details->rememberedScale && details->rememberedScale->root == 3 &&
+                          details->rememberedScale->id == "dorian" : !details->rememberedScale);
+        return History(store).undo().ok && correct;
+    };
+    check(clip(4) && consolidateOff(true),
+          "SC-362 A: clips made with Scale off consolidate and remember the shared inactive scale");
+    check(run(journal, "clip.setScale", {{"id", 4}, {"remember", {{"root", 0}, {"scale", "major"},
+          {"mask", 2741}}}}, error) && consolidateOff(false),
+          "SC-362 A: different inactive choices consolidate without inventing a common memory");
+    check(History(store).undo().ok && History(store).undo().ok, "SC-362 A: restore the initial inactive clip");
     check(History(store).undo().ok && History(store).undo().ok && clip(4) && name(4) == "dorian",
           "SC-362: undoing the switch restores the active scale");
     f.store.reset();
