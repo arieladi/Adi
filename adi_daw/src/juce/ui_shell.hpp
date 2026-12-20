@@ -232,7 +232,10 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         TogglePerformanceImpact,
         FreezeTrack,
         BounceToNewTrack,
-        LastId = BounceToNewTrack
+        CompareSwitch,
+        CompareCopy,
+        TapTempo,
+        LastId = TapTempo
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -355,10 +358,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
             return file != nullptr ? *file : std::string{};
         }
         // After Save As, a copy held from the project names the new file, as the device copy does.
-        void rebase(const std::string &from, const std::string &to) {
-            if (auto *file = std::visit([](auto &copy) { return fileOf(copy); }, held); file != nullptr && *file == from)
-                *file = to;
-        }
+        void rebase(const std::string &from, const std::string &to, Store &saved);
     };
     ClipClipboard &clipClipboard() noexcept { return clipClipboard_; }
     // Only the most recent successful copy or cut can publish clipboard data.
@@ -474,6 +474,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     // Live's Device View Selector: the selected track's name, before the Mixer View Control. A click
     // shows or hides the Device View, as the corner button beside it does.
     juce::Rectangle<int> deviceSelector() const noexcept { return {getWidth() - 162, 8, 76, 22}; }
+    std::function<void(juce::PopupMenu)> onDeviceMenu;
     // A click on a selector or its corner button. In the docked Mix View it leads back to the
     // Arrangement with the view clicked shown (the director's Mac test of 4 December); in the
     // Arrangement it shows or hides that view, and Alt shows both.
@@ -654,7 +655,7 @@ class AdiRootComponent final : public juce::Component,
     bool canUndo(bool redo) const {
         if (recordingHoldsHistory())
             return false;
-        const bool held = editsHeld && editsHeld();
+        const bool held = clipView.hasToolPreview() || (editsHeld && editsHeld());
         return redo ? submitter_.canRedo() && !held
                     : submitter_.canUndo() || held || (pluginEditorStateHeld && pluginEditorStateHeld());
     }
@@ -769,6 +770,8 @@ class AdiRootComponent final : public juce::Component,
     std::function<void()> configureMidiRouting;
     std::function<std::vector<MidiPortListing>()> midiTrackOutputs;
     std::vector<MidiPortListing> midiInputPorts;
+    using InstrumentOutputs = std::vector<std::pair<rows::TrackAudioInput, std::string>>;
+    std::function<InstrumentOutputs(std::int64_t)> instrumentOutputs;
     std::function<bool(const rows::Model &, std::string &)> validateAudioRouting;
     std::function<std::span<const ExternalAudioInput>()> externalAudioInputs;
     std::shared_ptr<ExternalInputMeter> externalInputMeter;
@@ -1021,6 +1024,7 @@ class AdiRootComponent final : public juce::Component,
     // Several ops as one undo step (a batch lands whole or not at all); a refusal goes to the
     // Status Bar.
     bool submitEdits(std::vector<OpRequest> ops);
+    bool commitNoteDiff(notes::PreparedDiff);
     // An engine edit prepared against the store (`clip_edit::prepareSplit`, `prepareDeleteRange`;
     // N17, #393) committed as one batch, with at most one op of the window's on its end: one undo
     // step. The engine's refusal goes to the Status Bar.
@@ -1457,6 +1461,7 @@ class AdiRootComponent final : public juce::Component,
     bool drawBeforeLatch_ = false, trimBeforeDrawLatch_ = false;
     bool automationBeforeLatch_ = false;
     TapTempo tap_;
+    std::optional<int> tapKey_;
     std::uint16_t tapsToPlay_ = 0;
     std::optional<std::int64_t> tapPlayAtMs_;
     std::int64_t tapStep_ = 0; // the undo step the tap run made

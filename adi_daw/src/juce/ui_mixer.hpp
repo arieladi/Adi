@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include "adi/controller_layout.hpp"
 #include "adi/engine/curves.hpp"
 #include "adi/gesture_producers.hpp"
 #include "adi/ops.hpp"
@@ -124,7 +125,7 @@ class MixerStrip final : public juce::Component,
     juce::String statusTextFor(const juce::Component *) const;
     // Cue Volume on Main in both views. One transport op at release or when typed, outside undo.
     ValueSlider cueVolume;
-    enum class RoutingChooser { MidiFrom, MidiChannel, MidiTo, AudioTo, AudioChannel, MainOut, CueOut };
+    enum class RoutingChooser { MidiFrom, MidiChannel, MidiLayout, MidiTo, AudioTo, AudioChannel, MainOut, CueOut };
     std::function<void(RoutingChooser, juce::PopupMenu)> onRoutingMenu;
     // The Arrangement's compact Cue Out chooser shares the Mixer View's routing menu.
     juce::TextButton cueOut;
@@ -231,6 +232,7 @@ class MixerStrip final : public juce::Component,
     const char *audioInputLabel() const;
     bool audioInputIsResampling() const;
     juce::String audioInputSourceLabel() const;
+    juce::String inputTapLabel(const rows::TrackAudioInput&) const;
     std::optional<rows::TrackAudioInput> trackAudioInput() const;
     bool onAudioInputChannel(juce::Point<int>) const noexcept;
     void showAudioInputMenu(bool tapOnly);
@@ -307,6 +309,7 @@ class MixerStrip final : public juce::Component,
     std::vector<std::unique_ptr<juce::TextButton>> returnSwitches_;
     std::string kind_;
     bool midi_ = false, audio_ = true, inGroup_ = false;
+    std::optional<ControllerLayout> controllerLayout_;
     const void *devices_ = nullptr; // the device publication the strip last read
     int label_ = 0; // what the activator shows: a track's number, or -1 - a return's place
     int cueFirstChannel_ = 0;

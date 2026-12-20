@@ -2043,6 +2043,8 @@ bool ArrangementView::command(int id) {
         break;
     }
     case AppCommands::TripletGrid:
+        if (!geometry.tripletsAvailable())
+            return false;
         geometry.grid.triplet = !geometry.grid.triplet;
         break;
     case AppCommands::SnapToGrid:
@@ -2051,7 +2053,7 @@ bool ArrangementView::command(int id) {
     case AppCommands::FixedGrid:
         // Fixed keeps the spacing on screen when it is switched on, as Live's.
         if (!geometry.grid.fixed)
-            geometry.grid.fixedQuarters = geometry.plainGridQuarters();
+            geometry.grid.fixedQuarters = std::max(ArrangementGeometry::kFinestGrid, geometry.plainGridQuarters());
         geometry.grid.fixed = !geometry.grid.fixed;
         break;
     case AppCommands::AutoZoom:
@@ -4826,7 +4828,7 @@ void TimelineRuler::paint(juce::Graphics &g) {
     const auto &meters = view.reader().meters();
     const auto from = geo.tick(0.), to = geo.tick(static_cast<double>(getWidth()));
     // The spacing from the signature at the left edge: every beat, or every few beats, while they
-    // are 56 points apart; else every bar, every second, every fourth and so on.
+    // are 40 points apart; else every bar, every second, every fourth and so on.
     const auto &first = meterAt(from, meters);
     const double beatPx = 4. / std::max<double>(1, first.denominator) * geo.scale;
     constexpr auto labelSpacing = ArrangementGeometry::kRulerLabelSpacing;
@@ -6442,7 +6444,7 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
     g.fillRect(spacing);
     g.setColour(look::textOnBand);
     g.setFont(look::font(look::fontBody));
-    g.drawText(juce::String(gridLabel(geo.gridQuarters(), geo.grid.triplet)), spacing.reduced(2, 0),
+    g.drawText(juce::String(geo.gridReadout()), spacing.reduced(2, 0),
                juce::Justification::centredRight);
 }
 std::vector<ArrangementCanvas::LaneBody> ArrangementCanvas::laneBodies() const {

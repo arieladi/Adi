@@ -86,10 +86,12 @@ Refusal checkHead(const Store& store, const Changeset& cs, std::string& error) {
 // note edits write a stream, and one op can undo an earlier op's effect.
 void trackClipWrites(SQLite::Database& db) {
     db.exec("CREATE TEMP TABLE adi_agent_touched_clips(id INTEGER PRIMARY KEY)");
-    for (const std::string_view table : {"clips", "clip_properties", "clip_playback_details",
-                                         "clip_warp_fade_domains", "event_streams", "note_expression",
+    for (const std::string_view table : {"clips", "clip_properties", "clip_playback_details", "clip_ram",
+                                         "clip_warp_fade_domains", "clip_warp_settings", "event_streams", "note_expression",
                                          "audio_clips", "automation_lanes", "automation_data",
                                          "automation_segment_ranges"}) {
+        if (table == "clip_warp_settings" && !db.tableExists("clip_warp_settings")) continue;
+        if (table == "clip_ram" && !db.tableExists("clip_ram")) continue;
         const auto record = [table](std::string_view row) {
             const std::string column = std::string(row) + ".";
             std::string id = column + "clip_id";

@@ -17,7 +17,7 @@ panel::Declared declarationOf(const device::ParamDescriptor &descriptor, bool mo
 bool samePanel(const DevicePanelData &a, const DevicePanelData &b) {
     const auto card = [](const DevicePanelData &d) {
         // The instance stamp includes the preparation shape and token epoch.
-        return std::tie(d.id, d.track, d.chain, d.instance, d.available, d.latency,
+        return std::tie(d.id, d.track, d.chain, d.instance, d.bankB, d.available, d.latency,
                         d.name, d.enabled, d.activatorAvailable, d.playingEnabled,
                         d.instrument, d.plugin, d.uid, d.route, d.sidechainChannels,
                         d.processingIssue, d.loadIssue,
@@ -26,6 +26,11 @@ bool samePanel(const DevicePanelData &a, const DevicePanelData &b) {
                         d.resolved.configured, d.resolved.showsConfigureHint, d.resolved.modifiableCount);
     };
     return card(a) == card(b) &&
+           std::equal(a.rackChains.begin(), a.rackChains.end(), b.rackChains.begin(), b.rackChains.end(),
+                      [](const auto &x, const auto &y) {
+                          return x.id == y.id && x.name == y.name &&
+                                 std::equal(x.devices.begin(), x.devices.end(), y.devices.begin(), y.devices.end(), samePanel);
+                      }) &&
            std::equal(a.resolved.entries.begin(), a.resolved.entries.end(),
                       b.resolved.entries.begin(), b.resolved.entries.end(),
                       [](const panel::Entry &x, const panel::Entry &y) {
@@ -136,12 +141,19 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
         for (const auto &saved : model.pluginParams) saved_[{saved.deviceId, saved.paramId}] = saved.normalized;
         savedRevision_ = modelRevision;
     }
-    for (const auto &chain : model.deviceChains) {
-        if (!chain.trackId) continue;
+    const auto publishChain = [&](const auto &self, const rows::DeviceChain &chain, std::int64_t track,
+                                  ParameterPublication &destination) -> void {
         for (const auto &row : model.devices) {
             if (row.chainId != chain.id) continue;
             DevicePanelData data;
-            data.id = row.id; data.track = *chain.trackId; data.chain = chain.id;
+            data.id = row.id; data.track = track; data.chain = chain.id;
+            data.bankB = comparingB && comparingB(row.id);
+            if (row.isRack)
+                for (const auto &child : model.deviceChains)
+                    if (child.parentDeviceId == row.id) {
+                        auto &nested = data.rackChains.emplace_back(DevicePanelData::RackChain{child.id, child.name, {}});
+                        self(self, child, track, nested.devices);
+                    }
             data.name = row.name; data.enabled = row.enabled;
             if (row.pluginRefId)
                 for (const auto &ref : model.pluginRefs)
@@ -211,7 +223,7 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                 data.recentPluginTouches = identity.recentTouches;
             }
             // Mixer and selection identity stays available without touching parameters.
-            if (!demanded_.contains(row.id)) { next->push_back(std::move(data)); continue; }
+            if (!demanded_.contains(row.id)) { destination.push_back(std::move(data)); continue; }
             const auto readValues = [&](const device::ParamDescriptor &descriptor,
                                         const std::optional<std::string> &ref, panel::Record &record) {
                 record.missing = descriptor.missing || !data.available;
@@ -288,7 +300,7 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                 data.metadata = cache.metadata; data.cachedRecords = cache.records;
                 // EQ selects controls directly by band/section. Its unused aggregate
                 // Configure list must not create 730 entries or quadratic lookups.
-                next->push_back(std::move(data));
+                destination.push_back(std::move(data));
                 continue;
             }
             if (instance) {
@@ -367,7 +379,7 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                 }
             }
             if (builtin) {
-                next->push_back(std::move(data));
+                destination.push_back(std::move(data));
                 continue;
             }
             if (algorithmPanel) {
@@ -393,9 +405,11 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                 panel::Record record; record.id = record.name = id; record.missing = true;
                 data.records.push_back(std::move(record));
             }
-            next->push_back(std::move(data));
+            destination.push_back(std::move(data));
         }
-    }
+    };
+    for (const auto &chain : model.deviceChains)
+        if (chain.trackId) publishChain(publishChain, chain, *chain.trackId, *next);
     std::erase_if(identities_, [publication](const auto &item) { return item.second.seen != publication; });
     std::erase_if(native_, [this](const auto &item) { return !identities_.contains(item.first); });
     std::erase_if(tables_, [this](const auto &item) { return !identities_.contains(item.first); });

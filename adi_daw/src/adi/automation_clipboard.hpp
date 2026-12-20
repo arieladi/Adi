@@ -61,11 +61,14 @@ struct AutomationTransform {
     std::string_view label="Transform Automation",std::optional<Payload> selection={});
 
 // Independent material snapshot, including all global envelopes on the track.
+void captureClipTargets(Store&,Payload& image);
+bool remapClipTargets(Store&,Payload& image,Payload& envelopes,clip_edit::CopyIds&);
 Payload copyAutomationMaterial(Store&,const TimeMap&,std::int64_t track,
                                clip_edit::TimePoint begin,clip_edit::TimePoint end,double rate);
 // Replace the destination span, preserving its envelope outside both edges.
 // An empty clipboard clears the selected span.
 void placeAutomationMaterial(Store&,RowEdits&,clip_edit::CopyIds&,const TimeMap&,
                              std::int64_t track,clip_edit::TimePoint begin,clip_edit::TimePoint end,
-                             const Payload& clipboard,double rate,bool deleteRange=false);
+                             const Payload& clipboard,double rate,
+                             automation::ClipMove move=automation::ClipMove::None,bool deleteRange=false);
 }

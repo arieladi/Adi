@@ -12,6 +12,7 @@
 #include "adi/engine/curves.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/material_commands.hpp"
 #include "adi/note_stream_detail.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
@@ -690,6 +691,22 @@ PreparedEdit prepareSetSource(Store& store,std::int64_t clipId,std::int64_t medi
     } catch(const std::exception& exception){result.error=exception.what();}
     return result;
 }
+namespace {
+Payload tuningKey(Store&,std::int64_t);
+Payload clipTuning(Store& store,const Payload& image,const edit::TimeMap& time) {
+    const auto& properties=image.at("children").at("clip_properties");
+    if(image.at("row").at("kind")!="midi" || (!properties.empty() && !properties.front().at("scale_root").is_null()) ||
+       !tablePresent(store.db(),"key_map_tunings"))return nullptr;
+    SQLite::Statement query(store.db(),"SELECT t.tuning_id FROM key_map k LEFT JOIN key_map_tunings t ON t.key_map_id=k.id "
+                                       "WHERE k.pos_ticks<=? ORDER BY k.pos_ticks DESC LIMIT 1");
+    query.bind(1,originTicks(image.at("row"),time));
+    if(!query.executeStep() || query.getColumn(0).isNull())return nullptr;
+    auto key=tuningKey(store,query.getColumn(0).getInt64());
+    key["row"].erase("id");
+    for(auto& degree:key["degrees"])degree.erase("tuning_id");
+    return key;
+}
+}
 ClipCopy copyClip(Store& store,std::int64_t id,double referenceRate) {
     return copyClip(store,id,edit_plan::Options{referenceRate,{}});
 }
@@ -702,6 +719,16 @@ ClipCopy copyClip(Store& store,std::int64_t id,const edit_plan::Options& options
         detachPitchExtraction(result.image);captureMediaKeys(store,result.image);
         edit::TimeMap time(store.db());freezeAudio(store,result.image,time,referenceRate);
         const auto& row=result.image.at("row");
+        if(!result.image.at("mediaKeys").empty()) {
+            SQLite::Statement file(store.db(),"SELECT rel_path,abs_path_hint,orig_name,coalesce(hash_blake3,'') AS hash_blake3 "
+                                              "FROM media_files WHERE id=?");
+            file.bind(1,detail::signedInteger(result.image.at("mediaKeys").front().at("id")));
+            if(!file.executeStep())throw std::runtime_error("copied clip media reference is missing");
+            auto& source=result.image["audioSource"];
+            source=detail::captureQueryRow(file);
+            source["folder"]=media::pathUtf8(media::projectFolder(store));
+        }
+        result.image["tuning"]=clipTuning(store,result.image,time);
         if(options.policy.automationFollowsClips && row.at("lane_id").is_null()) {
             const auto base=static_cast<int>(detail::signedInteger(row.at("time_base")));
             const auto first=detail::signedInteger(row.at(base==0?"pos_ticks":"pos_ns"));
@@ -710,6 +737,8 @@ ClipCopy copyClip(Store& store,std::int64_t id,const edit_plan::Options& options
                 result.envelopes=edit::copyAutomationMaterial(store,time,detail::signedInteger(row.at("track_id")),
                     {base,first},{base,edit::addTime(first,detail::signedInteger(length))},referenceRate);
         }
+        if(!result.envelopes.empty() || !result.image.at("children").at("automation_data").empty())
+            edit::captureClipTargets(store,result.image);
         result.ok=true;
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
@@ -736,12 +765,27 @@ PreparedEdit preparePaste(Store& store,const ClipCopy& copy,std::int64_t newId,s
     try {
         validRate(options.referenceRate);if(!copy.ok)throw std::runtime_error(copy.error);
         Read read(store.db());
-        if(filename(store)!=copy.sourceFile)throw std::runtime_error("clip clipboard belongs to a different project");
-        verifyMediaKeys(store,copy.image);
+        const bool foreign=filename(store)!=copy.sourceFile;
+        if(!foreign)verifyMediaKeys(store,copy.image);
         CopyIds ids(store.db());auto image=cloneImage(copy.image,newId,ids);edit::TimeMap time(store.db());
         relocate(image["row"],track,point,time);
         image["row"]["lane_id"]=nullptr;
-        const auto sourceTrack=detail::signedInteger(copy.image.at("row").at("track_id"));
+        auto envelopes=copy.envelopes;
+        MaterialEdit imported;
+        std::string notice;
+        if(foreign) {
+            image["row"]["alias_of"]=nullptr;
+            if(image.at("row").at("kind")=="audio") {
+                imported=prepareClipboardAudio(store,image.at("audioSource"),options.referenceRate);
+                image.at("children").at("audio_clips").at(0)["media_id"]=*imported.renderedMediaId;
+            }
+            const bool omitted=image.contains("clipTargets") && edit::remapClipTargets(store,image,envelopes,ids);
+            const bool tuning=!image.at("tuning").is_null() && image.at("tuning")!=clipTuning(store,image,time);
+            if(omitted || tuning)
+                notice=omitted ? (tuning ? "Pasted without unavailable device envelopes and tuning." :
+                                          "Pasted without unavailable device envelopes.") : "Pasted without the source tuning.";
+        }
+        const auto sourceTrack=foreign?track:detail::signedInteger(copy.image.at("row").at("track_id"));
         const auto& core=image.at("row");const int base=static_cast<int>(detail::signedInteger(core.at("time_base")));
         const auto first=detail::signedInteger(core.at(base==0?"pos_ticks":"pos_ns"));
         const auto last=edit::addTime(first,detail::signedInteger(core.at(base==0?"length_ticks":"length_ns")));
@@ -753,8 +797,14 @@ PreparedEdit preparePaste(Store& store,const ClipCopy& copy,std::int64_t newId,s
         if(end==begin)end=edit::addTime(end,1);
         auto scope=edit_plan::materialScope(tracks,base==0?edit_plan::PlacementClock::Ticks:edit_plan::PlacementClock::Nanoseconds,{begin,end});
         edit_plan::detail::PlacementBatch batch;batch.incoming.push_back(std::move(image));batch.sourceTracks.push_back(sourceTrack);
-        if(!copy.envelopes.is_null())batch.envelopes.push_back({track,{base,first},{base,last},copy.envelopes});
+        if(!envelopes.is_null())batch.envelopes.push_back({track,{base,first},{base,last},std::move(envelopes)});
         result=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),options,ids,"Paste Clip");
+        result.notice=std::move(notice);
+        if(result.ok && !imported.files.empty()) {
+            result.importedFile=imported.files.front();
+            for(auto& request:imported.edit.requests)request.label="Paste Clip";
+            result.requests.insert(result.requests.begin(),imported.edit.requests.begin(),imported.edit.requests.end());
+        }
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -1506,6 +1556,7 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
         };
         std::vector<CapturedClip> sources;
         std::set<std::uint64_t> reservedNoteIds;
+        Payload commonProgram;
         std::string name;
         OpContext context{store,db};
         edit::TimeMap time(db);
@@ -1547,6 +1598,15 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
                 !sourceChildren.at("clip_properties").empty() || !sourceChildren.at("clip_playback_details").empty() ||
                 !sourceChildren.at("clip_warp_fade_domains").empty())
                 throw std::runtime_error("Consolidate cannot yet combine muted, linked or specially configured clips.");
+            // SC-56: a consolidated clip can send only one set of selectors.
+            // Compare the optional rows under their destination ID, including
+            // each NULL and the absence of a row when all three are unset.
+            auto program = sourceChildren.value("midi_clip_programs", Payload::array());
+            if (!program.empty()) program.front()["clip_id"] = output;
+            if (sources.empty())
+                commonProgram = std::move(program);
+            else if (commonProgram != program)
+                throw std::runtime_error("Consolidate cannot combine clips with different Bank, Sub-Bank or Program settings.");
             if (sources.empty())
                 name = row.at("name").get<std::string>();
             auto& captured = sources.emplace_back();
@@ -1587,6 +1647,8 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
 
         auto children = Payload::object();
         auto expressions = Payload::array();
+        if (!commonProgram.empty())
+            children["midi_clip_programs"] = std::move(commonProgram);
         notes::Diff noteDiff;
         // Reserve every source ID before assigning any replacement. A note in
         // a later clip keeps its ID even if it is an early allocation candidate.
@@ -2112,6 +2174,12 @@ CommitResult commitPrepared(Store& store,const PreparedEdit& prepared,Actor acto
     if(!prepared.ok){result.error=prepared.error;return result;}
     if(filename(store)!=prepared.sourceFile){result.error="project changed after edit preparation";result.stale=true;return result;}
     if(prepared.requests.empty()){result.ok=true;return result;}
+    if(prepared.importedFile) {
+        MaterialEdit material;
+        material.edit=prepared;
+        material.files.push_back(std::move(material.edit.importedFile));
+        return commitMaterial(store,material,actor);
+    }
     auto requests=prepared.requests;for(auto& request:requests)request.actor=actor;
     return OpJournal(store).commit(requests,prepared.options);
 }

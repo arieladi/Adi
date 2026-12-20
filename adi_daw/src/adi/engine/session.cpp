@@ -1011,6 +1011,10 @@ void Session::syncFlags() {
     std::set<std::int64_t> keyed;
     for(const auto& route:model_.routing)
         if(route.enabled && route.kind=="sidechain" && route.dstKind=="device")keyed.insert(route.dstId);
+    std::map<std::int64_t, std::vector<std::uint32_t>> listeners;
+    for (const auto& track : model_.tracks)
+        if (track.audioInput && track.audioInput->tap == Tap::PluginOutput && !track.frozen)
+            listeners[track.audioInput->sourceDevice].push_back(track.audioInput->outputIndex);
     std::set<std::int64_t> awakeTracks;
     for (const auto& track : model_.tracks)
         if (track.id == selectedTrack_ || recordArmed(track)) awakeTracks.insert(track.id);
@@ -1030,6 +1034,9 @@ void Session::syncFlags() {
             node.setInstrumentAwake(!e.placeholder && awakeTracks.contains(e.trackId) &&
                                     node.instance().eventFlow() == EventFlow::Consume);
             if (!e.placeholder) {
+                const auto outputs = listeners.find(e.deviceId);
+                node.instance().configureOutputs(outputs == listeners.end() ? std::span<const std::uint32_t>{}
+                                                                           : std::span<const std::uint32_t>{outputs->second});
                 syncRoute(e, node.instance());
                 if(!node.instance().configureSidechain(keyed.contains(e.deviceId))) {
                     const auto problem="devices#"+std::to_string(e.deviceId)+": key input is unavailable";
@@ -1601,8 +1608,9 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
 }
 
 void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model, ClipPlayback& clips) {
-    if (!timing.spec.performanceState || timing.spec.exporting) return;
+    const bool render = !timing.spec.performanceState || timing.spec.exporting;
     for (const auto& track : model.tracks) {
+        if (render && (!track.audioInput || track.audioInput->tap != Tap::PluginOutput)) continue;
         if (!inputMonitorEligible(track)) continue;
         const bool inputOnly = track.monitorMode == 1;
         const bool armed = recordArmed(track);
@@ -1665,6 +1673,7 @@ Node* Session::tapFor(std::int64_t trackId, Tap tap) {
     for (std::size_t i = 0; i < nodes.size(); ++i)
         if (nodes[i] == strip) at = i;
     switch (tap) {
+        case Tap::PluginOutput: return nullptr; // needs the device and port as well
         case Tap::Tail:
             return nodes.empty() ? nullptr : nodes.back();
         case Tap::PostFader:
@@ -1860,6 +1869,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
         MidiInputFilter filter;
         std::int64_t playGrid;
         std::int64_t playForgiveness;
+        ControllerLayout layout;
         Node* effect = nullptr;
     };
     std::map<const Node*, Target> monitored;
@@ -1868,6 +1878,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
         route.filter = target.filter;
         route.playGrid = target.playGrid;
         route.playForgiveness = target.playForgiveness;
+        route.layout = target.layout;
         if (!target.blockedRanges.empty()) {
             route.blockedRanges.assign(target.blockedRanges.begin(), target.blockedRanges.end());
             route.authoredPitchChase = clips.pitchChaseFor(target.track);
@@ -1897,7 +1908,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
                 history = std::make_shared<LiveMidiInput::History>(++lastMidiHistoryId_, track.id, rate, filter);
                 history->meter = clips.inputMeter(track.id);
             }
-            timing.midiHistories.push_back(history);
+            timing.midiHistories.push_back({history, track.layout});
             histories.emplace(track.id, std::move(history));
         }
         const bool monitorMidi = midi && (track.monitorMode == 1 || (track.monitorMode == 2 && armed));
@@ -1910,7 +1921,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
             ? trackRecordingGridTicks(recording.playGrid) * playQuantizePpq / textproj::kPPQ : 0;
         const auto playForgiveness = playGrid != 0 && std::isfinite(recording.playForgivenessMs)
             ? std::llround(std::clamp(recording.playForgivenessMs, 0., 1000.) * timing.sampleRate / 1000.) : 0;
-        Target target{track.id, blocked, filter, playGrid, playForgiveness};
+        Target target{track.id, blocked, filter, playGrid, playForgiveness, track.layout};
         if (const auto output = timing.midiHardware.find(track.id); output != timing.midiHardware.end()) {
             auto& voices = output->second->liveVoices;
             if (!voices) voices = std::make_shared<LiveMidiInput::Voices>();
@@ -1965,7 +1976,7 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
         route.processes = true;
         timing.midiInputRoutes.push_back(std::move(route));
     }
-    if (std::any_of(timing.midiInputRoutes.begin(), timing.midiInputRoutes.end(),
+    if (!model.keyTunings.empty() || std::any_of(timing.midiInputRoutes.begin(), timing.midiInputRoutes.end(),
                     [](const auto& route) { return route.processes && route.playGrid != 0; }))
         timing.playQuantizeClock.emplace(timing.tempo, timing.sampleRate);
     midiHistories_.swap(histories);
@@ -2465,7 +2476,7 @@ bool Session::readPlayback(const Store &store) {
         model_ = rows::readModel(store);
         // A key edit reuses the MIDI devices but publishes a new playback clock.
         scales_.reset();
-        if (std::ranges::any_of(model_.pluginRefs, [](const auto& ref) {
+        if (!model_.keyTunings.empty() || std::ranges::any_of(model_.pluginRefs, [](const auto& ref) {
                 return ref.format == "internal" && ref.subtype == "midi_effect";
             }))
             scales_ = readScaleTimeline(store).timeline;
@@ -4861,7 +4872,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
             ? session_.midiInputCapture_.get() : nullptr;
         const auto* playClock = timing->playQuantizeClock ? &*timing->playQuantizeClock : nullptr;
         session_.midiInput_->render(graph_, io, timing->midiInputRoutes, timing->midiHistories, session_.transport_,
-                                    {{}, 0, playClock}, capture, punch, punchWindow);
+                                    {{}, 0, playClock, timing->scales ? &*timing->scales : nullptr}, capture, punch, punchWindow);
         session_.midiInput_->renderPreview(graph_, io.frames, timing->midiPreviewRoutes, timing->sampleRate);
     }
     const auto* midiSink = timing && timing->spec.performanceState && !block.exporting && !io.exporting &&
@@ -5144,8 +5155,8 @@ std::optional<Session::MidiRecordMonitor> Session::midiRecordMonitor(std::int64_
 bool Session::midiHistoryAvailable() const noexcept {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
     if (!live_ || !timing) return false;
-    return std::any_of(timing->midiHistories.begin(), timing->midiHistories.end(), [](const auto& history) {
-        return history->memory.hasEventsAfter(history->consumed);
+    return std::any_of(timing->midiHistories.begin(), timing->midiHistories.end(), [](const auto& input) {
+        return input.history->memory.hasEventsAfter(input.history->consumed);
     });
 }
 
@@ -5158,7 +5169,8 @@ bool Session::readMidiHistories(std::vector<MidiMemorySnapshot>& output, std::st
             error = "A MIDI input block is arriving. Try Capture MIDI again.";
             return false;
         }
-        for (const auto& history : timing->midiHistories) {
+        for (const auto& input : timing->midiHistories) {
+            const auto& history = input.history;
             if (!history->memory.hasEventsAfter(history->consumed)) continue;
             MidiMemorySnapshot snapshot;
             if (!history->memory.snapshot(snapshot, error)) {
@@ -5184,11 +5196,11 @@ void Session::consumeMidiHistories(std::span<const MidiMemorySnapshot> snapshots
     if (!timing) return;
     for (const auto& snapshot : snapshots) {
         if (snapshot.events.empty()) continue;
-        const auto found = std::find_if(timing->midiHistories.begin(), timing->midiHistories.end(), [&](const auto& history) {
-            return history->inputId == snapshot.inputId;
+        const auto found = std::find_if(timing->midiHistories.begin(), timing->midiHistories.end(), [&](const auto& input) {
+            return input.history->inputId == snapshot.inputId;
         });
         if (found != timing->midiHistories.end())
-            (*found)->consumed = std::max((*found)->consumed, snapshot.events.back().serial + 1);
+            found->history->consumed = std::max(found->history->consumed, snapshot.events.back().serial + 1);
     }
 }
 
