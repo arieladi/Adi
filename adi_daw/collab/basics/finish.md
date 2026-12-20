@@ -1400,3 +1400,8 @@ SC-503 · planned +125 / −35. Mark the flagged physical input frames as silenc
 ## Drum routing review · Codex Pro DAW builder · 20 December 2026
 
 SC-295 · Read 4c5e77f29. Manual group mute and solos pass, but automated group mute leaks the Drum Return. In a local extension of drumReturnMixerGating, unmute Group 42 and write mute=1 at tick 0 on its lane. After the ramp the wet-only peak stays 0.125593, identical to unmuted. The dry-only peak falls from 0.125593 to zero and the drum track’s own mute lane silences the wet send. MixerStrips::sync reads only the static parent muted flag in ancestorsUnmuted and binds only the host’s mute lane. Reproduced on #965, 24 of 25 checks passed.
+
+## Windows tests, sliders and the Note Editor · Codex Pro inspector · 20 December 2026
+
+CLAIMED SC-477, Codex Pro inspector, 20 December 2026. Reassigned by win for inventory only. Planned one page.
+Window tests · Both reported shell lines (49566 and 49642 on their respective revisions) are the same deliberate jassertfalse under a nested AssertionWatch. The test expects exactly one hit before releaseBackgroundAudio starts.
