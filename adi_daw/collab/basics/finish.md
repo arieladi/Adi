@@ -1189,6 +1189,28 @@ NEEDS A LIVE READING: SC-245: With Monitor Off on an armed audio track, record a
 
 SC-165 · `testDamagedProjectIsRefused` is on main. The remaining repair command is on `engine-win/project-salvage` (267d716a6), already in the held engine chain pending the PD-13 landing.
 
+20 December 2026 · Remaining unclaimed rows checked through #968.
+
+SC-266 · already on main, tests `sendKnobs` and `trackRenderMenu`.
+SC-398 · already on main, tests `encodedExportCancellation`, `exportPage` and `exportAdvanced`.
+SC-426 · skipped pending the cold reopen walk on macOS.
+SC-484 · already on main, tests `colorCabTile`, `chordCombInfo` and `colorDeviceUndo`.
+SC-615 · already on main, tests `hardwareMainOut` and `trackExternalOutput`.
+SC-624 · already on main, tests `monitorDestinations` and `routingChooserMenus`, staged at 1.31.
+SC-628 · already on main, tests `trackExternalOutput` and `outputModeFollowsTrackLifecycle`, staged at 1.31.
+SC-629 · already on main with SC-624, test `monitorDestinations`.
+SC-88 · skipped pending the stock devices in DEV-22.
+SC-161 · already on main, tests `projectTemplates`, `defaultProjectTemplate` and `browserProjectAndMidiFiles`.
+SC-163 · skipped per ADR-0273 d11.
+SC-190 · already on main, tests `clipboardFirstSave` and `pasteStagedTablesIntoPlainProject`.
+SC-215 · already on main, test `clipViewTime`.
+SC-293 · skipped pending the stock compressor and MX-24.
+SC-302 · skipped pending the DEV-05 sidechain work.
+SC-331 · already on main, tests `audioInputFollowsReceiverLifecycle`, `pluginOutputs` and `selectedAudioOutputs`.
+SC-456 · skipped per DF-E124, inventory with win and decisions with the director.
+SC-473 · skipped, project tabs scheduled in PD-15 after basics.
+SC-62 · skipped per ADR-0169 d4 and d5.
+
 ## Rack playback and chains · Codex Pro DAW builder · 19 December 2026
 
 CLAIMED SC-305, daw-builder, 2026-12-19
