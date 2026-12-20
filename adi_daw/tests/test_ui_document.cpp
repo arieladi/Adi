@@ -1894,6 +1894,30 @@ void extractDrumChain(const std::filesystem::path &dir) {
         check(false, "SC-304: restore layered kit");
         return;
     }
+    test::installChainMix(store);
+    db.exec("UPDATE rack_drum_chains SET choke_group=1,play_note=48 WHERE chain_id=72;"
+            "UPDATE rack_drum_chains SET choke_group=2,play_note=72 WHERE chain_id=73;"
+            "UPDATE rack_drum_chains SET choke_group=3,play_note=84 WHERE chain_id=80;"
+            "INSERT INTO rack_chain_mix VALUES(72,-3.1,-0.3),(73,-6,0.4),(80,-9,0.5);"
+            "INSERT INTO rack_chain_sends(chain_id,return_chain_id,gain_db) VALUES(72,74,-6),(73,74,-12),(80,74,-18)");
+    doc->view().refresh(store);
+    check(doc->synchronise(), "SC-309: open a layered pad with separate mappings, levels and sends");
+    const auto original = digestProject(store).text;
+    const auto swap = [&](int from, int to) {
+        if (!doc->swapDrumPads(2, 71, from, to)) return false;
+        const auto undo = doc->ops().nextUndo();
+        const bool exchanged = db.execAndGet(
+            "SELECT count(*) FROM rack_drum_chains d JOIN rack_chain_mix USING(chain_id) "
+            "JOIN rack_chain_sends USING(chain_id) WHERE return_chain_id=74 AND "
+            "(d.chain_id,receive_note,play_note,choke_group,volume_db,pan,gain_db) IN "
+            "((72,38,48,1,-3.1,-0.3,-6),(73,36,72,2,-6,0.4,-12),(80,38,84,3,-9,0.5,-18))").getInt() == 3 &&
+            notes::captureNotes(store, 101).from() == arrangementBefore &&
+            notes::captureNotes(store, 102).from() == sessionBefore;
+        check(undo && undo->label == "Paste Into Drum Pad", "SC-309: the swap is named Paste Into Drum Pad");
+        return doc->ops().undo().ok && doc->synchronise() && digestProject(store).text == original && exchanged;
+    };
+    check(swap(36, 38), "SC-309: dragging a layered pad swaps only Receive notes in one step");
+    check(swap(38, 36), "SC-309: dropping on a layered pad carries both layers back in the opposite direction");
     const auto snare = doc->extractRackChain(2, 71, 73, false);
     check(snare > 0 && db.execAndGet("SELECT count(*) FROM clips").getInt() == 2 &&
               notes::captureNotes(store, 101).records().size() == 2 && notes::captureNotes(store, 102).records().size() == 2,

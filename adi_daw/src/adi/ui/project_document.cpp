@@ -4036,7 +4036,7 @@ bool ProjectDocument::swapDrumPads(std::int64_t track, std::int64_t rack, int fr
                     Payload mapping{{"id", id}, {"receive", picked ? to : from}};
                     if (!rows.getColumn(2).isNull()) mapping["play"] = rows.getColumn(2).getInt();
                     if (!rows.getColumn(3).isNull()) mapping["choke"] = rows.getColumn(3).getInt();
-                    requests.push_back(track_edits_detail::op("chain.setDrum", std::move(mapping), "Swap Drum Pads"));
+                    requests.push_back(track_edits_detail::op("chain.setDrum", std::move(mapping), "Paste Into Drum Pad"));
                     inputs.rowGuards.push_back({"rack_drum_chains", {{"chain_id",id}},
                         adi::detail::captureRow(db, "rack_drum_chains", "chain_id", id)});
                 }
