@@ -1415,6 +1415,8 @@ SC-170 · skipped. The remaining file compaction is assigned to the engine seat 
 SC-543 · `performanceEnvelopes` is on main. Session recording in the window awaits the LIVE sheet (DF-W76, TM-SV-05).
 SC-358 · skipped. The lead postponed Phase Nudge in DF-E137.
 
+SC-277 · `midiTrackDestinations`, `liveMidiTrackDestinations`, `midiOutputFollowsTrackLifecycle`, `routingChooserMenus`, `midiInputs` · planned 900 source and 350 test lines, final +382/−40 source, +220/−1 tests, +23 format, +3/−1 reservations (3b4a80530). Staged 1.47, exclusive MIDI To track and channel. The first playback test and the Solo check each failed alone before their fixes. Passed 24 related suites, 476 routing chooser checks and schema validation. A deleted receiver leaves No Output, Undo restores both sends, and copies cover staged and plain songs in both directions. SC-406 follows on the same branch.
+
 ## Pad layering with different chain settings · Codex Pro DAW builder · 19 December 2026
 
 NEEDS A LIVE READING: SC-309: Alt-drag a drum pad onto another when their Play notes, choke groups and sends differ. Record the new outer Receive, Play, choke and send levels, where the two chains and their mixer settings land inside the Instrument Rack, and which pitches reach their instruments. Repeat with a Multi pad and with the drag reversed.
