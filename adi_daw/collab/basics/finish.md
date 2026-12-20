@@ -1586,6 +1586,8 @@ DF-W55 · probeSave (local extension of saveAsKeepsTheTake), planned and final 0
 
 For win: codex/audio-settings at c2a0aa831 is ready. DF-E84 (Settings only) and DF-W51. Merged main through #968. Windows warnings as errors, 27 GUI, four export and five related suites passed, plus 47 focused checks. The combined interface was simulated. The standalone debug run still reports the same two 32-byte allocations at exit.
 
+DF-E107 · `removedSignatureUndo` and `captureStorageAndChildren` · planned 25 source and 40 test lines, final +19/−7 source and +34/−1 tests (d387d02dc). Reproduced both the broken Undo chain and the unguarded deletion of attached extension rows. The signature inverse now keeps its id. The locator and its details go through the captured-row guard. Seven failures first, then 626 checks passed across both suites.
+
 ## Groove extraction and Random after the Live readings · Codex Pro recorder · 20 December 2026
 CLAIMED SC-240, recorder, 2026-12-20 · follow-up to items 4 and 5, `codex/groove-readings`. `grooveExtract`, `grooveCommit`, `groovePlayback`, 360 lines planned for extraction, note timing and loop passes.
 
