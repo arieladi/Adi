@@ -309,7 +309,7 @@ struct Session::RackNodes {
     struct Branch {
         std::shared_ptr<RackActivity> activity = std::make_shared<RackActivity>();
         RackGate gate{*activity};
-        StripNode strip{EventFlow::Stop, activity.get(), &gate.choke};
+        StripNode strip{EventFlow::Stop, activity.get()};
     };
     // Instrument chains receive the note stream, without a hybrid track's clip audio.
     struct NotesOnly final : Node {
@@ -759,8 +759,16 @@ std::optional<RackPlacement> Session::rackPlacement(const Node& stage, const Dev
             branch.drumReturn = chain->drum->isReturn;
             branch.sends = chain->drumSends;
         }
+        bool needsChoke = row->rackKind == "drum" && chain->drum && chain->drum->choke && !branch.drumReturn;
         for (const auto* device : layout.devices(chain->id)) {
-            if (auto* node = deviceStage(*device, layout)) branch.devices.push_back(node);
+            if (auto* node = deviceStage(*device, layout)) {
+                branch.devices.push_back(node);
+                // The first note consumer is the voice, including an instrument rack.
+                if (needsChoke && node->eventFlowAfterBypass(false) == EventFlow::Consume) {
+                    branch.devices.push_back(&nodes.gate.choke);
+                    needsChoke = false;
+                }
+            }
             if (!device->isRack) {
                 const auto* entry = entryFor(device->id);
                 if (!entry || entry->retired || entry->placeholder || !devices_.deviceAt(entry->hostIndex).loaded())
