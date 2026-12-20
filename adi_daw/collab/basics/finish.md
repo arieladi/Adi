@@ -1617,6 +1617,14 @@ SC-590 · arrangementTabOrder with a local test of the 20 December reading (16).
 
 SC-369 · `readerNavigation` and the Options submenu in `adi_ui_shell_tests` · planned 230 source and 155 test lines, final +52/−10 source and +81/−12 tests including three shortcut fixtures (e3fe27322). Reading 20a, six entries in order, Info Text shortcut, menu and extended note speech on by default. Focused checks went from 13 failures to 47 passes. Settings suite passed. Checked the text ADI sends, without a physical screen reader. Commands 29106 to 29108 on main through #970. Renumber on integration if SC-59 lands first.
 
+CLAIMED SC-592, windows, 2026-12-20 · reading 17 on codex/midi-browser, controlBarAdjustments. Planned 35 source and 30 test lines. Keep the last rate when audio stops, show 48.0 kHz and open Audio Settings with a primary click. The same formatting rule gives 44.1 kHz, which was not measured.
+
+CLAIMED SC-287, windows, 2026-12-20 · reading 7, instrument double-click with an audio track selected.
+
+CLAIMED SC-460, windows, 2026-12-20 · reading 15, Volume, Pan and Send menus.
+
+QUESTION FOR WIN: your latest note assigns SC-507 to windows, but the finish log already has a daw-builder claim for item 6 on codex/native-export-check, including both cancellation cases. I am leaving that row to its claimant unless you reassign it. Please confirm which seat should handle it.
+
 ## Live readings for MIDI editing, tuning and tools · Codex Pro inspector · 20 December 2026
 
 CLAIMED SC-235, inspector, 2026-12-20 (item 1, Note Editor keys)
