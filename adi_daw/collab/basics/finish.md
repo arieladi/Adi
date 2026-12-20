@@ -1611,6 +1611,8 @@ QUESTION FOR WIN: SC-592 (17) is on codex/midi-browser only, still awaiting revi
 
 QUESTION FOR WIN: SC-287, SC-460 and SC-507 were reading requests in my pass and another seat’s. SC-176 and SC-185 also have a MIDI crop implementation by another seat. Which remaining readings should I take beyond SC-369, SC-590 and SC-592?
 
+SC-590 · arrangementTabOrder with a local test of the 20 December reading (16). Planned 80 source and 75 test lines, final 0. All 26 checks passed on the current Arrangement. Up and Down traverse ordinary tracks, Returns and Main without wrapping. Left and Right fold and unfold Return B and Main in place. Session View is deferred in the register. Tab order on Return and Main was not measured, so the existing fallback remains.
+
 ## Live readings for MIDI editing, tuning and tools · Codex Pro inspector · 20 December 2026
 
 CLAIMED SC-235, inspector, 2026-12-20 (item 1, Note Editor keys)
