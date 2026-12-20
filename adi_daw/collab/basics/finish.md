@@ -1690,3 +1690,7 @@ CLAIMED SC-240, recorder, 2026-12-20 · extending the current groove readings fo
 SC-308 · `browserDevices`, `rackChainPresets` · planned +30–50 plus tests, final +30 / −2 product and +41 / −1 tests. Both suites failed first on the missing notes. The saved chain now keeps its own note and each nested device’s. Browser recall puts them on the new IDs in one Undo step. Older songs load the chain without creating storage. Merged through #970 with warnings as errors, 36 suites including the whole GUI set, native smoke and seven validators passed.
 
 For win: codex/rack-chain-info at f12392fe5 is ready
+
+## Commit under a held fader · Codex Pro DAW builder · 20 December 2026
+
+CLAIMED DF-E134 follow-up, daw-builder, 2026-12-20 · assigned by win. Compare commitKeepsClipSounding at de6714d05 and b7dc9593c before changing the test or engine. Branch codex/commit-keeps-sounding.
