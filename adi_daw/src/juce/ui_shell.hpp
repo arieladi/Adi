@@ -647,6 +647,7 @@ class AdiRootComponent final : public juce::Component,
     std::function<void()> stopMidiPreview;
     std::function<std::array<std::uint64_t, 2>(std::int64_t)> midiKeysSounding;
     double bpm() const noexcept;
+    double deviceSampleRate() const noexcept { return mailbox_.sampleRate(); }
     std::uint64_t generation() const noexcept { return generation_; }
     std::uint64_t projectViewGeneration() const noexcept { return view_.generation(); }
     std::uint64_t committedGeneration() const noexcept { return view_.committedGeneration(); }

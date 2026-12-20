@@ -3763,6 +3763,40 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
               bar.capture.getTitle() == "Capture MIDI" &&
               bar.capture.getTooltip() == "Capture MIDI. Turns recently played MIDI into clips.",
           "Capture MIDI has an action and starts disabled until there is input to capture");
+    // SC-592: the rate belongs to the running device, not the project's fallback.
+    mailbox.setSampleRate(44100.);
+    bar.setCpuLoad(std::nullopt);
+    juce::Label *rateField = nullptr;
+    for (auto *child : bar.getChildren())
+        if (child->getTitle() == "Sample Rate")
+            rateField = dynamic_cast<juce::Label *>(child);
+    check(rateField && rateField->isVisible() && rateField->getText() == "44.1 kHz" &&
+              bar.midi.isVisible() && bar.cpu.isVisible() && bar.midi.getRight() <= rateField->getX() &&
+              rateField->getRight() <= bar.cpu.getX(),
+          "SC-592: the granted device rate sits between MIDI Map and CPU Meter");
+    if (rateField) {
+        root.hover(rateField, rateField->getLocalBounds().getCentre());
+        check(root.infoText().startsWith("Sample Rate\nSample Rate. "), "SC-592: hover names Sample Rate in Info View");
+        root.hover(nullptr);
+        mailbox.setSampleRate(48000.);
+        bar.setCpuLoad(std::nullopt);
+        check(rateField->getText() == "48 kHz", "SC-592: changing the device rate updates the field");
+        bool rateFits = true;
+        for (const int width : {520, 800, 960, 1180, 1440, 1680}) {
+            root.setSize(width, 700);
+            rateFits &= separated() && bar.play.isVisible() && bar.stop.isVisible() && bar.record.isVisible();
+            if (!rateField->isVisible())
+                continue;
+            rateFits &= !rateField->getBounds().isEmpty() && bar.getLocalBounds().contains(rateField->getBounds());
+            for (auto *child : bar.getChildren())
+                if (child != rateField && child->isVisible())
+                    rateFits &= !child->getBounds().intersects(rateField->getBounds());
+        }
+        check(rateFits && rateField->isVisible(), "SC-592: the rate yields space on narrow bars and returns at full width");
+        bar.setCpuLoad(std::nullopt, false);
+        check(!rateField->isVisible(), "SC-592: an inactive device cannot report a stale rate");
+        mailbox.setSampleRate(0.);
+    }
     // SC-592: hovering the bar shows Live 12's titles in the Info View (read in Live 12.4), left to right.
     const std::pair<juce::Component *, const char *> titles[] = {
         {&bar.tap, "Tap Tempo"}, {&bar.tempo, "Tempo"}, {&bar.nudgeDown, "Phase Nudge Down"},

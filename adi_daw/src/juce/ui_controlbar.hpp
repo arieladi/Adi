@@ -146,6 +146,7 @@ class TransportBar final : public juce::Component {
     } fieldEditor;
     BarValue tempo{"120.00", '.', 2, true}, signature{"4 / 4", '/', 2}, position{"1.  1.  1", '.', 3},
         loopStart{"1.  1.  1", '.', 3}, loopLength{"4.  0.  0", '.', 3};
+    juce::Label sampleRate;
     BarItem link{"Link"}, tap{"Tap"},
         nudgeDown{{}, BarItem::Glyph::NudgeDown}, nudgeUp{{}, BarItem::Glyph::NudgeUp},
         metronome{{}, BarItem::Glyph::Metronome, true, true},
@@ -183,6 +184,7 @@ class TransportBar final : public juce::Component {
     std::optional<CpuLoad> cpuLoad_;
     std::int64_t diskUntil_ = 0;
     int shownCpuPercent_ = -1;
+    double shownRate_ = 0.;
     bool audioEngineOn_ = false;
     void refreshCpuMeter();
     void setCpuOverload(bool);
