@@ -48849,7 +48849,7 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     juce::StringArray ins, outs{"Speakers"};
     juce::String unavailableOutput;
     double nativeRate = 48000.;
-    bool reportsInactiveInputs = false, requireSafeBufferRetry = false;
+    bool reportsInactiveInputs = false, requireSafeBufferRetry = false, combinedDevice = false;
     int inputAttempts = 0;
     int defaultIn;
     bool refused, held; // held: every output is in use by another program (SC-375, the walk's A35)
@@ -48863,7 +48863,7 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     int getIndexOfDevice(juce::AudioIODevice *device, bool asInput) const override {
         return device != nullptr ? getDeviceNames(asInput).indexOf(device->getName()) : -1;
     }
-    bool hasSeparateInputsAndOutputs() const override { return true; }
+    bool hasSeparateInputsAndOutputs() const override { return !combinedDevice; }
     juce::AudioIODevice *createDevice(const juce::String &out, const juce::String &in) override {
         if (in.isNotEmpty())
             ++inputAttempts;
@@ -48871,6 +48871,40 @@ struct ListedAudioType final : juce::AudioIODeviceType {
                           nativeRate, getTypeName(), reportsInactiveInputs, requireSafeBufferRetry);
     }
 };
+void combinedAudioInputName(const std::filesystem::path &dir) {
+    settings::AppSettings prefs(appdata::App::Daw, dir / "combined-audio.json");
+    juce::AudioDeviceManager manager;
+    auto driver = std::make_unique<ListedAudioType>(juce::StringArray{"Interface"}, 0);
+    auto *const type = driver.get();
+    type->outs = juce::StringArray{"Interface"};
+    type->reportsInactiveInputs = true;
+    type->combinedDevice = true;
+    manager.addAudioDeviceType(std::move(driver));
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty(),
+          "DF-W51: open one interface without a separate input device");
+    auto *const device = dynamic_cast<ListedAudioType::Device *>(manager.getCurrentAudioDevice());
+    check(device && device->getName() == "Interface" && manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+          "DF-W51: the device has a name, the input setup does not");
+    if (!device)
+        return;
+    const auto inputLabel = [&]() {
+        AudioDevicePage page(manager, prefs);
+        for (auto *child : page.getChildren())
+            if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Audio Input Device")
+                return box->getText();
+        return juce::String{};
+    };
+    check(inputLabel() == "No Device", "DF-W51: merely advertising inputs does not mean they are active");
+    check(AudioDevicePage(manager, prefs).inputConfigName() == "Interface",
+          "DF-W51: Input Config names the interface even before a channel is enabled");
+    device->activeIns.setBit(0);
+    check(inputLabel() == "Interface", "DF-W51: a combined device with an active input shows its name");
+    check(AudioDevicePage(manager, prefs).inputConfigName() == "Interface" &&
+              manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+          "DF-W51: Input Config shows the active interface without changing the device setup");
+    type->combinedDevice = false;
+    check(inputLabel() == "No Device", "DF-W51: a separate output never supplies a missing input name");
+}
 void releaseBackgroundAudio(const std::filesystem::path &dir) {
     settings::AppSettings store(appdata::App::Daw, dir / "background-audio.json");
     constexpr auto key = "audio.releaseDeviceInBackground";
@@ -49895,6 +49929,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--audio-settings-only") {
         settingsAvailabilityAndTestTone(temp.path());
+        combinedAudioInputName(temp.path());
         std::printf("%d checks, %d failures (audio settings)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -54588,6 +54623,7 @@ int main(int argc, char **argv) {
     trace("recordingOptions", [&] { recordingOptions(commands, settings, temp.path()); });
     trace("agentSettingsAvailability", [&] { agentSettingsAvailability(temp.path()); });
     trace("settingsAvailabilityAndTestTone", [&] { settingsAvailabilityAndTestTone(temp.path()); });
+    trace("combinedAudioInputName", [&] { combinedAudioInputName(temp.path()); });
     trace("settingsPluginScan", [&] { settingsPluginScan(temp.path()); });
     trace("undoHistoryWindow", [&] { undoHistoryWindow(commands, temp.path()); });
     trace("undoHistoryKeptRedo", undoHistoryKeptRedo);

@@ -111,6 +111,8 @@ class AudioDevicePage final : public juce::Component, public SettingsPageHead, p
     juce::TextButton hardware{"Hardware Setup"};
     // The open dialog, if any.
     ChannelConfigPanel *configPanel() const;
+    // The name in the Input Config instructions, independent of the saved setup key.
+    juce::String inputConfigName() const;
     // A setup attempt or a saved Input/Output Config edit, including names alone.
     // The acknowledgement is true only if the device accepted the setup.
     std::function<void(bool applied)> onSetupChanged;

@@ -665,6 +665,17 @@ int AudioDevicePage::lineY(const juce::String &name) {
 ChannelConfigPanel *AudioDevicePage::configPanel() const {
     return dialog_ != nullptr ? dynamic_cast<ChannelConfigPanel *>(dialog_->getContentComponent()) : nullptr;
 }
+juce::String AudioDevicePage::inputConfigName() const {
+    // DF-W51: a combined driver can supply input channels without a separate input name.
+    const auto name = manager_.getAudioDeviceSetup().inputDeviceName;
+    if (name.isNotEmpty())
+        return name;
+    const auto *type = manager_.getCurrentDeviceTypeObject();
+    auto *const device = manager_.getCurrentAudioDevice();
+    if (type && !type->hasSeparateInputsAndOutputs() && device && !device->getInputChannelNames().isEmpty())
+        return device->getName();
+    return {};
+}
 void AudioDevicePage::openConfig(bool inputs) {
     auto *device = manager_.getCurrentAudioDevice();
     if (device == nullptr)
@@ -676,7 +687,7 @@ void AudioDevicePage::openConfig(bool inputs) {
         inputs,
         channelConfigFor(settings_, name.toStdString(), device->getInputChannelNames().size(),
                          device->getOutputChannelNames().size()),
-        name);
+        inputs ? inputConfigName() : name);
     juce::Component::SafePointer<AudioDevicePage> self(this);
     panel->onOk = [self, inputs, name](const settings::ChannelConfig &edited) {
         // Closing the dialog destroys this callable, so use a local handle afterwards.
@@ -753,7 +764,11 @@ void AudioDevicePage::refresh() {
             driver_.setSelectedId(id, juce::dontSendNotification);
         ++id;
     }
-    const auto setup = manager_.getAudioDeviceSetup();
+    auto setup = manager_.getAudioDeviceSetup();
+    // Only the local display copy changes. Input Config can name an interface even before it records.
+    if (const auto *device = manager_.getCurrentAudioDevice();
+        device && setup.inputDeviceName.isEmpty() && !device->getActiveInputChannels().isZero())
+        setup.inputDeviceName = inputConfigName();
     const juce::String keptInput(settings_.get("audio.inputDevice").get<std::string>());
     auto devices = [&setup, &keptInput](juce::ComboBox &box, juce::AudioIODeviceType *type, bool inputs) {
         box.clear(juce::dontSendNotification);
