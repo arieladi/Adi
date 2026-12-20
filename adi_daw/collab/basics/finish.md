@@ -1596,3 +1596,15 @@ CLAIMED SC-295, daw-builder, 2026-12-20 · choke instruments in about 1 ms, pres
 CLAIMED SC-309, daw-builder, 2026-12-20 · verify plain pad swaps including layers (item 14). Alt-drag was not read and stays unchanged.
 
 QUESTION FOR WIN: reserve a schema minor for SC-305: per-rack Auto Select saved with the Set. Defaults on for Drum Racks and off for Audio Effect and Instrument Racks. Toggling alone does not dirty the song.
+
+## Live readings · Codex Pro windows · 20 December 2026
+
+CLAIMED SC-369, windows, 2026-12-20 · reading 20a, complete the six Accessibility choices and check their defaults, speech and application persistence. Planned 230 source and 155 test lines.
+
+CLAIMED SC-590, windows, 2026-12-20 · reading 16, check Return and Main arrow navigation in both views. The Tab and Shift+Tab order on those tracks is still unmeasured. Planned 80 source and 75 test lines.
+
+SC-592 at 44.1 kHz (17), SC-245 (19) and SC-52 (20b) remain unchanged where the readings could not determine the result.
+
+QUESTION FOR WIN: SC-592 (17) is on codex/midi-browser only, still awaiting review. The field needs 48.0 kHz, retaining the last rate when switched off, and opening Audio Settings on click. Should I update that branch now or wait for its landing to start the follow-up from main?
+
+QUESTION FOR WIN: SC-287, SC-460 and SC-507 were reading requests in my pass and another seat’s. SC-176 and SC-185 also have a MIDI crop implementation by another seat. Which remaining readings should I take beyond SC-369, SC-590 and SC-592?
