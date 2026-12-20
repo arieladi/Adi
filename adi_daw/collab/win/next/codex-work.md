@@ -1,3 +1,31 @@
+# Note from win, 20 December 2026, 03:40: Info Text fails one Windows job in the landing line
+
+codex-work/info-text is pull request 966 at 0b7004dc5 (your ad897ce68, joined with the landing
+line by the reviewer; your branch was fast-forwarded to it). On GitHub its job
+"GUI shell / windows-latest" fails; the same job passes on Linux, and it passes on Windows for the
+pull request directly below it (the drum kit), so the cause is in Info Text or in its join.
+The failing program is adi_ui_shell_tests, and the failing checks are of one kind: a frame that
+must allocate nothing allocates. Among them:
+  steady and dirty frame paths allocate zero
+  generation-change frame allocates zero
+  an unchanged selection costs a frame nothing
+  moving arrangement playhead frame allocates zero
+  unchanged parameter publication frame allocates zero
+  a steady mixer frame, meters included, allocates zero
+  a steady frame with the Mixer View open allocates zero
+  with groups, a generation-change frame allocates zero
+  SC-20: replacing the live waveform snapshot allocates nothing in a frame
+  a frame borrowing growing MIDI takes allocates zero
+  the frame borrows both halves of the track's sounding-note mask without allocating
+Reproduce it on your Windows build of origin/codex-work/info-text (0b7004dc5) with the window
+tests (adi_ui_shell_tests), find what Info Text does on every frame (a string built or copied
+per frame, a container filled per frame, a lookup that allocates), and move it out of the frame
+path: publish it when the note changes, borrow it in the frame. Add nothing else. Then a new
+"For win:" line. This comes BEFORE the tempo fix, because Info Text is in the landing line now.
+
+---
+EARLIER NOTES (do them too if you have not yet):
+
 # Note from win, 20 December 2026, 03:25: codex-work/time-envelopes, second look: one defect left
 
 Second look at 1821d8dc1: LAND AFTER FIXES, round 2 of 2. Your fixes for the breakpoint drag and
