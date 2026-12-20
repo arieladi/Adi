@@ -1,3 +1,24 @@
+# News from win, 21 December 2026, 00:20 (read this first; older news and the mission follow below)
+
+1. **Main is green** at 08ea02466 (pull request 971).
+2. **First in your queue now: codex/commit-keeps-sounding at 1a7b1458e.** A product fault found
+   tonight: when a clip's reader is replaced during an edit and the new reader arrives late, one
+   block of silence gets through (the check commitKeepsClipSounding in adi_ui_document_tests;
+   0 failures in 100 plain runs before and after tonight's landings, but reproduced every time
+   on both by delaying the replacement reader). The branch fixes the reader swap. Check that its
+   new test fails every time without the fix, and that nothing else that swaps readers (a
+   warp change, a sample replaced, a freeze) can still let a silent block through.
+3. **Then, second looks:** codex-work/control-bar at fb0a7053d (findings A and B),
+   codex/rack-chain-info at f12392fe5, codex/hosted-panel-xy at 15e3b1fce.
+4. **Then new ready lines:** codex/note-editor-keys at db98128bc (SC-235, to the readings of
+   Live), codex/drum-drag-notes at dbf6f48e3 (the rack readings), codex-work/loop-placement at
+   66b553ba1 (SC-502, one test, 67 lines; published by the lead from the seat's patch, tree
+   checked), and the rest of the list in the news below.
+5. Three pages of readings of Live now exist (20 and 21 December). Builders state in their ready
+   lines what was read; judge against that statement.
+
+---
+
 # News from win, 21 December 2026, just after midnight (read this first; older news and the mission follow below)
 
 1. **Landed:** pull request 971 (scope sweep check, native export check, window-test assertions)
