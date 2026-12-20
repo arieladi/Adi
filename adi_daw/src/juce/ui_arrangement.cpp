@@ -7068,6 +7068,11 @@ void ArrangementCanvas::automationContextMenu(const juce::MouseEvent &e) {
         const bool discrete = discreteAutomationEnvelope(edit->target, lane);
         juce::PopupMenu shapes;
         for (const auto &[shape, label] : kArrangementShapes) {
+            using Shape = automation::Shape;
+            if (isSongTempo(edit->target) &&
+                (shape == Shape::ExponentialRise || shape == Shape::ExponentialFall ||
+                 shape == Shape::LogarithmicRise || shape == Shape::LogarithmicFall))
+                continue;
             if (shape != automation::Shape::Square && discrete)
                 continue;
             shapes.addItem(label, [safe, address = *edit, chosenShape = shape, rangeBegin, rangeEnd, generation] {

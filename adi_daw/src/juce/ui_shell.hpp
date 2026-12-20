@@ -337,6 +337,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         struct EnvelopeCopy {
             edit::AutomationRangeCopy range;
             std::string sourceFile;
+            std::vector<automation::NativeSpliceKnot> tempo{};
         };
         using Material = std::variant<std::monostate, clip_edit::ClipCopy, clip_edit::RangeCopy,
                                       clip_edit::TimeCopy, TrackCopy, EnvelopeCopy>;
@@ -1049,6 +1050,7 @@ class AdiRootComponent final : public juce::Component,
     bool trackClipboardContext() const;
     bool trackGroupingContext() const;
     bool deleteAutomationRange();
+    bool deleteTempoSpan(std::int64_t begin, std::int64_t end, const char *label);
     bool canClipClipboard(ClipCommand) const;
     bool canConsolidateMidi() const;
     std::optional<clip_edit::RangeSelection> renderSelection(bool bounce) const;

@@ -38405,6 +38405,78 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
                     return point.id;
         return 0;
     };
+    const auto undoTempo = [&] { return root.command(AppCommands::Undo) && document->synchronise(); };
+    const auto laneId = root.current()->songTempo->id;
+    check(root.addAutomationPoint(1, 2 * beat, 130.) &&
+              root.simplifyAutomationRange(laneId, beat, 3 * beat, .01) && !pointAt(2 * beat) &&
+              root.current()->tempo->bpmAt(2 * beat) == 130. && undoTempo() && pointAt(2 * beat) && undoTempo(),
+          "SC-547: Simplify removes a redundant tempo breakpoint and preserves the ramp");
+    const edit::AutomationTransform stretch{0, 4 * beat, 0, 8 * beat, std::nullopt, false};
+    check(root.transformAutomationRange(laneId, stretch, "Stretch Automation") &&
+              pointAt(2 * beat) && pointAt(6 * beat) && !pointAt(beat) && undoTempo(),
+          "SC-547: stretching Song Tempo moves the map events in one undo step");
+    const edit::AutomationTransform skew{0, 4 * beat, 0, 4 * beat,
+        edit::AutomationValueTransform{20., 999., 20., 999., 20., 500., false}, false};
+    check(root.transformAutomationRange(laneId, skew, "Skew Automation") &&
+              root.current()->tempo->bpmAt(3 * beat) < 160. && undoTempo(),
+          "SC-547: skew changes BPM in the selected span");
+    auto &canvas = root.arrangement.canvas;
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(1, 112);
+    geometry.scale = 48;
+    geometry.left = 0;
+    root.arrangement.changed();
+    root.frame();
+    const auto selectTempo = [&] {
+        for (const auto &body : canvas.laneBodies()) {
+            if (body.track->id != 1 || body.target != tempo)
+                continue;
+            const juce::Point<float> start{static_cast<float>(geometry.x(beat / 2)), body.top + 12.f};
+            canvas.mouseDown(pressAt(canvas, start));
+            canvas.mouseUp(pressAt(canvas, start));
+            canvas.selectAutomationSpan(0, 4 * beat);
+            return canvas.hasAutomationSelection();
+        }
+        return false;
+    };
+    int offeredShapes = 0;
+    bool unsupported = false;
+    root.arrangement.onContextMenu = [&](juce::Point<int>, bool, const engine::AutomationLaneNode *,
+                                         const juce::PopupMenu &items) {
+        for (juce::PopupMenu::MenuItemIterator top(items); top.next();)
+            if (top.getItem().text == "Insert Shape" && top.getItem().subMenu)
+                for (juce::PopupMenu::MenuItemIterator shape(*top.getItem().subMenu); shape.next();) {
+                    ++offeredShapes;
+                    const auto &label = shape.getItem().text;
+                    unsupported = unsupported || label.startsWith("Exponential") || label.startsWith("Logarithmic");
+                }
+    };
+    if (selectTempo())
+        for (const auto &body : canvas.laneBodies())
+            if (body.track->id == 1 && body.target == tempo) {
+                const auto popup = pressAt(canvas, {static_cast<float>(geometry.x(2 * beat)), body.top + 12.f},
+                                           juce::ModifierKeys::rightButtonModifier);
+                canvas.mouseDown(popup);
+                canvas.mouseUp(popup);
+                break;
+            }
+    root.arrangement.onContextMenu = {};
+    check(offeredShapes == 6 && !unsupported, "SC-547: Song Tempo offers only shapes its map can store");
+    using TempoCommand = AdiRootComponent::ClipCommand;
+    check(selectTempo() && root.automationClipboard(TempoCommand::Copy) && root.deleteAutomationRange() &&
+              !pointAt(beat) && !pointAt(3 * beat) && selectTempo() && root.automationClipboard(TempoCommand::Paste) &&
+              pointAt(beat) && root.current()->tempo->bpmAt(3 * beat) == 160. && undoTempo() && undoTempo(),
+          "SC-547: copy, delete and paste operate on Song Tempo");
+    check(selectTempo() && root.automationClipboard(TempoCommand::Cut) && !pointAt(beat) && undoTempo() &&
+              selectTempo() && root.automationClipboard(TempoCommand::Duplicate) && pointAt(5 * beat) &&
+              root.current()->tempo->bpmAt(7 * beat) == 160. && undoTempo(),
+          "SC-547: cut and duplicate keep the tempo offsets");
+    const bool hadStart = pointAt(0) != 0;
+    const auto movedId = pointAt(beat);
+    check((!hadStart || root.deleteAutomationPoint(1, pointAt(0))) && !pointAt(0) &&
+              root.editSongTempo({{movedId, 0, 100.}}, {0}, "Moving Breakpoints") &&
+              pointAt(0) == movedId && !pointAt(beat) && undoTempo() && (!hadStart || undoTempo()),
+          "SC-547: a drag overwriting the implicit start moves the real breakpoint to zero");
     check(pointAt(beat) && root.moveAutomationPoint(1, pointAt(beat), 2 * beat, 110.) &&
               !pointAt(beat) && pointAt(2 * beat) &&
               root.moveAutomationPoint(1, pointAt(2 * beat), 2 * beat, 110.25, true) &&
