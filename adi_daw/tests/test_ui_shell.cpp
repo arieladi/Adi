@@ -22590,6 +22590,18 @@ void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
             for (const auto &c : root.reader().findTrack(3)->clips)
                 whole = whole || (c->id == 13 && c->posTicks == start && c->lengthTicks == length);
             check(whole, "one Undo gives 13 back whole");
+            std::string overlapError;
+            check(commands.writableSettings().set("editing.deleteOverlaps", false, {}, overlapError) &&
+                      root.placeClips({{12, 3, start + length / 2}}, "Move Clip"),
+                  "DF-E17: the same drag with Delete Overlaps off keeps the covered part");
+            root.frame();
+            const auto *overlapping = root.reader().findTrack(3);
+            check(overlapping && overlapping->clips.size() == 2 && overlapping->clips.front()->id == 13 &&
+                      overlapping->clips.front()->lengthTicks == length,
+                  "both clips are still whole on the destination track");
+            check(commands.writableSettings().set("editing.deleteOverlaps", true, {}, overlapError) &&
+                      root.command(AppCommands::Undo), "restore the policy and undo the overlapping move");
+            root.frame();
             check(root.addAutomationPoint(3, start + 3 * length / 4, -6.0), "a Volume breakpoint on track 3");
             root.frame();
             check(root.placeClips({{12, 3, start + length / 2}}, "Move Clip") && root.error().empty(),
@@ -27267,7 +27279,7 @@ void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const 
         const auto keep = sel;
         OpRequest move;
         move.opType = "clip.move";
-        move.payload = {{"id", second}, {"to", 3 * bar / 4}, {"track", 4}};
+        move.payload = {{"id", second}, {"to", 3 * bar / 4}, {"track", 4}, {"_keepOverlap", true}};
         move.label = "Overlap audio clips";
         check(document->ops().submit(std::move(move)).ok && document->synchronise(), "create an audio overlap");
         root.frame();

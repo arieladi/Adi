@@ -26,6 +26,7 @@
 #include "adi/row_capture.hpp"
 #include "adi/clip_edit_ops.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/edit_plan.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/blob.hpp"
@@ -737,6 +738,37 @@ std::optional<std::int64_t> captureResizeEnd(OpContext& c, const Payload& reques
     const auto end = edit::addTime(start, detail::signedInteger(request.at("length")));
     return std::min(linear ? time.nanos(end) : end, limit->value);
 }
+// ADR-0255 d9: a direct move must not bypass a placement that would clear
+// another clip. Keep the common empty destination cheap. For mixed clocks
+// and all actual decisions, ask the same planner as an Arrangement drag.
+void guardMoveOverlap(OpContext& c, const Payload& before, std::int64_t track,
+                      std::int64_t tick, std::int64_t position, std::int64_t end) {
+    if (end <= position) return;
+    const bool linear = before.at("time_base") == 1;
+    const auto id = detail::signedInteger(before.at("id"));
+    std::optional<std::int64_t> lane;
+    if (!before.at("lane_id").is_null()) lane = detail::signedInteger(before.at("lane_id"));
+    SQLite::Statement candidate(c.db, linear
+        ? "SELECT 1 FROM clips WHERE track_id=? AND lane_id IS ? AND id<>? AND "
+          "(time_base=0 OR (length_ns>0 AND pos_ns<? AND pos_ns+length_ns>?)) LIMIT 1"
+        : "SELECT 1 FROM clips WHERE track_id=? AND lane_id IS ? AND id<>? AND "
+          "(time_base=1 OR (length_ticks>0 AND pos_ticks<? AND pos_ticks+length_ticks>?)) LIMIT 1");
+    candidate.bind(1, track);
+    if (lane) candidate.bind(2, *lane);
+    else candidate.bind(2);
+    candidate.bind(3, id);
+    candidate.bind(4, end);
+    candidate.bind(5, position);
+    if (!candidate.executeStep()) return;
+
+    const std::array moves{edit_plan::Move{id, {track, lane}, {0, tick}}};
+    const auto plan = edit_plan::describe(edit_plan::prepareMove(c.store, moves, {}));
+    if (!plan.ok) return;
+    for (const auto& effect : plan.effects)
+        if (effect.before && effect.before->id != id)
+            throw std::runtime_error("move would cover clip " + std::to_string(effect.before->id) +
+                                     ": use the placement planner");
+}
 bool clipPlacementApply(OpContext& c, const Payload& p, std::string& err, bool move) {
     try {
         const auto id = detail::signedInteger(p.at("id"));
@@ -777,8 +809,12 @@ bool clipPlacementApply(OpContext& c, const Payload& p, std::string& err, bool m
         if (move) {
             const auto track = detail::signedInteger(p.at("track"));
             values["track_id"] = track;
-            if (!before.at(lengthKey).is_null())
-                (void)edit::addTime(position, detail::signedInteger(before.at(lengthKey)));
+            if (!before.at(lengthKey).is_null()) {
+                const auto end = edit::addTime(position, detail::signedInteger(before.at(lengthKey)));
+                // History replays the placement actually accepted at the time.
+                if (!c.replay && !(p.contains("_keepOverlap") && p.at("_keepOverlap") == true))
+                    guardMoveOverlap(c, before, track, start, position, end);
+            }
         } else {
             const auto ticks = detail::signedInteger(p.at("length"));
             if (ticks < 0) throw std::runtime_error("clip length must be nonnegative");
@@ -1599,7 +1635,8 @@ constexpr Field kFClipCreate[] = {{"id", FieldType::Int, true},
 constexpr Field kFAudioAttach[] = {{"id",FieldType::Int,true},{"media",FieldType::Int,true},{"frames",FieldType::Int,true}};
 constexpr Field kFClipMove[] = {{"id", FieldType::Int, true},
                                 {"to", FieldType::Int, true},
-                                {"track", FieldType::Int, true}};
+                                {"track", FieldType::Int, true},
+                                {"_keepOverlap", FieldType::Bool, false}};
 constexpr Field kFClipResize[] = {{"id", FieldType::Int, true},
                                   {"pos", FieldType::Int, true},
                                   {"length", FieldType::Int, true}};
