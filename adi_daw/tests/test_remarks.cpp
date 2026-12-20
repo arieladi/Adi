@@ -356,6 +356,12 @@ void testInfoClipOperations() {
               plain.db().execAndGet("SELECT count(*) FROM clips WHERE id=4 AND track_id=2 AND length_ticks=5765760").getInt() == 1 &&
               notes() == 1,
           "SC-367: paste into an older Set omits only the unsupported note. " + paste.error);
+    const auto back = clip_edit::copyClip(*plain.store, 4, 48000);
+    const auto restored = clip_edit::preparePaste(*source.store, back, 5, 2, {0, 11531520}, 48000);
+    check(back.ok && restored.ok && clip_edit::commitPrepared(*source.store, restored).ok &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE id=5 AND track_id=2 AND length_ticks=5765760").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM object_info WHERE clip_id=5").getInt() == 0 && notes() == 1,
+          "SC-367: pasting back into a staged Set neither invents Info Text nor overwrites the source note");
 }
 
 int runAll() {

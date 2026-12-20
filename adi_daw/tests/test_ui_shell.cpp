@@ -8308,6 +8308,14 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             root.devices.submit = [&](const std::string &op, Payload payload) {
                 return document->deviceAction(op, std::move(payload));
             };
+            const auto infoAction = [](const juce::PopupMenu &menu) -> std::function<void()> {
+                for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+                    const auto &item = it.getItem();
+                    if (item.text == "Edit Info Text" && item.isEnabled)
+                        return item.action;
+                }
+                return {};
+            };
             const auto own = chainMenu();
             bool hasSave = false, hasPalette = false;
             for (juce::PopupMenu::MenuItemIterator it(own); it.next();) {
@@ -8315,6 +8323,13 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                 if (it.getItem().customComponent) hasPalette = true;
             }
             auto &db = document->store().db();
+            if (!db.tableExists("object_info")) {
+                check(!infoAction(own), "SC-308: a plain project has no chain Info Text command");
+                std::ifstream infoSchema(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                                         "docs/format/pending/info-text-1.41.sql");
+                check(static_cast<bool>(infoSchema), "SC-308: read the shared Info Text step");
+                db.exec(std::string{std::istreambuf_iterator<char>(infoSchema), std::istreambuf_iterator<char>()});
+            }
             if (!db.tableExists("device_chain_colors")) {
                 check(hasSave && !hasPalette, "SC-308: chain presets work before the colour step is enabled");
                 std::ifstream staged(ADI_CHAIN_COLOR_SCHEMA);
@@ -8331,6 +8346,30 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             const auto picked = [&] { return db.execAndGet(
                 "SELECT count(*) FROM device_chain_colors WHERE chain_id=909 AND color=0").getInt() == 1; };
             check(picked(), "SC-308: the rack chain menu assigns the first palette colour");
+            const auto editInfo = infoAction(chainMenu());
+            check(static_cast<bool>(editInfo), "SC-308: a rack chain offers Edit Info Text");
+            if (editInfo) {
+                editInfo();
+                auto *editor = dynamic_cast<juce::TextEditor *>(root.findChildWithID("objectInfo"));
+                check(editor && editor->isVisible() && editor->getText().isEmpty(),
+                      "SC-308: edit the chain in the shared Info View");
+                if (editor && editor->isVisible()) {
+                    editor->setText("Bright parallel");
+                    editor->onFocusLost();
+                    refresh();
+                    const auto noteCount = [&] { return db.execAndGet(
+                        "SELECT count(*) FROM object_info WHERE kind='chain' AND chain_id=909 AND text='Bright parallel'").getInt(); };
+                    check(noteCount() == 1, "SC-308: Info Text belongs to the selected chain");
+                    if (auto again = infoAction(chainMenu())) again();
+                    check(editor->isVisible() && editor->getText() == "Bright parallel",
+                          "SC-308: reopen the chain's own text");
+                    editor->onEscapeKey();
+                    if (noteCount() == 1)
+                        check(root.command(AppCommands::Undo) && !noteCount() && picked(),
+                              "SC-308: Undo removes only the note and keeps the chain colour");
+                    refresh();
+                }
+            }
             const auto toSave = chainMenu();
             for (juce::PopupMenu::MenuItemIterator it(toSave); it.next();)
                 if (it.getItem().text.startsWith("Save Preset") && it.getItem().action) it.getItem().action();
