@@ -1377,20 +1377,22 @@ void markedInputsKeepResampling() {
         audio::CallbackScope callback;
         captured=recorder.captureAndRender(io,transport,RecordingPunch::Within,{},nullptr,0,{&state,render});
     }
+    recorder.stop();
     auto result=finish(recorder,true);
-    check(captured.captured && captured.rendered && state.routed && result.failure==RecordingFailure::UnmeasuredInputGap &&
-          result.hasAttachableAudio() && result.startSample==500 && result.frames==4 &&
-          result.gaps().size()==1 && result.gaps().front()==RecordedGap{1,2},
-          "unmeasured hardware loss stops at its first unknown frame and retains earlier known missing frames");
+    check(captured.captured && captured.rendered && state.routed && result.failure==RecordingFailure::None &&
+          result.hasAttachableAudio() && result.startSample==500 && result.frames==8 &&
+          result.gaps().size()==2 && result.gaps()[0]==RecordedGap{1,2} && result.gaps()[1]==RecordedGap{4,1},
+          "SC-503: both measured and unmeasured input loss leave gaps without cutting the take short");
     {
         audio::WavReader inputFile(result.tracks.at(0).file),mixFile(result.tracks.at(1).file);
-        std::array<float,4> input{};
-        std::array<float,8> mix{};
-        const std::array expectedInput{.125f,0.f,0.f,.5f};
-        const std::array expectedMix{.25f,-.25f,.25f,-.25f,.25f,-.25f,.25f,-.25f};
-        check(inputFile.frames()==4 && mixFile.frames()==4 && inputFile.read(input.data(),4)==4 &&
-              mixFile.read(mix.data(),4)==4 && input==expectedInput && mix==expectedMix,
-              "native known loss replaces only the affected physical PCM and keeps valid Main resampling exact");
+        std::array<float,8> input{};
+        std::array<float,16> mix{};
+        const std::array expectedInput{.125f,0.f,0.f,.5f,0.f,.75f,.875f,1.f};
+        bool intact=mixFile.frames()==8 && mixFile.read(mix.data(),8)==8;
+        for(std::size_t i=0;i<mix.size();i+=2)
+            intact=intact && mix[i]==.25f && mix[i+1]==-.25f;
+        check(inputFile.frames()==8 && inputFile.read(input.data(),8)==8 && input==expectedInput && intact,
+              "SC-503: silence only the flagged physical frames and keep Main resampling exact");
     }
     result.discard();
     request.targets.resize(1);
@@ -1399,11 +1401,17 @@ void markedInputsKeepResampling() {
     input(recorder,transport,io);
     io.streamTimeSamples+=io.frames;
     io.unmeasuredInputGap=true;
+    io.in=nullptr;
     input(recorder,transport,io);
+    io.streamTimeSamples+=io.frames;
+    io.unmeasuredInputGap=false;
+    io.in=channels;
+    input(recorder,transport,io);
+    recorder.stop();
     result=finish(recorder,true);
-    check(result.failure==RecordingFailure::UnmeasuredInputGap && result.frames==physical.size() &&
-          result.hasAttachableAudio() && result.gaps().empty(),
-          "a block-wide unknown loss keeps the earlier prefix and never invents a source range");
+    check(result.failure==RecordingFailure::None && result.frames==3*physical.size() &&
+          result.hasAttachableAudio() && result.gaps().size()==1 && result.gaps().front()==RecordedGap{8,8},
+          "SC-503: a flagged block without input counts its engine frames and the same take resumes");
     result.discard();
 }
 bool passEquals(const RecordedPass& actual,std::uint64_t source,std::uint64_t frames,std::int64_t first,std::int64_t end) {
