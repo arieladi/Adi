@@ -4,6 +4,30 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-20 — Second look: `codex-work/time-envelopes` (`1821d8dc1`; fix `04e0996c2`, SC-556, SC-545, SC-547)
+
+- **Verdict:** **LAND AFTER FIXES** (Round 2 of 2 — Round 1 Finding 2 and most of Finding 1 are closed, and the `#955` merge is clean, but one real defect remains inside `04e0996c2`'s new Song Tempo `transformAutomationRange` branch).
+- **Build & tests on `1821d8dc1` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Merge commit `1821d8dc1` cleanly kept both `#948`'s `ClipMove` and SC-545's `deleteRange` across all 6 conflict files (`automation_clipboard.{cpp,hpp}`, `automation_splice_store.{cpp,hpp}`, `edit_plan.cpp`, `test_edit_plan.cpp`).
+  - Explicit GCC `-Wshadow -Werror` clean (`0` warnings) on all `7/7` changed `.cpp` source files (`automation_clipboard.cpp`, `automation_splice_store.cpp`, `clip_commands.cpp`, `edit_plan.cpp`, `snapshot.cpp`, `ui_arrangement.cpp`, `ui_shell.cpp`).
+  - `4/4` full Linux `ctest` suites PASS under Xvfb:
+    - `adi_time_edit_tests` (`11.75 s`)
+    - `adi_edit_plan_tests` (`13.83 s`)
+    - `adi_automation_splice_tests` (`1.02 s`)
+    - `adi_ui_shell_tests` (`186.52 s`, including the expanded `songTempoEnvelope` and `lockEnvelopes`)
+- **Round 1 findings status (`04e0996c2`):**
+  1. **Round 1 Finding 2 (dragging a Song Tempo breakpoint over the implicit tick-0 start):** **Closed.** `editSongTempo` (`ui_shell.cpp:6777`) removes synthetic `0` from `erase`, verified by `songTempoEnvelope`.
+  2. **Round 1 Finding 1 — Delete / Cut / Copy / Paste / Duplicate, `Insert Shape`, and `Simplify Envelope` on Song Tempo:** **Closed.** `deleteTempoSpan`, `tempoSpan` + `EnvelopeCopy::tempo` + `replaceAutomationRange` (which preserves the outgoing tempo at `end` via `resume`), omitting the 4 Exponential/Logarithmic shapes from the `Insert Shape` menu (the remaining 6 shapes emit only `curve` 0 or 1), and `simplifyAutomationRange` (tick axis, skipping fitted runs with `curve > 1`) all work cleanly.
+  3. **Remaining defect inside Round 1 Finding 1's `transformAutomationRange` fix (`ui_shell.cpp:7056-7103`) — High (wrong sound / damaged song outside the selection):**
+     - **Repro:** With Song Tempo breakpoints at tick `0` (`120 BPM`), beat `1` (`100 BPM`), and beat `3` (`160 BPM`) — the exact setup in `test_ui_shell.cpp:songTempoEnvelope` where the song plays `160 BPM` from beat `3` onward (or with a later breakpoint at beat `8` at `120 BPM`) — select `[0, 4*beat)` and apply **Skew** (`{0, 4*beat, 0, 4*beat, {20, 999, 20, 999, 20, 500}, false}`), **Top/Bottom** vertical scaling, or an outward **Stretch** (`[0, 8*beat)` without Shift). After skewing beat `3` down to `106.48 BPM`, **`tempo->bpmAt(4*beat)` and the entire rest of the song after the selection silently drop from `160 BPM` to `106.48 BPM`** (or `[4*beat, 8*beat)` silently rewrites from `152 -> 120 BPM` to `106.48 -> 120 BPM`). Similarly, stretching `[0, 4*beat)` outward to `[0, 8*beat)` without Shift when a later breakpoint sits at `12*beat` drops the boundary tempo at `8*beat` and alters `[8*beat, 12*beat)`.
+     - **Cause:** `ui_shell.cpp:7100` (`if (!transform.pushLater && end < to) points.push_back({0, end, snapshot->tempo->bpmAt(to), 0.f, 0});`) only writes an outgoing boundary breakpoint when `end < to`. Whenever `end >= to` (every Skew, vertical scale, and outward non-Shift Stretch) and there is no existing `tempo_map` row at `end`, nothing restores the unselected tail's tempo at `end` — unlike `replaceAutomationRange` right above it (`ui_shell.cpp:6971-6988`), which inserts `resume{0, end, current->tempo->bpmAt(end), resume.tension, resume.curve}` whenever `!atEnd`. (Also, in the same loop at `ui_shell.cpp:7082-7098`, compressing two close breakpoints so both round to the same `tick` produces duplicate `point.time` entries and fails `editSongTempo`'s `!ticks.insert(point.time).second` check.)
+     - **Fix size:** Tiny (~8 lines in `ui_shell.cpp:7059-7103`: track `atEnd` and the active outgoing `resume` curve/tension at `end`, insert the boundary point at `end` whenever `!transform.pushLater && !atEnd` — holding `bpmAt(to)` for `end < to` and resuming `bpmAt(end)` with `resume.curve`/`resume.tension` for `end >= to` — and overwrite any prior entry at the same `tick` in `points`, plus assert `root.current()->tempo->bpmAt(4 * beat) == 160.` after the `skew` in `songTempoEnvelope`).
+- **Landing-line join status:** `1821d8dc1` is based on `origin/main` at `#955` (`7ce8acf56`), not yet joined with `origin/land/info-text-20-December-2026` (`01e5f7909`), and `git merge-tree` reports **0 conflicts** against `origin/land/info-text-20-December-2026`. Held off joining while the `transformAutomationRange` defect remains open.
+- **For win:** `codex-work/time-envelopes` (`1821d8dc1`) — **LAND AFTER FIXES** (Round 2 of 2: Round 1 Finding 2, Song Tempo Delete/Clipboard/`Insert Shape`/`Simplify`, `#955` merge, `6/6` validators, `7/7` `-Wshadow`, and `4/4` suites all pass; one High defect remains inside `04e0996c2`'s `transformAutomationRange` (`ui_shell.cpp:7100`), which omits the outgoing boundary point at `end` whenever `end >= to`, so Skew / vertical Scale / outward Stretch silently change the song's tempo after the selection; tiny ~8-line fix, and `merge-tree` vs `origin/land/info-text-20-December-2026` is 0 conflicts).
+
+---
+
 ## 2026-12-20 — Join with landing line: `codex-work/info-text` (`0b7004dc5`; merge of `origin/land/drum-kit-20-December-2026` `439f98132` into `ad897ce68`)
 
 - **Status:** **JOINED AND PUSHED** (`origin/codex-work/info-text` fast-forwarded `ad897ce68..0b7004dc5` after verifying remote head was still `ad897ce68`).
