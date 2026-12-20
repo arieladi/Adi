@@ -39526,13 +39526,28 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
           "SC-547: Simplify removes a redundant tempo breakpoint and preserves the ramp");
     const edit::AutomationTransform stretch{0, 4 * beat, 0, 8 * beat, std::nullopt, false};
     check(root.transformAutomationRange(laneId, stretch, "Stretch Automation") &&
-              pointAt(2 * beat) && pointAt(6 * beat) && !pointAt(beat) && undoTempo(),
+              pointAt(2 * beat) && pointAt(6 * beat) && !pointAt(beat) &&
+              root.current()->tempo->bpmAt(8 * beat) == 160. && undoTempo(),
           "SC-547: stretching Song Tempo moves the map events in one undo step");
     const edit::AutomationTransform skew{0, 4 * beat, 0, 4 * beat,
         edit::AutomationValueTransform{20., 999., 20., 999., 20., 500., false}, false};
     check(root.transformAutomationRange(laneId, skew, "Skew Automation") &&
-              root.current()->tempo->bpmAt(3 * beat) < 160. && undoTempo(),
-          "SC-547: skew changes BPM in the selected span");
+              root.current()->tempo->bpmAt(3 * beat) < 160. &&
+              root.current()->tempo->bpmAt(4 * beat) == 160. && root.current()->tempo->bpmAt(8 * beat) == 160. &&
+              undoTempo(), "SC-547: skew leaves the unselected tempo unchanged");
+    const edit::AutomationTransform scaleTempo{0, 4 * beat, 0, 4 * beat,
+        edit::AutomationValueTransform{20., 999., 20., 500., 20., 500., false}, false};
+    check(root.addAutomationPoint(1, 12 * beat, 70.) &&
+              root.transformAutomationRange(laneId, scaleTempo, "Stretch Automation") &&
+              root.current()->tempo->bpmAt(3 * beat) < 160. &&
+              std::abs(root.current()->tempo->bpmAt(4 * beat) - 150.) < 1.e-8 && std::abs(root.current()->tempo->bpmAt(9 * beat) - 100.) < 1.e-8 &&
+              undoTempo() && root.transformAutomationRange(laneId, stretch, "Stretch Automation") &&
+              std::abs(root.current()->tempo->bpmAt(8 * beat) - 110.) < 1.e-8 && std::abs(root.current()->tempo->bpmAt(10 * beat) - 90.) < 1.e-8 &&
+              undoTempo() && undoTempo(), "SC-547: scaling and outward stretch resume the original ramp");
+    const edit::AutomationTransform compressTempo{0, 4 * beat, 0, 1, std::nullopt, false};
+    check(root.transformAutomationRange(laneId, compressTempo, "Stretch Automation") &&
+              root.current()->tempo->bpmAt(0) == 100. && undoTempo(),
+          "SC-547: when two breakpoints round to the same tick the later point wins");
     auto &canvas = root.arrangement.canvas;
     auto &geometry = root.arrangement.geometry;
     geometry.resizeTrack(1, 112);

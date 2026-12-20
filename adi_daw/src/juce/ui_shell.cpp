@@ -7065,7 +7065,14 @@ bool AdiRootComponent::transformAutomationRange(std::int64_t lane, const edit::A
         std::vector<std::uint64_t> remove;
         std::vector<engine::AutomationPointNode> points;
         const auto first = std::min(from, begin), last = std::max(to, end);
+        engine::AutomationPointNode resume{0, end, snapshot->tempo->bpmAt(last), 0.f, 0};
+        bool atEnd = false;
         for (auto point : snapshot->songTempo->envelopes.front()->points) {
+            if (end >= to && point.time < end) {
+                resume.curve = point.curve;
+                resume.tension = point.tension;
+            } else if (end >= to && point.time == end)
+                atEnd = true;
             if (point.time < first || !point.id)
                 continue;
             if (transform.pushLater && point.time >= to) {
@@ -7095,10 +7102,12 @@ bool AdiRootComponent::transformAutomationRange(std::int64_t lane, const edit::A
             }
             if (p.time == 0 && first < begin)
                 points.push_back({0, first, value, 0.f, 0});
+            if (!points.empty() && points.back().time == tick)
+                points.pop_back();
             points.push_back({0, tick, value, p.tension, p.curve});
         }
-        if (!transform.pushLater && end < to)
-            points.push_back({0, end, snapshot->tempo->bpmAt(to), 0.f, 0});
+        if (!transform.pushLater && !atEnd)
+            points.push_back(resume);
         return editSongTempo(std::move(points), std::move(remove), label);
     }
     auto prepared = edit::prepareAutomationTransform(submitter_.store(), lane, transform, editRate(), label,
