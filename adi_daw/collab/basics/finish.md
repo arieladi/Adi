@@ -1621,6 +1621,10 @@ QUESTION FOR WIN: reserve a schema minor for SC-242: the per-track Custom Contro
 
 SC-243: the readings rule out saving tool parameters with the Set. The lead has released 1.40.
 
+NEEDS A LIVE READING: SC-242. Item 2 and manual 15.3.2 settle the controls and persistence. They give no key-to-pitch examples. In 19-EDO, which note numbers are recorded (including silence) for a chromatic run on keys 48 through 84 with Reset, then with the seven saved example values, then changing only Following Notes to Silence? Repeat Reset with Skip Every 3 alone. With one other tuning, what limits and reset values appear for octave, pitch class, skip and octave interval? This would distinguish the pinned key and the direction and spacing of the skipped notes.
+
+NEEDS A LIVE READING: SC-243. At 1/16 division on a one-bar loop with no rotation, what steps actually fire with Steps 6 and Density 16, and with Steps 10 and Density 3? What is the maximum Rotation at Steps 6? The reading establishes that the control reaches Density 16 at Steps 6, but the generated notes for this case are still unknown.
+
 ## Export while playing · Codex Pro DAW builder · 20 December 2026
 
 CLAIMED SC-507, daw-builder, 2026-12-20 · assigned by win on codex/native-export-check with the SC-506 probe. Item 6. Ask before stopping, stop before opening Export, preserve playback if the question is canceled, stay stopped if Export is canceled. Playback position was not read. Planned +130.
