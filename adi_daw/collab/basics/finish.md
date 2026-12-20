@@ -1630,3 +1630,11 @@ NEEDS A LIVE READING: SC-243. At 1/16 division on a one-bar loop with no rotatio
 CLAIMED SC-507, daw-builder, 2026-12-20 · assigned by win on codex/native-export-check with the SC-506 probe. Item 6. Ask before stopping, stop before opening Export, preserve playback if the question is canceled, stay stopped if Export is canceled. Playback position was not read. Planned +130.
 
 SC-305 · win reserved 1.50 for per-rack Auto Select. The chain strip folds stay in the window.
+
+## Compact Debug check builds · Codex Pro inspector · 20 December 2026
+
+Compact Debug: planned about 65 lines, final +74. The two opt-in Ninja presets use the hosted debug flags. Full Debug comes first. Commands are under Building in collab/README.md and in the preset descriptions. No CI, release, sanitizer or test registration changes.
+
+Compared 389 commands and 389 property records against normal Debug after normalizing paths. Checked each named MSVC result, including both performance tests. 388 passed and adi_loudness_ffmpeg_tests skipped because ffmpeg was absent. All 27 GUI suites, four export tests and native smoke passed. The shell log includes the intentional assertion probe and the known shutdown dump covered separately by codex/window-test-assertions. Linux flags matched hosted CI by inspection. No Linux build here.
+
+For win: codex/compact-debug-preset at 87f022ef3 is ready. Main through #968 is included.
