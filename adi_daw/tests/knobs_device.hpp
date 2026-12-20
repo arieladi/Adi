@@ -21,7 +21,7 @@ class Knobs final : public device::DeviceInstance {
     // "test" plug-in's id is its lane ref as it stands, where a CLAP id is hex turned decimal).
     // The format is "test" unless a test needs the session to read the ids as a CLAP plug-in's
     // ("clap": eight hex digits, the lane's ref their decimal, ADR-0165).
-    explicit Knobs(std::string cutoffId = "cutoff", std::string format = "test") {
+    explicit Knobs(std::string cutoffId = "cutoff", std::string format = "test", std::string gainId = "gain") {
         identity_.name = "UI knobs";
         identity_.format = std::move(format);
         params_[0].id = std::move(cutoffId);
@@ -32,7 +32,7 @@ class Knobs final : public device::DeviceInstance {
         // The defaults are where the knobs start, so Return to Default (manual 41.6) is a move
         // back to where a test found them.
         params_[0].defaultValue = device::ParamValue::withReal(0.5, hertz(0.5));
-        params_[1].id = "gain";
+        params_[1].id = std::move(gainId);
         params_[1].name = "Gain";
         params_[1].defaultValue = device::ParamValue::fromNormalized(0.25);
     }
@@ -48,7 +48,7 @@ class Knobs final : public device::DeviceInstance {
                 std::snprintf(text, sizeof text, "%.0f Hz", hz);
             else
                 std::snprintf(text, sizeof text, "%.1f kHz", hz / 1000);
-        } else if (id == "gain") {
+        } else if (id == params_[1].id) {
             std::snprintf(text, sizeof text, "%.1f dB", -36 + normalized * 48);
         } else {
             return {};

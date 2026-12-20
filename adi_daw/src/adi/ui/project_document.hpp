@@ -608,7 +608,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool closeAutomationWrites(std::optional<std::int64_t> deviceId = {});
     bool commitAutomation(std::vector<AutomationPass>,std::vector<OpRequest> requests={});
     std::optional<AutomationPass> prepareParameterAutomation(std::int64_t,const device::ParamDescriptor&,
-                                                            double before,double after);
+                                                            double before,std::optional<double> after);
     void suspendParameterAutomation(AutomationPass&);
     bool observeNativeAutomation(std::int64_t,const device::ParamDescriptor&,engine::ParamEventKind,double before,double after,
                                  const std::shared_ptr<const gesture::OwnerToken>&);

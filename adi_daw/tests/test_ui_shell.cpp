@@ -34581,7 +34581,82 @@ void chordCombInfo(AppCommands &commands, const std::filesystem::path &dir) {
               root.infoText().contains("higher harmonics fade sooner"),
           "SC-484: Info View describes Color on the knob itself");
 }
+void hostedXYRecording(const std::filesystem::path &dir) {
+    const auto loader = [](const engine::DeviceRequest &, std::string &) {
+        return std::make_unique<test::Knobs>("0000001f", "clap", "00000020");
+    };
+    std::string error;
+    auto song = ProjectDocument::open(dir / "record-xy.adi", true, loader, error);
+    if (!song) { check(false, "SC-326: open the automation fixture"); return; }
+    auto &db = song->store().db();
+    std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                      "docs/format/pending/device-panel-axes-1.46.sql");
+    db.exec(std::string{std::istreambuf_iterator<char>{sql}, {}});
+    rows::PluginRef plugin;
+    plugin.format = "clap";
+    plugin.uid = test::kKnobsUid;
+    plugin.name = "Two controls";
+    plugin.subtype = "effect";
+    song->prepare(48000, 64);
+    if (!song->insertPlugin(plugin, 2)) { check(false, "SC-326: insert automation fixture"); return; }
+    const auto id = song->parameterFeed().current()->front().id;
+    check(song->deviceAction("device.setPanel", {{"dev", id}, {"params", nullptr},
+              {"axes", Payload::array({"0000001f", "00000020"})}}), "SC-326: assign two CLAP parameters");
+    song->setAutomationArmed(true);
+    check(song->startRecording(0, 0, false) && song->session().automationArmed(), "SC-326: record automation");
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.frames = 64;
+    io.numOut = 2;
+    io.out = outputs;
+    song->process(io);
+    song->tick(0);
+    const auto target = song->parameterFeed().current()->front();
+    const auto before = OpJournal(song->store()).headSeq();
+    std::shared_ptr<const gesture::OwnerToken> owner;
+    using Event = engine::ParameterPairEvent;
+    const auto send = [&](Event event, double x, double y) {
+        const engine::ParameterPair pair{{{"0000001f", x}, {"00000020", y}}};
+        const bool ok = song->parameterPairGestureExpected(id, pair, event, target.runtime, target.instance, owner);
+        if (!ok) std::fprintf(stderr, "X-Y event %d: %s\n", static_cast<int>(event), song->error().c_str());
+        return ok;
+    };
+    check(send(Event::Begin, .5, .25) && send(Event::Value, .2, .7) && send(Event::Cancel, .2, .7) &&
+              !owner && OpJournal(song->store()).headSeq() == before, "SC-326: cancelling records neither axis");
+    bool moved = send(Event::Begin, .5, .25);
+    for (int step = 1; step <= 8; ++step) {
+        moved = moved && send(Event::Value, step / 10., 1. - step / 10.);
+        io.streamTimeSamples += io.frames;
+        song->process(io);
+    }
+    check(moved && send(Event::End, .8, .2) && !owner, "SC-326: record eight X-Y moves and release");
+    song->stopRecording();
+    song->release();
+    const auto recorded = [&](const std::string &ref, double first, double last) {
+        const auto lane = db.execAndGet("SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='device' "
+                                        "AND owner_id=" + std::to_string(id) + " AND param_ref='" + ref + "'").getInt64();
+        const auto data = song->store().getAutomationData(lane, {});
+        if (!data) return false;
+        const StreamReader<AutomationPoint> points(*data, FourCC::Automation);
+        bool started = false;
+        for (std::uint32_t i = 0; i < points.count(); ++i)
+            if (const auto point = points.at(i)) {
+                if (std::abs(point->value - first) < 1.e-6) started = true;
+                if (started && std::abs(point->value - last) < 1.e-6) return true;
+            }
+        return false;
+    };
+    const auto undo = song->ops().nextUndo();
+    check(recorded("31", .1, .8) && recorded("32", .9, .2), "SC-326: both CLAP lanes follow the drag");
+    check(undo && undo->label == "Record Automation" && song->ops().undo().ok && song->synchronise() &&
+              OpJournal(song->store()).headSeq() == before && db.execAndGet("SELECT count(*) FROM automation_lanes").getInt() == 0 &&
+              song->ops().redo().ok && song->synchronise() && recorded("31", .1, .8) && recorded("32", .9, .2),
+          "SC-326: one Record Automation step undoes and redoes both lanes without a static edit");
+}
+
 void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
+    hostedXYRecording(dir);
     std::string error;
     auto document = ProjectDocument::open(dir / "plugin-xy.adi", true, test::knobsLoader("0000001f", "clap"), error);
     if (!document) { check(false, "SC-326: the X-Y fixture opens"); return; }

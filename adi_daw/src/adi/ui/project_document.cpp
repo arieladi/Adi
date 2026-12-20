@@ -4786,8 +4786,19 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
     using Event = engine::ParameterPairEvent;
     std::vector<OpRequest> requests;
     const auto now = captureNowMs();
+    const auto owns = [&](const AutomationPass &pass) {
+        return owner && pass.owner && owner->sameOwner(*pass.owner);
+    };
     const auto cancel = [&] {
-        return !owner || parameterOps_.uiParameterPairEvent(id, values, Event::Cancel, now, owner, requests);
+        if (!owner) return true;
+        // Cancel can clear the token. Discard only the passes opened by this drag.
+        std::erase_if(parameterWrites_, [&](const auto &entry) {
+            if (!owns(entry.second)) return false;
+            if (const auto lane = entry.second.suspendedLane)
+                session_.finishAutomationWrite(*lane, false);
+            return true;
+        });
+        return parameterOps_.uiParameterPairEvent(id, values, Event::Cancel, now, owner, requests);
     };
     if (event == Event::Cancel) {
         const bool cancelled = cancel();
@@ -4805,6 +4816,25 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
         error_ = "That device changed while it was being edited. Start a new edit.";
         return false;
     }
+    // Read both defaults before the preview changes either knob. Recording can
+    // also start in the middle of a gesture, so retry on the first armed Value.
+    engine::Session::DriverClock clock;
+    const bool writing = (event == Event::Begin || event == Event::Value) && recording_ &&
+                         session_.automationArmed() && session_.readDriverClock(clock) && clock.playing;
+    std::array<std::optional<AutomationPass>, 2> opening;
+    if (writing) {
+        const auto *instance = session_.instanceFor(id);
+        for (std::size_t axis = 0; instance && axis < values.size(); ++axis) {
+            const auto &param = values[axis].first;
+            if (parameterWrites_.contains({id, param})) continue;
+            for (std::int32_t index = 0; index < instance->paramCount(); ++index) {
+                const auto *desc = instance->paramAt(index);
+                if (!desc || desc->id != param) continue;
+                opening[axis] = prepareParameterAutomation(id, *desc, instance->getParam(param).normalized, std::nullopt);
+                break;
+            }
+        }
+    }
     const bool taken = parameterOps_.uiParameterPairEvent(id, values, event, now, owner, requests);
     const bool committed = commitCaptured(requests);
     followOverrides();
@@ -4814,7 +4844,30 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
         if (committed) error_ = "The plug-in did not take the paired edit.";
         return false;
     }
+    if (writing) {
+        for (std::size_t axis = 0; axis < values.size(); ++axis) {
+            const auto &[param, normalized] = values[axis];
+            const auto key = std::make_pair(id, param);
+            if (opening[axis]) {
+                opening[axis]->owner = owner;
+                parameterWrites_.try_emplace(key, std::move(*opening[axis]));
+            }
+            const auto found = parameterWrites_.find(key);
+            if (event != Event::Value || found == parameterWrites_.end() || !owns(found->second)) continue;
+            auto &pass = found->second;
+            suspendParameterAutomation(pass);
+            pass.value(clock, normalized);
+            pass.touched = true;
+        }
+    }
     if (event == Event::End) {
+        for (const auto &axis : values) {
+            const auto found = parameterWrites_.find({id, axis.first});
+            if (found == parameterWrites_.end() || !owns(found->second)) continue;
+            if (!commitParameterAutomation(id, axis.first)) return false;
+            owner.reset();
+            return true;
+        }
         const auto result = ops_.commitPrepared([&](Store &, Actor) -> CommitResult {
             auto outcome = parameterOps_.commitPending(*owner, now);
             if (outcome.durable) return std::move(*outcome.durable);
@@ -5048,10 +5101,10 @@ bool ProjectDocument::commitAutomation(std::vector<AutomationPass> passes,std::v
 }
 
 std::optional<ProjectDocument::AutomationPass> ProjectDocument::prepareParameterAutomation(std::int64_t id,
-        const device::ParamDescriptor &descriptor,double before,double after) {
+        const device::ParamDescriptor &descriptor,double before,std::optional<double> after) {
     const auto *instance=session_.instanceFor(id);
-    if(!instance || !descriptor.automatable || descriptor.missing ||
-       !std::isfinite(before) || !std::isfinite(after) || before==std::clamp(after,0.0,1.0))return std::nullopt;
+    if(!instance || !descriptor.automatable || descriptor.missing || !std::isfinite(before) ||
+       (after && (!std::isfinite(*after) || before==std::clamp(*after,0.0,1.0))))return std::nullopt;
     const auto ref=engine::automationParamRef(instance->identity().format,descriptor.id);
     std::uint32_t numeric=0;
     if(!ref || !parseDeviceParamRef(*ref,numeric))return std::nullopt;
@@ -5150,7 +5203,19 @@ bool ProjectDocument::commitParameterAutomation(std::int64_t id,const std::strin
     const auto found=parameterWrites_.find({id,param});
     if(found==parameterWrites_.end() || !releaseParameterPreview(found->second.owner))return false;
     std::vector<AutomationPass> passes;
-    passes.push_back(std::move(found->second));parameterWrites_.erase(found);
+    // A paired gesture has one preview and one history step, including when
+    // Stop closes the writes before the pointer is released.
+    const auto owner = found->second.owner;
+    passes.push_back(std::move(found->second));
+    parameterWrites_.erase(found);
+    if (owner) {
+        for (auto it = parameterWrites_.begin(); it != parameterWrites_.end();) {
+            if (it->second.owner && owner->sameOwner(*it->second.owner)) {
+                passes.push_back(std::move(it->second));
+                it = parameterWrites_.erase(it);
+            } else ++it;
+        }
+    }
     return commitAutomation(std::move(passes));
 }
 
