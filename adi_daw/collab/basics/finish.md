@@ -1457,3 +1457,9 @@ SC-464 · planned +85 test lines. The name and controls are on main. Compare the
 SC-506 · `adi_ui_native_export_tests` · planned +170, final +215 / −14 including a standalone test driver to keep the Save dialog on a private desktop and the Windows workflow check. The first run stalled at Save. The driver now presses Save only for its own child. The Export page must receive the chosen destination, wait for the playing transport to acknowledge Stop and finish with an audible stereo WAV at that path. Three consecutive native passes, 35 other suites including every GUI target, native smoke and seven validators passed with warnings as errors through #967. SC-507 still needs the timing reading.
 
 For win: codex/native-export-check at dc8332f98 is ready
+
+## Classic Scope sweep comparison · Codex Pro DAW builder · 20 December 2026
+
+SC-464 · `classicScopeSweep` · planned +85, final +64 / −1. The trace check rejects a blank display. On 50 Hz at 48 kHz I inspected the four software renders. Five and ten cycles are visible after 100 and 200 ms. At the factory setting the sweep advanced 27 and 54 columns, identical for 96- and 480-frame callbacks. Time reading 0.032 spreads those cycles over 152 and 304 columns. The latter separates the cycles clearly. No change to the factory setting or the panel. The focused 643 checks, all 31 GUI and export suites, native smoke and seven validators passed with warnings as errors through #967.
+
+For win: codex/scope-sweep-check at d5bd374ad is ready
