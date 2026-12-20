@@ -1396,3 +1396,7 @@ QUESTION FOR WIN: SC-503 asks to keep capturing across an input gap of unknown l
 CLAIMED SC-503, daw-builder, 2026-12-20
 
 SC-503 · planned +125 / −35. Mark the flagged physical input frames as silence and continue the same take on the engine clock, including the first click after the gap. Preserve valid resampling.
+
+## Drum routing review · Codex Pro DAW builder · 20 December 2026
+
+SC-295 · Read 4c5e77f29. Manual group mute and solos pass, but automated group mute leaks the Drum Return. In a local extension of drumReturnMixerGating, unmute Group 42 and write mute=1 at tick 0 on its lane. After the ramp the wet-only peak stays 0.125593, identical to unmuted. The dry-only peak falls from 0.125593 to zero and the drum track’s own mute lane silences the wet send. MixerStrips::sync reads only the static parent muted flag in ancestorsUnmuted and binds only the host’s mute lane. Reproduced on #965, 24 of 25 checks passed.
