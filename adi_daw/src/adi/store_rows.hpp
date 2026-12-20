@@ -29,8 +29,11 @@
 #include "adi/midi_program.hpp"
 #include <array>
 
+#include "adi/controller_layout.hpp"
 #include "adi/track_recording.hpp"
+#include "adi/rack_zones.hpp"
 #include "adi/tempo_ramp.hpp"
+#include "adi/clip_warp_settings.hpp"
 #include "adi/return_send_tap.hpp"
 #include "adi/engine/clip_fade.hpp"
 
@@ -141,6 +144,7 @@ struct Track {
     std::int64_t automationMode = 0;
     std::optional<std::int64_t> freezeMediaId;
     TrackRecordingOptions recording;
+    ControllerLayout layout = ControllerLayout::All;
     std::optional<ReturnSendTap> returnSendTap{};
     TrackAudioOutputMode audioOutputMode = TrackAudioOutputMode::Normal;
     std::optional<TrackAudioInput> audioInput{};
@@ -219,6 +223,9 @@ struct Clip {
     bool operator==(const Clip&) const = default;
 };
 
+// SC-219 is staged until the project format includes the per-source switch.
+[[nodiscard]] bool clipRamAvailable(const Store& store);
+
 struct AudioClip {
     std::int64_t clipId = 0;
     std::int64_t mediaId = 0;
@@ -231,6 +238,8 @@ struct AudioClip {
     bool reverse = false;
     std::int64_t channelMode = 0;
     std::optional<std::vector<std::byte>> warpMarkers{};
+    bool ramMode = false;
+    ClipWarpSettings warpSettings{};
     bool operator==(const AudioClip&) const = default;
 };
 
@@ -326,6 +335,12 @@ struct PluginRef {
     std::optional<std::int64_t> shellId;
 };
 
+struct DrumSend {
+    std::int64_t id = 0;
+    std::optional<std::int64_t> returnChain, returnTrack;
+    double gainDb = 0;
+};
+
 /// `device_chains`: exactly one owner, a track or a rack device (the schema's
 /// CHECK). A chain directly on a track IS that track's signal path.
 struct DeviceChain {
@@ -336,6 +351,11 @@ struct DeviceChain {
     std::string name;
     bool muted = false;
     bool soloed = false;
+    std::optional<std::int64_t> color;
+    rack::Zones zones{};
+    std::optional<rack::DrumMapping> drum{};
+    std::vector<DrumSend> drumSends{};
+    double volumeDb = 0.0, pan = 0.0;
 };
 
 /// `devices`: one row per device in a chain, in `ord` order. Read in
@@ -468,6 +488,7 @@ struct Model {
     std::vector<Media> media;
     std::vector<Routing> routing;
     std::vector<PluginRef> pluginRefs;
+    bool drumRackStorage = false;
     std::vector<DeviceChain> deviceChains;
     std::vector<Device> devices;
     std::vector<PluginParam> pluginParams;
@@ -499,6 +520,7 @@ void readClipNotes(Model&, const Store&, std::int64_t clipId);
 /// Never throws: SQLiteCpp does, and a caller of the projection did not choose
 /// that vocabulary. A table that cannot be read leaves its vector empty and
 /// appends to `problems`.
+[[nodiscard]] std::map<std::int64_t, ControllerLayout> readControllerLayouts(const Store&);
 [[nodiscard]] Model readModel(const Store&);
 
 struct PitchExtractionRows {

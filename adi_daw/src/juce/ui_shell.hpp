@@ -25,6 +25,7 @@
 #include "ui_arrangement.hpp"
 #include "ui_history.hpp"
 #include "ui_browser.hpp"
+#include "ui_grooves.hpp"
 #include "ui_controlbar.hpp"
 #include "ui_look.hpp"
 #include "ui_place.hpp"
@@ -46,6 +47,8 @@
 #include <span>
 #include <type_traits>
 #include <variant>
+namespace adi { struct DrumTarget; }
+namespace adi::library { struct Item; }
 namespace adi::automation {
 struct NativeSpliceKnot;
 }
@@ -235,6 +238,13 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         CompareSwitch,
         CompareCopy,
         TapTempo,
+        ToggleGroovePool,
+        ExtractGroove,
+        SaveDefaultSet,
+        SaveTemplate,
+        SpeakCommands,
+        SpeakLimits,
+        SpeakSeconds,
         MidiMap,
         LastId = MidiMap
     };
@@ -293,6 +303,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     // Live's Wrap Tab Navigation (§41.1.1), on by default: Tab from an area's last control
     // returns to its first; off, it stops there.
     bool wrapTabNavigation() const noexcept { return wrapTab_; }
+    bool speaks(int id) const;
+    bool toggleSpeech(int id, std::string &why);
     bool setWrapTabNavigation(bool on, std::string &why);
     // Live's Move Clips with Arrow Keys (§41.1.1), on by default; off, left and right
     // collapse a selection to its start or its end.
@@ -575,7 +587,7 @@ class AdiRootComponent final : public juce::Component,
     void enablementChanged() override;
     void mouseDown(const juce::MouseEvent &) override;
     // On the Info box (the director's Mac test of 4 December): a click starts its picture again
-    // (resetInfoAnalyser), a double-click opens the Mix View's Analysis tab.
+    // (resetInfoAnalyser), a double-click opens the independent Analysers window.
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
@@ -593,8 +605,15 @@ class AdiRootComponent final : public juce::Component,
     // letter, selected; the returns shown again if they were hidden. With `group`, Insert Return Track
     // in Group (ADR-0247 d2): inside it, after what it holds, lettered with its initial ("DA").
     bool insertTrack(bool midi, std::optional<std::int64_t> after = std::nullopt);
+    std::function<void(std::int64_t)> saveTrackDefault;
+    std::function<SubmitResult(std::vector<OpRequest>)> submitNewTrack;
     bool insertReturnTrack(std::int64_t group = 0);
     void attachTrackRendering(ProjectDocument &document) noexcept { trackRenderDocument_ = &document; }
+    struct RackMenu {
+        std::vector<rows::DeviceChain> chains;
+        bool colors = false;
+    };
+    RackMenu rackMenu(std::int64_t device) const;
     void addTrackRenderItems(juce::PopupMenu &, std::int64_t track);
     void mark(unsigned bits) noexcept { dirty_.mark(bits); }
     const SnapshotReader &reader() const noexcept { return *reader_; }
@@ -639,6 +658,9 @@ class AdiRootComponent final : public juce::Component,
     ViewStateStore &viewStateStore() noexcept { return persistence_; }
     // A message for the Status Bar from outside the root (the application's commands).
     void say(std::string message);
+    void announce(const juce::String &);
+    void announceLimits(juce::Slider &);
+    juce::String lastAnnouncement;
     std::function<void(const std::string &)> onStatusMessage;
     // The fade editor's saved fades and the fade new fades start from (sheet fades-1, 3): the user's, kept
     // by the application in a file of the app's data as the Export page's presets are; none in a test
@@ -655,7 +677,7 @@ class AdiRootComponent final : public juce::Component,
     bool canUndo(bool redo) const {
         if (recordingHoldsHistory())
             return false;
-        const bool held = editsHeld && editsHeld();
+        const bool held = clipView.hasToolPreview() || (editsHeld && editsHeld());
         return redo ? submitter_.canRedo() && !held
                     : submitter_.canUndo() || held || (pluginEditorStateHeld && pluginEditorStateHeld());
     }
@@ -891,6 +913,7 @@ class AdiRootComponent final : public juce::Component,
     TransportBar transport;
     StatusBar status;
     BrowserPanel browser{*this};
+    GroovePoolView grooves{*this};
     std::function<void(std::filesystem::path)> selectSamplePreview;
     std::function<void(std::filesystem::path, double fraction)> playSamplePreview;
     std::function<void()> stopSamplePreview;
@@ -943,6 +966,7 @@ class AdiRootComponent final : public juce::Component,
     void settlePluginWindows() { windowFollower_.handleUpdateNowIfNeeded(); }
     // The document owner's timer follows commits and gesture/recording holds outside drawing.
     void refreshHistoryControls();
+    void refreshMidiControls();
     // WIN-03, Live's Auto-Open Plug-In Windows: a plug-in just added opens its window once the device
     // feed shows it (within a second of frames), when the setting is on. The app calls it after an
     // insert lands.
@@ -953,6 +977,9 @@ class AdiRootComponent final : public juce::Component,
     // undo step); `insertDevice` checks there is a track and says why it cannot.
     std::function<bool(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before)> loadBuiltin;
     std::function<bool(std::int64_t track, const std::filesystem::path &, std::string &error)> loadSampleInstrument;
+    std::function<bool(std::int64_t, std::int64_t, int, std::span<const std::filesystem::path>, bool)> loadDrumSamples;
+    std::function<bool(std::int64_t, std::int64_t, int, int, bool)> swapDrumPads;
+    std::function<bool(const DrumTarget&, const rows::PluginRef&)> loadDrumDevice;
     // A VST3 or CLAP plug-in from the Browser onto `track`, in front of `before` or where Live places its
     // kind (N57, `ProjectDocument::insertPlugin`): one undo step, and the Status Bar says how it went in.
     // `kindGuessed`: the reference's subtype is the Browser's guess (a VST3 before N58), which a kind the
@@ -1024,6 +1051,7 @@ class AdiRootComponent final : public juce::Component,
     // Several ops as one undo step (a batch lands whole or not at all); a refusal goes to the
     // Status Bar.
     bool submitEdits(std::vector<OpRequest> ops);
+    bool commitNoteDiff(notes::PreparedDiff);
     // An engine edit prepared against the store (`clip_edit::prepareSplit`, `prepareDeleteRange`;
     // N17, #393) committed as one batch, with at most one op of the window's on its end: one undo
     // step. The engine's refusal goes to the Status Bar.
@@ -1075,6 +1103,7 @@ class AdiRootComponent final : public juce::Component,
     double editRate() const noexcept;
     // The store an engine edit is prepared against, and the settings its policy is captured from.
     Store &editStore() noexcept { return submitter_.store(); }
+    bool placeLibraryItem(const library::Item &, std::int64_t track, std::int64_t tick);
     bool loadBrowserTuning(std::filesystem::path);
     // SC-59. Learn and dispatch run on the message thread. No controller opens a project transaction
     // on a MIDI or audio callback.
@@ -1489,6 +1518,8 @@ juce::StringArray launchArguments(const juce::String &commandLine);
 // WTS-01: a test launch (--smoke-output, --control-test): an instance of its own, never the running
 // copy's, which keeps its window out of the foreground and reports to stderr.
 bool isTestLaunch(const juce::String &commandLine);
+// SC-664: JUCE's native window backends. A headless peer may offer none.
+int windowRenderer(const juce::StringArray &engines, bool accelerated);
 // SC-100, ADR-0258 d7: with files.projectsFolder unset, projects live where the user can see them,
 // <documents>/ADI/Projects, beside the User Library (Windows). With no documents folder (an ADI_HOME
 // launch passes none), <config>/projects. Not made here.
@@ -1497,6 +1528,11 @@ juce::File defaultProjectsFolder(const settings::AppSettings &settings, const ju
 juce::File projectsFolder(const settings::AppSettings &settings);
 // Live's New Live Set (manual 5.4.1): a new project is untitled and asks nothing; Save As names and
 // places it. Reserve an exclusive Untitled, Untitled(2), ... directory for launch or New.
+struct StartupSong {
+    std::filesystem::path source;
+    bool create = true;
+};
+StartupSong startupSong(const settings::AppSettings &, const juce::File &lastProject);
 juce::File nextUntitledProject(const settings::AppSettings &settings);
 // SC-173: what the user reads when a launch cannot make its new Untitled song in `folder` (the projects
 // folder): what is wrong, in plain words, and what can be done instead. `detail` is the store's own

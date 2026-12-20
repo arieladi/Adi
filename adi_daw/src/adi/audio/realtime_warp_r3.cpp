@@ -44,6 +44,7 @@ struct RealtimeWarpR3::Impl {
     Stretcher stretcher;
     const std::uint16_t channels;
     const std::size_t latency;
+    const double initialPitch, initialFormant;
     std::size_t discard = 0;
     std::int64_t next = 0;
     std::vector<float> scratch;
@@ -55,6 +56,8 @@ struct RealtimeWarpR3::Impl {
         : stretcher(sourceRate, channelCount, options(plan, channelCount),
                     clampRatio(ratio), clampRatio(pitchScale(plan, sourceRate))),
           channels(channelCount), latency(stretcher.getStartDelay()),
+          initialPitch(pitchScale(plan,sourceRate)),
+          initialFormant(plan.mode==WarpMode::ComplexPro ? plan.formantScale/std::exp2(plan.transposeSemis/12.) : 0.),
           next(firstSourceFrame), scratch(static_cast<std::size_t>(channelCount) * quantum) {
         if (stretcher.getEngineVersion() != 3) throw std::runtime_error("R3 engine unavailable");
         for (std::size_t channel = 0; channel < channels; ++channel) {
@@ -62,7 +65,7 @@ struct RealtimeWarpR3::Impl {
             input[channel] = output[channel];
         }
         if (plan.mode == WarpMode::ComplexPro)
-            stretcher.setFormantScale(plan.formantScale / std::exp2(plan.transposeSemis / 12));
+            stretcher.setFormantScale(plan.compensatedFormants() / std::exp2(plan.transposeSemis / 12));
         stretcher.setMaxProcessSize(quantum);
         prime(ratio);
     }
@@ -92,8 +95,7 @@ bool RealtimeWarpR3::supports(const WarpRenderPlan& plan, std::uint32_t sourceRa
                               std::uint16_t channels) noexcept {
     if (sourceRate < 8000 || sourceRate > 192000 || plan.outputRate < 8000 ||
         plan.outputRate > 192000 || channels == 0 || channels > maxChannels ||
-        !supportsRatio(pitchScale(plan, sourceRate)) || !std::isfinite(plan.formantScale) ||
-        plan.formantScale <= 0 || plan.formantScale > 8) return false;
+        !supportsRatio(pitchScale(plan, sourceRate)) || !plan.validFormants()) return false;
     switch (plan.mode) {
         case WarpMode::Tones:
             return plan.grainSeconds >= 0.001 && plan.grainSeconds <= 1.0;
@@ -173,6 +175,12 @@ bool RealtimeWarpR3::pull(std::span<float> frame, const R3WarpInput& source) {
         const auto ratio = source.timeRatioAt(source.context, voice.next);
         if (!supportsRatio(ratio) || voice.next > frameLimit - static_cast<std::int64_t>(quantum))
             return false;
+        if (source.pitchFactor) {
+            const auto factor=source.pitchFactor(source.context);
+            if (!(factor>0) || !std::isfinite(factor)) return false;
+            voice.stretcher.setPitchScale(voice.initialPitch*factor);
+            if (voice.initialFormant>0) voice.stretcher.setFormantScale(voice.initialFormant/factor);
+        }
         voice.stretcher.setTimeRatio(clampRatio(ratio));
         const auto required = voice.stretcher.getSamplesRequired();
         const auto count = required == 0 ? quantum : std::min(required, quantum);

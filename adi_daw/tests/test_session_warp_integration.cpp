@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "replace_operator_new.hpp"
 #include "session_schema_fixture.hpp"
+#include "warp_settings_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/clip_modulation.hpp"
+#include "clip_modulation_fixture.hpp"
 #include "adi/engine/capture_scene.hpp"
 #include "adi/engine/clip_playback.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
@@ -75,7 +78,7 @@ std::unique_ptr<Store> sceneProject(const std::filesystem::path& folder) {
 }
 
 void addClip(Store& store, const std::filesystem::path& folder, int clip, int scene,
-             int beats, bool legato, int pulseOffsetFrames = 0, int track = 1, int sourceFramesPerBeat = rate / 2) {
+             int beats, bool legato, int pulseOffsetFrames = 0, int track = 1, int sourceFramesPerBeat = rate / 2, bool tone = false) {
     constexpr int halfWidth = 48;
     const auto frames = static_cast<std::uint32_t>(beats * sourceFramesPerBeat);
     const auto name = std::to_string(clip) + ".wav";
@@ -87,6 +90,9 @@ void addClip(Store& store, const std::filesystem::path& folder, int clip, int sc
         const auto level = legato ? -0.5 - 0.1 * beat : 0.55;
         pcm[static_cast<std::size_t>(frame)] = static_cast<float>(level * (0.5 + 0.5 * std::cos(offset * std::numbers::pi / halfWidth)));
     }
+    if (tone)
+        for (std::uint32_t i = 0; i < frames; ++i)
+            pcm[i] = static_cast<float>(.25 * std::sin(2 * std::numbers::pi * 443 * i / rate));
     {
         audio::WavWriter writer(file, rate, 1, audio::WavFormat::Float32);
         writer.write(pcm.data(), frames);
@@ -122,6 +128,7 @@ struct Playback {
     std::size_t sceneCount = 0;
     std::int64_t first = 0;
     bool paged = false;
+    std::int64_t realTimeMultiple = kRealTimeMultiple;
 
     void through(std::int64_t target) {
         std::array<float,blockFrames> left{}, right{};
@@ -151,7 +158,7 @@ struct Playback {
             require(rendered, "render actual persisted launch graph");
             std::copy_n(left.begin(), frames, pcm.begin() + first);
             first += frames;
-            if (paged) pace(started, frames);
+            if (paged) pace(started, frames, realTimeMultiple);
         }
     }
 
@@ -164,9 +171,9 @@ struct Playback {
     // Each block is held from its own start, so owner work between calls
     // never banks time for a later burst.
     static constexpr std::int64_t kRealTimeMultiple = 4;
-    static void pace(std::chrono::steady_clock::time_point started, std::int32_t frames) {
+    static void pace(std::chrono::steady_clock::time_point started, std::int32_t frames, std::int64_t multiple) {
         const auto due = started + std::chrono::microseconds(
-            static_cast<std::int64_t>(frames) * 1'000'000 / (static_cast<std::int64_t>(rate) * kRealTimeMultiple));
+            static_cast<std::int64_t>(frames) * 1'000'000 / (static_cast<std::int64_t>(rate) * multiple));
         while (std::chrono::steady_clock::now() < due) std::this_thread::yield();
     }
 };
@@ -185,6 +192,37 @@ void sceneWithGain(Store& store, const Session& session, int sceneId, int clipId
     operations[1].opType = "session.launchScene";
     operations[1].payload = {{"scene", sceneId}, {"incarnation", session.launchIncarnation()}};
     require(OpJournal(store).commit(operations).ok, "commit the authored gain change with the tempo scene");
+}
+
+void beatsPreserveBarPaged() {
+    const auto render = [](int local) {
+        test::TempDirectory temporary{"session_warp_integration","preserve_bar"};
+        auto store = sceneProject(temporary.path());
+        addClip(*store,temporary.path(),101,10,4,false,3000);
+        auto& db = store->db();
+        test::applyWarpSettings(db);
+        db.exec("UPDATE clip_launch SET ram_mode=0; UPDATE audio_clips SET warp_mode='beats';"
+                "INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(101,1,0,10);"
+                "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,3,4)");
+        if (local) db.exec("INSERT INTO clip_properties(clip_id,signature_numerator,signature_denominator) VALUES(101,"+
+                           std::to_string(local)+",4)");
+        Session session;
+        session.graph().setFadeFrames(0);
+        if (!session.load(*store,{}, {2,rate,blockFrames})) throw std::runtime_error(session.error());
+        require(session.problems().empty(),"prepare the paged Beats slot");
+        std::vector<float> pcm(80000);
+        Playback playback{session,pcm};
+        playback.paged = true;
+        scene(*store,session,10);
+        playback.through(80000);
+        return pcm[75000];
+    };
+    const auto inherited = render(0);
+    const auto three = render(3);
+    const auto four = render(4);
+    std::printf("Beats bar at beat four: song %.6f, local 3/4 %.6f, local 4/4 %.6f\n",inherited,three,four);
+    require(three > four && inherited == three,
+            "SC-211: a paged Beats slot inherits the song's 3/4 bar");
 }
 
 std::vector<float> exercise(bool paged = false, double storedTranspose = 0) {
@@ -314,7 +352,78 @@ void sessionClipVolumeEnvelope() {
                 require(dry[frame] > 0.25f && std::abs(shaped[frame] - expected) < 3e-5,
                         "Session clip volume follows the non-identity Warp phase and repeats with the slot loop");
             }
+            test::applyClipModulation(store->db());
+            clip_mod::Envelope level;
+            level.end = level.length = 3 * quarter;
+            level.points = {{0,.5,0,1,0,0,1}};
+            OpRequest edit;
+            edit.opType = "audioClip.setEnvelope";
+            edit.payload = clip_mod::edit(slotId,clip_mod::Gain,level);
+            require(OpJournal(*store).commit(edit).ok, "SC-217: store modulation on a Session clip");
+            const auto changed = readClipProject(*store, rows::readModel(*store), true);
+            require(!sameLaunchSource(*after,*changed) && !sameStoredLaunchSources(*after,*changed) &&
+                        !sameStoredWarpSource(*after,*changed,slotId),
+                    "SC-217: a Session modulation edit invalidates the warmed bank");
+            Session updated;
+            updated.graph().setFadeFrames(0);
+            require(updated.load(*store, {}, {2,rate,blockFrames}), "load modulated Session clip");
+            const auto modulated = render(updated);
+            const auto attack = static_cast<std::size_t>(launchSample + outputPulse);
+            require(std::abs(modulated[attack] - shaped[attack] * .5f) < 3e-5f,
+                    "SC-217: Gain modulation follows the launched clip in RAM and on disk");
         }
+    }
+    // A launch two seconds into the song must begin on the first beat of
+    // the pitch lane. Offset moves its source by a sixteenth (6,000 frames).
+    for (bool resident : {false,true}) for (bool tempoScene : {false,true}) {
+        test::TempDirectory folder{"session_modulation",resident ? "ram" : "disk"};
+        auto store = sceneProject(folder.path());
+        if (tempoScene) enableTempoScene(*store);
+        addClip(*store,folder.path(),slotId,10,3,false,0,1,rate/2,true);
+        auto& db = store->db();
+        db.exec("UPDATE audio_clips SET warp_mode='beats'");
+        if (!resident) db.exec("UPDATE clip_launch SET ram_mode=0");
+        test::applyClipModulation(db);
+        const auto save = [&](clip_mod::Lane lane, double first) {
+            clip_mod::Envelope curve;
+            curve.end = curve.length = 3 * quarter;
+            curve.points = {{0,first,0,1,0,0,1},{quarter-1,first,0,1,0,0,2},{quarter,0,0,1,0,0,3}};
+            OpRequest op;
+            op.opType = "audioClip.setEnvelope";
+            op.payload = clip_mod::edit(slotId,lane,curve);
+            require(OpJournal(*store).commit(op).ok,"save Session Beats modulation");
+        };
+        const auto renderBeat = [&] {
+            Session song;
+            song.graph().setFadeFrames(0);
+            require(song.load(*store, {}, {2,rate,blockFrames}),"load Session Beats modulation");
+            song.transport().play();
+            std::vector<float> pcm(launchSample + referenceBeat);
+            Playback driver{song,pcm};
+            driver.paged = !resident;
+            // The check below compares two renders sample for sample, so a page that
+            // arrives late on a loaded machine fails it. Hold this one to real time.
+            driver.realTimeMultiple = 1;
+            driver.through(blockFrames);
+            scene(*store,song,10);
+            driver.through(launchSample + referenceBeat);
+            for (const auto& problem : song.problems()) std::printf("Session modulation: %s\n",problem.c_str());
+            require(driver.count == 1 && driver.edges[0].sample == launchSample && song.problems().empty(),
+                    "launch a Session clip with a pitch envelope");
+            return pcm;
+        };
+        save(clip_mod::Transpose,12);
+        const auto shifted = renderBeat();
+        save(clip_mod::Offset,1);
+        const auto advanced = renderBeat();
+        int rises = 0;
+        for (std::size_t i = launchSample+1000; i < launchSample+5800; ++i)
+            if (shifted[i] <= 0 && shifted[i+1] > 0) ++rises;
+        const auto first = advanced.begin()+launchSample+1000;
+        const bool moved = std::equal(first,first+4800,shifted.begin()+launchSample+7000);
+        std::printf("Session Beats RAM %d tempo scene %d: %d rises, advanced %d\n",
+                    static_cast<int>(resident),static_cast<int>(tempoScene),rises,static_cast<int>(moved));
+        require(std::abs(rises-89) <= 3 && moved,"SC-217: Session Transposition and Sample Offset follow the slot clock");
     }
     require(callbackAllocations == 0 && audio::callbackFileIo == 0,
             "prepared and native volume playback perform no callback allocation or file I/O");
@@ -2791,6 +2900,8 @@ int main(int argc, char** argv) {
             streamingLaunchClipPathSafety();
             return 0;
         }
+        beatsPreserveBarPaged();
+        if (argc > 1 && std::string_view(argv[1]) == "preserve-bar") return 0;
         streamingLaunchClipPathSafety();
         sessionClipVolumeEnvelope();
         const auto resident = exercise();

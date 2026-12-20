@@ -26,10 +26,11 @@ ADI_THEME_ROLES(ADI_LOOK_COLOUR)
 ADI_DENSITY_ROLES(ADI_LOOK_INT, ADI_LOOK_FLOAT)
 #undef ADI_LOOK_INT
 #undef ADI_LOOK_FLOAT
-// The current pair, and setting it. True when anything changed (every window then repaints).
+// Current appearance. True when anything changed (every window then repaints).
 ThemeId themeId() noexcept;
 DensityId densityId() noexcept;
-bool apply(ThemeId, DensityId);
+int contrast() noexcept;
+bool apply(ThemeId, DensityId, int percent = 0);
 // The text on a switch: the theme's text when it is off, the ink on its lit colour when it is on.
 inline juce::Colour textOn(bool lit) { return lit ? ink : text; }
 // Live's colours for new tracks, in the order its default set shows them, then its

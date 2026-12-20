@@ -831,6 +831,7 @@ void TransportBar::resized() {
         Slot{tempo, 41, 4, Overflow::Fields}, Slot{nudgeDown, 17, 2, Overflow::Placeholders},
         Slot{nudgeUp, 16, 2, Overflow::Placeholders}, Slot{signature, 40, 2, Overflow::Fields},
         Slot{metronome, 40, 2, Overflow::Fields}, Slot{quantize, 45, 2, Overflow::Placeholders},
+        Slot{grooveAmount, hasGroove ? 61 : 0, 2, Overflow::Fields},
     };
     std::array middle{
         Slot{follow, 21, 2, Overflow::Secondary}, Slot{position, 82, 18, Overflow::Fields},

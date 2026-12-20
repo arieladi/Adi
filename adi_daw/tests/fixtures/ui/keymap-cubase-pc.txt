@@ -169,4 +169,11 @@
 29096 Compare: Switch to B: P
 29097 Compare: Copy A to B: 
 29098 Tap Tempo: 
-29099 Edit MIDI Map: Cmd+M
+29099 Groove Pool: Cmd+Alt+6
+29100 Extract Groove: 
+29101 Save Live Set As Default Set...: 
+29102 Save Live Set As Template...: 
+29103 Speak Menu Commands: 
+29104 Speak Minimum and Maximum Slider Values: 
+29105 Speak Time in Seconds: 
+29106 Edit MIDI Map: Cmd+M

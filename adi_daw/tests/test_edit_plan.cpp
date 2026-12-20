@@ -13,6 +13,7 @@
 #include <sqlite3.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
@@ -954,6 +955,96 @@ void authoredAutomation(Store& store,std::int64_t lane,std::int64_t position,dou
     if(!store.putAutomationData(lane,{},writeStream<AutomationPoint>(FourCC::Automation,{&point,1})))
         throw std::runtime_error("write automation fixture");
 }
+// SC-461. The four consecutive Arrangement drags read in Live 12.4.
+// Track Volume interpolates in dB. Equal times are ordered outside/inside
+// at the new start and inside/outside at the new end.
+void moveAutomationEdges() {
+    Project project;
+    auto& store=*project.store;
+    addClip(store,7,21,0,40*q,8*q,"audio");
+    store.db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value)"
+                    " VALUES(91,'track',21,'volume','real','dB',-150,6)");
+    const auto db=[](double level){return 20.*std::log10(level);};
+    const auto a=db(.3),b=db(.4),c=db(.6),d=db(.8),e=db(.9);
+    const auto at36=a+.4*(b-a),at40=a+.8*(b-a),at48=d+.2*(e-d),at52=d+.6*(e-d);
+    using Knot=std::pair<std::int64_t,double>;
+    const std::array original{Knot{32,a},Knot{42,b},Knot{44,c},Knot{46,d},Knot{56,e}};
+    std::vector<AutomationPoint> points;
+    for(const auto& [beat,level]:original)
+        points.push_back({beat*q,level,0,1,0,0,static_cast<std::uint64_t>(points.size()+1)});
+    check(store.putAutomationData(91,{},writeStream<AutomationPoint>(FourCC::Automation,points)),
+          "SC-461: Volume line with three interior points");
+    const auto drag=[&](std::int64_t start,std::initializer_list<Knot> expected,const char* label) {
+        const auto before=store.getAutomationData(91,{});
+        const auto edit=move(store,scope(0,104*q),{{7,{21,{}},{0,start*q}}});
+        check(edit.ok && commit(store,edit) && spanIs(store,7,21,0,start*q,8*q),"SC-461: move the two-bar audio clip");
+        const auto after=store.getAutomationData(91,{});
+        if(!after){check(false,label);return;}
+        const StreamReader<AutomationPoint> reader(*after,FourCC::Automation);
+        bool matches=reader.count()==expected.size();
+        std::uint32_t index=0;
+        for(const auto& [beat,level]:expected) {
+            const auto point=reader.at(index++);
+            if(!point || point->time!=beat*q || !(std::abs(point->value-level)<1e-8))matches=false;
+            if(start==92 && beat==44 && (!point || point->curve!=1))matches=false;
+        }
+        check(matches,label);
+        if(!matches)for(std::uint32_t i=0;i<reader.count();++i)
+            if(const auto point=reader.at(i))
+                std::printf("  beat %.6f  %.9f dB\n",static_cast<double>(point->time)/q,point->value);
+        check(History(store).undo().ok && store.getAutomationData(91,{})==before &&
+              History(store).redo().ok && store.getAutomationData(91,{})==after,
+              "SC-461: one Undo and Redo restore the exact ordered points");
+    };
+    drag(36,{{32,a},{36,at36},{36,at40},{38,b},{40,c},{42,d},{44,at48},{48,at48},{56,e}},
+         "SC-461a: left overlap steps at 36 and holds to the old end");
+    drag(40,{{32,a},{36,at36},{40,at40},{42,b},{44,c},{46,d},{48,at48},{56,e}},
+         "SC-461b: returning removes the step and leaves three points on the original line");
+    drag(44,{{32,a},{36,at36},{40,at40},{44,at40},{46,b},{48,c},{50,d},{52,at48},{52,at52},{56,e}},
+         "SC-461c: right overlap holds from the old start and steps at 52");
+    drag(92,{{32,a},{36,at36},{40,at40},{44,at40},{52,at52},{56,e},{92,e},{92,at40},
+             {94,b},{96,c},{98,d},{100,at48},{100,e}},
+         "SC-461d: disjoint move joins the outside values at 44 and 52 and steps at both new edges");
+}
+// SC-461: the inner boundary of a group move belongs to both clips.
+void touchingAutomationEdges() {
+    for(const auto shift:{-4,4})for(const bool rightFirst:{false,true})for(const bool hold:{false,true}) {
+        Project project;
+        auto& store=*project.store;
+        const std::int64_t left=rightFirst?8:7,right=rightFirst?7:8;
+        addClip(store,left,21,0,40*q,8*q,"audio");
+        addClip(store,right,21,0,48*q,8*q,"audio");
+        store.db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value)"
+                        " VALUES(91,'track',21,'volume','real','dB',-150,6)");
+        std::vector<AutomationPoint> line{{44*q,-12.,0,1,0,0,1}};
+        if(!hold)line.push_back({48*q,-12.,0,1,0,0,2});
+        line.push_back({48*q,-2.,0,static_cast<std::uint8_t>(hold?0:1),0,0,3});
+        line.push_back({52*q,hold?-8.:-2.,0,1,0,0,4});
+        const auto before=writeStream<AutomationPoint>(FourCC::Automation,line);
+        check(store.putAutomationData(91,{},before),"SC-461: adjacent clips with Volume automation");
+        const auto seam=(48+shift)*q;
+        const auto edit=move(store,scope(0,64*q),{{7,{21,{}},{0,rightFirst?seam:seam-8*q}},
+                                                  {8,{21,{}},{0,rightFirst?seam-8*q:seam}}});
+        check(edit.ok && commit(store,edit) && spanIs(store,left,21,0,seam-8*q,8*q) &&
+              spanIs(store,right,21,0,seam,8*q),"SC-461: move both adjacent clips together");
+        const auto after=store.getAutomationData(91,{});
+        if(!after){check(false,"SC-461: moved line is present");continue;}
+        const StreamReader<AutomationPoint> reader(*after,FourCC::Automation);
+        std::vector<AutomationPoint> shared;
+        for(std::uint32_t i=0;i<reader.count();++i)
+            if(const auto point=reader.at(i);point && point->time==seam)shared.push_back(*point);
+        if(hold)
+            check(shared.size()==1 && shared.front().value==-2. && shared.front().curve==0 &&
+                  envelopeKnot(store,91,seam+4*q,-8.),"SC-461: shared Hold stays flat until the next point");
+        else
+            check(shared.size()==2 && shared.front().value==-12. && shared.back().value==-2. &&
+                  envelopeKnot(store,91,seam-4*q,-12.) && envelopeKnot(store,91,seam+4*q,-2.),
+                  "SC-461: shared Volume step keeps both sides in order");
+        check(History(store).undo().ok && store.getAutomationData(91,{})==before &&
+              History(store).redo().ok && store.getAutomationData(91,{})==after,
+              "SC-461: Undo and Redo restore the shared edge exactly");
+    }
+}
 void automationAdmissionAndPolicy() {
     Project settingsProject;
     settings::AppSettings app(appdata::App::Daw,settingsProject.temporary.path()/"settings.json");
@@ -1016,7 +1107,8 @@ void automationAdmissionAndPolicy() {
         authoredAutomation(store,91,q+q/2,0.75);
         const ReadGuard before(store);const auto edit=move(store,scope(),{{7,{21,{}},{0,4*q}}});
         check(edit.ok && before.unchanged(store) && commit(store,edit) &&
-              (owner==22 || (envelopeKnot(store,91,q,0) && envelopeKnot(store,91,4*q+q/2,0.75))) &&
+              (owner==22 || (envelopeKnot(store,91,q,0.75) && envelopeKnot(store,91,2*q,0.75) &&
+                             !envelopeKnot(store,91,q+q/2,0.75) && envelopeKnot(store,91,4*q+q/2,0.75))) &&
               History(store).undo().ok && typedRows(store)==before.rows,
               "same-track move carries automation owned by nested devices and outgoing sends");
         const auto fixed=move(store,scope(),{{7,{22,{}},{0,4*q}}},locked());
@@ -1463,7 +1555,7 @@ int main() {
     try {
         clipEditBoundaries();anchoredLeftTrim();trimSourceZeroAndCollapse();trimPhysicalPinsAndCapture();trimWarpFadeDomains();relationsAndSurvivors();swapsAndSparseGroups();completeChildrenAndResize();explicitScopeAndConversions();takeLaneEdits();roundedPhysicalBoundaries();
         takeCompEdits();compTakeAudio();compRetainsSplitFade();compLegacyTempoPrelude();
-        signedIdentitiesAndKinds();preparationAndTransactions();descriptionBinding();automationAdmissionAndPolicy();
+        signedIdentitiesAndKinds();preparationAndTransactions();descriptionBinding();moveAutomationEdges();touchingAutomationEdges();automationAdmissionAndPolicy();
         explicitEnvelopeRanges();irrelevantRowsAndAliasDeletion();placementAdapters();sparseClipClipboard();seededTransactions();
     } catch(const std::exception& error) {check(false,error.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;

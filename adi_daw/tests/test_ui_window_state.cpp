@@ -558,24 +558,27 @@ void remoteMidiLearn() {
     check(feed.remoteDropped() > 0, "SC-59: the audio thread has bounded Remote storage and counts overflow");
     using M = ControllerMode;
     using T = ControllerTakeover;
+    const auto matchesValue = [](std::optional<double> actual, double expected) {
+        return actual && std::abs(*actual - expected) < 1e-9;
+    };
     ControllerMove pickup, scale, relative, toggle;
     check(!pickup.update(2, M::Absolute, T::Pickup, 0., 1., .5, 0, false, false) &&
-              pickup.update(77, M::Absolute, T::Pickup, 0., 1., .5, 0, false, false) == 77. / 127. &&
-              pickup.update(109, M::Absolute, T::Pickup, 0., 1., .5, 0, false, false) == 109. / 127.,
+              matchesValue(pickup.update(77, M::Absolute, T::Pickup, 0., 1., .5, 0, false, false), 77. / 127.) &&
+              matchesValue(pickup.update(109, M::Absolute, T::Pickup, 0., 1., .5, 0, false, false), 109. / 127.),
           "SC-59: pickup waits for a crossing then tracks the knob");
     check(!scale.update(7, M::Absolute, T::Scale, 0., 1., .75, 0, false, false) &&
-              std::abs(scale.update(19, M::Absolute, T::Scale, 0., 1., .75, 0, false, false).value_or(0.) - .775) < 1e-8 &&
-              scale.update(127, M::Absolute, T::Scale, 0., 1., .775, 0, false, false) == 1.,
+              matchesValue(scale.update(19, M::Absolute, T::Scale, 0., 1., .75, 0, false, false), .775) &&
+              matchesValue(scale.update(127, M::Absolute, T::Scale, 0., 1., .775, 0, false, false), 1.),
           "SC-59: value scaling starts at the current value and converges");
-    check(relative.update(1, M::Relative, T::Jump, 0., 1., .5, 5, false, false) == .75 &&
-              relative.update(127, M::Relative, T::Jump, 0., 1., .5, 5, false, false) == .25 &&
-              relative.update(65, M::Relative, T::Jump, 0., 1., .5, 5, false, false) == .75 &&
+    check(matchesValue(relative.update(1, M::Relative, T::Jump, 0., 1., .5, 5, false, false), .75) &&
+              matchesValue(relative.update(127, M::Relative, T::Jump, 0., 1., .5, 5, false, false), .25) &&
+              matchesValue(relative.update(65, M::Relative, T::Jump, 0., 1., .5, 5, false, false), .75) &&
               !relative.update(64, M::Relative, T::Jump, 0., 1., .5, 5, false, false) &&
-              relative.update(63, M::Relative, T::Jump, 0., 1., .5, 5, false, false) == .25,
+              matchesValue(relative.update(63, M::Relative, T::Jump, 0., 1., .5, 5, false, false), .25),
           "SC-59: both detected relative encodings move one step per tick, 64 is neutral at offset");
-    check(toggle.update(65, M::Absolute, T::Jump, .5, 1., 0., 2, true, false) == 1. &&
-              toggle.update(65, M::Absolute, T::Jump, 1., .5, 0., 2, true, false) == 0. &&
-              toggle.update(120, M::Toggle, T::Jump, 0., 1., 1., 2, true, false) == 0.,
+    check(matchesValue(toggle.update(65, M::Absolute, T::Jump, .5, 1., 0., 2, true, false), 1.) &&
+              matchesValue(toggle.update(65, M::Absolute, T::Jump, 1., .5, 0., 2, true, false), 0.) &&
+              matchesValue(toggle.update(120, M::Toggle, T::Jump, 0., 1., 1., 2, true, false), 0.),
           "SC-59: controller intervals can be inverted and a Note On toggles");
 }
 

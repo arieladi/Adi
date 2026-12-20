@@ -16,6 +16,30 @@ namespace adi::settings { class AppSettings; }
 namespace adi::ui {
 class ValueEntry;
 
+// Keyboard and screen-reader access to a button already drawn and hit-tested
+// by its parent. Mouse-down and drag handling stay with the painter.
+class PaintedButton final : public juce::Button {
+  public:
+    explicit PaintedButton(const juce::String &title) : juce::Button(title) {
+        setTitle(title);
+        setWantsKeyboardFocus(true);
+        setInterceptsMouseClicks(false, false);
+    }
+    void paintButton(juce::Graphics &g, bool, bool) override {
+        if (hasKeyboardFocus(false)) {
+            g.setColour(look::focus);
+            g.drawRect(getLocalBounds());
+        }
+    }
+    bool keyPressed(const juce::KeyPress &key) override {
+        if (key != juce::KeyPress::returnKey)
+            return juce::Button::keyPressed(key);
+        if (auto action = onClick)
+            action();
+        return true;
+    }
+};
+
 // The one movement threshold for a press that may become a drag (the Arrangement's clips and time, the
 // Note Editor, the value sliders): the pointer must have moved this far from where it was pressed. JUCE's
 // own mouseWasDraggedSinceMouseDown() also turns true after a held press, so a click with a 1 px slip

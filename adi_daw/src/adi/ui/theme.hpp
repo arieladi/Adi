@@ -138,6 +138,8 @@ struct Theme {
 // The four, in the order a chooser offers them.
 inline constexpr std::array<ThemeId, 4> kThemes{ThemeId::Dark, ThemeId::MidGrey, ThemeId::Light, ThemeId::MixView};
 const Theme &themeFor(ThemeId);
+// SC-370: 0 is the unmodified theme, 100 is its high-contrast look.
+Theme contrastedTheme(ThemeId, int percent);
 // The settings' word for each ("dark", "midgrey", "light", "mixview"), and back.
 // The legacy "os" setting and unknown words read as Dark.
 std::string_view themeName(ThemeId);

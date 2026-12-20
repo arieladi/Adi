@@ -18,7 +18,11 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "audio.driverType",
         "audio.inputDevice",
         "audio.keepMonitoringLatency",
+#if defined(__linux__) && !defined(__ANDROID__)
+        "audio.linuxBackend",
+#endif
         "audio.outputDevice",
+        "audio.releaseDeviceInBackground",
         "audio.sampleRate",
         "audio.testTone",
         "audio.testToneFrequencyHz",
@@ -44,6 +48,7 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "export.normalize",
         "export.truePeakCeilingDb",
         "files.copyImportedMedia",
+        "files.openOnStart",
         "files.projectsFolder",
         "files.recordFolder",
         "files.renderFolder",
@@ -53,6 +58,7 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "library.backgroundIndexing",
         "library.contentFolders",
         "library.userLibrary",
+        "lookfeel.contrast",
         "lookfeel.density",
         "lookfeel.followMode",
         "lookfeel.knobMode",
@@ -94,6 +100,10 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "shortcuts.overrides",
         "shortcuts.preset",
         "transport.loopSwitchTakesSelection",
+        "window.allowMultipleInstances",
+#if defined(_WIN32) || defined(__APPLE__)
+        "window.gpuRenderer",
+#endif
         "window.places",
         "window.zoom",
     };

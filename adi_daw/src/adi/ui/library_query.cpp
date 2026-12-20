@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "library_query.hpp"
 #include "adi/builtin_catalog.hpp"
+#include "adi/schema_trigger.hpp"
+#include "adi/store.hpp"
 #include "adi/ui/plugin_listing.hpp"
 #include <utf8proc.h>
+#include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <cstdlib>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -40,6 +44,26 @@ bool isWhitespace(utf8proc_int32_t codepoint) {
     const auto category = utf8proc_category(codepoint);
     return category == UTF8PROC_CATEGORY_ZS || category == UTF8PROC_CATEGORY_ZL ||
            category == UTF8PROC_CATEGORY_ZP || codepoint == 0x85;
+}
+bool isProjectTemplate(const std::filesystem::path &path) {
+    try {
+        SQLite::Database db(media::pathUtf8(path), SQLite::OPEN_READONLY);
+        detail::hardenProjectDatabase(db);
+        db.exec("PRAGMA query_only = ON");
+        if (db.execAndGet("PRAGMA application_id").getInt() != kApplicationId ||
+            db.execAndGet("PRAGMA user_version").getInt() / 1000 <= 0)
+            return false;
+        if (detail::hasUntrustedViewsOrTriggers(db))
+            return false;
+        SQLite::Statement meta(db, "PRAGMA main.table_list('adi_meta')");
+        if (!meta.executeStep() || meta.getColumn(2).getString() != "table")
+            return false;
+        return db.execAndGet("SELECT EXISTS(SELECT 1 FROM main.adi_meta "
+                             "WHERE key='project_template' AND value='1')").getInt() != 0;
+    } catch (const std::exception &) {
+        // A damaged or unavailable song cannot be offered as a template.
+        return false;
+    }
 }
 } // namespace
 
@@ -129,6 +153,11 @@ BrowserLibrarySnapshot::BrowserLibrarySnapshot(LibraryListing listing) : listing
         for (std::size_t i = 0; i < listing_.files.size(); ++i) {
             const auto relative = listing_.files[i].path.lexically_relative(place.root);
             if (!relative.empty() && relative != "." && *relative.begin() != "..") {
+                // Read only candidate files, once on the indexing worker. A regular song next
+                // to a template still opens as a regular song.
+                auto &file = listing_.files[i];
+                if (place.userLibrary && *relative.begin() == "Templates" && file.kind == LibraryFile::Kind::Project)
+                    file.projectTemplate = isProjectTemplate(file.path);
                 scope.ordered.push_back(i);
                 scope.contains[i] = true;
                 const auto parent = folderIndex(folderIndex, relative.parent_path());
@@ -161,6 +190,7 @@ void BrowserLibrarySnapshot::appendFiles(const LibraryQuery &query, const std::s
     }
 
     const auto accepts = [fileFilter](const LibraryFile &file) {
+        if (fileFilter == FileFilter::Templates) return file.projectTemplate;
         if (fileFilter == FileFilter::Tunings)
             return file.kind == LibraryFile::Kind::Tuning;
         return fileFilter == FileFilter::All || file.isSample();

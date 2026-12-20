@@ -5,11 +5,13 @@
 #include "adi/engine/midi_clips.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/store.hpp"
+#include "chain_mix_fixture.hpp"
 #include "adi/textproj.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +41,7 @@ struct Instrument final:device::DeviceInstance {
     device::DeviceIdentity identity_;
     std::array<Heard,512> heard{};
     std::array<std::uint64_t,128> voices{};
+    bool sustainTail=false;
     std::size_t count=0;
     std::int64_t clock=0;
     const device::DeviceIdentity& identity()const noexcept override{return identity_;}
@@ -57,7 +60,8 @@ struct Instrument final:device::DeviceInstance {
                     for(auto& voice:voices)if(voice==event.noteId)voice=0;
                 }
             }
-            const auto value=std::any_of(voices.begin(),voices.end(),[](auto voice){return voice!=0;})?0.25:0.;
+            const bool ringing=sustainTail && count!=0;
+            const auto value=(ringing || std::any_of(voices.begin(),voices.end(),[](auto voice){return voice!=0;}))?0.25:0.;
             for(std::int32_t channel=0;channel<io.channels;++channel) {
                 if(io.wide())io.out64[channel][at]=value;
                 else io.out[channel][at]=static_cast<float>(value);
@@ -530,5 +534,326 @@ void fanoutReleases(Precision width) {
     check(stopped.instruments[0]->events(EventType::NoteOn)==130 && stopped.instruments[0]->events(EventType::NoteOff)==130 &&
           silent(*stopped.instruments[0]),"a delayed dead-end Stop branch cannot retain released ownership and exhaust the bounded voice table");
 }
+
+void rackNotesAtSwap(Precision width) {
+    Fixture f(width, 128);
+    f.store->db().exec(
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack) VALUES(10,1,1,'Legacy Rack',1);"
+        "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(11,10,0),(12,10,1);"
+        "UPDATE devices SET chain_id=11 WHERE id=1;"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(20,12,0,'Nested',1,'instrument');"
+        "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(21,20,0);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,21,0,1,'Delay'),(3,21,1,1,'Slow');"
+        "INSERT INTO device_chains(id,track_id) VALUES(9,9);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(4,9,0,1,'Downstream')");
+    f.write({Fixture::note(42, 0, 24024)});
+    f.load();
+    check(f.session.tapFor(1, Tap::PreFx) && f.session.tapFor(1, Tap::PreFx) == f.session.tapFor(1, Tap::PostFx),
+          "a legacy kindless instrument rack's Pre FX tap follows its sum");
+    const auto instrument = [&](std::int64_t id) {
+        return dynamic_cast<Instrument*>(f.session.instanceFor(id));
+    };
+    const auto* fast = instrument(1);
+    const auto* slow = instrument(3);
+    const auto* downstream = instrument(4);
+    check(fast && slow && downstream, "all rack instruments and the downstream consumer were placed");
+    if (!fast || !slow || !downstream) return;
+    f.render();
+    check(fast->count == 2 && slow->count == 0 && downstream->count == 0,
+          "the fast consumer heard both events while the delayed branch still held them");
+    f.store->db().exec("UPDATE device_chains SET ord=2 WHERE id=11");
+    f.refresh();
+    while (f.clock < 768) f.render();
+    check(instrument(1) == fast && instrument(3) == slow && instrument(4) == downstream && f.loads == 3,
+          "reordering a branch retains all instrument identities");
+    const auto pairAt = [](const Instrument& instance, std::int64_t on) {
+        return instance.count == 2 && instance.heard[0].event.type == EventType::NoteOn &&
+               instance.heard[0].sample == on && instance.heard[1].event.type == EventType::NoteOff &&
+               instance.heard[1].sample == on + 100 &&
+               instance.heard[1].event.noteId == instance.heard[0].event.noteId && silent(instance);
+    };
+    check(pairAt(*fast, 0) && pairAt(*slow, 512) && downstream->count == 0,
+          "each branch hears its note once and the instrument rack consumes it across the swap");
 }
-int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+
+void rackAdmission(Precision width) {
+    Fixture f(width, 128);
+    f.store->db().exec(
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,1,'Keys',1,'instrument');"
+        "INSERT INTO device_chains(id,parent_device_id,ord,key_zone,vel_zone,chain_zone) VALUES"
+        "(11,10,0,x'003c003c',x'01640164',NULL),"
+        "(12,10,1,x'3d7f3d7f',NULL,NULL),"
+        "(13,10,2,NULL,x'657f657f',NULL),"
+        "(14,10,3,NULL,NULL,x'017f017f');"
+        "UPDATE devices SET chain_id=11 WHERE id=1;"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES"
+        "(2,12,0,1,'Higher keys'),(3,13,0,1,'Higher velocities'),(4,14,0,1,'Other selector')");
+    f.write({Fixture::note(42, 0, 240240)});
+    f.load();
+    f.render();
+    const auto* first = f.instruments[0];
+    const auto othersSilent = [&] {
+        return std::all_of(f.instruments.begin() + 1, f.instruments.end(),
+                           [](auto* instrument) { return instrument && instrument->count == 0; });
+    };
+    const auto heard = f.session.rackActivity(10, 11);
+    const auto excluded = f.session.rackActivity(10, 13);
+    check(heard && heard->read() > 0 && excluded && excluded->read() == 0 && !f.session.rackActivity(10, 99),
+          "SC-305: only a branch that admitted the note reports instrument activity");
+    check(first && first->events(EventType::NoteOn) == 1 && othersSilent(),
+          "SC-305: only the chain including key 60, velocity 100 and selector 0 receives this note");
+    f.store->db().exec("UPDATE device_chains SET key_zone=x'3d7f3d7f' WHERE id=11");
+    f.refresh();
+    while (f.clock < 1152) f.render();
+    check(first && first->count == 2 && first->heard[1].sample == 1000 && silent(*first) && othersSilent(),
+          "after a zone moves the originally admitted chain still gets its note-off once");
+}
+
+void drumAdmission(Precision width) {
+    Fixture f(width, 128);
+    if (!test::installDrumChains(*f.store)) throw std::runtime_error("missing 1.44 drum tables");
+    f.store->db().exec(
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,1,'Kit',1,'drum');"
+        "INSERT INTO device_chains(id,parent_device_id,ord,chain_zone) VALUES"
+        "(11,10,0,x'017f017f'),(12,10,1,NULL),(13,10,2,NULL),(14,10,3,NULL);"
+        "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note) VALUES"
+        "(11,36,60),(12,38,64),(13,NULL,NULL),(14,36,48);"
+        "UPDATE devices SET chain_id=11 WHERE id=1;"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES"
+        "(2,12,0,1,'Snare'),(3,13,0,1,'All'),(4,14,0,1,'Layer')");
+    auto kick = Fixture::note(42, 0, 240240);
+    kick.key = 36;
+    auto snare = Fixture::note(43, 48048, 24024);
+    snare.key = 38;
+    auto other = Fixture::note(44, 96096, 24024);
+    other.key = 52;
+    f.write({kick, snare, other});
+    f.load();
+    f.render();
+    const auto instrument = [&](std::int64_t id) {
+        return dynamic_cast<Instrument*>(f.session.instanceFor(id));
+    };
+    const auto* first = instrument(1);
+    const auto* second = instrument(2);
+    const auto* all = instrument(3);
+    const auto* layer = instrument(4);
+    check(first && second && all && layer, "SC-295: the drum router loads all four branches");
+    if (!first || !second || !all || !layer) return;
+    const auto matches = [](const Heard& heard, EventType type, int key, std::int64_t frame) {
+        return heard.event.type == type && heard.event.dim == key && heard.sample == frame;
+    };
+    check(first->count == 1 && matches(first->heard[0], EventType::NoteOn, 60, 0) &&
+              second->count == 0 && all->count == 1 && matches(all->heard[0], EventType::NoteOn, 36, 0) &&
+              layer->count == 1 && matches(layer->heard[0], EventType::NoteOn, 48, 0),
+          "SC-295: Receive precedes Play for every layer, independent of the selector zone");
+    const auto activity = f.session.rackActivity(10, 11);
+    const auto quiet = f.session.rackActivity(10, 12);
+    check(activity && activity->read() > 0 && quiet && quiet->read() == 0,
+          "SC-295: only hit pads signal activity for Auto Select");
+    f.store->db().exec("UPDATE rack_drum_chains SET receive_note=37,play_note=61 WHERE chain_id=11");
+    f.refresh();
+    while (f.clock < 1152) f.render();
+    check(first == instrument(1) && first->count == 2 && matches(first->heard[1], EventType::NoteOff, 60, 1000) &&
+              first->heard[1].event.noteId == first->heard[0].event.noteId && silent(*first) &&
+              layer->count == 2 && matches(layer->heard[1], EventType::NoteOff, 48, 1000) && silent(*layer),
+          "SC-295: releases keep the admitted Play key and note identity across a mapping edit");
+    check(second->count == 2 && matches(second->heard[0], EventType::NoteOn, 64, 200) &&
+              matches(second->heard[1], EventType::NoteOff, 64, 300) && silent(*second),
+          "SC-295: the other pad plays only its own note at its original sample offsets");
+    check(all->count == 6 && matches(all->heard[1], EventType::NoteOn, 38, 200) &&
+              matches(all->heard[2], EventType::NoteOff, 38, 300) &&
+              matches(all->heard[3], EventType::NoteOn, 52, 400) && matches(all->heard[4], EventType::NoteOff, 52, 500) &&
+              matches(all->heard[5], EventType::NoteOff, 36, 1000) && silent(*all),
+          "SC-295: All Notes preserves pitches including unmapped keys");
+}
+
+void drumChoke(Precision width) {
+    Fixture f(width, 128);
+    if (!test::installDrumChains(*f.store)) throw std::runtime_error("missing drum storage");
+    f.store->db().exec(
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,1,'Kit',1,'drum');"
+        "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(11,10,0),(12,10,1),(13,10,2);"
+        "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,choke_group) VALUES"
+        "(11,46,61,1),(12,42,62,1),(13,38,63,2);"
+        "UPDATE devices SET chain_id=11 WHERE id=1;"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES"
+        "(2,12,0,1,'Closed'),(3,13,0,1,'Other group')");
+    const auto hit = [](std::uint64_t id, std::uint8_t key, std::int64_t frame, std::int64_t duration) {
+        auto n = Fixture::note(id, frame * 24024 / 100, duration * 24024 / 100);
+        n.key = key;
+        return n;
+    };
+    f.write({hit(1, 46, 0, 1000), hit(2, 38, 100, 300), hit(3, 42, 200, 100),
+             hit(4, 42, 800, 500), hit(5, 46, 900, 200)});
+    f.load();
+    auto* open = dynamic_cast<Instrument*>(f.session.instanceFor(1));
+    const auto* closed = dynamic_cast<Instrument*>(f.session.instanceFor(2));
+    const auto* other = dynamic_cast<Instrument*>(f.session.instanceFor(3));
+    if (!open || !closed || !other) throw std::runtime_error("load drum choke kit");
+    open->sustainTail = true; // Simulate a one-shot or a long reverb that ignores note-off.
+    while (f.clock < 640) f.render();
+    check(open->count == 2 && open->heard[1].event.type == EventType::NoteOff &&
+              open->heard[1].event.dim == 61 && open->heard[1].event.noteId == open->heard[0].event.noteId &&
+              open->heard[1].sample == 200 && silent(*open),
+          "SC-295: a different pad in the group releases the translated voice exactly at its hit");
+    check(other->count == 2 && other->heard[1].sample == 400 && silent(*other),
+          "SC-295: a choke leaves other groups alone");
+    const auto quiet = [&](const auto& buffer) {
+        return std::all_of(buffer.begin(), buffer.begin()+2*f.blockFrames, [](auto sample) { return sample == 0; });
+    };
+    check(width == Precision::Float64 ? quiet(f.wide) : quiet(f.narrow),
+          "SC-295: the choked chain fades to silence even if its device keeps ringing");
+    while (f.clock < 1408) f.render();
+    check(closed->count == 4 && closed->heard[3].sample == 900 && closed->heard[3].event.dim == 62 &&
+              closed->heard[3].event.type == EventType::NoteOff && silent(*closed) &&
+              open->count == 4 && open->heard[3].sample == 1100 && silent(*open),
+          "SC-295: choke is symmetric and a later source release never cuts the new note");
+    check(f.render(), "SC-295: the next attack reopens the ringing branch");
+}
+
+void simultaneousDrums(Precision width, bool reverse) {
+    Fixture f(width, 128);
+    if (!test::installDrumChains(*f.store)) throw std::runtime_error("missing drum storage");
+    f.store->db().exec(
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,1,'Kit',1,'drum');"
+        "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(11,10,0),(12,10,1);"
+        "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,choke_group) VALUES"
+        "(11,46,61,16),(12,42,62,16);"
+        "UPDATE devices SET chain_id=11 WHERE id=1;"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,12,0,1,'Closed')");
+    auto old = Fixture::note(1, 0, 240240);
+    old.key = 46;
+    auto open = Fixture::note(reverse ? 3u : 2u, 48048, 48048);
+    open.key = 46;
+    auto closed = Fixture::note(reverse ? 2u : 3u, 48048, 24024);
+    closed.key = 42;
+    if (reverse) {
+        f.store->db().exec("UPDATE device_chains SET ord=2 WHERE id=11");
+        f.write({old, closed, open});
+    } else f.write({old, open, closed});
+    f.load();
+    const auto* a = dynamic_cast<Instrument*>(f.session.instanceFor(1));
+    const auto* b = dynamic_cast<Instrument*>(f.session.instanceFor(2));
+    if (!a || !b) throw std::runtime_error("load simultaneous drum kit");
+    while (f.clock < 1152) f.render();
+    check(a->count == 4 && a->heard[1].event.type == EventType::NoteOff && a->heard[1].sample == 200 &&
+              a->heard[1].event.noteId == a->heard[0].event.noteId &&
+              a->heard[2].event.type == EventType::NoteOn && a->heard[2].sample == 200 &&
+              a->heard[3].sample == 400 && a->heard[3].event.noteId == a->heard[2].event.noteId &&
+              b->count == 2 && b->heard[0].sample == 200 && b->heard[1].sample == 300 && silent(*a) && silent(*b),
+          "SC-295: release the old voice before both simultaneous attacks in either order");
+}
+
+void drumReturns(Precision width) {
+    const auto render = [&](const char* change) {
+        Fixture f(width, 128);
+        test::installChainMix(*f.store);
+        if (!test::installDrumChains(*f.store)) throw std::runtime_error("missing drum sends");
+        auto& db = f.store->db();
+        db.exec(
+            "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,1,'Kit',1,'drum');"
+            "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(11,10,1),(12,10,0);"
+            "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,is_return) VALUES"
+            "(11,60,60,0),(12,NULL,NULL,1);"
+            "UPDATE devices SET chain_id=11 WHERE id=1;"
+            "INSERT INTO rack_chain_mix(chain_id,volume_db) VALUES(11,-6.020599913279624),(12,-6.020599913279624);"
+            "INSERT INTO rack_chain_sends(id,chain_id,return_chain_id,gain_db) VALUES(20,11,12,-6.020599913279624);");
+        db.exec(change);
+        f.load();
+        for (int i=0; i<4; ++i) f.render();
+        return width == Precision::Float64 ? f.wide[64] : static_cast<double>(f.narrow[64]);
+    };
+    // Instrument 1/4, pad 1/2, send 1/2, return 1/2. The return is ordered
+    // before its source to keep graph order independent of Chain List order.
+    const auto close = [](double a, double b) { return std::abs(a-b) < 1e-6; };
+    check(close(render("DELETE FROM rack_chain_sends"), .125),
+          "SC-295: a drum return has no independent dry feed from the rack");
+    check(close(render("UPDATE device_chains SET ord=2 WHERE id=11"), .15625),
+          "SC-295: a post-fader send adds the wet branch to the dry pad exactly once");
+    check(close(render("UPDATE rack_chain_mix SET volume_db=0 WHERE chain_id=11"), .3125),
+          "SC-295: moving the pad fader changes its dry and sent levels together");
+    check(close(render("UPDATE device_chains SET muted=1 WHERE id=11"), 0.0) &&
+              close(render("UPDATE device_chains SET muted=1 WHERE id=12"), .125),
+          "SC-295: muting a pad removes its send, muting a return keeps the dry pad");
+    check(close(render("UPDATE device_chains SET soloed=1 WHERE id=11"), .15625),
+          "SC-295: a soloed drum still feeds its return");
+    check(close(render("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(8,'return','Room',1);"
+                       "INSERT INTO mixer_strip(track_id,volume_db) VALUES(8,-6.020599913279624);"
+                       "INSERT INTO rack_chain_sends(id,chain_id,return_track_id) VALUES(21,12,8);"), .140625),
+          "SC-295: a drum return routed to a song return leaves the rack sum and crosses its fader once");
+    check(close(render("INSERT INTO rack_chain_sends(id,chain_id,return_track_id) VALUES(21,12,1);"), .15625),
+          "SC-295: an invalid song destination keeps the return in the rack");
+    check(close(render("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(8,'return','Room',1);"
+                       "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES(81,'track',8,'track',1,'main');"
+                       "INSERT INTO rack_chain_sends(id,chain_id,return_track_id) VALUES(21,12,8);"), .15625),
+          "SC-295: an output back into the kit cannot create a cycle through its return");
+}
+
+void rackVelocity(Precision width) {
+    Fixture f(width, 128);
+    f.store->db().exec(
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,1,'Keys',1,'instrument');"
+        "INSERT INTO device_chains(id,parent_device_id,ord,key_zone,vel_zone) VALUES"
+        "(11,10,0,x'387f407f',x'607f687f');"
+        "UPDATE devices SET chain_id=11 WHERE id=1");
+    f.write({Fixture::note(42, 0, 24024)});
+    f.load();
+    f.render();
+    const auto* first = f.instruments[0];
+    check(first && first->count == 2 && first->heard[0].event.type == EventType::NoteOn &&
+              std::abs(first->heard[0].event.value - 25.0 / 127.0) < 1e-6 &&
+              first->heard[1].event.type == EventType::NoteOff && silent(*first),
+          "linear key and velocity fades each halve velocity at their midpoints");
+}
+
+void rackInput(Precision width) {
+    Fixture f(width, 128);
+    f.store->db().exec(
+        "UPDATE tracks SET monitor_mode=1 WHERE id=1;"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,1,'Keys',1,'instrument');"
+        "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(11,10,0),(12,10,1);"
+        "UPDATE devices SET chain_id=11 WHERE id=1;"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,12,0,1,'Second')");
+    f.write({Fixture::note(42, q * 2, q)});
+    f.load();
+    f.render();
+    const auto both = [&](EventType type, std::size_t count) {
+        return f.instruments[0] && f.instruments[1] &&
+               f.instruments[0]->events(type) == count && f.instruments[1]->events(type) == count;
+    };
+    check(f.session.previewMidiNote(1, 65, 96, true), "start an instrument rack audition");
+    f.render();
+    check(both(EventType::NoteOn, 1), "one audition reaches both instrument branches once");
+    check((f.session.midiKeysSounding(1)[1] & 2u) != 0, "the track shows a held rack audition key");
+    f.session.stopMidiPreview();
+    // The preview driver's minimum audible duration is 20 ms (960 samples).
+    while (f.clock < 128 + 960) f.render();
+    check(both(EventType::NoteOff, 1) && f.instruments[0]->heard[1].sample == 128 + 960 &&
+              f.instruments[1]->heard[1].sample == 128 + 960,
+          "both instruments release the short audition at the same minimum duration");
+    check((f.session.midiKeysSounding(1)[1] & 2u) == 0, "the audition key clears with its release");
+    check(f.session.enqueueMidiInput(f.clock, {0, EventType::NoteOn, 1, 61, 7, 0, 96./127.}) &&
+          f.session.enqueueMidiInput(f.clock + 32, {0, EventType::NoteOff, 1, 61, 7, 0, 0.}),
+          "queue a monitored note");
+    f.render();
+    check(both(EventType::NoteOn, 2) && both(EventType::NoteOff, 2),
+          "each instrument receives the monitored pair once");
+}
+
+void audioRackNotes(Precision width) {
+    Fixture f(width, 128);
+    f.store->db().exec(
+        "UPDATE devices SET ord=2 WHERE id=1;"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,0,'Parallel',1,'audio_effect');"
+        "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(11,10,0),(12,10,1);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,11,0,1,'Delay')");
+    f.write({Fixture::note(42, 0, 24024)});
+    f.load();
+    const auto* instrument = dynamic_cast<Instrument*>(f.session.instanceFor(1));
+    while (f.clock < 768) f.render();
+    check(instrument && instrument->count == 2 && instrument->heard[0].sample == 512 &&
+              instrument->heard[1].sample == 612 && silent(*instrument),
+          "an audio effect rack passes a single compensated note pair");
+}
+}
+int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);rackNotesAtSwap(width);audioRackNotes(width);rackInput(width);rackAdmission(width);drumAdmission(width);drumChoke(width);simultaneousDrums(width,false);simultaneousDrums(width,true);drumReturns(width);rackVelocity(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
