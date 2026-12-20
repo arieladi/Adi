@@ -1684,3 +1684,9 @@ For win: codex/mixer-debug-lock at 658eec8f0 is ready
 ## Groove file import · Codex Pro recorder · 20 December 2026
 
 CLAIMED SC-240, recorder, 2026-12-20 · extending the current groove readings follow-up on `codex/groove-readings`. Win assigned A6M-078 to recorder today, superseding the earlier split. `grooveFileImport`, 240 additional lines planned for Browser import, validation and Undo.
+
+## Rack presets keep Info Text · review fix · Codex Pro DAW builder · 20 December 2026
+
+SC-308 · `browserDevices`, `rackChainPresets` · planned +30–50 plus tests, final +30 / −2 product and +41 / −1 tests. Both suites failed first on the missing notes. The saved chain now keeps its own note and each nested device’s. Browser recall puts them on the new IDs in one Undo step. Older songs load the chain without creating storage. Merged through #970 with warnings as errors, 36 suites including the whole GUI set, native smoke and seven validators passed.
+
+For win: codex/rack-chain-info at f12392fe5 is ready
