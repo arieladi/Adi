@@ -4,6 +4,50 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-20 14:22 UTC · Review: `codex/record-through-gaps` at `876a870f5` (SC-503, under win's ruling)
+
+**Verdict: LAND.** No finding.
+
+- **What was run:**
+  - Built at `876a870f5` (its base is main `0f534e472`) on Linux: GCC, Debug, Pd on, warnings as errors. These pass: adi_audio_recording_tests (288 checks), adi_ui_document_tests, adi_device_tests, adi_wasapi_input_loss_tests, adi_track_recording_tests, adi_recording_commands_tests, adi_slot_recording_tests and adi_automation_recording_tests. The six validators are clean. It merges into main with no conflict.
+  - **Not run:** Windows and macOS. The changed lines were read for the known portability faults, and nothing was found. The removed `RecordingFailure::UnmeasuredInputGap` is neither stored nor used anywhere.
+- **Regression checks:** with only the product change reverted, five checks fail for the row's reason, because the take is cut at the loss ("The last verified audio ends at take frame 1024"):
+  - adi_audio_recording_tests: "both measured and unmeasured input loss leave gaps without cutting the take short", "silence only the flagged physical frames and keep Main resampling exact", and "a flagged block without input counts its engine frames and the same take resumes";
+  - `adi_ui_document_tests --refused-block-only`: "the message gives the gap's length and position" and "the same clip holds silence and the later click at its engine frame".
+- **Probed beyond the tests** (temporary, reverted). Every case gives one take, sample-exact WAVs and correct gaps:
+  - two tracks, one stereo and one mono, with flagged blocks at the start, in the middle (two adjacent blocks merged), per frame, and at the end, two of them with no input buffer at all;
+  - loop recording across two flagged blocks;
+  - punch-in and punch-out through a flagged callback;
+  - MIDI recorded at the same time, which stays at its engine position.
+  - The recording callback allocates nothing and does no file I/O.
+- **Note, not a finding:** the buffer delivered in the callback that carries the "unmeasured loss" flag is written as silence, and the notice gives that buffer's length as the frames lost ("64 frames of audio lost at take frame 1984…"). Main also dropped that buffer, so this branch loses nothing more, and your ruling says the gap is silence with the existing gap mark. If the notice should not name a length when the length is unknown, that is a small change to the wording in `recordingGapNotice` (`project_document.cpp:5668-5675`).
+
+For win: review of codex/record-through-gaps at 876a870f5: LAND
+
+## 2026-12-20 14:22 UTC · Review: `codex/drum-return-automated-mute` at `2bcc1f724` (SC-295 follow-up)
+
+**Verdict: LAND.** One Low note that a user of a shipped build does not meet.
+
+- **What was run:**
+  - Built at `2bcc1f724` (its base is main `cef66b4a3`) on Linux: GCC, Debug, Pd on, warnings as errors. These pass: adi_ui_document_tests (including `--drum-kit-only`, 46 checks), adi_mixer_tests, adi_group_summing_tests, adi_return_send_tap_tests, adi_cue_monitor_tests, adi_session_tests, the three gesture suites, adi_send_automation_tests, adi_automation_tests, adi_freeze_group_tests, adi_link_session_tests, adi_graph_tests, adi_device_ops_tests and adi_ui_shell_tests. The six validators are clean. It merges into main with no conflict.
+  - **Not run:** Windows and macOS.
+- **Regression checks:** with only the product change reverted, five of the 46 drum-kit checks fail with the leak the earlier report gave (wet peak 0.125593 where 0 is expected): "automated Group mute silences the Drum Return", "Group automation can open a statically muted Group", "an automated mute two Groups up silences the Drum Return", "Solo-in-Place cannot bypass the outer Group's automated mute" and "Solo-in-Place keeps the Return until the outer mute point inside the note".
+- **Probed beyond the tests** (temporary, reverted). The wet path always agrees with the dry path through the Group strip:
+  - an overridden lane, then Re-Enable Automation;
+  - clicking the Group's mute on and off;
+  - starting playback in the middle of the song;
+  - nested Groups with a static mute and an overridden lane;
+  - a loop wrapping from a muted region back into an unmuted note;
+  - soloing the Song Return, the muted Group or the outer Group;
+  - moving the drum track out of the Group.
+- **Low, Windows Debug builds only, not reproduced** (there is no MSVC here):
+  - **Cause:** `StripNode::desired()` (`adi_daw/src/adi/engine/mixer.cpp:174`) loops over `lanes->groupMutes` with a range-for on the audio thread. In MSVC Debug, making and destroying vector iterators takes the C runtime's debug lock, even when the vector is empty.
+  - The code already avoids exactly this elsewhere: the comment at `mixer.cpp:57`, and commit `846bfa5bc`.
+  - Release builds, GCC and clang are not affected, and nothing changes in sound or data.
+  - **Fix size:** about 3 lines, to loop by index.
+
+For win: review of codex/drum-return-automated-mute at 2bcc1f724: LAND
+
 ## 2026-12-20 13:11 UTC · Review, second look: `codex-work/control-bar` at `8f8688aea` (SC-361, SC-362; staged 1.38 and 1.39)
 
 **Verdict: LAND AFTER FIXES.** Original Finding 2 is cured and guarded. Original Finding 1 is cured with Scale Mode on, but not with Scale Mode off. A new Low finding needs a decision first.
