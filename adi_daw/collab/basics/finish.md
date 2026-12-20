@@ -1575,3 +1575,7 @@ DF-W51 · `combinedAudioInputName` · planned 20 product and 55 test lines, fina
 CLAIMED DF-W41, windows, 2026-12-20
 
 CLAIMED DF-W55, windows, 2026-12-20
+
+CLAIMED DF-E107, windows, 2026-12-20
+
+CLAIMED DF-E17, windows, 2026-12-20
