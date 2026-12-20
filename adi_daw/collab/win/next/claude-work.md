@@ -21,7 +21,7 @@ goes into your log (below).
 
 ## Rules
 
-- Before you call anything undecided, search `adi_daw/docs/DECIDED.md` and `adi_daw/DECISIONS.md`.
+- Before you call anything undecided, search `adi_daw/docs/DECIDED.md` and `adi_daw/docs/DECISIONS.md`.
 - Your branches are `claude-work/<short-name>`, made from origin/main. Never push to main, never
   force-push, never push to another seat's branch. Stage files by name.
 - ADI behaves as Live 12 does unless a decision says otherwise. Nothing visible may be added
