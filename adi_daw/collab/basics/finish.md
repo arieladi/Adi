@@ -1608,3 +1608,13 @@ SC-592 at 44.1 kHz (17), SC-245 (19) and SC-52 (20b) remain unchanged where the 
 QUESTION FOR WIN: SC-592 (17) is on codex/midi-browser only, still awaiting review. The field needs 48.0 kHz, retaining the last rate when switched off, and opening Audio Settings on click. Should I update that branch now or wait for its landing to start the follow-up from main?
 
 QUESTION FOR WIN: SC-287, SC-460 and SC-507 were reading requests in my pass and another seat’s. SC-176 and SC-185 also have a MIDI crop implementation by another seat. Which remaining readings should I take beyond SC-369, SC-590 and SC-592?
+
+## Live readings for MIDI editing, tuning and tools · Codex Pro inspector · 20 December 2026
+
+CLAIMED SC-235, inspector, 2026-12-20 (item 1, Note Editor keys)
+CLAIMED SC-242, inspector, 2026-12-20 (item 2, Custom Controller Layout)
+CLAIMED SC-243, inspector, 2026-12-20 (item 3, MIDI tools)
+
+QUESTION FOR WIN: reserve a schema minor for SC-242: the per-track Custom Controller Layout choice and its seven values (pinned key, octave, pitch class, key subset, skip, octave interval, unfilled-note policy). The 1.37 reservation names the custom mapping but the fixed layouts shipped staged there already. Which minor should carry the additional fields?
+
+SC-243: the readings rule out saving tool parameters with the Set. The lead has released 1.40.
