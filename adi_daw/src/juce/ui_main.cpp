@@ -16,6 +16,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/settings/device_grant.hpp"
 #include "adi/ui/audio_test_tone.hpp"
+#include "adi/ui/audio_drop.hpp"
 #include "adi/ui/export_preferences.hpp"
 #include "adi/ui/export_interruption.hpp"
 #include "adi/ui/export_destination.hpp"
@@ -433,6 +434,10 @@ class AdiApplication final : public juce::JUCEApplication,
                 quitExportProbe_ = std::make_shared<QuitExportProbe>(juce::File(args[++i].unquoted()));
             else if (a == "--export-drop-probe" && i + 1 < args.size())
                 exportDropProbe_ = juce::File(args[++i].unquoted());
+#if JUCE_WINDOWS
+            else if (a == "--export-native-probe")
+                nativeExport_ = true;
+#endif
             else if (a == "--export-doors-probe" && i + 1 < args.size())
                 exportDoorsProbe_ = juce::File(args[++i].unquoted());
             else if (a == "--export-batch-probe" && i + 1 < args.size())
@@ -469,6 +474,13 @@ class AdiApplication final : public juce::JUCEApplication,
             }
             if (smokeOutput_ != juce::File{})
                 std::fprintf(stderr, "ADI: a smoke run without ADI_HOME keeps its settings beside its project\n");
+        }
+        if (nativeExport_ && (project.getFileName()!="fixture.adi" ||
+                !project.getParentDirectory().getFileName().startsWith("export-probe-") ||
+                project.getSiblingFile("home")!=juce::File::getCurrentWorkingDirectory().getChildFile(home))) {
+            setApplicationReturnValue(2);
+            quit();
+            return;
         }
         if (!testLaunch() || !home.isEmpty())
             startupNotice_ = projectPlugins_.guard->beginStartup();
@@ -1051,7 +1063,7 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto file = juce::File(juce::String::fromUTF8(media::pathUtf8(exportPage_->destination()).c_str()));
             acceptExportDestination(c, file, c.tracks != ExportTracks::One, origin);
         };
-        exportWindow_ = std::make_unique<AudioExportWindow>(std::move(page), window_.get(), !headlessProbe());
+        exportWindow_ = std::make_unique<AudioExportWindow>(std::move(page), window_.get(), nativeExport_ || !headlessProbe());
         exportWindow_->onClose = [this] {
             if (exportPage_ && exportPage_->onCancel)
                 exportPage_->onCancel();
@@ -4693,6 +4705,102 @@ class AdiApplication final : public juce::JUCEApplication,
             finish(false, e.what());
         }
     }
+#if JUCE_WINDOWS
+    // SC-506. Only the isolated Windows fixture runs this walk. Exercise the
+    // actual page, file picker callback and foreground render with no driver.
+    enum class NativeStep { Start, Play, Pick, Render };
+    NativeStep nativeStep_ = NativeStep::Start;
+    std::int64_t nativeStream_ = 0;
+    std::chrono::steady_clock::time_point nativeDeadline_;
+    void advanceNativeExport() {
+        const auto finish = [this](bool passed, const std::string &why) {
+            std::fprintf(stderr, "SC-506 %s: %s\n", passed ? "PASS" : "FAIL", why.c_str());
+            setApplicationReturnValue(passed ? 0 : 1);
+            stopTimer();
+            chooser_.reset();
+            quit();
+        };
+        const auto block = [this] {
+            float left[64]{}, right[64]{};
+            float *out[]{left,right};
+            engine::AudioIo io;
+            io.frames = 64;
+            io.out = out;
+            io.numOut = 2;
+            io.streamTimeSamples = nativeStream_;
+            document_->process(io);
+            nativeStream_ += io.frames;
+        };
+        try {
+            const auto folder = document_->projectPath().parent_path();
+            const auto output = folder / "native-export.wav";
+            const auto now = std::chrono::steady_clock::now();
+            auto &transport = document_->mailbox();
+            if (nativeStep_==NativeStep::Start) {
+                const auto source = folder / "source.wav";
+                if (std::filesystem::exists(source) || std::filesystem::exists(output))
+                    return finish(false,"expected fresh fixture paths");
+                std::vector<float> hit(24000,.25f);
+                audio::WavWriter writer(source,48000,1,audio::WavFormat::Pcm16);
+                writer.write(hit.data(),static_cast<std::uint32_t>(hit.size()));
+                writer.close();
+                AudioImport imported;
+                if (!document_->prepareImport(media::pathUtf8(source),juce::Time::currentTimeMillis()*1000,imported))
+                    return finish(false,document_->error());
+                auto clip = dropAudio(*document_->view().current(),4,0,"Test hit",imported);
+                if (!clip.refusal.empty() || !document_->ops().submit(std::move(clip.ops)).ok || !document_->synchronise())
+                    return finish(false,"could not place the fixture audio");
+                document_->prepare(48000,64);
+                if (!transport.post(TransportMailbox::Command::Play)) return finish(false,"could not request Play");
+                nativeStep_ = NativeStep::Play;
+                nativeDeadline_ = now+std::chrono::seconds(30);
+                return;
+            }
+            if (now>=nativeDeadline_) return finish(false,chooser_ ? "native Save is still open" : "timed out awaiting playback or the render");
+            if (nativeStep_==NativeStep::Play) {
+                block();
+                if (!transport.playing()) return;
+                ExportChoices choices;
+                choices.lengthTicks = textproj::kWhole;
+                openExport(choices);
+                if (!exportPage_ || !exportWindow_ || !exportWindow_->getPeer() || !exportPage_->choose.isEnabled())
+                    return finish(false,"no native Export page");
+                exportPage_->setDefaultDestination(output,folder);
+                if (exportPage_->destinationChosen()) return finish(false,"fixture already had a destination");
+                nativeStep_ = NativeStep::Pick;
+                exportPage_->choose.onClick();
+                if (!chooser_) return finish(false,"Choose did not open the file picker");
+                return;
+            }
+            if (nativeStep_==NativeStep::Pick) {
+                if (chooser_) return;
+                if (!exportPage_->destinationChosen() ||
+                    std::filesystem::weakly_canonical(exportPage_->destination()) != std::filesystem::weakly_canonical(output) ||
+                    !exportPage_->exportButton.isEnabled() || std::filesystem::exists(output))
+                    return finish(false,"native Save did not return the chosen destination to the page");
+                exportPage_->exportButton.onClick();
+                if (!audioExport_ || !transport.playing() || transport.desiredPlaying() || document_->exportReady())
+                    return finish(false,"Export did not queue Stop before rendering");
+                block();
+                if (transport.playing() || !document_->exportReady())
+                    return finish(false,"the transport did not settle before rendering");
+                nativeStep_ = NativeStep::Render;
+                nativeDeadline_ = now+std::chrono::seconds(40);
+                return;
+            }
+            if (audioExport_) return;
+            if (transport.playing() || document_->exporting() || exportPage_->state()!=ExportPage::State::Done ||
+                !root_->status.showExportedFile.isVisible() || !std::filesystem::is_regular_file(output))
+                return finish(false,"no completed export at the chosen file: "+root_->error());
+            audio::WavReader wav(output);
+            std::vector<float> samples(8192);
+            if (wav.channels()!=2 || wav.frames()<wav.sampleRate()/2 || wav.read(samples.data(),4096)!=4096 ||
+                !std::ranges::any_of(samples,[](float value) { return value>.02f; }))
+                return finish(false,"the written WAV is short, silent or missing a channel");
+            finish(true,"native Save returned to the page, playback stopped and the stereo WAV contains audio");
+        } catch (const std::exception &e) { finish(false,e.what()); }
+    }
+#endif
     void runExportDoorsProbe() {
         int failed = 0;
         const auto check = [&](bool ok, std::string_view name) {
@@ -5801,6 +5909,12 @@ class AdiApplication final : public juce::JUCEApplication,
             runExportDropProbe();
             return;
         }
+#if JUCE_WINDOWS
+        if (nativeExport_) {
+            advanceNativeExport();
+            return;
+        }
+#endif
         if (exportDoorsProbe_ != juce::File{}) {
             runExportDoorsProbe();
             return;
@@ -5836,11 +5950,11 @@ class AdiApplication final : public juce::JUCEApplication,
             quit();
         }
     }
-    bool noAudio_ = false, smokeSettings_ = false;
+    bool noAudio_ = false, smokeSettings_ = false, nativeExport_ = false;
     juce::File smokeOutput_, exportDropProbe_, exportDoorsProbe_, exportBatchProbe_;
     std::shared_ptr<QuitExportProbe> quitExportProbe_;
     bool headlessProbe() const {
-        return quitExportProbe_ || exportDropProbe_ != juce::File{} || exportDoorsProbe_ != juce::File{} ||
+        return nativeExport_ || quitExportProbe_ || exportDropProbe_ != juce::File{} || exportDoorsProbe_ != juce::File{} ||
                exportBatchProbe_ != juce::File{};
     }
     bool controlTest_ = false;

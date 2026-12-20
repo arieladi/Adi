@@ -49852,6 +49852,13 @@ int main(int argc, char **argv) {
         adi::uitest::AssertionWatch probe;
         jassertfalse;
         check(probe.count() == 1, "an assertion is logged and counted");
+#if JUCE_WINDOWS
+        using Watch = adi::uitest::AssertionWatch;
+        const juce::String resize = "JUCE Assertion failure in native/juce_Direct2DHwndContext_windows.cpp:482";
+        check(Watch::environment(resize, true) != nullptr && Watch::environment(resize, false) == nullptr &&
+                  Watch::environment("JUCE Assertion failure in native/juce_Direct2DHwndContext_windows.cpp:483", true) == nullptr,
+              "only the known swap-chain resize on a noninteractive service station is counted apart");
+#endif
     }
 #endif
     const bool write = argc == 2 && std::string(argv[1]) == "--write-references";
@@ -54670,6 +54677,14 @@ int main(int argc, char **argv) {
     trace("windowTeardownRunsTimers", [&] { windowTeardownRunsTimers(); });
     trace("popupLifetimeOnClose", [&] { popupLifetimeOnClose(commands, temp.path()); });
     trace("paintHygiene", [&] { paintHygiene(commands, temp.path()); });
+#if JUCE_WINDOWS
+    // This suite runs no message loop. Dismissed menus and callouts still own native peers
+    // through their modal callbacks. Release them before JUCE tears down the VBlank dispatcher,
+    // or the last peer's destructor recreates it and retains the DirectX adapters.
+    check(juce::ModalComponentManager::getInstance()->getNumModalComponents() == 0, "no active modal at shell shutdown");
+    juce::ModalComponentManager::deleteInstance();
+    check(juce::ComponentPeer::getNumPeers() == 0, "no native peer survives the window fixtures");
+#endif
 #if JUCE_LOG_ASSERTIONS
     check(assertions.count() == 0, ("no JUCE assertion in the run; the last: " + assertions.last().toStdString()).c_str());
     if (assertions.queueFull() > 0)
