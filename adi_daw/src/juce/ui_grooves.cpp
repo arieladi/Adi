@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_grooves.hpp"
+#include "ui_controls.hpp"
 #include "ui_shell.hpp"
 #include "ui_look.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -44,7 +45,7 @@ void GroovePoolView::enable() {
         slider->setSliderStyle(juce::Slider::LinearBar);
         slider->setTextBoxStyle(juce::Slider::TextBoxLeft,false,60,18);
         slider->setTextValueSuffix("%");
-        slider->setRange(0,130,.1);
+        setSliderRange(*slider, 0, 130, .1);
         slider->setValue(100,juce::dontSendNotification);
         slider->setChangeNotificationOnlyOnRelease(true);
         slider->onValueChange = [this,slider] { setAmount(slider->getValue()); };

@@ -126,7 +126,7 @@ SettingRow::SettingRow(SettingsPanel &panel, const settings::Setting &s)
             auto box = std::make_unique<ValueSlider>();
             box->setSliderStyle(juce::Slider::LinearBar);
             box->setTextBoxStyle(juce::Slider::TextBoxLeft, true, 80, 20);
-            box->setRange(s.min, s.max, s.type == Type::Int ? 1. : 0.);
+            setSliderRange(*box, s.min, s.max, s.type == Type::Int ? 1. : 0.);
             box->enableValueEdits(s.defaultValue.get<double>());
             box->applyInputSettings(panel.store);
             box->setTypedEntryOnClick(true);
