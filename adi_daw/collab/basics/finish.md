@@ -1586,3 +1586,13 @@ DF-W55 · probeSave (local extension of saveAsKeepsTheTake), planned and final 0
 
 ## Groove extraction and Random after the Live readings · Codex Pro recorder · 20 December 2026
 CLAIMED SC-240, recorder, 2026-12-20 · follow-up to items 4 and 5, `codex/groove-readings`. `grooveExtract`, `grooveCommit`, `groovePlayback`, 360 lines planned for extraction, note timing and loop passes.
+
+## Rack readings · Codex Pro DAW builder · 20 December 2026
+
+CLAIMED SC-305, daw-builder, 2026-12-20 · check empty audio bypass, match zone fades and persist Auto Select (items 8–10).
+CLAIMED SC-303, daw-builder, 2026-12-20 · match chain balance to the five measured positions (item 11).
+CLAIMED SC-304, daw-builder, 2026-12-20 · check extraction in both views, including shared Receive and All Notes (item 12).
+CLAIMED SC-295, daw-builder, 2026-12-20 · choke instruments in about 1 ms, preserve effect tails and resolve simultaneous notes by pitch (item 13).
+CLAIMED SC-309, daw-builder, 2026-12-20 · verify plain pad swaps including layers (item 14). Alt-drag was not read and stays unchanged.
+
+QUESTION FOR WIN: reserve a schema minor for SC-305: per-rack Auto Select saved with the Set. Defaults on for Drum Racks and off for Audio Effect and Instrument Racks. Toggling alone does not dirty the song.
