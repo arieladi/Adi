@@ -1787,3 +1787,9 @@ SC-240 · grooveExtract, grooveRandomCommit, grooveRandomLoop, groovePoolControl
 Eight MIDI failures and two Browser failures before their fixes. Main through #971, MSVC warnings as errors, all six validators, 101 focused checks and all 43 suites passed, including all GUI targets, five export probes, MIDI, Warp and library tests. The Browser fixture is synthetic.
 
 For win: codex/groove-readings at 2647c4bf7 is ready
+
+## Deferred window work · Codex Pro windows · 21 December 2026
+
+CLAIMED DF-W32, windows, 2026-12-21
+
+CLAIMED DF-E96(b), windows, 2026-12-21
