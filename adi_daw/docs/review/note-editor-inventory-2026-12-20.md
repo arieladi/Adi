@@ -15,7 +15,7 @@ Compared with ADI at `de6714d05`. **Present** means the operation is available, 
 | Clip scale | Present | Switch the scale on or off and choose a root and one of 35 scales. Mixed roots or scales show an asterisk. |
 | Control Bar scale | Missing | Live also puts the switch and both choices between quantization and Follow. Its choices dim when off. See SC-362. |
 | Fold, Scale and Highlight | Present | Fold to used pitches or to the scale plus occupied pitches. Scale and Highlight appear with clip scale on. Keys and rows show scale membership. |
-| Piano and drum rulers | Partly | Piano, drum names, spelling and note numbers work. The unfolded ruler labels C octaves. Live showed D♯ octaves in D♯ Dorian and C with scale off. |
+| Piano and drum rulers | Partly | Piano, drum names, spelling and note numbers work. The unfolded ruler labels C octaves regardless of Highlight. See the reading below. |
 | Tuning display | Missing | No tuning-specific key layout and pitch names or tuned frequency on hover in the note grid. |
 | Preview | Present | Audition a key or pad and hear notes being added or moved. |
 | Grid chooser | Present | Read the step, choose adaptive or fixed spacing, widen, narrow, toggle triplets and snapping. |
@@ -68,10 +68,12 @@ Compared with ADI at `de6714d05`. **Present** means the operation is available, 
 | Stacks | Partly | Insert and voice a chord. No sequence of chord stacks or user banks. |
 | Euclidean | Partly | Four voices, pattern, steps, density, division, pitch, velocity and rotation work. Pitch fields show note names even for drum pads. |
 
-## Readings still needed
+## What the 21 December reading settles
 
-- With a populated D♯ Dorian clip, one out-of-scale note and Fold off, which octave names and key marks remain when only Highlight is switched off? Repeat with Scale fold on. The 18 December reading compared scale on and off in an empty clip.
-- Narrow Clip View with Find, both lower lanes and a tool open. Which controls collapse first, and how does the player reopen them?
-- Keep the existing SC-235 request for disputed arrow keys and SC-243 request for tool persistence, ranges, resets and the four-voice hit pattern. Ctrl+Shift+F for Find was settled by SC-587.
+**Highlight and Fold.** In D# Dorian, Live keeps the seven scale marks with Highlight off. The rows lose their tint and the root keys return to black. The octave labels move from D# to the C keys, spelled B#2 at MIDI 60 and B#3 at 72. F3 reads E#3. Folding to the scale labels every remaining row, including the occupied E3 outside the scale. E3 has no mark. ADI keeps the marks, removes the tint and includes occupied pitches. Its unfolded labels stay on C either way, and [its spelling choices](../../src/adi/ui/note_geometry.hpp) do not produce B# or E#.
 
-**Evidence** · Live 12 manual chapters 8, 10 (pp. 247–287), 11 (pp. 288–324), 12, 15 and 26, plus the 18 December SC-362 reading §4. ADI [editor](../../src/juce/ui_clipview.cpp), [filters](../../src/adi/ui/note_filters.hpp), [channel envelopes](../../src/juce/ui_clip_controller.cpp), [Control Bar](../../src/juce/ui_controlbar.cpp), [tool controls](../../src/juce/ui_midi_tools.cpp) and [tool operations](../../src/adi/ui/midi_tools.cpp). Cross-checks in [shell tests](../../tests/test_ui_shell.cpp) include `clipViewNoteGrid`, `clipViewNotePreview`, `clipViewTools`, `noteEditorThemeRows` and `clipViewMulti`.
+**Narrow Clip View.** Live keeps the clip controls, tool, Find and both lanes open. The editor loses space on the right. Near 800 px the grid chooser disappears. Near 650 px the right tabs, Find actions and ramp controls start to disappear. Near 520 px only the left controls fit. Widening restores the controls automatically. Smaller widths were not observed. ADI has no Chance lane on this revision, so the full combination cannot be compared.
+
+The 20 and 21 December readings also cover the SC-235 arrow keys and SC-243 session settings, ranges, resets and rhythms. Ctrl+Shift+F for Find was settled by SC-587.
+
+**Evidence** · Live 12 manual chapters 8, 10 (pp. 247–287), 11 (pp. 288–324), 12, 15 and 26, plus the 21 December SC-477 reading and the 18 December SC-362 reading §4. ADI [editor](../../src/juce/ui_clipview.cpp), [filters](../../src/adi/ui/note_filters.hpp), [channel envelopes](../../src/juce/ui_clip_controller.cpp), [Control Bar](../../src/juce/ui_controlbar.cpp), [tool controls](../../src/juce/ui_midi_tools.cpp) and [tool operations](../../src/adi/ui/midi_tools.cpp). Cross-checks in [shell tests](../../tests/test_ui_shell.cpp) include `clipViewNoteGrid`, `clipViewNotePreview`, `clipViewTools`, `noteEditorThemeRows` and `clipViewMulti`.
