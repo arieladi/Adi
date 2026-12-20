@@ -1746,3 +1746,9 @@ CLAIMED SC-245, windows, 2026-12-21 · reading 5. I requested the Monitor Off pu
 SC-326 · hostedXYRecording and hostedPanelXY · planned 120 lines plus tests for recording and 20 plus tests for Hot-Swap. Final +149/−9 and +55/−2 including tests in ea0542770 and 2493ccfc1. An armed recording drag now writes both lanes in one Record Automation step. Hot-Swap preserves an omitted panel and keeps existing axis choices where the controls remain available. Five checks failed before the fixes. With main through #971, MSVC warnings as errors, all 65 focused checks, 47 suites including the whole GUI set and five export probes, and six validators passed. The focused Debug run still prints the test harness assertion probe and the two 32-byte allocation reports seen before the fixes.
 
 For win: codex/hosted-panel-xy at 15e3b1fce is ready
+
+## Arrangement audio Crop Clip · Codex Pro recorder · 21 December 2026
+
+CLAIMED SC-176, recorder, 21 December 2026
+CLAIMED SC-185, recorder, 21 December 2026
+Item 18 on 20 December covers the remaining audio part. Existing MIDI commands stay in place. SC-185 planned 420 lines for a new cropped sample, Arrangement span and source offsets, one loop with the same phase across repeats, and tests. SC-176 planned 90 lines for the clip menu and selection checks.
