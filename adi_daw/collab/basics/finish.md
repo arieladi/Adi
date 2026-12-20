@@ -1557,3 +1557,5 @@ QUESTION FOR WIN: DF-E129. SC-607 is on main and the old ref remains after delet
 CLAIMED DF-W53, windows, 2026-12-20
 CLAIMED DF-W54, windows, 2026-12-20
 DF-W53 and DF-W54 · Floating editor updates and document lifetime. The window lane's return is the trigger. Planned 200 product lines and 180 regression lines. Tests will cover deferred editor work, teardown and stale document callbacks.
+
+DF-W53 · `pluginWindows`, `hostedEditorKeepsDeviceAwake`, `pluginEditorsDuringExport` · planned 60 product and 50 test lines of the combined estimate, final +36/−10 product and +40/−1 tests (58ff3f414). The refresh check failed alone in 75. The three focused runs passed 76, 15 and 14 checks. Per-editor messages combine ticks, stop at teardown and leave an editor alive until its poll returns.
