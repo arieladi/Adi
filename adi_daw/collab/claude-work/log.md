@@ -57,6 +57,8 @@ The branch no longer merges cleanly with today's main (`0f534e472`). Six files c
 
 The merge already in the branch (main through #955) was checked and is right.
 
+The builder's later merge patch (`basics/finish-log` `d61e4d0b2`, `control-bar-966.patch`) was read, not applied: I do not push to another seat's branch. It settles both points above: `kTimeRulerMenu = -5`, and Scale is kept beside Groove Amount. It adds `testControlBarPaste` (staged to plain and back). It does not touch finding A, which stays open with or without the patch.
+
 QUESTION FOR WIN: in a staged 1.39 Set, should a new MIDI clip take its scale from the Control Bar's Scale Mode (`project_scale_mode`, as built), or from the key map's event at its position, with that event's tuning (as on main)? No decision covers how the two Set-level scales relate (searched DECIDED.md and DECISIONS.md for Scale Mode, `project_scale_mode` and SC-362; ADR-0178 and ADR-0203 d7 do not say). Finding B waits on this. Finding A does not.
 
 For win: review of codex-work/control-bar at 8f8688aea: LAND AFTER FIXES (A High: Consolidate still refused for clips made with Scale Mode off; B Low: new clips stop following the key map, needs your answer above).
