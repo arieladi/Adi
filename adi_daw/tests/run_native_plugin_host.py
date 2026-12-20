@@ -33,7 +33,11 @@ def main():
     binary, plugin = sys.argv[1:]
     with listener() as server, subprocess.Popen(
             [binary, "host", plugin], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as host:
-        server.settimeout(8)
+        # A freshly built program can take many seconds to start on a busy machine
+        # (macOS checks every new binary on its first launch). The client opens the
+        # plug-in locally before it connects, so the wait for its connection is long;
+        # the product's own five-second set-up deadline still applies after it connects.
+        server.settimeout(30)
         errors = []
 
         def serve():
@@ -46,7 +50,7 @@ def main():
         worker.start()
         try:
             subprocess.run([binary, "client", plugin, str(server.getsockname()[1])],
-                           check=True, timeout=20)
+                           check=True, timeout=60)
             worker.join(8)
             if worker.is_alive():
                 raise TimeoutError("native CLAP test relay did not finish")
