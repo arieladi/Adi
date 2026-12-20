@@ -321,6 +321,12 @@ void midiOutputFollowsTrackLifecycle() {
     auto staged = Store::createEmpty(directory.path() / "staged.adi", error);
     if (!plain || !staged) throw std::runtime_error(toString(error));
     test::installMidiTrackOutputs(*staged);
+    test::installDeviceMpeZones(*store);
+    test::installDeviceMpeZones(*staged);
+    store->db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'clap','test.mpe','Synth','instrument');"
+                     "INSERT INTO device_chains(id,track_id) VALUES(1,12);"
+                     "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'Synth');"
+                     "INSERT INTO device_mpe_zones VALUES(1,'upper',3)");
     const auto paste = [&](Store& from, Store& into, std::int64_t id) {
         auto transfer = library::prepare(into, library::capture(from, id, std::nullopt));
         const auto result = library::commit(into, transfer, Actor::User);
@@ -332,10 +338,17 @@ void midiOutputFollowsTrackLifecycle() {
           "SC-277: a plain song keeps all tracks without gaining the staged table");
     if (group <= 0) return;
     paste(*plain, *staged, group);
+    check(!plain->db().tableExists("device_mpe_zones") &&
+          plain->db().execAndGet("SELECT count(*) FROM devices").getInt() == 1 &&
+          staged->db().execAndGet("SELECT count(*) FROM device_mpe_zones").getInt() == 0,
+          "SC-406: library transfers retain the device and omit unsupported settings in either direction");
     paste(*store, *staged, 13);
     check(staged->db().execAndGet("SELECT count(*) FROM midi_track_outputs").getInt() == 0,
           "SC-277: plain sources and a lone sender pasted into a staged song acquire no destination");
     paste(*store, *staged, 10);
+    check(staged->db().execAndGet("SELECT count(*) FROM device_mpe_zones z JOIN devices d ON d.id=z.device_id "
+                                  "WHERE z.zone='upper' AND z.members=3 AND d.name='Synth'").getInt() == 1,
+          "SC-406: a staged library import remaps the copied device's MPE setting");
     check(staged->db().execAndGet("SELECT count(*) FROM midi_track_outputs o JOIN tracks a ON a.id=o.track_id "
                                   "JOIN tracks b ON b.id=o.destination_track_id WHERE a.parent_id=b.parent_id "
                                   "AND a.name='Keys' AND b.name='Synth' AND o.channel=1").getInt() == 1,

@@ -495,6 +495,7 @@ struct Model {
     std::vector<PluginParam> pluginParams;
     std::vector<PluginState> pluginState;
     std::vector<DeviceRoute> deviceRoutes;
+    std::map<std::int64_t, engine::MpeOutputZone> deviceMpeZones{};
     std::vector<DevicePanel> devicePanels;
     std::vector<GroupSumming> summing;       ///< ADR-0174
     std::vector<Remark> remarks;

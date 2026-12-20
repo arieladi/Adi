@@ -1773,6 +1773,8 @@ constexpr Field kFDeviceInsert[] = {{"id", FieldType::Int, true},
                                     {"params", FieldType::Array, false},
                                     {"state", FieldType::Array, false},
                                     {"route", FieldType::Text, false},
+                                    {"mpeZone", FieldType::Text, false},
+                                    {"mpeMembers", FieldType::Int, false},
                                     {"panel", FieldType::Array, false},
                                     {"rackKind", FieldType::Text, false},
                                     {"remoteHost", FieldType::Int, false},
@@ -1811,6 +1813,9 @@ constexpr Field kFDeviceState[] = {{"dev", FieldType::Int, true},
 constexpr Field kFDevicePanel[] = {{"dev", FieldType::Int, true},
                                    {"params", FieldType::Array, false},
                                    {"macroMappings", FieldType::Array, false}};
+constexpr Field kFDeviceMpe[] = {{"dev", FieldType::Int, true},
+                                {"mpeZone", FieldType::Text, false},
+                                {"mpeMembers", FieldType::Int, false}};
 constexpr Field kFDeviceRoute[] = {{"dev", FieldType::Int, true},
                                    {"route", FieldType::Text, false}};
 constexpr Field kFDevicePreset[] = {{"dev", FieldType::Int, true},
@@ -2775,6 +2780,59 @@ void requireDeviceMoveDestination(SQLite::Database& db, std::int64_t device, std
         throw std::runtime_error("destination chain has an ownership cycle or no valid track owner");
 }
 
+void writeDeviceZone(SQLite::Database& db, std::int64_t id, const Payload& p) {
+    if (!db.tableExists("device_mpe_zones"))
+        throw std::runtime_error("Plug-in MPE zones require song format 1.48.");
+    SQLite::Statement plugin(db, "SELECT 1 FROM devices d JOIN plugin_refs r ON d.plugin_ref_id=r.id "
+                                 "WHERE d.id=? AND r.format IN ('vst3','clap') AND d.is_rack=0");
+    plugin.bind(1, id);
+    if (!plugin.executeStep()) throw std::runtime_error("Choose a VST3 or CLAP device for an MPE zone.");
+    if (p.contains("mpeZone") != p.contains("mpeMembers"))
+        throw std::runtime_error("Choose a zone and member count together.");
+    if (!p.contains("mpeZone")) {
+        SQLite::Statement clear(db, "DELETE FROM device_mpe_zones WHERE device_id=?");
+        clear.bind(1, id);
+        clear.exec();
+        return;
+    }
+    const auto& zone = p.at("mpeZone").get_ref<const std::string&>();
+    const auto members = detail::signedInteger(p.at("mpeMembers"));
+    if ((zone != "upper" && zone != "lower") || members < 1 || members > 15)
+        throw std::runtime_error("Choose Lower or Upper and 1 to 15 MPE member channels.");
+    SQLite::Statement write(db, "INSERT INTO device_mpe_zones(device_id,zone,members) VALUES(?,?,?) "
+                                "ON CONFLICT(device_id) DO UPDATE SET zone=excluded.zone,members=excluded.members");
+    write.bind(1, id);
+    write.bind(2, zone);
+    write.bind(3, members);
+    write.exec();
+}
+
+void captureDeviceZone(SQLite::Database& db, std::int64_t id, Payload& inverse) {
+    if (!db.tableExists("device_mpe_zones")) return;
+    SQLite::Statement current(db, "SELECT zone,members FROM device_mpe_zones WHERE device_id=?");
+    current.bind(1, id);
+    if (current.executeStep()) {
+        inverse["mpeZone"] = current.getColumn(0).getString();
+        inverse["mpeMembers"] = current.getColumn(1).getInt();
+    }
+}
+
+bool setDeviceZone(OpContext& c, const Payload& p, std::string& error) {
+    try {
+        writeDeviceZone(c.db, deviceInteger(p, "dev"), p);
+        return true;
+    } catch (const std::exception& e) { error = e.what(); return false; }
+}
+
+bool inverseDeviceZone(OpContext& c, const Payload& p, Payload& inverse, std::string& error) {
+    try {
+        const auto id = deviceInteger(p, "dev");
+        inverse = {{"dev", id}};
+        captureDeviceZone(c.db, id, inverse);
+        return true;
+    } catch (const std::exception& e) { error = e.what(); return false; }
+}
+
 bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const auto id = deviceInteger(p,"id");
@@ -2826,6 +2884,7 @@ bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
         if (p.contains("state"))  replayState(c, id, p.at("state"));
         // ADR-0154: the panel travels with the device too.
         if (p.contains("panel") && !p.at("panel").is_null()) writePanel(c, id, p.at("panel"));
+        if (p.contains("mpeZone") || p.contains("mpeMembers")) writeDeviceZone(c.db, id, p);
         // ADR-0149: the route travels with the device, so undoing a removal
         // plays it the way it played, and a new device takes the registry's
         // default through here, once.
@@ -2913,6 +2972,7 @@ bool captureDeviceSettings(OpContext& c, const Payload& p, Payload& inv, std::st
             "SELECT route FROM device_expression_routes WHERE device_id = ?");
         r.bind(1, id);
         if (r.executeStep()) inv["route"] = r.getColumn(0).getString();
+        captureDeviceZone(c.db, id, inv);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -3349,6 +3409,8 @@ const OpDescriptor kHandWritten[] = {
     // ADR-0154. No engine impact: the panel is what the UI shows.
     {"device.setPanel", "Choose the parameters a plug-in's panel shows", Scope::Edit, EngineImpact::None,
      kFDevicePanel, false, false, deviceSetPanelApply, deviceSetPanelInverse, ""},
+    {"device.setMpeZone", "Choose the plug-in MPE output zone and member count", Scope::Edit,
+     EngineImpact::Snapshot, kFDeviceMpe, false, false, setDeviceZone, inverseDeviceZone, ""},
     {"device.setExpressionRoute", "Choose how per-note expression reaches a device", Scope::Edit,
      EngineImpact::Snapshot, kFDeviceRoute, false, false, deviceSetRouteApply, deviceSetRouteInverse, ""},
     {"device.setPreset", "Set a device's preset name", Scope::Edit, EngineImpact::Snapshot, kFDevicePreset,

@@ -89,6 +89,7 @@ struct DevicePanelData {
     // How it receives per-note expression (`device_expression_routes.route`: "note_expression",
     // "mpe_midi", "plain"; "" is Auto, the plug-in's own declaration), chosen in its menu (SC-325).
     std::string route;
+    std::optional<engine::MpeOutputZone> mpeZone{};
     panel::Resolved resolved;
     std::vector<panel::Declared> declared;
     std::vector<panel::Record> records;

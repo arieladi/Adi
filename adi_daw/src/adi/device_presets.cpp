@@ -127,6 +127,9 @@ std::vector<std::byte> decode(std::string_view text) {
     return bytes;
 }
 void checkContainer(const Preset &preset, unsigned depth) {
+    if (preset.mpeZone && (!preset.mpeZone->valid() ||
+        (preset.device.format != "vst3" && preset.device.format != "clap")))
+        throw std::runtime_error("Invalid plug-in MPE zone in device preset");
     if (depth > 32) throw std::runtime_error("Too many nested racks in a preset");
     const auto *info = preset.device.format == "internal" ? findBrowserDevice(preset.device.uid) : nullptr;
     if (info && !info->rackKind.empty()) {
@@ -162,6 +165,10 @@ Json encodePreset(const Preset &preset, const std::string &key, unsigned depth =
                               {"shellId", shellId(preset.device)},
                               {"name", builtinDisplayName(preset.device.format, preset.device.uid, preset.deviceName)}}},
                   {"parameters", std::move(parameters)}, {"state", std::move(state)}};
+    if (preset.mpeZone) {
+        document["mpeZone"] = preset.mpeZone->upper ? "upper" : "lower";
+        document["mpeMembers"] = preset.mpeZone->memberCount;
+    }
     if (preset.infoText)
         document["infoText"] = *preset.infoText;
     if (preset.panel) {
@@ -235,6 +242,13 @@ Preset decodePreset(const Json &json, const fs::path &file, unsigned depth = 0) 
     const auto &state = json.at("state");
     if (!parameters.is_array() || !state.is_array())
         throw std::runtime_error("Invalid parameter or state list in device preset");
+    if (json.contains("mpeZone") || json.contains("mpeMembers")) {
+        const auto zone = json.at("mpeZone").get<std::string>();
+        const auto &members = json.at("mpeMembers");
+        if ((zone != "lower" && zone != "upper") || !members.is_number_integer() || members < 1 || members > 15)
+            throw std::runtime_error("Invalid MPE zone or member count in device preset");
+        preset.mpeZone = engine::MpeOutputZone{zone == "upper", members.get<std::uint8_t>()};
+    }
     if (const auto note = json.find("infoText"); note != json.end())
         preset.infoText = note->get<std::string>();
     if (const auto panel = json.find("panel"); panel != json.end() && !panel->is_null()) {
@@ -373,6 +387,8 @@ Preset captureChain(const Store &store, const rows::Model &model, std::int64_t r
                     result.state["state"].assign(bytes.begin(), bytes.end());
                 }
             }
+            if (const auto zone = model.deviceMpeZones.find(device.id); zone != model.deviceMpeZones.end())
+                result.mpeZone = zone->second;
             for (const auto &panel : model.devicePanels)
                 if (panel.deviceId == device.id) result.panel = panel.params;
         } else {

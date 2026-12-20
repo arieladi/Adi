@@ -18,4 +18,12 @@ inline void installMidiTrackOutputs(Store& store) {
     const std::string sql{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
     store.db().exec(sql);
 }
+inline void installDeviceMpeZones(Store& store) {
+    if (store.db().tableExists("device_mpe_zones")) return;
+    std::ifstream file(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                       "docs/format/pending/device-mpe-zones-1.48.sql");
+    if (!file) throw std::runtime_error("missing staged 1.48 device MPE schema");
+    const std::string sql{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+    store.db().exec(sql);
+}
 } // namespace adi::test

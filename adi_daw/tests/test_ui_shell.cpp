@@ -52701,6 +52701,47 @@ int main(int argc, char **argv) {
                           remembered[0].second == engine::RouteChoice::NoteExpression &&
                           remembered[1].second == engine::RouteChoice::Auto,
                       "and it is remembered for the plug-in's next instance");
+                {
+                    auto zoned = std::make_shared<ParameterPublication>(*plugged);
+                    (*zoned)[1].mpeZone = engine::MpeOutputZone{true, 3};
+                    integrated.devices.publication = [zoned] { return zoned; };
+                    integrated.frame();
+                    auto &zoneStore = integrated.editStore();
+                    const auto menuItems = [&] { return routesOf(integrated.devices.panels[1]->commands()); };
+                    if (!zoneStore.db().tableExists("device_mpe_zones"))
+                        check(menuItems().size() == 4, "SC-406: a plain project hides the staged zone chooser");
+                    SQLite::Transaction stage(zoneStore.db());
+                    test::installDeviceMpeZones(zoneStore);
+                    auto available = menuItems();
+                    std::function<void()> selectLower;
+                    int choicesSeen = 0, markedZones = 0;
+                    for (const auto &zoneItem : available) {
+                        if (zoneItem.text != "Output Zone" || !zoneItem.subMenu) continue;
+                        for (juce::PopupMenu::MenuItemIterator side(*zoneItem.subMenu); side.next();) {
+                            if (!side.getItem().subMenu) continue;
+                            for (juce::PopupMenu::MenuItemIterator range(*side.getItem().subMenu); range.next();) {
+                                const auto &choice = range.getItem();
+                                ++choicesSeen;
+                                if (choice.isTicked) {
+                                    ++markedZones;
+                                    check(side.getItem().text == "Upper Zone" && choice.text == "Channels 13-15",
+                                          "SC-406: the three upper members are marked on the plug-in");
+                                }
+                                if (side.getItem().text == "Lower Zone" && choice.text == "Channels 2-5")
+                                    selectLower = choice.action;
+                            }
+                        }
+                    }
+                    check(choicesSeen == 30 && markedZones == 1, "SC-406: both zones offer every legal member count");
+                    if (selectLower) selectLower();
+                    check(sent.size() == 3 && sent.back().first == "device.setMpeZone" &&
+                          sent.back().second == Payload{{"dev", 12}, {"mpeZone", "lower"}, {"mpeMembers", 4}} &&
+                          remembered.size() == 2,
+                          "SC-406: a zone choice edits only this device, keeping the route preference");
+                    integrated.devices.publication = [plugged] { return plugged; };
+                    integrated.frame();
+                    check(menuItems().size() == 4, "SC-406: a plug-in without MIDI-MPE support has no zone chooser");
+                }
                 // SC-329: its own programs and a preset file of its own format, from the same menu.
                 std::vector<std::int32_t> chosenPrograms;
                 int presetFileAsks = 0;

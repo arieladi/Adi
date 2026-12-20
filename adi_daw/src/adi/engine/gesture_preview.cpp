@@ -36,7 +36,7 @@ const std::set<std::string> materialTables{
     "lanes","clips","clip_properties","midi_clip_programs","clip_playback_details","clip_ram","clip_warp_fade_domains","clip_warp_settings","clip_fade_shapes","clip_volume_envelopes","clip_modulation","clip_grooves","groove_pool","groove_global","audio_clips","warp_markers",
     "event_streams","note_expression","automation_lanes","automation_data","automation_segment_ranges",
     "media_files","routing","plugin_refs","device_chains","device_chain_colors","rack_chain_mix","devices","plugin_params","plugin_state",
-    "device_panels","device_panel_params","device_expression_routes","markers","marker_details","remarks",
+    "device_panels","device_panel_params","device_expression_routes","device_mpe_zones","markers","marker_details","remarks",
     "frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps","extensions","state_blobs",
     "auto_fade_settings"};
 Tables readTables(const Store& store) {
@@ -152,7 +152,7 @@ Tables topology(Tables value, const std::set<std::int64_t>& trackDelayTargets = 
         {"group_summing",{"track_id","enabled","flavor"}},
         {"routing",{"id","src_kind","src_id","dst_kind","dst_id","kind","ord","pre_fader","enabled","origin","channel_map"}}};
     const std::set<std::string> whole{"plugin_refs","device_chains","device_chain_colors","devices","plugin_params","plugin_state",
-        "device_expression_routes","track_inputs","track_outputs","midi_track_outputs","track_recording_options","track_record_quantize_triplets","track_controller_layouts","frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps"};
+        "device_expression_routes","device_mpe_zones","track_inputs","track_outputs","midi_track_outputs","track_recording_options","track_record_quantize_triplets","track_controller_layouts","frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps"};
     for(auto it=value.begin();it!=value.end();) {
         const auto fields=retained.find(it->first);
         if(fields==retained.end()) {if(whole.contains(it->first)){++it;continue;}it=value.erase(it);continue;}

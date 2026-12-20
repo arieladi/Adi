@@ -1216,6 +1216,15 @@ void Session::syncFlags() {
 }
 
 void Session::syncRoute(Entry& e, device::DeviceInstance& inst) {
+    const auto zone = model_.deviceMpeZones.find(e.deviceId);
+    const auto requested = zone != model_.deviceMpeZones.end() ? std::optional{zone->second} : std::nullopt;
+    if (requested != e.mpeZone) {
+        e.mpeZone = requested;
+        if (!inst.setMpeOutputZone(requested.value_or(MpeOutputZone{})) && requested)
+            sessionProblems_.push_back("devices#" + std::to_string(e.deviceId) + " (" + e.name +
+                                       "): this plug-in cannot use the saved MPE zone. The setting is kept.");
+    }
+
     // ADR-0146, ADR-0149: the project's route, and only the project's. The
     // application registry chose it once, when the device was inserted; a
     // session never asks the registry again, or a project would play

@@ -3106,6 +3106,9 @@ std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DeviceP
                 values.device.shellId = device.getColumn(2).getInt64();
             values.deviceName = device.getColumn(3).getString();
         }
+        const auto &zones = session_.model().deviceMpeZones;
+        if (const auto zone = zones.find(target.id); zone != zones.end())
+            values.mpeZone = zone->second;
         if (!asDefault && store_->db().tableExists("object_info")) {
             SQLite::Statement note(store_->db(), "SELECT text FROM object_info WHERE device_id=?");
             note.bind(1, target.id);
@@ -3433,6 +3436,9 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
         addParam(param, normalized);
     if (presetValue.infoText && store_->db().tableExists("object_info"))
         add("info.setText", {{"kind", "device"}, {"id", device}, {"text", *presetValue.infoText}});
+    if (presetValue.mpeZone && store_->db().tableExists("device_mpe_zones"))
+        add("device.setMpeZone", {{"dev", device}, {"mpeZone", presetValue.mpeZone->upper ? "upper" : "lower"},
+                                  {"mpeMembers", presetValue.mpeZone->memberCount}});
     if (presetValue.panel)
         add("device.setPanel", {{"dev", device}, {"params", *presetValue.panel}});
     add("device.setPreset", {{"dev", device}, {"preset", presetValue.name}});

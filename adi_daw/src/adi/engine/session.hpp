@@ -205,6 +205,7 @@ public:
         std::string resolvedFormat, resolvedUid;
         std::shared_ptr<const void> runtimeIdentity;
         std::uint8_t route = 0;        ///< the RouteChoice last asked of the instance (ADR-0149)
+        std::optional<MpeOutputZone> mpeZone{};
     };
 
     struct Stats {

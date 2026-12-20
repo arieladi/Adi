@@ -68,6 +68,7 @@ inline constexpr int kChainColorSchemaUserVersion = 1042; // SC-308, staged
 inline constexpr int kRackChainMixSchemaUserVersion = 1043; // SC-303, staged
 inline constexpr int kDrumRackSchemaUserVersion = 1044; // DEV-04, staged
 inline constexpr int kMidiTrackOutputSchemaUserVersion = 1047; // SC-277, staged
+inline constexpr int kDeviceMpeZoneSchemaUserVersion = 1048; // SC-406, staged
 // Playback understands staged Session and routing tables when a test installs their DDL.
 inline constexpr int kPlaybackSchemaUserVersion =
     kUserVersion < kGrooveSchemaUserVersion ? kGrooveSchemaUserVersion : kUserVersion;

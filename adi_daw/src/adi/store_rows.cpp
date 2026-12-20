@@ -803,6 +803,18 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                   if (p.deviceId == dev) { p.params.push_back(st.getColumn(1).getString()); break; }
           });
 
+    if (db.tableExists("device_mpe_zones"))
+        query(m, db, "device_mpe_zones", "SELECT device_id,zone,members FROM device_mpe_zones ORDER BY device_id",
+              [&](const SQLite::Statement& st) {
+                  const auto zone = st.getColumn(1).getString();
+                  const auto count = st.getColumn(2).getInt64();
+                  if ((zone != "lower" && zone != "upper") || count < 1 || count > 15) {
+                      m.problems.push_back("Invalid device MPE zone");
+                      return;
+                  }
+                  m.deviceMpeZones.emplace(st.getColumn(0).getInt64(),
+                      engine::MpeOutputZone{zone == "upper", static_cast<std::uint8_t>(count)});
+              });
     query(m, db, "device_expression_routes",
           "SELECT device_id, route FROM device_expression_routes ORDER BY device_id",
           [&](const SQLite::Statement& st) {

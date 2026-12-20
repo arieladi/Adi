@@ -435,7 +435,8 @@ class TrackCopyImage {
             if (pitchExtractionRow(entry))
                 continue;
             const auto name = entry.at("table").get<std::string>();
-            if (name == "midi_track_outputs" && !catalog.tables.contains(name)) continue;
+            if ((name == "midi_track_outputs" || name == "device_mpe_zones") && !catalog.tables.contains(name))
+                continue;
             const auto &source = entry.at("before");
             const auto &table = catalog.get(name);
             fullRow(table, source);

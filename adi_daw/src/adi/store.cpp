@@ -623,6 +623,8 @@ const std::vector<MigrationStep>& migrationSteps() {
         if constexpr (kUserVersion >= kMidiTrackOutputSchemaUserVersion)
             released.push_back({kMidiTrackOutputSchemaUserVersion % 1000,
                 {"midi_track_outputs", "midi_track_outputs_destination"}});
+        if constexpr (kUserVersion >= kDeviceMpeZoneSchemaUserVersion)
+            released.push_back({kDeviceMpeZoneSchemaUserVersion % 1000, {"device_mpe_zones"}});
         return released;
     }();
     return steps;
