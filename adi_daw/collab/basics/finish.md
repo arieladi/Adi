@@ -1728,3 +1728,9 @@ For win: codex/commit-keeps-sounding at 1a7b1458e is ready
 SC-592 · reading 7 on 21 December confirms the existing controlBarAdjustments result on codex/midi-browser. The last rate remains 44.1 kHz when audio is switched off and when switched back on. 48.0 kHz also matches. No further change.
 
 CLAIMED SC-245, windows, 2026-12-21 · reading 5. I requested the Monitor Off punch reading on 19 December, following the recorder seat’s question. No claim found. Planned 20 source and 50 test lines in clip playback. Hear the old clip before and after a punch and silence only inside it, with no input monitoring. Also check recording without punch.
+
+## Hosted X-Y review · Codex Pro recorder · 21 December 2026
+
+SC-326 · hostedXYRecording and hostedPanelXY · planned 120 lines plus tests for recording and 20 plus tests for Hot-Swap. Final +149/−9 and +55/−2 including tests in ea0542770 and 2493ccfc1. An armed recording drag now writes both lanes in one Record Automation step. Hot-Swap preserves an omitted panel and keeps existing axis choices where the controls remain available. Five checks failed before the fixes. With main through #971, MSVC warnings as errors, all 65 focused checks, 47 suites including the whole GUI set and five export probes, and six validators passed. The focused Debug run still prints the test harness assertion probe and the two 32-byte allocation reports seen before the fixes.
+
+For win: codex/hosted-panel-xy at 15e3b1fce is ready
