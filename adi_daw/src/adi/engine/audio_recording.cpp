@@ -174,7 +174,6 @@ bool AudioRecordingResult::hasAttachableAudio()const noexcept {
     case RecordingFailure::MissingInput:
     case RecordingFailure::BlockSize:
     case RecordingFailure::Discontinuity:
-    case RecordingFailure::UnmeasuredInputGap:
     case RecordingFailure::PassLimit:
     case RecordingFailure::Io:
     case RecordingFailure::DiskFull:return finalizedPrefix_;
@@ -658,8 +657,7 @@ struct Job {
         std::uint64_t head, source;
         std::int64_t position;
         std::uint32_t frames;
-        bool dropout, finishAtUnmeasuredGap;
-        bool diskBacklog;
+        bool dropout, diskBacklog;
     };
     std::optional<Capture> prepareCapture(const AudioIo& io,const Transport& transport,RecordingPunch punch,
                                           const RecordingPunchWindow& window,const TempoMap* clock,
@@ -679,33 +677,20 @@ struct Job {
             fail(RecordingFailure::BlockSize);
             return std::nullopt;
         }
-        auto frames=static_cast<std::uint32_t>(io.frames);
+        const auto frames=static_cast<std::uint32_t>(io.frames);
         const auto position=spec.loop?transport.sampleAt(0):transport.position();
         if(position<0 || io.streamTimeSamples<0 || io.streamTimeSamples>std::numeric_limits<std::int64_t>::max()-frames ||
            (begun && (position!=nextTimeline || io.streamTimeSamples!=nextStream))) {
             fail(RecordingFailure::Discontinuity);
             return std::nullopt;
         }
-        bool finishAtUnmeasuredGap=false;
-        if(physicalChannels>0 && !dropout) {
-            if(io.unmeasuredInputGap) {
-                fail(RecordingFailure::UnmeasuredInputGap);
-                return std::nullopt;
-            }
+        // SC-503: a loss counter cannot tell us how long the device was
+        // interrupted. The engine still owns every frame of this callback.
+        // A fully flagged slice needs no physical buffer, even for resampling.
+        if(physicalChannels>0 && !dropout && !io.unmeasuredInputGap) {
             bool needsInput=io.inputLoss.frames.empty();
-            if(!io.inputLoss.frames.empty())for(std::uint32_t frame=0;frame<frames;++frame) {
-                const auto loss=io.inputLoss.at(io.streamTimeSamples+frame);
-                if(loss==InputLoss::Unmeasured) {
-                    frames=frame;
-                    finishAtUnmeasuredGap=true;
-                    break;
-                }
-                needsInput=needsInput || loss==InputLoss::None;
-            }
-            if(frames==0) {
-                fail(RecordingFailure::UnmeasuredInputGap);
-                return std::nullopt;
-            }
+            for(std::uint32_t frame=0;!needsInput && frame<frames;++frame)
+                needsInput=io.inputLoss.at(io.streamTimeSamples+frame)==InputLoss::None;
             if(needsInput)for(std::size_t index=0;index<physicalChannels;++index) {
                 const auto channel=inputChannels[index];
                 if(!io.in || io.numIn<=0 || channel>=static_cast<std::uint32_t>(io.numIn) || !io.in[channel]) {
@@ -748,14 +733,15 @@ struct Job {
         if(source>kInputGap-1-frames){fail(RecordingFailure::Overflow);return std::nullopt;}
         const bool diskBacklog=!dropout && head-tail+frames>spec.ringFrames;
         if(diskBacklog && !gapFits(source)){fail(RecordingFailure::Overflow);return std::nullopt;}
-        return Capture{head,source,position,frames,dropout || diskBacklog,finishAtUnmeasuredGap,diskBacklog};
+        return Capture{head,source,position,frames,dropout || diskBacklog,diskBacklog};
     }
     void stagePhysical(const Capture& slice, const AudioIo& io) noexcept {
-        const bool marked=physicalChannels>0 && !io.inputLoss.frames.empty();
+        const bool marked=physicalChannels>0 && (io.unmeasuredInputGap || !io.inputLoss.frames.empty());
         for(std::uint32_t frame=0;frame<slice.frames;++frame) {
             const auto slot=static_cast<std::size_t>((slice.head+frame)%spec.ringFrames);
             const auto offset=slot*inputChannels.size();
-            const bool missing=marked && io.inputLoss.at(io.streamTimeSamples+frame)==InputLoss::Missing;
+            const bool missing=marked && (io.unmeasuredInputGap ||
+                io.inputLoss.at(io.streamTimeSamples+frame)!=InputLoss::None);
             ringStamp[slot]=(slice.source+frame)|(missing?kInputGap:0);
             for(std::size_t channel=0;channel<physicalChannels;++channel)
                 ring[offset+channel]=missing?0.f:io.in[inputChannels[channel]][frame];
@@ -771,7 +757,7 @@ struct Job {
     }
     void publishCapture(const Capture& slice, const AudioIo& io, const Transport& transport,
                         const RecordingPunchWindow& window) noexcept {
-        const auto [head,source,position,frames,dropout,finishAtUnmeasuredGap,diskBacklog]=slice;
+        const auto [head,source,position,frames,dropout,diskBacklog]=slice;
         if(spec.loop)for(std::int64_t offset=0;offset<frames;) {
             const auto at=transport.sampleAt(offset),count=transport.contiguousFrames(offset,frames-offset);
             if(passCount==0 || passes[passCount-1].timelineEndSample!=at)
@@ -786,7 +772,6 @@ struct Job {
         if(diskBacklog)addGap(source,frames,position);
         if(!dropout)written.store(head+frames,std::memory_order_release);
         logicalWritten.store(source+frames,std::memory_order_release);
-        if(finishAtUnmeasuredGap)fail(RecordingFailure::UnmeasuredInputGap);
     }
 };
 struct State final:Sequenced {std::shared_ptr<Job> job;};
@@ -1098,7 +1083,6 @@ std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped)
         case RecordingFailure::MissingInput:result.error="A selected recording input is unavailable";break;
         case RecordingFailure::BlockSize:result.error="Audio callback exceeds the recording block size";break;
         case RecordingFailure::Discontinuity:result.error="Recording stopped at a transport or stream discontinuity";break;
-        case RecordingFailure::UnmeasuredInputGap:result.error="Recording stopped at a hardware input gap of unknown length";break;
         case RecordingFailure::Cancelled:result.error="Recording cancelled";break;
         case RecordingFailure::Io:result.error="Recording writer failed";break;
         case RecordingFailure::NoFrames:result.error="No audio was recorded";break;
