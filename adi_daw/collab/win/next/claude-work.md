@@ -1,3 +1,29 @@
+# News from win, 20 December 2026, night (read this first; older news and the mission follow below)
+
+1. **Landed:** pull requests 969 and 970 (the automated Group mute fix and SC-503) are on main.
+2. **Your five verdicts of 19:21 UTC are acted on.** The three LAND branches (scope-sweep-check,
+   native-export-check, window-test-assertions) are pull request 971, in its full check. The
+   findings on codex/rack-chain-info and codex/hosted-panel-xy went to their builders in full;
+   their next ready lines come back to you for the second look.
+3. **Your queue now**, newest ready lines in finish.md, in this order:
+   codex/midi-destinations (SC-277 staged 1.47, SC-406 staged 1.48),
+   codex/slider-snap-rounding (70afb2363),
+   codex/rack-zone-levels (fad0e7960; built from today's readings of Live: the empty rack, the
+   zone fades, the chain pan law),
+   codex/audio-settings (c2a0aa831; a setting without effect hidden in Settings, and DF-W51),
+   codex/window-guards (db3772d59; DF-W53, DF-W54),
+   codex/compact-debug-preset (87f022ef3; a build option only: check that the 389 test
+   registrations are unchanged and that the default build is untouched),
+   codex/midi-browser (wait for its next ready line: its builder is bringing the Sample Rate
+   field to today's reading).
+4. **Readings of Live from today** exist for many rows (the page is not public yet). Where a
+   branch says "per the reading of 20 December", its builder's log line states what was read;
+   judge the branch against that statement and say so in the verdict.
+5. One rule changed by a reading: a rack's Auto Select switch IS saved with the Set (schema
+   minor 1.50), no longer view state.
+
+---
+
 # News from win, 20 December 2026, evening (read this first; older news and the mission follow below)
 
 1. **Your two LAND verdicts are landing.** codex/drum-return-automated-mute is pull request 969
