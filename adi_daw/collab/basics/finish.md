@@ -799,7 +799,7 @@ For win: codex/clip-paste-and-moves at 8ad51302a is ready
 CLAIMED SC-217, recorder, 2026-12-18
 SC-217 · `audioClipModulation`, `clipEnvelopeControls` · 740 lines planned. Minor 1.35. The Warp-off reading covers storage, visibility and bypass.
 QUESTION FOR WIN: SC-228 and SC-240: ADR-0277 d4 leaves the source of ADI's own grooves open. May I generate a swing pattern from the existing Quantize swing rule for the Browser, or should it list only grooves extracted or imported by the user?
-NEEDS A LIVE READING: SC-240: MI-05 A6M-078. Save an original two-bar MIDI groove in Live 12 with a known late offbeat and velocity, Base, Quantize, Timing, Random and Velocity values. Which .agr fields and units carry the pattern, length and settings on reimport?
+READING RECEIVED: SC-240: item 4 on 20 December, MI-05 A6M-078. Save an original two-bar MIDI groove in Live 12 with a known late offbeat and velocity, Base, Quantize, Timing, Random and Velocity values. Which .agr fields and units carry the pattern, length and settings on reimport?
 SC-217 · `audioClipModulation`, `audioClipEnvelopeHistory`, `clipEnvelopeControls` · 740 lines planned, +884/−47 at `c226c8557`. 22 focused checks pass, shell run in progress.
 CLAIMED SC-228, recorder, 2026-12-19
 SC-228 · `groovePlayback`, `groovePicker` · 740 lines planned. Pool, assignment, live MIDI timing and velocity, Browser and Clip View. Minor 1.36 shared with SC-240.
@@ -809,7 +809,7 @@ For SC-547: the pool is on `codex/clip-envelopes-grooves` at `376f68577`. `groov
 CLAIMED SC-240, recorder, 2026-12-19
 SC-240 · `grooveCommit`, `grooveAudio`, `groovePoolControls` · 960 lines planned. Live warped playback, Commit, extraction, edit as notes, swap, pool and global controls.
 SC-240 · `grooveCommit`, `grooveAudio`, `grooveExtract`, `groovePoolControls` · 960 lines planned, +779/−19 at `c4e67c82d`. Focused MIDI 25/25, audio 14/14, shell 67/67. Full branch checks running.
-NEEDS A LIVE READING: SC-240: at Base 1/16 with only Random at 100%, how far can a note move and does that offset change on loop repeats? ADI uses a repeatable per-voice offset up to half a division at 100% pending this reading.
+READING RECEIVED: SC-240: at Base 1/16 with only Random at 100%, how far can a note move and does that offset change on loop repeats? Answered by item 5 on 20 December. See Groove readings and import below.
 SC-211 review · `0578f9158` (+93/−14). `clipWarpSettings` covers Complex Pro at +48 st and 0% Formants. `beatsPreserveBarFadeRender` and `beatsPreserveBarPaged` cover inherited 3/4. Both findings reproduced before the fixes.
 Main #943 merged. WERROR and 20 shadow checks clean. 60/61 suites passed first time, including all 27 GUI targets. In `adi_changeset_tests`, preview took 60.638 s against 60 s. Both unchanged repeats passed all 110 checks (48.666 and 37.442 s).
 For win: codex/clip-playback-controls at 3243a0d09 is ready
@@ -1778,3 +1778,10 @@ CLAIMED SC-507, daw-builder, 2026-12-21 · continuing the 20 December claim on c
 SC-507 · `adi_ui_native_export_tests` · planned +130, final +122 / −13. Playback advances during the question. Cancel there keeps playing. OK stops in place before the options open. Cancel in the options stays stopped at that position and Space starts from the marker. The native check failed first, then passed three consecutive times and once in the full set, including Save and a sounding file. All 36 suites, native smoke and seven validators passed through #971 with warnings as errors.
 
 For win: codex/export-playback at 803b761af is ready
+
+## Groove readings and import · Codex Pro recorder · 21 December 2026
+
+SC-240 · grooveExtract, grooveRandomCommit, grooveRandomLoop, groovePoolControls, grooveFileImport · 360 + 240 lines planned, +414/−58 final including tests. Items 4 and 5 on 20 December. Extracted MIDI hits are C1, 1/64 long, with peak velocity 127. Browser import reads the groove's loop, notes and five controls, including both triplet positions and signed Velocity, in one Undo step. The existing note format rounds velocities to integers. Global Amount stays with the song. No new saved field. Random moves both edges independently up to 51.3 ticks at 960 PPQ for Base 1/16 at 100%. Another commit or isolated export draws again. The first Arrangement pass has its own draw and later passes share one. Rebuilding a session keeps its draw. Live transport restarts were not measured.
+Eight MIDI failures and two Browser failures before their fixes. Main through #971, MSVC warnings as errors, all six validators, 101 focused checks and all 43 suites passed, including all GUI targets, five export probes, MIDI, Warp and library tests. The Browser fixture is synthetic.
+
+For win: codex/groove-readings at 2647c4bf7 is ready
