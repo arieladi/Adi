@@ -1588,6 +1588,8 @@ For win: codex/audio-settings at c2a0aa831 is ready. DF-E84 (Settings only) and 
 
 DF-E107 · `removedSignatureUndo` and `captureStorageAndChildren` · planned 25 source and 40 test lines, final +19/−7 source and +34/−1 tests (d387d02dc). Reproduced both the broken Undo chain and the unguarded deletion of attached extension rows. The signature inverse now keeps its id. The locator and its details go through the captured-row guard. Seven failures first, then 626 checks passed across both suites.
 
+DF-E17(a) · `rawMoveOverlap`, `rangeEditsAsBatches` and `rangeSelection` · planned 50 source and 70 test lines, final +43/−4 source and +67/−6 tests (bee0cb729). Three failures first. Plain moves refuse only where the planner would displace another clip. Excluded placements, Delete Overlaps off and replay keep the overlap. Touching edges and separate take lanes stay legal. The clip, placement and UI seam suites passed 2,154 checks. Shell and document checks follow with the full branch.
+
 ## Groove extraction and Random after the Live readings · Codex Pro recorder · 20 December 2026
 CLAIMED SC-240, recorder, 2026-12-20 · follow-up to items 4 and 5, `codex/groove-readings`. `grooveExtract`, `grooveCommit`, `groovePlayback`, 360 lines planned for extraction, note timing and loop passes.
 
