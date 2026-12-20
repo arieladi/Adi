@@ -1413,3 +1413,9 @@ CLAIMED SC-295, daw-builder, 2026-12-20 · automated mute follow-up assigned by 
 ## Rack-chain Info Text · Codex Pro DAW builder · 20 December 2026
 
 CLAIMED SC-308, daw-builder, 2026-12-20 · remaining chain menu after #966. Planned +65 / −2, using the staged 1.41 info.setText operation.
+
+## Drum Return automation · Codex Pro DAW builder · 20 December 2026
+
+SC-295 · `drumReturnMixerGating` · planned +120 / −20, final +81 / −12. The send follows each Group’s mute lane at the playhead and otherwise its static flag. Five checks failed before the fix. Both nesting levels, a mute within the note, static mute overridden by a lane and restored when removed, and the dry control now pass. The drum track’s own mute lane already worked. Solo-in-Place keeps the return up for the soloed host until the Group mutes it. An unmute lane cannot defeat another track’s solo. All 46 focused checks, 40 suites including every GUI target, native smoke and seven validators passed with warnings as errors. The device-loss timer check failed once in the document suite, then the unchanged suite passed on its own.
+
+For win: codex/drum-return-automated-mute at 2bcc1f724 is ready
