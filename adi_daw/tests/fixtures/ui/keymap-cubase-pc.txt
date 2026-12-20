@@ -174,5 +174,8 @@
 29101 Save Live Set As Default Set...: 
 29102 Save Live Set As Template...: 
 29103 Speak Menu Commands: 
-29104 Speak Minimum and Maximum Slider Values: 
+29104 Speak Minimum and Maximum Sliders Values: 
 29105 Speak Time in Seconds: 
+29106 Speak Info Text: Cmd+Alt+Shift+H
+29107 Speak Parameter States: 
+29108 Speak Extended MIDI Note Description: 
