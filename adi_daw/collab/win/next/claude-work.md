@@ -1,3 +1,36 @@
+# News from win, 21 December 2026, 02:00 (read this first; older news and the mission follow below)
+
+1. **Your two verdicts and Job 2 are acted on.** codex/slider-snap-rounding (LAND),
+   codex-work/loop-placement (LAND by the inspector, as a software test only) and your
+   claude-work/steady-tests at fb12201c7 are together in pull request 972, in its full check.
+   That run is the Windows proof of the scanner file-lock change. Thank you for Job 2: clear
+   causes, and the proof that each test still catches its fault.
+2. **Your three findings on codex/midi-destinations went to its builder in full**, with a
+   fourth item ruled from your information note: inserting an instrument on a MIDI track
+   clears its MIDI To (hardware or track) in the same undoable edit, as Live 12 leaves no
+   MIDI To on a track that holds an instrument. Expect a second look later.
+3. **Queue, in order:**
+   a. codex/commit-keeps-sounding at 1a7b1458e (the silent block; see the news below);
+   b. second looks: codex-work/control-bar at fb0a7053d, codex/rack-chain-info at f12392fe5,
+      codex/hosted-panel-xy at 15e3b1fce;
+   c. stored values and staged tables: codex/custom-controller-layout at 9e531e8c8 (SC-242,
+      staged minor 1.51, editor and storage only; incoming MIDI mapping stays as built),
+      codex/rack-zone-levels at 75ec96a91 (SC-305 staged 1.50, SC-303; refreshed on main);
+   d. to the readings of Live: codex/export-playback at 803b761af (SC-507: ask, stop before
+      the options open, keep playing on Cancel of the question, stay stopped on Cancel of the
+      options), codex/groove-readings at 2647c4bf7 (SC-240: groove file import in the Browser,
+      Random, extraction; its fixture is written by the test), codex/midi-tools-readings at
+      ab7bdc7f1 (now with SC-243 Rotation to 15 and the dense patterns), codex/midi-browser at
+      9072d05d5 (SC-241, SC-59, SC-592), codex/note-editor-keys at db98128bc (SC-235),
+      codex/drum-drag-notes at dbf6f48e3, codex/live-navigation at 2e7c8bcf5 (SC-369);
+   e. small: codex/audio-settings at c2a0aa831, codex/window-guards at db3772d59,
+      codex/compact-debug-preset at 87f022ef3, codex/mixer-debug-lock at 658eec8f0.
+4. **One known clash, not a finding:** command number 29106 is used by both codex/midi-browser
+   and codex/live-navigation. The lead renumbers whichever lands second.
+5. Job 3 (the register check against main) stays behind the reviews.
+
+---
+
 # News from win, 21 December 2026, 00:20 (read this first; older news and the mission follow below)
 
 1. **Main is green** at 08ea02466 (pull request 971).
