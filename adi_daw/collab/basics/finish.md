@@ -1743,6 +1743,10 @@ SC-243, item 2. Correction to the claim above — Density agreed. Rotation stopp
 
 For win: codex/midi-tools-readings at ab7bdc7f1 is ready.
 
+SC-242, item 1. The Custom Controller Layout editor and staged 1.51 storage now cover 7-EDO and 19-EDO, negative octaves, the two interval limits, opening versus Reset, typed edits, Undo and a tuning change. Planned about 200 changed lines, final +180/-61 for this follow-up, +606/-18 overall. One storage and three window checks failed first. Now adi_midi_clips_tests has 873 passing checks and the focused adi_ui_shell_tests run has 481. Warnings as errors through #971, all 27 GUI suites, all five export probes and native smoke passed. The first native Save probe timed out in a noninteractive session. It passed with the other four on an isolated desktop. The key-to-note runs remain unmeasured. Incoming MIDI mapping stays as built.
+
+For win: codex/custom-controller-layout at 9e531e8c8 is ready for the editor and storage only.
+
 ## Live readings · Codex Pro windows · 21 December 2026
 
 SC-592 · reading 7 on 21 December confirms the existing controlBarAdjustments result on codex/midi-browser. The last rate remains 44.1 kHz when audio is switched off and when switched back on. 48.0 kHz also matches. No further change.
