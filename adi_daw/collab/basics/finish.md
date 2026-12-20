@@ -1559,3 +1559,5 @@ CLAIMED DF-W54, windows, 2026-12-20
 DF-W53 and DF-W54 · Floating editor updates and document lifetime. The window lane's return is the trigger. Planned 200 product lines and 180 regression lines. Tests will cover deferred editor work, teardown and stale document callbacks.
 
 DF-W53 · `pluginWindows`, `hostedEditorKeepsDeviceAwake`, `pluginEditorsDuringExport` · planned 60 product and 50 test lines of the combined estimate, final +36/−10 product and +40/−1 tests (58ff3f414). The refresh check failed alone in 75. The three focused runs passed 76, 15 and 14 checks. Per-editor messages combine ticks, stop at teardown and leave an editor alive until its poll returns.
+
+DF-W54 · `pluginEditorsDuringExport`, `pluginWindows`, `hostedEditorKeepsDeviceAwake` · planned 140 product and 130 test lines of the combined estimate, final +87/−40 product and +38 tests (db3772d59). Nested editor installation failed alone in 16 checks before the fix. The 112 focused checks passed including expiry of a snapshot prompt or its project. Window teardown detaches the clock before destroying content. Save As, Save a Copy and Collect already checked their document generation.
