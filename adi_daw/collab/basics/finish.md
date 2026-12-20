@@ -1409,3 +1409,7 @@ Window tests · Both reported shell lines (49566 and 49642 on their respective r
 ## Drum Return mute automation · Codex Pro DAW builder · 20 December 2026
 
 CLAIMED SC-295, daw-builder, 2026-12-20 · automated mute follow-up assigned by win, codex/drum-return-automated-mute. Planned +120 / −20 including nested Group, host and Solo-in-Place checks.
+
+## Rack-chain Info Text · Codex Pro DAW builder · 20 December 2026
+
+CLAIMED SC-308, daw-builder, 2026-12-20 · remaining chain menu after #966. Planned +65 / −2, using the staged 1.41 info.setText operation.
