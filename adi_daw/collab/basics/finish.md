@@ -1419,3 +1419,9 @@ CLAIMED SC-308, daw-builder, 2026-12-20 · remaining chain menu after #966. Plan
 SC-295 · `drumReturnMixerGating` · planned +120 / −20, final +81 / −12. The send follows each Group’s mute lane at the playhead and otherwise its static flag. Five checks failed before the fix. Both nesting levels, a mute within the note, static mute overridden by a lane and restored when removed, and the dry control now pass. The drum track’s own mute lane already worked. Solo-in-Place keeps the return up for the soloed host until the Group mutes it. An unmute lane cannot defeat another track’s solo. All 46 focused checks, 40 suites including every GUI target, native smoke and seven validators passed with warnings as errors. The device-loss timer check failed once in the document suite, then the unchanged suite passed on its own.
 
 For win: codex/drum-return-automated-mute at 2bcc1f724 is ready
+
+## Recording through driver dropouts · Codex Pro DAW builder · 20 December 2026
+
+SC-503 · `markedInputsKeepResampling`, `refusedDeviceBlockKeepsTakeTime` · planned +125 / −35, final +71 / −63. Reproduced truncation at frame 1024 with a driver loss counter and no timestamps. A single flagged physical frame or a whole flagged block now leaves the existing silence mark. Main resampling is unchanged. The 256-frame gap notice and the click at engine frame 1553 are checked against the one saved clip. All 39 suites including the GUI set, 27 focused device checks, native smoke and seven validators passed with warnings as errors through #967.
+
+For win: codex/record-through-gaps at 876a870f5 is ready. Changed `markedInputsKeepResampling` from stopping on unmeasured loss to continuing the same take, as ruled.
