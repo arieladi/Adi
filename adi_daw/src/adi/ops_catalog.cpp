@@ -695,6 +695,11 @@ void restoreClipAudio(SQLite::Database& db, std::int64_t clip, const Payload& ro
     }
     q.exec();
 }
+bool keyEventCovers(SQLite::Database& db, std::int64_t position) {
+    SQLite::Statement event(db, "SELECT 1 FROM key_map WHERE pos_ticks<=? LIMIT 1");
+    event.bind(1, position);
+    return event.executeStep();
+}
 bool clipCreateApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         if(p.contains("row")) {clip_edit::restoreDeleted(c,p);return true;}
@@ -708,7 +713,9 @@ bool clipCreateApply(OpContext& c, const Payload& p, std::string& err) {
         st.bind(5, p.at("pos").get<std::int64_t>());
         st.bind(6, p.at("length").get<std::int64_t>());
         st.exec();
-        if (p.at("kind") == "midi" && c.db.tableExists("project_scale_mode")) {
+        // A local scale would mask both the inherited key and its tuning (ADR-0178).
+        if (p.at("kind") == "midi" && c.db.tableExists("project_scale_mode") &&
+            !keyEventCovers(c.db, p.at("pos").get<std::int64_t>())) {
             const auto chosen = songScale(c.db);
             const auto* scale = ui::findScale(chosen.at("scale").get_ref<const std::string&>());
             if (!scale)

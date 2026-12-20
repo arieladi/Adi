@@ -15,6 +15,7 @@
 #include "adi/blob.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/tuning_ops.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
@@ -158,6 +159,24 @@ void testSongScale() {
     check(History(store).undo().ok && History(store).undo().ok, "SC-362 A: restore the initial inactive clip");
     check(History(store).undo().ok && History(store).undo().ok && clip(4) && name(4) == "dorian",
           "SC-362: undoing the switch restores the active scale");
+    engine::TuningDefinition tuning;
+    tuning.id = 1;
+    tuning.name = "Test tuning";
+    tuning.source = "edo";
+    for (int degree = 0; degree < 12; ++degree)
+        tuning.degrees.push_back({degree, degree * 100., ""});
+    check(run(journal, "tuning.create", {{"id", 1}, {"definition", tunings::definitionPayload(tuning)}}, error) &&
+          run(journal, "project.insertKeyEvent", {{"id", 1}, {"pos", 6 * 5765760},
+              {"scale", {{"root", 2}, {"scale", "minor"}, {"mask", 1453}, {"tuning", 1},
+                         {"degrees", {0, 2, 3, 5, 7, 8, 10}}}}}, error) && clip(5) && clip(6),
+          "SC-362 B: make MIDI clips before and at a tuned key change");
+    const auto before = engine::readClipDetails(store, 5, false).clip;
+    const auto atKey = engine::readClipDetails(store, 6, false).clip;
+    check(before && before->scale.local && before->scale.id == "dorian" && before->scale.root == 3,
+          "SC-362 B: a later key event leaves the Control Bar default in force");
+    check(atKey && !atKey->scale.local && atKey->scale.root == 2 && atKey->scale.id == "minor" &&
+          atKey->scale.tuningId == 1 && atKey->scale.degrees.size() == 7,
+          "SC-362 B: a covering key event supplies the clip scale and tuning");
     f.store.reset();
     StoreError status{};
     f.store = Store::open(f.dir / "p.adi", status);
