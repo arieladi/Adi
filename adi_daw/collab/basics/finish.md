@@ -1395,6 +1395,24 @@ NEEDS A LIVE READING: SC-176 and SC-185: DF-E38(b) remains open for Arrangement 
 
 SC-592 · `controlBarAdjustments` · final +27/−4 source and +34 tests (181a09a1b). One failure before the change, then 878/878 checks passed. The Sample Rate field shows the device’s granted rate between MIDI Map and CPU Meter. Checked 44.1 and 48 kHz, hover text, resizing from 520 to 1680 pixels and hiding a stale rate when audio is off. Used kHz and no inactive readout pending the exact Live reading. No click action assumed.
 
+## MIDI destinations and plug-in zones · Codex Pro windows · 20 December 2026
+
+CLAIMED SC-277, windows, 2026-12-20
+
+SC-277 · `midiTrackDestinations`, `routingChooserMenus` · plan 900 source and 350 test lines for the remaining multiple MIDI tracks into one instrument. Audio taps are already on main. Scope subject to the storage ruling.
+
+CLAIMED SC-406, windows, 2026-12-20
+
+SC-406 · `pluginMpeZone`, `mpeOutputZoneMenu` · plan 600 source and 270 test lines for the remaining per-device member range on compatible plug-ins. Hardware output zones already have their own route in 1.28.
+
+QUESTION FOR WIN: SC-277. The staged 1.31 tables cover audio. For several MIDI tracks feeding one instrument, should each source have one MIDI To destination (receiver track and channel, alternative to the existing hardware MIDI To), leaving MIDI From taps and capture after MIDI effects to MX-25? If yes, please reserve a schema minor for the source and destination track references and MIDI channel. The routing log proposed separate MIDI To rows. Does the lead want this remainder now?
+
+QUESTION FOR WIN: SC-406. Should compatible plug-ins keep an independent lower or upper zone and 1–15 member channels per device in the project? The earlier routing candidate sets only the open instance. If the setting belongs in the project, please reserve a schema minor for the device reference, zone and member count. Hardware MIDI To stays at 1.28.
+
+SC-170 · skipped. The remaining file compaction is assigned to the engine seat in DF-E143.
+SC-543 · `performanceEnvelopes` is on main. Session recording in the window awaits the LIVE sheet (DF-W76, TM-SV-05).
+SC-358 · skipped. The lead postponed Phase Nudge in DF-E137.
+
 ## Pad layering with different chain settings · Codex Pro DAW builder · 19 December 2026
 
 NEEDS A LIVE READING: SC-309: Alt-drag a drum pad onto another when their Play notes, choke groups and sends differ. Record the new outer Receive, Play, choke and send levels, where the two chains and their mixer settings land inside the Instrument Rack, and which pitches reach their instruments. Repeat with a Multi pad and with the drag reversed.
