@@ -145,3 +145,23 @@ SC-480: codex-work/dual-cut from 0f534e472. Planned about 300 product / 150 test
 Control Bar review: fetched ccd1df813 and verified tree 67012bf7a16c073801dec1be56e97c5042c64249. SC-362 A and B planned +35 product / +55 test lines. Checking inactive and remembered scales on consolidation and key map inheritance on new MIDI clips.
 
 For win: SC-230's public patch upload was declined for the scope of the authorization, irrespective of size. I cannot split a declined upload into multiple public uploads. The verified delta from 0f534e472 is retained privately.
+
+SC-230 and SC-480 released to the other seats per the night note. Work stopped on both.
+
+## Control Bar push check · 20 December 2026
+
+The terminal can fetch. It has no Git credential helper. The GitHub app has a separate connection. Here is the complete terminal check with a dry run so the remote branch stays untouched.
+
+```text
+$ git remote -v
+origin  https://github.com/arieladi/Adi.git (fetch)
+origin  https://github.com/arieladi/Adi.git (push)
+$ gh auth status -h github.com
+You are not logged into any GitHub hosts. To log in, run: gh auth login
+$ git push --dry-run origin HEAD:refs/heads/codex-work/control-bar
+fatal: could not read Username for 'https://github.com': No such device or address
+$ GIT_TERMINAL_PROMPT=0 git push --dry-run origin HEAD:refs/heads/codex-work/control-bar
+fatal: could not read Username for 'https://github.com': terminal prompts disabled
+```
+
+The separate check on GitHub app writes is called automatic approval review in this workspace. It can decline an action before GitHub receives it. The original source upload refusal concerned authorization to post source publicly. Its full text is no longer available to me. The latest log rejection said “This action was rejected due to unacceptable risk.” It cited the local hold and said “the exact publication and overwrite are not authorized.” No GitHub branch protection error appeared.
