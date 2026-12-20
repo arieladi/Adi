@@ -178,6 +178,20 @@ static PitchExtractionRows readPitchExtractionRows(const SQLite::Database& db) {
     }
 }
 
+std::map<std::int64_t, MidiTrackOutput> readMidiTrackOutputs(const Store& store) {
+    std::map<std::int64_t, MidiTrackOutput> outputs;
+    if (!store.db().tableExists("midi_track_outputs")) return outputs;
+    SQLite::Statement routes(store.db(),
+        "SELECT o.track_id,o.destination_track_id,o.channel FROM midi_track_outputs o "
+        "JOIN tracks a ON a.id=o.track_id JOIN tracks b ON b.id=o.destination_track_id "
+        "WHERE a.kind IN ('midi','instrument') AND b.kind IN ('midi','instrument') "
+        "AND a.id<>b.id AND o.channel BETWEEN 1 AND 16");
+    while (routes.executeStep())
+        outputs.emplace(routes.getColumn(0).getInt64(),
+                        MidiTrackOutput{routes.getColumn(1).getInt64(), routes.getColumn(2).getInt()});
+    return outputs;
+}
+
 std::map<std::int64_t, ControllerLayout> readControllerLayouts(const Store& store) {
     std::map<std::int64_t, ControllerLayout> result;
     if (!store.db().tableExists("track_controller_layouts")) return result;
@@ -346,6 +360,9 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                       ? TrackAudioOutputMode::SendsOnly : TrackAudioOutputMode::ExtOut;
                   track->second->outputRef = ref;
               });
+    for (const auto& [id, output] : readMidiTrackOutputs(store))
+        if (const auto track = trackById.find(id); track != trackById.end())
+            track->second->midiTrackOutput = output;
     for (const auto& [id, layout] : readControllerLayouts(store))
         if (const auto track = trackById.find(id); track != trackById.end())
             track->second->layout = layout;

@@ -47,6 +47,7 @@
 #include "adi/ui/export_presets.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/track_audio_input.hpp"
+#include "midi_destinations_fixture.hpp"
 #include "adi/ui/library_folder_settings.hpp"
 #include "adi/ui/library_listing.hpp"
 #include "adi/ui/starter_drums.hpp"
@@ -36207,6 +36208,27 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     root.frame();
     choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "Hardware Synth", "No Output");
     check(!root.current()->findTrack(midiId)->midiOutput, "SC-404: No Output clears the hardware route");
+    test::installMidiTrackOutputs(document->store());
+    root.midiTrackOutputs = {};
+    root.frame();
+    choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "No Output", "Channel 16");
+    const auto receiver = midiId == 2 ? 3 : 2;
+    const auto internal = rows::MidiTrackOutput{receiver, 16};
+    const auto sentToTrack = [&] {
+        const auto* source = root.current()->findTrack(midiId);
+        return source && source->midiTrackOutput == internal && !source->midiOutput;
+    };
+    check(sentToTrack(), "SC-277: choose the other MIDI track and channel 16 from MIDI To");
+    root.frame();
+    choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "Channel 16", "No Output");
+    check(!root.current()->findTrack(midiId)->midiTrackOutput && root.command(AppCommands::Undo) && sentToTrack(),
+          "SC-277: No Output clears a track destination and Undo restores it");
+    root.midiTrackOutputs = [] { return std::vector<MidiPortListing>{{"out:fixture", "Hardware Synth"}}; };
+    check(root.setTrackMidiOutput(midiId, midiRoute) && root.current()->findTrack(midiId)->midiOutput == midiRoute &&
+          !root.current()->findTrack(midiId)->midiTrackOutput && root.command(AppCommands::Undo) && sentToTrack() &&
+          root.command(AppCommands::Redo) && root.setTrackMidiOutput(midiId, {}, internal) && sentToTrack(),
+          "SC-277: switching between hardware and a track in either direction is one exclusive edit");
+    root.frame();
     const auto undo = root.undoTitle(false);
     choose(row(root.mixerView, mainId), {12.f, 125.f}, Chooser::MainOut, "Speakers", "Headphones", "3/4");
     check(root.current()->cue.firstMainOutputChannel == 6 && root.current()->cue.firstOutputChannel == 0 &&

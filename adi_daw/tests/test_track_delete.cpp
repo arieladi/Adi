@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "midi_destinations_fixture.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/plan.hpp"
 #include "adi/engine/automation.hpp"
@@ -260,6 +261,85 @@ void outputModeFollowsTrackLifecycle() {
           "reopening and Undo restore the original mode row without changing the duplicate");
     check(store && History(*store).redo().ok && mode(1).empty() && mode(copyId) == "ext:stereo:3",
           "Redo cascades only the original mode again");
+}
+void midiOutputFollowsTrackLifecycle() {
+    test::TempDirectory directory{"track_delete", "midi-to"};
+    StoreError error{};
+    const auto path = directory.path() / "routes.adi";
+    auto store = Store::createEmpty(path, error);
+    if (!store) throw std::runtime_error(toString(error));
+    store->db().exec("INSERT INTO tracks(id,kind,name,parent_id) VALUES"
+                     "(10,'group','Parts',NULL),(11,'midi','Keys',10),(12,'instrument','Synth',10),"
+                     "(13,'midi','Bass',NULL),(14,'audio','Audio',NULL),(15,'master','Main',NULL)");
+    const auto set = [&](int source, int target, int channel) {
+        return OpJournal(*store).commit(op("routing.setMidiTrackOutput",
+                                          {{"id", source}, {"destination", target}, {"channel", channel}}));
+    };
+    const auto count = [&] {
+        return store->db().execAndGet("SELECT count(*) FROM midi_track_outputs").getInt();
+    };
+    check(!set(11, 12, 1).ok, "SC-277: an unstaged song cannot write MIDI track destinations");
+    test::installMidiTrackOutputs(*store);
+    check(!set(11, 11, 1).ok && !set(11, 12, 0).ok && !set(11, 12, 17).ok &&
+          !set(11, 14, 1).ok && !set(14, 12, 1).ok && !set(11, 999, 1).ok && count() == 0,
+          "SC-277: reject invalid channels, self, absent and audio endpoints");
+    const auto routed = set(11, 12, 1);
+    check(routed.ok && set(13, 12, 16).ok && count() == 2 && !set(12, 11, 3).ok,
+          "SC-277: different sources can share a receiver without feedback. " + routed.error);
+    if (!routed.ok) return;
+    auto model = rows::readModel(*store);
+    const auto solo = [&](int id) {
+        for (auto& track : model.tracks) track.soloed = track.id == id;
+        return engine::audibleTracks(model, engine::planGraph(model));
+    };
+    const auto soloKeys = solo(11);
+    const auto soloSynth = solo(12);
+    check(soloKeys.at(12) && !soloKeys.at(13) && soloSynth.at(11) && soloSynth.at(13),
+          "SC-277: solo the sender to hear it alone, or the instrument to hear both inputs");
+    const auto channels = [&] {
+        return store->db().execAndGet("SELECT sum(channel) FROM midi_track_outputs WHERE destination_track_id=12").getInt();
+    };
+    check(set(11, 12, 4).ok && channels() == 20 && History(*store).undo().ok && channels() == 17,
+          "SC-277: changing the channel replaces a single source route and Undo restores it");
+    const auto duplicate = [&](int track) {
+        const auto image = detail::captureTrackForCopy(store->db(), track);
+        const auto copy = detail::copyTrackContents(store->db(), image, 0, 6);
+        return OpJournal(*store).commit(op("track.create", {{"id", copy.at("root")}, {"kind", track == 12 ? "instrument" : "midi"}, {"contents", copy}}));
+    };
+    check(duplicate(13).ok && count() == 3 && channels() == 33 && History(*store).undo().ok &&
+          duplicate(12).ok && count() == 2 && History(*store).undo().ok,
+          "SC-277: duplicating a source keeps its external destination, duplicating a receiver leaves senders alone");
+    const auto deleted = OpJournal(*store).commit(op("track.delete", {{"id", 12}}));
+    check(deleted.ok && count() == 0, "SC-277: deleting the receiver clears both routes. " + deleted.error);
+    store.reset();
+    store = Store::open(path, error);
+    if (!store) throw std::runtime_error(toString(error));
+    check(History(*store).undo().ok && count() == 2 && channels() == 17 &&
+          History(*store).redo().ok && count() == 0 && History(*store).undo().ok && count() == 2,
+          "SC-277: after reopen Undo and Redo restore and clear the exact inbound routes");
+    auto plain = Store::createEmpty(directory.path() / "plain.adi", error);
+    auto staged = Store::createEmpty(directory.path() / "staged.adi", error);
+    if (!plain || !staged) throw std::runtime_error(toString(error));
+    test::installMidiTrackOutputs(*staged);
+    const auto paste = [&](Store& from, Store& into, std::int64_t id) {
+        auto transfer = library::prepare(into, library::capture(from, id, std::nullopt));
+        const auto result = library::commit(into, transfer, Actor::User);
+        check(result.ok, "SC-277: transfer a track across projects. " + result.error);
+        return transfer.track;
+    };
+    const auto group = paste(*store, *plain, 10);
+    check(!plain->db().tableExists("midi_track_outputs") && plain->db().execAndGet("SELECT count(*) FROM tracks").getInt() == 3,
+          "SC-277: a plain song keeps all tracks without gaining the staged table");
+    if (group <= 0) return;
+    paste(*plain, *staged, group);
+    paste(*store, *staged, 13);
+    check(staged->db().execAndGet("SELECT count(*) FROM midi_track_outputs").getInt() == 0,
+          "SC-277: plain sources and a lone sender pasted into a staged song acquire no destination");
+    paste(*store, *staged, 10);
+    check(staged->db().execAndGet("SELECT count(*) FROM midi_track_outputs o JOIN tracks a ON a.id=o.track_id "
+                                  "JOIN tracks b ON b.id=o.destination_track_id WHERE a.parent_id=b.parent_id "
+                                  "AND a.name='Keys' AND b.name='Synth' AND o.channel=1").getInt() == 1,
+          "SC-277: pasting a group into a staged song remaps both endpoints inside the group");
 }
 void audioInputFollowsReceiverLifecycle() {
     test::TempDirectory directory{"track_delete", "audio-input"};
@@ -708,4 +788,4 @@ void libraryClipTransfer() {
 }
 
 }
-int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();outputModeFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();outputModeFollowsTrackLifecycle();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

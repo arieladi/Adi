@@ -193,6 +193,7 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
         rows::DrumSend send;
     };
     std::vector<DrumOutput> drumOutputs;
+    std::vector<std::pair<const MidiTrackSend*, NodeId>> midiSends;
 
     // --- one chain per planned node ----------------------------------------
     for (const PlannedNode& pn : plan.nodes) {
@@ -249,6 +250,12 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
                 return;
             }
             if (!placeOnce(node, trackRef(pn.trackId), "a chain node")) return;
+            if (auto* send = dynamic_cast<MidiTrackSend*>(node)) {
+                const auto branch = place(*send);
+                connect(before, branch, Leg::MidiSend);
+                midiSends.emplace_back(send, branch);
+                node = &send->local;
+            }
             auto rack = opts.rackFor ? opts.rackFor(*node) : std::nullopt;
             if (!rack) {
                 const NodeId id = place(*node, rackOff);
@@ -331,6 +338,14 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
         built.tail = previous.id;
         built.tailNode = previous.node;
         r->chains_[pn.trackId] = std::move(built);
+    }
+
+    for (const auto& [send, from] : midiSends) {
+        const auto target = send->route.destination;
+        if (!r->has(target)) continue;
+        const auto to = r->chains_.at(target).head;
+        if (r->graph_.connect(from, to))
+            r->chainEdges_.push_back({{target, RealizedGraph::ChainKey::Leg::Into, send, 0}, from, to, Bus::Main});
     }
 
     // --- the plan's edges, between chains ----------------------------------

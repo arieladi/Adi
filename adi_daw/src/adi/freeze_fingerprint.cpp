@@ -241,6 +241,10 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
                     selected.insert(plan.nodes.at(edge.from).trackId);
                     changed = true;
                 }
+            for (const auto& source : model.tracks)
+                if (!spec.clipsOnly && source.midiTrackOutput &&
+                    selected.contains(source.midiTrackOutput->destination) && selected.insert(source.id).second)
+                    changed = true;
             for (const auto& [receiver, input] : plan.trackInputs) {
                 if (input.tap == engine::Tap::PluginOutput && selected.contains(receiver) &&
                     selected.insert(input.sourceTrack).second)
@@ -255,11 +259,15 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
             if (selected.size() > 4096)
                 throw std::runtime_error("freeze dependency limit exceeded");
         }
-    else
+    else {
+        for (const auto& source : model.tracks)
+            if (!spec.clipsOnly && source.midiTrackOutput && source.midiTrackOutput->destination == spec.root)
+                throw std::runtime_error("source-prefix freeze requires a live MIDI input");
         for (const auto &edge : plan.edges)
             if (!edge.feedback && plan.nodes.at(edge.to).trackId == spec.root &&
                 plan.nodes.at(edge.from).trackId != spec.root && edge.bus == engine::Bus::Main)
                 throw std::runtime_error("source-prefix freeze requires a live mixed-input mode");
+    }
     Rows raw;
     std::vector<std::int64_t> capture{spec.root};
     for (const auto track : selected)

@@ -530,6 +530,10 @@ long double trackRenderLength(Store &store, const engine::TrackNode &track, doub
             UNION SELECT t.source_track_id FROM track_inputs t JOIN subtree ON t.track_id=subtree.id
                 WHERE t.tap='plugin_output'
         )sql";
+    if (store.db().tableExists("midi_track_outputs"))
+        subtree += R"sql(
+            UNION SELECT m.track_id FROM midi_track_outputs m JOIN subtree ON m.destination_track_id=subtree.id
+        )sql";
     SQLite::Statement ends(store.db(), subtree + R"sql(
         )
         SELECT time_base,pos_ticks,length_ticks,pos_ns,length_ns FROM clips
@@ -4526,7 +4530,16 @@ std::optional<std::vector<OpRequest>> kindChangeFor(Store &store, const engine::
         if (rows::decodeMidiOutput({static_cast<const std::byte *>(blob.getBlob()), static_cast<std::size_t>(blob.getBytes())}))
             midiTo.push_back(routes.getColumn(0).getInt64());
     }
-    return kindChangeOps(*to, midiTo, label);
+    auto edits = kindChangeOps(*to, midiTo, label);
+    if (isMidiTrack(*to) && db.tableExists("midi_track_outputs")) {
+        SQLite::Statement internal(db, "SELECT track_id FROM midi_track_outputs "
+                                       "WHERE track_id=?1 OR destination_track_id=?1 ORDER BY track_id");
+        internal.bind(1, track);
+        while (internal.executeStep())
+            edits.insert(edits.end() - 1, track_edits_detail::op("routing.setMidiTrackOutput",
+                         {{"id", internal.getColumn(0).getInt64()}}, label));
+    }
+    return edits;
 }
 ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
         const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track, std::int64_t atTicks,

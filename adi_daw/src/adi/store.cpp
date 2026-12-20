@@ -620,6 +620,9 @@ const std::vector<MigrationStep>& migrationSteps() {
             released.push_back({kRackChainMixSchemaUserVersion % 1000, {"rack_chain_mix"}});
         if constexpr (kUserVersion >= kDrumRackSchemaUserVersion)
             released.push_back({kDrumRackSchemaUserVersion % 1000, {"rack_drum_chains", "rack_chain_sends"}});
+        if constexpr (kUserVersion >= kMidiTrackOutputSchemaUserVersion)
+            released.push_back({kMidiTrackOutputSchemaUserVersion % 1000,
+                {"midi_track_outputs", "midi_track_outputs_destination"}});
         return released;
     }();
     return steps;

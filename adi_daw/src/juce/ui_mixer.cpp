@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/row_ids.hpp"
+#include <SQLiteCpp/SQLiteCpp.h>
 #include "adi/drum_pad.hpp"
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
@@ -1571,6 +1572,12 @@ juce::PopupMenu MixerStrip::midiInputMenu(RoutingChooser chooser) {
 
 juce::String MixerStrip::midiOutputLabel() const {
     const auto* trackNode = panel_.root.reader().findTrack(track_);
+    if (trackNode && trackNode->midiTrackOutput) {
+        const auto& route = *trackNode->midiTrackOutput;
+        if (const auto* target = panel_.root.reader().findTrack(route.destination))
+            return audioDestinationLabel(*target) + " / " + juce::String(route.channel);
+        return "No Output";
+    }
     if (!trackNode || !trackNode->midiOutput) return "No Output";
     const auto ports = panel_.root.midiTrackOutputs ? panel_.root.midiTrackOutputs() : std::vector<MidiPortListing>{};
     const auto port = std::ranges::find(ports, trackNode->midiOutput->port, &MidiPortListing::id);
@@ -1586,7 +1593,9 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
     const auto current = trackNode ? trackNode->midiOutput : std::optional<rows::MidiOutput>{};
     const auto ports = panel_.root.midiTrackOutputs ? panel_.root.midiTrackOutputs() : std::vector<MidiPortListing>{};
     juce::PopupMenu menu;
-    menu.addItem("No Output", current.has_value(), !current, [safe] {
+    const auto internal = trackNode ? trackNode->midiTrackOutput : std::optional<rows::MidiTrackOutput>{};
+    const bool routed = current.has_value() || internal.has_value();
+    menu.addItem("No Output", routed, !routed, [safe] {
         if (safe)
             safe->panel_.root.setTrackMidiOutput(safe->track_, {});
     });
@@ -1615,6 +1624,27 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
                 }));
         }
         menu.addSubMenu(juce::String::fromUTF8(port.name.c_str()), channels, true, nullptr, selectedPort);
+    }
+    if (panel_.root.editStore().db().tableExists("midi_track_outputs")) {
+        for (const auto& target : panel_.root.reader().tracks()) {
+            if (!target || target->id == track_ || !isMidiTrack(*target)) continue;
+            const auto* next = target.get();
+            std::size_t left = panel_.root.reader().tracks().size();
+            while (next && next->id != track_ && next->midiTrackOutput && left > 0) {
+                next = panel_.root.reader().findTrack(next->midiTrackOutput->destination);
+                --left;
+            }
+            if (left == 0 || (next && next->id == track_)) continue;
+            juce::PopupMenu channels;
+            const bool selected = internal && internal->destination == target->id;
+            for (int channel = 1; channel <= 16; ++channel) {
+                channels.addItem("Channel " + juce::String(channel), true, selected && internal->channel == channel,
+                    [safe, id = track_, route = rows::MidiTrackOutput{target->id, channel}] {
+                        if (safe && safe->track_ == id) safe->panel_.root.setTrackMidiOutput(id, {}, route);
+                    });
+            }
+            menu.addSubMenu(audioDestinationLabel(*target), channels, true, nullptr, selected);
+        }
     }
     return menu;
 }
@@ -1793,7 +1823,7 @@ juce::PopupMenu MixerStrip::monitorMenu() {
 juce::String MixerStrip::audioDestinationLabel(const engine::TrackNode &destination) const {
     if (destination.kind == "master")
         return "Main";
-    if (destination.kind == "group" && destination.name.starts_with('#')) {
+    if ((destination.kind == "group" || isMidiTrack(destination)) && destination.name.starts_with('#')) {
         const auto rows = panel_.root.arrangement.geometry.rows(panel_.root.reader());
         if (const auto at = rows.find(destination.id); at < rows.size()) {
             const auto number = rows[at].number();

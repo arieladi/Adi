@@ -6082,7 +6082,9 @@ std::vector<std::int64_t> AdiRootComponent::trackAudioInputChoices(std::int64_t 
     return choices;
 }
 
-bool AdiRootComponent::setTrackMidiOutput(std::int64_t id, std::optional<rows::MidiOutput> output) {
+bool AdiRootComponent::setTrackMidiOutput(std::int64_t id, std::optional<rows::MidiOutput> output,
+                                          std::optional<rows::MidiTrackOutput> internal) {
+    if (output && internal) return fail("Choose a single MIDI destination.");
     if (output) {
         const auto ports = midiTrackOutputs ? midiTrackOutputs() : std::vector<MidiPortListing>{};
         if (std::ranges::find(ports, output->port, &MidiPortListing::id) == ports.end())
@@ -6099,11 +6101,19 @@ bool AdiRootComponent::setTrackMidiOutput(std::int64_t id, std::optional<rows::M
         const auto model = rows::readModel(store);
         const auto source = std::ranges::find(model.tracks, id, &rows::Track::id);
         if (source == model.tracks.end() || (source->kind != "midi" && source->kind != "instrument"))
-            return fail("Choose a MIDI track to route to hardware.");
+            return fail("Choose a MIDI track to route.");
         for (const auto& route : model.routing) {
             if (!route.enabled || route.srcId != id || !route.midiOutput) continue;
-            if (route.midiOutput == output) return true;
+            if (route.midiOutput == output && !source->midiTrackOutput) return true;
             prepared.requests.push_back(track_edits_detail::op("routing.disconnect", {{"id", route.id}}, "MIDI To"));
+        }
+        if (source->midiTrackOutput != internal) {
+            Payload change{{"id", id}};
+            if (internal) {
+                change["destination"] = internal->destination;
+                change["channel"] = internal->channel;
+            }
+            prepared.requests.push_back(track_edits_detail::op("routing.setMidiTrackOutput", std::move(change), "MIDI To"));
         }
         if (output) {
             RowIds ids(store.db());
