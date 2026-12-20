@@ -1281,7 +1281,7 @@ void StackTab::suspendParameters(bool suspended) {
         if (safe) updateParameterDemand({});
     }
 }
-void StackTab::focus(std::int64_t track) {
+void StackTab::focus(std::int64_t track, std::int64_t deviceId) {
     const juce::Component::SafePointer<StackTab> alive(this);
     const auto time = now();
     // The channel's explicit shortcut must still reach a chain before its first
@@ -1291,7 +1291,7 @@ void StackTab::focus(std::int64_t track) {
         effects(model().setChannelScope(stack::ChannelScope::AllChannels, time), false);
         if (!alive) return;
     }
-    effects(model().openFromChip(track, {}, time));
+    effects(model().openFromChip(track, {0, deviceId}, time));
     if (!alive) return;
     layoutRows();
 }

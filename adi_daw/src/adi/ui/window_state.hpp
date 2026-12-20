@@ -77,6 +77,8 @@ struct WindowState {
     std::map<std::int64_t, AutomationChoice> automationChoices;
     std::set<std::int64_t> hiddenAutomationOverlays, collapsedAutomationLanes;
     std::set<std::int64_t> foldedDevices; // devices folded in the strip, per window
+    std::set<std::int64_t> rackMixerTracks, rackMixerChains; // SC-303, unfolded title bars
+    std::set<std::int64_t> rackAutoSelect; // SC-305, independent for each rack
     bool mixerView = false;               // Live's Mixer View, hidden until asked for
     static constexpr int kMixerViewDefault = 323, kMixerViewMinimum = 260;
     int mixerViewHeight = kMixerViewDefault;

@@ -642,6 +642,8 @@ CREATE TABLE devices (
     enabled         INTEGER NOT NULL DEFAULT 1,
     -- 'rack' devices own nested device_chains; their plugin_ref_id is NULL.
     is_rack         INTEGER NOT NULL DEFAULT 0,
+    -- audio_effect, instrument, midi_effect or drum. NULL infers the kind
+    -- from the contents, including instruments inside nested racks (ADR-0253).
     rack_kind       TEXT,
     preset_name     TEXT    NOT NULL DEFAULT '',
     latency_samples INTEGER NOT NULL DEFAULT 0,

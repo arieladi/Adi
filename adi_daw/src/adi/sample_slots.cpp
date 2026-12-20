@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/sample_slots.hpp"
 #include "adi/row_ids.hpp"
+#include "adi/edit_time.hpp"
+#include "adi/ui/meters.hpp"
 #include "adi/audio/decode.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/media/media_ops.hpp"
@@ -79,6 +81,57 @@ void addState(PreparedSampleAssignment& prepared,const Payload& state,std::strin
         {"hash",hash.hex},{"hint",hint}};
     prepared.requests.push_back(std::move(request));
 }
+// SC-609: a slot has no Arrangement position. Measure the first 24 bars of
+// the project, including any changes of meter or tempo, and cap them at 64 s.
+bool longOneShotSample(SQLite::Database& db, const Payload& state) {
+    const auto frames = state.at("source_f32le").get_binary().size() / sizeof(float) /
+                        state.at("channels").get<std::size_t>();
+    const auto rate = state.at("sourceRate").get<double>();
+    if (static_cast<double>(frames) > 64. * rate) return true;
+
+    std::vector<textproj::Meter> meters;
+    SQLite::Statement rows(db, "SELECT pos_ticks,numerator,denominator FROM time_signature_map "
+                               "ORDER BY pos_ticks,id LIMIT 25");
+    while (rows.executeStep()) {
+        const auto at = rows.getColumn(0).getInt64();
+        const auto n = rows.getColumn(1).getInt64(), d = rows.getColumn(2).getInt64();
+        if (at < 0 || (!meters.empty() && at <= meters.back().start_ticks) ||
+            n < 1 || n > 255 || d < 1 || d > 128 || (d & (d - 1)) != 0)
+            continue;
+        if (meters.empty() && at > 0) meters.emplace_back();
+        meters.push_back({at, static_cast<std::uint16_t>(n), static_cast<std::uint16_t>(d)});
+    }
+    const auto end = ui::tickOf({25, 1, 1}, meters);
+    if (!end) throw std::runtime_error("Cannot find the first 24 bars for the sample.");
+    return static_cast<double>(frames) > edit::TimeMap(db).seconds(*end) * rate;
+}
+// ADR-0283 d14: short samples play once on a trigger, long ones loop in
+// Classic. Both use the original sample clock. Change only the load controls.
+void oneShotDefaults(SQLite::Database& db, PreparedSampleAssignment& prepared, bool staged, bool loop) {
+    auto set = [&](const char* id, double initial, double value, double maximum) {
+        SQLite::Statement current(db, "SELECT normalized_value FROM plugin_params WHERE device_id=? AND param_id=?");
+        current.bind(1, prepared.deviceId);
+        current.bind(2, id);
+        const bool saved = !staged && current.executeStep();
+        if ((saved ? current.getColumn(0).getDouble() : initial) == value) return;
+        auto write = [&](double normalized) {
+            OpRequest request;
+            request.opType = "device.setParam";
+            request.payload = {{"dev", prepared.deviceId}, {"param", id}, {"norm", normalized},
+                               {"real", normalized * maximum}};
+            request.targetKind = "device";
+            request.targetId = prepared.deviceId;
+            prepared.requests.push_back(std::move(request));
+        };
+        // On an existing instance, Undo must send the previous value to the
+        // device before deleting a previously absent parameter row (ParamOps).
+        if (!staged && !saved) write(initial);
+        write(value);
+    };
+    set("1", 0., loop ? 0. : .5, 2.); // Mode: Classic or 1-Shot
+    set("5", 1., loop ? 1. : 0., 1.); // Loop
+    if (!loop) set("11", 0., 0., 1.); // Gate off: Trigger
+}
 PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t slot,const std::filesystem::path* file,
     double rate,std::int64_t utc,audio::DecodeCache* cache,std::string_view expectedHash={},std::string_view stagedUid={}) {
     PreparedSampleAssignment result;result.deviceId=deviceId;
@@ -123,6 +176,8 @@ PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t
             if(!existing.executeStep())addState(result,device::emptyBuiltinSample(uid,slot));
         }
         addState(result,state);
+        if (file && uid == sampleInstrumentUid && slot == sampleInstrumentSlot)
+            oneShotDefaults(db, result, !stagedUid.empty(), longOneShotSample(db, state));
         for(auto& request:result.requests) {
             request.label=file?"Assign device sample":"Clear device sample";
             if(request.targetKind.empty()){request.targetKind="media";request.targetId=result.mediaId;}
