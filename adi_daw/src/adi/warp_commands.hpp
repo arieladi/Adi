@@ -32,6 +32,8 @@ enum class WarpMarkerChange { Add, Move, Remove };
 /// Edit an interior anchor by its source frame; the endpoint anchors stay fixed.
 [[nodiscard]] PreparedEdit prepareWarpMarkerEdit(Store&,std::int64_t clipId,WarpMarkerChange,
     WarpMarker,double referenceRate);
+/// Relabel beat positions without moving Warp anchors, the loop or the arrangement clip.
+[[nodiscard]] PreparedEdit prepareBeatOrigin(Store&,std::int64_t clipId,std::int64_t sourceTick,double referenceRate);
 /// Promote missing cached file transients before snapping the map's interior markers.
 [[nodiscard]] PreparedEdit prepareQuantizeWarpMarkers(Store&,std::int64_t clipId,std::int64_t gridTicks,
     double referenceRate,std::span<const std::uint64_t> fileFrames={});

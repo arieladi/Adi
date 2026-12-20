@@ -31,6 +31,7 @@
 
 #include "adi/controller_layout.hpp"
 #include "adi/track_recording.hpp"
+#include "adi/rack_zones.hpp"
 #include "adi/tempo_ramp.hpp"
 #include "adi/clip_warp_settings.hpp"
 #include "adi/return_send_tap.hpp"
@@ -334,6 +335,12 @@ struct PluginRef {
     std::optional<std::int64_t> shellId;
 };
 
+struct DrumSend {
+    std::int64_t id = 0;
+    std::optional<std::int64_t> returnChain, returnTrack;
+    double gainDb = 0;
+};
+
 /// `device_chains`: exactly one owner, a track or a rack device (the schema's
 /// CHECK). A chain directly on a track IS that track's signal path.
 struct DeviceChain {
@@ -344,6 +351,11 @@ struct DeviceChain {
     std::string name;
     bool muted = false;
     bool soloed = false;
+    std::optional<std::int64_t> color;
+    rack::Zones zones{};
+    std::optional<rack::DrumMapping> drum{};
+    std::vector<DrumSend> drumSends{};
+    double volumeDb = 0.0, pan = 0.0;
 };
 
 /// `devices`: one row per device in a chain, in `ord` order. Read in
@@ -476,6 +488,7 @@ struct Model {
     std::vector<Media> media;
     std::vector<Routing> routing;
     std::vector<PluginRef> pluginRefs;
+    bool drumRackStorage = false;
     std::vector<DeviceChain> deviceChains;
     std::vector<Device> devices;
     std::vector<PluginParam> pluginParams;

@@ -83,6 +83,15 @@ def ok(msg: str) -> None:
     print(f"  ok    {msg}")
 
 
+def clip_migration_order(source: str) -> bool:
+    # These rows are compiled out until their minors ship, so migrationSteps()
+    # in the current store cannot exercise their order yet.
+    steps = source.split("migrationSteps() {", 1)[-1].split("return released;", 1)[0]
+    return re.findall(r"released\.push_back\(\{\s*(k(?:ClipModulation|Groove)SchemaUserVersion)", steps) == [
+        "kClipModulationSchemaUserVersion", "kGrooveSchemaUserVersion"
+    ]
+
+
 def main() -> int:
     if not SCHEMA.exists():
         print(f"schema not found: {SCHEMA}")
@@ -1127,6 +1136,54 @@ def main() -> int:
             staged_triplets.close()
         if fail.count == before_triplets:  # type: ignore[attr-defined]
             ok("1.32 is staged with one triplet row per options row, cascaded with it, and no marker")
+
+    if spec_minor < 36:
+        print("[9g] staged clip modulation and groove migrations")
+        if not clip_migration_order((HERE.parent / "src/adi/store.cpp").read_text(encoding="utf-8")):
+            fail("clip modulation 1.35 must precede grooves 1.36 in the migration table")
+        else:
+            ok("clip modulation 1.35 precedes grooves 1.36")
+    print("[9g] reserved rack chain colour 1.42")
+    if spec_minor < 42:
+        colors = sqlite3.connect(":memory:")
+        try:
+            colors.executescript(SCHEMA.read_text(encoding="utf-8"))
+            before = objects(colors)
+            markers = colors.execute("SELECT * FROM extensions").fetchall()
+            ddl = SCHEMA.parent / "pending" / "device-chain-color-1.42.sql"
+            colors.executescript(ddl.read_text(encoding="utf-8"))
+            after = objects(colors)
+            if not before <= after or {row[1] for row in after - before} != {"device_chain_colors"}:
+                fail("1.42 must only add device_chain_colors")
+            table = colors.execute("PRAGMA table_list(device_chain_colors)").fetchone()
+            if not table or table[5] != 1:
+                fail("device_chain_colors must be STRICT")
+            if (colors.execute("PRAGMA user_version").fetchone()[0] != SPEC_USER_VERSION or
+                    colors.execute("SELECT * FROM extensions").fetchall() != markers):
+                fail("staging a chain colour changed the version or a reader marker")
+            colors.executescript("""
+                INSERT INTO tracks(id,kind) VALUES(1,'audio');
+                INSERT INTO device_chains(id,track_id) VALUES(1,1);
+                INSERT INTO devices(id,chain_id,is_rack,rack_kind) VALUES(1,1,1,'audio_effect');
+                INSERT INTO device_chains(id,parent_device_id) VALUES(2,1),(3,1);
+                INSERT INTO device_chain_colors VALUES(2,0),(3,69);
+            """)
+            for sql in ("INSERT INTO device_chain_colors VALUES(2,1)",
+                        "INSERT INTO device_chain_colors VALUES(4,1)",
+                        "UPDATE device_chain_colors SET color=-1",
+                        "UPDATE device_chain_colors SET color=70"):
+                try:
+                    colors.execute(sql)
+                except sqlite3.IntegrityError:
+                    continue
+                fail(f"invalid chain colour accepted by {sql}")
+            colors.execute("DELETE FROM devices WHERE id=1")
+            if colors.execute("SELECT * FROM device_chain_colors").fetchall():
+                fail("a chain colour survived the rack")
+        except (sqlite3.Error, OSError) as exc:
+            fail(f"could not validate the staged chain colour step: {exc}")
+        finally:
+            colors.close()
 
     n = fail.count  # type: ignore[attr-defined]
     print()

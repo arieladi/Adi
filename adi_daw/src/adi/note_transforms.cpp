@@ -148,7 +148,7 @@ std::int64_t nearestGridDelta(std::int64_t time, std::int64_t grid, std::int64_t
     auto position = phase(time, period) - phase(origin, period);
     if (position < 0)
         position += period;
-    const auto odd = grid + scale(grid, swing, 20000);
+    const auto odd = swungDivision(grid, swing);
     std::int64_t delta = -position;
     for (const auto point : {odd, period}) {
         const auto candidate = point - position;
@@ -290,6 +290,9 @@ const OpDescriptor descriptors[] = {
     {"note.restoreNotes", "Restore an exact notes stream with the same note identities", Scope::Edit,
      EngineImpact::Snapshot, restoreFields, false, false, restoreApply, captureStream, ""}};
 } // namespace
+std::int64_t swungDivision(std::int64_t grid, int swing) {
+    return grid + scale(grid, swing, 20000);
+}
 OpRequest quantizeRequest(std::int64_t clip, std::span<const std::uint64_t> ids,
                           const QuantizeSettings &settings) {
     OpRequest result;

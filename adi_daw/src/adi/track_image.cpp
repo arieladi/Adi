@@ -41,7 +41,20 @@ void bind(SQLite::Statement& statement,int index,const Payload& value) {
         statement.bind(index,bytes.empty()?static_cast<const void*>(&empty):bytes.data(),static_cast<int>(bytes.size()));
     }else throw std::runtime_error("invalid captured SQLite cell");
 }
-Payload record(SQLite::Statement &query) {
+Payload record(SQLite::Statement& query, std::size_t inverseLimit = 0) {
+    // The raw TEXT/BLOB byte count is a lower bound on the inverse size.
+    // Reject an oversized cell before copying it into a Payload.
+    if (inverseLimit != 0) {
+        auto remaining = inverseLimit;
+        for (int i = 0; i < query.getColumnCount(); ++i) {
+            const auto column = query.getColumn(i);
+            const auto type = column.getType();
+            if (type != SQLITE_TEXT && type != SQLITE_BLOB) continue;
+            const auto bytes = static_cast<std::size_t>(column.getBytes());
+            if (bytes > remaining) throw std::length_error(std::string(kRackUndoLimitMessage));
+            remaining -= bytes;
+        }
+    }
     return captureQueryRow(query);
 }
 
@@ -113,20 +126,20 @@ std::string predicate(const Payload& key) {
 void bindKey(SQLite::Statement& query,const Payload& key,int index=0) {
     for(const auto& value:key)bind(query,++index,value);
 }
-Payload current(SQLite::Database& db,const Table& table,const Payload& key) {
+Payload current(SQLite::Database& db,const Table& table,const Payload& key,std::size_t inverseLimit=0) {
     SQLite::Statement query(db,"SELECT * FROM "+quoted(table.name)+" WHERE "+predicate(key));bindKey(query,key);
     if(!query.executeStep())return nullptr;
-    return record(query);
+    return record(query,inverseLimit);
 }
 using Identity=std::pair<std::string,std::string>;
 struct Row {std::string table;Payload key,before,after;};
 class Image {
 public:
-  Image(SQLite::Database &database, const Catalog &schema, bool source = false)
-      : db(database), catalog(schema), sourceRead(source) {}
+  Image(SQLite::Database &database, const Catalog &schema, bool source = false, std::size_t inverseLimit = 0)
+      : db(database), catalog(schema), sourceRead(source), inverseLimit_(inverseLimit), remaining_(inverseLimit) {}
   bool ignored(const std::string &name) const {
       return sourceRead && (name == "frozen_renders" || name == "frozen_groups" || name == "device_panels" ||
-                            name == "device_panel_params" || name == "controller_maps" ||
+                            name == "object_info" || name == "device_panel_params" || name == "controller_maps" ||
                             name == "clip_slots" || name == "clip_launch" || name == "auto_fade_settings");
   }
     std::map<Identity,Row> rows;
@@ -143,12 +156,20 @@ public:
         if (sourceRead && rows.size() >= 100000 && !rows.contains(identity))
             throw std::runtime_error("freeze source row count exceeds limit");
         const auto found=rows.find(identity);
-        if(found==rows.end()){rows.emplace(identity,Row{lower(name),std::move(key),before,nullptr});pending.push_back(identity);}
+        if(found==rows.end()){
+            account(before);
+            rows.emplace(identity,Row{lower(name),std::move(key),before,nullptr});
+            pending.push_back(identity);
+        }
         else if(!found->second.after.is_null()){found->second.after=nullptr;pending.push_back(identity);}
     }
     void nullReferences(const ForeignKey& foreign,const Payload& before) {
         const auto& table=catalog.get(foreign.child);safeTable(table);auto key=keyOf(table,before);const Identity identity{foreign.child,key.dump()};
-        auto [found,inserted]=rows.try_emplace(identity,Row{foreign.child,key,before,before});(void)inserted;
+        auto found = rows.find(identity);
+        if (found == rows.end()) {
+            account(before);
+            found = rows.emplace(identity, Row{foreign.child,key,before,before}).first;
+        }
         if(found->second.after.is_null())return;
         for(const auto& column:foreign.from)found->second.after[column]=nullptr;
         if(keyOf(table,found->second.after)!=key)throw std::runtime_error("track delete changes a surviving primary key");
@@ -157,10 +178,10 @@ public:
         if(!catalog.tables.contains(name))return;
         SQLite::Statement query(db,"SELECT * FROM "+quoted(catalog.get(name).name)+" WHERE "+where);int index=0;
         for(const auto& value:values)bind(query,++index,value);
-        while(query.executeStep())remove(name,record(query));
+        while(query.executeStep())remove(name,record(query,inverseLimit_));
     }
     void collect(const std::string& table, std::int64_t root, std::optional<std::int64_t> onlyClip = std::nullopt) {
-        const auto row=current(db,catalog.get(table),Payload{{"id",root}});
+        const auto row=current(db,catalog.get(table),Payload{{"id",root}},inverseLimit_);
         if(row.is_null())throw std::runtime_error("no matching root row in "+table);
         const auto first = pending.size();
         remove(table,row);
@@ -202,8 +223,8 @@ public:
                 for(const auto& value:values)bind(children,++index,value);
                 while(children.executeStep()) {
                     if (sourceRead || foreign.action == "CASCADE")
-                        remove(foreign.child, record(children));
-                    else if(foreign.action=="SET NULL")nullReferences(foreign,record(children));
+                        remove(foreign.child, record(children,inverseLimit_));
+                    else if(foreign.action=="SET NULL")nullReferences(foreign,record(children,inverseLimit_));
                     else throw std::runtime_error("track delete cannot safely capture SET DEFAULT");
                 }
             }
@@ -217,7 +238,12 @@ public:
             if(kind=="track" || kind=="device")matching("routing","(src_kind=? AND src_id=?) OR (dst_kind=? AND dst_id=?)",Payload::array({kind,id,kind,id}));
             if (kind == "track" && !sourceRead)
                 matching("track_inputs", "source_track_id=?", Payload::array({id}));
-            matching("automation_lanes","owner_kind=? AND owner_id=?",Payload::array({kind,id}));
+            // A library clip brings only the track lanes used by its own envelopes.
+            if(onlyClip && kind=="track")
+                matching("automation_lanes","owner_kind=? AND owner_id=? AND id IN "
+                         "(SELECT lane_id FROM automation_data WHERE clip_id=?)",Payload::array({kind,id,*onlyClip}));
+            else
+                matching("automation_lanes","owner_kind=? AND owner_id=?",Payload::array({kind,id}));
             if(kind=="clip" && !sourceRead)
                 matching("extensions","scope_kind='clip' AND scope_id=? AND ns=? AND key=? AND criticality='advisory' "
                     "AND mime='application/json' AND min_reader=0",Payload::array({
@@ -231,9 +257,17 @@ public:
         return result;
     }
 private:
+  void account(const Payload& row) {
+      if (inverseLimit_ == 0) return;
+      // Every distinct before row remains in the complete encoded inverse.
+      const auto bytes = Payload::to_cbor(row).size();
+      if (bytes > remaining_) throw std::length_error(std::string(kRackUndoLimitMessage));
+      remaining_ -= bytes;
+  }
   SQLite::Database &db;
   const Catalog &catalog;
   bool sourceRead = false;
+  std::size_t inverseLimit_, remaining_;
   std::vector<Identity> pending;
 };
 void fullRow(const Table& table,const Payload& row) {
@@ -390,8 +424,9 @@ std::optional<Identity> referencedRow(const ForeignKey &foreign, const Payload &
 }
 class TrackCopyImage {
   public:
-    TrackCopyImage(SQLite::Database &db, const Catalog &catalog, const Payload &capture, std::int64_t retainedDeviceId)
-        : originalRoot_(signedInteger(capture.at("root"))) {
+    TrackCopyImage(SQLite::Database &db, const Catalog &catalog, const Payload &capture, std::int64_t retainedDeviceId,
+                   bool foreignProject = false, RowIds *sharedIds = nullptr)
+        : originalRoot_(signedInteger(capture.at("root"))), foreignProject_(foreignProject) {
         for (const auto &entry : capture.at("rows")) {
             if (!entry.at("after").is_null())
                 continue; // The deletion image can contain changes to surviving tracks.
@@ -417,7 +452,8 @@ class TrackCopyImage {
             return !table.empty() && rows_.contains(identityOf(table, id));
         };
         const auto endpointExists = [&](const std::string &table, const Payload &id) {
-            return table.empty() || owned(table, id) || !current(db, catalog.get(table), Payload{{"id", id}}).is_null();
+            return table.empty() || owned(table, id) ||
+                   (!foreignProject_ && !current(db, catalog.get(table), Payload{{"id", id}}).is_null());
         };
         for (const auto &[identity, row] : rows_) {
             const auto &values = row.before;
@@ -470,7 +506,8 @@ class TrackCopyImage {
         for (const auto &identity : omitted)
             rows_.erase(identity);
 
-        RowIds allocator(db);
+        RowIds localIds(db);
+        auto &allocator = sharedIds ? *sharedIds : localIds;
         if (retainedDeviceId > 0)
             allocator.reserve("devices", retainedDeviceId);
         for (const auto &[identity, row] : rows_)
@@ -502,6 +539,15 @@ class TrackCopyImage {
                 }
             }
 
+            if (foreignProject_) {
+                // A matching id in another song is never evidence of a relationship.
+                if (row.table == "clips" && !row.before.at("alias_of").is_null() &&
+                    !keys_.contains(identityOf("clips", row.before.at("alias_of"))))
+                    values["alias_of"] = nullptr;
+                if (row.table == "mixer_strip" && !row.before.at("vca_group_id").is_null() &&
+                    !keys_.contains(identityOf("tracks", row.before.at("vca_group_id"))))
+                    values["vca_group_id"] = nullptr;
+            }
             auto key = keyOf(catalog.get(row.table), values);
             const Identity newIdentity{row.table, key.dump()};
             if (!image.rows.emplace(newIdentity,
@@ -516,7 +562,6 @@ class TrackCopyImage {
         return found != keys_.end() ? std::optional(found->second) : std::nullopt;
     }
 
-  private:
     static std::optional<Identity> polymorphicOwner(const Row &row) {
         if (row.table == "automation_lanes")
             return identityOf(endpointTable(row.before.at("owner_kind")), row.before.at("owner_id"));
@@ -526,6 +571,7 @@ class TrackCopyImage {
             return identityOf("clips", row.before.at("scope_id"));
         return std::nullopt;
     }
+  private:
     Payload remapCell(const Identity &identity, const Row &row, const std::string &column, std::size_t depth) const {
         if (depth > rows_.size())
             throw std::runtime_error("The track copy contains a circular foreign key.");
@@ -556,17 +602,91 @@ class TrackCopyImage {
     CopyKeys keys_;
     ForeignByChild links_;
     std::int64_t originalRoot_;
+    bool foreignProject_;
 };
 } // namespace
-Payload captureTrackForCopy(SQLite::Database &db, std::int64_t root) {
+Payload captureLibraryRows(SQLite::Database &db, std::int64_t track, std::optional<std::int64_t> clip) {
     const Catalog catalog(db);
     Image image(db, catalog);
-    image.collect("tracks", root);
-    auto capture = image.encode(root);
+    image.collect("tracks", track, clip);
+    auto capture = image.encode(track);
     auto &rows = capture.at("rows");
     rows.erase(std::remove_if(rows.begin(), rows.end(), pitchExtractionRow), rows.end());
     capture["assets"] = pooledKeys(db, catalog, capture);
     return capture;
+}
+ClipDropTrack cloneLibraryRows(SQLite::Database &db, const Payload &capture, std::optional<std::int64_t> clip,
+                               std::int64_t index, std::int64_t retainedDeviceId, RowIds &ids) {
+    const Catalog catalog(db);
+    const TrackCopyImage prepared(db, catalog, capture, retainedDeviceId, true, &ids);
+    ClipDropTrack result;
+    result.contents = prepared.clone(db, catalog, 0, index);
+    result.id = signedInteger(result.contents.at("root"));
+    if (clip) {
+        const auto copied = prepared.copiedId("clips", *clip);
+        if (!copied)
+            throw std::runtime_error("The clip is no longer on its source track.");
+        result.clip = *copied;
+    }
+    return result;
+}
+std::vector<Payload> takeLibraryDevices(SQLite::Database &db, Payload &rows) {
+    // Reuse the copy's keys and ownership links. A nested rack belongs to
+    // its outer device. Its rows stay together for device.insert and Undo.
+    const Catalog catalog(db);
+    ForeignByChild links;
+    for (const auto &[name, references] : catalog.references)
+        for (const auto &link : references)
+            if (link.action == "CASCADE")
+                links[link.child].push_back(&link);
+    std::set<std::int64_t> chains;
+    for (const auto &entry : rows)
+        if (entry.at("table") == "device_chains" && !entry.at("before").at("track_id").is_null())
+            chains.insert(signedInteger(entry.at("before").at("id")));
+    const auto identity = [](const Payload &entry) {
+        return Identity{entry.at("table").get<std::string>(), entry.at("key").dump()};
+    };
+    std::map<Identity, std::size_t> owner;
+    std::vector<Payload> devices;
+    for (const auto &entry : rows) {
+        const auto &values = entry.at("before");
+        if (entry.at("table") == "devices" && chains.contains(signedInteger(values.at("chain_id")))) {
+            owner.emplace(identity(entry), devices.size());
+            devices.push_back({{"version", 1}, {"root", values.at("id")}, {"rows", Payload::array()}});
+        }
+    }
+    std::size_t known;
+    do {
+        known = owner.size();
+        for (const auto &entry : rows) {
+            const auto key = identity(entry);
+            if (owner.contains(key))
+                continue;
+            const auto &values = entry.at("before");
+            const auto inherit = [&](const std::optional<Identity> &parent) {
+                if (parent)
+                    if (const auto found = owner.find(*parent); found != owner.end())
+                        owner.emplace(key, found->second);
+            };
+            if (key.first == "automation_lanes" || key.first == "controller_maps")
+                inherit(TrackCopyImage::polymorphicOwner({key.first, entry.at("key"), values, nullptr}));
+            for (const auto *link : links[key.first])
+                inherit(referencedRow(*link, values));
+        }
+    } while (known != owner.size());
+    auto remaining = Payload::array();
+    for (auto &entry : rows) {
+        const auto found = owner.find(identity(entry));
+        if (found == owner.end())
+            remaining.push_back(std::move(entry));
+        else
+            devices[found->second]["rows"].push_back(std::move(entry));
+    }
+    rows = std::move(remaining);
+    return devices;
+}
+Payload captureTrackForCopy(SQLite::Database &db, std::int64_t root) {
+    return captureLibraryRows(db, root, std::nullopt);
 }
 Payload copyTrackContents(SQLite::Database &db, const Payload &capture, std::int64_t parent, std::int64_t index,
                           std::int64_t retainedDeviceId) {
@@ -665,19 +785,38 @@ void deleteRouting(SQLite::Database& db, std::span<const std::int64_t> ids) {
 void restoreRouting(SQLite::Database& db, const Payload& route, const Payload& packet) {
     restoreImage(db, "routing", signedInteger(route.at("id")), packet, &route);
 }
-Payload captureDevice(SQLite::Database& db,std::int64_t root) {
+Payload captureDevice(SQLite::Database& db,std::int64_t root,std::size_t inverseLimit) {
     const Catalog catalog(db);
-    Image image(db, catalog);
+    Image image(db, catalog, false, inverseLimit);
     image.collect("devices", root);
     return image.encode(root);
 }
-void deleteDevice(SQLite::Database& db,std::int64_t root) {
+void deleteDevice(SQLite::Database& db, std::int64_t root, const Payload* expected) {
     const Catalog catalog(db);
     Image image(db, catalog);
     image.collect("devices", root);
+    if (expected && Payload::to_cbor(image.encode(root)) != Payload::to_cbor(*expected))
+        throw std::runtime_error("device subtree changed since its recorded removal");
     removeImage(db, catalog, image);
 }
 void restoreDevice(SQLite::Database& db,std::int64_t root,const Payload& packet) {
     restoreImage(db, "devices", root, packet);
+}
+Payload captureChain(SQLite::Database& db, std::int64_t root, std::size_t inverseLimit) {
+    const Catalog catalog(db);
+    Image image(db, catalog, false, inverseLimit);
+    image.collect("device_chains", root);
+    return image.encode(root);
+}
+void deleteChain(SQLite::Database& db, std::int64_t root, const Payload* expected) {
+    const Catalog catalog(db);
+    Image image(db, catalog);
+    image.collect("device_chains", root);
+    if (expected && Payload::to_cbor(image.encode(root)) != Payload::to_cbor(*expected))
+        throw std::runtime_error("chain subtree changed since its recorded removal");
+    removeImage(db, catalog, image);
+}
+void restoreChain(SQLite::Database& db, std::int64_t root, const Payload& packet) {
+    restoreImage(db, "device_chains", root, packet);
 }
 } // namespace adi::detail

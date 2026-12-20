@@ -62,6 +62,7 @@ if [ "$WANT_REFERENCE" = 1 ]; then mkdir -p reference; fi
 THIRD_PARTY=(
   # Musical tempo/phase sync only; the SDK pins standalone Asio by gitlink.
   "Ableton/link link GPL-2.0-or-later Link-4.1.1 5ba907ae027a8c2ec8824463e37296dcefc5e9be build submodules"
+  "xiph/flac flac BSD-3-Clause 1.5.0 1507800de4b70e21be71f38caa0d9079d0bc6e45 build"
   # Public headers only: independent ABI shims dynamically load Linux AAC.
   "FFmpeg/FFmpeg ffmpeg6 LGPL-2.1-or-later n6.1.3 01d3f764f79b2f571174a4cec855e651258f20ec build headers"
   "FFmpeg/FFmpeg ffmpeg7 LGPL-2.1-or-later n7.1.5 3a0867c2bfda4a4d4309ca1a8cbdc6175e67f587 build headers"
@@ -416,6 +417,43 @@ PY
     printf '%s %s  %-9s [%s]\n' "${got:0:9}" "$(git -C "$path" log -1 --format='%cs')" "$tag" "$lic"
 }
 
+# LAME publishes this release as a source archive. A mirror is usable only
+# when its complete bytes agree with the reviewed archive SHA-256.
+fetch_lame_archive() (
+    local path=third_party/lame-3.100
+    local digest=ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e
+    if [ -f "$path/include/lame.h" ] && [ -f "$path/.archive-sha256" ] &&
+       [ "$(cat "$path/.archive-sha256")" = "$digest" ]; then
+        printf '  %-18s 3.100 [LGPL-2.0-or-later, SHA-256 pinned]\n' lame
+        exit 0
+    fi
+    if [ -e "$path" ]; then
+        echo "FATAL: $path exists without the reviewed LAME archive hash" >&2
+        exit 1
+    fi
+    local stage actual
+    stage=$(mktemp -d third_party/.lame-3.100.XXXXXX)
+    trap 'rm -rf -- "$stage"' EXIT
+    if ! curl --fail --silent --show-error --location --max-time 90 \
+        'https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz' -o "$stage/release.tar.gz"; then
+        curl --fail --silent --show-error --location --max-time 90 \
+            'https://download.videolan.org/pub/contrib/lame/lame-3.100.tar.gz' -o "$stage/release.tar.gz"
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum "$stage/release.tar.gz")
+    else
+        actual=$(shasum -a 256 "$stage/release.tar.gz")
+    fi
+    if [ "${actual%% *}" != "$digest" ]; then
+        echo "FATAL: unexpected LAME archive SHA-256" >&2
+        exit 1
+    fi
+    tar -xzf "$stage/release.tar.gz" -C "$stage"
+    printf '%s\n' "$digest" > "$stage/lame-3.100/.archive-sha256"
+    mv "$stage/lame-3.100" "$path"
+    printf '  %-18s 3.100 [LGPL-2.0-or-later, SHA-256 pinned]\n' lame
+)
+
 # --- unpinned: reference/ ---------------------------------------------------
 fetch_floating() {
     local repo dir lic path
@@ -436,6 +474,7 @@ fetch_floating() {
 
 echo "third_party/ -- linked and shipped, PINNED (ADR-0024):"
 for e in "${THIRD_PARTY[@]}"; do fetch_pinned "$e"; done
+fetch_lame_archive
 
 if [ "$WANT_REFERENCE" = 1 ]; then
     echo

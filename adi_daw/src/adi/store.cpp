@@ -399,20 +399,6 @@ bool validTimeSignatureDenominator(std::int64_t d) noexcept {
     }
 }
 
-bool hasUntrustedViewsOrTriggers(SQLite::Database& db) {
-    SQLite::Statement st(db,
-        "SELECT type, name, sql FROM main.sqlite_master WHERE type IN ('trigger','view')");
-    while (st.executeStep()) {
-        if (st.getColumn(0).getString() != "trigger" || st.getColumn(2).isNull())
-            return true;
-        const auto name = st.getColumn(1).getString();
-        const auto sql = st.getColumn(2).getString();
-        if (!detail::matchesSchemaTrigger(name, sql) && !detail::isKnownSessionTrigger(name, sql))
-            return true;
-    }
-    return false;
-}
-
 bool hasInvalidTimingMaps(SQLite::Database& db) {
     if (db.tableExists("tempo_map")) {
         SQLite::Statement st(db, "SELECT pos_ticks, bpm, curve, tension FROM main.tempo_map ORDER BY pos_ticks, id");
@@ -470,6 +456,16 @@ std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) 
                 readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
                 continue;
+            if (ns == "org.adidaw.grooves" && key == "pool" &&
+                readerVersion >= kGrooveSchemaUserVersion && readerVersion >= minimum &&
+                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull() &&
+                db.tableExists("groove_pool") && db.tableExists("clip_grooves") && db.tableExists("groove_global"))
+                continue;
+            if (ns == "org.adidaw.clip-modulation" && key == "envelopes" &&
+                readerVersion >= kClipModulationSchemaUserVersion && readerVersion >= minimum &&
+                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull() &&
+                db.tableExists("clip_modulation"))
+                continue;
             if (ns == "org.adidaw.clip-warp" && key == "settings" &&
                 readerVersion >= clipWarpSettingsVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull() &&
@@ -508,6 +504,20 @@ std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) 
 }  // namespace
 
 namespace detail {
+bool hasUntrustedViewsOrTriggers(SQLite::Database& db) {
+    SQLite::Statement st(db,
+        "SELECT type, name, sql FROM main.sqlite_master WHERE type IN ('trigger','view')");
+    while (st.executeStep()) {
+        if (st.getColumn(0).getString() != "trigger" || st.getColumn(2).isNull())
+            return true;
+        const auto name = st.getColumn(1).getString();
+        const auto sql = st.getColumn(2).getString();
+        if (!matchesSchemaTrigger(name, sql) && !isKnownSessionTrigger(name, sql))
+            return true;
+    }
+    return false;
+}
+
 void hardenProjectDatabase(SQLite::Database& db) noexcept {
     auto* handle = db.getHandle();
     if (!handle) return;
@@ -582,8 +592,11 @@ const std::vector<MigrationStep>& migrationSteps() {
         // 1.28 adds optional keys to the existing channel_map. No row rewrites.
         if constexpr (kUserVersion >= kMidiMpeSchemaUserVersion)
             released.push_back({kMidiMpeSchemaUserVersion % 1000, {}});
+        // 1.30 is one staged step: the clip beat origin (SC-210) and the clip
+        // warp settings (SC-211) arrive together.
+        static_assert(kClipBeatOriginSchemaUserVersion == clipWarpSettingsVersion);
         if constexpr (kUserVersion >= clipWarpSettingsVersion)
-            released.push_back({clipWarpSettingsVersion % 1000, {"clip_warp_settings"}});
+            released.push_back({clipWarpSettingsVersion % 1000, {"clip_beat_origins", "clip_warp_settings"}});
         if constexpr (kUserVersion >= kTrackRoutingSchemaUserVersion)
             released.push_back({kTrackRoutingSchemaUserVersion % 1000,
                 {"track_inputs", "track_inputs_source", "track_outputs"}});
@@ -593,8 +606,20 @@ const std::vector<MigrationStep>& migrationSteps() {
             released.push_back({kClipProgramSchemaUserVersion % 1000, {"midi_clip_programs"}});
         if constexpr (kUserVersion >= 1034)
             released.push_back({34, {"clip_ram"}});
+        if constexpr (kUserVersion >= kClipModulationSchemaUserVersion)
+            released.push_back({kClipModulationSchemaUserVersion % 1000, {"clip_modulation"}});
+        if constexpr (kUserVersion >= kGrooveSchemaUserVersion)
+            released.push_back({kGrooveSchemaUserVersion % 1000, {"groove_pool","clip_grooves","groove_global"}});
         if constexpr (kUserVersion >= kControllerLayoutSchemaUserVersion)
             released.push_back({kControllerLayoutSchemaUserVersion % 1000, {"track_controller_layouts"}});
+        if constexpr (kUserVersion >= kInfoTextSchemaUserVersion)
+            released.push_back({kInfoTextSchemaUserVersion % 1000, {"object_info"}});
+        if constexpr (kUserVersion >= kChainColorSchemaUserVersion)
+            released.push_back({kChainColorSchemaUserVersion % 1000, {"device_chain_colors"}});
+        if constexpr (kUserVersion >= kRackChainMixSchemaUserVersion)
+            released.push_back({kRackChainMixSchemaUserVersion % 1000, {"rack_chain_mix"}});
+        if constexpr (kUserVersion >= kDrumRackSchemaUserVersion)
+            released.push_back({kDrumRackSchemaUserVersion % 1000, {"rack_drum_chains", "rack_chain_sends"}});
         return released;
     }();
     return steps;
@@ -688,6 +713,16 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
             if (step.toMinor == 34)
                 db.exec("INSERT INTO clip_ram(clip_id) SELECT l.clip_id FROM clip_launch l "
                         "JOIN audio_clips a ON a.clip_id=l.clip_id WHERE l.ram_mode=1");
+            if (step.toMinor == kGrooveSchemaUserVersion % 1000)
+                db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
+                        "VALUES('org.adidaw.grooves','pool','essential',1036) "
+                        "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
+                        "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
+            if (step.toMinor == kClipModulationSchemaUserVersion % 1000)
+                db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
+                        "VALUES('org.adidaw.clip-modulation','envelopes','essential',1035) "
+                        "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
+                        "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
             if (step.toMinor == kTrackRoutingSchemaUserVersion % 1000) {
                 // Match the staged schema's project marker on existing files.
                 SQLite::Statement marker(db,
@@ -1108,7 +1143,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
 
     // Refuse untrusted views or triggers and corrupt timing maps before any write.
     try {
-        if (hasUntrustedViewsOrTriggers(*db)) {
+        if (detail::hasUntrustedViewsOrTriggers(*db)) {
             err = StoreError::SchemaCorrupt;
             return nullptr;
         }

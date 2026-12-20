@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "replace_operator_new.hpp"
 #include "temp_directory.hpp"
+#include "clip_modulation_fixture.hpp"
+#include "adi/groove.hpp"
+#include "adi/groove_edit.hpp"
+#include "groove_fixture.hpp"
+#include "adi/blob.hpp"
+#include "adi/engine/clip_modulation.hpp"
 #include "warp_settings_fixture.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -99,6 +105,119 @@ struct Fixture {
         return result;
     }
 };
+// SC-217. Use identical media, tempo and Warp settings for the dry reference.
+// A quarter note here lasts 24,000 frames but occupies 12,000 source frames.
+void audioClipModulation() {
+    const auto render=[](const char* lane,const char* domain,double first,double last,
+                         bool linked=true,bool warped=true,bool repeat=false,
+                         const char* mode="beats",bool irregular=false) {
+        Fixture f;
+        auto& db=f.store->db();
+        test::applyClipModulation(db);
+        SQLite::Statement update(db,"UPDATE audio_clips SET warp_mode=?");
+        update.bind(1,mode);update.exec();
+        if(irregular) {
+            const auto map=audio::writeWarpMap(std::vector<WarpMarker>{{0,0},{4000,q/4},{12000,q}},12000);
+            SQLite::Statement pin(db,"UPDATE audio_clips SET warp_markers=?");
+            pin.bind(1,map.bytes.data(),static_cast<int>(map.bytes.size()));pin.exec();
+        }
+        db.exec("UPDATE clips SET gain_db=-6,loop_enabled=1,loop_start_ticks=0,"
+                "loop_len_ticks=5765760,length_ticks=11531520");
+        if(!warped)db.exec("UPDATE audio_clips SET warp_enabled=0;UPDATE clips SET loop_enabled=0");
+        if(lane) {
+            const std::array<AutomationPoint,2> points{{{0,first,0,1,0,0,1},{2*q,last,0,1,0,0,2}}};
+            const auto data=writeStream<AutomationPoint>(FourCC::Automation,points);
+            SQLite::Statement row(db,"INSERT INTO clip_modulation(id,clip_id,lane,domain,data,linked,"
+                "loop_enabled,end_ticks,loop_len_ticks) VALUES(1,7,?,?,?,?,?,11531520,2882880)");
+            row.bind(1,lane);row.bind(2,domain);
+            row.bind(3,data.data(),static_cast<int>(data.size()));
+            row.bind(4,linked?1:0);row.bind(5,repeat?1:0);row.exec();
+        }
+        f.load(Precision::Float64);
+        return f.render(warped?48000u:12000u,Precision::Float64);
+    };
+    const auto dry=render(nullptr,nullptr,0,0);
+    const auto linked=render("gain","ratio",1,0);
+    const auto unlinked=render("gain","ratio",1,0,false);
+    const auto ownLoop=render("gain","ratio",1,0,false,true,true);
+    const auto follows=[&](const auto& samples,std::size_t period) {
+        double error=0;
+        for(std::size_t i=0;i<48000;++i) {
+            const auto factor=1.-static_cast<double>(i%period)/48000.;
+            error=std::max(error,std::abs(samples[2*i]-dry[2*i]*factor));
+        }
+        return error<1e-6;
+    };
+    check(follows(linked,24000),"SC-217: Gain multiplies the clip level and repeats with the warped clip");
+    check(follows(unlinked,48000),"SC-217: an unlinked one-shot fade spans two audio laps");
+    check(follows(ownLoop,12000),"SC-217: the independent loop repeats twice per clip lap");
+    const auto shifted=render("sample_offset","sixteenths",1,1);
+    check(std::equal(shifted.begin(),shifted.begin()+8000,dry.begin()+12000) && shifted!=dry,
+          "SC-217: positive Sample Offset reads a sixteenth ahead in Beats");
+    const auto marked=render(nullptr,nullptr,0,0,true,true,false,"beats",true);
+    const auto displaced=render("sample_offset","sixteenths",1,1,true,true,false,"beats",true);
+    check(std::equal(displaced.begin(),displaced.begin()+8000,marked.begin()+12000),
+          "SC-217: the same offset follows the moved Warp marker at a quarter beat");
+    const auto octave=render("transpose","semitones",12,12);
+    int rises=0;
+    for(std::size_t i=1000;i<5800;++i)
+        if(octave[2*i]<=0 && octave[2*i+2]>0)++rises;
+    check(rises>=87 && rises<=89,"SC-217: a 440 Hz tone plays at 880 Hz with a +12 st envelope");
+    for(const auto* mode:{"tones","complex","complexPro"}) {
+        const auto pitch=render("transpose","semitones",12,12,true,true,false,mode);
+        int crossings=0;
+        for(std::size_t i=9600;i<19200;++i)
+            if(pitch[2*i]<=0 && pitch[2*i+2]>0)++crossings;
+        if(std::abs(crossings-176)>6)std::printf("%s octave crossings: %d\n",mode,crossings);
+        check(std::abs(crossings-176)<=6,"SC-217: worker Warp voices play the modulated pitch");
+    }
+    // These placements fall outside the streaming R3 clock or pitch limits.
+    // Change pitch halfway through the clip to rule out a fixed shift on load.
+    const auto preparedPitch = [&](const char* mode, int reverse, int semis, int bpm) {
+        Fixture f;
+        auto& db = f.store->db();
+        test::applyClipModulation(db);
+        SQLite::Statement config(db,"UPDATE audio_clips SET warp_mode=?,reverse=?,transpose_semis=?");
+        config.bind(1,mode); config.bind(2,reverse); config.bind(3,semis); config.exec();
+        db.exec("DELETE FROM tempo_map;INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,"+std::to_string(bpm)+")");
+        clip_mod::Envelope lane;
+        lane.end = lane.length = q;
+        lane.points = {{0,0,0,1,0,0,1},{q/2-1,0,0,1,0,0,2},{q/2,12,0,1,0,0,3},{q,12,0,1,0,0,4}};
+        OpRequest edit;
+        edit.opType = "audioClip.setEnvelope";
+        edit.payload = clip_mod::edit(7,clip_mod::Transpose,lane);
+        check(OpJournal(*f.store).commit(edit).ok,"SC-217: store a changing pitch envelope for prepared playback");
+        const auto frames = static_cast<std::size_t>(48000 * 60 / bpm);
+        f.load(Precision::Float64);
+        const auto pcm = f.render(frames,Precision::Float64);
+        const auto crossings = [&](std::size_t start) {
+            int count = 0;
+            for (auto i = start; i < start + 4800; ++i)
+                if (pcm[2*i] <= 0 && pcm[2*i+2] > 0) ++count;
+            return count;
+        };
+        const int low = crossings(3600), high = crossings(frames/2 + 3600);
+        const auto expected = 44. * std::exp2(static_cast<double>(semis)/12.);
+        std::printf("Prepared %s reverse %d pitch %d bpm %d: %d then %d crossings\n",mode,reverse,semis,bpm,low,high);
+        check(std::abs(low-expected) < 6. && std::abs(high-2.*expected) < 9.,
+              "SC-217: prepared Warp changes pitch at the envelope step on the playback clock");
+    };
+    for (const char* mode : {"tones","complex","complexPro"}) preparedPitch(mode,1,0,120);
+    preparedPitch("complex",0,14,120);
+    preparedPitch("complex",0,0,80);
+    const WarpArrangementClock clock(std::span<const rows::TempoEvent>{},48000.);
+    clip_mod::Lanes controls;
+    controls[clip_mod::Transpose].points={{0,0,0,1,0,0,1},{q,12,0,1,0,0,2}};
+    const ClipModulation clamped(clock,controls,0,0,0,0,42);
+    check(std::abs(clamped.pitch(q)-std::sqrt(2.))<1e-9,
+          "SC-217: modulation adds to 42 st and clips the sum at 48 st");
+    const ClipModulation ramp(clock,controls,0,0,0,0,0);
+    check(std::abs(ramp.meanPitch(0,q)-1./std::log(2.))<1e-9,
+          "SC-217: a linear pitch ramp advances by the integral of its rate");
+    const auto raw=render(nullptr,nullptr,0,0,true,false);
+    check(render("gain","ratio",0,0,true,false)==raw && render("transpose","semitones",12,12,true,false)==raw,
+          "SC-217: Warp off bypasses saved Gain and Transposition");
+}
 void beatsPreserveBarFadeRender() {
     Fixture f;
     auto& db = f.store->db();
@@ -614,6 +733,93 @@ bool applyEdit(Fixture& fixture,const clip_edit::PreparedEdit& edit,const char* 
     if(!committed.ok)std::printf("%s: %s\n",label,committed.error.c_str());
     check(committed.ok,label);return committed.ok;
 }
+void audioClipEnvelopeHistory() {
+    Fixture f;
+    auto& store=*f.store;
+    auto& db=store.db();
+    test::applyClipModulation(db);
+    check(!store.essentialExtensionProblem(1034).empty() && store.essentialExtensionProblem(1035).empty(),
+          "SC-217: the staged stream needs an envelope-aware reader");
+    clip_mod::Envelope lane;
+    lane.linked=false;lane.loop=true;lane.length=q/2;lane.end=q;
+    lane.points={{0,1,0,1,0,0,1},{q/2,.25,0,1,0,0,2}};
+    const auto save=[&] {
+        OpRequest edit;
+        edit.opType="audioClip.setEnvelope";
+        edit.payload=clip_mod::edit(7,clip_mod::Gain,lane);
+        return OpJournal(store).commit(edit).ok;
+    };
+    check(save(),"SC-217: set Gain through the same operation as the editor");
+    const auto saved=[&](std::int64_t id){return clip_mod::read(db,id)[id][clip_mod::Gain];};
+    const auto before=saved(7);
+    check(!before.linked && before.loop && before.length==q/2 && before.points.size()==2,
+          "SC-217: store a loop independent of the sample length");
+    if(before.points.size()!=2)return;
+    lane.points[0].value=1.01;
+    check(!save() && saved(7).points.front().value==1,"SC-217: Gain cannot boost the underlying level");
+    lane=before;
+    lane.points[0].value=.75;
+    check(save() && saved(7).points.front().value==.75,"SC-217: update an existing envelope");
+    History history(store);
+    check(history.undo().ok && saved(7).points.front().value==1 && history.redo().ok &&
+          saved(7).points.front().value==.75,"SC-217: envelope values round-trip through Undo and Redo");
+    if(applyEdit(f,clip_edit::prepareDuplicate(store,7,17,1,{0,2*q},48000),"SC-217: duplicate a modulated audio clip")) {
+        const auto copy=saved(17);
+        check(copy.id!=before.id && copy.points.size()==2 && copy.points.back().value==.25 &&
+              history.undo().ok && saved(17).points.empty(),"SC-217: the duplicate owns a separate stream");
+    }
+    lane.points.clear();
+    check(save() && saved(7).points.empty() && history.undo().ok && saved(7).id==before.id,
+          "SC-217: clearing and undoing an envelope restores its row");
+}
+void grooveAudio() {
+    const auto render = [](bool assign, bool written, bool warp, bool sparse = false) {
+        Fixture f;
+        auto& db = f.store->db();
+        test::applyGrooves(db);
+        db.exec("UPDATE audio_clips SET warp_mode='re-pitch'");
+        if (!warp) db.exec("UPDATE audio_clips SET warp_enabled=0");
+        const auto& swing = groove::swings().at(-5);
+        const auto odd = written ? swing.notes.back().start_ticks : q/4;
+        const auto map = audio::writeWarpMap(sparse ? std::vector<WarpMarker>{{0,0},{12000,q}} :
+            std::vector<WarpMarker>{{0,0},{3000,odd},{6000,q/2},{9000,q/2+odd},{12000,q}},12000);
+        SQLite::Statement update(db,"UPDATE audio_clips SET warp_markers=?");
+        update.bind(1,map.bytes.data(),static_cast<int>(map.bytes.size()));
+        update.exec();
+        if (assign) {
+            OpRequest add;
+            add.opType = "groove.set";
+            add.payload = groove::edit(1,swing);
+            if (!OpJournal(*f.store).commit(add).ok) throw std::runtime_error("add audio groove");
+            db.exec("INSERT INTO clip_grooves VALUES(7,1)");
+        }
+        const auto before = db.execAndGet("SELECT hex(warp_markers) FROM audio_clips").getString();
+        f.load(Precision::Float64);
+        const auto output = f.render(24000,Precision::Float64);
+        check(db.execAndGet("SELECT hex(warp_markers) FROM audio_clips").getString() == before,
+              "SC-240: audition preserves authored Warp markers");
+        if (assign && warp) {
+            const auto edit = clip_edit::prepareCommitGroove(*f.store,7,48000);
+            check(edit.ok && clip_edit::commitPrepared(*f.store,edit).ok && groove::read(db).assignments.empty(),
+                  "SC-240: audio Commit assigns None");
+            const auto audioRows = rows::readModel(*f.store).audioClips;
+            const auto changed = audio::readWarpMap(*audioRows.at(0).warpMarkers,12000);
+            check(changed && changed.markers.size()==5 && changed.markers[1].tick==swing.notes.back().start_ticks &&
+                  History(*f.store).undo().ok && groove::read(db).forClip(7) &&
+                  db.execAndGet("SELECT hex(warp_markers) FROM audio_clips").getString()==before,
+                  "SC-240: audio Commit writes heard anchors and Undo restores both");
+        }
+        return output;
+    };
+    const auto straight = render(false,false,true);
+    const auto expected = render(false,true,true);
+    const auto heard = render(true,false,true);
+    check(straight != expected && expected == heard,
+          "SC-240: a live groove sounds like moving the two offbeat Warp markers");
+    check(render(true,false,true,true)==expected, "SC-240: a two-anchor source gains offbeat Warp markers");
+    check(render(true,false,false) == render(false,false,false),
+          "SC-240: Warp off bypasses the assignment");
+}
 void trimAtWarpMarker() {
     for(const auto width:{Precision::Float32,Precision::Float64}) {
         Fixture f;const auto markers=audio::writeWarpMap(std::vector<WarpMarker>{{0,0},{6000,q/2},{12000,q}},12000);
@@ -740,8 +946,10 @@ int main(int argc,char** argv) {
 #endif
         if(argc==2 && std::string_view(argv[1])=="--settings-only")clipWarpSettings();
         else if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
+        else if(argc==2 && std::string_view(argv[1])=="--groove-only")grooveAudio();
+        else if(argc==2 && std::string_view(argv[1])=="--clip-modulation-only"){audioClipModulation();audioClipEnvelopeHistory();}
         else {
-            clipWarpSettings();modesAndLoops();longWarpResponse();sharedBeatsOnsets();sourceRatesAndTempoBoundary();
+            clipWarpSettings();grooveAudio();audioClipModulation();audioClipEnvelopeHistory();modesAndLoops();longWarpResponse();sharedBeatsOnsets();sourceRatesAndTempoBoundary();
             rampProjection();modelAndRefusals();workerFailure();
             replacementSourceInvalidatesWarp();
             unwarpedPitch();compressedPitchAndRecordingWarp();
