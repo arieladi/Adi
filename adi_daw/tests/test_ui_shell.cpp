@@ -6683,20 +6683,12 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
               send() && send()->getValue()==-150. && !send()->getBounds().isEmpty(),
           "SC-295: send A starts off and the return below the chains feeds the rack");
     if (!send() || !output()) return;
+    // The slider snaps -9 to its 0.1 dB step; Apple clang's arithmetic leaves that a few ulps
+    // from -9 (-8.9999999999999929), so the dB values below are compared within 1e-9.
     send()->setValue(-9., juce::sendNotificationSync);
-    std::fprintf(stderr, "PROBE send value %.17g enabled %d\n", send()->getValue(), send()->isEnabled() ? 1 : 0);
     refresh();
-    {
-        SQLite::Statement rowsNow(db, "SELECT id,chain_id,ifnull(return_chain_id,-1),ifnull(return_track_id,-1),gain_db FROM rack_chain_sends");
-        while (rowsNow.executeStep())
-            std::fprintf(stderr, "PROBE send row %lld %lld %lld %lld %.17g\n",
-                         static_cast<long long>(rowsNow.getColumn(0).getInt64()), static_cast<long long>(rowsNow.getColumn(1).getInt64()),
-                         static_cast<long long>(rowsNow.getColumn(2).getInt64()), static_cast<long long>(rowsNow.getColumn(3).getInt64()),
-                         rowsNow.getColumn(4).getDouble());
-        std::fprintf(stderr, "PROBE error [%s]\n", root.error().c_str());
-    }
     check(db.execAndGet("SELECT count(*) FROM rack_chain_sends WHERE chain_id=72 AND return_chain_id=75 "
-                        "AND gain_db=-9").getInt()==1, "SC-295: set the kick send to the Room return");
+                        "AND abs(gain_db+9)<1e-9").getInt()==1, "SC-295: set the kick send to the Room return");
     for (int i = 0; i < output()->getNumItems(); ++i)
         if (output()->getItemText(i).contains("Hall")) {
             output()->setSelectedItemIndex(i, juce::sendNotificationSync);
@@ -6710,7 +6702,8 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     check(db.execAndGet("SELECT count(*) FROM rack_chain_sends").getInt()==1 && document->ops().undo().ok,
           "SC-295: returning to Rack Output clears just the song send");
     refresh();
-    check(output()->getText().contains("Hall") && send()->getValue()==-9., "SC-295: Undo restores the destination");
+    check(output()->getText().contains("Hall") && std::abs(send()->getValue()+9.)<1e-9,
+          "SC-295: Undo restores the destination");
     const auto add = [&] { return dynamic_cast<juce::Button *>(panelChild("Create Return Chain")); };
     // With Returns ON and Sends OFF, adding/undoing a return chain keeps panel width unchanged
     // and must still re-layout the Return Chains list height so new rows are visible.
@@ -6791,7 +6784,7 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-309: move the individual mixers inside the new rack and leave the combined pad active");
     check(grouped && document->ops().undo().ok && muted()==2 && mapped() &&
               db.execAndGet("SELECT count(*) FROM rack_chain_sends WHERE chain_id=72 AND return_chain_id=75 "
-                            "AND gain_db=-9").getInt()==1,
+                            "AND abs(gain_db+9)<1e-9").getInt()==1,
           "SC-309: one Undo restores the source mixer, mapping, choke and send");
     root.swapDrumPads = {};
 }
