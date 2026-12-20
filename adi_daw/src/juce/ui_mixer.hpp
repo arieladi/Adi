@@ -130,6 +130,7 @@ class MixerStrip final : public juce::Component,
     ValueSlider cueVolume;
     enum class RoutingChooser { MidiFrom, MidiChannel, MidiLayout, MidiTo, AudioTo, AudioChannel, MainOut, CueOut };
     std::function<void(RoutingChooser, juce::PopupMenu)> onRoutingMenu;
+    std::function<void(std::unique_ptr<juce::Component>)> onLayoutEditor;
     // The Arrangement's compact Cue Out chooser shares the Mixer View's routing menu.
     juce::TextButton cueOut;
     void cueOutMenu();
@@ -318,6 +319,11 @@ class MixerStrip final : public juce::Component,
     std::string kind_;
     bool midi_ = false, audio_ = true, inGroup_ = false;
     std::optional<ControllerLayout> controllerLayout_;
+    bool canCustomizeLayout_ = false;
+    std::optional<CustomControllerLayout> customLayout_;
+    juce::TextButton configureLayout_{"..."};
+    void configureLayout();
+    bool saveLayout(const CustomControllerLayout &, const std::optional<CustomControllerLayout> &expected);
     const void *devices_ = nullptr; // the device publication the strip last read
     int label_ = 0; // what the activator shows: a track's number, or -1 - a return's place
     int cueFirstChannel_ = 0;

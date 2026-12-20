@@ -620,6 +620,8 @@ const std::vector<MigrationStep>& migrationSteps() {
             released.push_back({kRackChainMixSchemaUserVersion % 1000, {"rack_chain_mix"}});
         if constexpr (kUserVersion >= kDrumRackSchemaUserVersion)
             released.push_back({kDrumRackSchemaUserVersion % 1000, {"rack_drum_chains", "rack_chain_sends"}});
+        if constexpr (kUserVersion >= kCustomControllerLayoutSchemaUserVersion)
+            released.push_back({kCustomControllerLayoutSchemaUserVersion % 1000, {"track_custom_controller_layouts"}});
         return released;
     }();
     return steps;

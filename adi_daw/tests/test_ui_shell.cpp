@@ -19,6 +19,7 @@
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
 #include "../src/juce/ui_midi_tools.hpp"
+#include "../src/juce/ui_midi_layout.hpp"
 #include "adi/history.hpp"
 #include "../src/juce/ui_project_media.hpp"
 #include "../src/juce/window_release.hpp"
@@ -36182,6 +36183,105 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
               "SC-242 both strips use the same undoable MIDI layout");
         check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
               !root.current()->findTrack(midiId)->controllerLayout, "removing the tuning hides the selector");
+
+        std::ifstream extra(ADI_CUSTOM_CONTROLLER_LAYOUT_SCHEMA);
+        check(static_cast<bool>(extra), "read the staged Custom Controller Layout schema");
+        db.exec(std::string{std::istreambuf_iterator<char>(extra), std::istreambuf_iterator<char>()});
+        db.exec("INSERT INTO tuning_systems(id,name,source,period_cents,description) VALUES(48,'19-EDO','edo',1200,'')");
+        Payload degrees = Payload::array();
+        for (int n = 0; n < 19; ++n) {
+            db.exec("INSERT INTO tuning_degrees(tuning_id,degree,cents,name) VALUES(48," + std::to_string(n) + "," +
+                    std::to_string(1200. * n / 19.) + ",'')");
+            degrees.push_back(n);
+        }
+        const Payload nineteen = {{"root", 0}, {"scale", "nineteen"}, {"mask", 4095}, {"tuning", 48}, {"degrees", degrees}};
+        check(root.submitEdit("project.insertKeyEvent", {{"id", 75}, {"pos", 1}, {"scale", nineteen}}, "Load Tuning"),
+              "SC-242: load 19-EDO with custom layouts available");
+        root.frame();
+        choose(row(root.mixerView, midiId), {12.f, 69.f}, Chooser::MidiLayout, "All Keys", "Custom Controller Layout");
+        const auto customCount = [&] {
+            return db.execAndGet("SELECT count(*) FROM track_custom_controller_layouts WHERE pinned_key=60 AND play_octave=2 "
+                                "AND pitch_class=0 AND map_to='all' AND skip_every=1 AND octave_every=12 AND unfilled='silence'").getInt();
+        };
+        check(customCount() == 1, "SC-242: Custom starts with the seven measured 19-EDO defaults");
+        root.frame();
+        const auto openLayout = [&](MixerStrip *strip, int x, int y) {
+            std::unique_ptr<juce::Component> content;
+            if (!strip) return content;
+            strip->onLayoutEditor = [&](auto component) { content = std::move(component); };
+            if (auto *button = dynamic_cast<juce::TextButton *>(strip->getComponentAt(x, y));
+                button && button->isEnabled() && button->getTitle() == "Configure MIDI Layout" && button->onClick)
+                button->onClick();
+            strip->onLayoutEditor = {};
+            return content;
+        };
+        if (auto *strip = row(root.mixer, midiId)) {
+            bool moved = false;
+            for (auto *child : strip->getChildren())
+                if (child->getTitle() == "Output Type")
+                    moved = child->isVisible() && child->getY() == 71;
+            check(moved, "SC-242: the keyboard target moves with the output chooser below the new row");
+        }
+        auto first = openLayout(row(root.mixer, midiId), 68, 42);
+        auto *editor = dynamic_cast<MidiLayoutEditor *>(first.get());
+        check(editor && editor->key.getNumItems() == 128 && editor->key.getText() == "C3 (60)" &&
+                  editor->octave.getNumItems() == 7 && editor->octave.getText() == "2" &&
+                  editor->pitch.getNumItems() == 19 && editor->pitch.getText() == "C" &&
+                  editor->subset.getNumItems() == 3 && editor->unfilled.getNumItems() == 2,
+              "SC-242: the Arrangement ellipsis opens the 19-EDO editor on the pinned note");
+        if (editor) {
+            editor->skip.setText("0", false);
+            editor->skip.onReturnKey();
+            editor->interval.setText("999", false);
+            editor->interval.onFocusLost();
+            check(editor->skip.getText() == "1" && editor->interval.getText() == "12",
+                  "SC-242: invalid typing leaves the previous values");
+            editor->skip.setText("18", false);
+            editor->interval.setText("19", false);
+            for (auto *field : {&editor->skip, &editor->interval})
+                field->keyPressed(juce::KeyPress(juce::KeyPress::upKey));
+            check(editor->skip.getText() == "18" && editor->interval.getText() == "19",
+                  "SC-242: arrows stop at the measured limits");
+            editor->reset.onClick();
+            check(editor->skip.getText() == "1" && editor->interval.getText() == "12",
+                  "SC-242: Reset restores the original intervals");
+            constexpr auto quiet = juce::dontSendNotification;
+            editor->key.setSelectedItemIndex(64, quiet);
+            editor->pitch.setSelectedItemIndex(5, quiet);
+            editor->subset.setSelectedItemIndex(2, quiet);
+            editor->unfilled.setSelectedItemIndex(1, quiet);
+            editor->skip.setText("2", false);
+            editor->skip.keyPressed(juce::KeyPress(juce::KeyPress::upKey));
+            editor->interval.setText("18", false);
+            editor->interval.keyPressed(juce::KeyPress(juce::KeyPress::downKey));
+            check(customCount() == 1, "SC-242: edits stay private until Save");
+            editor->save.onClick();
+            root.frame();
+            const CustomControllerLayout example{64, 2, 5, ControllerLayout::White, 3, 17, true};
+            check(root.current()->findTrack(midiId)->customLayout == example, "SC-242: Save applies all seven fields");
+            auto *vertical = row(root.mixerView, midiId);
+            auto second = openLayout(vertical, vertical ? vertical->getWidth() - 12 : 0, 69);
+            auto *again = dynamic_cast<MidiLayoutEditor *>(second.get());
+            check(again && again->key.getText() == "E3 (64)" && again->pitch.getSelectedItemIndex() == 5 &&
+                      again->subset.getText() == "White Keys" && again->skip.getText() == "3" &&
+                      again->interval.getText() == "17" && again->unfilled.getText() == "Following Notes",
+                  "SC-242: reopen through the other mixer strip with all choices retained");
+            if (again) {
+                again->reset.onClick();
+                again->cancel.onClick();
+                check(root.current()->findTrack(midiId)->customLayout == example, "SC-242: Cancel discards Reset");
+            }
+            editor->reset.onClick();
+            editor->save.onClick();
+            check(root.current()->findTrack(midiId)->customLayout == example, "SC-242: a stale editor cannot overwrite newer values");
+            check(root.command(AppCommands::Undo) && customCount() == 1, "SC-242: one Undo restores the defaults");
+            root.frame();
+        }
+        choose(row(root.mixer, midiId), {12.f, 42.f}, Chooser::MidiLayout, "Custom Controller Layout", "White Keys Only");
+        check(customCount() == 0 && root.command(AppCommands::Undo) && customCount() == 1 &&
+                  root.command(AppCommands::Undo) && customCount() == 0 && root.command(AppCommands::Undo) &&
+                  !root.current()->findTrack(midiId)->controllerLayout,
+              "SC-242: both strips show the same choice and undo restores the custom mapping");
         root.frame();
     }
     check(configureMidi == 3, "SC-261: each MIDI chooser can open MIDI Settings");
