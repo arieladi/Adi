@@ -92,6 +92,7 @@ class FloatingHost {
     // The keys open under `prefix`, in key order.
     std::vector<std::string> keys(const std::string &prefix) const;
     void frame(const std::string &key); // per-window attachment; public for deterministic tests
+    void settleEditorFrame(const std::string &key); // deliver a pending editor message in deterministic tests
     void collect();                     // message-thread lifecycle, not a renderer clock
     void close(const std::string &key);
     void closeAll(bool remember);
@@ -118,6 +119,7 @@ class FloatingHost {
   private:
     struct Entry;
     bool install(std::unique_ptr<Entry>);
+    void drainFrame(Entry &);
     void closeEntry(const std::string &key, bool remember);
     void updateVisibility(Entry &);
     void save(Entry &, bool open);
