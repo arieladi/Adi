@@ -25,6 +25,7 @@ struct Preset {
     std::map<std::string, std::vector<std::byte>> state;
     // The plug-in panel's control IDs in order. An empty list is an explicitly empty panel.
     std::optional<std::vector<std::string>> panel;
+    std::optional<std::string> infoText{};
     // No initialiser here: RackChain is still incomplete at this point, and one
     // would make the compiler build the vector before the type exists (clang).
     std::vector<RackChain> chains;

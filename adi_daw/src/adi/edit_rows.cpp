@@ -21,6 +21,7 @@ constexpr auto specs = std::to_array<RowSpec>({
     {"lanes","id"},{"controller_maps","id"},
     {"clips","id"},{"event_streams","id"},{"note_expression","id"},{"audio_clips","clip_id"},{"clip_modulation","id"},{"clip_grooves","clip_id"},
     {"automation_lanes","id"},{"automation_data","id"},{"automation_segment_ranges","id"},{"clip_playback_details","clip_id"},{"clip_warp_fade_domains","clip_id"},{"clip_ram","clip_id"},{"clip_properties","clip_id"},{"midi_clip_programs","clip_id"},
+    {"object_info","id"},
     {"tempo_map","id"},{"time_signature_map","id"},{"key_map","id"},{"markers","id"},
     {"marker_details","marker_id"},{"project","id"},{"arranger_sections","id"},
     {"key_map_tunings","key_map_id"},{"key_map_degrees","key_map_id","degree"},{"arranger_chain","id"},
@@ -91,6 +92,11 @@ std::vector<Change> decode(SQLite::Database& db,const Payload& changes) {
             if(!value->is_null() && (!value->is_object() || keyOf(spec,*value)!=key))
                 throw std::runtime_error("captured row identity differs");
         storedRow(db,spec,before);storedRow(db,spec,after);
+        if (table == "object_info") {
+            for (const auto* row : {&before, &after})
+                if (!row->is_null() && row->at("kind") != "clip")
+                    throw std::runtime_error("clip edit can only change clip Info Text");
+        }
         if(table=="extensions") {
             const auto allowed = [](const Payload& row) {
                 return clip_properties::isScaleMemoryRow(row) || arranger_loop::parseLoopData(row).has_value();

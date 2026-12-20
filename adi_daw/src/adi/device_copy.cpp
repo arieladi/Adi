@@ -65,6 +65,12 @@ DeviceCopy readDeviceCopy(Store& store,std::int64_t id) {
         Read read(store.db());result.sourceFile=identity(store);
         OpContext context{store,store.db()};
         if (!detail::captureDeviceForCopy(context, id, result.insert, result.error)) return result;
+        if (store.db().tableExists("object_info")) {
+            SQLite::Statement note(store.db(), "SELECT text FROM object_info WHERE device_id=?");
+            note.bind(1, id);
+            if (note.executeStep())
+                result.infoText = note.getColumn(0).getString();
+        }
         if(!result.insert.at("ref").is_null()) {
             SQLite::Statement reference(store.db(),"SELECT id,format,uid,vendor,name,version,subtype,path_hint,is_shell,shell_id FROM plugin_refs WHERE id=?");
             reference.bind(1,result.insert.at("ref").get<std::int64_t>());
@@ -276,6 +282,9 @@ PreparedDevicePaste preparePaste(Store &store, std::span<const DeviceCopy> copie
                 insert["state"] = std::move(storedRoles);
             }
             append("device.insert", std::move(insert), "device", newIds[i]);
+            if (!copies[i].infoText.empty())
+                append("info.setText", {{"kind", "device"}, {"id", newIds[i]}, {"text", copies[i].infoText}},
+                       "device", newIds[i]);
             for (auto &role : liveRoles)
                 append("device.loadState", std::move(role), "device", newIds[i]);
         }

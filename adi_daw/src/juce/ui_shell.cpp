@@ -1272,8 +1272,12 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.setActive(active_ != nullptr);
         break;
     case DeleteLocator: // manual 6.4: the Create menu's, on a selected locator
-    case EditInfoText:  // manual 6.4: the Edit menu's, on a selected locator
         info.setActive(active_ != nullptr && active_->arrangement.selectedLocator != 0);
+        break;
+    case EditInfoText:
+        info.setActive(active_ && (active_->arrangement.selectedLocator != 0 ||
+            (active_->hasObjectInfo() && (active_->devices.focusedDevice() ||
+             active_->arrangement.geometry.selection.clip != 0 || active_->arrangement.geometry.selection.track != 0))));
         break;
     case SelectLoop: // §42.8: Select Material in Loop, Ctrl/Cmd+Shift+L; a click on the brace too
         info.addDefaultKeypress('l', cmd | shift);
@@ -2174,6 +2178,13 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     addAndMakeVisible(arrangement);
     addAndMakeVisible(devices);
     addChildComponent(infoSpectrum);
+    addChildComponent(infoEditor_);
+    infoEditor_.setComponentID("objectInfo");
+    infoEditor_.setTitle("Edit Info Text");
+    infoEditor_.setMultiLine(true, true);
+    infoEditor_.setReturnKeyStartsNewLine(true);
+    infoEditor_.onFocusLost = [this] { finishObjectInfo(true); };
+    infoEditor_.onEscapeKey = [this] { finishObjectInfo(false); };
     infoSpectrum.applyInputSettings(commandSettings());
     mixViewPanel.analysis.detail.view.applyInputSettings(commandSettings());
     applyInfoAnalyserMode();
@@ -2222,6 +2233,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     addMouseListener(&focusMarkClicks_, true);
 }
 AdiRootComponent::~AdiRootComponent() {
+    infoEditor_.onFocusLost = nullptr;
     arrangement.dismissPopups();
     clipView.dismissPopups();
     juce::PopupMenu::dismissAllActiveMenus();
@@ -2685,8 +2697,31 @@ void AdiRootComponent::hover(juce::Component *c, juce::Point<int> position) {
         if (!strip) strip = c->findParentComponentOfClass<MixerStrip>();
         if (strip) mixerTitle = strip->infoTitleAt(c, strip->getLocalPoint(c, position));
     }
-    if (target == hovered_ && mixerTitle == mixerInfoTitle_)
+    engine::Snapshot::InfoOwner owner;
+    if (c && hasObjectInfo()) {
+        auto *panel = dynamic_cast<DevicePanelView *>(c);
+        if (!panel) panel = c->findParentComponentOfClass<DevicePanelView>();
+        auto *channel = dynamic_cast<MixerStrip *>(c);
+        if (!channel) channel = c->findParentComponentOfClass<MixerStrip>();
+        if (panel)
+            owner = {"device", panel->id};
+        else if (channel)
+            owner = {"track", channel->track()};
+        else if (c == &arrangement.canvas || c == &arrangement.headers) {
+            const auto &geo = arrangement.geometry;
+            if (const auto *track = geo.trackAt(reader(), position.y)) {
+                owner = {"track", track->id};
+                if (c == &arrangement.canvas)
+                    if (const auto *clip = geo.hit(*track, geo.tick(position.x)))
+                        owner = {"clip", clip->id};
+            }
+        }
+    }
+    if (target == hovered_ && mixerTitle == mixerInfoTitle_ && owner == hoveredOwner_ &&
+        infoGeneration_ == committedGeneration())
         return;
+    infoGeneration_ = committedGeneration();
+    hoveredOwner_ = std::move(owner);
     mixerInfoTitle_ = mixerTitle;
     hovered_ = target;
     refreshMixerStatus();
@@ -2700,12 +2735,66 @@ void AdiRootComponent::refreshMixerStatus() {
     mixerStatusText_ = text;
     status.repaint();
 }
+bool AdiRootComponent::hasObjectInfo() const {
+    const auto snapshot = current();
+    return snapshot && snapshot->objectInfo;
+}
+
+bool AdiRootComponent::editObjectInfo(const std::string &kind, std::int64_t id) {
+    if (!hasObjectInfo() || !id)
+        return false;
+    if (infoEditor_.isVisible())
+        finishObjectInfo(true);
+    if (infoArea_.isEmpty() && !command(AppCommands::ToggleInfoView))
+        return false;
+    if (infoArea_.isEmpty())
+        return fail("Open the Info View to edit Info Text.");
+    editedOwner_ = {kind, id};
+    const auto snapshot = current();
+    const auto &notes = *snapshot->objectInfo;
+    const auto found = notes.find(editedOwner_);
+    originalInfo_ = found == notes.end() ? juce::String{} : juce::String(found->second);
+    infoEditor_.setText(originalInfo_, false);
+    infoEditor_.setVisible(true);
+    infoEditor_.toFront(true);
+    if (infoEditor_.isShowing())
+        infoEditor_.grabKeyboardFocus();
+    return true;
+}
+
+void AdiRootComponent::finishObjectInfo(bool commit) {
+    const auto owner = std::exchange(editedOwner_, engine::Snapshot::InfoOwner{});
+    if (!owner.second)
+        return;
+    const auto text = infoEditor_.getText();
+    infoEditor_.setVisible(false);
+    if (commit && text != originalInfo_)
+        submitEdits({track_edits_detail::op("info.setText",
+            {{"kind", owner.first}, {"id", owner.second}, {"text", text.toStdString()}}, "Edit Info Text")});
+}
+
 void AdiRootComponent::refreshHoveredInfo() {
     auto *client = dynamic_cast<juce::TooltipClient *>(hovered_.getComponent());
     const auto description = client ? client->getTooltip() : juce::String{};
     infoText_ = mixerInfoTitle_;
     if (description.isNotEmpty())
         infoText_ = (mixerInfoTitle_.isNotEmpty() ? mixerInfoTitle_ : hovered_->getTitle()) + "\n" + description;
+    if (const auto snapshot = current(); snapshot && snapshot->objectInfo && hoveredOwner_.second) {
+        const auto &notes = *snapshot->objectInfo;
+        const auto note = notes.find(hoveredOwner_);
+        juce::StringArray lines;
+        if (note != notes.end())
+            lines.add(juce::String(note->second));
+        for (const auto &remark : snapshot->remarks)
+            if (remark->targetKind == hoveredOwner_.first && remark->targetId == hoveredOwner_.second &&
+                !remark->paramId && !remark->resolved)
+                lines.add(juce::String(remark->author) + ": " + juce::String(remark->text));
+        if (!lines.isEmpty()) {
+            const auto title = mixerInfoTitle_.isNotEmpty() ? mixerInfoTitle_ :
+                (hovered_ && hovered_->getTitle().isNotEmpty() ? hovered_->getTitle() : juce::String("Info Text"));
+            infoText_ = title + "\n" + lines.joinIntoString("\n\n");
+        }
+    }
     infoSpectrum.setVisible(!infoArea_.isEmpty() && infoText_.isEmpty());
     dirty_.mark(DirtySet::Content);
 }
@@ -2832,6 +2921,7 @@ void AdiRootComponent::resized() {
             child->setVisible(false);
         browserArea_ = mixerArea_ = mixerViewArea_ = {};
         clipArea_ = deviceArea_ = infoArea_ = {};
+        infoEditor_.setBounds({});
         infoSpectrum.setBounds({});
         if (mixViewPanel.getParentComponent() == this) {
             mixViewPanel.setBounds(mixViewArea_);
@@ -2907,6 +2997,7 @@ void AdiRootComponent::resized() {
             browserArea_.setHeight(browserArea_.getHeight() - gap);
         }
     }
+    infoEditor_.setBounds(infoArea_.reduced(look::border));
     infoSpectrum.setBounds(infoArea_.reduced(look::border));
     if (infoArea_.isEmpty())
         infoSpectrum.setVisible(false);
@@ -8684,8 +8775,13 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::DeleteLocator:
         return deleteLocator(arrangement.selectedLocator);
     case AppCommands::EditInfoText:
-        return arrangement.selectedLocator != 0 ? arrangement.scrub.beginLocatorEdit(arrangement.selectedLocator, true)
-                                               : fail("Select a locator to edit its info text.");
+        if (arrangement.selectedLocator != 0)
+            return arrangement.scrub.beginLocatorEdit(arrangement.selectedLocator, true);
+        if (const auto device = devices.focusedDevice())
+            return editObjectInfo("device", *device);
+        if (const auto clip = arrangement.geometry.selection.clip)
+            return editObjectInfo("clip", clip);
+        return editObjectInfo("track", arrangement.geometry.selection.track);
     case AppCommands::DeactivateSelected:
         if (!activateTrack(arrangement.geometry.selection.track))
             return false;
