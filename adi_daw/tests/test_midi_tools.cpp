@@ -47,7 +47,26 @@ void tools() {
     dense.steps = 6;
     dense.density = 16;
     const auto crowded = preview(*store, clip, generate(clip, dense, {}, beat));
-    check(crowded.image && !crowded.image->notes.empty(), "SC-243: density can exceed the step count");
+    check(crowded.image && crowded.image->notes.size() == 64, "SC-243: Density 16 on six steps fills all four voices");
+    Euclidean ten;
+    ten.steps = 10;
+    ten.density = 3;
+    const auto sparse = preview(*store, clip, generate(clip, ten, {}, beat));
+    check(sparse.image && sparse.image->notes.size() == 20, "SC-243: ten steps and Density 3 yield five hits per voice");
+    for (int v = 0; v < 4; ++v) {
+        for (int step = 0; step < 16; ++step) {
+            const auto hasHit = [&](const auto& image) {
+                for (const auto& n : image->notes)
+                    if (n.key == 39 - v && n.startTicks == step * (beat / 4))
+                        return n.velocity == 100 && n.durationTicks == beat / 4;
+                return false;
+            };
+            check(hasHit(crowded.image), "SC-243: every sixteenth plays on every voice at 6/16");
+            const bool expected = step == 0 || step == 3 || step == 6 || step == 10 || step == 13;
+            check(hit(ten, v, step) == expected && hasHit(sparse.image) == expected,
+                  "SC-243: both the ring and the notes repeat hits 1, 4, 7, 11, 14 at 10/3");
+        }
+    }
     Euclidean triplets;
     triplets.division = 24;
     const auto triplet = preview(*store, clip, generate(clip, triplets, {}, beat));

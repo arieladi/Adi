@@ -18217,6 +18217,11 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         tools->offset.setValue(16, juce::sendNotificationSync);
         check(tools->offset.isEnabled() && tools->offset.getValue() == 16. &&
                   std::isfinite(tools->offset.valueToProportionOfLength(16.)), "SC-243: six steps allow Density 16");
+        tools->rotation[0].setValue(99, juce::sendNotificationSync);
+        check(tools->rotation[0].getValue() == 15., "SC-243: Rotation still reaches 15 at Steps 6");
+        tools->amount.setValue(10, juce::sendNotificationSync);
+        check(tools->rotation[0].getValue() == 15., "SC-243: changing the cycle does not reduce the Rotation field");
+        tools->rotation[0].setValue(0, juce::sendNotificationSync);
         const juce::KeyPress eraseValue(juce::KeyPress::deleteKey);
         check(tools->amount.keyPressed(eraseValue) && tools->amount.getValue() == 16. &&
                   tools->offset.keyPressed(eraseValue) && tools->offset.getValue() == 8.,

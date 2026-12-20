@@ -74,10 +74,8 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner)
     low.onValueChange = [this] { shaper_.low = std::min(integer(low), shaper_.high); change(); };
     high.onValueChange = [this] { shaper_.high = std::max(integer(high), shaper_.low); change(); };
     amount.onValueChange = [this] {
-        if (generate_) {
-            rhythm_.steps = integer(amount);
-            for (auto& part : rhythm_.voices) part.rotation %= rhythm_.steps;
-        } else shaper_.loops = integer(amount);
+        if (generate_) rhythm_.steps = integer(amount);
+        else shaper_.loops = integer(amount);
         change();
     };
     offset.onValueChange = [this] {
@@ -116,7 +114,7 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner)
     up.setTitle("Raise all pitches");
     down.setTitle("Lower all pitches");
     randomize.onClick = [this] {
-        for (auto& part : rhythm_.voices) part.rotation = random_.nextInt(rhythm_.steps);
+        for (auto& part : rhythm_.voices) part.rotation = random_.nextInt(16);
         change();
     };
     for (std::size_t i = 0; i < enabled.size(); ++i) {
@@ -215,7 +213,7 @@ void MidiToolPanel::sync() {
         rotation[i].setVisible(generate_ && !voices_);
         pitch[i].setValue(part.key, quiet);
         velocity[i].setValue(part.velocity, quiet);
-        valueBox(rotation[i], "Rotation", 0, rhythm_.steps - 1);
+        valueBox(rotation[i], "Rotation", 0, 15);
         rotation[i].setValue(part.rotation, quiet);
     }
     resized();
