@@ -1633,6 +1633,10 @@ For win: codex/live-navigation at 2e7c8bcf5 is ready. SC-369 reading 20a, merged
 
 SC-287 · `browserDevices` · planned 45 source and 55 test lines for reading 7. Double-click a known instrument with the first audio track selected. Check the new last MIDI track, numbered name, exclusive arming, Device View, selection and single Undo. Keep explicit drops and unknown plug-in routing separate.
 
+QUESTION FOR WIN: SC-460, reading 15 vs ADR-0245 d10 and SC-555. I propose to keep the three working per-send tap choices after the measured groups and retain Copy Parameter Name as the ADI equivalent of the final path command. Do you want those exceptions? I would show Return to Default only off default, Delete Automation only with an envelope, both if both apply, and Re-Enable only while overridden.
+
+QUESTION FOR WIN: SC-460 dependencies. I propose to wire Select Split Stereo Pan Mode to the existing engine mode if available, Disable Send and Disable All Sends to real actions, Edit MIDI Map to SC-59 when landed, and leave Edit Key Map and Show Modulation Source 1: Clip Envelope disabled until there is a working mode or source to open. Should this row include any missing modes? The reading did not isolate the enablement rule for the clip source.
+
 ## Live readings for MIDI editing, tuning and tools · Codex Pro inspector · 20 December 2026
 
 CLAIMED SC-235, inspector, 2026-12-20 (item 1, Note Editor keys)
