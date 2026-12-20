@@ -3184,8 +3184,9 @@ class AdiApplication final : public juce::JUCEApplication,
                 root->say(std::move(*line));
         }
         // A built-in device from the browser (D4): one undo step, its reason in the Status Bar.
-        root->loadBuiltin = [this](const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
-            const bool ok = document_->insertBuiltin(uid, track, before, &commands_->recordingDefaults(), commands_->exclusiveArm());
+        root->loadBuiltin = [this](const std::string &uid, DeviceLoadTarget destination) {
+            const bool ok = document_->insertBuiltin(uid, destination.track, destination.before, &commands_->recordingDefaults(),
+                                                     commands_->exclusiveArm(), destination.newInstrumentTrack);
             if (!ok && root_)
                 root_->say(document_->error());
             return ok;
@@ -3194,8 +3195,7 @@ class AdiApplication final : public juce::JUCEApplication,
         // loader's catalogue (N58), so the session makes it from a catalogue hit, which the loader serves
         // while a discovery runs too. Every listed plug-in carries its kind; `kindGuessed` is the
         // fallback for one that does not.
-        root->loadPlugin = [this](rows::PluginRef ref, std::int64_t track, std::optional<std::int64_t> before,
-                                  bool kindGuessed) {
+        root->loadPlugin = [this](rows::PluginRef ref, DeviceLoadTarget destination, bool kindGuessed) {
             // A plug-in the project already holds keeps the kind its reference stores.
             std::optional<std::string> stored;
             if (kindGuessed)
@@ -3207,7 +3207,8 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto before_ = newest();
             // As Live loads one: an instrument onto a MIDI track only, in place of the track's instrument
             // (walk-A A26).
-            if (!document_->loadPlugin(ref, track, before, &commands_->recordingDefaults(), commands_->exclusiveArm())) {
+            if (!document_->loadPlugin(ref, destination.track, destination.before, &commands_->recordingDefaults(),
+                                       commands_->exclusiveArm(), destination.newInstrumentTrack)) {
                 if (root_)
                     root_->say(document_->error());
                 return false;

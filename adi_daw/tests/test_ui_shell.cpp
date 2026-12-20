@@ -6398,8 +6398,8 @@ void drumBrowser(AppCommands &commands, const std::filesystem::path &dir) {
     check(document->synchronise(), "SC-295: publish the staged project");
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "drum-browser");
-    root.loadBuiltin = [&](const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
-        return document->insertBuiltin(uid, track, before);
+    root.loadBuiltin = [&](const std::string &uid, DeviceLoadTarget to) {
+        return document->insertBuiltin(uid, to.track, to.before, nullptr, false, to.newInstrumentTrack);
     };
     root.arrangement.geometry.selection.track = 2;
     root.setSize(1250, 810);
@@ -8084,8 +8084,8 @@ void browserDefaultPresetStatus(AppCommands &commands, const std::filesystem::pa
     root.attachTrackRendering(*document);
     const auto library = dir / "Device Library";
     document->devicePresetLibrary = [&] { return library; };
-    root.loadPlugin = [&](rows::PluginRef ref, std::int64_t track, std::optional<std::int64_t> before, bool) {
-        return document->loadPlugin(ref, track, before);
+    root.loadPlugin = [&](rows::PluginRef ref, DeviceLoadTarget to, bool) {
+        return document->loadPlugin(ref, to.track, to.before, nullptr, false, to.newInstrumentTrack);
     };
     root.setSize(1280, 720);
     root.frame();
@@ -8151,8 +8151,8 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
         document->setParameterDemand(owner, ids);
     };
-    root.loadBuiltin = [&](const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
-        const bool ok = document->insertBuiltin(uid, track, before);
+    root.loadBuiltin = [&](const std::string &uid, DeviceLoadTarget to) {
+        const bool ok = document->insertBuiltin(uid, to.track, to.before, nullptr, true, to.newInstrumentTrack);
         if (!ok)
             root.say(document->error());
         return ok;
@@ -8409,8 +8409,45 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
               root.error().find("wait for the devices lane") == std::string::npos,
           "Instruments lists the two racks, OneShot and Sampler by name");
 #if ADI_WITH_PD
-    check(!browser.load(oneShotRow) && root.error().find("load it onto a MIDI track") != std::string::npos,
-          "OneShot onto the selected 3 Audio is refused, and the Status Bar says to use a MIDI track");
+    if (oneShotRow >= 0) {
+        const auto head = OpJournal(document->store()).headSeq();
+        const auto tracks = value(document->store(), "SELECT count(*) FROM tracks");
+        const auto &listed = *browser.rows()[static_cast<std::size_t>(oneShotRow)].device;
+        const juce::DragAndDropTarget::SourceDetails drag(BrowserPanel::deviceDescription(listed), &browser, {});
+        check(!browser.loadDroppedDevice(drag, 4) && OpJournal(document->store()).headSeq() == head,
+              "SC-287: a drop explicitly onto an audio lane is still refused");
+        root.setDetailViews(false, false);
+        root.arrangement.geometry.selection.track = 4;
+        browser.list.getListBoxModel()->listBoxItemDoubleClicked(oneShotRow, pressAt(browser.list, {60.f, 48.f}));
+        refresh();
+        const auto selected = document->sessionState().selection().track;
+        const auto current = document->view().current();
+        const auto *added = current->findTrack(selected);
+        const auto *lastAudio = current->findTrack(5);
+        check(added && lastAudio && added->kind == "midi" && added->parent == 0 &&
+                  added->indexInParent == lastAudio->indexInParent + 1 && added->name == "# OneShot" &&
+                  value(document->store(), "SELECT count(*) FROM tracks") != tracks,
+              "SC-287: double-click with 3 Audio selected adds a numbered MIDI track after 4 Audio");
+        check(added && root.arrangement.geometry.selection.track == selected && root.state().docked &&
+                  root.devices.isVisible() && root.devices.panels.size() == 1,
+              "SC-287: the new instrument track is selected with Device View open");
+        SQLite::Statement armed(document->store().db(),
+            "SELECT t.record_armed FROM tracks t JOIN device_chains c ON c.track_id=t.id "
+            "JOIN devices d ON d.chain_id=c.id WHERE t.id=? AND d.name='OneShot'");
+        armed.bind(1, selected);
+        check(armed.executeStep() && armed.getColumn(0).getInt() == 1,
+              "SC-287: the new track holds OneShot and is armed with Exclusive Arm");
+        armed.reset();
+        const auto undo = document->ops().nextUndo();
+        check(undo && undo->label == "Insert Device and Track", "SC-287: one named step for the track and device");
+        if (OpJournal(document->store()).headSeq() != head) {
+            check(root.command(AppCommands::Undo) && OpJournal(document->store()).headSeq() == head &&
+                      value(document->store(), "SELECT count(*) FROM tracks") == tracks,
+                  "SC-287: one Undo restores the old tracks");
+            refresh();
+        }
+        root.showDeviceView();
+    }
 #endif
     root.arrangement.geometry.selection.track = 2; // 1 MIDI
 #if ADI_WITH_PD
@@ -8603,8 +8640,10 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
               "outside the application a double-click on a plug-in says it needs the application's host");
         // DF-W9's load on N57: the reference handed over, its kind the subtype that places it.
         std::vector<std::tuple<rows::PluginRef, std::int64_t, bool>> loaded;
-        root.loadPlugin = [&loaded](rows::PluginRef ref, std::int64_t track, std::optional<std::int64_t>, bool guessed) {
-            loaded.emplace_back(std::move(ref), track, guessed);
+        bool combinedInsert = false;
+        root.loadPlugin = [&](rows::PluginRef ref, DeviceLoadTarget to, bool guessed) {
+            combinedInsert = to.newInstrumentTrack && !to.before;
+            loaded.emplace_back(std::move(ref), to.track, guessed);
             return true;
         };
         std::int64_t audioTrack = 0, midiTrack = 0;
@@ -8637,9 +8676,13 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
         root.arrangement.geometry.selection.track = 0;
         check(!browser.load(echoRow) && loaded.size() == 3 && root.error().rfind("Select a track", 0) == 0,
               "with no track selected it says to select one");
-        check(browser.load(glass) && loaded.size() == 4 && std::get<1>(loaded.back()) == 0 &&
+        check(browser.load(glass) && !combinedInsert && loaded.size() == 4 && std::get<1>(loaded.back()) == 0 &&
                   std::get<0>(loaded.back()).subtype == "instrument",
               "SC-287: loading an instrument without a track creates a MIDI track");
+        root.arrangement.geometry.selection.track = audioTrack;
+        check(browser.load(glass) && combinedInsert && loaded.size() == 5 && std::get<1>(loaded.back()) == 0 &&
+                  std::get<0>(loaded.back()).subtype == "instrument" && !std::get<2>(loaded.back()),
+              "SC-287: a known plug-in instrument with audio selected uses the new MIDI track path");
         juce::SparseSet<int> rowsToDrag;
         rowsToDrag.addRange(juce::Range<int>(glass, glass + 1));
         const auto drag = browser.list.getListBoxModel()->getDragSourceDescription(rowsToDrag);
@@ -8874,7 +8917,7 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                   }) && linked("Ice", "First Shell"),
               "SC-285: device Hot-Swap lists compatible devices and their exact preset identities");
         int normalLoads = 0;
-        root.loadPlugin = [&](rows::PluginRef, std::int64_t, std::optional<std::int64_t>, bool) {
+        root.loadPlugin = [&](rows::PluginRef, DeviceLoadTarget, bool) {
             ++normalLoads;
             return true;
         };
@@ -49842,6 +49885,11 @@ int main(int argc, char **argv) {
         fixture();
         std::fprintf(stderr, "[shell] end %s\n", name);
     };
+    if (argc == 2 && std::string(argv[1]) == "--browser-devices-only") {
+        browserDevices(commands, temp.path());
+        std::printf("%d checks, %d failures (Browser devices)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--browser-clip-only") {
         browserClipDrop(temp.path());
         std::printf("%d checks, %d failures (Browser clip)\n", checks, failures);

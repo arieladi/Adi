@@ -2152,7 +2152,7 @@ bool BrowserPanel::loadDroppedDevice(const juce::DragAndDropTarget::SourceDetail
     if (const auto uid = droppedDevice(details.description); !uid.empty())
         return root_.insertDevice(uid, track, before);
     if (const auto *plugin = draggedPlugin(details))
-        return loadPluginEntry(*plugin, track, before);
+        return loadPluginEntry(*plugin, {track, before});
     return false;
 }
 std::string BrowserPanel::pluginWaits(const PluginEntry &p) {
@@ -2200,7 +2200,8 @@ void BrowserPanel::setPluginScan(const PluginScan &scan) {
     if (!hotSwap_ && (began || ended))
         root_.say(pluginScanStatusLine(pluginScan_));
 }
-bool BrowserPanel::loadPluginEntry(const PluginEntry &p, std::int64_t track, std::optional<std::int64_t> before) {
+bool BrowserPanel::loadPluginEntry(const PluginEntry &p, DeviceLoadTarget destination) {
+    const auto track = destination.track;
     if (!root_.loadPlugin) {
         root_.say(pluginWaits(p));
         return false;
@@ -2216,7 +2217,7 @@ bool BrowserPanel::loadPluginEntry(const PluginEntry &p, std::int64_t track, std
     const bool midi = target && (target->kind == "midi" || target->kind == "instrument");
     const auto ref = pluginReference(p, midi);
     const bool guessed = p.kind == PluginEntry::Kind::Unknown;
-    return root_.loadDeviceWithStatus(p.name, [&] { return root_.loadPlugin(ref, track, before, guessed); });
+    return root_.loadDeviceWithStatus(p.name, [&] { return root_.loadPlugin(ref, destination, guessed); });
 }
 bool BrowserPanel::loadHotSwap(const Row &row) {
     if (!row.heading.isEmpty())
@@ -2294,19 +2295,23 @@ bool BrowserPanel::load(int row) {
     }
     const bool instrument = entry.plugin ? entry.plugin->kind == PluginEntry::Kind::Instrument
                                          : entry.device && entry.device->instrument;
-    // R50 decides whether a double-click on a known instrument with an audio track chosen creates a MIDI track.
-    constexpr bool kNewMidiTrackWhenAudioSelected = false;
-    if constexpr (kNewMidiTrackWhenAudioSelected) {
-        if (const auto *target = root_.reader().findTrack(track); instrument && target && target->kind == "audio")
-            track = 0;
-    }
+    // SC-287: a known instrument activated with audio selected goes after the last regular track.
+    const auto *selected = root_.reader().findTrack(track);
+    const bool newInstrumentTrack = instrument && selected && selected->kind == "audio";
+    if (newInstrumentTrack)
+        track = 0;
     const auto before = track != 0 ? root_.devices.insertPoint() : std::nullopt;
+    const auto finish = [safe = juce::Component::SafePointer<AdiRootComponent>(&root_), newInstrumentTrack](bool ok) {
+        if (ok && newInstrumentTrack && safe)
+            safe->showDeviceView();
+        return ok;
+    };
     if (const auto *p = entry.plugin) {
         if (track == 0 && !instrument && root_.loadPlugin) {
             root_.say("Select a track to load " + p->name + " onto.");
             return false;
         }
-        return loadPluginEntry(*p, track, before);
+        return finish(loadPluginEntry(*p, {track, before, newInstrumentTrack}));
     }
     if (entry.device == nullptr)
         return false;
@@ -2320,7 +2325,7 @@ bool BrowserPanel::load(int row) {
         root_.say("Select a track to load " + std::string(d.name) + " onto.");
         return false;
     }
-    return root_.insertDevice(std::string(d.uid), track, before);
+    return finish(root_.insertDevice(std::string(d.uid), track, before, newInstrumentTrack));
 }
 bool BrowserPanel::toggleFolder(int row) {
     const auto &entry = rows_[static_cast<std::size_t>(row)];
