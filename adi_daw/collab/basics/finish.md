@@ -1680,3 +1680,7 @@ SC-295 · `adi_mixer_tests`, `adi_strip_lane_bindings_tests` · planned +3, fina
 SC-507 · win has queued SC-506 at dc8332f98. The playback confirmation and revised probe will use a new branch after that landing. No push to the queued branch.
 
 For win: codex/mixer-debug-lock at 658eec8f0 is ready
+
+## Groove file import · Codex Pro recorder · 20 December 2026
+
+CLAIMED SC-240, recorder, 2026-12-20 · extending the current groove readings follow-up on `codex/groove-readings`. Win assigned A6M-078 to recorder today, superseding the earlier split. `grooveFileImport`, 240 additional lines planned for Browser import, validation and Undo.
