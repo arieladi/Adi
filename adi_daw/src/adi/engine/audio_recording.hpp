@@ -92,7 +92,7 @@ struct AudioRecordingSpec {
     // A callback that pinned an older graph before the take was admitted skips this take.
     std::uint64_t firstGraphGeneration = 0;
 };
-enum class RecordingFailure : std::uint8_t {None,Overflow,MissingInput,BlockSize,Discontinuity,Cancelled,Io,NoFrames,InvalidCapture,PassLimit,DiskFull,UnmeasuredInputGap};
+enum class RecordingFailure : std::uint8_t {None,Overflow,MissingInput,BlockSize,Discontinuity,Cancelled,Io,NoFrames,InvalidCapture,PassLimit,DiskFull};
 struct RecordedTrack {
     std::int64_t trackId=0;
     std::uint16_t channels=0;
