@@ -1618,3 +1618,9 @@ CLAIMED SC-243, inspector, 2026-12-20 (item 3, MIDI tools)
 QUESTION FOR WIN: reserve a schema minor for SC-242: the per-track Custom Controller Layout choice and its seven values (pinned key, octave, pitch class, key subset, skip, octave interval, unfilled-note policy). The 1.37 reservation names the custom mapping but the fixed layouts shipped staged there already. Which minor should carry the additional fields?
 
 SC-243: the readings rule out saving tool parameters with the Set. The lead has released 1.40.
+
+## Export while playing · Codex Pro DAW builder · 20 December 2026
+
+CLAIMED SC-507, daw-builder, 2026-12-20 · assigned by win on codex/native-export-check with the SC-506 probe. Item 6. Ask before stopping, stop before opening Export, preserve playback if the question is canceled, stay stopped if Export is canceled. Playback position was not read. Planned +130.
+
+SC-305 · win reserved 1.50 for per-rack Auto Select. The chain strip folds stay in the window.
