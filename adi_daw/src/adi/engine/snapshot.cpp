@@ -149,7 +149,7 @@ void projectFadeHandles(ClipNode& clip,const TempoMap& tempo,std::int64_t offset
 bool same(const TrackNode& a, const TrackNode& b) {
     if (a.id != b.id || a.name != b.name || a.parent != b.parent || a.indexInParent != b.indexInParent ||
         a.kind != b.kind || a.role != b.role || a.recording != b.recording || a.controllerLayout != b.controllerLayout ||
-        a.canCustomizeLayout != b.canCustomizeLayout || a.customLayout != b.customLayout || a.returnSendTap != b.returnSendTap || a.color != b.color || a.muted != b.muted || a.soloed != b.soloed ||
+        a.layoutEdo != b.layoutEdo || a.customLayout != b.customLayout || a.returnSendTap != b.returnSendTap || a.color != b.color || a.muted != b.muted || a.soloed != b.soloed ||
         a.recordArmed != b.recordArmed || a.monitorMode != b.monitorMode || a.inputRef != b.inputRef || a.audioOutput != b.audioOutput ||
         a.midiOutput != b.midiOutput || a.audioInput != b.audioInput || a.audioOutputMode != b.audioOutputMode || a.outputRef != b.outputRef ||
         a.volumeDb != b.volumeDb || a.pan != b.pan || a.panMode != b.panMode ||
@@ -527,12 +527,18 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         db.execAndGet("SELECT EXISTS(SELECT 1 FROM key_map_tunings)").getInt() != 0;
     const auto layouts = rows::readControllerLayouts(store);
     const auto customLayouts = rows::readCustomControllerLayouts(store);
-    const bool canCustomize = showLayouts && db.tableExists("track_custom_controller_layouts") &&
-        db.execAndGet("SELECT count(DISTINCT tuning_id) FROM key_map_tunings").getInt() == 1 &&
-        db.execAndGet("SELECT count(*)=19 AND min(s.period_cents=1200 AND d.degree BETWEEN 0 AND 18 "
-                      "AND abs(d.cents-1200.0*d.degree/19)<0.00001) FROM tuning_degrees d "
-                      "JOIN tuning_systems s ON s.id=d.tuning_id "
-                      "WHERE d.tuning_id IN (SELECT tuning_id FROM key_map_tunings)").getInt() != 0;
+    int layoutEdo = 0;
+    if (showLayouts && db.tableExists("track_custom_controller_layouts")) {
+        // Only one distinct tuning, and verify its actual degrees rather than its name.
+        layoutEdo = db.execAndGet(
+            "WITH selected AS (SELECT DISTINCT tuning_id FROM key_map_tunings), "
+            "degrees AS (SELECT d.degree,d.cents,s.period_cents FROM selected k "
+            "JOIN tuning_degrees d USING(tuning_id) JOIN tuning_systems s ON s.id=k.tuning_id), "
+            "size AS (SELECT count(*) n FROM degrees) "
+            "SELECT CASE WHEN (SELECT count(*) FROM selected)=1 AND n IN (7,19) AND NOT EXISTS "
+            "(SELECT 1 FROM degrees WHERE period_cents<>1200 OR degree<0 OR degree>=n "
+            "OR abs(cents-1200.0*degree/n)>=0.00001) THEN n ELSE 0 END FROM size").getInt();
+    }
     // Native role format/migration belongs to win (N38); older projects have
     // no assignment. Read the column in the same statement as each track.
     bool hasRole=false;
@@ -703,7 +709,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             if (showLayouts && (t.kind == "midi" || t.kind == "instrument")) {
                 const auto layout = layouts.find(t.id);
                 t.controllerLayout = layout != layouts.end() ? layout->second : ControllerLayout::All;
-                t.canCustomizeLayout = canCustomize;
+                t.layoutEdo = layoutEdo;
                 if (const auto found = customLayouts.find(t.id); found != customLayouts.end())
                     t.customLayout = found->second;
             }

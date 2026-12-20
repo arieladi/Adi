@@ -319,11 +319,11 @@ class MixerStrip final : public juce::Component,
     std::string kind_;
     bool midi_ = false, audio_ = true, inGroup_ = false;
     std::optional<ControllerLayout> controllerLayout_;
-    bool canCustomizeLayout_ = false;
+    int layoutEdo_ = 0;
     std::optional<CustomControllerLayout> customLayout_;
     juce::TextButton configureLayout_{"..."};
     void configureLayout();
-    bool saveLayout(const CustomControllerLayout &, const std::optional<CustomControllerLayout> &expected);
+    bool saveLayout(const CustomControllerLayout &, const std::optional<CustomControllerLayout> &expected, int edo);
     const void *devices_ = nullptr; // the device publication the strip last read
     int label_ = 0; // what the activator shows: a track's number, or -1 - a return's place
     int cueFirstChannel_ = 0;

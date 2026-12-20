@@ -36243,8 +36243,8 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
             check(editor->skip.getText() == "18" && editor->interval.getText() == "19",
                   "SC-242: arrows stop at the measured limits");
             editor->reset.onClick();
-            check(editor->skip.getText() == "1" && editor->interval.getText() == "12",
-                  "SC-242: Reset restores the original intervals");
+            check(editor->skip.getText() == "1" && editor->interval.getText() == "19",
+                  "SC-242: 19-EDO opens with interval 12 but Reset uses 19");
             constexpr auto quiet = juce::dontSendNotification;
             editor->key.setSelectedItemIndex(64, quiet);
             editor->pitch.setSelectedItemIndex(5, quiet);
@@ -36283,6 +36283,70 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
                   !root.current()->findTrack(midiId)->controllerLayout,
               "SC-242: both strips show the same choice and undo restores the custom mapping");
         root.frame();
+
+        db.exec("INSERT INTO tuning_systems(id,name,source,period_cents,description) VALUES(49,'7-EDO','edo',1200,'')");
+        Payload sevenDegrees = Payload::array();
+        for (int n = 0; n < 7; ++n) {
+            db.exec("INSERT INTO tuning_degrees(tuning_id,degree,cents,name) VALUES(49," + std::to_string(n) + "," +
+                    std::to_string(1200. * n / 7.) + ",'')");
+            sevenDegrees.push_back(n);
+        }
+        const Payload seven = {{"root", 0}, {"scale", "seven"}, {"mask", 4095}, {"tuning", 49}, {"degrees", sevenDegrees}};
+        check(root.submitEdit("project.insertKeyEvent", {{"id", 76}, {"pos", 1}, {"scale", seven}}, "Load Tuning"),
+              "SC-242: load 7-EDO");
+        root.frame();
+        choose(row(root.mixer, midiId), {12.f, 42.f}, Chooser::MidiLayout, "All Keys", "Custom Controller Layout");
+        root.frame();
+        auto third = openLayout(row(root.mixer, midiId), 68, 42);
+        auto *small = dynamic_cast<MidiLayoutEditor *>(third.get());
+        check(small && small->octave.getNumItems() == 20 && small->octave.getItemText(0) == "-7" &&
+                  small->octave.getItemText(19) == "12" && small->octave.getText() == "2" &&
+                  small->pitch.getNumItems() == 7 && small->pitch.getText() == "0\\7" &&
+                  small->pitch.getItemText(6) == "6\\7" && small->interval.getText() == "12",
+              "SC-242: 7-EDO has signed octaves, numbered degrees and initial interval 12");
+        if (small) {
+            small->skip.setText("7", false);
+            small->skip.onReturnKey();
+            small->interval.setText("13", false);
+            small->interval.onFocusLost();
+            check(small->skip.getText() == "1" && small->interval.getText() == "12" && customCount() == 1,
+                  "SC-242: refuse typed counts above 6 and 12 on 7-EDO");
+            small->skip.setText("3", false);
+            small->skip.onReturnKey();
+            small->interval.setText("5", false);
+            small->interval.onFocusLost();
+            const CustomControllerLayout typed{60, 2, 0, ControllerLayout::All, 3, 5, false};
+            check(root.current()->findTrack(midiId)->customLayout == typed,
+                  "SC-242: accepting each typed customization enters it in history before Save");
+            small->reset.onClick();
+            check(small->interval.getText() == "7" && small->skip.getText() == "1", "SC-242: Reset uses 7 keys for 7-EDO");
+            small->cancel.onClick();
+            check(root.current()->findTrack(midiId)->customLayout == typed && root.command(AppCommands::Undo) &&
+                      root.current()->findTrack(midiId)->customLayout->skipEvery == 3 &&
+                      root.current()->findTrack(midiId)->customLayout->octaveEvery == 12 && root.command(AppCommands::Redo),
+                  "SC-242: Cancel discards Reset and the two typed changes can be undone separately");
+            root.frame();
+            auto fourth = openLayout(row(root.mixer, midiId), 68, 42);
+            auto *signedEditor = dynamic_cast<MidiLayoutEditor *>(fourth.get());
+            if (signedEditor) {
+                signedEditor->octave.setSelectedItemIndex(0, juce::dontSendNotification);
+                signedEditor->save.onClick();
+            }
+            check(signedEditor && root.current()->findTrack(midiId)->customLayout->octave == -7 &&
+                      root.command(AppCommands::Undo), "SC-242: a negative octave survives Save");
+            check(root.submitEdit("project.setKeyScale", {{"id", 76}, {"scale", nineteen}}, "Change Tuning") &&
+                      root.current()->findTrack(midiId)->customLayout == typed,
+                  "SC-242: compatible counts persist through a tuning change");
+            root.frame();
+            auto lastLayout = openLayout(row(root.mixer, midiId), 68, 42);
+            auto *larger = dynamic_cast<MidiLayoutEditor *>(lastLayout.get());
+            check(larger && larger->pitch.getNumItems() == 19 && larger->skip.getText() == "3" &&
+                      larger->interval.getText() == "5", "SC-242: reopening uses the new limits and keeps the numbers");
+            check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                      root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                      !root.current()->findTrack(midiId)->controllerLayout, "SC-242: undo the testing setup");
+            root.frame();
+        }
     }
     check(configureMidi == 3, "SC-261: each MIDI chooser can open MIDI Settings");
     root.midiInputPorts = {{"in:keys", "Keyboard"}, {"in:pads", "Drum Pads"}};

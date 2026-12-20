@@ -642,11 +642,11 @@ void MixerStrip::frame(bool changed) noexcept {
         }
     }
     const auto custom = t ? t->customLayout : std::nullopt;
-    const bool canEdit = t && t->canCustomizeLayout;
+    const int edo = t ? t->layoutEdo : 0;
     if (const auto layout = t ? t->controllerLayout : std::nullopt;
-        layout != controllerLayout_ || canEdit != canCustomizeLayout_ || custom != customLayout_) {
+        layout != controllerLayout_ || edo != layoutEdo_ || custom != customLayout_) {
         controllerLayout_ = layout;
-        canCustomizeLayout_ = canEdit;
+        layoutEdo_ = edo;
         customLayout_ = custom;
         resized();
         repaint();
@@ -1244,7 +1244,7 @@ void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
     chooser(1, midi_ ? midiInputLabel(RoutingChooser::MidiChannel) : juce::String(inputChannelLabel),
             midi_ || audioChannelEnabled);
     if (controllerLayout_ && rows > 2)
-        drawChooser(g, {static_cast<float>(x + 3), 37.f, canCustomizeLayout_ ? 70.f - configureWidth : 70.f, 13.f},
+        drawChooser(g, {static_cast<float>(x + 3), 37.f, layoutEdo_ != 0 ? 70.f - configureWidth : 70.f, 13.f},
                     customLayout_ ? customLabel : layoutLabels[static_cast<std::size_t>(*controllerLayout_)], true);
     chooser(controllerLayout_ ? 4 : 3, outputLabel(), true);
     const auto [name, enabled] = outputChannel();
@@ -1399,9 +1399,9 @@ void MixerStrip::layoutMonitor() {
     const bool vertical = panel_.vertical();
     configureLayout_.setBounds((vertical ? getWidth() - 6 : 75) - configureWidth,
                                vertical ? kMixerTop + 45 : 37, configureWidth, 13);
-    configureLayout_.setVisible(canCustomizeLayout_ &&
+    configureLayout_.setVisible(layoutEdo_ != 0 &&
                                 routingChooserAt(configureLayout_.getBounds().getCentre()) == RoutingChooser::MidiLayout);
-    configureLayout_.setEnabled(customLayout_ && customLayout_->fits19Edo());
+    configureLayout_.setEnabled(customLayout_ && customLayout_->fits(layoutEdo_));
 }
 std::optional<Monitor> MixerStrip::monitorAt(juce::Point<int> at) const noexcept {
     return monitorCellAt(monitorBounds().toFloat(), at);
@@ -1638,11 +1638,11 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
     return menu;
 }
 
-bool MixerStrip::saveLayout(const CustomControllerLayout &value, const std::optional<CustomControllerLayout> &expected) {
+bool MixerStrip::saveLayout(const CustomControllerLayout &value, const std::optional<CustomControllerLayout> &expected, int edo) {
     auto &owner = panel_.root;
     const auto current = owner.current();
     const auto *track = current ? current->findTrack(track_) : nullptr;
-    if (!track || !track->canCustomizeLayout || track->customLayout != expected || !value.fits19Edo())
+    if (!track || track->layoutEdo != edo || track->customLayout != expected || !value.fits(edo))
         return false;
     if (track->customLayout == value)
         return true;
@@ -1656,11 +1656,12 @@ bool MixerStrip::saveLayout(const CustomControllerLayout &value, const std::opti
 }
 
 void MixerStrip::configureLayout() {
-    if (!canCustomizeLayout_ || !customLayout_ || !customLayout_->fits19Edo())
+    if (layoutEdo_ == 0 || !customLayout_ || !customLayout_->fits(layoutEdo_))
         return;
-    auto editor = std::make_unique<MidiLayoutEditor>(*customLayout_);
-    editor->onSave = [safe = SafePointer<MixerStrip>(this), id = track_, expected = customLayout_](const auto &value) {
-        return safe && safe->track_ == id && safe->saveLayout(value, expected);
+    auto editor = std::make_unique<MidiLayoutEditor>(*customLayout_, layoutEdo_);
+    editor->onSave = [safe = SafePointer<MixerStrip>(this), id = track_, edo = layoutEdo_]
+                     (const auto &value, const auto &expected) {
+        return safe && safe->track_ == id && safe->saveLayout(value, expected, edo);
     };
     if (onLayoutEditor) {
         onLayoutEditor(std::move(editor));
@@ -1711,11 +1712,11 @@ void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
                                      "MIDI Controller Layout");
             });
         }
-        if (canCustomizeLayout_ || customLayout_) {
+        if (layoutEdo_ != 0 || customLayout_) {
             menu.addSeparator();
-            menu.addItem(customLabel, canCustomizeLayout_, customLayout_.has_value(), [safe, id = track_] {
+            menu.addItem(customLabel, layoutEdo_ != 0, customLayout_.has_value(), [safe, id = track_] {
                 if (safe && safe->track_ == id && !safe->customLayout_)
-                    safe->saveLayout({}, std::nullopt);
+                    safe->saveLayout({}, std::nullopt, safe->layoutEdo_);
             });
         }
         break;
@@ -1942,7 +1943,7 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     chooser(31, midi_ ? midiInputLabel(RoutingChooser::MidiChannel) : juce::String(inputChannelLabel),
             midi_ || audioChannelEnabled);
     if (controllerLayout_)
-        drawChooser(g, {4.f, static_cast<float>(top + 45), static_cast<float>(w - 8 - (canCustomizeLayout_ ? configureWidth : 0)), 13.f},
+        drawChooser(g, {4.f, static_cast<float>(top + 45), static_cast<float>(w - 8 - (layoutEdo_ != 0 ? configureWidth : 0)), 13.f},
                     customLayout_ ? customLabel : layoutLabels[static_cast<std::size_t>(*controllerLayout_)], true);
     else
         label(46, "Monitor");

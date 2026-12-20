@@ -24,11 +24,15 @@ struct CustomControllerLayout {
     bool following = false;
     bool operator==(const CustomControllerLayout&) const = default;
 
-    // The limits have only been measured for 19-EDO.
-    bool fits19Edo() const noexcept {
-        return key >= 0 && key <= 127 && octave >= 0 && octave <= 6 && pitchClass >= 0 && pitchClass < 19 &&
+    // The octave list was measured separately for each tuning.
+    static int firstOctave(int edo) noexcept { return edo == 7 ? -7 : 0; }
+    static int lastOctave(int edo) noexcept { return edo == 7 ? 12 : 6; }
+    static int maxInterval(int edo) noexcept { return edo < 12 ? 12 : edo; }
+    bool fits(int edo) const noexcept {
+        return (edo == 7 || edo == 19) && key >= 0 && key <= 127 &&
+               octave >= firstOctave(edo) && octave <= lastOctave(edo) && pitchClass >= 0 && pitchClass < edo &&
                (mapTo == ControllerLayout::All || mapTo == ControllerLayout::Black || mapTo == ControllerLayout::White) &&
-               skipEvery >= 1 && skipEvery <= 18 && octaveEvery >= 1 && octaveEvery <= 19;
+               skipEvery >= 1 && skipEvery < edo && octaveEvery >= 1 && octaveEvery <= maxInterval(edo);
     }
 };
 } // namespace adi

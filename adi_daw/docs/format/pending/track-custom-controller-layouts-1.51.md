@@ -11,17 +11,26 @@ custom edit replaces any fixed row. Selecting a fixed layout clears the
 custom row. All Keys has no row in either table. Removing a tuning hides
 the controls and preserves the track preference.
 
-## Limits of the 20 December 2026 reading
+## Measured controls, 20 and 21 December 2026
 
-The Configure MIDI Layout controls were read with 19-EDO. Reset pins key
-60 to octave 2, pitch class 0. It selects All Keys, Skip Every 1, Octave
-Every 12 and Silence. The measured ranges are 0 through 6 for octave,
-0 through 18 for pitch class, 1 through 18 for skip and 1 through 19 for
-the octave interval. These limits may depend on the tuning. The editor
-currently requires one distinct tuning on the key map, with the 19 equal
-degrees of a 1200-cent octave. The format does not impose these upper
-limits on other tunings.
+The editor recognizes one distinct tuning on the key map, with seven or
+nineteen equally spaced degrees in a 1200-cent octave. The octave limits
+are measured lists. Limits for other tunings remain unknown.
 
-The reading verifies the editor and per-track storage. Key-to-pitch
-examples are still needed for the custom mapping on incoming MIDI.
-Keep this step staged until that path is verified.
+| Control | 7-EDO | 19-EDO |
+|---|---|---|
+| Play octave | -7 through 12 | 0 through 6 |
+| Pitch class | numbered steps 0 through 6 | 19 named degrees |
+| Skip Every | 1 through 6 | 1 through 18 |
+| Octave Every | 1 through 12 | 1 through 19 |
+| Octave Every on first use | 12 | 12 |
+| Octave Every after Reset | 7 | 19 |
+
+Both start and reset at key 60, octave 2, the first pitch class, All
+Keys, Skip Every 1 and Silence. Accepting a typed count writes a separate
+undo step. Cancel after Reset keeps those previously entered counts.
+Changing the tuning leaves the track preference in place.
+
+The editor and per-track persistence were observed. The four input runs
+could not be recorded. This step leaves incoming MIDI processing unchanged
+until key-to-pitch and silence examples are available.

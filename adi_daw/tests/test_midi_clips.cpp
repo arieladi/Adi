@@ -450,6 +450,12 @@ void controllerLayouts() {
     check(reopened.size() == 1 && reopened.at(1) == example && fixed.size() == 1 &&
               fixed.at(2) == ControllerLayout::Closest,
           "SC-242: closing and reopening restores Custom and the separate fixed layout on the other track");
+    auto belowZero = saved;
+    belowZero["octave"] = -7;
+    belowZero["octaveEvery"] = 7;
+    check(custom(1, belowZero) && rows::readCustomControllerLayouts(*f.store).at(1).octave == -7 &&
+              History(*f.store).undo().ok && rows::readCustomControllerLayouts(*f.store).at(1) == example,
+          "SC-242: signed 7-EDO octave round trip and Undo");
 }
 
 void armedMidiMeter() {

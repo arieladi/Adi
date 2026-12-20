@@ -2,7 +2,7 @@
 CREATE TABLE track_custom_controller_layouts (
     track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
     pinned_key INTEGER NOT NULL CHECK (pinned_key BETWEEN 0 AND 127),
-    play_octave INTEGER NOT NULL CHECK (play_octave >= 0),
+    play_octave INTEGER NOT NULL,
     pitch_class INTEGER NOT NULL CHECK (pitch_class >= 0),
     map_to TEXT NOT NULL CHECK (map_to IN ('all','black','white')),
     skip_every INTEGER NOT NULL CHECK (skip_every >= 1),
