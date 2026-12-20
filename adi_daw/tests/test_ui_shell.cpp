@@ -18131,6 +18131,16 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         click(panel.tabBox(3));
         auto *tools = panel.midiTools();
         check(tools && tools->automatic.getToggleState() && !tools->reset.isEnabled(), "Velocity Shaper defaults");
+        check(tools->amount.getMinimum() == 1. && tools->amount.getMaximum() == 16. &&
+                  tools->offset.getMinimum() == 0. && tools->offset.getMaximum() == 255.,
+              "SC-243: Shaper Loop and Rotate limits");
+        const auto divisionsAre = [&](std::initializer_list<const char*> names) {
+            int index = 0;
+            for (const auto* name : names)
+                if (tools->division.getItemText(index++) != name) return false;
+            return index == tools->division.getNumItems() && tools->division.getText() == "1/16";
+        };
+        check(divisionsAre({"1/16", "1/8", "Grid"}), "SC-243: Shaper divisions");
         if (!tools) return;
         ed.select({1});
         check(root.submitEdit("track.rename", {{"id", 1}, {"name", "MyLead"}}, "Rename Track"), "edit before Auto Apply");
@@ -18189,22 +18199,64 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         tools->mouseUp(pressAt(*tools, centre));
         check(tools->reset.isEnabled() && tools->image() && head() == before, "the envelope can be edited in place");
         tools->automatic.onClick();
+        const juce::KeyPress clearParameter(juce::KeyPress::deleteKey);
+        tools->amount.setValue(16, juce::sendNotificationSync);
+        tools->offset.setValue(255, juce::sendNotificationSync);
+        check(tools->amount.keyPressed(clearParameter) && tools->amount.getValue() == 1. &&
+                  tools->offset.keyPressed(clearParameter) && tools->offset.getValue() == 0. && head() == before,
+              "SC-243: Delete resets Loop and Rotate without applying while Auto Apply is off");
         click(panel.tabBox(4));
         check(tools->automatic.getToggleState() && tools->amount.getValue() == 16. && tools->offset.getValue() == 8.,
               "Euclidean has independent Auto Apply and Pattern settings");
-        tools->amount.setValue(1, juce::sendNotificationSync);
-        check(!tools->offset.isEnabled() && tools->offset.getValue() == 1. &&
-              std::isfinite(tools->offset.valueToProportionOfLength(1.)), "one step has a finite, fixed Density");
-        tools->amount.setValue(16, juce::sendNotificationSync);
-        check(tools->offset.isEnabled(), "Density is editable again with more than one step");
-        tools->offset.setValue(8, juce::sendNotificationSync);
+        check(divisionsAre({"1/4", "1/4T", "1/8", "1/8T", "1/16", "1/16T", "1/32", "1/32T"}),
+              "SC-243: Euclidean divisions include triplets in order");
+        check(tools->amount.getMinimum() == 2. && tools->amount.getMaximum() == 16. &&
+                  tools->offset.getMinimum() == 1. && tools->offset.getMaximum() == 16.,
+              "SC-243: Steps and Density limits");
+        tools->amount.setValue(6, juce::sendNotificationSync);
+        tools->offset.setValue(16, juce::sendNotificationSync);
+        check(tools->offset.isEnabled() && tools->offset.getValue() == 16. &&
+                  std::isfinite(tools->offset.valueToProportionOfLength(16.)), "SC-243: six steps allow Density 16");
+        const juce::KeyPress eraseValue(juce::KeyPress::deleteKey);
+        check(tools->amount.keyPressed(eraseValue) && tools->amount.getValue() == 16. &&
+                  tools->offset.keyPressed(eraseValue) && tools->offset.getValue() == 8.,
+              "SC-243: Delete restores Steps and Density separately");
+        tools->amount.setValue(10, juce::sendNotificationSync);
+        tools->offset.setValue(3, juce::sendNotificationSync);
+        tools->rotation[0].setValue(5, juce::sendNotificationSync);
+        {
+            MidiToolPanel reopened(panel);
+            reopened.showTool(true);
+            check(reopened.amount.getValue() == 10. && reopened.offset.getValue() == 3. &&
+                      reopened.rotation[0].getValue() == 5.,
+                  "SC-243: a fresh panel reads the same running program settings");
+            check(!reopened.image(), "SC-243: the other panel has no pending edit");
+            reopened.amount.setValue(12, juce::sendNotificationSync);
+            reopened.cancel();
+            commands.detach(root);
+            commands.activate(root);
+            check(tools->amount.getValue() == 12., "SC-243: returning to an open window refreshes the shared parameters");
+        }
+        tools->reset.onClick();
         tools->voices.onClick();
+        for (std::size_t i = 0; i < tools->pitch.size(); ++i) {
+            check(tools->pitch[i].getValue() == 39. - static_cast<double>(i) &&
+                      tools->pitch[i].keyPressed(eraseValue) && tools->pitch[i].getValue() == 36.,
+                  "SC-243: each opening pitch resets to C1 on Delete");
+        }
+        tools->reset.onClick();
         for (std::size_t i = 1; i < 4; ++i) tools->enabled[i].onClick();
         tools->up.onClick();
+        tools->velocity[0].setValue(127, juce::sendNotificationSync);
+        check(tools->velocity[0].keyPressed(clearParameter) && tools->velocity[0].getValue() == 100.,
+              "SC-243: Delete resets voice velocity");
         tools->velocity[0].setValue(86, juce::sendNotificationSync);
-        check(tools->pitch[0].getValue() == 61. && tools->pitch[3].getValue() == 68.,
+        check(tools->pitch[0].getValue() == 40. && tools->pitch[3].getValue() == 37.,
               "the voice arrows transpose all four pitches");
         tools->pattern.onClick();
+        tools->rotation[0].setValue(15, juce::sendNotificationSync);
+        check(tools->rotation[0].getValue() == 15. && tools->rotation[0].keyPressed(clearParameter) &&
+                  tools->rotation[0].getValue() == 0., "SC-243: at 16 steps, rotation goes to 15 and resets to zero");
         tools->rotation[0].setValue(1, juce::sendNotificationSync);
         check(head() == before && tools->image() && panel.details()->notes.size() > 3,
               "the pattern tab previews new notes and preserves other pitches");

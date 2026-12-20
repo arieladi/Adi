@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/ui/midi_ports.hpp"
+#include "adi/ui/midi_tools.hpp"
 #include "adi/engine/project_view.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/settings/store.hpp"
@@ -291,6 +292,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool envelopesLocked() const noexcept { return envelopesLocked_; }
     bool setEnvelopesLocked(bool locked, std::string &why);
     std::function<void()> onEnvelopeLockChanged;
+    // SC-243. These parameters live for one run of the app, across windows and songs.
+    midi_tools::Shaper velocityShaper;
+    midi_tools::Euclidean euclidean;
     // Live's Options > Chase MIDI Notes (SC-232; `midi.chaseNotes`, on by default): a note already
     // sounding where playback starts, a Locate lands or the loop wraps to is played from there.
     bool chaseMidiNotes() const noexcept { return chaseMidiNotes_; }

@@ -6,12 +6,12 @@
 namespace adi::ui {
 class ClipViewPanel;
 
-// SC-243. The settings live with the open document, independent of project
-// history and of the temporary clip image used for Auto Apply.
+// SC-243. The app owns the parameters. Each panel owns its Auto Apply preview.
 class MidiToolPanel final : public juce::Component {
   public:
     explicit MidiToolPanel(ClipViewPanel&);
     void showTool(bool generate);
+    void sync();
     const engine::ClipDetails* image() const noexcept;
     bool finish();
     void cancel();
@@ -30,20 +30,24 @@ class MidiToolPanel final : public juce::Component {
     };
     DiagramButton randomize, up, down;
     juce::ComboBox division;
-    juce::Slider low, high, amount, offset;
+    struct Parameter final : juce::Slider {
+        int resetValue = 0;
+        bool keyPressed(const juce::KeyPress&) override;
+    };
+    juce::Slider low, high;
+    Parameter amount, offset;
     std::array<DiagramButton, 4> enabled;
-    std::array<juce::Slider, 4> pitch, velocity, rotation;
+    std::array<Parameter, 4> pitch, velocity, rotation;
     juce::Rectangle<int> graph() const;
   private:
     ClipViewPanel& panel_;
-    midi_tools::Shaper shaper_;
-    midi_tools::Euclidean rhythm_;
+    midi_tools::Shaper& shaper_;
+    midi_tools::Euclidean& rhythm_;
     midi_tools::Preview preview_;
     bool generate_ = false, voices_ = false;
     std::array<bool, 2> autoApply_{true, true};
     std::optional<std::size_t> dragging_;
     juce::Random random_;
-    void sync();
     void change();
     void transpose(int);
     void movePoint(juce::Point<int>);

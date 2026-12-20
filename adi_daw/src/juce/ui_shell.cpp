@@ -2,6 +2,7 @@
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
+#include "ui_midi_tools.hpp"
 #include "adi/drum_pad.hpp"
 #include "adi/mix_functions.hpp"
 #include "adi/consolidate.hpp"
@@ -1672,6 +1673,8 @@ void AppCommands::activate(AdiRootComponent &root) {
     if (active_ == &root)
         return; // Rebuilding a native menu already queries this root's command state.
     active_ = &root;
+    if (auto *tools = root.clipView.midiTools())
+        tools->sync();
     manager.commandStatusChanged();
 }
 void AppCommands::detach(AdiRootComponent &root) {

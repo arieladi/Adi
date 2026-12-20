@@ -6,7 +6,6 @@
 
 namespace adi::ui {
 namespace {
-constexpr int divisions[] = {0, 1, 2, 4, 8, 16, 32, 64, 128};
 const std::array voiceColours{look::meterLevel, look::record, look::value, look::lock};
 
 void valueBox(juce::Slider& slider, const juce::String& title, int minimum, int maximum) {
@@ -48,14 +47,28 @@ void MidiToolPanel::DiagramButton::paintButton(juce::Graphics& g, bool highlight
     }
 }
 
-MidiToolPanel::MidiToolPanel(ClipViewPanel& owner) : panel_(owner) {
+bool MidiToolPanel::Parameter::keyPressed(const juce::KeyPress& key) {
+    if (key.getKeyCode() == juce::KeyPress::deleteKey && !key.getModifiers().isAnyModifierKeyDown()) {
+        setValue(resetValue, juce::sendNotificationSync);
+        return true;
+    }
+    return juce::Slider::keyPressed(key);
+}
+
+MidiToolPanel::MidiToolPanel(ClipViewPanel& owner)
+    : panel_(owner), shaper_(owner.root.commands().velocityShaper), rhythm_(owner.root.commands().euclidean) {
     setTitle("MIDI Tools");
     for (auto* button : {&reset, &automatic, &accept, &pattern, &voices}) addAndMakeVisible(button);
     for (auto* button : {&randomize, &up, &down}) addAndMakeVisible(button);
     randomize.setComponentID("rotation");
     up.setComponentID("raise");
     down.setComponentID("lower");
-    for (auto* slider : {&low, &high, &amount, &offset}) addAndMakeVisible(slider);
+    addAndMakeVisible(low);
+    addAndMakeVisible(high);
+    addAndMakeVisible(amount);
+    addAndMakeVisible(offset);
+    amount.setWantsKeyboardFocus(true);
+    offset.setWantsKeyboardFocus(true);
     valueBox(low, "Minimum Velocity", 1, 127);
     valueBox(high, "Maximum Velocity", 1, 127);
     low.onValueChange = [this] { shaper_.low = std::min(integer(low), shaper_.high); change(); };
@@ -63,7 +76,6 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner) : panel_(owner) {
     amount.onValueChange = [this] {
         if (generate_) {
             rhythm_.steps = integer(amount);
-            rhythm_.density = std::min(rhythm_.density, rhythm_.steps);
             for (auto& part : rhythm_.voices) part.rotation %= rhythm_.steps;
         } else shaper_.loops = integer(amount);
         change();
@@ -75,7 +87,6 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner) : panel_(owner) {
     };
     addAndMakeVisible(division);
     division.setTitle("Division");
-    for (int d : divisions) division.addItem(d == 0 ? juce::String("Grid") : "1/" + juce::String(d), d + 1);
     division.onChange = [this] {
         if (division.getSelectedId() == 0) return;
         (generate_ ? rhythm_.division : shaper_.division) = division.getSelectedId() - 1;
@@ -116,6 +127,9 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner) : panel_(owner) {
         addAndMakeVisible(pitch[i]);
         addAndMakeVisible(velocity[i]);
         addAndMakeVisible(rotation[i]);
+        for (auto* control : {&pitch[i], &velocity[i], &rotation[i]}) control->setWantsKeyboardFocus(true);
+        pitch[i].resetValue = 36;
+        velocity[i].resetValue = 100;
         valueBox(pitch[i], "Pitch", 0, 127);
         pitch[i].textFromValueFunction = [](double v) {
             return juce::String(noteName(static_cast<int>(v)));
@@ -142,11 +156,25 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner) : panel_(owner) {
         velocity[i].onValueChange = [this, i] { rhythm_.voices[i].velocity = integer(velocity[i]); change(); };
         rotation[i].onValueChange = [this, i] { rhythm_.voices[i].rotation = integer(rotation[i]); change(); };
     }
-    sync();
+    showTool(false);
 }
 
 void MidiToolPanel::showTool(bool generate) {
     generate_ = generate;
+    amount.resetValue = generate ? 16 : 1;
+    offset.resetValue = generate ? 8 : 0;
+    division.clear(juce::dontSendNotification);
+    if (generate) {
+        for (const int d : {4, 8, 16, 32}) {
+            const auto label = "1/" + juce::String(d);
+            division.addItem(label, d + 1);
+            division.addItem(label + "T", 3 * d / 2 + 1);
+        }
+    } else {
+        division.addItem("1/16", 17);
+        division.addItem("1/8", 9);
+        division.addItem("Grid", 1);
+    }
     dragging_.reset();
     sync();
 }
@@ -173,9 +201,8 @@ void MidiToolPanel::sync() {
     high.setVisible(!generate_);
     low.setValue(shaper_.low, quiet);
     high.setValue(shaper_.high, quiet);
-    valueBox(amount, generate_ ? "Steps" : "Loop", 1, generate_ ? 128 : 64);
-    valueBox(offset, generate_ ? "Density" : "Rotate", generate_ ? 1 : -128, generate_ ? std::max(2, rhythm_.steps) : 128);
-    offset.setEnabled(!generate_ || rhythm_.steps > 1);
+    valueBox(amount, generate_ ? "Steps" : "Loop", generate_ ? 2 : 1, 16);
+    valueBox(offset, generate_ ? "Density" : "Rotate", generate_ ? 1 : 0, generate_ ? 16 : 255);
     amount.setValue(generate_ ? rhythm_.steps : shaper_.loops, quiet);
     offset.setValue(generate_ ? rhythm_.density : shaper_.rotate, quiet);
     division.setSelectedId(1 + (generate_ ? rhythm_.division : shaper_.division), quiet);
@@ -188,8 +215,7 @@ void MidiToolPanel::sync() {
         rotation[i].setVisible(generate_ && !voices_);
         pitch[i].setValue(part.key, quiet);
         velocity[i].setValue(part.velocity, quiet);
-        valueBox(rotation[i], "Rotation", 0, std::max(1, rhythm_.steps - 1));
-        rotation[i].setEnabled(rhythm_.steps > 1);
+        valueBox(rotation[i], "Rotation", 0, rhythm_.steps - 1);
         rotation[i].setValue(part.rotation, quiet);
     }
     resized();
