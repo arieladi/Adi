@@ -220,6 +220,19 @@ void timeClipboards() {
             same=std::abs(engine::valueAt(*original.lane(91),old)-engine::valueAt(*duplicate.lane(91),position))<3e-12;
         }
         check(same,"Duplicate Time preserves source and destination curve domains in either clock");
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==before,
+              "restore the envelope before duplicating with Lock Envelopes");
+        check(p.commit(clip_edit::prepareDuplicateTime(*p.store,q,3*q,48000,false,true)),
+              "SC-556: Duplicate Time with Lock Envelopes inserts the interval");
+        engine::AutomationProgram locked(rows::readModel(*p.store),48000);
+        same=locked.problems().empty() && locked.lane(91);
+        for(std::int64_t position=0;position<240000 && same;position+=13) {
+            const auto old=position<72000?position:position<120000?72000:position-48000;
+            same=std::abs(engine::valueAt(*original.lane(91),old)-engine::valueAt(*locked.lane(91),position))<3e-12;
+        }
+        check(same,"SC-556: the inserted span holds the end value and the later curve moves intact on either clock");
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==before,
+              "SC-556: one Undo restores clips and the original envelope");
     }
 }
 void copiedTempoAndTuning() {
