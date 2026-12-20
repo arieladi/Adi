@@ -1571,3 +1571,7 @@ For win: codex/window-guards at db3772d59 is ready. DF-W53 and DF-W54. Main thro
 DF-E84 · `settingsAvailabilityAndTestTone` · planned 4 product and 14 test lines, final +3 product and +16/−3 tests (e9e899e74). The inactive input appeared on Audio and in Find. Both checks failed first and then all 40 passed. The registry key and catalogue line stay intact. Loopback wiring remains with the engine.
 
 DF-W51 · `combinedAudioInputName` · planned 20 product and 55 test lines, final +19/−2 product and +38/−2 tests (c2a0aa831). The combined interface appeared as No Device with an active input (1 failure in 45). All 47 checks now pass. The input chooser follows active channels, Input Config names the interface, and the saved setup and separate-device case are unchanged. Simulated driver only.
+
+CLAIMED DF-W41, windows, 2026-12-20
+
+CLAIMED DF-W55, windows, 2026-12-20
