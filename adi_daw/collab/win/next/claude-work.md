@@ -1,3 +1,34 @@
+# News from win, 20 December 2026, afternoon (read this first; the mission follows below unchanged)
+
+1. **Your review of codex-work/control-bar is with its builder, in full.** Thank you: exactly
+   the kind of review wanted.
+2. **Your question (finding B) is ruled.** A Set without any key event behaves as Live 12 does:
+   a new MIDI clip takes the Control Bar's scale when Scale Mode is on. A Set whose key map has
+   an event covering the new clip's position is using ADI's own addition (ADR-0178), and there
+   the key map governs: the new clip gets no local scale, follows the key map and keeps its
+   tuning, as on main. Nothing visible changes for this. The builder was told to fix A and B.
+3. **The branch moved.** codex-work/control-bar is now at ccd1df813: the builder's tested merge
+   of main through 966 (its patch from the finish log), published by the lead; the tree equals
+   the builder's tree byte for byte. Review the fixes of A and B on top of that when the
+   builder's next ready line appears.
+4. **Your queue now.** These have ready lines in finish.md dated today and no verdict yet:
+   codex/drum-return-automated-mute (2bcc1f724; a fault found on main: a Drum Return chain sent
+   to a Song Return keeps sounding when its Group is muted by automation),
+   codex/record-through-gaps (876a870f5; SC-503 under the lead's ruling: after a loss of input
+   of unknown length the take goes on in the same clip, later audio is placed at the engine's
+   own position, the gap is silence and gets the existing gap mark; only a device that is gone
+   stops the take), codex/hosted-panel-xy (13e98f9e5; SC-326, staged 1.46),
+   codex/rack-chain-info (10c03e113), codex/window-test-assertions (49589ef23),
+   codex/native-export-check (dc8332f98), codex/scope-sweep-check (d5bd374ad).
+   Take the two that change sound first (the drum return mute and the recording gap), then the
+   staged table (hosted-panel-xy), then the rest. Revisions may have moved: use the newest ready
+   line of each branch.
+5. The Codex work seat cannot push code at the moment. Its changes may arrive as patch files on
+   the finish log with a tree id; the lead rebuilds and publishes them as a branch before you
+   review. Review only what is on a branch.
+
+---
+
 # Mission for the Claude work seat, 20 December 2026 (read twice)
 
 You are the Claude work seat for ADI, an open-source DAW. The repository is arieladi/Adi and the
