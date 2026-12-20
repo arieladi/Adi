@@ -47876,6 +47876,13 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
                 return row.get();
         return nullptr;
     };
+    constexpr auto loopback = "audio.loopbackSource";
+    const auto *source = settings::find(loopback);
+    panel.showPage("Audio");
+    check(source && source->page == "Audio" && tabOf(*source).empty() && !rowFor(loopback),
+          "DF-E84: keep Loopback in the registry but hide it from the Audio page until wired");
+    panel.find("Loopback");
+    check(!rowFor(loopback), "DF-E84: Find cannot offer the inactive loopback input");
     panel.showPage("Display & Input");
     auto *row = rowFor(language->key);
     check(row && !row->control->isEnabled() && row->getTooltip().contains("Not available in this build"),
@@ -49884,6 +49891,11 @@ int main(int argc, char **argv) {
         check(assertions.count() == 0, ("no JUCE assertion in the run; the last: " + assertions.last().toStdString()).c_str());
 #endif
         std::printf("%d checks, %d failures (popup lifetime)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--audio-settings-only") {
+        settingsAvailabilityAndTestTone(temp.path());
+        std::printf("%d checks, %d failures (audio settings)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--appearance-settings-only") {
@@ -53760,7 +53772,7 @@ int main(int argc, char **argv) {
             liveFirst = pages[i] == kLiveTabs[i];
         check(liveFirst && panel.page() == "Display & Input",
               "Live's ten tabs in Live's order, ADI's own pages after them; it opens on Display & Input");
-        // Every setting on exactly one tab; the tabs are the registry's settings, rearranged.
+        // Each offered setting belongs to exactly one tab.
         std::size_t placed = 0;
         bool once = true;
         for (const auto &tab : settingsTabs())
@@ -53771,8 +53783,9 @@ int main(int argc, char **argv) {
                 }
         std::size_t paged = 0;
         for (const auto &s : settings::registry())
-            paged += s.page.empty() ? std::size_t{0} : std::size_t{1}; // internal preferences (DEV-23) have no page
-        check(once && placed == paged, "every setting is on one tab, once");
+            if (!s.page.empty() && s.key != "audio.loopbackSource")
+                ++paged;
+        check(once && placed == paged, "every offered setting is on one tab, once");
         {
             // Live's sections in Live's order (N14), then ADI's own settings on the tab, in the
             // tab's own group: Live 12 manual 2.3.1 lists neither Zoom on Selection, the tooltips
