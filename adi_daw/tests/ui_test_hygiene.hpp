@@ -12,6 +12,13 @@
 #if defined(_WIN32)
 #include <crtdbg.h>
 #include <stdlib.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 namespace adi::uitest {
 class AssertionWatch final : public juce::Logger {
@@ -29,7 +36,23 @@ class AssertionWatch final : public juce::Logger {
     //  - juce_XWindowSystem_linux.cpp:2713, a cursor shown on no window: there is no X display;
     //  - juce_Midi_linux.cpp:539, the ALSA sequencer refused: there is no MIDI system.
     int queueFull() const noexcept { return queueFull_.load(); }
-    static const char *environment(const juce::String &message) {
+    static bool serviceStation() noexcept {
+#if JUCE_WINDOWS
+        DWORD session = 0;
+        USEROBJECTFLAGS flags{};
+        return ProcessIdToSessionId(GetCurrentProcessId(), &session) && session == 0 &&
+               GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &flags, sizeof(flags), nullptr) &&
+               (flags.dwFlags & WSF_VISIBLE) == 0;
+#else
+        return false;
+#endif
+    }
+    static const char *environment(const juce::String &message, [[maybe_unused]] bool service = serviceStation()) {
+#if JUCE_WINDOWS
+        // Session 0 cannot create the composition swap chain. JUCE still tries to resize it.
+        if (service && message == "JUCE Assertion failure in native/juce_Direct2DHwndContext_windows.cpp:482")
+            return "no composition swap chain in Windows session 0";
+#endif
         if (message.endsWith("juce_Messaging_linux.cpp:87"))
             return "the headless message queue";
         if (message.endsWith("juce_XWindowSystem_linux.cpp:2713"))
