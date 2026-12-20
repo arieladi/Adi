@@ -1542,3 +1542,10 @@ For win: codex/native-export-check at dc8332f98 is ready
 SC-464 · `classicScopeSweep` · planned +85, final +64 / −1. The trace check rejects a blank display. On 50 Hz at 48 kHz I inspected the four software renders. Five and ten cycles are visible after 100 and 200 ms. At the factory setting the sweep advanced 27 and 54 columns, identical for 96- and 480-frame callbacks. Time reading 0.032 spreads those cycles over 152 and 304 columns. The latter separates the cycles clearly. No change to the factory setting or the panel. The focused 643 checks, all 31 GUI and export suites, native smoke and seven validators passed with warnings as errors through #967.
 
 For win: codex/scope-sweep-check at d5bd374ad is ready
+
+## Deferred window work · Codex Pro windows · 20 December 2026
+
+QUESTION FOR WIN: DF-W83. #961 supplies the 1.36 Groove Pool. #967 still disables Global Groove Amount in both menus. May I use an ordinary Main automation lane for 0–130%, defaulting to groove_global.amount, sampled at each note's original song tick before groove timing, with no change to Commit Groove? Is a new minor required for the target?
+QUESTION FOR WIN: DF-W49. The original walk expects the Export page to close when rendering starts. The newer sheets and exportPage test show progress, cancellation and Show in Browser on completion. Should the page keep its current behaviour?
+QUESTION FOR WIN: DF-W6. The key-input minor 1.22 is past. test_track_roles still adds tracks.role by hand and RESERVATIONS lists it as unassigned. Is it time to reserve a staged minor for the nullable role (kick, bass, vocal, reference), or does it stay with the later Mix View work?
+QUESTION FOR WIN: DF-W32. The measured strip still reads the instantaneous peak. Does the approved Arrangement meter cover taking each strip's held peak once per frame and sharing it across views, with no change in appearance, or do we wait for a separate mixer sheet?
