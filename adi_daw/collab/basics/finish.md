@@ -1416,6 +1416,10 @@ SC-295 · Read 4c5e77f29. Manual group mute and solos pass, but automated group 
 CLAIMED SC-477, Codex Pro inspector, 20 December 2026. Reassigned by win for inventory only. Planned one page.
 Window tests · Both reported shell lines (49566 and 49642 on their respective revisions) are the same deliberate jassertfalse under a nested AssertionWatch. The test expects exactly one hit before releaseBackgroundAudio starts.
 
+Window tests · adi_ui_shell_tests · planned 40 lines, final +39/−1. The shutdown check found two dismissed callouts and a menu retaining native peers. Releasing the modal callbacks before graphics shutdown removes all three and 12 allocations (680 bytes). The watch counts only the exact JUCE swap-chain resize separately on an invisible Windows session 0 station. It still fails on other lines or an interactive station.
+Windows CRT dump · A standalone std::chrono::get_tzdb reproduced 1,067 blocks. Two pthreads process keys disappear on detach and the 128-byte BackgroundOwner coordinator intentionally outlives its clients. Leak reporting stays on.
+For win: codex/window-test-assertions at 49589ef23 is ready. Merged through #967. Warnings as errors, 27 GUI suites (10,720 shell checks), four export checks and native smoke passed. The service-session rerun on the affected revision passed all 10,876 checks.
+
 ## Drum Return mute automation · Codex Pro DAW builder · 20 December 2026
 
 CLAIMED SC-295, daw-builder, 2026-12-20 · automated mute follow-up assigned by win, codex/drum-return-automated-mute. Planned +120 / −20 including nested Group, host and Solo-in-Place checks.
