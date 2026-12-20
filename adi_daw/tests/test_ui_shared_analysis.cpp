@@ -2896,6 +2896,69 @@ void classicScopeSurface() {
           "detaching and hiding the final views release the shared tap");
 }
 
+// SC-464: compare the visible sweep at 100 and 200 ms of the same 50 Hz
+// tone. The tap runs at 48 kHz. Measure the trace itself, independently
+// of wall time, monitor refresh and the number of UI frames delivered.
+void classicScopeSweep() {
+    using namespace adi::ui;
+    const auto measure = [](ClassicScopeControls controls, int block) {
+        Fixture f;
+        ClassicScopePanel face;
+        face.setBounds(0, 0, 825, 300);
+        face.setVisible(true);
+        const auto lease = f.broker->acquireCapture(
+            {{1, ScopePoint::PostFader}, SharedAnalysis::Channel::Left, controls.settings()});
+        const auto paint = [&] {
+            juce::Image image(juce::Image::RGB, 825, 300, true, juce::SoftwareImageType{});
+            juce::Graphics graphics(image);
+            face.paintEntireComponent(graphics, true);
+            return image;
+        };
+        face.present(controls, false, lease.read(), 0);
+        const auto empty = paint();
+        std::array<int, 2> widths{};
+        std::vector<float> samples(static_cast<std::size_t>(block));
+        for (int elapsed = 0; elapsed < 9600; elapsed += block) {
+            for (int i = 0; i < block; ++i)
+                samples[static_cast<std::size_t>(i)] =
+                    .5f * static_cast<float>(std::sin(2 * std::numbers::pi * (elapsed + i) / 960.));
+            f.tap->write(samples.data(), samples.data(), block, elapsed, true);
+            f.broker->pump();
+            face.present(controls, false, lease.read(), 0);
+            if ((elapsed + block) % 4800 != 0) continue;
+            const auto image = paint();
+            int width = 0, top = 267, bottom = 0, crests = 0;
+            bool high = false;
+            for (int x = 0; x < 627; ++x) {
+                bool nearPeak = false;
+                for (int y = 1; y < 266; ++y) {
+                    const auto pixel = image.getPixelAt(38 + x, 16 + y);
+                    if (pixel == empty.getPixelAt(38 + x, 16 + y) || pixel != juce::Colour(118, 118, 118)) continue;
+                    width = x + 1;
+                    top = std::min(top, y);
+                    bottom = std::max(bottom, y);
+                    if (y < 80) nearPeak = true;
+                }
+                if (nearPeak && !high) ++crests;
+                high = nearPeak;
+            }
+            check(top < 80 && bottom > 185, "SC-464: both halves of the steady tone reach the display");
+            check(crests == (elapsed + block) / 960, "SC-464: five then ten cycles are individually visible");
+            widths[static_cast<std::size_t>((elapsed + block) / 4800 - 1)] = width;
+        }
+        return widths;
+    };
+    ClassicScopeControls controls;
+    const auto factory = measure(controls, 480);
+    check(std::abs(factory[0] - 27) <= 1 && std::abs(factory[1] - 54) <= 1,
+          "SC-464: the factory sweep advances about 27 columns per 100 ms");
+    check(measure(controls, 96) == factory, "SC-464: five times as many callbacks leave the sweep unchanged");
+    controls.time = .6f;
+    const auto faster = measure(controls, 480);
+    check(std::abs(faster[0] - 152) <= 1 && std::abs(faster[1] - 304) <= 1,
+          "SC-464: Time reading 0.032 spreads the same ten cycles over about 304 columns");
+}
+
 void classicScopeUnchangedTrace() {
     using namespace adi::ui;
     Fixture f;
@@ -3494,7 +3557,7 @@ int main() {
           compactAnalyzerDock(); wordsMaskedInComparison(); paletteMenuTheme(); palettesAndFrozenRaster(); restartedRasterDomain();
           clearSpectrogramWhileWorkerAhead(); freshActionsWithSharedConsumer(); backlogAndLifecycleFreshness(); spectrumSlopeProjection(); filledSpectrumProjection(); thirdOctaveAndPeriodSurface(); colourWaveformSurface(); spectrumDetailScale(); spectrumExtendedScale();
           spectrumDeviceScale(); spectrogramHistoryMotion(); spectrogramFrequencyScales(); spectrogramCursor(); compactSpectrogramCursor(); compactSpectrogramPeakReadout(); classicScopeSurface();
-          classicScopeUnchangedTrace(); mixAnalyserPages(); compareAndAveragePages(); compareHoldSurvivesInvalidA(); }
+          classicScopeSweep(); classicScopeUnchangedTrace(); mixAnalyserPages(); compareAndAveragePages(); compareHoldSurvivesInvalidA(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
