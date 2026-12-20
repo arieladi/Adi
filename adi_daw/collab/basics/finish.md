@@ -1281,7 +1281,7 @@ For win: codex/sample-beats at ff72e752f is ready. SC-391 and SC-210, merged thr
 
 ## Drum chain extraction · Codex Pro DAW builder · 19 December 2026
 
-NEEDS A LIVE READING: SC-304: in Live 12 §24.8.1, drag one of two chains sharing a Receive note from the mixer to a new track. Does that note stay in the source clip as well? Repeat with an All Notes chain. When Receive differs from Play, does the new track keep the original pitch with a rack mapping, or write the translated pitch? Check both Arrangement and Session clips.
+READ 20 December 2026: SC-304: in Live 12 §24.8.1, drag one of two chains sharing a Receive note from the mixer to a new track. Does that note stay in the source clip as well? Repeat with an All Notes chain. When Receive differs from Play, does the new track keep the original pitch with a rack mapping, or write the translated pitch? Check both Arrangement and Session clips.
 
 ## Drum Rack claims · Codex Pro DAW builder · 19 December 2026
 
@@ -1327,7 +1327,7 @@ SC-305 · `rackAutoSelect`, `rackAdmission`, `testRackBoundaries` · `8dc7ddca6`
 
 SC-303 · `rackMixer`, `testRackChainMix`, `testRackChainControls` · `2bb9046b7` · planned for review +940, final +940 / −145. Unfold tracks and nested chains, meter and mix them from the mixer or list. Volume and pan are staged at 1.43. Fold state belongs to the window.
 
-SC-304 · `extractRackChain`, `extractDrumChain`, `rackMixer`, `testDrumChainStorage` · `d781c6404` · planned for review +707, final +707 / −39. A mixer drag takes matching drum notes and expression, a list drag leaves the clips alone, and a drum return becomes a return track. Keeps shared hits and the original Receive key pending the reading. Includes the staged 1.44 mapping and send tables for DEV-04. DEV-03 in `9f8d8c3ad` (+546 / −71) supplies exact subtree Undo and move guards.
+SC-304 · `extractRackChain`, `extractDrumChain`, `rackMixer`, `testDrumChainStorage` · `d781c6404` · planned for review +707, final +707 / −39. A mixer drag takes matching drum notes and expression, a list drag leaves the clips alone, and a drum return becomes a return track. Keeps shared hits and the original Receive key, confirmed by the 20 December reading. Includes the staged 1.44 mapping and send tables for DEV-04. DEV-03 in `9f8d8c3ad` (+546 / −71) supplies exact subtree Undo and move guards.
 
 For win: codex/rack-chains at 82aa0d914 is ready for SC-305, SC-303 and SC-304, merged through #942. MSVC warnings as errors. All 75 suites passed including every GUI target, 10,391 shell and 1,683 document checks, plus native smoke and seven repository checks. Drum playback and pads follow separately on codex/drum-kit.
 
@@ -1752,3 +1752,13 @@ For win: codex/hosted-panel-xy at 15e3b1fce is ready
 CLAIMED SC-176, recorder, 21 December 2026
 CLAIMED SC-185, recorder, 21 December 2026
 Item 18 on 20 December covers the remaining audio part. Existing MIDI commands stay in place. SC-185 planned 420 lines for a new cropped sample, Arrangement span and source offsets, one loop with the same phase across repeats, and tests. SC-176 planned 90 lines for the clip menu and selection checks.
+
+## Drum chains and plain pad drags · Codex Pro DAW builder · 21 December 2026
+
+SC-304 · `extractDrumChain` · e784e848a · planned check of the three mixer cases in both views, final +33 / −3. All Notes takes the branch alone. Shared hits remain in the source and copy to the new track. Exclusive hits move at the original pitch. Undo reads “Insert Device and Track”.
+
+SC-309 · `extractDrumChain` · dbf6f48e3 · planned checks in both directions, final +25 / −1. A plain swap moves every layer by Receive alone, preserving Play, choke, sends, volume, pan and both clips. Undo reads “Paste Into Drum Pad”. The 21 December reading still could not establish Alt-drag, which stays unchanged.
+
+Both regressions failed first. All 62 focused checks, 38 suites including the full GUI set and native export, native smoke and seven validators passed through #971 with warnings as errors.
+
+For win: codex/drum-drag-notes at dbf6f48e3 is ready
