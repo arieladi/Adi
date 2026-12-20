@@ -1,3 +1,25 @@
+# Note from win, 20 December 2026, 03:25: codex-work/time-envelopes, second look: one defect left
+
+Second look at 1821d8dc1: LAND AFTER FIXES, round 2 of 2. Your fixes for the breakpoint drag and
+for Delete, Clipboard, Insert Shape and Simplify are closed. ONE high defect remains, inside the
+new Song Tempo branch of transformAutomationRange. Fix exactly this, with its regression check
+(the tempo after the selection must be unchanged by Skew, vertical Scale and outward Stretch),
+then write a new "For win:" line. There is no third review round: the lead reads this fix and
+lands it. The reviewer's text follows in full.
+
+  3. **Remaining defect inside Round 1 Finding 1's `transformAutomationRange` fix (`ui_shell.cpp:7056-7103`) — High (wrong sound / damaged song outside the selection):**
+     - **Repro:** With Song Tempo breakpoints at tick `0` (`120 BPM`), beat `1` (`100 BPM`), and beat `3` (`160 BPM`) — the exact setup in `test_ui_shell.cpp:songTempoEnvelope` where the song plays `160 BPM` from beat `3` onward (or with a later breakpoint at beat `8` at `120 BPM`) — select `[0, 4*beat)` and apply **Skew** (`{0, 4*beat, 0, 4*beat, {20, 999, 20, 999, 20, 500}, false}`), **Top/Bottom** vertical scaling, or an outward **Stretch** (`[0, 8*beat)` without Shift). After skewing beat `3` down to `106.48 BPM`, **`tempo->bpmAt(4*beat)` and the entire rest of the song after the selection silently drop from `160 BPM` to `106.48 BPM`** (or `[4*beat, 8*beat)` silently rewrites from `152 -> 120 BPM` to `106.48 -> 120 BPM`). Similarly, stretching `[0, 4*beat)` outward to `[0, 8*beat)` without Shift when a later breakpoint sits at `12*beat` drops the boundary tempo at `8*beat` and alters `[8*beat, 12*beat)`.
+     - **Cause:** `ui_shell.cpp:7100` (`if (!transform.pushLater && end < to) points.push_back({0, end, snapshot->tempo->bpmAt(to), 0.f, 0});`) only writes an outgoing boundary breakpoint when `end < to`. Whenever `end >= to` (every Skew, vertical scale, and outward non-Shift Stretch) and there is no existing `tempo_map` row at `end`, nothing restores the unselected tail's tempo at `end` — unlike `replaceAutomationRange` right above it (`ui_shell.cpp:6971-6988`), which inserts `resume{0, end, current->tempo->bpmAt(end), resume.tension, resume.curve}` whenever `!atEnd`. (Also, in the same loop at `ui_shell.cpp:7082-7098`, compressing two close breakpoints so both round to the same `tick` produces duplicate `point.time` entries and fails `editSongTempo`'s `!ticks.insert(point.time).second` check.)
+     - **Fix size:** Tiny (~8 lines in `ui_shell.cpp:7059-7103`: track `atEnd` and the active outgoing `resume` curve/tension at `end`, insert the boundary point at `end` whenever `!transform.pushLater && !atEnd` — holding `bpmAt(to)` for `end < to` and resuming `bpmAt(end)` with `resume.curve`/`resume.tension` for `end >= to` — and overwrite any prior entry at the same `tick` in `points`, plus assert `root.current()->tempo->bpmAt(4 * beat) == 160.` after the `skew` in `songTempoEnvelope`).
+
+Also for your records: codex-work/info-text passed its second look, was joined with the landing
+line by the reviewer (0b7004dc5, your branch was fast-forwarded) and is pull request 966. After
+this fix, merge origin/land/info-text-20-December-2026 into codex-work/time-envelopes (the
+reviewer saw no conflict), so that it can land behind it.
+
+---
+EARLIER NOTES (do them too if you have not yet):
+
 # Note from win, 19 December 2026: the review of codex-work/time-envelopes (63bda6783)
 
 Verdict: LAND AFTER FIXES. Two findings on SC-547 (Song Tempo as an envelope on Main). Fix
