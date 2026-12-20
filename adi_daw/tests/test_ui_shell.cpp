@@ -33739,12 +33739,50 @@ void pluginEditorsDuringExport(AppCommands &commands, const std::filesystem::pat
         host.close(nested);
         host.collect();
         check(host.contains(nested), "DF-W53: the editor still owns its content during poll");
+        check(host.changingWindows(), "DF-W54: installing a new project must wait for the editor poll");
     };
     check(host.openView(nested, 105, makeEditor(), poll, false), "DF-W53: open a message-pumping editor");
     host.frame(nested);
     host.settleEditorFrame(nested);
     host.collect();
     check(calls == 1 && !host.contains(nested), "DF-W53: no nested poll and one close after poll");
+
+    // DF-W54: the outgoing editor can pump a pending open while the whole document closes.
+    int destroyed = 0;
+    bool installedDuringTeardown = false;
+    const auto onTeardown = [&](bool installed) {
+        if (!installed)
+            return;
+        ++destroyed;
+        check(host.changingWindows(), "DF-W54: a nested message sees the teardown in progress");
+        host.collect();
+        host.closeAll(false);
+        installedDuringTeardown = host.openView(AdiRootComponent::pluginWindowKey(107), 107, makeEditor(), {}, false);
+    };
+    check(host.openView(AdiRootComponent::pluginWindowKey(106), 106, makeEditor(), {}, false, {}, false, onTeardown),
+          "DF-W54: open an editor whose close pumps messages");
+    host.closeAll(false);
+    check(destroyed == 1 && !installedDuringTeardown && host.count() == 0 && !host.changingWindows(),
+          "DF-W54: document teardown refuses an editor opened from a nested callback");
+
+    auto owner = std::make_unique<juce::Component>();
+    auto dialog = std::make_unique<juce::AlertWindow>("Take Snapshot", "", juce::MessageBoxIconType::NoIcon);
+    dialog->addTextEditor("name", "Original");
+    int replies = 0;
+    const auto accept = [&](juce::AlertWindow &alert, int result) {
+        if (result == 1 && alert.getTextEditorContents("name") == "Original")
+            ++replies;
+    };
+    const auto reply = documentPromptReply(owner.get(), dialog.get(), accept);
+    reply(1);
+    check(replies == 1, "DF-W54: a live snapshot prompt returns its name");
+    owner.reset();
+    reply(1);
+    check(replies == 1, "DF-W54: replacing the project drops the old prompt reply");
+    const auto duringQuit = documentPromptReply(&root, dialog.get(), accept);
+    dialog.reset();
+    duringQuit(1);
+    check(replies == 1, "DF-W54: shutdown can delete the prompt before its reply arrives");
 }
 // D3: a plug-in's own window (Live 12 manual 23.3, 23.3.1.1, 41.4; N8, #391), with a fake opener in
 // the app's place: the wrench on plug-in devices only; a click opens the editor in a floating window

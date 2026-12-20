@@ -280,7 +280,7 @@ FloatingHost::~FloatingHost() {
     closeAll(true);
 }
 bool FloatingHost::install(std::unique_ptr<Entry> e) {
-    if ((e->key.starts_with(kPluginWindowPrefix) && !root_.isEnabled()) || entries_.contains(e->key) ||
+    if (closingAll_ || (e->key.starts_with(kPluginWindowPrefix) && !root_.isEnabled()) || entries_.contains(e->key) ||
         !e->component || !alive_(e->device)) {
         auto onClose = std::move(e->onClose);
         e.reset();
@@ -625,6 +625,8 @@ void FloatingHost::closeEntry(const std::string &key, bool remember) {
     // Hold the entry until it finishes so no reentrant close or open can reuse its key.
     e.closing = true;
     e.finalizing = true;
+    // DF-W54: hiding or destroying native content can pump messages. Disconnect both clocks first.
+    e.window->clock = juce::VBlankAttachment{};
     e.cancelPendingUpdate();
     e.onFrame = nullptr;
     auto onClose = std::move(e.onClose);
@@ -657,7 +659,14 @@ void FloatingHost::requestClose(const std::string &key) {
     if (it->second->window)
         it->second->window->setVisible(false);
 }
+bool FloatingHost::changingWindows() const noexcept {
+    return closingAll_ || std::any_of(entries_.begin(), entries_.end(), [](const auto &item) {
+        return item.second->inUse() || item.second->finalizing;
+    });
+}
 void FloatingHost::collect() {
+    if (changingWindows())
+        return;
     for (;;) {
         const auto it = std::find_if(entries_.begin(), entries_.end(), [this](const auto &item) {
             const auto &e = *item.second;
@@ -669,6 +678,9 @@ void FloatingHost::collect() {
     }
 }
 void FloatingHost::closeAll(bool remember) {
+    if (closingAll_)
+        return;
+    const juce::ScopedValueSetter<bool> closing(closingAll_, true);
     for (;;) {
         const auto it = std::find_if(entries_.begin(), entries_.end(), [](const auto &item) {
             return !item.second->inUse() && !item.second->finalizing;
