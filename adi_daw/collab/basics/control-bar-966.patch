@@ -1,0 +1,241 @@
+diff --git a/adi_daw/src/adi/store.cpp b/adi_daw/src/adi/store.cpp
+index 8cb423d19..0f82a81ad 100644
+--- a/adi_daw/src/adi/store.cpp
++++ b/adi_daw/src/adi/store.cpp
+@@ -612,6 +612,10 @@ const std::vector<MigrationStep>& migrationSteps() {
+             released.push_back({kGrooveSchemaUserVersion % 1000, {"groove_pool","clip_grooves","groove_global"}});
+         if constexpr (kUserVersion >= kControllerLayoutSchemaUserVersion)
+             released.push_back({kControllerLayoutSchemaUserVersion % 1000, {"track_controller_layouts"}});
++        if constexpr (kUserVersion >= kTimeRulerSchemaUserVersion)
++            released.push_back({kTimeRulerSchemaUserVersion % 1000, {"project_time_ruler"}});
++        if constexpr (kUserVersion >= kScaleModeSchemaUserVersion)
++            released.push_back({kScaleModeSchemaUserVersion % 1000, {"project_scale_mode"}});
+         if constexpr (kUserVersion >= kInfoTextSchemaUserVersion)
+             released.push_back({kInfoTextSchemaUserVersion % 1000, {"object_info"}});
+         if constexpr (kUserVersion >= kChainColorSchemaUserVersion)
+diff --git a/adi_daw/src/juce/ui_clipview.cpp b/adi_daw/src/juce/ui_clipview.cpp
+index 1d93b8fef..da736af18 100644
+--- a/adi_daw/src/juce/ui_clipview.cpp
++++ b/adi_daw/src/juce/ui_clipview.cpp
+@@ -4241,7 +4241,29 @@ void SampleEditor::paint(juce::Graphics &g) {
+     rulerTime.grid = time.grid;
+     rulerTime.scale = time.scale;
+     rulerTime.left = time.left + static_cast<double>(grid.padding) / textproj::kPPQ;
+-    paintRuler(g, ruler, rulerTime, meters, grid.bars);
++    const auto *node = panel.node();
++    const auto *snapshot = panel.root.reader().get();
++    if (node && node->audio && !node->audio->warpEnabled && snapshot && snapshot->timeRulerFormat) {
++        const int format = *snapshot->timeRulerFormat;
++        const int width = format ? 86 : 50;
++        g.setColour(look::band);
++        g.fillRect(ruler);
++        g.setFont(look::font(look::fontLabel, true));
++        const double first = std::max(0., sourceTicksToSeconds(time.tick(0.)));
++        const double last = sourceTicksToSeconds(std::min(sourceEnd_, time.tick(getWidth())));
++        double step = 1.;
++        while ((last - first) / step > std::max(1, getWidth() / width))
++            step *= 2.;
++        for (double t = std::ceil(first / step) * step; t < last; t += step) {
++            const int x = static_cast<int>(time.drawableX(sourceSecondsToTicks(t)));
++            g.setColour(look::rulerLabel);
++            g.fillRect(x, kRulerHeight - 9, 1, 7);
++            g.setColour(look::textOnBand);
++            g.drawText(juce::String(timeRulerText(t, format)), x + 4, kRulerHeight - 14, width, 13,
++                       juce::Justification::centredLeft);
++        }
++    } else
++        paintRuler(g, ruler, rulerTime, meters, grid.bars);
+     g.setColour(look::field);
+     g.fillRect(scrubArea());
+     const auto area = waveArea();
+diff --git a/adi_daw/src/juce/ui_controlbar.cpp b/adi_daw/src/juce/ui_controlbar.cpp
+index 6f93b3b3b..c7b26b4b9 100644
+--- a/adi_daw/src/juce/ui_controlbar.cpp
++++ b/adi_daw/src/juce/ui_controlbar.cpp
+@@ -842,6 +842,9 @@ void TransportBar::resized() {
+         Slot{tempo, 41, 4, Overflow::Fields}, Slot{nudgeDown, 17, 2, Overflow::Placeholders},
+         Slot{nudgeUp, 16, 2, Overflow::Placeholders}, Slot{signature, 40, 2, Overflow::Fields},
+         Slot{metronome, 40, 2, Overflow::Fields}, Slot{quantize, 45, 2, Overflow::Placeholders},
++        Slot{scaleMode, scaleAvailable_ ? 19 : 0, 2, Overflow::Secondary},
++        Slot{scaleRoot, scaleAvailable_ ? 52 : 0, 2, Overflow::Secondary},
++        Slot{scaleName, scaleAvailable_ ? 91 : 0, 2, Overflow::Secondary},
+         Slot{grooveAmount, hasGroove ? 61 : 0, 2, Overflow::Fields},
+     };
+     std::array middle{
+@@ -993,11 +996,18 @@ void TransportBar::refreshScale() {
+         scale = findScale(choice.id);
+         enabled = clip->scale.local;
+     }
+-    shownRoot_ = std::clamp(tonic, 0, 11);
+-    shownScale_ = scale ? static_cast<int>(scale - kScales.data()) : 0;
++    const int nextRoot = std::clamp(tonic, 0, 11);
++    const int nextScale = scale ? static_cast<int>(scale - kScales.data()) : 0;
+     scaleMode.setToggleState(enabled, juce::dontSendNotification);
+-    scaleRoot.setText(kScaleRoots[static_cast<std::size_t>(shownRoot_)]);
+-    scaleName.setText(kScales[static_cast<std::size_t>(shownScale_)].name);
++    // Avoid constructing two temporary JUCE strings on every frame.
++    if (nextRoot != shownRoot_) {
++        shownRoot_ = nextRoot;
++        scaleRoot.setText(kScaleRoots[static_cast<std::size_t>(shownRoot_)]);
++    }
++    if (nextScale != shownScale_) {
++        shownScale_ = nextScale;
++        scaleName.setText(kScales[static_cast<std::size_t>(shownScale_)].name);
++    }
+     for (auto *item : {&scaleRoot, &scaleName}) {
+         item->setEnabled(enabled);
+         item->setAlpha(enabled ? 1.f : .45f);
+diff --git a/adi_daw/src/juce/ui_look.hpp b/adi_daw/src/juce/ui_look.hpp
+index 088ab3e5d..3d41b6855 100644
+--- a/adi_daw/src/juce/ui_look.hpp
++++ b/adi_daw/src/juce/ui_look.hpp
+@@ -31,6 +31,7 @@ ThemeId themeId() noexcept;
+ DensityId densityId() noexcept;
+ int contrast() noexcept;
+ bool apply(ThemeId, DensityId, int percent = 0);
++inline juce::Colour scaleColour() { return accent.withHue(.76f); }
+ // The text on a switch: the theme's text when it is off, the ink on its lit colour when it is on.
+ inline juce::Colour textOn(bool lit) { return lit ? ink : text; }
+ // Live's colours for new tracks, in the order its default set shows them, then its
+diff --git a/adi_daw/src/juce/ui_shell.cpp b/adi_daw/src/juce/ui_shell.cpp
+index 470d4f82f..bcbeb347a 100644
+--- a/adi_daw/src/juce/ui_shell.cpp
++++ b/adi_daw/src/juce/ui_shell.cpp
+@@ -2,6 +2,7 @@
+ #include "adi/track_audio_input.hpp"
+ #include "adi/track_audio_output.hpp"
+ #include "ui_shell.hpp"
++#include "adi/ui/time_ruler.hpp"
+ #include "adi/drum_pad.hpp"
+ #include "adi/mix_functions.hpp"
+ #include "adi/consolidate.hpp"
+@@ -2646,6 +2647,7 @@ void AdiRootComponent::frame() noexcept {
+     {
+         const auto shown = clipView.clip();
+         clipView.frame(reader());
++        transport.refreshScale();
+         grooves.frame();
+         if (shown != clipView.clip() || (lastDrain_ & DirtySet::Content) != 0)
+             status.repaint();
+@@ -8877,7 +8879,7 @@ struct MenuEntries {
+     std::vector<int> items;
+ };
+ // Live 12's View menu submenus, in a menu's items: Arrangement Track Controls and Mixer Controls.
+-constexpr int kTrackControlsMenu = -1, kMixerControlsMenu = -2, kOpenRecentMenu = -3, kAccessibilityMenu = -4;
++constexpr int kTrackControlsMenu = -1, kMixerControlsMenu = -2, kOpenRecentMenu = -3, kAccessibilityMenu = -4, kTimeRulerMenu = -5;
+ constexpr int kFirstRecentProject = 0x4000;
+ constexpr int kClearRecentProjects = kFirstRecentProject + kRecentProjectLimit;
+ constexpr int kRemoveUnavailableProjects = kClearRecentProjects + 1;
+@@ -8931,12 +8933,12 @@ const std::vector<MenuEntries> &menuBar() {
+ #if JUCE_MAC
+         {"Options",
+          {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
+-          C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
++          C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, kTimeRulerMenu, 0,
+           C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, kAccessibilityMenu}},
+ #else
+         {"Options",
+          {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
+-          C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
++          C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, kTimeRulerMenu, 0,
+           C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, kAccessibilityMenu, 0, C::Settings}},
+ #endif
+         // Focus commands follow the views in manual §41.4.1.
+diff --git a/adi_daw/tests/test_catalog.cpp b/adi_daw/tests/test_catalog.cpp
+index cfeae84c5..75f38165a 100644
+--- a/adi_daw/tests/test_catalog.cpp
++++ b/adi_daw/tests/test_catalog.cpp
+@@ -149,6 +149,43 @@ void testSongScale() {
+           "SC-362: the Set and selected clip reopen in D sharp Dorian");
+ }
+
++void testControlBarPaste() {
++    Fixture staged("control-staged"), plain("control-plain");
++    for (const auto* step : {"time-ruler-1.38.sql", "scale-mode-1.39.sql"}) {
++        std::ifstream sql(fs::path(__FILE__).parent_path().parent_path() / "docs/format/pending" / step);
++        if (sql)
++            staged.store->db().exec(std::string(std::istreambuf_iterator<char>(sql), {}));
++    }
++    std::string error;
++    OpJournal settings(*staged.store);
++    check(run(settings, "project.setTimeRulerFormat", {{"format", 4}}, error) &&
++              run(settings, "project.setScaleMode", {{"enabled", true}, {"root", 3}, {"scale", "dorian"}}, error),
++          "SC-361/362: choose a non-default ruler and scale in the staged Set");
++    for (auto* song : {staged.store.get(), plain.store.get()}) {
++        OpJournal journal(*song);
++        check(run(journal, "track.create", {{"id", 1}, {"kind", "midi"}, {"name", "Keys"}}, error) &&
++                  run(journal, "clip.create", {{"id", 1}, {"track", 1}, {"kind", "midi"},
++                                               {"pos", 0}, {"length", 5765760}}, error),
++              "SC-362: create a MIDI clip in each Set");
++    }
++    const auto paste = [](Store& from, Store& to) {
++        const auto copy = clip_edit::copyClip(from, 1, 48000);
++        const auto edit = clip_edit::preparePaste(to, copy, 2, 1, {0, 5765760}, 48000);
++        return edit.ok && clip_edit::commitPrepared(to, edit).ok &&
++               countRows(to, "SELECT count(*) FROM clips WHERE id=2 AND kind='midi'") == 1;
++    };
++    check(paste(*staged.store, *plain.store) &&
++              scalarText(*plain.store, "SELECT scale_id FROM clip_properties WHERE clip_id=?", 2) == "dorian" &&
++              scalarInt(*plain.store, "SELECT scale_root FROM clip_properties WHERE clip_id=?", 2) == 3 &&
++              !plain.store->db().tableExists("project_scale_mode") && !plain.store->db().tableExists("project_time_ruler"),
++          "SC-362: paste the clip scale into a plain Set without adding project settings");
++    check(paste(*plain.store, *staged.store) &&
++              countRows(*staged.store, "SELECT count(*) FROM clip_properties WHERE clip_id=2 AND scale_id IS NOT NULL") == 0 &&
++              countRows(*staged.store, "SELECT count(*) FROM project_scale_mode WHERE root=3 AND scale_id='dorian'") == 1 &&
++              countRows(*staged.store, "SELECT count(*) FROM project_time_ruler WHERE format=4") == 1,
++          "SC-361/362: a plain clip stays unscaled and leaves the destination scale and ruler alone");
++}
++
+ void testTimeRulerFormat() {
+     Fixture f("ruler");
+     std::string error;
+@@ -511,6 +548,7 @@ int main() {
+     try {
+         testTimeRulerFormat();
+         testSongScale();
++        testControlBarPaste();
+         testRegistryGrew();
+         testScalarSetters();
+         testClips();
+diff --git a/adi_daw/tests/test_ui_shell.cpp b/adi_daw/tests/test_ui_shell.cpp
+index a66bf693d..f1f4e830f 100644
+--- a/adi_daw/tests/test_ui_shell.cpp
++++ b/adi_daw/tests/test_ui_shell.cpp
+@@ -43345,6 +43345,12 @@ void controlBarScale(const std::filesystem::path &dir) {
+     check(read.clip && read.clip->scale.local && read.clip->scale.root == 3 && read.clip->scale.id == "dorian" &&
+               bar.scaleRoot.text == "D#/Eb" && bar.scaleName.text == "Dorian" && root.clipView.notes.highlightScale,
+           "SC-362: the selection follows the bar and Highlight Scale starts on");
++    allocations = 0;
++    audit = true;
++    for (int i = 0; i < 100; ++i)
++        bar.refreshScale();
++    audit = false;
++    check(allocations == 0, "SC-362: unchanged scale controls allocate nothing on a frame");
+     bar.scaleMode.onClick();
+     root.frame();
+     check(!bar.scaleMode.getToggleState() && !bar.scaleRoot.isEnabled() && !bar.scaleName.isEnabled() &&
+@@ -51191,9 +51197,9 @@ int main(int argc, char **argv) {
+               "the Mac's menu bar: File, Edit, Create, View, Options, Navigate, Help");
+         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
+                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
+-                                                   C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
++                                                   C::SnapToGrid, C::FixedGrid, 0, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
+                                                    C::CueSwitches, C::SoloInPlace, 0, 0},
+-              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, then "
++              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Time Ruler Format, Delay Compensation, Chase MIDI Notes, then "
+               "Solo in Place (§18.6) and Accessibility (§40.1.3)");
+         check(items("File") == std::vector<int>{C::NewProject, C::OpenProject, C::OpenBackup, 0, 0, C::TakeSnapshot, C::SaveAs,
+                                                 C::SaveCopy, C::CollectAllAndSave, C::CollectAndExport, C::ManageProjectFiles,
+@@ -51212,10 +51218,10 @@ int main(int argc, char **argv) {
+               "Collect and Export after them, then audio/video and MIDI clip export. It ends with Quit [P:export#1]");
+         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
+                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
+-                                                   C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
++                                                   C::SnapToGrid, C::FixedGrid, 0, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
+                                                    C::CueSwitches, C::SoloInPlace, 0, 0, 0,
+                                                    C::Settings},
+-              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, Solo in "
++              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Time Ruler Format, Delay Compensation, Chase MIDI Notes, Solo in "
+               "Place (§18.6), Accessibility (§40.1.3), then Settings off the Mac "
+               "(§2.3)");
+ #endif
