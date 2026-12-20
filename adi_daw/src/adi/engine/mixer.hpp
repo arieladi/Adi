@@ -98,6 +98,10 @@ struct StripLanes {
     const AutomationLaneProgram* mute = nullptr;     ///< 0.5 or more is muted
     const AutomationLaneProgram* panLeft = nullptr;
     const AutomationLaneProgram* panRight = nullptr;
+    // SC-295: a Drum Return routed outside its Groups bypasses their strips.
+    // Bind their mute lanes on the message thread, owned with the host lane.
+    struct GroupMute { const AutomationLaneProgram* lane; bool muted; };
+    std::vector<GroupMute> groupMutes{};
 };
 
 class StripNode;
