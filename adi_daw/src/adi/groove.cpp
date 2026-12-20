@@ -2,10 +2,11 @@
 #include "adi/groove.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/note_transforms.hpp"
-#include "adi/store_rows.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <random>
@@ -35,7 +36,13 @@ Tick positiveMod(Tick time, Tick span) {
     return remainder < 0 ? remainder + span : remainder;
 }
 }
-void Pattern::apply(Tick clip, std::uint64_t voice, Tick& start, Tick& level, double amount) const {
+std::uint64_t newDraw() noexcept {
+    static std::atomic<std::uint64_t> serial{
+        static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())};
+    return serial.fetch_add(1,std::memory_order_relaxed);
+}
+void Pattern::apply(Tick clip, std::uint64_t voice, Tick& start, Tick& level, double amount,
+                    Tick* duration, std::uint64_t draw) const {
     if (start < -maxLength || start > maxLength || notes.empty()) return;
     const Tick remainder = positiveMod(start, base);
     const Tick correction = remainder * 2 >= base ? base - remainder : -remainder;
@@ -58,13 +65,22 @@ void Pattern::apply(Tick clip, std::uint64_t voice, Tick& start, Tick& level, do
                                                        std::abs(velocity) / 100. * global)), 1, 127);
     }
     if (random > 0 && global > 0) {
-        // One repeatable draw per voice so rebuilding, seeking and committing agree.
-        // The seed is cut to 32 bits on purpose, so that every platform draws the same value.
-        std::minstd_rand rng(static_cast<std::minstd_rand::result_type>(
-            static_cast<std::uint32_t>((voice * 48271u) ^ static_cast<std::uint64_t>(clip))));
-        rng.discard(2);
-        delta += (static_cast<double>(rng()) / std::minstd_rand::max() - .5) *
-                 static_cast<double>(base) * random / 100. * global;
+        // SC-240: a 240-tick sixteenth at 960 PPQ gave ±51.3 ticks at 100%.
+        // Draw each edge separately. A voice keeps its timing across graph rebuilds.
+        const auto id = static_cast<std::uint64_t>(clip);
+        std::seed_seq seed{static_cast<std::uint32_t>(id),static_cast<std::uint32_t>(id>>32),
+                           static_cast<std::uint32_t>(voice),static_cast<std::uint32_t>(voice>>32),
+                           static_cast<std::uint32_t>(draw),static_cast<std::uint32_t>(draw>>32)};
+        std::minstd_rand rng(seed);
+        const double radius = static_cast<double>(base) * (51.3/240.) * random / 100. * global;
+        const auto edge = [&]() -> Tick {
+            return std::llround(delta + (2. * static_cast<double>(rng()) / std::minstd_rand::max() - 1.) * radius);
+        };
+        const auto on = edge();
+        if (duration && *duration>0 && *duration<=maxLength)
+            *duration = std::max<Tick>(1,*duration + (edge()-on));
+        start += on;
+        return;
     }
     start += std::llround(delta);
 }
@@ -91,20 +107,6 @@ const std::map<Tick, Pattern>& swings() {
 const Pattern* Pool::forClip(Tick clip) const {
     const auto found = assignments.find(clip);
     return found == assignments.end() ? nullptr : &patterns.at(found->second);
-}
-void Pool::projectMidi(rows::Model& model) const {
-    if (assignments.empty()) return;
-    for (auto* batch : {&model.notes, &model.slotNotes}) {
-        std::uint64_t index = 0;
-        for (auto& n : *batch) {
-            ++index;
-            if (const auto* p = forClip(n.clipId)) {
-                auto start = n.startTicks;
-                p->apply(n.clipId, n.noteId ? n.noteId : index, start, n.velOn, amount);
-                if (n.durTicks > 0 && start <= std::numeric_limits<Tick>::max() - n.durTicks) n.startTicks = start;
-            }
-        }
-    }
 }
 Tick Pool::nextId() const {
     if (patterns.empty()) return 1;

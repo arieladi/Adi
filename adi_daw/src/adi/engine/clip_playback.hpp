@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 namespace adi { class Store; }
+namespace adi::groove { struct Pool; }
 namespace adi::audio { class ProgressiveDecoder; enum class PitchCompareSide; }
 namespace adi::engine {
 struct ClipProject;
@@ -38,7 +39,7 @@ void renderClipFadesIntoAudio(const Store&, const rows::Model&, const rows::Clip
                               std::uint32_t sampleRate, std::stop_token = {});
 [[nodiscard]] bool sameLaunchSource(const ClipProject&, const ClipProject&) noexcept;
 [[nodiscard]] bool launchFilesCurrent(const ClipProject&);
-void projectMidiGrooves(const ClipProject&, rows::Model&);
+const groove::Pool& clipGrooves(const ClipProject&) noexcept;
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject&) noexcept;
 bool sameStoredLaunchSources(const ClipProject&, const ClipProject&);
 bool sameStoredWarpSource(const ClipProject&, const ClipProject&, std::int64_t clip);

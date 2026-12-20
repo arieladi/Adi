@@ -3,18 +3,27 @@
 #include "adi/blob.hpp"
 #include "adi/ops.hpp"
 #include "adi/textproj.hpp"
+#include <array>
 #include <map>
 
 namespace adi::rows { struct Model; }
 namespace adi::groove {
 using Tick = std::int64_t;
+// Grid indices in the order offered by the Groove Pool.
+struct Division { const char* label; Tick ticks; };
+inline constexpr std::array<Division,6> divisions{{
+    {"1/4",textproj::kPPQ},{"1/8",textproj::kPPQ/2},{"1/8T",textproj::kPPQ/3},
+    {"1/16",textproj::kPPQ/4},{"1/16T",textproj::kPPQ/6},{"1/32",textproj::kPPQ/8}
+}};
+std::uint64_t newDraw() noexcept;
 struct Pattern {
     std::string name;
     Tick length = textproj::kPPQ, base = textproj::kPPQ / 4;
     double quantize = 0, timing = 100, random = 0, velocity = 0;
     std::vector<NoteRecord> notes;
     // A projection onto playback or Commit. Never mutate the source stream.
-    void apply(Tick clip, std::uint64_t voice, Tick& start, Tick& level, double amount) const;
+    void apply(Tick clip, std::uint64_t voice, Tick& start, Tick& level, double amount,
+               Tick* duration = nullptr, std::uint64_t draw = 0) const;
 };
 struct Pool {
     bool available = false;
@@ -22,7 +31,6 @@ struct Pool {
     std::map<Tick, Pattern> patterns;
     std::map<Tick, Tick> assignments;
     const Pattern* forClip(Tick clip) const;
-    void projectMidi(rows::Model&) const;
     Tick nextId() const;
 };
 // Negative chooser keys denote generated patterns. Stored IDs are positive.

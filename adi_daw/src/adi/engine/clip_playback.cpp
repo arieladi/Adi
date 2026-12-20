@@ -168,8 +168,8 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
     clip_edit::projectAudioGrooves(p->rows,p->grooves);
     return p;
 }
-void projectMidiGrooves(const ClipProject& project, rows::Model& model) {
-    project.grooves.projectMidi(model);
+const groove::Pool& clipGrooves(const ClipProject& project) noexcept {
+    return project.grooves;
 }
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject& project) noexcept {
     return project.noteExpressions;
