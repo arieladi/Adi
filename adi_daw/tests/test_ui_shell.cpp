@@ -41304,6 +41304,156 @@ void automationChooserPersistence(AppCommands &commands, const std::filesystem::
         check(root.automationTarget(2) == selected, "the MIDI track still shows its Pan envelope after reopening");
     }
 }
+void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "song-tempo.adi", true, {}, error);
+    check(document != nullptr, "a project for Song Tempo on Main");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "song-tempo");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.setAutomationMode(true);
+    root.frame();
+    auto &headers = root.arrangement.headers;
+    const auto menu = headers.automationChooserMenu(1, false);
+    std::function<void()> chooseTempo;
+    bool grooveWaiting = false;
+    for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+        const auto &item = it.getItem();
+        if (item.text == "Song Tempo" && item.isEnabled)
+            chooseTempo = item.action;
+        if (item.text.contains("Global Groove Amount") && item.text.contains("Groove Pool"))
+            grooveWaiting = !item.isEnabled;
+    }
+    const auto ordinary = root.automationChoices(2);
+    check(chooseTempo && std::none_of(ordinary.begin(), ordinary.end(), [](const auto &target) {
+              return target.paramName == "Song Tempo";
+          }), "SC-547: only Main offers Song Tempo in Mixer");
+    check(grooveWaiting, "SC-547: Global Groove Amount is disabled with the Groove Pool reason");
+    if (!chooseTempo)
+        return;
+    chooseTempo();
+    const auto tempo = root.automationTarget(1);
+    constexpr auto beat = textproj::kPPQ;
+    const auto count = root.current()->automationLanes.size();
+    check(tempo.paramName == "Song Tempo" && tempo.unit == "BPM" &&
+              root.addAutomationPoint(1, beat, 100.) && root.addAutomationPoint(1, 3 * beat, 160.) &&
+              root.current()->tempo->bpmAt(2 * beat) == 130.,
+          "SC-547: adding Main breakpoints creates a linear ramp in the playback tempo map");
+    const auto pointAt = [&](std::int64_t tick) -> std::uint64_t {
+        if (const auto *data = envelopeOf(*root.current(), tempo).data)
+            for (const auto &point : data->points)
+                if (point.time == tick && point.value == root.current()->tempo->bpmAt(tick))
+                    return point.id;
+        return 0;
+    };
+    const auto undoTempo = [&] { return root.command(AppCommands::Undo) && document->synchronise(); };
+    const auto laneId = root.current()->songTempo->id;
+    check(root.addAutomationPoint(1, 2 * beat, 130.) &&
+              root.simplifyAutomationRange(laneId, beat, 3 * beat, .01) && !pointAt(2 * beat) &&
+              root.current()->tempo->bpmAt(2 * beat) == 130. && undoTempo() && pointAt(2 * beat) && undoTempo(),
+          "SC-547: Simplify removes a redundant tempo breakpoint and preserves the ramp");
+    const edit::AutomationTransform stretch{0, 4 * beat, 0, 8 * beat, std::nullopt, false};
+    check(root.transformAutomationRange(laneId, stretch, "Stretch Automation") &&
+              pointAt(2 * beat) && pointAt(6 * beat) && !pointAt(beat) &&
+              root.current()->tempo->bpmAt(8 * beat) == 160. && undoTempo(),
+          "SC-547: stretching Song Tempo moves the map events in one undo step");
+    const edit::AutomationTransform skew{0, 4 * beat, 0, 4 * beat,
+        edit::AutomationValueTransform{20., 999., 20., 999., 20., 500., false}, false};
+    check(root.transformAutomationRange(laneId, skew, "Skew Automation") &&
+              root.current()->tempo->bpmAt(3 * beat) < 160. &&
+              root.current()->tempo->bpmAt(4 * beat) == 160. && root.current()->tempo->bpmAt(8 * beat) == 160. &&
+              undoTempo(), "SC-547: skew leaves the unselected tempo unchanged");
+    const edit::AutomationTransform scaleTempo{0, 4 * beat, 0, 4 * beat,
+        edit::AutomationValueTransform{20., 999., 20., 500., 20., 500., false}, false};
+    check(root.addAutomationPoint(1, 12 * beat, 70.) &&
+              root.transformAutomationRange(laneId, scaleTempo, "Stretch Automation") &&
+              root.current()->tempo->bpmAt(3 * beat) < 160. &&
+              std::abs(root.current()->tempo->bpmAt(4 * beat) - 150.) < 1.e-8 && std::abs(root.current()->tempo->bpmAt(9 * beat) - 100.) < 1.e-8 &&
+              undoTempo() && root.transformAutomationRange(laneId, stretch, "Stretch Automation") &&
+              std::abs(root.current()->tempo->bpmAt(8 * beat) - 110.) < 1.e-8 && std::abs(root.current()->tempo->bpmAt(10 * beat) - 90.) < 1.e-8 &&
+              undoTempo() && undoTempo(), "SC-547: scaling and outward stretch resume the original ramp");
+    const edit::AutomationTransform compressTempo{0, 4 * beat, 0, 1, std::nullopt, false};
+    check(root.transformAutomationRange(laneId, compressTempo, "Stretch Automation") &&
+              root.current()->tempo->bpmAt(0) == 100. && undoTempo(),
+          "SC-547: when two breakpoints round to the same tick the later point wins");
+    auto &canvas = root.arrangement.canvas;
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(1, 112);
+    geometry.scale = 48;
+    geometry.left = 0;
+    root.arrangement.changed();
+    root.frame();
+    const auto selectTempo = [&] {
+        for (const auto &body : canvas.laneBodies()) {
+            if (body.track->id != 1 || body.target != tempo)
+                continue;
+            const juce::Point<float> start{static_cast<float>(geometry.x(beat / 2)), body.top + 12.f};
+            canvas.mouseDown(pressAt(canvas, start));
+            canvas.mouseUp(pressAt(canvas, start));
+            canvas.selectAutomationSpan(0, 4 * beat);
+            return canvas.hasAutomationSelection();
+        }
+        return false;
+    };
+    int offeredShapes = 0;
+    bool unsupported = false;
+    root.arrangement.onContextMenu = [&](juce::Point<int>, bool, const engine::AutomationLaneNode *,
+                                         const juce::PopupMenu &items) {
+        for (juce::PopupMenu::MenuItemIterator top(items); top.next();)
+            if (top.getItem().text == "Insert Shape" && top.getItem().subMenu)
+                for (juce::PopupMenu::MenuItemIterator shape(*top.getItem().subMenu); shape.next();) {
+                    ++offeredShapes;
+                    const auto &label = shape.getItem().text;
+                    unsupported = unsupported || label.startsWith("Exponential") || label.startsWith("Logarithmic");
+                }
+    };
+    if (selectTempo())
+        for (const auto &body : canvas.laneBodies())
+            if (body.track->id == 1 && body.target == tempo) {
+                const auto popup = pressAt(canvas, {static_cast<float>(geometry.x(2 * beat)), body.top + 12.f},
+                                           juce::ModifierKeys::rightButtonModifier);
+                canvas.mouseDown(popup);
+                canvas.mouseUp(popup);
+                break;
+            }
+    root.arrangement.onContextMenu = {};
+    check(offeredShapes == 6 && !unsupported, "SC-547: Song Tempo offers only shapes its map can store");
+    using TempoCommand = AdiRootComponent::ClipCommand;
+    check(selectTempo() && root.automationClipboard(TempoCommand::Copy) && root.deleteAutomationRange() &&
+              !pointAt(beat) && !pointAt(3 * beat) && selectTempo() && root.automationClipboard(TempoCommand::Paste) &&
+              pointAt(beat) && root.current()->tempo->bpmAt(3 * beat) == 160. && undoTempo() && undoTempo(),
+          "SC-547: copy, delete and paste operate on Song Tempo");
+    check(selectTempo() && root.automationClipboard(TempoCommand::Cut) && !pointAt(beat) && undoTempo() &&
+              selectTempo() && root.automationClipboard(TempoCommand::Duplicate) && pointAt(5 * beat) &&
+              root.current()->tempo->bpmAt(7 * beat) == 160. && undoTempo(),
+          "SC-547: cut and duplicate keep the tempo offsets");
+    const bool hadStart = pointAt(0) != 0;
+    const auto movedId = pointAt(beat);
+    check((!hadStart || root.deleteAutomationPoint(1, pointAt(0))) && !pointAt(0) &&
+              root.editSongTempo({{movedId, 0, 100.}}, {0}, "Moving Breakpoints") &&
+              pointAt(0) == movedId && !pointAt(beat) && undoTempo() && (!hadStart || undoTempo()),
+          "SC-547: a drag overwriting the implicit start moves the real breakpoint to zero");
+    check(pointAt(beat) && root.moveAutomationPoint(1, pointAt(beat), 2 * beat, 110.) &&
+              !pointAt(beat) && pointAt(2 * beat) &&
+              root.moveAutomationPoint(1, pointAt(2 * beat), 2 * beat, 110.25, true) &&
+              root.current()->tempo->bpmAt(2 * beat) == 110.25,
+          "SC-547: moving and typing a tempo edits the displayed map");
+    check(root.deleteAutomationPoint(1, pointAt(2 * beat)) && !pointAt(2 * beat) &&
+              root.command(AppCommands::Undo) && document->synchronise() && pointAt(2 * beat),
+          "SC-547: deleting a tempo breakpoint and Undo update the same envelope");
+    check(root.drawAutomationStroke(1, tempo, 0, 2 * beat, {{0, 90.}, {beat, 145.}}, true, root.committedGeneration()) &&
+              root.current()->tempo->bpmAt(beat / 2) == 90. && root.current()->tempo->bpmAt(beat) == 145. &&
+              root.current()->tempo->bpmAt(2 * beat) == 110.25 && root.command(AppCommands::Undo) &&
+              document->synchronise() && !pointAt(beat), "SC-547: one pencil stroke edits only its span in one undo step");
+    check(root.drawAutomationStroke(1, tempo, 0, 2 * beat + 1, {{0, 90.}, {beat, 105.}, {2 * beat, 150.}},
+                                    false, root.committedGeneration()) &&
+              root.current()->tempo->events.front().curve == 2 && root.current()->tempo->events.front().tension != 0. &&
+              root.current()->automationLanes.size() == count,
+          "SC-547: a fitted freehand bend uses the map's own curve and tension with no automation row");
+}
 void automationChooserControls(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "automation-chooser-controls.adi", true, test::knobsLoader("7"), error);
@@ -43505,6 +43655,21 @@ void lockEnvelopes(const std::filesystem::path &parent) {
     check(!follows() && savedLock.get("editing.automationFollowsClips") == false &&
               button.getToggleState() && menuMatches(true) && undoStep() == baseline,
           "the padlock toggles and saves the setting, ticks Options, and adds no Undo step");
+    auto &selection = root.arrangement.geometry.selection;
+    selection.track = track;
+    selection.start = start;
+    selection.end = start + bar;
+    root.publishSelection();
+    const bool duplicated = root.command(AppCommands::DuplicateTime);
+    root.frame();
+    const auto held = points();
+    const auto *copiedTrack = root.reader().findTrack(track);
+    check(duplicated && copiedTrack && copiedTrack->clips.size() == 2 &&
+              std::none_of(held.begin(), held.end(), [&](const auto &point) { return point.time == start + bar + inside; }),
+          "SC-556: with the padlock on, Duplicate Time copies the clip without its Volume breakpoint");
+    check(duplicated && root.command(AppCommands::Undo) && points() == original && undoStep() == baseline,
+          "SC-556: one Undo restores the original locked selection's envelope");
+    root.frame();
     const auto move = [&] {
         const bool moved = root.placeClips({{clipId, track, destination}}, "Move Clip");
         root.frame();
@@ -49757,6 +49922,13 @@ int main(int argc, char **argv) {
         adi::uitest::AssertionWatch probe;
         jassertfalse;
         check(probe.count() == 1, "an assertion is logged and counted");
+#if JUCE_WINDOWS
+        using Watch = adi::uitest::AssertionWatch;
+        const juce::String resize = "JUCE Assertion failure in native/juce_Direct2DHwndContext_windows.cpp:482";
+        check(Watch::environment(resize, true) != nullptr && Watch::environment(resize, false) == nullptr &&
+                  Watch::environment("JUCE Assertion failure in native/juce_Direct2DHwndContext_windows.cpp:483", true) == nullptr,
+              "only the known swap-chain resize on a noninteractive service station is counted apart");
+#endif
     }
 #endif
     const bool write = argc == 2 && std::string(argv[1]) == "--write-references";
@@ -54397,6 +54569,7 @@ int main(int argc, char **argv) {
     trace("automationMode", [&] { automationMode(commands, temp.path()); });
     trace("automationFollowsControl", [&] { automationFollowsControl(commands, temp.path()); });
     trace("automationChooserPersistence", [&] { automationChooserPersistence(commands, temp.path()); });
+    trace("songTempoEnvelope", [&] { songTempoEnvelope(commands, temp.path()); });
     trace("automationChooserControls", [&] { automationChooserControls(commands, temp.path()); });
     trace("steppedDeviceAutomation", [&] { steppedDeviceAutomation(commands, temp.path()); });
     trace("nativeActivatorReset", [&] { nativeActivatorReset(commands, temp.path()); });
@@ -54571,6 +54744,14 @@ int main(int argc, char **argv) {
     trace("windowTeardownRunsTimers", [&] { windowTeardownRunsTimers(); });
     trace("popupLifetimeOnClose", [&] { popupLifetimeOnClose(commands, temp.path()); });
     trace("paintHygiene", [&] { paintHygiene(commands, temp.path()); });
+#if JUCE_WINDOWS
+    // This suite runs no message loop. Dismissed menus and callouts still own native peers
+    // through their modal callbacks. Release them before JUCE tears down the VBlank dispatcher,
+    // or the last peer's destructor recreates it and retains the DirectX adapters.
+    check(juce::ModalComponentManager::getInstance()->getNumModalComponents() == 0, "no active modal at shell shutdown");
+    juce::ModalComponentManager::deleteInstance();
+    check(juce::ComponentPeer::getNumPeers() == 0, "no native peer survives the window fixtures");
+#endif
 #if JUCE_LOG_ASSERTIONS
     check(assertions.count() == 0, ("no JUCE assertion in the run; the last: " + assertions.last().toStdString()).c_str());
     if (assertions.queueFull() > 0)

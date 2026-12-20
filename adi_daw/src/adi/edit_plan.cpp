@@ -350,7 +350,7 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
             }
             for(const auto& envelope:batch.envelopes)
                 edit::placeAutomationMaterial(store,rows,ids,time,envelope.track,envelope.begin,
-                                               envelope.end,envelope.envelopes,options.referenceRate);
+                                               envelope.end,envelope.envelopes,options.referenceRate,ClipMove::None,envelope.deleteRange);
             for(const auto& [envelope,edge]:moves)
                 edit::placeAutomationMaterial(store,rows,ids,time,envelope.track,envelope.begin,
                                                envelope.end,envelope.envelopes,options.referenceRate,edge);

@@ -2,6 +2,7 @@
 
 #include "adi/track_audio_input.hpp"
 #include "adi/engine/snapshot.hpp"
+#include "adi/engine/curves.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/clip_fade_shapes.hpp"
@@ -252,9 +253,11 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     // --- tempo -----------------------------------------------------------------
     {
         auto tempo = std::make_shared<TempoMap>();
+        auto points = std::make_shared<AutomationEnvelopeNode>();
+        points->id = points->laneId = -1; // no automation_data or automation_lanes row
         {
             SQLite::Statement st(db,
-                "SELECT pos_ticks, bpm, curve, tension FROM tempo_map ORDER BY pos_ticks, id");
+                "SELECT pos_ticks, bpm, curve, tension, id FROM tempo_map ORDER BY pos_ticks, id");
             std::int64_t lastTick = -1;
             while (st.executeStep()) {
                 const auto pos = st.getColumn(0).getInt64();
@@ -265,6 +268,11 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                     continue;
                 tempo->events.push_back({pos, bpm, curve >= 0 && curve <= 2 ? curve : 0,
                                          std::isfinite(tension) ? tension : 0.0});
+                const auto& event = tempo->events.back();
+                const auto shape = event.curve == 2 ? CurveShape::Bezier :
+                                   event.curve == 1 ? CurveShape::Linear : CurveShape::Hold;
+                points->points.push_back({static_cast<std::uint64_t>(st.getColumn(4).getInt64()), pos, bpm,
+                                          static_cast<float>(event.tension), static_cast<std::uint8_t>(shape)});
                 lastTick = pos;
             }
         }
@@ -273,6 +281,22 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         // so it assumes 120 from the start rather than dividing by nothing.
         if (tempo->events.empty() || tempo->events.front().posTicks != 0)
             tempo->events.insert(tempo->events.begin(), {0, 120.0, 0});
+
+        // Keep an empty project's implicit 120 out of the authored-parameter filter.
+        if (!points->points.empty() && points->points.front().time != 0)
+            points->points.insert(points->points.begin(), {0, 0, 120., 0.f, 0});
+        if (previous.songTempo && *previous.songTempo->envelopes.front() == *points)
+            snap->songTempo = previous.songTempo;
+        else {
+            auto lane = std::make_shared<AutomationLaneNode>();
+            lane->id = points->laneId;
+            lane->ownerKind = "track";
+            lane->paramRef = "songTempo";
+            lane->valueDomain = "real";
+            lane->defaultValue = 120.;
+            lane->envelopes.push_back(std::move(points));
+            snap->songTempo = std::move(lane);
+        }
 
         if (previous.tempo && previous.tempo->events == tempo->events)
             snap->tempo = previous.tempo;      // shared

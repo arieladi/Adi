@@ -1565,7 +1565,7 @@ PreparedEdit prepareDeleteRange(Store& store,const RangeSelection& selection,con
         for(const auto& lane:scope.targets) {
             batch.clear.push_back({lane,scope.bounds});
             if(options.policy.automationFollowsClips)
-                batch.envelopes.push_back({lane.track,selection.begin,selection.end,Payload::array()});
+                batch.envelopes.push_back({lane.track,selection.begin,selection.end,Payload::array(),true});
         }
         result=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),options,ids,"Delete Material");
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
@@ -2217,9 +2217,12 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
-PreparedEdit prepareDuplicateTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate,bool edgeFades) {
+PreparedEdit prepareDuplicateTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate,bool edgeFades,bool lockEnvelopes) {
     try {
-        Read read(store.db());const auto copy=copyTime(store,beginTicks,endTicks,referenceRate);
+        Read read(store.db());auto copy=copyTime(store,beginTicks,endTicks,referenceRate);
+        // SC-556: insertion already shifts global envelopes and holds the value at the cut.
+        // Leave that hold intact while duplicating the clips and their own envelopes.
+        if(copy.ok && lockEnvelopes)copy.timeline.at("automation").clear();
         auto result=preparePasteTime(store,copy,endTicks,referenceRate,edgeFades);
         for(auto& request:result.requests)request.label="Duplicate Time";
         return result;

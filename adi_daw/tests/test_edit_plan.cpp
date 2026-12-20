@@ -1118,6 +1118,44 @@ void automationAdmissionAndPolicy() {
               "locked material placement retains nested device/send rows and restores exact typed state on Undo");
     }
 }
+void deleteEnvelopeJoin() {
+    Project project;auto& store=*project.store;
+    addClip(store,7,21,0,0,4*q);
+    store.db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value)"
+                    " VALUES(91,'track',21,'pan','real','',-1,1)");
+    std::vector<AutomationPoint> points;
+    for(int i=0;i<5;++i) {
+        AutomationPoint point{};point.time=i*q;point.value=i*0.25-0.5;
+        point.point_id=static_cast<std::uint64_t>(i+10);point.curve=5;point.tension=0.5f;
+        points.push_back(point);
+    }
+    if(!store.putAutomationData(91,{},writeStream<AutomationPoint>(FourCC::Automation,points)))
+        throw std::runtime_error("write automation join fixture");
+    const ReadGuard before(store);
+    const auto joined=[&] {
+        const auto bytes=store.getAutomationData(91,{});
+        if(!bytes)return false;
+        const StreamReader<AutomationPoint> reader(*bytes,FourCC::Automation);
+        const auto left=reader.at(0),right=reader.at(1),tail=reader.at(2);
+        return reader.count()==3 && left && right && tail && left->point_id==10 && left->time==0 &&
+               left->value==-0.5 && left->curve==1 && left->tension==0 && right->time==3*q &&
+               right->point_id==13 && right->value==0.25 && right->curve==5 && right->tension==0.5f &&
+               tail->time==4*q && tail->point_id==14;
+    };
+    const clip_edit::RangeSelection selection{{21},{0,q},{0,3*q}};
+    check(commit(store,clip_edit::prepareDeleteRange(store,selection,48000)) && joined(),
+          "SC-545: range Delete joins surviving points with a straight line and no guards or time shift");
+    check(History(store).undo().ok && typedRows(store)==before.rows,"SC-545: Undo restores the clip and curve");
+    automation::LaneSpec pan;pan.id=91;pan.ownerId=21;pan.paramRef="pan";pan.valueDomain="real";
+    const std::array selected{pan};
+    check(commit(store,edit::prepareDeleteAutomationRange(store,selected,q,3*q,48000)) && joined(),
+          "SC-545: deleting the envelope selection alone joins the same neighbours");
+    check(History(store).undo().ok && typedRows(store)==before.rows,"SC-545: exact envelope Undo");
+    check(commit(store,clip_edit::prepareDeleteRange(store,selection,locked())) &&
+          tableRows(store,"automation_data")==before.rows.at("automation_data"),
+          "SC-545: Lock Envelopes keeps every point and curve unchanged");
+}
+
 void explicitEnvelopeRanges() {
     Project project;auto& store=*project.store;
     addClip(store,7,21,0,0,4*q);
@@ -1556,7 +1594,7 @@ int main() {
         clipEditBoundaries();anchoredLeftTrim();trimSourceZeroAndCollapse();trimPhysicalPinsAndCapture();trimWarpFadeDomains();relationsAndSurvivors();swapsAndSparseGroups();completeChildrenAndResize();explicitScopeAndConversions();takeLaneEdits();roundedPhysicalBoundaries();
         takeCompEdits();compTakeAudio();compRetainsSplitFade();compLegacyTempoPrelude();
         signedIdentitiesAndKinds();preparationAndTransactions();descriptionBinding();moveAutomationEdges();touchingAutomationEdges();automationAdmissionAndPolicy();
-        explicitEnvelopeRanges();irrelevantRowsAndAliasDeletion();placementAdapters();sparseClipClipboard();seededTransactions();
+        deleteEnvelopeJoin();explicitEnvelopeRanges();irrelevantRowsAndAliasDeletion();placementAdapters();sparseClipClipboard();seededTransactions();
     } catch(const std::exception& error) {check(false,error.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;
 }

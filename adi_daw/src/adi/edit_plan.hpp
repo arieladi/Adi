@@ -105,6 +105,7 @@ struct EnvelopePlacement {
     std::int64_t track;
     clip_edit::TimePoint begin,end;
     Payload envelopes;
+    bool deleteRange = false;
 };
 struct PlacementBatch {
     std::vector<Payload> incoming;

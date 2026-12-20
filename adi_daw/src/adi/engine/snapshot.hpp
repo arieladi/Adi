@@ -265,6 +265,8 @@ struct SampleSlotNode {
 /// stamp it; nothing else touches `seq`.
 struct Snapshot : Sequenced {
     std::shared_ptr<const TempoMap> tempo;
+    // Read-only view of tempo_map for Main's chooser. Never a playback automation lane.
+    std::shared_ptr<const AutomationLaneNode> songTempo;
     std::vector<std::shared_ptr<const TrackNode>> tracks;
     // Sorted by persistent id, not a display order. Filter by trackId or the
     // raw target address; unresolved anchors retain all their text/metadata.

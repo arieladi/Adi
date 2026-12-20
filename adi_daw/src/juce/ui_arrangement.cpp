@@ -4219,6 +4219,8 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
                                       if (safe) safe->root.showAutomation(track, t);
                                   });
         }
+        if (mainTrack)
+            byDevice["Mixer"].addItem("Global Groove Amount (requires Groove Pool)", false, false, [] {});
         for (const auto &key : order)
             show.addSubMenu(juce::String::fromUTF8(key.substr(0, key.rfind('#') == std::string::npos ? key.size() : key.rfind('#')).c_str()),
                             byDevice[key]);
@@ -4228,7 +4230,7 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
     if (root.automationMode()) {
         const juce::Component::SafePointer<ArrangementView> safe(this);
         const auto laneTarget = root.automationTarget(track);
-        menu.addItem("Add Automation Lane", root.automationOverlayShown(track), false, [safe, track, laneTarget] {
+        menu.addItem("Add Automation Lane", root.automationOverlayShown(track) && !isSongTempo(laneTarget), false, [safe, track, laneTarget] {
             if (safe)
                 safe->root.addAutomationLane(track, laneTarget);
         });
@@ -5583,6 +5585,9 @@ juce::PopupMenu TrackHeaderList::automationChooserMenu(std::int64_t track, bool 
         };
         menu.addItem(std::move(item));
     }
+    if (!device && !showAutomatedOnly_ && shown.ownerKind != "device" &&
+        std::any_of(choices.begin(), choices.end(), isSongTempo))
+        menu.addItem("Global Groove Amount (requires Groove Pool)", false, false, [] {});
     if (device)
         menu.addItem("Show Automated Parameters Only", true, showAutomatedOnly_, [safe] {
             if (safe)
@@ -7197,6 +7202,11 @@ void ArrangementCanvas::automationContextMenu(const juce::MouseEvent &e) {
         const bool discrete = discreteAutomationEnvelope(edit->target, lane);
         juce::PopupMenu shapes;
         for (const auto &[shape, label] : kArrangementShapes) {
+            using Shape = automation::Shape;
+            if (isSongTempo(edit->target) &&
+                (shape == Shape::ExponentialRise || shape == Shape::ExponentialFall ||
+                 shape == Shape::LogarithmicRise || shape == Shape::LogarithmicFall))
+                continue;
             if (shape != automation::Shape::Square && discrete)
                 continue;
             shapes.addItem(label, [safe, address = *edit, chosenShape = shape, rangeBegin, rangeEnd, generation] {
@@ -8199,6 +8209,19 @@ bool ArrangementCanvas::commitAutomationDrag(const AutomationDrag &drag) {
             return view.root.replaceAutomationRange(lane.lane, begin, end, knots, "Move Automation Segment");
         }
 
+        if (isSongTempo(lane.target)) {
+            if (drag.lanes.size() != 1) {
+                view.root.say("Move Song Tempo separately from the other envelopes.");
+                return false;
+            }
+            std::vector<engine::AutomationPointNode> moved;
+            for (const auto &point : lane.points) {
+                const auto value = automationDragValue(*envelope.lane, lane.target, point.value, drag.valueDelta);
+                moved.push_back({point.id, point.time + drag.timeDelta, value, point.tension, point.curve});
+            }
+            return view.root.editSongTempo(std::move(moved), lane.overwritten,
+                                           drag.verticalOnly ? "Move Automation Segment" : "Moving Breakpoints");
+        }
         auto points = Payload::array();
         for (const auto &point : lane.points) {
             const auto value = automationDragValue(*envelope.lane, lane.target, point.value, drag.valueDelta);
@@ -8258,7 +8281,13 @@ void ArrangementCanvas::commitAutomationCurve(const AutomationPick &left, std::u
     auto request = automation::setCurve(left.data, left.lane, nullptr, Payload::array({left.point}), shape, tension);
     request.label = shape == static_cast<std::uint8_t>(engine::CurveShape::Linear) ? "Straighten Automation Segment"
                                                                                 : "Bend Automation Segment";
-    if (view.root.submitEdits({std::move(request)}))
+    if (isSongTempo(left.target)) {
+        auto changed = *point;
+        changed.curve = shape;
+        changed.tension = tension;
+        if (view.root.editSongTempo({changed}, {}, request.label.c_str()))
+            view.changed();
+    } else if (view.root.submitEdits({std::move(request)}))
         view.changed();
 }
 
