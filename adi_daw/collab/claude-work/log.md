@@ -4,6 +4,51 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-20 22:13 UTC · Job 2: three tests that failed by chance, branch `claude-work/steady-tests` at `fb12201c7`
+
+Made from main `08ea02466`. Only tests change, in eight files. **No product race was found** in any of the three; the evidence is below.
+
+### 1. `adi_tracked_render_queue_tests`: "the live edit commits while the render worker waits to load"
+
+- **Cause:** a tight wall-clock deadline. The owner gave the worker 10 s to reach its pause (`started.wait_for(10 s)`, and `resume.wait_for(10 s)` on the worker side). The worker first lowers itself to background priority, and macOS throttles that hard on a busy runner.
+  - The 20 Dec failure (PR 966, run 50603896914, macOS) took 20.14 s in a parallel ctest: the 10 s wait ran out, and the worker reached its pause only afterwards.
+  - The product does what it should. The pause comes after the pinned snapshot, and the live edit is free to commit.
+- **Change:** the owner waits until the worker pauses, or ends without pausing, with no deadline. ctest's own timeout still catches a hang. A guard releases the worker however the owner thread leaves, so its future cannot wait forever.
+- **Proof** (temporary, reverted):
+  - A sleep of 11 s put in the worker before `queue.run` makes the old test fail with exactly the CI message. The new test passes.
+  - With the worker skipping `queue.run` entirely, the new test fails at once with the same message, and does not hang.
+  - Under load:
+    - new test: 20 of 20 pass with 24 busy loops on 4 cores (up to 48 s per run), and 10 of 10 with 12 loops;
+    - old test: it also passed 10 of 10 with 12 loops and 4 of 4 with 48 loops. Linux's scheduler does not throttle a background thread as macOS does, so load alone does not reproduce the failure here.
+  - mac-probe run 50685992340, Apple clang, hardened, warnings as errors: passed in 2.90 s.
+
+### 2. `adi_ui_document_tests`: SC-417 "idle tick cost tracks plug-in count…"
+
+- **Cause:** the two shapes were timed one after the other, each in its own song. A spell of load during only one of them read as parameter cost.
+  - 19 Dec, run 50481681743, macOS zero-warnings leg: 20 devices gave 0.166 ms with 2 parameters but 0.616 ms with 700 (3.71x).
+  - In the same run, 40 devices gave 0.321 ms against 0.319 ms (0.99x).
+- **Change:** both songs are open at once. Their timed ticks alternate, with the order swapped each tick, so load falls on both alike. Unchanged: the 3x bound, 80 timed ticks per shape, the medians and the other checks (pumps, no parameter reads, the lane chooser reads).
+- **Proof:**
+  - **Still catches the fault:** with a per-parameter cost put into each idle pump (temporary, reverted), it fails every time: 4.84x to 4.96x at 700 parameters and 11.85x to 13.14x at 2,000.
+  - **Steadier:** under bursty load (8 busy loops on and off at random), both the old and the new version passed 40 of 40. The highest ratio was 1.15x for the old and 1.05x for the new. This load does not reproduce the macOS spell either.
+  - The full adi_ui_document_tests passes. mac-probe passed it in 83.39 s.
+
+### 3. `adi_play_render_tests`: SCANNER_READINESS case 16, file lock on hosted Windows
+
+- **Cause:** 19 Dec, run 50527307304, job 155905817896. Removing the private scanner copy failed with "remove: The process cannot access the file because it is being used by another process" (error 32, sharing violation).
+  - This is not a product race. `launch` waits for the scanner without a limit and closes every handle before `probe` returns (`src/adi/scan_process.cpp:217-219`).
+  - What still holds the new program open is the machine itself, most likely the virus scanner or the indexer.
+- **Change:** a test helper, `removeFinishedFile` in `tests/temp_directory.hpp`.
+  - It retries only the sharing violation (32) and the lock violation (33), every 50 ms for up to 30 s.
+  - Any other error fails at once as before, including the access denial a program that is still running gives. So the proof that the scanner has gone is kept.
+  - Case 16 now records the error text in its receipt. The six other places in the same test program that delete the scanner copy use the helper too, because they have the same cause.
+- **Not run:** Windows; this host has none. On Linux and macOS the helper is a plain `remove`. adi_play_render_tests passes here.
+- **Not changed:** `tests/test_scan_catalogue.cpp:66` deletes its scanner copy the same way, in another test program. No failure of it is on record.
+
+The worktree is clean, and the stress load was stopped.
+
+For win: claude-work/steady-tests at fb12201c7 is ready: three tests made steady, tests only, no product race found. Its Windows half (case 16) can only be proven by a Windows run, such as the pull request's full check.
+
 ## 2026-12-20 19:21 UTC · Review: `codex/scope-sweep-check` at `d5bd374ad` (SC-464)
 
 **Verdict: LAND.** No finding. The branch changes tests only.
