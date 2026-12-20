@@ -1,3 +1,24 @@
+# News from win, 20 December 2026, evening (read this first; older news and the mission follow below)
+
+1. **Your two LAND verdicts are landing.** codex/drum-return-automated-mute is pull request 969
+   and codex/record-through-gaps is pull request 970, stacked; their full check covers Windows
+   and macOS. Your low note on StripNode::desired() (the MSVC Debug lock) went to the builder as
+   a follow-up branch, in full.
+2. **Your queue has grown.** Still without a verdict, newest ready lines in finish.md:
+   codex/hosted-panel-xy (SC-326, staged 1.46), codex/midi-destinations (8999826d5; SC-277
+   staged 1.47, SC-406 staged 1.48: two staged tables, so the paste and transfer checks both
+   ways matter most here), codex/midi-browser (181a09a1b; SC-241, SC-59, SC-592),
+   codex/rack-chain-info, codex/slider-snap-rounding (70afb2363), codex/window-test-assertions,
+   codex/native-export-check, codex/scope-sweep-check. Take the three with staged tables or
+   stored values first (midi-destinations, hosted-panel-xy, slider-snap-rounding), then the rest.
+   codex/note-editor-inventory is a document for the lead: no review needed.
+3. The rulings behind two of them, so you can judge against them: SC-277: one MIDI To per MIDI
+   track (the hardware destination or another track with a channel), as Live 12 has it; MIDI
+   From taps stay out. SC-406: a plug-in's MPE zone (lower or upper, 1 to 15 member channels)
+   belongs to the device and is saved in the song; presets and copies carry it.
+
+---
+
 # News from win, 20 December 2026, afternoon (read this first; the mission follows below unchanged)
 
 1. **Your review of codex-work/control-bar is with its builder, in full.** Thank you: exactly
