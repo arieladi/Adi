@@ -3780,7 +3780,19 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
         root.hover(nullptr);
         mailbox.setSampleRate(48000.);
         bar.setCpuLoad(std::nullopt);
-        check(rateField->getText() == "48 kHz", "SC-592: changing the device rate updates the field");
+        check(rateField->getText() == "48.0 kHz", "SC-592: an integral kHz rate keeps one decimal place");
+        int settingsOpened = 0;
+        root.openAudioSettings = [&] { ++settingsOpened; };
+        const auto clickRate = [&](int button) {
+            juce::Component &field = *rateField;
+            const auto centre = field.getLocalBounds().getCentre().toFloat();
+            field.mouseDown(pressAt(field, centre, juce::ModifierKeys(button)));
+            field.mouseUp(pressAt(field, centre));
+        };
+        clickRate(juce::ModifierKeys::leftButtonModifier);
+        check(settingsOpened == 1, "SC-592: clicking the rate opens Audio Settings");
+        clickRate(juce::ModifierKeys::rightButtonModifier);
+        check(settingsOpened == 1, "SC-592: right-click leaves Audio Settings alone");
         bool rateFits = true;
         for (const int width : {520, 800, 960, 1180, 1440, 1680}) {
             root.setSize(width, 700);
@@ -3793,8 +3805,18 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
                     rateFits &= !child->getBounds().intersects(rateField->getBounds());
         }
         check(rateFits && rateField->isVisible(), "SC-592: the rate yields space on narrow bars and returns at full width");
+        mailbox.setSampleRate(0.);
         bar.setCpuLoad(std::nullopt, false);
-        check(!rateField->isVisible(), "SC-592: an inactive device cannot report a stale rate");
+        check(rateField->isVisible() && rateField->getText() == "48.0 kHz",
+              "SC-592: switching off the audio engine keeps the last device rate");
+        clickRate(juce::ModifierKeys::leftButtonModifier);
+        check(settingsOpened == 2, "SC-592: the rate opens Audio Settings while audio is off");
+        clickRate(juce::ModifierKeys::rightButtonModifier);
+        check(settingsOpened == 2, "SC-592: right-click is also inert while audio is off");
+        root.openAudioSettings = {};
+        mailbox.setSampleRate(44100.);
+        bar.setCpuLoad(std::nullopt);
+        check(rateField->getText() == "44.1 kHz", "SC-592: reopening audio picks up the new device rate");
         mailbox.setSampleRate(0.);
     }
     // SC-592: hovering the bar shows Live 12's titles in the Info View (read in Live 12.4), left to right.

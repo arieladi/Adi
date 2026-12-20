@@ -146,7 +146,22 @@ class TransportBar final : public juce::Component {
     } fieldEditor;
     BarValue tempo{"120.00", '.', 2, true}, signature{"4 / 4", '/', 2}, position{"1.  1.  1", '.', 3},
         loopStart{"1.  1.  1", '.', 3}, loopLength{"4.  0.  0", '.', 3};
-    juce::Label sampleRate;
+    class SampleRateField final : public juce::Label {
+      public:
+        std::function<void()> openSettings;
+        void mouseDown(const juce::MouseEvent &event) override {
+            pressed_ = event.mods.isLeftButtonDown() && !event.mods.isPopupMenu();
+        }
+        void mouseUp(const juce::MouseEvent &event) override {
+            const bool clicked = pressed_ && event.mouseWasClicked() && getLocalBounds().contains(event.getPosition());
+            pressed_ = false;
+            if (clicked && openSettings)
+                openSettings();
+        }
+
+      private:
+        bool pressed_ = false;
+    } sampleRate;
     BarItem link{"Link"}, tap{"Tap"},
         nudgeDown{{}, BarItem::Glyph::NudgeDown}, nudgeUp{{}, BarItem::Glyph::NudgeUp},
         metronome{{}, BarItem::Glyph::Metronome, true, true},

@@ -651,7 +651,7 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         {&keyboard, "Computer MIDI Keyboard", "Plays MIDI notes from the computer keyboard (M). Z and X change the octave. C and V change velocity."},
         {&key, "Key Map Mode", "Unavailable until controls can be mapped to computer keys.", false},
         {&midi, "MIDI Map Mode", "Select a highlighted control, then move a controller on a Remote input."},
-        {&sampleRate, "Sample Rate", "The current sample rate of the audio device."},
+        {&sampleRate, "Sample Rate", "The last sample rate granted by the audio device. Click to open Audio Settings."},
         {&cpu, "CPU Meter", "How much of the audio thread's time is used."},
         {&indicators, "MIDI In", "Lights when MIDI arrives from a port."},
         {&midiOutIndicator, "MIDI Out", "Lights when MIDI is sent to a port."},
@@ -690,6 +690,10 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
     sampleRate.setBorderSize(juce::BorderSize<int>(0));
     sampleRate.setFont(look::font(look::fontBody));
     sampleRate.setVisible(false);
+    sampleRate.openSettings = [this] {
+        if (root_.openAudioSettings)
+            root_.openAudioSettings();
+    };
     for (auto *item : {&play, &stop, &record, &follow, &metronome, &loop, &undo, &redo})
         item->getProperties().set(controls::iconTooltip, true);
     undo.setEnabled(false);
@@ -1079,15 +1083,16 @@ void TransportBar::setCpuLoad(std::optional<CpuLoad> load, bool audioEngineOn) {
     audioEngineOn_ = audioEngineOn;
     // Update on the device timer. The edit cursor's fallback rate can differ from the actual grant.
     const double hz = root_.deviceSampleRate();
-    const double nextRate = audioEngineOn && std::isfinite(hz) && hz > 0. ? hz : 0.;
-    if (shownRate_ != nextRate) {
-        const bool changedVisibility = (shownRate_ > 0.) != (nextRate > 0.);
-        shownRate_ = nextRate;
-        const auto text = nextRate > 0.
-            ? juce::String(nextRate / 1000., 3).trimCharactersAtEnd("0").trimCharactersAtEnd(".") + " kHz"
-            : juce::String{};
-        sampleRate.setText(text, juce::dontSendNotification);
-        if (changedVisibility)
+    // Live retains the last grant while the engine is off. Until the first
+    // grant the field stays hidden. Keep at least one decimal in kHz.
+    if (audioEngineOn && std::isfinite(hz) && hz > 0. && shownRate_ != hz) {
+        const bool firstGrant = shownRate_ == 0.;
+        shownRate_ = hz;
+        auto text = juce::String(hz / 1000., 3).trimCharactersAtEnd("0");
+        if (text.endsWithChar('.'))
+            text += "0";
+        sampleRate.setText(text + " kHz", juce::dontSendNotification);
+        if (firstGrant)
             resized();
     }
     const auto now = root_.input.ms();
