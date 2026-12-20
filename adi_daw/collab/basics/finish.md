@@ -1579,3 +1579,7 @@ CLAIMED DF-W55, windows, 2026-12-20
 CLAIMED DF-E107, windows, 2026-12-20
 
 CLAIMED DF-E17, windows, 2026-12-20
+
+DF-W41 · probeWave (local extension of the document waveform test), planned and final 0 repository lines. Already on main through #968. A take alone retained the same peaks, moving back kept the build count at one, and dropping the last reference released them.
+
+DF-W55 · probeSave (local extension of saveAsKeepsTheTake), planned and final 0 repository lines. Could not reproduce on the document code through #968. Twenty saves during Record and twenty with a pending or just-landed take, including queued and completed waveform reads and both Save As paths. Both files kept the take with no old-project warning or remaining WAL or SHM.
