@@ -17,7 +17,7 @@ namespace adi::engine {
 struct RackGateSettings {
     rack::Zones zones;
     rack::RackKind kind = rack::RackKind::AudioEffect;
-    rack::FadeLaw law = rack::FadeLaw::Gain;
+    rack::FadeLaw law = rack::FadeLaw::Inclusive;
     int selector = 0;
     bool enabled = true;
     bool audible = true;

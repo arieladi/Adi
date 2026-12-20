@@ -1011,6 +1011,25 @@ void testRackBoundaries() {
             return note.find(what) != std::string::npos;
         });
     };
+    const auto empty = render(scratch.path() / "empty.adi", Topology::Dry, Precision::Float64, false,
+                              "DELETE FROM device_chains WHERE id=21");
+    check(empty.latency == 0 && exact(empty, impulseSample, .25, -.125),
+          "SC-305: an empty Audio Effect Rack passes both channels sample for sample");
+    // Live 12, 20 December. The selector fade includes the low bound and
+    // reaches full gain at 60. Mirror it on the high side from 80 to 100.
+    const auto faded = [&](int value, double gain) {
+        const auto sql = "UPDATE device_chains SET chain_zone=x'28643c50' WHERE id=21;"
+                         "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(20,'chain_selector',"
+                         + std::to_string(value) + "/127.0)";
+        const auto audio = render(scratch.path() / ("fade" + std::to_string(value) + ".adi"),
+                                  Topology::Dry, Precision::Float64, false, sql.c_str());
+        return std::abs(audio.output[0][impulseSample] * 4 - gain) < .00001 &&
+               std::abs(audio.output[1][impulseSample] * -8 - gain) < .00001;
+    };
+    check(faded(39, 0) && faded(40, .074730) && faded(45, .433884) && faded(50, .733052) &&
+              faded(55, .930874) && faded(60, 1) && faded(80, 1) && faded(90, .733052) &&
+              faded(100, .074730) && faded(101, 0),
+          "SC-305: the chain selector follows a quarter sine including both end steps");
     const auto off = hear("off", "UPDATE devices SET enabled=0 WHERE id=20");
     check(off.loads == 1 && off.calls == 0 && off.latency == delaySamples &&
               exact(off, impulseSample + delaySamples, .25, -.125),

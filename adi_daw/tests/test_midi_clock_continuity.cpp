@@ -801,9 +801,9 @@ void rackVelocity(Precision width) {
     f.render();
     const auto* first = f.instruments[0];
     check(first && first->count == 2 && first->heard[0].event.type == EventType::NoteOn &&
-              std::abs(first->heard[0].event.value - 25.0 / 127.0) < 1e-6 &&
+              std::abs(first->heard[0].event.value - (100.0 / 127.0) * (5.0 / 9.0) * (5.0 / 9.0)) < 1e-6 &&
               first->heard[1].event.type == EventType::NoteOff && silent(*first),
-          "linear key and velocity fades each halve velocity at their midpoints");
+          "SC-305: key 60 and velocity 100 each pass five of nine steps, with one matching release");
 }
 
 void rackInput(Precision width) {
