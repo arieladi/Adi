@@ -8370,6 +8370,16 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                     refresh();
                 }
             }
+            std::vector<OpRequest> annotated(3);
+            annotated[0].opType = "device.insert";
+            annotated[0].payload = {{"id", 910}, {"chain", 909}, {"name", "Inside"}, {"rack", true},
+                                    {"rackKind", "audio_effect"}};
+            annotated[1].opType = annotated[2].opType = "info.setText";
+            annotated[1].payload = {{"kind", "chain"}, {"id", 909}, {"text", "Bright parallel"}};
+            annotated[2].payload = {{"kind", "device"}, {"id", 910}, {"text", "Inside the chain"}};
+            const bool hasNotes = document->ops().submit(std::move(annotated)).ok && document->synchronise();
+            check(hasNotes, "SC-308: add separate notes to a chain and a child rack");
+            refresh();
             const auto toSave = chainMenu();
             for (juce::PopupMenu::MenuItemIterator it(toSave); it.next();)
                 if (it.getItem().text.startsWith("Save Preset") && it.getItem().action) it.getItem().action();
@@ -8378,6 +8388,13 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                 return row.savedPreset && row.savedPreset->path == saved;
             });
             const bool listedPreset = entry != browser.rows().end();
+            if (listedPreset) {
+                std::ifstream input(saved, std::ios::binary);
+                const std::string contents{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+                check(contents.find("Bright parallel") != std::string::npos &&
+                          contents.find("Inside the chain") != std::string::npos,
+                      "SC-308: the saved chain preset contains both Info Text values");
+            }
             browser.loadDevicePreset = [&](const std::filesystem::path &file) {
                 return document->loadDevicePreset(preset::read(file), track, id) == id;
             };
@@ -8385,7 +8402,15 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             refresh();
             check(recalled && db.execAndGet("SELECT count(*) FROM device_chain_colors WHERE color=0").getInt() == 2,
                   "SC-308: save a coloured chain and recall it from the Browser under Audio Effect Rack");
-            if (recalled) check(root.command(AppCommands::Undo) && picked(), "SC-308: Undo only the recalled chain");
+            const auto pairs = [&] { return db.execAndGet(
+                "SELECT count(*) FROM device_chains c JOIN devices d ON d.chain_id=c.id "
+                "JOIN object_info a ON a.chain_id=c.id JOIN object_info b ON b.device_id=d.id "
+                "WHERE c.name='Bright' AND a.text='Bright parallel' AND b.text='Inside the chain'").getInt(); };
+            check(recalled && pairs() == 2, "SC-308: Browser recall attaches the notes to the new chain and child");
+            if (recalled) check(root.command(AppCommands::Undo) && picked() && pairs() == 1,
+                                "SC-308: Undo removes only the recalled chain and its notes");
+            if (hasNotes) check(root.command(AppCommands::Undo) && picked() && pairs() == 0,
+                                "SC-308: remove the original notes and child");
             browser.setDevicePresets({});
             browser.loadDevicePreset = {};
             root.devices.submit = {};
