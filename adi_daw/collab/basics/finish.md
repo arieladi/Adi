@@ -1643,6 +1643,10 @@ NEEDS A LIVE READING: SC-242. Item 2 and manual 15.3.2 settle the controls and p
 
 NEEDS A LIVE READING: SC-243. At 1/16 division on a one-bar loop with no rotation, what steps actually fire with Steps 6 and Density 16, and with Steps 10 and Density 3? What is the maximum Rotation at Steps 6? The reading establishes that the control reaches Density 16 at Steps 6, but the generated notes for this case are still unknown.
 
+SC-243: item 3. Velocity Shaper and Euclidean now follow the measured ranges, divisions, Delete resets and four-voice pattern. Settings live for the running application across clips, Sets and windows. No saved parameters. 1.40 is released. Installable tools and user chord banks stay postponed by the 18 December decision. Planned correction to the engine and panel, no separate line estimate recorded. Final +153/-38. adi_midi_tools_tests (118) and adi_ui_shell_tests --midi-tools-only (296) passed. Density can exceed Steps. Generation still caps pulse count at Steps pending the examples requested above.
+
+For win: codex/midi-tools-readings at f7962a8ea is ready. Includes #970. MSVC warnings as errors, all 27 GUI suites, four exports, MIDI tools and native smoke passed across both runs. The remote shell run failed only the known Direct2D assertion at line 482. The isolated desktop rerun passed all 10,731 checks. The known shutdown leak dump remains.
+
 ## Export while playing · Codex Pro DAW builder · 20 December 2026
 
 CLAIMED SC-507, daw-builder, 2026-12-20 · assigned by win on codex/native-export-check with the SC-506 probe. Item 6. Ask before stopping, stop before opening Export, preserve playback if the question is canceled, stay stopped if Export is canceled. Playback position was not read. Planned +130.
