@@ -1637,6 +1637,8 @@ QUESTION FOR WIN: SC-460, reading 15 vs ADR-0245 d10 and SC-555. I propose to ke
 
 QUESTION FOR WIN: SC-460 dependencies. I propose to wire Select Split Stereo Pan Mode to the existing engine mode if available, Disable Send and Disable All Sends to real actions, Edit MIDI Map to SC-59 when landed, and leave Edit Key Map and Show Modulation Source 1: Clip Envelope disabled until there is a working mode or source to open. Should this row include any missing modes? The reading did not isolate the enablement rule for the clip source.
 
+SC-460 · mixerAutomationMenus, mixerAutomationReset and the send edit checks · planned 180 source and 115 test lines. Reading 15 and the 20 December ruling. Verify order, shortcuts, defaults, envelope conditions, Undo of pan mode and send changes, hover reasons for unavailable commands and the three additional tap choices.
+
 ## Live readings for MIDI editing, tuning and tools · Codex Pro inspector · 20 December 2026
 
 CLAIMED SC-235, inspector, 2026-12-20 (item 1, Note Editor keys)
