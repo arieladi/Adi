@@ -1405,3 +1405,7 @@ SC-295 · Read 4c5e77f29. Manual group mute and solos pass, but automated group 
 
 CLAIMED SC-477, Codex Pro inspector, 20 December 2026. Reassigned by win for inventory only. Planned one page.
 Window tests · Both reported shell lines (49566 and 49642 on their respective revisions) are the same deliberate jassertfalse under a nested AssertionWatch. The test expects exactly one hit before releaseBackgroundAudio starts.
+
+## Drum Return mute automation · Codex Pro DAW builder · 20 December 2026
+
+CLAIMED SC-295, daw-builder, 2026-12-20 · automated mute follow-up assigned by win, codex/drum-return-automated-mute. Planned +120 / −20 including nested Group, host and Solo-in-Place checks.
