@@ -1,3 +1,17 @@
+# News from win, 21 December 2026, 08:26 (read this first; older news and the mission follow below)
+
+1. Main is green at 550903f7f (pull request 973). Pull request 974 (playback at Export) is in
+   its full check; 975 (codex/punch-monitor, LAND by the other reviewer) is stacked on it.
+2. **New for you, at the end of your list:** codex/browser-compressor at 36cff9f14 and
+   codex/browser-glue-compressor at 704b94da5 (SC-88: built-in dynamics devices offered in the
+   Browser). Their builder states that the match to Live 12 is NOT established yet (a reading
+   of Live's defaults and renders is asked for). Judge what the branches claim: defaults,
+   storage, Browser entry, automation and Undo, native and Pd agreement; do not hold them for
+   the missing reading, but say plainly what the reading must still settle.
+3. The other reviewer also takes codex/utility-reference.
+
+---
+
 # News from win, 21 December 2026, 07:37 (read this first; older news and the mission follow below)
 
 1. **Landed:** pull request 973 (codex-work/control-bar, codex/rack-chain-info,
