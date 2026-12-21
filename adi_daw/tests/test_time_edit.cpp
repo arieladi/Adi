@@ -36,6 +36,26 @@ struct Project {
         return result.ok;
     }
 };
+// DF-E107: Delete Time remembers the shifted signature by id. Undoing its
+// removal must put that exact row back before the earlier edit can unwind.
+void removedSignatureUndo() {
+    Project p;
+    p.store->db().exec("UPDATE project SET length_ticks=34594560;"
+        "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(31,23063040,7,8),(32,0,4,4)");
+    const auto before=digestProject(*p.store).text;
+    check(p.commit(clip_edit::prepareDeleteTime(*p.store,q,2*q,48000)) &&
+          p.integer("SELECT pos_ticks FROM time_signature_map WHERE id=31")==3*q,"Delete Time shifts the signature");
+    const auto shifted=digestProject(*p.store).text;
+    OpRequest remove;remove.opType="project.removeTimeSignature";remove.payload={{"pos",3*q}};
+    check(OpJournal(*p.store).commit(remove).ok,"remove the shifted signature");
+    const auto removed=digestProject(*p.store).text;
+    History history(*p.store);
+    check(history.undo().ok && digestProject(*p.store).text==shifted &&
+          p.integer("SELECT id FROM time_signature_map WHERE numerator=7")==31,"Undo preserves the removed signature id");
+    check(history.undo().ok && digestProject(*p.store).text==before,"the preceding Delete Time still undoes exactly");
+    check(history.redo().ok && history.redo().ok && digestProject(*p.store).text==removed,
+          "Redo shifts then removes the same signature");
+}
 void compoundDeletion() {
     Project p;auto& db=p.store->db();
     db.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES"
@@ -335,4 +355,4 @@ void timeClipboardGuards() {
 }
 
 }
-int main(){try{compoundDeletion();automationCurves();boundaryClustersAndMetadata();guardsAndCollapsedLoops();timeClipboards();copiedTempoAndTuning();timeClipboardEnvelopeEdges();timeClipboardGuards();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{removedSignatureUndo();compoundDeletion();automationCurves();boundaryClustersAndMetadata();guardsAndCollapsedLoops();timeClipboards();copiedTempoAndTuning();timeClipboardEnvelopeEdges();timeClipboardGuards();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

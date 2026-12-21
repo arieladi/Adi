@@ -245,6 +245,19 @@ void captureStorageAndChildren() {
           "in-place inverse and clearing text never cascade unrelated child rows");
     check(f.db().execAndGet("SELECT extension FROM marker_details WHERE marker_id=1").getString() == "future metadata",
           "clearing both texts retains optional row's future fields");
+    // DF-E107: the inverse captures markers and marker_details, but neither extension child.
+    const auto before = state(*f.store);
+    const auto count = f.db().execAndGet("SELECT count(*) FROM ops").getInt64();
+    check(!OpJournal(*f.store).commit(request("marker.delete", {{"id", 1}})).ok && state(*f.store) == before &&
+              f.db().execAndGet("SELECT count(*) FROM ops").getInt64() == count &&
+              f.db().execAndGet("SELECT count(*) FROM marker_child").getInt() == 1,
+          "locator deletion refuses an uncaptured cascade without journalling");
+    f.db().exec("DELETE FROM marker_child");
+    check(!OpJournal(*f.store).commit(request("marker.delete", {{"id", 1}})).ok &&
+              f.db().execAndGet("SELECT count(*) FROM text_child").getInt() == 1,
+          "locator deletion also guards children of its text");
+    f.db().exec("DELETE FROM text_child");
+    roundTrip(*f.store, "marker.delete", {{"id", 1}});
 }
 
 void migrationAndReadOnly() {

@@ -1717,9 +1717,13 @@ void rangeEditsAsBatches() {
           "past the last lane, or from a track not in the lanes: none moves across; no rows: none changes track");
     auto lower = ui::moveClips(view.current()->tracks, {1, 2}, 0, *down);
     check(lower.ops.size() == 2 && lower.ops[0].payload["track"] == 2 && lower.ops[1].payload["track"] == 3 &&
-              sub.submit(std::move(lower.ops)).ok && view.current()->findTrack(1)->clips.empty() &&
-              view.current()->findTrack(3)->clips.size() == 2,
-          "moved a row down with no change of time: each on the next track, one step");
+              !sub.submit(std::move(lower.ops)).ok && view.current()->findTrack(1)->clips.size() == 1 &&
+              view.current()->findTrack(3)->clips.size() == 1,
+          "a raw batch that would cover another clip refuses both moves");
+    auto touching = ui::moveClips(view.current()->tracks, {1}, 0, {{1, 2}});
+    check(touching.ops.size() == 1 && sub.submit(std::move(touching.ops)).ok &&
+              view.current()->findTrack(1)->clips.empty() && view.current()->findTrack(2)->clips.size() == 2,
+          "a plain move onto the next track can touch the clip already there");
     check(sub.undo().ok && view.current()->findTrack(1)->clips.size() == 1, "undo");
     {
         ui::SessionState session(*store);

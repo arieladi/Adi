@@ -460,6 +460,50 @@ void copyClipVolumeWindows() {
               history.redo().ok && read(store, 9) == atStart.points && read(store, 11) == fit.points,
           "a single copy batch changes only destination volume envelopes and restores them together in Undo and Redo");
 }
+// DF-E17(a), ADR-0255 d9. Only the placement planner can clear covered material.
+void rawMoveOverlap() {
+    Project p;
+    auto& db = p.store->db();
+    constexpr std::int64_t q = 5765760;
+    db.exec("DELETE FROM clips WHERE id<>8; UPDATE tracks SET kind='midi';"
+            "DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(10,21,'midi',11531520,5765760);"
+            "INSERT INTO lanes(id,track_id,ord,name,kind) VALUES(311,21,0,'Take','take');"
+            "INSERT INTO clips(id,track_id,lane_id,kind,pos_ticks,length_ticks) VALUES(11,21,311,'midi',5765760,5765760);"
+            "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(12,21,'midi',1,2000000000,500000000)");
+    OpJournal journal(*p.store);
+    History history(*p.store);
+    const auto request = [](std::int64_t to) {
+        OpRequest op;
+        op.opType = "clip.move";
+        op.payload = {{"id",8},{"track",21},{"to",to}};
+        return op;
+    };
+    const auto canPlace = [&](std::int64_t to) {
+        const std::array moves{edit_plan::Move{8,{21,std::nullopt},{0,to}}};
+        return edit_plan::prepareMove(*p.store, moves, {}).ok;
+    };
+    const auto refused = [&](std::int64_t to) {
+        const auto before = digestProject(*p.store).text;
+        const auto count = db.execAndGet("SELECT count(*) FROM ops").getInt64();
+        const auto result = journal.commit(request(to));
+        if (result.ok) (void)history.undo();
+        return !result.ok && result.error.find("placement") != std::string::npos &&
+               db.execAndGet("SELECT count(*) FROM ops").getInt64() == count && digestProject(*p.store).text == before;
+    };
+    check(canPlace(2*q) && refused(2*q), "a plain move onto a clip goes through placement or refuses atomically");
+    check(canPlace(4*q) && refused(4*q), "a musical move also guards a covered linear clip");
+    check(journal.commit(request(q)).ok && history.undo().ok, "touching edges and another lane do not block a move");
+    auto keep = request(2*q);
+    keep.payload["_keepOverlap"] = true;
+    check(journal.commit(keep).ok && db.execAndGet("SELECT count(*) FROM clips WHERE pos_ticks=11531520").getInt()==2 &&
+          history.undo().ok && history.redo().ok && history.undo().ok, "Delete Overlaps off keeps both clips through history");
+    db.exec("UPDATE tracks SET frozen=1 WHERE id=21");
+    check(!canPlace(2*q) && journal.commit(request(2*q)).ok && history.undo().ok, "planner exclusions keep the overlap");
+    db.exec("UPDATE tracks SET frozen=0 WHERE id=21");
+    check(history.redo().ok && db.execAndGet("SELECT pos_ticks FROM clips WHERE id=8").getInt64()==2*q,
+          "Redo preserves an accepted overlap when placement becomes available");
+}
 void nativePlacement() {
     Project p;
     auto& db = p.store->db();
@@ -2658,4 +2702,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{pasteGrooveAndModulation();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{pasteGrooveAndModulation();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

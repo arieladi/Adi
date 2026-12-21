@@ -3740,7 +3740,9 @@ bool AdiRootComponent::placeClips(const std::vector<ClipPlace> &places, const ch
         for (const auto &place : places) {
             OpRequest op;
             op.opType = "clip.move";
-            op.payload = {{"id", place.clip}, {"to", place.position}, {"track", place.track}};
+            // Delete Overlaps is off or the planner declined the complete drag.
+            // A single move cannot infer that batch policy from the destination.
+            op.payload = {{"id", place.clip}, {"to", place.position}, {"track", place.track}, {"_keepOverlap", true}};
             op.label = label;
             ops.push_back(std::move(op));
         }
