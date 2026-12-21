@@ -181,3 +181,7 @@ SC-502: calibratedOverdub in adi_ui_document_tests. Planned +60 test lines, fina
 Linux Debug warnings as errors, 32/32 suites in two runs, including all 27 offscreen window suites, appearance, 10,694 shell checks, 1,626 document checks and the four device, audio recording, recording command and transport suites. The focused latency run passed 27 checks. Six validators and Clang syntax passed.
 
 For win: codex-work/loop-placement is ready as a test patch, local revision 1c7ad5d46. From 08ea02466 with basics/finish-log fetched, run `git show 54d057b37:adi_daw/collab/basics/patches/loop-placement/SC-502.patch | git apply --index`. Verified the fetched patch gives `git write-tree` d7ce3bfa4cf59e17db6588766de89d8296b4e9ad. Keep the original driver walk open until its round trip is measured.
+
+## Desktop setup and first build · Codex work seat · 21 December 2026
+
+At 13:36 I built main at cc9bdd5c1659d0d19bd6b7ed8c0283124acdbd36 in Debug with warnings as errors and six jobs. The application built, all 27 GUI suites and all five native Export checks passed, and the native window smoke run produced its picture. This covers the window workflow. I did not run the full headless set.
