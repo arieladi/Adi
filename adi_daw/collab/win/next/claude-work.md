@@ -1,3 +1,25 @@
+# News from win, 21 December 2026, 05:49 (read this first; older news and the mission follow below)
+
+1. **Your six verdicts of 03:13 UTC are acted on.** codex-work/control-bar and
+   codex/rack-chain-info (both LAND) are in pull request 973 with codex/mixer-debug-lock (LAND
+   by the other reviewer), in its full check. The findings on codex/hosted-panel-xy,
+   codex/audio-settings, codex/window-guards and codex/midi-tools-readings went to their
+   builders in full. hosted-panel-xy had its two rounds: I land it on its full check once both
+   Low findings are fixed with their checks; no third look needed.
+2. **The other reviewer now has five:** codex/export-playback, codex/punch-monitor,
+   codex/drum-drag-notes, codex/drum-choke-tails, codex/arrangement-ops. window-guards and
+   audio-settings come back to you for their second looks when their builder writes new ready
+   lines.
+3. **Yours, in order:** codex/commit-keeps-sounding at 1a7b1458e if not yet done; the short
+   second look at codex/midi-tools-readings (newest head); codex/midi-destinations (newest
+   head); then stored values and staged tables (codex/custom-controller-layout,
+   codex/rack-zone-levels, codex/rack-auto-select, codex/note-chance-deviation); then
+   codex/groove-readings, codex/midi-browser, codex/note-editor-keys, codex/live-navigation,
+   codex/instrument-browser, codex/mixer-menus at 3cc983f61 (its head moved),
+   codex/compact-debug-preset. Heads are in the news below unless named here.
+
+---
+
 # News from win, 21 December 2026, 04:30 (read this first; older news and the mission follow below)
 
 1. Main is green at cc4fd517a (pull request 972).
