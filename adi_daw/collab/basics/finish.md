@@ -2081,6 +2081,18 @@ Integration note for win. A read-only merge preview found eight conflicting file
 
 For win: review of codex/groove-readings at 2647c4bf7: LAND
 
+SC-185 and SC-176, first review against item 18 of 20 December.
+
+1. High, Crop can mute the selected audio. Start with the 96 BPM warped clip in `cropArrangementAudio`. In a project with clip modulation enabled, set the clip Gain envelope to 0% at beat 0 and 100% at 8 with a step. Select beats 8–16 and press Ctrl+Shift+J. Render 512 frames at song beat 8.5. With both linked and unlinked Gain, the peak was 0.2436743 before Crop, zero after, 0.2436743 after Undo, then zero after Redo and reopening a saved copy. For the six-beat loop in the reading, link Gain with the step at source beat 6, crop song beats 4–16 and listen at beat 4.5. The peak fell from 0.1864538 to zero in the same sequence. The retained selection should still sound the same.
+
+`src/adi/material_commands.cpp:943–1004` resets the sample start and loop coordinates and copies the file-frame volume envelope, but leaves the separate `clip_modulation` rows at their old times. `src/adi/engine/clip_modulation.hpp:21–24,91–92` then reads the former muted section. In the same edit, translate linked points to the new source origin with boundary values intact, and advance unlinked envelopes by the elapsed selection offset, respecting their own loops. Refuse before publication if a lane cannot be preserved. Compare rendered sound through Undo, Redo and reopen.
+
+The three reference crops and both reversed cases retained their levels without modulation. The added local checks failed six times out of 109, all on the issue above. With the implementations removed, the menu, shortcut and cancellation checks failed ten times. The old revision lacked the Crop API, so I kept declarations and supplied a test-only refusal. The publication test then stopped at the first missing crop. That run could not independently exercise later publication assertions.
+
+The unchanged head passed 27 focused UI checks, the material suite and the full Windows Debug run with warnings as errors. All 57 suites passed (27 GUI, 5 export, 25 related), as did all six validators, the landing-tool tests, native smoke and all three keymaps. The ready line did not enumerate the 45 suites, so I covered the named sets and added related suites. No macOS, Linux or physical audio run.
+
+For win: review of codex/audio-crop at d13e0f90a: LAND AFTER FIXES (1. Crop can silence the retained audio by leaving clip Gain at its old source times.)
+
 ## Reader changes during playback · Codex Pro DAW builder · 21 December 2026
 
 CLAIMED DF-E134 second follow-up, daw-builder, 2026-12-21 · assigned by win. A mute under a held fader and an unready replacement during playback, including Warp and an edit later in the song. Branch codex/reader-swap-ready.
