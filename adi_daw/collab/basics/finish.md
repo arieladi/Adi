@@ -1952,3 +1952,9 @@ SC-326 · hostedXYRecording · planned 20–40 lines plus tests, final +63/−7 
 Four checks failed on the reviewed head. With main through #973, MSVC warnings as errors, 74 focused checks, 48 Windows suites including the whole GUI set, the catalog and five export probes, and six validators passed. The focused Debug run still prints the deliberate assertion probe and two 32-byte allocation reports seen on the reviewed head.
 
 For win: codex/hosted-panel-xy at b423d50c1 is ready
+
+## Gate in the Browser · DEV-22 part 3 · Codex Pro DAW builder · 21 December 2026
+
+SC-88 · `browserDynamics`, `browserDevices`, `adi_live_gate_tests`, `adi_pd_native_devices_tests` · planned about 620 lines, final +592 / −5 over codex/browser-glue-compressor at 704b94da5. Land separately after Glue Compressor. Ported from devices/live-gate at c76d29522. The missing entry failed alone before the change. Checked insertion, Threshold, restoring 10 ms Lookahead at 48 kHz, native and Pd agreement and latency while bypassed for all three devices. Final run through #973 passed 50 suites including native export, native smoke and seven validators with warnings as errors. Live 12 reading 20 outstanding. No parity claim.
+
+For win: codex/browser-gate at cf04606ac is ready
