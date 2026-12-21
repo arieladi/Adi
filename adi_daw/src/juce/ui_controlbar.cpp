@@ -181,7 +181,7 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent, privat
             entry_.selectAll();
             return;
         }
-        const double value = std::clamp(*db, floor_, ceiling_);
+        const double value = slider_.getNormalisableRange().snapToLegalValue(*db);
         if (!write_(value, true)) {
             entry_.selectAll();
             return;

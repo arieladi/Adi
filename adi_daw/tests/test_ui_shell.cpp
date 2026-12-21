@@ -32388,6 +32388,16 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
                   root.undoTitle(false) == "Undo Change Cue Volume" && root.command(AppCommands::Undo) &&
                   sameLevel(readCueSettings(document->store()).volumeDb, -12.),
               "the Cue Volume reset is undoable through the shared value control");
+        check(typeInto(*clickRow, "-3.456") && clickRow->keyPressed(enter) &&
+                  sameLevel(stored().metronomeOptions.levelDb, -3.46),
+              "the typed Metronome level is stored at the slider step");
+        check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
+              "Undo restores the click level before typed rounding");
+        check(cueRow && typeInto(*cueRow, "-3.456 dB") && cueRow->keyPressed(enter) &&
+                  sameLevel(readCueSettings(document->store()).volumeDb, -3.46),
+              "the typed Cue Volume is stored at the slider step");
+        check(root.command(AppCommands::Undo) && sameLevel(readCueSettings(document->store()).volumeDb, -12.),
+              "Undo restores the cue level before typed rounding");
     }
 
     // Loop Selection (Ctrl/Cmd+L, manual 6.6) over a time selection from bar 3 to bar 5.
@@ -50035,6 +50045,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--mixer-menus-only") {
         mixerAutomationMenus(commands, temp.path());
         mixerAutomationReset(commands, temp.path());
+        loopMetronome(commands, settings, temp.path());
         std::printf("%d checks, %d failures (Mixer menus)\n", checks, failures);
         return failures ? 1 : 0;
     }
