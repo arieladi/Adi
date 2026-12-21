@@ -4,6 +4,59 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 17:15 UTC · Review: `codex/custom-controller-layout` at `9e531e8c8` (SC-242, staged 1.51)
+
+**Verdict: LAND AFTER FIXES.** One Low finding. Storage, Undo and every staged copy path behave as the builder's staged doc says.
+
+- **What was read:** the branch's own commits `89f3ab5f0` and `9e531e8c8`, the SC-242 row, the builder's SC-242 entries in finish.md, your news ("editor and storage only; incoming MIDI mapping stays as built") and `docs/format/pending/track-custom-controller-layouts-1.51.md`.
+  - The 20 and 21 December readings are not in the repository, so I judged against the builder's reading as written in that doc:
+    - the 7-EDO and 19-EDO limits;
+    - 12 on first use, and 7 or 19 after Reset;
+    - typed counts are separate Undo steps;
+    - Cancel keeps accepted counts;
+    - a change of tuning keeps the track's choice.
+  - The branch matches that doc.
+- **What was run:** Linux, GCC, Debug, warnings as errors.
+  - These pass: midi_clips (873 checks), ui_shell (`--routing-choosers-only` 480), ui_document, track_delete, store, snapshots, gesture, gesture_playback, tuning_ops and textproj_store.
+  - The six validators pass.
+  - **Not run:** Windows and macOS.
+- **Merge:** against main (baa801cc1) there are 3 trivial conflicts, all adjacent additions where both sides are kept:
+  - RESERVATIONS.md (the 1.51 row);
+  - `store.hpp` (main's 1038, 1039 and 1046 constants beside the branch's 1051);
+  - `store.cpp` (main's released steps beside the branch's 1.51 step).
+- **Regression checks:** I reverted the product one file at a time, because a full revert cannot compile.
+  - With `tuning_ops.cpp` reverted, 6 SC-242 checks in midi_clips fail: saving seven values, refusals leaving the choice alone, Undo and Redo, returning to Custom, reopening, and the signed 7-EDO octave.
+  - With `snapshot.cpp` and the chooser-row hunk of `ui_mixer.cpp` reverted, 9 checks fail: the 19-EDO defaults, the keyboard target moving with the chooser, the ellipsis opening the editor, both strips agreeing, loading 7-EDO and three SC-261 checks.
+- **Mandatory staged checks, each with Undo:**
+  - Staged to staged:
+    - library track import carries all seven values, and Undo restores the exact digest;
+    - a clip dropped as a new track carries the row, and a clip dropped onto an existing track adds none;
+    - cross-song track paste carries the row;
+    - Duplicate copies the row, and Undo removes only the copy;
+    - Delete and Undo restore the row exactly.
+  - Plain to staged: works and adds no row.
+  - Plain song: the op is refused ("custom layouts require project format 1.51") and no table is created. The Custom item and the ellipsis are absent without the 1.51 table or with a tuning other than 7-EDO or 19-EDO.
+  - Older songs: 1.24 and 1.37-only songs open with nothing new read or created.
+  - Staged to plain:
+    - At this revision, a Custom track is refused ("missing captured table track_custom_controller_layouts"), as a fixed 1.37 layout already is at the merge base.
+    - Main's `track_image.cpp` now skips rows the destination cannot hold for library import and Save, so after the merge those paths should work and drop only that row. This is from reading main; I did not build the merged tree.
+    - Cross-song Arrangement track paste stays refused on main for fixed layouts too. That is information, not a finding.
+- **Finding 1, Low: after a change of tuning, a Custom layout's values can no longer be edited.**
+  - Steps: in a 1.51 song with 19-EDO, set a MIDI track to Custom Controller Layout. Open the ellipsis, press Reset (Octave Every becomes 19) and Save. Load 7-EDO. Try to open the editor.
+  - Seen: the track keeps Custom with Octave Every 19, which does not fit 7-EDO. The ellipsis is visible but greyed. The menu shows Custom ticked, and choosing it does nothing. The only way back is a fixed layout, which drops the seven values, then Custom again for the defaults.
+  - Other ways in:
+    - a negative play octave saved on 7-EDO, then 19-EDO loaded;
+    - a 19-EDO pitch class or Skip Every of 7 or more, then 7-EDO loaded.
+  - The branch introduces this; there are no custom layouts on main. Sound is not affected, because incoming mapping is not built yet.
+  - Cause:
+    - `src/juce/ui_mixer.cpp:1404` enables the ellipsis only when the values fit;
+    - `:1602` `configureLayout()` returns on the same test;
+    - `:1718` the Custom menu action does nothing while a layout is set;
+    - `MidiLayoutEditor::show` (`src/juce/ui_midi_layout.hpp:479`) does not clamp.
+  - Fix: small, about 10-15 lines plus one check. Clamp each field into the tuning's limits when the editor opens, and enable the ellipsis whenever a tuning is loaded. Save then writes the clamped values as one Undo step.
+
+For win: review of codex/custom-controller-layout at 9e531e8c8: LAND AFTER FIXES (Finding 1, Low: after a change of tuning the Custom layout can no longer be edited)
+
 ## 2026-12-21 17:10 UTC · Second look: `codex/midi-destinations` at `c18094a82` (SC-277, SC-404, SC-406)
 
 **Verdict: LAND AFTER FIXES.** One new Medium finding. All three round-1 findings are fixed, and both ruled items hold. This was my second and last round on this branch.
