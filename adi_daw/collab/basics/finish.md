@@ -2021,3 +2021,10 @@ SC-235, item 1 of the 20 December reading and SC-587. With the new shell tests a
 The head passed all 227 focused checks here, the 27 GUI suites, five export checks and native smoke with MSVC warnings as errors (Release, optimisation off). Temporary checks on a plain project and one with the staged 1.32 table passed, 495 checks together. They covered a chord in reverse order, reciprocal group zoom, marker limits, an off-grid anchor, a group nudge at 97 pixels per beat, its neighbour, single-step Undo and Redo, Save Copy and reopen with exact note data. No Debug or other platform run for this branch. No findings.
 
 For win: review of codex/note-editor-keys at db98128bc: LAND
+
+## Test helper launch limits · Codex Pro recorder · 21 December 2026
+
+Scanner self-test and discovery, agent and app control helpers, server discovery and save probes · planned 30 s launch waits and the approved 60 s discovery fixture cap. Final +21/−19 across nine test files and one test registration. The export fixture change is already on main. A six-second startup delay failed on the previous discovery test and passed with the change. Timeouts that test the product are unchanged.
+Merged main through #975. Both warnings-as-errors builds passed, with 45/45 Windows suites including all GUI targets and five export probes, 2/2 Linux save probes and six validators. The later #976 has no overlapping files and merges cleanly.
+
+For win: codex/test-launch-time-limits at 21aa90dd4 is ready. Total time did not grow in the healthy 12-suite comparison (185.68 s before, 128.78 s after). The limits add no fixed wait. These timings vary with load.
