@@ -1914,6 +1914,10 @@ SC-245 matches reading 5. Restoring only session.cpp to the previous implementat
 
 For win: review of codex/punch-monitor at 14934aa78: LAND
 
+SC-304 and SC-309 match readings 12 and 14 for mixer extraction and plain swaps. Reverting only project_document.cpp failed All Notes, the mixer Undo label and both swap labels. The published head passed 23 document and 61 shell drum-kit checks. Seven extra local checks passed for refusal without a rack, Redo and saving and reopening staged copies of All Notes extraction and layered swaps in both directions. Both clips stay intact where expected. Every layer keeps Play, choke, sends, volume and pan on swap. MSVC Debug with warnings as errors passed 27 GUI suites, five export probes, six related suites, native smoke, six validators and the landing checks. The second attempt at reading Alt-drag was inconclusive. This review covers plain drag only.
+
+For win: review of codex/drum-drag-notes at dbf6f48e3: LAND
+
 ## Arrangement audio Crop Clip · Codex Pro recorder · 21 December 2026
 
 SC-185 · cropArrangementAudio and cropAudioPublication · 420 lines planned, +538/−5 in bc5b90cd9. A selection replaces the old span at its own position. Each crop writes a new project WAV. Warp markers move with the source, and a repeated selection keeps one loop at the same phase. Covers Undo, Redo, cancellation, stale edits and occupied filenames.
