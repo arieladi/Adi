@@ -4,7 +4,7 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
-## 2026-12-21 21:10 UTC · Job 3: the basics register checked against main (documents only)
+## 2026-12-21 22:45 UTC · Job 3: the basics register checked against main (documents only)
 
 **Done:** branch `claude-work/register-check-20-December-2026` at `aa530a478`, made from main at `7300c62c6` (#982). I opened no pull request.
 
