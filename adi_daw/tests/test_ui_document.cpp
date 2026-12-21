@@ -3854,6 +3854,14 @@ void rackChainPresets(const std::filesystem::path &dir) {
     source.reset();
     source = ProjectDocument::open(path, false, {}, error);
     if (!source) { check(false, "SC-308: reopen a nested rack"); return; }
+    auto &origin = source->store().db();
+    if (!origin.tableExists("object_info")) {
+        std::ifstream schema(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                             "docs/format/pending/info-text-1.41.sql");
+        origin.exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+    }
+    origin.exec("INSERT INTO object_info(kind,chain_id,text) VALUES('chain',72,'Inner chain');"
+                "INSERT INTO object_info(kind,device_id,text) VALUES('device',82,'Inside gain'),('device',83,'After gain');");
     source->tick(0);
     const auto feed = source->parameterFeed().current();
     const auto rack = std::ranges::find(*feed, 80, &ui::DevicePanelData::id);
@@ -3887,6 +3895,10 @@ void rackChainPresets(const std::filesystem::path &dir) {
     auto &db = target->store().db();
     const auto before = OpJournal(target->store()).headSeq();
     const auto values = preset::read(saved);
+    const auto &children = values.chains.at(0).devices;
+    check(children.at(0).preset.chains.at(0).devices.at(0).preset.infoText == "Inside gain" &&
+              children.at(1).preset.infoText == "After gain",
+          "SC-308: the file retains each nested device note even when loading into a plain project");
     check(!target->loadDevicePreset(values, 4, {}) && OpJournal(target->store()).headSeq() == before &&
               db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
           "SC-308: a missing nested plug-in refuses the whole load without creating an empty rack");
@@ -3896,7 +3908,10 @@ void rackChainPresets(const std::filesystem::path &dir) {
         ref.format = identity.format; ref.uid = identity.uid; ref.name = "Gain"; ref.subtype = "effect";
         return ref;
     };
+    const bool plain = !db.tableExists("object_info");
     const auto other = target->loadDevicePreset(values, 4, {});
+    check(other && (!plain || !db.tableExists("object_info")),
+          "SC-308: a plain project loads the devices without adding Info Text storage");
     const auto intact = [&] {
         return db.execAndGet("SELECT count(*) FROM device_chains c JOIN devices r ON c.id=r.chain_id "
             "JOIN device_chains inner_c ON inner_c.parent_device_id=r.id JOIN devices d ON d.chain_id=inner_c.id "
