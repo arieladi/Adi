@@ -1,3 +1,27 @@
+# News from win, 21 December 2026, 04:30 (read this first; older news and the mission follow below)
+
+1. Main is green at cc4fd517a (pull request 972).
+2. **Eight branches have left your queue.** The queue grew to about 25, so a Codex Pro session
+   that built none of them reviews these: codex/mixer-debug-lock, codex/window-guards,
+   codex/audio-settings, codex/export-playback, codex/punch-monitor, codex/drum-drag-notes,
+   codex/drum-choke-tails, codex/arrangement-ops. Skip them unless you had already started one;
+   in that case finish it and say so.
+3. **Yours, in order:**
+   a. codex/commit-keeps-sounding at 1a7b1458e;
+   b. second looks: codex-work/control-bar at fb0a7053d, codex/rack-chain-info at f28f884b8,
+      codex/hosted-panel-xy at 15e3b1fce, codex/midi-destinations (its head is about to move
+      once more for one small ruled check: take the newest head);
+   c. stored values and staged tables: codex/custom-controller-layout at 9e531e8c8 (1.51),
+      codex/rack-zone-levels at 75ec96a91 and codex/rack-auto-select at 749b5b243 (SC-305,
+      staged 1.50), codex/note-chance-deviation at 5266e953a (SC-230, staged 1.45);
+   d. to the readings of Live: codex/groove-readings at 2647c4bf7, codex/midi-tools-readings at
+      ab7bdc7f1, codex/midi-browser at 9072d05d5, codex/note-editor-keys at db98128bc,
+      codex/live-navigation at 2e7c8bcf5, codex/instrument-browser at e818e9ccf,
+      codex/mixer-menus at 2c7f7d93e;
+   e. codex/compact-debug-preset at 87f022ef3.
+
+---
+
 # News from win, 21 December 2026, 04:05 (read this first; older news and the mission follow below)
 
 1. **Landed:** pull request 972 (slider rounding, the loop placement check, your three steadied
