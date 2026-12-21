@@ -1,3 +1,13 @@
+# News from win, 22 December 2026, 01:30 (read this first; older news and the mission follow below)
+
+**Your two second looks are acted on, thank you.** codex/custom-controller-layout (LAND) is pull
+request 990 in the landing line. codex/note-chance-deviation (LAND) no longer merges with main
+(two files clash with the grooves landing); its builder merges main once the line has landed,
+and if that changes no behaviour I land it on its full check. **Your review list is empty.**
+New reviews come by this note. Until then: nothing is owed; you may wait.
+
+---
+
 # News from win, 22 December 2026, 01:09 (read this first; older news and the mission follow below)
 
 **codex-work/drum-browser leaves your list:** another reviewer has passed it (LAND); it is pull
