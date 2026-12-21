@@ -5,6 +5,7 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/clip_modulation.hpp"
 #include <ctime>
 #include <mutex>
 #include "adi/render/admitted_render.hpp"
@@ -805,7 +806,7 @@ namespace {
 // always use forward file coordinates, even when playback is reversed.
 using CropTick = std::int64_t;
 struct CropWindow {
-    CropTick first = 0, last = 0, offset = 0, span = 0, phase = 0, phaseNs = 0, endNs = 0;
+    CropTick first = 0, last = 0, elapsed = 0, offset = 0, span = 0, phase = 0, phaseNs = 0, endNs = 0;
     CropTick sourceBegin = 0, sourceEnd = 0, sourceTicks = 0;
     Payload markers = nullptr;
 };
@@ -832,7 +833,8 @@ CropWindow cropWindow(const rows::Clip& clip, const rows::AudioClip& audioClip, 
         throw std::runtime_error("Select a playing range inside the clip.");
     const auto start = ticksAt(w.first);
     w.span = ticksAt(w.last) - start;
-    w.offset = edit::addTime(clip.contentOffsetTicks, start - ticksAt(pos));
+    w.elapsed = start - ticksAt(pos);
+    w.offset = edit::addTime(clip.contentOffsetTicks, w.elapsed);
     w.sourceTicks = w.span;
     if (clip.loopEnabled) {
         const auto length = clip.loopLenTicks.value_or(0);
@@ -940,6 +942,58 @@ void writeCrop(audio::WavReader& reader, const fs::path& dest, CropTick from, Cr
     }
     writer.close();
 }
+// Linked points use source ticks. Keep the adjacent knots for ramps cut by
+// either edge, sampling the original curve before changing its coordinates.
+void cropLinkedPoints(clip_mod::Envelope& lane, CropTick begin, CropTick length) {
+    const auto end = edit::addTime(begin, length);
+    const auto& points = lane.points;
+    auto first = std::ranges::lower_bound(points, begin, {}, &AutomationPoint::time);
+    auto last = std::ranges::upper_bound(points, end, {}, &AutomationPoint::time);
+    if (first != points.begin() && (first == points.end() || first->time > begin)) --first;
+    if (last != points.end() && (last == points.begin() || last[-1].time < end)) ++last;
+    std::vector<AutomationPoint> kept(first, last);
+    for (auto& point : kept) {
+        const auto tick = std::clamp(point.time, begin, end);
+        if (point.time != tick) point.value = lane.at(static_cast<double>(tick));
+        point.time = tick - begin;
+    }
+    lane.points = std::move(kept);
+}
+void cropModulation(SQLite::Database& db, edit::RowEdits& changes, CropTick id, const CropWindow& w) {
+    auto lanes = clip_mod::read(db, id);
+    if (lanes.empty()) return;
+    if (w.offset < 0 || w.elapsed < 0 || w.sourceTicks <= 0)
+        throw std::runtime_error("Cannot preserve the clip envelopes over this selection.");
+    for (auto& lane : lanes.at(id)) {
+        if (lane.points.empty()) continue;
+        auto row = changes.current("clip_modulation", lane.id).value();
+        if (lane.linked) {
+            cropLinkedPoints(lane, w.offset, w.sourceTicks);
+        } else {
+            // Unlinked lanes advance in song time, even on later audio laps.
+            const auto start = edit::addTime(lane.start, w.elapsed);
+            if (lane.loop) {
+                const auto stop = edit::addTime(lane.loopStart, lane.length);
+                lane.start = start < stop ? start : lane.loopStart + (start - lane.loopStart) % lane.length;
+                lane.end = std::max(lane.end, lane.start + 1);
+            } else if (start < lane.end) {
+                lane.start = start;
+            } else {
+                // The player holds the end value. A stored region must still
+                // have positive duration, even after its last tick has passed.
+                const auto held = lane.at(static_cast<double>(lane.end));
+                lane.start = lane.end - 1;
+                lane.points = {{lane.start, held, 0, 0, 0, 0, lane.points.back().point_id}};
+            }
+            row["start_ticks"] = lane.start;
+            row["end_ticks"] = lane.end;
+        }
+        const auto bytes = writeStream<AutomationPoint>(FourCC::Automation, lane.points);
+        const auto* data = reinterpret_cast<const std::uint8_t*>(bytes.data());
+        row["data"] = Payload::binary(std::vector<std::uint8_t>(data, data + bytes.size()));
+        changes.set("clip_modulation", lane.id, std::move(row));
+    }
+}
 void cropRows(Store& store, MaterialEdit& result, const rows::Clip& clip, const rows::AudioClip& source,
               const CropWindow& w, CropTick mediaId, CropTick firstFrame) {
     auto& db = store.db();
@@ -986,6 +1040,7 @@ void cropRows(Store& store, MaterialEdit& result, const rows::Clip& clip, const 
             changes.set("clip_beat_origins", id, std::move(*origin));
         }
     }
+    cropModulation(db, changes, id, w);
     OpRequest crop;
     crop.opType = "arranger.splice";
     crop.targetKind = "clip";
