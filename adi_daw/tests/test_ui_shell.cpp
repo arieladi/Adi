@@ -753,13 +753,19 @@ juce::MouseEvent dragAt(juce::Component &c, juce::Point<float> from, juce::Point
             now - juce::RelativeTime::milliseconds(heldMs), 1, true};
 }
 void sharedValueSlider(const std::filesystem::path &dir) {
+    // Test the arithmetic exactly, including the fused multiply-add result from the rack send.
+    constexpr double slipped = -8.9999999999999929;
+    check(roundSliderStep(slipped, .1) == -9. && roundSliderStep(1.2300000000000002, .01) == 1.23 &&
+              roundSliderStep(.35000000000000003, .05) == .35 && roundSliderStep(123.45600000000002, .001) == 123.456,
+          "a snapped value keeps exactly the decimals of its step");
+    check(roundSliderStep(slipped, 0.) == slipped, "continuous values keep their full precision");
     settings::AppSettings settings(appdata::App::Daw, dir / "value-slider-input.json");
     ValueSlider slider;
     slider.setBounds(0, 0, 200, 32);
     slider.setVisible(true);
     slider.setSliderStyle(juce::Slider::LinearHorizontal);
     slider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-    slider.setRange(0., 100., .01);
+    setSliderRange(slider, 0., 100., .01);
     slider.setMouseDragSensitivity(200);
     slider.setSliderSnapsToMousePosition(false);
     slider.enableValueEdits(25., 1.);
@@ -943,7 +949,7 @@ void sharedValueSlider(const std::filesystem::path &dir) {
     }
     juce::MouseEvent::setDoubleClickTimeout(clickInterval);
 
-    slider.setRange(0., 100., 1.);
+    setSliderRange(slider, 0., 100., 1.);
     set(50.);
     const juce::KeyPress fineUp(juce::KeyPress::upKey, shift, 0);
     for (int i = 0; i < 4; ++i)
@@ -6683,8 +6689,8 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
               send() && send()->getValue()==-150. && !send()->getBounds().isEmpty(),
           "SC-295: send A starts off and the return below the chains feeds the rack");
     if (!send() || !output()) return;
-    // The slider snaps -9 to its 0.1 dB step; Apple clang's arithmetic leaves that a few ulps
-    // from -9 (-8.9999999999999929), so the dB values below are compared within 1e-9.
+    check(send()->getNormalisableRange().snapToLegalValue(-9.1) == -9.1,
+          "SC-295: the rack send snaps to a single decimal before its change callback");
     send()->setValue(-9., juce::sendNotificationSync);
     refresh();
     check(db.execAndGet("SELECT count(*) FROM rack_chain_sends WHERE chain_id=72 AND return_chain_id=75 "
@@ -40932,14 +40938,13 @@ void automationFollowsControl(AppCommands &commands, const std::filesystem::path
     if (index == knobs.size())
         return;
     auto &knob = *knobs[index];
+    check(knob.getNormalisableRange().snapToLegalValue(-12.34) == -12.34,
+          "SC-458: the send's custom travel still snaps to hundredths");
     knob.onDragStart();
     knob.setValue(-12., juce::dontSendNotification);
     knob.onDragEnd();
     const auto current = root.current();
     const auto *send = findSend(current->sends, track, returnTrack);
-    // Apple clang contracts the slider's snap into a fused multiply-add, so the committed level can
-    // differ from -12 in its last bits there: compare within a millionth of a decibel, and say which
-    // part failed if one does.
     check(send != nullptr && std::abs(send->gainDb + 12.) < 1e-6,
           "SC-458: the first edit of a new send commits its level");
     check(send != nullptr && root.automationTarget(track) == sendTarget(send->id, {}),
