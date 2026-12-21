@@ -11,6 +11,7 @@ class MidiToolPanel final : public juce::Component {
   public:
     explicit MidiToolPanel(ClipViewPanel&);
     void showTool(bool generate);
+    void activate();
     void sync();
     const engine::ClipDetails* image() const noexcept;
     bool finish();

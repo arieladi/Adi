@@ -18247,6 +18247,23 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             commands.detach(root);
             commands.activate(root);
             check(tools->amount.getValue() == 12., "SC-243: returning to an open window refreshes the shared parameters");
+            tools->offset.setValue(12, juce::sendNotificationSync);
+            const auto dense = panel.details()->notes.size();
+            tools->offset.setValue(4, juce::sendNotificationSync);
+            check(tools->image() && panel.details()->notes.size() < dense, "SC-243: Density 4 is pending in the first window");
+            commands.detach(root);
+            reopened.offset.setValue(12, juce::sendNotificationSync);
+            reopened.cancel();
+            commands.activate(root);
+            check(tools->offset.getValue() == 12. && tools->image() && panel.details()->notes.size() == dense &&
+                      head() == before, "SC-243: activation refreshes the pending pattern without committing it");
+            check(tools->apply() && engine::readClipDetails(*store, 11).clip->notes.size() == dense,
+                  "SC-243: Apply stores the refreshed pattern, not the old Density");
+            check(root.command(AppCommands::Undo), "SC-243: undo the refreshed pattern");
+            root.frame();
+            commands.detach(root);
+            commands.activate(root);
+            check(!tools->image() && head() == before, "SC-243: activation never starts an edit");
         }
         tools->reset.onClick();
         tools->voices.onClick();
@@ -18276,6 +18293,23 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
               "one Euclidean Apply is one undo step");
         root.frame();
         check(head() == before && panel.details()->notes.size() == 3, "restore the three input notes");
+        {
+            UiPeerRoot surface;
+            surface.setSize(root.getWidth(), root.getHeight());
+            surface.addAndMakeVisible(root);
+            surface.setVisible(true);
+            surface.addToDesktop(0);
+            tools->amount.setValue(6, juce::sendNotificationSync);
+            tools->amount.grabKeyboardFocus();
+            auto *peer = surface.getPeer();
+            const bool focused = tools->amount.hasKeyboardFocus(false);
+            const bool handled = peer && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::backspaceKey));
+            check(focused && handled && tools->amount.getValue() == 16. && head() == before &&
+                      engine::readClipDetails(*store, 11).clip.has_value(),
+                  "SC-243: Backspace resets focused Steps and leaves the clip intact");
+            if (head() != before) return;
+            tools->cancel();
+        }
         panel.setToolsTab(0);
     }
     const int both = ClipViewPanel::kToolsWidth;

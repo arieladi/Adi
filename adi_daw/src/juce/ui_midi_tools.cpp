@@ -49,7 +49,9 @@ void MidiToolPanel::DiagramButton::paintButton(juce::Graphics& g, bool highlight
 }
 
 bool MidiToolPanel::Parameter::keyPressed(const juce::KeyPress& key) {
-    if (key.getKeyCode() == juce::KeyPress::deleteKey && !key.getModifiers().isAnyModifierKeyDown()) {
+    const auto code = key.getKeyCode();
+    if ((code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) &&
+        !key.getModifiers().isAnyModifierKeyDown()) {
         setValue(resetValue, juce::sendNotificationSync);
         return true;
     }
@@ -183,6 +185,11 @@ void MidiToolPanel::transpose(int direction) {
         for (auto& part : rhythm_.voices) part.key = midi_tools::nextKey(*clip, part.key, direction);
         change();
     }
+}
+
+void MidiToolPanel::activate() {
+    sync();
+    if (image()) prepare(); // Another window may have changed the shared parameters.
 }
 
 void MidiToolPanel::sync() {

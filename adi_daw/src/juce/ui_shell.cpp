@@ -1674,7 +1674,7 @@ void AppCommands::activate(AdiRootComponent &root) {
         return; // Rebuilding a native menu already queries this root's command state.
     active_ = &root;
     if (auto *tools = root.clipView.midiTools())
-        tools->sync();
+        tools->activate();
     manager.commandStatusChanged();
 }
 void AppCommands::detach(AdiRootComponent &root) {
