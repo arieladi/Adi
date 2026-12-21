@@ -2066,3 +2066,17 @@ For win: review of codex/commit-keeps-sounding at 1a7b1458e: LAND AFTER FIXES (1
 ## Reader changes during playback · Codex Pro DAW builder · 21 December 2026
 
 CLAIMED DF-E134 second follow-up, daw-builder, 2026-12-21 · assigned by win. A mute under a held fader and an unready replacement during playback, including Warp and an edit later in the song. Branch codex/reader-swap-ready.
+
+## SC-88 Compressor review 1 · Codex Pro recorder · 21 December 2026
+
+For win: review of codex/browser-compressor at 36cff9f14: LAND AFTER FIXES (finding 1, restored Output and Dry/Wet start from defaults, finding 2, Lin and RMS revive stale gain reduction)
+
+1. Reopen or render a 48 kHz stereo clip beginning at 0.25 with Threshold +6 dB, Output −36 dB and 100% wet. Both ordinary and staged songs reported the saved controls after Undo, Redo and reopen. Sample 0 was 0.249488 and sample 479 was 0.094474 instead of 0.003962 throughout. At 0% wet, sample 479 fell to 0.192785 instead of passing 0.25. A 0 dB lane from frame zero was correct. In `src/juce/builtin_host.cpp:633–638` prepare precedes applying stored values. `src/adi/dsp/live_compressor.cpp:27–28,99–100` initializes both smoothers with defaults and ramps to saved settings. Initialize both from the final targets on the first nonempty process after prepare. Keep smoothing later moves. Test the first wet and dry samples through the host.
+
+2. At 48 kHz with default times and threshold, feed both channels 0.8 for one second in Lin. Switch to Log for five seconds of silence, then return to Lin for a 0.01 input. The first sample is 0.002103. Repeating with RMS → Peak → RMS in Log gives 0.002664 at 10 ms. Both controls without a switch give the expected 0.01 throughout. In `src/adi/dsp/live_compressor.cpp:78–85` the inactive trackers freeze. They held level 0.8 and power 0.64 respectively through silence, even after gain reduction reached zero. Keep the two followers current across mode changes, or reinitialize their stale state on entry. Check both returns after silence.
+
+Windows WERROR, JUCE and Pd enabled. Passed 48/48 including the 27 GUI targets, five export probes, Browser drag and Undo, built-in storage, Compressor and native/Pd tests. Native smoke passed. Ran all six tracked validate_*.py scripts. The ready line does not identify a seventh or enumerate the entire selection. No Pd-off or Live run. All 11 controls round-tripped independently. Sample-offset events changed gain and lookahead without allocation or changing stored values. No lock found in the new process path.
+
+Taking out only the Compressor catalogue and native registrations failed the SC-88 Browser and catalogue checks and native/Pd independence and audio comparison. Restoring both passed all three focused runs. The core suite caught 18/20 temporary faults including a callback allocation. Two coverage gaps for future changes in `tests/test_live_compressor.cpp` are worth closing. Line 135 checks only settled Lin, so forcing Log still passes. Check sample 95 of a 0.5 step at 48 kHz, −20 dB, 4:1, hard knee and 10 ms attack. Lin gives 0.5 and Log 0.401739. Line 203 checks recovery only. Removing input sanitizing left all 64 bad-block frames nonfinite and passed. Also check that block against silence.
+
+Reading 17 remains open for fresh defaults and Auto Release, the stepped curve, burst attack and release, impulse delay and the provisional Makeup, RMS and mix laws. No Live match inferred.
