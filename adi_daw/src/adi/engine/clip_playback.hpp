@@ -187,6 +187,8 @@ public:
     [[nodiscard]] Readiness readiness(ReadinessScope = ReadinessScope::All) const;
     // Simulates an unavailable disk worker, without stopping the audio driver.
     void stallForTest(bool stall) noexcept;
+    // Owner-thread test seam. Stop a replacement before it can fill its first page.
+    inline static thread_local bool stallNewReadersForTest = false;
     struct RequestSnapshotProbeForTest {
         void* context = nullptr;
         void (*afterSnapshot)(void*,std::int64_t firstPage) noexcept = nullptr;
@@ -206,6 +208,9 @@ public:
     std::vector<std::string> decodeProblems() const;
 private:
     friend struct LaunchWarpPageBank;
+    friend class Session;
+    bool awaitingPrime() const noexcept;
+    void setAwaitingPrime(bool) noexcept;
     bool primeTargets(const Transport&,const Transport*,std::chrono::milliseconds,bool waitForPendingWarp,
                       std::stop_token stop = {}, std::optional<std::int64_t> track = {},
                       std::int32_t windowFrames = 0, const std::function<bool()>& keepWaiting = {});

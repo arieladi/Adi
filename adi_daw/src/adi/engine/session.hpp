@@ -802,6 +802,10 @@ private:
         std::map<std::int64_t, std::vector<const Node*>> rackInstruments;
         std::shared_ptr<const StripLaneBindings> stripLanes;
         ClipPlayback::Readiness sourceReadiness;
+        // Only the owner primes a waiting reader. The driver continues with
+        // its previous graph until this generation can be adopted.
+        std::shared_ptr<ClipPlayback> readerSwap;
+        bool checkReplacement = false;
         ClipPlayback::Readiness delayedSourceReadiness;
         std::uint64_t tempoRevision=0;
         bool authoredPerformanceTempo=false;
@@ -888,7 +892,10 @@ private:
                                      std::chrono::milliseconds, const std::function<bool()>&) const;
     std::shared_ptr<ClipPlayback> pollExternalSources(const std::shared_ptr<const TimingView>&);
     void publishDriverClock() noexcept; // single audio driver only
-    void primeWhilePlaying(ClipPlayback&, const TimingView&); // owner, an unpublished candidate only; stopped too (B12)
+    void primeWhilePlaying(const std::shared_ptr<ClipPlayback>&, TimingView&);
+    static bool primePlayingPages(ClipPlayback&, const TimingView&, const DriverClock&,
+                                  std::chrono::milliseconds, bool includeWarp);
+    void retryReaderSwap();
     std::atomic<std::uint64_t> driverClockSequence_{0}, driverRevision_{0};
     std::atomic<std::int64_t> driverSample_{0}, driverStreamed_{0}, driverLoopBegin_{0}, driverLoopEnd_{0};
     std::atomic<bool> driverPlaying_{false}, driverSelectionPlayback_{false};
