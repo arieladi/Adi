@@ -1906,6 +1906,10 @@ SC-507 matches both playback readings. The unchanged native check failed without
 
 For win: review of codex/export-playback at 803b761af: LAND
 
+SC-245 matches reading 5. Restoring only session.cpp to the previous implementation failed both the punched and unpunched Monitor Off checks in each precision. With the change, monitor-input passed 52 checks and the full adi_clip_playback_tests passed 759. Both channels match the old clip outside frames 23 through 38 and are exactly silent inside. The take starts at 23 and lasts 16 frames. Stopping a full take restores playback. Auto and In still pass. MSVC Debug with warnings as errors passed 27 GUI suites, five export probes, 27 related playback, recording and transport suites, all three keymap comparisons and native smoke. Simulated inputs only. No edit to the saved format or Undo path.
+
+For win: review of codex/punch-monitor at 14934aa78: LAND
+
 ## Arrangement audio Crop Clip · Codex Pro recorder · 21 December 2026
 
 SC-185 · cropArrangementAudio and cropAudioPublication · 420 lines planned, +538/−5 in bc5b90cd9. A selection replaces the old span at its own position. Each crop writes a new project WAV. Warp markers move with the source, and a repeated selection keeps one loop at the same phase. Covers Undo, Redo, cancellation, stale edits and occupied filenames.
