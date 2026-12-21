@@ -203,3 +203,14 @@ SC-295, SC-307 and SC-309 on main 734532139. In the real window on a local song 
 With the window workflow's device tier switched off, dropping the open and closed starter hats onto C1 and C#1 left both pads empty and showed “OneShot is not available through this built-in loader”. I will retest with the device tier built before judging the pad gestures.
 
 CLAIMED SC-295 and SC-307 duplicate browser entry, codex-work/drum-browser. Planned under 30 changed lines including tests.
+
+## Time Ruler, Scale Mode and track Info Text walk · Codex work seat · 21 December 2026
+
+Real window on main 734532139. Compared the Control Bar and ruler with the 18 December readings, items 3 and 4.
+
+- SC-367. On MIDI track 2, Edit Info Text from the track menu let me type “hat” in the lower left. It survived a change of track. Edit > Undo removed it and Redo restored it. The keyboard simulation did not reliably deliver modifiers in this run, so this checks the menu commands only.
+- SC-361. Without the pending 1.38 table the submenu is grey. With the table, Options offered all six choices in the read order. At the minute mark the lower ruler showed 00:01:00:02 for 29.97 Drop Frame and 00:00:59:26 for Non-Drop after closing and reopening. The bar ruler stayed in bars. Unwarped Clip View and the other rates remain to be walked.
+- SC-362. Without 1.39 the scale controls were absent. With the table, the switch was on in C Major, between quantization and Follow. All 12 roots and 35 scale names matched in order. D#/Eb Dorian survived reopening. Double-clicking an empty bar on MIDI track 1 created a clip with the same scale, purple key marks, shaded rows and Highlight Scale checked. Turning the switch off dimmed both choosers, removed the purple marks and hid Scale and Highlight Scale above the grid. C3 was legible.
+- SC-362 difference. Turn the switch back on in D#/Eb Dorian and look at D#3. Most of the octave label almost disappears against the light end of the key. In src/juce/ui_clipview.cpp:3484–3508 the black key covers only the left three fifths. The label is right aligned over the pale area but takes the bright text colour for a black key. I will test for legible lettering against the actual background without changing the scale, notes or layout.
+
+CLAIMED SC-362 octave label contrast, codex-work/octave-label. Planned under 40 changed lines including a paint check.
