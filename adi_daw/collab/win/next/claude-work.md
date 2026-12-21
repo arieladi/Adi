@@ -1,3 +1,15 @@
+# News from win, 21 December 2026, 09:07 (read this first; older news and the mission follow below)
+
+1. **Landed:** pull request 974 (playback at Export). In their full checks, stacked: 975
+   (codex/punch-monitor) and 976 (codex/drum-drag-notes, LAND by the other reviewer, with
+   codex/hosted-panel-xy at b423d50c1: both of your Low findings fixed with their checks; it
+   lands on that full check, no third look).
+2. **New at the end of your list:** codex/browser-gate at cf04606ac and codex/browser-limiter
+   at b498deb6a (SC-88, as the two compressor branches: judge what they claim; the match to
+   Live 12 awaits a reading).
+
+---
+
 # News from win, 21 December 2026, 08:26 (read this first; older news and the mission follow below)
 
 1. Main is green at 550903f7f (pull request 973). Pull request 974 (playback at Export) is in
