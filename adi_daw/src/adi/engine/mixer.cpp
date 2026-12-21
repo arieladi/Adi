@@ -170,8 +170,9 @@ StripNode::Gains StripNode::desired(const StripLanes* lanes, std::int32_t frame)
         if (lanes->panLeft != nullptr) left = valueAt(*lanes->panLeft, at);
         if (lanes->panRight != nullptr) right = valueAt(*lanes->panRight, at);
         if (lanes->mute != nullptr) unmuted = heldValueAt(*lanes->mute, at, unmuted ? 0.0 : 1.0) < 0.5;
-        for (const auto& group : lanes->groupMutes) {
-            if (!unmuted) break;
+        // Keep checked vector iterators off the audio thread in Debug builds.
+        for (std::size_t i = 0; unmuted && i < lanes->groupMutes.size(); ++i) {
+            const auto& group = lanes->groupMutes[i];
             unmuted = heldValueAt(*group.lane, at, group.muted ? 1.0 : 0.0) < 0.5;
         }
     }

@@ -897,7 +897,8 @@ class ClipViewPanel final : public juce::Component,
     bool unwarpedTimeField(Field) const noexcept;
     std::int64_t fieldMilliseconds(Field) const noexcept;
     std::int64_t adjustedMilliseconds(Field, int part, int steps) const noexcept;
-    static constexpr int kScaleHeaderGap = 4, kHighlightWidth = 54;
+    static constexpr int kScaleHeaderGap = 4;
+    int highlightWidth() const noexcept;
     juce::Rectangle<int> scaleFoldSlot() const noexcept;
     juce::Rectangle<int> sampleMetadataArea() const noexcept;
     int sampleToolsRight() const noexcept;
