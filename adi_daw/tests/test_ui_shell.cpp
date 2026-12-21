@@ -8260,6 +8260,7 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                                                "Pitch & Modulation", "Reverb & Resonance", "Utilities"} &&
               dimmedRight && find("Auto Filter") >= 0 && find("Chord Comb") < 0,
           "Audio Effects lists Live's seven folders with their effects, each dimmed when this build cannot load it");
+    check(find("Glue Compressor") >= 0, "SC-88: the Audio Effects Browser shows Glue Compressor");
     const int compressorRow = find("Compressor");
     check(compressorRow >= 0 && browser.rows()[static_cast<std::size_t>(compressorRow)].device->group == "Dynamics",
           "SC-88: opening Dynamics in the Audio Effects Browser shows Compressor");

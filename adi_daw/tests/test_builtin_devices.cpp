@@ -61,38 +61,39 @@ struct Project {
         store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Audio'),(9,'master','Main')");
     }
 };
-void browserCompressor() {
-    constexpr auto uid = "org.adidaw.builtin.compressor";
+void browserDynamics(const char* uid, const char* name, const char* control, int samples) {
     const auto* info = findBrowserDevice(uid);
-    check(info && info->name == "Compressor" && info->category == "Audio Effects" &&
+    check(info && info->name == name && info->category == "Audio Effects" &&
               info->group == "Dynamics" && !info->instrument && !info->midi,
-          "SC-88: Compressor is in the Browser under Audio Effects, Dynamics");
+          (std::string("SC-88: Audio Effects, Dynamics lists ") + name).c_str());
 #if ADI_WITH_PD
     if (!info) return;
     Project project;
     const auto insert = prepareBuiltinInsert(*project.store, uid, 1);
     check(info->available && commitBuiltinInsert(*project.store,insert).ok,
-          "SC-88: insert Compressor on an audio track");
+          "SC-88: insert the dynamics device on an audio track");
     const auto original = load(uid);
     if (!original) return;
-    check(original->setParam("6", ParamValue::fromNormalized(1.)) &&
-              original->setParam("1", ParamValue::fromNormalized(.25)), "SC-88: set Lookahead and Threshold");
+    check(original->setParam(control, ParamValue::fromNormalized(1.)) &&
+              original->setParam("1", ParamValue::fromNormalized(.25)), "SC-88: set two independent controls");
     const auto restored = load(uid);
     check(restored && restored->loadState("state",original->saveState("state")) &&
               std::abs(restored->getParam("1").normalized-.25)<1.e-6 &&
-              restored->getParam("6").normalized==1., "SC-88: reopen the Compressor settings");
+              restored->getParam(control).normalized==1., "SC-88: reopen both dynamics controls");
     if (!restored) return;
     restored->prepare(48000,64);
-    check(restored->latencySamples()==480, "SC-88: report the restored 10 ms lookahead at 48 kHz");
+    check(restored->latencySamples()==samples, "SC-88: report restored latency at 48 kHz");
 #else
-    check(info && !info->available, "SC-88: the Browser reports an unavailable Compressor without Pd");
+    (void)control; (void)samples;
+    check(info && !info->available, "SC-88: the Browser reports an unavailable dynamics device without Pd");
 #endif
 }
 void catalogueAndHost() {
-    browserCompressor();
+    browserDynamics("org.adidaw.builtin.glue-compressor", "Glue Compressor", "8", 0);
+    browserDynamics("org.adidaw.builtin.compressor", "Compressor", "6", 480);
     const auto midiEffects = std::count_if(builtinCatalog().begin(), builtinCatalog().end(),
         [](const auto& info) { return info.category == "MIDI Effects"; });
-    check(builtinCatalog().size()==22 + static_cast<std::size_t>(midiEffects) && !findBuiltin("unregistered"),"catalogue has stable known entries and rejects unknown UID");
+    check(builtinCatalog().size()==23 + static_cast<std::size_t>(midiEffects) && !findBuiltin("unregistered"),"catalogue has stable known entries and rejects unknown UID");
     std::set<std::string_view> identities;int available=0;
     for(const auto& info:builtinCatalog()) {
         check(identities.insert(info.uid).second && !info.name.empty() && !info.category.empty() && !info.group.empty(),"catalogue identities are unique and labels/category/folder are present");
@@ -114,7 +115,7 @@ void catalogueAndHost() {
         check(allocations.load(std::memory_order_relaxed)==0,"canonical built-in processing allocates nothing");
     }
 #if ADI_WITH_PD
-    check(available==22 + midiEffects,"all registered native canonical factories are available");
+    check(available==23 + midiEffects,"all registered native canonical factories are available");
 #else
     check(available==midiEffects,"PD-disabled build loads native MIDI effects");
 #endif
