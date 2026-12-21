@@ -304,6 +304,12 @@ void instrumentClearsMidiTo() {
               "SC-277: one Undo restores the exact route with its channel and zone");
         check(History(*store).redo().ok && count() == 0 && db.execAndGet("SELECT count(*) FROM devices").getInt() == 2,
               "SC-277: one Redo inserts the instrument and clears its outgoing MIDI To");
+        const auto withInstrument = digestProject(*store).text;
+        const auto refused = OpJournal(*store).commit(route);
+        check(!refused.ok && refused.error.find("instrument") != std::string::npos &&
+                  count() == 0 && digestProject(*store).text == withInstrument,
+              hardware ? "SC-404: refuse a hardware MIDI To after instrument insertion without changing the song"
+                       : "SC-277: refuse a track MIDI To after instrument insertion without changing the song");
     }
 }
 

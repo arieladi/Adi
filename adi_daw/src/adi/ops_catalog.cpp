@@ -1025,6 +1025,22 @@ bool hasMidiDestination(SQLite::Database& db, std::int64_t source) {
     return route.executeStep();
 }
 
+// The strip switches to Audio To once an instrument owns the MIDI stream.
+// Keep previously recorded operations replayable.
+void requireMidiSender(OpContext& c, std::int64_t source) {
+    if (c.replay) return;
+    SQLite::Statement instrument(c.db,
+        "WITH RECURSIVE chains(id) AS (SELECT id FROM device_chains WHERE track_id=? UNION "
+        "SELECT child.id FROM chains JOIN devices parent ON parent.chain_id=chains.id "
+        "JOIN device_chains child ON child.parent_device_id=parent.id) "
+        "SELECT 1 FROM chains JOIN devices d ON d.chain_id=chains.id "
+        "LEFT JOIN plugin_refs r ON r.id=d.plugin_ref_id "
+        "WHERE d.rack_kind IN ('instrument','drum') OR r.subtype='instrument' LIMIT 1");
+    instrument.bind(1, source);
+    if (instrument.executeStep())
+        throw std::runtime_error("A track with an instrument cannot send MIDI. Use Audio To instead.");
+}
+
 bool setMidiTrackOutput(OpContext& c, const Payload& p, std::string& error) {
     try {
         if (!c.db.tableExists("midi_track_outputs"))
@@ -1048,6 +1064,7 @@ bool setMidiTrackOutput(OpContext& c, const Payload& p, std::string& error) {
             throw std::runtime_error("Choose two different MIDI tracks.");
         if (channel < 1 || channel > 16)
             throw std::runtime_error("Choose a MIDI channel from 1 to 16.");
+        requireMidiSender(c, source);
         SQLite::Statement write(c.db,
             "INSERT INTO midi_track_outputs(track_id,destination_track_id,channel) VALUES(?,?,?) "
             "ON CONFLICT(track_id) DO UPDATE SET destination_track_id=excluded.destination_track_id,channel=excluded.channel");
@@ -1114,6 +1131,7 @@ bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
             SQLite::Statement track(c.db, "SELECT 1 FROM tracks WHERE id=? AND kind IN ('midi','instrument')");
             track.bind(1, p.at("src").get<std::int64_t>());
             if (!track.executeStep()) throw std::runtime_error("track cannot route MIDI to hardware");
+            requireMidiSender(c, detail::signedInteger(p.at("src")));
             if (!c.replay && hasMidiDestination(c.db, detail::signedInteger(p.at("src"))))
                 throw std::runtime_error("Disconnect the MIDI track destination first.");
         }
