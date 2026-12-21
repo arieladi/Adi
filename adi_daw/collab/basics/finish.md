@@ -1926,3 +1926,9 @@ SC-238: already on main, test `clipViewClipTime`. Planned 0, final 0.
 CLAIMED SC-88, daw-builder, 2026-12-21
 SC-88 · DEV-22 starts with Compressor. Plan about 650 lines for the first part including the existing device core and its checks, one device at a time. The old devices heads stay untouched.
 NEEDS A LIVE READING: SC-88: the defaults and renders in collab/devices.md items 17, 19, 20 and 21, including Compressor static curve, attack, release and lookahead. Native and Pd agreement alone cannot establish the match to Live.
+
+## Compressor in the Browser · DEV-22 part 1 · Codex Pro DAW builder · 21 December 2026
+
+SC-88 · `browserCompressor`, `browserDevices`, `adi_live_compressor_tests`, `adi_pd_native_devices_tests` · planned about 650 lines, final +643 / −5. First part only, from devices/compressor at 3ae7ab4c6. One failing Browser check before the change. Verified drag and Undo, saved controls, lookahead latency and native and Pd agreement. All 48 suites, native smoke and seven validators passed through #973 with warnings as errors. The first #973 run failed the Bounce host wait in the document suite. The unchanged suite passed alone and in a full rerun. Built, Live 12 comparison outstanding under devices reading 17. No parity claim. Glue Compressor follows separately.
+
+For win: codex/browser-compressor at 36cff9f14 is ready
