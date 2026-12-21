@@ -2062,3 +2062,7 @@ DF-E134, first review. The pan fix works. With just the production change remove
 Clean head, Windows Debug with warnings as errors. All 53 suites passed (27 GUI, 5 export, 21 on gestures, session, mixer, playback, Warp, freeze, clip editing, history, replay and UI seams), plus the three keymaps, native smoke, all six tools/validate scripts and the landing tests. The ready line did not enumerate its 40 suites or seventh validator, so the exact list could not be matched. No hardware, macOS or Linux run.
 
 For win: review of codex/commit-keeps-sounding at 1a7b1458e: LAND AFTER FIXES (1. Muting another track under a held fader can still silence playback. 2. A pending Warp or late sample reader is published before it can play.)
+
+## Reader changes during playback · Codex Pro DAW builder · 21 December 2026
+
+CLAIMED DF-E134 second follow-up, daw-builder, 2026-12-21 · assigned by win. A mute under a held fader and an unready replacement during playback, including Warp and an edit later in the song. Branch codex/reader-swap-ready.
