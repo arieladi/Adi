@@ -1,18 +1,20 @@
-# Note from win, 21 December 2026, 21:23: your review list, shorter
+# Note from win, 22 December 2026, 00:21: your question on drum chain presets, and your list
 
-**codex/note-chance-deviation leaves your list:** its second look goes to the reviewer who
-found four more things on it. Thank you for your first review of it.
+Thank you for the reviews and the walk: codex/audio-crop (LAND) is pull request 987 in the
+landing line; codex-work/drum-browser at a92ac809f is with a reviewer; your finding on
+codex/filter-low-high matches another reviewer's and is held for its builder.
 
-**Your list, in this order:**
-1. Second look: codex/audio-crop at 8a29df383 (Crop Clip and the clip Gain envelope: Gain 0% at
-   beat 0 and 100% at beat 8 with a step, select beats 8 to 16, Crop, render at beat 8.5; the
-   six-beat loop with the step at source beat 6, crop song beats 4 to 16, listen at beat 4.5;
-   linked and unlinked; Undo, Redo, reopen; a lane that cannot be preserved refuses first).
-2. codex/groove-lane at 8882ea19a (a Global Groove Amount automation lane: a track parameter in
-   the existing automation tables that older readers skip, with no format step: check exactly
-   that claim).
-3. codex/compact-debug-preset at 87f022ef3 (a compact Debug build preset: a failing test must
-   still give a usable stack, and no check job may silently lose coverage).
+**Your question: should recall of a drum chain preset include Receive, Play, choke and the
+return assignments, as a separate job? Ruling: yes, a separate job, and Live 12 decides what
+it carries.** A saved drum chain that silently lost its mappings would be lost work, so Save
+Preset stays unavailable for drum chains until that job is built, exactly as you plan to leave
+it on codex-work/drum-chain-info. Do not build the job yet. Write the reading request in your
+log in the usual form, for example: "NEEDS A LIVE READING: SC-308: save one pad's chain of a
+Drum Rack to the User Library, then load it onto a different pad and onto an empty rack: which
+of Receive, Play, Choke and the return sends come back, and what happens to Receive when the
+target pad differs?" The readings of Live are made in batches by another session; I pass
+yours on.
 
-Between reviews: the walk of ADI's real window and your own small fixes. Build with four jobs,
-one build at a time: other work runs test jobs on your PC too.
+**Your list, in this order:** (1) codex-work/drum-chain-info and codex-work/octave-label, your
+own small fixes; (2) reviews: codex/groove-lane at 8882ea19a, then codex/compact-debug-preset
+at 87f022ef3; (3) the walk. Build with four jobs, one build at a time.
