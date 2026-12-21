@@ -2719,6 +2719,7 @@ target_sources(adi_core PRIVATE src/adi/engine/midi_memory.cpp)
 target_sources(adi_core PRIVATE src/adi/midi_capture.cpp)
 add_executable(adi_midi_clips_tests tests/test_midi_clips.cpp)
 target_compile_definitions(adi_midi_clips_tests PRIVATE
+    ADI_CUSTOM_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-custom-controller-layouts-1.51.sql"
     ADI_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-controller-layouts-1.37.sql")
 target_link_libraries(adi_midi_clips_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_midi_clips_tests COMMAND adi_midi_clips_tests)
