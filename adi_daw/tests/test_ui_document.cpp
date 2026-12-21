@@ -8824,6 +8824,14 @@ void commitKeepsClipSounding(const std::filesystem::path &dir) {
     check(held == 0, "no block after a commit under a held fader is silent");
     check(*std::max_element(r.begin(), r.end()) > *std::max_element(l.begin(), l.end()),
           "the rightward pan takes effect while the fader is held");
+    OpRequest mute;
+    mute.opType = "track.setMute";
+    mute.payload = {{"id", 2}, {"muted", true}};
+    check(doc->ops().submit(mute).ok && doc->synchronise(), "mute another track under the held fader");
+    const auto *mutedTrack = doc->view().current()->findTrack(2);
+    check(mutedTrack && mutedTrack->muted && doc->session().clips() == heldReader,
+          "muting another track keeps the playing reader while the fader is held");
+    check(block() > 0 && doc->mailbox().playing(), "the first block after the other track is muted still sounds");
     check(doc->endMixerDrag(), "the held fader let go");
     check(silentAfter() == 0, "and none after it is let go");
     check(doc->mailbox().playing(), "and the transport plays on");
@@ -11368,6 +11376,12 @@ int main(int argc, char **argv) {
         recordMidiWhenAudioFallsBeforeSongStart(shortMixed.path());
         loopRecordWithDeviceLatency(loopLatency.path());
         loopRecordCountsAudiblePasses(loopPassCount.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--playing-commit-only") {
+        test::TempDirectory directory("ui_document", "playing-commit");
+        commitKeepsClipSounding(directory.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }

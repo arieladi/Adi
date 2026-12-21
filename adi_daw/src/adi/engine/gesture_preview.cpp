@@ -840,6 +840,15 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                     before.erase(table);
                     after.erase(table);
                 }
+                // A mute belongs to the new strip controls too. Removing it can
+                // change the encoded row order, so compare tracks by stable id.
+                for (auto* tables : {&before, &after}) {
+                    auto& tracks = tables->at("tracks");
+                    for (auto& row : tracks) row.erase("muted");
+                    std::sort(tracks.begin(), tracks.end(), [](const Payload& a, const Payload& b) {
+                        return adi::detail::signedInteger(a.at("id")) < adi::detail::signedInteger(b.at("id"));
+                    });
+                }
                 preserveReaders = before == after;
             }
             auto nextOverrides=manualOverrides(owner->model_,next->model,owner->overridden_,owner->writingAutomation_,owner->spec_.sampleRate);
