@@ -1855,3 +1855,7 @@ For win: codex/rack-chain-info at f28f884b8 is ready
 SC-305 · `rackAutoSelect`, `drumEditor` · planned for review +197, final +197 / −27. Item 9 of 20 December. Auto Select starts on for drum racks and off for other racks. Windows share it per rack. Toggling alone adds no Undo step and leaves the saved switch alone. The next changed song snapshot writes it atomically. Save As writes the destination. Staged at 1.50. Five failing checks before the change, 99 focused checks and all 44 suites passed with native smoke and seven validators through #972.
 
 For win: codex/rack-auto-select at 749b5b243 is ready
+
+## Auto Filter Type automation · Codex Pro DAW builder · 21 December 2026
+
+QUESTION FOR WIN: SC-480. The two cutoffs are independently automatable. There is one remaining format choice for automation of Type itself. A normalized 1 on an old Type lane means Vowel, on an eleven-choice lane it would mean Low + High. Both v1 and v2 old lanes now play correctly. May an authored Type lane that uses the eleventh choice carry a lane-scoped essential extension identifying its eleven-step scale, with the old ten-step scale retained for ordinary lanes? This would use extensions, no new column or minor. If a new saved field is required instead please reserve its minor. The separate project marker org.adidaw.builtin.auto-filter/low_high already covers the combined mode and the second cutoff. No separate modulation target.
