@@ -5281,7 +5281,7 @@ class QuantizeDialogContent final : public juce::Component {
         amountLabel_.setText("Amount", juce::dontSendNotification);
         amount_.setTitle("Amount");
         amount_.setSliderStyle(juce::Slider::LinearHorizontal);
-        amount_.setRange(0, 100, .1);
+        setSliderRange(amount_, 0, 100, .1);
         amount_.textFromValueFunction = [](double strengthValue) {
             return juce::String(strengthValue, strengthValue == std::floor(strengthValue) ? 0 : 1);
         };
