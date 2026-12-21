@@ -1401,7 +1401,7 @@ void MixerStrip::layoutMonitor() {
                                vertical ? kMixerTop + 45 : 37, configureWidth, 13);
     configureLayout_.setVisible(layoutEdo_ != 0 &&
                                 routingChooserAt(configureLayout_.getBounds().getCentre()) == RoutingChooser::MidiLayout);
-    configureLayout_.setEnabled(customLayout_ && customLayout_->fits(layoutEdo_));
+    configureLayout_.setEnabled(customLayout_ && layoutEdo_ != 0);
 }
 std::optional<Monitor> MixerStrip::monitorAt(juce::Point<int> at) const noexcept {
     return monitorCellAt(monitorBounds().toFloat(), at);
@@ -1656,7 +1656,7 @@ bool MixerStrip::saveLayout(const CustomControllerLayout &value, const std::opti
 }
 
 void MixerStrip::configureLayout() {
-    if (layoutEdo_ == 0 || !customLayout_ || !customLayout_->fits(layoutEdo_))
+    if (layoutEdo_ == 0 || !customLayout_)
         return;
     auto editor = std::make_unique<MidiLayoutEditor>(*customLayout_, layoutEdo_);
     editor->onSave = [safe = SafePointer<MixerStrip>(this), id = track_, edo = layoutEdo_]

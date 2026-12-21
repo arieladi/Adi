@@ -36332,6 +36332,19 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
                 signedEditor->octave.setSelectedItemIndex(0, juce::dontSendNotification);
                 signedEditor->save.onClick();
             }
+            if (signedEditor) {
+                check(root.submitEdit("project.setKeyScale", {{"id", 76}, {"scale", nineteen}}, "Change Tuning"),
+                      "SC-242: switch to 19-EDO with a negative octave");
+                root.frame();
+                auto reopened = openLayout(row(root.mixer, midiId), 68, 42);
+                auto *bounded = dynamic_cast<MidiLayoutEditor *>(reopened.get());
+                check(bounded && bounded->octave.getText() == "0" &&
+                          root.current()->findTrack(midiId)->customLayout->octave == -7,
+                      "SC-242: opening in 19-EDO bounds the displayed octave without changing the track");
+                if (bounded) bounded->cancel.onClick();
+                check(root.command(AppCommands::Undo), "SC-242: Cancel leaves only the tuning change to undo");
+                root.frame();
+            }
             check(signedEditor && root.current()->findTrack(midiId)->customLayout->octave == -7 &&
                       root.command(AppCommands::Undo), "SC-242: a negative octave survives Save");
             check(root.submitEdit("project.setKeyScale", {{"id", 76}, {"scale", nineteen}}, "Change Tuning") &&
@@ -36342,6 +36355,32 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
             auto *larger = dynamic_cast<MidiLayoutEditor *>(lastLayout.get());
             check(larger && larger->pitch.getNumItems() == 19 && larger->skip.getText() == "3" &&
                       larger->interval.getText() == "5", "SC-242: reopening uses the new limits and keeps the numbers");
+            if (larger) {
+                larger->reset.onClick();
+                larger->pitch.setSelectedItemIndex(18, juce::dontSendNotification);
+                larger->skip.setText("16", false);
+                larger->save.onClick();
+                const CustomControllerLayout wide{60, 2, 18, ControllerLayout::All, 16, 19, false};
+                check(root.current()->findTrack(midiId)->customLayout == wide &&
+                          root.submitEdit("project.setKeyScale", {{"id", 76}, {"scale", seven}}, "Change Tuning"),
+                      "SC-242: switch to 7-EDO with 19-EDO counts and pitch class");
+                root.frame();
+                auto narrowed = openLayout(row(root.mixer, midiId), 68, 42);
+                auto *limited = dynamic_cast<MidiLayoutEditor *>(narrowed.get());
+                check(limited && limited->pitch.getSelectedItemIndex() == 6 && limited->skip.getText() == "6" &&
+                          limited->interval.getText() == "12" && root.current()->findTrack(midiId)->customLayout == wide,
+                      "SC-242: the ellipsis opens with each 7-EDO limit and leaves the choice intact");
+                if (limited) {
+                    limited->save.onClick();
+                    const CustomControllerLayout narrow{60, 2, 6, ControllerLayout::All, 6, 12, false};
+                    check(root.current()->findTrack(midiId)->customLayout == narrow && root.command(AppCommands::Undo) &&
+                              root.current()->findTrack(midiId)->customLayout == wide,
+                          "SC-242: Save commits all bounded fields in one reversible edit");
+                }
+                check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                          root.current()->findTrack(midiId)->customLayout == typed, "SC-242: undo tuning and wide layout");
+                root.frame();
+            }
             check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
                       root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
                       !root.current()->findTrack(midiId)->controllerLayout, "SC-242: undo the testing setup");

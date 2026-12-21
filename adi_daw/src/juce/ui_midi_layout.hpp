@@ -99,7 +99,7 @@ class MidiLayoutEditor final : public juce::Component {
                 skip.accept(), interval.accept(), unfilled.getSelectedItemIndex() == 1};
             if (value.fits(edo) && onSave && onSave(value, committed)) close();
         };
-        show(initial);
+        show(forTuning(initial));
         setSize(380, 334);
     }
 
@@ -122,8 +122,17 @@ class MidiLayoutEditor final : public juce::Component {
   private:
     const int edo;
     CustomControllerLayout committed;
+    // Keep the stored values for Cancel, Undo and the stale-editor check.
+    CustomControllerLayout forTuning(CustomControllerLayout value) const {
+        using Layout = CustomControllerLayout;
+        value.octave = std::clamp<std::int64_t>(value.octave, Layout::firstOctave(edo), Layout::lastOctave(edo));
+        value.pitchClass = std::clamp<std::int64_t>(value.pitchClass, 0, edo - 1);
+        value.skipEvery = std::clamp<std::int64_t>(value.skipEvery, 1, edo - 1);
+        value.octaveEvery = std::clamp<std::int64_t>(value.octaveEvery, 1, Layout::maxInterval(edo));
+        return value;
+    }
     bool commitCount(int count, std::int64_t CustomControllerLayout::*field) {
-        auto next = committed;
+        auto next = forTuning(committed);
         next.*field = count;
         if (!onSave || !onSave(next, committed)) return false;
         committed = next;
