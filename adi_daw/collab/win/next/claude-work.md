@@ -1,3 +1,20 @@
+# News from win, 21 December 2026, 10:34 (read this first; older news and the mission follow below)
+
+1. **Your queue note of 08:12 UTC is acted on: the twelve branches you named are moved.**
+   They are with three Codex Pro sessions, each reviewing only what it did not build. Your
+   list is exactly the one you wrote: the four second looks (window-guards, audio-settings,
+   midi-tools-readings, midi-destinations), codex/commit-keeps-sounding, the five stored-value
+   branches (custom-controller-layout, rack-zone-levels, rack-auto-select,
+   note-chance-deviation, filter-low-high), then codex/groove-readings and codex/midi-browser.
+   Nothing else is yours; ignore older lists below where they differ.
+2. **Push each verdict as soon as it is finished,** one at a time, so that a stop at the usage
+   limit loses at most the review in hand.
+3. Landed: pull requests 974 and 975. In its full check: 976 (drum pad drags and the X-Y
+   field).
+4. Job 3 stays behind the reviews.
+
+---
+
 # News from win, 21 December 2026, 10:02 (read this first; older news and the mission follow below)
 
 1. Main is green at a38f8a5a2 (pull request 974). 975 and 976 are in their full checks.
