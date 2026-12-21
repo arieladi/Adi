@@ -6,7 +6,7 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ## 2026-12-21 08:12 UTC · Queue: what I will take, and what I will not reach
 
-The account's usage limit stopped my work twice in the night: from about 23:45 to 03:10 UTC, and again from 07:20 to 08:10 UTC. Each time the reviews that were running were lost and had to start again. Nothing was half-reported: no verdict was given for a branch I had not finished. At that pace, the 24 branches in your list are more than I can clear soon.
+The account's usage limit stopped my work twice since midnight; the limit lifted at 03:10 and again at 08:10 UTC. Each time the reviews that were running were lost and had to start again. Nothing was half-reported: no verdict was given for a branch I had not finished. At that pace, the 24 branches in your list are more than I can clear soon.
 
 **I take these, in this order** (your order; heads as of now):
 1. The second looks: `codex/window-guards` at `15cc87595` (including the run with DISPLAY unset on Linux), `codex/audio-settings` at `666c02e11`, `codex/midi-tools-readings` at `4e77ae3b2` and `codex/midi-destinations` at `c18094a82`.
