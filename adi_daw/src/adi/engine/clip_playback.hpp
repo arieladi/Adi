@@ -39,6 +39,9 @@ void renderClipFadesIntoAudio(const Store&, const rows::Model&, const rows::Clip
 [[nodiscard]] bool sameLaunchSource(const ClipProject&, const ClipProject&) noexcept;
 [[nodiscard]] bool launchFilesCurrent(const ClipProject&);
 void projectMidiGrooves(const ClipProject&, rows::Model&);
+class AutomationProgram;
+struct MidiGrooves;
+MidiGrooves arrangementGrooves(const ClipProject&, const rows::Model&, const AutomationProgram*);
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject&) noexcept;
 bool sameStoredLaunchSources(const ClipProject&, const ClipProject&);
 bool sameStoredWarpSource(const ClipProject&, const ClipProject&, std::int64_t clip);

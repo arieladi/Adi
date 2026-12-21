@@ -2572,7 +2572,8 @@ bool Session::rebuild() {
         const auto eventPath = eventPathFor(model_, *timing);
         auto nextMidi = std::make_shared<MidiClips>(playbackModel_, transport_, spec_.sampleRate, midiState_,
                                               eventPath, clipNoteExpressions(*clipProject_),
-                                              spec_.performanceState && !spec_.exporting);
+                                              spec_.performanceState && !spec_.exporting,
+                                              arrangementGrooves(*clipProject_, playbackModel_, program.get()));
         if (timing->launchAudio) nextMidi->attachLaunchPlayback(timing->launchAudio);
         midi_ = std::move(nextMidi);
     } catch (const std::exception& e) { error_ = e.what(); return false; }
@@ -3425,7 +3426,8 @@ std::optional<bool> Session::refreshLocalEdit(const Store& store, const ProjectV
             authoredNotes = candidate.notes;
         }
         auto midi = std::make_shared<MidiClips>(candidate, transport_, spec_.sampleRate, midiState_,
-            eventPathFor(model_, *timing), clipNoteExpressions(*clipProject_), midi_.get(), affected);
+            eventPathFor(model_, *timing), clipNoteExpressions(*clipProject_), midi_.get(), affected,
+            arrangementGrooves(*clipProject_, candidate, stripAutomation_ ? stripAutomation_->program.get() : nullptr));
         if (!view.storeCurrent(store)) return {};
         if (!devices_.publishSources(candidate, playbackSources(clips_.get(), midi.get(), timing))) return {};
         // The graph now owns the affected MIDI sources and the old timing.

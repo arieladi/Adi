@@ -22,7 +22,7 @@ struct Pool {
     std::map<Tick, Pattern> patterns;
     std::map<Tick, Tick> assignments;
     const Pattern* forClip(Tick clip) const;
-    void projectMidi(rows::Model&) const;
+    void projectMidi(rows::Model&, bool includeArrangement = true) const;
     Tick nextId() const;
 };
 // Negative chooser keys denote generated patterns. Stored IDs are positive.

@@ -626,6 +626,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             out->clips = renderedGeneration ? renderedGeneration->clips : owner->clips_;
             out->midi = renderedGeneration ? renderedGeneration->midi : owner->midi_;
         }
+        const auto program=compileAutomation(playback,owner->spec_.sampleRate);
         const bool reusedReaders = out->clips && out->midi;
         if (!reusedReaders) {
             if (!owner->frozenSources_.empty() || !owner->frozenGroupChildren_.empty())
@@ -636,9 +637,9 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 owner->spec_.performanceState && !owner->spec_.offline && !owner->spec_.exporting);
             out->midi=std::make_shared<MidiClips>(playback,owner->transport_,owner->spec_.sampleRate,owner->midiState_,
                                                  owner->eventPathFor(image->model, *timing),clipNoteExpressions(*image->clips),
-                                                 owner->spec_.performanceState && !owner->spec_.exporting);
+                                                 owner->spec_.performanceState && !owner->spec_.exporting,
+                                                 arrangementGrooves(*image->clips, playback, program.get()));
         }
-        const auto program=compileAutomation(playback,owner->spec_.sampleRate);
         auto excluded=committedOverrides?*committedOverrides:owner->overridden_;excluded.insert(owner->writingAutomation_.begin(),owner->writingAutomation_.end());
         out->strips=bindStripAutomation(program,excluded);
         out->devices=owner->bindResolvedDeviceAutomation(program,excluded,image->model);

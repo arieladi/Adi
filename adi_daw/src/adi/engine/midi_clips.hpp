@@ -8,7 +8,14 @@
 #include <memory>
 #include <set>
 #include <span>
+namespace adi::groove { struct Pool; }
 namespace adi::engine {
+struct AutomationLaneProgram;
+// Borrowed only while preparing Arrangement occurrences on the owner thread.
+struct MidiGrooves {
+    const groove::Pool* pool = nullptr;
+    const AutomationLaneProgram* amount = nullptr;
+};
 // Message-thread registry; its per-track note state is used ONLY by the audio
 // consumer. Shared by successive immutable source generations, never copied
 // while the consumer is running. Graph publication decides which one executes.
@@ -37,14 +44,15 @@ public:
     MidiClips(const rows::Model&, Transport&, double rate, std::shared_ptr<MidiClipState>,
               const DeviceChainFn& eventPathFor = {});
     MidiClips(const rows::Model&,Transport&,double rate,std::shared_ptr<MidiClipState>,
-              const DeviceChainFn& eventPathFor,const NoteExpressionsRead&,bool honorMonitoring=false);
+              const DeviceChainFn& eventPathFor,const NoteExpressionsRead&,bool honorMonitoring=false,
+              MidiGrooves = {});
     // A clip edit can retain sources from the same session, format and
     // monitoring policy. The previous generation supplies that policy. The
     // caller supplies the complete playback model and all affected tracks,
     // including the old track if the last clip moves away from it.
     MidiClips(const rows::Model&,Transport&,double rate,std::shared_ptr<MidiClipState>,
               const DeviceChainFn& eventPathFor,const NoteExpressionsRead&,
-              const MidiClips* previous, const std::set<std::int64_t>& changedTracks);
+              const MidiClips* previous, const std::set<std::int64_t>& changedTracks, MidiGrooves = {});
     ~MidiClips();
     /// Owner-side wiring on an unpublished source generation.
     void attachLaunchPlayback(std::shared_ptr<const LaunchAudioRuntime>);
@@ -68,7 +76,7 @@ public:
   private:
     MidiClips(const rows::Model&,Transport&,double rate,std::shared_ptr<MidiClipState>,
               const DeviceChainFn&,const NoteExpressionsRead&,bool honorMonitoring,
-              const MidiClips* previous,const std::set<std::int64_t>& changedTracks);
+              const MidiClips* previous,const std::set<std::int64_t>& changedTracks, MidiGrooves);
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };

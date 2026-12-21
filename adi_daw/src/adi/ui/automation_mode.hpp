@@ -84,6 +84,16 @@ inline AutomationTarget panTarget(std::int64_t track) {
     t.footIsSilence = false;
     return t;
 }
+inline AutomationTarget grooveAmountTarget(std::int64_t track) {
+    auto t = panTarget(track);
+    t.paramRef = "grooveAmount";
+    t.paramName = "Global Groove Amount";
+    t.unit = "%";
+    t.minimum = 0;
+    t.maximum = 130;
+    t.defaultValue = 100;
+    return t;
+}
 inline AutomationTarget songTempoTarget(std::int64_t track) {
     auto t = panTarget(track);
     t.paramRef = "songTempo";
@@ -219,8 +229,10 @@ inline std::vector<AutomationTarget> automationChoices(const engine::Snapshot &s
         out.push_back(activatorTarget(track));
     out.push_back(panTarget(track));
     out.push_back(volumeTarget(track));
-    if (t->kind == "master")
+    if (t->kind == "master") {
         out.push_back(songTempoTarget(track));
+        out.push_back(grooveAmountTarget(track));
+    }
     // Each send by its return's letter and name, "A-Reverb", in the returns' order.
     std::vector<std::int64_t> returns;
     returnsFor(snapshot.tracks, track, returns);

@@ -41379,6 +41379,7 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
     check(document != nullptr, "a project for Song Tempo on Main");
     if (!document)
         return;
+    test::applyGrooves(document->store().db());
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "song-tempo");
     root.afterEdit = [&] { document->synchronise(); };
@@ -41388,19 +41389,40 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
     auto &headers = root.arrangement.headers;
     const auto menu = headers.automationChooserMenu(1, false);
     std::function<void()> chooseTempo;
-    bool grooveWaiting = false;
+    std::function<void()> chooseGroove;
     for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
         const auto &item = it.getItem();
         if (item.text == "Song Tempo" && item.isEnabled)
             chooseTempo = item.action;
-        if (item.text.contains("Global Groove Amount") && item.text.contains("Groove Pool"))
-            grooveWaiting = !item.isEnabled;
+        if (item.text == "Global Groove Amount" && item.isEnabled)
+            chooseGroove = item.action;
     }
     const auto ordinary = root.automationChoices(2);
     check(chooseTempo && std::none_of(ordinary.begin(), ordinary.end(), [](const auto &target) {
               return target.paramName == "Song Tempo";
           }), "SC-547: only Main offers Song Tempo in Mixer");
-    check(grooveWaiting, "SC-547: Global Groove Amount is disabled with the Groove Pool reason");
+    check(chooseGroove && std::none_of(ordinary.begin(), ordinary.end(), [](const auto &target) {
+              return target.paramName == "Global Groove Amount";
+          }), "DF-W83: only Main offers Global Groove Amount in Mixer");
+    if (chooseGroove) {
+        check(root.grooves.setAmount(65.), "DF-W83: set the static amount before adding an envelope");
+        root.frame();
+        chooseGroove();
+        const auto amount = root.automationTarget(1);
+        check(amount.paramRef == "grooveAmount" && amount.unit == "%" && amount.minimum == 0. &&
+                  amount.maximum == 130. && root.addAutomationPoint(1, 0, 0.) &&
+                  root.addAutomationPoint(1, textproj::kPPQ, 130.),
+              "DF-W83: Global Groove Amount takes real percentages across the full travel");
+        const auto envelope = envelopeOf(*root.current(), amount);
+        check(envelope.lane && envelope.lane->defaultValue == 65. && envelope.data &&
+                  envelope.data->points.size() == 2 && envelope.data->points.front().value == 0. &&
+                  envelope.data->points.back().value == 130.,
+              "DF-W83: the ordinary Main lane defaults to the pool value and keeps both ends");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                  !envelopeOf(*root.current(), amount).lane && root.command(AppCommands::Redo) &&
+                  root.command(AppCommands::Redo) && envelopeOf(*root.current(), amount).lane,
+              "DF-W83: Undo and Redo remove and restore the groove envelope");
+    }
     if (!chooseTempo)
         return;
     chooseTempo();
@@ -50157,6 +50179,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--browser-search-speed-only") {
         browserSearchSpeed(commands, temp.path());
         std::printf("%d checks, %d failures (Browser search)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--groove-lane-only") {
+        songTempoEnvelope(commands, temp.path());
+        std::printf("%d checks, %d failures (Main automation)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--automation-demand-only") {

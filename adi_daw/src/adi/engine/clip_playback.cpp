@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/clip_playback.hpp"
 #include "adi/groove_edit.hpp"
+#include "adi/engine/automation.hpp"
+#include "adi/engine/midi_clips.hpp"
 #include "adi/engine/late_blocks.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/timeline_clips.hpp"
@@ -168,8 +170,24 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
     clip_edit::projectAudioGrooves(p->rows,p->grooves);
     return p;
 }
+// DF-W83: a loop can reach a different point on Main on every pass. Defer
+// Arrangement timing to occurrence preparation only when Main owns this lane.
+static const rows::AutomationLane* grooveLane(const rows::Model& model) {
+    for (const auto& lane : model.automationLanes)
+        if (lane.enabled && lane.ownerKind == "track" && lane.paramRef == "grooveAmount" &&
+            lane.valueDomain == "real" && std::any_of(model.tracks.begin(), model.tracks.end(), [&](const auto& track) {
+                return track.id == lane.ownerId && track.kind == "master";
+            }))
+            return &lane;
+    return nullptr;
+}
 void projectMidiGrooves(const ClipProject& project, rows::Model& model) {
-    project.grooves.projectMidi(model);
+    project.grooves.projectMidi(model, !grooveLane(model));
+}
+MidiGrooves arrangementGrooves(const ClipProject& project, const rows::Model& model, const AutomationProgram* program) {
+    const auto* lane = grooveLane(model);
+    if (!lane) return {};
+    return {&project.grooves, program ? program->lane(lane->id) : nullptr};
 }
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject& project) noexcept {
     return project.noteExpressions;

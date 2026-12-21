@@ -4219,8 +4219,6 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
                                       if (safe) safe->root.showAutomation(track, t);
                                   });
         }
-        if (mainTrack)
-            byDevice["Mixer"].addItem("Global Groove Amount (requires Groove Pool)", false, false, [] {});
         for (const auto &key : order)
             show.addSubMenu(juce::String::fromUTF8(key.substr(0, key.rfind('#') == std::string::npos ? key.size() : key.rfind('#')).c_str()),
                             byDevice[key]);
@@ -5585,9 +5583,6 @@ juce::PopupMenu TrackHeaderList::automationChooserMenu(std::int64_t track, bool 
         };
         menu.addItem(std::move(item));
     }
-    if (!device && !showAutomatedOnly_ && shown.ownerKind != "device" &&
-        std::any_of(choices.begin(), choices.end(), isSongTempo))
-        menu.addItem("Global Groove Amount (requires Groove Pool)", false, false, [] {});
     if (device)
         menu.addItem("Show Automated Parameters Only", true, showAutomatedOnly_, [safe] {
             if (safe)

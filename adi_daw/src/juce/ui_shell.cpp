@@ -6454,6 +6454,8 @@ AutomationTarget AdiRootComponent::automationTarget(std::int64_t track) const {
                target.paramRef == chosen.paramRef;
     };
     if (chosen.ownerKind == "track" && chosen.ownerId == track) {
+        if (chosen.paramRef == "grooveAmount" && node->kind == "master")
+            return grooveAmountTarget(track);
         if (chosen.paramRef == "songTempo" && node->kind == "master")
             return songTempoTarget(track);
         if (chosen.paramRef == "pan")
@@ -6605,6 +6607,9 @@ std::optional<std::pair<std::int64_t, AutomationTarget>> additionalLaneTarget(
             return std::pair{track, panTarget(track)};
         if (lane.paramRef == "mute")
             return std::pair{track, activatorTarget(track)};
+        if (lane.paramRef == "grooveAmount")
+            if (const auto *node = snapshot.findTrack(track); node && node->kind == "master")
+                return std::pair{track, grooveAmountTarget(track)};
     } else if (lane.ownerKind == "routing") {
         const auto send = std::find_if(snapshot.sends.begin(), snapshot.sends.end(), [&](const auto &entry) {
             return entry && entry->id == lane.ownerId && entry->sourceKind == "track";
@@ -6935,6 +6940,8 @@ double AdiRootComponent::automationCurrent(const AutomationTarget &target) const
             return target.minimum;
         if (isSongTempo(target))
             return current->tempo ? current->tempo->bpmAt(0) : target.defaultValue;
+        if (target.paramRef == "grooveAmount")
+            return grooves.pool().amount;
         if (target.paramRef == "mute")
             return t->muted ? 1.0 : 0.0;
         return target.paramRef == "pan" ? t->pan : t->volumeDb;

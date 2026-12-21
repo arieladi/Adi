@@ -92,9 +92,10 @@ const Pattern* Pool::forClip(Tick clip) const {
     const auto found = assignments.find(clip);
     return found == assignments.end() ? nullptr : &patterns.at(found->second);
 }
-void Pool::projectMidi(rows::Model& model) const {
+void Pool::projectMidi(rows::Model& model, bool includeArrangement) const {
     if (assignments.empty()) return;
     for (auto* batch : {&model.notes, &model.slotNotes}) {
+        if (!includeArrangement && batch == &model.notes) continue;
         std::uint64_t index = 0;
         for (auto& n : *batch) {
             ++index;
