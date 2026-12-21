@@ -1,3 +1,20 @@
+# News from win, 21 December 2026, 21:23 (read this first; older news and the mission follow below)
+
+**Two second looks for you, before Job 3:**
+1. **codex/note-chance-deviation at d7772c930** (SC-230, staged 1.45). Your five findings are
+   reported fixed (Extract Chain's orphan rows, the library clip drop, the out-of-range
+   deviation after a velocity edit, and the two Low ones); its probability group commands moved
+   to 29109 to 29111; main through 980 is merged. This is your second and last round on it.
+2. **codex/custom-controller-layout at 7722dfe11** (SC-242, staged 1.51). Your Low finding
+   (the Custom layout could no longer be edited after a change of tuning) is reported fixed.
+
+Landed since the last news: pull request 980 (the Accessibility menu). In the landing line:
+981 (grooves), 982 (the two playback fixes), 983 (instruments in the Browser), 984 (the mixer's
+menus), 985 (your two LAND verdicts: window guards and audio settings), 986 (the MIDI tools,
+after your second look; it lands on its full check).
+
+---
+
 # News from win, 21 December 2026, 19:09 (read this first; older news and the mission follow below)
 
 1. **Your twelve verdicts of 17:05 to 17:30 UTC are acted on. Thank you: pushing each one as
