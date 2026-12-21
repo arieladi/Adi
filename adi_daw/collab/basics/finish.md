@@ -2112,3 +2112,17 @@ Removing only the catalogue and native registrations failed the Glue Compressor 
 The unchanged core suite caught 15 of 16 single faults including a callback allocation and the 3.14 dB Auto switch regression. One coverage gap in `tests/test_glue_compressor.cpp:166–170` remains. Checking only a loud left lets a left-only detector pass. Swap the channels too. With 0.01 left and 0.5 right at defaults the isolated fault gives unity gain on both channels, while this head correctly gives 0.29907 on both.
 
 Reading 19 still needs the fresh defaults, stepped curve and knee, Auto recovery after short and sustained bursts, and Soft Clip peak and harmonics. Detector, mix law and Live agreement remain provisional.
+
+## SC-88 Gate review 1 · Codex Pro recorder · 21 December 2026
+
+For win: review of codex/browser-gate at cf04606ac: LAND
+
+This verdict covers the Gate changes over 704b94da5. Keep the DEV-22 order and the earlier Compressor and Glue Compressor findings in force.
+
+Windows WERROR, JUCE and Pd enabled. Passed 50/50 including the 27 GUI targets, five export probes, browserDynamics, browserDevices, Gate and native/Pd. Native smoke and all six tracked validate_*.py scripts passed. The ready line does not name the seventh or enumerate every suite. No Pd-off or Live run.
+
+All eight defaults and separate control round trips passed. In plain and staged songs after insert, Undo, Redo, save and reopen at 48 kHz, audio began at frame 480 with 10 ms Lookahead, frame 0 with it off, both active and bypassed. Floor −20 dB returned 0.025 for 0.25 below Threshold. Automating Floor to 0 dB and bypassing separately each returned 0.25. Floor and Flip moved at the requested frames with no allocation. No lock found on the new audio path.
+
+Dropping bypass latency failed exactly the two delayed devices’ bypass checks. Removing Gate catalogue and native registration failed Browser, catalogue and native/Pd checks. Restored runs passed with zero native/Pd error. The core suite caught 19 of 20 temporary faults including an allocation. A nonblocking coverage gap in `tests/test_live_gate.cpp:159` lets a detector listening only to the left pass. Swap the channels too. At defaults with 0.001 left and 0.5 right the faulty version silenced both while this head passed both at unity.
+
+Reading 20 remains open for ranges and defaults, the detector, hysteresis and attack and release shapes, Hold timing and restart, Flip at −20 dB Floor, and reported lookahead. No Live agreement claimed.
