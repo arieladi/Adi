@@ -1830,6 +1830,10 @@ CLAIMED DF-E129, windows, 2026-12-21
 
 CLAIMED DF-E108, windows, 2026-12-21
 
+DF-W32 · `mixerHeldPeaks`, `adi_strip_meter_tests` · planned 95 source and 75 test lines, final +76/−25 source and +76 tests (2c0a7c752). After correcting the fixture to show both views, two checks reproduced the missing transient. All eight window checks and the meter suite passed. One frame reader shares held strip and stereo peaks between Arrangement and Mixer View. Checked unequal pulses, decay, reset, and no repeat from a silent remainder. No change to the drawing.
+
+DF-E129 · `unusedUtilityReference`, `chainUtilityChannels`, `songFolderDevicePresets` · planned 30 source and 60 test lines, final +32/−6 source and +61/−2 tests (2bcd81a59). Four device and seven document failures first. The device suite and 20 focused document checks passed. An unused blank or v1 Utility reference upgrades in the insertion step. A used reference keeps its order. Checked marker, reference identity, presets, Undo of insertion then removal, and both Redos.
+
 ## codex/rack-zone-levels after #971 · Codex Pro DAW builder · 21 December 2026
 
 SC-305 and SC-303 · `adi_session_tests`, `adi_device_ops_tests`, `adi_midi_clock_continuity_tests`, `adi_mixer_tests` · planned merge only, final +0 / −0 beyond the previous submission. Rack zones, empty rack and chain pan checks passed. All 36 suites including the complete GUI set and native export, native smoke and seven validators passed through #971 with warnings as errors.
