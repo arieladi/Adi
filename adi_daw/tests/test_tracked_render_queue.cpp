@@ -84,8 +84,7 @@ void run() {
         if (!paused) {
             paused = true;
             workerStarted.set_value();
-            if (resume.wait_for(std::chrono::seconds(10)) != std::future_status::ready)
-                throw std::runtime_error("the owner did not release the paused render worker");
+            resume.wait();
         }
         action();
     };
@@ -100,7 +99,29 @@ void run() {
             throw std::runtime_error("could not give the dedicated render worker background priority");
         queue.run({}, std::move(renderControl));
     });
-    const bool reachedStart = started.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    // The worker is released however this thread leaves, so the worker's future never waits forever.
+    class Release {
+      public:
+        explicit Release(std::promise<void>& promise) : promise_(promise) {}
+        Release(const Release&) = delete;
+        Release& operator=(const Release&) = delete;
+        ~Release() { (*this)(); }
+        void operator()() {
+            if (done_) return;
+            done_ = true;
+            promise_.set_value();
+        }
+
+      private:
+        std::promise<void>& promise_;
+        bool done_ = false;
+    } release(resumeWorker);
+    // No deadline on reaching the load. The worker runs at background priority, which a busy
+    // machine may starve for many seconds (macOS, 14 and 20 December: past a ten-second wait).
+    // Wait until it pauses there or ends without pausing; ctest's own timeout catches a hang.
+    bool reachedStart = false;
+    while (!reachedStart && worker.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        reachedStart = started.wait_for(std::chrono::milliseconds(50)) == std::future_status::ready;
     std::size_t copies = 0;
     bool changedWhilePaused = false;
     if (reachedStart) {
@@ -110,7 +131,7 @@ void run() {
         rename.payload = {{"name", "After start"}};
         changedWhilePaused = OpJournal(*store).commit(rename).ok;
     }
-    resumeWorker.set_value();
+    release();
     worker.get();
     require(reachedStart && changedWhilePaused, "the live edit commits while the render worker waits to load");
     require(copies == 1, "the tracked batch owns one pinned snapshot before initialization starts");

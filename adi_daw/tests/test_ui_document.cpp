@@ -876,8 +876,8 @@ void manyDeviceTickSpeed(const std::filesystem::path &dir) {
         device::DeviceIdentity identity_;
     };
     const auto compare = [&](int deviceCount, int parameterCount) {
-        const auto file = dir / ("stand-ins-" + std::to_string(deviceCount) + ".adi");
-        {
+        const auto makeProject = [&](const char *shape) {
+            const auto file = dir / ("stand-ins-" + std::to_string(deviceCount) + "-" + shape + ".adi");
             StoreError error{};
             auto store = Store::createEmpty(file, error);
             if (!store) throw std::runtime_error(toString(error));
@@ -893,72 +893,92 @@ void manyDeviceTickSpeed(const std::filesystem::path &dir) {
                         "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(" + id + "," + id + ",0,1,'Stand-in');");
             }
             db.exec("INSERT INTO mixer_strip(track_id) SELECT id FROM tracks");
-        }
-        const auto measure = [&](int parameters) -> std::optional<double> {
+            return file;
+        };
+        // Both shapes are open at once and their timed ticks alternate, so load on a busy
+        // machine falls on both alike. Timed one after the other, a spell of load during only
+        // one shape read as parameter cost (macOS, 19 December: 3.71x at 700 parameters
+        // while the 2,000-parameter pair gave 0.99x).
+        struct Shape {
+            int parameters = 0;
             ParameterReads reads;
             std::vector<StandIn *> instances;
+            std::unique_ptr<ui::ProjectDocument> doc;
+            std::array<double, timedTicks> times{};
+            double median = 0;
+        };
+        std::array<Shape, 2> shapes;
+        shapes[0].parameters = 2;
+        shapes[1].parameters = parameterCount;
+        const std::array<const char *, 2> shapeNames{"sparse", "dense"};
+        std::array<float, frames> left{}, right{};
+        std::array<float *, 2> outputs{left.data(), right.data()};
+        engine::AudioIo io;
+        io.out = outputs.data();
+        io.numOut = static_cast<std::int32_t>(outputs.size());
+        io.frames = frames;
+        for (std::size_t index = 0; index < shapes.size(); ++index) {
+            auto &shape = shapes[index];
             std::string error;
-            auto doc = ui::ProjectDocument::open(file, false,
-                [&](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            shape.doc = ui::ProjectDocument::open(makeProject(shapeNames[index]), false,
+                [&shape](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
                     if (!request.ref || request.ref->uid != "test.many-parameters") return {};
-                    auto instance = std::make_unique<StandIn>(parameters, reads);
-                    instances.push_back(instance.get());
+                    auto instance = std::make_unique<StandIn>(shape.parameters, shape.reads);
+                    shape.instances.push_back(instance.get());
                     return instance;
                 }, error);
-            check(doc != nullptr, error.empty() ? "open plug-in tick benchmark project" : error.c_str());
-            if (!doc) return {};
-            check(instances.size() == static_cast<std::size_t>(deviceCount) &&
-                      doc->session().stats().loaded == deviceCount,
+            check(shape.doc != nullptr, error.empty() ? "open plug-in tick benchmark project" : error.c_str());
+            if (!shape.doc) return;
+            check(shape.instances.size() == static_cast<std::size_t>(deviceCount) &&
+                      shape.doc->session().stats().loaded == deviceCount,
                   "all shapes use the same live plug-in count and routing");
-            doc->prepare(48000, frames);
-            std::array<float, frames> left{}, right{};
-            std::array<float *, 2> outputs{left.data(), right.data()};
-            engine::AudioIo io;
-            io.out = outputs.data();
-            io.numOut = static_cast<std::int32_t>(outputs.size());
-            io.frames = frames;
-            doc->process(io);
-            check(std::all_of(instances.begin(), instances.end(), [](const StandIn *p) { return p->blocks == 1; }),
+            shape.doc->prepare(48000, frames);
+            shape.doc->process(io);
+            check(std::all_of(shape.instances.begin(), shape.instances.end(), [](const StandIn *p) { return p->blocks == 1; }),
                   "the running graph processes every stand-in");
-            for (int tick = 0; tick < warmupTicks; ++tick) doc->tick(tick * 20);
-            reads = {};
-            for (auto *instance : instances) instance->pumps = 0;
-            std::array<double, timedTicks> times{};
-            for (int tick = 0; tick < timedTicks; ++tick) {
+            for (int tick = 0; tick < warmupTicks; ++tick) shape.doc->tick(tick * 20);
+            shape.reads = {};
+            for (auto *instance : shape.instances) instance->pumps = 0;
+        }
+        for (int tick = 0; tick < timedTicks; ++tick) {
+            // Alternate which shape goes first, so neither always follows the other.
+            for (std::size_t turn = 0; turn < shapes.size(); ++turn) {
+                auto &shape = shapes[(static_cast<std::size_t>(tick) + turn) % shapes.size()];
                 const auto start = Clock::now();
-                doc->tick((warmupTicks + tick) * 20);
-                times[static_cast<std::size_t>(tick)] = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                shape.doc->tick((warmupTicks + tick) * 20);
+                shape.times[static_cast<std::size_t>(tick)] =
+                    std::chrono::duration<double, std::milli>(Clock::now() - start).count();
             }
-            std::sort(times.begin(), times.end());
-            const double median = (times[times.size() / 2 - 1] + times[times.size() / 2]) / 2;
-            const bool allPumped = std::all_of(instances.begin(), instances.end(), [&](const StandIn *p) {
+        }
+        for (auto &shape : shapes) {
+            std::sort(shape.times.begin(), shape.times.end());
+            shape.median = (shape.times[shape.times.size() / 2 - 1] + shape.times[shape.times.size() / 2]) / 2;
+            const bool allPumped = std::all_of(shape.instances.begin(), shape.instances.end(), [&](const StandIn *p) {
                 return p->pumps == timedTicks && p->blocks == 1;
             });
             std::printf("SC-417 %d x %d: %.3f ms median idle tick, %zu count / %zu descriptor / %zu value / %zu text reads, %s\n",
-                        deviceCount, parameters, median, reads.counts, reads.descriptors, reads.values, reads.texts,
+                        deviceCount, shape.parameters, shape.median, shape.reads.counts, shape.reads.descriptors,
+                        shape.reads.values, shape.reads.texts,
                         allPumped ? "all plug-ins pumped each tick" : "unexpected plug-in pump or process count");
             check(allPumped, "each idle tick pumps every live plug-in once without running the audio callback");
-            check(reads.counts == 0 && reads.descriptors == 0 && reads.values == 0 && reads.texts == 0,
+            check(shape.reads.counts == 0 && shape.reads.descriptors == 0 && shape.reads.values == 0 &&
+                      shape.reads.texts == 0,
                   "idle ticks without demand do not ask plug-ins for parameters");
-            reads = {};
-            const auto choices = doc->automationParameters(1);
+            shape.reads = {};
+            const auto choices = shape.doc->automationParameters(1);
             check(choices && choices->size() == 1 && choices->front().track == 1 &&
-                      choices->front().declarations().size() == static_cast<std::size_t>(parameters) &&
+                      choices->front().declarations().size() == static_cast<std::size_t>(shape.parameters) &&
                       choices->front().defaultValues().at("0") == 0.25 && choices->front().parameters().empty(),
                   "the lane chooser gets declarations and defaults from just its track");
-            check(reads.counts == 1 && reads.descriptors == static_cast<std::size_t>(parameters) &&
-                      reads.values == 0 && reads.texts == 0,
+            check(shape.reads.counts == 1 && shape.reads.descriptors == static_cast<std::size_t>(shape.parameters) &&
+                      shape.reads.values == 0 && shape.reads.texts == 0,
                   "opening the lane chooser reads metadata without polling live values");
-            doc->release();
-            return median;
-        };
-        const auto sparse = measure(2);
-        const auto dense = measure(parameterCount);
-        if (sparse && dense) {
-            std::printf("SC-417 %d devices: %.2fx idle tick at %d instead of 2 parameters\n",
-                        deviceCount, *dense / *sparse, parameterCount);
-            check(*dense < 3 * *sparse, "idle tick cost tracks plug-in count, not the size of each parameter table");
         }
+        for (auto &shape : shapes) shape.doc->release();
+        const double sparse = shapes[0].median, dense = shapes[1].median;
+        std::printf("SC-417 %d devices: %.2fx idle tick at %d instead of 2 parameters\n",
+                    deviceCount, dense / sparse, parameterCount);
+        check(dense < 3 * sparse, "idle tick cost tracks plug-in count, not the size of each parameter table");
     };
     compare(20, 700);
     compare(40, 2000);
@@ -2174,7 +2194,7 @@ void drumReturnMixerGating(const std::filesystem::path &dir) {
               "SC-295: route Drum Return Room to Song Return Hall");
     }
     std::int64_t stream = 0;
-    const auto play = [&] {
+    const auto play = [&](int firstBlock = 0) {
         std::array<float, 64> left{}, right{};
         float *out[]{left.data(), right.data()};
         engine::AudioIo io;
@@ -2195,6 +2215,7 @@ void drumReturnMixerGating(const std::filesystem::path &dir) {
             io.streamTimeSamples = stream;
             document->process(io);
             stream += io.frames;
+            if (block < firstBlock) continue;
             for (const float value : left) peak = std::max(peak, std::abs(value));
             for (const float value : right) peak = std::max(peak, std::abs(value));
         }
@@ -2258,6 +2279,58 @@ void drumReturnMixerGating(const std::filesystem::path &dir) {
         check(document->ops().submit(std::move(ops)).ok && document->synchronise() && play() < 1e-4f,
               "SC-295: muting the enclosing Group silences the Drum Return -> Song Return route");
     }
+    // SC-295: automated Track Activators replace their own static switch.
+    // Listen after the five-millisecond gain ramp. The dry fader is still down.
+    const auto muteLane = [&](std::int64_t laneId, std::int64_t owner, bool muted, bool switchOff = false) {
+        automation::LaneSpec lane;
+        lane.id = laneId;
+        lane.ownerId = owner;
+        lane.paramRef = "mute";
+        lane.paramName = "Mute";
+        auto points = Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", muted ? 1.0 : 0.0},
+                                               {"curve", 0}, {"tension", 0.0}}});
+        if (switchOff)
+            points.push_back({{"id", 2}, {"time", textproj::kPPQ / 64}, {"value", 1.0}, {"curve", 0}, {"tension", 0.0}});
+        std::vector<OpRequest> ops;
+        ops.push_back(automation::createLane(lane));
+        ops.push_back(automation::writePoints(laneId, laneId, nullptr, std::move(points)));
+        return document->ops().submit(std::move(ops)).ok && document->synchronise();
+    };
+    const auto eraseLane = [&](std::int64_t id) {
+        return document->ops().submit(automation::deleteLane(id)).ok && document->synchronise();
+    };
+    check(submitOne("track.setMute", {{"id", 42}, {"muted", false}}) && play(5) > 0.01f,
+          "SC-295: unmuted Group restores the wet-only signal");
+    check(muteLane(701, 42, true) && play(5) < 1e-4f,
+          "SC-295: automated Group mute silences the Drum Return");
+    check(eraseLane(701) && muteLane(702, midiTrack, true) && play(5) < 1e-4f,
+          "SC-295: the drum track's own mute automation gates the send");
+    check(eraseLane(702) && submitOne("track.setMute", {{"id", 42}, {"muted", true}}) &&
+              muteLane(703, 42, false) && play(5) > 0.01f,
+          "SC-295: Group automation can open a statically muted Group");
+    check(submitOne("track.setMute", {{"id", 42}, {"muted", false}}) &&
+              submitOne("track.create", {{"id", 43}, {"kind", "group"}, {"name", "Outer"}}) &&
+              submitOne("track.setParent", {{"id", 42}, {"parent", 43}}) && play(5) > 0.01f,
+          "SC-295: the wet-only signal passes both open Groups");
+    check(muteLane(704, 43, true) && play(5) < 1e-4f,
+          "SC-295: an automated mute two Groups up silences the Drum Return");
+    check(submitOne("track.setSolo", {{"id", midiTrack}, {"soloed", true}}) && play(5) < 1e-4f,
+          "SC-295: Solo-in-Place cannot bypass the outer Group's automated mute");
+    check(eraseLane(704) && muteLane(705, 43, false, true) && play() > 0.01f && play(12) < 1e-4f,
+          "SC-295: Solo-in-Place keeps the Return until the outer mute point inside the note");
+    check(eraseLane(705) && play(5) > 0.01f,
+          "SC-295: removing the outer lane leaves the inner Group's unmute in force");
+    check(submitOne("track.setSolo", {{"id", midiTrack}, {"soloed", false}}) &&
+              submitOne("track.setSolo", {{"id", otherTrack}, {"soloed", true}}) && play(5) < 1e-4f,
+          "SC-295: Group unmute automation cannot open a send excluded by solo");
+    check(submitOne("track.setSolo", {{"id", otherTrack}, {"soloed", false}}) &&
+              submitOne("track.setMute", {{"id", 42}, {"muted", true}}) && eraseLane(703) && play(5) < 1e-4f,
+          "SC-295: removing the inner lane restores its static mute");
+    check(submitOne("track.setMute", {{"id", 42}, {"muted", false}}) &&
+              submitOne("chain.setDrumSend", {{"id", 902}, {"chain", 800}, {"returnTrack", 41}, {"db", -150.0}}) &&
+              submitOne("mixer.setVolume", {{"id", midiTrack}, {"db", 0.0}}) && play(5) > 0.01f &&
+              muteLane(706, 42, true) && play(5) < 1e-4f,
+          "SC-295: the dry-only control follows the same Group automation");
 }
 
 void dropSampleInstrument(const std::filesystem::path &dir) {
@@ -6226,6 +6299,69 @@ void refusedRecordingKeepsAudio(const std::filesystem::path &dir, bool loop = fa
         check(exact, "the saved but unplaced WAV still holds all captured PCM");
     }
 }
+// SC-502: measure a click sent through a software cable with Loop and Monitor off.
+// At 48 kHz the reported 114 ms spans eleven full callbacks and 192 more frames.
+void calibratedOverdub(const std::filesystem::path &dir) {
+    constexpr int rate = 48000, frames = 480, total = 24 * frames, delay = 5472;
+    const auto record = [&](const char *file, std::int64_t compensation) {
+        std::string error;
+        auto doc = ui::ProjectDocument::open(dir / file, true, {}, error);
+        if (!doc) throw std::runtime_error(error);
+        const auto set = [&](const char *type, Payload payload) {
+            OpRequest request;
+            request.opType = type;
+            request.payload = std::move(payload);
+            return doc->ops().submit(request).ok;
+        };
+        if (!set("track.setArm", {{"id", 4}, {"armed", true}}) ||
+            !set("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) ||
+            !set("transport.setMetronome", {{"on", true}}) || !doc->synchronise() ||
+            readTransportSettings(doc->store()).loopEnabled)
+            throw std::runtime_error("SC-502: could not arm a linear take");
+        device::DeviceCore driver;
+        if (!driver.open(*doc, rate, frames, frames).opened)
+            throw std::runtime_error("SC-502: could not open the software device");
+        doc->setInputChannels(1);
+        const auto tempo = doc->view().current()->tempo;
+        const auto beat = 2 * textproj::kPPQ;
+        if (!doc->startRecording(beat, 1, false, compensation)) throw std::runtime_error(doc->error());
+        std::vector<float> cable(total + delay), captured(total);
+        std::array<float, frames> right{};
+        for (int at = 0; at < total; at += frames) {
+            const float *inputs[]{cable.data() + at};
+            float *outputs[]{cable.data() + at + delay, right.data()};
+            driver.process(outputs, 2, inputs, 1, frames, engine::OutputChannelMap{3});
+        }
+        driver.close();
+        const bool settled = doc->settleRecording();
+        const auto landed = doc->takeLanded();
+        if (!settled || !landed || !landed->ok || landed->clips.size() != 1)
+            throw std::runtime_error("SC-502: expected one recorded clip");
+        SQLite::Statement row(doc->store().db(),
+            "SELECT c.pos_ticks,a.src_start_frames,m.rel_path FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+            "JOIN media_files m ON m.id=a.media_id WHERE c.id=?");
+        row.bind(1, landed->clips.front());
+        if (!row.executeStep()) throw std::runtime_error("SC-502: missing take");
+        audio::WavReader saved(media::projectFolder(doc->store()) / media::pathFromUtf8(row.getColumn(2).getString()));
+        if (saved.channels() != 1 || saved.frames() != total || saved.read(captured.data(), total) != total)
+            throw std::runtime_error("SC-502: incomplete loopback file");
+        const auto onset = [](auto first, auto last) {
+            const auto click = std::find_if(first, last, [](float v) { return std::abs(v) > .1f; });
+            if (click == last) throw std::runtime_error("SC-502: missing click");
+            return click - first;
+        };
+        const auto sent = onset(cable.begin() + delay, cable.end());
+        check(sent < frames, "SC-502: the metronome clicks in the first block of the beat");
+        const auto returned = onset(captured.begin(), captured.end());
+        const auto placed = std::llround(tempo->ticksToSeconds(row.getColumn(0).getInt64()) * rate);
+        const auto grid = std::llround(tempo->ticksToSeconds(beat) * rate);
+        return placed - row.getColumn(1).getInt64() + returned - grid - sent;
+    };
+    const auto measured = record("calibrate.adi", 0);
+    check(measured == delay, "SC-502: uncompensated take is late by exactly the cable delay");
+    check(record("overdub.adi", measured) == 0, "SC-502: the compensated transient lands on the emitted click");
+}
+
 // `startSample` 0 is the take most songs begin with: Record from 1.1.1. The correction then reaches
 // before the song's start, and the clip must hide those first samples instead of landing late.
 void recordWithDeviceLatency(const std::filesystem::path &dir, int startSample = 48000) {
@@ -6569,10 +6705,13 @@ void takeIsWholeWhileTheOwnerWorks(const std::filesystem::path &dir) {
 }
 // Even when Stop comes before another callback, the refused block belongs
 // to the take as a reported range of silence at the original stream position.
-void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stopImmediately = false) {
+enum class DeviceGap { Refused, RefusedAtStop, Unmeasured };
+void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, DeviceGap gap = DeviceGap::Refused) {
+    const bool stopImmediately = gap == DeviceGap::RefusedAtStop;
+    const bool unmeasured = gap == DeviceGap::Unmeasured;
+    const auto file = unmeasured ? "unmeasured.adi" : stopImmediately ? "refused-block-stop.adi" : "refused-block.adi";
     std::string error;
-    auto doc = ui::ProjectDocument::open(dir / (stopImmediately ? "refused-block-stop.adi" : "refused-block.adi"),
-                                         true, {}, error);
+    auto doc = ui::ProjectDocument::open(dir / file, true, {}, error);
     check(doc != nullptr, "refused block: a project to record into");
     if (!doc)
         return;
@@ -6585,7 +6724,9 @@ void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stop
     check(set("track.setArm", {{"id", 4}, {"armed", true}}) && set("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) &&
               doc->synchronise(),
           "refused block: arm the audio track");
-    constexpr int granted = 256, prefix = 4 * granted, missing = 2 * granted;
+    constexpr int granted = 256, prefix = 4 * granted;
+    const int missing = unmeasured ? granted : 2 * granted;
+    const int click = prefix + missing + granted + 17;
     device::DeviceCore driver;
     check(driver.open(*doc, 48000, granted, granted).opened, "refused block: the device opens at 256 frames");
     const bool started = doc->startRecording(0, 1, false);
@@ -6601,14 +6742,23 @@ void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stop
     const auto callback = [&](int frames) {
         for (int i = 0; i < frames; ++i)
             input[static_cast<std::size_t>(i)] = static_cast<float>(fed + i) / 8192.f;
-        driver.process(outputs, 2, inputs, 1, frames, engine::OutputChannelMap{3});
+        // SC-503: the driver reports one more loss, with no timestamps or lost
+        // frame count. A later click must still line up with the engine clock.
+        device::CallbackTiming timing;
+        if (unmeasured) {
+            timing.xrunCount = fed < prefix ? 0 : 1;
+            if (fed >= prefix + missing)
+                for (int i = 0; i < frames; ++i)
+                    input[static_cast<std::size_t>(i)] = fed + i == click ? .75f : 0.f;
+        }
+        driver.process(outputs, 2, inputs, 1, frames, engine::OutputChannelMap{3}, timing);
         fed += frames;
     };
     for (int block = 0; block < 4; ++block)
         callback(granted);
     callback(missing);
-    check(driver.oversizeRefusals() == 1 && driver.streamTime() == prefix + missing,
-          "refused block: the refusal is counted and the stream clock shows its frames went by");
+    check(driver.oversizeRefusals() == (unmeasured ? 0 : 1) && driver.streamTime() == prefix + missing,
+          "device gap: the stream clock counts the flagged or refused block");
     if (!stopImmediately) {
         for (int block = 0; block < 4; ++block)
             callback(granted);
@@ -6624,9 +6774,9 @@ void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stop
         std::printf("refused block: %s\n", landed->message.c_str());
     check(landed && landed->ok && landed->clips.size() == 1,
           "refused block: the take lands through the device gap");
-    check(landed && landed->message.find("512 frames of audio lost at take frame 1024 and replaced with silence") !=
-                        std::string::npos,
-          "refused block: the message gives the gap's length and position");
+    const auto notice = std::to_string(missing) + " frames of audio lost at take frame 1024 and replaced with silence";
+    check(landed && landed->message.find(notice) != std::string::npos,
+          "device gap: the message gives the gap's length and position");
     if (!landed || landed->clips.size() != 1)
         return;
     SQLite::Statement take(doc->store().db(),
@@ -6642,10 +6792,13 @@ void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stop
     bool exact = saved.channels() == 1 && saved.frames() == static_cast<std::uint64_t>(takeFrames) &&
                  saved.read(audio.data(), static_cast<std::uint32_t>(audio.size())) == audio.size();
     for (std::size_t i = 0; exact && i < audio.size(); ++i) {
-        const float expected = i >= prefix && i < prefix + missing ? 0.f : static_cast<float>(i) / 8192.f;
+        float expected = static_cast<float>(i) / 8192.f;
+        if (i >= prefix && i < static_cast<std::size_t>(prefix + missing)) expected = 0.f;
+        else if (unmeasured && i >= prefix) expected = i == static_cast<std::size_t>(click) ? .75f : 0.f;
         exact = audio[i] == expected;
     }
-    check(exact, "refused block: the take holds exact silence at the gap and preserves every other sample");
+    check(exact, unmeasured ? "SC-503: the same clip holds silence and the later click at its engine frame"
+                            : "refused block: the take holds exact silence at the gap and preserves every other sample");
 }
 // SC-447: a cycle the driver drops never reaches ADI's stream clock, so the take cannot see it. The
 // device counts its dropouts; a take during which the count rose says so when it lands, never silently
@@ -11121,7 +11274,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--refused-block-only") {
         test::TempDirectory dir("ui_document", "refused-block");
         refusedDeviceBlockKeepsTakeTime(dir.path());
-        refusedDeviceBlockKeepsTakeTime(dir.path(), true);
+        refusedDeviceBlockKeepsTakeTime(dir.path(), DeviceGap::RefusedAtStop);
+        refusedDeviceBlockKeepsTakeTime(dir.path(), DeviceGap::Unmeasured);
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -11130,6 +11284,8 @@ int main(int argc, char **argv) {
         test::TempDirectory shortMixed("ui_document", "short-mixed-latency");
         test::TempDirectory loopLatency("ui_document", "loop-latency");
         test::TempDirectory loopPassCount("ui_document", "loop-pass-count");
+        test::TempDirectory calibrated("ui_document", "calibrated-loop");
+        calibratedOverdub(calibrated.path());
         recordWithDeviceLatency(songStart.path(), 0);
         recordMidiWhenAudioFallsBeforeSongStart(shortMixed.path());
         loopRecordWithDeviceLatency(loopLatency.path());
@@ -11296,6 +11452,8 @@ int main(int argc, char **argv) {
         test::TempDirectory partialPunchDir("ui_document", "mixed-punch-partial");
         mixedPunchKeepsMidi(partialPunchDir.path(), true);
         test::TempDirectory latencyDir("ui_document", "latency");
+        test::TempDirectory calibrated("ui_document", "calibrated-loop");
+        calibratedOverdub(calibrated.path());
         recordWithDeviceLatency(latencyDir.path());
         test::TempDirectory songStartLatencyDir("ui_document", "latency-at-song-start");
         recordWithDeviceLatency(songStartLatencyDir.path(), 0);
@@ -11305,7 +11463,8 @@ int main(int argc, char **argv) {
         takeIsWholeWhileTheOwnerWorks(wholeTakeDir.path());
         test::TempDirectory refusedBlockDir("ui_document", "refused-block");
         refusedDeviceBlockKeepsTakeTime(refusedBlockDir.path());
-        refusedDeviceBlockKeepsTakeTime(refusedBlockDir.path(), true);
+        refusedDeviceBlockKeepsTakeTime(refusedBlockDir.path(), DeviceGap::RefusedAtStop);
+        refusedDeviceBlockKeepsTakeTime(refusedBlockDir.path(), DeviceGap::Unmeasured);
         test::TempDirectory dropoutsDir("ui_document", "dropouts");
         dropoutsWhileRecordingAreSaid(dropoutsDir.path());
         test::TempDirectory recoveredGapsDir("ui_document", "recovered-gaps");
