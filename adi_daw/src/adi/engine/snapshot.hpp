@@ -280,6 +280,13 @@ struct Snapshot : Sequenced {
     std::int64_t maxRoutingId = 0;
     std::vector<std::shared_ptr<const SampleSlotNode>> sampleSlots;
     int sampleRate = 44100;
+    struct ScaleMode {
+        bool enabled = true;
+        int root = 0;
+        std::string scale = "major";
+    };
+    std::optional<ScaleMode> scaleMode; // absent before schema 1.39
+    std::optional<int> timeRulerFormat; // absent before schema 1.38
     TransportSettings transport;
     std::vector<std::shared_ptr<const MarkerNode>> markers; // id order, not a mixed-units display order
     std::vector<std::shared_ptr<const AutomationLaneNode>> automationLanes; // lane id order

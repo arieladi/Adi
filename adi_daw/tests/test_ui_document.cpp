@@ -1838,6 +1838,8 @@ void extractDrumChain(const std::filesystem::path &dir) {
     const auto kick = doc->extractRackChain(2, 71, 72, true);
     check(kick > 0, ("SC-304: extract the kick from the mixer. " + doc->error()).c_str());
     if (kick <= 0) return;
+    const auto step = doc->ops().nextUndo();
+    check(step && step->label == "Insert Device and Track", "SC-304: a mixer drag names the single insertion step");
     const auto only = [&](std::int64_t clip, int key) {
         const auto notesForClip = notes::captureNotes(store, clip);
         if (!notesForClip.ok || notesForClip.records().size() != 1) return false;
@@ -1871,6 +1873,30 @@ void extractDrumChain(const std::filesystem::path &dir) {
         check(false, "SC-304: restore the kit");
         return;
     }
+    db.exec("UPDATE rack_drum_chains SET receive_note=NULL,play_note=NULL WHERE chain_id=72");
+    doc->view().refresh(store);
+    const auto allBefore = digestProject(store).text;
+    const auto arrangementBefore = notes::captureNotes(store, 101).from();
+    const auto sessionBefore = notes::captureNotes(store, 102).from();
+    const auto all = doc->extractRackChain(2, 71, 72, true);
+    SQLite::Statement allChain(db, "SELECT t.name FROM tracks t JOIN device_chains root ON root.track_id=t.id "
+                                   "JOIN devices kit ON kit.chain_id=root.id AND kit.rack_kind='drum' "
+                                   "JOIN device_chains c ON c.parent_device_id=kit.id "
+                                   "JOIN rack_drum_chains r ON r.chain_id=c.id "
+                                   "JOIN devices d ON d.chain_id=c.id "
+                                   "WHERE t.id=? AND d.id=75 AND r.receive_note IS NULL AND r.is_return=0");
+    allChain.bind(1, all);
+    check(all > 0 && allChain.executeStep() && allChain.getColumn(0).getString() == "Kick" &&
+              !allChain.executeStep() && db.execAndGet("SELECT count(*) FROM clips").getInt() == 2 &&
+              db.execAndGet("SELECT count(*) FROM note_expression").getInt() == 2 &&
+              notes::captureNotes(store, 101).from() == arrangementBefore &&
+              notes::captureNotes(store, 102).from() == sessionBefore,
+          "SC-304: All Notes moves the chain without creating clips or taking notes in either view");
+    if (all <= 0 || !doc->ops().undo().ok || !doc->synchronise() || digestProject(store).text != allBefore) {
+        check(false, "SC-304: undo extraction of an All Notes chain");
+        return;
+    }
+    db.exec("UPDATE rack_drum_chains SET receive_note=36,play_note=60 WHERE chain_id=72");
     db.exec("INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(80,71,3,'Layer');"
             "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note) VALUES(80,36,48);");
     doc->view().refresh(store);
@@ -1888,6 +1914,30 @@ void extractDrumChain(const std::filesystem::path &dir) {
         check(false, "SC-304: restore layered kit");
         return;
     }
+    test::installChainMix(store);
+    db.exec("UPDATE rack_drum_chains SET choke_group=1,play_note=48 WHERE chain_id=72;"
+            "UPDATE rack_drum_chains SET choke_group=2,play_note=72 WHERE chain_id=73;"
+            "UPDATE rack_drum_chains SET choke_group=3,play_note=84 WHERE chain_id=80;"
+            "INSERT INTO rack_chain_mix VALUES(72,-3.1,-0.3),(73,-6,0.4),(80,-9,0.5);"
+            "INSERT INTO rack_chain_sends(chain_id,return_chain_id,gain_db) VALUES(72,74,-6),(73,74,-12),(80,74,-18)");
+    doc->view().refresh(store);
+    check(doc->synchronise(), "SC-309: open a layered pad with separate mappings, levels and sends");
+    const auto original = digestProject(store).text;
+    const auto swap = [&](int from, int to) {
+        if (!doc->swapDrumPads(2, 71, from, to)) return false;
+        const auto undo = doc->ops().nextUndo();
+        const bool exchanged = db.execAndGet(
+            "SELECT count(*) FROM rack_drum_chains d JOIN rack_chain_mix USING(chain_id) "
+            "JOIN rack_chain_sends USING(chain_id) WHERE return_chain_id=74 AND "
+            "(d.chain_id,receive_note,play_note,choke_group,volume_db,pan,gain_db) IN "
+            "((72,38,48,1,-3.1,-0.3,-6),(73,36,72,2,-6,0.4,-12),(80,38,84,3,-9,0.5,-18))").getInt() == 3 &&
+            notes::captureNotes(store, 101).from() == arrangementBefore &&
+            notes::captureNotes(store, 102).from() == sessionBefore;
+        check(undo && undo->label == "Paste Into Drum Pad", "SC-309: the swap is named Paste Into Drum Pad");
+        return doc->ops().undo().ok && doc->synchronise() && digestProject(store).text == original && exchanged;
+    };
+    check(swap(36, 38), "SC-309: dragging a layered pad swaps only Receive notes in one step");
+    check(swap(38, 36), "SC-309: dropping on a layered pad carries both layers back in the opposite direction");
     const auto snare = doc->extractRackChain(2, 71, 73, false);
     check(snare > 0 && db.execAndGet("SELECT count(*) FROM clips").getInt() == 2 &&
               notes::captureNotes(store, 101).records().size() == 2 && notes::captureNotes(store, 102).records().size() == 2,
@@ -3618,6 +3668,8 @@ void builtinEqPairedGesture(const std::filesystem::path &dir) {
     };
     check(moved && valuesAre(draggedFrequency, draggedGain), "DEV-36: dragging the EQ node takes both values");
     if (!moved) return;
+    const auto edit = document->ops().nextUndo();
+    check(edit && edit->label == "EQ: EQ band", "DEV-36: the paired Undo label names the built-in EQ");
     const auto undone = document->ops().undo();
     document->tick(1);
     check(undone.ok && valuesAre(originalFrequency, originalGain),
@@ -3712,7 +3764,9 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     };
     // The source is an existing v1 song. The destination registers its first Utility on load.
     source->store().db().exec("INSERT INTO plugin_refs(id, format, uid, version, name, subtype) "
-                              "VALUES(91, 'internal', 'org.adidaw.builtin.utility', '1', 'Utility', 'effect')");
+                              "VALUES(91, 'internal', 'org.adidaw.builtin.utility', '1', 'Utility', 'effect');"
+                              "INSERT INTO device_chains(id,track_id) VALUES(91,5);"
+                              "INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(91,91,91,'Legacy Utility')");
     const auto stereoAt = [&](ui::ProjectDocument &document, double position) {
         const auto panel = panelOn(document, audioTrack);
         const auto *runtime = panel ? document.session().instanceFor(panel->id) : nullptr;
@@ -3756,6 +3810,8 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     check(std::abs(insertedGain() - libraryGain) < 1e-7, "SC-668: without it the User Library's default applies again");
 
     const auto saved = preset::readDefault(library, {"internal", utilityUid, {}});
+    song->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype,version) "
+                            "VALUES(91,'internal','org.adidaw.builtin.utility','Utility','effect','1')");
     check(saved && song->loadDevicePreset(*saved, audioTrack, {}) && stereoAt(*song, 1./3),
           "SC-607: the explicit v1 preset converts both state and subsequent parameter writes");
     song.reset();
@@ -3819,7 +3875,11 @@ void chainUtilityChannels(const std::filesystem::path &dir) {
     const auto values = preset::read(saved);
     auto target = ui::ProjectDocument::open(dir / "utility-recall.adi", true, device::withBuiltinDevices(), error);
     if (!target) { check(false, "SC-308: open the preset destination"); return; }
+    target->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype,version) "
+                              "VALUES(91,'internal','org.adidaw.builtin.utility','Utility','effect','1')");
     const auto loaded = target->loadDevicePreset(values, 4, {});
+    check(loaded && target->store().db().execAndGet("SELECT version FROM plugin_refs WHERE id=91").getString() == "2",
+          "DF-E129: the first Utility in a chain upgrades its unused ref for every following device");
     check(loaded!=0, ("SC-308: load Utility chain. " + target->error()).c_str());
     if (!loaded) return;
     SQLite::Statement modes(target->store().db(),
@@ -3854,6 +3914,14 @@ void rackChainPresets(const std::filesystem::path &dir) {
     source.reset();
     source = ProjectDocument::open(path, false, {}, error);
     if (!source) { check(false, "SC-308: reopen a nested rack"); return; }
+    auto &origin = source->store().db();
+    if (!origin.tableExists("object_info")) {
+        std::ifstream schema(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                             "docs/format/pending/info-text-1.41.sql");
+        origin.exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+    }
+    origin.exec("INSERT INTO object_info(kind,chain_id,text) VALUES('chain',72,'Inner chain');"
+                "INSERT INTO object_info(kind,device_id,text) VALUES('device',82,'Inside gain'),('device',83,'After gain');");
     source->tick(0);
     const auto feed = source->parameterFeed().current();
     const auto rack = std::ranges::find(*feed, 80, &ui::DevicePanelData::id);
@@ -3887,6 +3955,10 @@ void rackChainPresets(const std::filesystem::path &dir) {
     auto &db = target->store().db();
     const auto before = OpJournal(target->store()).headSeq();
     const auto values = preset::read(saved);
+    const auto &children = values.chains.at(0).devices;
+    check(children.at(0).preset.chains.at(0).devices.at(0).preset.infoText == "Inside gain" &&
+              children.at(1).preset.infoText == "After gain",
+          "SC-308: the file retains each nested device note even when loading into a plain project");
     check(!target->loadDevicePreset(values, 4, {}) && OpJournal(target->store()).headSeq() == before &&
               db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
           "SC-308: a missing nested plug-in refuses the whole load without creating an empty rack");
@@ -3896,7 +3968,10 @@ void rackChainPresets(const std::filesystem::path &dir) {
         ref.format = identity.format; ref.uid = identity.uid; ref.name = "Gain"; ref.subtype = "effect";
         return ref;
     };
+    const bool plain = !db.tableExists("object_info");
     const auto other = target->loadDevicePreset(values, 4, {});
+    check(other && (!plain || !db.tableExists("object_info")),
+          "SC-308: a plain project loads the devices without adding Info Text storage");
     const auto intact = [&] {
         return db.execAndGet("SELECT count(*) FROM device_chains c JOIN devices r ON c.id=r.chain_id "
             "JOIN device_chains inner_c ON inner_c.parent_device_id=r.id JOIN devices d ON d.chain_id=inner_c.id "
@@ -8714,9 +8789,10 @@ void commitKeepsClipSounding(const std::filesystem::path &dir) {
         sounding += block() > .05f;
     check(doc->mailbox().playing() && sounding == 20, "Play: the clip sounds in every block");
     // The silent blocks right after a commit, back to back.
+    constexpr int burstBlocks = 20;
     const auto silentAfter = [&] {
         int silent = 0;
-        for (int b = 0; b < 20; ++b)
+        for (int b = 0; b < burstBlocks; ++b)
             silent += block() == 0;
         return silent;
     };
@@ -8738,15 +8814,24 @@ void commitKeepsClipSounding(const std::filesystem::path &dir) {
     const int committed = silentAfter();
     std::printf("silent blocks after a plain commit: %d\n", committed);
     check(committed == 0, "no block after a plain commit is silent");
-    // A commit while another control is still held stages its generation in the gesture runtime.
+    // DF-E134: cover both bursts on the running reader before the gesture. A replacement
+    // reader can miss its prime deadline even when these pages are already in memory.
+    auto *heldReader = doc->session().clips();
+    const auto atPan = doc->session().transport();
+    auto atRelease = atPan;
+    atRelease.advance(burstBlocks * frames);
+    check(heldReader && heldReader->primeAt(atPan, atRelease), "the playing reader covers pan and release");
     check(doc->beginMixerDrag(fader, -9, "Change Track Volume"), "a fader held while playing");
     OpRequest pan;
     pan.opType = "mixer.setPan";
     pan.payload = {{"id", 4}, {"pan", .25}};
     check(doc->ops().submit(pan).ok && doc->synchronise(), "a pan commit while the fader is held");
+    check(doc->session().clips() == heldReader, "a pan commit under a held fader keeps the playing reader");
     const int held = silentAfter();
     std::printf("silent blocks after a commit under a held fader: %d\n", held);
     check(held == 0, "no block after a commit under a held fader is silent");
+    check(*std::max_element(r.begin(), r.end()) > *std::max_element(l.begin(), l.end()),
+          "the rightward pan takes effect while the fader is held");
     check(doc->endMixerDrag(), "the held fader let go");
     check(silentAfter() == 0, "and none after it is let go");
     check(doc->mailbox().playing(), "and the transport plays on");
@@ -8929,7 +9014,8 @@ void largeSongResponse(const std::filesystem::path &dir) {
             clip.bind(1, id);
             clip.bind(2, firstTrack + i % trackCount);
             clip.bind(3, (i / trackCount) * clipLength);
-            clip.bind(4, clipLength);
+            // Leave room for the three one-tick moves below without covering the next clip.
+            clip.bind(4, id == firstClip ? clipLength - 3 : clipLength);
             clip.exec();
             clip.reset();
             if (!doc->store().putEventStream(id, "notes", bytes)) {
@@ -11246,8 +11332,16 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--drum-kit-only") {
         test::TempDirectory dir("ui_document", "kit");
         playDrumKit(dir.path());
+        extractDrumChain(dir.path());
         drumReturnMixerGating(dir.path());
         std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--utility-reference-only") {
+        test::TempDirectory dir("ui_document", "utility-reference");
+        chainUtilityChannels(dir.path());
+        songFolderDevicePresets(dir.path());
+        std::printf("%d checks, %d failures (Utility reference)\n", checks, failures);
         return failures != 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--rack-defaults-only") {

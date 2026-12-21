@@ -36,7 +36,7 @@ const std::set<std::string> materialTables{
     "lanes","clips","clip_properties","midi_clip_programs","clip_playback_details","clip_ram","clip_warp_fade_domains","clip_warp_settings","clip_fade_shapes","clip_volume_envelopes","clip_modulation","clip_grooves","groove_pool","groove_global","audio_clips","warp_markers",
     "event_streams","note_expression","automation_lanes","automation_data","automation_segment_ranges",
     "media_files","routing","plugin_refs","device_chains","device_chain_colors","rack_chain_mix","devices","plugin_params","plugin_state",
-    "device_panels","device_panel_params","device_expression_routes","markers","marker_details","remarks",
+    "device_panels","device_panel_params","device_panel_axes","device_expression_routes","markers","marker_details","remarks",
     "frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps","extensions","state_blobs",
     "auto_fade_settings"};
 Tables readTables(const Store& store) {
@@ -823,6 +823,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             if(!owner->presentationReady(base.source,base.sequence))return {PresentationState::Pending,"earlier device delivery or capture is pending",{}};
             (void)owner->applyLaunchedClipAutomationOverrides(false);
             bool onlyChainSwitches = false;
+            bool preserveReaders = false;
             if (committed && committed->bytes != next->bytes && committed->transport == next->transport &&
                 committed->cue == next->cue && std::none_of(active.begin(), active.end(), [](const auto& entry) {
                     return entry->current && entry->strategy == gesture::Strategy::Structural;
@@ -832,6 +833,14 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 stripChainSwitches(before);
                 stripChainSwitches(after);
                 onlyChainSwitches = before == after;
+                // DF-E134: topology already matched, including delay and pan mode. A
+                // strip adjustment needs new controls, but swapping the running readers
+                // risks a silent block if the new ones miss the live prime deadline.
+                for (const auto* table : {"mixer_strip", "mixer_pan_settings"}) {
+                    before.erase(table);
+                    after.erase(table);
+                }
+                preserveReaders = before == after;
             }
             auto nextOverrides=manualOverrides(owner->model_,next->model,owner->overridden_,owner->writingAutomation_,owner->spec_.sampleRate);
             next->snapshot=annotateSnapshot(*next->snapshot,nextOverrides);next->overrides=nextOverrides;
@@ -847,7 +856,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             // A foreign clip/tempo/automation edit also has to become audible
             // while a scalar gesture is suspended. Stage the full base once.
             try {
-                if(!onlyChainSwitches && !frozen)baseGeneration=generation(next,&nextOverrides);
+                if(!onlyChainSwitches && !frozen)baseGeneration=generation(next,&nextOverrides,preserveReaders);
                 baseControls=std::make_unique<PublishedControls>();
                 if(!baseGeneration) {baseControls->value=controls(next->model,nextOverrides);baseControls->generation=owner->gestureAudio_->currentGeneration();}
             } catch(...) {committed=old;throw;}

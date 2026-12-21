@@ -42,6 +42,10 @@ struct Instrument final:device::DeviceInstance {
     std::array<Heard,512> heard{};
     std::array<std::uint64_t,128> voices{};
     bool sustainTail=false;
+    std::int32_t delaySamples=0;
+    std::array<double,256> history{};
+    std::size_t head=0;
+    std::int32_t latencySamples()const noexcept override{return delaySamples;}
     std::size_t count=0;
     std::int64_t clock=0;
     const device::DeviceIdentity& identity()const noexcept override{return identity_;}
@@ -61,7 +65,11 @@ struct Instrument final:device::DeviceInstance {
                 }
             }
             const bool ringing=sustainTail && count!=0;
-            const auto value=(ringing || std::any_of(voices.begin(),voices.end(),[](auto voice){return voice!=0;}))?0.25:0.;
+            auto value=(ringing || std::any_of(voices.begin(),voices.end(),[](auto voice){return voice!=0;}))?0.25:0.;
+            if(delaySamples>0){
+                std::swap(value,history[head]);
+                head=(head+1)%static_cast<std::size_t>(delaySamples);
+            }
             for(std::int32_t channel=0;channel<io.channels;++channel) {
                 if(io.wide())io.out64[channel][at]=value;
                 else io.out[channel][at]=static_cast<float>(value);
@@ -71,6 +79,30 @@ struct Instrument final:device::DeviceInstance {
     std::size_t events(EventType type)const {
         return static_cast<std::size_t>(std::count_if(heard.begin(),heard.begin()+static_cast<std::ptrdiff_t>(count),
             [=](const auto& value){return value.event.type==type;}));
+    }
+};
+// A wet-only echo exposes the instrument's envelope one block later. Choking
+// the chain output instead of its voice would silence the echo as well.
+struct DrumEcho final : device::DeviceInstance {
+    device::DeviceIdentity identity_;
+    std::array<double, 128> history{};
+    std::size_t next = 0;
+    const device::DeviceIdentity& identity() const noexcept override { return identity_; }
+    bool loaded() const noexcept override { return true; }
+    bool processesDouble() const noexcept override { return true; }
+    EventFlow eventFlow() const noexcept override { return EventFlow::Through; }
+    std::int64_t tailSamples() const noexcept override { return 128; }
+    void process(const NodeIo& io) noexcept override {
+        for (std::int32_t i = 0; i < io.frames; ++i) {
+            const auto at = io.blockOffset + i;
+            const auto delayed = history[next];
+            history[next] = io.wide() ? (io.in64 ? io.in64[0][at] : 0.) : (io.in ? io.in[0][at] : 0.f);
+            next = (next + 1) % history.size();
+            for (std::int32_t c = 0; c < io.channels; ++c) {
+                if (io.wide()) io.out64[c][at] = delayed;
+                else io.out[c][at] = static_cast<float>(delayed);
+            }
+        }
     }
 };
 struct Delay final:device::DeviceInstance {
@@ -115,6 +147,7 @@ struct Fixture : Project {
     int blockFrames;
     std::int64_t clock=0;
     unsigned loads=0;
+    std::int32_t drumLatency=0;
     std::array<float,1024> narrow{};
     std::array<double,1024> wide{};
     explicit Fixture(Precision precision,int frames=100):width(precision),blockFrames(frames) {}
@@ -137,7 +170,9 @@ struct Fixture : Project {
         if(!session.load(*store,[this](const DeviceRequest& request,std::string&)->std::unique_ptr<device::DeviceInstance>{
             if(request.device->name.starts_with("Delay"))return std::make_unique<Delay>();
             if(request.device->name=="Stop")return std::make_unique<Delay>(EventFlow::Stop);
+            if(request.device->name=="Drum Echo")return std::make_unique<DrumEcho>();
             ++loads;auto value=std::make_unique<Instrument>();instrument=value.get();
+            instrument->delaySamples=drumLatency;
             if(loads<=instruments.size())instruments[loads-1]=instrument;
             return value;
         },spec))throw std::runtime_error(session.error());
@@ -711,7 +746,68 @@ void drumChoke(Precision width) {
     check(f.render(), "SC-295: the next attack reopens the ringing branch");
 }
 
-void simultaneousDrums(Precision width, bool reverse) {
+void drumChokeTail(Precision width, bool held, int delay, bool echo) {
+    Fixture f(width, 128);
+    if (!test::installDrumChains(*f.store)) throw std::runtime_error("missing drum storage");
+    f.store->db().exec(
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(10,1,1,'Kit',1,'drum');"
+        "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(11,10,0),(12,10,1);"
+        "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,choke_group) VALUES"
+        "(11,46,61,1),(12,42,62,1);"
+        "UPDATE devices SET chain_id=11 WHERE id=1;"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(2,'vst3','echo','Echo','effect');"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,12,0,1,'Closed'),(3,11,1,2,'Drum Echo')");
+    auto open = Fixture::note(1, 0, held ? 240240 : 24024);
+    open.key = 46;
+    // Frame 225 splits the 48-sample fade across blocks. Frame 200 keeps it in one.
+    const bool split = held && echo;
+    auto hit = Fixture::note(2, split ? 54054 : 48048, 2402);
+    hit.key = 42;
+    f.drumLatency = delay;
+    if (!echo) {
+        // Isolate the instrument delay from the separate effect-tail case.
+        f.store->db().exec("DELETE FROM devices WHERE id=3");
+        auto again=Fixture::note(3,96096,24024); // Frame 400, after the first fade.
+        again.key=46;
+        f.write({open,hit,again});
+    } else {
+        f.write({open, hit});
+    }
+    f.load();
+    auto* voice = dynamic_cast<Instrument*>(f.session.instanceFor(1));
+    if (!voice) throw std::runtime_error("missing open drum");
+    voice->sustainTail = true;
+    if (!echo) {
+        std::array<double,768> result{};
+        for(std::size_t block=0;block<result.size();block+=128){
+            f.render();
+            for(std::size_t i=0;i<128;++i)
+                result[block+i]=width==Precision::Float64?f.wide[i]:f.narrow[i];
+        }
+        const auto start=static_cast<std::size_t>(delay);
+        const auto at=start+200u;
+        check(result[start-1]==0. && result[start]==.25 && result[at-1]==.25,
+              "SC-295: a delayed voice sounds until the second audible hit");
+        check(result[at]>.49 && result[at]<.5 && std::abs(result[at+23]-.125)<.00001 &&
+              std::abs(result[at+47])<.00001, "SC-295: choke follows the instrument latency across blocks");
+        check(result[start+399]==0. && result[start+400]==.25,
+              "SC-295: reopen on the delayed attack, never on its incoming note");
+        return;
+    }
+    while (f.clock < 384 + delay) f.render();
+    // The second hit is over. The echo still contains the first voice as it
+    // sounded one block earlier, including the start of the choke.
+    const auto sample = [&](std::size_t i) { return width == Precision::Float64 ? f.wide[i] : f.narrow[i]; };
+    const std::size_t at = held ? 97 : 72;
+    check(sample(at - 1) == .25 && sample(at) < .25 && sample(at) > .23,
+          "SC-295: an effect keeps its tail and hears the choke start on the hit sample");
+    const auto middle = sample(at + 23);
+    if (held) f.render();
+    check(std::abs(middle - .125) < .01 && std::abs(sample((at + 48) % 128)) < .00001 && sample(127) == 0.,
+          "SC-295: both a held voice and a long release fade out in one millisecond before the effect");
+}
+
+void simultaneousDrums(Precision width, bool reverse, bool swapped) {
     Fixture f(width, 128);
     if (!test::installDrumChains(*f.store)) throw std::runtime_error("missing drum storage");
     f.store->db().exec(
@@ -721,6 +817,8 @@ void simultaneousDrums(Precision width, bool reverse) {
         "(11,46,61,16),(12,42,62,16);"
         "UPDATE devices SET chain_id=11 WHERE id=1;"
         "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,12,0,1,'Closed')");
+    if (swapped)
+        f.store->db().exec("UPDATE rack_drum_chains SET receive_note=CASE chain_id WHEN 11 THEN 42 ELSE 46 END");
     auto old = Fixture::note(1, 0, 240240);
     old.key = 46;
     auto open = Fixture::note(reverse ? 3u : 2u, 48048, 48048);
@@ -732,16 +830,16 @@ void simultaneousDrums(Precision width, bool reverse) {
         f.write({old, closed, open});
     } else f.write({old, open, closed});
     f.load();
-    const auto* a = dynamic_cast<Instrument*>(f.session.instanceFor(1));
-    const auto* b = dynamic_cast<Instrument*>(f.session.instanceFor(2));
+    const auto* a = dynamic_cast<Instrument*>(f.session.instanceFor(swapped ? 2 : 1));
+    const auto* b = dynamic_cast<Instrument*>(f.session.instanceFor(swapped ? 1 : 2));
     if (!a || !b) throw std::runtime_error("load simultaneous drum kit");
     while (f.clock < 1152) f.render();
     check(a->count == 4 && a->heard[1].event.type == EventType::NoteOff && a->heard[1].sample == 200 &&
               a->heard[1].event.noteId == a->heard[0].event.noteId &&
               a->heard[2].event.type == EventType::NoteOn && a->heard[2].sample == 200 &&
               a->heard[3].sample == 400 && a->heard[3].event.noteId == a->heard[2].event.noteId &&
-              b->count == 2 && b->heard[0].sample == 200 && b->heard[1].sample == 300 && silent(*a) && silent(*b),
-          "SC-295: release the old voice before both simultaneous attacks in either order");
+              b->count == 0 && silent(*a) && silent(*b),
+          "SC-295: only the highest simultaneous Receive key attacks, regardless of Play, chain or event order");
 }
 
 void drumReturns(Precision width) {
@@ -856,4 +954,4 @@ void audioRackNotes(Precision width) {
           "an audio effect rack passes a single compensated note pair");
 }
 }
-int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);rackNotesAtSwap(width);audioRackNotes(width);rackInput(width);rackAdmission(width);drumAdmission(width);drumChoke(width);simultaneousDrums(width,false);simultaneousDrums(width,true);drumReturns(width);rackVelocity(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);rackNotesAtSwap(width);audioRackNotes(width);rackInput(width);rackAdmission(width);drumAdmission(width);drumChoke(width);for(bool reverse:{false,true}){for(int delay:{0,128})drumChokeTail(width,reverse,delay,true);for(int delay:{37,128,256})drumChokeTail(width,reverse,delay,false);simultaneousDrums(width,reverse,false);simultaneousDrums(width,reverse,true);}drumReturns(width);rackVelocity(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

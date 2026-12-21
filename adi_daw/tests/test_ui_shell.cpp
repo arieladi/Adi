@@ -59,6 +59,7 @@
 #include "adi/ui/cue_edits.hpp"
 #include "adi/ui/automation_override.hpp"
 #include "knobs_device.hpp"
+#include "adi/panel_axes.hpp"
 #include "mix_seek_fixture.hpp"
 #include "ui_picture_compare.hpp"
 #include "ui_test_hygiene.hpp"
@@ -8314,6 +8315,14 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             root.devices.submit = [&](const std::string &op, Payload payload) {
                 return document->deviceAction(op, std::move(payload));
             };
+            const auto infoAction = [](const juce::PopupMenu &menu) -> std::function<void()> {
+                for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+                    const auto &item = it.getItem();
+                    if (item.text == "Edit Info Text" && item.isEnabled)
+                        return item.action;
+                }
+                return {};
+            };
             const auto own = chainMenu();
             bool hasSave = false, hasPalette = false;
             for (juce::PopupMenu::MenuItemIterator it(own); it.next();) {
@@ -8321,6 +8330,13 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                 if (it.getItem().customComponent) hasPalette = true;
             }
             auto &db = document->store().db();
+            if (!db.tableExists("object_info")) {
+                check(!infoAction(own), "SC-308: a plain project has no chain Info Text command");
+                std::ifstream infoSchema(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                                         "docs/format/pending/info-text-1.41.sql");
+                check(static_cast<bool>(infoSchema), "SC-308: read the shared Info Text step");
+                db.exec(std::string{std::istreambuf_iterator<char>(infoSchema), std::istreambuf_iterator<char>()});
+            }
             if (!db.tableExists("device_chain_colors")) {
                 check(hasSave && !hasPalette, "SC-308: chain presets work before the colour step is enabled");
                 std::ifstream staged(ADI_CHAIN_COLOR_SCHEMA);
@@ -8337,6 +8353,40 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             const auto picked = [&] { return db.execAndGet(
                 "SELECT count(*) FROM device_chain_colors WHERE chain_id=909 AND color=0").getInt() == 1; };
             check(picked(), "SC-308: the rack chain menu assigns the first palette colour");
+            const auto editInfo = infoAction(chainMenu());
+            check(static_cast<bool>(editInfo), "SC-308: a rack chain offers Edit Info Text");
+            if (editInfo) {
+                editInfo();
+                auto *editor = dynamic_cast<juce::TextEditor *>(root.findChildWithID("objectInfo"));
+                check(editor && editor->isVisible() && editor->getText().isEmpty(),
+                      "SC-308: edit the chain in the shared Info View");
+                if (editor && editor->isVisible()) {
+                    editor->setText("Bright parallel");
+                    editor->onFocusLost();
+                    refresh();
+                    const auto noteCount = [&] { return db.execAndGet(
+                        "SELECT count(*) FROM object_info WHERE kind='chain' AND chain_id=909 AND text='Bright parallel'").getInt(); };
+                    check(noteCount() == 1, "SC-308: Info Text belongs to the selected chain");
+                    if (auto again = infoAction(chainMenu())) again();
+                    check(editor->isVisible() && editor->getText() == "Bright parallel",
+                          "SC-308: reopen the chain's own text");
+                    editor->onEscapeKey();
+                    if (noteCount() == 1)
+                        check(root.command(AppCommands::Undo) && !noteCount() && picked(),
+                              "SC-308: Undo removes only the note and keeps the chain colour");
+                    refresh();
+                }
+            }
+            std::vector<OpRequest> annotated(3);
+            annotated[0].opType = "device.insert";
+            annotated[0].payload = {{"id", 910}, {"chain", 909}, {"name", "Inside"}, {"rack", true},
+                                    {"rackKind", "audio_effect"}};
+            annotated[1].opType = annotated[2].opType = "info.setText";
+            annotated[1].payload = {{"kind", "chain"}, {"id", 909}, {"text", "Bright parallel"}};
+            annotated[2].payload = {{"kind", "device"}, {"id", 910}, {"text", "Inside the chain"}};
+            const bool hasNotes = document->ops().submit(std::move(annotated)).ok && document->synchronise();
+            check(hasNotes, "SC-308: add separate notes to a chain and a child rack");
+            refresh();
             const auto toSave = chainMenu();
             for (juce::PopupMenu::MenuItemIterator it(toSave); it.next();)
                 if (it.getItem().text.startsWith("Save Preset") && it.getItem().action) it.getItem().action();
@@ -8345,6 +8395,13 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                 return row.savedPreset && row.savedPreset->path == saved;
             });
             const bool listedPreset = entry != browser.rows().end();
+            if (listedPreset) {
+                std::ifstream input(saved, std::ios::binary);
+                const std::string contents{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+                check(contents.find("Bright parallel") != std::string::npos &&
+                          contents.find("Inside the chain") != std::string::npos,
+                      "SC-308: the saved chain preset contains both Info Text values");
+            }
             browser.loadDevicePreset = [&](const std::filesystem::path &file) {
                 return document->loadDevicePreset(preset::read(file), track, id) == id;
             };
@@ -8352,7 +8409,15 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             refresh();
             check(recalled && db.execAndGet("SELECT count(*) FROM device_chain_colors WHERE color=0").getInt() == 2,
                   "SC-308: save a coloured chain and recall it from the Browser under Audio Effect Rack");
-            if (recalled) check(root.command(AppCommands::Undo) && picked(), "SC-308: Undo only the recalled chain");
+            const auto pairs = [&] { return db.execAndGet(
+                "SELECT count(*) FROM device_chains c JOIN devices d ON d.chain_id=c.id "
+                "JOIN object_info a ON a.chain_id=c.id JOIN object_info b ON b.device_id=d.id "
+                "WHERE c.name='Bright' AND a.text='Bright parallel' AND b.text='Inside the chain'").getInt(); };
+            check(recalled && pairs() == 2, "SC-308: Browser recall attaches the notes to the new chain and child");
+            if (recalled) check(root.command(AppCommands::Undo) && picked() && pairs() == 1,
+                                "SC-308: Undo removes only the recalled chain and its notes");
+            if (hasNotes) check(root.command(AppCommands::Undo) && picked() && pairs() == 0,
+                                "SC-308: remove the original notes and child");
             browser.setDevicePresets({});
             browser.loadDevicePreset = {};
             root.devices.submit = {};
@@ -19368,20 +19433,36 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
     check(ed.keyPressed(key(down, alt)) && ed.selected() == Ids({4}), "at the last note it stays");
     check(ed.keyPressed(key(up, alt)) && ed.selected() == Ids({3}), "Alt and Up, the previous note");
     check(ed.keyPressed(key(up, alt | shift)) && ed.selected() == Ids({3, 2}), "with Shift, the previous note joins the selection");
-    ed.select({3});
-    check(ed.keyPressed(key(left, alt)) && ed.selected() == Ids({1}) && ed.keyPressed(key(right, alt)) && ed.selected() == Ids({3}) &&
-              ed.keyPressed(key(right, alt)) && ed.selected() == Ids({3}),
-          "Alt and Left or Right go to the previous and next note on the same key");
-    check(submitter.nextUndo()->txnId == beforeKeys, "walking the notes moves none of them");
-    // With no note selected, Alt and Left or Right take the insert marker to the next note edge.
+    ed.select({2});
+    const auto oldVelocity = note(2).velocity;
+    check(ed.keyPressed(key(up, command | shift)) && ed.selected() == Ids({2, 3}) &&
+              ed.keyPressed(key(up, command | shift)) && ed.selected() == Ids({2, 3, 4}) &&
+              ed.keyPressed(key(down, command | shift)) && ed.selected() == Ids({2, 3, 4, 1}),
+          "SC-235: Ctrl+Shift grows the selection in time, lower pitch first at a tie, and back from the other end");
+    check(ed.keyPressed(key(up, command | shift)) && ed.keyPressed(key(down, command | shift)) &&
+              ed.selected() == Ids({2, 3, 4, 1}) && note(2).velocity == oldVelocity && submitter.nextUndo()->txnId == beforeKeys,
+          "SC-235: at either end nothing changes, including velocity and history");
+    const double beforeZoom = ed.time.scale;
+    check(ed.keyPressed(key('+')) && ed.time.scale > beforeZoom && ed.keyPressed(key('-')) &&
+              ed.selected() == Ids({2, 3, 4, 1}) && submitter.nextUndo()->txnId == beforeKeys,
+          "SC-235: plus and minus zoom a group without editing or deselecting it");
     ed.select({});
-    ed.keyPressed(key(juce::KeyPress::homeKey));
-    check(ed.keyPressed(key(right, alt)) && ed.insertMarker() == 5 * beat && ed.keyPressed(key(right, alt)) && ed.insertMarker() == 6 * beat &&
-              ed.keyPressed(key(right, alt)) && ed.insertMarker() == 7 * beat && ed.keyPressed(key(right, alt)) && ed.insertMarker() == 8 * beat &&
-              ed.keyPressed(key(right, alt)) && ed.insertMarker() == 8 * beat,
-          "Alt and Right: the insert marker goes from note edge to note edge, and stops at the last");
-    check(ed.keyPressed(key(left, alt | shift)) && ed.timeSelection() == Span({7 * beat, 8 * beat}),
-          "with Shift, the time selection reaches to the previous note edge");
+    ed.selectTime(6 * beat, 5 * beat);
+    check(ed.keyPressed(key(right, alt)) && !ed.timeSelection() && ed.insertMarker() == 6 * beat,
+          "SC-235: Alt+Right collapses reversed time to its right end");
+    const auto fine = 6 * beat - std::llround(static_cast<double>(beat) / ed.time.scale);
+    check(ed.keyPressed(key(left, alt)) && ed.insertMarker() == fine && !ed.timeSelection(),
+          "SC-235: Alt+Left moves the insert marker off grid by one pixel");
+    check(ed.keyPressed(key(right, shift)) && ed.timeSelection() == Span({fine, 6 * beat}) &&
+              ed.keyPressed(key(left, shift)) && ed.timeSelection() == Span({6 * beat - g, fine}),
+          "SC-235: Shift extends to grid lines on either side of the off-grid anchor");
+    check(ed.keyPressed(key(up, alt)) && ed.timeSelection() == Span({6 * beat - g, fine}) && ed.selected().empty(),
+          "SC-235: Alt+Up leaves the time selection alone");
+    check(ed.keyPressed(key(up, shift)) && ed.timeSelection() == Span({fine, 6 * beat}) && ed.insertMarker() == fine,
+          "SC-235: Shift+Up extends time to the next note start");
+    ed.selectTime(5 * beat, 6 * beat);
+    check(ed.keyPressed(key(left, alt)) && !ed.timeSelection() && ed.insertMarker() == 5 * beat,
+          "SC-235: Alt+Left collapses time to its left end");
 
     // Invert Selection.
     ed.keyPressed(key(juce::KeyPress::escapeKey));
@@ -19404,6 +19485,18 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
     ed.mouseDown(pressAt(ed, pianoKey(61)));
     ed.mouseUp(pressAt(ed, pianoKey(61)));
     check(ed.selected().empty() && submitter.nextUndo()->txnId == beforeKeys, "a click on a key with no notes selects none; no selecting is an undo step");
+
+    ed.select({2});
+    for (const double pixels : {69., 138.}) {
+        ed.time.scale = pixels;
+        const auto step = std::llround(static_cast<double>(beat) / pixels);
+        check(ed.keyPressed(key(right, alt)) && ed.selected() == Ids({2}) && note(2).startTicks == beat + step &&
+                  note(2).durationTicks == beat && note(2).velocity == oldVelocity && submitter.nextUndo()->label == "Move Notes",
+              "SC-235: Alt+Right nudges a note by one pixel at the current zoom");
+        check(ed.keyPressed(key(left, alt)) && note(2).startTicks == beat && ed.selected() == Ids({2}),
+              "SC-235: Alt+Left returns to the same tick");
+    }
+    ed.time.scale = beforeZoom;
 
     // With a note selected the arrows still move it.
     ed.select({2});
@@ -19457,6 +19550,14 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
               "Right and Left nudge the selected brace by the grid");
         check(ed.keyPressed(key(up)) && details().loopStartTicks == 5 * beat && ed.keyPressed(key(down)) && details().loopStartTicks == 2 * beat,
               "Up and Down move it by its length");
+        for (const int modifier : {alt, shift}) {
+            check(ed.keyPressed(key(right, modifier)) && details().loopStartTicks == 2 * beat + g &&
+                      ed.keyPressed(key(left, modifier)) && details().loopStartTicks == 2 * beat && details().loopLengthTicks == 3 * beat,
+                  "SC-235: Alt or Shift keeps the loop brace moving by the grid");
+            check(ed.keyPressed(key(up, modifier)) && details().loopStartTicks == 5 * beat &&
+                      ed.keyPressed(key(down, modifier)) && details().loopStartTicks == 2 * beat && details().loopLengthTicks == 3 * beat,
+                  "SC-235: Alt or Shift keeps the loop brace moving by its length");
+        }
         check(ed.keyPressed(key(right, command)) && details().loopLengthTicks == 3 * beat + g && ed.keyPressed(key(left, command)) &&
                   details().loopLengthTicks == 3 * beat && details().loopStartTicks == 2 * beat,
               "Ctrl and Right or Left lengthen and shorten it by the grid");
@@ -19579,7 +19680,8 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
         // Ctrl/Cmd and up or down.
         check(ed.keyPressed(key(down, command)) && note(1).velocity == 117 && note(2).velocity == 117 && undoIs("Change Velocity", 1),
               "Ctrl and Down take 10 off the selected notes' velocity");
-        check(ed.keyPressed(key(up, command | shift)) && note(1).velocity == 118, "with Shift, Up adds 1");
+        check(ed.keyPressed(key(up, command | shift)) && note(1).velocity == 117 && note(2).velocity == 117,
+              "SC-235: Ctrl+Shift+Up leaves selected velocities alone");
         // Alt (Cmd on the Mac) and a vertical drag on a note.
         ed.select({});
         if (const auto box = ed.boxOf(note(2))) {
@@ -19587,10 +19689,10 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
             const juce::Point<float> higher(on.x + 30.f, on.y - 5.f);
             ed.mouseDown(pressAt(ed, on, bypass));
             ed.mouseDrag(dragAt(ed, on, higher, bypass));
-            check(ed.velocityReadout() == "123", "Alt and a drag up on a note: its velocity rises a value a pixel, shown while held");
+            check(ed.velocityReadout() == "122", "Alt and a drag up on a note: its velocity rises a value a pixel, shown while held");
             ed.mouseUp(dragAt(ed, on, higher, bypass));
         }
-        check(note(2).velocity == 123 && note(2).startTicks == beat && note(2).key == 64 && undoIs("Change Velocity", 1) && ed.selected() == Ids({2}),
+        check(note(2).velocity == 122 && note(2).startTicks == beat && note(2).key == 64 && undoIs("Change Velocity", 1) && ed.selected() == Ids({2}),
               "released: the velocity is set and the note has not moved");
 
         // Draw Mode in the lane (manual 10.5.12.1).
@@ -22707,6 +22809,18 @@ void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
             for (const auto &c : root.reader().findTrack(3)->clips)
                 whole = whole || (c->id == 13 && c->posTicks == start && c->lengthTicks == length);
             check(whole, "one Undo gives 13 back whole");
+            std::string overlapError;
+            check(commands.writableSettings().set("editing.deleteOverlaps", false, {}, overlapError) &&
+                      root.placeClips({{12, 3, start + length / 2}}, "Move Clip"),
+                  "DF-E17: the same drag with Delete Overlaps off keeps the covered part");
+            root.frame();
+            const auto *overlapping = root.reader().findTrack(3);
+            check(overlapping && overlapping->clips.size() == 2 && overlapping->clips.front()->id == 13 &&
+                      overlapping->clips.front()->lengthTicks == length,
+                  "both clips are still whole on the destination track");
+            check(commands.writableSettings().set("editing.deleteOverlaps", true, {}, overlapError) &&
+                      root.command(AppCommands::Undo), "restore the policy and undo the overlapping move");
+            root.frame();
             check(root.addAutomationPoint(3, start + 3 * length / 4, -6.0), "a Volume breakpoint on track 3");
             root.frame();
             check(root.placeClips({{12, 3, start + length / 2}}, "Move Clip") && root.error().empty(),
@@ -27384,7 +27498,7 @@ void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const 
         const auto keep = sel;
         OpRequest move;
         move.opType = "clip.move";
-        move.payload = {{"id", second}, {"to", 3 * bar / 4}, {"track", 4}};
+        move.payload = {{"id", second}, {"to", 3 * bar / 4}, {"track", 4}, {"_keepOverlap", true}};
         move.label = "Overlap audio clips";
         check(document->ops().submit(std::move(move)).ok && document->synchronise(), "create an audio overlap");
         root.frame();
@@ -34698,6 +34812,260 @@ void chordCombInfo(AppCommands &commands, const std::filesystem::path &dir) {
               root.infoText().contains("higher harmonics fade sooner"),
           "SC-484: Info View describes Color on the knob itself");
 }
+void hostedXYRecording(const std::filesystem::path &dir, bool stopHeld) {
+    const auto loader = [](const engine::DeviceRequest &, std::string &) {
+        return std::make_unique<test::Knobs>("0000001f", "clap", "00000020");
+    };
+    std::string error;
+    auto song = ProjectDocument::open(dir / (stopHeld ? "stop-xy.adi" : "record-xy.adi"), true, loader, error);
+    if (!song) { check(false, "SC-326: open the automation fixture"); return; }
+    auto &db = song->store().db();
+    std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                      "docs/format/pending/device-panel-axes-1.46.sql");
+    db.exec(std::string{std::istreambuf_iterator<char>{sql}, {}});
+    rows::PluginRef plugin;
+    plugin.format = "clap";
+    plugin.uid = test::kKnobsUid;
+    plugin.name = "Two controls";
+    plugin.subtype = "effect";
+    song->prepare(48000, 64);
+    if (!song->insertPlugin(plugin, 2)) { check(false, "SC-326: insert automation fixture"); return; }
+    const auto id = song->parameterFeed().current()->front().id;
+    check(song->deviceAction("device.setPanel", {{"dev", id}, {"params", nullptr},
+              {"axes", Payload::array({"0000001f", "00000020"})}}), "SC-326: assign two CLAP parameters");
+    song->setAutomationArmed(true);
+    check(song->startRecording(0, 0, false) && song->session().automationArmed(), "SC-326: record automation");
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.frames = 64;
+    io.numOut = 2;
+    io.out = outputs;
+    song->process(io);
+    song->tick(0);
+    const auto target = song->parameterFeed().current()->front();
+    const auto before = OpJournal(song->store()).headSeq();
+    std::shared_ptr<const gesture::OwnerToken> owner;
+    using Event = engine::ParameterPairEvent;
+    const auto send = [&](Event event, double x, double y) {
+        const engine::ParameterPair pair{{{"0000001f", x}, {"00000020", y}}};
+        const bool ok = song->parameterPairGestureExpected(id, pair, event, target.runtime, target.instance, owner);
+        if (!ok) std::fprintf(stderr, "X-Y event %d: %s\n", static_cast<int>(event), song->error().c_str());
+        return ok;
+    };
+    check(send(Event::Begin, .5, .25) && send(Event::Value, .2, .7) && send(Event::Cancel, .2, .7) &&
+              !owner && OpJournal(song->store()).headSeq() == before, "SC-326: cancelling records neither axis");
+    bool moved = send(Event::Begin, .5, .25);
+    for (int step = 1; step <= 8; ++step) {
+        moved = moved && send(Event::Value, step / 10., 1. - step / 10.);
+        io.streamTimeSamples += io.frames;
+        song->process(io);
+    }
+    if (stopHeld) {
+        song->stopRecording();
+        const auto atStop = OpJournal(song->store()).headSeq();
+        const auto automation = song->ops().nextUndo();
+        check(moved && owner && automation && automation->label == "Record Automation" && atStop != before,
+              "SC-326: Stop closes both automation lanes while the pointer stays down");
+        const bool resumed = send(Event::Value, .4, .6) && send(Event::Value, .7, .3) && song->error().empty();
+        const auto *live = song->session().instanceFor(id);
+        check(resumed && live && std::abs(live->getParam("0000001f").normalized - .7) < 1.e-6 &&
+                  std::abs(live->getParam("00000020").normalized - .3) < 1.e-6 && OpJournal(song->store()).headSeq() == atStop,
+              "SC-326: continuing after Stop previews both values with no refusal");
+        check(resumed && send(Event::End, .7, .3) && !owner && OpJournal(song->store()).headSeq() != atStop &&
+                  song->ops().undo().ok && song->synchronise() && OpJournal(song->store()).headSeq() == atStop,
+              "SC-326: one Undo removes just the moves after Stop");
+    } else {
+        check(moved && send(Event::End, .8, .2) && !owner, "SC-326: record eight X-Y moves and release");
+        song->stopRecording();
+    }
+    song->release();
+    const auto recorded = [&](const std::string &ref, double first, double last) {
+        const auto lane = db.execAndGet("SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='device' "
+                                        "AND owner_id=" + std::to_string(id) + " AND param_ref='" + ref + "'").getInt64();
+        const auto data = song->store().getAutomationData(lane, {});
+        if (!data) return false;
+        const StreamReader<AutomationPoint> points(*data, FourCC::Automation);
+        bool started = false;
+        for (std::uint32_t i = 0; i < points.count(); ++i)
+            if (const auto point = points.at(i)) {
+                if (std::abs(point->value - first) < 1.e-6) started = true;
+                if (started && std::abs(point->value - last) < 1.e-6) return true;
+            }
+        return false;
+    };
+    const auto undo = song->ops().nextUndo();
+    check(recorded("31", .1, .8) && recorded("32", .9, .2), "SC-326: both CLAP lanes follow the drag");
+    check(undo && undo->label == "Record Automation" && song->ops().undo().ok && song->synchronise() &&
+              OpJournal(song->store()).headSeq() == before && db.execAndGet("SELECT count(*) FROM automation_lanes").getInt() == 0 &&
+              song->ops().redo().ok && song->synchronise() && recorded("31", .1, .8) && recorded("32", .9, .2),
+          "SC-326: one Record Automation step undoes and redoes both lanes without a static edit");
+}
+
+void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
+    hostedXYRecording(dir, false);
+    hostedXYRecording(dir, true);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "plugin-xy.adi", true, test::knobsLoader("0000001f", "clap"), error);
+    if (!document) { check(false, "SC-326: the X-Y fixture opens"); return; }
+    auto &db = document->store().db();
+    std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                      "docs/format/pending/device-panel-axes-1.46.sql");
+    db.exec(std::string{std::istreambuf_iterator<char>{sql}, {}});
+    rows::PluginRef plugin;
+    plugin.format = "clap";
+    plugin.uid = test::kKnobsUid;
+    plugin.name = "Two controls";
+    plugin.subtype = "effect";
+    if (!document->insertPlugin(plugin, 2)) { check(false, "SC-326: insert hosted device"); return; }
+    const auto id = document->parameterFeed().current()->front().id;
+    auto *knobs = dynamic_cast<test::Knobs *>(document->session().instanceFor(id));
+    if (!knobs) { check(false, "SC-326: runtime knobs"); return; }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "plugin-xy");
+    UiPeerRoot surface;
+    surface.setSize(1440, 900);
+    surface.addAndMakeVisible(root);
+    root.setBounds(surface.getLocalBounds());
+    surface.setVisible(true);
+    surface.addToDesktop(0);
+    root.afterEdit = [&] { document->synchronise(); };
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.pollParameterEdits = [&] { document->pollParameterEdits(); };
+    root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+        document->setParameterDemand(owner, ids);
+    };
+    root.devices.submit = [&](const std::string &op, Payload payload) {
+        return document->deviceAction(op, std::move(payload));
+    };
+    root.devices.guardedPairGesture = [&](auto dev, const auto &values, auto event, const auto &runtime,
+                                          auto instance, auto &owner) {
+        return document->parameterPairGestureExpected(dev, values, event, runtime, instance, owner);
+    };
+    std::int64_t now = 0;
+    const auto frame = [&] { document->tick(now++); root.frame(); };
+    root.arrangement.geometry.selection.track = 2;
+    root.publishSelection();
+    frame();
+    frame();
+    const auto part = [&](const juce::String &name) -> juce::Component * {
+        if (root.devices.panels.empty()) return nullptr;
+        return root.devices.panels.front()->findChildWithID(name);
+    };
+    const auto choose = [&](const juce::String &axis, const juce::String &label) {
+        auto *box = dynamic_cast<juce::ComboBox *>(part(axis));
+        if (!box || !box->isShowing() || !box->isEnabled()) return false;
+        for (int i = 0; i < box->getNumItems(); ++i)
+            if (box->getItemText(i) == label) {
+                box->setSelectedItemIndex(i, juce::sendNotificationSync);
+                frame();
+                return true;
+            }
+        return false;
+    };
+    const bool ready = choose("panelX", "Cutoff") && choose("panelY", "Gain");
+    auto *pad = part("panelXY");
+    check(ready && pad && pad->isShowing() && pad->getHeight() > 20 &&
+              db.execAndGet("SELECT count(*) FROM device_panels").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM device_panel_axes WHERE x_param_id='0000001f' AND y_param_id='gain'").getInt() == 1,
+          "SC-326: both choosers assign a default panel without configuring its controls");
+    auto *peer = surface.getPeer();
+    if (!ready || !pad || !peer) return;
+    const auto centre = surface.getLocalPoint(pad, pad->getLocalBounds().getCentre()).toFloat();
+    const auto corner = surface.getLocalPoint(pad, juce::Point<int>{pad->getWidth() - 4, 4}).toFloat();
+    const auto head = [&] { return OpJournal(document->store()).headSeq(); };
+    const auto before = head();
+    auto when = juce::Time::currentTimeMillis();
+    const auto mouse = [&](juce::Point<float> at, juce::ModifierKeys mods) {
+        juce::ModifierKeys::currentModifiers = mods;
+        peer->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, at, mods, 1.f, 0.f, when += 1000);
+    };
+    mouse(centre, {});
+    mouse(centre, juce::ModifierKeys::leftButtonModifier);
+    mouse(corner, juce::ModifierKeys::leftButtonModifier);
+    mouse(corner, {});
+    frame();
+    check(knobs->getParam("0000001f").normalized > .85 && knobs->getParam("gain").normalized > .85 && head() != before,
+          "SC-326: an upper-right drag raises both parameters on the hosted device");
+    const auto pairUndo = document->ops().nextUndo();
+    check(pairUndo && pairUndo->label == "UI knobs: X-Y", "SC-326: Undo names the hosted X-Y device");
+    const bool undone = root.command(AppCommands::Undo);
+    frame();
+    check(undone && head() == before && knobs->getParam("0000001f").normalized == .5 &&
+              knobs->getParam("gain").normalized == .25, "SC-326: one Undo restores both controls");
+    check(document->deviceAction("device.setPanel", {{"dev", id}, {"params", Payload::array({"gain"})}}),
+          "SC-326: hide Cutoff");
+    frame();
+    knobs->windowGesture(0, .42);
+    frame();
+    check(choose("panelX", "Cutoff") && db.execAndGet(
+              "SELECT count(*) FROM device_panel_params WHERE param_id='0000001f'").getInt() == 1,
+          "SC-326: choosing a temporary touch makes it a permanent panel control");
+    const auto library = dir / "xy-library";
+    document->devicePresetLibrary = [library] { return library; };
+    const auto published = document->parameterFeed().current();
+    check(published && !published->empty() &&
+              document->saveDefaultDevicePreset(published->front(), library) && document->insertPlugin(plugin, 2) &&
+              db.execAndGet("SELECT count(*) FROM device_panel_axes WHERE x_param_id='0000001f' AND y_param_id='gain'").getInt() == 2,
+          "SC-326: a second instance inherits both axes from the saved default");
+    std::string otherError;
+    auto plain = ProjectDocument::open(dir / "plain-xy.adi", true, test::knobsLoader("0000001f", "clap"), otherError);
+    if (!plain) { check(false, "SC-326: open a plain preset destination"); return; }
+    plain->devicePresetLibrary = [library] { return library; };
+    const auto controls = [](SQLite::Database& song) {
+        return song.execAndGet("SELECT count(*) FROM device_panel_params WHERE param_id IN ('0000001f','gain')").getInt();
+    };
+    const bool transferred = plain->insertPlugin(plugin, 2);
+    check(transferred && !plain->store().db().tableExists("device_panel_axes") && controls(plain->store().db()) == 2,
+          "SC-326: a staged preset loads in a plain song with both configured controls");
+    if (transferred) {
+        const auto reverse = dir / "plain-library";
+        const auto source = plain->parameterFeed().current();
+        document->devicePresetLibrary = [reverse] { return reverse; };
+        check(source && !source->empty() && plain->saveDefaultDevicePreset(source->front(), reverse) &&
+                  document->insertPlugin(plugin, 2) && controls(db) == 6 &&
+                  db.execAndGet("SELECT count(*) FROM device_panel_axes").getInt() == 2,
+              "SC-326: a plain preset loads in a staged song without inventing axis choices");
+    }
+    const auto swap = [&](preset::Preset values) {
+        const auto panels = document->parameterFeed().current();
+        const auto target = std::find_if(panels->begin(), panels->end(), [&](const auto &entry) { return entry.id == id; });
+        return target != panels->end() && document->hotSwapPreset(*target, std::move(values)) == id;
+    };
+    const auto axesMatch = [&](const panel::Axes &expected) {
+        const auto &choices = document->session().model().panelAxes;
+        return choices.contains(id) && choices.at(id) == expected;
+    };
+    preset::Preset plainPanel;
+    plainPanel.device = {plugin.format, plugin.uid, {}};
+    plainPanel.name = "Panel only";
+    plainPanel.panel = std::vector<std::string>{"0000001f", "gain"};
+    const panel::Axes both{"0000001f", "gain"};
+    check(axesMatch(both) && swap(plainPanel) && axesMatch(both),
+          "SC-326: Hot-Swap keeps both axis choices when an older preset includes both controls");
+    check(document->ops().undo().ok && document->synchronise() && axesMatch(both),
+          "SC-326: undo the plain preset");
+    plainPanel.panel = std::vector<std::string>{"gain"};
+    check(swap(plainPanel) && axesMatch({"", "gain"}),
+          "SC-326: a panel-only preset prunes just the missing axis");
+    check(document->deviceAction("device.setPanel", {{"dev", id}, {"params", *plainPanel.panel},
+              {"axes", Payload::array({nullptr, "gain"})}}), "SC-326: choose Gain on the one-control panel");
+    const auto gainOnly = [&] {
+        const auto &panels = document->session().model().devicePanels;
+        return std::any_of(panels.begin(), panels.end(), [&](const auto &row) {
+            return row.deviceId == id && row.params == *plainPanel.panel;
+        });
+    };
+    preset::Preset axesOnly;
+    axesOnly.device = plainPanel.device;
+    axesOnly.name = "Default panel";
+    axesOnly.axes = {"gain", "0000001f"};
+    check(gainOnly() && swap(axesOnly) && gainOnly() && axesMatch({"gain", ""}),
+          "SC-326: preset axes respect the current one-control panel when the preset has no panel");
+    check(document->ops().undo().ok && document->synchronise() && gainOnly() && axesMatch({"", "gain"}),
+          "SC-326: undo restores the previous assignment on the same panel");
+}
+
 void pluginConfigureTouches(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "plugin-touches.adi", true, test::knobsLoader("0000001f", "clap"), error);
@@ -43576,6 +43944,119 @@ void overriddenEnvelopeDashed(AppCommands &commands, const std::filesystem::path
     document->release();
 }
 
+void controlBarScale(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "scale-controls.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "scale-controls.adi", true, {}, error);
+    check(document != nullptr, "SC-362: a Set for Scale Mode");
+    if (!document)
+        return;
+    std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() / "docs/format/pending/scale-mode-1.39.sql");
+    document->store().db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+    OpRequest make;
+    make.opType = "clip.create";
+    make.payload = {{"id", 52}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    check(document->ops().submit(make).ok && document->synchronise(), "SC-362: create a MIDI clip");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "scale-controls");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1920, 900);
+    auto &selection = root.arrangement.geometry.selection;
+    selection.track = 2;
+    selection.clip = 52;
+    root.publishSelection();
+    root.frame();
+    auto &bar = root.transport;
+    check(bar.scaleMode.isVisible() && bar.scaleMode.getToggleState() && bar.scaleRoot.text == "C" &&
+              bar.scaleName.text == "Major" && bar.quantize.getRight() <= bar.scaleMode.getX() &&
+              bar.scaleMode.getRight() <= bar.scaleRoot.getX() && bar.scaleRoot.getRight() <= bar.scaleName.getX() &&
+              bar.scaleName.getRight() <= bar.follow.getX(), "SC-362: active C Major between Quantization and Follow");
+    check(bar.scaleMenu(true).getNumItems() == 12 && bar.scaleMenu(false).getNumItems() == 35 &&
+              bar.changeScale(true, 3, 2), "SC-362: twelve roots and 35 scales, choose D sharp Dorian");
+    root.frame();
+    const auto read = engine::readClipDetails(document->store(), 52, false);
+    check(read.clip && read.clip->scale.local && read.clip->scale.root == 3 && read.clip->scale.id == "dorian" &&
+              bar.scaleRoot.text == "D#/Eb" && bar.scaleName.text == "Dorian" && root.clipView.notes.highlightScale,
+          "SC-362: the selection follows the bar and Highlight Scale starts on");
+    allocations = 0;
+    audit = true;
+    for (int i = 0; i < 100; ++i)
+        bar.refreshScale();
+    audit = false;
+    check(allocations == 0, "SC-362: unchanged scale controls allocate nothing on a frame");
+    bar.scaleMode.onClick();
+    root.frame();
+    check(!bar.scaleMode.getToggleState() && !bar.scaleRoot.isEnabled() && !bar.scaleName.isEnabled() &&
+              bar.scaleRoot.isVisible() && bar.scaleName.isVisible() && bar.scaleRoot.text == "D#/Eb" &&
+              bar.scaleName.text == "Dorian" && root.clipView.scaleFoldBox().isEmpty(),
+          "SC-362: switching off keeps both choices visible and dimmed and hides the editor's Scale button");
+    check(root.command(AppCommands::Undo) && document->synchronise(), "SC-362: undo both scale changes together");
+    root.frame();
+    check(bar.scaleMode.getToggleState() && bar.scaleName.isEnabled() && root.current()->scaleMode->enabled,
+          "SC-362: one Undo restores the Set and clip together");
+}
+
+void timeRulerMenu(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "ruler-settings.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "ruler-format.adi", true, {}, error);
+    check(document != nullptr, "SC-361: new Set for the time ruler");
+    if (!document)
+        return;
+    auto content = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+        commands, document->views(), document->sessionState(), "ruler-format");
+    AdiWindow window(std::move(content), commands, false);
+    window.setSize(1440, 900);
+    auto &root = window.root();
+    root.afterEdit = [&] { document->synchronise(); };
+    root.frame();
+    const auto choice = [&](int selected, bool enabled, int choose) {
+        auto *barMenu = window.menu();
+        if (!barMenu)
+            return false;
+        const auto options = barMenu->getMenuForIndex(barMenu->getMenuBarNames().indexOf("Options"), "Options");
+        int previous = 0;
+        for (juce::PopupMenu::MenuItemIterator it(options); it.next();) {
+            const auto &menu = it.getItem();
+            if (menu.text != "Time Ruler Format" || !menu.subMenu) {
+                previous = menu.itemID;
+                continue;
+            }
+            if (previous != AppCommands::FixedGrid || menu.isEnabled != enabled)
+                return false;
+            const juce::StringArray names{"Time", "24 fps (Film)", "25 fps (PAL)", "30 fps",
+                                          "29.97 fps (Drop Frame / NTSC-TV)", "29.97 fps (Non-Drop / NTSC)"};
+            int i = 0;
+            for (juce::PopupMenu::MenuItemIterator entry(*menu.subMenu); entry.next(); ++i) {
+                const auto &item = entry.getItem();
+                if (i >= names.size() || item.text != names[i] || item.isEnabled != enabled ||
+                    item.isTicked != (i == selected))
+                    return false;
+                if (i == choose && enabled && item.action)
+                    item.action();
+            }
+            return i == names.size();
+        }
+        return false;
+    };
+    check(choice(0, false, -1), "SC-361: the released schema leaves the six formats in order and disabled");
+    std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() / "docs/format/pending/time-ruler-1.38.sql");
+    document->store().db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+    check(root.setTempoChange(0, "90") && document->synchronise(), "SC-361: 90 BPM for the 10.667 second mark");
+    root.frame();
+    root.arrangement.placeInsertMarker(4 * textproj::kWhole);
+    check(root.selectionText().contains("5.1.1 (Time: 0:10:667)") && choice(0, true, 5),
+          "SC-361: Time for a fresh Set, then choose Non-Drop");
+    root.frame();
+    check(choice(5, true, -1) && root.selectionText().contains("5.1.1 (Time: 00:00:10:20)"),
+          "SC-361: only the elapsed part of the status changes");
+    check(root.command(AppCommands::Undo) && document->synchronise(), "SC-361: Undo the ruler choice");
+    root.frame();
+    check(choice(0, true, -1), "SC-361: Time is ticked again after Undo");
+}
+
 void lockEnvelopes(const std::filesystem::path &parent) {
     const auto dir = parent / "lock-envelopes";
     std::filesystem::create_directories(dir);
@@ -49996,6 +50477,12 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Export plug-in editors)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--hosted-xy-only") {
+        hostedPanelXY(commands, temp.path());
+        pluginConfigureTouches(commands, temp.path());
+        std::printf("%d checks, %d failures (hosted panel)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--hosted-editor-wake-only") {
         hostedEditorKeepsDeviceAwake(commands, temp.path());
         std::printf("%d checks, %d failures (hosted editor wake)\n", checks, failures);
@@ -50101,6 +50588,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--arrangement-take-lanes-only") {
         arrangementTakeLanes(commands, temp.path());
         std::printf("%d checks, %d failures (Arrangement take lanes)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--note-editor-time-only") {
+        clipViewTime(commands, temp.path());
+        std::printf("%d checks, %d failures (Note Editor time)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--midi-tools-only") {
@@ -51372,9 +51864,9 @@ int main(int argc, char **argv) {
               "the Mac's menu bar: File, Edit, Create, View, Options, Navigate, Help");
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
-                                                   C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
+                                                   C::SnapToGrid, C::FixedGrid, 0, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
                                                    C::CueSwitches, C::SoloInPlace, 0, 0},
-              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, then "
+              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Time Ruler Format, Delay Compensation, Chase MIDI Notes, then "
               "Solo in Place (§18.6) and Accessibility (§40.1.3)");
         check(items("File") == std::vector<int>{C::NewProject, C::OpenProject, C::OpenBackup, 0, 0, C::TakeSnapshot, C::SaveAs,
                                                 C::SaveCopy, C::CollectAllAndSave, C::CollectAndExport, C::ManageProjectFiles,
@@ -51393,10 +51885,10 @@ int main(int argc, char **argv) {
               "Collect and Export after them, then audio/video and MIDI clip export. It ends with Quit [P:export#1]");
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
-                                                   C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
+                                                   C::SnapToGrid, C::FixedGrid, 0, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
                                                    C::CueSwitches, C::SoloInPlace, 0, 0, 0,
                                                    C::Settings},
-              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, Solo in "
+              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Time Ruler Format, Delay Compensation, Chase MIDI Notes, Solo in "
               "Place (§18.6), Accessibility (§40.1.3), then Settings off the Mac "
               "(§2.3)");
 #endif
@@ -54539,6 +55031,7 @@ int main(int argc, char **argv) {
     trace("hostedEditorKeepsDeviceAwake", [&] { hostedEditorKeepsDeviceAwake(commands, temp.path()); });
     trace("builtinPanelWithoutConfigure", [&] { builtinPanelWithoutConfigure(commands, temp.path()); });
     trace("chordCombInfo", [&] { chordCombInfo(commands, temp.path()); });
+    trace("hostedPanelXY", [&] { hostedPanelXY(commands, temp.path()); });
     trace("pluginConfigureTouches", [&] { pluginConfigureTouches(commands, temp.path()); });
     trace("automationArm", [&] { automationArm(commands, temp.path()); });
     trace("automationArmAppSetting", [&] { automationArmAppSetting(temp.path()); });
@@ -54595,6 +55088,8 @@ int main(int argc, char **argv) {
     trace("automationKeyboardEdits", [&] { automationKeyboardEdits(commands, temp.path()); });
     trace("reenableArrangementEnvelope", [&] { reenableArrangementEnvelope(commands, temp.path()); });
     trace("overriddenEnvelopeDashed", [&] { overriddenEnvelopeDashed(commands, temp.path()); });
+    trace("controlBarScale", [&] { controlBarScale(temp.path()); });
+    trace("timeRulerMenu", [&] { timeRulerMenu(temp.path()); });
     trace("lockEnvelopes", [&] { lockEnvelopes(temp.path()); });
     trace("sendArrowKeys", [&] { sendArrowKeys(commands, temp.path()); });
     trace("sendKnobs", [&] { sendKnobs(commands, temp.path()); });
