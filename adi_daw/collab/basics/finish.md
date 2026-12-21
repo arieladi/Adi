@@ -1763,6 +1763,8 @@ For win: codex/instrument-browser at e818e9ccf is ready. SC-287, merged through 
 
 SC-245 · `liveInputMonitoring` · planned 20 source and 50 test lines, final +3/−3 source and +22/−2 tests (ee28c6d4b). Four failures first, then 759/759. Monitor Off silences the old clip during capture, with exact punch boundaries in both sample widths. The same callback plays the old clip before and after the punch. Input remains unmonitored. Checked capture length and position, full takes and stopping. Merged #972 at 14934aa78.
 
+Metronome menu review · `loopMetronome` · planned one source line, final +1/−1 source and +11 tests (2c7f7d93e, after #972). Exactly two of 152 focused checks failed before the change. Both Metronome and Cue Volume now snap typed values to the slider range. −3.456 dB stores −3.46 dB and one Undo restores the previous level in each case. All 152 checks then passed. Full branch checks follow.
+
 ## Hosted X-Y review · Codex Pro recorder · 21 December 2026
 
 SC-326 · hostedXYRecording and hostedPanelXY · planned 120 lines plus tests for recording and 20 plus tests for Hot-Swap. Final +149/−9 and +55/−2 including tests in ea0542770 and 2493ccfc1. An armed recording drag now writes both lanes in one Record Automation step. Hot-Swap preserves an omitted panel and keeps existing axis choices where the controls remain available. Five checks failed before the fixes. With main through #971, MSVC warnings as errors, all 65 focused checks, 47 suites including the whole GUI set and five export probes, and six validators passed. The focused Debug run still prints the test harness assertion probe and the two 32-byte allocation reports seen before the fixes.
