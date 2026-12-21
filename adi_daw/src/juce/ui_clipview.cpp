@@ -2,6 +2,7 @@
 #include "ui_clipview.hpp"
 #include "adi/groove.hpp"
 #include "ui_midi_tools.hpp"
+#include "adi/ui/time_ruler.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/warp_commands.hpp"
 #include "ui_controls.hpp"
@@ -32,9 +33,7 @@ juce::String programText(int value) {
     return value == 0 ? juce::String::charToString(0x2014) : juce::String(value);
 }
 const char *scaleRootName(int key) {
-    static constexpr std::array names{"C", "C#/Db", "D", "D#/Eb", "E", "F",
-                                      "F#/Gb", "G", "G#/Ab", "A", "A#/Bb", "B"};
-    return names[static_cast<std::size_t>((key % 12 + 12) % 12)];
+    return kScaleRoots[static_cast<std::size_t>((key % 12 + 12) % 12)];
 }
 const juce::String kGainLabel{"Gain"};
 juce::String clipGainText(double db) { return juce::String(db, 2) + " dB"; }
@@ -1300,6 +1299,11 @@ bool NoteEditor::walk(bool sideways, bool forward, bool extend) {
     const auto before = [](const engine::ClipNote &a, const engine::ClipNote &b) {
         return a.startTicks != b.startTicks ? a.startTicks < b.startTicks : a.key != b.key ? a.key < b.key : a.id < b.id;
     };
+    // Growing in the opposite direction starts from the other end of the selection.
+    if (extend && !sideways)
+        for (const auto &n : clip->notes)
+            if (isSelected(n.id) && (forward ? before(*from, n) : before(n, *from)))
+                from = &n;
     const engine::ClipNote *next = nullptr;
     for (const auto &n : clip->notes) {
         if (n.id == from->id || (sideways && n.key != from->key))
@@ -1417,9 +1421,7 @@ bool NoteEditor::rulerKey(const juce::KeyPress &k) {
         return false;
     const auto window = ClipWindow::of(*clip);
     if (picked_ == RulerPart::Loop) {
-        if (mods.isShiftDown() || mods.isAltDown())
-            return true;
-        // As the Arrangement's brace (manual 8.9), on the song's grid.
+        // SC-235: Alt and Shift leave the brace's arrow steps unchanged.
         const auto key = code == juce::KeyPress::leftKey    ? BraceKey::Left
                          : code == juce::KeyPress::rightKey ? BraceKey::Right
                          : code == juce::KeyPress::upKey    ? BraceKey::Up
@@ -2877,10 +2879,12 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
             if (code == juce::KeyPress::escapeKey)
                 return true;
         }
-        // Ctrl/Cmd and up or down: the selected notes' velocity by 10; with Shift, by 1.
+        // SC-235: Ctrl/Cmd changes velocity. Adding Shift extends the selection instead.
         if (mods.isCommandDown() && !mods.isAltDown() && anySelected() &&
             (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey)) {
-            const int by = (code == juce::KeyPress::upKey ? 1 : -1) * (mods.isShiftDown() ? 1 : 10);
+            if (mods.isShiftDown())
+                return walk(false, code == juce::KeyPress::upKey, true);
+            const int by = code == juce::KeyPress::upKey ? 10 : -10;
             commit(across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return changeVelocities(of, ids, by); }));
             return true;
         }
@@ -3091,8 +3095,45 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
             placeMarker(code == juce::KeyPress::homeKey ? window.pos : window.end(), false);
             return true;
         }
-        // Alt and the arrows walk the notes and their edges. The manual's shortcut table gives Alt on
-        // Windows and Option on the Mac; its text says Ctrl on Windows, which the table gives to velocity.
+        // At the measured 69 pixels per beat, a nudge is 1/69 beat. Round the distance once
+        // so a step back restores the original tick, even when the start was off grid.
+        if (sideways && mods.isAltDown() && !mods.isCommandDown() && !mods.isShiftDown()) {
+            const auto pixel = std::max<std::int64_t>(1, std::llround(static_cast<double>(textproj::kPPQ) / time.scale));
+            const auto by = forward ? pixel : -pixel;
+            if (anySelected()) {
+                auto edit = across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+                    return moveNotes(of, ids, by, 0);
+                });
+                for (auto &op : edit.ops)
+                    op.label = "Move Notes";
+                if (commit(std::move(edit)))
+                    auditionSelected();
+            } else if (const auto span = timeSelection()) {
+                placeMarker(forward ? span->second : span->first, false);
+            } else {
+                placeMarker(std::clamp<std::int64_t>(insert_.value_or(window.pos) + by, window.pos, window.end()), false);
+            }
+            return true;
+        }
+        if (code == juce::KeyPress::upKey && !anySelected() && !mods.isCommandDown()) {
+            if (mods.isAltDown() && !mods.isShiftDown() && timeSelection())
+                return true;
+            if (mods.isShiftDown() && !mods.isAltDown()) {
+                const auto from = head_.value_or(insert_.value_or(window.pos));
+                std::optional<std::int64_t> next;
+                for (const auto &n : clip->notes) {
+                    const auto start = window.toArrangement(n.startTicks);
+                    if (start > from && start <= window.end() && (!next || start < *next))
+                        next = start;
+                }
+                if (next) {
+                    if (!insert_)
+                        insert_ = window.pos;
+                    placeMarker(*next, true);
+                }
+                return true;
+            }
+        }
         if (mods.isAltDown() && !mods.isCommandDown() && (sideways || upDown))
             return walk(sideways, forward, mods.isShiftDown());
         // With no note selected, left and right move the insert marker by the grid; with Shift they
@@ -3246,6 +3287,9 @@ void NoteEditor::paint(juce::Graphics &g) {
     }
     const auto &meters = *time.meters;
     paintRuler(g, ruler, time, meters);
+    const bool songScale = panel.root.reader().get() && panel.root.reader().get()->scaleMode.has_value();
+    const int octaveRoot = songScale && clip->scale.local ? static_cast<int>(clip->scale.root) : 0;
+    const auto scaleColour = songScale ? look::scaleColour() : look::accent;
     g.setColour(look::band.brighter(.12f));
     g.fillRect(scrubArea());
     // The stretch markers' strip, between the scrub area and the key tracks.
@@ -3290,10 +3334,10 @@ void NoteEditor::paint(juce::Graphics &g) {
             g.fillRect(area.getX(), y, area.getWidth(), keys.keyHeight);
             if (highlightScale && clip->scale.local && inScale(key, static_cast<int>(clip->scale.root), clip->scale.mask)) {
                 // Highlight Scale (manual 10.6): the scale's key tracks are tinted.
-                g.setColour(look::accent.withAlpha(0.13f));
+                g.setColour(scaleColour.withAlpha(0.13f));
                 g.fillRect(area.getX(), y, area.getWidth(), keys.keyHeight);
             }
-            if (key % 12 == 0 && !keys.isFolded()) {
+            if (key % 12 == octaveRoot && !keys.isFolded()) {
                 g.setColour(look::noteOctaveLine);
                 g.fillRect(area.getX(), y + keys.keyHeight - 1, area.getWidth(), 1);
             }
@@ -3449,7 +3493,7 @@ void NoteEditor::paint(juce::Graphics &g) {
                 // Scale Mode (manual 8.2.4): the scale's keys are marked on the piano; with
                 // Highlight Scale, the root more strongly.
                 const bool tonic = (key % 12 + 12 - static_cast<int>(clip->scale.root) % 12) % 12 == 0;
-                g.setColour(look::accent.withAlpha(highlightScale && tonic ? 0.9f : 0.45f));
+                g.setColour(scaleColour.withAlpha(highlightScale && tonic ? 0.9f : 0.45f));
                 g.fillRect(keyboard.getX(), y + 1, highlightScale && tonic ? 6 : 4, std::max(1, keys.keyHeight - 2));
             }
             if (sounding) {
@@ -3457,7 +3501,7 @@ void NoteEditor::paint(juce::Graphics &g) {
                 g.fillRect(keyboard.getX(), y + 1, blackKey(key) ? keyboard.getWidth() * 3 / 5 : keyboard.getWidth() - 1,
                            std::max(1, keys.keyHeight - 2));
             }
-            if ((key % 12 == 0 || keys.isFolded()) && keys.keyHeight >= 9) {
+            if ((key % 12 == octaveRoot || keys.isFolded()) && keys.keyHeight >= 9) {
                 const juce::Rectangle<int> name(keyboard.getRight() - 26, y, 24, keys.keyHeight);
                 labels_.push_back(name);
                 g.setColour(blackKey(key) ? look::textBright : look::ink);
@@ -4239,7 +4283,29 @@ void SampleEditor::paint(juce::Graphics &g) {
     rulerTime.grid = time.grid;
     rulerTime.scale = time.scale;
     rulerTime.left = time.left + static_cast<double>(grid.padding) / textproj::kPPQ;
-    paintRuler(g, ruler, rulerTime, meters, grid.bars);
+    const auto *node = panel.node();
+    const auto *snapshot = panel.root.reader().get();
+    if (node && node->audio && !node->audio->warpEnabled && snapshot && snapshot->timeRulerFormat) {
+        const int format = *snapshot->timeRulerFormat;
+        const int width = format ? 86 : 50;
+        g.setColour(look::band);
+        g.fillRect(ruler);
+        g.setFont(look::font(look::fontLabel, true));
+        const double first = std::max(0., sourceTicksToSeconds(time.tick(0.)));
+        const double last = sourceTicksToSeconds(std::min(sourceEnd_, time.tick(getWidth())));
+        double step = 1.;
+        while ((last - first) / step > std::max(1, getWidth() / width))
+            step *= 2.;
+        for (double t = std::ceil(first / step) * step; t < last; t += step) {
+            const int x = static_cast<int>(time.drawableX(sourceSecondsToTicks(t)));
+            g.setColour(look::rulerLabel);
+            g.fillRect(x, kRulerHeight - 9, 1, 7);
+            g.setColour(look::textOnBand);
+            g.drawText(juce::String(timeRulerText(t, format)), x + 4, kRulerHeight - 14, width, 13,
+                       juce::Justification::centredLeft);
+        }
+    } else
+        paintRuler(g, ruler, rulerTime, meters, grid.bars);
     g.setColour(look::field);
     g.fillRect(scrubArea());
     const auto area = waveArea();
@@ -4268,7 +4334,6 @@ void SampleEditor::paint(juce::Graphics &g) {
         g.fillRect(x - 3.f, static_cast<float>(scrubArea().getBottom() + kMarkerHeight + 1), 7.f, static_cast<float>(kMarkerHeight - 2));
         g.fillRect(x, static_cast<float>(area.getY()), 1.f, static_cast<float>(area.getHeight()));
     }
-    const auto *node = panel.node();
     auto *waveforms = panel.root.arrangement.waveforms;
     if (node && node->audio && node->audio->sourceStartFrames >= 0 && node->audio->sourceLengthFrames > 0 && !markers_.empty()) {
         const auto band = warpMarkerArea();
@@ -4664,7 +4729,7 @@ juce::Rectangle<int> ClipViewPanel::filterArea() const noexcept {
 }
 juce::Rectangle<int> ClipViewPanel::findBox() const noexcept {
     const auto scale = scaleFoldSlot();
-    return scale.isEmpty() ? scale : scale.withX(scale.getRight() + kHighlightWidth + 2 * kScaleHeaderGap).withWidth(34);
+    return scale.isEmpty() ? scale : scale.withX(scale.getRight() + highlightWidth() + 2 * kScaleHeaderGap).withWidth(34);
 }
 void ClipViewPanel::selectorDrag(double clipShare, int downBy) {
     if (!details_)
@@ -5258,9 +5323,13 @@ juce::Rectangle<int> ClipViewPanel::scaleFoldSlot() const noexcept {
 juce::Rectangle<int> ClipViewPanel::scaleFoldBox() const noexcept {
     return notes.scaleOn() && !envelopesShown() ? scaleFoldSlot() : juce::Rectangle<int>();
 }
+int ClipViewPanel::highlightWidth() const noexcept {
+    const auto *snapshot = root.reader().get();
+    return snapshot && snapshot->scaleMode ? 91 : 54;
+}
 juce::Rectangle<int> ClipViewPanel::highlightBox() const noexcept {
     const auto fold = scaleFoldBox();
-    return fold.isEmpty() ? fold : fold.withX(fold.getRight() + kScaleHeaderGap).withWidth(kHighlightWidth);
+    return fold.isEmpty() ? fold : fold.withX(fold.getRight() + kScaleHeaderGap).withWidth(highlightWidth());
 }
 juce::Rectangle<int> ClipViewPanel::scaleRow() const noexcept {
     if (panelsFolded_ || (!midi() && !audio()))
@@ -7632,7 +7701,23 @@ void ClipViewPanel::paint(juce::Graphics &g) {
             onOff(focus, focus_, "Focus");
         if (const auto scale = scaleFoldBox(); !scale.isEmpty()) {
             onOff(scale, notes.scaleFolded(), "Scale");
-            onOff(highlightBox(), notes.highlightScale, "Highlight");
+            const auto *snapshot = root.reader().get();
+            if (snapshot && snapshot->scaleMode) {
+                const auto box = highlightBox();
+                controls::button(g, box.toFloat(), controls::ButtonState::Rest, "", look::fontSmall);
+                g.setColour(look::text);
+                const juce::Rectangle<int> mark(box.getX() + 4, box.getCentreY() - 4, 9, 9);
+                g.drawRect(mark);
+                if (notes.highlightScale) {
+                    const auto tick = getLookAndFeel().getTickShape(8.f);
+                    g.fillPath(tick, tick.getTransformToScaleToFit(mark.reduced(1).toFloat(), true));
+                }
+                g.setFont(look::font(look::fontSmall));
+                g.drawText("Highlight Scale", box.withTrimmedLeft(16), juce::Justification::centredLeft);
+                labels_.push_back(box);
+            } else {
+                onOff(highlightBox(), notes.highlightScale, "Highlight");
+            }
         }
         onOff(findBox(), filtersShown_, "Find");
         // What the notes are coloured by (ADI's addition): the shared chooser.

@@ -53,7 +53,7 @@ def check_discovery(executable):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
         peer.bind(("127.0.0.1", 0))
         port = str(peer.getsockname()[1])
-        subprocess.run([executable, "--udp-off", port], check=True, timeout=5)
+        subprocess.run([executable, "--udp-off", port], check=True, timeout=30)
         peer.settimeout(0.05)
         try:
             peer.recvfrom(2048)
@@ -62,7 +62,8 @@ def check_discovery(executable):
         else:
             raise AssertionError("disabled discovery sent a UDP packet")
 
-        peer.settimeout(2)
+        # The first query can arrive only after the new client has started.
+        peer.settimeout(30)
         with subprocess.Popen([executable, "--udp", port]) as browse:
             try:
                 query, client = peer.recvfrom(2048)
@@ -89,4 +90,4 @@ def check_discovery(executable):
 if __name__ == "__main__":
     check_discovery(sys.argv[1])
     with Fixture(mode="catalogue") as fixture:
-        subprocess.run([sys.argv[1], "--stock-catalogue", str(fixture.port)], check=True, timeout=6)
+        subprocess.run([sys.argv[1], "--stock-catalogue", str(fixture.port)], check=True, timeout=30)

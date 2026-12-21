@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/mixer.hpp"
-#include "adi/engine/rack_choke.hpp"
 #include <stdexcept>
 
 #include <algorithm>
@@ -171,8 +170,9 @@ StripNode::Gains StripNode::desired(const StripLanes* lanes, std::int32_t frame)
         if (lanes->panLeft != nullptr) left = valueAt(*lanes->panLeft, at);
         if (lanes->panRight != nullptr) right = valueAt(*lanes->panRight, at);
         if (lanes->mute != nullptr) unmuted = heldValueAt(*lanes->mute, at, unmuted ? 0.0 : 1.0) < 0.5;
-        for (const auto& group : lanes->groupMutes) {
-            if (!unmuted) break;
+        // Keep checked vector iterators off the audio thread in Debug builds.
+        for (std::size_t i = 0; unmuted && i < lanes->groupMutes.size(); ++i) {
+            const auto& group = lanes->groupMutes[i];
             unmuted = heldValueAt(*group.lane, at, group.muted ? 1.0 : 0.0) < 0.5;
         }
     }
@@ -284,20 +284,17 @@ void StripNode::process(const NodeIo& io) noexcept {
     if (io.wide()) {
         writeTap<double>(preFaderTap_, io, io.in64);
         processGains<double>(io, io.in64, io.out64);
-        if (choke_) choke_->apply(io, io.out64);
         writeTap<double>(tap_, io, io.out64);
         writeMeter<double>(io, io.out64);
         return;
     }
     writeTap<float>(preFaderTap_, io, io.in);
     processGains<float>(io, io.in, io.out);
-    if (choke_) choke_->apply(io, io.out);
     writeTap<float>(tap_, io, io.out);
     writeMeter<float>(io, io.out);
 }
 
 void StripNode::silenceTaps(const NodeIo& io) noexcept {
-    if (choke_) choke_->apply<float>(io, nullptr);
     writeMeter<float>(io, nullptr);
     writeTap<float>(preFaderTap_, io, nullptr);
     writeTap<float>(tap_, io, nullptr);
