@@ -3712,7 +3712,9 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     };
     // The source is an existing v1 song. The destination registers its first Utility on load.
     source->store().db().exec("INSERT INTO plugin_refs(id, format, uid, version, name, subtype) "
-                              "VALUES(91, 'internal', 'org.adidaw.builtin.utility', '1', 'Utility', 'effect')");
+                              "VALUES(91, 'internal', 'org.adidaw.builtin.utility', '1', 'Utility', 'effect');"
+                              "INSERT INTO device_chains(id,track_id) VALUES(91,5);"
+                              "INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(91,91,91,'Legacy Utility')");
     const auto stereoAt = [&](ui::ProjectDocument &document, double position) {
         const auto panel = panelOn(document, audioTrack);
         const auto *runtime = panel ? document.session().instanceFor(panel->id) : nullptr;
@@ -3756,6 +3758,8 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     check(std::abs(insertedGain() - libraryGain) < 1e-7, "SC-668: without it the User Library's default applies again");
 
     const auto saved = preset::readDefault(library, {"internal", utilityUid, {}});
+    song->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype,version) "
+                            "VALUES(91,'internal','org.adidaw.builtin.utility','Utility','effect','1')");
     check(saved && song->loadDevicePreset(*saved, audioTrack, {}) && stereoAt(*song, 1./3),
           "SC-607: the explicit v1 preset converts both state and subsequent parameter writes");
     song.reset();
@@ -3819,7 +3823,11 @@ void chainUtilityChannels(const std::filesystem::path &dir) {
     const auto values = preset::read(saved);
     auto target = ui::ProjectDocument::open(dir / "utility-recall.adi", true, device::withBuiltinDevices(), error);
     if (!target) { check(false, "SC-308: open the preset destination"); return; }
+    target->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype,version) "
+                              "VALUES(91,'internal','org.adidaw.builtin.utility','Utility','effect','1')");
     const auto loaded = target->loadDevicePreset(values, 4, {});
+    check(loaded && target->store().db().execAndGet("SELECT version FROM plugin_refs WHERE id=91").getString() == "2",
+          "DF-E129: the first Utility in a chain upgrades its unused ref for every following device");
     check(loaded!=0, ("SC-308: load Utility chain. " + target->error()).c_str());
     if (!loaded) return;
     SQLite::Statement modes(target->store().db(),
@@ -11248,6 +11256,13 @@ int main(int argc, char **argv) {
         playDrumKit(dir.path());
         drumReturnMixerGating(dir.path());
         std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--utility-reference-only") {
+        test::TempDirectory dir("ui_document", "utility-reference");
+        chainUtilityChannels(dir.path());
+        songFolderDevicePresets(dir.path());
+        std::printf("%d checks, %d failures (Utility reference)\n", checks, failures);
         return failures != 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--rack-defaults-only") {

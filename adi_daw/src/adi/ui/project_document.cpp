@@ -3415,10 +3415,14 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
                 const auto *data = reinterpret_cast<const std::uint8_t *>(state->second.data());
                 fromLegacy = Payload::from_cbor(data, data + state->second.size()).value("parameterVersion", 1) == 1;
             }
-            SQLite::Statement ref(store_->db(), "SELECT 1 FROM plugin_refs WHERE format='internal' "
+            SQLite::Statement ref(store_->db(), "SELECT id FROM plugin_refs WHERE format='internal' "
                                                 "AND uid='org.adidaw.builtin.utility' AND shell_id IS NULL "
                                                 "AND version IN ('','1')");
-            const bool toLegacy = ref.executeStep();
+            // The ref can be upgraded in this very edit, before the preset's
+            // explicit Channel is written. SQLite still shows the old order.
+            const bool toLegacy = ref.executeStep() && !std::ranges::any_of(prepared.requests, [&](const auto &request) {
+                return request.opType == "pluginRef.register" && request.targetId == ref.getColumn(0).getInt64();
+            });
             if (fromLegacy != toLegacy)
                 channel->second = device::builtin_values::convertUtilityChannel(channel->second, toLegacy);
         }

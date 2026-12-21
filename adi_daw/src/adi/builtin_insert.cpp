@@ -192,6 +192,24 @@ static Payload registrationRow(SQLite::Database &db, std::int64_t id, const rows
         {"name", ref.name}, {"version", ref.version}, {"subtype", ref.subtype}, {"path_hint", ref.pathHint},
         {"is_shell", ref.isShell ? 1 : 0}, {"shell_id", ref.shellId ? Payload(*ref.shellId) : Payload(nullptr)}});
 }
+// DF-E129: only the next insertion can retire an unused legacy Utility
+// reference. Keep its identity and all the other captured columns. The
+// existing registration pair owns the marker and reverses in the same edit.
+static void upgradeUnusedUtility(SQLite::Database &db, const rows::PluginRef &ref, std::int64_t id, const auto &append) {
+    if (ref.format != "internal" || ref.uid != "org.adidaw.builtin.utility" || ref.version != "2")
+        return;
+    SQLite::Statement unused(db, "SELECT 1 FROM plugin_refs WHERE id=? AND version IN ('','1') "
+                                 "AND NOT EXISTS (SELECT 1 FROM devices WHERE plugin_ref_id=plugin_refs.id)");
+    unused.bind(1, id);
+    if (!unused.executeStep())
+        return;
+    auto row = detail::captureRow(db, "plugin_refs", "id", id);
+    if (!row)
+        throw std::runtime_error("The Utility reference is missing.");
+    (*row)["version"] = ref.version;
+    append("pluginRef.unregister", {{"id", id}}, "plugin", id);
+    append("pluginRef.register", {{"id", id}, {"row", std::move(*row)}}, "plugin", id);
+}
 static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& ref,std::int64_t track,
     std::optional<std::int64_t> before,std::int64_t retainedDeviceId,std::span<const OpRequest> newTrack,bool exclusiveArm,
     const PluginInsertOptions* plugin = nullptr, std::optional<std::int64_t> replace = {},
@@ -255,8 +273,10 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
             request.targetKind=kind;request.targetId=id;result.requests.push_back(std::move(request));
         };
         if (!structural) {
-            if (registered) result.referenceId=reference.getColumn(0).getInt64();
-            else {
+            if (registered) {
+                result.referenceId = reference.getColumn(0).getInt64();
+                upgradeUnusedUtility(db, ref, result.referenceId, append);
+            } else {
                 result.referenceId=ids.next("plugin_refs");
                 auto row = registrationRow(db, result.referenceId, ref);
                 append("pluginRef.register",{{"id",result.referenceId},{"row",row}},"plugin",result.referenceId);
@@ -399,8 +419,10 @@ static std::vector<std::int64_t> appendPresetDevices(SQLite::Database &db, RowId
             existing.bind(1, ref.format);
             existing.bind(2, ref.uid);
             if (ref.shellId) existing.bind(3, *ref.shellId); else existing.bind(3);
-            if (existing.executeStep()) reference = existing.getColumn(0).getInt64();
-            else {
+            if (existing.executeStep()) {
+                reference = existing.getColumn(0).getInt64();
+                upgradeUnusedUtility(db, ref, reference, append);
+            } else {
                 reference = ids.next("plugin_refs");
                 append("pluginRef.register", {{"id", reference}, {"row", registrationRow(db, reference, ref)}},
                        "plugin", reference);
