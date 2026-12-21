@@ -671,7 +671,12 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             owner->prepareLaunchAudio(*timing, image->model, *out->clips);
             if (timing->launchAudio) out->midi->attachLaunchPlayback(timing->launchAudio);
         }
-        if(!reusedReaders)owner->primeWhilePlaying(*out->clips,*timing); // walk-A A21: no cold swap
+        if (!reusedReaders)
+            owner->primeWhilePlaying(out->clips, *timing);
+        else if (previousTiming->readerSwap == out->clips) {
+            timing->readerSwap = previousTiming->readerSwap;
+            timing->checkReplacement = true;
+        }
         out->timing=timing;
         RealizeOptions options;options.channels=owner->spec_.channels;
         const auto layout = std::make_shared<const GenerationLayout>(image);
@@ -838,6 +843,15 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 for (const auto* table : {"mixer_strip", "mixer_pan_settings"}) {
                     before.erase(table);
                     after.erase(table);
+                }
+                // A mute belongs to the new strip controls too. Removing it can
+                // change the encoded row order, so compare tracks by stable id.
+                for (auto* tables : {&before, &after}) {
+                    auto& tracks = tables->at("tracks");
+                    for (auto& row : tracks) row.erase("muted");
+                    std::sort(tracks.begin(), tracks.end(), [](const Payload& a, const Payload& b) {
+                        return adi::detail::signedInteger(a.at("id")) < adi::detail::signedInteger(b.at("id"));
+                    });
                 }
                 preserveReaders = before == after;
             }
