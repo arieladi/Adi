@@ -1874,9 +1874,7 @@ DF-W83 · `groovePlayback`, `songTempoEnvelope` · planned 100 source and 60 tes
 
 For win: codex/groove-lane at 8882ea19a is ready (DF-W83). No new minor needed. Older readers skip the new track parameter in the existing automation tables. 1.49 remains unused. Merged through #975. Warnings-as-errors build, 67 suites (27 GUI, 5 export, 35 related) and all three keymap comparisons passed.
 
-CLAIMED DF-W31, windows, 2026-12-21 (existing colours in open controls only)
-
-DF-W31 · `appearanceSettingsView` · planned 115 source and 75 test lines. Switch Theme and Contrast with controls already on screen. Check that the same text, labels and list backgrounds take the colours they would have on reopening. Keep the existing tables, density and layout. The missing swatches and sizes still need their sheets.
+DF-W31 · released unbuilt by windows, 21 December 2026. Open controls can still retain old colours after a Theme or Contrast change. The existing palette is enough to check this in `appearanceSettingsView`. No changes, no review pending for this row. Available for another seat.
 
 ## codex/rack-zone-levels after #971 · Codex Pro DAW builder · 21 December 2026
 
