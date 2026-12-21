@@ -27486,27 +27486,46 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
         stream.write(static_cast<const char *>(bytes.getData()), static_cast<std::streamsize>(bytes.getDataSize()));
     };
     writeFile("Pocket.AGR", 4);
+    std::ofstream(place / "Pocket.mid", std::ios::binary) << "MThd";
     writeFile("Bad grid.agr", 6);
     std::ofstream(place / "Broken.agr", std::ios::binary) << "bad header";
     std::string error;
     auto document = ProjectDocument::open(dir / "load-groove.adi", true, {}, error);
     if (!document) return check(false, "SC-240: open groove import song");
+    const auto showPlace = [&](BrowserPanel &panel) {
+        LibraryListing listing;
+        listing.places.push_back({"Rhythms", place, "rhythms"});
+        listing.files = readUnindexedPlace(listing.places.back(), {});
+        panel.setListing(std::move(listing));
+        for (int i = 0; i < static_cast<int>(panel.sidebar().size()); ++i)
+            if (panel.sidebar()[static_cast<std::size_t>(i)].place == "rhythms") {
+                panel.choose(i);
+                break;
+            }
+    };
+    {
+        AdiRootComponent plain(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                               document->sessionState(), "groove-plain");
+        plain.frame();
+        auto &panel = plain.browser;
+        showPlace(panel);
+        const auto onlyMidi = [&] {
+            return panel.rows().size() == 1 && panel.shown().size() == 1 &&
+                   panel.rows().front().file == panel.shown().front() && panel.shown().front()->name == "Pocket.mid";
+        };
+        check(!plain.grooves.available && onlyMidi(), "SC-240: plain song hides Groove files in a Place and keeps MIDI");
+        panel.search.setText("pocket", false);
+        panel.search.onTextChange();
+        check(onlyMidi(), "SC-240: plain song also hides Groove files in search results");
+    }
     test::applyGrooves(document->store().db());
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "groove-import");
     root.afterEdit = [&] { document->synchronise(); };
     root.frame();
     check(root.grooves.setAmount(63.), "SC-240: set the song amount before importing");
-    LibraryListing listing;
-    listing.places.push_back({"Rhythms", place, "rhythms"});
-    listing.files = readUnindexedPlace(listing.places.back(), {});
     auto &browser = root.browser;
-    browser.setListing(std::move(listing));
-    for (int i = 0; i < static_cast<int>(browser.sidebar().size()); ++i)
-        if (browser.sidebar()[static_cast<std::size_t>(i)].place == "rhythms") {
-            browser.choose(i);
-            break;
-        }
+    showPlace(browser);
     const auto load = [&](const char *file) {
         const auto &items = browser.rows();
         const auto hit = std::find_if(items.begin(), items.end(), [&](const auto &row) {
@@ -27516,7 +27535,7 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
     };
     const auto pool = [&] { return groove::read(document->store().db()); };
     const auto before = OpJournal(document->store()).headSeq();
-    check(browser.rows().size() == 3 && !load("Bad grid.agr") && !load("Broken.agr") &&
+    check(browser.rows().size() == 4 && !load("Bad grid.agr") && !load("Broken.agr") &&
               OpJournal(document->store()).headSeq() == before, "SC-240: reject corrupt and out-of-range grooves");
     const bool loaded = load("Pocket.AGR");
     const auto result = pool();

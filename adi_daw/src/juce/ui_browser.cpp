@@ -1414,6 +1414,12 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
         }
     }
     refillRows();
+    if (!root_.grooves.available) {
+        // Places and searches share the library snapshot with songs that can import grooves.
+        const auto isGroove = [](const LibraryFile *file) { return file && file->kind == LibraryFile::Kind::Groove; };
+        std::erase_if(rows_, [&](const Row &row) { return isGroove(row.file); });
+        std::erase_if(shown_, isGroove);
+    }
     filterRows();
     sortRows();
     expandProjects();
