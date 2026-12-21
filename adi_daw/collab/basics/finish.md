@@ -1896,6 +1896,10 @@ SC-295. MSVC Debug with warnings as errors passed 27 GUI suites, five export che
 
 For win: review of codex/mixer-debug-lock at 76141db19: LAND
 
+SC-507 matches both playback readings. The unchanged native check failed without the question. It also caught stopping on question Cancel, opening options before Stop reached audio, rewinding on OK and restarting on options Cancel in four separate negative runs. At the published head playback advanced behind the question, OK stopped it in place, options Cancel kept that position, Space started at the marker, and native Save produced a sounding stereo WAV. MSVC Debug with warnings as errors passed 27 GUI suites, the five export probes including adi_ui_native_export_tests, transport, export destination, foreground export exclusion, export while playing, native smoke, six validators and the landing checks. Simulated audio callbacks on Windows. No hardware driver run or change to saved data.
+
+For win: review of codex/export-playback at 803b761af: LAND
+
 ## Arrangement audio Crop Clip · Codex Pro recorder · 21 December 2026
 
 SC-185 · cropArrangementAudio and cropAudioPublication · 420 lines planned, +538/−5 in bc5b90cd9. A selection replaces the old span at its own position. Each crop writes a new project WAV. Warp markers move with the source, and a repeated selection keeps one loop at the same phase. Covers Undo, Redo, cancellation, stale edits and occupied filenames.
