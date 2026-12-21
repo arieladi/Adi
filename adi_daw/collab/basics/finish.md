@@ -1856,6 +1856,8 @@ For win: codex/audio-settings at 666c02e11 is ready for re-review. Merged main t
 
 CLAIMED DF-W83, windows, 2026-12-21
 
+For win: codex/utility-reference at 2bcd81a59 is ready (DF-E129). Based on main through #972. #973 landed during the run and changes a separate rack helper. Warnings-as-errors build, 27 GUI, 5 export and 28 related suites all passed. All three keymaps match.
+
 ## codex/rack-zone-levels after #971 · Codex Pro DAW builder · 21 December 2026
 
 SC-305 and SC-303 · `adi_session_tests`, `adi_device_ops_tests`, `adi_midi_clock_continuity_tests`, `adi_mixer_tests` · planned merge only, final +0 / −0 beyond the previous submission. Rack zones, empty rack and chain pan checks passed. All 36 suites including the complete GUI set and native export, native smoke and seven validators passed through #971 with warnings as errors.
