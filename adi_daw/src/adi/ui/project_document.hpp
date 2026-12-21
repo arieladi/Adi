@@ -609,7 +609,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool closeAutomationWrites(std::optional<std::int64_t> deviceId = {});
     bool commitAutomation(std::vector<AutomationPass>,std::vector<OpRequest> requests={});
     std::optional<AutomationPass> prepareParameterAutomation(std::int64_t,const device::ParamDescriptor&,
-                                                            double before,double after);
+                                                            double before,std::optional<double> after);
     void suspendParameterAutomation(AutomationPass&);
     bool observeNativeAutomation(std::int64_t,const device::ParamDescriptor&,engine::ParamEventKind,double before,double after,
                                  const std::shared_ptr<const gesture::OwnerToken>&);
@@ -618,6 +618,13 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool commitParameterAutomation(std::int64_t,const std::string&);
     std::vector<AutomationPass> mixerWrites_, nativeWrites_;
     std::map<std::pair<std::int64_t,std::string>,AutomationPass> parameterWrites_;
+    struct StoppedPair {
+        std::weak_ptr<const gesture::OwnerToken> owner;
+        engine::DeviceRuntimeToken device;
+        std::int64_t id;
+        std::string first, second;
+    };
+    std::vector<StoppedPair> stoppedPairs_;
     [[nodiscard]] device::DeviceInstance* limiterReductionTarget(
         std::int64_t id, const engine::DeviceRuntimeToken& expected);
     void refreshLimiterReductionSources();

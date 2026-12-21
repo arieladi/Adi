@@ -17,6 +17,7 @@
 #include "adi/split_pan_ops.hpp"
 #include "adi/track_colours.hpp"
 #include "adi/device_key_routes.hpp"
+#include "adi/panel_axes.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/engine/launch_ops.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
@@ -1782,6 +1783,7 @@ constexpr Field kFDeviceInsert[] = {{"id", FieldType::Int, true},
                                     {"state", FieldType::Array, false},
                                     {"route", FieldType::Text, false},
                                     {"panel", FieldType::Array, false},
+                                    {"axes", FieldType::Array, false},
                                     {"rackKind", FieldType::Text, false},
                                     {"remoteHost", FieldType::Int, false},
                                     {"contents", FieldType::Object, false, "causal device and owned dependants, captured for Undo"}};
@@ -1818,6 +1820,7 @@ constexpr Field kFDeviceState[] = {{"dev", FieldType::Int, true},
 // configured one. The handler insists the key is present.
 constexpr Field kFDevicePanel[] = {{"dev", FieldType::Int, true},
                                    {"params", FieldType::Array, false},
+                                   {"axes", FieldType::Array, false},
                                    {"macroMappings", FieldType::Array, false}};
 constexpr Field kFDeviceRoute[] = {{"dev", FieldType::Int, true},
                                    {"route", FieldType::Text, false}};
@@ -2712,6 +2715,52 @@ Payload capturePanel(OpContext& c, std::int64_t dev) {
     return out;
 }
 
+
+// SC-326: absence of the table means an older song. Never accept an
+// assignment that cannot be recalled, or turn a default panel into a list.
+Payload captureAxes(OpContext& c, std::int64_t dev) {
+    if (!c.db.tableExists("device_panel_axes")) return nullptr;
+    SQLite::Statement q(c.db, "SELECT x_param_id,y_param_id FROM device_panel_axes WHERE device_id=?");
+    q.bind(1, dev);
+    if (!q.executeStep()) return nullptr;
+    panel::Axes axes;
+    for (int i = 0; i < 2; ++i)
+        if (!q.getColumn(i).isNull()) axes[static_cast<std::size_t>(i)] = q.getColumn(i).getString();
+    return panel::encodeAxes(axes);
+}
+
+void writeAxes(OpContext& c, std::int64_t dev, const Payload& encoded, const Payload& params, bool prune) {
+    auto axes = panel::readAxes(encoded);
+    if (!params.is_null())
+        for (auto& id : axes)
+            if (!id.empty() && std::find(params.begin(), params.end(), id) == params.end()) {
+                if (!prune) throw std::runtime_error("The X-Y parameter is missing from the plug-in panel");
+                id.clear();
+            }
+    if (!c.db.tableExists("device_panel_axes")) {
+        if (axes != panel::Axes{}) throw std::runtime_error("This project version cannot save plug-in X-Y assignments");
+        return;
+    }
+    SQLite::Statement del(c.db, "DELETE FROM device_panel_axes WHERE device_id=?");
+    del.bind(1, dev);
+    del.exec();
+    if (axes == panel::Axes{}) return;
+    SQLite::Statement hosted(c.db,
+        "SELECT 1 FROM devices d JOIN plugin_refs r ON r.id=d.plugin_ref_id "
+        "WHERE d.id=? AND d.is_rack=0 AND r.format<>'internal'");
+    hosted.bind(1, dev);
+    if (!hosted.executeStep()) throw std::runtime_error("Only hosted plug-ins can have X-Y assignments");
+    SQLite::Statement save(c.db,
+        "INSERT INTO device_panel_axes(device_id,x_param_id,y_param_id) VALUES (?,?,?)");
+    save.bind(1, dev);
+    for (int i = 0; i < 2; ++i) {
+        const auto& id = axes[static_cast<std::size_t>(i)];
+        if (id.empty()) save.bind(2+i);
+        else save.bind(2+i, id);
+    }
+    save.exec();
+}
+
 }  // namespace
 
 // --- device.insert / device.remove -----------------------------------------
@@ -2834,6 +2883,8 @@ bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
         if (p.contains("state"))  replayState(c, id, p.at("state"));
         // ADR-0154: the panel travels with the device too.
         if (p.contains("panel") && !p.at("panel").is_null()) writePanel(c, id, p.at("panel"));
+        if (p.contains("axes"))
+            writeAxes(c, id, p.at("axes"), p.contains("panel") ? p.at("panel") : Payload(nullptr), false);
         // ADR-0149: the route travels with the device, so undoing a removal
         // plays it the way it played, and a new device takes the registry's
         // default through here, once.
@@ -2916,6 +2967,8 @@ bool captureDeviceSettings(OpContext& c, const Payload& p, Payload& inv, std::st
         {
             const Payload panel = capturePanel(c, id);
             if (!panel.is_null()) inv["panel"] = panel;
+            const auto axes = captureAxes(c, id);
+            if (!axes.is_null()) inv["axes"] = axes;
         }
         SQLite::Statement r(c.db,
             "SELECT route FROM device_expression_routes WHERE device_id = ?");
@@ -3145,6 +3198,9 @@ bool deviceSetPanelApply(OpContext& c, const Payload& p, std::string& err) {
         }
         const auto dev = p.at("dev").get<std::int64_t>();
         writePanel(c, dev, p.at("params"));
+        if (p.contains("axes")) writeAxes(c, dev, p.at("axes"), p.at("params"), false);
+        else if (const auto axes = captureAxes(c, dev); !axes.is_null())
+            writeAxes(c, dev, axes, p.at("params"), true);
         // SC-652: ids remove mappings. Undo supplies their exact captured rows.
         if (p.contains("macroMappings")) {
             for (const auto& mapping : p.at("macroMappings")) {
@@ -3165,6 +3221,8 @@ bool deviceSetPanelInverse(OpContext& c, const Payload& p, Payload& inv, std::st
         inv = Payload::object();
         inv["dev"] = dev;
         inv["params"] = capturePanel(c, dev);
+        if (const auto axes = captureAxes(c, dev); !axes.is_null() || p.contains("axes"))
+            inv["axes"] = axes;
         if (p.contains("macroMappings")) {
             for (const auto& mapping : p.at("macroMappings"))
                 inv["macroMappings"].push_back(mapping.is_object() ? mapping.at("id") :

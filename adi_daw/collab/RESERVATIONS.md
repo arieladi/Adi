@@ -45,7 +45,8 @@ Main is at 1.24. PLAN PD-10's register of pending minors is this table. Minors l
 | 1.42 | Codex Pro DAW builder | SC-308: a rack chain’s colour, one optional palette index in `device_chain_colors` keyed to `device_chains` | none | reserved by the lead 18 December |
 | 1.43 | Codex Pro DAW builder | SC-303: chain volume and pan, one optional row per rack chain keyed to `device_chains` (ADR-0253 d8, DF-E73). Mute and solo stay on the chain. | none | reserved by the lead 19 December |
 | 1.44 | Codex Pro DAW builder | SC-295 and SC-309, DEV-04. Drum chain Receive, Play, choke group, return identity and post-fader sends to rack and song returns. | none | reserved by the lead 19 December |
-| 1.47 | — | the next minor, by reservation here (1.38, 1.39, 1.41, 1.42, 1.45 and 1.46 are reserved by the lead; their rows arrive with their branches) | — | free |
+| 1.46 | Codex Pro recorder | SC-326: `device_panel_axes`, an optional pair of parameter IDs per hosted device, independent of the configured panel list (ADR-0150 d2, ADR-0154) | `codex/hosted-panel-xy` | reserved 19 December |
+| 1.47 | — | the next minor, by reservation here (1.38, 1.39, 1.41, 1.42 and 1.45 are reserved by the lead; their rows arrive with their branches) | — | free |
 
 **Changed on 29 November (ADR-0272 d8).** By the director's word Session View takes the next step and does not wait for racks: its minor became 1.24, the rack macro tables moved to 1.25 and the modulation routes to 1.26. Nothing was on main under any of the three numbers, so nothing is burned. The next note moved two of the three again.
 
