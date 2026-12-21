@@ -1850,6 +1850,10 @@ DF-W54 review · `pluginEditorsDuringExport` · planned five test lines, final +
 
 For win: codex/window-guards at 15cc87595 is ready for re-review. Merged through #972. Warnings-as-errors build, 115 focused checks (77 window, 16 wake, 22 export), all 43 suites (27 GUI, 5 export, 11 related) and three keymaps passed on Windows. The Linux run with DISPLAY unset remains for re-review. The reopened-editor check also passes with framework cancellation alone. I found no inexpensive independent way to isolate cancellation or drive the app’s modal callbacks in this harness. The application compiled with all three prompt sites.
 
+DF-W51 review · `combinedAudioInputName` · planned six source lines plus a test, final +18/−5 source and +46 tests (4e3b285f8). Three failures first, then all 53 focused checks passed. An explicit No Device stays selected on a combined driver. Choosing the interface again permits recording immediately. Input Config stores and applies the displayed interface’s channels. The simulated device received only channel two. The dialog check runs with a display. No physical hardware was used.
+
+For win: codex/audio-settings at 666c02e11 is ready for re-review. Merged main through #972 before the run. #973 arrived during checks and changed separate code. Warnings-as-errors build, 54 focused checks after merge, all 37 suites (27 GUI, 5 export, 5 related) and three keymaps passed.
+
 ## codex/rack-zone-levels after #971 · Codex Pro DAW builder · 21 December 2026
 
 SC-305 and SC-303 · `adi_session_tests`, `adi_device_ops_tests`, `adi_midi_clock_continuity_tests`, `adi_mixer_tests` · planned merge only, final +0 / −0 beyond the previous submission. Rack zones, empty rack and chain pan checks passed. All 36 suites including the complete GUI set and native export, native smoke and seven validators passed through #971 with warnings as errors.
