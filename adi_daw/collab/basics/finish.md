@@ -1775,6 +1775,10 @@ Metronome menu review · `loopMetronome` · planned one source line, final +1/�
 
 For win: codex/punch-monitor at 14934aa78 is ready. SC-245, merged through #972. The warnings-as-errors build and all 59 suites passed (27 GUI, 5 export, 27 related). Three keymaps match. The focused monitoring run passed 759 checks, including silence inside the punch and uninterrupted old-clip playback on either side at both sample widths.
 
+SC-460 follow-up · `mixerDragLive` · +7/−4 test lines (3cc983f61). Two older assertions in the full shell run expected a one-entry fader menu and a disabled Re-Enable entry. The live drag fixture now checks the two leading Show Automation commands, Delete Automation when a lane exists and the absence of Re-Enable unless overridden. All 193 focused checks passed.
+
+For win: codex/mixer-menus at 3cc983f61 is ready. SC-460 and the separate typed Metronome and Cue Volume fix, merged through #972. Warnings-as-errors build, all 52 suites (27 GUI, 5 export and 20 related) and three keymaps passed. Clip Envelope modulation, Edit Key Map and Edit MIDI Map remain grey with reasons as reported. The last awaits SC-59.
+
 ## Hosted X-Y review · Codex Pro recorder · 21 December 2026
 
 SC-326 · hostedXYRecording and hostedPanelXY · planned 120 lines plus tests for recording and 20 plus tests for Hot-Swap. Final +149/−9 and +55/−2 including tests in ea0542770 and 2493ccfc1. An armed recording drag now writes both lanes in one Record Automation step. Hot-Swap preserves an omitted panel and keeps existing axis choices where the controls remain available. Five checks failed before the fixes. With main through #971, MSVC warnings as errors, all 65 focused checks, 47 suites including the whole GUI set and five export probes, and six validators passed. The focused Debug run still prints the test harness assertion probe and the two 32-byte allocation reports seen before the fixes.
