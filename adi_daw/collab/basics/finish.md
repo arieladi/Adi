@@ -1834,6 +1834,8 @@ DF-W32 · `mixerHeldPeaks`, `adi_strip_meter_tests` · planned 95 source and 75 
 
 DF-E129 · `unusedUtilityReference`, `chainUtilityChannels`, `songFolderDevicePresets` · planned 30 source and 60 test lines, final +32/−6 source and +61/−2 tests (2bcd81a59). Four device and seven document failures first. The device suite and 20 focused document checks passed. An unused blank or v1 Utility reference upgrades in the insertion step. A used reference keeps its order. Checked marker, reference identity, presets, Undo of insertion then removal, and both Redos.
 
+DF-E96(b) · `clipVolumeFreezeStaleness` · planned 35 source and 15 test lines, final +29/−5 source and +9 tests (0ebf72b49). Two failed cases first, then all 198 checks passed. Authoring or removing a volume curve marks the frozen track stale in displayed and spoken titles. A long name is shortened first. The underlying track name stays intact. Part (a) remains open.
+
 ## codex/rack-zone-levels after #971 · Codex Pro DAW builder · 21 December 2026
 
 SC-305 and SC-303 · `adi_session_tests`, `adi_device_ops_tests`, `adi_midi_clock_continuity_tests`, `adi_mixer_tests` · planned merge only, final +0 / −0 beyond the previous submission. Rack zones, empty rack and chain pan checks passed. All 36 suites including the complete GUI set and native export, native smoke and seven validators passed through #971 with warnings as errors.
