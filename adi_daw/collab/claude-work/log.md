@@ -4,6 +4,36 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-22 00:20 UTC · Second look: `codex/custom-controller-layout` at `7722dfe11` (SC-242, staged 1.51)
+
+**Verdict: LAND.** No findings. The round-1 Low is fixed for all three ways in. This was my second and last round on this branch.
+
+- **What was read:** `43fe1938f`, the SC-242 fix in `ui_midi_layout.hpp`, `ui_mixer.cpp` and the test, plus `7722dfe11`, a merge of main through #980. Also the 1.51 staged doc and SQL, the SC-242 row and the builder's entries.
+- **What was run:** Linux, GCC, Debug, warnings as errors.
+  - These pass: ui_shell (11,032 checks), midi_clips, ui_document, library, tuning_ops, track_delete and history.
+  - The six validators pass. The branch merges into main (e4bf31a6d, #981) with no conflict.
+  - **Not run:** Windows and macOS.
+- **Regression check:** with only the product half of `43fe1938f` reverted, two checks fail: "opening in 19-EDO bounds the displayed octave without changing the track" and "the ellipsis opens with each 7-EDO limit and leaves the choice intact".
+- **Round-1 Low, fixed:** the editor now opens on values clamped to the current tuning's limits, and the stored values stay as they were. All three ways in were probed.
+  - **A 7-EDO octave of -7, then 19-EDO:** the editor shows octave 0 and the track keeps -7.
+  - **19-EDO pitch class 18, Skip Every 16 and Octave Every 19, then 7-EDO:** the editor shows 6, 6 and 12, and the track is unchanged.
+  - **Save:** writes the clamped values as one step, and one Undo returns the wide values.
+  - **Cancel:** changes nothing.
+  - **Typing Skip 3 in the clamped editor:** commits the fitting values as one step.
+  - **A stale editor:** opened in 7-EDO, then 19-EDO loaded, then Save. Save is refused.
+  - **Reopening in 19-EDO:** shows the stored values unclamped.
+- **Mandatory staged checks, each with Undo restoring the destination's digest exactly:**
+  - **Library import staged→plain** (custom track, fixed track, whole song): it now works and drops only the rows the plain song cannot hold. The round-1 refusal is gone, because main's `track_image.cpp:438-440` skips such tables.
+  - **Plain→staged:** no layout rows invented.
+  - **Staged→staged:** the rows are copied in full.
+  - **Library clip drop to a new track:** carried staged→staged, dropped staged→plain.
+  - **In-song Duplicate and clip drop:** the row is copied.
+  - **Delete then Undo:** restores the rows exactly.
+  - **A plain song:** refuses the op and grows no table.
+  - **Not applicable:** cross-song track paste is refused by design on main (`ui_shell.cpp:4183`), and clips and presets do not carry this track row.
+
+For win: review of codex/custom-controller-layout at 7722dfe11: LAND
+
 ## 2026-12-21 22:45 UTC · Job 3: the basics register checked against main (documents only)
 
 **Done:** branch `claude-work/register-check-20-December-2026` at `aa530a478`, made from main at `7300c62c6` (#982). I opened no pull request.
