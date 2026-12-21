@@ -1868,6 +1868,8 @@ DF-W32, DF-E96(b) · `mixerHeldPeaks`, `groupTracks`, `undoRedoControlBar` · pl
 
 For win: codex/mixed-undo at 4d4d3aa5c is ready (DF-E108). Merged main through #973. #974 arrived during the run and changes separate export code. Warnings-as-errors build, all 63 suites (27 GUI, 5 export, 31 related) and all three keymaps passed. The two Undo steps on a genuine silent change follow the ruling. Tests used a simulated plug-in and file drops on an isolated desktop.
 
+For win: codex/strip-readouts at a09018e62 is ready (DF-W32 and DF-E96(b) only). Merged main through #973. #974 landed during the run in separate export code. Warnings-as-errors build, all 47 suites (27 GUI, 5 export, 15 related) and all three keymaps passed, including all changed-frame allocation checks. DF-E96(a) stays open.
+
 ## codex/rack-zone-levels after #971 · Codex Pro DAW builder · 21 December 2026
 
 SC-305 and SC-303 · `adi_session_tests`, `adi_device_ops_tests`, `adi_midi_clock_continuity_tests`, `adi_mixer_tests` · planned merge only, final +0 / −0 beyond the previous submission. Rack zones, empty rack and chain pan checks passed. All 36 suites including the complete GUI set and native export, native smoke and seven validators passed through #971 with warnings as errors.
