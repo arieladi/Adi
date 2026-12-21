@@ -55,6 +55,7 @@ constexpr BuiltinInfo entries[]={
  // DEV-21: the second authorized instrument; its declarations are not a canvas.
  {"org.adidaw.builtin.sampler","Sampler","Instruments","Instruments",0,ready,true,true},
  {"org.adidaw.builtin.compressor","Compressor","Audio Effects","Dynamics",2,ready,false},
+ {"org.adidaw.builtin.gate","Gate","Audio Effects","Dynamics",2,ready,false},
  {"org.adidaw.builtin.glue-compressor","Glue Compressor","Audio Effects","Dynamics",2,ready,false},
  {"org.adidaw.builtin.pitch","Pitch","MIDI Effects","MIDI Effects",2,true,true,false,true,true},
  {"org.adidaw.builtin.scale","Scale","MIDI Effects","MIDI Effects",2,true,true,false,true,true},
@@ -102,9 +103,9 @@ std::string_view builtinDisplayName(std::string_view format, std::string_view ui
 std::string_view builtinCanvas(std::string_view uid) noexcept {
 #if ADI_WITH_PD
     using namespace device::canonical;
-    constexpr std::array<std::string_view,23> canvases={adiShaper,autoFilter,chordComb,chorusEnsemble,colorCab,delay,eqEight,echo,
+    constexpr std::array<std::string_view,24> canvases={adiShaper,autoFilter,chordComb,chorusEnsemble,colorCab,delay,eqEight,echo,
         hybridReverb,multibandDynamics,overdrive,phaserFlanger,redux,resonators,reverb,saturator,shifter,utility,vocoder,
-        oneShot,std::string_view{},compressor,glueCompressor};
+        oneShot,std::string_view{},compressor,liveGate,glueCompressor};
     for(std::size_t i=0;i<canvases.size();++i)if(entries[i].uid==uid)return canvases[i];
 #else
     (void)uid;

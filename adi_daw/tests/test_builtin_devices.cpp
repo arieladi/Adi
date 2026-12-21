@@ -83,17 +83,22 @@ void browserDynamics(const char* uid, const char* name, const char* control, int
     if (!restored) return;
     restored->prepare(48000,64);
     check(restored->latencySamples()==samples, "SC-88: report restored latency at 48 kHz");
+    DeviceNode node(*restored);
+    check(node.latencySamples()==samples, "DEV-22: the active node reports the restored latency");
+    node.setBypassed(true);
+    check(node.latencySamples()==samples, "DEV-22: bypass keeps the restored latency");
 #else
     (void)control; (void)samples;
     check(info && !info->available, "SC-88: the Browser reports an unavailable dynamics device without Pd");
 #endif
 }
 void catalogueAndHost() {
+    browserDynamics("org.adidaw.builtin.gate", "Gate", "8", 480);
     browserDynamics("org.adidaw.builtin.glue-compressor", "Glue Compressor", "8", 0);
     browserDynamics("org.adidaw.builtin.compressor", "Compressor", "6", 480);
     const auto midiEffects = std::count_if(builtinCatalog().begin(), builtinCatalog().end(),
         [](const auto& info) { return info.category == "MIDI Effects"; });
-    check(builtinCatalog().size()==23 + static_cast<std::size_t>(midiEffects) && !findBuiltin("unregistered"),"catalogue has stable known entries and rejects unknown UID");
+    check(builtinCatalog().size()==24 + static_cast<std::size_t>(midiEffects) && !findBuiltin("unregistered"),"catalogue has stable known entries and rejects unknown UID");
     std::set<std::string_view> identities;int available=0;
     for(const auto& info:builtinCatalog()) {
         check(identities.insert(info.uid).second && !info.name.empty() && !info.category.empty() && !info.group.empty(),"catalogue identities are unique and labels/category/folder are present");
@@ -115,7 +120,7 @@ void catalogueAndHost() {
         check(allocations.load(std::memory_order_relaxed)==0,"canonical built-in processing allocates nothing");
     }
 #if ADI_WITH_PD
-    check(available==23 + midiEffects,"all registered native canonical factories are available");
+    check(available==24 + midiEffects,"all registered native canonical factories are available");
 #else
     check(available==midiEffects,"PD-disabled build loads native MIDI effects");
 #endif
