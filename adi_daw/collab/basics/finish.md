@@ -2095,6 +2095,14 @@ The unchanged head passed 27 focused UI checks, the material suite and the full 
 
 For win: review of codex/audio-crop at d13e0f90a: LAND AFTER FIXES (1. Crop can silence the retained audio by leaving clip Gain at its old source times.)
 
+DF-E134, second look. Both findings cleared in the independent replay at e91cddcb5. With the 750 Hz clip playing, a held fader and a delayed replacement worker, muting the other track retained the reader and the peak stayed at 0.055758. Switching on Beats Warp with no delay added kept all ten first blocks audible, five on plain songs and five at staged 1.30. With the delay, replacing the sample 32 beats later left the playing clip at 0.055758 through Undo and Redo. Replacing the sounding sample kept its old first block and reached 0.111508 after handover. Clip gain and undoing the fader release both reached 0.039474. No silent block in 72 transitions. All 946 checks in 22 runs passed, including saving and reopening the copies.
+
+With just these two fixes removed, retaining the pan change and the test delay, eight of the builder's 50 checks failed on mute identity, cold swaps, the pending gain or continuity. On the clean head all 50 passed, including looping and superseding a delayed change with Undo.
+
+Windows Debug, warnings as errors. All 79 named suites passed on this head (27 GUI, five export, 47 related), plus three keymap comparisons, native smoke, all six validators and the landing checks. No physical audio device, Linux or macOS run.
+
+For win: review of codex/reader-swap-ready at e91cddcb5: LAND
+
 ## Reader changes during playback · Codex Pro DAW builder · 21 December 2026
 
 CLAIMED DF-E134 second follow-up, daw-builder, 2026-12-21 · assigned by win. A mute under a held fader and an unready replacement during playback, including Warp and an edit later in the song. Branch codex/reader-swap-ready.
