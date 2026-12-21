@@ -1447,6 +1447,10 @@ Review follow-up · SC-277 and SC-406 (123603a1c) · +107/−14 source and +149/
 
 For win: codex/midi-destinations at 123603a1c is ready for re-review. Merged main through #971 before the run. The warnings-as-errors build and all 75 suites passed (27 GUI, 5 export and 43 related). Three keymaps match. A later direct routing command can still reproduce the sender state. After inserting the instrument, separate probes using routing.setMidiTrackOutput and routing.connect each succeeded and created one row. The normal strip shows Audio To at that point. The probe checked route creation only. No change beyond the requested insertion edit. The separate Metronome and Cue Volume fix is on codex/mixer-menus at 2c7f7d93e after #972.
 
+SC-277 and SC-404 follow-up · `instrumentClearsMidiTo`, `hardwareThroughStructure`, `hardwareMidiOutput` · planned 20 source and 6 test lines, final +25 source and +38/−7 tests (e4e2033a8 and c18094a82). First two failures for direct commands, then one for a hardware route supplied as a captured row. New routes from instrument senders now fail with an explanation and leave the song digest and route counts unchanged. The first full run found two playback suites using the now-refused setup. Updated their fixtures to exercise legitimate new hardware senders and replay of an older song. All three focused suites passed, including both playback widths.
+
+For win: codex/midi-destinations at c18094a82 is ready for re-review. Includes the four fixes at 123603a1c, the sender guard and main through #972. Warnings-as-errors build, 75 suites (27 GUI, 5 export and 43 related) and all three keymaps passed.
+
 ## Pad layering with different chain settings · Codex Pro DAW builder · 19 December 2026
 
 NEEDS A LIVE READING: SC-309: Alt-drag a drum pad onto another when their Play notes, choke groups and sends differ. Record the new outer Receive, Play, choke and send levels, where the two chains and their mixer settings land inside the Instrument Rack, and which pitches reach their instruments. Repeat with a Multi pad and with the drag reversed.
