@@ -49,8 +49,6 @@
 namespace adi::engine {
 namespace {
 
-// Preserve playback with Monitor Off until the overlap behavior is measured (R45).
-constexpr bool kMonitorOffMutesPreviousTake = false;
 constexpr std::size_t kMaximumStoredLaunchTracks = 1024;
 constexpr double kMetronomeNominalAmplitude = 0.8;
 constexpr double kMetronomeCeilingKnee = 0.95;
@@ -309,7 +307,7 @@ struct Session::RackNodes {
     struct Branch {
         std::shared_ptr<RackActivity> activity = std::make_shared<RackActivity>();
         RackGate gate{*activity};
-        StripNode strip{EventFlow::Stop, activity.get(), &gate.choke};
+        StripNode strip{EventFlow::Stop, activity.get()};
     };
     // Instrument chains receive the note stream, without a hybrid track's clip audio.
     struct NotesOnly final : Node {
@@ -759,8 +757,16 @@ std::optional<RackPlacement> Session::rackPlacement(const Node& stage, const Dev
             branch.drumReturn = chain->drum->isReturn;
             branch.sends = chain->drumSends;
         }
+        bool needsChoke = row->rackKind == "drum" && chain->drum && chain->drum->choke && !branch.drumReturn;
         for (const auto* device : layout.devices(chain->id)) {
-            if (auto* node = deviceStage(*device, layout)) branch.devices.push_back(node);
+            if (auto* node = deviceStage(*device, layout)) {
+                branch.devices.push_back(node);
+                // The first note consumer is the voice, including an instrument rack.
+                if (needsChoke && node->eventFlowAfterBypass(false) == EventFlow::Consume) {
+                    branch.devices.push_back(&nodes.gate.choke);
+                    needsChoke = false;
+                }
+            }
             if (!device->isRack) {
                 const auto* entry = entryFor(device->id);
                 if (!entry || entry->retired || entry->placeholder || !devices_.deviceAt(entry->hostIndex).loaded())
@@ -1786,7 +1792,9 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
         const bool armed = recordArmed(track);
         const bool armedAuto = track.monitorMode == 2 && armed;
         const bool armedOff = track.monitorMode == 0 && armed;
-        if (armedAuto || (armedOff && kMonitorOffMutesPreviousTake))
+        // SC-245: suppress the old clip only over the captured samples.
+        // Monitor Off never adds the live input, even inside the punch.
+        if (armedAuto || armedOff)
             clips.muteWhileRecording(track.id, recordingAudioTracks_);
         if (!inputOnly && !armedAuto) continue;
         const auto binding = monitorInputs_.find(track.id);

@@ -497,6 +497,8 @@ struct Model {
     std::vector<PluginState> pluginState;
     std::vector<DeviceRoute> deviceRoutes;
     std::vector<DevicePanel> devicePanels;
+    bool hasPanelAxesTable = false;
+    std::map<std::int64_t, std::array<std::string, 2>> panelAxes;
     std::vector<GroupSumming> summing;       ///< ADR-0174
     std::vector<Remark> remarks;
     std::vector<AutomationLane> automationLanes;   ///< by id

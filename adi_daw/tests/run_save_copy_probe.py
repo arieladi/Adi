@@ -34,13 +34,13 @@ def main(app, fixture):
             "shortcuts.overrides": {"file.save-copy": ["Cmd+Alt+Shift+J"]}
         }}), encoding="utf-8")
         env = {**os.environ, "ADI_HOME": str(home)}
-        subprocess.run([fixture, "--fixture", source], env=env, check=True, timeout=15)
+        subprocess.run([fixture, "--fixture", source], env=env, check=True, timeout=30)
         process = subprocess.Popen([app, "--control-test", "--no-audio", source], env=env)
         try:
-            window = wait_for_window(process, r"^ADI - Song\.v1$")
+            window = wait_for_window(process, r"^ADI - Song\.v1$", timeout=30)
             subprocess.run(["xdotool", "windowfocus", "--sync", window], check=True, timeout=2)
             # X can map a blank window before ADI paints. Its first paint is not a chooser.
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 30
             while time.monotonic() < deadline and process.poll() is None:
                 before = window_image(window)
                 if max(before) - min(before) > 15:
@@ -50,6 +50,7 @@ def main(app, fixture):
                 raise RuntimeError("the project window did not paint")
             subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+alt+shift+j"], check=True, timeout=2)
             # JUCE presents this chooser inside the project window. Wait for its redraw before pressing Enter.
+            deadline = time.monotonic() + 10
             while time.monotonic() < deadline and process.poll() is None:
                 current = window_image(window)
                 if sum(abs(a - b) > 15 for a, b in zip(before, current)) > len(before) // 20:

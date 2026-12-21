@@ -165,7 +165,8 @@ public:
     [[nodiscard]] std::int32_t size() const noexcept {
         return static_cast<std::int32_t>(events_.size());
     }
-    [[nodiscard]] bool full() const noexcept { return cap_ <= 0 || events_.size() >= static_cast<std::size_t>(cap_); }
+    [[nodiscard]] std::int32_t remaining() const noexcept { return cap_ - size(); }
+    [[nodiscard]] bool full() const noexcept { return remaining() <= 0; }
 
     /// Translate one ADI event.
     ///
@@ -290,6 +291,8 @@ public:
                                         double normalized) const override;
     [[nodiscard]] ParameterTextValue paramValueFromText(const std::string&, const std::string&) const override;
     bool setParam(const std::string& paramId, const ParamValue& v) override;
+    bool supportsParameterPair(const ParameterPair& values) const noexcept override;
+    bool setParameterPair(const ParameterPair& values) override;
     [[nodiscard]] bool hasPendingParamChanges() const noexcept override {
         return pendingRead_.load(std::memory_order_acquire) != pendingWrite_.load(std::memory_order_acquire);
     }
@@ -516,7 +519,7 @@ private:
     /// queues one and the next process block carries it. Pooled at prepare
     /// and never allocated on the audio thread (ADR-0010); an overflow is
     /// counted, like every other queue in this project.
-    struct PendingParam { clap_id id; double value; };
+    struct PendingParam { clap_id id; double value; bool pairStart = false; };
     std::vector<PendingParam> pending_;
     // One message-thread producer and the audio consumer. prepare/release
     // change storage only while processing is quiescent.

@@ -1600,7 +1600,7 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
         };
         std::vector<CapturedClip> sources;
         std::set<std::uint64_t> reservedNoteIds;
-        Payload commonProgram;
+        Payload commonProgram, commonScale, commonMemory;
         std::string name;
         OpContext context{store,db};
         edit::TimeMap time(db);
@@ -1639,9 +1639,36 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
             if (detail::signedInteger(row.at("muted")) != 0 || !row.at("alias_of").is_null() ||
                 !image.at("alias_links").empty() || !sourceChildren.at("automation_data").empty() ||
                 !sourceChildren.at("automation_segment_ranges").empty() || !sourceChildren.at("audio_clips").empty() ||
-                !sourceChildren.at("clip_properties").empty() || !sourceChildren.at("clip_playback_details").empty() ||
+                !sourceChildren.at("clip_playback_details").empty() ||
                 !sourceChildren.at("clip_warp_fade_domains").empty())
                 throw std::runtime_error("Consolidate cannot yet combine muted, linked or specially configured clips.");
+            // SC-362: ordinary MIDI clips now have a scale. Preserve a shared scale only.
+            auto scale = sourceChildren.at("clip_properties");
+            if (!scale.empty()) {
+                auto& properties = scale.front();
+                if (!properties.at("end_marker_ticks").is_null() || !properties.at("signature_numerator").is_null())
+                    throw std::runtime_error("Consolidate cannot yet combine specially configured clips.");
+                // Scale off leaves an otherwise empty row. Its memory lives in extensions.
+                if (properties.at("scale_root").is_null())
+                    scale.clear();
+                else
+                    properties["clip_id"] = output;
+            }
+            if (sources.empty())
+                commonScale = std::move(scale);
+            else if (commonScale != scale)
+                throw std::runtime_error("Consolidate cannot combine clips with different scales.");
+            // captureDeleted includes only the clip's advisory scale memory here.
+            // Compare the choices without source row IDs or ownership.
+            auto memory = sourceChildren.value("extensions", Payload::array());
+            if (!memory.empty()) {
+                memory.front()["scope_id"] = output;
+                memory.front().erase("id");
+            }
+            if (sources.empty())
+                commonMemory = std::move(memory);
+            else if (commonMemory != memory)
+                commonMemory.clear();
             // SC-56: a consolidated clip can send only one set of selectors.
             // Compare the optional rows under their destination ID, including
             // each NULL and the absence of a row when all three are unset.
@@ -1695,6 +1722,12 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
 
         auto children = Payload::object();
         auto expressions = Payload::array();
+        if (!commonScale.empty())
+            children["clip_properties"] = std::move(commonScale);
+        if (!commonMemory.empty()) {
+            commonMemory.front()["id"] = ids.next("extensions");
+            children["extensions"] = std::move(commonMemory);
+        }
         if (!commonProgram.empty())
             children["midi_clip_programs"] = std::move(commonProgram);
         notes::Diff noteDiff;

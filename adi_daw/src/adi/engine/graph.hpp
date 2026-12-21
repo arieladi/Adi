@@ -196,6 +196,10 @@ struct NodeIo {
     NoteOutput* noteOutput = nullptr; // writable only during this segment
     PluginOutput* pluginOutputs = nullptr;
 
+    // Physical input arrival from this callback's latency plan, including
+    // when alignment is off. Subtract two arrivals to time a branch-local cue.
+    std::int32_t inputArrival = 0;
+
     /// This call is at full width: `out64` is the buffer to write.
     [[nodiscard]] bool wide() const noexcept { return out64 != nullptr; }
 };

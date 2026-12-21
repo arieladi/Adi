@@ -110,7 +110,7 @@ class NoteEditor final : public juce::Component {
     // an end and back gives them all one value. Shift and a click adds a marker to the selection or
     // takes it out. Alt (Cmd on the Mac) and a vertical drag on a selected note changes velocity
     // from the notes. Digits typed with notes selected, then Enter, set their velocity. Ctrl/Cmd+up
-    // and down change it by 10, with Shift by 1. The lane's header reads the selected notes' value,
+    // and down change it by 10. Adding Shift grows the selection. The lane's header reads the selected notes' value,
     // or their range, or what is being typed. With Draw Mode on, a stroke in the lane gives the
     // notes of each grid step it crosses the value under the pointer: the selected ones only when
     // some are selected; with snapping bypassed, the one marker under the pointer.
@@ -424,10 +424,9 @@ class NoteEditor final : public juce::Component {
     std::optional<std::int64_t> wheelZoomAnchor() const;
     // The insert marker, or with `extend` the time selection's moving end, put at `at` and kept in view.
     void placeMarker(std::int64_t at, bool extend);
-    // Alt and an arrow (manual 10.5.2, 41.12): with no note selected, left and right take the marker
-    // to the next note edge and up and down select the note nearest it; with one, up and down go to
-    // the previous and next note in time, left and right to those on the same key. Shift extends.
     juce::String reading() const;
+    // Ctrl/Cmd+Shift+Up/Down grows the selection in time. Alt+Up/Down walks notes.
+    // Alt+Left/Right nudges by one pixel. Alt+Shift+Left/Right extends on a key or to an edge.
     bool walk(bool sideways, bool forward, bool extend);
     Drag drag_ = Drag::None;
     bool pastSlop_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
@@ -915,7 +914,8 @@ class ClipViewPanel final : public juce::Component,
     bool unwarpedTimeField(Field) const noexcept;
     std::int64_t fieldMilliseconds(Field) const noexcept;
     std::int64_t adjustedMilliseconds(Field, int part, int steps) const noexcept;
-    static constexpr int kScaleHeaderGap = 4, kHighlightWidth = 54;
+    static constexpr int kScaleHeaderGap = 4;
+    int highlightWidth() const noexcept;
     juce::Rectangle<int> scaleFoldSlot() const noexcept;
     juce::Rectangle<int> sampleMetadataArea() const noexcept;
     int sampleToolsRight() const noexcept;
