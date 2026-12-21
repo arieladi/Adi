@@ -224,3 +224,13 @@ At the restored head all 167 material checks and 27 focused editor checks passed
 Warnings as errors, window tier on and device patch tier off as requested. All 45 named suites passed, including 27 GUI and five export suites. Native window smoke, all six validators and all 186 landing checks passed. No separate manual Crop walk on this second look.
 
 For win: review of codex/audio-crop at 8a29df383: LAND
+
+## Auto Filter review already in progress · Codex work seat · 21 December 2026
+
+SC-480. This review was running before the 19:10 note. Finished it as requested. I did not start the MIDI Browser review.
+
+Warnings as errors with the device patch tier on. All 74 suites passed (27 GUI, five export and 42 related), native smoke and all seven validators passed. Removing the respective processing, lane conversion and marker, preset and panel changes gave 5, 12, 5 and 3 failures. The earlier reader at 734532139 opened Vowel and refused type_11 and low_high separately by name. The new reader opened all three. No separate manual panel walk.
+
+1. Independent confirmation of the existing Compare finding. Insert Auto Filter, set Type in A to Low + High, switch to B, set Comb and switch back. A should have Type 10 with low_high present. It returned as Type 9 (Vowel) without the mark. Undo returned B to Comb. Redo and reopening both gave Vowel on A again. A local document check failed at the switch and on reopen. Removed the probe and rebuilt, all 39 unchanged focused checks passed. At src/adi/ui/project_document.cpp:2660 Compare supplies only norm. At src/adi/engine/param_ops.cpp:2323–2325 the compatibility path interprets that as a ten-choice value. Carry the real Type index into the Compare edit and cover the switch and reopen. No second issue to add.
+
+For win: review of codex/filter-low-high at 520e67581: LAND AFTER FIXES (1. Compare saves the wrong Type)
