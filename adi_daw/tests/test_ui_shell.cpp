@@ -34582,12 +34582,12 @@ void chordCombInfo(AppCommands &commands, const std::filesystem::path &dir) {
               root.infoText().contains("higher harmonics fade sooner"),
           "SC-484: Info View describes Color on the knob itself");
 }
-void hostedXYRecording(const std::filesystem::path &dir) {
+void hostedXYRecording(const std::filesystem::path &dir, bool stopHeld) {
     const auto loader = [](const engine::DeviceRequest &, std::string &) {
         return std::make_unique<test::Knobs>("0000001f", "clap", "00000020");
     };
     std::string error;
-    auto song = ProjectDocument::open(dir / "record-xy.adi", true, loader, error);
+    auto song = ProjectDocument::open(dir / (stopHeld ? "stop-xy.adi" : "record-xy.adi"), true, loader, error);
     if (!song) { check(false, "SC-326: open the automation fixture"); return; }
     auto &db = song->store().db();
     std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() /
@@ -34631,8 +34631,24 @@ void hostedXYRecording(const std::filesystem::path &dir) {
         io.streamTimeSamples += io.frames;
         song->process(io);
     }
-    check(moved && send(Event::End, .8, .2) && !owner, "SC-326: record eight X-Y moves and release");
-    song->stopRecording();
+    if (stopHeld) {
+        song->stopRecording();
+        const auto atStop = OpJournal(song->store()).headSeq();
+        const auto automation = song->ops().nextUndo();
+        check(moved && owner && automation && automation->label == "Record Automation" && atStop != before,
+              "SC-326: Stop closes both automation lanes while the pointer stays down");
+        const bool resumed = send(Event::Value, .4, .6) && send(Event::Value, .7, .3) && song->error().empty();
+        const auto *live = song->session().instanceFor(id);
+        check(resumed && live && std::abs(live->getParam("0000001f").normalized - .7) < 1.e-6 &&
+                  std::abs(live->getParam("00000020").normalized - .3) < 1.e-6 && OpJournal(song->store()).headSeq() == atStop,
+              "SC-326: continuing after Stop previews both values with no refusal");
+        check(resumed && send(Event::End, .7, .3) && !owner && OpJournal(song->store()).headSeq() != atStop &&
+                  song->ops().undo().ok && song->synchronise() && OpJournal(song->store()).headSeq() == atStop,
+              "SC-326: one Undo removes just the moves after Stop");
+    } else {
+        check(moved && send(Event::End, .8, .2) && !owner, "SC-326: record eight X-Y moves and release");
+        song->stopRecording();
+    }
     song->release();
     const auto recorded = [&](const std::string &ref, double first, double last) {
         const auto lane = db.execAndGet("SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='device' "
@@ -34657,7 +34673,8 @@ void hostedXYRecording(const std::filesystem::path &dir) {
 }
 
 void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
-    hostedXYRecording(dir);
+    hostedXYRecording(dir, false);
+    hostedXYRecording(dir, true);
     std::string error;
     auto document = ProjectDocument::open(dir / "plugin-xy.adi", true, test::knobsLoader("0000001f", "clap"), error);
     if (!document) { check(false, "SC-326: the X-Y fixture opens"); return; }

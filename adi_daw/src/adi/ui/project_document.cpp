@@ -4831,6 +4831,24 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
         error_ = "That device changed while it was being edited. Start a new edit.";
         return false;
     }
+    // Stop has already committed this drag's automation and released its preview.
+    // Only a further move needs a new preview and a separate Undo step.
+    bool resume = false;
+    if (owner && event != Event::Begin) {
+        const auto held = std::ranges::find_if(stoppedPairs_, [&](const StoppedPair &pair) {
+            return pair.owner.lock() == owner && pair.id == id && pair.device.sameInstance(expected) &&
+                   pair.first == values[0].first && pair.second == values[1].first;
+        });
+        if (held != stoppedPairs_.end()) {
+            stoppedPairs_.erase(held);
+            owner.reset();
+            if (event == Event::End) {
+                error_.clear();
+                return true;
+            }
+            resume = true;
+        }
+    }
     // Read both defaults before the preview changes either knob. Recording can
     // also start in the middle of a gesture, so retry on the first armed Value.
     engine::Session::DriverClock clock;
@@ -4850,7 +4868,8 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
             }
         }
     }
-    const bool taken = parameterOps_.uiParameterPairEvent(id, values, event, now, owner, requests);
+    const bool taken = (!resume || parameterOps_.uiParameterPairEvent(id, values, Event::Begin, now, owner, requests)) &&
+                       parameterOps_.uiParameterPairEvent(id, values, event, now, owner, requests);
     const bool committed = commitCaptured(requests);
     followOverrides();
     if (!committed || !taken) {
@@ -5575,7 +5594,20 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
 void ProjectDocument::stopRecording() {
     if (!recording_)
         return;
-    closeAutomationWrites();
+    std::erase_if(stoppedPairs_, [](const StoppedPair &pair) { return pair.owner.expired(); });
+    const auto previous = stoppedPairs_.size();
+    if (!parameterWrites_.empty()) {
+        for (const auto &pending : parameterOps_.pendingGestures()) {
+            if (!pending.owner || pending.pairedParameterId.empty()) continue;
+            const auto pass = std::ranges::find_if(parameterWrites_, [&](const auto &entry) {
+                return entry.second.owner == pending.owner;
+            });
+            if (pass != parameterWrites_.end() && pass->second.device)
+                stoppedPairs_.push_back({pending.owner, *pass->second.device, pending.deviceId,
+                                         pending.parameterId, pending.pairedParameterId});
+        }
+    }
+    if (!closeAutomationWrites()) stoppedPairs_.resize(previous);
     if (recordingAudio_)
         session_.recording().stop();
     if (midiRecording_)
