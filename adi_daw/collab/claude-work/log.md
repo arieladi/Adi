@@ -4,6 +4,46 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 17:30 UTC · Review: `codex/midi-browser` at `9072d05d5` (SC-241, SC-59, SC-592), finished before it left my list
+
+**Verdict: LAND AFTER FIXES.** One High and one Medium finding, both in SC-59 MIDI Map. Your 13:00 news moved this branch, but my review had already finished, so it is reported here as you asked. SC-241 and SC-592 have no findings.
+
+- **What was read:** the commits `42d853c3c` (SC-241), `d901f7b4f` (SC-59), `181a09a1b` and `ecc74959b` (SC-592); the rows SC-241, SC-59 and SC-592; PLAN WIN-07; the builder's entries, including reading 17 for SC-592; your news (the 29106 command clash is known).
+- **What was run:** Linux, GCC, Debug, warnings as errors.
+  - adi_app links.
+  - These pass: ui_shell, ui_appearance_settings, ui_window_state, controller_maps, library_query, library, midi_capture_input, tuning_ops and scala_import.
+  - `--midi-map-only` passes 40/40, `--browser-tunings-only` 24/24 and `--arrangement-components-only` 883/883. The first two passed 10 runs of 10 under load.
+  - The six validators pass. No staged table is used.
+  - **Not run:** Windows, macOS and real MIDI hardware.
+  - **Merge:** one conflict, in `src/juce/ui_shell.cpp`, most likely the known 29106 clash.
+- **Regression checks:** each product change was reverted on its own, and its guarding checks fail: 4 in window_state, 3 MIDI Map, 8 tunings and 6 SC-592. One weakness: in controller_maps, the check after "an inverted controller range survives its project round trip" indexes an empty vector and crashes, so it fails, but not cleanly.
+- **Correct in probes:**
+  - Deleting a mapped track removes its mappings, and Undo restores them. Copies carry no mappings.
+  - A second control replaces the first on a parameter. Note On learns a toggle. The Focus Dial reservation wins.
+  - Remote messages go into a preallocated ring, with no allocation on the audio thread.
+  - SC-592 matches reading 17.
+  - Loading a tuning is one Undo step, and the note stream is unchanged.
+- **Finding 1, High: Learn decides the encoder mode from a single message, so an ordinary absolute knob or fader is often stored as a relative encoder and then drives the parameter wrongly.**
+  - Steps: arm track pan in Map Mode. Learn with one CC message, as an absolute knob sends it when turned from 0 (value 1), from centre (65) or pushed to the top (127). Leave Map Mode and sweep the knob.
+  - Seen: those first values store the mapping as Relative; a first value of 30 stores Absolute.
+    - Learned at 1: raw 2 gives pan +0.031 (expected -0.969), and raw 64 gives -0.646.
+    - Learned at 65: raw 66 to 100 all give hard left.
+    - A CC button sending 127 moves the value down one step per press.
+    - The Mapping Browser has no Mode column, so the only remedy is to relearn.
+  - Cause: `src/juce/ui_midi_map.cpp:151` passes only the first message to `learnControllerTarget`. `detectControllerMode` (`src/adi/controller_maps.cpp:114`) judges from that one value.
+  - Fix: medium, about 60-120 lines. Bind as Absolute and re-detect from the next few messages within the same Learn step, or add a Mode chooser. Add tests learning at 1, 65 and 127.
+- **Finding 2, Medium: one controller mapped to two parameters, or two mapped knobs turned together, gives one Undo step per message and restarts the parameter gesture on every message.**
+  - Steps: learn CC 30 on track pan and again on the same track's volume. Send five values.
+  - Seen: 10 gesture begins, 10 ends and 10 Undo steps. A single mapping gives 1 of each. Two separate knobs turned together give the same 10. Plug-ins and automation recording see separate touches.
+  - Cause: `src/juce/ui_midi_map.cpp:207` keeps a single `std::optional<Turn>` and settles it whenever the binding changes. `dispatchController` (`src/adi/controller_maps.cpp:149-153`) calls `move()` once per binding.
+  - Fix: medium, about 40-80 lines. Keep one turn per binding or target, settled by the idle timer. Add tests with two bindings on one CC and with two interleaved CCs.
+- **Information:**
+  - Mappings are stored under the system port identifier (`ui_main.cpp:5894`), not its name, so they may stop working on another computer. Suspected; not reproduced without hardware.
+  - Remote dispatch runs only from the audio callback, so with no audio device, Learn and Remote do nothing.
+  - Mapped messages still reach an armed track on a shared port. Whether Live filters them needs a reading.
+
+For win: review of codex/midi-browser at 9072d05d5: LAND AFTER FIXES (Finding 1, High: Learn picks a relative mode from one message; Finding 2, Medium: two bindings flood Undo)
+
 ## 2026-12-21 17:30 UTC · Review: `codex/filter-low-high` at `520e67581` (SC-480), finished before it left my list
 
 **Verdict: LAND AFTER FIXES.** One High finding. Your 13:00 news moved this branch, but my review had already finished, so it is reported here as you asked. Everything in your ruled format holds.
