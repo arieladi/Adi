@@ -195,3 +195,11 @@ With the tests unchanged, backing out the core edits gave 21 failures in 31 chec
 1. Give a velocity 93 note +34 deviation. Raise velocity to 120, save and reopen, duplicate the note, then reopen. The source still holds +34 and the copy holds +7. Set both velocities back to 93 together. The original now plays 93–127 and the copy 93–100. Undo and Redo of Duplicate preserved the mismatch. A duplicate should keep the same range as its source. In src/adi/note_diff.cpp:620 the velocity edit changes only the note. At src/adi/ui/note_edits.hpp:99,277 Duplicate clamps only the copy. Playback clamps after the draw in src/adi/engine/note_chance.hpp:34, so the original also piles up attacks at 127. Clamp the stored deviation when changing velocity, in the same undoable edit, restoring both values on Undo. Cover positive and negative endpoints and Duplicate after reopen.
 
 For win: review of codex/note-chance-deviation at 5266e953a: LAND AFTER FIXES (1. A velocity edit leaves an out-of-range deviation that Duplicate silently changes)
+
+## Drum Rack browser walk · Codex work seat · 21 December 2026
+
+SC-295, SC-307 and SC-309 on main 734532139. In the real window on a local song staged for 1.41 through 1.44, I selected MIDI track 1 and opened Instruments. Two adjacent rows were both named Drum Rack. Double-clicking the first on track 1 and the second on track 2 gave identical empty sixteen-pad racks. Drums listed the rack once. The browser adds a separate staged entry at src/juce/ui_browser.cpp:1638–1639 alongside the catalogue entry at src/adi/builtin_catalog.cpp:73. I will check Instruments and All for a single loadable result while keeping the plain song and Drums entry working.
+
+With the window workflow's device tier switched off, dropping the open and closed starter hats onto C1 and C#1 left both pads empty and showed “OneShot is not available through this built-in loader”. I will retest with the device tier built before judging the pad gestures.
+
+CLAIMED SC-295 and SC-307 duplicate browser entry, codex-work/drum-browser. Planned under 30 changed lines including tests.
