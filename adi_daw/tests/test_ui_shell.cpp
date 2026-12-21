@@ -6425,13 +6425,22 @@ void drumBrowser(AppCommands &commands, const std::filesystem::path &dir) {
                 break;
             }
     };
+    const auto kitCount = [&] {
+        return std::ranges::count_if(browser.rows(), [](const auto &entry) {
+            return entry.device && entry.device->name == "Drum Rack";
+        });
+    };
+    choose("Drums");
+    check(kitCount() == 1, "SC-307: Drums offers one kit on a staged project");
     choose("Instruments");
     check(row()==0, "SC-295: Drum Rack appears alphabetically in Instruments on a staged project");
+    check(kitCount() == 1, "SC-295: Instruments offers one Drum Rack on a staged project");
     choose("All");
     browser.search.setText("drum rack", false);
     browser.search.onTextChange();
     const auto hit = row();
     check(hit >= 0, "SC-295: All finds the kit by name");
+    check(kitCount() == 1, "SC-295: All finds one Drum Rack on a staged project");
     if (hit < 0) return;
     const auto &info = *browser.rows()[static_cast<std::size_t>(hit)].device;
     check(BrowserPanel::droppedDevice(BrowserPanel::deviceDescription(info)) == info.uid,

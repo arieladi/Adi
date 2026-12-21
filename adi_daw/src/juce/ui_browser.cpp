@@ -1597,8 +1597,7 @@ void BrowserPanel::refillRows() {
         const auto role = d.instrument ? Role::Instrument : d.category == "MIDI Effects" ? Role::MidiEffect : Role::AudioEffect;
         if (swappingDevices && (!d.rackKind.empty() || !d.available || swapRole != role))
             return false;
-        const bool ownMatch = all && &d != &kDrumRackInfo
-                            ? std::ranges::binary_search(hits.builtins, &d) : query.matches(d.name);
+        const bool ownMatch = all ? std::ranges::binary_search(hits.builtins, &d) : query.matches(d.name);
         const auto presets = visiblePresets("internal", d.uid, std::nullopt, ownMatch);
         if (!ownMatch && presets.empty())
             return false;
@@ -1647,8 +1646,6 @@ void BrowserPanel::refillRows() {
     for (const auto &[glyph, category] : {std::pair{Instruments, "Instruments"}, std::pair{MidiFx, "MIDI Effects"}}) {
         if (!swappingDevices && !all && chosen.glyph != glyph) continue;
         std::vector<const BuiltinInfo *> in;
-        if (drumRackAvailable_ && !hotSwap_ && glyph == Instruments)
-            in.push_back(&kDrumRackInfo);
         for (const auto &d : browserCatalog())
             if (d.category == category)
                 in.push_back(&d);
