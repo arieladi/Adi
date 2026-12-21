@@ -34740,6 +34740,8 @@ void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
     frame();
     check(knobs->getParam("0000001f").normalized > .85 && knobs->getParam("gain").normalized > .85 && head() != before,
           "SC-326: an upper-right drag raises both parameters on the hosted device");
+    const auto pairUndo = document->ops().nextUndo();
+    check(pairUndo && pairUndo->label == "UI knobs: X-Y", "SC-326: Undo names the hosted X-Y device");
     const bool undone = root.command(AppCommands::Undo);
     frame();
     check(undone && head() == before && knobs->getParam("0000001f").normalized == .5 &&

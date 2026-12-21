@@ -1685,6 +1685,8 @@ bool ParamOps::Runtime::uiParameterPairEvent(std::int64_t id,const ParameterPair
         }
         ParameterImage input;
         input.token=attached.runtimeToken;
+        input.name=attached.name;
+        input.format=attached.inst->identity().format;
         for(const auto& [endpoint,value]:start) {
             attached.committed.parameters[endpoint]=value;
             input.parameters.emplace(endpoint,value);

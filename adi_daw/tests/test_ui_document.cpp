@@ -3598,6 +3598,8 @@ void builtinEqPairedGesture(const std::filesystem::path &dir) {
     };
     check(moved && valuesAre(draggedFrequency, draggedGain), "DEV-36: dragging the EQ node takes both values");
     if (!moved) return;
+    const auto edit = document->ops().nextUndo();
+    check(edit && edit->label == "EQ: EQ band", "DEV-36: the paired Undo label names the built-in EQ");
     const auto undone = document->ops().undo();
     document->tick(1);
     check(undone.ok && valuesAre(originalFrequency, originalGain),
