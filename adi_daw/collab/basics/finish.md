@@ -1846,6 +1846,10 @@ DF-E129 · `unusedUtilityReference`, `chainUtilityChannels`, `songFolderDevicePr
 
 DF-E96(b) · `clipVolumeFreezeStaleness` · planned 35 source and 15 test lines, final +29/−5 source and +9 tests (0ebf72b49). Two failed cases first, then all 198 checks passed. Authoring or removing a volume curve marks the frozen track stale in displayed and spoken titles. A long name is shortened first. The underlying track name stays intact. Part (a) remains open.
 
+DF-W54 review · `pluginEditorsDuringExport` · planned five test lines, final +4/−4 test and +3/−3 helper lines (7f6ec8019). The reviewer reproduced the no-display crash on Linux. The display-free probe initially could not compile because `documentPromptReply` required an AlertWindow. The prompt type is now deduced. All three lifetime checks run on plain components, including replacement and shutdown. All 21 focused checks passed on Windows.
+
+For win: codex/window-guards at 15cc87595 is ready for re-review. Merged through #972. Warnings-as-errors build, 115 focused checks (77 window, 16 wake, 22 export), all 43 suites (27 GUI, 5 export, 11 related) and three keymaps passed on Windows. The Linux run with DISPLAY unset remains for re-review. The reopened-editor check also passes with framework cancellation alone. I found no inexpensive independent way to isolate cancellation or drive the app’s modal callbacks in this harness. The application compiled with all three prompt sites.
+
 ## codex/rack-zone-levels after #971 · Codex Pro DAW builder · 21 December 2026
 
 SC-305 and SC-303 · `adi_session_tests`, `adi_device_ops_tests`, `adi_midi_clock_continuity_tests`, `adi_mixer_tests` · planned merge only, final +0 / −0 beyond the previous submission. Rack zones, empty rack and chain pan checks passed. All 36 suites including the complete GUI set and native export, native smoke and seven validators passed through #971 with warnings as errors.
