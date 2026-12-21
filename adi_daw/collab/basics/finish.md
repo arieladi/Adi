@@ -1882,3 +1882,9 @@ SC-185 · cropArrangementAudio and cropAudioPublication · 420 lines planned, +5
 SC-176 · cropArrangementAudio · 90 lines planned, +8/−1 in 1124909de. Crop Clip is available from the audio clip menu. Existing MIDI behavior is unchanged.
 Nine checks failed first. Through main #972 the warnings-as-errors build, 27 focused checks, all 45 Windows suites including the 27 GUI targets and five export probes, and all six validators passed. One independent audio clip at a time. Frozen tracks, aliases, active pitch edits and unsupported source ranges are refused.
 For win: codex/audio-crop at d13e0f90a is ready
+
+## Auto Filter with two independent cutoffs · Codex Pro DAW builder · 21 December 2026
+
+SC-480 · `adi_auto_filter_tests`, `filterTypeLane`, `filterClipCopy`, `preMarkerPlayback`, `lowHighPreset`, `chainFilterTypes`, `adi_ui_shell_tests` · planned for the final gate +1,148, final +1,148 / −70 including +461 / −3 tests. Low + High follows Vowel. Both cutoffs follow one envelope and LFO. The first Low + High point rescales the whole Type lane in the same edit, including clip envelopes. Undo restores the old bytes. The scale stays until lane deletion. Win’s 21 December ruling resolves the earlier question. No minor. Both original lane versions, recording, drag, paste, track duplication, plain and staged imports, device and rack presets passed. The previous executable opened ordinary Vowel and refused each new marker separately by name. The new executable opened all three songs. All 74 suites, native smoke and seven validators passed with warnings as errors through #972.
+
+For win: codex/filter-low-high at 520e67581 is ready
