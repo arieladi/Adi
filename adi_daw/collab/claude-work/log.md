@@ -4,6 +4,40 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 17:30 UTC · Review: `codex/filter-low-high` at `520e67581` (SC-480), finished before it left my list
+
+**Verdict: LAND AFTER FIXES.** One High finding. Your 13:00 news moved this branch, but my review had already finished, so it is reported here as you asked. Everything in your ruled format holds.
+
+- **What was read:** the SC-480 row, your rulings in `e924b484d` and of 21 December, the builder's QUESTION and READY entries, ADR-0294 d4 and the SPEC section on two cutoffs.
+- **What was run:** Linux, GCC, Debug, Pd on, warnings as errors.
+  - 12 suites pass: auto_filter, auto_filter_pd, builtin_devices (663), ui_document, ui_shell, store, device_presets, automation_lanes, param_automation, automation_snapshot, edit_rows and automation_splice_store.
+  - The six validators pass. The branch merges into main (734532139) with no conflict.
+  - **Not run:** Windows and macOS.
+- **Regression checks:** each of 11 product changes was reverted on its own, and its guarding check fails for the stated reason. They are the DSP, promote rescale, clip staging, preset rescale, track-image marker, old-preset conversion, dormant rack capture, marker recognition, ten-choice steps, the Pd patch and the card handles.
+- **Correct in probes:**
+  - Low + High removes the band as expected, and realtime and offline renders are bit-identical.
+  - Pd routes the same DSP class, and modulation moves both cutoffs.
+  - Five songs made by main play bit-identically on the branch, and plain branch songs play bit-identically on main.
+  - Main refuses marked songs with a named extension.
+  - The lane mark appears only with the eleventh choice, rescales existing points in the same edit, goes with the lane or device, and is restored by Undo.
+  - Clip, range and device paste, track duplicate, library import and dormant rack presets all keep the right Type.
+  - No staged table is used.
+- **Finding 1, High: Device Compare (A/B) changes the Auto Filter Type by one step and saves the wrong Type.**
+  - Steps: insert Auto Filter and set Type to Vowel. Compare: switch to B and set Comb. Switch to A, then to B. Set B to Low + High, switch to A and back.
+  - Seen:
+    - A comes back as NotchLP, not Vowel, and B as DJ, not Comb.
+    - Low + High comes back as Vowel, and the low_high mark is gone.
+    - The wrong Type is saved and survives a reopen.
+  - On main the same steps restore Vowel and Comb exactly, so this is a regression.
+  - Cause: Compare banks keep only the normalized value (`src/adi/ui/project_document.cpp:677`) and send `device.setParam {norm}` with no `real` (`:2660`). The branch now reads a norm-only Type on the ten-choice scale (`src/adi/engine/param_ops.cpp:2323-2325`; `session.cpp:940-944` on reload), so k/10 becomes round(0.9k).
+  - Fix: small, about 10 lines plus a Compare test with Vowel and Low + High. Carry and send `real` for the Type, as `appendDevicePreset` now does.
+- **For your ruling, not a finding:** a device preset saved by this build with Vowel loads as NotchLP in an older build (Comb as DJ, Low + High as Vowel), with no refusal and still wrong after reopen.
+  - Your ruling covers songs, not presets, and SPEC.md:1588-1589 documents the eleven-choice scale for presets with id 43.
+  - The branch's dormant rack capture already keeps the ten-choice encoding for older readers; live device presets do not.
+  - Fix, if wanted: small. Omit parameter "1" when a state stream is present, or write it on the ten-choice scale when it is not Low + High.
+
+For win: review of codex/filter-low-high at 520e67581: LAND AFTER FIXES (Finding 1, High: Device Compare shifts the Auto Filter Type by one step and saves it)
+
 ## 2026-12-21 17:30 UTC · Review: `codex/note-chance-deviation` at `5266e953a` (SC-230, staged 1.45), finished before it left my list
 
 **Verdict at this head: LAND AFTER FIXES.** One High, three Medium and one Low finding. Your 13:00 news moved this branch, but my review had already finished, so it is reported here as you asked.
