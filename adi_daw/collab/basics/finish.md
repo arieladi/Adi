@@ -1323,7 +1323,7 @@ For win: codex/project-recovery-checks at 06e335f87 is ready. SC-09 and SC-254, 
 
 ## Rack Auto Select, chain mixer and extraction · Codex Pro DAW builder · 19 December 2026
 
-SC-305 · `rackAutoSelect`, `rackAdmission`, `testRackBoundaries` · `8dc7ddca6` · planned for review +277, final +277 / −7. Sounding chains drive Auto Select in this window. DEV-01 in `30e87b1ba` (+1291 / −214) and DEV-02 in `71a981265` (+373 / −25) supply rack playback and zone admission.
+SC-305 · `rackAutoSelect`, `rackAdmission`, `testRackBoundaries` · `8dc7ddca6` · planned for review +277, final +277 / −7. Sounding chains drive Auto Select. Item 9 supersedes window ownership in 749b5b243. DEV-01 in `30e87b1ba` (+1291 / −214) and DEV-02 in `71a981265` (+373 / −25) supply rack playback and zone admission.
 
 SC-303 · `rackMixer`, `testRackChainMix`, `testRackChainControls` · `2bb9046b7` · planned for review +940, final +940 / −145. Unfold tracks and nested chains, meter and mix them from the mixer or list. Volume and pan are staged at 1.43. Fold state belongs to the window.
 
@@ -1679,7 +1679,7 @@ For win: codex/compact-debug-preset at 87f022ef3 is ready. Main through #968 is 
 
 ## Rack zone fades and chain balance · Codex Pro DAW builder · 20 December 2026
 
-SC-305 · `testRackBoundaries`, `rackVelocity`, `testChainZones` · `f72e36b79` · planned +70, final +49 / −13. Empty audio rack already matched item 8, sample-exact. Item 10 corrected both fade edges, instrument velocity and selector amplitude after failing both playback suites. Item 9 storage follows separately at 1.50.
+SC-305 · `testRackBoundaries`, `rackVelocity`, `testChainZones` · `f72e36b79` · planned +70, final +49 / −13. Empty audio rack already matched item 8, sample-exact. Item 10 corrected both fade edges, instrument velocity and selector amplitude after failing both playback suites. Item 9 storage staged at 1.50 in 749b5b243.
 
 SC-303 · `testRackChainControls` · `fad0e7960` · planned +20, final +15 / −1. Item 11 agrees at all five positions on unequal stereo channels. Existing chain balance retained. DF-E73 and DF-E75 ready to close. Merged through #968, warnings as errors, all 35 suites including the whole GUI set, native smoke and seven validators passed.
 
@@ -1841,3 +1841,9 @@ For win: codex/mixer-debug-lock at 76141db19 is ready
 SC-308 · `browserDevices`, `rackChainPresets`, `adi_device_presets_tests` · planned merge only, final +0 / −0 beyond the preset Info Text changes. All 37 suites including the complete GUI set and native export, native smoke and seven validators passed through #972 with warnings as errors.
 
 For win: codex/rack-chain-info at f28f884b8 is ready
+
+## Auto Select saved with a changed song · Codex Pro DAW builder · 21 December 2026
+
+SC-305 · `rackAutoSelect`, `drumEditor` · planned for review +197, final +197 / −27. Item 9 of 20 December. Auto Select starts on for drum racks and off for other racks. Windows share it per rack. Toggling alone adds no Undo step and leaves the saved switch alone. The next changed song snapshot writes it atomically. Save As writes the destination. Staged at 1.50. Five failing checks before the change, 99 focused checks and all 44 suites passed with native smoke and seven validators through #972.
+
+For win: codex/rack-auto-select at 749b5b243 is ready
